@@ -1,20 +1,23 @@
-"""Lines the server writes to the owner carry no fixed first person "mình".
+"""Notices the server itself writes to the owner never hardcode the first person "mình".
 
-CLAUDE.md rule 9 (owner, 2026-09-14): Vietnamese address forms follow the user, there is no fixed default. The model
-follows a user who set "em" or "anh", but some lines the SERVER builds itself (appended under an answer, pushed to the
-chat, sent to the inbox) hardcoded "mình", so the user read them as Naota forgetting their choice. Seen in 0.551.1:
+CLAUDE.md rule 9 (owner, 2026-09-14) says Vietnamese address forms mirror the user; there is
+no fixed default. The model honours a user who picked "em" or "anh", but a few lines are
+assembled by the SERVER (appended under an answer, pushed into the chat, dropped in the
+inbox), and those said "mình" regardless, which read as Naota forgetting the user's choice.
+Example from 0.551.1:
 
     Mình đang theo dõi việc chạy nền của lượt này:
     - `java 300`
 
     Xong là mình tự báo về đây, không cần hỏi lại.
 
-Those lines are now written without a personal pronoun. This test reads the source of every module that had one and
-fails when a Vietnamese string there says "mình" again ("một mình", "alone", is not a pronoun and passes). Docstrings
-are skipped; comments never reach the AST. A model prompt that truly needs the word goes in ALLOW with its reason, and
-an ALLOW entry that no longer matches anything fails too, so the list cannot rot.
+Those lines are now pronoun-free. This file parses each module that used to contain one and
+fails if any non-docstring Vietnamese string says "mình" again ("một mình", meaning "alone",
+is fine). Comments never reach the AST. A model prompt that genuinely needs the word is
+listed in ALLOWED with the reason, and an ALLOWED entry that stops matching also fails, so
+the list cannot go stale.
 
-    python tests/python/test_owner_notice_no_fixed_pronoun.py      (no network, about a second)
+    python tests/python/test_owner_notice_no_fixed_pronoun.py      (offline, about a second)
 """
 
 from _paths import SERVER  # noqa: E402
@@ -29,54 +32,68 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-pronoun-
 fails = []
 
 
-def check(name: str, condition: bool, detail='') -> None:
-    print(('ok   ' if condition else 'FAIL ') + name + ('' if condition else f'  {detail}'))
-    if not condition:
-        fails.append(name)
+def expect(label: str, passed: bool, note='') -> None:
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  {note}'))
+    if not passed:
+        fails.append(label)
 
 
-# Modules whose owner-facing lines were rewritten. A new module that builds owner notices can join.
-FILES = ('main.py', 'background_status.py', 'memory_receipt.py', 'workflow_chat.py', 'resonance.py')
+# Modules that build owner-facing notices. Add a module here when it starts building them.
+SCANNED_MODULES = (
+    'main.py',
+    'background_status.py',
+    'memory_receipt.py',
+    'workflow_chat.py',
+    'resonance.py',
+)
 
-# "mình" as a pronoun. "một mình" means "alone" and stays allowed.
+# "mình" used as a pronoun; the phrase "một mình" ("alone") is excluded.
 FIRST_PERSON = re.compile(r'(?<!một )\bmình\b', re.IGNORECASE)
 
-# (file, snippet that identifies the string) -> why the word may stay. Model prompts only, never an owner-facing line.
-ALLOW = {
-    (
-        'main.py',
-        'kèm vai của mình',
-    ): "model prompt: identity block of a team agent, reflexive 'its own role'",
-    (
-        'main.py',
-        'kết thúc phần của mình',
-    ): "model prompt: TEAM_GITHUB_NOTE for team members, reflexive 'their own part'",
+# (module, identifying snippet) -> reason the word may stay. Model prompts only.
+ALLOWED = {
+    ('main.py', 'kèm vai của mình'): (
+        "model prompt: identity block of a team agent, reflexive 'its own role'"
+    ),
+    ('main.py', 'kết thúc phần của mình'): (
+        "model prompt: TEAM_GITHUB_NOTE for team members, reflexive 'their own part'"
+    ),
 }
 
+DASHES = ('\u2014', '\u2013')
 
-def _docstring_ids(tree) -> set:
-    out = set()
+
+def first_string_statement(node):
+    """The docstring constant of a module/class/function node, or None."""
+    if not getattr(node, 'body', None):
+        return None
+    head = node.body[0]
+    if (
+        isinstance(head, ast.Expr)
+        and isinstance(head.value, ast.Constant)
+        and isinstance(head.value.value, str)
+    ):
+        return head.value
+    return None
+
+
+def docstring_node_ids(tree) -> set:
+    owners = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    found = set()
     for node in ast.walk(tree):
-        if (
-            isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            and node.body
-        ):
-            first = node.body[0]
-            if (
-                isinstance(first, ast.Expr)
-                and isinstance(first.value, ast.Constant)
-                and isinstance(first.value.value, str)
-            ):
-                out.add(id(first.value))
-    return out
+        if isinstance(node, owners):
+            docstring = first_string_statement(node)
+            if docstring is not None:
+                found.add(id(docstring))
+    return found
 
 
 def string_literals(source: str):
-    """(line, text) of every string literal that is not a docstring, f-string pieces included."""
+    """Yield (line, NFC text) for each non-docstring string literal, f-string parts included."""
     tree = ast.parse(source)
-    docs = _docstring_ids(tree)
+    skip = docstring_node_ids(tree)
     for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip:
             yield node.lineno, unicodedata.normalize('NFC', node.value)
 
 
@@ -84,8 +101,12 @@ def pronoun_hits(source: str):
     return [(line, text) for line, text in string_literals(source) if FIRST_PERSON.search(text)]
 
 
-# ---- 1. The scanner itself catches the old wording and skips what it should --------------------------------------
-_canary = '''
+def says_no_pronoun(text):
+    return not FIRST_PERSON.search(text)
+
+
+# ---- 1. The scanner flags the old wording and ignores what it must ---------------------------
+SAMPLE_SOURCE = '''
 """Module docstring: mình không tính."""
 def f(x):
     """Docstring: mình không tính."""
@@ -96,81 +117,88 @@ def f(x):
     d = "Đang theo dõi việc chạy nền của lượt này:"
     return a, b, c, d
 '''
-_hits = [t for _l, t in pronoun_hits(_canary)]
-check(
+sample_hits = [text for _, text in pronoun_hits(SAMPLE_SOURCE)]
+expect(
     'CANARY: the old background-job lines are caught, plain and f-string',
-    len(_hits) == 2 and _hits[0].startswith('Mình đang') and 'mình tự báo' in _hits[1],
-    _hits,
+    len(sample_hits) == 2
+    and sample_hits[0].startswith('Mình đang')
+    and 'mình tự báo' in sample_hits[1],
+    sample_hits,
 )
-check(
+expect(
     "CANARY: docstrings, comments and 'một mình' are not counted",
-    not any('không tính' in t or 'một mình' in t for t in _hits),
-    _hits,
+    not any('không tính' in text or 'một mình' in text for text in sample_hits),
+    sample_hits,
 )
 
-# ---- 2. No fixed "mình" in the modules that build owner notices ---------------------------------------------------
-used = set()
-for name in FILES:
-    src = (SERVER / name).read_text(encoding='utf-8')
-    bad = []
-    for line, text in pronoun_hits(src):
-        allowed = [key for key in ALLOW if key[0] == name and key[1] in text]
-        if allowed:
-            used.update(allowed)
+# ---- 2. The real modules hold no hardcoded "mình" -------------------------------------------
+allow_entries_used = set()
+for module in SCANNED_MODULES:
+    source = (SERVER / module).read_text(encoding='utf-8')
+    offenders = []
+    for line, text in pronoun_hits(source):
+        matching = [key for key in ALLOWED if key[0] == module and key[1] in text]
+        if matching:
+            allow_entries_used.update(matching)
         else:
-            bad.append(f'{name}:{line}: {text[:90]!r}')
-    check(
-        f"{name}: no hardcoded first-person 'mình' in a string (rewrite without a pronoun, see CLAUDE.md rule 9)",
-        not bad,
-        '\n      ' + '\n      '.join(bad),
+            offenders.append(f'{module}:{line}: {text[:90]!r}')
+    expect(
+        f"{module}: no hardcoded first-person 'mình' in a string "
+        '(rewrite without a pronoun, see CLAUDE.md rule 9)',
+        not offenders,
+        '\n      ' + '\n      '.join(offenders),
     )
 
-stale = sorted(f'{k[0]}: {k[1]!r}' for k in ALLOW if k not in used)
-check(
-    'every ALLOW entry still matches a string (drop the ones that no longer do)', not stale, stale
+unused_allow = sorted(f'{key[0]}: {key[1]!r}' for key in ALLOWED if key not in allow_entries_used)
+expect(
+    'every ALLOW entry still matches a string (drop the ones that no longer do)',
+    not unused_allow,
+    unused_allow,
 )
 
-# ---- 3. The rewritten lines still say what they said, in Vietnamese -----------------------------------------------
+# ---- 3. The rewritten notices still carry their message in Vietnamese ------------------------
 import localefmt  # noqa: E402
 import background_status  # noqa: E402
 import memory_receipt  # noqa: E402
 import workflow_chat  # noqa: E402
 
-_token = localefmt.dat_ngon_ngu_yeu_cau('vi')
+language_token = localefmt.dat_ngon_ngu_yeu_cau('vi')
 try:
-    promise = background_status.promise_note('off')
-    claim = memory_receipt.claim_note()
-    not_run = workflow_chat.tin_khong_chay('Viết bài')
+    promise_note = background_status.promise_note('off')
+    claim_note = memory_receipt.claim_note()
+    not_run_note = workflow_chat.tin_khong_chay('Viết bài')
 finally:
-    localefmt.bo_ngon_ngu_yeu_cau(_token)
+    localefmt.bo_ngon_ngu_yeu_cau(language_token)
 
-check(
+expect(
     'promise note: no pronoun, still says no work was queued and what to reply',
-    not FIRST_PERSON.search(promise)
-    and 'KHÔNG đặt việc nền nào' in promise
-    and 'làm luôn' in promise
-    and 'giao việc nền' in promise,
-    promise,
+    says_no_pronoun(promise_note)
+    and 'KHÔNG đặt việc nền nào' in promise_note
+    and 'làm luôn' in promise_note
+    and 'giao việc nền' in promise_note,
+    promise_note,
 )
-check(
+expect(
     'memory claim note: no pronoun, still says memory did not change',
-    not FIRST_PERSON.search(claim) and 'không đổi gì' in claim and 'nhớ giúp' in claim,
-    claim,
+    says_no_pronoun(claim_note) and 'không đổi gì' in claim_note and 'nhớ giúp' in claim_note,
+    claim_note,
 )
-check(
+expect(
     "workflow 'not run' line: no pronoun, still says it answered instead of running",
-    not FIRST_PERSON.search(not_run) and 'trả lời thay vì chạy' in not_run and 'chạy:' in not_run,
-    not_run,
+    says_no_pronoun(not_run_note)
+    and 'trả lời thay vì chạy' in not_run_note
+    and 'chạy:' in not_run_note,
+    not_run_note,
 )
 
-MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
-check(
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+expect(
     'background-job tracking line starts without a pronoun',
-    'return f"Đang theo dõi việc chạy nền của lượt này:\\n{listing}' in MAIN,
+    'return f"Đang theo dõi việc chạy nền của lượt này:\\n{listing}' in main_source,
 )
-check(
+expect(
     'no em dash or en dash in the rewritten lines',
-    not any(ch in s for s in (promise, claim, not_run) for ch in ('\u2014', '\u2013')),
+    not any(dash in note for note in (promise_note, claim_note, not_run_note) for dash in DASHES),
 )
 
 if fails:

@@ -1,170 +1,189 @@
-"""Sổ cái TPM dùng chung cho mọi nguồn gọi model.
+"""One shared TPM ledger for every place that calls a model.
 
     python tests/run.py quota_scheduler
 
-Vấn đề được sửa: hạn mức token mỗi phút là của TÀI KHOẢN, không phải của từng đường code.
-Nhưng `admit_quota` chỉ nhìn thấy đặt chỗ của bốn đường canary, trong khi `usage_store.record`
-được gọi từ mười chỗ (chat legacy, loop nền, task Kanban, nhắc hẹn, Telegram, CLI, Codex).
-Mọi lượt không phải canary đốt hạn mức thật một cách vô hình, nên canary tưởng còn nhiều
-token hơn thực tế rồi cho qua đúng request làm vỡ hạn mức.
+The bug fixed: the tokens-per-minute limit belongs to the ACCOUNT, not to one code
+path. Yet `admit_quota` only saw the reservations of the four canary paths, while
+`usage_store.record` is called from ten places (legacy chat, background loops,
+Kanban tasks, reminders, Telegram, CLI, Codex). Every non-canary turn burned real
+quota out of sight, so the canary believed it had more room than it did and let
+through exactly the request that broke the limit.
 
-Phần dễ sai nhất là ĐẾM HAI LẦN: một lượt canary vừa đặt chỗ vừa báo mức dùng thật. Ranh
-giới là đặt chỗ chỉ đếm phần ĐANG BAY, còn phần đã tiêu do sổ cái nắm.
-"""
+The easiest thing to get wrong is COUNTING TWICE: a canary turn both reserves and
+then reports its real usage. The line is drawn here: reservations only cover what
+is IN FLIGHT, and what has been spent lives in the ledger."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import re
 import sys
 import tempfile
+from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-qsched-')
 
 import quota_scheduler as qs  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. Sổ cái thuần ----
+WINDOW_S = 60
+
+# ---- 1. The ledger on its own ----
 qs.reset()
-check('chưa ghi gì → dùng 0', qs.used('groq', 'llama', 60, now=1000.0) == 0)
+expect('chưa ghi gì → dùng 0', qs.used('groq', 'llama', WINDOW_S, now=1000.0) == 0)
 
 qs.observe('groq', 'llama', 5000, now=1000.0)
 qs.observe('groq', 'llama', 3000, now=1010.0)
-check('cộng dồn trong cửa sổ', qs.used('groq', 'llama', 60, now=1020.0) == 8000)
-# now=1065, cửa sổ 60 → mốc cắt 1005: sự kiện t=1000 rơi ra, t=1010 còn lại.
-check('ra khỏi cửa sổ thì rơi ra', qs.used('groq', 'llama', 60, now=1065.0) == 3000)
-check('qua hết cửa sổ thì về 0', qs.used('groq', 'llama', 60, now=1200.0) == 0)
+expect('cộng dồn trong cửa sổ', qs.used('groq', 'llama', WINDOW_S, now=1020.0) == 8000)
+# At now=1065 a 60 s window starts at 1005: the t=1000 entry drops out, t=1010 stays.
+expect('ra khỏi cửa sổ thì rơi ra', qs.used('groq', 'llama', WINDOW_S, now=1065.0) == 3000)
+expect('qua hết cửa sổ thì về 0', qs.used('groq', 'llama', WINDOW_S, now=1200.0) == 0)
 
-check('tách theo model', qs.used('groq', 'model-khac', 60, now=1020.0) == 0)
-check('tách theo provider', qs.used('openai', 'llama', 60, now=1020.0) == 0)
-check('provider không phân biệt hoa thường', qs.used('GROQ', 'llama', 60, now=1020.0) == 8000)
+for label, provider, model, expected in (
+    ('tách theo model', 'groq', 'model-khac', 0),
+    ('tách theo provider', 'openai', 'llama', 0),
+    ('provider không phân biệt hoa thường', 'GROQ', 'llama', 8000),
+):
+    expect(label, qs.used(provider, model, WINDOW_S, now=1020.0) == expected)
 
+# Bookkeeping is a side job: bad input must never raise and spoil a chat turn.
+for junk in (None, 'abc', -5):
+    qs.observe('groq', 'llama', junk, now=1020.0)
+expect(
+    'giá trị rác không làm đổi sổ và không nổ',
+    qs.used('groq', 'llama', WINDOW_S, now=1020.0) == 8000,
+)
+expect(
+    'snapshot nêu đúng mức dùng',
+    qs.snapshot(WINDOW_S, now=1020.0).get('groq|llama') == 8000,
+)
 
-# Kế toán là việc phụ, không được ném lỗi làm hỏng lượt chat.
-qs.observe('groq', 'llama', None, now=1020.0)
-qs.observe('groq', 'llama', 'abc', now=1020.0)
-qs.observe('groq', 'llama', -5, now=1020.0)
-check('giá trị rác không làm đổi sổ và không nổ', qs.used('groq', 'llama', 60, now=1020.0) == 8000)
-
-check('snapshot nêu đúng mức dùng', qs.snapshot(60, now=1020.0).get('groq|llama') == 8000)
-
-# ---- 2. Móc PHỔ QUÁT: mọi lượt đi qua usage_store.record đều vào sổ ----
+# ---- 2. The UNIVERSAL hook: every turn through usage_store.record lands in the ledger ----
 qs.reset()
 import usage_store  # noqa: E402
 
-usage_store.record('groq', 'llama-3.3-70b-versatile', 4000, 500)
-check(
+GROQ_MODEL = 'llama-3.3-70b-versatile'
+usage_store.record('groq', GROQ_MODEL, 4000, 500)
+expect(
     'usage_store.record tự nạp vào sổ cái dùng chung',
-    qs.used('groq', 'llama-3.3-70b-versatile', 60) == 4500,
+    qs.used('groq', GROQ_MODEL, WINDOW_S) == 4500,
 )
-
-# Đây là điểm mấu chốt: loop nền / task / Telegram đều gọi record(), nên chúng KHÔNG còn
-# đốt hạn mức vô hình nữa.
-usage_store.record('groq', 'llama-3.3-70b-versatile', 2000, 0)
-check(
+# The point of it all: background loops, tasks and Telegram all call record(), so their
+# spending is no longer invisible.
+usage_store.record('groq', GROQ_MODEL, 2000, 0)
+expect(
     'nguồn thứ hai (loop nền) cộng dồn vào cùng sổ',
-    qs.used('groq', 'llama-3.3-70b-versatile', 60) == 6500,
+    qs.used('groq', GROQ_MODEL, WINDOW_S) == 6500,
 )
 
-# ---- 3. admit_quota phải TRỪ phần các nguồn khác đã đốt ----
-from pathlib import Path  # noqa: E402
-
+# ---- 3. admit_quota subtracts what other sources already burned ----
 from context_runtime import ObserveRuntime  # noqa: E402
 
-_settings = {'context_runtime': {'mode': 'canary', 'retention_days': 14}}
-_tmp = Path(tempfile.mkdtemp(prefix='naota-qsched-rt-'))
-_rt = ObserveRuntime(_tmp / 'runtime', settings_reader=lambda: _settings)
-_trace = _rt.start_turn('sid-quota', str(_tmp / 'brain'), 'dashboard')
+runtime_settings = {'context_runtime': {'mode': 'canary', 'retention_days': 14}}
+work_dir = Path(tempfile.mkdtemp(prefix='naota-qsched-rt-'))
+runtime = ObserveRuntime(work_dir / 'runtime', settings_reader=lambda: runtime_settings)
+TPM_LIMIT = 12000
+
+
+def new_turn(session_id):
+    return runtime.start_turn(session_id, str(work_dir / 'brain'), 'dashboard')
+
+
+def ask(session_id, model, prompt_tokens, output_tokens):
+    """Start a turn and ask admit_quota for room; returns (trace, admission)."""
+    trace = new_turn(session_id)
+    admission = runtime.admit_quota(
+        trace, 'groq', model, prompt_tokens, output_tokens, TPM_LIMIT, WINDOW_S
+    )
+    return trace, admission
+
 
 qs.reset()
-_adm = _rt.admit_quota(_trace, 'groq', 'llama-x', 5000, 500, 12000, 60)
-check('sổ trống: xin 5.500/12.000 → cho qua', _adm.allowed is True)
+_trace, admission = ask('sid-quota', 'llama-x', 5000, 500)
+expect('sổ trống: xin 5.500/12.000 → cho qua', admission.allowed is True)
 
-# Giờ giả lập loop nền vừa đốt 10.000 token của CÙNG tài khoản.
+# Now a background loop on the SAME account spends 10,000 tokens.
 qs.observe('groq', 'llama-x', 10000)
-_trace2 = _rt.start_turn('sid-quota-2', str(_tmp / 'brain'), 'dashboard')
-_adm2 = _rt.admit_quota(_trace2, 'groq', 'llama-x', 5000, 500, 12000, 60)
-check('loop nền đã đốt 10.000 → xin thêm 5.500 phải bị TỪ CHỐI', _adm2.allowed is False)
-check('từ chối đúng lý do rolling_tpm', _adm2.reason == 'rolling_tpm')
-check('số used đã bao gồm phần nguồn khác đốt', _adm2.used_tokens >= 10000)
+_trace, admission = ask('sid-quota-2', 'llama-x', 5000, 500)
+expect('loop nền đã đốt 10.000 → xin thêm 5.500 phải bị TỪ CHỐI', admission.allowed is False)
+expect('từ chối đúng lý do rolling_tpm', admission.reason == 'rolling_tpm')
+expect('số used đã bao gồm phần nguồn khác đốt', admission.used_tokens >= 10000)
 
-# Và chiều ngược lại: hết cửa sổ thì lại cho qua.
+# And back again: once the window is clear, requests pass.
 qs.reset()
-_trace3 = _rt.start_turn('sid-quota-3', str(_tmp / 'brain'), 'dashboard')
-_adm3 = _rt.admit_quota(_trace3, 'groq', 'llama-x', 5000, 500, 12000, 60)
-check('sổ sạch trở lại → cho qua', _adm3.allowed is True)
+_trace, admission = ask('sid-quota-3', 'llama-x', 5000, 500)
+expect('sổ sạch trở lại → cho qua', admission.allowed is True)
 
-# ---- 4. KHÔNG đếm hai lần ----
-# Một lượt canary đặt chỗ rồi báo số thật. Nếu admit_quota vẫn cộng cả phần đã tiêu trong
-# bảng đặt chỗ LẪN sổ cái thì nó tự bóp nghẹt throughput của chính mình.
+# ---- 4. NO double counting ----
+# A canary turn reserves, then reports its real numbers. If admit_quota added the spent part
+# from the reservation table AND from the ledger, it would choke its own throughput.
 qs.reset()
-_trace4 = _rt.start_turn('sid-double', str(_tmp / 'brain'), 'dashboard')
-_a = _rt.admit_quota(_trace4, 'groq', 'llama-dbl', 1000, 200, 12000, 60)
-check('lượt đầu được nhận', _a.allowed is True)
-_rt.consume_quota(_trace4, _a.reservation_id, 1000, 200)  # báo số thật, chốt đặt chỗ
-qs.observe('groq', 'llama-dbl', 1200)  # usage_store cũng ghi sổ
+trace, first = ask('sid-double', 'llama-dbl', 1000, 200)
+expect('lượt đầu được nhận', first.allowed is True)
+runtime.consume_quota(trace, first.reservation_id, 1000, 200)  # real numbers settle the hold
+qs.observe('groq', 'llama-dbl', 1200)  # usage_store writes the ledger too
 
-_trace5 = _rt.start_turn('sid-double-2', str(_tmp / 'brain'), 'dashboard')
-_b = _rt.admit_quota(_trace5, 'groq', 'llama-dbl', 1000, 200, 12000, 60)
-check('lượt sau vẫn được nhận (không bị đếm hai lần)', _b.allowed is True)
-check('used chỉ tính 1.200 chứ không phải 2.400', _b.used_tokens == 1200)
+_trace, second = ask('sid-double-2', 'llama-dbl', 1000, 200)
+expect('lượt sau vẫn được nhận (không bị đếm hai lần)', second.allowed is True)
+expect('used chỉ tính 1.200 chứ không phải 2.400', second.used_tokens == 1200)
 
-# ---- 5. Bất biến CẶP ĐÔI: ghi mức dùng vào runtime thì phải ghi cả vào sổ cái ----
-# Đây là rào chống việc tái tạo đúng lỗi vừa sửa. Sổ cái là nguồn sự thật duy nhất cho
-# "đã tiêu bao nhiêu", còn bảng đặt chỗ chỉ giữ phần đang bay. Một chỗ gọi tương lai ghi
-# vào runtime mà quên usage_store sẽ tạo ra mức dùng VÔ HÌNH y như cũ, và không có gì
-# báo động vì cả hai lời gọi đều "chạy đúng".
-import re  # noqa: E402
-
-_main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-_lines = _main_src.split('\n')
-_unpaired = []
-for _i, _ln in enumerate(_lines):
-    if '_CONTEXT_RUNTIME.record_usage(' not in _ln:
+# ---- 5. Pairing rule: usage recorded into the runtime is also recorded into the ledger ----
+# This fence keeps the bug just fixed from coming back. The ledger is the only source of
+# truth for "how much was spent"; the reservation table only holds what is in flight. A
+# future call site that writes to the runtime and forgets usage_store would recreate the
+# INVISIBLE usage, and nothing would complain because both calls "work".
+main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+main_lines = main_src.split('\n')
+unpaired_lines = []
+for index, line in enumerate(main_lines):
+    if '_CONTEXT_RUNTIME.record_usage(' not in line:
         continue
-    # usage_store.record phải xuất hiện trong vài dòng ngay trước đó (cùng nhánh xử lý)
-    _window = '\n'.join(_lines[max(0, _i - 8) : _i])
-    if 'usage_store.record(' not in _window:
-        _unpaired.append(_i + 1)
+    # usage_store.record has to show up a few lines above, in the same branch.
+    lines_before = '\n'.join(main_lines[max(0, index - 8) : index])
+    if 'usage_store.record(' not in lines_before:
+        unpaired_lines.append(index + 1)
 
-check('mọi chỗ ghi mức dùng vào runtime đều ghi kèm vào sổ cái dùng chung', not _unpaired)
-if _unpaired:
-    print('     dòng thiếu cặp:', _unpaired)
-check(
+expect(
+    'mọi chỗ ghi mức dùng vào runtime đều ghi kèm vào sổ cái dùng chung',
+    not unpaired_lines,
+)
+if unpaired_lines:
+    print('     dòng thiếu cặp:', unpaired_lines)
+expect(
     'bất biến này có ý nghĩa (tìm thấy ít nhất vài cặp thật)',
-    _main_src.count('_CONTEXT_RUNTIME.record_usage(') >= 4,
+    main_src.count('_CONTEXT_RUNTIME.record_usage(') >= 4,
 )
 
-# ---- 6. Số liệu phải ĐẾN ĐƯỢC MẮT NGƯỜI ----
-# Họ lỗi lặp lại nhiều nhất trong nhánh này: code đúng, test xanh, nhưng không nối được với
-# thứ nó phục vụ. Chính tpm_window đã dính một lần: API trả về mà giao diện không vẽ, nên
-# cái số sinh ra để trả lời "sao tôi bị chặn" lại vô hình đúng lúc cần.
+# ---- 6. The numbers have to REACH a human eye ----
+# The most repeated mistake on this branch: correct code, green tests, and no wire to what
+# it serves. tpm_window was caught once: the API returned it and the page never drew it, so
+# the number meant to answer "why was I blocked" was invisible right when it mattered.
 #
-# Bất biến này đổi PHẠM VI, không bỏ. Trang Tiết kiệm gộp vào Mức dùng và bỏ hẳn
-# phần chẩn đoán: tpm_window, quota_presets, canaries (tính bằng phần vạn), registry,
-# engine_hien_tai đều là ngôn ngữ của người vận hành máy, không phải của người đang trả tiền
-# token - nên bỏ đúng chúng. Chúng vẫn nằm trong `/runtime/diagnostics` cho ai soi
-# máy, chỉ là không còn màn hình nào bắt buộc phải vẽ.
+# The rule changed SCOPE, it was not dropped. The Savings page merged into Usage and lost its
+# diagnostics: tpm_window, quota_presets, canaries (in basis points), registry and
+# engine_hien_tai speak the operator's language, not that of someone paying for tokens, so
+# exactly those went. They still come from `/runtime/diagnostics` for whoever inspects the
+# machine; no screen is obliged to draw them any more.
 #
-# Cái PHẢI vẽ giờ là bốn trường của `/runtime/muc`, thứ trả lời câu hỏi duy nhất người dùng
-# cuối có: tôi nên bấm mức nào.
-_usage = (ROOT / 'dashboard' / 'usage.js').read_text(encoding='utf-8')
-for _field in ('danh_sach', 'uoc_tinh', 'do_duoc', 'tu_chon'):
-    check(f"trang Mức dùng có vẽ trường '{_field}' mà /runtime/muc trả về", _field in _usage)
-_main_txt = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-check(
+# What MUST be drawn now are the four fields of `/runtime/muc`, which answer the only
+# question an end user has: which level should I pick.
+usage_js = (ROOT / 'dashboard' / 'usage.js').read_text(encoding='utf-8')
+for field in ('danh_sach', 'uoc_tinh', 'do_duoc', 'tu_chon'):
+    expect(f"trang Mức dùng có vẽ trường '{field}' mà /runtime/muc trả về", field in usage_js)
+expect(
     'CANARY: số liệu chẩn đoán vẫn còn đường lấy cho người vận hành',
-    all(f'"{f}"' in _main_txt for f in ('tpm_window', 'quota_presets', 'engine_hien_tai')),
+    all(f'"{name}"' in main_src for name in ('tpm_window', 'quota_presets', 'engine_hien_tai')),
 )
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failed_labels:
+    print(f'THẤT BẠI {len(failed_labels)}: {failed_labels}')
     sys.exit(1)
 print('OK - test_quota_scheduler: tất cả pass')

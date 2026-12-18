@@ -197,7 +197,7 @@ _up = (
     .split('async def upload_raw', 1)[1]
     .split('@app.', 1)[0]
 )
-check('3. /upload/raw goes through the same CSP helper', '_csp_neu_chay_script(resp, mt)' in _up)
+check('3. /upload/raw goes through the same CSP helper', '_csp_neu_chay_script(inline, media_type)' in _up)
 
 main.cfgmod.gate_active = lambda: True
 main.cfgmod.auth_enabled = lambda: True

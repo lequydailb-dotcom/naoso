@@ -1,19 +1,21 @@
-"""Regression: a task-mode reminder that fails on a network error.
+"""Regression: a task reminder whose run dies on a network error.
 
-A reminder ran on catch-up right after the machine woke, failed with
-"DeepSeek lỗi: getaddrinfo failed" (the Claude fallback crashed too), and was stored as status
-"done" with an error, never tried again. Expected:
-  - a failed run is stored "failed", not "done";
-  - a network error schedules a bounded retry of the SAME firing a few minutes later;
-  - the retry runs under the same once-only ledger key, so an outside action that went through in
-    the first attempt is not sent again, and one with an unknown outcome blocks the retry;
-  - repeating (cron) reminders still schedule their next run;
-  - the failure still reaches the owner (one message, not one per retry), the answer of a
-    successful retry gets its own inbox key.
+The case that started it: right after the machine woke up, a catch-up run hit
+"DeepSeek lỗi: getaddrinfo failed" (and the Claude fallback crashed as well).
+The reminder was saved as "done" with an error attached and never ran again.
+What must happen instead:
+  - a run that failed is saved as "failed", never "done";
+  - a network error books a limited number of retries of the SAME firing, a few
+    minutes apart;
+  - each retry reuses the once-only ledger key of the original firing, so an
+    outside action that already went through is not repeated, and one whose
+    outcome is unknown stops the retry;
+  - cron reminders keep their next regular run;
+  - the owner hears about the failure once (not once per retry), and the answer
+    of a retry that worked gets its own inbox key.
 
 Run:
-    python tests/python/test_reminder_network_retry.py
-"""
+    python tests/python/test_reminder_network_retry.py"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import asyncio
@@ -32,52 +34,57 @@ once_ledger.configure(
     Path(tempfile.mkdtemp(prefix='naota-reminder-retry-ledger-')) / 'ledger.sqlite3'
 )
 
-fails = []
-sent = []
-incidents = []
-brain = Path(tempfile.mkdtemp(prefix='naota-reminder-retry-brain-'))
-NET_ERR = 'DeepSeek lỗi: getaddrinfo failed | Claude CLI exit code 3221226505'
+NETWORK_ERROR = 'DeepSeek lỗi: getaddrinfo failed | Claude CLI exit code 3221226505'
+RETRY_LIMIT = len(reminders.RETRY_DELAYS_S)
+
+failed_labels = []
+outbox = []  # every message the feature tried to deliver
+opened_incidents = []
+brain_dir = Path(tempfile.mkdtemp(prefix='naota-reminder-retry-brain-'))
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-def atomic_write(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def write_text_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-async def fake_send(chat_id, text, viec=None, web='', brain='', dedup=''):
-    sent.append({'chat_id': chat_id, 'text': text, 'viec': viec, 'dedup': dedup})
+async def capture_send(chat_id, text, viec=None, web='', brain='', dedup=''):
+    outbox.append({'chat_id': chat_id, 'text': text, 'viec': viec, 'dedup': dedup})
     return True, ''
 
 
-deps = reminders.RemindersDeps(
-    brain_root=lambda _brain: str(brain),
-    atomic_write_text=atomic_write,
-    send_telegram=fake_send,
-    build_system_prompt=lambda _brain: '',
-    aux_model=lambda: None,
-    safe_tools=[],
-    readonly_tools=[],
-    scheduler_brains=lambda: [],
-    incident_hook=lambda *a, **kw: incidents.append((a, kw)),
+feature = reminders.RemindersFeature(
+    reminders.RemindersDeps(
+        brain_root=lambda _brain: str(brain_dir),
+        atomic_write_text=write_text_file,
+        send_telegram=capture_send,
+        build_system_prompt=lambda _brain: '',
+        aux_model=lambda: None,
+        safe_tools=[],
+        readonly_tools=[],
+        scheduler_brains=lambda: [],
+        incident_hook=lambda *args, **kwargs: opened_incidents.append((args, kwargs)),
+    )
 )
-feature = reminders.RemindersFeature(deps)
 
 
-def stored(rid):
-    data = json.loads((brain / 'Naota' / 'reminders.json').read_text(encoding='utf-8'))
-    return next(r for r in data['reminders'] if r['id'] == rid)
+def saved(reminder_id):
+    """The reminder as it sits in reminders.json right now."""
+    raw = (brain_dir / 'Naota' / 'reminders.json').read_text(encoding='utf-8')
+    return next(r for r in json.loads(raw)['reminders'] if r['id'] == reminder_id)
 
 
-def add(rid, **extra):
-    rem = {
-        'id': rid,
+def add_due_reminder(reminder_id, **extra):
+    """Store a task reminder that is already due and return a copy of it."""
+    reminder = {
+        'id': reminder_id,
         'mode': 'task',
         'text': 'send the daily report to the staff group',
         'label': 'Daily report',
@@ -86,227 +93,249 @@ def add(rid, **extra):
         'due_at': reminders._now() - 1,
         **extra,
     }
-    data = feature._load(str(brain))
-    data.setdefault('reminders', []).append(dict(rem))
-    feature._save(str(brain), data)
-    return rem
+    data = feature._load(str(brain_dir))
+    data.setdefault('reminders', []).append(dict(reminder))
+    feature._save(str(brain_dir), data)
+    return reminder
 
 
-def stub(results, outside=None):
-    """Engine stand-in: each call pops (answer, error); `outside` simulates one hub write call."""
-    seen = []
+def script_engine(results, outside_action=None):
+    """Replace the engine: each run returns the next (answer, error) from `results`.
+    `outside_action`, when given, plays one write call through the hub first.
+    Returns the list of ledger jobs seen by each run."""
+    jobs_seen = []
 
-    async def task_stub(_brain, _text, _muc_quyen='', **_kw):
-        seen.append(once_ledger.current_job())
-        if outside is not None:
-            await outside()
+    async def fake_run_task(_brain, _text, _muc_quyen='', **_kwargs):
+        jobs_seen.append(once_ledger.current_job())
+        if outside_action is not None:
+            await outside_action()
         return results.pop(0)
 
-    feature._run_task = task_stub
-    return seen
+    feature._run_task = fake_run_task
+    return jobs_seen
 
 
-async def run():
-    # ── is_transient_error ──
-    check('getaddrinfo is a network error', reminders.is_transient_error(NET_ERR))
-    check(
+async def fire(reminder):
+    await feature._fire(str(brain_dir), reminder)
+
+
+def check_error_classes():
+    expect('getaddrinfo is a network error', reminders.is_transient_error(NETWORK_ERROR))
+    expect(
         'connection refused is a network error',
         reminders.is_transient_error('httpx.ConnectError: [Errno 111] Connection refused'),
     )
-    check(
-        'an engine wall-clock cap is not retried',
-        not reminders.is_transient_error(
-            'Fork went over the 3600s limit - stopped (background wall-clock cap).'
+    not_retried = (
+        (
+            'an engine wall-clock cap is not retried',
+            'Fork went over the 3600s limit - stopped (background wall-clock cap).',
         ),
-    )
-    check(
-        'a missing sign-in is not retried even with a network word',
-        not reminders.is_transient_error(
-            'Not logged in. Network error while refreshing the API key'
+        (
+            'a missing sign-in is not retried even with a network word',
+            'Not logged in. Network error while refreshing the API key',
         ),
+        ('a plan limit is not retried', "You've hit your limit · resets 1:50am"),
     )
-    check(
-        'a plan limit is not retried',
-        not reminders.is_transient_error("You've hit your limit · resets 1:50am"),
-    )
+    for label, message in not_retried:
+        expect(label, not reminders.is_transient_error(message))
 
-    # ── one-shot: network error -> retry scheduled, one warning sent ──
-    rem = add('r_net')
-    seen = stub([('', NET_ERR)])
-    t0 = reminders._now()
-    await feature._fire(str(brain), rem)
-    rec = stored('r_net')
-    check('network failure keeps the reminder pending for a retry', rec['status'] == 'pending')
-    check(
+
+async def check_one_shot_retry_cycle():
+    # First firing fails on the network: a retry is booked and the owner warned once.
+    original = add_due_reminder('r_net')
+    original_job = reminders.ledger_job('r_net', original['due_at'])
+    jobs = script_engine([('', NETWORK_ERROR)])
+    fired_at = reminders._now()
+    await fire(original)
+    record = saved('r_net')
+    first_delay = reminders.RETRY_DELAYS_S[0]
+    expect('network failure keeps the reminder pending for a retry', record['status'] == 'pending')
+    expect(
         'retry is a few minutes later',
-        t0 + reminders.RETRY_DELAYS_S[0] - 5
-        <= rec['due_at']
-        <= t0 + reminders.RETRY_DELAYS_S[0] + 5,
+        fired_at + first_delay - 5 <= record['due_at'] <= fired_at + first_delay + 5,
     )
-    check(
+    expect(
         'retry remembers the slot it repeats',
-        rec.get('retry_of') == rem['due_at'] and rec.get('retry_count') == 1,
+        record.get('retry_of') == original['due_at'] and record.get('retry_count') == 1,
     )
-    check('error is recorded on the record', 'getaddrinfo' in rec.get('error', ''))
-    check(
-        "the run carried the reminder's ledger job",
-        seen == [reminders.ledger_job('r_net', rem['due_at'])],
-    )
-    check(
+    expect('error is recorded on the record', 'getaddrinfo' in record.get('error', ''))
+    expect("the run carried the reminder's ledger job", jobs == [original_job])
+    warning_text = outbox[0]['text'] if outbox else ''
+    expect(
         'one warning went to Naota Core (empty chat id) saying it will retry',
-        len(sent) == 1
-        and sent[0]['chat_id'] == ''
-        and ('try again' in sent[0]['text'].lower() or 'thử lại' in sent[0]['text']),
+        len(outbox) == 1
+        and outbox[0]['chat_id'] == ''
+        and ('try again' in warning_text.lower() or 'thử lại' in warning_text),
     )
-    check('the chat card of the warning is failed', sent[0]['viec']['status'] == 'failed')
-    check('no incident is opened while a retry is scheduled', incidents == [])
-    first_dedup = sent[0]['dedup']
+    expect('the chat card of the warning is failed', outbox[0]['viec']['status'] == 'failed')
+    expect('no incident is opened while a retry is scheduled', opened_incidents == [])
+    warning_key = outbox[0]['dedup']
 
-    # ── retry 1 fails again: quiet, next retry scheduled ──
-    sent.clear()
-    seen = stub([('', NET_ERR)])
-    await feature._fire(str(brain), stored('r_net'))
-    rec = stored('r_net')
-    check('second failure is quiet', sent == [])
-    check('second retry scheduled', rec['status'] == 'pending' and rec.get('retry_count') == 2)
-    check(
-        "retry keeps the original firing's ledger key",
-        seen == [reminders.ledger_job('r_net', rem['due_at'])],
+    # The first retry fails too: nothing is sent, the next retry is booked.
+    outbox.clear()
+    jobs = script_engine([('', NETWORK_ERROR)])
+    await fire(saved('r_net'))
+    record = saved('r_net')
+    expect('second failure is quiet', outbox == [])
+    expect(
+        'second retry scheduled', record['status'] == 'pending' and record.get('retry_count') == 2
     )
+    expect("retry keeps the original firing's ledger key", jobs == [original_job])
 
-    # ── retry 2 succeeds: answer delivered with its own inbox key, status done ──
-    seen = stub([('Report sent to the staff group.', '')])
-    await feature._fire(str(brain), stored('r_net'))
-    rec = stored('r_net')
-    check('successful retry marks the reminder done', rec['status'] == 'done')
-    check('retry fields are cleared', 'retry_of' not in rec and 'retry_count' not in rec)
-    check(
+    # The second retry works: the answer arrives under a fresh inbox key.
+    script_engine([('Report sent to the staff group.', '')])
+    await fire(saved('r_net'))
+    record = saved('r_net')
+    expect('successful retry marks the reminder done', record['status'] == 'done')
+    expect('retry fields are cleared', 'retry_of' not in record and 'retry_count' not in record)
+    expect(
         'the answer is delivered',
-        len(sent) == 1 and sent[0]['text'] == 'Report sent to the staff group.',
+        len(outbox) == 1 and outbox[0]['text'] == 'Report sent to the staff group.',
     )
-    check(
+    expect(
         'the answer has its own inbox key (not swallowed as a duplicate)',
-        sent[0]['dedup'] != first_dedup,
+        outbox[0]['dedup'] != warning_key,
     )
 
-    # ── retries used up: failed, final message, incident ──
-    sent.clear()
-    incidents.clear()
-    rem = add('r_dead')
-    for _ in range(len(reminders.RETRY_DELAYS_S) + 1):
-        stub([('', NET_ERR)])
-        await feature._fire(str(brain), stored('r_dead'))
-    rec = stored('r_dead')
-    check(
-        'after the last retry a one-shot reminder is failed (not done)', rec['status'] == 'failed'
+
+async def check_retries_run_out():
+    outbox.clear()
+    opened_incidents.clear()
+    add_due_reminder('r_dead')
+    for _attempt in range(RETRY_LIMIT + 1):
+        script_engine([('', NETWORK_ERROR)])
+        await fire(saved('r_dead'))
+    record = saved('r_dead')
+    expect(
+        'after the last retry a one-shot reminder is failed (not done)',
+        record['status'] == 'failed',
     )
-    check('bounded: exactly 1 warning + 1 final message', len(sent) == 2)
-    n = len(reminders.RETRY_DELAYS_S)
-    check(
+    expect('bounded: exactly 1 warning + 1 final message', len(outbox) == 2)
+    final_text = outbox[-1]['text']
+    expect(
         'final message says it was retried',
-        f'after {n} retries' in sent[-1]['text'] or f'thử lại {n} lần' in sent[-1]['text'],
+        f'after {RETRY_LIMIT} retries' in final_text or f'thử lại {RETRY_LIMIT} lần' in final_text,
     )
-    check('an incident is opened once, on the final failure', len(incidents) == 1)
+    expect('an incident is opened once, on the final failure', len(opened_incidents) == 1)
 
-    # ── a non-network error: failed at once, no retry (the root bug: it used to say done) ──
-    sent.clear()
-    rem = add('r_plain')
-    stub([('', 'Claude CLI is not installed')])
-    await feature._fire(str(brain), rem)
-    rec = stored('r_plain')
-    check('a failed run is stored failed, not done', rec['status'] == 'failed')
-    check('no retry for a non-network error', 'retry_count' not in rec)
 
-    # ── cron: a retry still leaves the schedule intact ──
-    # A daily slot 12 hours away, so the next regular run never falls inside the retry delay.
-    far = (reminders._vnow().hour + 12) % 24
-    daily = f'0 {far} * * *'
-    rem = add('r_cron', cron=daily)
-    stub([('', NET_ERR)])
-    await feature._fire(str(brain), rem)
-    rec = stored('r_cron')
-    check(
+async def check_plain_error_fails_at_once():
+    # The original bug: a failure that is not a network error used to be saved as done.
+    outbox.clear()
+    reminder = add_due_reminder('r_plain')
+    script_engine([('', 'Claude CLI is not installed')])
+    await fire(reminder)
+    record = saved('r_plain')
+    expect('a failed run is stored failed, not done', record['status'] == 'failed')
+    expect('no retry for a non-network error', 'retry_count' not in record)
+
+
+async def check_cron_reminders():
+    # A daily slot half a day away, so the next regular run cannot land inside the retry delay.
+    far_hour = (reminders._vnow().hour + 12) % 24
+    daily = f'0 {far_hour} * * *'
+    reminder = add_due_reminder('r_cron', cron=daily)
+    script_engine([('', NETWORK_ERROR)])
+    await fire(reminder)
+    record = saved('r_cron')
+    expect(
         'cron reminder retries the missed firing first',
-        rec.get('retry_count') == 1 and rec['status'] == 'pending',
+        record.get('retry_count') == 1 and record['status'] == 'pending',
     )
-    stub([('Done.', '')])
-    await feature._fire(str(brain), stored('r_cron'))
-    rec = stored('r_cron')
-    nxt = reminders.cron_util.cron_next(daily, reminders._now(), reminders.VN_TZ())
-    check(
+    script_engine([('Done.', '')])
+    await fire(saved('r_cron'))
+    record = saved('r_cron')
+    next_run = reminders.cron_util.cron_next(daily, reminders._now(), reminders.VN_TZ())
+    expect(
         'after the retry the cron schedules its next run',
-        rec['status'] == 'pending' and abs(rec['due_at'] - nxt) < 2 and 'retry_of' not in rec,
+        record['status'] == 'pending'
+        and abs(record['due_at'] - next_run) < 2
+        and 'retry_of' not in record,
     )
 
-    # ── cron whose next slot comes before the retry: no retry, next run kept ──
-    rem = add('r_cron_soon', cron='*/5 * * * *')
-    stub([('', NET_ERR)])
-    await feature._fire(str(brain), rem)
-    rec = stored('r_cron_soon')
-    check(
+    # Every five minutes: the regular run comes as soon as a retry would, so no retry.
+    reminder = add_due_reminder('r_cron_soon', cron='*/5 * * * *')
+    script_engine([('', NETWORK_ERROR)])
+    await fire(reminder)
+    record = saved('r_cron_soon')
+    expect(
         'no retry when the next regular run is as soon',
-        'retry_count' not in rec and rec['status'] == 'pending',
+        'retry_count' not in record and record['status'] == 'pending',
     )
 
-    # ── once-only: an outside action of the first attempt is not repeated by the retry ──
-    calls = []
 
-    async def outside():
-        async def really_send(_args):
-            calls.append(1)
+async def check_once_only_ledger():
+    # A Zalo send that went through on the first attempt must not happen again on the retry.
+    real_sends = []
+
+    async def send_report():
+        async def deliver(_args):
+            real_sends.append(1)
             return 'sent'
 
         await once_ledger.run(
-            'zalo_send_message', {'threadId': 'g1', 'message': 'daily report'}, really_send
+            'zalo_send_message', {'threadId': 'g1', 'message': 'daily report'}, deliver
         )
 
-    rem = add('r_once')
-    stub([('', NET_ERR)], outside=outside)
-    await feature._fire(str(brain), rem)
-    check('retry scheduled after the send went through', stored('r_once').get('retry_count') == 1)
-    stub([('Report sent.', '')], outside=outside)
-    await feature._fire(str(brain), stored('r_once'))
-    check('the send ran exactly once across the two attempts', calls == [1])
+    reminder = add_due_reminder('r_once')
+    script_engine([('', NETWORK_ERROR)], outside_action=send_report)
+    await fire(reminder)
+    expect('retry scheduled after the send went through', saved('r_once').get('retry_count') == 1)
+    script_engine([('Report sent.', '')], outside_action=send_report)
+    await fire(saved('r_once'))
+    expect('the send ran exactly once across the two attempts', real_sends == [1])
 
-    # ── once-only: an outside action with an unknown outcome blocks the retry ──
-    async def outside_unknown():
-        async def cut(_args):
+    # A send cut off mid-flight: nobody knows whether it arrived, so no automatic retry.
+    async def send_cut_off():
+        async def drop(_args):
             return 'ERROR: ReadError: connection reset while sending'
 
-        await once_ledger.run('zalo_send_message', {'threadId': 'g2', 'message': 'hi'}, cut)
+        await once_ledger.run('zalo_send_message', {'threadId': 'g2', 'message': 'hi'}, drop)
 
-    sent.clear()
-    rem = add('r_unsure')
-    stub([('', NET_ERR)], outside=outside_unknown)
-    await feature._fire(str(brain), rem)
-    rec = stored('r_unsure')
-    check(
+    outbox.clear()
+    reminder = add_due_reminder('r_unsure')
+    script_engine([('', NETWORK_ERROR)], outside_action=send_cut_off)
+    await fire(reminder)
+    record = saved('r_unsure')
+    expect(
         'unknown outside action: no automatic retry',
-        'retry_count' not in rec and rec['status'] == 'failed',
+        'retry_count' not in record and record['status'] == 'failed',
     )
-    check(
-        'the owner is told why it was not retried', 'g2' in rec.get('error', '') and len(sent) == 1
+    expect(
+        'the owner is told why it was not retried',
+        'g2' in record.get('error', '') and len(outbox) == 1,
     )
 
-    # ── view exposes the retry for the Work page ──
-    rem = add('r_view')
-    stub([('', NET_ERR)])
-    await feature._fire(str(brain), rem)
-    v = feature._view(stored('r_view'))
-    check(
+
+async def check_work_page_view():
+    reminder = add_due_reminder('r_view')
+    script_engine([('', NETWORK_ERROR)])
+    await fire(reminder)
+    view = feature._view(saved('r_view'))
+    expect(
         'view carries retry_count and retry_max',
-        v['retry_count'] == 1 and v['retry_max'] == len(reminders.RETRY_DELAYS_S),
+        view['retry_count'] == 1 and view['retry_max'] == RETRY_LIMIT,
     )
-    upd = feature.update(str(brain), 'r_view', delay_min=30)
-    check(
+    result = feature.update(str(brain_dir), 'r_view', delay_min=30)
+    expect(
         'editing the time clears a pending retry',
-        upd['ok'] and 'retry_count' not in stored('r_view'),
+        result['ok'] and 'retry_count' not in saved('r_view'),
     )
+
+
+async def run():
+    check_error_classes()
+    await check_one_shot_retry_cycle()
+    await check_retries_run_out()
+    await check_plain_error_fails_at_once()
+    await check_cron_reminders()
+    await check_once_only_ledger()
+    await check_work_page_view()
 
 
 asyncio.run(run())
 
-if fails:
-    print(f'\nFAIL - test_reminder_network_retry: {len(fails)} failed: {fails}')
+if failed_labels:
+    print(f'\nFAIL - test_reminder_network_retry: {len(failed_labels)} failed: {failed_labels}')
     sys.exit(1)
 print('\nOK - test_reminder_network_retry: all pass')

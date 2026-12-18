@@ -1,23 +1,26 @@
-"""Cập nhật xong không được mất kết nối MCP (Pancake POS và mọi nguồn nguội khác).
+"""After an update the MCP connections must not go missing (Pancake POS and every other cold
+source).
 
-    python tests/run.py mcp_nong_sau_update      (KHÔNG mạng, không spawn tiến trình)
+    python tests/run.py mcp_nong_sau_update      (NO network, no process is spawned)
 
-Lỗi đã gặp: sau khi update hay bị mất kết nối với các MCP của Naota, đặc biệt là POS. Kết nối không hỏng - nó chỉ VẮNG MẶT trong hộp công cụ của phiên chat vừa mở, và
-lát sau tự khỏi. Chuỗi nhân quả, đọc từ dưới lên:
+The bug: right after an update Naota often lost its MCP connections, POS above all. Nothing was
+broken; the source was simply ABSENT from the toolbox of the chat that had just opened, and it
+came back by itself a little later. The chain of causes, bottom up:
 
-  1. Cập nhật = tiến trình mới: session pool RỖNG. Bản Docker còn mất cả cache npm/uv theo
-     ảnh cũ, nên `npx -y ...` / `uvx ...` phải tải package lại từ đầu.
-  2. `_warm_mcp_hub` (chỗ SINH RA để lo đúng việc này) gọi thẳng `discover_all`, tức đi qua
-     vòng dò của LƯỢT CHAT với trần 20 giây mỗi nguồn. Con số đó đúng cho lượt chat - có
-     người đang ngồi chờ - nhưng ở vòng làm nóng thì không có ai chờ cả, và nó cắt đúng thứ
-     vòng này sinh ra để làm.
-  3. Nguồn nguội quá 20 giây rơi khỏi vòng dò. Danh sách tool THIẾU đó được cache 60 giây.
-  4. Người dùng vừa bấm cập nhật xong thì mở app gõ ngay - rơi trọn vào cửa sổ 60 giây ấy.
-  5. CLI engine (Claude Code, Codex, Grok) đọc danh sách tool ĐÚNG MỘT LẦN lúc mở phiên. Nên
-     nguồn kia vắng mặt suốt CẢ PHIÊN chat, dù bước 3 đã hết hạn từ lâu.
+  1. An update means a new process with an EMPTY session pool. The Docker build also loses the
+     npm/uv cache of the old image, so `npx -y ...` / `uvx ...` download the package again.
+  2. `_warm_mcp_hub` (written for exactly this) called `discover_all` directly, i.e. the CHAT
+     probe with its 20 second cap per source. That number is right for a chat turn, where
+     someone is waiting, but nobody waits on the warm-up, and the cap cut off the very thing the
+     warm-up exists to do.
+  3. A source colder than 20 seconds fell out of the probe, and that INCOMPLETE tool list was
+     cached for 60 seconds.
+  4. The user clicks update and types straight away, landing right in that 60 second window.
+  5. CLI engines (Claude Code, Codex, Grok) read the tool list ONCE, when the session opens, so
+     the source stays missing for the WHOLE chat, long after step 3 expired.
 
-Ba chốt được khoá ở đây: trần làm nóng phải rộng hơn hẳn trần lượt chat, `warm_pool` phải mở
-được phiên cho nguồn mà vòng chat bỏ, và một vòng dò THIẾU nguồn thì chỉ được cache ngắn.
+Three fixes are locked here: the warm-up cap is far wider than the chat cap, `warm_pool` opens a
+session for a source the chat probe dropped, and an INCOMPLETE probe is cached only briefly.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -31,25 +34,23 @@ import mcp_client  # noqa: E402
 _fails = []
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+def check(label, passed, detail=''):
+    note = ('  [' + str(detail) + ']') if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        _fails.append(label)
 
 
-def conn(i, **kw):
-    c = {
-        'id': f'c{i}',
+def resolved_connection(number, **overrides):
+    """A connection as mcp_store.resolved hands it out, http by default."""
+    connection = {
+        'id': f'c{number}',
         'connector_id': 'x',
-        'label': f'nguồn {i}',
-        'slug': f's{i}',
-        'namespace': f'ns{i}',
+        'label': f'nguồn {number}',
+        'slug': f's{number}',
+        'namespace': f'ns{number}',
         'transport': 'http',
-        'url': f'http://127.0.0.1:9/{i}',
+        'url': f'http://127.0.0.1:9/{number}',
         'command': '',
         'args': [],
         'headers': {},
@@ -63,178 +64,184 @@ def conn(i, **kw):
         'auth': None,
         'connector': {},
     }
-    c.update(kw)
-    return c
+    connection.update(overrides)
+    return connection
 
 
-# ============================================================
-# 1. Hai vòng, hai trần - và trần làm nóng phải RỘNG HƠN HẲN
-# ============================================================
-for k in ('NAOTA_MCP_DISCOVER_TIMEOUT', 'NAOTA_MCP_WARM_TIMEOUT'):
-    os.environ.pop(k, None)
+def chat_probe(connections):
+    """Run the chat-turn probe and return (servers that delivered tools, ids it skipped)."""
+    skipped = set()
+    tools, _ = asyncio.run(mcp_client.discover_resolved(connections, bo_qua=skipped))
+    return {tool['server'] for tool in tools}, skipped
 
-check('trần lượt chat vẫn là 20s (không đụng vào đường găng)', mcp_client.tran_dial() == 20.0)
+
+# == 1. Two probes, two caps, and the warm-up cap must be MUCH wider ==
+for name in ('NAOTA_MCP_DISCOVER_TIMEOUT', 'NAOTA_MCP_WARM_TIMEOUT'):
+    os.environ.pop(name, None)
+
+check('the chat cap is still 20 s (the critical path is untouched)', mcp_client.tran_dial() == 20.0)
 check(
     f'trần làm nóng rộng hơn hẳn ({mcp_client.tran_warm()}s > {mcp_client.tran_dial()}s)',
     mcp_client.tran_warm() >= 5 * mcp_client.tran_dial(),
     mcp_client.tran_warm(),
 )
 os.environ['NAOTA_MCP_WARM_TIMEOUT'] = '45'
-check('chỉnh được bằng NAOTA_MCP_WARM_TIMEOUT', mcp_client.tran_warm() == 45.0)
+check('NAOTA_MCP_WARM_TIMEOUT tunes it', mcp_client.tran_warm() == 45.0)
 os.environ['NAOTA_MCP_WARM_TIMEOUT'] = '0'
-check('đặt 0 = bỏ trần làm nóng', mcp_client.tran_warm() is None)
+check('0 removes the warm-up cap', mcp_client.tran_warm() is None)
 os.environ.pop('NAOTA_MCP_WARM_TIMEOUT')
 
 
-# ============================================================
-# 2. Nguồn NGUỘI: vòng chat bỏ, vòng làm nóng phải vớt được
-# ============================================================
-# "Nguội" = phải tải package / dựng lại phiên phía dịch vụ. Ở đây rút gọn thành 0,25 giây, và
-# hai trần rút theo cùng tỉ lệ: chat 0,1s (bỏ) - làm nóng 5s (kịp). Đúng khe mà Pancake POS
-# rơi vào trên VPS thật, chỉ khác đơn vị.
-_CHAM = 0.25
-_da_mo = set()  # phiên đã mở XONG (bị huỷ giữa chừng thì không tính - pool cũng vứt nó)
+# == 2. A COLD source: the chat probe drops it, the warm-up must rescue it ==
+# "Cold" means a package download or a service side session rebuild. Here it shrinks to 0.25 s
+# and both caps shrink in proportion: chat 0.1 s (dropped), warm-up 5 s (in time). That is the
+# gap Pancake POS fell into on the real VPS, only in other units.
+COLD_START_S = 0.25
+opened = set()  # sessions that FINISHED opening; one cut halfway is not counted, the pool drops it
 
 
-async def _list_tools_nguoi(spec):
-    """`pool.list_tools` giả: lần mở ĐẦU TIÊN của c1 chậm, mở xong rồi thì tức thì."""
-    k = spec.get('key')
-    if k == 'c1' and k not in _da_mo:
-        await asyncio.sleep(_CHAM)
-    _da_mo.add(k)  # chỉ chạy tới đây khi lượt gọi hoàn tất, không phải khi bị cắt
+async def first_open_of_c1_is_slow(spec):
+    """Stand-in for `pool.list_tools`: c1 is slow the FIRST time it opens, instant after."""
+    key = spec.get('key')
+    if key == 'c1' and key not in opened:
+        await asyncio.sleep(COLD_START_S)
+    opened.add(key)  # reached only when the call completes, not when it is cut
     return [{'name': 't', 'description': 'd', 'inputSchema': {'type': 'object'}}]
 
 
-_that = mcp_client.pool.list_tools
-mcp_client.pool.list_tools = _list_tools_nguoi
+real_list_tools = mcp_client.pool.list_tools
+mcp_client.pool.list_tools = first_open_of_c1_is_slow
 os.environ['NAOTA_MCP_DISCOVER_TIMEOUT'] = '0.1'
 os.environ['NAOTA_MCP_WARM_TIMEOUT'] = '5'
 try:
-    conns = [conn(1), conn(2)]
+    connections = [resolved_connection(1), resolved_connection(2)]
 
-    bo_qua = set()
-    tools, _ = asyncio.run(mcp_client.discover_resolved(conns, bo_qua=bo_qua))
+    servers, skipped = chat_probe(connections)
     check(
-        'vòng chat: nguồn nguội bị bỏ (đúng như hôm nay, không đổi)',
-        {t['server'] for t in tools} == {'ns2'},
-        [t['server'] for t in tools],
+        'chat probe: the cold source is dropped (as today, unchanged)',
+        servers == {'ns2'},
+        sorted(servers),
     )
-    check('và caller BIẾT là bản thiếu (bo_qua có id nguồn bị bỏ)', bo_qua == {'c1'}, bo_qua)
-
-    nong, lanh = asyncio.run(mcp_client.warm_pool(conns))
-    check('vòng làm nóng: mở được phiên cho CẢ nguồn nguội', sorted(nong) == ['c1', 'c2'], nong)
-    check('và không còn nguồn nào lạnh', lanh == [], lanh)
-
-    # Sau khi pool đã nóng, CHÍNH vòng chat với trần 0,1s đó phải thấy đủ hai nguồn - đây là
-    # điều người dùng thật sự nhận được: gõ câu đầu tiên sau cập nhật là có đủ tool. Vẫn dùng
-    # nguyên hàm giả cũ, không đổi sang hàm nhanh, để cái được chứng minh là VÒNG LÀM NÓNG chứ
-    # không phải một điều kiện test dễ hơn.
-    bo_qua2 = set()
-    tools2, _ = asyncio.run(mcp_client.discover_resolved(conns, bo_qua=bo_qua2))
     check(
-        'pool đã nóng → lượt chat kế tiếp thấy ĐỦ nguồn',
-        {t['server'] for t in tools2} == {'ns1', 'ns2'},
-        [t['server'] for t in tools2],
+        'and the caller KNOWS the list is incomplete (bo_qua holds the dropped id)',
+        skipped == {'c1'},
+        skipped,
     )
-    check('và không còn nguồn nào bị bỏ', bo_qua2 == set(), bo_qua2)
 
-    # Connector ẢO (không url, không command) KHÔNG phải nguồn bị bỏ - nó vốn không có phiên
-    # nào để mở. Đếm nhầm nó là cache ngắn hạn bật vĩnh viễn trên mọi máy có Meta Ads.
-    ao = conn(9, url='', command='', auth='oauth', connector_id='meta-ads-graph')
-    bo_qua3 = set()
-    asyncio.run(mcp_client.discover_resolved([ao], bo_qua=bo_qua3))
-    check('connector ảo KHÔNG bị tính là nguồn bị bỏ', bo_qua3 == set(), bo_qua3)
-    nong3, lanh3 = asyncio.run(mcp_client.warm_pool([ao]))
+    warmed, still_cold = asyncio.run(mcp_client.warm_pool(connections))
     check(
-        'và cũng không bị tính là nguồn lạnh khi làm nóng',
-        (nong3, lanh3) == ([], []),
-        (nong3, lanh3),
+        'warm-up: a session opens for the cold source TOO', sorted(warmed) == ['c1', 'c2'], warmed
+    )
+    check('and nothing is left cold', still_cold == [], still_cold)
+
+    # Once the pool is warm, the SAME 0.1 s chat probe must see both sources: what the user
+    # really gets is every tool on the first message after an update. The slow stand-in stays in
+    # place on purpose, so what is proven is the WARM-UP, not an easier test setup.
+    servers, skipped = chat_probe(connections)
+    check(
+        'warm pool -> the next chat turn sees EVERY source',
+        servers == {'ns1', 'ns2'},
+        sorted(servers),
+    )
+    check('and no source is dropped any more', skipped == set(), skipped)
+
+    # A VIRTUAL connector (no url, no command) is not a dropped source: it never had a session
+    # to open. Counting it would keep the short cache on for good on every machine with Meta Ads.
+    virtual = resolved_connection(
+        9, url='', command='', auth='oauth', connector_id='meta-ads-graph'
+    )
+    _, skipped = chat_probe([virtual])
+    check('a virtual connector is NOT counted as dropped', skipped == set(), skipped)
+    warm_result = asyncio.run(mcp_client.warm_pool([virtual]))
+    check(
+        'nor counted as cold during the warm-up',
+        warm_result == ([], []),
+        warm_result,
     )
 finally:
-    mcp_client.pool.list_tools = _that
+    mcp_client.pool.list_tools = real_list_tools
     os.environ.pop('NAOTA_MCP_DISCOVER_TIMEOUT', None)
     os.environ.pop('NAOTA_MCP_WARM_TIMEOUT', None)
 
 
-# ============================================================
-# 3. Vòng dò THIẾU nguồn chỉ được cache NGẮN
-# ============================================================
+# == 3. An INCOMPLETE probe is cached only BRIEFLY ==
 import mcp_hub  # noqa: E402
 
-check(f'cache bản đủ vẫn 60s', mcp_hub._CACHE_TTL == 60)
+check('cache bản đủ vẫn 60s', mcp_hub._CACHE_TTL == 60)
 check(
     f'cache bản thiếu ngắn hơn nhiều ({mcp_hub._CACHE_TTL_THIEU}s)',
     0 < mcp_hub._CACHE_TTL_THIEU <= mcp_hub._CACHE_TTL / 4,
     mcp_hub._CACHE_TTL_THIEU,
 )
 
-_thieu = {'on': True}
+probe_drops_a_source = {'on': True}
 
 
-async def _dr(conns, bo_qua=None):
-    if _thieu['on'] and bo_qua is not None:
+async def fake_discover(conns, bo_qua=None):
+    if probe_drops_a_source['on'] and bo_qua is not None:
         bo_qua.add('c1')
     return [], {}
 
 
-_that_dr, _that_res = mcp_client.discover_resolved, mcp_hub.mcp_store.resolved
-mcp_client.discover_resolved = _dr
+def fresh_cache_ttls():
+    mcp_hub._cache.clear()
+    asyncio.run(mcp_hub.discover_all('full'))
+    return [entry.get('ttl') for entry in mcp_hub._cache.values()]
+
+
+real_discover, real_resolved = mcp_client.discover_resolved, mcp_hub.mcp_store.resolved
+mcp_client.discover_resolved = fake_discover
 mcp_hub.mcp_store.resolved = lambda enabled_only=True: []
 try:
-    mcp_hub._cache.clear()
-    asyncio.run(mcp_hub.discover_all('full'))
-    ttl_thieu = [v.get('ttl') for v in mcp_hub._cache.values()]
+    ttls = fresh_cache_ttls()
     check(
-        'vòng thiếu nguồn → cache ngắn hạn',
-        ttl_thieu and all(t == mcp_hub._CACHE_TTL_THIEU for t in ttl_thieu),
-        ttl_thieu,
+        'incomplete probe -> short cache',
+        ttls and all(ttl == mcp_hub._CACHE_TTL_THIEU for ttl in ttls),
+        ttls,
     )
 
-    _thieu['on'] = False
-    mcp_hub._cache.clear()
-    asyncio.run(mcp_hub.discover_all('full'))
-    ttl_du = [v.get('ttl') for v in mcp_hub._cache.values()]
+    probe_drops_a_source['on'] = False
+    ttls = fresh_cache_ttls()
     check(
-        'vòng đủ nguồn → cache 60s như cũ',
-        ttl_du and all(t == mcp_hub._CACHE_TTL for t in ttl_du),
-        ttl_du,
+        'complete probe -> the usual 60 s cache',
+        ttls and all(ttl == mcp_hub._CACHE_TTL for ttl in ttls),
+        ttls,
     )
 
-    # Cache ngắn phải THẬT SỰ hết hạn sớm: lùi mốc thời gian đúng quá ngưỡng ngắn rồi gọi lại,
-    # phải thấy vòng dò chạy thêm lần nữa.
-    _thieu['on'] = True
-    mcp_hub._cache.clear()
-    asyncio.run(mcp_hub.discover_all('full'))
-    _lan = {'n': 0}
+    # The short cache must REALLY expire early: move its timestamp just past the short limit,
+    # call again, and the probe must run once more.
+    probe_drops_a_source['on'] = True
+    fresh_cache_ttls()
+    probe_runs = {'n': 0}
 
-    async def _dem_dr(conns, bo_qua=None):
-        _lan['n'] += 1
+    async def counting_discover(conns, bo_qua=None):
+        probe_runs['n'] += 1
         return [], {}
 
-    mcp_client.discover_resolved = _dem_dr
-    for v in mcp_hub._cache.values():
-        v['ts'] = time.time() - (mcp_hub._CACHE_TTL_THIEU + 1)
+    mcp_client.discover_resolved = counting_discover
+    for entry in mcp_hub._cache.values():
+        entry['ts'] = time.time() - (mcp_hub._CACHE_TTL_THIEU + 1)
     asyncio.run(mcp_hub.discover_all('full'))
     check(
-        'bản thiếu hết hạn sau vài giây → dò lại (không phải chờ đủ 60s)', _lan['n'] == 1, _lan['n']
+        'the incomplete list expires after a few seconds -> probe again (no 60 s wait)',
+        probe_runs['n'] == 1,
+        probe_runs['n'],
     )
 finally:
-    mcp_client.discover_resolved = _that_dr
-    mcp_hub.mcp_store.resolved = _that_res
+    mcp_client.discover_resolved = real_discover
+    mcp_hub.mcp_store.resolved = real_resolved
     mcp_hub._cache.clear()
 
 
-# ============================================================
-# 4. CANARY nguồn: vòng làm nóng lúc khởi động phải dùng warm_pool
-# ============================================================
-_main = Path(SERVER, 'main.py').read_text(encoding='utf-8')
-_warm = _main.split('async def _warm_mcp_hub', 1)[1].split('\n@app.on_event', 1)[0]
-check('CANARY: _warm_mcp_hub làm nóng pool trước khi dò', 'mcp_client.warm_pool(' in _warm)
+# == 4. Source CANARY: the startup warm-up must go through warm_pool ==
+main_source = Path(SERVER, 'main.py').read_text(encoding='utf-8')
+warm_body = main_source.split('async def _warm_mcp_hub', 1)[1].split('\n@app.on_event', 1)[0]
+check('CANARY: _warm_mcp_hub warms the pool before probing', 'mcp_client.warm_pool(' in warm_body)
 check(
-    'CANARY: và làm mới cache sau khi nóng (force_refresh)',
-    'discover_all("full", force_refresh=True)' in _warm,
+    'CANARY: and refreshes the cache once warm (force_refresh)',
+    'discover_all("full", force_refresh=True)' in warm_body,
 )
-check('CANARY: nguồn còn nguội được hẹn làm nóng lại', 'for cho in (20, 60)' in _warm)
+check('CANARY: sources still cold get another warm-up later', 'for pause in (20, 60)' in warm_body)
 
 print()
 if _fails:

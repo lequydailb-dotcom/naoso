@@ -1,10 +1,10 @@
-"""Store downloads survive a stale saved token.
+"""A stale saved token no longer breaks Store downloads.
 Run: python tests/run.py store_download_fallback
 
-Installing from the store stopped at the download step with "Không tìm thấy tệp ở địa chỉ này
-(404)" while every pack file answered 200. A saved token rides along on store downloads, and GitHub answers a stale or
-revoked token with 404 as if the file did not exist. The store files are public, so the same address is asked once
-more without the token.
+Pack installs failed at the download step with "Không tìm thấy tệp ở địa chỉ này (404)" even
+though every pack file answered 200. Store downloads send any saved token for the host, and GitHub
+replies to an expired or revoked token with 404, as though the file were missing. Store files are
+public, so the downloader now repeats the request once with no token.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -13,23 +13,21 @@ import sys
 
 import packs_fetch  # noqa: E402
 
-FAIL = []
+failed_labels = []
 
 
-def check(label, ok, extra=''):
-    print(
-        ('PASS' if ok else 'FAIL')
-        + ': '
-        + label
-        + (('  [' + str(extra) + ']') if extra and not ok else '')
-    )
-    if not ok:
-        FAIL.append(label)
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(('PASS' if passed else 'FAIL') + ': ' + label + note)
+    if not passed:
+        failed_labels.append(label)
 
 
-class _Resp:
+class FakeResponse:
     def __init__(self, status, body=b''):
-        self.status_code, self.body, self.headers = status, body, {}
+        self.status_code = status
+        self.body = body
+        self.headers = {}
 
     async def aiter_bytes(self, n):
         yield self.body
@@ -37,91 +35,110 @@ class _Resp:
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    async def __aexit__(self, *exc):
         return False
 
 
-class _Client:
-    seen = []
-    rule = None
+class FakeClient:
+    """Stands in for httpx.AsyncClient; `answer` decides each reply, `requests` logs them."""
 
-    def __init__(self, *a, **k):
+    requests = []
+    answer = None
+
+    def __init__(self, *args, **kwargs):
         pass
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    async def __aexit__(self, *exc):
         return False
 
     def stream(self, method, url, headers=None):
-        _Client.seen.append((url, dict(headers or {})))
-        return _Client.rule(url, headers or {})
+        sent_headers = headers or {}
+        FakeClient.requests.append((url, dict(sent_headers)))
+        return FakeClient.answer(url, sent_headers)
 
 
-packs_fetch.kiem_dia_chi = lambda url: 'ok'  # no DNS in tests
+saved_tokens = {}
+
+packs_fetch.kiem_dia_chi = lambda url: 'ok'  # skip the DNS safety lookup in tests
 packs_fetch.httpx = None
 import httpx  # noqa: E402
 
-httpx.AsyncClient = _Client
-TOKENS = {}
-packs_fetch.token_cho = lambda url: next((v for k, v in TOKENS.items() if k in url), '')
+httpx.AsyncClient = FakeClient
+packs_fetch.token_cho = lambda url: next(
+    (token for host, token in saved_tokens.items() if host in url), ''
+)
 
 
-def fetch(url):
-    _Client.seen = []
+def download(url):
+    """Run one download; return (body, None) on success or (None, error)."""
+    FakeClient.requests = []
     try:
         return asyncio.run(packs_fetch.tai(url)), None
-    except packs_fetch.LoiTai as e:
-        return None, e
+    except packs_fetch.LoiTai as error:
+        return None, error
 
 
-GH = 'https://raw.githubusercontent.com/vuongtex/naota-store/main/dist/naota-crm-1.1.0.zip'
+def use_tokens(**by_host):
+    saved_tokens.clear()
+    saved_tokens.update(by_host)
 
-# 1. A stale GitHub token: GitHub answers 404 while it rides along, 200 without it.
-TOKENS.clear()
-TOKENS['raw.githubusercontent.com'] = 'ghp_stale'
-_Client.rule = lambda url, h: _Resp(404) if 'Authorization' in h else _Resp(200, b'ZIP')
-body, err = fetch(GH)
+
+def header_sent(index, name):
+    return name in FakeClient.requests[index][1]
+
+
+GITHUB_ZIP = 'https://raw.githubusercontent.com/vuongtex/naota-store/main/dist/naota-crm-1.1.0.zip'
+GITHUB_HOST = 'raw.githubusercontent.com'
+
+# Case 1: the saved GitHub token is stale, so GitHub says 404 with it and 200 without it.
+use_tokens(**{GITHUB_HOST: 'ghp_stale'})
+FakeClient.answer = lambda url, headers: (
+    FakeResponse(404) if 'Authorization' in headers else FakeResponse(200, b'ZIP')
+)
+body, error = download(GITHUB_ZIP)
 check(
     'a 404 with a saved token is asked again without it, and succeeds',
-    body == b'ZIP' and err is None,
-    err,
+    body == b'ZIP' and error is None,
+    error,
 )
 check(
     'the first request carried the token, the second did not',
-    len(_Client.seen) == 2
-    and 'Authorization' in _Client.seen[0][1]
-    and 'Authorization' not in _Client.seen[1][1],
+    len(FakeClient.requests) == 2
+    and header_sent(0, 'Authorization')
+    and not header_sent(1, 'Authorization'),
 )
 
-# 2. No token: a real 404 stays a 404, asked once.
-TOKENS.clear()
-_Client.rule = lambda url, h: _Resp(404)
-body, err = fetch(GH)
+# Case 2: no token at all, so a genuine 404 is reported after a single request.
+use_tokens()
+FakeClient.answer = lambda url, headers: FakeResponse(404)
+body, error = download(GITHUB_ZIP)
 check(
     'a real 404 without a token is reported, and not asked twice',
-    err is not None and getattr(err, 'status', None) == 404 and len(_Client.seen) == 1,
-    (err, _Client.seen),
+    error is not None and getattr(error, 'status', None) == 404 and len(FakeClient.requests) == 1,
+    (error, FakeClient.requests),
 )
 
-# 3. A token that is right keeps working on the first request.
-TOKENS['raw.githubusercontent.com'] = 'ghp_good'
-_Client.rule = lambda url, h: _Resp(200, b'OK')
-body, err = fetch(GH)
+# Case 3: a valid token works on the first try and is not dropped.
+saved_tokens[GITHUB_HOST] = 'ghp_good'
+FakeClient.answer = lambda url, headers: FakeResponse(200, b'OK')
+body, error = download(GITHUB_ZIP)
 check(
     'a working token is used once and kept',
-    body == b'OK' and len(_Client.seen) == 1 and 'Authorization' in _Client.seen[0][1],
+    body == b'OK' and len(FakeClient.requests) == 1 and header_sent(0, 'Authorization'),
 )
 
-# 4. 403 with a GitLab token on a gitlab address is retried without it too.
-TOKENS.clear()
-TOKENS['gitlab.com'] = 'glpat_stale'
-_Client.rule = lambda url, h: _Resp(403) if 'PRIVATE-TOKEN' in h else _Resp(200, b'GL')
-body, err = fetch('https://gitlab.com/example/naota-store/-/raw/main/dist/x.zip')
-check('a 403 with a GitLab token is asked again without it', body == b'GL', err)
+# Case 4: GitLab answers a stale token with 403; that is retried without the token as well.
+use_tokens(**{'gitlab.com': 'glpat_stale'})
+FakeClient.answer = lambda url, headers: (
+    FakeResponse(403) if 'PRIVATE-TOKEN' in headers else FakeResponse(200, b'GL')
+)
+body, error = download('https://gitlab.com/example/naota-store/-/raw/main/dist/x.zip')
+check('a 403 with a GitLab token is asked again without it', body == b'GL', error)
 
-if FAIL:
-    print('\nFAILED:', ', '.join(FAIL))
+if failed_labels:
+    print('\nFAILED:', ', '.join(failed_labels))
     sys.exit(1)
 print('\nOK - test_store_download_fallback: all passed')

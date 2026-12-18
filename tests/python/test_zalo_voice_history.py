@@ -1,11 +1,12 @@
-"""zalo_get_history: voice messages carry what they said (zalo_voice_history).
+"""zalo_get_history: voice notes come back with what was said in them (zalo_voice_history).
 
     python tests/run.py zalo_voice_history
 
-No network: the downloader and the ear are fakes. Locks: a `chat.voice` message gets `transcript`, a text message is
-untouched, the same link is heard once (cache), at most MAX_NEW new links per call (newest first), no ear gives
-`transcript_error` instead of a guess, a link off Zalo's CDN is never fetched, an internal caller of the hub gets the
-raw result while a model gets the transcript.
+Offline: both the downloader and the speech-to-text "ear" are fakes. What this pins down:
+a `chat.voice` message gains `transcript` while text messages stay as they are; one link is
+transcribed only once (cache); each call handles at most MAX_NEW new links, newest first; with
+no ear the result says `transcript_error` rather than guessing; a link outside Zalo's CDN is never
+downloaded; through the hub, internal callers see the raw result and only a model sees transcripts.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,132 +21,154 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-zvoice-'
 import zalo_attachments  # noqa: E402
 import zalo_voice_history as zv  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-fetched, heard = [], []
+downloaded_urls = []
+transcribed_names = []
 
 
-async def fake_fetch(info, inbox, max_bytes=0):
-    fetched.append(info['url'])
-    p = Path(inbox) / info['name']
-    p.write_bytes(b'AAC' + info['url'].encode())
-    return str(p), ''
+async def fake_download(info, inbox, max_bytes=0):
+    downloaded_urls.append(info['url'])
+    saved = Path(inbox) / info['name']
+    saved.write_bytes(b'AAC' + info['url'].encode())
+    return str(saved), ''
 
 
-async def fake_hear(data, name):
-    heard.append(name)
+async def fake_ear(data, name):
+    transcribed_names.append(name)
     return {'ok': True, 'text': 'chị nói ' + name}
 
 
-zalo_attachments.fetch_file = fake_fetch
-zv.HEAR = fake_hear
-zv.CACHE_FILE = Path(os.environ['NAOTA_STATE_DIR']) / 'zv.json'
-
-
-def voice(i, host='voice-aac-dl.zdn.vn'):
-    u = f'https://{host}/1/v{i}.aac'
-    return {
-        'msgId': str(i),
-        'type': 'chat.voice',
-        'text': u,
-        'attachment': {'type': 'chat.voice', 'url': u},
-    }
-
-
-def history(msgs):
-    return json.dumps(
-        {'threadId': '1', 'messages': msgs, 'sync': {'complete': True}}, ensure_ascii=False
-    )
-
-
-def run(x):
-    return json.loads(asyncio.run(zv.enrich(x)))
-
-
-out = run(history([{'msgId': 't', 'type': 'text', 'text': 'chào em'}, voice(1)]))
-check('voice gets transcript', out['messages'][1].get('transcript') == 'chị nói v1.aac')
-check('text untouched', 'transcript' not in out['messages'][0])
-check('note on what a transcript is', 'sai' in out.get('transcript_note', ''))
-
-n = len(heard)
-out = run(history([voice(1)]))
-check(
-    'same link heard once (cache)',
-    len(heard) == n and out['messages'][0]['transcript'] == 'chị nói v1.aac',
-)
-
-heard.clear()
-out = run(history([voice(i) for i in range(10, 16)]))
-check('at most MAX_NEW new per call', len(heard) == zv.MAX_NEW)
-check(
-    'newest heard first',
-    out['messages'][-1].get('transcript') and 'transcript_error' in out['messages'][0],
-)
-
-fetched.clear()
-out = run(history([voice(99, host='evil.example.com')]))
-check('link off Zalo CDN never fetched', not fetched and 'transcript' not in out['messages'][0])
-
-zv.HEAR = None
-out = run(history([voice(200)]))
-check(
-    'no ear -> transcript_error, no guess',
-    'transcript' not in out['messages'][0]
-    and 'bộ nghe' in out['messages'][0].get('transcript_error', ''),
-)
-zv.HEAR = fake_hear
-
-
-async def deaf(data, name):
+async def ear_that_hears_nothing(data, name):
     return {'ok': False, 'ly_do': 'khong_nghe_ro'}
 
 
-zv.HEAR = deaf
-out = run(history([voice(300)]))
-check('unheard voice explained', 'không nghe ra' in out['messages'][0].get('transcript_error', ''))
+zalo_attachments.fetch_file = fake_download
+zv.HEAR = fake_ear
+zv.CACHE_FILE = Path(os.environ['NAOTA_STATE_DIR']) / 'zv.json'
+
+
+def voice_note(number, host='voice-aac-dl.zdn.vn'):
+    url = f'https://{host}/1/v{number}.aac'
+    return {
+        'msgId': str(number),
+        'type': 'chat.voice',
+        'text': url,
+        'attachment': {'type': 'chat.voice', 'url': url},
+    }
+
+
+def history_payload(messages):
+    body = {'threadId': '1', 'messages': messages, 'sync': {'complete': True}}
+    return json.dumps(body, ensure_ascii=False)
+
+
+def enrich_messages(messages):
+    """Run the enricher on a history payload and hand back the decoded result."""
+    return json.loads(asyncio.run(zv.enrich(history_payload(messages))))
+
+
+def with_ear(ear, messages):
+    """Enrich using a different ear, restoring the normal fake afterwards."""
+    zv.HEAR = ear
+    try:
+        return enrich_messages(messages)
+    finally:
+        zv.HEAR = fake_ear
+
+
+# A voice note next to a text message.
+result = enrich_messages([{'msgId': 't', 'type': 'text', 'text': 'chào em'}, voice_note(1)])
 check(
-    'failure not cached',
-    'https://voice-aac-dl.zdn.vn/1/v300.aac' not in json.loads(zv.CACHE_FILE.read_text('utf-8')),
+    'the voice note gains a transcript', result['messages'][1].get('transcript') == 'chị nói v1.aac'
 )
-zv.HEAR = fake_hear
+check('the text message is left alone', 'transcript' not in result['messages'][0])
+check('a note explains what a transcript is', 'sai' in result.get('transcript_note', ''))
 
-check('non-history text untouched', asyncio.run(zv.enrich('ERROR: boom')) == 'ERROR: boom')
-check('non-string untouched', asyncio.run(zv.enrich({'a': 1})) == {'a': 1})
+# The same link again is served from the cache.
+ear_calls_so_far = len(transcribed_names)
+result = enrich_messages([voice_note(1)])
+check(
+    'a link is transcribed once (cache)',
+    len(transcribed_names) == ear_calls_so_far
+    and result['messages'][0]['transcript'] == 'chị nói v1.aac',
+)
 
-# Through the hub: an internal caller gets the raw result, a model's turn gets the transcript.
+# Six fresh links: only MAX_NEW are transcribed, newest first.
+transcribed_names.clear()
+result = enrich_messages([voice_note(n) for n in range(10, 16)])
+check('no more than MAX_NEW new links per call', len(transcribed_names) == zv.MAX_NEW)
+check(
+    'the newest are transcribed first',
+    result['messages'][-1].get('transcript') and 'transcript_error' in result['messages'][0],
+)
+
+# A host outside Zalo's CDN.
+downloaded_urls.clear()
+result = enrich_messages([voice_note(99, host='evil.example.com')])
+check(
+    'a link off the Zalo CDN is never downloaded',
+    not downloaded_urls and 'transcript' not in result['messages'][0],
+)
+
+# No ear installed at all.
+first = with_ear(None, [voice_note(200)])['messages'][0]
+check(
+    'no ear -> transcript_error, never a guess',
+    'transcript' not in first and 'bộ nghe' in first.get('transcript_error', ''),
+)
+
+# An ear that could not make anything out.
+first = with_ear(ear_that_hears_nothing, [voice_note(300)])['messages'][0]
+check('an unheard note says why', 'không nghe ra' in first.get('transcript_error', ''))
+cached = json.loads(zv.CACHE_FILE.read_text('utf-8'))
+check('a failed attempt is not cached', 'https://voice-aac-dl.zdn.vn/1/v300.aac' not in cached)
+
+check('a non-history string passes through', asyncio.run(zv.enrich('ERROR: boom')) == 'ERROR: boom')
+check('a non-string passes through', asyncio.run(zv.enrich({'a': 1})) == {'a': 1})
+
+# Via the hub: an internal caller sees the raw result, a model's turn sees the transcript.
 import mcp_hub  # noqa: E402
 import tool_result_shaper  # noqa: E402
 
-raw = history([voice(400)])
+raw_history = history_payload([voice_note(400)])
 
 
-async def base(args):
-    return raw
+async def upstream_tool(args):
+    return raw_history
 
 
-call = mcp_hub._shaped_call(
-    base, {'conn': {'id': 'zalo-x'}, 'tool': 'zalo_get_history'}, 'zalo-x__zalo_get_history', ''
-)
-orig = tool_result_shaper.audience
-tool_result_shaper.audience = lambda: ''
-check('internal caller gets raw', asyncio.run(call({})) == raw)
-tool_result_shaper.audience = lambda: 'model'
-try:
-    got = asyncio.run(call({}))
-finally:
-    tool_result_shaper.audience = orig
-check(
-    'model gets transcript',
-    'chị nói v400.aac' in (got if isinstance(got, str) else json.dumps(got, ensure_ascii=False)),
+shaped_tool = mcp_hub._shaped_call(
+    upstream_tool,
+    {'conn': {'id': 'zalo-x'}, 'tool': 'zalo_get_history'},
+    'zalo-x__zalo_get_history',
+    '',
 )
 
-if _fails:
-    raise SystemExit(f'{len(_fails)} FAIL: {_fails}')
+
+def call_as(audience):
+    original = tool_result_shaper.audience
+    tool_result_shaper.audience = lambda: audience
+    try:
+        return asyncio.run(shaped_tool({}))
+    finally:
+        tool_result_shaper.audience = original
+
+
+check('an internal caller gets the raw result', call_as('') == raw_history)
+model_view = call_as('model')
+model_text = (
+    model_view if isinstance(model_view, str) else json.dumps(model_view, ensure_ascii=False)
+)
+check('a model gets the transcript', 'chị nói v400.aac' in model_text)
+
+if failures:
+    raise SystemExit(f'{len(failures)} FAIL: {failures}')
 print('all ok')

@@ -109,7 +109,8 @@ check(
 check(
   'the server lists pins and moves one to the top',
   MAIN.indexOf('@app.get("/sessions/{session_id}/pins")') !== -1 &&
-    MAIN.indexOf('top=body.get("top") is True') !== -1,
+    MAIN.indexOf('to_front = payload.get("top") is True') !== -1 &&
+    MAIN.indexOf('top=to_front)') !== -1,
 );
 
 if (fails.length) {

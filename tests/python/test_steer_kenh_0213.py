@@ -1,11 +1,14 @@
-"""send more while Naota is working, on the chat channels (Telegram, Discord, Slack, Lark, Messenger, Zalo).
+"""Sending more while Naota is still working, on chat channels (Telegram, Discord, Slack, Lark,
+Messenger, Zalo).
 
-Before, an owner bot answered "busy, send /stop" and the message was lost. Now bot_gateway hands it to the running
-turn (the same steer_inbox as the web dashboard); what that turn never reads runs right after.
+An owner bot used to reply "busy, send /stop" and drop the new message. bot_gateway now passes it to
+the turn in progress (the same steer_inbox the web dashboard uses), and anything that turn never
+reads runs as the next turn.
 
-Covers: a turn that reads mid-way (acknowledged as "live", no second turn), a one-shot engine (acknowledged as "after",
-runs as the next turn), /stop dropping what was waiting, customer bots unchanged, the history sink, two bots sharing a
-chat id, the Claude Code hook on channel turns, and the main.py wiring.
+Covered: a turn that reads mid-way (acknowledged as "live", no extra turn), a one-shot engine
+(acknowledged as "after", run as the next turn), /stop discarding what was waiting, customer bots
+behaving as before, the history sink, two bots sharing one chat id, the Claude Code hook during
+channel turns, and the wiring in main.py.
 
 Run:
     python tests/run.py steer_kenh
@@ -21,226 +24,246 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-steer-ke
 import steer_inbox as si  # noqa: E402
 from telegram_bot import TelegramBot  # noqa: E402
 
-fails = []
+failed_names = []
+ACK_MARKS = ('↪', '📥')  # "joined the running turn" and "queued for right after"
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(name, passed):
+    print(('ok   ' if passed else 'FAIL ') + name)
+    if not passed:
+        failed_names.append(name)
 
 
-class FakeResp:
-    def __init__(self, data=None):
-        self._d = data or {'ok': True, 'result': {'message_id': 1}}
+class FakeReply:
+    def __init__(self, payload=None):
+        self._payload = payload or {'ok': True, 'result': {'message_id': 1}}
 
     def json(self):
-        return self._d
+        return self._payload
 
 
-class FakeTelegram:
+class FakeTelegramApi:
+    """Records every Bot API call the bot makes."""
+
     def __init__(self):
         self.calls = []
 
     async def post(self, url, json=None, **kw):
-        self.calls.append((url.rsplit('/', 1)[-1], json or {}))
-        return FakeResp()
+        method = url.rsplit('/', 1)[-1]
+        self.calls.append((method, json or {}))
+        return FakeReply()
 
     async def get(self, url, params=None, **kw):
-        return FakeResp({'ok': True, 'result': []})
+        return FakeReply({'ok': True, 'result': []})
 
     def texts(self):
-        return [j.get('text', '') for m, j in self.calls if m == 'sendMessage']
+        return [body.get('text', '') for method, body in self.calls if method == 'sendMessage']
+
+    def acks(self):
+        return [text for text in self.texts() if text[:1] in ACK_MARKS]
 
 
-async def until_idle(bot, chat, rounds=400):
+async def wait_until_idle(bot, chat_id, rounds=400):
     for _ in range(rounds):
         await asyncio.sleep(0.005)
-        if not bot._busy(chat) and not bot._cho.get(chat):
+        if not bot._busy(chat_id) and not bot._cho.get(chat_id):
             return
 
 
-async def live_turn():
-    """The engine reads the inbox at its next step: the message joins the running turn."""
-    gate = asyncio.Event()
-    seen, notes, sunk = [], [], []
+async def send_burst(bot, api, chat_id, first, *more):
+    """First message starts a turn; the rest arrive while it is still running."""
+    await bot._dispatch(api, chat_id, first, {})
+    await asyncio.sleep(0)
+    for text in more:
+        await bot._dispatch(api, chat_id, text, {})
+
+
+async def check_live_turn():
+    """The engine reads the inbox at its next step, so the message joins the running turn."""
+    release = asyncio.Event()
+    prompts, notes, history = [], [], []
 
     async def answer(text, meta, progress):
-        seen.append(text)
-        si.INBOX.set_sink(si.current_sid(), lambda texts: sunk.extend(texts))
-        await gate.wait()
-        notes.append(si.INBOX.take_note_current())  # what a tool loop / the Claude hook does
+        prompts.append(text)
+        si.INBOX.set_sink(si.current_sid(), lambda texts: history.extend(texts))
+        await release.wait()
+        notes.append(si.INBOX.take_note_current())  # what a tool loop or the Claude hook does
         return 'xong'
 
-    tg = FakeTelegram()
-    b = TelegramBot('TOKEN', '', answer)
-    await b._dispatch(tg, '42', 'soạn báo cáo tuần', {})
-    await asyncio.sleep(0)
-    await b._dispatch(tg, '42', 'thêm phần so với tuần trước', {})
-    acks = [t for t in tg.texts() if t[:1] in ('↪', '📥')]
+    api = FakeTelegramApi()
+    bot = TelegramBot('TOKEN', '', answer)
+    await send_burst(bot, api, '42', 'soạn báo cáo tuần', 'thêm phần so với tuần trước')
+    acks = api.acks()
     check(
-        'live: the owner gets one short acknowledgement', len(acks) == 1 and acks[0].startswith('↪')
+        'live: the owner gets one short acknowledgement',
+        len(acks) == 1 and acks[0].startswith('↪'),
     )
-    check("live: no more 'busy, send /stop'", not any('/stop' in t for t in tg.texts()))
-    gate.set()
-    await until_idle(b, '42')
+    check("live: no more 'busy, send /stop'", not any('/stop' in text for text in api.texts()))
+    release.set()
+    await wait_until_idle(bot, '42')
     check(
         'live: the running turn read the message, fenced',
         notes and 'thêm phần so với tuần trước' in notes[0] and '<<<' in notes[0],
     )
-    check('live: no second turn for a message already read', seen == ['soạn báo cáo tuần'])
+    check('live: no second turn for a message already read', prompts == ['soạn báo cáo tuần'])
     check(
-        'live: the read message went to the chat history', sunk == ['thêm phần so với tuần trước']
+        'live: the read message went to the chat history',
+        history == ['thêm phần so với tuần trước'],
     )
-    check('live: the inbox is closed after the turn', not si.INBOX.running(b._steer_sid('42')))
+    check('live: the inbox is closed after the turn', not si.INBOX.running(bot._steer_sid('42')))
 
 
-async def after_turn():
-    """A one-shot engine (Grok, Antigravity, Codex exec) cannot read mid-way: the message runs right after."""
-    gate = asyncio.Event()
-    seen = []
+async def check_after_turn():
+    """One-shot engines (Grok, Antigravity, Codex exec) cannot read mid-way; the message runs next."""
+    release = asyncio.Event()
+    prompts = []
 
     async def answer(text, meta, progress):
-        seen.append(text)
-        if len(seen) == 1:
+        prompts.append(text)
+        if len(prompts) == 1:
             si.INBOX.set_live(si.current_sid(), False)
-            await gate.wait()
+            await release.wait()
         return 'xong'
 
-    tg = FakeTelegram()
-    b = TelegramBot('TOKEN', '', answer)
-    await b._dispatch(tg, '7', 'viết bài đăng', {})
-    await asyncio.sleep(0)
-    await b._dispatch(tg, '7', 'ngắn thôi', {})
-    await b._dispatch(tg, '7', 'kèm hashtag', {})
-    acks = [t for t in tg.texts() if t[:1] in ('↪', '📥')]
+    api = FakeTelegramApi()
+    bot = TelegramBot('TOKEN', '', answer)
+    await send_burst(bot, api, '7', 'viết bài đăng', 'ngắn thôi', 'kèm hashtag')
+    acks = api.acks()
     check(
         'after: acknowledged as handled right after',
-        len(acks) == 2 and all(t.startswith('📥') for t in acks),
+        len(acks) == 2 and all(text.startswith('📥') for text in acks),
     )
-    gate.set()
-    await until_idle(b, '7')
+    release.set()
+    await wait_until_idle(bot, '7')
     check(
         'after: both messages run as ONE next turn, in order',
-        seen == ['viết bài đăng', 'ngắn thôi\nkèm hashtag'],
+        prompts == ['viết bài đăng', 'ngắn thôi\nkèm hashtag'],
     )
 
 
-async def stop_drops():
-    gate = asyncio.Event()
-    seen = []
+async def check_stop_discards_waiting():
+    release = asyncio.Event()
+    prompts = []
 
     async def answer(text, meta, progress):
-        seen.append(text)
+        prompts.append(text)
         si.INBOX.set_live(si.current_sid(), False)
-        await gate.wait()
+        await release.wait()
         return 'xong'
 
-    tg = FakeTelegram()
-    b = TelegramBot('TOKEN', '', answer)
-    await b._dispatch(tg, '9', 'câu 1', {})
-    await asyncio.sleep(0)
-    await b._dispatch(tg, '9', 'câu 2', {})
-    await b._dispatch(tg, '9', '/stop', {})
-    gate.set()
-    await until_idle(b, '9')
-    check('/stop: what was waiting does not run afterwards', seen == ['câu 1'])
+    api = FakeTelegramApi()
+    bot = TelegramBot('TOKEN', '', answer)
+    await send_burst(bot, api, '9', 'câu 1', 'câu 2', '/stop')
+    release.set()
+    await wait_until_idle(bot, '9')
+    check('/stop: what was waiting does not run afterwards', prompts == ['câu 1'])
 
 
-async def customer_unchanged():
-    gate = asyncio.Event()
-    seen, sids = [], []
+async def check_customer_bot_unchanged():
+    release = asyncio.Event()
+    prompts, inbox_ids = [], []
 
     async def answer(text, meta, progress):
-        seen.append(text)
-        sids.append(si.current_sid())
-        if len(seen) == 1:
-            await gate.wait()
+        prompts.append(text)
+        inbox_ids.append(si.current_sid())
+        if len(prompts) == 1:
+            await release.wait()
         return 'Dạ'
 
-    tg = FakeTelegram()
-    b = TelegramBot('TOKEN', '', answer, giau_trang_thai=True)
-    await b._dispatch(tg, '5', 'còn hàng không', {})
-    await asyncio.sleep(0)
-    await b._dispatch(tg, '5', 'size M', {})
-    check(
-        'customer bot: no acknowledgement, stays human',
-        not any(t[:1] in ('↪', '📥') for t in tg.texts()),
-    )
-    gate.set()
-    await until_idle(b, '5')
+    api = FakeTelegramApi()
+    bot = TelegramBot('TOKEN', '', answer, giau_trang_thai=True)
+    await send_burst(bot, api, '5', 'còn hàng không', 'size M')
+    check('customer bot: no acknowledgement, stays human', not api.acks())
+    release.set()
+    await wait_until_idle(bot, '5')
     check(
         'customer bot: no inbox, merged into the next turn as before',
-        sids[0] == '' and seen == ['còn hàng không', 'size M'],
+        inbox_ids[0] == '' and prompts == ['còn hàng không', 'size M'],
     )
 
 
-async def two_bots():
-    a = TelegramBot('A', '', None)
-    b = TelegramBot('B', '', None)
+async def check_two_bots_same_chat():
+    first_bot = TelegramBot('A', '', None)
+    second_bot = TelegramBot('B', '', None)
     check(
         'two bots with the same chat id use different inboxes',
-        a._steer_sid('1') != b._steer_sid('1'),
+        first_bot._steer_sid('1') != second_bot._steer_sid('1'),
     )
 
 
-async def claude_hook():
+async def check_claude_hook():
     import claude_sdk_engine as cse
 
-    eng = cse.ClaudeSDK.__new__(cse.ClaudeSDK)
-    eng.tag = 'telegram:42'
-    check('claude: a channel turn without an open inbox gets no hook', not eng._steer_on())
-    sid = 'kenh:test:42'
-    tok = si.INBOX.open(sid)
+    def bare_engine(tag):
+        engine = cse.ClaudeSDK.__new__(cse.ClaudeSDK)
+        engine.tag = tag
+        return engine
+
+    channel_engine = bare_engine('telegram:42')
+    check(
+        'claude: a channel turn without an open inbox gets no hook',
+        not channel_engine._steer_on(),
+    )
+    inbox_id = 'kenh:test:42'
+    token = si.INBOX.open(inbox_id)
     try:
-        on = eng._steer_on()
-        si.INBOX.put(sid, 'dùng số liệu tháng 9')
-        out = await eng._steer_hook({'hook_event_name': 'PostToolUse'}, 't1', None)
+        hook_enabled = channel_engine._steer_on()
+        si.INBOX.put(inbox_id, 'dùng số liệu tháng 9')
+        hook_out = await channel_engine._steer_hook({'hook_event_name': 'PostToolUse'}, 't1', None)
     finally:
-        si.INBOX.close(sid, token=tok)
-    check('claude: a channel turn with an open inbox gets the hook', on)
+        si.INBOX.close(inbox_id, token=token)
+    check('claude: a channel turn with an open inbox gets the hook', hook_enabled)
+    extra_context = hook_out.get('hookSpecificOutput', {}).get('additionalContext', '')
     check(
         'claude: the hook reads the channel inbox of this context',
-        'số liệu tháng 9' in out.get('hookSpecificOutput', {}).get('additionalContext', ''),
+        'số liệu tháng 9' in extra_context,
     )
-    bg = cse.ClaudeSDK.__new__(cse.ClaudeSDK)
-    bg.tag = 'loop:bao-cao'
-    tok = si.INBOX.open(sid)
+
+    background_engine = bare_engine('loop:bao-cao')
+    token = si.INBOX.open(inbox_id)
     try:
         check(
-            'claude: a background fork never steers, even inside a turn context', not bg._steer_on()
+            'claude: a background fork never steers, even inside a turn context',
+            not background_engine._steer_on(),
         )
     finally:
-        si.INBOX.close(sid, token=tok)
+        si.INBOX.close(inbox_id, token=token)
 
 
-async def main():
-    await live_turn()
-    await after_turn()
-    await stop_drops()
-    await customer_unchanged()
-    await two_bots()
-    await claude_hook()
+async def run_all():
+    for scenario in (
+        check_live_turn,
+        check_after_turn,
+        check_stop_discards_waiting,
+        check_customer_bot_unchanged,
+        check_two_bots_same_chat,
+        check_claude_hook,
+    ):
+        await scenario()
 
 
-asyncio.run(main())
+asyncio.run(run_all())
 
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-eng_start = src.index('async def _tg_answer_engine(')
-eng_src = src[eng_start : src.index('\nasync def ', eng_start + 10)]
+# Wiring in main.py and bot_gateway.py.
+main_py = (SERVER / 'main.py').read_text(encoding='utf-8')
+engine_start = main_py.index('async def _tg_answer_engine(')
+engine_body = main_py[engine_start : main_py.index('\nasync def ', engine_start + 10)]
 check(
     'main: a channel turn hands read messages to its stored session',
-    'steer_inbox.INBOX.set_sink(steer_inbox.current_sid()' in src,
+    'steer_inbox.INBOX.set_sink(steer_inbox.current_sid()' in main_py,
+)
+one_shot_condition = (
+    'if prov in ("grok-cli", "antigravity-cli") or '
+    '(prov == "openai-oauth" and not codex_steer.enabled()):'
 )
 check(
     'main: one-shot engines and the fast path say after on channels (Codex only with its switch off)',
-    eng_src.count('steer_inbox.INBOX.set_live(steer_inbox.current_sid(), False)') == 2
-    and 'if prov in ("grok-cli", "antigravity-cli") or (prov == "openai-oauth" and not codex_steer.enabled()):'
-    in eng_src,
+    engine_body.count('steer_inbox.INBOX.set_live(steer_inbox.current_sid(), False)') == 2
+    and one_shot_condition in engine_body,
 )
-gw = (SERVER / 'bot_gateway.py').read_text(encoding='utf-8')
-check('gateway: no long dashes', not any(c in gw for c in '–—'))
+gateway_py = (SERVER / 'bot_gateway.py').read_text(encoding='utf-8')
+check('gateway: no long dashes', not any(dash in gateway_py for dash in '\u2013\u2014'))
 
 print()
-print('FAIL' if fails else 'PASS', f'({len(fails)} failed)')
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failed_names else 'PASS', f'({len(failed_names)} failed)')
+raise SystemExit(1 if failed_names else 0)

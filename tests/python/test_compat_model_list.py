@@ -1,18 +1,21 @@
-"""The model list of the two gateway cards (OpenAI Compatible, Claude Compatible) always has something to pick.
+"""The two gateway cards (OpenAI Compatible, Claude Compatible) always offer something to pick.
 
     python tests/run.py compat_model_list     (a fake gateway on 127.0.0.1, no outside network)
 
-A user's picker showed "Could not load the model list" under OpenAI Compatible (13/11/2026) with no reason and no
-way out. Running both cards against fake gateways found these, each pinned below:
+On 13/11/2026 a user's picker showed "Could not load the model list" under OpenAI Compatible, with
+no reason and no way forward. Running both cards against fake gateways turned up the following,
+each pinned below:
 
-1. A gateway that answers its list in another envelope (a bare list, {"models": [...]}, rows named by "name")
-   connected fine but read as "no list" afterwards.
-2. A Base URL typed without /v1 never found the list that sits at {base}/v1/models, and a machine that saved such an
-   address before Naota checked addresses had an empty picker for good.
-3. A model name the owner typed vanished from the picker as soon as the gateway listed other models.
-4. The reason shown was a raw exception, or a sentence with the placeholder "{base}" left in it.
-5. Remembering a list wrote back settings read BEFORE the gateway was asked, undoing a key saved meanwhile.
-6. A gateway whose website answers every path with a page (HTTP 200) passed the connect check with a wrong address.
+1. A gateway answering its list in a different envelope (a bare list, {"models": [...]}, rows
+   identified by "name") connected fine but then read as "no list".
+2. A Base URL typed without /v1 never found the list at {base}/v1/models, and a machine that saved
+   such an address before Naota validated addresses kept an empty picker forever.
+3. A model name typed by the owner disappeared from the picker once the gateway listed others.
+4. The reason shown was a raw exception, or a sentence still holding the "{base}" placeholder.
+5. Remembering a list wrote back settings read BEFORE the gateway was asked, undoing a key saved
+   in the meantime.
+6. A gateway whose website answers every path with a page (HTTP 200) passed the connect check
+   with a wrong address.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -34,79 +37,77 @@ fails = []
 OA, AC = adv_keys.OPENAI, adv_keys.ANTHROPIC
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra != '' and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, extra=''):
+    detail = f'  [{extra}]' if extra != '' and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        fails.append(label)
 
 
-# ---- a fake gateway: each port behaves one way ----
-MODE = {}  # port -> behaviour
-SEEN = {}  # port -> paths asked
+# A fake gateway. Each port has one behaviour; every path it is asked for is recorded.
+BEHAVIOUR = {}
+REQUESTED = {}
+WEB_PAGE = b'<!doctype html><html>dashboard</html>'
+MODEL_LISTS = {
+    'openai': {'object': 'list', 'data': [{'id': 'zeta'}, {'id': 'alpha'}]},
+    'bare': [{'id': 'm-a'}, {'id': 'm-b'}],
+    'named': {'models': [{'name': 'models/g-1'}, {'name': 'g-2'}, 'g-3']},
+    'site': {'data': [{'id': 'site-1'}]},
+}
+# Modes where the seller's website answers every other path with an HTML page.
+WEBSITE_MODES = ('site', 'site_only')
 
 
-class Gateway(BaseHTTPRequestHandler):
+class FakeGateway(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _send(self, code, body, ctype='application/json'):
+    def reply(self, status, body, content_type='application/json'):
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-        self.send_response(code)
-        self.send_header('content-type', ctype)
+        self.send_response(status)
+        self.send_header('content-type', content_type)
         self.send_header('content-length', str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
-    def do_GET(self):
+    def behaviour(self, logged_path):
         port = self.server.server_port
-        mode = MODE[port]
-        SEEN.setdefault(port, []).append(self.path)
+        REQUESTED.setdefault(port, []).append(logged_path)
+        return BEHAVIOUR[port]
+
+    def do_GET(self):
+        mode = self.behaviour(self.path)
         if self.path == '/v1/models':
             if mode == 'refuses_key':
-                return self._send(401, {'error': 'bad key'})
-            if mode == 'openai':
-                return self._send(
-                    200, {'object': 'list', 'data': [{'id': 'zeta'}, {'id': 'alpha'}]}
-                )
-            if mode == 'bare':
-                return self._send(200, [{'id': 'm-a'}, {'id': 'm-b'}])
-            if mode == 'named':
-                return self._send(200, {'models': [{'name': 'models/g-1'}, {'name': 'g-2'}, 'g-3']})
-            if mode == 'site':
-                return self._send(200, {'data': [{'id': 'site-1'}]})
-        if mode in (
-            'site',
-            'site_only',
-        ):  # the seller's website answers every other path with a page
-            return self._send(200, b'<!doctype html><html>dashboard</html>', 'text/html')
-        return self._send(404, {'error': 'not found'})
+                return self.reply(401, {'error': 'bad key'})
+            if mode in MODEL_LISTS:
+                return self.reply(200, MODEL_LISTS[mode])
+        if mode in WEBSITE_MODES:
+            return self.reply(200, WEB_PAGE, 'text/html')
+        return self.reply(404, {'error': 'not found'})
 
     def do_POST(self):
-        port = self.server.server_port
-        mode = MODE[port]
         self.rfile.read(int(self.headers.get('content-length') or 0))
-        SEEN.setdefault(port, []).append('POST ' + self.path)
-        if mode in ('site', 'site_only') and not self.path.startswith('/v1/'):
-            return self._send(200, b'<!doctype html><html>dashboard</html>', 'text/html')
+        mode = self.behaviour('POST ' + self.path)
+        if mode in WEBSITE_MODES and not self.path.startswith('/v1/'):
+            return self.reply(200, WEB_PAGE, 'text/html')
         if self.path.endswith(('/chat/completions', '/messages')):
-            return self._send(200, {'choices': [{'message': {'content': 'x'}}], 'content': []})
-        return self._send(404, {'error': 'not found'})
+            return self.reply(200, {'choices': [{'message': {'content': 'x'}}], 'content': []})
+        return self.reply(404, {'error': 'not found'})
 
 
-def gateway(mode):
-    srv = ThreadingHTTPServer(('127.0.0.1', 0), Gateway)
-    MODE[srv.server_port] = mode
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return f'http://127.0.0.1:{srv.server_port}'
+def start_gateway(mode):
+    server = ThreadingHTTPServer(('127.0.0.1', 0), FakeGateway)
+    BEHAVIOUR[server.server_port] = mode
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f'http://127.0.0.1:{server.server_port}'
 
 
 def port_of(base):
     return int(base.rsplit(':', 1)[1].split('/')[0])
 
 
-class Req:
+class JsonRequest:
     def __init__(self, body):
         self.body = body
 
@@ -114,13 +115,21 @@ class Req:
         return self.body
 
 
-def reset():
-    cfg = cfgmod.read_settings()
-    m = cfg['model']
-    for prov in adv_keys.PROVIDERS:
-        adv_keys.forget(m, prov)
-        m.get('catalog', {}).pop(prov, None)
-    cfgmod.write_settings(cfg)
+def connect_openai(**body):
+    return main.openai_compat_connect(JsonRequest(body))
+
+
+def connect_anthropic(**body):
+    return main.anthropic_compat_connect(JsonRequest(body))
+
+
+def forget_gateways():
+    settings = cfgmod.read_settings()
+    model_settings = settings['model']
+    for provider in adv_keys.PROVIDERS:
+        adv_keys.forget(model_settings, provider)
+        model_settings.get('catalog', {}).pop(provider, None)
+    cfgmod.write_settings(settings)
     main._PROV_MODELS_CACHE.clear()
 
 
@@ -128,12 +137,20 @@ def model():
     return cfgmod.read_settings()['model']
 
 
-async def listed(prov):
+def save_legacy_gateway(field_prefix, base, key):
+    """Write the old base/key fields directly, as machines did before addresses were checked."""
+    settings = cfgmod.read_settings()
+    settings['model'][field_prefix + '_base'] = base
+    settings['model'][field_prefix + '_key'] = key
+    cfgmod.write_settings(settings)
+
+
+async def listed(provider):
     main._PROV_MODELS_CACHE.clear()
-    return await main.provider_models_index(prov)
+    return await main.provider_models_index(provider)
 
 
-# ---- 1. every envelope a seller answers with is read ----
+# 1. Every envelope a seller might answer with is understood.
 check(
     'OpenAI envelope {data: [{id}]}',
     main._model_ids({'data': [{'id': 'a'}, {'id': 'b'}]}) == ['a', 'b'],
@@ -141,8 +158,7 @@ check(
 check('a bare list of rows', main._model_ids([{'id': 'a'}, {'id': 'b'}]) == ['a', 'b'])
 check(
     "{models: [...]} with rows named by `name`, Google's models/ prefix cut, plain strings",
-    main._model_ids({'models': [{'name': 'models/g-1'}, {'name': 'g-2'}, 'g-3']})
-    == ['g-1', 'g-2', 'g-3'],
+    main._model_ids(MODEL_LISTS['named']) == ['g-1', 'g-2', 'g-3'],
 )
 check(
     'no duplicates, empty rows dropped',
@@ -152,272 +168,295 @@ check(
     'a reply that is no list reads as no models',
     main._model_ids({'error': 'x'}) == [] and main._model_ids('<html>') == [],
 )
+
+
+def list_urls(base):
+    return [url for url, _ in main._openai_list_urls(base)]
+
+
 check(
     'a versioned base is asked once, an unversioned one also under /v1',
-    [u for u, _ in main._openai_list_urls('https://x.io/v1')] == ['https://x.io/v1/models']
-    and [u for u, _ in main._openai_list_urls('https://x.io/api/paas/v4')]
-    == ['https://x.io/api/paas/v4/models']
+    list_urls('https://x.io/v1') == ['https://x.io/v1/models']
+    and list_urls('https://x.io/api/paas/v4') == ['https://x.io/api/paas/v4/models']
     and main._openai_list_urls('https://x.io')
     == [('https://x.io/models', 'https://x.io'), ('https://x.io/v1/models', 'https://x.io/v1')],
 )
 
+ENVELOPE_CASES = (
+    ('openai', ['alpha', 'zeta'], ['zeta', 'alpha']),
+    ('bare', ['m-a', 'm-b'], ['m-a', 'm-b']),
+    ('named', ['g-1', 'g-2', 'g-3'], ['g-1', 'g-2', 'g-3']),
+)
 
-async def run():
-    # ---- 2. OpenAI Compatible: envelopes other than OpenAI's connect AND list afterwards ----
-    for mode, want in (
-        ('openai', ['alpha', 'zeta']),
-        ('bare', ['m-a', 'm-b']),
-        ('named', ['g-1', 'g-2', 'g-3']),
-    ):
-        reset()
-        b = gateway(mode)
-        r = await main.openai_compat_connect(Req({'base': b + '/v1', 'key': 'k', 'add': True}))
+
+async def check_openai_envelopes():
+    # 2. OpenAI Compatible: envelopes other than OpenAI's connect AND list afterwards.
+    for mode, expected, _ in ENVELOPE_CASES:
+        forget_gateways()
+        base = start_gateway(mode)
+        reply = await connect_openai(base=base + '/v1', key='k', add=True)
         check(
             f'OpenAI Compatible connects to a gateway answering the {mode!r} shape',
-            r.get('ok') and r.get('listed'),
-            r,
+            reply.get('ok') and reply.get('listed'),
+            reply,
         )
-        d = await listed(OA)
+        index = await listed(OA)
         check(
-            f'...and the picker lists its models ({mode})', d['models'] == want and d.get('live'), d
+            f'...and the picker lists its models ({mode})',
+            index['models'] == expected and index.get('live'),
+            index,
         )
 
-    # ---- 3. a Base URL typed without /v1: the list is found under /v1 and THAT address is saved ----
-    reset()
-    b = gateway('openai')
-    r = await main.openai_compat_connect(Req({'base': b, 'key': 'k', 'add': True}))
+
+async def check_base_without_version():
+    # 3. A Base URL typed without /v1: the list is found under /v1 and THAT address is saved.
+    forget_gateways()
+    base = start_gateway('openai')
+    reply = await connect_openai(base=base, key='k', add=True)
     check(
         'a Base URL without /v1 connects without asking for a model name',
-        r.get('ok') and r.get('listed'),
-        r,
+        reply.get('ok') and reply.get('listed'),
+        reply,
     )
     check(
         'the saved address is the one chat needs ({base}/v1)',
-        model()['openai_compat_base'] == b + '/v1',
+        model()['openai_compat_base'] == base + '/v1',
         model()['openai_compat_base'],
     )
-    d = await listed(OA)
-    check('the picker lists the models found under /v1', d['models'] == ['alpha', 'zeta'], d)
-
-    # a refused key is never sent to a second path
-    reset()
-    b = gateway('refuses_key')
-    MODE[port_of(b)] = 'refuses_key'
-    r = await main.openai_compat_connect(Req({'base': b + '/v1', 'key': 'bad', 'add': True}))
+    index = await listed(OA)
     check(
-        'a refused key says so and saves nothing',
-        not r.get('ok') and '401' in r.get('error', '') and not adv_keys.gateways(model(), OA),
-        r,
+        'the picker lists the models found under /v1', index['models'] == ['alpha', 'zeta'], index
     )
 
-    # ---- 4. a machine that saved an address before Naota checked it (three old fields, nothing else) ----
-    reset()
-    b = gateway('openai')
-    cfg = cfgmod.read_settings()
-    cfg['model']['openai_compat_base'] = b  # saved blind, version left off
-    cfg['model']['openai_compat_key'] = 'k'
-    cfgmod.write_settings(cfg)
-    d = await listed(OA)
+    # A refused key is never tried on a second path.
+    forget_gateways()
+    base = start_gateway('refuses_key')
+    reply = await connect_openai(base=base + '/v1', key='bad', add=True)
+    check(
+        'a refused key says so and saves nothing',
+        not reply.get('ok')
+        and '401' in reply.get('error', '')
+        and not adv_keys.gateways(model(), OA),
+        reply,
+    )
+
+    # 4. A machine that saved an address before Naota checked it (three old fields, nothing else).
+    forget_gateways()
+    base = start_gateway('openai')
+    save_legacy_gateway('openai_compat', base, 'k')  # saved blindly, version left off
+    index = await listed(OA)
     check(
         'an old machine with the version left off gets its list',
-        d['models'] == ['alpha', 'zeta'],
-        d,
+        index['models'] == ['alpha', 'zeta'],
+        index,
     )
     check(
         '...and its address is repaired so the picked model can chat',
-        model()['openai_compat_base'] == b + '/v1',
+        model()['openai_compat_base'] == base + '/v1',
         model()['openai_compat_base'],
     )
 
-    # ---- 5. nothing to list: the reason is a sentence that names the host and says what to do ----
-    for prov, v1 in ((OA, '/v1'), (AC, '')):
-        reset()
-        b = gateway('silent')
-        cfg = cfgmod.read_settings()
-        lg = adv_keys._SPEC[prov]['legacy']
-        cfg['model'][lg + '_base'] = b + v1
-        cfg['model'][lg + '_key'] = 'k'
-        cfgmod.write_settings(cfg)
-        d = await listed(prov)
-        err = d.get('error') or ''
-        check(f'{prov}: an empty list comes with a reason', d['models'] == [] and bool(err), d)
+
+async def check_reasons():
+    # 5. Nothing to list: the reason is a sentence naming the host and what to do.
+    for provider, version_suffix in ((OA, '/v1'), (AC, '')):
+        forget_gateways()
+        base = start_gateway('silent')
+        save_legacy_gateway(adv_keys._SPEC[provider]['legacy'], base + version_suffix, 'k')
+        index = await listed(provider)
+        reason = index.get('error') or ''
         check(
-            f'{prov}: the reason names the gateway and the card, with the cause',
-            adv_keys.host(b) in err
-            and main._card_label(main._provider_def(prov)) in err
-            and 'HTTP 404' in err,
-            err,
+            f'{provider}: an empty list comes with a reason',
+            index['models'] == [] and bool(reason),
+            index,
         )
         check(
-            f'{prov}: no raw exception and no placeholder left in it',
-            '{' not in err and 'Error' not in err and 'Traceback' not in err,
-            err,
+            f'{provider}: the reason names the gateway and the card, with the cause',
+            adv_keys.host(base) in reason
+            and main._card_label(main._provider_def(provider)) in reason
+            and 'HTTP 404' in reason,
+            reason,
+        )
+        check(
+            f'{provider}: no raw exception and no placeholder left in it',
+            '{' not in reason and 'Error' not in reason and 'Traceback' not in reason,
+            reason,
         )
 
-    reset()
-    b = gateway('refuses_key')
-    cfg = cfgmod.read_settings()
-    cfg['model']['openai_compat_base'] = b + '/v1'
-    cfg['model']['openai_compat_key'] = 'bad'
-    cfgmod.write_settings(cfg)
-    d = await listed(OA)
+    forget_gateways()
+    base = start_gateway('refuses_key')
+    save_legacy_gateway('openai_compat', base + '/v1', 'bad')
+    index = await listed(OA)
     check(
         'a refused key is named as the cause',
-        '401' in (d.get('error') or '') and 'key' in d['error'].lower(),
-        d,
+        '401' in (index.get('error') or '') and 'key' in index['error'].lower(),
+        index,
     )
     check(
         '...and the key went to one path only',
-        SEEN.get(port_of(b)) == ['/v1/models'],
-        SEEN.get(port_of(b)),
+        REQUESTED.get(port_of(base)) == ['/v1/models'],
+        REQUESTED.get(port_of(base)),
     )
 
-    # ---- 6. a typed model name stays in the picker next to the gateway's own list ----
-    reset()
-    b = gateway('openai')
-    r = await main.openai_compat_connect(
-        Req({'base': b + '/v1', 'key': 'k', 'add': True, 'models': 'my-private-model'})
-    )
-    d = await listed(OA)
+
+async def check_typed_models():
+    # 6. A typed model name stays in the picker next to the gateway's own list.
+    forget_gateways()
+    base = start_gateway('openai')
+    reply = await connect_openai(base=base + '/v1', key='k', add=True, models='my-private-model')
+    index = await listed(OA)
+    saved_models = ['my-private-model', 'alpha', 'zeta']
     check(
         "OpenAI Compatible keeps a typed model first, then the gateway's list",
-        r.get('ok') and d['models'] == ['my-private-model', 'alpha', 'zeta'],
-        d,
+        reply.get('ok') and index['models'] == saved_models,
+        index,
     )
-    MODE[port_of(b)] = 'silent'  # the gateway stops listing: what was saved is still there to pick
-    d = await listed(OA)
+    BEHAVIOUR[port_of(base)] = 'silent'  # the gateway stops listing: the saved models remain
+    index = await listed(OA)
     check(
         'a gateway that stops listing still shows the saved models',
-        d['models'] == ['my-private-model', 'alpha', 'zeta'],
-        d,
+        index['models'] == saved_models,
+        index,
     )
 
-    # a seller that lists nothing: the typed name is the list
-    reset()
-    b = gateway('silent')
-    r = await main.openai_compat_connect(Req({'base': b + '/v1', 'key': 'k', 'add': True}))
+    # A seller that lists nothing: the typed name is the whole list.
+    forget_gateways()
+    base = start_gateway('silent')
+    reply = await connect_openai(base=base + '/v1', key='k', add=True)
     check(
-        'a seller with no list asks for a model name', not r.get('ok') and r.get('need_models'), r
+        'a seller with no list asks for a model name',
+        not reply.get('ok') and reply.get('need_models'),
+        reply,
     )
-    r = await main.openai_compat_connect(
-        Req({'base': b + '/v1', 'key': 'k', 'add': True, 'models': 'only-one'})
-    )
-    d = await listed(OA)
+    reply = await connect_openai(base=base + '/v1', key='k', add=True, models='only-one')
+    index = await listed(OA)
     check(
         '...and the typed name is what the picker shows',
-        r.get('ok') and d['models'] == ['only-one'],
-        d,
+        reply.get('ok') and index['models'] == ['only-one'],
+        index,
     )
 
-    # ---- 7. Claude Compatible: same envelopes, typed names kept ----
-    for mode, want in (
-        ('openai', ['zeta', 'alpha']),
-        ('bare', ['m-a', 'm-b']),
-        ('named', ['g-1', 'g-2', 'g-3']),
-    ):
-        reset()
-        b = gateway(mode)
-        r = await main.anthropic_compat_connect(Req({'base': b, 'key': 'k', 'add': True}))
+
+async def check_claude_compatible():
+    # 7. Claude Compatible: the same envelopes, typed names kept.
+    for mode, _, expected in ENVELOPE_CASES:
+        forget_gateways()
+        base = start_gateway(mode)
+        reply = await connect_anthropic(base=base, key='k', add=True)
         check(
             f'Claude Compatible connects to a gateway answering the {mode!r} shape',
-            r.get('ok') and r.get('listed'),
-            r,
+            reply.get('ok') and reply.get('listed'),
+            reply,
         )
-        d = await listed(AC)
-        check(f'...and the picker lists its models ({mode})', d['models'] == want, d)
-    reset()
-    b = gateway('silent')
-    r = await main.anthropic_compat_connect(
-        Req({'base': b, 'key': 'k', 'add': True, 'models': 'claude-x'})
-    )
-    d = await listed(AC)
+        index = await listed(AC)
+        check(f'...and the picker lists its models ({mode})', index['models'] == expected, index)
+    forget_gateways()
+    base = start_gateway('silent')
+    reply = await connect_anthropic(base=base, key='k', add=True, models='claude-x')
+    index = await listed(AC)
     check(
         'Claude Compatible with no list shows the typed model',
-        r.get('ok') and d['models'] == ['claude-x'],
-        d,
+        reply.get('ok') and index['models'] == ['claude-x'],
+        index,
     )
 
-    # ---- 8. a website that answers every path with a page is not an API ----
-    reset()
-    b = gateway('site_only')
-    r = await main.openai_compat_connect(
-        Req({'base': b, 'key': 'k', 'add': True, 'models': 'typed'})
-    )
+
+async def check_websites_are_not_apis():
+    # 8. A website answering every path with a page is not an API.
+    forget_gateways()
+    base = start_gateway('site_only')
+    reply = await connect_openai(base=base, key='k', add=True, models='typed')
     check(
         'OpenAI Compatible refuses an address where only a web page answers',
-        not r.get('ok') and not adv_keys.gateways(model(), OA) and '/v1' in r.get('error', ''),
-        r,
+        not reply.get('ok')
+        and not adv_keys.gateways(model(), OA)
+        and '/v1' in reply.get('error', ''),
+        reply,
     )
-    r = await main.anthropic_compat_connect(
-        Req({'base': b + '/panel', 'key': 'k', 'add': True, 'models': 'typed'})
-    )
+    reply = await connect_anthropic(base=base + '/panel', key='k', add=True, models='typed')
     check(
         'Claude Compatible refuses it too',
-        not r.get('ok') and not adv_keys.gateways(model(), AC),
-        r,
+        not reply.get('ok') and not adv_keys.gateways(model(), AC),
+        reply,
     )
-    reset()
-    b = gateway('site')  # the API is under /v1, the website everywhere else
-    r = await main.openai_compat_connect(Req({'base': b, 'key': 'k', 'add': True}))
+    forget_gateways()
+    base = start_gateway('site')  # the API lives under /v1, the website everywhere else
+    reply = await connect_openai(base=base, key='k', add=True)
     check(
         'a site with its API under /v1 connects there',
-        r.get('ok') and model()['openai_compat_base'] == b + '/v1',
-        r,
+        reply.get('ok') and model()['openai_compat_base'] == base + '/v1',
+        reply,
     )
 
-    # ---- 9. remembering a list never undoes what was saved while the gateway was being asked ----
-    reset()
-    b = gateway('openai')
-    await main.openai_compat_connect(Req({'base': b + '/v1', 'key': 'k', 'add': True}))
-    stale = cfgmod.read_settings()  # read before "the network call"
-    fresh = cfgmod.read_settings()
-    fresh['model']['groq_api_key'] = (
-        'saved-meanwhile'  # the owner saves a key on another card meanwhile
+
+async def check_remembering_is_safe():
+    # 9. Remembering a list never undoes what was saved while the gateway was being asked.
+    forget_gateways()
+    base = start_gateway('openai')
+    await connect_openai(base=base + '/v1', key='k', add=True)
+    read_before_call = cfgmod.read_settings()  # read before "the network call"
+    meanwhile = cfgmod.read_settings()
+    meanwhile['model']['groq_api_key'] = 'saved-meanwhile'  # the owner saves another card's key
+    cfgmod.write_settings(meanwhile)
+    main._remember_catalog(read_before_call, main._provider_def(OA), ['new-1', 'new-2'])
+    current = model()
+    check(
+        'the list is remembered',
+        current['catalog'][OA] == ['new-1', 'new-2'],
+        current['catalog'].get(OA),
     )
-    cfgmod.write_settings(fresh)
-    main._remember_catalog(stale, main._provider_def(OA), ['new-1', 'new-2'])
-    m = model()
-    check('the list is remembered', m['catalog'][OA] == ['new-1', 'new-2'], m['catalog'].get(OA))
     check(
         'what was saved meanwhile is still there',
-        m.get('groq_api_key') == 'saved-meanwhile',
-        m.get('groq_api_key'),
+        current.get('groq_api_key') == 'saved-meanwhile',
+        current.get('groq_api_key'),
     )
 
-    # the card moved to another gateway while the first was being asked: its list is not kept under the new one
-    reset()
-    b1, b2 = gateway('openai'), gateway('bare')
-    await main.openai_compat_connect(Req({'base': b1 + '/v1', 'key': 'k1', 'add': True}))
-    real = main._fetch_provider_models
+    # The card moved to another gateway while the first was being asked: the first one's list is
+    # not stored under the new gateway.
+    forget_gateways()
+    first_base, second_base = start_gateway('openai'), start_gateway('bare')
+    await connect_openai(base=first_base + '/v1', key='k1', add=True)
+    real_fetch = main._fetch_provider_models
 
-    async def slow(provider, m):
-        ids = await real(provider, m)
-        cfg = cfgmod.read_settings()  # meanwhile the owner removes gateway 1 and connects gateway 2
-        adv_keys.forget(cfg['model'], OA)
-        adv_keys.add(cfg['model'], OA, 'two', b2 + '/v1', 'k2', ['m-a', 'm-b'])
-        cfgmod.write_settings(cfg)
+    async def fetch_then_switch_gateway(provider, model_settings):
+        ids = await real_fetch(provider, model_settings)
+        # Meanwhile the owner removes gateway 1 and connects gateway 2.
+        settings = cfgmod.read_settings()
+        adv_keys.forget(settings['model'], OA)
+        adv_keys.add(settings['model'], OA, 'two', second_base + '/v1', 'k2', ['m-a', 'm-b'])
+        cfgmod.write_settings(settings)
         return ids
 
-    main._fetch_provider_models = slow
+    main._fetch_provider_models = fetch_then_switch_gateway
     try:
         main._PROV_MODELS_CACHE.clear()
         await main.provider_models_index(OA)
     finally:
-        main._fetch_provider_models = real
+        main._fetch_provider_models = real_fetch
     check(
         'a list fetched for the gateway before is not kept for the new one',
         OA not in main._PROV_MODELS_CACHE and model()['catalog'].get(OA) == ['m-a', 'm-b'],
         model()['catalog'].get(OA),
     )
-    d = await main.provider_models_index(OA)
-    check('the next ask lists the new gateway', d['models'] == ['m-a', 'm-b'], d)
+    index = await main.provider_models_index(OA)
+    check('the next ask lists the new gateway', index['models'] == ['m-a', 'm-b'], index)
 
 
-asyncio.run(run())
+async def run_gateway_scenarios():
+    await check_openai_envelopes()
+    await check_base_without_version()
+    await check_reasons()
+    await check_typed_models()
+    await check_claude_compatible()
+    await check_websites_are_not_apis()
+    await check_remembering_is_safe()
+
+
+asyncio.run(run_gateway_scenarios())
 
 if fails:
     print(f'\n{len(fails)} FAILED:')
-    for f in fails:
-        print('  - ' + f)
+    for label in fails:
+        print('  - ' + label)
     raise SystemExit(1)
 print('\nAll green.')

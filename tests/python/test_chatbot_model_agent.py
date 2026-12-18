@@ -1,16 +1,22 @@
-"""Chatbot chạy ĐÚNG model mà Agent của nó đã chọn.
+"""A chatbot runs on EXACTLY the model its Agent has picked.
 
-    python tests/run.py chatbot_model_agent      (KHÔNG mạng)
+    python tests/run.py chatbot_model_agent      (offline)
 
-Yêu cầu: khi chọn model ở chatbot thì bot mặc định dùng model đó để chat ra bên ngoài. Trước đây thì không: bot chuyên trách mượn PROMPT của Agent (build_bot_prompt)
-nhưng model thì luôn lấy model CHÍNH, nên chọn model cho trợ lý xong bật bot lên là nó chạy một
-model khác hẳn, không có dấu hiệu nào cho thấy điều đó.
+The request: when a model is picked for a chatbot, the bot should use it by
+default when talking to the outside world. It did not: a dedicated bot borrowed
+the Agent's PROMPT (build_bot_prompt) but always took the MAIN model, so after
+choosing a model for the assistant and switching the bot on, it quietly ran an
+entirely different model with nothing to show for it.
 
-Dáng đã chốt, cùng luật rơi-về với ghim phiên web và ghim kênh Telegram:
-  - Agent có chọn model  -> bot chạy đúng model đó.
-  - Agent để "Mặc định"  -> bot theo model chính (không đổi gì cho người đang dùng).
-  - Agent cũ chỉ lưu tên model (chưa có model_provider) -> suy nhà từ chính tên model.
-  - Nhà đã gỡ / key đã xoá -> lui về model chính, KHÔNG để bot chết câm trước mặt khách.
+The agreed behaviour, with the same fallback rules as pinning a web session or a
+Telegram channel:
+  - the Agent has a model -> the bot runs that model;
+  - the Agent is on "Mặc định" -> the bot follows the main model (no change for
+    existing users);
+  - an older Agent that stored only the model name (no model_provider) -> the
+    provider is inferred from the name;
+  - the provider was removed or its key deleted -> fall back to the main model
+    rather than leave the bot silent in front of a customer.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,8 +25,8 @@ import sys
 import tempfile
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-botmodel-'))
-# Brain RIÊNG cho test: mặc định BRAINS_DIR trỏ vào `brains/` thật của repo, nên không đặt
-# là test rải file agent vào brain người dùng đang xài.
+# A brain just for this test: BRAINS_DIR defaults to the repo's real `brains/`,
+# and without this the test would scatter agent files into the user's brain.
 os.environ.setdefault('BRAINS_DIR', tempfile.mkdtemp(prefix='naota-botbrain-'))
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -30,128 +36,130 @@ except Exception:
 import config as cfgmod  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+_failed_names = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail='') -> None:
+    note = ('  [' + str(detail) + ']') if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
-def _mcfg(main_prov='anthropic-cli', main_model='sonnet', **keys):
-    s = cfgmod.read_settings()
-    s['model']['main'] = {'provider': main_prov, 'model': main_model}
-    for k, v in keys.items():
-        s['model'][k] = v
-    cfgmod.write_settings(s)
+def save_model_settings(main_provider='anthropic-cli', main_model='sonnet', **extra):
+    """Store the main model (plus any extra model keys) and return the model settings."""
+    settings = cfgmod.read_settings()
+    settings['model']['main'] = {'provider': main_provider, 'model': main_model}
+    settings['model'].update(extra)
+    cfgmod.write_settings(settings)
     return cfgmod.read_settings()['model']
 
 
-# Brain thật trong STATE_DIR để _agents_dir trỏ vào một thư mục có ghi được.
 BRAIN = 'brain'
-AG = main._agents_dir(BRAIN)
-AG.mkdir(parents=True, exist_ok=True)
+AGENTS_DIR = main._agents_dir(BRAIN)
+AGENTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def _viet_agent(slug, model=None, provider=None):
-    fm = ['---', 'name: ' + slug, 'role: bán hàng']
+def write_agent(slug, model=None, provider=None) -> None:
+    lines = ['---', 'name: ' + slug, 'role: bán hàng']
     if model is not None:
-        fm.append('model: ' + model)
+        lines.append('model: ' + model)
     if provider is not None:
-        fm.append('model_provider: ' + provider)
-    fm += ['---', '', 'Thân prompt.']
-    (AG / f'{slug}.md').write_text('\n'.join(fm), encoding='utf-8')
+        lines.append('model_provider: ' + provider)
+    lines += ['---', '', 'Thân prompt.']
+    (AGENTS_DIR / f'{slug}.md').write_text('\n'.join(lines), encoding='utf-8')
 
 
-def _bot(slug, brain=BRAIN):
-    return {'id': 'b1', 'slug': 'shop', 'brain': brain, 'agent': {'brain': brain, 'slug': slug}}
+def bot_using(agent_slug, brain=BRAIN):
+    return {
+        'id': 'b1',
+        'slug': 'shop',
+        'brain': brain,
+        'agent': {'brain': brain, 'slug': agent_slug},
+    }
 
 
-# ---- 1. Agent chọn model -> bot chạy đúng model đó -------------------------------
-_viet_agent('ag-codex', model='gpt-5.6-codex', provider='openai-oauth')
-m = _mcfg('anthropic-cli', 'sonnet')
-prov, kind, _key, model = main._chat_provider_bot(m, _bot('ag-codex'))
+def bot_route(model_settings, bot):
+    """(provider, key, model) the bot's turn will run on."""
+    provider, _kind, key, model = main._chat_provider_bot(model_settings, bot)
+    return provider, key, model
+
+
+# Case 1: the Agent picked a model, so the bot uses it.
+write_agent('ag-codex', model='gpt-5.6-codex', provider='openai-oauth')
+model_settings = save_model_settings('anthropic-cli', 'sonnet')
+provider, _key, model = bot_route(model_settings, bot_using('ag-codex'))
 check(
-    'agent chọn Codex -> bot chạy Codex, không phải model chính',
-    prov == 'openai-oauth' and model == 'gpt-5.6-codex',
-    (prov, model),
+    'agent picked Codex -> the bot runs Codex, not the main model',
+    provider == 'openai-oauth' and model == 'gpt-5.6-codex',
+    (provider, model),
 )
-check('model chính KHÔNG bị đụng tới', main._chat_provider(m)[0] == 'anthropic-cli')
+check('the main model is NOT touched', main._chat_provider(model_settings)[0] == 'anthropic-cli')
 
-# ---- 2. Agent để Mặc định -> theo model chính ------------------------------------
-_viet_agent('ag-mac-dinh')
-prov, _k, _key, model = main._chat_provider_bot(m, _bot('ag-mac-dinh'))
+# Case 2: the Agent is on the default, so the bot follows the main model.
+write_agent('ag-mac-dinh')
+provider, _key, model = bot_route(model_settings, bot_using('ag-mac-dinh'))
 check(
-    'agent để Mặc định -> bot theo model chính',
-    (prov, model) == main._chat_provider(m)[0::3],
-    (prov, model),
-)
-
-# ---- 3. Agent CŨ chỉ lưu tên model ----------------------------------------------
-_viet_agent('ag-cu', model='gpt-5.6-codex')
-prov, _k, _key, model = main._chat_provider_bot(m, _bot('ag-cu'))
-check(
-    'agent cũ (không có model_provider) vẫn suy ra đúng nhà',
-    prov == 'openai-oauth' and model == 'gpt-5.6-codex',
-    (prov, model),
-)
-
-# ---- 4. Nhà API chưa có key -> lui về model chính, không chết lượt ---------------
-_viet_agent('ag-or', model='meta-llama/llama-3-70b', provider='openrouter')
-m = _mcfg('anthropic-cli', 'sonnet', openrouter_key='')
-prov, _k, _key, model = main._chat_provider_bot(m, _bot('ag-or'))
-check(
-    'agent trỏ nhà API chưa cắm key -> lui về model chính',
-    prov == 'anthropic-cli' and model == 'sonnet',
-    (prov, model),
-)
-m = _mcfg('anthropic-cli', 'sonnet', openrouter_key='sk-test')
-prov, _k, key, model = main._chat_provider_bot(m, _bot('ag-or'))
-check(
-    'cắm key vào thì bot chạy đúng nhà đó',
-    prov == 'openrouter' and model == 'meta-llama/llama-3-70b' and key == 'sk-test',
-    (prov, model, key),
+    'agent on Mặc định -> the bot follows the main model',
+    (provider, model) == main._chat_provider(model_settings)[0::3],
+    (provider, model),
 )
 
-# ---- 5. Agent bị xoá / bot chưa trỏ agent nào -> model chính ---------------------
-prov, _k, _key, model = main._chat_provider_bot(m, _bot('khong-ton-tai'))
+# Case 3: an OLD Agent that stored only the model name.
+write_agent('ag-cu', model='gpt-5.6-codex')
+provider, _key, model = bot_route(model_settings, bot_using('ag-cu'))
 check(
-    'agent đã bị xoá -> bot vẫn trả lời bằng model chính',
-    prov == 'anthropic-cli' and model == 'sonnet',
-    (prov, model),
-)
-prov, _k, _key, model = main._chat_provider_bot(m, {'id': 'b2', 'brain': BRAIN})
-check(
-    'bot chưa trỏ agent nào -> model chính',
-    prov == 'anthropic-cli' and model == 'sonnet',
-    (prov, model),
+    'an old agent (no model_provider) still resolves the right provider',
+    provider == 'openai-oauth' and model == 'gpt-5.6-codex',
+    (provider, model),
 )
 
-# ---- 6. CANARY: lượt của bot phải đi qua _chat_provider_bot ----------------------
-SRC = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+# Case 4: an API provider without a key falls back instead of failing the turn.
+write_agent('ag-or', model='meta-llama/llama-3-70b', provider='openrouter')
+model_settings = save_model_settings('anthropic-cli', 'sonnet', openrouter_key='')
+provider, _key, model = bot_route(model_settings, bot_using('ag-or'))
 check(
-    'CANARY: _tg_answer dùng _chat_provider_bot cho bot chuyên trách',
-    '_chat_provider_bot(mcfg, bot) if bot' in SRC,
+    'agent points at an API provider with no key -> back to the main model',
+    provider == 'anthropic-cli' and model == 'sonnet',
+    (provider, model),
 )
+model_settings = save_model_settings('anthropic-cli', 'sonnet', openrouter_key='sk-test')
+provider, key, model = bot_route(model_settings, bot_using('ag-or'))
 check(
-    'CANARY: không còn nhánh cũ lấy thẳng model chính cho bot',
-    '(_chat_provider(mcfg) if bot' not in SRC,
+    'once the key is in, the bot runs on that provider',
+    provider == 'openrouter' and model == 'meta-llama/llama-3-70b' and key == 'sk-test',
+    (provider, model, key),
 )
 
-# ---- 7. Thẻ trang Chatbot phải biết bot đang chạy model nào -----------------------
-# Đổi hành vi mà không hiện ra thì chọn model cho trợ lý xong không cách nào biết bot đã theo
-# hay chưa - đúng loại "hỏng lặng lẽ" mà repo này canh.
+# Case 5: the Agent was deleted, or the bot has no Agent: main model.
+for label, bot in (
+    ('a deleted agent -> the bot still answers on the main model', bot_using('khong-ton-tai')),
+    ('a bot with no agent -> main model', {'id': 'b2', 'brain': BRAIN}),
+):
+    provider, _key, model = bot_route(model_settings, bot)
+    check(label, provider == 'anthropic-cli' and model == 'sonnet', (provider, model))
+
+# Case 6, CANARY: a bot's turn must go through _chat_provider_bot.
+main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
-    'CANARY: /chatbots trả thêm agent_model cho thẻ', 'b["agent_model"] = _model_cua_agent(' in SRC
+    'CANARY: _tg_answer uses _chat_provider_bot for a dedicated bot',
+    '_chat_provider_bot(mcfg, bot) if bot' in main_src,
+)
+check(
+    'CANARY: the old branch that took the main model for a bot is gone',
+    '(_chat_provider(mcfg) if bot' not in main_src,
+)
+
+# Case 7: the Chatbot page card must show which model the bot is on. A change in
+# behaviour that nobody can see would leave the owner unable to tell whether the
+# bot followed the Agent's model, the kind of silent failure this repo guards.
+check(
+    'CANARY: /chatbots also returns agent_model for the card',
+    'card["agent_model"] = _model_cua_agent(' in main_src,
 )
 
 print()
-if _fails:
-    print('THAT BAI ' + str(len(_fails)) + ': ' + ', '.join(_fails))
+if _failed_names:
+    print('THAT BAI ' + str(len(_failed_names)) + ': ' + ', '.join(_failed_names))
     sys.exit(1)
 print('OK - test_chatbot_model_agent: tat ca pass')

@@ -1,26 +1,35 @@
-"""Test sidecar telemetry skill (skill_usage). Chạy tay / CI:
+"""Skill telemetry sidecar (skill_usage). Run by hand or in CI:
 
     python tests/run.py skill_usage
 
-Không cần pytest, không chạm mạng. Tự cô lập sang thư mục tạm, KHÔNG để lại rác
-ngoài thư mục tạm.
-Phủ: bump tăng đúng, ghi atomic, file thiếu, file JSON hỏng, brain root không ghi được,
-gọi song song (không mất bump), is_stale (pinned / có use_count / chưa đủ già / đủ già).
+No pytest, no network. Everything lives in temp folders; nothing is left outside them.
+Covers: bump counts correctly, atomic writes, missing file, corrupt JSON, an unwritable brain
+root, concurrent calls (no lost bumps), and is_stale (pinned / used / too young / old enough).
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+import ast
+import asyncio
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-usagetest-'))
 
+import git_brain  # noqa: E402
+import mcp_hub  # noqa: E402
 import skill_usage  # noqa: E402
 
 _fails = []
+DAY = 86400
+SIDECAR_REL = 'Naota/skill-usage.json'
+GITIGNORE_COMMIT = 'chore: cập nhật .gitignore brain'
 
 
 def check(name, cond):
@@ -29,310 +38,289 @@ def check(name, cond):
         _fails.append(name)
 
 
-_ROOT = Path(tempfile.mkdtemp(prefix='naota-usagebrain-'))
+def check_no_raise(name, action):
+    """Run `action`; a raise becomes a FAIL that names the exception instead of crashing."""
+    try:
+        action()
+        check(name, True)
+    except Exception as error:
+        check(f'{name} (raised {error!r})', False)
 
-# ---- file thiếu ----
-check('brain chưa có sidecar → read_usage trả {}', skill_usage.read_usage(_ROOT) == {})
+
+def scratch(prefix):
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+def use_count(root, slug):
+    return skill_usage.read_usage(root).get(slug, {}).get('use_count')
+
+
+# ---- Missing file ----
+brain = scratch('naota-usagebrain-')
+check('brain chưa có sidecar → read_usage trả {}', skill_usage.read_usage(brain) == {})
 
 # ---- bump ----
-skill_usage.bump(_ROOT, 'viet-email')
-u = skill_usage.read_usage(_ROOT)
-check('bump lần 1 tạo bản ghi', 'viet-email' in u)
-check('bump lần 1 → use_count = 1', u.get('viet-email', {}).get('use_count') == 1)
-check('bump lần 1 đặt created_at', u.get('viet-email', {}).get('created_at'))
-check('bump lần 1 đặt first_used_at', u.get('viet-email', {}).get('first_used_at'))
+skill_usage.bump(brain, 'viet-email')
+first = skill_usage.read_usage(brain)
+email_record = first.get('viet-email', {})
+check('bump lần 1 tạo bản ghi', 'viet-email' in first)
+check('bump lần 1 → use_count = 1', email_record.get('use_count') == 1)
+check('bump lần 1 đặt created_at', email_record.get('created_at'))
+check('bump lần 1 đặt first_used_at', email_record.get('first_used_at'))
 
-skill_usage.bump(_ROOT, 'viet-email')
-u = skill_usage.read_usage(_ROOT)
-check('bump lần 2 → use_count = 2', u.get('viet-email', {}).get('use_count') == 2)
+skill_usage.bump(brain, 'viet-email')
+check('bump lần 2 → use_count = 2', use_count(brain, 'viet-email') == 2)
 
-skill_usage.bump(_ROOT, 'skill-khac')
-u = skill_usage.read_usage(_ROOT)
-check('bump slug khác không đè slug cũ', u.get('viet-email', {}).get('use_count') == 2)
-check('bump slug khác tạo bản ghi riêng', u.get('skill-khac', {}).get('use_count') == 1)
+skill_usage.bump(brain, 'skill-khac')
+check('bump slug khác không đè slug cũ', use_count(brain, 'viet-email') == 2)
+check('bump slug khác tạo bản ghi riêng', use_count(brain, 'skill-khac') == 1)
 
-# ---- đúng vị trí ----
+# ---- Location ----
 check(
     'sidecar nằm ở Naota/skill-usage.json',
-    skill_usage.usage_path(_ROOT) == _ROOT / 'Naota' / 'skill-usage.json',
+    skill_usage.usage_path(brain) == brain / 'Naota' / 'skill-usage.json',
 )
-check('sidecar thật sự tồn tại trên đĩa', skill_usage.usage_path(_ROOT).is_file())
+check('sidecar thật sự tồn tại trên đĩa', skill_usage.usage_path(brain).is_file())
 
-# ---- file hỏng: KHÔNG được làm gãy ----
-skill_usage.usage_path(_ROOT).write_text('{ day khong phai json', encoding='utf-8')
-check('sidecar hỏng → read_usage trả {} chứ không raise', skill_usage.read_usage(_ROOT) == {})
-try:
-    skill_usage.bump(_ROOT, 'viet-email')
-    check('sidecar hỏng → bump không raise', True)
-except Exception as e:
-    check(f'sidecar hỏng → bump không raise (raised {e!r})', False)
+# ---- A corrupt file must NOT break anything ----
+skill_usage.usage_path(brain).write_text('{ day khong phai json', encoding='utf-8')
+check('sidecar hỏng → read_usage trả {} chứ không raise', skill_usage.read_usage(brain) == {})
+check_no_raise('sidecar hỏng → bump không raise', lambda: skill_usage.bump(brain, 'viet-email'))
 
-# ---- brain root KHÔNG ghi được: vẫn không raise ----
-# Mẹo: lấy một FILE thường rồi truyền vào như thể nó là brain root. _write_atomic sẽ
-# mkdir("<file>/Naota") → OS ném NotADirectoryError/FileExistsError trên MỌI nền tảng.
-# KHÔNG dùng đường dẫn kiểu "/khong/ton/tai": trên Windows "/" resolve theo ổ đĩa hiện
-# tại nên mkdir THÀNH CÔNG, nhánh except không bao giờ chạy (test rởm) và còn ghi rác ra
-# đĩa thật. CI ở đây là win32 nên đây là lỗi thật, không phải khác biệt lý thuyết.
-_fd_bogus, _bogus_file = tempfile.mkstemp(prefix='naota-usagebogus-')
-os.close(_fd_bogus)
-_BOGUS_ROOT = Path(_bogus_file)
-try:
-    skill_usage.bump(_BOGUS_ROOT, 'x')
-    check('brain root không ghi được → bump nuốt lỗi, không raise', True)
-except Exception as e:
-    check(f'brain root không ghi được → bump nuốt lỗi, không raise (raised {e!r})', False)
-check('brain root không ghi được → read_usage trả {}', skill_usage.read_usage(_BOGUS_ROOT) == {})
+# ---- An unwritable brain root still does not raise ----
+# Trick: pass an ordinary FILE as the brain root. _write_atomic then does mkdir("<file>/Naota")
+# and the OS raises NotADirectoryError/FileExistsError on EVERY platform. Do NOT use a path like
+# "/khong/ton/tai": on Windows "/" resolves to the current drive, so mkdir SUCCEEDS, the except
+# branch never runs (a fake test) and junk lands on the real disk. CI here is win32, so this is a
+# real failure, not a theoretical one.
+handle, bogus_path = tempfile.mkstemp(prefix='naota-usagebogus-')
+os.close(handle)
+file_as_root = Path(bogus_path)
+check_no_raise(
+    'brain root không ghi được → bump nuốt lỗi, không raise',
+    lambda: skill_usage.bump(file_as_root, 'x'),
+)
+check('brain root không ghi được → read_usage trả {}', skill_usage.read_usage(file_as_root) == {})
 check(
     'brain root không ghi được → không có gì được tạo dưới file đó',
-    _BOGUS_ROOT.is_file() and not (_BOGUS_ROOT / 'Naota').exists(),
+    file_as_root.is_file() and not (file_as_root / 'Naota').exists(),
 )
-os.unlink(_bogus_file)
+os.unlink(bogus_path)
 
-# ---- gọi song song: _LOCK phải serialize read-modify-write, KHÔNG được mất bump nào ----
-# Khẳng định ĐÚNG BẰNG 80, không phải khoảng. bump chạy 1 process, _LOCK bọc trọn vòng
-# đọc-sửa-ghi nên kết quả duy nhất đúng là 80. Nếu để khoảng (0 < n <= 80) thì gỡ _LOCK ra
-# test vẫn xanh dù bump bị nuốt do race - tức là chỉ chứng minh "không sập", đúng thứ mà
-# test này KHÔNG có nhiệm vụ chứng minh.
-import threading  # noqa: E402
-
-_R2 = Path(tempfile.mkdtemp(prefix='naota-usagepar-'))
-
-
-def _hammer():
-    for _ in range(20):
-        skill_usage.bump(_R2, 'dua-xe')
+# ---- Concurrent calls: _LOCK must serialize read-modify-write, losing no bump ----
+# The assertion is EXACTLY 80, not a range. bump runs in one process and _LOCK wraps the whole
+# read-modify-write, so 80 is the only correct result. A range (0 < n <= 80) would stay green
+# with _LOCK removed even though bumps were lost to the race, proving only "it did not crash",
+# which this test is not here to prove.
+THREADS, BUMPS_EACH = 4, 20
+race_brain = scratch('naota-usagepar-')
 
 
-_ts = [threading.Thread(target=_hammer) for _ in range(4)]
-[t.start() for t in _ts]
-[t.join() for t in _ts]
-_n = skill_usage.read_usage(_R2).get('dua-xe', {}).get('use_count', 0)
-check(f'4 luồng x 20 bump → không mất bump nào, use_count={_n} (phải đúng 80)', _n == 80)
+def hammer():
+    for _ in range(BUMPS_EACH):
+        skill_usage.bump(race_brain, 'dua-xe')
+
+
+workers = [threading.Thread(target=hammer) for _ in range(THREADS)]
+for worker in workers:
+    worker.start()
+for worker in workers:
+    worker.join()
+raced = use_count(race_brain, 'dua-xe') or 0
+check(f'4 luồng x 20 bump → không mất bump nào, use_count={raced} (phải đúng 80)', raced == 80)
 
 # ---- is_stale ----
-_now = time.time()
-_old = _now - 40 * 86400
-_new = _now - 3 * 86400
+now = time.time()
+long_ago = now - 40 * DAY
+recently = now - 3 * DAY
 
-check(
-    'pinned → không bao giờ stale',
-    skill_usage.is_stale({'use_count': 0, 'created_at': _old, 'pinned': True}, None, _now) is False,
-)
-check(
-    'có use_count > 0 → không bao giờ stale',
-    skill_usage.is_stale({'use_count': 5, 'created_at': _old, 'pinned': False}, None, _now)
-    is False,
-)
-check(
-    'use=0 nhưng mới tạo → chưa stale',
-    skill_usage.is_stale({'use_count': 0, 'created_at': _new, 'pinned': False}, None, _now)
-    is False,
-)
-check(
-    'use=0 + đủ già → stale',
-    skill_usage.is_stale({'use_count': 0, 'created_at': _old, 'pinned': False}, None, _now) is True,
-)
-check(
-    'không có bản ghi + mtime cũ → stale (fallback mtime)',
-    skill_usage.is_stale({}, _old, _now) is True,
-)
-check('không có bản ghi + mtime mới → chưa stale', skill_usage.is_stale({}, _new, _now) is False)
-check(
-    'không có bản ghi + không có mtime → không stale (không đủ căn cứ)',
-    skill_usage.is_stale({}, None, _now) is False,
-)
 
-# ---- sidecar bị TAY SỬA HỎNG: is_stale/bump phải KHÔNG raise, không sập trang Studio ----
-# (review cuối trước release: main.py:2166 và skill_usage.py từng int(...) trần không có
-# type guard - {"slug": "hello"} hoặc {"slug": {"use_count": "abc"}} sẽ raise, 500 GET /skills,
-# và bump từng nuốt lỗi rồi để bản ghi hỏng nằm mãi mãi, không tự lành)
+def record(count, created, pinned=False):
+    return {'use_count': count, 'created_at': created, 'pinned': pinned}
 
-# ca A: bản ghi của SLUG là CHUỖI thay vì dict (vd '{"demo": "hello"}')
-check(
-    'is_stale: bản ghi là CHUỖI thay vì dict -> không raise, coi như chưa đủ căn cứ',
-    skill_usage.is_stale('hello', None, _now) is False,
-)
-check(
-    'is_stale: bản ghi là CHUỖI + có mtime cũ -> fallback tính theo mtime, không sập',
-    skill_usage.is_stale('hello', _old, _now) is True,
-)
 
-# ca B: bản ghi là dict nhưng use_count là CHUỖI KHÔNG PHẢI SỐ (vd '{"use_count": "abc"}')
-check(
-    'is_stale: use_count là chuỗi không-phải-số -> không raise, coi như 0 rồi xét tuổi',
-    skill_usage.is_stale({'use_count': 'abc', 'created_at': _old, 'pinned': False}, None, _now)
-    is True,
-)
-check(
-    'is_stale: use_count là chuỗi không-phải-số + bản ghi mới tạo -> không raise, chưa stale',
-    skill_usage.is_stale({'use_count': 'abc', 'created_at': _new, 'pinned': False}, None, _now)
-    is False,
-)
+# (label, usage record, file mtime, expected)
+STALENESS_CASES = [
+    ('pinned → không bao giờ stale', record(0, long_ago, pinned=True), None, False),
+    ('có use_count > 0 → không bao giờ stale', record(5, long_ago), None, False),
+    ('use=0 nhưng mới tạo → chưa stale', record(0, recently), None, False),
+    ('use=0 + đủ già → stale', record(0, long_ago), None, True),
+    ('không có bản ghi + mtime cũ → stale (fallback mtime)', {}, long_ago, True),
+    ('không có bản ghi + mtime mới → chưa stale', {}, recently, False),
+    ('không có bản ghi + không có mtime → không stale (không đủ căn cứ)', {}, None, False),
+    # A HAND-CORRUPTED sidecar: is_stale must not raise or take down the Studio page. (Final
+    # pre-release review: main.py:2166 and skill_usage.py once did a bare int(...) with no type
+    # guard, so {"slug": "hello"} or {"slug": {"use_count": "abc"}} raised, GET /skills
+    # returned 500, and bump swallowed the error and left the bad record there forever.)
+    # Case A: the slug's record is a STRING instead of a dict (e.g. '{"demo": "hello"}').
+    (
+        'is_stale: bản ghi là CHUỖI thay vì dict -> không raise, coi như chưa đủ căn cứ',
+        'hello',
+        None,
+        False,
+    ),
+    (
+        'is_stale: bản ghi là CHUỖI + có mtime cũ -> fallback tính theo mtime, không sập',
+        'hello',
+        long_ago,
+        True,
+    ),
+    # Case B: a dict whose use_count is a NON-NUMERIC string (e.g. '{"use_count": "abc"}').
+    (
+        'is_stale: use_count là chuỗi không-phải-số -> không raise, coi như 0 rồi xét tuổi',
+        record('abc', long_ago),
+        None,
+        True,
+    ),
+    (
+        'is_stale: use_count là chuỗi không-phải-số + bản ghi mới tạo -> không raise, chưa stale',
+        record('abc', recently),
+        None,
+        False,
+    ),
+]
+for label, usage_record, mtime, expected in STALENESS_CASES:
+    check(label, skill_usage.is_stale(usage_record, mtime, now) is expected)
 
-# ---- bump: bản ghi hỏng phải TỰ LÀNH ở lần bump kế tiếp, không kẹt mãi mãi ----
-_R3 = Path(tempfile.mkdtemp(prefix='naota-usagecorrupt-'))
-_p3 = skill_usage.usage_path(_R3)
-_p3.parent.mkdir(parents=True, exist_ok=True)
+# ---- bump: a corrupt record must HEAL on the next bump instead of staying stuck ----
+healing_brain = scratch('naota-usagecorrupt-')
+healing_sidecar = skill_usage.usage_path(healing_brain)
+healing_sidecar.parent.mkdir(parents=True, exist_ok=True)
 
-# ca A: bump(slug="demo") khi bản ghi của "demo" là CHUỖI thay vì dict
-_p3.write_text(json.dumps({'demo': 'hello'}, ensure_ascii=False), encoding='utf-8')
-try:
-    skill_usage.bump(_R3, 'demo')
-    check('bump: bản ghi slug là CHUỖI thay vì dict -> không raise', True)
-except Exception as e:
-    check(f'bump: bản ghi slug là CHUỖI thay vì dict -> không raise (raised {e!r})', False)
-_u3a = skill_usage.read_usage(_R3)
+
+def plant_sidecar(content):
+    healing_sidecar.write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
+
+
+def bump_demo():
+    skill_usage.bump(healing_brain, 'demo')
+
+
+# Case A: bump('demo') while demo's record is a STRING instead of a dict.
+plant_sidecar({'demo': 'hello'})
+check_no_raise('bump: bản ghi slug là CHUỖI thay vì dict -> không raise', bump_demo)
+healed = skill_usage.read_usage(healing_brain)
 check(
     'bump: bản ghi chuỗi hỏng -> tự lành thành dict, use_count=1',
-    isinstance(_u3a.get('demo'), dict) and _u3a.get('demo', {}).get('use_count') == 1,
+    isinstance(healed.get('demo'), dict) and healed.get('demo', {}).get('use_count') == 1,
 )
 
-# ca B: bump(slug="demo") khi bản ghi là dict nhưng use_count là CHUỖI KHÔNG PHẢI SỐ
-_p3.write_text(json.dumps({'demo': {'use_count': 'abc'}}, ensure_ascii=False), encoding='utf-8')
-try:
-    skill_usage.bump(_R3, 'demo')
-    check('bump: use_count là chuỗi không-phải-số -> không raise', True)
-except Exception as e:
-    check(f'bump: use_count là chuỗi không-phải-số -> không raise (raised {e!r})', False)
-_u3b = skill_usage.read_usage(_R3)
+# Case B: bump('demo') while the record is a dict whose use_count is a NON-NUMERIC string.
+plant_sidecar({'demo': {'use_count': 'abc'}})
+check_no_raise('bump: use_count là chuỗi không-phải-số -> không raise', bump_demo)
 check(
     'bump: use_count hỏng -> tự lành thành 1 (coi hỏng như 0 rồi +1), KHÔNG kẹt mãi mãi',
-    _u3b.get('demo', {}).get('use_count') == 1,
+    use_count(healing_brain, 'demo') == 1,
 )
 
-# gọi bump thêm 1 lần: bản ghi đã lành THẬT SỰ (không chỉ né lỗi 1 lần rồi hỏng lại) nên
-# lần sau phải cộng dồn bình thường, không tự-lành-lại-mỗi-lần (nếu vậy sẽ luôn kẹt ở 1)
-skill_usage.bump(_R3, 'demo')
-_u3c = skill_usage.read_usage(_R3)
+# One more bump: the record REALLY healed (not dodged once and broke again), so the next bump
+# adds up normally instead of re-healing every time (which would stay stuck at 1).
+bump_demo()
 check(
     'bump: sau khi lành, lần bump tiếp theo cộng dồn bình thường (use_count=2)',
-    _u3c.get('demo', {}).get('use_count') == 2,
+    use_count(healing_brain, 'demo') == 2,
 )
 
-# ---- naota_use_skill (mcp_hub): bump đúng tại điểm nghẽn duy nhất ----
-# Test HÀNH VI THẬT qua handler (gọi thẳng route["naota_use_skill"]["call"]), KHÔNG quét
-# source text - quét chuỗi không phân biệt được code sống với comment/code chết.
-import asyncio  # noqa: E402
-import shutil  # noqa: E402
 
-import mcp_hub  # noqa: E402
+# ---- naota_use_skill (mcp_hub): the bump happens at the single choke point ----
+# REAL behaviour through the handler (route["naota_use_skill"]["call"]), not a source scan: a
+# string scan cannot tell live code from comments or dead code.
+def make_skill_brain(prefix, slug, content):
+    root = scratch(prefix)
+    skill_dir = root / 'skills' / slug
+    skill_dir.mkdir(parents=True)
+    (skill_dir / 'SKILL.md').write_text(content, encoding='utf-8')
+    return root
 
-_HUB_ROOT = Path(tempfile.mkdtemp(prefix='naota-hubtest-'))
-_HUB_SLUG = 'skill-that-ban-dung-thu'
-_HUB_SKILL_DIR = _HUB_ROOT / 'skills' / _HUB_SLUG
-_HUB_SKILL_DIR.mkdir(parents=True)
-_HUB_CONTENT = (
+
+def use_skill_handler(root):
+    _tools, route = mcp_hub._builtin_tools('auto', str(root))
+    return route
+
+
+HUB_SLUG = 'skill-that-ban-dung-thu'
+HUB_CONTENT = (
     '---\nname: Demo\ndescription: skill demo cho test hub\ngroup: Test\n---\n'
     'Noi dung that cua skill, dung de doi chieu return value.'
 )
-(_HUB_SKILL_DIR / 'SKILL.md').write_text(_HUB_CONTENT, encoding='utf-8')
-
-_hub_tools, _hub_route = mcp_hub._builtin_tools('auto', str(_HUB_ROOT))
+hub_brain = make_skill_brain('naota-hubtest-', HUB_SLUG, HUB_CONTENT)
+hub_route = use_skill_handler(hub_brain)
 check(
-    '_builtin_tools đăng ký naota_use_skill khi có vault_root thật', 'naota_use_skill' in _hub_route
+    '_builtin_tools đăng ký naota_use_skill khi có vault_root thật', 'naota_use_skill' in hub_route
 )
-_hub_handler = _hub_route['naota_use_skill']['call']
+use_skill = hub_route['naota_use_skill']['call']
 
-_out1 = asyncio.run(_hub_handler({'name': _HUB_SLUG}))
+loaded = asyncio.run(use_skill({'name': HUB_SLUG}))
 check(
     'handler trả đúng nội dung SKILL.md thật (bump không nuốt/đổi kết quả trả về)',
-    _out1 == _HUB_CONTENT,
+    loaded == HUB_CONTENT,
 )
-_u = skill_usage.read_usage(_HUB_ROOT)
-check('gọi naota_use_skill lần 1 → use_count = 1', _u.get(_HUB_SLUG, {}).get('use_count') == 1)
+check('gọi naota_use_skill lần 1 → use_count = 1', use_count(hub_brain, HUB_SLUG) == 1)
 
-asyncio.run(_hub_handler({'name': _HUB_SLUG}))
-_u = skill_usage.read_usage(_HUB_ROOT)
-check('gọi naota_use_skill lần 2 → use_count = 2', _u.get(_HUB_SLUG, {}).get('use_count') == 2)
+asyncio.run(use_skill({'name': HUB_SLUG}))
+check('gọi naota_use_skill lần 2 → use_count = 2', use_count(hub_brain, HUB_SLUG) == 2)
 
-# slug sai (gõ nhầm): KHÔNG được đếm, KHÔNG được tạo bản ghi rác
-_out_bad = asyncio.run(_hub_handler({'name': 'slug-khong-ton-tai'}))
-check('slug sai → trả lỗi rõ ràng (bắt đầu bằng ERROR)', _out_bad.startswith('ERROR'))
-_u = skill_usage.read_usage(_HUB_ROOT)
-check('slug sai → KHÔNG tạo bản ghi rác cho slug đó', 'slug-khong-ton-tai' not in _u)
+# A mistyped slug must NOT be counted and must NOT create a junk record.
+typo_reply = asyncio.run(use_skill({'name': 'slug-khong-ton-tai'}))
+check('slug sai → trả lỗi rõ ràng (bắt đầu bằng ERROR)', typo_reply.startswith('ERROR'))
+check(
+    'slug sai → KHÔNG tạo bản ghi rác cho slug đó',
+    'slug-khong-ton-tai' not in skill_usage.read_usage(hub_brain),
+)
 check(
     'slug sai → không đếm nhầm sang skill khác (use_count không đổi)',
-    _u.get(_HUB_SLUG, {}).get('use_count') == 2,
+    use_count(hub_brain, HUB_SLUG) == 2,
 )
 
-# sidecar hỏng (Naota/ bị 1 FILE THƯỜNG chiếm chỗ → mkdir thất bại khi bump ghi) → việc nạp
-# skill KHÔNG ĐƯỢC gãy theo. Đây là hợp đồng chịu lỗi cốt lõi của skill_usage.bump.
-_HUB_ROOT2 = Path(tempfile.mkdtemp(prefix='naota-hubtest-broken-'))
-_HUB_SLUG2 = 'skill-sidecar-hong'
-_HUB_SKILL_DIR2 = _HUB_ROOT2 / 'skills' / _HUB_SLUG2
-_HUB_SKILL_DIR2.mkdir(parents=True)
-_HUB_CONTENT2 = '---\nname: Demo2\ndescription: skill sidecar hong\ngroup: Test\n---\nNoi dung 2.'
-(_HUB_SKILL_DIR2 / 'SKILL.md').write_text(_HUB_CONTENT2, encoding='utf-8')
-(_HUB_ROOT2 / 'Naota').write_text('chiem cho, khong phai thu muc', encoding='utf-8')
-
-_hub_tools2, _hub_route2 = mcp_hub._builtin_tools('auto', str(_HUB_ROOT2))
-_hub_handler2 = _hub_route2['naota_use_skill']['call']
+# A broken sidecar (Naota/ occupied by a plain FILE, so bump's mkdir fails) must not break
+# loading the skill. This is skill_usage.bump's core fault-tolerance contract.
+BROKEN_SLUG = 'skill-sidecar-hong'
+BROKEN_CONTENT = '---\nname: Demo2\ndescription: skill sidecar hong\ngroup: Test\n---\nNoi dung 2.'
+broken_brain = make_skill_brain('naota-hubtest-broken-', BROKEN_SLUG, BROKEN_CONTENT)
+(broken_brain / 'Naota').write_text('chiem cho, khong phai thu muc', encoding='utf-8')
+use_broken_skill = use_skill_handler(broken_brain)['naota_use_skill']['call']
 try:
-    _out2 = asyncio.run(_hub_handler2({'name': _HUB_SLUG2}))
+    broken_reply = asyncio.run(use_broken_skill({'name': BROKEN_SLUG}))
     check(
         'sidecar hỏng (Naota/ bị file chiếm chỗ) → handler vẫn trả nội dung thật, không raise',
-        _out2 == _HUB_CONTENT2,
+        broken_reply == BROKEN_CONTENT,
     )
-except Exception as e:
-    check(f'sidecar hỏng → handler không raise (raised {e!r})', False)
+except Exception as error:
+    check(f'sidecar hỏng → handler không raise (raised {error!r})', False)
 
-shutil.rmtree(_HUB_ROOT, ignore_errors=True)
-shutil.rmtree(_HUB_ROOT2, ignore_errors=True)
+shutil.rmtree(hub_brain, ignore_errors=True)
+shutil.rmtree(broken_brain, ignore_errors=True)
 
-# ---- GET /skills lộ usage: kiểm CẤU TRÚC qua AST (không phải quét chuỗi thô) ----
-# import main.py thật để test HÀNH VI (gọi endpoint) đòi dựng cả app FastAPI - nặng + tác dụng
-# phụ lúc import, chủ đích loại khỏi bộ test này (đã chốt riêng ở brief). Hành vi THẬT của
-# read_usage/is_stale tự thân đã được test bằng behavioral test ở trên (đọc/ghi sidecar, mọi
-# nhánh is_stale). Việc còn thiếu người coi là chấp nhận được: chứng minh GET /skills THỰC SỰ
-# NỐI vào hai hàm đó, dùng AST thay vì so chuỗi - so chuỗi không phân biệt nổi code sống với
-# comment/code chết (bài học rút ra từ test_skill_caps.py, xem chú thích ở đó).
+# ---- GET /skills exposes usage: STRUCTURE checked through AST (not a raw string scan) ----
+# Testing the endpoint's behaviour would mean importing the real main.py and building the whole
+# FastAPI app (heavy, with import side effects), which this suite deliberately avoids (settled in
+# the brief). read_usage/is_stale themselves are covered by the behaviour tests above (sidecar
+# read/write, every is_stale branch). What remains, accepted as enough: prove GET /skills is
+# REALLY wired to both functions, via AST rather than string matching, which cannot tell live
+# code from comments or dead code (lesson from test_skill_caps.py, see its notes).
 #
-# GIỚI HẠN (nói thẳng): đây vẫn là phân tích TĨNH, không chạy endpoint. Nó chứng minh hàm
-# list_skills GỌI đúng skill_usage.read_usage/is_stale và gán is_stale(...) TRỰC TIẾP vào key
-# "stale" của dict trả về. Nó KHÔNG chứng minh HTTP response thật trả đúng giá trị lúc chạy (vd
-# lỗi ở tầng skill_router hay FastAPI serialize), và không miễn nhiễm 100% với mọi kiểu code
-# chết (vd lồng trong "if False:" ast.walk vẫn thấy) - chỉ mạnh hơn so chuỗi thô một bậc.
-import ast  # noqa: E402
+# Limits, stated plainly: this is still STATIC analysis and does not run the endpoint. It proves
+# skills_index CALLS skill_usage.read_usage/is_stale and assigns is_stale(...) DIRECTLY to the
+# "stale" key of the returned dict. It does not prove the real HTTP response carries the right
+# value at runtime (a skill_router or FastAPI serialisation bug, say), and it is not immune to
+# every form of dead code (ast.walk still sees code inside "if False:"); it is one notch stronger
+# than a raw string scan.
+main_tree = ast.parse((SERVER / 'main.py').read_text(encoding='utf-8'))
 
-_main_path = SERVER / 'main.py'
-_main_tree = ast.parse(_main_path.read_text(encoding='utf-8'))
 
-# phần dựng chỉ mục đã bóc khỏi handler sang hàm thuần `skills_index`, để Telegram
-# gọi được mà không phải gọi route handler như hàm thường. Handler giờ chỉ là vỏ HTTP mỏng,
-# nên soi nó bằng AST sẽ không thấy gì. Soi ĐÚNG hàm mang hành vi thay vì đúng cái tên cũ.
-_list_skills = next(
-    (
-        n
-        for n in ast.walk(_main_tree)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == 'skills_index'
-    ),
-    None,
-)
-check(
-    'tìm thấy hàm skills_index (lõi của GET /skills) trong main.py (AST)', _list_skills is not None
-)
-
-# Và handler PHẢI thật sự dùng lõi đó, không được tự dựng lại một đường khác.
-_handler = next(
-    (
-        n
-        for n in ast.walk(_main_tree)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == 'list_skills'
-    ),
-    None,
-)
-check(
-    'handler GET /skills gọi skills_index (không tự dựng lại)',
-    _handler is not None
-    and any(
-        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'skills_index'
-        for n in ast.walk(_handler)
-    ),
-)
+def find_function(name):
+    return next(
+        (
+            node
+            for node in ast.walk(main_tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+        ),
+        None,
+    )
 
 
 def _is_call_to(node, module, attr):
-    """True nếu node là lời gọi <module>.<attr>(...) (AST Call, không phải chuỗi/comment)."""
+    """True when `node` is a call `<module>.<attr>(...)` (an AST Call, not a string or comment)."""
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -342,82 +330,103 @@ def _is_call_to(node, module, attr):
     )
 
 
-if _list_skills is not None:
-    _ru_assign = [
-        n
-        for n in ast.walk(_list_skills)
-        if isinstance(n, ast.Assign) and _is_call_to(n.value, 'skill_usage', 'read_usage')
-    ]
-    check('skills_index gọi skill_usage.read_usage(...) và gán vào biến (AST)', bool(_ru_assign))
+# Building the index moved out of the handler into the plain function `skills_index`, so
+# Telegram can call it without invoking a route handler as a function. The handler is now a thin
+# HTTP shell an AST scan would find nothing in, so the function carrying the behaviour is
+# inspected rather than the old name.
+skills_index = find_function('skills_index')
+check(
+    'tìm thấy hàm skills_index (lõi của GET /skills) trong main.py (AST)', skills_index is not None
+)
 
-    _is_calls = [n for n in ast.walk(_list_skills) if _is_call_to(n, 'skill_usage', 'is_stale')]
-    check('skills_index gọi skill_usage.is_stale(...) (AST)', bool(_is_calls))
+# And the handler must really use that core rather than rebuild another path.
+route_handler = find_function('list_skills')
+check(
+    'handler GET /skills gọi skills_index (không tự dựng lại)',
+    route_handler is not None
+    and any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == 'skills_index'
+        for node in ast.walk(route_handler)
+    ),
+)
 
-    _stale_wired = _has_use_count_key = _has_last_used_key = False
-    for node in ast.walk(_list_skills):
+
+def returned_dict_keys(function):
+    """Constant keys of every dict literal in `function`, with the value node of each."""
+    for node in ast.walk(function):
         if isinstance(node, ast.Dict):
-            for k, v in zip(node.keys, node.values):
-                if not isinstance(k, ast.Constant):
-                    continue
-                if k.value == 'stale' and _is_call_to(v, 'skill_usage', 'is_stale'):
-                    _stale_wired = True
-                if k.value == 'use_count':
-                    _has_use_count_key = True
-                if k.value == 'last_used_at':
-                    _has_last_used_key = True
+            for key, value in zip(node.keys, node.values):
+                if isinstance(key, ast.Constant):
+                    yield key.value, value
+
+
+if skills_index is not None:
+    read_usage_assigned = any(
+        isinstance(node, ast.Assign) and _is_call_to(node.value, 'skill_usage', 'read_usage')
+        for node in ast.walk(skills_index)
+    )
+    check('skills_index gọi skill_usage.read_usage(...) và gán vào biến (AST)', read_usage_assigned)
+    check(
+        'skills_index gọi skill_usage.is_stale(...) (AST)',
+        any(_is_call_to(node, 'skill_usage', 'is_stale') for node in ast.walk(skills_index)),
+    )
+    dict_entries = list(returned_dict_keys(skills_index))
+    keys_seen = {key for key, _value in dict_entries}
+    stale_wired = any(
+        key == 'stale' and _is_call_to(value, 'skill_usage', 'is_stale')
+        for key, value in dict_entries
+    )
     check(
         "key 'stale' trong dict trả về được gán TRỰC TIẾP từ skill_usage.is_stale(...) "
         '(AST - chặn kiểu gọi rồi vứt kết quả, không nối vào response)',
-        _stale_wired,
+        stale_wired,
     )
-    check("dict trả về của GET /skills có key 'use_count'", _has_use_count_key)
-    check("dict trả về của GET /skills có key 'last_used_at'", _has_last_used_key)
+    check("dict trả về của GET /skills có key 'use_count'", 'use_count' in keys_seen)
+    check("dict trả về của GET /skills có key 'last_used_at'", 'last_used_at' in keys_seen)
 
-# ---- sidecar là state runtime → phải bị gitignore + không lên mirror backup ----
-import git_brain  # noqa: E402
-
-check('_GITIGNORE có Naota/skill-usage.json', 'Naota/skill-usage.json' in git_brain._GITIGNORE)
-check('_backup_skip bỏ qua sidecar', git_brain._backup_skip('brain/Naota/skill-usage.json') is True)
+# ---- The sidecar is runtime state: gitignored and kept out of the backup mirror ----
+check('_GITIGNORE có Naota/skill-usage.json', SIDECAR_REL in git_brain._GITIGNORE)
+check('_backup_skip bỏ qua sidecar', git_brain._backup_skip(f'brain/{SIDECAR_REL}') is True)
 check(
     '_backup_skip KHÔNG bỏ nhầm skill thật',
     git_brain._backup_skip('brain/skills/viet-email/SKILL.md') is False,
 )
 
-# reconcile brain cũ: .gitignore có sẵn thiếu dòng mới → phải được append, KHÔNG ghi đè
-_gi_root = Path(tempfile.mkdtemp(prefix='naota-gitest-'))
-(_gi_root / '.gitignore').write_text('# cua toi\nrieng-cua-toi/\n', encoding='utf-8')
-_changed = git_brain._ensure_gitignore_lines(_gi_root)
-_txt = (_gi_root / '.gitignore').read_text(encoding='utf-8')
-check('reconcile báo có thay đổi', _changed is True)
-check('reconcile GIỮ dòng user tự thêm', 'rieng-cua-toi/' in _txt)
-check('reconcile thêm dòng sidecar', 'Naota/skill-usage.json' in _txt)
-check('reconcile lần 2 là no-op', git_brain._ensure_gitignore_lines(_gi_root) is False)
+# Reconciling an old brain: an existing .gitignore missing the new line gets it APPENDED, not
+# overwritten.
+old_brain = scratch('naota-gitest-')
+gitignore = old_brain / '.gitignore'
+gitignore.write_text('# cua toi\nrieng-cua-toi/\n', encoding='utf-8')
+reconciled = git_brain._ensure_gitignore_lines(old_brain)
+gitignore_text = gitignore.read_text(encoding='utf-8')
+check('reconcile báo có thay đổi', reconciled is True)
+check('reconcile GIỮ dòng user tự thêm', 'rieng-cua-toi/' in gitignore_text)
+check('reconcile thêm dòng sidecar', SIDECAR_REL in gitignore_text)
+check('reconcile lần 2 là no-op', git_brain._ensure_gitignore_lines(old_brain) is False)
 
-# Byte trên đĩa phải là LF: write_text không có newline="\n" sẽ dịch \n -> os.linesep (CRLF
-# trên Windows). Hiện chỉ vô hại nhờ core.autocrlf=true; deploy chạy autocrlf=false thì merge
-# lên .gitignore đã commit dạng LF sẽ đẻ diff đổi line-ending TOÀN FILE. Đọc BINARY, không
-# đọc text (read_text dịch ngược CRLF->\n nên sẽ không bao giờ thấy lỗi này).
+# The bytes on disk must be LF: write_text without newline="\n" turns \n into os.linesep (CRLF on
+# Windows). That is harmless today only thanks to core.autocrlf=true; a deploy with
+# autocrlf=false would turn a merge onto the committed LF .gitignore into a WHOLE-FILE line-ending
+# diff. Read BINARY, not text (read_text maps CRLF back to \n and would never see it).
+check('reconcile ghi LF thuần, không CRLF (đọc nhị phân)', b'\r\n' not in gitignore.read_bytes())
+
+fresh_brain = scratch('naota-gifresh-')
+git_brain._ensure_gitignore_lines(fresh_brain)
 check(
-    'reconcile ghi LF thuần, không CRLF (đọc nhị phân)',
-    b'\r\n' not in (_gi_root / '.gitignore').read_bytes(),
+    'file .gitignore dựng mới cũng LF thuần',
+    b'\r\n' not in (fresh_brain / '.gitignore').read_bytes(),
 )
 
-_gi_fresh = Path(tempfile.mkdtemp(prefix='naota-gifresh-'))
-git_brain._ensure_gitignore_lines(_gi_fresh)
-check(
-    'file .gitignore dựng mới cũng LF thuần', b'\r\n' not in (_gi_fresh / '.gitignore').read_bytes()
-)
 
-# ---- commit vá .gitignore PHẢI giành BrainLock ----
-# Vì sao quan trọng: commit_paths chạy `git commit` = commit CẢ INDEX. Một learn/curator chạy
-# song song vừa `git add` file của nó thì commit 'chore:' sẽ cuốn tri thức đó vào commit KHÔNG
-# hiện ở Review UI + revert_last_learn KHÔNG undo được. Test HÀNH VI: giữ sẵn BrainLock (giả
-# lập learn đang ghi) rồi gọi ensure_git_repo -> KHÔNG được sinh commit mới.
-# Toàn bộ chạy trong thư mục tạm, KHÔNG đụng repo thật / brains thật.
-import subprocess  # noqa: E402
-
-
-def _git_q(root, *args):
+# ---- The .gitignore fix-up commit MUST take BrainLock ----
+# Why it matters: commit_paths runs `git commit`, which commits the WHOLE INDEX. If a learn or
+# curator run has just `git add`ed its file, the 'chore:' commit would sweep that knowledge into
+# a commit that never shows in the Review UI and that revert_last_learn cannot undo. Behaviour
+# test: hold BrainLock (as if learn were writing), call ensure_git_repo, and expect NO new commit.
+# Everything runs in a temp folder, never in the real repo or real brains.
+def git(root, *args):
     return subprocess.run(
         ['git', '-C', str(root), *args],
         capture_output=True,
@@ -427,76 +436,83 @@ def _git_q(root, *args):
     )
 
 
+def commit_count(root):
+    return len(git(root, 'log', '--oneline').stdout.strip().splitlines())
+
+
+def make_old_brain_repo():
+    """An OLD brain: already a repo whose .gitignore lacks the sidecar line (like brains/Brain Default)."""
+    root = scratch('naota-gilock-')
+    (root / '.gitignore').write_text('Naota/learn-log/\n', encoding='utf-8', newline='\n')
+    git(root, 'init')
+    git(root, 'config', 'user.email', 'test@localhost')
+    git(root, 'config', 'user.name', 'Test')
+    git(root, 'add', '.gitignore')
+    git(root, 'commit', '-m', 'chore: baseline')
+    return root
+
+
 if not git_brain.has_git():
-    # Cố tình BÁO LỖI chứ không "skip" im lặng: test bị bỏ qua âm thầm = test luôn-xanh, đúng
-    # cái bẫy file này đã dính 1 lần (xem chú thích khẳng-định-80 ở trên). git là phụ thuộc
-    # cứng của chính tính năng đang test - không có git thì git_brain vô nghĩa.
+    # Deliberately a FAIL, not a silent skip: a silently skipped test is an always-green test,
+    # the trap this file already fell into once (see the exactly-80 note above). git is a hard
+    # dependency of the feature under test; without git, git_brain is meaningless.
     check('máy không có git → KHÔNG kiểm được khoá lúc commit (cần git dựng repo tạm)', False)
 else:
-    _lk_root = Path(tempfile.mkdtemp(prefix='naota-gilock-'))
-    # brain CŨ: đã là repo, .gitignore cũ thiếu dòng sidecar (đúng ca brains/Brain Default)
-    (_lk_root / '.gitignore').write_text('Naota/learn-log/\n', encoding='utf-8', newline='\n')
-    _git_q(_lk_root, 'init')
-    _git_q(_lk_root, 'config', 'user.email', 'test@localhost')
-    _git_q(_lk_root, 'config', 'user.name', 'Test')
-    _git_q(_lk_root, 'add', '.gitignore')
-    _git_q(_lk_root, 'commit', '-m', 'chore: baseline')
-    _n_before = len(_git_q(_lk_root, 'log', '--oneline').stdout.strip().splitlines())
+    repo = make_old_brain_repo()
+    commits_before = commit_count(repo)
 
-    _held = git_brain.BrainLock(str(_lk_root), timeout=1)
-    check('dựng được cảnh: giành BrainLock trước (giả lập learn đang ghi)', _held.acquire() is True)
-    _t0 = time.time()
+    held_lock = git_brain.BrainLock(str(repo), timeout=1)
+    check(
+        'dựng được cảnh: giành BrainLock trước (giả lập learn đang ghi)',
+        held_lock.acquire() is True,
+    )
+    started = time.time()
     try:
-        _r_locked = git_brain.ensure_git_repo(str(_lk_root))
+        locked_result = git_brain.ensure_git_repo(str(repo))
     finally:
-        _held.release()
-    _stall = time.time() - _t0
-    _n_after = len(_git_q(_lk_root, 'log', '--oneline').stdout.strip().splitlines())
-    _txt_locked = (_lk_root / '.gitignore').read_text(encoding='utf-8')
+        held_lock.release()
+    blocked_for = time.time() - started
 
     check(
         'kẹt khoá → ensure_git_repo vẫn trả ok (không gãy luồng bật học)',
-        _r_locked.get('ok') is True and _r_locked.get('created') is False,
+        locked_result.get('ok') is True and locked_result.get('created') is False,
     )
     check(
         'kẹt khoá → KHÔNG sinh commit nào (không cuốn index của learn đang chạy)',
-        _n_after == _n_before,
+        commit_count(repo) == commits_before,
     )
     check(
         'kẹt khoá → .gitignore trên đĩa VẪN được vá (git đọc ignore từ working tree)',
-        'Naota/skill-usage.json' in _txt_locked,
+        SIDECAR_REL in (repo / '.gitignore').read_text(encoding='utf-8'),
     )
-    # ensure_git_repo bị gọi THẲNG (không qua asyncio.to_thread) từ 2 handler async, mà
-    # BrainLock.acquire() chờ bằng time.sleep CHẶN → chờ lâu = đóng băng CẢ event loop. Phải
-    # fail nhanh (timeout=1.0), không dùng mặc định 30s. Ngưỡng 10s rộng rãi để không nhạy với
-    # máy CI chậm, nhưng vẫn bắt được nếu ai đó trả về mặc định 30s. Đo lại chính lời gọi kẹt
-    # khoá ở trên nên không tốn thêm thời gian chạy.
+    # ensure_git_repo is called DIRECTLY (not via asyncio.to_thread) from two async handlers, and
+    # BrainLock.acquire() waits with a BLOCKING time.sleep, so a long wait freezes the WHOLE
+    # event loop. It must fail fast (timeout=1.0), not use the 30 s default. The 10 s threshold
+    # is generous for slow CI yet still catches a return to 30 s. It times the locked call above,
+    # so it costs no extra run time.
     check(
-        f'kẹt khoá → fail nhanh, không treo event loop (chặn {_stall:.2f}s, phải < 10s)',
-        _stall < 10,
+        f'kẹt khoá → fail nhanh, không treo event loop (chặn {blocked_for:.2f}s, phải < 10s)',
+        blocked_for < 10,
     )
 
-    # thả khoá ra → lần gọi sau commit được bình thường, prefix chore:
-    _r_free = git_brain.ensure_git_repo(str(_lk_root))
-    _log_free = _git_q(_lk_root, 'log', '--oneline').stdout
-    _n_free = len(_log_free.strip().splitlines())
+    # With the lock free, the next call commits normally, with the chore: prefix.
+    git_brain.ensure_git_repo(str(repo))
+    free_log = git(repo, 'log', '--oneline').stdout
     check(
-        'thả khoá → lần gọi sau commit được đúng 1 commit vá .gitignore', _n_free == _n_before + 1
+        'thả khoá → lần gọi sau commit được đúng 1 commit vá .gitignore',
+        len(free_log.strip().splitlines()) == commits_before + 1,
     )
     check(
         "commit vá .gitignore mang prefix 'chore:' (không lọt Review UI / không bị undo)",
-        'chore: cập nhật .gitignore brain' in _log_free,
+        GITIGNORE_COMMIT in free_log,
     )
     check(
         'commit vá .gitignore KHÔNG khớp LEARN_COMMIT_PREFIXES',
-        not any(
-            'chore: cập nhật .gitignore brain'.startswith(p)
-            for p in git_brain.LEARN_COMMIT_PREFIXES
-        ),
+        not any(GITIGNORE_COMMIT.startswith(prefix) for prefix in git_brain.LEARN_COMMIT_PREFIXES),
     )
     check(
         'sau khi commit xong, working tree sạch (.gitignore không còn dirty)',
-        not git_brain.working_tree_dirty(str(_lk_root)),
+        not git_brain.working_tree_dirty(str(repo)),
     )
 
 if _fails:

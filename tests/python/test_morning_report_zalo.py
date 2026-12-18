@@ -211,9 +211,9 @@ check(
 routes = src('server/routes/conversations.py')
 check(
     'route reads and saves the box',
-    'zalo: str = Form("")' in routes
-    and '"zalo_ready": not why' in routes
-    and 'zalo=None if zalo ==' in routes,
+    "zalo: str = Form('')" in routes
+    and "'zalo_ready': not zalo_problem" in routes
+    and 'zalo=_optional_switch(zalo)' in routes,
 )
 js = src('dashboard/inbox-stats.js')
 check(

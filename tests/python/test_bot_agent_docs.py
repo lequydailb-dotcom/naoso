@@ -2,10 +2,11 @@
 
     python tests/run.py bot_agent_docs      (no network)
 
-Before, a bot's documents were every .md/.txt file of its brain (minus the operating folders), so a bot running on the
-owner's main brain could quote any private note to a customer, and every question walked the whole brain. Now: the
-files listed in the Documents section of the bot's Agent, the chat-scoped folder `rieng-theo-nhom/`, and the Google
-files linked from the Agent (unchanged). No bot on the turn, no Agent, or an Agent with no file: no shared document."""
+Before, a bot's documents were every .md/.txt file of its brain (minus the operating folders), so a
+bot running on the owner's main brain could quote any private note to a customer, and every
+question walked the whole brain. Now: the files listed in the Documents section of the bot's Agent,
+the chat-scoped folder `rieng-theo-nhom/`, and the Google files linked from the Agent (unchanged).
+No bot on the turn, no Agent, or an Agent with no file: no shared document."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -13,7 +14,7 @@ import re
 from pathlib import Path
 
 import chatbot_doc_tools
-import chatbot_grounding as G
+import chatbot_grounding as grounding
 import chatbot_runtime
 import turn_context
 
@@ -29,13 +30,13 @@ def _brain(tmp_path: Path) -> Path:
         'outside.md': '# Ngoài\nkhông được thấy\n',
     }
     for rel, text in files.items():
-        p = tmp_path / 'brain' / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding='utf-8')
+        file_path = tmp_path / 'brain' / rel
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(text, encoding='utf-8')
     return tmp_path / 'brain'
 
 
-PINNED = (
+PINNED_FILES = (
     'sources/bang-gia.md',
     'sources/doi-tra.md',
     'memory/facts/x.md',
@@ -45,35 +46,47 @@ PINNED = (
 
 
 def test_only_the_agent_files_and_the_scoped_folder_are_documents(tmp_path):
-    r = _brain(tmp_path)
+    brain_dir = _brain(tmp_path)
     (tmp_path / 'escape.md').write_text('# Thoát\nngoài brain\n', encoding='utf-8')
-    shared = G.ds_tai_lieu(r, None, PINNED)
-    # memory/ stays an operating folder even when listed; `..` never leaves the brain; a pinned `chat_scope` file
-    # stays private to its chat.
-    assert shared == ['sources/bang-gia.md', 'sources/doi-tra.md']
-    assert G.ds_tai_lieu(r, '42', PINNED) == shared + ['rieng-theo-nhom/42/hop-dong.md']
-    assert G.ds_tai_lieu(r, '999', PINNED) == shared + ['wiki/chien-luoc.md']
-    whole = G.ds_tai_lieu(r, None)  # None: the old whole-brain set, for callers outside a bot
-    assert '01 - Daily Log/2026-11-09.md' in whole and 'outside.md' in whole
+    # memory/ stays an operating folder even when listed, `..` never leaves the brain, and a pinned
+    # `chat_scope` file stays private to its chat.
+    shared_docs = grounding.ds_tai_lieu(brain_dir, None, PINNED_FILES)
+
+    assert shared_docs == ['sources/bang-gia.md', 'sources/doi-tra.md']
+    assert grounding.ds_tai_lieu(brain_dir, '42', PINNED_FILES) == shared_docs + [
+        'rieng-theo-nhom/42/hop-dong.md'
+    ]
+    assert grounding.ds_tai_lieu(brain_dir, '999', PINNED_FILES) == shared_docs + [
+        'wiki/chien-luoc.md'
+    ]
+    whole_set = grounding.ds_tai_lieu(brain_dir, None)
+    assert '01 - Daily Log/2026-11-09.md' in whole_set and 'outside.md' in whole_set
 
 
 def test_search_never_reaches_a_note_that_is_not_the_agents(tmp_path):
-    r = _brain(tmp_path)
-    G.xoa_cache()
-    assert G.thu_thap(r, 'doanh thu hôm nay khách VIP', files=PINNED)['co'] is False
+    brain_dir = _brain(tmp_path)
+    grounding.xoa_cache()
     assert (
-        G.thu_thap(r, 'doanh thu hôm nay khách VIP')['co'] is True
-    )  # whole brain would have answered
-    hit = G.thu_thap(r, 'giá nước mắm 40 độ một chai', files=PINNED)
-    assert hit['co'] and hit['nguon'] == ['sources/bang-gia.md']
-    assert G.thu_thap(r, 'đặt cọc hợp đồng', chat_id='42', files=PINNED)['co'] is True
-    assert G.thu_thap(r, 'đặt cọc hợp đồng', chat_id='7', files=PINNED)['co'] is False
-    assert G.ds_tai_lieu(r, None, ()) == []  # no Agent document: nothing shared
+        grounding.thu_thap(brain_dir, 'doanh thu hôm nay khách VIP', files=PINNED_FILES)['co']
+        is False
+    )
+    assert grounding.thu_thap(brain_dir, 'doanh thu hôm nay khách VIP')['co'] is True
+    found = grounding.thu_thap(brain_dir, 'giá nước mắm 40 độ một chai', files=PINNED_FILES)
+    assert found['co'] and found['nguon'] == ['sources/bang-gia.md']
+    assert (
+        grounding.thu_thap(brain_dir, 'đặt cọc hợp đồng', chat_id='42', files=PINNED_FILES)['co']
+        is True
+    )
+    assert (
+        grounding.thu_thap(brain_dir, 'đặt cọc hợp đồng', chat_id='7', files=PINNED_FILES)['co']
+        is False
+    )
+    assert grounding.ds_tai_lieu(brain_dir, None, ()) == []
 
 
 def test_bot_doc_files_reads_the_agent_documents_section(tmp_path, monkeypatch):
-    r = _brain(tmp_path)
-    meta = {
+    brain_dir = _brain(tmp_path)
+    bot_meta = {
         'assets': {
             'files': [
                 {'id': '1', 'path': 'sources/bang-gia.md'},
@@ -82,75 +95,79 @@ def test_bot_doc_files_reads_the_agent_documents_section(tmp_path, monkeypatch):
             ]
         }
     }
-    monkeypatch.setitem(chatbot_runtime._deps, 'read_agent', lambda brain, slug: (meta, ''))
-    monkeypatch.setitem(chatbot_runtime._deps, 'brain_root', lambda brain: str(r))
-    cfg = {'id': 'b1', 'brain': 'brain', 'agent': {'brain': 'brain', 'slug': 'ban-hang'}}
-    assert sorted(chatbot_runtime.bot_doc_files(cfg)) == [
+    monkeypatch.setitem(chatbot_runtime._deps, 'read_agent', lambda brain, slug: (bot_meta, ''))
+    monkeypatch.setitem(chatbot_runtime._deps, 'brain_root', lambda brain: str(brain_dir))
+    bot_cfg = {'id': 'b1', 'brain': 'brain', 'agent': {'brain': 'brain', 'slug': 'ban-hang'}}
+    assert sorted(chatbot_runtime.bot_doc_files(bot_cfg)) == [
         'sources/bang-gia.md',
         'sources/doi-tra.md',
     ]
-    assert (
-        chatbot_runtime.bot_doc_files({'id': 'b2', 'brain': 'brain'}) == ()
-    )  # no Agent: no document
+    assert chatbot_runtime.bot_doc_files({'id': 'b2', 'brain': 'brain'}) == ()
 
 
 def test_doc_tools_read_the_bot_of_the_turn_and_fail_closed_without_one(tmp_path, monkeypatch):
-    r = _brain(tmp_path)
-    G.xoa_cache()
-    _tools, route = chatbot_doc_tools.build(r)
-    partners_seen = []
+    brain_dir = _brain(tmp_path)
+    grounding.xoa_cache()
+    _tools, route = chatbot_doc_tools.build(brain_dir)
+    seen_partners = []
 
     def files_of(bot_id, partner=''):
-        partners_seen.append(partner)
+        seen_partners.append(partner)
         return ('sources/bang-gia.md',) if bot_id == 'b1' else ()
 
     monkeypatch.setattr(chatbot_runtime, 'bot_doc_files_by_id', files_of)
 
-    def call(name, args, bot_id, partner=''):
-        turn = turn_context.make('zalo_personal', chat_id='5')
+    def call_tool(name, args, bot_id, partner=''):
+        turn_ctx = turn_context.make('zalo_personal', chat_id='5')
         if bot_id:
-            turn['bot_id'] = bot_id
+            turn_ctx['bot_id'] = bot_id
         if partner:
-            turn['bot_partner'] = partner
-        tok = turn_context.bind(turn)
+            turn_ctx['bot_partner'] = partner
+        tok = turn_context.bind(turn_ctx)
         try:
             return asyncio.run(route[name]['call'](args))
         finally:
             turn_context.reset(tok)
 
     # A chat the owner handed to another partner reads that partner's documents.
-    partners_seen.clear()
-    assert 'sources/bang-gia.md' in call('naota_docs_list', {}, 'b1', partner='tu-van')
-    assert partners_seen and set(partners_seen) == {'tu-van'}
-    listed = call('naota_docs_list', {}, 'b1')
-    assert 'sources/bang-gia.md' in listed and 'doi-tra' not in listed and 'Daily Log' not in listed
-    assert 'ERROR' in call('naota_docs_read', {'path': '01 - Daily Log/2026-11-09.md'}, 'b1')
-    assert '120 nghìn' in call('naota_docs_read', {'path': 'sources/bang-gia.md'}, 'b1')
-    assert 'chưa có tài liệu' in call('naota_docs_list', {}, '')
-    assert 'Không có đoạn' in call('naota_docs_search', {'query': 'nước mắm giá'}, '')
+    seen_partners.clear()
+    assert 'sources/bang-gia.md' in call_tool('naota_docs_list', {}, 'b1', partner='tu-van')
+    assert seen_partners and set(seen_partners) == {'tu-van'}
+    docs_listed = call_tool('naota_docs_list', {}, 'b1')
+    assert (
+        'sources/bang-gia.md' in docs_listed
+        and 'doi-tra' not in docs_listed
+        and 'Daily Log' not in docs_listed
+    )
+    assert 'ERROR' in call_tool('naota_docs_read', {'path': '01 - Daily Log/2026-11-09.md'}, 'b1')
+    assert '120 nghìn' in call_tool('naota_docs_read', {'path': 'sources/bang-gia.md'}, 'b1')
+    assert 'chưa có tài liệu' in call_tool('naota_docs_list', {}, '')
+    assert 'Không có đoạn' in call_tool('naota_docs_search', {'query': 'nước mắm giá'}, '')
 
 
 def test_every_bot_call_site_passes_the_agent_files():
-    rt = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
+    runtime_src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
     # Every call site passes the bot's own (agent) files, whatever the local name of that list.
     files_var = r'(\w+) = (?:await asyncio\.to_thread\(bot_doc_files, cfg\)|bot_doc_files\(cfg\))'
-    names = set(re.findall(files_var, rt))
+    names = set(re.findall(files_var, runtime_src))
     assert names, 'the agent files are read with bot_doc_files(cfg)'
     alt = '|'.join(map(re.escape, names))
     assert re.search(
-        r"chatbot_grounding\.thu_thap, root, text, 4, linked\[(['\"])docs\1\], chat_id, (" + alt + r')\s*\)',
-        rt,
+        r"chatbot_grounding\.thu_thap, root, text, 4, linked\[(['\"])docs\1\], chat_id, ("
+        + alt
+        + r')\s*\)',
+        runtime_src,
     )
     assert re.search(
         r'chatbot_doc_tools\.table_of_contents, root, chatbot_doc_tools\.INDEX_MAX, chat_id,\s*('
         + alt
         + r')\b',
-        rt,
+        runtime_src,
     )
-    assert re.search(r'chatbot_grounding\.chi_muc\(root, None, (' + alt + r')\)', rt) and re.search(
-        r'has_scoped_docs\(root, (' + alt + r')\)', rt
-    )
-    assert 'list_doc_titles(root)' not in rt
+    assert re.search(
+        r'chatbot_grounding\.chi_muc\(root, None, (' + alt + r')\)', runtime_src
+    ) and re.search(r'has_scoped_docs\(root, (' + alt + r')\)', runtime_src)
+    assert 'list_doc_titles(root)' not in runtime_src
     tools = (SERVER / 'chatbot_doc_tools.py').read_text(encoding='utf-8')
     assert tools.count('turn_files()') >= 3
 

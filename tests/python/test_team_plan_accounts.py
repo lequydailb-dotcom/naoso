@@ -1,13 +1,14 @@
-"""Team turns rotate over the accounts of a subscription plan card, like chat and background work (10/11/2026).
+"""Team turns rotate over a subscription plan card's accounts, as chat and background work do (10/11/2026).
 
     python tests/run.py team_plan_accounts      (no network, no CLI needed)
 
-Customer report, 10/11/2026: a Claude Code card with two accounts. Account 1 hit its weekly limit; chat and background
-work were already running on the second account, but every team member answered "You've hit your weekly limit · resets
-7am (Asia/Ho_Chi_Minh)". The team engine factory (`main._team_engine_for`) never picked a plan account, so team turns
-always ran on account 1.
+Customer report, 10/11/2026: a Claude Code card with two accounts. Account 1 hit its weekly
+limit; chat and background work had already moved to the second account, yet every team member
+answered "You've hit your weekly limit · resets 7am (Asia/Ho_Chi_Minh)". The team engine factory
+(`main._team_engine_for`) never picked a plan account, so team turns always ran on account 1.
 
-Goes through the REAL factory (only `team_engine.build` / `build_tools` swapped for fake engines); no model is called.
+Runs through the REAL factory (only `team_engine.build` / `build_tools` are swapped for fake
+engines); no model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -16,6 +17,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 from unittest.mock import patch
 
 _TMP = Path(tempfile.mkdtemp(prefix='naota-team-acc-'))
@@ -24,8 +26,8 @@ _FAKE_HOME = _TMP / 'home'
 (_FAKE_HOME / '.claude').mkdir(parents=True, exist_ok=True)
 os.environ['HOME'] = str(_FAKE_HOME)
 os.environ['USERPROFILE'] = str(_FAKE_HOME)
-for v in ('CODEX_HOME', 'GROK_HOME', 'CLAUDE_CONFIG_DIR'):
-    os.environ.pop(v, None)
+for variable in ('CODEX_HOME', 'GROK_HOME', 'CLAUDE_CONFIG_DIR'):
+    os.environ.pop(variable, None)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
@@ -40,15 +42,16 @@ import team_runner as TR  # noqa: E402
 
 fails = []
 CLAUDE = 'anthropic-cli'
+ACCOUNTS = ('main', 'acc_b')
 WEEKLY = "You've hit your weekly limit · resets 7am (Asia/Ho_Chi_Minh)"
+LIMIT_FINAL = [{'type': 'final', 'content': WEEKLY, 'is_error': True, 'subtype': 'success'}]
+NOBODY_RESTING = {'main': False, 'acc_b': False}
+ACCOUNT_1_RESTING = {'main': True, 'acc_b': False}
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
         fails.append(name)
 
@@ -60,7 +63,7 @@ BRAIN = _TMP / 'brain'
     encoding='utf-8',
 )
 TEAM = {'brain_id': main._brain_key(str(BRAIN)), 'team_id': 'tm_accounts01', 'session_id': ''}
-INFO = {
+MEMBER = {
     'slug': 'mkt',
     'name': 'Trưởng phòng Marketing',
     'system': 's',
@@ -69,29 +72,29 @@ INFO = {
 }
 
 
-def settings(extra_account: bool):
-    cfg = cfgmod.read_settings()
-    m = cfg.setdefault('model', {})
-    m['provider'] = CLAUDE
-    m.pop('accounts', None)
+def use_claude_plan(extra_account: bool):
+    settings = cfgmod.read_settings()
+    model = settings.setdefault('model', {})
+    model['provider'] = CLAUDE
+    model.pop('accounts', None)
     if extra_account:
-        P.add(m, CLAUDE, 'acc_b', 'Tài khoản phụ')
+        P.add(model, CLAUDE, 'acc_b', 'Tài khoản phụ')
         (P.home(CLAUDE, 'acc_b') / '.credentials.json').write_text('{}', encoding='utf-8')
-    cfgmod.write_settings(cfg)
+    cfgmod.write_settings(settings)
 
 
-def rested():
-    return {a: bool(R.resting_until(CLAUDE, a)) for a in ('main', 'acc_b')}
+def resting():
+    return {account: bool(R.resting_until(CLAUDE, account)) for account in ACCOUNTS}
 
 
-def wake():
-    for a in ('main', 'acc_b'):
-        R.clear_rest(CLAUDE, a)
+def wake_all():
+    for account in ACCOUNTS:
+        R.clear_rest(CLAUDE, account)
     main._PIN_LIMITED.clear()
 
 
 class Engine:
-    """A fake plan engine: `script[account id]` is the list of events that account answers with."""
+    """Fake plan engine: `script[account id]` lists the events that account answers with."""
 
     ran = []
 
@@ -103,209 +106,215 @@ class Engine:
         return True
 
     async def query(self, prompt):
-        acc = getattr(self, 'account_id', 'untouched')
-        Engine.ran.append(acc)
-        for ev in self.script.get(
-            acc, [{'type': 'final', 'content': f'Báo cáo quảng cáo, chạy trên {acc}.'}]
-        ):
-            yield ev
+        account = getattr(self, 'account_id', 'untouched')
+        Engine.ran.append(account)
+        default = [{'type': 'final', 'content': f'Báo cáo quảng cáo, chạy trên {account}.'}]
+        for event in self.script.get(account, default):
+            yield event
 
 
-LIMIT_FINAL = [{'type': 'final', 'content': WEEKLY, 'is_error': True, 'subtype': 'success'}]
+class Turn(NamedTuple):
+    result: object
+    error: object
+    ran: list
 
 
-async def _started(*a):
+async def _engine_started(*_args):
     return None
 
 
-def turn(script, tool_turn=False):
-    """One team turn through the real factory. Returns (result or None, error or None, accounts it ran on)."""
+def team_turn(script, tool_turn=False):
+    """One team turn through the real factory: the result or None, the error or None, accounts used."""
     Engine.ran = []
+
+    def build(spec, base, tag, settings=None):
+        return Engine(script)
+
+    def build_tools(spec, base, tag, settings=None, mode='full', codex_profile=None):
+        return Engine(script)
+
     with (
-        patch.object(main, '_team_agent_info', return_value=INFO),
-        patch.multiple(
-            team_engine,
-            build=lambda spec, base, tag, settings=None: Engine(script),
-            build_tools=lambda spec,
-            base,
-            tag,
-            settings=None,
-            mode='full',
-            codex_profile=None: Engine(script),
-        ),
+        patch.object(main, '_team_agent_info', return_value=MEMBER),
+        patch.multiple(team_engine, build=build, build_tools=build_tools),
     ):
-        prov, _model, run = main._team_engine_for(
+        _provider, _model, run = main._team_engine_for(
             TEAM, 'agent-mkt', 'work' if tool_turn else 'member_reply'
         )
-        req = {
+        request = {
             'team_id': TEAM['team_id'],
             'turn_id': 'turn-1',
             'system': 's',
             'prompt': 'p',
-            'engine_started': _started,
+            'engine_started': _engine_started,
             'tool_turn': tool_turn,
         }
         try:
-            return asyncio.run(run(req)), None, list(Engine.ran)
-        except Exception as ex:  # noqa: BLE001 - the runner turns this into the "Chưa trả lời được" line
-            return None, ex, list(Engine.ran)
+            return Turn(asyncio.run(run(request)), None, list(Engine.ran))
+        except Exception as error:  # noqa: BLE001 - the runner turns this into the "Chưa trả lời được" line
+            return Turn(None, error, list(Engine.ran))
 
 
-# ---- 1. one account: nothing changes, the provider's own sentence is the error -------------------------------------
-settings(extra_account=False)
-wake()
-res, err, ran = turn({'main': LIMIT_FINAL})
-check('one account: the turn runs once, on account 1', ran == ['main'], ran)
+def is_outcome_error(error):
+    return isinstance(error, TR.EngineOutcomeError)
+
+
+# ---- 1. One account: nothing changes, the provider's own sentence is the error ----
+use_claude_plan(extra_account=False)
+wake_all()
+turn = team_turn({'main': LIMIT_FINAL})
+check('one account: the turn runs once, on account 1', turn.ran == ['main'], turn.ran)
 check(
     "one account: the provider's sentence is the turn's error, as before",
-    isinstance(err, TR.EngineOutcomeError)
-    and err.kind == 'final_error'
-    and 'weekly limit' in err.detail,
-    err,
+    is_outcome_error(turn.error)
+    and turn.error.kind == 'final_error'
+    and 'weekly limit' in turn.error.detail,
+    turn.error,
 )
 check(
     'one account: no tool was called, so a job step may still retry on its own (team_retry)',
-    getattr(err, 'team_tool_calls', None) == 0,
+    getattr(turn.error, 'team_tool_calls', None) == 0,
 )
 
-# ---- 2. the customer's case: account 1 already resting, the team turn starts on the other account ------------------
-settings(extra_account=True)
-wake()
+# ---- 2. The customer's case: account 1 already resting, the team turn starts on the other ----
+use_claude_plan(extra_account=True)
+wake_all()
 R.mark_rest(CLAUDE, 'main', seconds=3600)  # chat or background work found it out of quota earlier
-res, err, ran = turn({'main': LIMIT_FINAL})
+turn = team_turn({'main': LIMIT_FINAL})
 check(
     'account 1 resting: the team turn runs on the account that still has quota',
-    ran == ['acc_b'] and err is None,
-    (ran, err),
+    turn.ran == ['acc_b'] and turn.error is None,
+    (turn.ran, turn.error),
 )
-check('and answers', res is not None and 'acc_b' in res['text'], res)
-check('a turn that did not move carries no note', res is not None and res['engine_note'] == '', res)
+check('and answers', turn.result is not None and 'acc_b' in turn.result['text'], turn.result)
+check(
+    'a turn that did not move carries no note',
+    turn.result is not None and turn.result['engine_note'] == '',
+    turn.result,
+)
 
-# ---- 3. account 1 runs out DURING a team turn: it rests and the turn runs again at once on the next account --------
-wake()
-res, err, ran = turn({'main': LIMIT_FINAL})
+# ---- 3. Account 1 runs out DURING a team turn: it rests and the turn reruns on the next account ----
+wake_all()
+turn = team_turn({'main': LIMIT_FINAL})
 check(
     'out of quota mid-rotation: the turn runs again on the next account',
-    ran == ['main', 'acc_b'] and err is None,
-    (ran, err),
+    turn.ran == ['main', 'acc_b'] and turn.error is None,
+    (turn.ran, turn.error),
 )
 check(
     'the account that ran out rests, the other does not',
-    rested() == {'main': True, 'acc_b': False},
-    rested(),
+    resting() == ACCOUNT_1_RESTING,
+    resting(),
 )
 check(
     'the message says which account answered and why',
-    res is not None
-    and 'Tài khoản phụ' in res['engine_note']
-    and 'Claude Code' in res['engine_note'],
-    res,
+    turn.result is not None
+    and 'Tài khoản phụ' in turn.result['engine_note']
+    and 'Claude Code' in turn.result['engine_note'],
+    turn.result,
 )
 check(
     'the plan is not marked out of quota while an account can still run',
     not main._pin_limited_until(CLAUDE),
 )
-res, err, ran = turn({'main': LIMIT_FINAL})
+turn = team_turn({'main': LIMIT_FINAL})
 check(
     'the next team turn starts on the account with quota, no wasted refusal',
-    ran == ['acc_b'] and err is None,
-    ran,
+    turn.ran == ['acc_b'] and turn.error is None,
+    turn.ran,
 )
 
-# ---- 4. Claude Code prints the sentence as the ANSWER, not flagged as an error ------------------------------------
-wake()
-res, err, ran = turn({'main': [{'type': 'final', 'content': WEEKLY}]})
+# ---- 4. Claude Code prints the sentence as the ANSWER, not flagged as an error ----
+wake_all()
+turn = team_turn({'main': [{'type': 'final', 'content': WEEKLY}]})
 check(
     "the out-of-quota sentence as a plain answer moves on too, it is never posted as the member's reply",
-    ran == ['main', 'acc_b']
-    and err is None
-    and res is not None
-    and 'weekly limit' not in res['text'],
-    (ran, err, res),
+    turn.ran == ['main', 'acc_b']
+    and turn.error is None
+    and turn.result is not None
+    and 'weekly limit' not in turn.result['text'],
+    turn,
 )
-wake()
-quote = (
+wake_all()
+quoting_answer = (
     'Khi Claude báo "You\'ve hit your weekly limit" thì anh chờ tới giờ mở lại rồi thử lại ạ. ' * 8
 )
-res, err, ran = turn({'main': [{'type': 'final', 'content': quote}]})
+turn = team_turn({'main': [{'type': 'final', 'content': quoting_answer}]})
 check(
     'an answer that only QUOTES the sentence is a normal answer',
-    ran == ['main']
-    and err is None
-    and res is not None
-    and res['text'] == quote
-    and rested() == {'main': False, 'acc_b': False},
-    (ran, err),
+    turn.ran == ['main']
+    and turn.error is None
+    and turn.result is not None
+    and turn.result['text'] == quoting_answer
+    and resting() == NOBODY_RESTING,
+    (turn.ran, turn.error),
 )
 
-# ---- 5. every account out of quota: the error comes back, nothing loops --------------------------------------------
-wake()
-res, err, ran = turn({'main': LIMIT_FINAL, 'acc_b': LIMIT_FINAL})
+# ---- 5. Every account out of quota: the error comes back, nothing loops ----
+wake_all()
+turn = team_turn({'main': LIMIT_FINAL, 'acc_b': LIMIT_FINAL})
 check(
     "every account out: each is tried once, then the provider's sentence is the error",
-    ran == ['main', 'acc_b']
-    and isinstance(err, TR.EngineOutcomeError)
-    and 'weekly limit' in err.detail,
-    (ran, err),
+    turn.ran == ['main', 'acc_b']
+    and is_outcome_error(turn.error)
+    and 'weekly limit' in turn.error.detail,
+    (turn.ran, turn.error),
 )
-check('both accounts rest', rested() == {'main': True, 'acc_b': True}, rested())
+check('both accounts rest', resting() == {'main': True, 'acc_b': True}, resting())
 check('the plan now counts as out of quota for chat too', bool(main._pin_limited_until(CLAUDE)))
 
-# ---- 6. a Work step that already called a tool is never run twice --------------------------------------------------
-wake()
-acted = [
+# ---- 6. A Work step that already called a tool is never run twice ----
+wake_all()
+acted_first = [
     {'type': 'tool_call', 'name': 'Write', 'input': {'file_path': 'a.md'}},
     {'type': 'tool_result', 'content': 'ok'},
 ]
-res, err, ran = turn({'main': acted + LIMIT_FINAL}, tool_turn=True)
+turn = team_turn({'main': acted_first + LIMIT_FINAL}, tool_turn=True)
 check(
     'a tool step that acted before running out is not run again on another account',
-    ran == ['main']
-    and isinstance(err, TR.EngineOutcomeError)
-    and getattr(err, 'team_tool_calls', None) == 1,
-    (ran, err),
+    turn.ran == ['main']
+    and is_outcome_error(turn.error)
+    and getattr(turn.error, 'team_tool_calls', None) == 1,
+    (turn.ran, turn.error),
 )
 check(
     "but its account rests, so the owner's Retry lands on the next account",
-    rested() == {'main': True, 'acc_b': False},
-    rested(),
+    resting() == ACCOUNT_1_RESTING,
+    resting(),
 )
-res, err, ran = turn({'main': LIMIT_FINAL}, tool_turn=True)
+turn = team_turn({'main': LIMIT_FINAL}, tool_turn=True)
 check(
     'the retried tool step runs on the account with quota',
-    ran == ['acc_b'] and err is None,
-    (ran, err),
+    turn.ran == ['acc_b'] and turn.error is None,
+    (turn.ran, turn.error),
 )
-wake()
-res, err, ran = turn({'main': LIMIT_FINAL}, tool_turn=True)
+wake_all()
+turn = team_turn({'main': LIMIT_FINAL}, tool_turn=True)
 check(
     'a tool step refused before any tool call moves on at once',
-    ran == ['main', 'acc_b'] and err is None,
-    (ran, err),
+    turn.ran == ['main', 'acc_b'] and turn.error is None,
+    (turn.ran, turn.error),
 )
 
-# ---- 7. another kind of error is left alone ------------------------------------------------------------------------
-wake()
-res, err, ran = turn({'main': [{'type': 'final', 'content': 'model not found', 'is_error': True}]})
+# ---- 7. Any other kind of error is left alone ----
+wake_all()
+turn = team_turn({'main': [{'type': 'final', 'content': 'model not found', 'is_error': True}]})
 check(
     'an error that is not about quota does not move or rest anything',
-    ran == ['main']
-    and isinstance(err, TR.EngineOutcomeError)
-    and rested() == {'main': False, 'acc_b': False},
-    (ran, err, rested()),
+    turn.ran == ['main'] and is_outcome_error(turn.error) and resting() == NOBODY_RESTING,
+    (turn.ran, turn.error, resting()),
 )
 
-# ---- 8. Claude Code on an API key has no plan account to rotate ----------------------------------------------------
-wake()
-cfg = cfgmod.read_settings()
-cfg['model']['claude_auth'] = 'api_key'
-cfgmod.write_settings(cfg)
+# ---- 8. Claude Code on an API key has no plan account to rotate ----
+wake_all()
+settings = cfgmod.read_settings()
+settings['model']['claude_auth'] = 'api_key'
+cfgmod.write_settings(settings)
 R.mark_rest(CLAUDE, 'main', seconds=3600)
-res, err, ran = turn({})
+turn = team_turn({})
 check(
     'Claude Code on an API key: the engine is left as it is (the key pays, no plan account is picked)',
-    ran == ['untouched'] and err is None,
-    ran,
+    turn.ran == ['untouched'] and turn.error is None,
+    turn.ran,
 )
 
 print(f"\n{'ĐỎ' if fails else 'XANH'}: {len(fails)} lỗi")

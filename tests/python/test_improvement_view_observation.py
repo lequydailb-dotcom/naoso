@@ -1,4 +1,7 @@
-"""Real view/source service with an inert synthetic CLI observer; no native query."""
+"""The real view and source service, with a harmless dummy CLI whose bytes are observed.
+
+No native query runs: the dummy executable is only read and hashed, never started.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -12,61 +15,73 @@ import improvement_trial_selection as selection
 import test_improvement_view_sources as sources
 
 
-class ViewObservationTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase):
-    def observe_binary(self):
-        # Runtime staging must not mutate pinned skill-source authority. Linux
-        # directory ctime changes when a sibling is created after provenance.
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='view-runtime-')))
-        binary = directory / 'inert-runtime.exe'
-        binary.write_bytes(b'Synthetic binary observer; never execute')
-        selected = self.host.selected_engine
+class ViewSightingTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase):
+    def _frozen_service(self):
+        service = self.views_service()
+        self.freeze(service)
+        return service
 
-        def observe():
-            # Keep this fixture's existing synthetic pin and real frozen bindings.
-            # Only CLI observation I/O is added; this grants no native readiness.
-            selection._read_binary(binary, selection.MAX_BINARY_BYTES)
-            return selected()
+    def _observe_dummy_cli(self):
+        """Make every engine selection also read a dummy CLI file; return that file's path."""
+        # Put the dummy in its own temp folder. Creating it beside the pinned skill sources would
+        # bump the folder ctime on Linux and look like the skill authority had changed.
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='view-runtime-')))
+        dummy_cli = folder / 'inert-runtime.exe'
+        dummy_cli.write_bytes(b'Synthetic binary observer; never execute')
+        real_selected_engine = self.host.selected_engine
 
-        self.enterContext(patch.object(self.host, 'selected_engine', side_effect=observe))
-        return binary
+        def selected_engine_with_read():
+            # Pins and frozen bindings stay as the fixture made them. The extra read only adds
+            # observation I/O; it does not make anything natively ready.
+            selection._read_binary(dummy_cli, selection.MAX_BINARY_BYTES)
+            return real_selected_engine()
+
+        self.enterContext(
+            patch.object(self.host, 'selected_engine', side_effect=selected_engine_with_read)
+        )
+        return dummy_cli
+
+    def _load_baseline(self, service):
+        return service.load_current(self.owner, self.comparison['id'], 'baseline')
 
     async def test_real_current_view_bounds_all_twelve_nested_binary_observations(self):
-        subject = self.views_service()
-        self.freeze(subject)
-        binary = self.observe_binary()
-        with patch.object(selection, '_read_stable', wraps=selection._read_stable) as read:
-            resolved = subject.load_current(self.owner, self.comparison['id'], 'baseline')
-        reads = [
+        service = self._frozen_service()
+        dummy_cli = self._observe_dummy_cli()
+        with patch.object(selection, '_read_stable', wraps=selection._read_stable) as stable_read:
+            resolved = self._load_baseline(service)
+        digest_reads_of_cli = [
             call
-            for call in read.call_args_list
-            if call.args[0] == binary and call.kwargs.get('digest')
+            for call in stable_read.call_args_list
+            if call.args[0] == dummy_cli and call.kwargs.get('digest')
         ]
-        self.assertEqual(len(reads), 2)
+        self.assertEqual(len(digest_reads_of_cli), 2)
         self.assertEqual(self.host.selected_engine.call_count, 12)
         self.assertEqual(hashlib.sha256(resolved.content).hexdigest(), self.proposal['base_hash'])
 
     async def test_binary_change_after_last_capture_cannot_escape_as_a_resolved_view(self):
-        subject = self.views_service()
-        self.freeze(subject)
-        binary = self.observe_binary()
+        service = self._frozen_service()
+        dummy_cli = self._observe_dummy_cli()
         import improvement_views as views
 
-        capture, calls = views.capture_sources, 0
+        real_capture = views.capture_sources
+        capture_count = 0
 
-        def changed(*args, **kwargs):
-            nonlocal calls
-            result = capture(*args, **kwargs)
-            calls += 1
-            if calls == 2:
-                binary.write_bytes(b'Changed after all ordinary source capture checks')
+        def capture_then_edit_cli_on_second_pass(*args, **kwargs):
+            nonlocal capture_count
+            result = real_capture(*args, **kwargs)
+            capture_count += 1
+            if capture_count == 2:
+                dummy_cli.write_bytes(b'Changed after all ordinary source capture checks')
             return result
 
         with (
-            patch.object(views, 'capture_sources', side_effect=changed),
+            patch.object(
+                views, 'capture_sources', side_effect=capture_then_edit_cli_on_second_pass
+            ),
             self.assertRaisesRegex(ValueError, 'source_changed'),
         ):
-            subject.load_current(self.owner, self.comparison['id'], 'baseline')
-        self.assertEqual(calls, 2)
+            self._load_baseline(service)
+        self.assertEqual(capture_count, 2)
 
 
 if __name__ == '__main__':

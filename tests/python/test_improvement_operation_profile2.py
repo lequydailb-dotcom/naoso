@@ -1,4 +1,4 @@
-"""Actual operation2 workspace/profile, engineering binding seam, no native call."""
+"""Real operation2 workspace and profile with an engineering binding seam; nothing native runs."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -10,10 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import improvement_operation_protocol as protocol
-import improvement_operation_profile as OP
+import improvement_operation_profile as op_mod
 from improvement_native_protocol import _ENV_FIXED, _ENV_PATHS
 from improvement_store import _hash, _json
-import test_improvement_operation_workspace as W
+import test_improvement_operation_workspace as workspace_mod
 
 
 class EngineeringOperationBinding:
@@ -38,16 +38,16 @@ class EngineeringOperationBinding:
 
 class OperationProfileTwoTests(unittest.TestCase):
     def setUp(self):
-        self.fixture = W.OperationWorkspaceTests()
+        self.fixture = workspace_mod.OperationWorkspaceTests()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
         self.boundary = []
 
     def installation(self, version=2):
-        workspace = self.fixture.workspace()
-        value = W.materialization()
-        value['version'] = version
-        config = {
+        sandbox = self.fixture.workspace()
+        item_value = workspace_mod.materialization()
+        item_value['version'] = version
+        conf = {
             'version': 1,
             'provider': 'anthropic-cli',
             'engine_id': 'claude-sdk',
@@ -60,169 +60,171 @@ class OperationProfileTwoTests(unittest.TestCase):
             'profile_version': 'engineering',
             'profile_hash': 'b' * 64,
         }
-        value['engine_config_hash'] = _hash(config)
-        receipt = workspace.prepare('operation-1', 1, value)
-        self.addCleanup(workspace.cleanup_proven, 'operation-1', 1, receipt)
+        item_value['engine_config_hash'] = _hash(conf)
+        ticket = sandbox.prepare('operation-1', 1, item_value)
+        self.addCleanup(sandbox.cleanup_proven, 'operation-1', 1, ticket)
 
         async def acknowledge():
             self.boundary.append('ack')
 
-        profile = OP.OperationProfile(
-            config, workspace, receipt, 'c' * 64, before_query=acknowledge
+        settings = op_mod.OperationProfile(
+            conf, sandbox, ticket, 'c' * 64, before_query=acknowledge
         )
-        engine = SimpleNamespace(session_id=None, cwd=receipt['path'], _on_stderr=lambda text: None)
-        return profile, engine, value, receipt
+        driver = SimpleNamespace(session_id=None, cwd=ticket['path'], _on_stderr=lambda text: None)
+        return settings, driver, item_value, ticket
 
     def bind(self, profile, runtime=None):
-        environment = {**dict.fromkeys(_ENV_PATHS, 'engineering-exact-path'), **_ENV_FIXED}
+        env_vars = {**dict.fromkeys(_ENV_PATHS, 'engineering-exact-path'), **_ENV_FIXED}
         with patch('improvement_native_profile.NativeProfileBinding', EngineeringOperationBinding):
             profile.bind_native_runtime(
-                object() if runtime is None else runtime, environment=environment
+                object() if runtime is None else runtime, environment=env_vars
             )
-        return EngineeringOperationBinding.instances[-1], environment
+        return EngineeringOperationBinding.instances[-1], env_vars
 
     def test_input2_accepts_only_exact_v1_field_and_data_contract_without_upgrading_v1(self):
-        old = W.materialization()
-        value = {**old, 'version': 2}
-        self.assertEqual(protocol.operation_materialization(old), old)
-        self.assertEqual(protocol.operation_materialization(value), value)
-        self.assertNotEqual(_hash(value), _hash(old))
-        for changes in (
+        previous = workspace_mod.materialization()
+        item_value = {**previous, 'version': 2}
+        self.assertEqual(protocol.operation_materialization(previous), previous)
+        self.assertEqual(protocol.operation_materialization(item_value), item_value)
+        self.assertNotEqual(_hash(item_value), _hash(previous))
+        for deltas in (
             {'version': True},
             {'version': 3},
             {'native_ready': True},
             {'data': {'task': 'unhashed replacement'}},
             {'learning_origin': 'trial'},
         ):
-            with self.subTest(changes=changes), self.assertRaises(ValueError):
-                protocol.operation_materialization({**value, **changes})
-        self.assertEqual(protocol.operation_request(value['request']), old['request'])
+            with self.subTest(changes=deltas), self.assertRaises(ValueError):
+                protocol.operation_materialization({**item_value, **deltas})
+        self.assertEqual(protocol.operation_request(item_value['request']), previous['request'])
 
     def test_two_options_and_start_fail_closed_without_native_binding(self):
-        profile, engine, _, _ = self.installation()
-        self.assertFalse(hasattr(profile, 'create_client'))
+        settings, driver, _, _ = self.installation()
+        self.assertFalse(hasattr(settings, 'create_client'))
         with self.assertRaisesRegex(ValueError, 'native.*unbound'):
-            profile.options(engine)
+            settings.options(driver)
         with self.assertRaisesRegex(ValueError, 'native.*unbound'):
-            asyncio.run(profile.before_query())
+            asyncio.run(settings.before_query())
         self.assertEqual(self.boundary, [])
 
-    def test_policy_identity_data_and_canonical_user_input_bind_actual_operation(self):
-        profile, engine, value, receipt = self.installation()
+    def test_policy_identity_data_and_normal_user_input_bind_actual_operation(self):
+        settings, driver, item_value, ticket = self.installation()
         with patch.object(
-            profile._native,
+            settings._native,
             'bind_native_runtime',
             side_effect=AssertionError('Trial4 binder is not operation authority'),
         ):
-            binding, environment = self.bind(profile)
-        expected = {
+            binder, env_vars = self.bind(settings)
+        wanted = {
             'version': 2,
-            'cli_path': profile.pin['cli_path'],
-            'model': profile.pin['model'],
-            'reasoning': profile.pin['reasoning'],
-            'prompt_hash': hashlib.sha256(profile.system_prompt.encode()).hexdigest(),
-            'cwd': receipt['path'],
+            'cli_path': settings.pin['cli_path'],
+            'model': settings.pin['model'],
+            'reasoning': settings.pin['reasoning'],
+            'prompt_hash': hashlib.sha256(settings.system_prompt.encode()).hexdigest(),
+            'cwd': ticket['path'],
             'tools': ['mcp__fixture__fixture_read'],
             'tool_policy': 'fixture_only',
         }
         self.assertEqual(
-            binding.arguments,
+            binder.arguments,
             {
                 'kind': 'operation',
                 'identity': {
-                    key: receipt[key]
-                    for key in ('operation_id', 'attempt', 'role', 'purpose', 'input_hash')
+                    lookup_key: ticket[lookup_key]
+                    for lookup_key in ('operation_id', 'attempt', 'role', 'purpose', 'input_hash')
                 },
-                'data_hash': value['request']['input_hash'],
-                'user_prompt': profile.user_prompt(),
-                'environment': environment,
-                'query_policy': expected,
+                'data_hash': item_value['request']['input_hash'],
+                'user_prompt': settings.user_prompt(),
+                'environment': env_vars,
+                'query_policy': wanted,
             },
         )
-        self.assertNotEqual(binding.arguments['data_hash'], receipt['input_hash'])
-        options = profile.options(engine)
-        self.assertIs(profile.create_client(options), binding)
-        self.assertEqual(options.allowed_tools, ['mcp__fixture__fixture_read'])
-        self.assertEqual(set(options.mcp_servers), {'fixture'})
+        self.assertNotEqual(binder.arguments['data_hash'], ticket['input_hash'])
+        opts = settings.options(driver)
+        self.assertIs(settings.create_client(opts), binder)
+        self.assertEqual(opts.allowed_tools, ['mcp__fixture__fixture_read'])
+        self.assertEqual(set(opts.mcp_servers), {'fixture'})
 
-    def test_environment_options_and_delivery_snapshots_are_defensive(self):
-        profile, engine, _, _ = self.installation()
-        binding, environment = self.bind(profile)
-        environment['HOME'] = 'caller mutation'
-        options = profile.options(engine)
-        self.assertEqual(options.env, binding.arguments['environment'])
-        options.env['HOME'] = 'options mutation'
-        self.assertEqual(profile.options(engine).env, binding.arguments['environment'])
-        self.assertIsNone(profile.installation_receipt('session-a')['native_input_delivery'])
-        binding.delivery = {'version': 1, 'engineering_only': 'completed-original-write'}
-        receipt = profile.installation_receipt('session-a')
-        receipt['native_input_delivery'].clear()
+    def test_environment_options_and_handoff_snapshots_are_defensive(self):
+        settings, driver, _, _ = self.installation()
+        binder, env_vars = self.bind(settings)
+        env_vars['HOME'] = 'caller mutation'
+        opts = settings.options(driver)
+        self.assertEqual(opts.env, binder.arguments['environment'])
+        opts.env['HOME'] = 'options mutation'
+        self.assertEqual(settings.options(driver).env, binder.arguments['environment'])
+        self.assertIsNone(settings.installation_receipt('session-a')['native_input_delivery'])
+        binder.delivery = {'version': 1, 'engineering_only': 'completed-original-write'}
+        ticket = settings.installation_receipt('session-a')
+        ticket['native_input_delivery'].clear()
         self.assertEqual(
-            profile.installation_receipt('session-a')['native_input_delivery'], binding.delivery
+            settings.installation_receipt('session-a')['native_input_delivery'], binder.delivery
         )
 
     def test_binding_is_once_before_options_start_and_failed_bind_has_no_factory(self):
-        profile, engine, _, _ = self.installation()
+        settings, driver, _, _ = self.installation()
         with self.assertRaises(ValueError):
-            self.bind(profile, 'reject')
-        self.assertFalse(hasattr(profile, 'create_client'))
-        self.bind(profile)
-        profile.options(engine)
+            self.bind(settings, 'reject')
+        self.assertFalse(hasattr(settings, 'create_client'))
+        self.bind(settings)
+        settings.options(driver)
         with self.assertRaises(ValueError):
-            self.bind(profile)
-        asyncio.run(profile.before_query())
+            self.bind(settings)
+        asyncio.run(settings.before_query())
         self.assertEqual(self.boundary, ['ack'])
         with self.assertRaises(ValueError):
-            asyncio.run(profile.before_query())
+            asyncio.run(settings.before_query())
 
-    def test_observe_emits_receipt2_with_exact_old_fields_plus_delivery_and_raw_null_usage(self):
+    def test_observe_emits_receipt2_with_exact_old_fields_plus_handoff_and_raw_null_usage(self):
         from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock
 
-        profile, engine, _, _ = self.installation()
-        binding, _ = self.bind(profile)
-        profile.options(engine)
-        events = profile.observe(
+        settings, driver, _, _ = self.installation()
+        binder, _ = self.bind(settings)
+        settings.options(driver)
+        occurrences = settings.observe(
             SystemMessage(
                 'init', {'tools': ['mcp__fixture__fixture_read'], 'session_id': 'session-a'}
             )
         )
-        events += profile.observe(
+        occurrences += settings.observe(
             AssistantMessage(
-                [TextBlock('interim')], model=profile.pin['model'], session_id='session-a'
+                [TextBlock('interim')], model=settings.pin['model'], session_id='session-a'
             )
         )
-        binding.delivery = {'version': 1, 'engineering_only': 'completed-original-write'}
-        events += profile.observe(
+        binder.delivery = {'version': 1, 'engineering_only': 'completed-original-write'}
+        occurrences += settings.observe(
             ResultMessage('success', 0, 0, False, 1, 'session-a', result='{"value":1}\r\n')
         )
-        event = next(item for item in events if item['type'] == 'operation_installation_receipt')
-        receipt = event['receipt']
-        self.assertEqual(set(receipt), OP.RECEIPT_FIELDS | {'native_input_delivery'})
-        self.assertEqual(receipt['version'], 2)
-        self.assertEqual(event['hash'], _hash(receipt))
-        self.assertEqual(receipt['native_input_delivery'], binding.delivery)
-        self.assertIsNone(receipt['actual_reasoning'])
-        self.assertEqual(receipt['coverage']['reasoning'], 'unknown')
-        self.assertIsNone(next(item for item in events if item['type'] == 'usage')['usage'])
-        self.assertLess(
-            events.index(event),
-            next(i for i, item in enumerate(events) if item['type'] == 'terminal'),
+        occurrence = next(
+            entry for entry in occurrences if entry['type'] == 'operation_installation_receipt'
         )
-        self.assertFalse(any(item['type'] == 'installation_receipt' for item in events))
+        ticket = occurrence['receipt']
+        self.assertEqual(set(ticket), op_mod.RECEIPT_FIELDS | {'native_input_delivery'})
+        self.assertEqual(ticket['version'], 2)
+        self.assertEqual(occurrence['hash'], _hash(ticket))
+        self.assertEqual(ticket['native_input_delivery'], binder.delivery)
+        self.assertIsNone(ticket['actual_reasoning'])
+        self.assertEqual(ticket['coverage']['reasoning'], 'unknown')
+        self.assertIsNone(next(entry for entry in occurrences if entry['type'] == 'usage')['usage'])
+        self.assertLess(
+            occurrences.index(occurrence),
+            next(i for i, entry in enumerate(occurrences) if entry['type'] == 'terminal'),
+        )
+        self.assertFalse(any(entry['type'] == 'installation_receipt' for entry in occurrences))
 
     def test_legacy1_keys_prompt_tools_environment_and_absent_factory_remain_exact(self):
-        profile, engine, manifest, _ = self.installation(1)
-        self.assertFalse(hasattr(profile, 'create_client'))
+        settings, driver, spec, _ = self.installation(1)
+        self.assertFalse(hasattr(settings, 'create_client'))
         with self.assertRaises(ValueError):
-            self.bind(profile)
-        options = profile.options(engine)
-        self.assertEqual(options.env, {})
-        self.assertEqual(options.allowed_tools, ['mcp__fixture__fixture_read'])
-        self.assertEqual(set(profile.installation_receipt('session-a')), OP.RECEIPT_FIELDS)
-        self.assertEqual(profile.installation_receipt('session-a')['version'], 1)
+            self.bind(settings)
+        opts = settings.options(driver)
+        self.assertEqual(opts.env, {})
+        self.assertEqual(opts.allowed_tools, ['mcp__fixture__fixture_read'])
+        self.assertEqual(set(settings.installation_receipt('session-a')), op_mod.RECEIPT_FIELDS)
+        self.assertEqual(settings.installation_receipt('session-a')['version'], 1)
         self.assertEqual(
-            profile.user_prompt(),
-            _json({'request': manifest['request'], 'authorized_input': manifest['data']}),
+            settings.user_prompt(),
+            _json({'request': spec['request'], 'authorized_input': spec['data']}),
         )
 
 

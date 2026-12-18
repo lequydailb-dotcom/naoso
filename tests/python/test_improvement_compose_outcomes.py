@@ -36,7 +36,7 @@ class ComposeOutcomeTests(ComposeApiTests):
         )
         self.assertEqual(await self.cold(), [])
         for version in (5, 6, 7):
-            with closing(self.h.store._conn()) as connection:
+            with closing(self.scaffold.store._conn()) as connection:
                 connection.execute('UPDATE improvement_schema SET version=? WHERE id=1', (version,))
                 connection.commit()
             self.assertEqual(await self.cold(), [])
@@ -70,7 +70,7 @@ class ComposeOutcomeTests(ComposeApiTests):
         self.assertEqual(row['operation_id'], begun['operation_id'])
         self.assertEqual(row['authority_status'], 'not_checked')
         self.assertFalse(row['business_proof'])
-        self.assertEqual(self.h.queries, 0)
+        self.assertEqual(self.scaffold.queries, 0)
         current = self.service.records.get(self.owner, self.experiment)
         await self.service.cancel(
             self.owner,
@@ -85,7 +85,7 @@ class ComposeOutcomeTests(ComposeApiTests):
 
     async def test_invalid_output_has_outcome_without_publication_and_current_revoked_grant(self):
         self.synthetic_native()
-        self.h.raw = 'Malformed synthetic output'
+        self.scaffold.raw = 'Malformed synthetic output'
         result = await self.control('compose', authorization_id=self.saved['authorization_id'])
         self.assertEqual(result['status'], 'invalid_output')
         await self.control(
@@ -119,7 +119,7 @@ class ComposeOutcomeTests(ComposeApiTests):
         (row,) = await self.cold()
         self.assertEqual(row['status'], 'keep_base')
         self.assertEqual(row['composition_id'], result['composition_id'])
-        with closing(self.h.store._conn()) as connection:
+        with closing(self.scaffold.store._conn()) as connection:
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'immutable_improvement_history'):
                 connection.execute(
                     "UPDATE improvement_events SET request_hash='bad' WHERE operation='compose_generate'"

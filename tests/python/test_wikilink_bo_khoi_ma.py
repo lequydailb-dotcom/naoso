@@ -1,23 +1,24 @@
-"""Mã bash `[[ ... ]]` KHÔNG phải wikilink, và một đầu dây hỏng không được giết đồ thị.
+"""Bash `[[ ... ]]` is NOT a wikilink, and one broken link end must not take the graph down.
 
     python tests/run.py wikilink_bo_khoi_ma
 
-Vấp thật: vừa cài bộ skill lập trình vào brain xong là khung chat đổ lỗi liên tục
+Real incident: right after a coding skill pack went into a brain, the chat pane kept throwing
 
     Error: node not found: ! "$command_file" =~ \\.md$
 
-Đó là một dòng bash trong skill: `[[ ! "$command_file" =~ \\.md$ ]]`. Bash dùng `[[ ... ]]` làm
-phép thử, trùng y hệt cú pháp wikilink của Obsidian. Bộ dò của Naota quét THẲNG văn bản thô nên
-đẻ ra một "note" tên là đoạn mã ấy, gửi cho trình duyệt làm đầu dây, và force-graph ném lỗi mỗi
-khung hình cho tới khi đồ thị chết.
+That came from a bash line inside a skill: `[[ ! "$command_file" =~ \\.md$ ]]`. Bash uses
+`[[ ... ]]` for tests, exactly Obsidian's wikilink syntax. Naota's link scanner read the raw text,
+so it invented a "note" named after that snippet, sent it to the browser as a link end, and
+force-graph threw on every frame until the graph died.
 
-Vì sao chỉ đường LIVE nổ: `build_graph` (dựng lại toàn bộ) tình cờ thoát vì nó chỉ nối khi tên
-khớp một note CÓ THẬT. Đường cập nhật trực tiếp `routes/graph.py::_node_payload` thì gửi thẳng
-mọi thứ dò được. Lỗi vì thế nằm im rất lâu, chỉ chờ một file có đoạn bash đi vào brain.
+Why only the LIVE path blew up: `build_graph` (the full rebuild) escaped by luck, since it only
+links names that match a REAL note. The live update in `routes/graph.py::_node_payload` sent
+everything it found. So the bug lay dormant for a long time, waiting for a file with bash in it.
 
-Sửa hai tầng: server thôi gửi rác (bỏ khối mã trước khi dò), và trình duyệt thôi tin bừa (chỉ
-nối tới node có thật). Tầng hai quan trọng riêng: note bị lọc khỏi đồ thị vì không có liên kết
-nào cũng tạo ra đầu dây trỏ vào hư không, và một đầu dây hỏng không được phép giết cả đồ thị.
+Fixed on two levels: the server stops sending junk (code blocks are stripped before scanning),
+and the browser stops trusting blindly (it only links to nodes that exist). The second level
+matters on its own: a note hidden from the graph for having no links also leaves a link end
+pointing at nothing, and one dangling end must never kill the whole graph.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -30,13 +31,23 @@ _fails = []
 
 
 def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
+    note = '' if cond or extra is None else f'  [{extra}]'
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
         _fails.append(name)
 
 
-# ---- 1. Đọc đúng wikilink thật, bỏ sạch mã ----
-VAN_BAN = (
+def links_in(text):
+    return list(doc_wikilink(text))
+
+
+def read_repo_file(*parts):
+    with open(os.path.join(ROOT, *parts), encoding='utf-8') as handle:
+        return handle.read()
+
+
+# ---- 1. Real wikilinks are read, every kind of code is dropped ----
+MIXED_NOTE = (
     'Xem [[ghi chu that]] và [[thu muc/note khac|bí danh]] và [[co neo#muc]].\n'
     '\n'
     '```bash\n'
@@ -52,67 +63,80 @@ VAN_BAN = (
     '\n'
     'Còn [[cai nay]] thì tính.\n'
 )
-ra = list(doc_wikilink(VAN_BAN))
-check(
-    'giữ đủ wikilink THẬT (4 cái, kể cả có bí danh và neo)',
-    ra == ['ghi chu that', 'note khac', 'co neo', 'cai nay'],
-    ra,
-)
-check(
-    'CANARY: không còn đọc nhầm phép thử bash trong khối ```',
-    not any('command_file' in x or '$dir' in x for x in ra),
-)
-check('bỏ cả khối ~~~ chứ không chỉ ```', not any('-f "$p"' in x for x in ra))
-check('bỏ cả mã trong dòng (dấu huyền)', not any('-z' in x for x in ra))
+found = links_in(MIXED_NOTE)
 
-# Đúng dòng gây lỗi thật.
+
+def none_contain(*fragments):
+    return not any(fragment in link for link in found for fragment in fragments)
+
+
 check(
-    'dòng gây lỗi thật không còn sinh ra đầu dây nào',
-    list(doc_wikilink('```\n[[ ! "$command_file" =~ \\.md$ ]]\n```')) == [],
+    'keeps every REAL wikilink (4, including alias and anchor forms)',
+    found == ['ghi chu that', 'note khac', 'co neo', 'cai nay'],
+    found,
+)
+check(
+    'CANARY: bash tests inside ``` fences are no longer taken for links',
+    none_contain('command_file', '$dir'),
+)
+check('~~~ fences are stripped too, not only ```', none_contain('-f "$p"'))
+check('inline code (backticks) is stripped too', none_contain('-z'))
+
+# The exact line from the incident.
+check(
+    'the line from the incident yields no link end at all',
+    links_in('```\n[[ ! "$command_file" =~ \\.md$ ]]\n```') == [],
 )
 
-# ---- 2. Không làm hỏng ca thường ----
-check('file không có mã: đọc y như cũ', list(doc_wikilink('a [[mot]] b [[hai]]')) == ['mot', 'hai'])
-check('file rỗng / None không nổ', list(doc_wikilink('')) == [] and list(doc_wikilink(None)) == [])
+# ---- 2. Ordinary notes behave as before ----
+check('a note without code reads as before', links_in('a [[mot]] b [[hai]]') == ['mot', 'hai'])
+check('empty text and None do not crash', links_in('') == [] and links_in(None) == [])
 check(
-    'bo_khoi_ma giữ nguyên văn bản không có mã',
+    'bo_khoi_ma leaves code-free text untouched',
     bo_khoi_ma('chi la chu thuong') == 'chi la chu thuong',
 )
 check(
-    'wikilink NGOÀI khối mã vẫn giữ dù file có khối mã',
-    'van giu' in list(doc_wikilink('```\ncode\n```\n[[van giu]]')),
+    'a wikilink OUTSIDE a code block survives in a file that has one',
+    'van giu' in links_in('```\ncode\n```\n[[van giu]]'),
 )
 
-# ---- 3. Cả hai đường dò đều dùng CHUNG một bộ ----
-gb = open(os.path.join(ROOT, 'server', 'graph_builder.py'), encoding='utf-8').read()
-gr = open(os.path.join(ROOT, 'server', 'routes', 'graph.py'), encoding='utf-8').read()
-# build_graph đọc file qua bộ đệm (_parse_file), vẫn chung doc_wikilink.
+# ---- 3. Both scanning paths share the one scanner ----
+builder_source = read_repo_file('server', 'graph_builder.py')
+route_source = read_repo_file('server', 'routes', 'graph.py')
+# build_graph reads files through its cache (_parse_file) but still calls doc_wikilink.
 check(
-    'build_graph dùng doc_wikilink', 'targets = list(dict.fromkeys(doc_wikilink(fh.read())))' in gb
-)
-check('đường live (_node_payload) cũng dùng doc_wikilink', 'for t in doc_wikilink(content):' in gr)
-# Regex thô chỉ được dùng ĐÚNG MỘT chỗ: bên trong doc_wikilink, sau khi đã bỏ khối mã. Thêm
-# một chỗ quét thẳng nữa là lỗi này quay lại y nguyên ở đường đó.
-check('CANARY: routes/graph.py không tự quét regex thô nữa', 'WIKILINK_RE' not in gr)
-check(
-    'CANARY: graph_builder chỉ quét regex thô ĐÚNG MỘT LẦN (trong doc_wikilink)',
-    len(re.findall(r'WIKILINK_RE\.finditer', gb)) == 1,
-    len(re.findall(r'WIKILINK_RE\.finditer', gb)),
+    'build_graph uses doc_wikilink',
+    'targets = list(dict.fromkeys(doc_wikilink(fh.read())))' in builder_source,
 )
 check(
-    'và lần đó nằm SAU khi đã bỏ khối mã',
-    re.search(r'WIKILINK_RE\.finditer\(bo_khoi_ma\(text\)\)', gb) is not None,
+    'the live path (_node_payload) uses doc_wikilink as well',
+    'for t in doc_wikilink(content):' in route_source,
+)
+# The raw regex may run in EXACTLY ONE place: inside doc_wikilink, after code is stripped. A second
+# raw scan anywhere brings this bug straight back on that path.
+check(
+    'CANARY: routes/graph.py no longer runs the raw regex itself', 'WIKILINK_RE' not in route_source
+)
+raw_scans = len(re.findall(r'WIKILINK_RE\.finditer', builder_source))
+check(
+    'CANARY: graph_builder runs the raw regex EXACTLY ONCE (inside doc_wikilink)',
+    raw_scans == 1,
+    raw_scans,
+)
+check(
+    'and that single scan runs AFTER code blocks are stripped',
+    re.search(r'WIKILINK_RE\.finditer\(bo_khoi_ma\(text\)\)', builder_source) is not None,
 )
 
-# ---- 4. Trình duyệt không nối tới node không tồn tại ----
-js = open(os.path.join(ROOT, 'dashboard', 'graph.js'), encoding='utf-8').read()
+# ---- 4. The browser never links to a node that does not exist ----
+graph_js = read_repo_file('dashboard', 'graph.js')
 check(
-    'addOrUpdate dựng tập node có thật trước khi nối',
-    'const coNode = new Set(d.nodes.map(x => x.id));' in js,
+    'addOrUpdate collects the existing node ids before linking',
+    'const coNode = new Set(d.nodes.map(x => x.id));' in graph_js,
 )
 check(
-    'đầu dây trỏ vào hư không thì BỎ QUA, không đẩy vào đồ thị',
-    re.search(r'if \(!coNode\.has\(tid\)\) return;', js) is not None,
+    'a link end pointing at nothing is SKIPPED, not pushed into the graph',
+    re.search(r'if \(!coNode\.has\(tid\)\) return;', graph_js) is not None,
 )
 
 print(('\n%d FAIL' % len(_fails)) if _fails else '\nTat ca OK')

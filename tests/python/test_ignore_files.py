@@ -2,20 +2,23 @@
 
     python tests/run.py ignore_files     (KHÔNG mạng)
 
-Bối cảnh: `Dockerfile:64` là `COPY . .` nên `.dockerignore` là hàng rào DUY NHẤT,
-mà nó đã trôi thành bản sao cũ và yếu hơn `.gitignore` nhiều: thiếu `.secret_key`,
+Bối cảnh: `Dockerfile:64` là `COPY . .` nên `.dockerignore` là hàng rào DUY
+NHẤT, mà nó đã trôi thành bản sao cũ và yếu hơn `.gitignore` nhiều: thiếu
+`.secret_key`,
 `.hub_token`, `.oauth_mcp.json`, `plugins/`, `connector-home/` và mọi file `.db`. Bất kỳ ai
 `docker build` cục bộ đều nướng khoá bí mật của chính mình vào image. Build trên GHCR chạy
-từ checkout sạch nên không dính - đó là lý do lỗi này sống lâu mà không ai thấy.
+từ checkout sạch nên không dính - đó là lý do lỗi này sống lâu mà không ai
+thấy.
 
-Kèm một bẫy riêng của Docker: pattern khớp từ GỐC context chứ KHÔNG tự khớp ở mọi độ sâu
-như .gitignore, nên `.staging/` trần không loại được `server/.staging` (114MB). Muốn khớp
-mọi độ sâu phải viết `**/`.
+Kèm một bẫy riêng của Docker: pattern khớp từ GỐC context chứ KHÔNG tự khớp
+ở mọi độ sâu như .gitignore, nên `.staging/` trần không loại được
+`server/.staging` (114MB). Muốn khớp mọi độ sâu phải viết `**/`.
 
-LƯU Ý về mức tin cậy: phần .gitignore được kiểm bằng chính `git check-ignore` nên là
-CHÂN LÝ. Phần .dockerignore kiểm bằng một bản mô phỏng luật khớp của Docker viết trong file
-này - nó bám theo tài liệu (khớp theo từng đoạn, `**` nuốt số đoạn bất kỳ, khớp cả thư mục
-cha), nhưng vẫn là MÔ PHỎNG. Giá trị chính của nó là khoá cứng cái bẫy `**/` ở trên.
+LƯU Ý về mức tin cậy: phần .gitignore được kiểm bằng chính `git
+check-ignore` nên là CHÂN LÝ. Phần .dockerignore kiểm bằng một bản mô phỏng
+luật khớp của Docker viết trong file này - nó bám theo tài liệu (khớp theo
+từng đoạn, `**` nuốt số đoạn bất kỳ, khớp cả thư mục cha), nhưng vẫn là MÔ
+PHỎNG. Giá trị chính của nó là khoá cứng cái bẫy `**/` ở trên.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
@@ -31,16 +34,16 @@ try:
 except Exception:
     pass
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
+def expect(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
-# ---------------------------------------------------------------- mô phỏng luật Docker
+# == mô phỏng luật Docker ==
 def _khop_doan(pdoan, fdoan) -> bool:
     if not pdoan:
         return not fdoan
@@ -54,48 +57,49 @@ def _khop_doan(pdoan, fdoan) -> bool:
 
 
 def docker_loai(path: str, patterns: list) -> bool:
-    """True nếu Docker sẽ loại path này. Khớp cả khi pattern trúng một thư mục CHA."""
+    """True nếu Docker sẽ loại path này. Khớp cả khi pattern trúng một thư mục
+    CHA."""
     fdoan = path.split('/')
     for raw in patterns:
         p = raw.strip()
         if not p or p.startswith('#'):
             continue
         pdoan = p.rstrip('/').split('/')
-        if any(_khop_doan(pdoan, fdoan[:k]) for k in range(1, len(fdoan) + 1)):
+        if any(_khop_doan(pdoan, fdoan[:key]) for key in range(1, len(fdoan) + 1)):
             return True
     return False
 
 
 DOCKERIGNORE = (ROOT / '.dockerignore').read_text(encoding='utf-8').split('\n')
 
-# ---------------------------------------------------------------- 1. Mô phỏng phải đúng
-# Tự kiểm bản mô phỏng trước khi dùng nó kết luận điều gì.
-check(
+# ---------------------------------------------------------------- 1. Mô
+# phỏng phải đúng Tự kiểm bản mô phỏng trước khi dùng nó kết luận điều gì.
+expect(
     'mô phỏng: pattern trần chỉ khớp gốc, KHÔNG khớp thư mục con',
     docker_loai('.staging/x', ['.staging']) and not docker_loai('server/.staging/x', ['.staging']),
 )
-check(
+expect(
     "mô phỏng: '**/' khớp mọi độ sâu kể cả gốc",
     docker_loai('server/.staging/x', ['**/.staging'])
     and docker_loai('.staging/x', ['**/.staging']),
 )
-check(
+expect(
     'mô phỏng: đường dẫn ghi rõ thì khớp đúng chỗ đó',
     docker_loai('server/.secret_key', ['server/.secret_key'])
     and not docker_loai('other/.secret_key', ['server/.secret_key']),
 )
-check(
+expect(
     'mô phỏng: ký tự đại diện hoạt động',
     docker_loai('server/usage_index.db-wal', ['server/usage_index.db*']),
 )
-check(
+expect(
     'mô phỏng: không loại nhầm mã nguồn',
     not docker_loai('server/main.py', DOCKERIGNORE)
     and not docker_loai('dashboard/console.js', DOCKERIGNORE)
     and not docker_loai('system/plugins/datetime-vn/plugin.py', DOCKERIGNORE),
 )
 
-# ---------------------------------------------------------------- 2. Bí mật + trạng thái
+# == 2. Bí mật + trạng thái ==
 NHAY_CAM = [
     'server/.secret_key',
     'server/.hub_token',
@@ -117,7 +121,7 @@ NHAY_CAM = [
     'server/accounts/a1b2/codex/auth.json',
     'server/accounts/a1b2/agy/.gemini/antigravity-cli/token.json',
 ]
-CHAY = [
+RUN = [
     'server/conversations.db',
     'server/usage_index.db',
     'server/session_brain.db',
@@ -143,14 +147,15 @@ NANG = [
     'brains/Brain Default/n.md',
 ]
 
-for nhom, ten in ((NHAY_CAM, 'bí mật'), (CHAY, 'trạng thái chạy'), (NANG, 'dữ liệu nặng')):
-    sot = [p for p in nhom if not docker_loai(p, DOCKERIGNORE)]
-    check(
-        f'Docker loại hết {len(nhom)} đường dẫn {ten}' + (f' (SÓT: {sot})' if sot else ''), not sot
+for group, label in ((NHAY_CAM, 'bí mật'), (RUN, 'trạng thái chạy'), (NANG, 'dữ liệu nặng')):
+    sot = [p for p in group if not docker_loai(p, DOCKERIGNORE)]
+    expect(
+        f'Docker loại hết {len(group)} đường dẫn {label}' + (f' (SÓT: {sot})' if sot else ''),
+        not sot,
     )
 
 
-# ---------------------------------------------------------------- 3. git: dùng git thật
+# == 3. git: dùng git thật ==
 def git_ignore(p: str) -> bool:
     return (
         subprocess.run(['git', 'check-ignore', '-q', p], cwd=ROOT, capture_output=True).returncode
@@ -158,25 +163,27 @@ def git_ignore(p: str) -> bool:
     )
 
 
-sot_git = [p for p in NHAY_CAM + CHAY + NANG if not git_ignore(p)]
-check(
-    f'git bỏ qua hết {len(NHAY_CAM + CHAY + NANG)} đường dẫn trên'
+sot_git = [p for p in NHAY_CAM + RUN + NANG if not git_ignore(p)]
+expect(
+    f'git bỏ qua hết {len(NHAY_CAM + RUN + NANG)} đường dẫn trên'
     + (f' (SÓT: {sot_git})' if sot_git else ''),
     not sot_git,
 )
 
-# Every state file secret_guard.py refuses the AI is a secret by definition, so it must also stay out of git and the
-# image. Read from secret_guard itself: .auth_stamp.json, .sessions_meta.json and the security log were added there
-# without ignore entries, and the gap only showed as a flaky "untracked artifact" failure in CI.
+# Every state file secret_guard.py refuses the AI is a secret by definition,
+# so it must also stay out of git and the image. Read from secret_guard
+# itself: .auth_stamp.json, .sessions_meta.json and the security log were
+# added there without ignore entries, and the gap only showed as a flaky
+# "untracked artifact" failure in CI.
 import secret_guard  # noqa: E402
 
 _HOME_ONLY = {
     '.credentials.json',
     'authorized_keys',
 }  # live under ~/.claude and ~/.ssh, never in STATE_DIR
-guarded = [f'server/{n}' for n in secret_guard._ALWAYS if n not in _HOME_ONLY]
+guarded = [f'server/{count}' for count in secret_guard._ALWAYS if count not in _HOME_ONLY]
 guard_leaks = [p for p in guarded if not git_ignore(p) or not docker_loai(p, DOCKERIGNORE)]
-check(
+expect(
     f'git and Docker ignore all {len(guarded)} state files in secret_guard._ALWAYS'
     + (
         f' (MISSING: {guard_leaks}; add them to .gitignore and .dockerignore, or to _HOME_ONLY if they are'
@@ -188,11 +195,12 @@ check(
 )
 
 
-# Quy tắc phải nằm trong .gitignore ĐÃ COMMIT, không phải .git/info/exclude của một máy.
-# info/exclude không đi theo repo, nên thứ chỉ được che ở đó sẽ hiện ra untracked với mọi
-# người clone mới. Đúng lỗi này: .gitnexus/ (106MB index) chỉ nằm trong
-# info/exclude nên test xanh trên máy dev mà đỏ trên CI - đó là cách nó bị phát hiện.
-def nguon_ignore(p: str) -> str:
+# Quy tắc phải nằm trong .gitignore ĐÃ COMMIT, không phải .git/info/exclude
+# của một máy. info/exclude không đi theo repo, nên thứ chỉ được che ở đó sẽ
+# hiện ra untracked với mọi người clone mới. Đúng lỗi này: .gitnexus/ (106MB
+# index) chỉ nằm trong info/exclude nên test xanh trên máy dev mà đỏ trên CI
+# - đó là cách nó bị phát hiện.
+def origin_ignore(p: str) -> str:
     r = subprocess.run(['git', 'check-ignore', '-v', p], cwd=ROOT, capture_output=True, text=True)
     return r.stdout.split('\t')[0] if r.stdout else ''
 
@@ -203,15 +211,16 @@ DEV_ARTIFACT = [
     '.claude/worktrees/x/y',
     '.learn/hermes/cli.py',
 ]
-chi_cuc_bo = [p for p in DEV_ARTIFACT if 'info/exclude' in nguon_ignore(p) or not nguon_ignore(p)]
-check(
+chi_cuc_bo = [p for p in DEV_ARTIFACT if 'info/exclude' in origin_ignore(p) or not origin_ignore(p)]
+expect(
     'artifact dev được che bởi .gitignore đã commit, không phải info/exclude cục bộ'
     + (f' (CHỈ CỤC BỘ: {chi_cuc_bo})' if chi_cuc_bo else ''),
     not chi_cuc_bo,
 )
 
-# ---------------------------------------------------------------- 4. Không có gì lọt hai lưới
-# Artifact đang tồn tại trên đĩa mà KHÔNG track và cũng KHÔNG ignore -> `git add -A` là commit.
+# ---------------------------------------------------------------- 4. Không
+# có gì lọt hai lưới Artifact đang tồn tại trên đĩa mà KHÔNG track và cũng
+# KHÔNG ignore -> `git add -A` là commit.
 lot = subprocess.run(
     ['git', 'status', '--porcelain', '--untracked-files=all'],
     cwd=ROOT,
@@ -225,13 +234,13 @@ dang_ngo = [
     if not p.startswith('docs/')  # tài liệu người dùng tự viết, chờ commit
     and Path(p).suffix not in ('.md',)
 ]
-check(
+expect(
     'không artifact chạy nào vừa không track vừa không ignore'
     + (f' ({dang_ngo[:5]})' if dang_ngo else ''),
     not dang_ngo,
 )
 
-# ---------------------------------------------------------------- 5. Không có gì NHẠY CẢM bị track
+# == 5. Không có gì NHẠY CẢM bị track ==
 theo_doi = subprocess.run(['git', 'ls-files'], cwd=ROOT, capture_output=True, text=True).stdout
 xau = [
     f
@@ -239,10 +248,11 @@ xau = [
     if f.endswith(('.secret_key', '.hub_token', 'conversations.db', 'settings.json'))
     or f in ('server/mcp_servers.json', '.env')
 ]
-check('không file bí mật nào đang bị git theo dõi' + (f' ({xau})' if xau else ''), not xau)
+expect('không file bí mật nào đang bị git theo dõi' + (f' ({xau})' if xau else ''), not xau)
 
-# A tracked file the server rewrites while running makes every self-update stash it, fail to re-apply it on the new
-# release and warn the user. server/push_policy.json shipped that way from 1.85.0 to 1.93.0.
+# A tracked file the server rewrites while running makes every self-update
+# stash it, fail to re-apply it on the new release and warn the user.
+# server/push_policy.json shipped that way from 1.85.0 to 1.93.0.
 live_state = [
     f
     for f in theo_doi.splitlines()
@@ -254,13 +264,13 @@ live_state = [
         'server/update_state.json',
     )
 ]
-check(
+expect(
     'no live state file is tracked by git' + (f' ({live_state})' if live_state else ''),
     not live_state,
 )
-check('git ignores server/push_policy.json', git_ignore('server/push_policy.json'))
+expect('git ignores server/push_policy.json', git_ignore('server/push_policy.json'))
 
-# ---------------------------------------------------------------- 6. Mã nguồn cần thiết KHÔNG bị loại
+# == 6. Mã nguồn cần thiết KHÔNG bị loại ==
 CAN_CO = [
     'server/main.py',
     'server/fastyaml.py',
@@ -274,12 +284,12 @@ CAN_CO = [
     '.claude/skills',
 ]
 mat = [p for p in CAN_CO if docker_loai(p, DOCKERIGNORE)]
-check(
+expect(
     'mã nguồn + tầng hệ thống vẫn vào được image' + (f' (BỊ LOẠI: {mat})' if mat else ''), not mat
 )
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
+if _failures:
+    print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
     sys.exit(1)
 print('TẤT CẢ PASS')

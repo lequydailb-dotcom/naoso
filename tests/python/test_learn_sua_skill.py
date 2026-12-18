@@ -1,46 +1,29 @@
-"""Tự học SỬA skill đã có tại chỗ (op=update), thay vì chỉ biết tạo mới.
+"""Self-learning can now EDIT an existing skill in place (op=update), not only create new ones.
 
-Trước đây `_promote_sync` chặn thẳng mọi skill trùng slug ("đã tồn tại → không ghi đè"),
-nên một skill vừa lộ ra chỗ sai trong hội thoại thì vòng học không làm gì được: hoặc bỏ qua,
-hoặc đẻ một slug gần giống bên cạnh. Agent và workflow đã có `op=update` với bốn
-rào ép bằng Python; đây là mang đúng khuôn đó sang skill, cộng HAI rào riêng của skill:
+`_promote_sync` used to reject any skill whose slug already existed ("exists,
+will not overwrite"). So when a chat exposed a mistake in a skill, the learning
+pass was stuck: it either dropped the fix or spawned a near-duplicate slug next
+to the original. Agents and workflows already had `op=update` behind four
+guards enforced in Python; this brings the same pattern to skills and adds TWO
+guards that only skills need:
 
-  5. Skill HỆ THỐNG do app ship: cấm. Sửa một cái là app ngừng cập nhật đè lên nó, tức mất
-     im lặng một năng lực mặc định.
-  6. Skill user đã TẮT: cấm, ở cả nhánh tạo lẫn nhánh sửa.
+  5. SYSTEM skills shipped with the app are off limits. Editing one makes the
+     app stop updating it, which quietly loses a built-in capability.
+  6. Skills the user has DISABLED are off limits, for both create and update.
 
-Rào nào mất thì hỏng theo một kiểu riêng, nên mỗi rào một test.
+Each guard breaks something different when it goes missing, so each has its own test.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+from pathlib import Path
+
 import yaml
 
-from learn import LearnDeps, LearnFeature
+from learn import LearnDeps
+from learn import LearnFeature
 
-
-def _write(path, text):
-    from pathlib import Path
-
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(text, encoding='utf-8')
-
-
-def _feature(tmp_path):
-    deps = LearnDeps(
-        build_system_prompt=lambda b: '',
-        brain_root=lambda b: str(tmp_path),
-        brain_memory_dir=lambda b: tmp_path / 'memory',
-        resolve_subfolder=lambda a, b, c: str(tmp_path / 'Wiki'),
-        aux_model=lambda: None,
-        atomic_write_text=_write,
-        sessions_store=None,
-        state_dir=tmp_path,
-        readonly_tools=['Read'],
-    )
-    return LearnFeature(deps)
-
-
-CAPS = {
+# Only skill promotion is switched on for these tests.
+SKILL_ONLY_CAPS = {
     'memory': False,
     'wiki': False,
     'skill': True,
@@ -49,200 +32,237 @@ CAPS = {
     'workflow': False,
 }
 
-THAN_CU = '## Khi nào dùng\nKhi cần chốt đơn.\n\n## Quy trình\n1. Bước cũ.'
-THAN_MOI = '## Khi nào dùng\nKhi cần chốt đơn.\n\n## Quy trình\n1. Bước cũ.\n2. Bước còn thiếu.'
+ORIGINAL_BODY = '## Khi nào dùng\nKhi cần chốt đơn.\n\n## Quy trình\n1. Bước cũ.'
+IMPROVED_BODY = ORIGINAL_BODY + '\n2. Bước còn thiếu.'
+ADDED_STEP = 'Bước còn thiếu'
 
 
-def _co_skill(tmp_path, slug='chot-don', extra_fm='', than=THAN_CU):
-    fp = tmp_path / 'skills' / slug / 'SKILL.md'
-    _write(
-        fp,
-        f'---\nname: Chốt đơn\ndescription: Chốt đơn cho khách đã hỏi giá.\n'
-        f'group: Sales\nstatus: active\ncreated: 2026-01-01\nmodel: sonnet\n{extra_fm}---\n{than}\n',
+def _write_file(path, text):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(text, encoding='utf-8')
+
+
+def build_learner(tmp_path):
+    deps = LearnDeps(
+        build_system_prompt=lambda name: '',
+        brain_root=lambda name: str(tmp_path),
+        brain_memory_dir=lambda name: tmp_path / 'memory',
+        resolve_subfolder=lambda root, key, default: str(tmp_path / 'Wiki'),
+        aux_model=lambda: None,
+        atomic_write_text=_write_file,
+        sessions_store=None,
+        state_dir=tmp_path,
+        readonly_tools=['Read'],
     )
-    return fp
+    return LearnFeature(deps)
 
 
-def _sk(**over):
-    x = {
+def write_existing_skill(tmp_path, slug='chot-don', extra_frontmatter='', body=ORIGINAL_BODY):
+    skill_file = tmp_path / 'skills' / slug / 'SKILL.md'
+    frontmatter = (
+        'name: Chốt đơn\n'
+        'description: Chốt đơn cho khách đã hỏi giá.\n'
+        'group: Sales\n'
+        'status: active\n'
+        'created: 2026-01-01\n'
+        'model: sonnet\n'
+        f'{extra_frontmatter}'
+    )
+    _write_file(skill_file, f'---\n{frontmatter}---\n{body}\n')
+    return skill_file
+
+
+def proposal(**overrides):
+    """A skill proposal as the learning fork would return it; update by default."""
+    return {
         'op': 'update',
         'slug': 'chot-don',
         'name': 'Chốt đơn',
         'description': 'Chốt đơn cho khách đã hỏi giá.',
         'group': 'Sales',
-        'body': THAN_MOI,
+        'body': IMPROVED_BODY,
         'reason': 'Làm theo skill cũ bị sót bước xác nhận địa chỉ',
         'confidence': 3,
+        **overrides,
     }
-    x.update(over)
-    return x
 
 
-def _chay(feature, tmp_path, skills):
-    return feature._promote_sync(
-        'brain', {'skills': skills}, feature.read_config(), CAPS, allow_write=True
+def promote(learner, *proposals, allow_write=True):
+    return learner._promote_sync(
+        'brain',
+        {'skills': list(proposals)},
+        learner.read_config(),
+        SKILL_ONLY_CAPS,
+        allow_write=allow_write,
     )
 
 
-def _fm(fp):
-    text = fp.read_text(encoding='utf-8')
-    _, y, body = text.split('---\n', 2)
-    return yaml.safe_load(y), body.strip()
+def read_skill(skill_file):
+    """Return (parsed frontmatter, stripped body)."""
+    _, frontmatter, body = skill_file.read_text(encoding='utf-8').split('---\n', 2)
+    return yaml.safe_load(frontmatter), body.strip()
 
 
-# ---- sửa được, và sửa ĐÚNG CHỖ ----
+def was_refused(report, skill_file, phrase):
+    """The file kept its old body and the report names the reason."""
+    untouched = ADDED_STEP not in skill_file.read_text(encoding='utf-8')
+    explained = any(phrase in reason for reason in report['blocked'])
+    return untouched and explained
+
+
+# Updating works, and in place -----------------------------------------------
 
 
 def test_sua_tai_cho_khong_de_ra_ban_sao(tmp_path):
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path)
-    rep = _chay(feature, tmp_path, [_sk()])
-    assert rep['skills_updated'] == ['chot-don'], rep
-    assert rep['skills'] == []
-    assert list((tmp_path / 'skills').iterdir()) == [fp.parent]  # không sinh slug thứ hai
-    _, body = _fm(fp)
-    assert 'Bước còn thiếu' in body
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path)
+    report = promote(learner, proposal())
+    assert report['skills_updated'] == ['chot-don'], report
+    assert report['skills'] == []
+    # No second slug appears beside the original.
+    assert list((tmp_path / 'skills').iterdir()) == [skill_file.parent]
+    _, body = read_skill(skill_file)
+    assert ADDED_STEP in body
 
 
 def test_giu_nguyen_thu_cua_chu(tmp_path):
-    """name, group, status, created và MỌI field lạ chủ tự thêm là của CHỦ. Vòng học chỉ
-    được đổi phần chuyên môn, nếu không mỗi lần sửa lại thổi bay lựa chọn của người dùng."""
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path, extra_fm='uu_tien: cao\n')
-    _chay(feature, tmp_path, [_sk(name='Tên fork tự đặt', group='Nhóm fork tự đặt')])
-    fm, _ = _fm(fp)
-    assert fm['name'] == 'Chốt đơn'
-    assert fm['group'] == 'Sales'
-    assert fm['status'] == 'active'
-    # đọc THÔ: PyYAML tự biến ngày không nháy thành datetime.date, còn thứ phải giữ nguyên
-    # là dòng ghi ra đĩa.
-    assert 'created: 2026-01-01' in fp.read_text(encoding='utf-8')
-    assert fm['model'] == 'sonnet'
-    assert fm['uu_tien'] == 'cao'
-    assert fm['learned_updated']
+    """name, group, status, created and ANY custom field the owner added belong to the OWNER.
+    Learning may only change the expertise itself; otherwise every edit would erase choices
+    the user made."""
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path, extra_frontmatter='uu_tien: cao\n')
+    promote(learner, proposal(name='Tên fork tự đặt', group='Nhóm fork tự đặt'))
+    meta, _ = read_skill(skill_file)
+    assert meta['name'] == 'Chốt đơn'
+    assert meta['group'] == 'Sales'
+    assert meta['status'] == 'active'
+    # Checked on the raw text: PyYAML turns an unquoted date into datetime.date,
+    # while what must survive is the exact line on disk.
+    assert 'created: 2026-01-01' in skill_file.read_text(encoding='utf-8')
+    assert meta['model'] == 'sonnet'
+    assert meta['uu_tien'] == 'cao'
+    assert meta['learned_updated']
 
 
 def test_de_trong_description_la_giu_nguyen_khong_phai_xoa(tmp_path):
-    """description rỗng = skill mất đường route. Fork bỏ trống phải hiểu là "không đụng"."""
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path)
-    _chay(feature, tmp_path, [_sk(description='')])
-    fm, _ = _fm(fp)
-    assert fm['description'] == 'Chốt đơn cho khách đã hỏi giá.'
+    """An empty description would leave the skill unroutable, so a blank from the fork
+    means "leave it alone"."""
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path)
+    promote(learner, proposal(description=''))
+    meta, _ = read_skill(skill_file)
+    assert meta['description'] == 'Chốt đơn cho khách đã hỏi giá.'
 
 
 def test_ghi_lai_lich_su_sua(tmp_path):
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path)
-    _chay(feature, tmp_path, [_sk()])
-    _, body = _fm(fp)
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path)
+    promote(learner, proposal())
+    _, body = read_skill(skill_file)
     assert 'sót bước xác nhận địa chỉ' in body
 
 
 def test_description_co_dau_hai_cham_van_doc_lai_duoc(tmp_path):
-    """Đường hỏng HAY GẶP nhất của frontmatter skill (xem chú thích `_skill_frontmatter`):
-    description tiếng Việt có dấu hai chấm, ghi trần thì YAML hiểu thành mapping, router tha
-    lỗi trả {} và skill mất SẠCH frontmatter, im lặng không route được. Nhánh sửa đi qua
-    `dump_fm` chứ không qua `_skill_frontmatter`, nên phải canh riêng."""
+    """The most common way skill frontmatter breaks (see the note on `_skill_frontmatter`):
+    a Vietnamese description with a colon, written unquoted, parses as a mapping. The
+    forgiving router then returns {} and the skill silently loses ALL of its frontmatter.
+    The update path goes through `dump_fm`, not `_skill_frontmatter`, so it needs its own
+    check."""
     import skill_router
 
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path)
-    _chay(feature, tmp_path, [_sk(description='Chốt đơn: khách đã hỏi giá nhưng chưa chốt')])
-    meta = skill_router.split_frontmatter(fp.read_text(encoding='utf-8'))[0]
-    assert meta.get('description') == 'Chốt đơn: khách đã hỏi giá nhưng chưa chốt'
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path)
+    with_colon = 'Chốt đơn: khách đã hỏi giá nhưng chưa chốt'
+    promote(learner, proposal(description=with_colon))
+    meta = skill_router.split_frontmatter(skill_file.read_text(encoding='utf-8'))[0]
+    assert meta.get('description') == with_colon
 
 
-# ---- sáu rào ----
+# The six guards -------------------------------------------------------------
 
 
 def test_rao1_khong_co_file_thi_khong_am_tham_tao_moi(tmp_path):
-    feature = _feature(tmp_path)
-    rep = _chay(feature, tmp_path, [_sk(slug='chua-ton-tai')])
+    learner = build_learner(tmp_path)
+    report = promote(learner, proposal(slug='chua-ton-tai'))
     assert not (tmp_path / 'skills' / 'chua-ton-tai').exists()
-    assert any('chưa có skill' in b for b in rep['blocked']), rep['blocked']
+    assert any('chưa có skill' in reason for reason in report['blocked']), report['blocked']
 
 
 def test_rao2_sua_ma_khong_neu_ly_do_thi_chan(tmp_path):
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path)
-    rep = _chay(feature, tmp_path, [_sk(reason='  ')])
-    assert 'Bước còn thiếu' not in fp.read_text(encoding='utf-8')
-    assert any('không nêu lý do' in b for b in rep['blocked']), rep['blocked']
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path)
+    report = promote(learner, proposal(reason='  '))
+    assert was_refused(report, skill_file, 'không nêu lý do'), report['blocked']
 
 
 def test_rao4_learn_lock_la_cam_dung(tmp_path):
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path, extra_fm='learn_lock: true\n')
-    rep = _chay(feature, tmp_path, [_sk()])
-    assert 'Bước còn thiếu' not in fp.read_text(encoding='utf-8')
-    assert any('learn_lock' in b for b in rep['blocked']), rep['blocked']
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path, extra_frontmatter='learn_lock: true\n')
+    report = promote(learner, proposal())
+    assert was_refused(report, skill_file, 'learn_lock'), report['blocked']
 
 
 def test_rao5_skill_he_thong_la_cam(tmp_path):
-    """naota-builder do app ship và tự cập nhật. Sửa nó là bản đó thành của người dùng và app
-    ngừng cập nhật đè lên, mất im lặng một năng lực mặc định."""
+    """naota-builder ships with the app and updates itself. Editing it would turn that copy
+    into the user's own, the app would stop updating it, and a default capability would
+    quietly go stale."""
     import system_sync
 
     assert system_sync.is_system_skill('naota-builder')
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path, slug='naota-builder')
-    rep = _chay(feature, tmp_path, [_sk(slug='naota-builder')])
-    assert 'Bước còn thiếu' not in fp.read_text(encoding='utf-8')
-    assert any('hệ thống' in b for b in rep['blocked']), rep['blocked']
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path, slug='naota-builder')
+    report = promote(learner, proposal(slug='naota-builder'))
+    assert was_refused(report, skill_file, 'hệ thống'), report['blocked']
 
 
 def test_rao6_skill_user_da_tat_thi_khong_hoi_sinh(tmp_path):
-    feature = _feature(tmp_path)
-    _write(tmp_path / 'skills' / '.disabled' / 'chot-don' / 'SKILL.md', '---\nname: x\n---\ncũ')
-    rep = _chay(feature, tmp_path, [_sk()])
+    learner = build_learner(tmp_path)
+    _write_file(
+        tmp_path / 'skills' / '.disabled' / 'chot-don' / 'SKILL.md', '---\nname: x\n---\ncũ'
+    )
+    report = promote(learner, proposal())
     assert not (tmp_path / 'skills' / 'chot-don').exists()
-    assert any('đã tắt' in b for b in rep['blocked']), rep['blocked']
+    assert any('đã tắt' in reason for reason in report['blocked']), report['blocked']
 
 
 def test_op_create_van_khong_bao_gio_de_skill_da_co(tmp_path):
-    """Nhánh tạo mới giữ nguyên hành vi cũ: gặp slug trùng là dừng, không ghi đè."""
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path)
-    rep = _chay(feature, tmp_path, [_sk(op='create')])
-    assert 'Bước còn thiếu' not in fp.read_text(encoding='utf-8')
-    assert any('đã tồn tại' in b for b in rep['blocked']), rep['blocked']
+    """Create behaves exactly as before: a slug that already exists stops it, no overwrite."""
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path)
+    report = promote(learner, proposal(op='create'))
+    assert was_refused(report, skill_file, 'đã tồn tại'), report['blocked']
 
 
 def test_tao_moi_van_chay_binh_thuong(tmp_path):
-    feature = _feature(tmp_path)
-    rep = _chay(feature, tmp_path, [_sk(op='create', slug='viet-email')])
-    assert rep['skills'] == ['viet-email']
-    fm, _ = _fm(tmp_path / 'skills' / 'viet-email' / 'SKILL.md')
-    assert fm['origin'] == 'naota-learned'
+    learner = build_learner(tmp_path)
+    report = promote(learner, proposal(op='create', slug='viet-email'))
+    assert report['skills'] == ['viet-email']
+    meta, _ = read_skill(tmp_path / 'skills' / 'viet-email' / 'SKILL.md')
+    assert meta['origin'] == 'naota-learned'
 
 
-# ---- dry-run: chỉ liệt kê, không ghi ----
+# Dry run: list the change, write nothing ------------------------------------
 
 
 def test_dry_run_khong_ghi_gi(tmp_path):
-    feature = _feature(tmp_path)
-    fp = _co_skill(tmp_path)
-    rep = feature._promote_sync(
-        'brain', {'skills': [_sk()]}, feature.read_config(), CAPS, allow_write=False
-    )
-    assert rep['skills_updated'] == ['chot-don']
-    assert 'Bước còn thiếu' not in fp.read_text(encoding='utf-8')
+    learner = build_learner(tmp_path)
+    skill_file = write_existing_skill(tmp_path)
+    report = promote(learner, proposal(), allow_write=False)
+    assert report['skills_updated'] == ['chot-don']
+    assert ADDED_STEP not in skill_file.read_text(encoding='utf-8')
 
 
-# ---- prompt phải NÓI ra danh sách skill sửa được ----
+# The prompt must SHOW which skills can be edited ----------------------------
 
 
 def test_prompt_liet_ke_skill_da_co_va_dan_nhan_cam(tmp_path):
-    feature = _feature(tmp_path)
-    _co_skill(tmp_path)
-    _co_skill(tmp_path, slug='naota-builder')
-    _co_skill(tmp_path, slug='da-khoa', extra_fm='learn_lock: true\n')
-    p = feature._build_prompt(CAPS, 'brain', 'hội thoại')
-    assert 'SKILL ĐÃ CÓ' in p
-    assert '- chot-don' in p
-    assert '[hệ thống, cấm sửa]' in p
-    assert '[chủ đã khoá]' in p
+    learner = build_learner(tmp_path)
+    write_existing_skill(tmp_path)
+    write_existing_skill(tmp_path, slug='naota-builder')
+    write_existing_skill(tmp_path, slug='da-khoa', extra_frontmatter='learn_lock: true\n')
+    prompt = learner._build_prompt(SKILL_ONLY_CAPS, 'brain', 'hội thoại')
+    for expected in ('SKILL ĐÃ CÓ', '- chot-don', '[hệ thống, cấm sửa]', '[chủ đã khoá]'):
+        assert expected in prompt, expected
 
 
 if __name__ == '__main__':

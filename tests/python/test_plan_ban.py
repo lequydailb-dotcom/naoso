@@ -399,8 +399,9 @@ check(
 )
 check(
     'Naota Gate pins without lifting it',
-    'ghim=lambda sid, prov, model: _pin_chat_model(sid, prov, model, lift_lock=False))'
-    in (Path(SERVER) / 'main.py').read_text(encoding='utf-8'),
+    'return await _pin_chat_model(sid, provider, model, lift_lock=False)'
+    in (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+    and 'ghim=_gate_pin_model,' in (Path(SERVER) / 'main.py').read_text(encoding='utf-8'),
 )
 reset()
 

@@ -1,4 +1,4 @@
-"""Fresh worker protocol and descendant cleanup, without a provider/model call."""
+"""Fresh worker protocol and cleanup of descendants, with no provider or model call."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -38,7 +38,7 @@ class WorkerProcessTests(unittest.TestCase):
         self.assertIsNotNone(IW, 'Fresh trial worker and process ownership are missing')
 
     def test_descendant_is_removed_after_worker_crashes(self):
-        parent = subprocess.Popen(
+        enclosing = subprocess.Popen(
             [sys.executable, str(Path(__file__).resolve()), '--crash-parent'],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -47,40 +47,40 @@ class WorkerProcessTests(unittest.TestCase):
             start_new_session=os.name != 'nt',
             creationflags=IW.process_flags(),
         )
-        guard = IW.WorkerGroup(parent.pid)
+        sentinel = IW.WorkerGroup(enclosing.pid)
         try:
-            stdout, stderr = parent.communicate('spawn\n', timeout=10)
-            self.assertEqual(parent.returncode, 0, stderr)
-            descendant = int(stdout.strip())
+            stdout, stderr = enclosing.communicate('spawn\n', timeout=10)
+            self.assertEqual(enclosing.returncode, 0, stderr)
+            offspring = int(stdout.strip())
             if os.name == 'nt':
                 import ctypes
                 from ctypes import wintypes
 
                 kernel = ctypes.WinDLL('kernel32', use_last_error=True)
                 kernel.OpenProcess.restype = wintypes.HANDLE
-                handle = kernel.OpenProcess(0x100000, False, descendant)  # SYNCHRONIZE
+                handle = kernel.OpenProcess(0x100000, False, offspring)  # SYNCHRONIZE
                 self.assertTrue(handle)
                 try:
-                    guard.close()
+                    sentinel.close()
                     self.assertEqual(kernel.WaitForSingleObject(wintypes.HANDLE(handle), 5000), 0)
                 finally:
                     kernel.CloseHandle(wintypes.HANDLE(handle))
             else:
-                guard.close()
-                # A reparented zombie is already dead; distinguish it from a running survivor.
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    path = Path(f'/proc/{descendant}/stat')
-                    if not path.exists() or path.read_text().split()[2] == 'Z':
+                sentinel.close()
+                # A reparented zombie is already dead; tell it apart from a survivor that still runs.
+                cutoff = time.monotonic() + 5
+                while time.monotonic() < cutoff:
+                    location = Path(f'/proc/{offspring}/stat')
+                    if not location.exists() or location.read_text().split()[2] == 'Z':
                         break
                     time.sleep(0.02)
                 else:
                     self.fail('Trial descendant survived group cleanup')
         finally:
-            guard.close()
-            if parent.poll() is None:
-                parent.kill()
-            parent.wait(timeout=5)
+            sentinel.close()
+            if enclosing.poll() is None:
+                enclosing.kill()
+            enclosing.wait(timeout=5)
 
     def payload(self):
         from improvement_sandbox import TrialWorkspace
@@ -88,14 +88,14 @@ class WorkerProcessTests(unittest.TestCase):
         import improvement_claude as IC
 
         sha = lambda text: hashlib.sha256(text.encode()).hexdigest()
-        root = Path(tempfile.mkdtemp(prefix='inputs-', dir=TEST_ROOT))
+        base = Path(tempfile.mkdtemp(prefix='inputs-', dir=TEST_ROOT))
         pin = {
             'version': 1,
             'provider': 'anthropic-cli',
             'engine_id': 'claude-sdk',
             'model': 'claude-opus-5-5',
             'reasoning': 'medium',
-            'cli_path': str(root / 'unused-native'),
+            'cli_path': str(base / 'unused-native'),
             'cli_hash': 'a' * 64,
             'cli_version': '2.1.304',
             'sdk_version': '0.2.116',
@@ -124,7 +124,7 @@ class WorkerProcessTests(unittest.TestCase):
                 },
             ],
         }
-        manifest = {
+        listing = {
             'version': 1,
             'brain_id': 'brain-a',
             'bundle_hash': sha('bundle'),
@@ -148,21 +148,21 @@ class WorkerProcessTests(unittest.TestCase):
             'case': {'id': 'case-a', 'task': 'Return final text', 'fixtures': []},
             'learning_origin': 'trial',
         }
-        receipt = TrialWorkspace(root).prepare('trial-a', 1, manifest)
+        voucher = TrialWorkspace(base).prepare('trial-a', 1, listing)
         return {
             'version': 1,
             'config_pin': pin,
-            'workspace_root': str(root),
-            'receipt': receipt,
+            'workspace_root': str(base),
+            'receipt': voucher,
             'capability_hash': 'c' * 64,
         }
 
     def test_worker_verifies_workspace_and_requires_exact_host_ack_before_query(self):
         self.assertTrue(hasattr(IW, 'run_request'), 'Worker execution protocol is missing')
-        payload, events, order = self.payload(), [], []
+        payload, occurrences, ranking = self.payload(), [], []
         testcase = self
 
-        class Adapter:
+        class Bridge:
             def __init__(self, pin):
                 pass
 
@@ -178,18 +178,18 @@ class WorkerProcessTests(unittest.TestCase):
                     kwargs['system_prompt'],
                 )
                 testcase.assertIn('"path":"result.txt"', kwargs['system_prompt'])
-                order.append('engine_created')
+                ranking.append('engine_created')
 
             async def query(self, prompt):
                 await self.trial_profile.before_query()
-                order.append('model_query')
+                ranking.append('model_query')
                 yield {'type': 'artifact', 'content': 'Exact result\r\n'}
 
-        async def emit(event):
-            events.append(event)
+        async def send(event):
+            occurrences.append(event)
 
         async def ack():
-            order.append('host_ack')
+            ranking.append('host_ack')
             return {
                 'type': 'engine_start_ack',
                 'trial_id': 'trial-a',
@@ -198,16 +198,16 @@ class WorkerProcessTests(unittest.TestCase):
             }
 
         asyncio.run(
-            IW.run_request(payload, ack, emit, adapter_factory=Adapter, engine_factory=Engine)
+            IW.run_request(payload, ack, send, adapter_factory=Bridge, engine_factory=Engine)
         )
-        self.assertEqual(order, ['engine_created', 'host_ack', 'model_query'])
+        self.assertEqual(ranking, ['engine_created', 'host_ack', 'model_query'])
         self.assertEqual(
-            [e['type'] for e in events],
+            [e['type'] for e in occurrences],
             ['worker_ready', 'engine_start_requested', 'engine_event', 'worker_complete'],
         )
-        self.assertEqual(events[2]['event']['content'], 'Exact result\r\n')
+        self.assertEqual(occurrences[2]['event']['content'], 'Exact result\r\n')
 
-        async def wrong_ack():
+        async def incorrect_ack():
             return {
                 'type': 'engine_start_ack',
                 'trial_id': 'another-trial',
@@ -215,27 +215,27 @@ class WorkerProcessTests(unittest.TestCase):
                 'input_hash': payload['receipt']['input_hash'],
             }
 
-        order.clear()
+        ranking.clear()
         with self.assertRaisesRegex(ValueError, 'trial_engine_start_not_acknowledged'):
             asyncio.run(
                 IW.run_request(
-                    payload, wrong_ack, emit, adapter_factory=Adapter, engine_factory=Engine
+                    payload, incorrect_ack, send, adapter_factory=Bridge, engine_factory=Engine
                 )
             )
-        self.assertEqual(order, ['engine_created'])
+        self.assertEqual(ranking, ['engine_created'])
 
     def test_invalid_workspace_or_capability_never_constructs_an_engine(self):
         self.assertTrue(hasattr(IW, 'run_request'), 'Worker execution protocol is missing')
         payload = self.payload()
 
-        class Adapter:
+        class Bridge:
             def __init__(self, pin):
                 pass
 
             def verify(self):
                 return {'supported': True, 'capability_hash': 'd' * 64}
 
-        def forbidden_engine(**kwargs):
+        def barred_engine(**kw_args):
             self.fail('Engine constructed with unverified input')
 
         async def noop(*args):
@@ -244,16 +244,16 @@ class WorkerProcessTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'trial_capability_drift'):
             asyncio.run(
                 IW.run_request(
-                    payload, noop, noop, adapter_factory=Adapter, engine_factory=forbidden_engine
+                    payload, noop, noop, adapter_factory=Bridge, engine_factory=barred_engine
                 )
             )
-        path = Path(payload['receipt']['input_path'])
-        path.chmod(0o600)
-        path.write_text('{}')
+        location = Path(payload['receipt']['input_path'])
+        location.chmod(0o600)
+        location.write_text('{}')
         with self.assertRaises(ValueError):
             asyncio.run(
                 IW.run_request(
-                    payload, noop, noop, adapter_factory=Adapter, engine_factory=forbidden_engine
+                    payload, noop, noop, adapter_factory=Bridge, engine_factory=barred_engine
                 )
             )
 
@@ -297,29 +297,29 @@ class WorkerProcessTests(unittest.TestCase):
                 self.returncode = 0
                 return 0
 
-        process, acknowledgements, environment = Process(), [], {}
-        original_spawn = IC.subprocess.Popen
+        process, acknowledgements, surroundings = Process(), [], {}
+        initial_launch = IC.subprocess.Popen
 
         def spawn(*args, **kwargs):
             if not str(args[0][-1]).endswith('improvement_worker.py'):
-                return original_spawn(*args, **kwargs)
+                return initial_launch(*args, **kwargs)
             self.assertIn(
                 '-I', args[0], 'Worker must ignore ambient Python paths and user startup modules'
             )
-            environment.update(kwargs['env'])
+            surroundings.update(kwargs['env'])
             return process
 
-        async def persist_start():
+        async def persist_begin():
             self.assertNotIn(b'engine_start_ack', process.stdin.getvalue())
             acknowledgements.append('persisted')
 
         async def run():
-            adapter = IC.ClaudeTrialAdapter(
+            bridge = IC.ClaudeTrialAdapter(
                 payload['config_pin'],
                 workspace_root=Path(payload['workspace_root']),
-                before_engine_start=persist_start,
+                before_engine_start=persist_begin,
             )
-            request = {
+            req = {
                 'version': 1,
                 'trial_id': 'trial-a',
                 'attempt': 1,
@@ -329,28 +329,28 @@ class WorkerProcessTests(unittest.TestCase):
             }
             from improvement_store import _hash
 
-            request['engine_config_hash'] = _hash(payload['config_pin'])
+            req['engine_config_hash'] = _hash(payload['config_pin'])
             with (
                 patch.object(
-                    adapter, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}
+                    bridge, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}
                 ),
                 patch.object(IC.subprocess, 'Popen', side_effect=spawn),
-                patch.object(IW, 'WorkerGroup') as guard,
+                patch.object(IW, 'WorkerGroup') as sentinel,
             ):
-                events = [event async for event in adapter.execute(request, payload['receipt'])]
-                guard.return_value.close.assert_called_once()
-            return events
+                occurrences = [event async for event in bridge.execute(req, payload['receipt'])]
+                sentinel.return_value.close.assert_called_once()
+            return occurrences
 
         with patch.dict(
             os.environ,
             {'ANTHROPIC_API_KEY': 'do-not-pass-host-secret', 'X_NAOTA_TURN': 'owner-turn'},
         ):
-            events = asyncio.run(run())
+            occurrences = asyncio.run(run())
         self.assertEqual(acknowledgements, ['persisted'])
-        self.assertNotIn('ANTHROPIC_API_KEY', environment)
-        self.assertNotIn('X_NAOTA_TURN', environment)
+        self.assertNotIn('ANTHROPIC_API_KEY', surroundings)
+        self.assertNotIn('X_NAOTA_TURN', surroundings)
         self.assertEqual(
-            next(e for e in events if e['type'] == 'engine_event')['event']['content'],
+            next(e for e in occurrences if e['type'] == 'engine_event')['event']['content'],
             'Exact result\r\n',
         )
 
@@ -363,11 +363,11 @@ class WorkerProcessTests(unittest.TestCase):
         payload = self.payload()
 
         async def run():
-            adapter = IC.ClaudeTrialAdapter(payload['config_pin'])
+            bridge = IC.ClaudeTrialAdapter(payload['config_pin'])
             with patch.object(
                 IC.subprocess, 'Popen', side_effect=AssertionError('Unbound worker launch')
             ):
-                return [event async for event in adapter.execute({}, payload['receipt'])]
+                return [event async for event in bridge.execute({}, payload['receipt'])]
 
         with self.assertRaisesRegex(ValueError, 'trial_start_boundary_unbound'):
             asyncio.run(run())
@@ -375,49 +375,49 @@ class WorkerProcessTests(unittest.TestCase):
     def test_isolated_worker_entrypoint_ignores_workspace_python_startup_modules(self):
         from improvement_sandbox import worker_environment
 
-        root = Path(tempfile.mkdtemp(prefix='python-isolation-', dir=TEST_ROOT))
-        (root / 'tmp').mkdir()
-        canary = root / 'ambient-startup-ran'
-        (root / 'sitecustomize.py').write_text(
+        base = Path(tempfile.mkdtemp(prefix='python-isolation-', dir=TEST_ROOT))
+        (base / 'tmp').mkdir()
+        canary = base / 'ambient-startup-ran'
+        (base / 'sitecustomize.py').write_text(
             'from pathlib import Path\nPath(' + repr(str(canary)) + ").write_text('ambient')\n"
         )
-        (root / 'winproc.py').write_text(
+        (base / 'winproc.py').write_text(
             "raise RuntimeError('Loaded a workspace module instead of the host module')\n"
         )
-        environment = worker_environment(root, auth_home=root / 'empty-auth')
-        environment['PYTHONPATH'] = str(
-            root
-        )  # Deliberately hostile even if env filtering regresses.
-        result = subprocess.run(
+        surroundings = worker_environment(base, auth_home=base / 'empty-auth')
+        surroundings['PYTHONPATH'] = str(
+            base
+        )  # Hostile on purpose, even if environment filtering regresses.
+        outcome = subprocess.run(
             [sys.executable, '-I', '-X', 'utf8', str(SERVER / 'improvement_worker.py')],
             input=b'{"version":1}\n',
-            cwd=root,
-            env=environment,
+            cwd=base,
+            env=surroundings,
             capture_output=True,
             timeout=15,
             creationflags=IW.process_flags(),
         )
-        self.assertEqual(result.returncode, 1)
-        self.assertTrue(result.stdout, result.stderr.decode(errors='replace'))
-        self.assertEqual(json.loads(result.stdout)['type'], 'worker_error')
+        self.assertEqual(outcome.returncode, 1)
+        self.assertTrue(outcome.stdout, outcome.stderr.decode(errors='replace'))
+        self.assertEqual(json.loads(outcome.stdout)['type'], 'worker_error')
         self.assertFalse(canary.exists())
 
 
-class WorkerSpawnOwnershipTests(unittest.IsolatedAsyncioTestCase):
-    async def check_interrupted_spawn(self, *, timeout, interrupt_cleanup=False):
+class WorkerLaunchPossessionTests(unittest.IsolatedAsyncioTestCase):
+    async def check_interrupted_launch(self, *, timeout, interrupt_cleanup=False):
         import improvement_claude as IC
         from improvement_store import _hash
 
         payload = WorkerProcessTests().payload()
-        entered, release = threading.Event(), threading.Event()
+        joined, release = threading.Event(), threading.Event()
         closing, release_close = threading.Event(), threading.Event()
-        children = []
-        original_spawn = subprocess.Popen
-        original_group = IW.WorkerGroup
+        descendants = []
+        initial_launch = subprocess.Popen
+        initial_cluster = IW.WorkerGroup
 
-        class Group:
+        class Cluster:
             def __init__(self, pid, **kwargs):
-                self.guard = original_group(pid, **kwargs)
+                self.guard = initial_cluster(pid, **kwargs)
 
             def close(self):
                 closing.set()
@@ -426,23 +426,23 @@ class WorkerSpawnOwnershipTests(unittest.IsolatedAsyncioTestCase):
                 self.guard.close()
 
         def spawn(*args, **kwargs):
-            child = original_spawn(*args, **kwargs)
+            nested = initial_launch(*args, **kwargs)
             if str(args[0][-1]).endswith('improvement_worker.py'):
-                children.append(child)
-                entered.set()
+                descendants.append(nested)
+                joined.set()
                 if not release.wait(10):
                     raise RuntimeError('test_spawn_barrier_expired')
-            return child
+            return nested
 
-        async def forbidden_start():
+        async def barred_begin():
             self.fail('An interrupted spawn must not release a query')
 
-        adapter = IC.ClaudeTrialAdapter(
+        bridge = IC.ClaudeTrialAdapter(
             payload['config_pin'],
             workspace_root=payload['workspace_root'],
-            before_engine_start=forbidden_start,
+            before_engine_start=barred_begin,
         )
-        request = {
+        req = {
             'version': 1,
             'trial_id': 'trial-a',
             'attempt': 1,
@@ -452,73 +452,77 @@ class WorkerSpawnOwnershipTests(unittest.IsolatedAsyncioTestCase):
         }
 
         async def consume():
-            return [event async for event in adapter.execute(request, payload['receipt'])]
+            return [event async for event in bridge.execute(req, payload['receipt'])]
 
-        task = None
+        job = None
         try:
             with (
                 patch.object(
-                    adapter, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}
+                    bridge, 'verify', return_value={'supported': True, 'capability_hash': 'c' * 64}
                 ),
                 patch.object(subprocess, 'Popen', side_effect=spawn),
-                patch.object(IW, 'WorkerGroup', side_effect=Group) as group,
+                patch.object(IW, 'WorkerGroup', side_effect=Cluster) as cluster,
             ):
-                task = asyncio.create_task(consume())
-                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                job = asyncio.create_task(consume())
+                self.assertTrue(await asyncio.to_thread(joined.wait, 5))
                 if timeout:
-                    await asyncio.sleep(max(0, request['deadline_at'] - time.time()) + 0.1)
+                    await asyncio.sleep(max(0, req['deadline_at'] - time.time()) + 0.1)
                 else:
-                    task.cancel()
+                    job.cancel()
                     await asyncio.sleep(0.05)
-                    task.cancel()
+                    job.cancel()
                     await asyncio.sleep(0.05)
                 self.assertFalse(
-                    task.done(), 'Cancellation returned before the spawned child was owned'
+                    job.done(), 'Cancellation returned before the spawned child was owned'
                 )
                 release.set()
                 if interrupt_cleanup:
                     self.assertTrue(await asyncio.to_thread(closing.wait, 5))
-                    task.cancel()
+                    job.cancel()
                     await asyncio.sleep(0.05)
-                    task.cancel()
+                    job.cancel()
                     await asyncio.sleep(0.05)
                     self.assertFalse(
-                        task.done(), 'Repeated cancellation interrupted owned worker cleanup'
+                        job.done(), 'Repeated cancellation interrupted owned worker cleanup'
                     )
                     release_close.set()
                 with self.assertRaises(TimeoutError if timeout else asyncio.CancelledError):
-                    await asyncio.wait_for(task, 5)
-                group.assert_called_once()
-                self.assertEqual(group.call_args.args, (children[0].pid,))
-                self.assertEqual(len(group.call_args.kwargs['recovery_fences']), 2)
-                self.assertEqual(group.call_args.kwargs['suspended'], sys.platform == 'win32')
-                self.assertIsNotNone(children[0].poll(), 'Interrupted worker survived cleanup')
+                    await asyncio.wait_for(job, 5)
+                cluster.assert_called_once()
+                self.assertEqual(cluster.call_args.args, (descendants[0].pid,))
+                self.assertEqual(len(cluster.call_args.kwargs['recovery_fences']), 2)
+                self.assertEqual(cluster.call_args.kwargs['suspended'], sys.platform == 'win32')
+                self.assertIsNotNone(descendants[0].poll(), 'Interrupted worker survived cleanup')
                 self.assertTrue(
                     all(
                         stream.closed
-                        for stream in (children[0].stdin, children[0].stdout, children[0].stderr)
+                        for stream in (
+                            descendants[0].stdin,
+                            descendants[0].stdout,
+                            descendants[0].stderr,
+                        )
                     )
                 )
         finally:
             release.set()
             release_close.set()
-            if task is not None:
-                await asyncio.gather(task, return_exceptions=True)
-            for child in children:
-                if child.poll() is None:
-                    child.kill()
-                child.wait(timeout=5)
-                for stream in (child.stdin, child.stdout, child.stderr):
+            if job is not None:
+                await asyncio.gather(job, return_exceptions=True)
+            for nested in descendants:
+                if nested.poll() is None:
+                    nested.kill()
+                nested.wait(timeout=5)
+                for stream in (nested.stdin, nested.stdout, nested.stderr):
                     stream.close()
 
     async def test_repeated_cancellation_retains_spawn_until_child_is_owned_and_closed(self):
-        await self.check_interrupted_spawn(timeout=False)
+        await self.check_interrupted_launch(timeout=False)
 
     async def test_deadline_retains_spawn_until_child_is_owned_and_closed(self):
-        await self.check_interrupted_spawn(timeout=True)
+        await self.check_interrupted_launch(timeout=True)
 
     async def test_repeated_cancellation_also_retains_worker_cleanup(self):
-        await self.check_interrupted_spawn(timeout=False, interrupt_cleanup=True)
+        await self.check_interrupted_launch(timeout=False, interrupt_cleanup=True)
 
 
 if __name__ == '__main__':

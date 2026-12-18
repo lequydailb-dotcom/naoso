@@ -1,9 +1,11 @@
-"""Messenger: customers' messages that never reach Naota while the checklist stays green.
+"""Messenger: customers' messages that never reach Naota while the checklist
+stays green.
 
     python tests/run.py messenger_inbound_check      (no network: Graph is faked, the inbox is a temp store)
 
-Field report: two customer DMs showed in the Page inbox but never in Naota, and `messenger_check` passed. The
-checklist only read settings; `DeliveryWatch` only sees the Page's own echoes. Guarded:
+Field report: two customer DMs showed in the Page inbox but never in Naota, and
+`messenger_check` passed. The checklist only read settings; `DeliveryWatch` only
+sees the Page's own echoes. Guarded:
 
   1. `standby` events (another app or the Page inbox holds the chat) are no longer dropped: the customer's message is
      filed in the inbox with no bot turn, the Page's echo is recorded as staff, the card says why, and the Page and
@@ -17,8 +19,7 @@ checklist only read settings; `DeliveryWatch` only sees the Page's own echoes. G
      The same after a Meta error, for as long as the bot is on, and its Page's messages are filed in the meantime.
   5. A server clock hours fast no longer makes every customer message "late" (filed, never answered): the arrival time
      is moved onto Meta's clock, read from the `Date` header of Graph answers. A real redelivery hours later is still
-     filed, and an offset past 5 minutes shows on the bot card and the delivery row, asking for time sync (NTP).
-"""
+     filed, and an offset past 5 minutes shows on the bot card and the delivery row, asking for time sync (NTP)."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -41,13 +42,13 @@ import conversations  # noqa: E402
 import messenger_bot as mb  # noqa: E402
 import messenger_setup  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, ok, detail=''):
-    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f'  [{detail}]'))
-    if not ok:
-        _fails.append(name)
+def check(label, passed, note=''):
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{note}]'))
+    if not passed:
+        _failures.append(label)
 
 
 PAGE = '1234567890123'
@@ -339,8 +340,8 @@ convs = [
     [('m.old.1', '24000000000399', NOW - 30 * 3600, 'hôm kia')],  # older than the window
 ]
 graph, calls = page_inbox(convs)
-res = asyncio.run(inbound(graph))
-row = res['item']
+result = asyncio.run(inbound(graph))
+row = result['item']
 check(
     "the check reads the Page's own Messenger inbox with the Page token",
     calls
@@ -353,8 +354,8 @@ check(
     'two customer messages on the Page that never reached Naota turn the row red',
     row['id'] == 'inbound'
     and row['ok'] is False
-    and [m['id'] for m in res['missed']] == ['m.miss.1', 'm.miss.2'],
-    (row, res['missed']),
+    and [m['id'] for m in result['missed']] == ['m.miss.1', 'm.miss.2'],
+    (row, result['missed']),
 )
 check(
     'the row names how many, and the fix names Repair and the likely causes',
@@ -364,28 +365,28 @@ check(
 check(
     "the Page's own message, one stored by id, a gathered turn, a fresh one and an old one are no miss",
     not {'m.page.1', 'm.k1', 'm.g1', 'm.g2', 'm.new.1', 'm.old.1'}
-    & {m['id'] for m in res['missed']},
-    res['missed'],
+    & {m['id'] for m in result['missed']},
+    result['missed'],
 )
 
 seen_bot, *_ = make_bot()
 seen_bot._seen.add('m.miss.2')
 mb._REGISTRY[PAGE] = seen_bot
 try:
-    res = asyncio.run(inbound(page_inbox(convs)[0]))
+    result = asyncio.run(inbound(page_inbox(convs)[0]))
 finally:
     mb._REGISTRY.pop(PAGE, None)
 check(
     'a message the running bot already received (still in its queue) is no miss',
-    [m['id'] for m in res['missed']] == ['m.miss.1'],
-    res['missed'],
+    [m['id'] for m in result['missed']] == ['m.miss.1'],
+    result['missed'],
 )
 
-res = asyncio.run(inbound(page_inbox(convs)[0], repair=True))
+result = asyncio.run(inbound(page_inbox(convs)[0], repair=True))
 check(
     'Repair files the missed messages in the inbox',
-    res['caught_up'] == 2 and res['item']['ok'] is None,
-    (res['caught_up'], res['item']),
+    result['caught_up'] == 2 and result['item']['ok'] is None,
+    (result['caught_up'], result['item']),
 )
 got = conversations.tin_theo_id('messenger', ACC, CUST[0], 'm.miss.1')
 check(
@@ -397,11 +398,11 @@ check(
 )
 photo = conversations.tin_theo_id('messenger', ACC, CUST[1], 'm.miss.2')
 check('a message with no text still gets a line', bool(photo.get('text')), photo)
-res = asyncio.run(inbound(page_inbox(convs)[0]))
+result = asyncio.run(inbound(page_inbox(convs)[0]))
 check(
     'checked again: green, and the row shows the latest customer message Naota got',
-    res['item']['ok'] is True and res['missed'] == [] and ':' in res['item']['detail'],
-    res['item'],
+    result['item']['ok'] is True and result['missed'] == [] and ':' in result['item']['detail'],
+    result['item'],
 )
 
 
@@ -433,14 +434,18 @@ conversations.ghi_su_kien(
 cid = conversations.tin_theo_id('messenger', ACC, '24000000000777', 'm.del.0')['conversation_id']
 conversations.delete_conversation(cid)
 deleted = [[('m.del.1', '24000000000777', NOW - 8 * 3600, 'x')]]
-res = asyncio.run(inbound(page_inbox(deleted)[0]))
-check('a chat the owner deleted is no miss', res['item']['ok'] is True and res['missed'] == [], res)
+result = asyncio.run(inbound(page_inbox(deleted)[0]))
+check(
+    'a chat the owner deleted is no miss',
+    result['item']['ok'] is True and result['missed'] == [],
+    result,
+)
 
-res = asyncio.run(inbound(page_inbox(convs, error='Requires pages_messaging permission')[0]))
+result = asyncio.run(inbound(page_inbox(convs, error='Requires pages_messaging permission')[0]))
 check(
     'Graph refusing the read is a warning, never red',
-    res['item']['ok'] is None and res['missed'] == [],
-    res,
+    result['item']['ok'] is None and result['missed'] == [],
+    result,
 )
 
 
@@ -451,8 +456,8 @@ async def broken_graph():
     return await inbound(graph)
 
 
-res = asyncio.run(broken_graph())
-check('no network to Meta: a warning, never an exception', res['item']['ok'] is None, res)
+result = asyncio.run(broken_graph())
+check('no network to Meta: a warning, never an exception', result['item']['ok'] is None, result)
 
 # ============================================================
 # 4. Meta unreachable at start
@@ -493,9 +498,11 @@ check(
 # ============================================================
 # 4b. A Meta error at start no longer leaves the Page deaf
 # ============================================================
-# Field report: three Pages stopped getting customer messages from 01:20 one night while two others kept working, and
-# the repair kept pulling the missed ones in. A start check that failed on a Meta error (not the network) used to end
-# the bot for good: nothing registered for the Page, every webhook dropped with one log line, until the next restart.
+# Field report: three Pages stopped getting customer messages from 01:20 one
+# night while two others kept working, and the repair kept pulling the missed
+# ones in. A start check that failed on a Meta error (not the network) used to
+# end the bot for good: nothing registered for the Page, every webhook dropped
+# with one log line, until the next restart.
 
 
 async def start_after_meta_error():
@@ -674,7 +681,8 @@ def dated(meta_now, body):
 
 
 async def skewed_case(ahead):
-    """The server clock runs `ahead` seconds fast: Meta's clock reads `time.time() - ahead`."""
+    """The server clock runs `ahead` seconds fast: Meta's clock reads
+    `time.time() - ahead`."""
     reset_clock()
     meta_now = time.time() - ahead
     async with httpx.AsyncClient(
@@ -712,7 +720,8 @@ check(
 
 
 async def true_redelivery():
-    """A correct clock (Meta's `Date` matches it) and a message Meta delivers 2 hours after it was written."""
+    """A correct clock (Meta's `Date` matches it) and a message Meta delivers 2
+    hours after it was written."""
     reset_clock()
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(dated(time.time(), {'id': PAGE, 'name': 'Shop'}))
@@ -736,8 +745,8 @@ check('a correct clock shows no clock note', 'NTP' not in card, card)
 
 
 async def stale_reading():
-    """No recent reading, and the server clock was set 2 hours fast since: a message that looks late takes a reading
-    from Graph before it is judged."""
+    """No recent reading, and the server clock was set 2 hours fast since: a
+    message that looks late takes a reading from Graph before it is judged."""
     reset_clock()
     meta_now = time.time() - AHEAD
     bot, answered, dispatched, _s = make_bot()
@@ -786,5 +795,5 @@ check(
 reset_clock()
 
 print()
-print('ALL OK' if not _fails else f'{len(_fails)} FAILED: {_fails}')
-sys.exit(1 if _fails else 0)
+print('ALL OK' if not _failures else f'{len(_failures)} FAILED: {_failures}')
+sys.exit(1 if _failures else 0)

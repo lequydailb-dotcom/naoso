@@ -1,14 +1,16 @@
-"""Test endpoint /path/exists (dùng cho dropdown chọn não dọn folder ngoài đã xoá). Chạy:
+"""The /path/exists endpoint, used by the brain picker to drop external folders that were deleted.
 
     python tests/run.py path_exists
 
-KHÔNG mạng: gọi thẳng hàm endpoint. Phủ: thư mục thật → is_dir True; path đã xoá → is_dir
-False + exists False; file (không phải thư mục) → exists True nhưng is_dir False; path rỗng.
+Offline: the endpoint function is awaited directly. Four inputs are covered, each with the
+(exists, is_dir) pair it must report: a real folder, a path that no longer exists, a plain
+file (which the dropdown must leave out), and an empty path.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see _paths.py)
 import asyncio
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -17,44 +19,45 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-pathtest
 
 import main  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
 
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-pathexists-')).resolve()
-_DIR = _TMP / 'brain-that'
-_DIR.mkdir()
-_FILE = _TMP / 'la-file.md'
-_FILE.write_text('hi', encoding='utf-8')
-_GONE = _TMP / 'da-xoa'  # chưa từng tạo
+def probe(path):
+    """Ask the endpoint about `path`; return its (exists, is_dir) answer."""
+    answer = asyncio.run(main.path_exists(path=str(path)))
+    return answer['exists'], answer['is_dir']
+
+
+workspace = Path(tempfile.mkdtemp(prefix='naota-pathexists-')).resolve()
+real_folder = workspace / 'brain-that'
+real_folder.mkdir()
+plain_file = workspace / 'la-file.md'
+plain_file.write_text('hi', encoding='utf-8')
+never_created = workspace / 'da-xoa'
+
+# (label, path, expected (exists, is_dir))
+CASES = [
+    ('thư mục thật → exists=True, is_dir=True', real_folder, (True, True)),
+    ('path đã xoá → exists=False, is_dir=False', never_created, (False, False)),
+    ('là FILE → exists=True nhưng is_dir=False (dropdown sẽ loại)', plain_file, (True, False)),
+    ('path rỗng → exists=False', '', (False, False)),
+]
 
 try:
-    r = asyncio.run(main.path_exists(path=str(_DIR)))
-    check('thư mục thật → exists=True, is_dir=True', r['exists'] is True and r['is_dir'] is True)
-
-    r = asyncio.run(main.path_exists(path=str(_GONE)))
-    check('path đã xoá → exists=False, is_dir=False', r['exists'] is False and r['is_dir'] is False)
-
-    r = asyncio.run(main.path_exists(path=str(_FILE)))
-    check(
-        'là FILE → exists=True nhưng is_dir=False (dropdown sẽ loại)',
-        r['exists'] is True and r['is_dir'] is False,
-    )
-
-    r = asyncio.run(main.path_exists(path=''))
-    check('path rỗng → exists=False', r['exists'] is False and r['is_dir'] is False)
+    for label, path, (want_exists, want_is_dir) in CASES:
+        exists, is_dir = probe(path)
+        expect(label, exists is want_exists and is_dir is want_is_dir)
 finally:
-    import shutil
-
-    shutil.rmtree(_TMP, ignore_errors=True)
+    shutil.rmtree(workspace, ignore_errors=True)
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL: {_fails}')
+if _failures:
+    print(f'{len(_failures)} FAIL: {_failures}')
     sys.exit(1)
 print('TẤT CẢ PASS')

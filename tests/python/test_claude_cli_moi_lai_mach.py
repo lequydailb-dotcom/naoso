@@ -1,111 +1,122 @@
-"""Claude Code phải MỒI LẠI từ SQLite ở MỌI ca mạch trống, không riêng ca xoay chủ động.
+"""Claude Code must rebuild its context from SQLite WHENEVER its thread is empty,
+not only after a deliberate thread rotation.
 
     python tests/run.py moi_lai_mach
 
-Lỗi thật (đã được báo): giữa hội thoại, Naota đột nhiên hỏi lại "bạn muốn
-so sánh cái gì?" như thể chưa từng nói chuyện. Nguyên nhân: nhánh anthropic-cli chỉ
-bootstrap_prompt khi `_cli_xoay_mach` (xoay mạch chủ động vì vượt ngưỡng token), trong khi
-mạch còn trống ở BA ca khác:
+The real bug, as reported: in the middle of a conversation Naota suddenly asked
+"bạn muốn so sánh cái gì?" as if nothing had been said before. The cause: the
+anthropic-cli branch only called bootstrap_prompt when `_cli_xoay_mach` was set
+(a deliberate rotation after crossing the token threshold), yet the thread can
+also be empty in THREE other cases:
 
-  1. Đường tắt (fast path) vừa trả lời xong thì dọn liên kết mạch
-     (set_cli_session_id(conv_sid, "")) và TIN rằng lượt sau dựng lại từ SQLite -
-     comment tại chỗ đó ghi rõ như vậy, nhưng nhánh Claude Code không hề làm.
-  2. Lượt trước đứt trước sự kiện `final` nên chưa kịp lưu session id.
-  3. Update/restart làm rollout cũ của CLI biến mất.
+  1. The fast path, right after answering, clears the thread link
+     (set_cli_session_id(conv_sid, "")) and TRUSTS that the next turn will rebuild
+     from SQLite. The comment there says so, but the Claude Code branch never did.
+  2. The previous turn broke off before its `final` event, so no session id was
+     saved.
+  3. An update or restart made the CLI's old rollout disappear.
 
-Codex (9063) và Gemini (8914) đều mồi "khi không có mạch"; Claude Code là nhánh duy nhất
-gate theo "vừa xoay". Test này khoá bất biến CẤU TRÚC: điều kiện bootstrap của nhánh
-anthropic-cli phải là "mạch trống", để cả ba ca trên cùng được cứu.
+Codex (9063) and Gemini (8914) both rebuild "when there is no thread"; Claude
+Code was the only branch keyed on "just rotated". This test pins the STRUCTURE:
+the anthropic-cli bootstrap condition must be "thread is empty", which covers all
+three cases at once.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import re
 import sys
 
-_fails = []
+_failed_names = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail='') -> None:
+    note = ('  [' + str(detail) + ']') if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
-src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 
-# Khoanh vùng nhánh anthropic-cli: từ marker nhánh tới chỗ gửi khung response của nó.
-i0 = src.find('PROVIDER anthropic-cli')
-check('tìm thấy nhánh anthropic-cli', i0 > 0)
-# The region ends where the lane defines its engine call, right after the seeding code. It used to be a fixed 6000
-# characters, then 7000 (skill suggestions added three lines), and broke each time a line was added near the top of
-# the lane.
-i1 = src.find('async def _consume_claude', i0)
-check('tìm thấy cuối vùng mồi lại (_consume_claude)', i1 > i0)
-vung = src[i0:i1]
+lane_start = main_src.find('PROVIDER anthropic-cli')
+check('the anthropic-cli branch is found', lane_start > 0)
+# The region stops where the lane defines its engine call, just after the
+# rebuild code. It used to be a fixed 6000 characters, then 7000 (when three
+# lines of skill suggestions were added), and broke every time a line was added
+# near the top of the lane.
+lane_end = main_src.find('async def _consume_claude', lane_start)
+check('the end of the rebuild region is found (_consume_claude)', lane_end > lane_start)
+lane = main_src[lane_start:lane_end]
 
-# 1. BẤT BIẾN CHÍNH: bootstrap gate theo "không có mạch", không phải "vừa xoay".
-i_gate = vung.find('if not cli.session_id:')
-i_boot = vung.find('compaction.bootstrap_prompt')
+empty_thread_gate_at = lane.find('if not cli.session_id:')
+bootstrap_at = lane.find('compaction.bootstrap_prompt')
 check(
-    'CANARY: bootstrap chạy khi MẠCH TRỐNG (if not cli.session_id), không riêng ca xoay',
-    0 < i_gate < i_boot,
+    'CANARY: bootstrap runs when the THREAD IS EMPTY (if not cli.session_id), not only after a rotation',
+    0 < empty_thread_gate_at < bootstrap_at,
+)
+rotation_only_gate = r'if _cli_xoay_mach:\s*\n(\s+#[^\n]*\n)*\s+_cli_raw'
+check(
+    'bootstrap is no longer gated on _cli_xoay_mach',
+    not re.search(rotation_only_gate, lane),
 )
 check(
-    'không còn gate bootstrap theo _cli_xoay_mach',
-    not re.search(r'if _cli_xoay_mach:\s*\n(\s+#[^\n]*\n)*\s+_cli_raw', vung),
+    'a rotation sets cli.session_id = None (so it falls into the empty-thread gate)',
+    'cli.session_id = None' in lane,
 )
 
-# 2. Xoay mạch vẫn được cứu QUA đường mới: xoay đặt session_id = None nên rơi đúng vào gate.
+# The rebuild must leave out the current message ([:-1]) and bring the compact
+# summary along if there is one. History is read in a worker thread
+# (performance stage 3); [:-1] still drops the current message.
+history_reads = (
+    'store.get_messages(conv_sid)[:-1]',
+    '(await asyncio.to_thread(store.get_messages, conv_sid))[:-1]',
+)
 check(
-    'xoay mạch đặt cli.session_id = None (rơi vào gate mạch trống)', 'cli.session_id = None' in vung
+    'the rebuilt transcript leaves out the current user message',
+    any(read in lane for read in history_reads),
+)
+check(
+    'the compact_summary is carried into the rebuild',
+    'summary=_row0.get("compact_summary")' in lane,
 )
 
-# 3. Mồi lại phải bỏ message hiện tại ([:-1]) và mang theo tóm tắt nén nếu có.
-# the history is read in a worker thread (performance stage 3); [:-1] still drops the current message.
 check(
-    'transcript mồi bỏ message user hiện tại',
-    'store.get_messages(conv_sid)[:-1]' in vung
-    or '(await asyncio.to_thread(store.get_messages, conv_sid))[:-1]' in vung,
-)
-check('mang theo compact_summary khi mồi', 'summary=_row0.get("compact_summary")' in vung)
-
-# 4. Đối chiếu ba nhánh: Codex và Grok vốn đã mồi khi không có mạch - giữ nguyên.
-check(
-    'Codex vẫn mồi khi không có thread',
+    'Codex still rebuilds when it has no thread',
     re.search(
-        r'_codex_current if stored_codex_thread else\s*\n\s*compaction\.bootstrap_prompt', src
+        r'_codex_current if stored_codex_thread else\s*\n\s*compaction\.bootstrap_prompt', main_src
     ),
 )
 check(
-    'Grok vẫn mồi khi không có mạch',
-    re.search(r'_k_cur if _k_mach else compaction\.bootstrap_prompt', src),
+    'Grok still rebuilds when it has no thread',
+    re.search(r'_k_cur if _k_mach else compaction\.bootstrap_prompt', main_src),
 )
 
-# 5. bootstrap_prompt với phiên MỚI (chưa có lịch sử) phải trả nguyên prompt - gate mới
-#    chạy cho cả lượt đầu tiên nên ca này thành đường nóng, hỏng là mọi phiên mới hỏng.
+# With the new gate, bootstrap_prompt also runs on the very first turn of a NEW
+# session, so returning the prompt untouched for an empty history is now a hot
+# path: if it broke, every new session would break.
 sys.path.insert(0, str(ROOT / 'server'))
 import compaction  # noqa: E402
 
 check(
-    'bootstrap_prompt([]) trả nguyên prompt (phiên mới không bị bọc header thừa)',
+    'bootstrap_prompt([]) returns the prompt as is (no stray header on a new session)',
     compaction.bootstrap_prompt([], 'câu hỏi đầu tiên') == 'câu hỏi đầu tiên',
 )
-_prompt = compaction.bootstrap_prompt(
-    [
-        {'role': 'user', 'content': 'giá systeme.io?'},
-        {'role': 'assistant', 'content': 'gói unlimited 97 đô một tháng'},
-    ],
-    'ok tra và so sánh giúp anh nhé',
+earlier_turn = [
+    {'role': 'user', 'content': 'giá systeme.io?'},
+    {'role': 'assistant', 'content': 'gói unlimited 97 đô một tháng'},
+]
+rebuilt = compaction.bootstrap_prompt(earlier_turn, 'ok tra và so sánh giúp anh nhé')
+check(
+    'the rebuild carries both sides of the earlier turn',
+    'giá systeme.io?' in rebuilt and '97 đô' in rebuilt,
 )
-check('mồi lại mang đủ hai vai của lượt cũ', 'giá systeme.io?' in _prompt and '97 đô' in _prompt)
-check('yêu cầu hiện tại nằm cuối, nguyên văn', _prompt.endswith('ok tra và so sánh giúp anh nhé'))
+check(
+    'the current request comes last, word for word',
+    rebuilt.endswith('ok tra và so sánh giúp anh nhé'),
+)
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if _failed_names:
+    print(f'{len(_failed_names)} test HỎNG: ' + ', '.join(_failed_names))
     sys.exit(1)
 print('Tất cả test moi_lai_mach đã qua.')

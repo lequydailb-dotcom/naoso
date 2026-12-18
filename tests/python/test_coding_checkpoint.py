@@ -1,14 +1,15 @@
-"""Mốc khôi phục tự động và Hoàn tác an toàn của phiên Coding.
+"""Automatic restore points and safe Undo for Coding sessions.
 
     python tests/run.py coding_checkpoint
 
-Bốn lời hứa:
-  - Tạo mốc KHÔNG chạm vào repo của người dùng: không đổi index, không thêm commit, ref, tag,
-    stash nào vào `.git` của họ. Chạy được cả ở thư mục không phải git.
-  - Mỗi lượt tối đa một mốc cho mỗi thư mục.
-  - Hoàn tác an toàn trả lại file model đã đụng, GIỮ file người dùng tự sửa sau lần cuối model
-    làm việc, và chụp trạng thái hiện tại trước khi trả (hoàn tác được cả lần hoàn tác).
-  - Thư mục quá lớn hay là gốc ổ đĩa thì không chụp, và nói lý do thay vì treo.
+Four promises:
+  - Taking a restore point does NOT touch the user's repo: no index change, and no commit, ref,
+    tag or stash added to their `.git`. It also works in a folder that is not a git repo.
+  - At most one restore point per folder per turn.
+  - Safe undo puts back the files the model touched, KEEPS files the user changed after the model
+    last worked, and snapshots the current state first (so the undo itself can be undone).
+  - A folder that is too large, or a drive root/home folder, is not snapshotted, and the reason is
+    given instead of hanging.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,18 +21,18 @@ import tempfile
 import time
 from pathlib import Path
 
-_TMP = tempfile.mkdtemp(prefix='naota-checkpoint-')
-os.environ['NAOTA_STATE_DIR'] = _TMP
+STATE_DIR = tempfile.mkdtemp(prefix='naota-checkpoint-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
 
 import coding_checkpoint as cc  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
 if not shutil.which('git'):
@@ -40,129 +41,142 @@ if not shutil.which('git'):
     sys.exit(0)
 
 
-def git(ws, *args):
-    return subprocess.run(
-        ['git', '-C', str(ws)] + list(args), capture_output=True, text=True
-    ).stdout
+def git(repo, *args):
+    return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True).stdout
 
 
-WS = Path(_TMP) / 'du-an'
-WS.mkdir()
-(WS / 'a.py').write_text('A1\n', encoding='utf-8')
-(WS / 'b.py').write_text('B1\n', encoding='utf-8')
-(WS / 'node_modules').mkdir()
-(WS / 'node_modules' / 'rac.js').write_text('x', encoding='utf-8')
-git(WS, 'init', '-q')
-git(WS, '-c', 'user.email=a@b', '-c', 'user.name=a', 'add', 'a.py')
-git(WS, '-c', 'user.email=a@b', '-c', 'user.name=a', 'commit', '-q', '-m', 'dau')
-truoc = (
-    git(WS, 'status', '--porcelain'),
-    git(WS, 'rev-parse', 'HEAD'),
-    git(WS, 'for-each-ref'),
-    git(WS, 'stash', 'list'),
-    (WS / '.git' / 'index').read_bytes(),
-)
+def write(path, text):
+    path.write_text(text, encoding='utf-8')
 
-# ---- 1. Tạo mốc, một lần mỗi lượt ----
+
+def repo_fingerprint(repo):
+    """Everything a restore point must leave alone in the user's repo."""
+    return (
+        git(repo, 'status', '--porcelain'),
+        git(repo, 'rev-parse', 'HEAD'),
+        git(repo, 'for-each-ref'),
+        git(repo, 'stash', 'list'),
+        (repo / '.git' / 'index').read_bytes(),
+    )
+
+
+def refused(action):
+    """True when `action` raises the module's checkpoint error."""
+    try:
+        action()
+    except cc.LoiMoc:
+        return True
+    return False
+
+
+project = Path(STATE_DIR) / 'du-an'
+project.mkdir()
+write(project / 'a.py', 'A1\n')
+write(project / 'b.py', 'B1\n')
+(project / 'node_modules').mkdir()
+write(project / 'node_modules' / 'rac.js', 'x')
+identity = ('-c', 'user.email=a@b', '-c', 'user.name=a')
+git(project, 'init', '-q')
+git(project, *identity, 'add', 'a.py')
+git(project, *identity, 'commit', '-q', '-m', 'dau')
+fingerprint_before = repo_fingerprint(project)
+
+# 1. Take a restore point, once per turn.
 cc.luot_moi('s')
-check('tạo mốc lần đầu không báo lỗi', cc.tao_neu_can('s', str(WS), 'thử') == '')
-cc.tao_neu_can('s', str(WS), 'lần hai cùng lượt')
-check('cùng lượt chỉ một mốc', len(cc.danh_sach('s')) == 1)
-sau = (
-    git(WS, 'status', '--porcelain'),
-    git(WS, 'rev-parse', 'HEAD'),
-    git(WS, 'for-each-ref'),
-    git(WS, 'stash', 'list'),
-    (WS / '.git' / 'index').read_bytes(),
+check('the first restore point raises no error', cc.tao_neu_can('s', str(project), 'thử') == '')
+cc.tao_neu_can('s', str(project), 'lần hai cùng lượt')
+check('only one restore point per turn', len(cc.danh_sach('s')) == 1)
+check(
+    "the user's repo is untouched (status, HEAD, refs, stash, index)",
+    fingerprint_before == repo_fingerprint(project),
 )
-check('không chạm vào repo người dùng (status, HEAD, ref, stash, index)', truoc == sau)
 
-# ---- 2. Model sửa, người dùng sửa, rồi hoàn tác an toàn ----
-mid = cc.danh_sach('s')[0]['id']
-(WS / 'a.py').write_text('A2 model\n', encoding='utf-8')
-cc.ghi_nhan_hoat_dong('s', WS / 'a.py')
-(WS / 'moi.py').write_text('model tạo\n', encoding='utf-8')
-(WS / 'b.py').unlink()
+# 2. The model edits, the user edits, then a safe undo.
+checkpoint_id = cc.danh_sach('s')[0]['id']
+write(project / 'a.py', 'A2 model\n')
+cc.ghi_nhan_hoat_dong('s', project / 'a.py')
+write(project / 'moi.py', 'model tạo\n')
+(project / 'b.py').unlink()
 cc.ghi_nhan_hoat_dong('s')
 time.sleep(2.2)
-(WS / 'nguoi.py').write_text('người dùng tạo\n', encoding='utf-8')
-os.utime(WS / 'nguoi.py', (time.time() + 5, time.time() + 5))
-td = {x['file']: x['trang_thai'] for x in cc.thay_doi('s', mid)['file']}
+user_file = project / 'nguoi.py'
+write(user_file, 'người dùng tạo\n')
+later = time.time() + 5
+os.utime(user_file, (later, later))
+changes = {entry['file']: entry['trang_thai'] for entry in cc.thay_doi('s', checkpoint_id)['file']}
 check(
-    'thấy file sửa, file mới, file xoá',
-    td.get('a.py') == 'M' and td.get('moi.py') == 'A' and td.get('b.py') == 'D',
+    'modified, new and deleted files are all seen',
+    changes.get('a.py') == 'M' and changes.get('moi.py') == 'A' and changes.get('b.py') == 'D',
 )
-check('không theo dõi node_modules', not any(k.startswith('node_modules') for k in td))
+check('node_modules is not tracked', not any(name.startswith('node_modules') for name in changes))
+file_diff = cc.diff_file('s', checkpoint_id, 'a.py')
+check('a single-file diff', '-A1' in file_diff and '+A2 model' in file_diff)
+undo = cc.khoi_phuc('s', checkpoint_id)
+check("the model's edit is reverted", (project / 'a.py').read_text() == 'A1\n')
+check('a file the model created is removed', not (project / 'moi.py').exists())
+check('a deleted file is restored', (project / 'b.py').read_text() == 'B1\n')
 check(
-    'diff một file',
-    '-A1' in cc.diff_file('s', mid, 'a.py') and '+A2 model' in cc.diff_file('s', mid, 'a.py'),
+    'a file the user created after the model last worked is kept',
+    user_file.exists() and 'nguoi.py' in undo['giu_nguyen'],
 )
-kq = cc.khoi_phuc('s', mid)
-check('trả lại file model sửa', (WS / 'a.py').read_text() == 'A1\n')
-check('xoá file model tạo', not (WS / 'moi.py').exists())
-check('khôi phục file bị xoá', (WS / 'b.py').read_text() == 'B1\n')
-check(
-    'giữ file người dùng tạo sau lần cuối model làm việc',
-    (WS / 'nguoi.py').exists() and 'nguoi.py' in kq['giu_nguyen'],
-)
-check('chụp trạng thái trước khi hoàn tác', bool(kq['moc_truoc_khi_hoan_tac']))
+check('the state is snapshotted before undoing', bool(undo['moc_truoc_khi_hoan_tac']))
 
-# ---- 3. Hoàn tác cả lần hoàn tác ----
-kq2 = cc.khoi_phuc('s', kq['moc_truoc_khi_hoan_tac'], an_toan=False)
+# 3. Undo the undo.
+cc.khoi_phuc('s', undo['moc_truoc_khi_hoan_tac'], an_toan=False)
 check(
-    'hoàn tác lần hoàn tác đưa sửa của model trở lại',
-    (WS / 'a.py').read_text() == 'A2 model\n' and (WS / 'moi.py').exists(),
+    "undoing the undo brings the model's edits back",
+    (project / 'a.py').read_text() == 'A2 model\n' and (project / 'moi.py').exists(),
 )
-kq3 = cc.khoi_phuc('s', mid, chi_file='a.py')
+single = cc.khoi_phuc('s', checkpoint_id, chi_file='a.py')
 check(
-    'khôi phục đúng một file',
-    (WS / 'a.py').read_text() == 'A1\n' and (WS / 'moi.py').exists() and kq3['da_tra'] == ['a.py'],
+    'restoring exactly one file',
+    (project / 'a.py').read_text() == 'A1\n'
+    and (project / 'moi.py').exists()
+    and single['da_tra'] == ['a.py'],
 )
 
-# ---- 4. Không phải git vẫn chụp được ----
-TM = Path(_TMP) / 'thu-muc-thuong'
-TM.mkdir()
-(TM / 'x.txt').write_text('1', encoding='utf-8')
+# 4. A folder that is not a git repo can still be snapshotted.
+plain_folder = Path(STATE_DIR) / 'thu-muc-thuong'
+plain_folder.mkdir()
+write(plain_folder / 'x.txt', '1')
 cc.luot_moi('s2')
 check(
-    'thư mục không phải git vẫn tạo mốc',
-    cc.tao_neu_can('s2', str(TM)) == '' and len(cc.danh_sach('s2')) == 1,
+    'a non-git folder still gets a restore point',
+    cc.tao_neu_can('s2', str(plain_folder)) == '' and len(cc.danh_sach('s2')) == 1,
 )
 
-# ---- 5. Từ chối có lý do ----
-cu = cc.FILE_TOI_DA_SO
+# 5. Refusals come with a reason.
+saved_file_cap = cc.FILE_TOI_DA_SO
 cc.FILE_TOI_DA_SO = 3
 for i in range(5):
-    (TM / f'f{i}.txt').write_text(str(i), encoding='utf-8')
+    write(plain_folder / f'f{i}.txt', str(i))
 cc.luot_moi('s2')
-canh_bao = cc.tao_neu_can('s2', str(TM))
-check('thư mục quá nhiều file thì không chụp, nói lý do', 'hơn' in canh_bao and 'file' in canh_bao)
-cc.FILE_TOI_DA_SO = cu
-check('thư mục home thì không chụp', 'home' in cc._quet(str(Path.home()))[2])
-try:
-    cc.thay_doi('s', 'khong-co')
-    check('mốc lạ bị từ chối', False)
-except cc.LoiMoc:
-    check('mốc lạ bị từ chối', True)
-try:
-    cc.thay_doi('s2', mid)
-    check('mốc của phiên khác bị từ chối', False)
-except cc.LoiMoc:
-    check('mốc của phiên khác bị từ chối', True)
+warning = cc.tao_neu_can('s2', str(plain_folder))
+check(
+    'a folder with too many files is skipped, with the reason',
+    'hơn' in warning and 'file' in warning,
+)
+cc.FILE_TOI_DA_SO = saved_file_cap
+check('the home folder is never snapshotted', 'home' in cc._quet(str(Path.home()))[2])
+check('an unknown restore point is refused', refused(lambda: cc.thay_doi('s', 'khong-co')))
+check(
+    "another session's restore point is refused",
+    refused(lambda: cc.thay_doi('s2', checkpoint_id)),
+)
 
-# ---- 6. Giữ tối đa GIU_MOC mốc mỗi thư mục, xoá phiên thì bỏ hết ----
-cu = cc.GIU_MOC
+# 6. Keep at most GIU_MOC restore points per folder; deleting the session drops them all.
+saved_keep = cc.GIU_MOC
 cc.GIU_MOC = 3
-for i in range(5):
+for _ in range(5):
     cc.luot_moi('s4')
-    cc.tao_neu_can('s4', str(TM))
-check('chỉ giữ GIU_MOC mốc gần nhất', len(cc.danh_sach('s4')) == 3)
-cc.GIU_MOC = cu
+    cc.tao_neu_can('s4', str(plain_folder))
+check('only the latest GIU_MOC restore points are kept', len(cc.danh_sach('s4')) == 3)
+cc.GIU_MOC = saved_keep
 cc.don_phien('s4')
-check('xoá phiên thì bỏ mọi mốc của nó', cc.danh_sach('s4') == [])
+check('deleting the session drops all its restore points', cc.danh_sach('s4') == [])
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_coding_checkpoint: tất cả pass')

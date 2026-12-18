@@ -144,7 +144,7 @@ check(
     len(keys_js) >= 7,
 )
 src = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
-nhanh = src[src.index('elif section == "voice":') : src.index('elif section == "password":')]
+nhanh = src[src.index('def _save_voice_settings(') : src.index('def _refuse_password_settings(')]
 thieu = sorted(k for k in keys_js if f'"{k}"' not in nhanh)
 check(
     'mọi ô trong thẻ cài đặt giọng nói đều được nhánh voice của main.py xử lý: '

@@ -1,27 +1,27 @@
 # -*- coding: utf-8 -*-
-"""Đổi bộ não giữa chừng thì hội thoại phải LIỀN MẠCH.
+"""Switching brains mid-conversation must keep the conversation CONTINUOUS.
 
     python tests/run.py doi_model
 
-Lỗi thật (đã được báo): đang chat, đổi sang model khác, Naota không nhớ đoạn
-đang nói và trả lời một câu không liên quan.
+Real bug (reported): mid-chat, the user switched to another model and Naota forgot what was being
+discussed, answering something unrelated.
 
-Nguyên nhân, hai lỗi chồng nhau, đều nằm ở chỗ VÔ HIỆU MẠCH NATIVE:
+Two bugs stacked, both where NATIVE threads get invalidated:
 
-  1. Ba engine giữ mạch riêng của mình (Claude Code `cli_session_id`, Codex
-     `codex_thread_id`, Grok Build `grok_session_id`), nhưng chỗ đổi engine trên dashboard
-     chỉ dọn ĐÚNG MỘT cái là Codex. Nên đổi Claude Code -> model khác -> quay lại Claude Code
-     là nó `--resume` đúng cái mạch KHÔNG chứa mấy lượt ở giữa, rồi nói như chưa hề có chúng.
+  1. Three engines keep their own thread (Claude Code `cli_session_id`, Codex `codex_thread_id`,
+     Grok Build `grok_session_id`), but the engine switch on the dashboard cleared ONLY Codex's.
+     So Claude Code -> another model -> back to Claude Code ran `--resume` on a thread that
+     lacked the turns in between, and answered as if they never happened.
 
-  2. Đường tắt (fast path) gọi `set_cli_session_id(sid, "")` với ý định XOÁ mạch Claude, kèm
-     hẳn một comment giải thích vì sao phải xoá. Nhưng hàm đó `return` ngay khi giá trị rỗng,
-     nên nó là một LỆNH RỖNG, im lặng. Mạch Claude không bao giờ được dọn ở ca đó.
+  2. The fast path called `set_cli_session_id(sid, "")` meaning to CLEAR the Claude thread, with
+     a comment saying why. But that function returns at once on an empty value, so the call was a
+     silent NO-OP and the Claude thread was never cleared there.
 
-BẤT BIẾN được khoá ở đây: một mạch native chỉ còn đúng khi nó chứa TOÀN BỘ hội thoại. Ngay
-khi một lượt do engine khác xử lý, mạch của mọi engine còn lại phải bị vô hiệu.
+INVARIANT pinned here: a native thread is only valid while it holds the WHOLE conversation. As
+soon as another engine handles a turn, every other engine's thread must be invalidated.
 
-Không chạm mạng, không cần engine thật: kiểm trên chính kho phiên (SQLite) cộng vài bất biến
-cấu trúc của main.py.
+No network and no real engine: checked on the session store itself (SQLite) plus a few
+structural invariants of main.py.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -33,135 +33,123 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-mach-tes
 
 from sessions import SessionStore  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (f'  [{them}]' if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+def expect(label, cond, detail=''):
+    note = f'  [{detail}]' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + label + note)
+    if not cond:
+        _failures.append(label)
 
 
-def _kho():
+def fresh_store():
     return SessionStore(os.path.join(tempfile.mkdtemp(), 'c.db'))
 
 
-def _dat_ca_ba(s, sid):
-    s.set_cli_session_id(sid, 'claude-mach')
-    s.set_codex_thread_id(sid, 'codex-thread')
-    s.set_grok_session_id(sid, 'grok-mach')
+def new_session(engine='cli'):
+    store = fresh_store()
+    return store, store.get_or_create(None, brain='brain', engine=engine, model='m')
 
 
-def _doc(s, sid):
-    r = s.get_session(sid) or {}
+def set_all_three(store, sid):
+    store.set_cli_session_id(sid, 'claude-mach')
+    store.set_codex_thread_id(sid, 'codex-thread')
+    store.set_grok_session_id(sid, 'grok-mach')
+
+
+def threads(store, sid):
+    """(claude, codex, grok) thread ids of the session, '' when unset."""
+    row = store.get_session(sid) or {}
     return (
-        r.get('cli_session_id') or '',
-        r.get('codex_thread_id') or '',
-        r.get('grok_session_id') or '',
+        row.get('cli_session_id') or '',
+        row.get('codex_thread_id') or '',
+        row.get('grok_session_id') or '',
     )
 
 
-# ============================================================
-# 1. Kho phiên: giữ đúng mạch của engine đang chạy, dọn sạch phần còn lại
-# ============================================================
-for nhan, giu in (('cli', 0), ('codex', 1), ('grok-cli', 2)):
-    s = _kho()
-    sid = s.get_or_create(None, brain='brain', engine=nhan, model='m')
-    _dat_ca_ba(s, sid)
-    da_don = s.clear_native_threads(sid, keep=nhan)
-    sau = _doc(s, sid)
-    check(f'engine {nhan}: giữ mạch của chính nó', bool(sau[giu]), sau)
-    check(
-        f'engine {nhan}: dọn mạch hai engine kia',
-        sum(1 for i, v in enumerate(sau) if v and i != giu) == 0,
-        sau,
+# -- 1. Session store: keep the running engine's thread, clear the others --
+for engine, kept_slot in (('cli', 0), ('codex', 1), ('grok-cli', 2)):
+    store, sid = new_session(engine)
+    set_all_three(store, sid)
+    cleared = store.clear_native_threads(sid, keep=engine)
+    after = threads(store, sid)
+    others_left = [value for slot, value in enumerate(after) if value and slot != kept_slot]
+    expect(f'engine {engine}: giữ mạch của chính nó', bool(after[kept_slot]), after)
+    expect(f'engine {engine}: dọn mạch hai engine kia', len(others_left) == 0, after)
+    expect(f'engine {engine}: báo lại đúng thứ đã dọn', len(cleared) == 2, cleared)
+
+# Engines WITHOUT a thread of their own (Antigravity, every API engine) clear all three. This is
+# the very case the user hit: on Claude Code, then a switch to an API model.
+for engine in ('antigravity-cli', 'openrouter', 'gemini', 'groq', 'ollama', ''):
+    store, sid = new_session()
+    set_all_three(store, sid)
+    store.clear_native_threads(sid, keep=engine)
+    expect(
+        f"engine {engine or '(trống)'}: dọn sạch cả ba mạch", threads(store, sid) == ('', '', '')
     )
-    check(f'engine {nhan}: báo lại đúng thứ đã dọn', len(da_don) == 2, da_don)
 
-# Engine KHÔNG giữ mạch riêng (Antigravity, mọi engine API) -> dọn sạch cả ba.
-# Đây chính là ca người dùng gặp: đang Claude Code, đổi sang một model API.
-for nhan in ('antigravity-cli', 'openrouter', 'gemini', 'groq', 'ollama', ''):
-    s = _kho()
-    sid = s.get_or_create(None, brain='brain', engine='cli', model='m')
-    _dat_ca_ba(s, sid)
-    s.clear_native_threads(sid, keep=nhan)
-    check(f"engine {nhan or '(trống)'}: dọn sạch cả ba mạch", _doc(s, sid) == ('', '', ''))
+# Nothing to clear: no crash, and nothing reported as cleared.
+store, sid = new_session()
+expect('phiên mới: không có gì để dọn', store.clear_native_threads(sid, keep='cli') == [])
 
-# Gọi khi không có mạch nào -> không nổ, không báo đã dọn gì
-s = _kho()
-sid = s.get_or_create(None, brain='brain', engine='cli', model='m')
-check('phiên mới: không có gì để dọn', s.clear_native_threads(sid, keep='cli') == [])
+# -- 2. The NO-OP bug: clearing the Claude Code thread must really clear it --
+store, sid = new_session()
+store.set_cli_session_id(sid, 'claude-mach')
+store.clear_cli_session_id(sid)
+expect('clear_cli_session_id xoá thật', threads(store, sid)[0] == '')
 
-# ============================================================
-# 2. LỖI LỆNH RỖNG: dọn mạch Claude Code phải THẬT SỰ xoá
-# ============================================================
-s = _kho()
-sid = s.get_or_create(None, brain='brain', engine='cli', model='m')
-s.set_cli_session_id(sid, 'claude-mach')
-s.clear_cli_session_id(sid)
-check('clear_cli_session_id xoá thật', _doc(s, sid)[0] == '')
+# The old trap must stay a DELIBERATE no-op, so an empty write never wipes a live thread.
+store.set_cli_session_id(sid, 'mach-moi')
+store.set_cli_session_id(sid, '')
+expect("set_cli_session_id('') không đè mất mạch đang chạy", threads(store, sid)[0] == 'mach-moi')
 
-# và cái bẫy cũ vẫn phải là no-op CÓ CHỦ Ý (không được lỡ tay ghi rỗng đè lên mạch đang chạy)
-s.set_cli_session_id(sid, 'mach-moi')
-s.set_cli_session_id(sid, '')
-check("set_cli_session_id('') không đè mất mạch đang chạy", _doc(s, sid)[0] == 'mach-moi')
+# -- 3. STRUCTURAL invariants in main.py: no going back to clearing one engine at a time --
+source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+# Drop comment lines before looking for REAL calls: a few spots carry history notes quoting the
+# old call word for word, and a raw search would match the explanation of why it was removed.
+code = '\n'.join(line for line in source.split('\n') if not line.lstrip().startswith('#'))
 
-# ============================================================
-# 3. Bất biến CẤU TRÚC trong main.py: không được quay lại kiểu dọn từng engine một
-# ============================================================
-src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-# Bỏ dòng chú thích trước khi dò LỆNH THẬT: mấy chỗ này có ghi chú lịch sử nhắc lại nguyên
-# văn lệnh cũ, dò thô là bắt nhầm chính lời giải thích vì sao đã bỏ nó.
-code = '\n'.join(d for d in src.split('\n') if not d.lstrip().startswith('#'))
-
-check(
+expect(
     'dashboard dọn mạch qua clear_native_threads(keep=engine_label)',
     'store.clear_native_threads(conv_sid, keep=engine_label)' in code,
 )
-check(
+expect(
     'đường tắt dọn CẢ BA mạch bằng một lệnh',
-    # the turn hands the call to a worker thread (performance stage 3); same call, same arguments.
+    # The turn may hand the call to a worker thread (performance stage 3): same call, same args.
     'store.clear_native_threads(conv_sid)' in code
     or 'asyncio.to_thread(store.clear_native_threads, conv_sid)' in code,
 )
-check(
+expect(
     'không còn ai gọi set_cli_session_id với chuỗi rỗng để XOÁ',
     'set_cli_session_id(conv_sid, "")' not in code,
 )
 
-# Bên Telegram cũng vậy: MỘT chỗ dọn cho mọi engine, không rải lệnh theo từng nhánh.
-#
-# gom vòng lặp cũ thành `_tg_ngat_mach` + bảng `_TG_ENGINE_MACH`, vì cùng danh sách
-# engine đó phải đúng ở BA chỗ (đổi provider, /reset, đổi brain) và liệt tay ba lần thì có
-# ngày sót: `cli` từng sót ở chỗ đổi provider, `antigravity` sót ở cả ba.
-i = code.find('_TG_ENGINE_MACH = (')
-check('telegram: có BẢNG engine giữ mạch dùng chung', i > 0)
-if i > 0:
-    vung = code[i : i + 400]
-    for nhan in ('"cli"', '"codex"', '"grok-cli"', '"antigravity-cli"'):
-        check(f'telegram: bảng có phủ {nhan}', nhan in vung)
-check(
+# Telegram too: ONE place clears threads for every engine. The old loop became `_tg_ngat_mach`
+# plus the `_TG_ENGINE_MACH` table, because the same engine list must be right in THREE places
+# (provider switch, /reset, brain switch); listing it by hand three times eventually missed one
+# (`cli` was missing from the provider switch, `antigravity` from all three).
+table_at = code.find('_TG_ENGINE_MACH = (')
+expect('telegram: có BẢNG engine giữ mạch dùng chung', table_at > 0)
+if table_at > 0:
+    table_zone = code[table_at : table_at + 400]
+    for engine in ('"cli"', '"codex"', '"grok-cli"', '"antigravity-cli"'):
+        expect(f'telegram: bảng có phủ {engine}', engine in table_zone)
+expect(
     'telegram: đổi provider thì tha engine ĐANG chạy, dọn phần còn lại',
     '_tg_ngat_mach(sess, tru=engine_label)' in code,
 )
-check(
-    'telegram: /reset và đổi brain dọn SẠCH (không tha ai)',
-    code.count('_tg_ngat_mach(sess)') >= 2,
-    code.count('_tg_ngat_mach(sess)'),
-)
+full_clears = code.count('_tg_ngat_mach(sess)')
+expect('telegram: /reset và đổi brain dọn SẠCH (không tha ai)', full_clears >= 2, full_clears)
 
-# Nhánh nào của dashboard cũng phải đi qua một lệnh dọn, không được có nhánh tự dọn lẻ
-check(
+# Every dashboard branch goes through the one clearing call; no branch clears on its own.
+expect(
     'dashboard không còn nhánh dọn lẻ chỉ mỗi Codex khi đổi engine',
     'if engine_label != "codex":' not in code,
 )
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if _failures:
+    print(f'THẤT BẠI {len(_failures)}: {_failures}')
     sys.exit(1)
 print('OK - test_doi_model_lien_mach: tất cả assertion pass')

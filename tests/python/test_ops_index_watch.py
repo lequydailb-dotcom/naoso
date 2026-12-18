@@ -1,13 +1,16 @@
-"""Naota/index.md stays current in EVERY brain, rebuilt only when its inputs change.
+"""Every brain keeps an up-to-date Naota/index.md, rebuilt only when something it lists moved.
 
-    python tests/run.py ops_index_watch      (no network)
+    python tests/run.py ops_index_watch      (offline)
 
-The bug: the scheduler rebuilt the operations index only for brains the loop scheduler knew (the default brain and
-brains that once had a loop). A brain with no loop kept the index from the day it was created: "0 agents" while it
-had 18. The fix sweeps every brain but rebuilds only those whose stat-only signature moved, a few per tick.
+The bug: the operations index was refreshed only for brains the loop scheduler happened to
+know about (the default brain, plus any brain that had ever had a loop). A brain without a
+loop kept the index from its first day and showed "0 agents" while it actually had 18. Now
+every brain is swept, but only those whose cheap stat-based signature changed are rebuilt,
+a handful per tick.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
+import itertools
 import os
 import sys
 import tempfile
@@ -18,174 +21,196 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-opsidx-s
 
 import ops_index_watch as w  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, note=''):
+    detail = ('  [' + str(note) + ']') if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        _failures.append(label)
 
 
-def write(p: Path, text: str):
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
-    # Bump mtime past the filesystem's resolution so an edit within the same tick still shows.
-    t = time.time() + write.n
-    write.n += 1
-    os.utime(p, (t, t))
-    os.utime(p.parent, (t, t))
+# Each write lands one second later than the previous one, so an edit made inside the same
+# tick is still visible on filesystems with coarse mtime resolution.
+_mtime_offsets = itertools.count(1)
 
 
-write.n = 1
+def write(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+    stamp = time.time() + next(_mtime_offsets)
+    os.utime(path, (stamp, stamp))
+    os.utime(path.parent, (stamp, stamp))
 
 
-# ---- 1. The signature moves with every input the index lists, and with nothing else ----
-root = Path(tempfile.mkdtemp(prefix='naota-opsidx-brain-'))
-(root / 'Naota').mkdir()
+def frontmatter(name):
+    return f'---\nname: {name}\n---\n'
 
 
-def sig():
-    return w.brain_signature(root, root / 'agents', root / 'workflows', root / 'plugins')
+# ---- 1. The signature follows exactly the inputs the index lists ----------------------------
+brain = Path(tempfile.mkdtemp(prefix='naota-opsidx-brain-'))
+(brain / 'Naota').mkdir()
 
 
-s0 = sig()
-check('signature is stable when nothing changes', sig() == s0)
-write(root / 'notes' / 'idea.md', 'a note')
-check('a note outside the capability folders does not move it', sig() == s0)
+def signature():
+    return w.brain_signature(brain, brain / 'agents', brain / 'workflows', brain / 'plugins')
 
-steps = [
-    ('adding an agent', lambda: write(root / 'agents' / 'seller.md', '---\nname: Seller\n---\n')),
-    (
-        'editing an agent',
-        lambda: write(root / 'agents' / 'seller.md', '---\nname: Seller v2\n---\n'),
-    ),
-    (
-        'adding a workflow',
-        lambda: write(root / 'workflows' / 'daily.md', '---\nname: Daily\n---\n'),
-    ),
+
+initial_signature = signature()
+expect('signature is stable when nothing changes', signature() == initial_signature)
+write(brain / 'notes' / 'idea.md', 'a note')
+expect('a note outside the capability folders does not move it', signature() == initial_signature)
+
+
+def disable_email_skill():
+    (brain / 'skills' / '.disabled').mkdir()
+    (brain / 'skills' / 'email').rename(brain / 'skills' / '.disabled' / 'email')
+
+
+CHANGES = [
+    ('adding an agent', lambda: write(brain / 'agents' / 'seller.md', frontmatter('Seller'))),
+    ('editing an agent', lambda: write(brain / 'agents' / 'seller.md', frontmatter('Seller v2'))),
+    ('adding a workflow', lambda: write(brain / 'workflows' / 'daily.md', frontmatter('Daily'))),
     (
         'adding a skill',
-        lambda: write(root / 'skills' / 'email' / 'SKILL.md', '---\nname: email\n---\n'),
+        lambda: write(brain / 'skills' / 'email' / 'SKILL.md', frontmatter('email')),
     ),
-    (
-        'disabling a skill',
-        lambda: (root / 'skills' / '.disabled').mkdir()
-        or (root / 'skills' / 'email').rename(root / 'skills' / '.disabled' / 'email'),
-    ),
+    ('disabling a skill', disable_email_skill),
     (
         'adding a loop',
-        lambda: write(root / 'Naota' / 'loops' / 'watch.md', '---\nname: Watch\n---\n'),
+        lambda: write(brain / 'Naota' / 'loops' / 'watch.md', frontmatter('Watch')),
     ),
-    ('a loop pausing itself', lambda: write(root / 'Naota' / 'loop-state.json', '{}')),
+    ('a loop pausing itself', lambda: write(brain / 'Naota' / 'loop-state.json', '{}')),
     (
         'adding a brain plugin',
-        lambda: write(root / 'plugins' / 'calc' / 'plugin.yaml', 'name: calc\n'),
+        lambda: write(brain / 'plugins' / 'calc' / 'plugin.yaml', 'name: calc\n'),
     ),
-    ('editing the index by hand', lambda: write(root / 'Naota' / 'index.md', 'x')),
-    ('deleting the index by hand', lambda: (root / 'Naota' / 'index.md').unlink()),
+    ('editing the index by hand', lambda: write(brain / 'Naota' / 'index.md', 'x')),
+    ('deleting the index by hand', lambda: (brain / 'Naota' / 'index.md').unlink()),
 ]
-for label, act in steps:
-    before = sig()
-    act()
-    check(f'{label} moves the signature', sig() != before)
+for label, make_change in CHANGES:
+    before = signature()
+    make_change()
+    expect(f'{label} moves the signature', signature() != before)
 
 
-# ---- 2. The watcher rebuilds only what changed, within a budget, oldest first ----
-class Fake:
-    def __init__(self):
-        self.sigs, self.calls, self.fail = {}, [], set()
+# ---- 2. The watcher: only changed brains, within a budget, oldest first ---------------------
+class FakeBrains:
+    """Signatures and rebuild calls for a set of pretend brains, with a controllable clock."""
+
+    def __init__(self, count):
+        self.signatures = {f'b{n}': 's' for n in range(count)}
+        self.rebuilt = []
+        self.failing = set()
         self.now = 1000.0
 
-    def signature_of(self, b):
-        return self.sigs[b]
+    def signature_of(self, name):
+        return self.signatures[name]
 
-    def rebuild(self, b):
-        self.calls.append(b)
-        return {'ok': b not in self.fail}
+    def rebuild(self, name):
+        self.rebuilt.append(name)
+        return {'ok': name not in self.failing}
+
+    def clock(self):
+        return self.now
 
 
-f = Fake()
-f.sigs = {f'b{i}': 's' for i in range(10)}
-watch = w.IndexWatcher(
-    f.signature_of, f.rebuild, max_rebuilds=4, refresh_s=600, clock=lambda: f.now
+fake = FakeBrains(10)
+all_brains = sorted(fake.signatures)
+budget_watch = w.IndexWatcher(
+    fake.signature_of, fake.rebuild, max_rebuilds=4, refresh_s=600, clock=fake.clock
 )
-brains = sorted(f.sigs)
 
-first = watch.sweep(brains)
-check('first sweep rebuilds at most the budget', len(first) == 4, first)
-watch.sweep(brains)
-watch.sweep(brains)
-check('three sweeps cover all ten brains once', sorted(f.calls) == brains, f.calls)
-f.calls.clear()
-check('an unchanged brain is not rebuilt again', watch.sweep(brains) == [] and f.calls == [])
+first_sweep = budget_watch.sweep(all_brains)
+expect('first sweep rebuilds at most the budget', len(first_sweep) == 4, first_sweep)
+budget_watch.sweep(all_brains)
+budget_watch.sweep(all_brains)
+expect('three sweeps cover all ten brains once', sorted(fake.rebuilt) == all_brains, fake.rebuilt)
+fake.rebuilt.clear()
+expect(
+    'an unchanged brain is not rebuilt again',
+    budget_watch.sweep(all_brains) == [] and fake.rebuilt == [],
+)
 
-f.sigs['b7'] = 's2'
-check('only the brain that changed is rebuilt', watch.sweep(brains) == ['b7'], f.calls)
+fake.signatures['b7'] = 's2'
+expect(
+    'only the brain that changed is rebuilt', budget_watch.sweep(all_brains) == ['b7'], fake.rebuilt
+)
 
-f.fail.add('b3')
-f.sigs['b3'] = 's2'
-watch.sweep(brains)
-f.fail.clear()
-check('a failed rebuild is retried on the next sweep', watch.sweep(brains) == ['b3'])
+fake.failing.add('b3')
+fake.signatures['b3'] = 's2'
+budget_watch.sweep(all_brains)
+fake.failing.clear()
+expect('a failed rebuild is retried on the next sweep', budget_watch.sweep(all_brains) == ['b3'])
 
-shared = ['p1']
-watch2 = w.IndexWatcher(
-    f.signature_of,
-    f.rebuild,
-    shared_signature=lambda: shared[0],
+shared_signature = ['p1']
+roomy_watch = w.IndexWatcher(
+    fake.signature_of,
+    fake.rebuild,
+    shared_signature=lambda: shared_signature[0],
     max_rebuilds=20,
     refresh_s=600,
-    clock=lambda: f.now,
+    clock=fake.clock,
 )
-watch2.sweep(brains)
-shared[0] = 'p2'
-check(
+roomy_watch.sweep(all_brains)
+shared_signature[0] = 'p2'
+expect(
     'a change every brain shares (a global plugin) rebuilds every brain',
-    sorted(watch2.sweep(brains)) == brains,
+    sorted(roomy_watch.sweep(all_brains)) == all_brains,
 )
 
-f.now += 601
-check('after refresh_s every brain is rebuilt anyway', sorted(watch2.sweep(brains)) == brains)
+fake.now += 601
+expect(
+    'after refresh_s every brain is rebuilt anyway',
+    sorted(roomy_watch.sweep(all_brains)) == all_brains,
+)
 
-watch2.sweep(brains[:3])
-check('a brain that is gone is forgotten', set(watch2._seen) == set(brains[:3]))
+roomy_watch.sweep(all_brains[:3])
+expect('a brain that is gone is forgotten', set(roomy_watch._seen) == set(all_brains[:3]))
 
 
-# ---- 3. Through main: a brain WITHOUT any loop gets its index updated (the reported bug) ----
+# ---- 3. End to end through main: a brain with NO loop gets a fresh index --------------------
 import main  # noqa: E402
 
-base = Path(tempfile.mkdtemp(prefix='naota-opsidx-brains-'))
-main.BRAINS_DIR = str(base)
-psc = base / 'PSC Advisor'
-main._ensure_brain_scaffold(psc)
-idx = psc / 'Naota' / 'index.md'
-(base / 'not-a-brain').mkdir()
+brains_dir = Path(tempfile.mkdtemp(prefix='naota-opsidx-brains-'))
+main.BRAINS_DIR = str(brains_dir)
+loopless_brain = brains_dir / 'PSC Advisor'
+main._ensure_brain_scaffold(loopless_brain)
+index_file = loopless_brain / 'Naota' / 'index.md'
+(brains_dir / 'not-a-brain').mkdir()
 
 main._ops_index_sweep()
-check('index exists for a brain with no loop', idx.is_file())
-check('it starts at 0 agents', '**Tổng quan:** 0 agents' in idx.read_text(encoding='utf-8'))
-for i in range(18):
-    write(psc / 'agents' / f'agent-{i}.md', f'---\nname: Agent {i}\nrole: helper\n---\n')
-main._ops_index_sweep()
-text = idx.read_text(encoding='utf-8')
-check(
-    'after new agents the next sweep lists all 18', '**Tổng quan:** 18 agents' in text, text[:300]
+expect('index exists for a brain with no loop', index_file.is_file())
+expect(
+    'it starts at 0 agents',
+    '**Tổng quan:** 0 agents' in index_file.read_text(encoding='utf-8'),
 )
-check('a folder that is not a brain gets no index', not (base / 'not-a-brain' / 'Naota').exists())
-
-calls = []
-real = main._OPS_INDEX_WATCH._rebuild
-main._OPS_INDEX_WATCH._rebuild = lambda b: calls.append(b) or real(b)
+for n in range(18):
+    write(
+        loopless_brain / 'agents' / f'agent-{n}.md',
+        f'---\nname: Agent {n}\nrole: helper\n---\n',
+    )
 main._ops_index_sweep()
-check('a sweep with nothing changed does not rebuild', calls == [], calls)
-main._OPS_INDEX_WATCH._rebuild = real
+index_text = index_file.read_text(encoding='utf-8')
+expect(
+    'after new agents the next sweep lists all 18',
+    '**Tổng quan:** 18 agents' in index_text,
+    index_text[:300],
+)
+expect(
+    'a folder that is not a brain gets no index',
+    not (brains_dir / 'not-a-brain' / 'Naota').exists(),
+)
 
-if _fails:
-    print(f'\nFAIL {len(_fails)}: ' + ', '.join(_fails))
+rebuild_calls = []
+real_rebuild = main._OPS_INDEX_WATCH._rebuild
+main._OPS_INDEX_WATCH._rebuild = lambda name: rebuild_calls.append(name) or real_rebuild(name)
+main._ops_index_sweep()
+expect('a sweep with nothing changed does not rebuild', rebuild_calls == [], rebuild_calls)
+main._OPS_INDEX_WATCH._rebuild = real_rebuild
+
+if _failures:
+    print(f'\nFAIL {len(_failures)}: ' + ', '.join(_failures))
     sys.exit(1)
 print('\nOK - test_ops_index_watch: all pass')

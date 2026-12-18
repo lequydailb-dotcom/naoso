@@ -94,30 +94,30 @@ check(
 );
 check(
   'ngưỡng tính từ nền tự học _echoFloor',
-  /const thresh = Math\.max\(NaotaVoice\.BARGE_SAN, this\._echoFloor \* 1\.8 \+ 0\.01\);/.test(
+  /const threshold = Math\.max\(NaotaVoice\.BARGE_SAN, this\._echoFloor \* 1\.8 \+ 0\.01\);/.test(
     voiceSrc,
   ),
 );
 check(
   'nền CHỈ học ở nhịp không nghi ngờ (không kéo theo giọng người)',
-  /hits = 0; gan = \[\];\s*\n\s*this\._echoFloor = this\._echoFloor \* 0\.9 \+ rms \* 0\.1;/.test(
+  /streak = 0;\s*\n\s*recent = \[\];\s*\n\s*this\._echoFloor = this\._echoFloor \* 0\.9 \+ level \* 0\.1;/.test(
     voiceSrc,
   ),
 );
 check(
   'nghi ngờ đủ nhịp thì NHÁ TIẾNG, không gọi thẳng _bargeIn',
-  /this\._nhaTiengThuXem\(pre\);/.test(voiceSrc),
+  /this\._nhaTiengThuXem\(before\);/.test(voiceSrc),
 );
 check(
   'nền hạ dần mỗi lượt đọc mới (cắm tai nghe xong không bị điếc)',
-  /this\._echoFloor = this\._echoFloor \* 0\.7;/.test(voiceSrc),
+  /this\._echoFloor \*= 0\.7;/.test(voiceSrc),
 );
 check('chỉ cần 2 nhịp để NGHI NGỜ (nhá tiếng lọc tiếp)', /this\.bargeMinTicks = 2;/.test(voiceSrc));
 
 // ---- 3. Kết luận là vọng thì nâng nền rồi đọc tiếp ----
 check(
   'là vọng -> nâng nền THEO BẬC, không nhảy thẳng tới mức vừa đo',
-  /this\._echoFloor = Math\.max\(this\._echoFloor, Math\.min\(tran, this\._echoFloor \* 1\.6 \+ 0\.02\)\);/.test(
+  /const step = this\._echoFloor \* 1\.6 \+ 0\.02;\s*\n\s*this\._echoFloor = Math\.max\(this\._echoFloor, Math\.min\(ceiling, step\)\);/.test(
     voiceSrc,
   ),
 );
@@ -127,8 +127,8 @@ check(
 );
 check(
   'nền vọng được nhớ qua các lần mở trang, có chặn trên chống giá trị rác',
-  /localStorage\.setItem\("naota\.nenVong"/.test(voiceSrc) &&
-    /Math\.min\(0\.3, parseFloat\(localStorage\.getItem\("naota\.nenVong"\)\) \|\| 0\)/.test(
+  /localStorage\.setItem\('naota\.nenVong'/.test(voiceSrc) &&
+    /Math\.min\(0\.3, parseFloat\(localStorage\.getItem\('naota\.nenVong'\)\) \|\| 0\)/.test(
       voiceSrc,
     ),
 );
@@ -147,7 +147,7 @@ check(
 check('nền đã cao hơn thì không bị hạ xuống', leo(0.15, 0.05) === 0.15);
 check(
   'là người -> gọi _bargeIn kèm lưới an toàn mở lại bộ rình nếu không ai dừng',
-  /if \(laNguoi\) \{\s*\n\s*this\._bargeIn\(\);/.test(voiceSrc) &&
+  /if \(isPerson\) \{\s*\n\s*this\._bargeIn\(\);/.test(voiceSrc) &&
     /if \(this\.isPlaying && !this\._paused\) this\._startBargeMonitor\(\);/.test(voiceSrc),
 );
 
@@ -156,7 +156,7 @@ const apDung = (voiceSrc.match(/this\._apAmLuong\(/g) || []).length;
 check('_apAmLuong được gọi ở cả hai đường phát và hai đường dọn', apDung >= 5, apDung);
 check(
   'đường iOS (Audio dùng lại) cũng áp âm lượng',
-  /this\.currentAudio = a;\s*\n\s*this\._apAmLuong\(a\);/.test(voiceSrc),
+  /this\.currentAudio = player;\s*\n\s*this\._apAmLuong\(player\);/.test(voiceSrc),
 );
 check(
   'đường thường (Audio mới mỗi khúc) cũng áp âm lượng',
@@ -375,7 +375,7 @@ p2b._huyNha();
 check('_pumpQueue giữ luồng mic sống khi đang rảnh tay', /this\._giuTaiKhiDoc\(\);/.test(voiceSrc));
 check(
   '_giuTaiKhiDoc nối bộ đo xong mới mở bộ rình (async)',
-  /this\._startMicMeter\(\)\.then\(\(\) => this\._startBargeMonitor\(\)\)/.test(voiceSrc),
+  /this\._startMicMeter\(\)\s*\.then\(\(\) => this\._startBargeMonitor\(\)\)/.test(voiceSrc),
 );
 check(
   'app.js đồng bộ cờ rảnh tay sang voice.js',
@@ -405,7 +405,7 @@ check(
 check(
   'voice.js ưu tiên onBargeConfirm hơn onBargeStart',
   voiceSrc.indexOf('this.onBargeConfirm) {') <
-    voiceSrc.indexOf('if (this.onBargeStart) { try { this.onBargeStart(); return;'),
+    voiceSrc.indexOf('if (this.onBargeStart) {'),
 );
 
 console.log(fails.length ? '\n' + fails.length + ' FAIL' : '\nTat ca OK');

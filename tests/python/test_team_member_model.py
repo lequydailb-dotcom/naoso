@@ -114,10 +114,10 @@ src = (SERVER / 'main.py').read_text(encoding='utf-8')
 meta = src.split('def _resonance_agents_meta(root):', 1)[1].split('\ndef ', 1)[0]
 check(
     "the team meta gives the model a team turn picks first: the assistant's own, else the main model",
-    '"model": own or main_model' in meta
-    and '"model_main": not own' in meta
-    and 'main_model = str(_effective_main({"model": mcfg}).get("model") or "")' in meta
-    and '"model_label": str((_provider_def(prov) or {}).get("label") or prov)' in meta,
+    '"model": own_model or fallback_model' in meta
+    and '"model_main": not own_model' in meta
+    and 'fallback_model = str(_effective_main({"model": model_cfg}).get("model") or "")' in meta
+    and '"model_label": str((_provider_def(provider) or {}).get("label") or provider)' in meta,
     meta[:600],
 )
 

@@ -1,17 +1,24 @@
-"""Nhóm chat team, các điểm của review độc lập T1 (exports/reviews/team-adaptive, review-t1.md) sau head af85ad71.
+"""Team chat: the points raised by the independent T1 review (exports/reviews/team-adaptive,
+review-t1.md) after head af85ad71.
 
     python tests/run.py team_t1_review_fixes -v
 
-Bộ chạy và kho thật trên SQLite tạm, engine GIẢ (không gọi model nào). Các ca:
-- F1 mất quyền giữ giữa lượt: khoá bận đã sang lượt khác, việc đã đổi người giữ, kho lỗi kéo dài quá kỳ hạn. Đầu ra cũ
-  không ghi bài học, không áp lệnh quản trị hay kết quả bước. Đối chứng: kho lỗi tạm một nhịp KHÔNG làm mất quyền.
-- F2 hạn giữ việc được gia hạn trong lúc lượt còn chờ khoá bận; khoá agent của lượt khác không bị đụng.
-- F3 bảng giới hạn đọc trần lượt gọi của máy chủ bằng đúng `resonance_store.call_ceiling()` (rỗng, số, +10, -5, chuỗi hỏng).
-- F4 bật Auto thành công mà đánh thức mục tiêu lỗi: vẫn có nhật ký nhóm, ghi lỗi đánh thức, không báo cả lệnh chưa áp.
-- F5 `set_caps` từ chối NaN, vô cực và kiểu sai TRƯỚC khi ghi, kể cả busy_wait_s và trần trong hộp quyền.
+Real runner and stores on temporary SQLite, FAKE engines (no model is called). The cases:
+- F1 losing the right to hold in the middle of a turn: the busy lock moved to another turn, the
+  job changed holder, or the store kept failing past the lease. The stale output records no
+  lesson and applies neither admin commands nor step results. Control: a store that fails for a
+  single beat does NOT lose the right.
+- F2 the job lease is renewed while the turn is still waiting on a busy lock; another turn's
+  agent lock is left untouched.
+- F3 the limits table reads the server's call ceiling with exactly
+  `resonance_store.call_ceiling()` (empty, a number, +10, -5, a broken string).
+- F4 turning Auto on succeeds but waking the target fails: the team log still records it, the
+  wake error is logged, and the whole command is not reported as unapplied.
+- F5 `set_caps` refuses NaN, infinity and wrong types BEFORE writing, busy_wait_s and the caps
+  inside the authority box included.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402,F401
 import asyncio
 import json
 import math
@@ -21,7 +28,7 @@ import time
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-team-t1fix-')
-TEMP = Path(tempfile.mkdtemp(prefix='naota-team-t1fix-w-'))
+WORLDS_DIR = Path(tempfile.mkdtemp(prefix='naota-team-t1fix-w-'))
 
 import resonance_store  # noqa: E402
 import sessions  # noqa: E402
@@ -29,28 +36,57 @@ import task_store  # noqa: E402
 import team_runner as TR  # noqa: E402
 import team_store  # noqa: E402
 
-fails = []
 WAIT = 10.0
+CEILING_ENV = 'NAOTA_RESONANCE_CALL_CEILING'
+
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def directive(**op):
+def team_op(**op):
+    """The hidden directive a leader writes to change the team."""
     return f'\n<!-- NAOTA_TEAM: {json.dumps(op, ensure_ascii=False)} -->'
 
 
-class Admin:
+async def wait_until(cond, timeout=WAIT, step=0.02):
+    deadline = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > deadline:
+            return False
+        await asyncio.sleep(step)
+    return True
+
+
+async def pause(seconds):
+    """Sleep in small steps, long enough for several lease-renewal beats to happen."""
+    await wait_until(lambda: False, timeout=seconds)
+
+
+def outcome_of(call):
+    """Run a set_caps-style call and name the outcome: accepted, rejected or a crash."""
+    try:
+        call()
+        return 'accepted'
+    except team_store.TeamError:
+        return 'rejected'
+    except Exception as ex:  # noqa: BLE001
+        return f'crash {type(ex).__name__}'
+
+
+class FakeHost:
+    """The host side of admin commands: three agents, and a switchable wake error."""
+
     def __init__(self):
-        self.agents = {s: {'name': s.capitalize(), 'prompt': s} for s in ('lan', 'minh', 'hoa')}
-        self.keys = {s: f'ag_{s}' for s in self.agents}
+        self.agents = {
+            slug: {'name': slug.capitalize(), 'prompt': slug} for slug in ('lan', 'minh', 'hoa')
+        }
+        self.keys = {slug: f'ag_{slug}' for slug in self.agents}
         self.calls = []
         self.wake_error = ''
 
@@ -71,8 +107,8 @@ class Admin:
         return {'enabled': bool(on)}
 
 
-class Fake:
-    """Engine giả: câu trả lời là chuỗi, dict (text, commit...) hay hàm async trả một trong hai."""
+class ScriptedEngines:
+    """An answer is a string, a dict (text, commit...) or an async function returning either."""
 
     def __init__(self):
         self.script = {}
@@ -82,347 +118,359 @@ class Fake:
         self.script.setdefault((agent, role), []).extend(answers)
 
     def engine_for(self, team, agent_key, role):
-        async def run_(req):
+        async def run(req):
             self.calls.append(req)
-            q = self.script.get((agent_key, role)) or []
-            ans = q.pop(0) if q else f'{agent_key} {role} xong'
-            if callable(ans):
-                ans = await ans(req)
-            return ans if isinstance(ans, dict) else {'text': ans}
+            pending = self.script.get((agent_key, role)) or []
+            answer = pending.pop(0) if pending else f'{agent_key} {role} xong'
+            if callable(answer):
+                answer = await answer(req)
+            return answer if isinstance(answer, dict) else {'text': answer}
 
-        return 'aux', 'fake-model', run_
-
-
-_n = [0]
+        return 'aux', 'fake-model', run
 
 
-def world(label, members=('lan', 'minh')):
-    _n[0] += 1
-    d = TEMP / f'{_n[0]:02d}-{label}'
-    d.mkdir()
-    ss = sessions.SessionStore(db_path=d / 'chat.db')
-    ts = task_store.TaskStore(d / 'kanban.sqlite3')
-    tm = team_store.TeamStore(d / 'team.sqlite3')
-    fake, admin = Fake(), Admin()
-
-    def agent_info(root, key):
-        slug = next((s for s, k in admin.keys.items() if k == key), None)
-        if not slug or slug not in admin.agents:
-            return None
-        a = admin.agents[slug]
-        return {
-            'slug': slug,
-            'name': a['name'],
-            'system': a['prompt'],
-            'model': '',
-            'model_provider': '',
-        }
-
-    r = TR.TeamRunner(
-        teams=tm,
-        tasks=ts,
-        sessions=ss,
-        engine_for=fake.engine_for,
-        agent_info=agent_info,
-        admin=admin,
-    )
-    r.busy_lease_s, r.job_lease_s, r.lease_renew_s = 0.3, 0.3, 0.05
-
-    def new_team(name, mem=members, leader='ag_lan'):
-        tid = team_store.new_team_id()
-        sid = ss.create_session(brain=str(d), channel=f'team:{tid}')
-        tm.create_team(str(d), name, '', sid, team_id=tid)
-        for s in mem:
-            tm.add_member(tid, admin.keys[s], s)
-        if leader:
-            tm.set_leader(tid, leader)
-        return tm.get(tid)
-
-    return r, tm, ts, ss, fake, admin, new_team(label), new_team
-
-
-def run(coro):
-    return asyncio.run(coro)
-
-
-def msgs(ss, t):
-    return ss.get_team_messages_page(t['session_id'], limit=200)['messages']
-
-
-def last_agent(ss, t, key):
-    got = [m for m in msgs(ss, t) if m['author_kind'] == 'agent' and m['author_ref'] == key]
-    return got[-1] if got else None
-
-
-async def wait_until(cond, timeout=WAIT, step=0.02):
-    end = time.monotonic() + timeout
-    while not cond():
-        if time.monotonic() > end:
-            return False
-        await asyncio.sleep(step)
-    return True
-
-
-def reply(r, t, text, cid):
-    return run(r.run_replies(r.submit(t['team_id'], text, client_msg_id=cid)))
-
-
-FULL = {
+FULL_AUTHORITY = {
     'caps': {},
     'ceilings': {'task_turns': 24, 'daily_turns': 200, 'task_steps': 20, 'help_depth': 3},
     'can_interrupt': False,
     'providers_unlimited': [],
     'billing': 'subscription',
 }
+ADD_HOA = 'Đã thêm Hoa.' + team_op(op='add_member', slug='hoa')
 
-# ═════ F1a: khoá bận sang lượt khác giữa lượt trò chuyện của trưởng nhóm ═════
-r, tm, ts, ss, fake, admin, T, new_team = world('busy-taken')
-OTHER = new_team('khac', mem=('lan',), leader=None)
-r.grant_authority(T['team_id'], FULL, by='owner')
-committed = []
+_world_count = [0]
 
 
-async def steal(req):
-    # Kho mất dòng khoá của lượt này (hạn hết lúc kho lỗi) và một lượt khác lấy agent; chờ nhịp gia hạn thấy điều đó.
-    tm.release_busy('ag_lan', req['turn_id'])
-    tm.acquire_busy('ag_lan', OTHER['team_id'], 'tu_other', lease_s=30)
-    await wait_until(lambda: False, timeout=0.4)
-    return {
-        'text': 'Đã thêm Hoa.' + directive(op='add_member', slug='hoa'),
-        'commit': lambda: committed.append('lesson'),
-    }
+class World:
+    """Fresh stores in their own folder, a runner with short leases, and a first team."""
+
+    def __init__(self, label, members=('lan', 'minh')):
+        _world_count[0] += 1
+        self.folder = WORLDS_DIR / f'{_world_count[0]:02d}-{label}'
+        self.folder.mkdir()
+        self.chats = sessions.SessionStore(db_path=self.folder / 'chat.db')
+        self.tasks = task_store.TaskStore(self.folder / 'kanban.sqlite3')
+        self.teams = team_store.TeamStore(self.folder / 'team.sqlite3')
+        self.engines = ScriptedEngines()
+        self.host = FakeHost()
+        self.runner = TR.TeamRunner(
+            teams=self.teams,
+            tasks=self.tasks,
+            sessions=self.chats,
+            engine_for=self.engines.engine_for,
+            agent_info=self._agent_info,
+            admin=self.host,
+        )
+        self.runner.busy_lease_s, self.runner.job_lease_s, self.runner.lease_renew_s = (
+            0.3,
+            0.3,
+            0.05,
+        )
+        self.members = members
+        self.team = self.add_team(label)
+
+    def _agent_info(self, root, key):
+        slug = next((s for s, k in self.host.keys.items() if k == key), None)
+        if not slug or slug not in self.host.agents:
+            return None
+        agent = self.host.agents[slug]
+        return {
+            'slug': slug,
+            'name': agent['name'],
+            'system': agent['prompt'],
+            'model': '',
+            'model_provider': '',
+        }
+
+    def add_team(self, name, members=None, leader='ag_lan'):
+        team_id = team_store.new_team_id()
+        session_id = self.chats.create_session(brain=str(self.folder), channel=f'team:{team_id}')
+        self.teams.create_team(str(self.folder), name, '', session_id, team_id=team_id)
+        for slug in members or self.members:
+            self.teams.add_member(team_id, self.host.keys[slug], slug)
+        if leader:
+            self.teams.set_leader(team_id, leader)
+        return self.teams.get(team_id)
+
+    def messages(self):
+        return self.chats.get_team_messages_page(self.team['session_id'], limit=200)['messages']
+
+    def agent_messages(self, key):
+        return [
+            m for m in self.messages() if m['author_kind'] == 'agent' and m['author_ref'] == key
+        ]
+
+    def last_from(self, key):
+        found = self.agent_messages(key)
+        return found[-1] if found else None
+
+    def chat(self, text, client_id):
+        runner = self.runner
+        return asyncio.run(
+            runner.run_replies(runner.submit(self.team['team_id'], text, client_msg_id=client_id))
+        )
+
+    def submit_job(self, text, client_id):
+        submitted = self.runner.submit(
+            self.team['team_id'], text, mentions=['ag_minh'], as_job=True, client_msg_id=client_id
+        )
+        return submitted['task_id']
+
+    def run_jobs(self):
+        async def drive():
+            await self.runner.dispatch_once(wait=True)
+            await self.runner.wait_jobs()
+
+        asyncio.run(drive())
+
+    def hand_job_to_other_worker(self, job_id):
+        with self.tasks._lock:
+            self.tasks._db.execute(
+                "UPDATE tasks SET claimed_by='worker-khac' WHERE id=?", (job_id,)
+            )
+            self.tasks._db.commit()
 
 
-fake.say('ag_lan', 'leader_reply', steal)
-reply(r, T, 'Thêm Hoa vào nhóm', 'f1a')
-m = last_agent(ss, T, 'ag_lan')
-check(
-    'F1a khoá bận đã sang lượt khác: lệnh add_member của đầu ra cũ KHÔNG áp',
-    not tm.is_active_member(T['team_id'], 'ag_hoa'),
-)
-check('F1a không ghi bài học của lượt đã mất quyền giữ', committed == [], committed)
-check(
-    'F1a tin vẫn đăng làm bằng chứng, trạng thái lease_lost, nói rõ lý do',
-    m is not None
-    and m['meta']['status'] == 'lease_lost'
-    and m['meta']['applied'] is False
-    and m['meta'].get('lease_lost') == 'busy_taken'
-    and any('mất quyền giữ' in n for n in m['meta']['notes']),
-    m and m['meta'],
-)
-row = tm.busy_turn('ag_lan')
-check('F1a lượt cũ không nhả hay ghi đè khoá của lượt khác', row == 'tu_other', row)
-tm.release_busy('ag_lan', 'tu_other')
+# ------------------------------------------------------------------
+# F1a: the busy lock moves to another turn during the leader's chat turn
+# ------------------------------------------------------------------
+def busy_lock_taken():
+    w = World('busy-taken')
+    other = w.add_team('khac', members=('lan',), leader=None)
+    w.runner.grant_authority(w.team['team_id'], FULL_AUTHORITY, by='owner')
+    lessons = []
 
-# ═════ F1b: kho lỗi tạm một nhịp: KHÔNG mất quyền, đầu ra được áp ═════
-r, tm, ts, ss, fake, admin, T, _ = world('transient')
-r.grant_authority(T['team_id'], FULL, by='owner')
-orig_renew = tm.renew_busy
-flaky = {'n': 0}
+    async def lock_stolen(req):
+        # The store lost this turn's lock row (it expired while the store failed) and another
+        # turn took the agent; wait for a renewal beat to notice.
+        w.teams.release_busy('ag_lan', req['turn_id'])
+        w.teams.acquire_busy('ag_lan', other['team_id'], 'tu_other', lease_s=30)
+        await pause(0.4)
+        return {'text': ADD_HOA, 'commit': lambda: lessons.append('lesson')}
 
-
-def renew_flaky(*a, **k):
-    flaky['n'] += 1
-    if flaky['n'] == 1:
-        raise RuntimeError('database is locked')
-    return orig_renew(*a, **k)
-
-
-tm.renew_busy = renew_flaky
-
-
-async def slow_ok(req):
-    await wait_until(lambda: flaky['n'] >= 3, timeout=WAIT)
-    return 'Đã thêm Hoa.' + directive(op='add_member', slug='hoa')
-
-
-fake.say('ag_lan', 'leader_reply', slow_ok)
-reply(r, T, 'Thêm Hoa', 'f1b')
-m = last_agent(ss, T, 'ag_lan')
-check(
-    'F1b kho lỗi một nhịp rồi gia hạn lại được: lượt vẫn giữ quyền, lệnh được áp',
-    flaky['n'] >= 3
-    and m['meta']['status'] == 'done'
-    and tm.is_active_member(T['team_id'], 'ag_hoa'),
-    (flaky, m['meta']),
-)
-tm.renew_busy = orig_renew
-
-# ═════ F1c: kho lỗi kéo dài quá kỳ hạn: coi là mất quyền (hạn đã hết, tiến trình khác có thể đã lấy) ═════
-r, tm, ts, ss, fake, admin, T, _ = world('store-down')
-r.grant_authority(T['team_id'], FULL, by='owner')
-down = {'n': 0}
-
-
-def renew_down(*a, **k):
-    down['n'] += 1
-    raise RuntimeError('disk I/O error')
-
-
-tm.renew_busy = renew_down
-
-
-async def outlast(req):
-    await wait_until(lambda: False, timeout=0.6)  # dài hơn busy_lease_s = 0.3 giây
-    return 'Đã thêm Hoa.' + directive(op='add_member', slug='hoa')
-
-
-fake.say('ag_lan', 'leader_reply', outlast)
-reply(r, T, 'Thêm Hoa', 'f1c')
-m = last_agent(ss, T, 'ag_lan')
-check(
-    'F1c kho lỗi suốt quá kỳ hạn khoá: mất quyền (store_error), lệnh không áp',
-    m['meta']['status'] == 'lease_lost'
-    and m['meta'].get('lease_lost') == 'store_error'
-    and not tm.is_active_member(T['team_id'], 'ag_hoa'),
-    (down, m['meta']),
-)
-tm.renew_busy = orig_renew
-
-# ═════ F1d: việc đã đổi người giữ giữa bước: không áp kết quả, không đụng bước, vòng của tiến trình này dừng ═════
-r, tm, ts, ss, fake, admin, T, _ = world('job-lost')
-
-
-async def job_stolen(req):
-    with ts._lock:
-        ts._db.execute("UPDATE tasks SET claimed_by='worker-khac' WHERE id=?", (req['task_id'],))
-        ts._db.commit()
-    await wait_until(lambda: False, timeout=0.3)
-    return {'text': 'Xong phần việc.', 'commit': lambda: committed.append('step-lesson')}
-
-
-committed.clear()
-fake.say('ag_minh', 'work', job_stolen)
-job = r.submit(
-    T['team_id'], 'Việc bị giành', mentions=['ag_minh'], as_job=True, client_msg_id='f1d'
-)['task_id']
-
-
-async def job_main():
-    await r.dispatch_once(wait=True)
-    await r.wait_jobs()
-
-
-run(job_main())
-m = last_agent(ss, T, 'ag_minh')
-steps = tm.steps(job)
-check(
-    'F1d việc đổi người giữ: tin bằng chứng mang lease_lost=job_lost, không áp',
-    m is not None
-    and m['meta']['status'] == 'lease_lost'
-    and m['meta'].get('lease_lost') == 'job_lost',
-    m and m['meta'],
-)
-check(
-    'F1d không ghi bài học bước, không chốt bước (tiến trình đang giữ việc quyết)',
-    committed == [] and all(s['status'] != 'done' for s in steps),
-    (committed, [s['status'] for s in steps]),
-)
-check(
-    'F1d việc vẫn thuộc tiến trình kia, không bị chuyển trạng thái bởi kết quả cũ',
-    ts.get_task(job)['claimed_by'] == 'worker-khac'
-    and ts.get_task(job)['status'] == 'team_running',
-    ts.get_task(job),
-)
-
-# ═════ F1e: chỉ mất khoá agent, việc vẫn của mình: bước chạy lại, chỉ áp đúng một lần ═════
-r, tm, ts, ss, fake, admin, T, new_team = world('busy-step')
-OTHER = new_team('khac2', mem=('minh',), leader=None)
-runs = []
-
-
-async def steal_step(req):
-    runs.append(req['turn_id'])
-    tm.release_busy('ag_minh', req['turn_id'])
-    tm.acquire_busy('ag_minh', OTHER['team_id'], 'tu_x', lease_s=0.2)
-    await wait_until(lambda: False, timeout=0.35)
-    return 'Bản đầu (không dùng).'
-
-
-async def second_ok(req):
-    runs.append(req['turn_id'])
-    return 'Bản chạy lại.'
-
-
-fake.say('ag_minh', 'work', steal_step, second_ok)
-job = r.submit(
-    T['team_id'], 'Việc mất khoá', mentions=['ag_minh'], as_job=True, client_msg_id='f1e'
-)['task_id']
-run(job_main())
-outs = [m for m in msgs(ss, T) if m['author_kind'] == 'agent' and m['author_ref'] == 'ag_minh']
-check(
-    'F1e mất khoá agent giữa bước: bước chạy lại ở lượt sau, việc xong',
-    len(runs) == 2 and ts.get_task(job)['status'] == 'done',
-    (runs, ts.get_task(job)['status']),
-)
-check(
-    'F1e chỉ bản chạy lại được áp, bản đầu là bằng chứng lease_lost',
-    [x['meta']['status'] for x in outs] == ['lease_lost', 'done'],
-    [x['meta']['status'] for x in outs],
-)
-
-# ═════ F2: gia hạn hạn giữ việc trong lúc chờ khoá bận, không đụng khoá của lượt khác ═════
-r, tm, ts, ss, fake, admin, T, new_team = world('wait-renew')
-OTHER = new_team('khac3', mem=('minh',), leader=None)
-tm.acquire_busy('ag_minh', OTHER['team_id'], 'tu_holder', lease_s=30)
-holder_until = tm.busy_of('ag_minh')['lease_until']
-seen = {}
-
-
-async def waited(req):
-    return 'Xong sau khi chờ.'
-
-
-fake.say('ag_minh', 'work', waited)
-job = r.submit(
-    T['team_id'], 'Việc phải chờ', mentions=['ag_minh'], as_job=True, client_msg_id='f2'
-)['task_id']
-
-
-async def wait_main():
-    await r.dispatch_once(wait=False)
-    ok = await wait_until(
-        lambda: (ts.get_task(job) or {}).get('status') == 'team_running', timeout=WAIT
+    w.engines.say('ag_lan', 'leader_reply', lock_stolen)
+    w.chat('Thêm Hoa vào nhóm', 'f1a')
+    posted = w.last_from('ag_lan')
+    check(
+        "F1a busy lock moved to another turn: the stale output's add_member is NOT applied",
+        not w.teams.is_active_member(w.team['team_id'], 'ag_hoa'),
     )
-    c0 = ts.get_task(job)['claim_expires_at']
-    # Chờ quá hạn gốc của việc một khoảng: không gia hạn thì hạn đã hết.
-    await wait_until(lambda: time.time() > c0 + 0.3, timeout=WAIT)
-    seen['c0'], seen['c1'], seen['now'] = c0, ts.get_task(job)['claim_expires_at'], time.time()
-    seen['holder'] = tm.busy_of('ag_minh')
-    tm.release_busy('ag_minh', 'tu_holder')
-    await r.wait_jobs()
-    return ok
+    check('F1a no lesson recorded for a turn that lost its hold', lessons == [], lessons)
+    check(
+        'F1a the message is still posted as evidence, status lease_lost, reason stated',
+        posted is not None
+        and posted['meta']['status'] == 'lease_lost'
+        and posted['meta']['applied'] is False
+        and posted['meta'].get('lease_lost') == 'busy_taken'
+        and any('mất quyền giữ' in note for note in posted['meta']['notes']),
+        posted and posted['meta'],
+    )
+    holder = w.teams.busy_turn('ag_lan')
+    check(
+        "F1a the old turn neither releases nor overwrites the other turn's lock",
+        holder == 'tu_other',
+        holder,
+    )
+    w.teams.release_busy('ag_lan', 'tu_other')
 
 
-ok = run(wait_main())
-check(
-    'F2 lượt đang chờ khoá bận: hạn giữ việc vẫn được gia hạn (quá hạn gốc mà hạn mới còn)',
-    ok and seen['c1'] > seen['c0'] and seen['c1'] > seen['now'],
-    seen,
-)
-check(
-    'F2 chưa sở hữu khoá agent: khoá của lượt đang giữ không bị gia hạn hay giành',
-    seen['holder']
-    and seen['holder']['turn_id'] == 'tu_holder'
-    and seen['holder']['lease_until'] == holder_until,
-    seen.get('holder'),
-)
-check(
-    'F2 nhả khoá xong: bước chạy và việc xong',
-    ts.get_task(job)['status'] == 'done',
-    ts.get_task(job)['status'],
-)
+# ------------------------------------------------------------------
+# F1b: the store fails for one beat: the hold is NOT lost and the output applies
+# ------------------------------------------------------------------
+def store_fails_once():
+    w = World('transient')
+    w.runner.grant_authority(w.team['team_id'], FULL_AUTHORITY, by='owner')
+    real_renew = w.teams.renew_busy
+    renewals = {'n': 0}
 
-# ═════ F3: trần lượt gọi của máy chủ trong bảng giới hạn = call_ceiling() ═════
-r, tm, ts, ss, fake, admin, T, _ = world('ceiling')
+    def renew_after_one_failure(*a, **k):
+        renewals['n'] += 1
+        if renewals['n'] == 1:
+            raise RuntimeError('database is locked')
+        return real_renew(*a, **k)
+
+    async def slow_but_fine(req):
+        await wait_until(lambda: renewals['n'] >= 3, timeout=WAIT)
+        return ADD_HOA
+
+    w.teams.renew_busy = renew_after_one_failure
+    try:
+        w.engines.say('ag_lan', 'leader_reply', slow_but_fine)
+        w.chat('Thêm Hoa', 'f1b')
+        posted = w.last_from('ag_lan')
+        check(
+            'F1b one failed beat then renewal works again: the turn keeps its hold, the command applies',
+            renewals['n'] >= 3
+            and posted['meta']['status'] == 'done'
+            and w.teams.is_active_member(w.team['team_id'], 'ag_hoa'),
+            (renewals, posted['meta']),
+        )
+    finally:
+        w.teams.renew_busy = real_renew
 
 
-def server_row():
-    return next(x for x in r.limits_table(T['team_id']) if x['key'] == 'server_call_ceiling')
+# ------------------------------------------------------------------
+# F1c: the store keeps failing past the lease: treated as lost (the lease ran out and another
+# process may have taken it)
+# ------------------------------------------------------------------
+def store_down_past_lease():
+    w = World('store-down')
+    w.runner.grant_authority(w.team['team_id'], FULL_AUTHORITY, by='owner')
+    real_renew = w.teams.renew_busy
+    failed_renewals = {'n': 0}
+
+    def renew_always_fails(*a, **k):
+        failed_renewals['n'] += 1
+        raise RuntimeError('disk I/O error')
+
+    async def outlast_lease(req):
+        await pause(0.6)  # longer than busy_lease_s = 0.3 seconds
+        return ADD_HOA
+
+    w.teams.renew_busy = renew_always_fails
+    try:
+        w.engines.say('ag_lan', 'leader_reply', outlast_lease)
+        w.chat('Thêm Hoa', 'f1c')
+        posted = w.last_from('ag_lan')
+        check(
+            'F1c store down for longer than the lock lease: hold lost (store_error), command not applied',
+            posted['meta']['status'] == 'lease_lost'
+            and posted['meta'].get('lease_lost') == 'store_error'
+            and not w.teams.is_active_member(w.team['team_id'], 'ag_hoa'),
+            (failed_renewals, posted['meta']),
+        )
+    finally:
+        w.teams.renew_busy = real_renew
 
 
-old_env = os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
-cases = [
+# ------------------------------------------------------------------
+# F1d: the job changes holder mid-step: no result applied, the step untouched, this process stops
+# ------------------------------------------------------------------
+def job_taken_mid_step():
+    w = World('job-lost')
+    lessons = []
+
+    async def job_stolen(req):
+        w.hand_job_to_other_worker(req['task_id'])
+        await pause(0.3)
+        return {'text': 'Xong phần việc.', 'commit': lambda: lessons.append('step-lesson')}
+
+    w.engines.say('ag_minh', 'work', job_stolen)
+    job = w.submit_job('Việc bị giành', 'f1d')
+    w.run_jobs()
+    posted = w.last_from('ag_minh')
+    steps = w.teams.steps(job)
+    check(
+        'F1d job changed holder: the evidence message carries lease_lost=job_lost, not applied',
+        posted is not None
+        and posted['meta']['status'] == 'lease_lost'
+        and posted['meta'].get('lease_lost') == 'job_lost',
+        posted and posted['meta'],
+    )
+    check(
+        'F1d no step lesson, no step closed (the process holding the job decides)',
+        lessons == [] and all(s['status'] != 'done' for s in steps),
+        (lessons, [s['status'] for s in steps]),
+    )
+    task = w.tasks.get_task(job)
+    check(
+        'F1d the job still belongs to the other process, its state not moved by the stale result',
+        task['claimed_by'] == 'worker-khac' and task['status'] == 'team_running',
+        task,
+    )
+
+
+# ------------------------------------------------------------------
+# F1e: only the agent lock is lost, the job is still ours: the step reruns and applies once
+# ------------------------------------------------------------------
+def agent_lock_lost_mid_step():
+    w = World('busy-step')
+    other = w.add_team('khac2', members=('minh',), leader=None)
+    turns_run = []
+
+    async def lock_stolen(req):
+        turns_run.append(req['turn_id'])
+        w.teams.release_busy('ag_minh', req['turn_id'])
+        w.teams.acquire_busy('ag_minh', other['team_id'], 'tu_x', lease_s=0.2)
+        await pause(0.35)
+        return 'Bản đầu (không dùng).'
+
+    async def rerun_fine(req):
+        turns_run.append(req['turn_id'])
+        return 'Bản chạy lại.'
+
+    w.engines.say('ag_minh', 'work', lock_stolen, rerun_fine)
+    job = w.submit_job('Việc mất khoá', 'f1e')
+    w.run_jobs()
+    statuses = [m['meta']['status'] for m in w.agent_messages('ag_minh')]
+    check(
+        'F1e agent lock lost mid-step: the step reruns on a later turn and the job finishes',
+        len(turns_run) == 2 and w.tasks.get_task(job)['status'] == 'done',
+        (turns_run, w.tasks.get_task(job)['status']),
+    )
+    check(
+        'F1e only the rerun is applied, the first copy is lease_lost evidence',
+        statuses == ['lease_lost', 'done'],
+        statuses,
+    )
+
+
+# ------------------------------------------------------------------
+# F2: the job lease is renewed while waiting on a busy lock, another turn's lock untouched
+# ------------------------------------------------------------------
+def renew_while_waiting():
+    w = World('wait-renew')
+    other = w.add_team('khac3', members=('minh',), leader=None)
+    w.teams.acquire_busy('ag_minh', other['team_id'], 'tu_holder', lease_s=30)
+    holder_until = w.teams.busy_of('ag_minh')['lease_until']
+    seen = {}
+
+    async def done_after_wait(req):
+        return 'Xong sau khi chờ.'
+
+    w.engines.say('ag_minh', 'work', done_after_wait)
+    job = w.submit_job('Việc phải chờ', 'f2')
+
+    async def drive():
+        await w.runner.dispatch_once(wait=False)
+        started = await wait_until(
+            lambda: (w.tasks.get_task(job) or {}).get('status') == 'team_running', timeout=WAIT
+        )
+        first_expiry = w.tasks.get_task(job)['claim_expires_at']
+        # Wait a while past the job's original expiry: without renewal it would have run out.
+        await wait_until(lambda: time.time() > first_expiry + 0.3, timeout=WAIT)
+        seen['c0'] = first_expiry
+        seen['c1'] = w.tasks.get_task(job)['claim_expires_at']
+        seen['now'] = time.time()
+        seen['holder'] = w.teams.busy_of('ag_minh')
+        w.teams.release_busy('ag_minh', 'tu_holder')
+        await w.runner.wait_jobs()
+        return started
+
+    started = asyncio.run(drive())
+    check(
+        'F2 a turn waiting on a busy lock: the job lease is still renewed (past the original, new one still valid)',
+        started and seen['c1'] > seen['c0'] and seen['c1'] > seen['now'],
+        seen,
+    )
+    holder = seen['holder']
+    check(
+        "F2 not yet owning the agent lock: the holding turn's lock is neither renewed nor taken",
+        holder and holder['turn_id'] == 'tu_holder' and holder['lease_until'] == holder_until,
+        seen.get('holder'),
+    )
+    final_status = w.tasks.get_task(job)['status']
+    check(
+        'F2 once the lock is released: the step runs and the job finishes',
+        final_status == 'done',
+        final_status,
+    )
+
+
+# ------------------------------------------------------------------
+# F3: the server call ceiling in the limits table equals call_ceiling()
+# ------------------------------------------------------------------
+CEILING_CASES = [
     ('', None, 'rule'),
     ('7', 7, 'count'),
     ('+10', 10, 'count'),
@@ -430,73 +478,86 @@ cases = [
     ('abc', 0, 'count'),
     (' 12 ', 12, 'count'),
 ]
-for raw, want, unit in cases:
-    if raw == '':
-        os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
-    else:
-        os.environ['NAOTA_RESONANCE_CALL_CEILING'] = raw
-    row = server_row()
-    check(
-        f'F3 trần máy chủ {raw!r}: bảng hiện {want} ({unit}), khớp call_ceiling()',
-        row['value'] == want
-        and row['unit'] == unit
-        and row['value'] == resonance_store.call_ceiling(),
-        row,
+
+
+def server_ceiling_row():
+    w = World('ceiling')
+    saved = os.environ.pop(CEILING_ENV, None)
+    try:
+        for raw, expected, unit in CEILING_CASES:
+            if raw == '':
+                os.environ.pop(CEILING_ENV, None)
+            else:
+                os.environ[CEILING_ENV] = raw
+            table = w.runner.limits_table(w.team['team_id'])
+            row = next(x for x in table if x['key'] == 'server_call_ceiling')
+            check(
+                f'F3 server ceiling {raw!r}: the table shows {expected} ({unit}), matching call_ceiling()',
+                row['value'] == expected
+                and row['unit'] == unit
+                and row['value'] == resonance_store.call_ceiling(),
+                row,
+            )
+    finally:
+        if saved is None:
+            os.environ.pop(CEILING_ENV, None)
+        else:
+            os.environ[CEILING_ENV] = saved
+
+
+# ------------------------------------------------------------------
+# F4: turning Auto on is recorded, waking fails
+# ------------------------------------------------------------------
+def auto_on_wake_fails():
+    w = World('wake-fail')
+    team_id = w.team['team_id']
+    w.runner.grant_authority(team_id, FULL_AUTHORITY, by='owner')
+    w.teams.set_managed(team_id, 'ag_minh', True, by='owner')
+    w.host.wake_error = 'RuntimeError: database is locked'
+    w.engines.say(
+        'ag_lan',
+        'leader_reply',
+        'Bật Auto cho Minh.' + team_op(op='set_resonance', agent='minh', on=True),
     )
-if old_env is None:
-    os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
-else:
-    os.environ['NAOTA_RESONANCE_CALL_CEILING'] = old_env
+    w.chat('Bật Auto cho Minh', 'f4')
+    notes = w.last_from('ag_lan')['meta']['notes']
+    kinds = [e['kind'] for e in w.teams.events(team_id)]
+    check(
+        'F4 the Auto command called the host exactly once',
+        [c for c in w.host.calls if c[0] == 'resonance']
+        == [('resonance', 'minh', True, 'leader:ag_lan')],
+        w.host.calls,
+    )
+    check(
+        'F4 the team log has both the Auto event and the wake failure',
+        'agent_set_resonance' in kinds and 'agent_wake_failed' in kinds,
+        kinds,
+    )
+    wake_events = [e for e in w.teams.events(team_id) if e['kind'] == 'agent_wake_failed']
+    check(
+        'F4 the wake failure event records the assistant and the cause',
+        wake_events
+        and wake_events[-1]['after']['agent_key'] == 'ag_minh'
+        and 'locked' in wake_events[-1]['after']['error'],
+        wake_events,
+    )
+    check(
+        'F4 the note says Auto IS on, only not woken right away (the command is not reported failed)',
+        any('Auto đã bật' in n for n in notes) and not any('không áp' in n.lower() for n in notes),
+        notes,
+    )
+    system_texts = [m['content'] for m in w.messages() if m['author_kind'] == 'system']
+    check(
+        'F4 a system message says the leader turned Auto on',
+        any('bật Auto cho' in text for text in system_texts),
+        system_texts,
+    )
 
-# ═════ F4: bật Auto được ghi, đánh thức lỗi ═════
-r, tm, ts, ss, fake, admin, T, _ = world('wake-fail')
-r.grant_authority(T['team_id'], FULL, by='owner')
-tm.set_managed(T['team_id'], 'ag_minh', True, by='owner')
-admin.wake_error = 'RuntimeError: database is locked'
-fake.say(
-    'ag_lan',
-    'leader_reply',
-    'Bật Auto cho Minh.' + directive(op='set_resonance', agent='minh', on=True),
-)
-reply(r, T, 'Bật Auto cho Minh', 'f4')
-m = last_agent(ss, T, 'ag_lan')
-kinds = [e['kind'] for e in tm.events(T['team_id'])]
-check(
-    'F4 lệnh bật Auto đã gọi host đúng một lần',
-    [c for c in admin.calls if c[0] == 'resonance']
-    == [('resonance', 'minh', True, f'leader:ag_lan')],
-    admin.calls,
-)
-check(
-    'F4 nhật ký nhóm có cả sự kiện bật Auto lẫn lỗi đánh thức',
-    'agent_set_resonance' in kinds and 'agent_wake_failed' in kinds,
-    kinds,
-)
-wake_ev = [e for e in tm.events(T['team_id']) if e['kind'] == 'agent_wake_failed']
-check(
-    'F4 sự kiện lỗi đánh thức ghi trợ lý và nguyên nhân',
-    wake_ev
-    and wake_ev[-1]['after']['agent_key'] == 'ag_minh'
-    and 'locked' in wake_ev[-1]['after']['error'],
-    wake_ev,
-)
-check(
-    'F4 ghi chú nói Auto ĐÃ bật, chỉ chưa đánh thức ngay (không báo cả lệnh thất bại)',
-    any('Auto đã bật' in n for n in m['meta']['notes'])
-    and not any('không áp' in n.lower() for n in m['meta']['notes']),
-    m['meta']['notes'],
-)
-sysmsgs = [x for x in msgs(ss, T) if x['author_kind'] == 'system']
-check(
-    'F4 tin hệ thống báo trưởng nhóm đã bật Auto',
-    any('bật Auto cho' in x['content'] for x in sysmsgs),
-    [x['content'] for x in sysmsgs],
-)
 
-# ═════ F5: set_caps chặn NaN, vô cực, kiểu sai trước khi ghi ═════
-r, tm, ts, ss, fake, admin, T, _ = world('caps-nan')
-before = tm.get(T['team_id'])['caps']
-bad_inputs = [
+# ------------------------------------------------------------------
+# F5: set_caps blocks NaN, infinity and wrong types before writing
+# ------------------------------------------------------------------
+BAD_CAPS = [
     {'busy_wait_s': float('nan')},
     {'busy_wait_s': float('inf')},
     {'task_turns': float('-inf')},
@@ -507,173 +568,195 @@ bad_inputs = [
     {'task_turns': [3]},
     {'task_turns': True},
 ]
-for bad in bad_inputs:
+
+
+def caps_refuse_bad_numbers():
+    w = World('caps-nan')
+    team_id = w.team['team_id']
+    caps_before = w.teams.get(team_id)['caps']
+    for bad in BAD_CAPS:
+        got = outcome_of(lambda: w.teams.set_caps(team_id, bad))
+        check(
+            f'F5 set_caps({bad!r}) is refused with TeamError (4xx), no other error',
+            got == 'rejected',
+            got,
+        )
+    # 17/11/2026: daily_turns is a retired cap. A save that still names it drops it, whatever the
+    # value, instead of failing.
     try:
-        tm.set_caps(T['team_id'], bad)
+        w.teams.set_caps(team_id, {'daily_turns': '1e400'})
         got = 'accepted'
-    except team_store.TeamError:
-        got = 'rejected'
     except Exception as ex:  # noqa: BLE001
         got = f'crash {type(ex).__name__}'
     check(
-        f'F5 set_caps({bad!r}) bị từ chối bằng TeamError (4xx), không lỗi khác',
-        got == 'rejected',
+        "F5 set_caps({'daily_turns': '1e400'}): retired cap, ignored (no error, nothing written)",
+        got == 'accepted' and w.teams.get(team_id)['caps']['daily_turns'] is None,
         got,
     )
-# 17/11/2026: daily_turns is a retired cap. A save that still names it drops it, whatever the value, instead of failing.
-try:
-    tm.set_caps(T['team_id'], {'daily_turns': '1e400'})
-    got = 'accepted'
-except Exception as ex:  # noqa: BLE001
-    got = f'crash {type(ex).__name__}'
-check(
-    "F5 set_caps({'daily_turns': '1e400'}): trần đã bỏ, bị bỏ qua (không lỗi, không ghi)",
-    got == 'accepted' and tm.get(T['team_id'])['caps']['daily_turns'] is None,
-    got,
-)
-after = tm.get(T['team_id'])['caps']
-check(
-    'F5 không có giá trị hỏng nào được ghi',
-    after == before
-    and all(
-        v is None or (isinstance(v, (int, float)) and math.isfinite(v)) for v in after.values()
-    ),
-    after,
-)
-check(
-    'F5 caps_json vẫn là JSON chuẩn (không NaN/Infinity)',
-    'NaN' not in json.dumps(after, allow_nan=True)
-    and 'Infinity' not in json.dumps(after, allow_nan=True),
-    after,
-)
-for bad in (float('nan'), float('inf')):
+    caps_after = w.teams.get(team_id)['caps']
+    check(
+        'F5 no broken value was written',
+        caps_after == caps_before
+        and all(
+            v is None or (isinstance(v, (int, float)) and math.isfinite(v))
+            for v in caps_after.values()
+        ),
+        caps_after,
+    )
+    as_json = json.dumps(caps_after, allow_nan=True)
+    check(
+        'F5 caps_json is still standard JSON (no NaN/Infinity)',
+        'NaN' not in as_json and 'Infinity' not in as_json,
+        caps_after,
+    )
+    for bad in (float('nan'), float('inf')):
+        got = outcome_of(lambda: TR.TeamRunner._cap_value(bad))
+        check(
+            f'F5 a cap inside the authority box {bad!r} is refused with TeamError',
+            got == 'rejected',
+            got,
+        )
+    check(
+        'F5 control: a valid finite number is still saved',
+        w.teams.set_caps(team_id, {'busy_wait_s': 60.5})['caps']['busy_wait_s'] == 60.5,
+    )
+
+
+# ------------------------------------------------------------------
+# F6 (review round 2 #1): a second cancel during the final lock check still releases the lock
+# ------------------------------------------------------------------
+def double_cancel_releases():
+    w = World('double-cancel')
+    w.runner.busy_lease_s, w.runner.job_lease_s, w.runner.lease_renew_s = 5, 5, 1
+    real_busy_turn = w.teams.busy_turn
+    final_checks = {'n': 0}
+
+    def slow_busy_turn(key, *rest):
+        final_checks['n'] += 1
+        time.sleep(0.5)
+        return real_busy_turn(key, *rest)
+
+    async def hang(req):
+        await asyncio.sleep(30)
+        return 'không tới đây'
+
+    w.teams.busy_turn = slow_busy_turn
+    w.engines.say('ag_minh', 'work', hang)
+    result = {}
+
+    async def drive():
+        job = w.submit_job('Việc treo', 'f6')
+        await w.runner.dispatch_once(wait=False)
+        await wait_until(lambda: len(w.engines.calls) >= 1, timeout=WAIT)
+        job_task = w.runner._jobs[job]
+        job_task.cancel()
+        # Now inside the final check (slow store read).
+        await wait_until(lambda: final_checks['n'] >= 1, timeout=WAIT)
+        job_task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(job_task), WAIT)
+        except BaseException:  # noqa: BLE001
+            pass
+        await wait_until(lambda: w.teams.busy_of('ag_minh') is None, timeout=WAIT)
+        in_process_lock = w.runner._locks.get('ag_minh')
+        result['locked'] = bool(in_process_lock and in_process_lock.locked())
+        result['row'] = w.teams.busy_of('ag_minh')
+
     try:
-        TR.TeamRunner._cap_value(bad)
-        got = 'accepted'
-    except team_store.TeamError:
-        got = 'rejected'
-    except Exception as ex:  # noqa: BLE001
-        got = f'crash {type(ex).__name__}'
-    check(f'F5 trần trong hộp quyền {bad!r} bị từ chối bằng TeamError', got == 'rejected', got)
-check(
-    'F5 đối chứng: số hữu hạn hợp lệ vẫn lưu',
-    tm.set_caps(T['team_id'], {'busy_wait_s': 60.5})['caps']['busy_wait_s'] == 60.5,
-)
-
-# ═════ F6 (review vòng 2 #1): huỷ lần hai đúng lúc kiểm khoá lần cuối vẫn nhả khoá ═════
-r, tm, ts, ss, fake, admin, T, _ = world('double-cancel')
-r.busy_lease_s, r.job_lease_s, r.lease_renew_s = 5, 5, 1
-orig_bt = tm.busy_turn
-in_check = {'n': 0}
+        asyncio.run(drive())
+    finally:
+        w.teams.busy_turn = real_busy_turn
+    check(
+        'F6 second cancel during the final check: both the in-process lock and the lock row are released',
+        final_checks['n'] >= 1 and result.get('locked') is False and result.get('row') is None,
+        (final_checks, result),
+    )
 
 
-def slow_busy_turn(k, *rest):
-    in_check['n'] += 1
-    time.sleep(0.5)
-    return orig_bt(k, *rest)
+# ------------------------------------------------------------------
+# F7 (review round 2 #3): a job lost while waiting for the lock never calls the engine
+# ------------------------------------------------------------------
+def job_lost_while_waiting():
+    w = World('lost-in-wait')
+    other = w.add_team('khac4', members=('minh',), leader=None)
+    w.teams.acquire_busy('ag_minh', other['team_id'], 'tu_hold', lease_s=30)
+    w.engines.say('ag_minh', 'work', 'Không được gọi.')
+    job = w.submit_job('Việc mất khi chờ', 'f7')
+    minh_turns = {}
+
+    async def drive():
+        await w.runner.dispatch_once(wait=False)
+        await wait_until(
+            lambda: (w.tasks.get_task(job) or {}).get('status') == 'team_running', timeout=WAIT
+        )
+        w.hand_job_to_other_worker(job)
+        await pause(0.3)  # a few renewal beats see the job has moved on
+        w.teams.release_busy('ag_minh', 'tu_hold')
+        await w.runner.wait_jobs()
+        minh_turns['turns'] = [
+            t for t in w.teams.turns(w.team['team_id']) if t['agent_key'] == 'ag_minh'
+        ]
+
+    asyncio.run(drive())
+    check(
+        'F7 job lost while waiting for the lock: engine not called, turn refunded',
+        not w.engines.calls
+        and all(t['status'] == 'refunded' for t in minh_turns['turns'])
+        and minh_turns['turns'],
+        (len(w.engines.calls), [t['status'] for t in minh_turns.get('turns', [])]),
+    )
+    check(
+        'F7 the agent lock is released after dropping the turn',
+        w.teams.busy_of('ag_minh') is None,
+        w.teams.busy_of('ag_minh'),
+    )
 
 
-tm.busy_turn = slow_busy_turn
+# ------------------------------------------------------------------
+# F8 (review round 2 #4): losing the agent lock again and again blocks the job, no endless reruns
+# ------------------------------------------------------------------
+def repeated_lock_loss_blocks():
+    w = World('requeue-cap')
+    other = w.add_team('khac5', members=('minh',), leader=None)
+    w.teams.set_caps(w.team['team_id'], {'task_turns': {'unlimited': True}})
+    steals = []
+
+    async def always_stolen(req):
+        steals.append(req['turn_id'])
+        w.teams.release_busy('ag_minh', req['turn_id'])
+        w.teams.acquire_busy('ag_minh', other['team_id'], f'tu_s{len(steals)}', lease_s=0.15)
+        await pause(0.3)
+        return 'Bản bị mất.'
+
+    w.engines.say('ag_minh', 'work', *([always_stolen] * 6))
+    job = w.submit_job('Việc mất khoá lặp', 'f8')
+    w.run_jobs()
+    task = w.tasks.get_task(job)
+    check(
+        f'F8 repeated lock loss: runs at most {TR.LEASE_REQUEUE_MAX + 1} times then blocks the job '
+        '(Unlimited still does not run forever)',
+        len(steals) == TR.LEASE_REQUEUE_MAX + 1
+        and task['status'] != 'team_running'
+        and task['status'] != 'done',
+        (len(steals), task['status']),
+    )
 
 
-async def hang(req):
-    await asyncio.sleep(30)
-    return 'không tới đây'
+for case in (
+    busy_lock_taken,
+    store_fails_once,
+    store_down_past_lease,
+    job_taken_mid_step,
+    agent_lock_lost_mid_step,
+    renew_while_waiting,
+    server_ceiling_row,
+    auto_on_wake_fails,
+    caps_refuse_bad_numbers,
+    double_cancel_releases,
+    job_lost_while_waiting,
+    repeated_lock_loss_blocks,
+):
+    case()
 
-
-fake.say('ag_minh', 'work', hang)
-dc = {}
-
-
-async def double_cancel():
-    job = r.submit(
-        T['team_id'], 'Việc treo', mentions=['ag_minh'], as_job=True, client_msg_id='f6'
-    )['task_id']
-    await r.dispatch_once(wait=False)
-    await wait_until(lambda: len(fake.calls) >= 1, timeout=WAIT)
-    j = r._jobs[job]
-    j.cancel()
-    await wait_until(
-        lambda: in_check['n'] >= 1, timeout=WAIT
-    )  # đang ở lần kiểm cuối (đọc kho chậm)
-    j.cancel()
-    try:
-        await asyncio.wait_for(asyncio.shield(j), WAIT)
-    except BaseException:  # noqa: BLE001
-        pass
-    await wait_until(lambda: tm.busy_of('ag_minh') is None, timeout=WAIT)
-    lk = r._locks.get('ag_minh')
-    dc['locked'] = bool(lk and lk.locked())
-    dc['row'] = tm.busy_of('ag_minh')
-
-
-run(double_cancel())
-tm.busy_turn = orig_bt
-check(
-    'F6 huỷ lần hai giữa lần kiểm cuối: khoá trong tiến trình và dòng khoá đều đã nhả',
-    in_check['n'] >= 1 and dc.get('locked') is False and dc.get('row') is None,
-    (in_check, dc),
-)
-
-# ═════ F7 (review vòng 2 #3): việc mất người giữ ngay lúc chờ khoá thì không gọi engine ═════
-r, tm, ts, ss, fake, admin, T, new_team = world('lost-in-wait')
-OTHER = new_team('khac4', mem=('minh',), leader=None)
-tm.acquire_busy('ag_minh', OTHER['team_id'], 'tu_hold', lease_s=30)
-fake.say('ag_minh', 'work', 'Không được gọi.')
-job = r.submit(
-    T['team_id'], 'Việc mất khi chờ', mentions=['ag_minh'], as_job=True, client_msg_id='f7'
-)['task_id']
-lw = {}
-
-
-async def lost_in_wait():
-    await r.dispatch_once(wait=False)
-    await wait_until(lambda: (ts.get_task(job) or {}).get('status') == 'team_running', timeout=WAIT)
-    with ts._lock:
-        ts._db.execute("UPDATE tasks SET claimed_by='worker-khac' WHERE id=?", (job,))
-        ts._db.commit()
-    await wait_until(lambda: False, timeout=0.3)  # vài nhịp gia hạn thấy việc đã sang người khác
-    tm.release_busy('ag_minh', 'tu_hold')
-    await r.wait_jobs()
-    lw['turns'] = [t for t in tm.turns(T['team_id']) if t['agent_key'] == 'ag_minh']
-
-
-run(lost_in_wait())
-check(
-    'F7 mất việc lúc chờ khoá: engine không được gọi, lượt được hoàn',
-    not fake.calls and all(t['status'] == 'refunded' for t in lw['turns']) and lw['turns'],
-    (len(fake.calls), [t['status'] for t in lw.get('turns', [])]),
-)
-check('F7 khoá agent đã nhả sau khi bỏ lượt', tm.busy_of('ag_minh') is None, tm.busy_of('ag_minh'))
-
-# ═════ F8 (review vòng 2 #4): mất khoá agent lặp lại thì chặn việc, không chạy lại mãi ═════
-r, tm, ts, ss, fake, admin, T, new_team = world('requeue-cap')
-OTHER = new_team('khac5', mem=('minh',), leader=None)
-tm.set_caps(T['team_id'], {'task_turns': {'unlimited': True}})
-steals = []
-
-
-async def always_steal(req):
-    steals.append(req['turn_id'])
-    tm.release_busy('ag_minh', req['turn_id'])
-    tm.acquire_busy('ag_minh', OTHER['team_id'], f'tu_s{len(steals)}', lease_s=0.15)
-    await wait_until(lambda: False, timeout=0.3)
-    return 'Bản bị mất.'
-
-
-fake.say('ag_minh', 'work', *([always_steal] * 6))
-job = r.submit(
-    T['team_id'], 'Việc mất khoá lặp', mentions=['ag_minh'], as_job=True, client_msg_id='f8'
-)['task_id']
-run(job_main())
-task8 = ts.get_task(job)
-check(
-    f'F8 mất khoá lặp lại: chạy tối đa {TR.LEASE_REQUEUE_MAX + 1} lần rồi chặn việc (Không giới hạn vẫn không chạy mãi)',
-    len(steals) == TR.LEASE_REQUEUE_MAX + 1
-    and task8['status'] != 'team_running'
-    and task8['status'] != 'done',
-    (len(steals), task8['status']),
-)
-
-print(f'\n{len(fails)} FAIL' if fails else '\nALL OK')
-raise SystemExit(1 if fails else 0)
+print(f'\n{len(failures)} FAIL' if failures else '\nALL OK')
+raise SystemExit(1 if failures else 0)

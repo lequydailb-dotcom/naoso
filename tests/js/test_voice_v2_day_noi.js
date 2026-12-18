@@ -55,7 +55,7 @@ check(
 // Callback behavior is covered by test_voice_focus_app and test_voice_capture_lifecycle.
 check(
   'voice.js: MediaRecorder start(250) khi sttUpload',
-  /if \(!this\.sttUpload \|\| !this\.micStream/.test(voice) && /rec\.start\(250\)/.test(voice),
+  /if \(!this\.sttUpload \|\| !this\.micStream/.test(voice) && /recorder\.start\(250\)/.test(voice),
 );
 // POST language, partial capture and fallback execute in test_voice_capture_lifecycle.js.
 check(
@@ -74,16 +74,16 @@ check('live: gửi Int16 buffer nhị phân', /ws\.send\(floatToPcm16\(f32\)\.bu
 check(
   'voice.js: tải trước đoạn KẾ trong hàng đợi khi ở khúc cuối',
   /_preloadNextQueued\(\) \{/.test(voice) &&
-    /this\._chunkIndex !== this\.ttsChunks\.length - 1\) return;/.test(voice) &&
+    /this\._chunkIndex !== chunks\.length - 1\) return;/.test(voice) &&
     /else this\._preloadNextQueued\(\);/.test(voice),
 );
 check(
   'voice.js: enqueue lúc đang đọc thì tải trước ngay',
-  /else this\._preloadNextQueued\(\);   \/\/ đang đọc/.test(voice),
+  /if \(this\.isPlaying\) this\._preloadNextQueued\(\);/.test(voice),
 );
 check(
   'voice.js: preload khớp theo URL, không theo index',
-  /this\._preloaded\.url === url/.test(voice) && !/_preloaded\.i === i/.test(voice),
+  /warm && warm\.url === url/.test(voice) && !/_preloaded\.i === i/.test(voice),
 );
 check(
   'server: làn nhanh chỉ đẩy câu đã khép qua split_speakable',

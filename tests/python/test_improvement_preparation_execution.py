@@ -1,4 +1,4 @@
-"""Real solver lifetime/storage/usage for v3, with synthetic worker packets only."""
+"""Solver lifetime, storage and usage for v3, fed only with made-up worker packets."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -11,10 +11,10 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import patch
 
-import test_improvement_preparation as fixtures
+import test_improvement_preparation as fixture_module
 from test_improvement_experiment_execution import _acl_only, _REAL_RUN, _REAL_POPEN
-import improvement_store as IM
-import improvement_evaluation as EVAL
+import improvement_store as improvement_store_mod
+import improvement_evaluation as eval_mod
 import usage_store as US
 import usage_index as UI
 from agent_ledger import CallLedger
@@ -25,29 +25,37 @@ from improvement_trial_views import read_trial
 
 class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self, repeat_policy='feasibility'):
-        self.f = fixtures.PreparationTests()
+        self.f = fixture_module.PreparationTests()
         self.f.setUp(repeat_policy=repeat_policy)
         self.addCleanup(self.f.doCleanups)
         self.owner, self.assets, self.host = self.f.owner, self.f.assets, self.f.host
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        state = self.f.f.f.root / 'preparation-usage'
-        state.mkdir()
-        for obj, name, value in (
-            (US, '_PATH', state / 'usage.json'),
-            (US, '_EVENTS_PATH', state / 'events.jsonl'),
+        condition = self.f.f.f.root / 'preparation-usage'
+        condition.mkdir()
+        for obj, label, item_value in (
+            (US, '_PATH', condition / 'usage.json'),
+            (US, '_EVENTS_PATH', condition / 'events.jsonl'),
             (US, '_TELEMETRY_ERRORS', {}),
-            (UI, '_EVENTS_PATH', state / 'events.jsonl'),
-            (UI, 'DB_PATH', state / 'index.db'),
-            (UI, '_claude_dir', lambda: str(state / 'empty-native')),
-            (UI, '_codex_dir', lambda: str(state / 'empty-codex')),
+            (UI, '_EVENTS_PATH', condition / 'events.jsonl'),
+            (UI, 'DB_PATH', condition / 'index.db'),
+            (UI, '_claude_dir', lambda: str(condition / 'empty-native')),
+            (UI, '_codex_dir', lambda: str(condition / 'empty-codex')),
         ):
-            self.stack.enter_context(patch.object(obj, name, value))
+            self.stack.enter_context(patch.object(obj, label, item_value))
         self.stack.enter_context(
-            patch('subprocess.run', side_effect=lambda *a, **kw: _acl_only(_REAL_RUN, *a, **kw))
+            patch(
+                'subprocess.run',
+                side_effect=lambda *positional, **named: _acl_only(_REAL_RUN, *positional, **named),
+            )
         )
         self.stack.enter_context(
-            patch('subprocess.Popen', side_effect=lambda *a, **kw: _acl_only(_REAL_POPEN, *a, **kw))
+            patch(
+                'subprocess.Popen',
+                side_effect=lambda *positional, **named: _acl_only(
+                    _REAL_POPEN, *positional, **named
+                ),
+            )
         )
         self.f.freeze()
         self.admitted = self.f.admit()
@@ -63,29 +71,40 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
                 return {'supported': True, 'capability_hash': 'c' * 64}
 
             async def execute(self, native_request, workspace):
-                identity = {key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')}
+                ident_info = {
+                    lookup_key: workspace[lookup_key]
+                    for lookup_key in ('trial_id', 'attempt', 'input_hash')
+                }
 
-                def packet(sequence, kind, **fields):
-                    return {'version': 1, 'sequence': sequence, 'type': kind, **identity, **fields}
+                def frame(sequence, kind, **fields):
+                    return {
+                        'version': 1,
+                        'sequence': sequence,
+                        'type': kind,
+                        **ident_info,
+                        **fields,
+                    }
 
                 try:
                     test.workspace_path = Path(workspace['path'])
-                    manifest = test.trials.workspace.validate(workspace)
+                    spec = test.trials.workspace.validate(workspace)
                     test.assertEqual(
-                        manifest['assets'][0]['content'].encode(), test.f.f.f.skill.read_bytes()
+                        spec['assets'][0]['content'].encode(), test.f.f.f.skill.read_bytes()
                     )
-                    yield packet(1, 'worker_ready', capability_hash='c' * 64)
+                    yield frame(1, 'worker_ready', capability_hash='c' * 64)
                     if getattr(test, 'pause_before_start', False):
                         test.start_entered.set()
                         await test.start_release.wait()
                     await before_engine_start()
                     test.starts += 1
-                    current = test.trials.get(test.owner, test.admitted.trial_id)
-                    call = CallLedger(test.assets.store).get(current['attempts'][0]['call_id'])
-                    test.assertIsNotNone(call['engine_at'])
-                    yield packet(2, 'engine_start_requested')
-                    artifact = '{"value":"synthetic preparation baseline"}\r\n'
-                    for sequence, event in enumerate(
+                    present = test.trials.get(test.owner, test.admitted.trial_id)
+                    invocation = CallLedger(test.assets.store).get(
+                        present['attempts'][0]['call_id']
+                    )
+                    test.assertIsNotNone(invocation['engine_at'])
+                    yield frame(2, 'engine_start_requested')
+                    asset_record = '{"value":"synthetic preparation baseline"}\r\n'
+                    for sequence, occurrence in enumerate(
                         [
                             {
                                 'type': 'native_system',
@@ -106,13 +125,15 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
                             },
                             {
                                 'type': 'artifact',
-                                'content': artifact,
-                                'hash': hashlib.sha256(artifact.encode()).hexdigest(),
+                                'content': asset_record,
+                                'hash': hashlib.sha256(asset_record.encode()).hexdigest(),
                             },
                             {
                                 'type': 'installation_receipt',
                                 'receipt': {'label': 'synthetic-incomplete'},
-                                'hash': IM._hash({'label': 'synthetic-incomplete'}),
+                                'hash': improvement_store_mod._hash(
+                                    {'label': 'synthetic-incomplete'}
+                                ),
                             },
                             {
                                 'type': 'terminal',
@@ -123,45 +144,49 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
                         ],
                         3,
                     ):
-                        yield packet(sequence, 'engine_event', event=event)
-                    yield packet(8, 'worker_complete', fixture_events=[], tool_denials=[])
+                        yield frame(sequence, 'engine_event', event=occurrence)
+                    yield frame(8, 'worker_complete', fixture_events=[], tool_denials=[])
                 finally:
                     test.closed = True
 
         return SyntheticAdapter()
 
-    async def test_real_preparation_result_keeps_exact_lineage_unknowns_and_cold_history(self):
-        runner = TrialRunner(
+    async def test_genuine_preparation_result_holds_exact_lineage_unknowns_and_fresh_history(self):
+        exec_runner = TrialRunner(
             self.trials,
             context_loader=self.host.context_loader,
             live_guard=self.host.live_guard,
             adapter_factory=self.factory,
         )
-        result = await runner.run(self.owner, self.admitted.trial_id)
-        self.assertEqual(result['status'], 'completed', result)
+        outcome = await exec_runner.run(self.owner, self.admitted.trial_id)
+        self.assertEqual(outcome['status'], 'completed', outcome)
         self.assertTrue(self.closed)
-        report = result['result']
-        self.assertEqual(report['version'], 3)
-        self.assertEqual(report['request_hash'], IM._hash(self.admitted.request))
-        self.assertEqual(report['preparation_lineage'], self.admitted.request['preparation'])
-        self.assertNotIn('experiment_lineage', report)
-        self.assertNotIn('execution_records', {row['id'] for row in report['mandatory']})
-        self.assertIn(report['verdict'], ('unknown', 'fail'))
-        self.assertEqual((report['usage']['tokens_in'], report['usage']['tokens_out']), (3, 2))
-        self.assertIsNone(report['usage']['requests'])
-        self.assertEqual(report['usage']['coverage']['status'], 'partial')
-        self.assertEqual((await runner.run(self.owner, self.admitted.trial_id))['result'], report)
+        summary = outcome['result']
+        self.assertEqual(summary['version'], 3)
+        self.assertEqual(
+            summary['request_hash'], improvement_store_mod._hash(self.admitted.request)
+        )
+        self.assertEqual(summary['preparation_lineage'], self.admitted.request['preparation'])
+        self.assertNotIn('experiment_lineage', summary)
+        self.assertNotIn('execution_records', {db_row['id'] for db_row in summary['mandatory']})
+        self.assertIn(summary['verdict'], ('unknown', 'fail'))
+        self.assertEqual((summary['usage']['tokens_in'], summary['usage']['tokens_out']), (3, 2))
+        self.assertIsNone(summary['usage']['requests'])
+        self.assertEqual(summary['usage']['coverage']['status'], 'partial')
+        self.assertEqual(
+            (await exec_runner.run(self.owner, self.admitted.trial_id))['result'], summary
+        )
         self.assertEqual(self.starts, 1)
-        service = self.f.service()
+        svc = self.f.service()
         self.assertTrue(
-            callable(getattr(service, 'complete', None)), 'Actual preparation completion is absent'
+            callable(getattr(svc, 'complete', None)), 'Actual preparation completion is absent'
         )
         held = self.trials.workspace.acquire_brain_execution(self.owner.brain_id)
         self.assertIsNotNone(held)
         try:
-            with self.assertRaises(IM.ConflictError):
+            with self.assertRaises(improvement_store_mod.ConflictError):
                 await asyncio.to_thread(
-                    service.complete,
+                    svc.complete,
                     self.owner,
                     'association-experiment',
                     expected_generation=2,
@@ -170,7 +195,7 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             held.close()
         sealed = await asyncio.to_thread(
-            service.complete,
+            svc.complete,
             self.owner,
             'association-experiment',
             expected_generation=2,
@@ -179,7 +204,9 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((sealed['phase'], sealed['generation']), ('proposing', 3))
         self.assertEqual(len(sealed['result_refs']), 1)
         self.assertEqual(sealed['result_refs'][0]['trial_id'], self.admitted.trial_id)
-        self.assertEqual(sealed['result_refs'][0]['result_hash'], IM._hash(report))
+        self.assertEqual(
+            sealed['result_refs'][0]['result_hash'], improvement_store_mod._hash(summary)
+        )
         self.f.plans.records.begin_stop(
             self.owner,
             'association-experiment',
@@ -194,7 +221,7 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
             side_effect=AssertionError('Completion replay cannot decrypt'),
         ):
             self.assertEqual(
-                service.complete(
+                svc.complete(
                     self.owner,
                     'association-experiment',
                     expected_generation=2,
@@ -202,28 +229,28 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
                 ),
                 sealed,
             )
-        self.assertEqual(self.trials.read_result(self.owner, self.admitted.trial_id, 1), report)
+        self.assertEqual(self.trials.read_result(self.owner, self.admitted.trial_id, 1), summary)
         projection = read_trial(self.assets, self.owner, self.admitted.trial_id)
         self.assertEqual(projection['preparation_lineage'], self.admitted.request['preparation'])
         from improvement_private_review import PrivateReview
 
-        private = PrivateReview(
+        hidden = PrivateReview(
             self.assets,
             pack_state_dir=self.f.f.f.root / 'packs',
             fixture_observer=self.host.fixture_observer,
         )
-        self.assertTrue(private.artifact(self.owner, self.admitted.trial_id, 1))
+        self.assertTrue(hidden.artifact(self.owner, self.admitted.trial_id, 1))
 
-    async def test_stop_before_engine_marker_refunds_actual_preparation_without_query(self):
+    async def test_stop_before_engine_flag_refunds_actual_preparation_without_query(self):
         self.pause_before_start = True
         self.start_entered, self.start_release = asyncio.Event(), asyncio.Event()
-        runner = TrialRunner(
+        exec_runner = TrialRunner(
             self.trials,
             context_loader=self.host.context_loader,
             live_guard=self.host.live_guard,
             adapter_factory=self.factory,
         )
-        task = asyncio.create_task(runner.run(self.owner, self.admitted.trial_id))
+        job = asyncio.create_task(exec_runner.run(self.owner, self.admitted.trial_id))
         try:
             await asyncio.wait_for(self.start_entered.wait(), 10)
             await asyncio.to_thread(
@@ -237,35 +264,35 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
             )
         finally:
             self.start_release.set()
-        result = await asyncio.wait_for(task, 10)
-        self.assertEqual(result['status'], 'not_run', result)
+        outcome = await asyncio.wait_for(job, 10)
+        self.assertEqual(outcome['status'], 'not_run', outcome)
         self.assertEqual(self.starts, 0)
         self.assertTrue(self.closed)
-        call = CallLedger(self.assets.store).get(result['attempts'][0]['call_id'])
-        self.assertEqual(call['status'], 'refunded')
-        self.assertIsNone(call['engine_at'])
+        invocation = CallLedger(self.assets.store).get(outcome['attempts'][0]['call_id'])
+        self.assertEqual(invocation['status'], 'refunded')
+        self.assertIsNone(invocation['engine_at'])
         self.assertFalse(self.workspace_path.exists())
 
-    async def test_stop_during_real_checker_prevents_late_preparation_result(self):
-        runner = TrialRunner(
+    async def test_stop_during_genuine_checker_stops_tardy_preparation_result(self):
+        exec_runner = TrialRunner(
             self.trials,
             context_loader=self.host.context_loader,
             live_guard=self.host.live_guard,
             adapter_factory=self.factory,
         )
-        entered, release = asyncio.Event(), threading.Event()
-        loop, evaluate = asyncio.get_running_loop(), EVAL.evaluate_trial
+        began, let_go = asyncio.Event(), threading.Event()
+        event_loop, evaluate = asyncio.get_running_loop(), eval_mod.evaluate_trial
 
-        def checker(*args, **kwargs):
-            loop.call_soon_threadsafe(entered.set)
-            if not release.wait(10):
+        def checker(*positional, **named):
+            event_loop.call_soon_threadsafe(began.set)
+            if not let_go.wait(10):
                 raise AssertionError('Synthetic checker not released')
-            return evaluate(*args, **kwargs)
+            return evaluate(*positional, **named)
 
-        with patch.object(EVAL, 'evaluate_trial', side_effect=checker):
-            task = asyncio.create_task(runner.run(self.owner, self.admitted.trial_id))
+        with patch.object(eval_mod, 'evaluate_trial', side_effect=checker):
+            job = asyncio.create_task(exec_runner.run(self.owner, self.admitted.trial_id))
             try:
-                await asyncio.wait_for(entered.wait(), 10)
+                await asyncio.wait_for(began.wait(), 10)
                 await asyncio.to_thread(
                     self.f.plans.records.begin_stop,
                     self.owner,
@@ -276,55 +303,53 @@ class PreparationExecutionTests(unittest.IsolatedAsyncioTestCase):
                     event_key='stop-during-preparation-checker',
                 )
             finally:
-                release.set()
-            result = await asyncio.wait_for(task, 10)
-        self.assertEqual(result['status'], 'unknown', result)
-        self.assertIsNone(result['result'])
+                let_go.set()
+            outcome = await asyncio.wait_for(job, 10)
+        self.assertEqual(outcome['status'], 'unknown', outcome)
+        self.assertIsNone(outcome['result'])
         self.assertEqual(self.starts, 1)
         self.assertTrue(self.closed)
-        call = CallLedger(self.assets.store).get(result['attempts'][0]['call_id'])
-        self.assertEqual(call['status'], 'interrupted')
+        invocation = CallLedger(self.assets.store).get(outcome['attempts'][0]['call_id'])
+        self.assertEqual(invocation['status'], 'interrupted')
         self.assertFalse(self.workspace_path.exists())
-        with closing(self.assets.store._conn()) as connection:
+        with closing(self.assets.store._conn()) as conn:
             self.assertEqual(
-                connection.execute(
+                conn.execute(
                     'SELECT count(*) FROM improvement_trial_results WHERE trial_id=?',
                     (self.admitted.trial_id,),
                 ).fetchone()[0],
                 0,
             )
 
-    async def test_existing_dispatcher_owns_the_exact_preparation_admission_without_second_call(
+    async def test_present_dispatcher_owns_the_exact_preparation_admission_without_second_call(
         self,
     ):
-        runner = TrialRunner(
+        exec_runner = TrialRunner(
             self.trials,
             context_loader=self.host.context_loader,
             live_guard=self.host.live_guard,
             adapter_factory=self.factory,
         )
-        tasks = TrialTasks(self.trials, runner)
+        jobs = TrialTasks(self.trials, exec_runner)
         try:
-            await tasks.start(
+            await jobs.start(
                 self.owner, self.admitted.request, event_key=self.admitted.reserve_event_key
             )
-            owned = tasks._tasks.get((self.owner.brain_id, self.admitted.trial_id))
-            if owned is not None:
-                await asyncio.wait_for(asyncio.shield(owned[1]), 10)
-            result = await runner._response(self.owner, self.admitted.trial_id)
-            self.assertEqual(result['status'], 'completed', result)
-            self.assertEqual(result['result']['version'], 3)
+            claimed = jobs._tasks.get((self.owner.brain_id, self.admitted.trial_id))
+            if claimed is not None:
+                await asyncio.wait_for(asyncio.shield(claimed[1]), 10)
+            outcome = await exec_runner._response(self.owner, self.admitted.trial_id)
+            self.assertEqual(outcome['status'], 'completed', outcome)
+            self.assertEqual(outcome['result']['version'], 3)
             self.assertEqual(self.starts, 1)
             self.assertTrue(self.closed)
-            with closing(self.assets.store._conn()) as connection:
+            with closing(self.assets.store._conn()) as conn:
+                self.assertEqual(conn.execute('SELECT count(*) FROM agent_calls').fetchone()[0], 1)
                 self.assertEqual(
-                    connection.execute('SELECT count(*) FROM agent_calls').fetchone()[0], 1
-                )
-                self.assertEqual(
-                    connection.execute('SELECT count(*) FROM improvement_trials').fetchone()[0], 1
+                    conn.execute('SELECT count(*) FROM improvement_trials').fetchone()[0], 1
                 )
         finally:
-            await tasks.close()
+            await jobs.close()
 
 
 if __name__ == '__main__':

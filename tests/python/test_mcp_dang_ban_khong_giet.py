@@ -1,25 +1,32 @@
-"""Vòng dò tool KHÔNG được giết phiên MCP đang chạy dở một tool call.
+"""Tool discovery must NOT kill an MCP session that is in the middle of a tool call.
 
-    python tests/run.py mcp_dang_ban_khong_giet      (KHÔNG mạng, không spawn tiến trình)
+    python tests/run.py mcp_dang_ban_khong_giet      (no network, no processes started)
 
-Lỗi đã gặp với Pancake POS: chỉ lên được 1 đơn, lên đơn thứ 2 là lại rớt kết nối.
+Seen with Pancake POS: the first order went through, and the second one always
+dropped the connection.
 
-Chuỗi nhân quả:
+How it happened:
 
-  1. Mỗi connection chỉ có MỘT phiên trong pool, và phiên stdio có một khoá: `tools/call`
-     giữ khoá suốt lúc chạy (tạo đơn POS có thể lâu).
-  2. Vòng dò tool của lượt chat gọi `tools/list` trên CHÍNH phiên đó. Nó xếp hàng chờ khoá,
-     chờ quá `tran_dial()` (20 giây) thì bị cắt.
-  3. Nhánh xử lý quá hạn `invalidate` phiên - mà đóng phiên stdio là SIGKILL cả cây tiến
-     trình (`McpStdioSession.close`). Tức là GIẾT LUÔN cái đơn đang lên dở.
-  4. Vòng sau nguồn vắng mặt trong hộp công cụ, nên Naota nói "POS rớt kết nối".
+  1. Each connection has ONE session in the pool, and a stdio session has a
+     lock. `tools/call` holds that lock for the whole call (creating a POS
+     order can take a while).
+  2. The chat turn's tool discovery called `tools/list` on that SAME session.
+     It queued for the lock, waited past `tran_dial()` (20 seconds) and was cut.
+  3. The timeout branch called `invalidate` on the session, and closing a stdio
+     session SIGKILLs its whole process tree (`McpStdioSession.close`). So the
+     order being created was killed along with it.
+  4. On the next turn the source was missing from the toolbox, and Naota said
+     "the POS connection dropped".
 
-Lý do gốc của dòng `invalidate` đó vẫn đúng và phải giữ: huỷ từ ngoài GIỮA một request NDJSON
-để lại nửa câu trả lời trong ống, lần đọc sau lệch pha vĩnh viễn. Nhưng nó chỉ đúng khi request
-ĐÃ ĐƯỢC GỬI. Chờ khoá thì chưa gửi byte nào, ống sạch nguyên.
+The original reason for that `invalidate` still holds and must stay: cancelling
+from outside HALFWAY through an NDJSON request leaves half a reply in the pipe,
+and every later read is out of step for good. But that only applies once the
+request HAS BEEN SENT. While waiting for the lock not one byte has gone out, so
+the pipe is still clean.
 
-File này khoá đúng ranh giới đó, cộng hai hệ quả đi kèm: nguồn đang bận không được biến mất
-khỏi hộp công cụ, và vòng quét phiên rảnh cũng không được đóng phiên đang chạy.
+This file pins exactly that boundary, plus two consequences: a busy source must
+not drop out of the toolbox, and the idle sweep must not close a session that
+is still working.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,28 +36,32 @@ import time
 
 import mcp_client  # noqa: E402
 
-_fails = []
+failed_labels = []
+
+ORDER_SECONDS = 0.6  # "create a POS order" takes a while
+DISCOVERY_TIMEOUT = '0.15'  # far shorter than ORDER_SECONDS
+POS_TOOL = 'pos_tao_don'
+
+# key -> fake session, kept so the test can inspect it after the pool lets go.
+sessions_by_key = {}
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+def verify(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-def conn(i, **kw):
-    c = {
-        'id': f'c{i}',
+def connection_row(number, **overrides):
+    row = {
+        'id': f'c{number}',
         'connector_id': 'x',
-        'label': f'nguồn {i}',
-        'slug': f's{i}',
-        'namespace': f'ns{i}',
+        'label': f'nguồn {number}',
+        'slug': f's{number}',
+        'namespace': f'ns{number}',
         'transport': 'http',
-        'url': f'http://127.0.0.1:9/{i}',
+        'url': f'http://127.0.0.1:9/{number}',
         'command': '',
         'args': [],
         'headers': {},
@@ -64,24 +75,28 @@ def conn(i, **kw):
         'auth': None,
         'connector': {},
     }
-    c.update(kw)
-    return c
+    row.update(overrides)
+    return row
 
 
-class PhienGia:
-    """Bản rút gọn của một phiên thật: MỘT khoá dùng chung cho list_tools và call_tool, và
-    `close()` là giết (ghi lại để test soi được)."""
+def tool_names(tools):
+    return [tool['name'] for tool in tools]
+
+
+class LockedSession:
+    """A trimmed-down real session: ONE lock shared by list_tools and call_tool,
+    and `close()` means killed (recorded so the test can check it)."""
 
     def __init__(self):
         self.lock = asyncio.Lock()
-        self.da_giet = False
-        self.so_lan_goi = 0
+        self.killed = False
+        self.calls_made = 0
 
     async def list_tools(self):
         async with self.lock:
             return [
                 {
-                    'name': 'pos_tao_don',
+                    'name': POS_TOOL,
                     'description': 'lên đơn',
                     'inputSchema': {'type': 'object', 'properties': {}},
                 }
@@ -89,120 +104,137 @@ class PhienGia:
 
     async def call_tool(self, name, arguments):
         async with self.lock:
-            self.so_lan_goi += 1
-            await asyncio.sleep(_LAU)
+            self.calls_made += 1
+            await asyncio.sleep(ORDER_SECONDS)
             return 'đã lên đơn'
 
     async def close(self):
-        self.da_giet = True
+        self.killed = True
 
 
-_LAU = 0.6  # "tạo đơn POS" chạy lâu
-_phien = {}  # key -> PhienGia (giữ tham chiếu để soi sau khi pool vứt đi)
+class HangingSession(LockedSession):
+    """Hangs INSIDE the request rather than waiting for the lock."""
 
-
-def _make_gia(spec):
-    p = PhienGia()
-    _phien[spec.get('key')] = p
-    return p
-
-
-mcp_client.SessionPool._make = staticmethod(_make_gia)
-pool = mcp_client.SessionPool()
-mcp_client.pool = pool  # discover_resolved/warm_pool dùng biến module
-spec1 = mcp_client._conn_spec(conn(1))
-os.environ['NAOTA_MCP_DISCOVER_TIMEOUT'] = '0.15'  # ngắn hơn hẳn _LAU
-
-
-async def _kich_ban():
-    # --- Vòng dò LÀNH: nguồn lên đủ tool, và pool nhớ lại danh sách đó ---
-    tools, _ = await mcp_client.discover_resolved([conn(1)])
-    check(
-        'vòng dò bình thường: nguồn lên đủ tool',
-        [t['name'] for t in tools] == ['pos_tao_don'],
-        [t['name'] for t in tools],
-    )
-    check('pool NHỚ danh sách tool vừa dò được', bool(pool.tool_da_biet(spec1)))
-    check('lúc rảnh thì không bị coi là đang bận', pool.dang_goi_tool(spec1) is False)
-
-    # --- Đang lên đơn: cờ bận phải bật ---
-    don = asyncio.create_task(pool.call_tool(spec1, 'pos_tao_don', {'kh': 'Ngọc Bích'}))
-    await asyncio.sleep(0.05)
-    check('đang chạy tool → pool biết phiên đang bận', pool.dang_goi_tool(spec1) is True)
-
-    # --- Vòng dò rơi vào GIỮA lúc đang lên đơn ---
-    bo_qua = set()
-    tools2, _ = await mcp_client.discover_resolved([conn(1)], bo_qua=bo_qua)
-    p = _phien[spec1.get('key')]
-    check('KHÔNG giết phiên đang lên đơn (đây là cả cái bug)', p.da_giet is False)
-    check(
-        'nguồn VẪN có trong hộp công cụ (dùng lại danh sách lần trước)',
-        [t['name'] for t in tools2] == ['pos_tao_don'],
-        [t['name'] for t in tools2],
-    )
-    check('và không bị đánh dấu là nguồn bị bỏ', bo_qua == set(), bo_qua)
-
-    # --- Vòng quét phiên rảnh cũng không được đụng vào ---
-    ent = pool._sessions.get(spec1.get('key'))
-    if ent is None:
-        # Phiên đã bị vứt ở bước trên (tức là bản đang chạy CHƯA có bản vá) - báo đỏ cho rõ
-        # thay vì nổ TypeError giữa chừng rồi giấu mất mấy dòng FAIL bên trên.
-        check('phiên đang chạy tool vẫn còn trong pool để mà quét', False, 'pool đã vứt phiên')
-    else:
-        ent['last'] = time.time() - (mcp_client._IDLE_TTL + 60)  # giả vờ đã rảnh rất lâu
-        pool._sweep()
-        check(
-            'vòng quét phiên rảnh KHÔNG đóng phiên đang chạy tool',
-            p.da_giet is False and spec1.get('key') in pool._sessions,
-        )
-
-    # --- Cái đơn phải về đích nguyên vẹn ---
-    ket_qua = await don
-    check('đơn chạy xong bình thường, không bị cắt ngang', ket_qua == 'đã lên đơn', ket_qua)
-    check('gọi tool ĐÚNG MỘT lần (không retry thành đơn trùng)', p.so_lan_goi == 1, p.so_lan_goi)
-    check('chạy xong thì hạ cờ bận', pool.dang_goi_tool(spec1) is False)
-
-
-asyncio.run(_kich_ban())
-
-
-# ============================================================
-# Vế ngược: server TREO THẬT thì vẫn phải vứt phiên như cũ
-# ============================================================
-# Đây là lý do gốc của dòng `invalidate`. Mất vế này thì một nguồn treo sẽ được tái dùng mãi
-# với cái ống stdio lệch pha - hỏng nặng hơn hẳn thứ đang sửa.
-class PhienTreo(PhienGia):
     async def list_tools(self):
-        await asyncio.sleep(10)  # treo giữa request, KHÔNG phải chờ khoá
+        await asyncio.sleep(10)
         return []
 
 
-def _make_treo(spec):
-    p = PhienTreo()
-    _phien[spec.get('key')] = p
-    return p
+def install_pool(session_class):
+    """Point mcp_client at a fresh pool that builds `session_class` sessions."""
+
+    def make_session(spec):
+        session = session_class()
+        sessions_by_key[spec.get('key')] = session
+        return session
+
+    mcp_client.SessionPool._make = staticmethod(make_session)
+    pool = mcp_client.SessionPool()
+    # discover_resolved and warm_pool read the module-level pool.
+    mcp_client.pool = pool
+    return pool
 
 
-mcp_client.SessionPool._make = staticmethod(_make_treo)
-pool2 = mcp_client.SessionPool()
-mcp_client.pool = pool2
-spec2 = mcp_client._conn_spec(conn(2))
+os.environ['NAOTA_MCP_DISCOVER_TIMEOUT'] = DISCOVERY_TIMEOUT
 
 
-async def _kich_ban_treo():
-    bo_qua = set()
-    tools, _ = await mcp_client.discover_resolved([conn(2)], bo_qua=bo_qua)
-    p = _phien[spec2.get('key')]
-    check('server treo (không bận tool) → VẪN vứt phiên như cũ', p.da_giet is True)
-    check('và nguồn bị bỏ khỏi vòng này như cũ', tools == [] and bo_qua == {'c2'}, bo_qua)
+# Part 1: discovery lands while an order is being created ----------------------
+busy_pool = install_pool(LockedSession)
+busy_spec = mcp_client._conn_spec(connection_row(1))
 
 
-asyncio.run(_kich_ban_treo())
+async def discovery_during_a_call():
+    # A normal discovery first: the source shows its tool and the pool remembers the list.
+    tools, _ = await mcp_client.discover_resolved([connection_row(1)])
+    verify(
+        'normal discovery: the source lists its tools',
+        tool_names(tools) == [POS_TOOL],
+        tool_names(tools),
+    )
+    verify(
+        'the pool REMEMBERS the tool list it just found', bool(busy_pool.tool_da_biet(busy_spec))
+    )
+    verify('while idle it is not considered busy', busy_pool.dang_goi_tool(busy_spec) is False)
+
+    # Start creating an order: the busy flag must come up.
+    order = asyncio.create_task(busy_pool.call_tool(busy_spec, POS_TOOL, {'kh': 'Ngọc Bích'}))
+    await asyncio.sleep(0.05)
+    verify(
+        'a tool is running -> the pool knows the session is busy',
+        busy_pool.dang_goi_tool(busy_spec) is True,
+    )
+
+    # Discovery arrives halfway through the order.
+    skipped_ids = set()
+    tools_meanwhile, _ = await mcp_client.discover_resolved([connection_row(1)], bo_qua=skipped_ids)
+    session = sessions_by_key[busy_spec.get('key')]
+    verify('the session creating the order is NOT killed (the whole bug)', session.killed is False)
+    verify(
+        'the source STAYS in the toolbox (the previous list is reused)',
+        tool_names(tools_meanwhile) == [POS_TOOL],
+        tool_names(tools_meanwhile),
+    )
+    verify('and it is not marked as a skipped source', skipped_ids == set(), skipped_ids)
+
+    # The idle sweep must keep its hands off as well.
+    entry = busy_pool._sessions.get(busy_spec.get('key'))
+    if entry is None:
+        # The session was already dropped above, meaning the code under test
+        # lacks the fix. Report it plainly instead of crashing with a TypeError
+        # that would bury the FAIL lines printed so far.
+        verify(
+            'a session running a tool is still in the pool to be swept', False, 'pool dropped it'
+        )
+    else:
+        entry['last'] = time.time() - (mcp_client._IDLE_TTL + 60)  # pretend idle for ages
+        busy_pool._sweep()
+        verify(
+            'the idle sweep does NOT close a session that is running a tool',
+            session.killed is False and busy_spec.get('key') in busy_pool._sessions,
+        )
+
+    # The order must finish untouched.
+    order_result = await order
+    verify(
+        'the order completes normally, never cut off', order_result == 'đã lên đơn', order_result
+    )
+    verify(
+        'the tool ran EXACTLY once (no retry creating a duplicate order)',
+        session.calls_made == 1,
+        session.calls_made,
+    )
+    verify('the busy flag drops when done', busy_pool.dang_goi_tool(busy_spec) is False)
+
+
+asyncio.run(discovery_during_a_call())
+
+
+# Part 2: a server that REALLY hangs is still dropped as before ----------------
+# This is the original reason for the `invalidate`. Without it a hung source
+# would be reused forever with an out-of-step stdio pipe, which is far worse
+# than the bug being fixed here.
+install_pool(HangingSession)
+hanging_spec = mcp_client._conn_spec(connection_row(2))
+
+
+async def discovery_against_a_hung_server():
+    skipped_ids = set()
+    tools, _ = await mcp_client.discover_resolved([connection_row(2)], bo_qua=skipped_ids)
+    session = sessions_by_key[hanging_spec.get('key')]
+    verify('a hung server (not busy with a tool) -> session STILL dropped', session.killed is True)
+    verify(
+        'and the source is skipped this round as before',
+        tools == [] and skipped_ids == {'c2'},
+        skipped_ids,
+    )
+
+
+asyncio.run(discovery_against_a_hung_server())
 
 os.environ.pop('NAOTA_MCP_DISCOVER_TIMEOUT', None)
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + '; '.join(_fails[:4]))
+if failed_labels:
+    print(f'ĐỎ {len(failed_labels)} mục: ' + '; '.join(failed_labels[:4]))
     raise SystemExit(1)
 print('Tất cả xanh.')

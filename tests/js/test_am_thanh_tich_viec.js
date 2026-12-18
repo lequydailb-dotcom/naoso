@@ -62,7 +62,7 @@ check(
 );
 check(
   'on a phone it moves to the drawer foot beside light/dark',
-  /moveEl\(document\.getElementById\("soundToggle"\), true, true\);[^\n]*\n\s*moveEl\(document\.getElementById\("themeToggle"\)/.test(
+  /borrow\(document\.getElementById\('soundToggle'\), true, true\);[^\n]*\n\s*borrow\(document\.getElementById\('themeToggle'\)/.test(
     mob,
   ) && /\.rail-foot #soundToggle \+ #themeToggle/.test(ccss),
 );

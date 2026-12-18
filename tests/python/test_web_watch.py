@@ -1,11 +1,13 @@
-"""Theo dõi trang web không tốn token (server/web_watch.py).
+"""Watching a web page without spending tokens (server/web_watch.py).
 
-Ý tưởng từ OpenMuse (page-diff.ts): mỗi lượt canh chỉ tải trang và so chữ, không gọi model. Các test
-dưới đây giữ những chi tiết làm nó dùng được thật: thời gian tương đối không báo, đổi giá có báo, đọc
-giá kiểu Việt Nam, giãn lần thử khi lỗi, tự dừng sau 5 lỗi, chống báo trùng, chặn mạng nội bộ.
+The idea comes from OpenMuse (page-diff.ts): each watch pass just downloads the page and compares
+text, with no model call. These tests hold the details that make it usable in practice: relative
+times are not reported, price changes are, Vietnamese price formats are read, retries back off on
+errors, a watch pauses itself after 5 failures, duplicate alerts are suppressed, and private
+network addresses are blocked.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
 import importlib.util
 import json
@@ -15,8 +17,14 @@ import pytest
 
 import web_watch as ww
 
+SHOP_URL = 'https://shop.example/ao'
 
-# ---------------------------------------------------------------- giá
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------- prices
 
 
 @pytest.mark.parametrize(
@@ -42,40 +50,40 @@ def test_nguong_va_gia_thap_nhat():
     assert ww.parse_threshold('$20') == (20.0, 'usd')
     assert ww.parse_threshold('1.000.000') == (1000000.0, None)
     assert ww.parse_threshold('rẻ thôi') is None
-    trang = 'Áo 1.250.000đ, quần 990.000đ, mũ $5'
-    assert ww.cheapest_below(trang, ww.parse_threshold('1 triệu')) == (990000.0, 'vnd')
-    assert ww.cheapest_below(trang, ww.parse_threshold('$10')) == (
-        5.0,
-        'usd',
-    )  # khác tiền thì không so lẫn
-    assert ww.cheapest_below(trang, ww.parse_threshold('900k')) is None
+    page_text = 'Áo 1.250.000đ, quần 990.000đ, mũ $5'
+
+    def cheapest_under(threshold):
+        return ww.cheapest_below(page_text, ww.parse_threshold(threshold))
+
+    assert cheapest_under('1 triệu') == (990000.0, 'vnd')
+    # Different currencies are never compared with each other.
+    assert cheapest_under('$10') == (5.0, 'usd')
+    assert cheapest_under('900k') is None
     assert ww.fmt_price(990000.0, 'vnd') == '990.000đ'
 
 
-# ---------------------------------------------------------------- so trang
+# ---------------------------------------------------------------- page comparison
 
 
 def test_thoi_gian_tuong_doi_khong_tinh_la_doi():
-    assert (
-        ww.without_relative_times('Đăng 3 phút trước, hôm qua, posted 2 hours ago, vừa xong')
-        == 'Đăng <t>, <t>, posted <t>, <t>'
-    )
-    d = ww.diff_page(['Bình luận 3 phút trước', 'Áo đỏ'], ['Bình luận 10 phút trước', 'Áo đỏ'])
-    assert ww.count_diff(d) == 0
+    masked = ww.without_relative_times('Đăng 3 phút trước, hôm qua, posted 2 hours ago, vừa xong')
+    assert masked == 'Đăng <t>, <t>, posted <t>, <t>'
+    diff = ww.diff_page(['Bình luận 3 phút trước', 'Áo đỏ'], ['Bình luận 10 phút trước', 'Áo đỏ'])
+    assert ww.count_diff(diff) == 0
 
 
 def test_doi_so_la_cap_nhat_con_lai_la_moi_va_da_xoa():
-    d = ww.diff_page(
-        ['Giá áo: 1.250.000đ', 'Sản phẩm A', 'Sản phẩm B'],
-        ['Giá áo: 990.000đ', 'Sản phẩm A', 'Sản phẩm C'],
-    )
-    assert d == {
+    before = ['Giá áo: 1.250.000đ', 'Sản phẩm A', 'Sản phẩm B']
+    after = ['Giá áo: 990.000đ', 'Sản phẩm A', 'Sản phẩm C']
+    diff = ww.diff_page(before, after)
+    # A line whose only change is a number counts as updated, not as removed plus added.
+    assert diff == {
         'added': ['Sản phẩm C'],
         'updated': ['Giá áo: 990.000đ'],
         'removed': ['Sản phẩm B'],
     }
-    mo_ta = ww.describe_diff(d)
-    assert 'Sản phẩm C' in mo_ta and '990.000đ' in mo_ta and 'Sản phẩm B' in mo_ta
+    summary = ww.describe_diff(diff)
+    assert 'Sản phẩm C' in summary and '990.000đ' in summary and 'Sản phẩm B' in summary
 
 
 def test_html_thanh_chu_bo_script_style():
@@ -87,92 +95,95 @@ def test_html_thanh_chu_bo_script_style():
     assert ww.page_lines(text) == ['Giá 1.250.000đ', 'Còn hàng']
 
 
-def _w(**kw):
-    base = {
-        'id': 'w_1',
-        'title': 'Áo đối thủ',
-        'url': 'https://shop.example/ao',
-        'cond': 'change',
-        'value': '',
-        'interval_min': 60,
-        'last_hash': '',
-        'timeless_hash': '',
-        'lines_json': '[]',
-        'matched': 0,
-        'alert_seq': 0,
-        'checks': 0,
-        'failures': 0,
-        'fail_streak': 0,
-    }
-    base.update(kw)
-    return base
+WATCH_DEFAULTS = {
+    'id': 'w_1',
+    'title': 'Áo đối thủ',
+    'url': SHOP_URL,
+    'cond': 'change',
+    'value': '',
+    'interval_min': 60,
+    'last_hash': '',
+    'timeless_hash': '',
+    'lines_json': '[]',
+    'matched': 0,
+    'alert_seq': 0,
+    'checks': 0,
+    'failures': 0,
+    'fail_streak': 0,
+}
 
 
-def _ap(w, cols):
-    w = dict(w)
-    w.update(cols)
-    return w
+def _w(**overrides):
+    """A stored watch row with the given fields changed."""
+    return {**WATCH_DEFAULTS, **overrides}
+
+
+def _ap(watch, columns):
+    """The watch row after the store applies `columns` to it."""
+    return {**watch, **columns}
 
 
 def test_canh_trang_doi_lan_dau_lam_moc_sau_do_chi_bao_khi_that_doi():
-    w = _w()
-    cols, alert = ww.observe(w, 'Shop', 'Áo đỏ\nGiá 1.250.000đ\nĐăng 3 phút trước')
-    assert alert is None and cols['checks'] == 1  # lượt đầu: chỉ ghi mốc
-    w = _ap(w, cols)
-    cols, alert = ww.observe(w, 'Shop', 'Áo đỏ\nGiá 1.250.000đ\nĐăng 9 phút trước')
-    assert alert is None  # chỉ thời gian tương đối nhảy
-    w = _ap(w, cols)
-    cols, alert = ww.observe(w, 'Shop', 'Áo đỏ\nGiá 990.000đ\nĐăng 12 phút trước')
+    watch = _w()
+    columns, alert = ww.observe(watch, 'Shop', 'Áo đỏ\nGiá 1.250.000đ\nĐăng 3 phút trước')
+    assert alert is None and columns['checks'] == 1  # first pass only records a baseline
+    watch = _ap(watch, columns)
+    columns, alert = ww.observe(watch, 'Shop', 'Áo đỏ\nGiá 1.250.000đ\nĐăng 9 phút trước')
+    assert alert is None  # only the relative time moved
+    watch = _ap(watch, columns)
+    columns, alert = ww.observe(watch, 'Shop', 'Áo đỏ\nGiá 990.000đ\nĐăng 12 phút trước')
     assert alert and '990.000đ' in alert['body'] and alert['key'].startswith('watch:w_1:1:')
-    w = _ap(w, cols)
-    cols, alert2 = ww.observe(w, 'Shop', 'Áo đỏ\nGiá 890.000đ\nĐăng 15 phút trước')
-    assert alert2 and alert2['key'] != alert['key']  # mỗi lần đổi một khoá riêng
+    watch = _ap(watch, columns)
+    columns, next_alert = ww.observe(watch, 'Shop', 'Áo đỏ\nGiá 890.000đ\nĐăng 15 phút trước')
+    assert next_alert and next_alert['key'] != alert['key']  # every change gets its own key
 
 
 def test_canh_cum_chu_bao_mot_lan_khi_xuat_hien():
-    w = _w(cond='contains', value='Còn hàng')
-    cols, alert = ww.observe(w, '', 'Tạm hết hàng')
+    watch = _w(cond='contains', value='Còn hàng')
+    columns, alert = ww.observe(watch, '', 'Tạm hết hàng')
     assert alert is None
-    w = _ap(w, cols)
-    cols, alert = ww.observe(w, '', 'Áo đỏ: CÒN HÀNG, giao trong ngày')
+    watch = _ap(watch, columns)
+    columns, alert = ww.observe(watch, '', 'Áo đỏ: CÒN HÀNG, giao trong ngày')
     assert alert and 'Còn hàng' in alert['title']
-    w = _ap(w, cols)
-    cols, alert = ww.observe(w, '', 'Áo đỏ: còn hàng, giao trong ngày')
-    assert alert is None  # vẫn còn đó: không báo lại
-    w = _ap(w, ww.observe(w, '', 'Tạm hết hàng')[0])
-    assert ww.observe(w, '', 'Còn hàng rồi')[1]  # hết rồi có lại: báo lại
+    watch = _ap(watch, columns)
+    columns, alert = ww.observe(watch, '', 'Áo đỏ: còn hàng, giao trong ngày')
+    assert alert is None  # still there: no repeat alert
+    watch = _ap(watch, ww.observe(watch, '', 'Tạm hết hàng')[0])
+    assert ww.observe(watch, '', 'Còn hàng rồi')[1]  # gone and back again: alert again
 
 
 def test_canh_gia_duoi_nguong():
-    w = _w(cond='price_below', value='1 triệu')
-    cols, alert = ww.observe(w, '', 'Giá 1.250.000đ')
+    watch = _w(cond='price_below', value='1 triệu')
+    columns, alert = ww.observe(watch, '', 'Giá 1.250.000đ')
     assert alert is None
-    cols, alert = ww.observe(_ap(w, cols), '', 'Giá sốc 950.000đ')
+    columns, alert = ww.observe(_ap(watch, columns), '', 'Giá sốc 950.000đ')
     assert alert and '950.000đ' in alert['title'] and '1.000.000đ' in alert['title']
 
 
 def test_loi_gian_dan_roi_tu_dung_va_bao_mot_lan():
-    w = _w()
-    gap = []
+    watch = _w()
+    waits_min = []
     for _ in range(4):
-        cols, alert = ww.after_failure(w, 'Trang trả lỗi 503')
+        columns, alert = ww.after_failure(watch, 'Trang trả lỗi 503')
         assert alert is None
-        gap.append(round((cols['next_at'] - cols['last_at']) / 60))
-        w = _ap(w, cols)
-    assert gap == [2, 4, 8, 16]
-    cols, alert = ww.after_failure(w, 'Trang trả lỗi 503')
-    assert cols['status'] == 'paused' and alert and alert.get('failed') and '503' in alert['body']
-    key1 = alert['key']
-    # Mở lại, chạy được một lúc, rồi hỏng tiếp: lần dừng sau vẫn được báo (khoá mới).
-    w = _ap(w, dict(cols, status='active', failures=0))
-    w = _ap(w, ww.observe(w, '', 'ok')[0])
+        waits_min.append(round((columns['next_at'] - columns['last_at']) / 60))
+        watch = _ap(watch, columns)
+    assert waits_min == [2, 4, 8, 16]
+    columns, alert = ww.after_failure(watch, 'Trang trả lỗi 503')
+    assert (
+        columns['status'] == 'paused' and alert and alert.get('failed') and '503' in alert['body']
+    )
+    first_pause_key = alert['key']
+    # Resumed, working for a while, then failing again: the next pause is reported too (new key).
+    watch = _ap(watch, dict(columns, status='active', failures=0))
+    watch = _ap(watch, ww.observe(watch, '', 'ok')[0])
     for _ in range(5):
-        cols, alert = ww.after_failure(w, 'timeout')
-        w = _ap(w, cols)
-    assert alert and alert['key'] != key1
+        columns, alert = ww.after_failure(watch, 'timeout')
+        watch = _ap(watch, columns)
+    assert alert and alert['key'] != first_pause_key
 
 
-# ---------------------------------------------------------------- an toàn địa chỉ
+# ---------------------------------------------------------------- address safety
 
 
 @pytest.mark.parametrize(
@@ -192,163 +203,165 @@ def test_chan_mang_noi_bo_va_dia_chi_la(url):
         ww.check_url(url)
 
 
-# ---------------------------------------------------------------- tính năng
+# ---------------------------------------------------------------- the feature
 
 
 def _feature(tmp_path, monkeypatch):
+    """A WebWatchFeature on a temp store, with outgoing messages collected in a list."""
     monkeypatch.setattr(ww, 'check_url', lambda url: 'shop.example')
-    sent = []
+    outbox = []
 
-    async def send(chat, text, **kw):
-        sent.append({'chat': chat, 'text': text, **kw})
+    async def collect_send(chat, text, **kw):
+        outbox.append({'chat': chat, 'text': text, **kw})
         return True, ''
 
-    f = ww.WebWatchFeature(
-        ww.WebWatchDeps(
-            state_dir=lambda: tmp_path,
-            brain_root=lambda b: str(b),
-            send=send,
-            channels=lambda: (False, 'bot Telegram chưa bật'),
-        )
+    deps = ww.WebWatchDeps(
+        state_dir=lambda: tmp_path,
+        brain_root=lambda b: str(b),
+        send=collect_send,
+        channels=lambda: (False, 'bot Telegram chưa bật'),
     )
-    return f, sent
+    return ww.WebWatchFeature(deps), outbox
+
+
+def serve_pages(monkeypatch, pages, title=''):
+    """Make ww.fetch return the next page of `pages` for every call."""
+    page_iter = iter(pages)
+
+    async def fake_fetch(url):
+        return url, title, next(page_iter)
+
+    monkeypatch.setattr(ww, 'fetch', fake_fetch)
 
 
 def test_tao_kiem_tham_so_va_chong_trung(tmp_path, monkeypatch):
-    f, _ = _feature(tmp_path, monkeypatch)
-    assert f.create('/b', 'https://shop.example/ao', 'contains', '')[1]  # thiếu cụm chữ
-    assert f.create('/b', 'https://shop.example/ao', 'price_below', 'rẻ')[
-        1
-    ]  # ngưỡng không đọc được
-    assert f.create('/b', 'https://shop.example/ao', 'gi-do')[1]
-    w, err = f.create('/b', 'https://shop.example/ao', interval_min=1)
-    assert not err and w['interval_min'] == ww.MIN_INTERVAL and w['title'] == 'shop.example'
-    assert 'w_' in f.create('/b', 'https://shop.example/ao')[1]  # cùng trang, cùng điều kiện
-    assert not f.create('/khac', 'https://shop.example/ao')[1]  # brain khác: được
-    f.store.close()
+    feature, _ = _feature(tmp_path, monkeypatch)
+    # Each of these returns an error message in position 1.
+    assert feature.create('/b', SHOP_URL, 'contains', '')[1]  # no phrase given
+    assert feature.create('/b', SHOP_URL, 'price_below', 'rẻ')[1]  # unreadable threshold
+    assert feature.create('/b', SHOP_URL, 'gi-do')[1]
+    watch, error = feature.create('/b', SHOP_URL, interval_min=1)
+    assert (
+        not error and watch['interval_min'] == ww.MIN_INTERVAL and watch['title'] == 'shop.example'
+    )
+    assert 'w_' in feature.create('/b', SHOP_URL)[1]  # same page and condition: duplicate
+    assert not feature.create('/khac', SHOP_URL)[1]  # another brain may watch it too
+    feature.store.close()
 
 
 def test_canh_that_gui_bao_dung_nguoi_co_khoa_chong_trung(tmp_path, monkeypatch):
-    f, sent = _feature(tmp_path, monkeypatch)
-    pages = iter(['Giá 1.250.000đ', 'Giá 990.000đ'])
-
-    async def fetch(url):
-        return url, 'Shop', next(pages)
-
-    monkeypatch.setattr(ww, 'fetch', fetch)
-    w, _ = f.create('/b', 'https://shop.example/ao', owner_chat='web:s1', title='Áo')
-    assert asyncio.run(f.tick()) == 1 and not sent  # lượt đầu: mốc
-    f.store.update(w['id'], next_at=0)
-    asyncio.run(f.tick())
-    assert len(sent) == 1
-    s = sent[0]
+    feature, outbox = _feature(tmp_path, monkeypatch)
+    serve_pages(monkeypatch, ['Giá 1.250.000đ', 'Giá 990.000đ'], title='Shop')
+    watch, _ = feature.create('/b', SHOP_URL, owner_chat='web:s1', title='Áo')
+    assert run(feature.tick()) == 1 and not outbox  # first pass: baseline only
+    feature.store.update(watch['id'], next_at=0)
+    run(feature.tick())
+    assert len(outbox) == 1
+    message = outbox[0]
     assert (
-        s['chat'] == 'web:s1'
-        and s['brain'] == '/b'
-        and s['dedup'].startswith(f"watch:{w['id']}:1:")
+        message['chat'] == 'web:s1'
+        and message['brain'] == '/b'
+        and message['dedup'].startswith(f'watch:{watch["id"]}:1:')
     )
-    assert s['viec']['kind'] == 'watch' and '990.000đ' in s['text']
-    assert f.store.get(w['id'])['checks'] == 2
-    f.store.close()
+    assert message['viec']['kind'] == 'watch' and '990.000đ' in message['text']
+    assert feature.store.get(watch['id'])['checks'] == 2
+    feature.store.close()
 
 
 def test_tom_tat_ai_chi_khi_bat(tmp_path, monkeypatch):
-    f, sent = _feature(tmp_path, monkeypatch)
-    hoi = []
+    feature, outbox = _feature(tmp_path, monkeypatch)
+    prompts = []
 
-    async def summarize(prompt):
-        hoi.append(prompt)
+    async def fake_summarize(prompt):
+        prompts.append(prompt)
         return 'Đối thủ giảm giá 21%.'
 
-    f.deps.summarize = summarize
-    pages = {
+    feature.deps.summarize = fake_summarize
+    pages_by_suffix = {
         'a': iter(['Giá 1.250.000đ', 'Giá 990.000đ']),
         'b': iter(['Giá 1.250.000đ', 'Giá 990.000đ']),
     }
 
-    async def fetch(url):
-        return url, '', next(pages[url[-1]])
+    async def fake_fetch(url):
+        return url, '', next(pages_by_suffix[url[-1]])
 
-    monkeypatch.setattr(ww, 'fetch', fetch)
-    a, _ = f.create('/b', 'https://shop.example/a', summarize=False)
-    b, _ = f.create('/b', 'https://shop.example/b', summarize=True)
+    monkeypatch.setattr(ww, 'fetch', fake_fetch)
+    plain, _ = feature.create('/b', 'https://shop.example/a', summarize=False)
+    summarized, _ = feature.create('/b', 'https://shop.example/b', summarize=True)
     for _ in range(2):
-        asyncio.run(f.check(a['id']))
-        asyncio.run(f.check(b['id']))
-    assert len(hoi) == 1 and 'DỮ LIỆU' in hoi[0]  # đúng một lần, chỉ mục đã bật
-    assert any('Đối thủ giảm giá 21%' in x['text'] for x in sent)
-    f.store.close()
+        run(feature.check(plain['id']))
+        run(feature.check(summarized['id']))
+    # Exactly one model call, and only for the watch that asked for summaries.
+    assert len(prompts) == 1 and 'DỮ LIỆU' in prompts[0]
+    assert any('Đối thủ giảm giá 21%' in m['text'] for m in outbox)
+    feature.store.close()
 
 
 def test_loi_5_lan_thi_dung_va_bao_mot_lan(tmp_path, monkeypatch):
-    f, sent = _feature(tmp_path, monkeypatch)
+    feature, outbox = _feature(tmp_path, monkeypatch)
 
-    async def fetch(url):
+    async def failing_fetch(url):
         raise ww.FetchError('Trang trả lỗi 503')
 
-    monkeypatch.setattr(ww, 'fetch', fetch)
-    w, _ = f.create('/b', 'https://shop.example/ao')
+    monkeypatch.setattr(ww, 'fetch', failing_fetch)
+    watch_id = feature.create('/b', SHOP_URL)[0]['id']
     for _ in range(7):
-        asyncio.run(f.check(w['id']))
-    w = f.store.get(w['id'])
-    assert w['status'] == 'paused' and '503' in w['last_error']
-    assert len(sent) == 1 and sent[0]['viec']['status'] == 'blocked'
-    assert asyncio.run(f.tick()) == 0  # tạm dừng: không canh nữa
-    f.control(w['id'], 'resume')
-    assert f.store.get(w['id'])['status'] == 'active' and f.store.get(w['id'])['failures'] == 0
-    assert f.control(w['id'], 'delete')[0]['deleted'] and f.store.get(w['id']) is None
-    f.store.close()
+        run(feature.check(watch_id))
+    stored = feature.store.get(watch_id)
+    assert stored['status'] == 'paused' and '503' in stored['last_error']
+    assert len(outbox) == 1 and outbox[0]['viec']['status'] == 'blocked'
+    assert run(feature.tick()) == 0  # paused: no more watching
+    feature.control(watch_id, 'resume')
+    resumed = feature.store.get(watch_id)
+    assert resumed['status'] == 'active' and resumed['failures'] == 0
+    assert feature.control(watch_id, 'delete')[0]['deleted'] and feature.store.get(watch_id) is None
+    feature.store.close()
 
 
-# ---------------------------------------------------------------- tool naota_watch
+# ---------------------------------------------------------------- the naota_watch tool
 
 
 def _plugin():
-    spec = importlib.util.spec_from_file_location(
-        'naota_watch_plugin_t', ROOT / 'system' / 'plugins' / 'naota-watch' / 'plugin.py'
-    )
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
+    plugin_path = ROOT / 'system' / 'plugins' / 'naota-watch' / 'plugin.py'
+    spec = importlib.util.spec_from_file_location('naota_watch_plugin_t', plugin_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_tool_naota_watch(tmp_path, monkeypatch):
-    f, _ = _feature(tmp_path, monkeypatch)
-    monkeypatch.setattr(ww, '_CURRENT', f)
-    m = _plugin()
+    feature, _ = _feature(tmp_path, monkeypatch)
+    monkeypatch.setattr(ww, '_CURRENT', feature)
+    plugin = _plugin()
 
-    class Ctx:
+    class OwnBrain:
         vault_root = str(tmp_path / 'brain')
 
-    out = asyncio.run(
-        m._chay(
-            {
-                'op': 'create',
-                'url': 'https://shop.example/ao',
-                'condition': 'price_below',
-                'value': '1 triệu',
-                'chat_id': 'web:s1',
-            },
-            Ctx(),
-        )
-    )
-    assert out.startswith('Đã tạo mục theo dõi') and 'không tốn token' in out
-    assert 'chưa có kênh ngoài' in out  # nói thẳng: không tới điện thoại
-    wid = out.split('Đã tạo mục theo dõi: ')[1].split(' ')[0]
-    assert wid in asyncio.run(m._chay({'op': 'list'}, Ctx()))
-    assert 'Đã tạm dừng' in asyncio.run(m._chay({'op': 'pause', 'id': wid}, Ctx()))
-
-    class Khac:
+    class OtherBrain:
         vault_root = str(tmp_path / 'brain-khac')
 
-    assert asyncio.run(m._chay({'op': 'delete', 'id': wid}, Khac())).startswith(
-        'ERROR'
-    )  # brain khác: không đụng
-    assert 'Đã xoá' in asyncio.run(m._chay({'op': 'delete', 'id': wid}, Ctx()))
-    assert asyncio.run(
-        m._chay({'op': 'create', 'url': 'https://shop.example/ao', 'condition': 'contains'}, Ctx())
-    ).startswith('ERROR')
-    f.store.close()
+    def call(args, context=OwnBrain):
+        return run(plugin._chay(args, context()))
+
+    created = call(
+        {
+            'op': 'create',
+            'url': SHOP_URL,
+            'condition': 'price_below',
+            'value': '1 triệu',
+            'chat_id': 'web:s1',
+        }
+    )
+    assert created.startswith('Đã tạo mục theo dõi') and 'không tốn token' in created
+    assert 'chưa có kênh ngoài' in created  # says plainly it will not reach the phone
+    watch_id = created.split('Đã tạo mục theo dõi: ')[1].split(' ')[0]
+    assert watch_id in call({'op': 'list'})
+    assert 'Đã tạm dừng' in call({'op': 'pause', 'id': watch_id})
+    # Another brain cannot touch it.
+    assert call({'op': 'delete', 'id': watch_id}, OtherBrain).startswith('ERROR')
+    assert 'Đã xoá' in call({'op': 'delete', 'id': watch_id})
+    assert call({'op': 'create', 'url': SHOP_URL, 'condition': 'contains'}).startswith('ERROR')
+    feature.store.close()
 
 
 def test_khach_cua_bot_khong_thay_tool():

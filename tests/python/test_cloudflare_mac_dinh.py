@@ -1,18 +1,21 @@
-"""Cloudflare là kết nối dựng sẵn của Naota, đi đôi với GitHub.
+"""Cloudflare ships with Naota as a built-in connector, alongside GitHub.
 
     python tests/run.py cloudflare_mac_dinh
 
-Trước đây Cloudflare chỉ có trong Naota Store (gói `naota.cloudflare`, rồi `naota.cloudflare-oauth`
-cho đường đăng nhập web). Giờ cả hai cách nằm trong `system/mcp-catalog.json`, gom một thẻ nhóm.
+It used to exist only in the Naota Store (pack `naota.cloudflare`, later also
+`naota.cloudflare-oauth` for the web sign-in). Both ways now live in
+`system/mcp-catalog.json`, shown under one group card.
 
-Test canh ba điều:
-1. Lõi có đủ hai cách (dán token và đăng nhập OAuth), cùng nhóm, công cụ `execute` vẫn ở nhóm
-   nguy hiểm, mặc định Chỉ đọc.
-2. Máy đã cài gói Cloudflare từ kho trước bản này không bị báo lỗi đỏ "id đã có trong kho": gói
-   được lõi khai `thay_goi` thì id đó im lặng nhường cho lõi, kết nối cũ chạy tiếp theo bản lõi.
-3. Lối nhường đó KHÔNG mở cho gói khác: một gói lạ khai id `cloudflare` vẫn bị từ chối như cũ.
+Three things are guarded:
+1. The core offers both ways (paste a token, OAuth sign-in) in one group, with the
+   `execute` tool still marked dangerous and Read-only as the default.
+2. A machine that installed the store pack before this release gets no red "id đã có
+   trong kho" error: a pack the core lists in `thay_goi` quietly yields that id to the
+   core, and the existing connection carries on with the core version.
+3. That way out is NOT open to other packs: a foreign pack declaring id `cloudflare` is
+   still rejected as before.
 
-Không cần pytest, không chạm mạng, không đụng `STATE_DIR/packs` thật.
+No pytest, no network, and the real `STATE_DIR/packs` is never touched.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -26,14 +29,13 @@ import packs
 
 _fails = []
 
+OFFICIAL_URL = 'https://mcp.cloudflare.com/mcp'
+REPLACED_PACKS = (
+    ('naota.cloudflare', 'cloudflare'),
+    ('naota.cloudflare-oauth', 'cloudflare-oauth'),
+)
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
-
-
-MANIFEST = """format: naota-pack
+PACK_MANIFEST = """format: naota-pack
 spec: 1
 id: {pid}
 version: 1.0.1
@@ -43,97 +45,115 @@ provides:
   connectors: [connectors/c.json]
 """
 
-CONNECTOR = """{{"id": "{cid}", "name": "Cloudflare", "transport": "http", "url": "https://vi-du.dev/mcp",
+PACK_CONNECTOR = """{{"id": "{cid}", "name": "Cloudflare", "transport": "http", "url": "https://vi-du.dev/mcp",
  "auth": {{"type": "apikey", "fields": [{{"key": "api_token", "label": "API token"}}]}}}}
 """
 
 
-def lam_goi(goc, pid, cid):
-    d = goc / pid
-    (d / 'connectors').mkdir(parents=True, exist_ok=True)
-    (d / 'naota-pack.yaml').write_text(MANIFEST.format(pid=pid), encoding='utf-8')
-    (d / 'connectors' / 'c.json').write_text(CONNECTOR.format(cid=cid), encoding='utf-8')
+def check(name, cond) -> None:
+    print(('ok   ' if cond else 'FAIL ') + name)
+    if not cond:
+        _fails.append(name)
 
 
-def lam_moi():
+def write_pack(packs_root, pack_id, connector_id) -> None:
+    connectors_dir = packs_root / pack_id / 'connectors'
+    connectors_dir.mkdir(parents=True, exist_ok=True)
+    manifest = PACK_MANIFEST.format(pid=pack_id)
+    (packs_root / pack_id / 'naota-pack.yaml').write_text(manifest, encoding='utf-8')
+    connector = PACK_CONNECTOR.format(cid=connector_id)
+    (connectors_dir / 'c.json').write_text(connector, encoding='utf-8')
+
+
+def forget_caches() -> None:
     packs.invalidate()
     mcp_catalog._cache.update(sig=None, by_id={})
 
 
-# ─────────────── 1. Lõi có sẵn cả hai cách ───────────────
-goc = mcp_catalog.tat_ca()
-tk, oa = goc.get('cloudflare') or {}, goc.get('cloudflare-oauth') or {}
-check('lõi có connector cloudflare (dán API token)', (tk.get('auth') or {}).get('type') == 'apikey')
+def auth_of(row):
+    return row.get('auth') or {}
+
+
+# --- 1. What the core catalog provides ------------------------------------------------------
+core = mcp_catalog.tat_ca()
+token_row = core.get('cloudflare') or {}
+oauth_row = core.get('cloudflare-oauth') or {}
+check('lõi có connector cloudflare (dán API token)', auth_of(token_row).get('type') == 'apikey')
 check(
     'lõi có connector cloudflare-oauth (đăng nhập web)',
-    (oa.get('auth') or {}).get('type') == 'oauth',
+    auth_of(oauth_row).get('type') == 'oauth',
 )
 check(
     'đường OAuth tự đăng ký (không khai authorize_url, không bắt dán client id)',
-    not (oa.get('auth') or {}).get('authorize_url') and not (oa.get('auth') or {}).get('fields'),
+    not auth_of(oauth_row).get('authorize_url') and not auth_of(oauth_row).get('fields'),
 )
 check(
     'hai cách cùng một máy chủ MCP chính chủ',
-    tk.get('url') == oa.get('url') == 'https://mcp.cloudflare.com/mcp',
+    token_row.get('url') == oauth_row.get('url') == OFFICIAL_URL,
 )
-check('hai cách gom chung nhóm cloudflare', tk.get('group') == oa.get('group') == 'cloudflare')
-for c in (tk, oa):
-    cid = c.get('id')
+check(
+    'hai cách gom chung nhóm cloudflare',
+    token_row.get('group') == oauth_row.get('group') == 'cloudflare',
+)
+logo_on_disk = (ROOT / 'dashboard' / 'logos' / 'cloudflare.jpg').is_file()
+for row in (token_row, oauth_row):
+    row_id = row.get('id')
+    dangerous_tools = (row.get('tool_meta') or {}).get('danger') or []
+    check(f'{row_id}: execute ở nhóm danger', 'execute' in dangerous_tools)
+    check(f'{row_id}: mặc định Chỉ đọc', row.get('default_perm') == 'readonly')
+    check(f'{row_id}: có group_line', bool(row.get('group_line')))
     check(
-        f'{cid}: execute ở nhóm danger',
-        'execute' in ((c.get('tool_meta') or {}).get('danger') or []),
-    )
-    check(f'{cid}: mặc định Chỉ đọc', c.get('default_perm') == 'readonly')
-    check(f'{cid}: có group_line', bool(c.get('group_line')))
-    check(
-        f'{cid}: logo nằm trong app',
-        c.get('icon') == '/static/logos/cloudflare.jpg'
-        and (ROOT / 'dashboard' / 'logos' / 'cloudflare.jpg').is_file(),
+        f'{row_id}: logo nằm trong app',
+        row.get('icon') == '/static/logos/cloudflare.jpg' and logo_on_disk,
     )
 check(
     'lõi khai đúng gói mình thay',
-    tk.get('thay_goi') == ['naota.cloudflare'] and oa.get('thay_goi') == ['naota.cloudflare-oauth'],
+    token_row.get('thay_goi') == ['naota.cloudflare']
+    and oauth_row.get('thay_goi') == ['naota.cloudflare-oauth'],
 )
 
-# ─────────────── 2 và 3. Gói cũ đã cài, gói lạ ───────────────
-with tempfile.TemporaryDirectory() as td:
-    kho = Path(td) / 'packs'
-    kho.mkdir()
-    goc_dir, packs.PACKS_DIR = packs.PACKS_DIR, kho
-    goc_env = os.environ.pop('NAOTA_DISABLE_PACKS', None)
+# --- 2 and 3. Old store packs still installed, plus an impostor ---------------------------
+with tempfile.TemporaryDirectory() as work_dir:
+    fake_store = Path(work_dir) / 'packs'
+    fake_store.mkdir()
+    real_packs_dir, packs.PACKS_DIR = packs.PACKS_DIR, fake_store
+    saved_disable_flag = os.environ.pop('NAOTA_DISABLE_PACKS', None)
     try:
-        lam_goi(kho, 'naota.cloudflare', 'cloudflare')
-        lam_goi(kho, 'naota.cloudflare-oauth', 'cloudflare-oauth')
-        lam_goi(kho, 'acme.gian', 'cloudflare')
-        lam_moi()
-        ds = {p['id']: p for p in packs.installed()}
-        for pid, cid in (
-            ('naota.cloudflare', 'cloudflare'),
-            ('naota.cloudflare-oauth', 'cloudflare-oauth'),
-        ):
-            p = ds.get(pid) or {}
-            check(f'{pid} đã cài từ trước: không báo lỗi đỏ', p.get('ok') and not p.get('error'))
-            check(f'{pid}: không góp connector trùng', p.get('connectors') == [])
-            check(f'{pid}: ghi nhận id đã có sẵn trong lõi', p.get('built_in') == [cid])
-        gian = ds.get('acme.gian') or {}
+        for pack_id, connector_id in REPLACED_PACKS:
+            write_pack(fake_store, pack_id, connector_id)
+        write_pack(fake_store, 'acme.gian', 'cloudflare')
+        forget_caches()
+
+        installed = {pack['id']: pack for pack in packs.installed()}
+        for pack_id, connector_id in REPLACED_PACKS:
+            pack = installed.get(pack_id) or {}
+            check(
+                f'{pack_id} đã cài từ trước: không báo lỗi đỏ',
+                pack.get('ok') and not pack.get('error'),
+            )
+            check(f'{pack_id}: không góp connector trùng', pack.get('connectors') == [])
+            check(
+                f'{pack_id}: ghi nhận id đã có sẵn trong lõi',
+                pack.get('built_in') == [connector_id],
+            )
+
+        impostor = installed.get('acme.gian') or {}
         check(
             'gói lạ khai id cloudflare vẫn bị từ chối',
-            gian.get('connectors') == [] and 'đã có trong kho' in (gian.get('error') or ''),
+            impostor.get('connectors') == [] and 'đã có trong kho' in (impostor.get('error') or ''),
         )
-        con = mcp_catalog.get('cloudflare') or {}
+        active = mcp_catalog.get('cloudflare') or {}
         check(
             'connector cloudflare đang chạy là bản của lõi, không phải của gói',
-            bool(con)
-            and not con.get('_pack')
-            and con.get('url') == 'https://mcp.cloudflare.com/mcp',
+            bool(active) and not active.get('_pack') and active.get('url') == OFFICIAL_URL,
         )
-        pub = {c['id']: c for c in mcp_catalog.public_catalog()}
-        check('trang Kết nối thấy cả hai cách', {'cloudflare', 'cloudflare-oauth'} <= set(pub))
+        listed_ids = {row['id'] for row in mcp_catalog.public_catalog()}
+        check('trang Kết nối thấy cả hai cách', {'cloudflare', 'cloudflare-oauth'} <= listed_ids)
     finally:
-        packs.PACKS_DIR = goc_dir
-        if goc_env is not None:
-            os.environ['NAOTA_DISABLE_PACKS'] = goc_env
-        lam_moi()
+        packs.PACKS_DIR = real_packs_dir
+        if saved_disable_flag is not None:
+            os.environ['NAOTA_DISABLE_PACKS'] = saved_disable_flag
+        forget_caches()
 
 if _fails:
     print(f'\nFAIL - test_cloudflare_mac_dinh: {len(_fails)} lỗi: {_fails}')

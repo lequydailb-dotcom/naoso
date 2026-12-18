@@ -1,43 +1,39 @@
-"""Zalo Official Account (OA) gateway over the official OA Open API v3.
+"""Zalo Official Account channel for NAOTA, built on Zalo's OA Open API v3.
 
-Same shape as `messenger_bot`: Naota cannot pull messages, Zalo POSTs every event a customer
-sends to the OA to one webhook. Two halves:
+Zalo pushes; NAOTA never polls. Every event a customer sends to an OA arrives as a POST on one
+shared webhook (`/zalo-oa/webhook` in main.py), so this module has two jobs:
 
-  - `ZaloOABot`: the transport, same contract as `TelegramBot` (start/stop/status/send_text/
-    send_file). `start()` opens no connection; it makes sure an access token works, reads which
-    OA it is and registers the bot under that OA id.
-  - `handle_webhook(payload)`: called by the `/zalo-oa/webhook` route in main.py once the
-    signature has been checked. It routes each event to the bot registered for the OA it was
-    sent to. One URL serves every OA.
+* `handle_webhook(payload)` runs after main.py has checked the signature and hands the event to
+  whichever bot registered itself for the OA in that event. One address, any number of OAs.
+* `ZaloOABot` is the transport, with the same surface as the other channel bots (start, stop,
+  status, send_text, send_file). Starting it opens nothing; it proves a token works, asks Zalo
+  which OA it belongs to and registers under that OA id.
 
-Credentials of one OA (developers.zalo.me, the app the OA is linked to):
-  - App ID (digits) and App secret key (Settings of the app), used to refresh the access token
-  - OA secret key (Official Account -> Webhook settings), used ONLY to verify the webhook signature
-  - Refresh token, from the OAuth v4 grant: Grant access with Zalo on the form (`zalo_oa_oauth`,
-    authorization code + PKCE), or pasted from API Explorer the old way
+An OA account needs four values from developers.zalo.me: the App ID and App secret key (to refresh
+tokens), the OA secret key (only for checking webhook signatures) and a refresh token (from the
+OAuth v4 grant in `zalo_oa_oauth`, or pasted by hand from API Explorer).
 
-What makes Zalo OA different from Messenger, and shapes the code:
-  1. Tokens ROTATE. An access token lives about 25 hours (`expires_in` 90000) and a refresh token
-     about 3 months, and a refresh token works ONCE: each refresh returns a new pair and the old
-     refresh token is dead. So the newest pair must be written back to the channel-account store
-     the moment Zalo returns it, and two refreshes of one account must never run at the same time
-     (`TokenKeeper`, one lock per account). Lose the newest refresh token and the owner has to
-     grant the app again.
-  2. Webhook signature: header `X-ZEvent-Signature: mac=<hex>` where
-     hex = sha256(app_id + raw body + timestamp + OA secret key), `timestamp` being the field of
-     the same JSON body. Community implementations also report an HMAC-SHA256 of the raw body
-     keyed by the OA secret key; both need the secret, so both are accepted.
-  3. Replies go out as "tin tư vấn" (consultation messages, `/v3.0/oa/message/cs`), which Zalo only
-     allows within a window after the customer's last interaction. Outside it the send fails and
-     `_explain_error` says so in words; the inbox still keeps the conversation.
-  4. Zalo renders no markdown and caps a text at 2000 characters: plain text, split when longer.
-  5. Private chats with the OA only (OA group chats are a separate product, not handled here).
-  7. Messages the OA itself sends (`oa_send_*`, a staff member answering in the OA app) arrive on the same webhook. They
-     go to the inbox as the person's ("human") with what the file says (`chat_files`), so the bot knows the quote a
-     staff member sent. The bot's own sends come back the same way and are recognised (`chat_files.is_own_echo`).
-  6. Zalo wants the webhook domain verified first (`zalo_verifier<code>.html`); main.py serves that
-     file for the codes the owner saved (`site_verification_codes`).
+Things about Zalo that drive the design:
+
+* Tokens rotate. An access token lasts about 25 hours, a refresh token about 3 months, and a
+  refresh token can be spent only once: each refresh hands back a fresh pair and kills the old
+  refresh token. The new pair is therefore saved to the channel-account store immediately, and
+  `TokenKeeper` holds one lock per account so two refreshes never race. Losing the newest refresh
+  token means the owner must grant the app again.
+* Signature: header `X-ZEvent-Signature: mac=<hex>`, hex being sha256 of app id + raw body +
+  the body's `timestamp` field + OA secret key. Some community code sends an HMAC-SHA256 of the
+  body keyed by the OA secret instead; both need the secret, so both are accepted.
+* Replies are consultation messages (`/v3.0/oa/message/cs`), allowed only for a while after the
+  customer last wrote. Outside that window the send fails and `_explain_error` says why in words.
+* Zalo shows no markdown and takes at most 2000 characters per text, so replies are plain text,
+  split when long. Only private chats with the OA are handled, not OA group chats.
+* Messages the OA itself sends (`oa_send_*`, e.g. staff answering in the OA app) come back on the
+  same webhook. A person's message is filed in the inbox with its files (`chat_files`); the echo of
+  the bot's own send is recognised and dropped (`chat_files.is_own_echo`).
+* Zalo asks to verify the webhook domain with a `zalo_verifier<code>.html` file; main.py serves it
+  for the codes the owner saved.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -48,7 +44,8 @@ import os
 import re
 import sys
 import time
-from collections import deque
+from collections import OrderedDict
+
 from pathlib import Path
 
 import httpx
@@ -61,1077 +58,1493 @@ import stt
 from bot_gateway import HangLuot, parse_chat_ids, ten_tool, with_trace
 from messenger_bot import _chunks, md_to_plain
 
-OAUTH_URL = os.getenv("NAOTA_ZALO_OA_OAUTH", "https://oauth.zaloapp.com/v4/oa/access_token")
-OPENAPI = os.getenv("NAOTA_ZALO_OA_OPENAPI", "https://openapi.zalo.me")
+OAUTH_URL = os.getenv('NAOTA_ZALO_OA_OAUTH', 'https://oauth.zaloapp.com/v4/oa/access_token')
+OPENAPI = os.getenv('NAOTA_ZALO_OA_OPENAPI', 'https://openapi.zalo.me')
 
-CHANNEL = "zalo_oa"
-MAX_MSG = bot_split.CHANNELS[CHANNEL].max_len   # Zalo allows 2000 per text; keep a margin
-MAX_DEDUPE = 4000
-NAME_RETRY_S = 600            # a customer whose name lookup failed is looked up again after 10 minutes, not per message
-MAX_NAMES = 2000
-BACKFILL_MAX = 300            # nameless customers named at start, oldest store first; the rest get named when they write
-MAX_DOWNLOAD_MB = 20
-# Zalo's file servers have answered an empty 200 to a bare script request (field report: four
-# customer photos saved as 0-byte files). The second try looks like the Zalo web app.
-BROWSER_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                                 "Chrome/126.0 Safari/537.36",
-                   "Accept": "image/avif,image/webp,image/*,*/*;q=0.8", "Referer": "https://chat.zalo.me/"}
-# A photo the customer has just sent is sometimes not on Zalo's file server yet, and the server answers 200 with an empty
-# body. After a whole pass over every address came back empty, `_download` waits this long
-# (seconds) and tries again, once per entry. Kept short: the customer is waiting for the bot's answer meanwhile.
+CHANNEL = 'zalo_oa'
+# Zalo's own cap is 2000 characters; bot_split keeps a little below it.
+MAX_MSG = bot_split.CHANNELS[CHANNEL].max_len
+_SEEN_IDS_CAP = 4000
+# After a failed name lookup the same customer is asked about again only after this many seconds.
+NAME_RETRY_S = 600
+_NAME_CACHE_CAP = 2000
+# How many nameless inbox customers get named when the bot starts; later ones are named on contact.
+BACKFILL_MAX = 300
+_DOWNLOAD_CAP_MB = 20
+MAX_IMAGE_MB = 1  # the image upload endpoint refuses anything larger
+MAX_FILE_MB = 5  # the file upload endpoint: pdf, doc, docx only
+REFRESH_MARGIN = 30 * 60  # renew the access token this many seconds before it expires
+_PARKED_TTL_S = 30 * 60
+
+# Zalo's file servers once returned an empty 200 to a plain script request (four customer photos
+# ended up as 0-byte files). The second attempt dresses up as the Zalo web app.
+BROWSER_HEADERS = {
+    'User-Agent': (
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
+        'Chrome/126.0 Safari/537.36'
+    ),
+    'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8',
+    'Referer': 'https://chat.zalo.me/',
+}
+# A photo sent a moment ago may not be on Zalo's file server yet, which then answers 200 with no
+# body. When a full pass over every address came back empty, `_download` pauses for each of these
+# delays (seconds) and makes another pass. Short on purpose: the customer is waiting for a reply.
 EMPTY_RETRY_WAITS = (1.0, 2.0)
-_sleep = asyncio.sleep       # tests swap this for a no-op so the waits cost nothing
-_LINK_KEYS = ("url", "href", "link", "share_url", "link_url", "src")
-_THUMB_KEYS = ("thumbnail", "thumb", "thumb_url", "thumbnail_url")
-_EXT_BY_MIME = {"image/jpeg": ".jpg", "image/jpg": ".jpg", "image/pjpeg": ".jpg", "image/png": ".png",
-                "image/gif": ".gif", "image/webp": ".webp", "application/pdf": ".pdf"}
-_NAME_EXT = re.compile(r"\.([A-Za-z0-9]{2,5})(?:\?|$)")
+_sleep = asyncio.sleep  # replaced by a no-op in tests
 
+_LINK_KEYS = ('url', 'href', 'link', 'share_url', 'link_url', 'src')
+_THUMB_KEYS = ('thumbnail', 'thumb', 'thumb_url', 'thumbnail_url')
+_EXT_BY_MIME = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/pjpeg': '.jpg',
+    'image/png': '.png',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+    'application/pdf': '.pdf',
+}
+_NAME_EXT = re.compile(r'\.([A-Za-z0-9]{2,5})(?:\?|$)')
+_HTTP_PREFIXES = ('http://', 'https://')
+_INVALID_TOKEN_CODES = (-216, -124)
 
-class EmptyDownload(RuntimeError):
-    """Zalo answered with an empty body on every try: there is no file to save or show."""
-
-
-def file_extension(data: bytes, mime: str = "", name_or_url: str = "", image: bool = False) -> str:
-    """The extension a downloaded Zalo file is saved under. The vision path only treats a file with an image extension
-    as a photo (`vision_input.is_image_path`), so a photo saved without one is a photo no brain looks at (
-    Zalo's CDN labelled a real JPEG `application/octet-stream` on an address with no extension).
-
-    Order: the first bytes (JPEG, PNG, GIF, WebP, PDF), the Content-Type, the extension in the file name or address,
-    then `.jpg` for something Zalo sent as an image. Anything else gets no extension rather than a wrong one."""
-    head = bytes(data[:16] if data else b"")
-    sniffed = image_vision.sniff_image_type(head)
-    if sniffed:
-        return _EXT_BY_MIME[sniffed]
-    if head.startswith(b"%PDF"):
-        return ".pdf"
-    ext = _EXT_BY_MIME.get(str(mime or "").split(";")[0].strip().lower(), "")
-    if ext:
-        return ext
-    m = _NAME_EXT.search(str(name_or_url or ""))
-    if m:
-        return "." + m.group(1).lower()
-    return ".jpg" if image else ""
-
-
-def payload_links(pl) -> list:
-    """Every http(s) address in an attachment payload: the named link keys first, then any other string that
-    is an address (nested too), thumbnails last. Zalo does not always put a shared link under `url`, and a
-    card whose address was not read left only the customer's caption in the inbox."""
-    first, rest, thumbs = [], [], []
-
-    def walk(v, key=""):
-        if isinstance(v, dict):
-            for k, x in v.items():
-                walk(x, str(k).lower())
-        elif isinstance(v, list):
-            for x in v:
-                walk(x, key)
-        elif isinstance(v, str) and v.strip().lower().startswith(("http://", "https://")):
-            (thumbs if key in _THUMB_KEYS else first if key in _LINK_KEYS else rest).append(v.strip())
-
-    walk(pl)
-    out = []
-    for u in first + rest + thumbs:
-        if u not in out:
-            out.append(u)
-    return out
-
-
-def link_text(pl) -> str:
-    """What a shared link card says, for the bot and the inbox: the address, then its title and description."""
-    pl = pl if isinstance(pl, dict) else {}
-    links = [u for u in payload_links({k: v for k, v in pl.items() if str(k).lower() not in _THUMB_KEYS})]
-    words = [str(pl.get(k) or "").strip() for k in ("title", "description", "desc")]
-    words = [w for i, w in enumerate(words) if w and w not in words[:i] and w not in links]
-    if not links and not words:
-        return ""
-    return "[link: " + " | ".join(links[:3] + words) + "]"
-MAX_IMAGE_MB = 1             # upload/image refuses larger files
-MAX_FILE_MB = 5              # upload/file: pdf, doc, docx only
-REFRESH_MARGIN = 30 * 60     # refresh this long before the access token runs out
-PENDING_TTL = 30 * 60
-
-# oa_id -> ZaloOABot currently running for it.
+# Which bot serves which OA: oa_id -> ZaloOABot.
 _REGISTRY: dict = {}
 
 
-# ---- Credentials ------------------------------------------------------------------------
-_FIELDS = ("app_id", "app_secret", "oa_secret", "refresh_token", "access_token", "expires_at", "oa_id")
+class EmptyDownload(RuntimeError):
+    """Every attempt to fetch a Zalo file got an empty body, so there is nothing to keep."""
+
+
+def file_extension(data: bytes, mime: str = '', name_or_url: str = '', image: bool = False) -> str:
+    """Pick the suffix a downloaded Zalo file is stored with.
+
+    Only files with an image suffix count as photos for the vision path
+    (`vision_input.is_image_path`), and Zalo's CDN has served real JPEGs as
+    `application/octet-stream` from addresses without a suffix. So the decision goes: magic bytes
+    first, then the content type, then a suffix in the name or address, and finally `.jpg` when
+    Zalo said it was an image. Unknown files get no suffix rather than a misleading one.
+    """
+    leading = bytes(data[:16] if data else b'')
+    sniffed_mime = image_vision.sniff_image_type(leading)
+    if sniffed_mime:
+        return _EXT_BY_MIME[sniffed_mime]
+    if leading.startswith(b'%PDF'):
+        return '.pdf'
+    bare_mime = str(mime or '').split(';')[0].strip().lower()
+    if bare_mime in _EXT_BY_MIME:
+        return _EXT_BY_MIME[bare_mime]
+    suffix_match = _NAME_EXT.search(str(name_or_url or ''))
+    if suffix_match:
+        return '.' + suffix_match.group(1).lower()
+    if image:
+        return '.jpg'
+    return ''
+
+
+def _is_web_address(value) -> bool:
+    return isinstance(value, str) and value.strip().lower().startswith(_HTTP_PREFIXES)
+
+
+def payload_links(pl) -> list:
+    """All http(s) addresses found anywhere in an attachment payload, without repeats.
+
+    Addresses under the usual link keys come first, then any other address (nested ones
+    included), and thumbnails last. Zalo does not always use `url` for a shared link, and a card
+    whose address was missed used to leave only the caption in the inbox.
+    """
+    buckets = {'link': [], 'other': [], 'thumb': []}
+    pending = [(pl, '')]
+    # Depth-first, left to right, like the payload reads.
+    while pending:
+        node, key = pending.pop()
+        if isinstance(node, dict):
+            children = [(child, str(k).lower()) for k, child in node.items()]
+            pending.extend(reversed(children))
+        elif isinstance(node, list):
+            pending.extend((child, key) for child in reversed(node))
+        elif _is_web_address(node):
+            if key in _THUMB_KEYS:
+                bucket = 'thumb'
+            elif key in _LINK_KEYS:
+                bucket = 'link'
+            else:
+                bucket = 'other'
+            buckets[bucket].append(node.strip())
+    ordered = buckets['link'] + buckets['other'] + buckets['thumb']
+    return list(dict.fromkeys(ordered))
+
+
+def link_text(pl) -> str:
+    """Describe a shared link card for the bot and the inbox: address(es), then title and text."""
+    card = pl if isinstance(pl, dict) else {}
+    without_thumbs = {k: v for k, v in card.items() if str(k).lower() not in _THUMB_KEYS}
+    addresses = payload_links(without_thumbs)
+    labels = []
+    for field in ('title', 'description', 'desc'):
+        label = str(card.get(field) or '').strip()
+        if label and label not in labels and label not in addresses:
+            labels.append(label)
+    if not addresses and not labels:
+        return ''
+    return '[link: ' + ' | '.join(addresses[:3] + labels) + ']'
+
+
+# ---- Customer details ---------------------------------------------------------------------------
 
 
 def conversation_name(rows, uid) -> str:
-    """The person's display name in a `/v2.0/oa/conversation` page: `from_display_name` of a message they sent, or
-    `to_display_name` of one the OA sent them."""
-    uid = str(uid or "")
-    for m in rows if isinstance(rows, list) else []:
-        if not isinstance(m, dict):
+    """Find a person's display name in a `/v2.0/oa/conversation` page.
+
+    A message they sent carries it as `from_display_name`; one the OA sent them as
+    `to_display_name`.
+    """
+    wanted = str(uid or '')
+    if not isinstance(rows, list):
+        return ''
+    for row in rows:
+        if not isinstance(row, dict):
             continue
-        for side in ("from", "to"):
-            if str(m.get(f"{side}_id") or "") == uid:
-                name = str(m.get(f"{side}_display_name") or "").strip()
-                if name:
-                    return name
-    return ""
+        for side in ('from', 'to'):
+            if str(row.get(side + '_id') or '') != wanted:
+                continue
+            found = str(row.get(side + '_display_name') or '').strip()
+            if found:
+                return found
+    return ''
 
 
 def avatar_of(detail) -> str:
-    """The profile picture link in a `/v3.0/oa/user/detail` answer: `avatars` by size (240 first) or `avatar`, "" when
-    there is none."""
-    d = detail if isinstance(detail, dict) else {}
-    sizes = d.get("avatars") if isinstance(d.get("avatars"), dict) else {}
-    for v in (sizes.get("240"), sizes.get("120"), d.get("avatar")):
-        if isinstance(v, str) and v.startswith("https://"):
-            return v
-    return ""
+    """The https picture link of a `/v3.0/oa/user/detail` answer (240px, then 120px, then
+    `avatar`), or "" when it has none."""
+    info = detail if isinstance(detail, dict) else {}
+    by_size = info.get('avatars')
+    if not isinstance(by_size, dict):
+        by_size = {}
+    for link in (by_size.get('240'), by_size.get('120'), info.get('avatar')):
+        if isinstance(link, str) and link.startswith('https://'):
+            return link
+    return ''
+
+
+# ---- Credentials --------------------------------------------------------------------------------
+
+_FIELDS = (
+    'app_id',
+    'app_secret',
+    'oa_secret',
+    'refresh_token',
+    'access_token',
+    'expires_at',
+    'oa_id',
+)
+_KEY_ALIASES = {
+    'secret_key': 'app_secret',
+    'app_secret_key': 'app_secret',
+    'oa_secret_key': 'oa_secret',
+    'refresh': 'refresh_token',
+}
+_PASTABLE_KEYS = ('app_id', 'app_secret', 'oa_secret', 'refresh_token')
+
+
+def _as_float(value, default: float) -> float:
+    """`float(value)`, with `default` standing in for an empty or unreadable value."""
+    try:
+        return float(value or default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _response_json(response) -> dict:
+    """Body of an HTTP answer as JSON; an empty or non-JSON body reads as {}."""
+    try:
+        return response.json() or {}
+    except Exception:
+        return {}
+
+
+def _error_number(value) -> int:
+    """Zalo's numeric error field: 0 when absent, -1 when it is not a number."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError, OverflowError):
+        return -1
+
+
+def _blank_credentials() -> dict:
+    blank = dict.fromkeys(_FIELDS, '')
+    blank['expires_at'] = 0.0
+    return blank
+
+
+def _credentials_from_json(text: str) -> dict:
+    result = _blank_credentials()
+    try:
+        stored = json.loads(text)
+    except Exception:
+        stored = {}
+    present = {field: stored[field] for field in _FIELDS if stored.get(field) is not None}
+    for field, value in present.items():
+        result[field] = value if field == 'expires_at' else str(value).strip()
+    result['expires_at'] = _as_float(result['expires_at'], 0)
+    return result
+
+
+def _credentials_from_paste(text: str) -> dict:
+    result = _blank_credentials()
+    short_keys = []
+    for token in re.split(r'[\s,;|]+', text):
+        if not token:
+            continue
+        if '=' in token[:20]:
+            # Named part: "oa_secret=..." and friends settle the order explicitly.
+            name, _, value = token.partition('=')
+            name = name.strip().lower().replace('-', '_')
+            name = _KEY_ALIASES.get(name, name)
+            if name in _PASTABLE_KEYS:
+                result[name] = value.strip()
+            continue
+        if not result['app_id'] and re.fullmatch(r'\d{6,25}', token):
+            result['app_id'] = token
+        elif len(token) >= 60:
+            result['refresh_token'] = token
+        elif re.fullmatch(r'[A-Za-z0-9_\-]{8,59}', token):
+            short_keys.append(token)
+    # The two short secrets are taken in the order pasted: App secret, then OA secret.
+    for field in ('app_secret', 'oa_secret'):
+        if short_keys and not result[field]:
+            result[field] = short_keys.pop(0)
+    return result
 
 
 def split_credentials(raw) -> dict:
-    """The stored secret of one OA -> dict with every key of `_FIELDS` (strings, `expires_at` float).
+    """Turn the stored secret of one OA into a dict holding every `_FIELDS` key.
 
-    Two forms. What the owner pastes: "<App ID> <App secret key> <OA secret key> <Refresh token>",
-    told apart by shape: the App ID is all digits, the refresh token is the long one, and the two
-    short keys are taken IN ORDER (app secret first). `key=value` parts are read by name, so
-    "oa_secret=..." fixes the order when needed. What Naota writes back after a refresh: JSON.
+    Values are strings except `expires_at` (a float). The secret comes in two shapes: JSON, which
+    NAOTA writes after each refresh, or what the owner pasted, "<App ID> <App secret key>
+    <OA secret key> <Refresh token>". The pasted parts are recognised by shape (the App ID is all
+    digits, the refresh token is the long one) and the two short keys by their order, app secret
+    first. A `key=value` part is read by its name, which lets the owner fix the order.
     """
-    out = {k: "" for k in _FIELDS}
-    out["expires_at"] = 0.0
-    s = str(raw or "").strip()
-    if s.startswith("{"):
-        try:
-            d = json.loads(s)
-        except Exception:
-            d = {}
-        for k in _FIELDS:
-            if k in d and d[k] is not None:
-                out[k] = d[k] if k == "expires_at" else str(d[k]).strip()
-        try:
-            out["expires_at"] = float(out["expires_at"] or 0)
-        except Exception:
-            out["expires_at"] = 0.0
-        return out
-    short = []
-    for part in re.split(r"[\s,;|]+", s):
-        if not part:
-            continue
-        if "=" in part[:20]:
-            k, _, v = part.partition("=")
-            k = k.strip().lower().replace("-", "_")
-            k = {"secret_key": "app_secret", "app_secret_key": "app_secret", "oa_secret_key": "oa_secret",
-                 "refresh": "refresh_token"}.get(k, k)
-            if k in ("app_id", "app_secret", "oa_secret", "refresh_token"):
-                out[k] = v.strip()
-            continue
-        if re.fullmatch(r"\d{6,25}", part) and not out["app_id"]:
-            out["app_id"] = part
-        elif len(part) >= 60:
-            out["refresh_token"] = part
-        elif re.fullmatch(r"[A-Za-z0-9_\-]{8,59}", part):
-            short.append(part)
-    for k in ("app_secret", "oa_secret"):
-        if not out[k] and short:
-            out[k] = short.pop(0)
-    return out
+    text = str(raw or '').strip()
+    if text.startswith('{'):
+        return _credentials_from_json(text)
+    return _credentials_from_paste(text)
 
 
-def dump_credentials(cr: dict) -> str:
-    return json.dumps({k: cr.get(k, "") for k in _FIELDS}, ensure_ascii=False)
+def dump_credentials(credentials: dict) -> str:
+    """The JSON form NAOTA stores after a refresh (`split_credentials` reads it back)."""
+    kept = {field: credentials.get(field, '') for field in _FIELDS}
+    return json.dumps(kept, ensure_ascii=False)
 
 
-def missing_parts(cr: dict) -> list:
-    return [n for n, k in (("App ID", "app_id"), ("App secret key", "app_secret"),
-                           ("OA secret key", "oa_secret"), ("Refresh token", "refresh_token"))
-            if not cr.get(k)]
+_REQUIRED_LABELS = (
+    ('app_id', 'App ID'),
+    ('app_secret', 'App secret key'),
+    ('oa_secret', 'OA secret key'),
+    ('refresh_token', 'Refresh token'),
+)
 
 
-def _fingerprint(refresh_token: str) -> str:
-    return hashlib.sha256(str(refresh_token or "").encode()).hexdigest()
+def missing_parts(credentials: dict) -> list:
+    """Names, as the developer console shows them, of the required values that are still empty."""
+    return [label for field, label in _REQUIRED_LABELS if not credentials.get(field)]
 
 
-# Pasted refresh token (fingerprint) -> (rotated credentials, time). Checking a pasted token has to
-# refresh it to learn which OA it is, and that kills the pasted refresh token. The account is saved
-# a moment later WITH the pasted string, so the newer pair waits here and `TokenKeeper.load` swaps it
-# in (and writes it to the store) the first time that account is read. In memory only: a restart in
-# that window means pasting a fresh refresh token, which the error message says.
-_PENDING: dict = {}
+def _missing_message(gaps: list) -> str:
+    listed = ', '.join(gaps)
+    return localefmt.chu('Còn thiếu: ' + listed, 'Missing: ' + listed)
 
 
-def _remember_pending(old_refresh: str, cr: dict) -> None:
-    now = time.time()
-    for k in [k for k, (_, t) in _PENDING.items() if now - t > PENDING_TTL]:
-        _PENDING.pop(k, None)
-    _PENDING[_fingerprint(old_refresh)] = (dict(cr), now)
+def _token_digest(secret_token: str) -> str:
+    return hashlib.sha256(str(secret_token or '').encode()).hexdigest()
 
 
-def _take_pending(refresh_token: str):
-    hit = _PENDING.get(_fingerprint(refresh_token))
-    if not hit:
+# Checking a pasted refresh token means refreshing it (only then does Zalo say which OA it is), and
+# that spends the pasted token. The account is saved right after, still holding the pasted string,
+# so the rotated pair is parked here under the fingerprint of the pasted token until
+# `TokenKeeper.load` meets that account and swaps the pair in. Memory only: a restart inside this
+# window means pasting a new refresh token, which the error message tells the owner.
+# Maps fingerprint -> (credentials, time parked).
+_PARKED_PAIRS: dict = {}
+
+
+def _park_rotated_pair(spent_refresh: str, rotated: dict) -> None:
+    moment = time.time()
+    for digest in list(_PARKED_PAIRS):
+        if moment - _PARKED_PAIRS[digest][1] > _PARKED_TTL_S:
+            del _PARKED_PAIRS[digest]
+    _PARKED_PAIRS[_token_digest(spent_refresh)] = (dict(rotated), moment)
+
+
+def _claim_parked_pair(pasted_refresh: str):
+    """The rotated pair parked for this pasted refresh token (a copy), or None when there is
+    none or it is too old (an expired one is dropped on the way)."""
+    digest = _token_digest(pasted_refresh)
+    if digest not in _PARKED_PAIRS:
         return None
-    cr, t = hit
-    if time.time() - t > PENDING_TTL:
-        _PENDING.pop(_fingerprint(refresh_token), None)
-        return None
-    return dict(cr)
+    pair, parked_at = _PARKED_PAIRS[digest]
+    if time.time() - parked_at <= _PARKED_TTL_S:
+        return dict(pair)
+    _PARKED_PAIRS.pop(digest, None)
+    return None
 
 
-async def refresh_tokens(client, cr: dict) -> dict:
-    """One OAuth v4 refresh. {"ok", "access_token", "refresh_token", "expires_at"} or {"ok": False, "error"}.
+async def refresh_tokens(client, credentials: dict) -> dict:
+    """Spend one refresh token with Zalo's OAuth v4 endpoint.
 
-    The refresh token sent here is spent even when the answer is lost on the way back, so callers
-    never retry this blindly."""
+    Success: {"ok": True, "access_token", "refresh_token", "expires_at"}. Failure: {"ok": False,
+    "error", ...}. The refresh token is gone even if the reply never arrives, so callers must not
+    simply try again.
+    """
+    form = {
+        'refresh_token': str(credentials.get('refresh_token') or ''),
+        'app_id': str(credentials.get('app_id') or ''),
+        'grant_type': 'refresh_token',
+    }
+    app_secret = str(credentials.get('app_secret') or '')
     try:
-        r = await client.post(OAUTH_URL, headers={"secret_key": str(cr.get("app_secret") or "")},
-                              data={"refresh_token": str(cr.get("refresh_token") or ""),
-                                    "app_id": str(cr.get("app_id") or ""), "grant_type": "refresh_token"})
-        try:
-            d = r.json() or {}
-        except Exception:
-            d = {}
-    except Exception as e:
-        return {"ok": False, "net_error": True,
-                "error": localefmt.chu(f"Không nối được Zalo: {e}", f"Could not reach Zalo: {e}")}
-    if not d.get("access_token") or not d.get("refresh_token"):
-        code = d.get("error") or d.get("error_name") or r.status_code
-        why = str(d.get("error_description") or d.get("message") or d.get("error_reason") or "")
-        return {"ok": False, "code": code, "error": localefmt.chu(
-            "Zalo không làm mới được token (" + why + "). Refresh token sai, đã dùng một lần rồi hoặc "
-            "đã hết hạn (khoảng 3 tháng), hoặc App ID và App secret key không khớp. Tạo refresh token "
-            "mới cho OA rồi dán lại.",
-            "Zalo could not refresh the token (" + why + "). The refresh token is wrong, was already "
-            "used once or has expired (about 3 months), or the App ID and App secret key do not match. "
-            "Create a new refresh token for the OA and paste it again.")}
-    try:
-        life = float(d.get("expires_in") or 90000)
-    except Exception:
-        life = 90000.0
-    return {"ok": True, "access_token": str(d["access_token"]), "refresh_token": str(d["refresh_token"]),
-            "expires_at": time.time() + life}
+        response = await client.post(OAUTH_URL, headers={'secret_key': app_secret}, data=form)
+        answer = _response_json(response)
+    except Exception as exc:
+        return {
+            'ok': False,
+            'net_error': True,
+            'error': localefmt.chu(f'Không nối được Zalo: {exc}', f'Could not reach Zalo: {exc}'),
+        }
+    if answer.get('access_token') and answer.get('refresh_token'):
+        # Zalo states the lifetime in seconds; about 25 hours when it does not say.
+        lifetime = _as_float(answer.get('expires_in'), 90000)
+        return {
+            'ok': True,
+            'access_token': str(answer['access_token']),
+            'refresh_token': str(answer['refresh_token']),
+            'expires_at': time.time() + lifetime,
+        }
+    reason = str(
+        answer.get('error_description') or answer.get('message') or answer.get('error_reason') or ''
+    )
+    vi = (
+        f'Zalo không làm mới được token ({reason}). Refresh token sai, đã dùng một lần rồi hoặc '
+        'đã hết hạn (khoảng 3 tháng), hoặc App ID và App secret key không khớp. Tạo refresh token '
+        'mới cho OA rồi dán lại.'
+    )
+    en = (
+        f'Zalo could not refresh the token ({reason}). The refresh token is wrong, was already '
+        'used once or has expired (about 3 months), or the App ID and App secret key do not match. '
+        'Create a new refresh token for the OA and paste it again.'
+    )
+    return {
+        'ok': False,
+        'code': answer.get('error') or answer.get('error_name') or response.status_code,
+        'error': localefmt.chu(vi, en),
+    }
+
+
+def _with_new_pair(credentials: dict, refreshed: dict) -> dict:
+    updated = dict(credentials)
+    updated.update({f: refreshed[f] for f in ('access_token', 'refresh_token', 'expires_at')})
+    return updated
 
 
 class TokenKeeper:
-    """The only place that refreshes an OA token. One lock per account, and every new pair is
-    saved to the channel-account store before anyone uses it (see rule 1 at the top)."""
+    """Sole owner of OA token refreshes: one lock per account, and every rotated pair goes into
+    the channel-account store before anything uses it (refresh tokens work only once)."""
 
     def __init__(self):
-        self._locks: dict = {}
+        self._lock_by_account: dict = {}
 
-    def _lock(self, key: str) -> asyncio.Lock:
-        lk = self._locks.get(key)
-        if lk is None:
-            lk = self._locks[key] = asyncio.Lock()
-        return lk
+    def _account_lock(self, account_key: str) -> asyncio.Lock:
+        return self._lock_by_account.setdefault(account_key, asyncio.Lock())
 
     @staticmethod
-    def _save(account_id: str, cr: dict) -> bool:
+    def _persist(account_id: str, credentials: dict) -> bool:
+        """Write the credentials back to the channel-account store; True when that worked."""
         if not account_id:
             return False
+        problem = ''
         try:
             import channel_accounts
-            ok, loi = channel_accounts.update_account(account_id, {"token": dump_credentials(cr)})
-            if not ok:
-                print(f"[zalo_oa] could not save the new token of {account_id}: {loi}", file=sys.stderr)
-            return bool(ok)
-        except Exception as e:
-            print(f"[zalo_oa] could not save the new token of {account_id}: {type(e).__name__}: {e}",
-                  file=sys.stderr)
-            return False
+
+            stored, problem = channel_accounts.update_account(
+                account_id, {'token': dump_credentials(credentials)}
+            )
+        except Exception as exc:
+            stored, problem = False, f'{type(exc).__name__}: {exc}'
+        if stored:
+            return True
+        print(f'[zalo_oa] could not save the new token of {account_id}: {problem}', file=sys.stderr)
+        return False
+
+    @staticmethod
+    def _stored_secret(account_id: str) -> str:
+        if not account_id:
+            return ''
+        try:
+            import channel_accounts
+
+            return channel_accounts.get_token(account_id)
+        except Exception:
+            return ''
 
     def load(self, account_id: str, fallback=None) -> dict:
-        """Newest credentials of an account: the store first, then a pending pair from a check."""
-        raw = ""
-        if account_id:
-            try:
-                import channel_accounts
-                raw = channel_accounts.get_token(account_id)
-            except Exception:
-                raw = ""
-        cr = split_credentials(raw or fallback or "")
-        newer = _take_pending(cr.get("refresh_token", "")) if cr.get("refresh_token") else None
-        if newer:
-            for k in ("app_id", "app_secret", "oa_secret"):
-                newer[k] = cr.get(k) or newer.get(k, "")
-            if self._save(account_id, newer):
-                _PENDING.pop(_fingerprint(cr["refresh_token"]), None)
-            cr = newer
-        return cr
+        """Current credentials of an account: what the store holds, upgraded by a pair parked by
+        `check_credentials` when there is one."""
+        current = split_credentials(self._stored_secret(account_id) or fallback or '')
+        refresh = current.get('refresh_token')
+        newer = _claim_parked_pair(refresh) if refresh else None
+        if not newer:
+            return current
+        # The parked pair is newer, but the app keys typed into the form win over its copies.
+        for field in ('app_id', 'app_secret', 'oa_secret'):
+            newer[field] = current.get(field) or newer.get(field, '')
+        if self._persist(account_id, newer):
+            _PARKED_PAIRS.pop(_token_digest(refresh), None)
+        return newer
 
     async def replace(self, account_id: str, cr: dict, patch=None) -> tuple:
-        """Store a whole new pair from an OAuth v4 grant, under the account's lock, so a refresh of
-        the old pair already running cannot write it back over the new one. (ok, error)."""
+        """Save a pair from a fresh OAuth v4 grant while holding the account's lock, so a refresh
+        of the old pair in flight cannot overwrite it afterwards. Returns (ok, error)."""
         import channel_accounts
-        async with self._lock(account_id or "_"):
-            return channel_accounts.update_account(account_id, {**(patch or {}), "token": dump_credentials(cr)})
+
+        changes = {**(patch or {}), 'token': dump_credentials(cr)}
+        async with self._account_lock(account_id or '_'):
+            return channel_accounts.update_account(account_id, changes)
 
     async def access_token(self, account_id: str, fallback=None, client=None, force: bool = False):
-        """(token, credentials, error). Refreshes when the token is missing or close to expiry.
+        """Return (token, credentials, error), refreshing when the token is absent or near expiry.
 
-        Without an account id the rotated pair could not be saved, so no refresh happens: a still
-        valid access token is used, otherwise the call fails and says why."""
-        key = account_id or "_"
-        async with self._lock(key):
-            cr = self.load(account_id, fallback)
-            fresh = cr.get("access_token") and float(cr.get("expires_at") or 0) - time.time() > REFRESH_MARGIN
-            if fresh and not force:
-                return cr["access_token"], cr, ""
-            thieu = missing_parts(cr)
-            if thieu:
-                return "", cr, localefmt.chu("Còn thiếu: " + ", ".join(thieu), "Missing: " + ", ".join(thieu))
+        An unsaved account (no id) cannot keep a rotated pair, so it is never refreshed: a token
+        that is still valid is used, otherwise the call fails with the reason.
+        """
+        async with self._account_lock(account_id or '_'):
+            creds = self.load(account_id, fallback)
+            current = creds.get('access_token')
+            seconds_left = float(creds.get('expires_at') or 0) - time.time()
+            if current and not force and seconds_left > REFRESH_MARGIN:
+                return current, creds, ''
+            gaps = missing_parts(creds)
+            if gaps:
+                return '', creds, _missing_message(gaps)
             if not account_id:
-                if cr.get("access_token") and float(cr.get("expires_at") or 0) > time.time():
-                    return cr["access_token"], cr, ""
-                return "", cr, localefmt.chu("tài khoản Zalo OA này chưa được lưu nên chưa làm mới token được",
-                                             "this Zalo OA account is not saved yet, so its token cannot be refreshed")
-            own = client is None
-            c = client or httpx.AsyncClient(timeout=httpx.Timeout(20.0))
-            try:
-                res = await refresh_tokens(c, cr)
-            finally:
-                if own:
-                    await c.aclose()
-            if not res.get("ok"):
-                return "", cr, res.get("error", "")
-            cr = {**cr, "access_token": res["access_token"], "refresh_token": res["refresh_token"],
-                  "expires_at": res["expires_at"]}
-            self._save(account_id, cr)
-            return cr["access_token"], cr, ""
+                if current and seconds_left > 0:
+                    return current, creds, ''
+                unsaved = localefmt.chu(
+                    'tài khoản Zalo OA này chưa được lưu nên chưa làm mới token được',
+                    'this Zalo OA account is not saved yet, so its token cannot be refreshed',
+                )
+                return '', creds, unsaved
+            outcome = await self._refresh_with(client, creds)
+            if not outcome.get('ok'):
+                return '', creds, outcome.get('error', '')
+            creds = _with_new_pair(creds, outcome)
+            self._persist(account_id, creds)
+            return creds['access_token'], creds, ''
+
+    @staticmethod
+    async def _refresh_with(client, creds: dict) -> dict:
+        if client is not None:
+            return await refresh_tokens(client, creds)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as own_client:
+            return await refresh_tokens(own_client, creds)
 
 
 KEEPER = TokenKeeper()
 
 
-# ---- Webhook ----------------------------------------------------------------------------
-def verify_signature(raw_body: bytes, header: str, app_secrets) -> bool:
-    """True when `X-ZEvent-Signature` matches the body under the OA secret key of an account whose
-    App ID is the one in the body. `app_secrets` = [(app_id, oa_secret), ...].
+# ---- Webhook ------------------------------------------------------------------------------------
 
-    The webhook URL is public, so this is the only thing standing between the internet and a fake
-    customer message. Constant-time compare; an empty secret never matches."""
-    got = str(header or "").strip()
-    if got.lower().startswith("mac="):
-        got = got[4:].strip()
-    got = got.lower()
-    if not got or not raw_body:
+
+def _signature_matches(secret: str, app_id: str, body_text: str, stamp: str, raw: bytes, got: str):
+    documented = hashlib.sha256((app_id + body_text + stamp + secret).encode('utf-8')).hexdigest()
+    if hmac.compare_digest(documented, got):
+        return True
+    keyed = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(keyed, got)
+
+
+def verify_signature(body: bytes, signature_header: str, account_secrets) -> bool:
+    """Check `X-ZEvent-Signature` against the OA secret key of the accounts whose App ID matches
+    the body. `app_secrets` is a list of (app_id, oa_secret).
+
+    The webhook address is public, so this check is all that keeps forged customer messages out.
+    Comparisons are constant-time and an empty secret never matches.
+    """
+    signature = str(signature_header or '').strip()
+    if signature[:4].lower() == 'mac=':
+        signature = signature[4:].strip()
+    signature = signature.lower()
+    if not (signature and body):
         return False
     try:
-        d = json.loads(raw_body.decode("utf-8"))
+        body_text = body.decode('utf-8')
+        event = json.loads(body_text)
     except Exception:
         return False
-    if not isinstance(d, dict):
+    if not isinstance(event, dict):
         return False
-    app_id = str(d.get("app_id") or "")
-    ts = str(d.get("timestamp") or "")
-    body = raw_body.decode("utf-8")
-    for aid, secret in app_secrets or []:
-        secret = str(secret or "")
-        if not secret or (aid and app_id and str(aid) != app_id):
+    body_app = str(event.get('app_id') or '')
+    stamp = str(event.get('timestamp') or '')
+    for account_app, oa_secret in account_secrets or []:
+        oa_secret = str(oa_secret or '')
+        other_app = bool(account_app and body_app and str(account_app) != body_app)
+        if not oa_secret or other_app:
             continue
-        want = hashlib.sha256((app_id + body + ts + secret).encode("utf-8")).hexdigest()
-        if hmac.compare_digest(want, got):
-            return True
-        want2 = hmac.new(secret.encode(), raw_body, hashlib.sha256).hexdigest()
-        if hmac.compare_digest(want2, got):
+        if _signature_matches(oa_secret, body_app, body_text, stamp, body, signature):
             return True
     return False
 
 
 def registered() -> dict:
-    return dict(_REGISTRY)
+    """A snapshot of which bot serves which OA id."""
+    return {**_REGISTRY}
 
 
-def _oa_of(ev: dict) -> str:
-    if str(ev.get("event_name") or "").startswith("oa_send_"):
-        # The OA's own message: the OA is the SENDER, the recipient is the customer.
-        return str(ev.get("oa_id") or (ev.get("sender") or {}).get("id") or "")
-    return str((ev.get("recipient") or {}).get("id") or ev.get("oa_id") or "")
+def _is_staff_event(event: dict) -> bool:
+    return str(event.get('event_name') or '').startswith('oa_send_')
 
 
-async def handle_webhook(payload: dict) -> int:
-    """Route a verified webhook event to the bot of its OA. Returns how many events were handed
-    over. The OA's own outgoing messages (`oa_send_*`) go to `_safe_staff` (a staff member's message
-    for the inbox, or the echo of the bot's own); other non-message events are skipped."""
-    ev = payload or {}
-    name = str(ev.get("event_name") or "")
-    staff = name.startswith("oa_send_")
-    if not staff and not name.startswith("user_send_") and name != "user_submit_info":
+def _oa_of(event: dict) -> str:
+    if _is_staff_event(event):
+        # Sent BY the OA: the OA is the sender and the customer the recipient.
+        return str(event.get('oa_id') or (event.get('sender') or {}).get('id') or '')
+    return str((event.get('recipient') or {}).get('id') or event.get('oa_id') or '')
+
+
+async def handle_webhook(incoming: dict) -> int:
+    """Pass one verified event to the bot of its OA and return how many were handed over (0 or 1).
+
+    Customer messages and form submissions go to `_safe_event`; the OA's own outgoing messages
+    (`oa_send_*`) go to `_safe_staff`. Anything else (follows and so on) is ignored.
+    """
+    event = incoming or {}
+    kind = str(event.get('event_name') or '')
+    from_staff = _is_staff_event(event)
+    if not from_staff and not (kind.startswith('user_send_') or kind == 'user_submit_info'):
         return 0
-    oa = _oa_of(ev)
-    bot = _REGISTRY.get(oa)
-    if not bot:
-        print(f"[zalo_oa] event for OA {oa} but no bot runs for it", file=sys.stderr)
-        return 0
-    asyncio.create_task(bot._safe_staff(ev) if staff else bot._safe_event(ev))
-    return 1
+    oa_id = _oa_of(event)
+    serving = _REGISTRY.get(oa_id)
+    if serving:
+        handler = serving._safe_staff if from_staff else serving._safe_event
+        asyncio.create_task(handler(event))
+        return 1
+    print(f'[zalo_oa] event for OA {oa_id} but no bot runs for it', file=sys.stderr)
+    return 0
 
 
-# ---- Transport --------------------------------------------------------------------------
+# ---- Transport ----------------------------------------------------------------------------------
+
+_SENDABLE_IMAGE_TYPES = ('image/jpeg', 'image/png', 'image/gif')
+_SENDABLE_DOC_SUFFIXES = ('.pdf', '.doc', '.docx')
+_DOWNLOADABLE_TYPES = ('image', 'gif', 'video', 'file', 'audio', 'voice')
+
+
 class ZaloOABot(HangLuot):
-    def __init__(self, token, chat_id, answer_fn, command_fn=None, callback_fn=None,
-                 download_dir=None, commands=None, precheck_fn=None, event_fn=None,
-                 giau_trang_thai=False, stt_fn=None, account_id="", **_ignored):
-        self._raw = token if isinstance(token, str) else dump_credentials(token or {})
-        cr = split_credentials(self._raw)
-        self.oa_id = str(cr.get("oa_id") or "")
-        self.account_id = str(account_id or "")
+    def __init__(
+        self,
+        token,
+        chat_id,
+        answer_fn,
+        command_fn=None,
+        callback_fn=None,
+        download_dir=None,
+        commands=None,
+        precheck_fn=None,
+        event_fn=None,
+        giau_trang_thai=False,
+        stt_fn=None,
+        account_id='',
+        **_ignored,
+    ):
+        if isinstance(token, str):
+            self._raw = token
+        else:
+            self._raw = dump_credentials(token or {})
+        self.oa_id = str(split_credentials(self._raw).get('oa_id') or '')
+        self.account_id = str(account_id or '')
         self.giau_trang_thai = bool(giau_trang_thai)
         self.chat_ids = parse_chat_ids(chat_id)
         self.commands = list(commands or [])
         self.answer_fn = answer_fn
         self.command_fn = command_fn
-        self.callback_fn = None
+        self.callback_fn = None  # Zalo OA has no buttons to call back from
         self.precheck_fn = precheck_fn
         self.event_fn = event_fn
         self.download_dir = download_dir
         self.stt_fn = stt_fn
+        # State the shared turn queue (HangLuot) works on.
         self._task = None
         self._current = {}
         self._cho = {}
         self._stop = False
-        self.status = "off"
-        self.last_error = ""
+        # What the bot card shows.
+        self.status = 'off'
+        self.last_error = ''
         self.bot_id = self.oa_id
-        self.bot_username = ""
-        self.loi_danh_tinh = ""
+        self.bot_username = ''
+        self.loi_danh_tinh = ''
         self.doc_moi_tin_nhom = False
         self.last_inbound = 0.0
-        self._seen = set()
-        self._seen_order = deque()
+        # Message ids already handled (oldest first), for Zalo's retries.
+        self._handled_ids = OrderedDict()
+        # Customer details learned from Zalo, by user id.
         self._names: dict = {}
-        self._name_retry: dict = {}     # user id -> time before which a failed name lookup is not tried again
-        self._avatars: dict = {}        # user id -> profile picture link from `user/detail` (customer_avatar.py)
+        self._name_retry: dict = {}  # earliest time a failed name lookup may run again
+        self._avatars: dict = {}  # picture link from user/detail (customer_avatar.py)
         self._client = None
 
-    # ---- HTTP -------------------------------------------------------------------------
-    async def _token(self, client=None, force=False):
-        tok, cr, err = await KEEPER.access_token(self.account_id, self._raw, client=client, force=force)
-        if cr.get("oa_id"):
-            self.oa_id = cr["oa_id"]
-        return tok, err
+    def _shared_client(self):
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(60.0))
+        return self._client
 
-    async def _call(self, client, method, path, *, json_body=None, params=None, files=None, retry=True):
-        """One OpenAPI call with a fresh access token. A token Zalo calls invalid (-216, -124) is
-        refreshed once and the call repeated."""
-        tok, err = await self._token(client)
-        if not tok:
-            return {"ok": False, "error": err}
+    # ---- HTTP ----------------------------------------------------------------------------------
+
+    async def _token(self, client=None, renew=False):
+        """(access token, error) for this bot's account; also learns the OA id it belongs to."""
+        token, creds, error = await KEEPER.access_token(
+            self.account_id, self._raw, client=client, force=renew
+        )
+        self.oa_id = creds.get('oa_id') or self.oa_id
+        return token, error
+
+    async def _call(
+        self, client, method, path, *, json_body=None, params=None, files=None, retry=True
+    ):
+        """Make one OpenAPI request with a current access token. When Zalo rejects the token
+        (-216, -124) it is refreshed and the request made once more."""
+        token, error = await self._token(client)
+        if not token:
+            return {'ok': False, 'error': error}
         try:
-            r = await client.request(method, f"{OPENAPI}{path}", headers={"access_token": tok},
-                                     json=json_body, params=params, files=files)
-            try:
-                d = r.json() or {}
-            except Exception:
-                d = {}
-        except Exception as e:
-            return {"ok": False, "error": f"{type(e).__name__}: {e}", "net_error": True}
-        code = d.get("error")
-        try:
-            code = int(code or 0)
-        except Exception:
-            code = -1
-        if code in (-216, -124) and retry:
-            tok, err = await self._token(client, force=True)
-            if not tok:
-                return {"ok": False, "code": code, "error": err}
-            return await self._call(client, method, path, json_body=json_body, params=params, files=files,
-                                    retry=False)
-        if r.status_code >= 300 or code:
-            return {"ok": False, "code": code or r.status_code,
-                    "error": _explain_error(code or r.status_code, d.get("message") or f"HTTP {r.status_code}")}
-        d["ok"] = True
-        return d
+            response = await client.request(
+                method,
+                OPENAPI + path,
+                headers={'access_token': token},
+                json=json_body,
+                params=params,
+                files=files,
+            )
+            answer = _response_json(response)
+        except Exception as exc:
+            return {'ok': False, 'error': f'{type(exc).__name__}: {exc}', 'net_error': True}
+        # Zalo reports failures inside a 200 answer as a non-zero "error" number.
+        zalo_code = _error_number(answer.get('error'))
+        if retry and zalo_code in _INVALID_TOKEN_CODES:
+            token, error = await self._token(client, renew=True)
 
-    async def _send_one(self, client, to, text):
-        chat_files.remember_sent(CHANNEL, str(to), text)
-        d = await self._call(client, "POST", "/v3.0/oa/message/cs", json_body={
-            "recipient": {"user_id": str(to)}, "message": {"text": text}})
-        chat_files.remember_id(CHANNEL, str(((d.get("data") or {}) if d.get("ok") else {}).get("message_id") or ""))
-        return d
+            if not token:
+                return {'ok': False, 'code': zalo_code, 'error': error}
+            return await self._call(
+                client, method, path, json_body=json_body, params=params, files=files, retry=False
+            )
+        if zalo_code or response.status_code >= 300:
+            shown_code = zalo_code or response.status_code
+            fallback = answer.get('message') or f'HTTP {response.status_code}'
+            return {'ok': False, 'code': shown_code, 'error': _explain_error(shown_code, fallback)}
+        answer['ok'] = True
+        return answer
 
-    async def _send(self, client, chat, text, reply_markup=None):
-        if not str(text or "").strip() and self.giau_trang_thai:
+    async def _post_message(self, client, to, message: dict) -> dict:
+        reply = await self._call(
+            client,
+            'POST',
+            '/v3.0/oa/message/cs',
+            json_body={'recipient': {'user_id': str(to)}, 'message': message},
+        )
+        data = (reply.get('data') or {}) if reply.get('ok') else {}
+        chat_files.remember_id(CHANNEL, str(data.get('message_id') or ''))
+        return reply
+
+    async def _send_one(self, client, user_id, text):
+        chat_files.remember_sent(CHANNEL, str(user_id), text)
+        return await self._post_message(client, user_id, {'text': text})
+
+    async def _send(self, client, chat_id, text, reply_markup=None):
+        blank = not str(text or '').strip()
+        if blank and self.giau_trang_thai:
             return
-        text = text or localefmt.chu("(không có nội dung)", "(no content)")
-        # A bot answer the Agent split into short messages (bot_split): one OA message per part, a short
-        # pause between them. `_send_one` remembers each part as the bot's own echo.
-        sends = bot_split.outgoing(text, bot_split.splits(CHANNEL, chat)) if self.giau_trang_thai else [text]
-        for i, part in enumerate(sends):
-            if i:
+        body = text or localefmt.chu('(không có nội dung)', '(no content)')
+        # On a customer bot the Agent may have split the answer (bot_split): each part becomes its
+        # own OA message with a short pause in between; `_send_one` remembers each as an echo.
+        parts = (
+            bot_split.outgoing(body, bot_split.splits(CHANNEL, chat_id))
+            if self.giau_trang_thai
+            else [body]
+        )
+        first = True
+        for part in parts:
+            if not first:
                 await asyncio.sleep(bot_split.PART_PAUSE_S)
-            for chunk in _chunks(md_to_plain(part), MAX_MSG):
-                d = await self._send_one(client, chat, chunk)
-                if not d.get("ok"):
-                    self.last_error = d.get("error", "")
-                    print(f"[zalo_oa send] {d.get('error')}", file=sys.stderr)
+            first = False
+            for piece in _chunks(md_to_plain(part), MAX_MSG):
+                outcome = await self._send_one(client, chat_id, piece)
+                if not outcome.get('ok'):
+                    self.last_error = outcome.get('error', '')
+                    print(f"[zalo_oa send] {outcome.get('error')}", file=sys.stderr)
                     return
 
     async def send_text(self, chat, text):
-        text = md_to_plain(str(text or "").strip())
-        if not text:
-            return False, "empty message"
+        plain = md_to_plain(str(text or '').strip())
+        if not plain:
+            return False, 'empty message'
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            for chunk in _chunks(text, MAX_MSG):
-                d = await self._send_one(client, chat, chunk)
-                if not d.get("ok"):
-                    return False, d.get("error", "")
-        return True, ""
+            for piece in _chunks(plain, MAX_MSG):
+                outcome = await self._send_one(client, chat, piece)
+                if not outcome.get('ok'):
+                    return False, outcome.get('error', '')
+        return True, ''
 
-    async def send_file(self, path, caption="", chat=None):
-        """Images go as a media template, PDF/Word as a file attachment. Returns (ok, error)."""
-        chat = chat or (self.chat_ids[0] if self.chat_ids else "")
-        if not chat:
-            return False, "no recipient"
-        p = Path(str(path))
+    @staticmethod
+    def _media_attachment(as_image: bool, uploaded: dict) -> dict:
+        """The message attachment that points at a file uploaded to Zalo a moment ago."""
+        if not as_image:
+            return {'type': 'file', 'payload': {'token': str(uploaded.get('token') or '')}}
+        element = {'media_type': 'image', 'attachment_id': str(uploaded.get('attachment_id') or '')}
+        return {'type': 'template', 'payload': {'template_type': 'media', 'elements': [element]}}
+
+    async def send_file(self, path, caption='', chat=None):
+        """Send a picture (media template) or a PDF/Word file (file attachment). (ok, error)."""
+        recipient = chat or (self.chat_ids[0] if self.chat_ids else '')
+        if not recipient:
+            return False, 'no recipient'
+        file_path = Path(str(path))
         try:
-            if not p.is_file():
-                return False, f"file not found: {path}"
-            data = p.read_bytes()
-        except Exception as e:
-            return False, f"{type(e).__name__}: {e}"
+            if not file_path.is_file():
+                return False, f'file not found: {path}'
+            content = file_path.read_bytes()
+        except Exception as exc:
+            return False, f'{type(exc).__name__}: {exc}'
         import mimetypes
-        mime = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
-        is_image = mime in ("image/jpeg", "image/png", "image/gif")
-        is_doc = p.suffix.lower() in (".pdf", ".doc", ".docx")
-        if not (is_image or is_doc):
-            return False, localefmt.chu("Zalo OA chỉ gửi được ảnh JPG/PNG/GIF và file PDF, DOC, DOCX",
-                                        "Zalo OA can only send JPG/PNG/GIF images and PDF, DOC, DOCX files")
-        cap_mb = MAX_IMAGE_MB if is_image else MAX_FILE_MB
-        if len(data) > cap_mb * 1024 * 1024:
-            return False, localefmt.chu(f"file lớn hơn {cap_mb}MB, Zalo OA không nhận",
-                                        f"file larger than {cap_mb}MB, Zalo OA refuses it")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as c:
-            up = await self._call(c, "POST", "/v2.0/oa/upload/image" if is_image else "/v2.0/oa/upload/file",
-                                  files={"file": (p.name, data, mime)})
-            if not up.get("ok"):
-                return False, up.get("error", "")
-            dd = up.get("data") or {}
-            if is_image:
-                att = {"type": "template", "payload": {"template_type": "media", "elements": [
-                    {"media_type": "image", "attachment_id": str(dd.get("attachment_id") or "")}]}}
-            else:
-                att = {"type": "file", "payload": {"token": str(dd.get("token") or "")}}
-            msg = {"attachment": att}
-            if is_image and str(caption or "").strip():
-                msg["text"] = md_to_plain(str(caption))[:MAX_MSG]
-                caption = ""
-            chat_files.remember_sent(CHANNEL, str(chat), kind="image" if is_image else "file")
-            d = await self._call(c, "POST", "/v3.0/oa/message/cs",
-                                 json_body={"recipient": {"user_id": str(chat)}, "message": msg})
-            if not d.get("ok"):
-                return False, d.get("error", "")
-            chat_files.remember_id(CHANNEL, str((d.get("data") or {}).get("message_id") or ""))
-        if str(caption or "").strip():
-            ok, err = await self.send_text(chat, caption)
+
+        mime = mimetypes.guess_type(file_path.name)[0] or 'application/octet-stream'
+        as_image = mime in _SENDABLE_IMAGE_TYPES
+        if not as_image and file_path.suffix.lower() not in _SENDABLE_DOC_SUFFIXES:
+            return False, localefmt.chu(
+                'Zalo OA chỉ gửi được ảnh JPG/PNG/GIF và file PDF, DOC, DOCX',
+                'Zalo OA can only send JPG/PNG/GIF images and PDF, DOC, DOCX files',
+            )
+        limit_mb = MAX_IMAGE_MB if as_image else MAX_FILE_MB
+        if len(content) > limit_mb * 1024 * 1024:
+            return False, localefmt.chu(
+                f'file lớn hơn {limit_mb}MB, Zalo OA không nhận',
+                f'file larger than {limit_mb}MB, Zalo OA refuses it',
+            )
+        upload_path = '/v2.0/oa/upload/' + ('image' if as_image else 'file')
+        trailing_caption = str(caption or '').strip()
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
+            uploaded = await self._call(
+                client, 'POST', upload_path, files={'file': (file_path.name, content, mime)}
+            )
+            if not uploaded.get('ok'):
+                return False, uploaded.get('error', '')
+            message = {'attachment': self._media_attachment(as_image, uploaded.get('data') or {})}
+            # A picture carries its caption in the same message; a document gets it afterwards.
+            if as_image and trailing_caption:
+                message['text'] = md_to_plain(str(caption))[:MAX_MSG]
+                trailing_caption = ''
+            chat_files.remember_sent(CHANNEL, str(recipient), kind='image' if as_image else 'file')
+            delivered = await self._post_message(client, recipient, message)
+            if not delivered.get('ok'):
+                return False, delivered.get('error', '')
+        if trailing_caption:
+            ok, error = await self.send_text(recipient, caption)
             if not ok:
-                return False, err
-        return True, ""
+                return False, error
+        return True, ''
+
+    # ---- Customer names ------------------------------------------------------------------------
+
+    def _trim_customer_caches(self) -> None:
+        for cache in (self._names, self._name_retry, self._avatars):
+            if len(cache) > _NAME_CACHE_CAP:
+                cache.clear()
+
+    async def _profile_name(self, client, user_id: str):
+        """(name, ok) from `user/detail`; keeps the profile picture it comes with."""
+        lookup = {'data': json.dumps({'user_id': user_id})}
+        answer = await self._call(client, 'GET', '/v3.0/oa/user/detail', params=lookup)
+        profile = answer.get('data') if answer.get('ok') else None
+        profile = profile if isinstance(profile, dict) else {}
+        picture = avatar_of(profile)
+        if picture:
+            self._avatars[user_id] = picture
+        found = str(profile.get('display_name') or profile.get('user_alias') or '').strip()
+        return found, answer
+
+    async def _history_name(self, client, user_id: str):
+        """(name, error) from the last messages of the conversation with this person."""
+        query = {'user_id': user_id, 'offset': 0, 'count': 10}
+        answer = await self._call(
+            client, 'GET', '/v2.0/oa/conversation', params={'data': json.dumps(query)}
+        )
+        if not answer.get('ok'):
+            return '', str(answer.get('error') or '')
+        return conversation_name(answer.get('data'), user_id), ''
 
     async def _name_of(self, client, uid) -> str:
-        """Display name of a customer.
+        """A customer's display name.
 
-        `user/detail` first; when Zalo refuses it (OA package, app permission) or gives no name, the OA's recent
-        messages with that person (`conversation`), which carry `from_display_name`. A name found is kept; a miss is
-        tried again after NAME_RETRY_S and logged with Zalo's code. Before one failed call was kept as an
-        empty name until a restart, so every Zalo OA chat in the inbox showed a bare user id."""
-        uid = str(uid or "")
-        if not uid:
-            return ""
-        if self._names.get(uid):
-            return self._names[uid]
-        now = time.time()
-        if self._name_retry.get(uid, 0) > now:
-            return ""
-        d = await self._call(client, "GET", "/v3.0/oa/user/detail", params={"data": json.dumps({"user_id": uid})})
-        data = d.get("data") if d.get("ok") and isinstance(d.get("data"), dict) else {}
-        name = str(data.get("display_name") or data.get("user_alias") or "").strip()
-        pic = avatar_of(data)
-        if pic:
-            self._avatars[uid] = pic
-        conv_err = ""
-        if not name:
-            c = await self._call(client, "GET", "/v2.0/oa/conversation",
-                                 params={"data": json.dumps({"user_id": uid, "offset": 0, "count": 10})})
-            name = conversation_name(c.get("data") if c.get("ok") else None, uid)
-            conv_err = "" if c.get("ok") else str(c.get("error") or "")
-        for cache in (self._names, self._name_retry, self._avatars):
-            if len(cache) > MAX_NAMES:
-                cache.clear()
-        if name:
-            self._names[uid] = name
-            self._name_retry.pop(uid, None)
-            return name
-        self._name_retry[uid] = now + NAME_RETRY_S
-        print(f"[zalo_oa] no display name for {uid} on OA {self.oa_id}: user/detail "
-              f"{'no name' if d.get('ok') else d.get('error') or 'failed'}; conversation {conv_err or 'no name'}"
-              f"; next try in {NAME_RETRY_S // 60} min", file=sys.stderr)
-        return ""
+        Asks `user/detail` first. When Zalo refuses that (OA package, app permissions) or it has
+        no name, the last messages of that conversation are read for `from_display_name`. A name
+        found is remembered; a miss is logged with Zalo's reason and retried only after
+        NAME_RETRY_S. (Remembering misses forever left every Zalo OA chat named by a bare id.)
+        """
+        user_id = str(uid or '')
+        if not user_id:
+            return ''
+        if self._names.get(user_id):
+            return self._names[user_id]
+        asked_at = time.time()
+        if asked_at < self._name_retry.get(user_id, 0):
+            return ''
+        found, detail = await self._profile_name(client, user_id)
+        history_error = ''
+        if not found:
+            found, history_error = await self._history_name(client, user_id)
+        self._trim_customer_caches()
+        if found:
+            self._names[user_id] = found
+            self._name_retry.pop(user_id, None)
+            return found
+        self._name_retry[user_id] = asked_at + NAME_RETRY_S
+        detail_note = 'no name' if detail.get('ok') else (detail.get('error') or 'failed')
+        print(
+            f'[zalo_oa] no display name for {user_id} on OA {self.oa_id}: user/detail '
+            f'{detail_note}; conversation {history_error or "no name"}; '
+            f'next try in {NAME_RETRY_S // 60} min',
+            file=sys.stderr,
+        )
+        return ''
 
     async def backfill_names(self, client=None) -> int:
-        """Name the customers of this OA the inbox holds as bare ids (every one saved while `_name_of` kept failures
-        forever). Runs once when the bot starts; returns how many got a name."""
+        """Give a name to this OA's inbox customers that are still shown as a bare id (left over
+        from when failed lookups were kept forever). Called once at start; returns how many got
+        named."""
         if not self.account_id:
             return 0
         try:
             import conversations
-            ids = await asyncio.to_thread(conversations.nameless_customers, CHANNEL, self.account_id, BACKFILL_MAX)
-        except Exception as e:
-            print(f"[zalo_oa backfill] {type(e).__name__}: {e}", file=sys.stderr)
+
+            nameless = await asyncio.to_thread(
+                conversations.nameless_customers, CHANNEL, self.account_id, BACKFILL_MAX
+            )
+        except Exception as exc:
+            print(f'[zalo_oa backfill] {type(exc).__name__}: {exc}', file=sys.stderr)
             return 0
-        n = 0
-        own = client is None
-        client = client or httpx.AsyncClient(timeout=httpx.Timeout(20.0))
+        named = 0
+        session = client if client is not None else httpx.AsyncClient(timeout=httpx.Timeout(20.0))
         try:
-            for uid in ids:
+            for customer_id in nameless:
                 if self._stop:
                     break
-                name = await self._name_of(client, uid)
-                if name and await asyncio.to_thread(conversations.set_customer_name, CHANNEL, self.account_id,
-                                                    uid, name):
-                    n += 1
+                found = await self._name_of(session, customer_id)
+                renamed = found and await asyncio.to_thread(
+                    conversations.set_customer_name, CHANNEL, self.account_id, customer_id, found
+                )
+                named += 1 if renamed else 0
         finally:
-            if own:
-                await client.aclose()
-        if ids:
-            print(f"[zalo_oa] named {n} of {len(ids)} nameless customers on OA {self.oa_id}", file=sys.stderr)
-        return n
+            if client is None:
+                await session.aclose()
+        if nameless:
+            print(
+                f'[zalo_oa] named {named} of {len(nameless)} nameless customers on OA {self.oa_id}',
+                file=sys.stderr,
+            )
+        return named
 
-    # ---- Inbound ----------------------------------------------------------------------
-    def _seen_before(self, mid) -> bool:
-        mid = str(mid or "")
-        if not mid:
+    # ---- Inbound -------------------------------------------------------------------------------
+
+    def _seen_before(self, message_key) -> bool:
+        """True for a message already handled (Zalo retries a webhook); remembers new ones."""
+        key = str(message_key or '')
+        if not key:
             return False
-        if mid in self._seen:
+        if key in self._handled_ids:
             return True
-        self._seen.add(mid)
-        self._seen_order.append(mid)
-        while len(self._seen_order) > MAX_DEDUPE:
-            self._seen.discard(self._seen_order.popleft())
+        self._handled_ids[key] = None
+        if len(self._handled_ids) > _SEEN_IDS_CAP:
+            self._handled_ids.popitem(last=False)
         return False
 
     async def _download(self, client, url, fallbacks=()) -> tuple:
-        """(bytes, mime) of the first address that gives a non-empty file: each address plainly, then with browser
-        headers. An empty answer is never a file (it used to be saved as a 0-byte photo the bot could not see).
+        """Fetch a Zalo file and return (bytes, mime) from the first address that gives content.
 
-        When a pass came back empty somewhere, the file may simply not be ready yet: wait `EMPTY_RETRY_WAITS` and pass
-        again. Errors (404, timeout...) are not retried this way. Raises `EmptyDownload` when an address stayed empty."""
-        urls = [url, *[f for f in fallbacks if f and f != url]]
-        last, empty = None, False
-        for wait in (0.0, *EMPTY_RETRY_WAITS):
-            if wait:
-                await _sleep(wait)
-            empty = False
-            for u in urls:
+        Each address is tried plainly, then with browser headers. An empty body never counts as a
+        file (it used to be stored as a 0-byte photo nobody could see). When some attempt of a
+        pass was empty the file may still be on its way, so after each `EMPTY_RETRY_WAITS` delay
+        another pass is made; plain errors (404, timeouts) do not trigger that. Raises
+        `EmptyDownload` when emptiness was the last word, else the last error.
+        """
+        addresses = [url] + [extra for extra in fallbacks if extra and extra != url]
+        last_error = None
+        saw_empty = False
+        for delay in (0.0, *EMPTY_RETRY_WAITS):
+            if delay:
+                await _sleep(delay)
+            saw_empty = False
+            for address in addresses:
                 for headers in (None, BROWSER_HEADERS):
                     try:
-                        r = await client.get(u, headers=headers, timeout=httpx.Timeout(180.0), follow_redirects=True)
-                        r.raise_for_status()
-                    except Exception as e:  # noqa: BLE001 - try the next way, report the last failure
-                        last = e
+                        response = await client.get(
+                            address,
+                            headers=headers,
+                            timeout=httpx.Timeout(180.0),
+                            follow_redirects=True,
+                        )
+                        response.raise_for_status()
+                    except Exception as exc:  # noqa: BLE001 - move on, remember the failure
+                        last_error = exc
                         continue
-                    if len(r.content) > MAX_DOWNLOAD_MB * 1024 * 1024:
-                        raise RuntimeError(f"larger than {MAX_DOWNLOAD_MB}MB")
-                    if r.content:
-                        return r.content, str(r.headers.get("content-type") or "").split(";")[0].strip()
-                    empty = True
-            if not empty:
+                    body = response.content
+                    if len(body) > _DOWNLOAD_CAP_MB * 1024 * 1024:
+                        raise RuntimeError(f'larger than {_DOWNLOAD_CAP_MB}MB')
+                    if body:
+                        mime = str(response.headers.get('content-type') or '')
+                        return body, mime.split(';')[0].strip()
+                    saw_empty = True
+            if not saw_empty:
                 break
-        # Empty is the more useful failure to report: the customer can send the photo again.
-        raise EmptyDownload("Zalo returned an empty file") if empty or last is None else last
+        # An empty file is the more helpful thing to report: the customer can simply resend it.
+        if saw_empty or last_error is None:
+            raise EmptyDownload('Zalo returned an empty file')
+        raise last_error
 
     @staticmethod
-    def _thumbs(pl) -> list:
-        pl = pl if isinstance(pl, dict) else {}
-        return [str(pl.get(k)) for k in _THUMB_KEYS if str(pl.get(k) or "").startswith(("http://", "https://"))]
+    def _thumbs(payload) -> list:
+        """Preview-image addresses of an attachment, tried when the full file comes back empty."""
+        if not isinstance(payload, dict):
+            return []
+        candidates = [str(payload.get(key) or '') for key in _THUMB_KEYS]
+        return [link for link in candidates if link.startswith(_HTTP_PREFIXES)]
 
-    async def _attachment_text(self, client, att, chat) -> str:
-        atype = str(att.get("type") or "")
-        pl = att.get("payload") or {}
-        url = str(pl.get("url") or "")
-        if atype == "location":
-            co = pl.get("coordinates") or {}
-            return f"[location: {co.get('latitude')}, {co.get('longitude')}]"
-        if atype == "sticker":
-            return localefmt.chu("[Người dùng gửi một nhãn dán]", "[The user sent a sticker]")
-        if atype == "link":
-            return link_text(pl)
-        if atype not in ("image", "gif", "video", "file", "audio", "voice"):
-            # A card type this code does not know (business card, shared post...): keep whatever it says rather than
-            # dropping it, and log its shape so the next case can be read properly.
-            print(f"[zalo_oa] attachment type {atype!r} keys {sorted(pl) if isinstance(pl, dict) else type(pl)}",
-                  file=sys.stderr)
-            return link_text(pl) if isinstance(pl, dict) else ""
-        if not url:
-            url = (payload_links(pl) or [""])[0]
-        if not url:
-            return ""
-        if atype in ("video", "gif"):
-            return localefmt.chu(f"[Người dùng gửi một video qua Zalo OA: {url}]",
-                                 f"[The user sent a video on Zalo OA: {url}]")
+    async def _voice_text(self, audio: bytes) -> str:
+        if not self.stt_fn:
+            return stt.loi_thanh_dong('thieu_key')
         try:
-            data, mime = await self._download(client, url, self._thumbs(pl) if atype == "image" else ())
-        except Exception as e:
-            # Keep Zalo's own address: a person or a plugin can still open it while Zalo serves it.
-            if atype == "image" and isinstance(e, EmptyDownload):
-                return localefmt.chu(
-                    f"[Người dùng gửi ảnh qua Zalo OA nhưng Zalo trả về tệp rỗng nên chưa ai xem được ảnh. "
-                    f"Hãy nhờ khách gửi lại ảnh: {url}]",
-                    f"[The user sent an image on Zalo OA but Zalo returned an empty file, so nobody can see it yet. "
-                    f"Ask them to send it again: {url}]")
-            if atype == "image":
-                return localefmt.chu(f"[Người dùng gửi ảnh qua Zalo OA nhưng Naota chưa tải được ({e}): {url}]",
-                                     f"[The user sent an image on Zalo OA but Naota could not download it ({e}): {url}]")
-            return f"[{atype}: {type(e).__name__}: {e}: {url}]"
-        if atype in ("audio", "voice"):
-            if not self.stt_fn:
-                return stt.loi_thanh_dong("thieu_key")
-            try:
-                kq = await self.stt_fn(data, f"zalo_oa_{int(time.time())}.m4a")
-            except Exception as e:
-                kq = {"ok": False, "noi_voi_naota": stt.loi_thanh_dong("loi", f"{type(e).__name__}: {e}")}
-            if not (kq or {}).get("ok"):
-                return (kq or {}).get("noi_voi_naota") or stt.loi_thanh_dong("loi")
-            return stt.khoi_thoai(kq.get("text"), "Zalo OA")
-        dest = await asyncio.to_thread(self._save, chat, data, mime, str(pl.get("name") or url), "zalo_oa",
-                                       atype == "image")
-        if atype == "image":
-            return localefmt.chu(f"[Người dùng gửi ảnh qua Zalo OA, đã tải về: {dest}]",
-                                 f"[The user sent an image on Zalo OA, downloaded to: {dest}]")
-        return localefmt.chu(f"[Người dùng gửi file qua Zalo OA, đã tải về: {dest}]",
-                             f"[The user sent a file on Zalo OA, downloaded to: {dest}]")
+            heard = await self.stt_fn(audio, f'zalo_oa_{int(time.time())}.m4a')
+        except Exception as exc:
+            heard = {
+                'ok': False,
+                'noi_voi_naota': stt.loi_thanh_dong('loi', f'{type(exc).__name__}: {exc}'),
+            }
+        heard = heard or {}
+        if not heard.get('ok'):
+            return heard.get('noi_voi_naota') or stt.loi_thanh_dong('loi')
+        return stt.khoi_thoai(heard.get('text'), 'Zalo OA')
 
-    async def _event_text(self, client, ev, chat) -> str:
-        msg = ev.get("message") or {}
-        if ev.get("event_name") == "user_submit_info":
-            info = ev.get("info") or {}
-            return "; ".join(f"{k}: {v}" for k, v in info.items() if v)
-        parts = []
-        for att in msg.get("attachments") or []:
-            t = await self._attachment_text(client, att, chat)
-            if t:
-                parts.append(t)
-        text = str(msg.get("text") or "").strip()
-        if text:
-            parts.append(text)
-        return "\n".join(parts).strip()
+    @staticmethod
+    def _image_failure(url: str, exc: Exception) -> str:
+        # Zalo's own address is kept: a person or a plugin can still open it while Zalo serves it.
+        if isinstance(exc, EmptyDownload):
+            return localefmt.chu(
+                '[Người dùng gửi ảnh qua Zalo OA nhưng Zalo trả về tệp rỗng nên chưa ai xem được '
+                f'ảnh. Hãy nhờ khách gửi lại ảnh: {url}]',
+                '[The user sent an image on Zalo OA but Zalo returned an empty file, so nobody can '
+                f'see it yet. Ask them to send it again: {url}]',
+            )
+        return localefmt.chu(
+            f'[Người dùng gửi ảnh qua Zalo OA nhưng Naota chưa tải được ({exc}): {url}]',
+            f'[The user sent an image on Zalo OA but Naota could not download it ({exc}): {url}]',
+        )
 
-    async def _safe_event(self, ev):
+    async def _attachment_text(self, client, attachment, chat_id) -> str:
+        kind = str(attachment.get('type') or '')
+        payload = attachment.get('payload') or {}
+        url = str(payload.get('url') or '')
+        if kind == 'location':
+            where = payload.get('coordinates') or {}
+            return f"[location: {where.get('latitude')}, {where.get('longitude')}]"
+        if kind == 'sticker':
+            return localefmt.chu('[Người dùng gửi một nhãn dán]', '[The user sent a sticker]')
+        if kind == 'link':
+            return link_text(payload)
+        if kind not in _DOWNLOADABLE_TYPES:
+            # A card this code does not know yet (business card, shared post...): keep what it
+            # says instead of losing it, and log its keys so the case can be handled later.
+            shape = sorted(payload) if isinstance(payload, dict) else type(payload)
+            print(f'[zalo_oa] attachment type {kind!r} keys {shape}', file=sys.stderr)
+            return link_text(payload) if isinstance(payload, dict) else ''
+        url = url or (payload_links(payload) or [''])[0]
+        if not url:
+            return ''
+        if kind in ('video', 'gif'):
+            return localefmt.chu(
+                f'[Người dùng gửi một video qua Zalo OA: {url}]',
+                f'[The user sent a video on Zalo OA: {url}]',
+            )
+        is_photo = kind == 'image'
         try:
-            await self._on_event(ev)
-        except Exception as e:
-            print(f"[zalo_oa event] {type(e).__name__}: {e}", file=sys.stderr)
+            content, mime = await self._download(
+                client, url, self._thumbs(payload) if is_photo else ()
+            )
+        except Exception as exc:
+            if is_photo:
+                return self._image_failure(url, exc)
+            return f'[{kind}: {type(exc).__name__}: {exc}: {url}]'
+        if kind in ('audio', 'voice'):
+            return await self._voice_text(content)
+        original_name = str(payload.get('name') or url)
+        saved_to = await asyncio.to_thread(
+            self._save, chat_id, content, mime, original_name, 'zalo_oa', is_photo
+        )
+        if is_photo:
+            return localefmt.chu(
+                f'[Người dùng gửi ảnh qua Zalo OA, đã tải về: {saved_to}]',
+                f'[The user sent an image on Zalo OA, downloaded to: {saved_to}]',
+            )
+        return localefmt.chu(
+            f'[Người dùng gửi file qua Zalo OA, đã tải về: {saved_to}]',
+            f'[The user sent a file on Zalo OA, downloaded to: {saved_to}]',
+        )
 
-    async def _on_event(self, ev):
-        msg = ev.get("message") or {}
-        mid = msg.get("msg_id") or ""
-        if not mid:
-            mid = f"{(ev.get('sender') or {}).get('id')}:{ev.get('timestamp')}:{ev.get('event_name')}"
-        if self._stop or self._seen_before(mid):
+    async def _event_text(self, client, event, chat_id) -> str:
+        if event.get('event_name') == 'user_submit_info':
+            submitted = event.get('info') or {}
+            return '; '.join(f'{key}: {value}' for key, value in submitted.items() if value)
+        message = event.get('message') or {}
+        pieces = []
+        for attachment in message.get('attachments') or []:
+            described = await self._attachment_text(client, attachment, chat_id)
+            if described:
+                pieces.append(described)
+        typed = str(message.get('text') or '').strip()
+        if typed:
+            pieces.append(typed)
+        return '\n'.join(pieces).strip()
+
+    async def _safe_event(self, event):
+        try:
+            await self._on_event(event)
+        except Exception as exc:
+            print(f'[zalo_oa event] {type(exc).__name__}: {exc}', file=sys.stderr)
+
+    async def _on_event(self, event):
+        message = event.get('message') or {}
+        sender_info = event.get('sender') or {}
+        sender = str(sender_info.get('id') or event.get('user_id') or '')
+        # Events without a message id (form submissions) are told apart by who, when and what.
+        fallback_key = ':'.join(
+            str(part)
+            for part in (sender_info.get('id'), event.get('timestamp'), event.get('event_name'))
+        )
+        dedupe_key = message.get('msg_id') or fallback_key
+        if self._stop or self._seen_before(dedupe_key):
             return
-        chat = str((ev.get("sender") or {}).get("id") or ev.get("user_id") or "")
-        if not chat or chat == self.oa_id:
+        if not sender or sender == self.oa_id:
             return
-        received_at = self.last_inbound = time.time()
-        client = self._client or httpx.AsyncClient(timeout=httpx.Timeout(60.0))
-        self._client = client
-        name = await self._name_of(client, chat)
+        arrived = time.time()
+        self.last_inbound = arrived
+        client = self._shared_client()
+        name = await self._name_of(client, sender)
         meta = {
-            "platform": CHANNEL, "chat_id": chat, "chat_type": "private", "chat_title": "",
-            "user_name": name, "username": name, "user_id": chat,
-            # The profile picture link `user/detail` gave with the name (customer_avatar.py), "" when it gave none.
-            "user_avatar": self._avatars.get(chat, ""),
-            "message_id": str(msg.get("msg_id") or ""), "bot_username": self.bot_username,
-            "mentioned": False, "reply_to_bot": False,
-            # When the message reached Naota, before any download: `chatbot_runtime.staff_yielding` tells the OA's
-            # automatic reply to this message from a staff member's answer by it.
-            "received_at": received_at,
+            'platform': CHANNEL,
+            'chat_id': sender,
+            'chat_type': 'private',
+            'chat_title': '',
+            'user_name': name,
+            'username': name,
+            'user_id': sender,
+            # Picture link that came with the name (customer_avatar.py); "" when Zalo gave none.
+            'user_avatar': self._avatars.get(sender, ''),
+            'message_id': str(message.get('msg_id') or ''),
+            'bot_username': self.bot_username,
+            'mentioned': False,
+            'reply_to_bot': False,
+            # Taken before any download: `chatbot_runtime.staff_yielding` uses it to tell the
+            # bot's automatic reply apart from a staff member's answer to the same message.
+            'received_at': arrived,
         }
-        if self.chat_ids and chat not in self.chat_ids:
-            await self._send(client, chat, localefmt.chu(
-                "Bạn không có quyền dùng bot Naota này.", "You are not allowed to use this Naota bot."))
+        if self.chat_ids and sender not in self.chat_ids:
+            refusal = localefmt.chu(
+                'Bạn không có quyền dùng bot Naota này.',
+                'You are not allowed to use this Naota bot.',
+            )
+            await self._send(client, sender, refusal)
             return
-        text = await self._event_text(client, ev, chat)
-        if not text:
-            return
-        await self._dispatch(client, chat, text, meta)
+        text = await self._event_text(client, event, sender)
+        if text:
+            await self._dispatch(client, sender, text, meta)
 
-    # ---- What the OA itself sent (a staff member in the OA app) -------------------------
-    async def _safe_staff(self, ev):
+    # ---- Messages the OA sent itself (staff in the OA app) -------------------------------------
+
+    async def _safe_staff(self, event):
         try:
-            await self._on_staff(ev)
-        except Exception as e:
-            print(f"[zalo_oa staff message] {type(e).__name__}: {e}", file=sys.stderr)
+            await self._on_staff(event)
+        except Exception as exc:
+            print(f'[zalo_oa staff message] {type(exc).__name__}: {exc}', file=sys.stderr)
 
-    async def _on_staff(self, ev):
-        """An `oa_send_*` event. The echo of the bot's own send is dropped; anything else is a person
-        answering from the OA app: its words and files go to `event_fn("staff_sent", ...)`, which
-        files them in the inbox with what each file says."""
-        msg = ev.get("message") or {}
-        mid = str(msg.get("msg_id") or "")
-        chat = str((ev.get("recipient") or {}).get("id") or ev.get("user_id") or "")
-        if self._stop or not chat or chat == self.oa_id or not self.event_fn:
+    def _is_bot_echo(self, chat_id: str, msg_id: str, text: str, kinds: list) -> bool:
+        if chat_files.is_own_echo(CHANNEL, chat_id, message_id=msg_id):
+            return True
+        if self._seen_before('out:' + msg_id if msg_id else ''):
+            return True
+        if kinds:
+            # The bot sends a picture and its caption as ONE message, so any matching attachment
+            # means the whole event is the bot's echo.
+            return any(chat_files.is_own_echo(CHANNEL, chat_id, kind=kind) for kind in kinds)
+        return chat_files.is_own_echo(CHANNEL, chat_id, text=text)
+
+    async def _on_staff(self, event):
+        """Handle an `oa_send_*` event. The bot's own echo is dropped; a person's message from
+        the OA app is passed to `event_fn("staff_sent", ...)` with its words and files so the
+        inbox can file what each file says."""
+        message = event.get('message') or {}
+        msg_id = str(message.get('msg_id') or '')
+        customer = str((event.get('recipient') or {}).get('id') or event.get('user_id') or '')
+        if self._stop or not customer or customer == self.oa_id or not self.event_fn:
             return
-        if chat_files.is_own_echo(CHANNEL, chat, message_id=mid) or self._seen_before("out:" + mid if mid else ""):
+        typed = str(message.get('text') or '').strip()
+        attachments = [a for a in message.get('attachments') or [] if isinstance(a, dict)]
+        kinds = [
+            'image' if str(a.get('type') or '') in ('image', 'gif') else 'file' for a in attachments
+        ]
+        if self._is_bot_echo(customer, msg_id, typed, kinds):
             return
-        text = str(msg.get("text") or "").strip()
-        atts = [a for a in (msg.get("attachments") or []) if isinstance(a, dict)]
-        kinds = [("image" if str(a.get("type") or "") in ("image", "gif") else "file") for a in atts]
-        if atts:
-            # The bot sends a photo with its caption in ONE message: one attachment of the bot's is the whole echo.
-            if any(chat_files.is_own_echo(CHANNEL, chat, kind=k) for k in kinds):
-                return
-        elif chat_files.is_own_echo(CHANNEL, chat, text=text):
-            return
-        client = self._client or httpx.AsyncClient(timeout=httpx.Timeout(60.0))
-        self._client = client
-        files, notes = [], []
-        for att, kind in zip(atts, kinds):
-            atype = str(att.get("type") or "")
-            pl = att.get("payload") or {}
-            url = str(pl.get("url") or "")
-            name = str(pl.get("name") or "").strip()
-            if atype in ("image", "gif", "file") and url:
+        client = self._shared_client()
+        saved_files, notes = [], []
+        for attachment, kind in zip(attachments, kinds):
+            att_type = str(attachment.get('type') or '')
+            payload = attachment.get('payload') or {}
+            url = str(payload.get('url') or '')
+            label = str(payload.get('name') or '').strip()
+            if url and att_type in ('image', 'gif', 'file'):
+                thumbs = self._thumbs(payload) if att_type == 'image' else ()
                 try:
-                    data, mime = await self._download(client, url, self._thumbs(pl) if atype == "image" else ())
-                except Exception as e:
-                    notes.append(f"[{atype} {name}: {type(e).__name__}: {e}: {url}]")
+                    content, mime = await self._download(client, url, thumbs)
+                except Exception as exc:
+                    notes.append(f'[{att_type} {label}: {type(exc).__name__}: {exc}: {url}]')
                     continue
-                dest = await asyncio.to_thread(self._save, chat, data, mime, name or url, "zalo_oa_staff",
-                                               kind == "image")
-                files.append({"path": str(dest), "kind": kind,
-                              "name": name or ("photo" if kind == "image" else "file")})
-            elif atype == "sticker":
-                notes.append("[sticker]")
-            elif atype == "link":
-                notes.append(link_text(pl))
+                saved_to = await asyncio.to_thread(
+                    self._save,
+                    customer,
+                    content,
+                    mime,
+                    label or url,
+                    'zalo_oa_staff',
+                    kind == 'image',
+                )
+                default_label = 'photo' if kind == 'image' else 'file'
+                saved_files.append(
+                    {'path': str(saved_to), 'kind': kind, 'name': label or default_label}
+                )
+            elif att_type == 'sticker':
+                notes.append('[sticker]')
+            elif att_type == 'link':
+                notes.append(link_text(payload))
             elif url:
-                notes.append(f"[{atype}: {url}]")
-        words = "\n".join([t for t in notes if t] + ([text] if text else [])).strip()
-        if not words and not files:
+                notes.append(f'[{att_type}: {url}]')
+        lines = [note for note in notes if note]
+        if typed:
+            lines.append(typed)
+        words = '\n'.join(lines).strip()
+        if not words and not saved_files:
             return
-        try:   # A chat the OA opened shows the customer's name, not the bare user id
-            name = await self._name_of(client, chat)
+        # A chat opened by the OA should show the customer's name, not a bare user id.
+        try:
+            customer_name = await self._name_of(client, customer)
         except Exception:  # noqa: BLE001
-            name = ""
-        await self.event_fn("staff_sent", {
-            "chat_id": chat, "account_id": self.account_id, "message_id": mid, "text": words, "files": files,
-            "platform": CHANNEL, "ts": time.time(), "customer_name": name})
+            customer_name = ''
+        await self.event_fn(
+            'staff_sent',
+            {
+                'chat_id': customer,
+                'account_id': self.account_id,
+                'message_id': msg_id,
+                'text': words,
+                'files': saved_files,
+                'platform': CHANNEL,
+                'ts': time.time(),
+                'customer_name': customer_name,
+            },
+        )
 
-    def _save(self, chat, data, mime, name_or_url, prefix, image=False):
-        """Write one downloaded file into the chat's download folder, named by `file_extension`. Never an empty file."""
+    def _save(self, chat_id, data, mime, name_or_url, prefix, image=False):
+        """Store one downloaded file in the chat's download folder, suffixed by `file_extension`.
+        Refuses to write an empty file."""
         if not data:
-            raise EmptyDownload("Zalo returned an empty file")
-        ddir = self.download_dir(chat) if callable(self.download_dir) else self.download_dir
-        d = Path(ddir) if ddir else Path("zalo-oa-inbox")
-        d.mkdir(parents=True, exist_ok=True)
-        dest = d / f"{prefix}_{int(time.time() * 1000)}{file_extension(data, mime, name_or_url, image)}"
-        dest.write_bytes(data)
-        return dest
+            raise EmptyDownload('Zalo returned an empty file')
+        if callable(self.download_dir):
+            folder = self.download_dir(chat_id)
+        else:
+            folder = self.download_dir
+        target_dir = Path(folder) if folder else Path('zalo-oa-inbox')
+        target_dir.mkdir(parents=True, exist_ok=True)
+        suffix = file_extension(data, mime, name_or_url, image)
+        target = target_dir / f'{prefix}_{int(time.time() * 1000)}{suffix}'
+        target.write_bytes(data)
+        return target
 
-    # ---- One turn ---------------------------------------------------------------------
-    async def _handle_turn(self, client, chat, text, meta=None):
-        files = []
+    # ---- One turn ------------------------------------------------------------------------------
+
+    async def _handle_turn(self, client, chat_id, text, meta=None):
         tools = []
-        t0 = time.monotonic()
+        started = time.monotonic()
 
-        async def progress(txt):
-            name = ten_tool(txt)
-            if name and name not in tools:
-                tools.append(name)
+        async def progress(update):
+            tool_name = ten_tool(update)
+            if tool_name and tool_name not in tools:
+                tools.append(tool_name)
 
         try:
             reply = await self.answer_fn(text, meta, progress)
         except asyncio.CancelledError:
             return
-        except Exception as e:
-            print(f"[zalo_oa turn failed] {type(e).__name__}: {e}", file=sys.stderr)
-            from telegram_bot import CAU_LOI_NGUOI_THAT
-            reply = (CAU_LOI_NGUOI_THAT if self.giau_trang_thai else f"⚠ {type(e).__name__}: {e}")
-        silent = False
-        if isinstance(reply, dict):
-            files = reply.get("files") or []
-            silent = bool(reply.get("im_lang"))
-            reply = reply.get("text") or ""
-        if silent and not str(reply or "").strip() and not files:
-            return
-        if not self.giau_trang_thai:
-            reply = with_trace(reply, tools, time.monotonic() - t0)
-        if str(reply or "").strip() or not files:
-            await self._send(client, chat, reply)
-        for f in files:
-            fpath, fcap = (f.get("path"), f.get("caption", "")) if isinstance(f, dict) else (f, "")
-            ok, err = await self.send_file(fpath, fcap, chat=chat)
-            if not ok and not self.giau_trang_thai:
-                await self._send(client, chat, f"⚠ {Path(str(fpath)).name}: {err}")
+        except Exception as exc:
+            print(f'[zalo_oa turn failed] {type(exc).__name__}: {exc}', file=sys.stderr)
+            if self.giau_trang_thai:
+                from telegram_bot import CAU_LOI_NGUOI_THAT
 
-    # ---- Lifecycle --------------------------------------------------------------------
+                reply = CAU_LOI_NGUOI_THAT
+            else:
+                reply = f'⚠ {type(exc).__name__}: {exc}'
+        attachments = []
+        if isinstance(reply, dict):
+            attachments = reply.get('files') or []
+            keep_quiet = bool(reply.get('im_lang'))
+            reply = reply.get('text') or ''
+            if keep_quiet and not str(reply or '').strip() and not attachments:
+                return
+        if not self.giau_trang_thai:
+            reply = with_trace(reply, tools, time.monotonic() - started)
+        if not attachments or str(reply or '').strip():
+            await self._send(client, chat_id, reply)
+        for item in attachments:
+            if isinstance(item, dict):
+                file_path, file_caption = item.get('path'), item.get('caption', '')
+            else:
+                file_path, file_caption = item, ''
+            ok, error = await self.send_file(file_path, file_caption, chat_id=chat_id)
+            if not ok and not self.giau_trang_thai:
+                await self._send(client, chat_id, f'⚠ {Path(str(file_path)).name}: {error}')
+
+    # ---- Lifecycle -----------------------------------------------------------------------------
+
+    def _mark_failed(self, why: str) -> None:
+        self.status = 'error'
+        self.last_error = why
+
     async def _watch(self):
-        """No connection to hold: the webhook pushes. Make sure a token works and learn the OA id,
-        then stay registered, refreshing the token before it runs out."""
-        cr = KEEPER.load(self.account_id, self._raw)
-        if missing_parts(cr):
-            # Without the OA secret key every webhook POST fails the signature check (401) and the bot
-            # would look healthy while hearing nothing: refuse to start instead.
-            self.status = "error"
-            self.last_error = localefmt.chu("Còn thiếu: ", "Missing: ") + ", ".join(missing_parts(cr))
+        """Nothing to connect to (the webhook pushes). Check the token, learn the OA id, register,
+        then keep renewing the token ahead of its expiry until stopped."""
+        gaps = missing_parts(KEEPER.load(self.account_id, self._raw))
+        if gaps:
+            # Without the OA secret key every webhook call fails its signature check (401): the bot
+            # would look fine while hearing nothing, so it does not start at all.
+            self._mark_failed(localefmt.chu('Còn thiếu: ', 'Missing: ') + ', '.join(gaps))
             return
-        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as c:
-            info = await whoami(c, self)
-        if not info.get("ok"):
-            self.status = "error"
-            self.last_error = info.get("error", "")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            identity = await whoami(client, self)
+        if not identity.get('ok'):
+            self._mark_failed(identity.get('error', ''))
             self.loi_danh_tinh = self.last_error
             return
-        self.oa_id = info.get("username", "") or self.oa_id
+        self.oa_id = identity.get('username', '') or self.oa_id
         self.bot_id = self.oa_id
-        self.bot_username = info.get("bot_name", "")
-        self.loi_danh_tinh = ""
-        old = _REGISTRY.get(self.oa_id)
-        if old is not None and old is not self:
-            print(f"[zalo_oa] OA {self.oa_id} was served by another bot; the newest one takes over",
-                  file=sys.stderr)
+        self.bot_username = identity.get('bot_name', '')
+        self.loi_danh_tinh = ''
+        previous = _REGISTRY.get(self.oa_id)
+        if previous is not None and previous is not self:
+            print(
+                f'[zalo_oa] OA {self.oa_id} was served by another bot; the newest one takes over',
+                file=sys.stderr,
+            )
         _REGISTRY[self.oa_id] = self
-        self.status = "polling"
-        self.last_error = ""
+        self.status = 'polling'
+        self.last_error = ''
         asyncio.create_task(self._safe_backfill())
         try:
-            while not self._stop:
-                cr = KEEPER.load(self.account_id, self._raw)
-                left = float(cr.get("expires_at") or 0) - time.time() - REFRESH_MARGIN
-                await asyncio.sleep(max(60.0, min(left, 3600.0)))
-                if self._stop:
-                    break
-                tok, err = await self._token()
-                if not tok:
-                    # Keep listening: an access token that still works carries replies until it
-                    # expires, and the owner sees why on the bot card.
-                    self.last_error = err
-                    print(f"[zalo_oa] token refresh for OA {self.oa_id}: {err}", file=sys.stderr)
-                    await asyncio.sleep(600)
-                else:
-                    self.last_error = ""
+            await self._keep_token_fresh()
         finally:
             if _REGISTRY.get(self.oa_id) is self:
                 _REGISTRY.pop(self.oa_id, None)
 
+    async def _keep_token_fresh(self):
+        while not self._stop:
+            cr = KEEPER.load(self.account_id, self._raw)
+            until_renewal = float(cr.get('expires_at') or 0) - time.time() - REFRESH_MARGIN
+            await asyncio.sleep(max(60.0, min(until_renewal, 3600.0)))
+            if self._stop:
+                return
+            token, error = await self._token()
+            if token:
+                self.last_error = ''
+                continue
+            # Stay registered: an access token that still works carries replies until it runs
+            # out, and the owner reads the reason on the bot card.
+            self.last_error = error
+            print(f'[zalo_oa] token refresh for OA {self.oa_id}: {error}', file=sys.stderr)
+            await asyncio.sleep(600)
+
     async def _safe_backfill(self):
         try:
             await self.backfill_names()
-        except Exception as e:
-            print(f"[zalo_oa backfill] {type(e).__name__}: {e}", file=sys.stderr)
+        except Exception as exc:
+            print(f'[zalo_oa backfill] {type(exc).__name__}: {exc}', file=sys.stderr)
 
     def start(self):
         self._stop = False
-        self.status = "starting"
-        if not self._task or self._task.done():
+        self.status = 'starting'
+        if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._watch())
 
     def stop(self):
         self._stop = True
-        self.status = "stopped"
+        self.status = 'stopped'
         if _REGISTRY.get(self.oa_id) is self:
             _REGISTRY.pop(self.oa_id, None)
-        for t in list(self._current.values()):
-            if t and not t.done():
-                t.cancel()
+        for running in list(self._current.values()):
+            if running and not running.done():
+                running.cancel()
         self._current.clear()
         self._cho.clear()
         if self._task:
             self._task.cancel()
             self._task = None
-        if self._client:
-            c, self._client = self._client, None
+        client, self._client = self._client, None
+        if client:
             try:
-                asyncio.get_event_loop().create_task(c.aclose())
+                asyncio.get_event_loop().create_task(client.aclose())
             except Exception:
                 pass
 
 
 async def whoami(client, bot: ZaloOABot) -> dict:
-    """Ask Zalo which OA this token belongs to. {"ok", "username" (OA id), "bot_name"} or {"ok": False, "error"}."""
-    d = await bot._call(client, "GET", "/v2.0/oa/getoa")
-    if not d.get("ok"):
-        return {"ok": False, "error": d.get("error", "")}
-    info = d.get("data") or {}
-    oa_id = str(info.get("oa_id") or "")
+    """Ask Zalo which OA the bot's token belongs to.
+
+    {"ok": True, "username": <OA id>, "bot_name", "account_type"} or {"ok": False, "error"}.
+    """
+    answer = await bot._call(client, 'GET', '/v2.0/oa/getoa')
+    if not answer.get('ok'):
+        return {'ok': False, 'error': answer.get('error', '')}
+    oa = answer.get('data') or {}
+    oa_id = str(oa.get('oa_id') or '')
     if not oa_id:
-        return {"ok": False, "error": localefmt.chu("Zalo không trả về OA nào cho token này",
-                                                    "Zalo returned no OA for this token")}
-    return {"ok": True, "username": oa_id, "bot_name": str(info.get("name") or ""),
-            "account_type": str(info.get("package_name") or info.get("oa_type") or "")}
+        return {
+            'ok': False,
+            'error': localefmt.chu(
+                'Zalo không trả về OA nào cho token này', 'Zalo returned no OA for this token'
+            ),
+        }
+    return {
+        'ok': True,
+        'username': oa_id,
+        'bot_name': str(oa.get('name') or ''),
+        'account_type': str(oa.get('package_name') or oa.get('oa_type') or ''),
+    }
 
 
 async def check_credentials(raw: str) -> dict:
-    """For the Add account form: refresh once (that is the only way to learn whether the keys work
-    and which OA it is), keep the rotated pair for the account about to be saved, read the OA."""
+    """Validate what the owner pasted in the Add account form.
+
+    Refreshing once is the only way to know the keys work and which OA they open, so this spends
+    the pasted refresh token, parks the rotated pair for the account about to be saved and reads
+    the OA's identity.
+    """
     cr = split_credentials(raw)
-    thieu = missing_parts(cr)
-    if thieu:
-        return {"ok": False, "error": localefmt.chu("Còn thiếu: " + ", ".join(thieu),
-                                                    "Missing: " + ", ".join(thieu))}
-    pasted = cr["refresh_token"]
-    newer = _take_pending(pasted)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as c:
-        if newer is None:
-            res = await refresh_tokens(c, cr)
-            if not res.get("ok"):
-                return {"ok": False, "error": res.get("error", "")}
-            newer = {**cr, "access_token": res["access_token"], "refresh_token": res["refresh_token"],
-                     "expires_at": res["expires_at"]}
-        probe = ZaloOABot(dump_credentials(newer), "", None, giau_trang_thai=True)
-        info = await whoami(c, probe)
-    if info.get("ok"):
-        newer["oa_id"] = info["username"]
-    _remember_pending(pasted, newer)
-    return info
+    gaps = missing_parts(cr)
+    if gaps:
+        return {'ok': False, 'error': _missing_message(gaps)}
+    pasted_refresh = cr['refresh_token']
+    rotated = _claim_parked_pair(pasted_refresh)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+        if rotated is None:
+            outcome = await refresh_tokens(client, cr)
+            if not outcome.get('ok'):
+                return {'ok': False, 'error': outcome.get('error', '')}
+            rotated = _with_new_pair(cr, outcome)
+        probe = ZaloOABot(dump_credentials(rotated), '', None, giau_trang_thai=True)
+        identity = await whoami(client, probe)
+    if identity.get('ok'):
+        rotated['oa_id'] = identity['username']
+    _park_rotated_pair(pasted_refresh, rotated)
+    return identity
 
 
-# Error codes the owner can act on (OA Open API v3). Unknown codes keep Zalo's own message.
-_WINDOW = ("khách đã lâu không nhắn cho OA nên Zalo không cho gửi tin tư vấn nữa. Khách nhắn lại là "
-           "mở lại khung trả lời",
-           "the customer has not written to the OA for too long, so Zalo no longer allows a consultation "
-           "message. The window reopens when they write again")
+# Zalo error codes (OA Open API v3) the owner can do something about, as (vi, en). Other codes
+# keep the message Zalo sent.
+_WINDOW = (
+    'khách đã lâu không nhắn cho OA nên Zalo không cho gửi tin tư vấn nữa. Khách nhắn lại là '
+    'mở lại khung trả lời',
+    'the customer has not written to the OA for too long, so Zalo no longer allows a consultation '
+    'message. The window reopens when they write again',
+)
 _ERRORS = {
-    -216: ("access token Zalo OA không hợp lệ. Naota đã thử làm mới; nếu vẫn lỗi, tạo refresh token mới rồi dán lại",
-           "the Zalo OA access token is invalid. Naota tried to refresh it; if it still fails, create a new "
-           "refresh token and paste it again"),
-    -124: ("access token Zalo OA đã hết hạn", "the Zalo OA access token has expired"),
-    -213: ("người này chưa quan tâm OA hoặc đã bỏ quan tâm", "this person does not follow the OA (or unfollowed it)"),
+    -216: (
+        'access token Zalo OA không hợp lệ. Naota đã thử làm mới; nếu vẫn lỗi, tạo refresh token '
+        'mới rồi dán lại',
+        'the Zalo OA access token is invalid. Naota tried to refresh it; if it still fails, create '
+        'a new refresh token and paste it again',
+    ),
+    -124: ('access token Zalo OA đã hết hạn', 'the Zalo OA access token has expired'),
+    -213: (
+        'người này chưa quan tâm OA hoặc đã bỏ quan tâm',
+        'this person does not follow the OA (or unfollowed it)',
+    ),
     -230: _WINDOW,
-    -224: ("gói dịch vụ của OA chưa cho dùng tính năng này qua API. Kiểm tra gói OA ở oa.zalo.me",
-           "the OA's service package does not allow this through the API. Check the OA package on oa.zalo.me"),
-    -14029: ("app trên developers.zalo.me chưa được duyệt hoặc chưa được cấp quyền cho OA này",
-             "the app on developers.zalo.me is not approved or not granted access to this OA"),
-    -201: ("tham số sai, thường là user id không thuộc OA này", "invalid parameter, usually a user id that does not belong to this OA"),
-    -235: ("loại OA này chưa được Zalo cho dùng tính năng này qua API (thường gặp khi đọc thông tin khách)",
-           "this OA type may not use this through the API (seen when reading customer details)"),
-    -32: ("vượt hạn mức gọi API của Zalo, thử lại sau", "Zalo API rate limit reached, try again later"),
+    -224: (
+        'gói dịch vụ của OA chưa cho dùng tính năng này qua API. Kiểm tra gói OA ở oa.zalo.me',
+        "the OA's service package does not allow this through the API. Check the OA package on "
+        'oa.zalo.me',
+    ),
+    -14029: (
+        'app trên developers.zalo.me chưa được duyệt hoặc chưa được cấp quyền cho OA này',
+        'the app on developers.zalo.me is not approved or not granted access to this OA',
+    ),
+    -201: (
+        'tham số sai, thường là user id không thuộc OA này',
+        'invalid parameter, usually a user id that does not belong to this OA',
+    ),
+    -235: (
+        'loại OA này chưa được Zalo cho dùng tính năng này qua API (thường gặp khi đọc thông tin '
+        'khách)',
+        'this OA type may not use this through the API (seen when reading customer details)',
+    ),
+    -32: (
+        'vượt hạn mức gọi API của Zalo, thử lại sau',
+        'Zalo API rate limit reached, try again later',
+    ),
 }
 
 
-def _explain_error(code, fallback="") -> str:
+def _explain_error(code, fallback='') -> str:
     try:
-        ci = int(code)
+        numeric = int(code)
     except Exception:
-        ci = None
-    vi_en = _ERRORS.get(ci) if ci is not None else None
-    if vi_en:
-        return localefmt.chu(f"{vi_en[0]} ({ci})", f"{vi_en[1]} ({ci})")
-    return f"{fallback or 'error'}" + (f" ({code})" if code else "")
+        numeric = None
+    known = _ERRORS.get(numeric) if numeric is not None else None
+    if known:
+        vi, en = known
+        return localefmt.chu(f'{vi} ({numeric})', f'{en} ({numeric})')
+    suffix = f' ({code})' if code else ''
+    return str(fallback or 'error') + suffix
 
 
-# ---- Domain verification ----------------------------------------------------------------
+# ---- Domain verification ------------------------------------------------------------------------
+
+_CODE_CHARS = r'[A-Za-z0-9_\-]{6,80}'
+
+
 def parse_site_code(raw: str) -> str:
-    """The code Zalo gives for domain verification, from whatever the owner pasted: the file name
-    `zalo_verifier<code>.html`, the meta tag, or the bare code."""
-    s = str(raw or "").strip()
-    m = re.search(r"zalo_verifier([A-Za-z0-9_\-]{6,80})\.html", s)
-    if m:
-        return m.group(1)
-    m = re.search(r"zalo-platform-site-verification[^>]*content\s*=\s*[\"']([A-Za-z0-9_\-]{6,80})[\"']", s)
-    if m:
-        return m.group(1)
-    return s if re.fullmatch(r"[A-Za-z0-9_\-]{6,80}", s) else ""
+    """Extract Zalo's domain verification code from whatever was pasted: the file name
+    `zalo_verifier<code>.html`, the meta tag, or the code on its own."""
+    text = str(raw or '').strip()
+    patterns = (
+        rf'zalo_verifier({_CODE_CHARS})\.html',
+        rf'zalo-platform-site-verification[^>]*content\s*=\s*["\']({_CODE_CHARS})["\']',
+    )
+    for pattern in patterns:
+        found = re.search(pattern, text)
+        if found:
+            return found.group(1)
+    if re.fullmatch(_CODE_CHARS, text):
+        return text
+    return ''
 
 
 def verifier_html(code: str) -> str:
-    return ("<!DOCTYPE html>\n<html><head>\n"
-            f"<meta name=\"zalo-platform-site-verification\" content=\"{code}\" />\n"
-            "</head><body>There Is No Limit To What You Can Accomplish Using Zalo!</body></html>\n")
+    meta = f'<meta name="zalo-platform-site-verification" content="{code}" />'
+    return (
+        '<!DOCTYPE html>\n<html><head>\n'
+        + meta
+        + '\n</head><body>There Is No Limit To What You Can Accomplish Using Zalo!</body></html>\n'
+    )

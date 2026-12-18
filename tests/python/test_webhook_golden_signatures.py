@@ -1,12 +1,13 @@
-"""golden signature fixtures for webhook_verify (webhook platform M4).
+"""Frozen signature fixtures for webhook_verify (webhook platform M4).
 
     python tests/run.py webhook_golden_signatures
 
-The fixtures in tests/fixtures/webhooks/signatures.json are FROZEN: a change to webhook_verify that alters what a
-provider's real signature looks like fails here. `github_docs_vector` is the example GitHub publishes in its own
-documentation (an independent check of the scheme); the others were computed once from the providers' published
-schemes; `systeme_io_synthetic` is an assumed scheme until a real Systeme.io delivery replaces it.
-Each fixture also goes through the real receive path (WebhookFeature.accept) with Starlette-style headers.
+tests/fixtures/webhooks/signatures.json is FROZEN: any webhook_verify change that alters what a
+provider's genuine signature looks like fails here. `github_docs_vector` is the sample GitHub
+prints in its own docs (an outside check of the scheme); the rest were computed once from each
+provider's published scheme; `systeme_io_synthetic` follows an assumed scheme until a real
+Systeme.io delivery takes its place. Every fixture also travels the real receive path
+(WebhookFeature.accept) with Starlette-style headers.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -32,106 +33,129 @@ import webhook_verify as wv  # noqa: E402
 from starlette.datastructures import Headers  # noqa: E402
 
 fails = []
+SIGNED_PROVIDERS = {'github', 'stripe', 'shopify', 'hmac_sha256', 'systeme_io'}
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail=''):
+    note = '  [' + str(detail) + ']' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
         fails.append(name)
 
 
-data = json.loads(
-    (ROOT / 'tests' / 'fixtures' / 'webhooks' / 'signatures.json').read_text(encoding='utf-8')
-)
-FX = data['fixtures']
-check(
-    'fixtures present for every provider with a signature',
-    {f['provider'] for f in FX} >= {'github', 'stripe', 'shopify', 'hmac_sha256', 'systeme_io'},
-)
-check(
-    'the only provider-documented vector is labelled as such; the Systeme.io one says SYNTHETIC',
-    [f['name'] for f in FX if 'documentation' in f['origin']] == ['github_docs_vector']
-    and all('SYNTHETIC' in f['origin'] for f in FX if f['provider'] == 'systeme_io'),
-)
+def load_fixtures():
+    path = ROOT / 'tests' / 'fixtures' / 'webhooks' / 'signatures.json'
+    return json.loads(path.read_text(encoding='utf-8'))['fixtures']
 
-for f in FX:
-    cfg = wv.validate(
-        dict({'provider': f['provider'], 'secret': f['secret']}, **(f.get('config') or {}))
+
+def verify_settings(fixture):
+    """The hook's verify block: provider and secret, plus any provider-specific config."""
+    return dict(
+        {'provider': fixture['provider'], 'secret': fixture['secret']},
+        **(fixture.get('config') or {}),
     )
-    hdr = Headers(f['headers'])  # real header object: case-insensitive like a request's
-    ok, why, kver, form = wv.verify_ex(cfg, f['secret'], hdr, f['body'].encode(), f['now'] or None)
-    check(f"{f['name']}: {'accepted' if f['valid'] else 'refused'}", ok == f['valid'], why)
-    if f.get('signed_form'):
+
+
+def body_bytes(fixture):
+    return fixture['body'].encode()
+
+
+FIXTURES = load_fixtures()
+
+
+def check_fixture_labels():
+    check(
+        'fixtures present for every provider with a signature',
+        {fixture['provider'] for fixture in FIXTURES} >= SIGNED_PROVIDERS,
+    )
+    documented = [fixture['name'] for fixture in FIXTURES if 'documentation' in fixture['origin']]
+    systeme_marked = all(
+        'SYNTHETIC' in fixture['origin']
+        for fixture in FIXTURES
+        if fixture['provider'] == 'systeme_io'
+    )
+    check(
+        'the only provider-documented vector is labelled as such; the Systeme.io one says SYNTHETIC',
+        documented == ['github_docs_vector'] and systeme_marked,
+    )
+
+
+def check_verify(fixture):
+    config = wv.validate(verify_settings(fixture))
+    # A real Headers object, case-insensitive just like the one on a request.
+    headers = Headers(fixture['headers'])
+    accepted, reason, _key_version, matched_form = wv.verify_ex(
+        config, fixture['secret'], headers, body_bytes(fixture), fixture['now'] or None
+    )
+    verdict = 'accepted' if fixture['valid'] else 'refused'
+    check(f'{fixture["name"]}: {verdict}', accepted == fixture['valid'], reason)
+    if fixture.get('signed_form'):
         check(
-            f"{f['name']}: the matched normalisation form is recorded ({f['signed_form']})",
-            form == f['signed_form'],
-            form,
+            f'{fixture["name"]}: the matched normalisation form is recorded ({fixture["signed_form"]})',
+            matched_form == fixture['signed_form'],
+            matched_form,
         )
-    if f.get('event'):
-        n = wv.normalize(
-            f['provider'], hdr, wr.parse_payload(f['body'].encode(), 'application/json')[0]
-        )
+    if fixture.get('event'):
+        payload = wr.parse_payload(body_bytes(fixture), 'application/json')[0]
+        event = wv.normalize(fixture['provider'], headers, payload)
         check(
-            f"{f['name']}: normalised type and id",
-            n['type'] == f['event']['type'] and n['id'] == f['event']['id'],
-            n,
+            f'{fixture["name"]}: normalised type and id',
+            event['type'] == fixture['event']['type'] and event['id'] == fixture['event']['id'],
+            event,
         )
 
 
-async def through_accept():
-    sent = []
+async def check_receive_path():
+    delivered = []
 
-    async def run_task(b, t, l):
+    async def run_task(brain, text, level):
         return 'ok', ''
 
-    async def nop(*a, **k):
+    async def run_workflow(*args, **kwargs):
         return '', '', False
 
-    async def send(*a, **k):
-        sent.append(a)
+    async def send(*args, **kwargs):
+        delivered.append(args)
         return True, ''
 
-    feat = wt.WebhookFeature(
-        wt.WebhookDeps(
-            state_dir=lambda: STATE,
-            run_task=run_task,
-            run_workflow=nop,
-            send=send,
-            base_url=lambda r: '',
-        )
+    deps = wt.WebhookDeps(
+        state_dir=lambda: STATE,
+        run_task=run_task,
+        run_workflow=run_workflow,
+        send=send,
+        base_url=lambda r: '',
     )
-    import time as _t
+    feature = wt.WebhookFeature(deps)
 
-    for f in FX:
-        if f['provider'] == 'stripe' and f['valid']:
-            continue  # its timestamp is fixed in the past: covered by verify() above
-        h, tok, err = feat.create(
-            '/b',
-            name=f['name'],
-            target='task',
-            text='x',
-            verify=dict(
-                {'provider': f['provider'], 'secret': f['secret']}, **(f.get('config') or {})
-            ),
+    for fixture in FIXTURES:
+        if fixture['provider'] == 'stripe' and fixture['valid']:
+            continue  # its timestamp is pinned in the past; verify() above already covers it
+        hook, token, _ = feature.create(
+            '/b', name=fixture['name'], target='task', text='x', verify=verify_settings(fixture)
         )
-        if f['provider'] == 'hmac_sha256':
-            continue  # same: timestamped
-        code, _ = await feat.accept(
-            h['id'], tok, f['body'].encode(), 'application/json', '', headers=Headers(f['headers'])
+        if fixture['provider'] == 'hmac_sha256':
+            continue  # timestamped as well, for the same reason
+        status, _ = await feature.accept(
+            hook['id'],
+            token,
+            body_bytes(fixture),
+            'application/json',
+            '',
+            headers=Headers(fixture['headers']),
         )
+        expected = 202 if fixture['valid'] else 401
         check(
-            f"{f['name']}: through the real receive path -> {'202' if f['valid'] else '401'}",
-            code == (202 if f['valid'] else 401),
-            code,
+            f'{fixture["name"]}: through the real receive path -> {expected}',
+            status == expected,
+            status,
         )
-    await feat.wait_idle()
+    await feature.wait_idle()
 
 
-asyncio.run(through_accept())
+check_fixture_labels()
+for fixture in FIXTURES:
+    check_verify(fixture)
+asyncio.run(check_receive_path())
 
 if fails:
     print(f'\nFAIL {len(fails)}: ' + ', '.join(fails))

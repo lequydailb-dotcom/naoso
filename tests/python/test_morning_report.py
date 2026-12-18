@@ -206,8 +206,8 @@ def src(rel):
 routes = src('server/routes/conversations.py')
 check(
     'route pair declared before /conversations/{conv_id}',
-    routes.index('"/conversations/morning-report"')
-    < routes.index('@router.get("/conversations/{conv_id}")'),
+    routes.index("'/conversations/morning-report'")
+    < routes.index("@router.get('/conversations/{conv_id}')"),
 )
 check(
     'startup wires notify and starts',

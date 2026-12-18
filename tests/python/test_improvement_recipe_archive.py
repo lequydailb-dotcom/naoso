@@ -1,4 +1,4 @@
-"""Actual SQL/Fernet/source owners; synthetic fixtures prove no native readiness."""
+"""Real SQL, Fernet and source owners; synthetic fixtures say nothing about native readiness."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -16,41 +16,41 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from unittest.mock import patch
 
-import improvement_store as IM
+import improvement_store as improvement_store_mod
 from improvement_blobs import AssetUnavailable
 from improvement_trial_context import ContextSource, capture_context
 from improvement_trial_semantics import capture_semantics
 import test_improvement_host_snapshots as sources
-import test_improvement_preparation as fixtures
-import test_improvement_experiment_selection as selections
-import test_improvement_improver_inputs as prepared_inputs
+import test_improvement_preparation as fixture_module
+import test_improvement_experiment_selection as selection_module
+import test_improvement_improver_inputs as prepared_module
 
-_SEED_SELECTION = selections.ExperimentSelectionTests.seed_technical_complete_cells
+_SEED_SELECTION = selection_module.ExperimentSelectionTests.seed_technical_complete_cells
 
 
 def semantic_capture(test, principal, surface, targets):
-    observed = capture_context(
+    seen = capture_context(
         [ContextSource('owner', test.brain, 'owner.md')], surface=surface, complete_plan=True
     )
-    item = observed['sources'][0]
-    text = test.protected.read_bytes().decode('utf-8')
+    entry = seen['sources'][0]
+    content_text = test.protected.read_bytes().decode('utf-8')
     return capture_semantics(
         surface={**surface, 'language': 'en'},
         sources=[
             {
                 'kind': 'file',
-                'ref': item['ref'],
-                'locator': {'root': item['root'], 'relative': item['relative']},
+                'ref': entry['ref'],
+                'locator': {'root': entry['root'], 'relative': entry['relative']},
                 'role': 'protected',
                 'required': True,
                 'present': True,
-                'identity': item['identity'],
-                'hash': item['hash'],
-                'projection': text,
-                'projection_hash': IM._hash(text),
+                'identity': entry['identity'],
+                'hash': entry['hash'],
+                'projection': content_text,
+                'projection_hash': improvement_store_mod._hash(content_text),
             }
         ],
-        content=text,
+        content=content_text,
         complete_plan=True,
     )
 
@@ -62,13 +62,13 @@ class RecipeArchiveTests(unittest.TestCase):
             'Actual encrypted canonical RecipeArchive is absent',
         )
         with patch.object(sources.HostSnapshotTests, 'context_capture', semantic_capture):
-            self.f = fixtures.PreparationTests()
+            self.f = fixture_module.PreparationTests()
             self.f.setUp()
         self.addCleanup(self.f.doCleanups)
         self.source = self.f.f.f
         self.owner, self.assets, self.store = self.f.owner, self.f.assets, self.f.store
         self.plans, self.host = self.f.plans, self.f.host
-        self.host.context_capture = lambda *args: semantic_capture(self.source, *args)
+        self.host.context_capture = lambda *positional: semantic_capture(self.source, *positional)
         from improvement_recipe_archive import RecipeArchive
 
         self.archive = RecipeArchive(self.plans)
@@ -83,15 +83,15 @@ class RecipeArchiveTests(unittest.TestCase):
         }
 
     def stage(self, suffix, instruction, *, evidence_refs=None):
-        raw = self.source.skill.read_bytes()
-        start = raw.index(b'Retain owner rules.')
+        unparsed = self.source.skill.read_bytes()
+        begin = unparsed.index(b'Retain owner rules.')
         if suffix == 'one':
             self.plans.authoring.declare_region(
                 self.owner,
                 'association-experiment',
                 self.source.target['revision_id'],
-                start,
-                len(raw),
+                begin,
+                len(unparsed),
                 expected_target_generation=1,
                 event_key='archive-owner-region',
             )
@@ -102,10 +102,10 @@ class RecipeArchiveTests(unittest.TestCase):
                 'version': 1,
                 'target_id': self.source.target['target_id'],
                 'base_revision_id': self.source.target['revision_id'],
-                'before_hash': hashlib.sha256(raw).hexdigest(),
+                'before_hash': hashlib.sha256(unparsed).hexdigest(),
                 'operation': 'replace_body_region',
-                'start': start,
-                'end': len(raw),
+                'start': begin,
+                'end': len(unparsed),
                 'replacement': 'Retain owner rules.\n' + instruction + '\n',
                 'hypothesis': 'Count authorized rows.',
                 'failure_signature': 'Omitted row.',
@@ -130,29 +130,33 @@ class RecipeArchiveTests(unittest.TestCase):
         )
 
     def rows(self, table):
-        with closing(self.store._conn()) as connection:
+        with closing(self.store._conn()) as conn:
             return [
-                dict(row)
-                for row in connection.execute('SELECT * FROM ' + table + ' ORDER BY rowid')
+                dict(db_row)
+                for db_row in conn.execute('SELECT * FROM ' + table + ' ORDER BY rowid')
             ]
 
     def no_publication(self):
         self.assertEqual(self.rows('improvement_recipes'), [])
         self.assertFalse(
-            [row for row in self.rows('improvement_events') if row['operation'] == 'recipe_capture']
+            [
+                db_row
+                for db_row in self.rows('improvement_events')
+                if db_row['operation'] == 'recipe_capture'
+            ]
         )
 
     def manifest(self, saved):
         return json.loads(self.assets.blobs.read(self.owner.brain_id, saved['manifest_hash']))
 
     def test_actual_encrypted_manifest_uses_original_source_pins_and_unverified_grade(self):
-        before = {
-            table: self.rows(table)
-            for table in ('agent_calls', 'improvement_case_exposures', 'improvement_operations')
+        earlier = {
+            relation: self.rows(relation)
+            for relation in ('agent_calls', 'improvement_case_exposures', 'improvement_operations')
         }
-        saved = self.capture()
+        persisted = self.capture()
         self.assertEqual(
-            set(saved),
+            set(persisted),
             {
                 'kind',
                 'recipe_id',
@@ -163,10 +167,10 @@ class RecipeArchiveTests(unittest.TestCase):
                 'business_proof',
             },
         )
-        self.assertRegex(saved['recipe_id'], '^ir_[0-9a-f]{24}$')
-        manifest = self.manifest(saved)
+        self.assertRegex(persisted['recipe_id'], '^ir_[0-9a-f]{24}$')
+        spec = self.manifest(persisted)
         self.assertEqual(
-            set(manifest),
+            set(spec),
             {
                 'version',
                 'kind',
@@ -206,7 +210,7 @@ class RecipeArchiveTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            set(manifest['source_basis']),
+            set(spec['source_basis']),
             {
                 'version',
                 'candidate',
@@ -217,7 +221,7 @@ class RecipeArchiveTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            set(manifest['source_basis']['candidate']),
+            set(spec['source_basis']['candidate']),
             {
                 'id',
                 'context_id',
@@ -233,7 +237,7 @@ class RecipeArchiveTests(unittest.TestCase):
             },
         )
         self.assertEqual(
-            set(manifest['source_basis']['context']),
+            set(spec['source_basis']['context']),
             {
                 'context_id',
                 'binding_hash',
@@ -244,9 +248,9 @@ class RecipeArchiveTests(unittest.TestCase):
                 'engine_config_hash',
             },
         )
-        self.assertEqual(manifest['verdict'], 'untested')
+        self.assertEqual(spec['verdict'], 'untested')
         self.assertEqual(
-            manifest['confidence_basis'],
+            spec['confidence_basis'],
             {
                 'attribution': 'not_isolated',
                 'candidate_outcome': 'unobserved',
@@ -255,33 +259,35 @@ class RecipeArchiveTests(unittest.TestCase):
                 'transfer': 'unverified',
             },
         )
-        self.assertEqual(manifest['authorship'], 'owner_unverified_procedure')
-        self.assertEqual(manifest['source_basis_hash'], IM._hash(manifest['source_basis']))
-        self.assertEqual(manifest['trial_refs'], [])
-        self.assertIsNone(manifest['source_basis']['preparation'])
-        self.assertIsNone(manifest['comparison'])
-        self.assertLessEqual(manifest['expires_at'], manifest['checked_at'] + 2592000)
+        self.assertEqual(spec['authorship'], 'owner_unverified_procedure')
         self.assertEqual(
-            manifest['target_protected_hash'], self.rows('improvement_targets')[0]['protected_hash']
+            spec['source_basis_hash'], improvement_store_mod._hash(spec['source_basis'])
         )
-        self.assertNotEqual(manifest['owner_rule_hash'], manifest['target_protected_hash'])
+        self.assertEqual(spec['trial_refs'], [])
+        self.assertIsNone(spec['source_basis']['preparation'])
+        self.assertIsNone(spec['comparison'])
+        self.assertLessEqual(spec['expires_at'], spec['checked_at'] + 2592000)
+        self.assertEqual(
+            spec['target_protected_hash'], self.rows('improvement_targets')[0]['protected_hash']
+        )
+        self.assertNotEqual(spec['owner_rule_hash'], spec['target_protected_hash'])
         ciphertext = self.assets.blobs._path(
-            self.owner.brain_id, saved['manifest_hash']
+            self.owner.brain_id, persisted['manifest_hash']
         ).read_bytes()
         self.assertTrue(ciphertext.startswith(b'enc:'))
         self.assertNotIn(self.decision['procedure'].encode(), ciphertext)
-        self.assertEqual({table: self.rows(table) for table in before}, before)
+        self.assertEqual({relation: self.rows(relation) for relation in earlier}, earlier)
         self.assertEqual(self.rows('improvement_recipe_states')[0]['generation'], 1)
 
-    def test_second_original_candidate_preserves_own_provenance(self):
-        candidate = self.stage('two', 'Check each selected total twice.')
-        saved = self.capture(candidate_id=candidate['candidate_id'])
-        self.assertEqual(self.manifest(saved)['source_basis']['candidate']['ordinal'], 2)
+    def test_second_original_contender_retains_own_provenance(self):
+        contender = self.stage('two', 'Check each selected total twice.')
+        persisted = self.capture(candidate_id=contender['candidate_id'])
+        self.assertEqual(self.manifest(persisted)['source_basis']['candidate']['ordinal'], 2)
 
-    def test_no_entry_records_only_actual_basis_and_replays_cold(self):
-        saved = self.capture(decision={'kind': 'NO_ENTRY'})
+    def test_no_entry_records_only_actual_basis_and_replays_fresh(self):
+        persisted = self.capture(decision={'kind': 'NO_ENTRY'})
         self.assertEqual(
-            set(saved),
+            set(persisted),
             {
                 'kind',
                 'experiment_id',
@@ -306,21 +312,23 @@ class RecipeArchiveTests(unittest.TestCase):
                 self.host, '_snapshot_observe', side_effect=AssertionError('Replay cannot refresh')
             ),
         ):
-            self.assertEqual(self.capture(decision={'kind': 'NO_ENTRY'}), saved)
+            self.assertEqual(self.capture(decision={'kind': 'NO_ENTRY'}), persisted)
 
-    def test_changed_payload_conflicts_and_recorded_replay_is_cold_after_off(self):
-        saved = self.capture()
+    def test_changed_payload_conflicts_and_recorded_rerun_is_fresh_after_off(self):
+        persisted = self.capture()
         self.source.protected.unlink()
         self.assets.set_policy(self.owner, 'off', expected_version=0, event_key='archive-mode-off')
         with patch.object(
             self.assets.blobs, 'read', side_effect=AssertionError('Replay cannot decrypt')
         ):
-            self.assertEqual(self.capture(), saved)
-            with self.assertRaisesRegex(IM.ConflictError, 'event_payload_conflict'):
+            self.assertEqual(self.capture(), persisted)
+            with self.assertRaisesRegex(
+                improvement_store_mod.ConflictError, 'event_payload_conflict'
+            ):
                 self.capture(decision={**self.decision, 'cue': 'Changed cue'})
 
-    def test_closed_raw_text_and_expiry_validation_precedes_writes(self):
-        for change in (
+    def test_closed_raw_text_and_lapse_validation_precedes_writes(self):
+        for delta in (
             {'procedure': ' '},
             {'cue': '\0bad'},
             {'procedure': '\ud800'},
@@ -334,49 +342,49 @@ class RecipeArchiveTests(unittest.TestCase):
             {'cue': 'x' * 1001},
             {'procedure': 'x' * 16385},
         ):
-            with self.subTest(change=repr(change)), self.assertRaises(ValueError):
-                self.capture(decision={**self.decision, **change})
+            with self.subTest(change=repr(delta)), self.assertRaises(ValueError):
+                self.capture(decision={**self.decision, **delta})
         self.no_publication()
 
-    def test_source_drift_during_last_blob_write_refuses_all_rows_and_event(self):
-        write = self.assets.blobs.write
+    def test_source_deviation_during_last_blob_write_declines_all_rows_and_event(self):
+        do_write = self.assets.blobs.write
 
-        def drift(brain, raw):
-            digest = write(brain, raw)
+        def wander(brain, raw):
+            checksum = do_write(brain, raw)
             self.source.protected.write_bytes(b'Changed protected owner rule.\n')
-            return digest
+            return checksum
 
         with (
-            patch.object(self.assets.blobs, 'write', side_effect=drift),
-            self.assertRaises(IM.ConflictError),
+            patch.object(self.assets.blobs, 'write', side_effect=wander),
+            self.assertRaises(improvement_store_mod.ConflictError),
         ):
             self.capture()
         self.no_publication()
 
-    def test_no_entry_final_observation_cannot_publish_stale_decision(self):
+    def test_no_entry_last_observation_may_not_publish_stale_decision(self):
         observe = self.host._snapshot_observe
 
-        def drift(*args):
-            observe(*args)
+        def wander(*positional):
+            observe(*positional)
             self.source.protected.write_bytes(b'Changed final source.\n')
 
         with (
-            patch.object(self.host, '_snapshot_observe', side_effect=drift),
-            self.assertRaises(IM.ConflictError),
+            patch.object(self.host, '_snapshot_observe', side_effect=wander),
+            self.assertRaises(improvement_store_mod.ConflictError),
         ):
             self.capture(decision={'kind': 'NO_ENTRY'})
         self.no_publication()
 
-    def test_old_source_expiry_cannot_restart_at_copy_time(self):
-        created = self.rows('improvement_trial_contexts')[-1]['created_at']
+    def test_old_source_lapse_may_not_restart_at_copy_time(self):
+        made = self.rows('improvement_trial_contexts')[-1]['created_at']
         with (
-            patch('improvement_recipe_archive.time.time', return_value=created + 2592001),
+            patch('improvement_recipe_archive.time.time', return_value=made + 2592001),
             self.assertRaises(PermissionError),
         ):
             self.capture()
         self.no_publication()
 
-    def test_engine_drift_revocation_foreign_and_unsupported_provider_refuse(self):
+    def test_engine_deviation_withdrawal_alien_and_unsupported_provider_decline(self):
         from improvement_trial_file_sources import BrainFileFixtures
 
         with (
@@ -386,7 +394,7 @@ class RecipeArchiveTests(unittest.TestCase):
             self.capture()
         self.assertIs(type(self.host.fixture_observer), BrainFileFixtures)
         self.source.engine['reasoning'] = 'high'
-        with self.assertRaises(IM.ConflictError):
+        with self.assertRaises(improvement_store_mod.ConflictError):
             self.capture()
         self.source.engine['reasoning'] = 'medium'
         with self.assertRaises(PermissionError):
@@ -409,10 +417,10 @@ class RecipeArchiveTests(unittest.TestCase):
             self.capture()
         self.no_publication()
 
-    def test_generation_and_context_generation_cannot_be_caller_authority(self):
-        with self.assertRaises(IM.ConflictError):
+    def test_generation_and_context_generation_may_not_be_caller_authority(self):
+        with self.assertRaises(improvement_store_mod.ConflictError):
             self.capture(expected_generation=2)
-        with self.assertRaises((IM.ConflictError, TypeError)):
+        with self.assertRaises((improvement_store_mod.ConflictError, TypeError)):
             self.archive.capture(
                 self.owner,
                 'association-experiment',
@@ -424,22 +432,22 @@ class RecipeArchiveTests(unittest.TestCase):
             )
         self.no_publication()
 
-    def test_concurrent_same_event_has_one_immutable_record(self):
-        barrier = threading.Barrier(2)
+    def test_parallel_same_event_has_one_immutable_record(self):
+        gate = threading.Barrier(2)
 
         def capture(_):
-            barrier.wait(timeout=10)
+            gate.wait(timeout=10)
             return self.capture()
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            values = list(pool.map(capture, range(2)))
-        self.assertEqual(values[0], values[1])
+        with ThreadPoolExecutor(max_workers=2) as collection:
+            vals = list(collection.map(capture, range(2)))
+        self.assertEqual(vals[0], vals[1])
         self.assertEqual(len(self.rows('improvement_recipes')), 1)
 
-    def test_unknown_capture_cannot_guess_empty_owner_rules(self):
-        # Create another real source context with the original v1 collector.
+    def test_unrecognized_grab_may_not_guess_empty_owner_rules(self):
+        # Open one more real source context with the first-version collector.
         self.f.doCleanups()
-        self.f = fixtures.PreparationTests()
+        self.f = fixture_module.PreparationTests()
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
         self.source = self.f.f.f
@@ -453,15 +461,15 @@ class RecipeArchiveTests(unittest.TestCase):
             self.capture()
         self.no_publication()
 
-    def test_policy_off_during_slow_write_and_bad_readback_cannot_publish(self):
-        write = self.assets.blobs.write
+    def test_policy_off_during_sluggish_write_and_bad_readback_may_not_publish(self):
+        do_write = self.assets.blobs.write
 
         def off(brain, raw):
-            digest = write(brain, raw)
+            checksum = do_write(brain, raw)
             self.assets.set_policy(
                 self.owner, 'off', expected_version=0, event_key='archive-off-during-write'
             )
-            return digest
+            return checksum
 
         with (
             patch.object(self.assets.blobs, 'write', side_effect=off),
@@ -470,20 +478,20 @@ class RecipeArchiveTests(unittest.TestCase):
             self.capture()
         self.no_publication()
 
-    def test_late_holdout_alias_cannot_relabel_tuning_source(self):
-        write = self.assets.blobs.write
+    def test_tardy_holdout_alias_may_not_relabel_tuning_source(self):
+        do_write = self.assets.blobs.write
 
         def alias(brain, raw):
-            digest = write(brain, raw)
-            with self.store._Tx(self.store) as connection:
-                token = connection.execute(
+            checksum = do_write(brain, raw)
+            with self.store._Tx(self.store) as conn:
+                secret = conn.execute(
                     "SELECT fingerprint FROM improvement_case_families WHERE case_id='case-0' LIMIT 1"
                 ).fetchone()[0]
-                connection.execute(
+                conn.execute(
                     'INSERT INTO improvement_case_families VALUES(?,?,?,?,?)',
-                    (self.f.association['case_set_id'], 'case-1', brain, token, 'qualification'),
+                    (self.f.association['case_set_id'], 'case-1', brain, secret, 'qualification'),
                 )
-            return digest
+            return checksum
 
         with (
             patch.object(self.assets.blobs, 'write', side_effect=alias),
@@ -492,26 +500,26 @@ class RecipeArchiveTests(unittest.TestCase):
             self.capture()
         self.no_publication()
 
-    def test_manifest_readback_and_upstream_marker_are_checked_before_publication(self):
+    def test_manifest_readback_and_upstream_flag_are_checked_before_publication(self):
         from improvement_harness2_context import GRADER_VERDICT_MARKERS
 
         with self.assertRaises(ValueError):
             self.capture(decision={**self.decision, 'procedure': GRADER_VERDICT_MARKERS[0]})
-        read, write = self.assets.blobs.read, self.assets.blobs.write
+        read, do_write = self.assets.blobs.read, self.assets.blobs.write
         manifest_digest = None
 
         def written(brain, raw):
             nonlocal manifest_digest
-            manifest_digest = write(brain, raw)
+            manifest_digest = do_write(brain, raw)
             return manifest_digest
 
-        def changed(brain, digest):
-            value = read(brain, digest)
-            return value + b' ' if digest == manifest_digest else value
+        def altered(brain, digest):
+            item_value = read(brain, digest)
+            return item_value + b' ' if digest == manifest_digest else item_value
 
         with (
             patch.object(self.assets.blobs, 'write', side_effect=written),
-            patch.object(self.assets.blobs, 'read', side_effect=changed),
+            patch.object(self.assets.blobs, 'read', side_effect=altered),
             self.assertRaises(AssetUnavailable),
         ):
             self.capture()
@@ -519,8 +527,8 @@ class RecipeArchiveTests(unittest.TestCase):
 
 
 class RecipePreparationTests(unittest.IsolatedAsyncioTestCase):
-    factory = prepared_inputs.ImproverInputTests.factory
-    prepare = prepared_inputs.ImproverInputTests.prepare
+    factory = prepared_module.ImproverInputTests.factory
+    prepare = prepared_module.ImproverInputTests.prepare
     stage = RecipeArchiveTests.stage
     rows = RecipeArchiveTests.rows
     no_publication = RecipeArchiveTests.no_publication
@@ -530,20 +538,20 @@ class RecipePreparationTests(unittest.IsolatedAsyncioTestCase):
     def setUpClass(cls):
         import _improvement_history
 
-        module = _improvement_history.load(
+        imported_module = _improvement_history.load(
             'dbdec4eb', 'improvement_improver_inputs', '_archive_original_improver_inputs'
         )
-        cls.original_inputs = module.ImproverInputs
+        cls.original_inputs = imported_module.ImproverInputs
 
     def setUp(self):
-        # Borrow methods onto this running async case. A second manually set-up
-        # IsolatedAsyncioTestCase has no runner and cannot execute doCleanups.
-        self.addCleanup(self.source_cleanup_complete)
+        # Lend the methods to this running async case. A second hand-made
+        # IsolatedAsyncioTestCase has no runner and so cannot run doCleanups.
+        self.addCleanup(self.source_teardown_finished)
         with patch.object(sources.HostSnapshotTests, 'context_capture', semantic_capture):
-            prepared_inputs.ImproverInputTests.setUp(self)
+            prepared_module.ImproverInputTests.setUp(self)
         self.source = self.f.f.f
         self.store, self.plans = self.assets.store, self.f.plans
-        self.host.context_capture = lambda *args: semantic_capture(self.source, *args)
+        self.host.context_capture = lambda *positional: semantic_capture(self.source, *positional)
         from improvement_recipe_archive import RecipeArchive
 
         self.archive = RecipeArchive(self.plans)
@@ -556,7 +564,7 @@ class RecipePreparationTests(unittest.IsolatedAsyncioTestCase):
             'expires_at': time.time() + 4000000,
         }
 
-    def source_cleanup_complete(self):
+    def source_teardown_finished(self):
         self.assertFalse(
             self.source.directory._finalizer.alive,
             'Borrowed source directory was not explicitly closed',
@@ -580,37 +588,49 @@ class RecipePreparationTests(unittest.IsolatedAsyncioTestCase):
             event_key='archive-sealed-preparation',
         )
 
-    async def test_exact_real_sealed_results_and_decoded_trace_are_normalized_without_private_text(
+    async def test_exact_genuine_sealed_results_and_decoded_trace_are_normalized_without_private_text(
         self,
     ):
         await self.prepared()
-        saved = self.capture()
-        manifest = self.manifest(saved)
-        self.assertEqual(manifest['source_basis']['preparation'], self.sealed)
-        self.assertEqual(len(manifest['trial_refs']), 1)
-        actual = manifest['trial_refs'][0]
+        persisted = self.capture()
+        spec = self.manifest(persisted)
+        self.assertEqual(spec['source_basis']['preparation'], self.sealed)
+        self.assertEqual(len(spec['trial_refs']), 1)
+        observed_value = spec['trial_refs'][0]
         sealed = self.sealed['result_refs'][0]
         self.assertEqual(
             {
-                key: actual[key]
-                for key in ('trial_id', 'attempt', 'result_id', 'result_hash', 'request_hash')
+                lookup_key: observed_value[lookup_key]
+                for lookup_key in (
+                    'trial_id',
+                    'attempt',
+                    'result_id',
+                    'result_hash',
+                    'request_hash',
+                )
             },
             {
-                key: sealed[key]
-                for key in ('trial_id', 'attempt', 'result_id', 'result_hash', 'request_hash')
+                lookup_key: sealed[lookup_key]
+                for lookup_key in (
+                    'trial_id',
+                    'attempt',
+                    'result_id',
+                    'result_hash',
+                    'request_hash',
+                )
             },
         )
-        normalized = self.rows('improvement_recipe_trial_refs')[0]
-        self.assertEqual(normalized['trace_hash'], actual['trace_hash'])
-        self.assertEqual(normalized['trace_count'], actual['trace_count'])
-        self.assertEqual(normalized['position'], 0)
-        self.assertNotIn('synthetic preparation baseline', IM._json(manifest))
-        self.assertNotIn('private-owner-answer', IM._json(manifest))
-        self.assertEqual(manifest['verdict'], 'untested')
+        canonical = self.rows('improvement_recipe_trial_refs')[0]
+        self.assertEqual(canonical['trace_hash'], observed_value['trace_hash'])
+        self.assertEqual(canonical['trace_count'], observed_value['trace_count'])
+        self.assertEqual(canonical['position'], 0)
+        self.assertNotIn('synthetic preparation baseline', improvement_store_mod._json(spec))
+        self.assertNotIn('private-owner-answer', improvement_store_mod._json(spec))
+        self.assertEqual(spec['verdict'], 'untested')
 
     async def test_preparation_exists_but_unsealed_is_not_absent(self):
         self.candidate = self.stage('one', 'Check every subtotal.')
-        with self.assertRaises(IM.ConflictError):
+        with self.assertRaises(improvement_store_mod.ConflictError):
             self.archive.capture(
                 self.owner,
                 'association-experiment',
@@ -622,7 +642,7 @@ class RecipePreparationTests(unittest.IsolatedAsyncioTestCase):
             )
         self.no_publication()
 
-    async def test_original_candidate_evidence_deduplicates_only_exact_sealed_pins(self):
+    async def test_original_contender_proof_deduplicates_only_exact_sealed_pins(self):
         await self.prepared()
         self.candidate = self.stage(
             'two',
@@ -631,64 +651,64 @@ class RecipePreparationTests(unittest.IsolatedAsyncioTestCase):
                 {'kind': 'tuning_trial', 'id': self.sealed['result_refs'][0]['trial_id']}
             ],
         )
-        manifest = self.manifest(self.capture())
-        self.assertEqual(len(manifest['trial_refs']), 1)
+        spec = self.manifest(self.capture())
+        self.assertEqual(len(spec['trial_refs']), 1)
         self.assertEqual(
-            manifest['source_basis']['candidate_evidence_refs'],
+            spec['source_basis']['candidate_evidence_refs'],
             [{'kind': 'tuning_trial', 'id': self.sealed['result_refs'][0]['trial_id']}],
         )
 
-    async def test_shared_history_keeps_original_sealed_proposer_bytes_and_recipes_empty(self):
+    async def test_shared_history_holds_original_sealed_proposer_bytes_and_recipes_empty(self):
         await self.prepared()
-        original = self.original_inputs(self.plans).build(
+        pristine = self.original_inputs(self.plans).build(
             self.owner, 'association-experiment', expected_generation=3
         )
-        current = self.archive.inputs.build(
+        present = self.archive.inputs.build(
             self.owner, 'association-experiment', expected_generation=3
         )
-        self.assertEqual(current, original)
-        self.assertEqual(current['data']['recipes'], [])
+        self.assertEqual(present, pristine)
+        self.assertEqual(present['data']['recipes'], [])
         self.assertEqual(
-            self.assets.blobs.read(self.owner.brain_id, current['input_blob_hash']),
-            IM._json(original['data']).encode('utf-8'),
+            self.assets.blobs.read(self.owner.brain_id, present['input_blob_hash']),
+            improvement_store_mod._json(pristine['data']).encode('utf-8'),
         )
 
-    async def test_changed_original_result_pointer_during_blob_write_refuses(self):
+    async def test_changed_original_result_pointer_during_blob_write_declines(self):
         await self.prepared()
-        write = self.assets.blobs.write
+        do_write = self.assets.blobs.write
         changed = False
 
         def reevaluate(brain, raw):
             nonlocal changed
-            digest = write(brain, raw)
+            checksum = do_write(brain, raw)
             if not changed:
                 changed = True
-                current = self.trials.get(self.owner, self.admitted.trial_id)
+                present = self.trials.get(self.owner, self.admitted.trial_id)
                 self.trials.reevaluate(
                     self.owner,
                     self.admitted.trial_id,
                     1,
-                    expected_generation=current['generation'],
+                    expected_generation=present['generation'],
                     event_key='archive-reevaluation-during-write',
                     checker_registry={},
                 )
-            return digest
+            return checksum
 
         with (
             patch.object(self.assets.blobs, 'write', side_effect=reevaluate),
-            self.assertRaises(IM.ConflictError),
+            self.assertRaises(improvement_store_mod.ConflictError),
         ):
             self.capture()
         self.no_publication()
 
-    async def test_late_trace_during_blob_write_and_no_entry_final_guard_refuse(self):
+    async def test_tardy_trace_during_blob_write_and_no_entry_last_guard_decline(self):
         await self.prepared()
-        write = self.assets.blobs.write
+        do_write = self.assets.blobs.write
         appended = False
 
-        def late(brain, raw):
+        def tardy(brain, raw):
             nonlocal appended
-            digest = write(brain, raw)
+            checksum = do_write(brain, raw)
             if not appended:
                 appended = True
                 self.trials.append_observation(
@@ -705,35 +725,37 @@ class RecipePreparationTests(unittest.IsolatedAsyncioTestCase):
                     attempt=1,
                     late=True,
                 )
-            return digest
+            return checksum
 
         with (
-            patch.object(self.assets.blobs, 'write', side_effect=late),
-            self.assertRaises(IM.ConflictError),
+            patch.object(self.assets.blobs, 'write', side_effect=tardy),
+            self.assertRaises(improvement_store_mod.ConflictError),
         ):
             self.capture()
         self.no_publication()
 
 
-def traced_selection_cells(fixture, **kwargs):
-    """Extend labelled synthetic storage reports with actual encrypted packets."""
+def traced_selection_cells(fixture, **named):
+    """Add real encrypted packets to the labelled synthetic storage reports."""
     from improvement_trial_evidence import _packet
 
-    _SEED_SELECTION(fixture, **kwargs)
-    with closing(fixture.store._conn()) as connection:
+    _SEED_SELECTION(fixture, **named)
+    with closing(fixture.store._conn()) as conn:
         seeded = [
-            dict(row)
-            for row in connection.execute(
+            dict(db_row)
+            for db_row in conn.execute(
                 'SELECT r.* FROM improvement_trial_results r '
                 'JOIN improvement_experiment_trial_links l ON l.trial_id=r.trial_id AND l.brain_id=r.brain_id '
                 'WHERE l.comparison_id=? AND r.brain_id=?',
                 (fixture.h.comparison['id'], fixture.owner.brain_id),
             )
         ]
-    pending = []
-    for result in seeded:
-        value = json.loads(fixture.assets.blobs.read(fixture.owner.brain_id, result['blob_hash']))
-        packet, encoded = _packet(
+    waiting = []
+    for outcome in seeded:
+        item_value = json.loads(
+            fixture.assets.blobs.read(fixture.owner.brain_id, outcome['blob_hash'])
+        )
+        frame, encoded = _packet(
             {
                 'version': 1,
                 'sequence': 1,
@@ -742,27 +764,42 @@ def traced_selection_cells(fixture, **kwargs):
                 'error_type': 'SyntheticFixture',
             }
         )
-        digest = fixture.assets.blobs.write(fixture.owner.brain_id, encoded)
-        value['trace'] = {'count': 1, 'last_sequence': 1, 'hash': IM._hash([[1, digest]])}
-        blob = fixture.assets.blobs.write(fixture.owner.brain_id, IM._json(value).encode())
-        pending.append((result, digest, blob))
-    with fixture.store._Tx(fixture.store) as connection:
-        for result, digest, blob in pending:
-            trial, result_id = result['trial_id'], result['id'] + '_traced'
+        checksum = fixture.assets.blobs.write(fixture.owner.brain_id, encoded)
+        item_value['trace'] = {
+            'count': 1,
+            'last_sequence': 1,
+            'hash': improvement_store_mod._hash([[1, checksum]]),
+        }
+        blob = fixture.assets.blobs.write(
+            fixture.owner.brain_id, improvement_store_mod._json(item_value).encode()
+        )
+        waiting.append((outcome, checksum, blob))
+    with fixture.store._Tx(fixture.store) as conn:
+        for outcome, checksum, blob in waiting:
+            experiment, result_id = outcome['trial_id'], outcome['id'] + '_traced'
             stamp = time.time()
-            connection.execute(
+            conn.execute(
                 'INSERT INTO improvement_trial_observations VALUES(?,?,1,1,?,?,?,0,?)',
-                (trial, fixture.owner.brain_id, 'worker_error', digest, IM._json([digest]), stamp),
+                (
+                    experiment,
+                    fixture.owner.brain_id,
+                    'worker_error',
+                    checksum,
+                    improvement_store_mod._json([checksum]),
+                    stamp,
+                ),
             )
-            connection.execute(
+            conn.execute(
                 'INSERT INTO improvement_trial_results VALUES(?,?,?,?,?,?,?)',
-                (result_id, trial, fixture.owner.brain_id, 1, blob, blob, stamp),
+                (result_id, experiment, fixture.owner.brain_id, 1, blob, blob, stamp),
             )
-            connection.execute(
+            conn.execute(
                 'UPDATE improvement_trial_attempts SET result_json=? WHERE trial_id=? AND brain_id=? AND attempt=1',
                 (
-                    IM._json({'result_id': result_id, 'result_hash': blob, 'blob_hash': blob}),
-                    trial,
+                    improvement_store_mod._json(
+                        {'result_id': result_id, 'result_hash': blob, 'blob_hash': blob}
+                    ),
+                    experiment,
                     fixture.owner.brain_id,
                 ),
             )
@@ -776,7 +813,7 @@ class RecipeComparisonTests(unittest.TestCase):
     def setUp(self):
         import test_improvement_experiment_selection as selections
 
-        class TracedSelection(selections.ExperimentSelectionTests):
+        class TracedSelection(selection_module.ExperimentSelectionTests):
             seed_technical_complete_cells = traced_selection_cells
 
         with patch.object(sources.HostSnapshotTests, 'context_capture', semantic_capture):
@@ -791,7 +828,7 @@ class RecipeComparisonTests(unittest.TestCase):
         self.plans = self.fixture.h.h.plans()
         self.host = self.plans.host
         self.source = self.fixture.h.h.f
-        self.host.context_capture = lambda *args: semantic_capture(self.source, *args)
+        self.host.context_capture = lambda *positional: semantic_capture(self.source, *positional)
         from improvement_recipe_archive import RecipeArchive
 
         self.archive = RecipeArchive(self.plans)
@@ -820,29 +857,31 @@ class RecipeComparisonTests(unittest.TestCase):
     def test_selection_win_never_certifies_transferable_procedure_as_helped(self):
         selected = self.fixture.select()
         self.generation = selected['generation']
-        saved = self.capture()
-        manifest = self.manifest(saved)
-        self.assertEqual(manifest['verdict'], 'confounded')
-        self.assertTrue(manifest['comparison']['summary']['selection_supported'])
-        self.assertEqual(manifest['confidence_basis']['candidate_outcome'], 'eligible')
-        self.assertFalse(manifest['confidence_basis']['business_proof'])
-        self.assertEqual(len(manifest['trial_refs']), 2)
+        persisted = self.capture()
+        spec = self.manifest(persisted)
+        self.assertEqual(spec['verdict'], 'confounded')
+        self.assertTrue(spec['comparison']['summary']['selection_supported'])
+        self.assertEqual(spec['confidence_basis']['candidate_outcome'], 'eligible')
+        self.assertFalse(spec['confidence_basis']['business_proof'])
+        self.assertEqual(len(spec['trial_refs']), 2)
         self.assertEqual(len(self.rows('improvement_recipe_trial_refs')), 2)
 
-    def test_latest_incomplete_publication_cannot_fall_back_to_old_favorable_report(self):
-        newer = self.fixture.incomplete_then_restore()
-        self.generation = newer['generation']
-        with self.assertRaises((PermissionError, IM.ConflictError, AssetUnavailable)):
+    def test_latest_incomplete_publication_may_not_fall_back_to_old_favorable_report(self):
+        fresher = self.fixture.incomplete_then_restore()
+        self.generation = fresher['generation']
+        with self.assertRaises(
+            (PermissionError, improvement_store_mod.ConflictError, AssetUnavailable)
+        ):
             self.capture()
         self.no_publication()
 
-    def test_new_report_during_slow_manifest_write_is_fenced(self):
-        write = self.assets.blobs.write
+    def test_new_report_during_sluggish_manifest_write_is_fenced(self):
+        do_write = self.assets.blobs.write
         changed = False
 
         def republish(brain, raw):
             nonlocal changed
-            digest = write(brain, raw)
+            checksum = do_write(brain, raw)
             if not changed:
                 changed = True
                 self.fixture.reports.create(
@@ -851,11 +890,11 @@ class RecipeComparisonTests(unittest.TestCase):
                     expected_generation=self.generation,
                     event_key='archive-later-report',
                 )
-            return digest
+            return checksum
 
         with (
             patch.object(self.assets.blobs, 'write', side_effect=republish),
-            self.assertRaises(IM.ConflictError),
+            self.assertRaises(improvement_store_mod.ConflictError),
         ):
             self.capture()
         self.no_publication()

@@ -1,16 +1,16 @@
-"""Shared harness for the /ws/voice-live route tests. No network, no real Codex.
+"""Test harness for the /ws/voice-live route. No network and no real Codex.
 
-The route is a closure-heavy async function inside server/main.py, so the tests compile just that
-function out of the module and run it in a namespace of fakes: a provider that records what the
-route says to it, a brain (`_voice_ask_naota`) the test releases by hand, a browser socket, and a
-real SessionStore in a temp directory.
+The route is a big async closure inside server/main.py, so the tests cut that one function out of
+the module and run it in a namespace made of fakes: a provider that records what the route says to
+it, a brain (`_voice_ask_naota`) that the test releases by hand, a browser socket, and a real
+SessionStore in a temp directory.
 
     class MyTests(LiveRouteMixin, unittest.IsolatedAsyncioTestCase):
         async def test_x(self):
             async def script(prov, h): ...
             prov, frames, asks, saved = await self.run_route(script, ["answer for ask 0"])
 
-`script(prov, h)` drives the call. `h` carries:
+`script(prov, h)` plays the call. `h` offers:
   until(cond, what)   wait for a condition or fail the test
   release(n)          let the n-th brain call return its answer
   asks, keys          request text and engine key of each brain call, in call order
@@ -18,10 +18,9 @@ real SessionStore in a temp directory.
   progress            n -> the `progress` callback the route gave the n-th brain call
   frames, inbox       frames sent to the browser / frames the browser sends up
   route               the running route (await it to see the call end)
-  after_call          (sid, request, result, status) of each answer posted to the chat after the call ended
+  after_call          (sid, request, result, status) of each answer posted to the chat after the call
   kept                handoff tasks the route left running when the call ended
-  late_sends          frames the route tried to send on the socket after it closed it (must stay empty)
-"""
+  late_sends          frames sent on the socket after the route closed it (must stay empty)"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 import ast
@@ -37,8 +36,9 @@ import localefmt
 import sessions
 import voice_live
 
-# What the route reads from the `voice_live` module. Missing names stay None so a route that has
-# not been changed yet fails on behaviour, not on a harness AttributeError.
+
+# Names the route reads from the `voice_live` module. A missing name stays None, so a route that
+# has not been updated yet fails on behaviour rather than on an AttributeError in this harness.
 _ROUTE_NAMES = (
     'is_followup_ack',
     'is_same_request',
@@ -58,24 +58,29 @@ _ROUTE_NAMES = (
 )
 
 
-# Module-level helpers of main.py the route calls; compiled along with it.
+# Module-level helpers of main.py that the route calls; compiled together with it.
 _ROUTE_HELPERS = ('_live_call_lang',)
 
 
 def route_tree():
-    tree = ast.parse((SERVER / 'main.py').read_text(encoding='utf-8'))
+    main_tree = ast.parse((SERVER / 'main.py').read_text(encoding='utf-8'))
     route = next(
-        n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'voice_live_ws'
+        gate_no
+        for gate_no in main_tree.body
+        if isinstance(gate_no, ast.AsyncFunctionDef) and gate_no.name == 'voice_live_ws'
     )
     route.decorator_list = []
-    helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in _ROUTE_HELPERS]
-    return ast.Module(body=helpers + [route], type_ignores=[])
+    helper_defs = [
+        gate_no
+        for gate_no in main_tree.body
+        if isinstance(gate_no, ast.FunctionDef) and gate_no.name in _ROUTE_HELPERS
+    ]
+    return ast.Module(body=helper_defs + [route], type_ignores=[])
 
 
+# A ChatGPT-Live-shaped provider. `status_supported=False` makes it behave like the others
+# (Gemini, OpenAI Realtime), which cannot speak a status line on their own.
 class FakeProvider:
-    """A ChatGPT-Live-shaped provider. `status_supported=False` makes it behave like the others
-    (Gemini, OpenAI Realtime), which cannot speak a status line on their own."""
-
     name = 'chatgpt'
     model = ''
     transport = 'webrtc'
@@ -87,7 +92,7 @@ class FakeProvider:
         self.status_supported = status_supported
         self.quiet = True
         self.closed = False
-        self.after_close = []  # what the route said to the provider after closing it (must stay empty)
+        self.after_close = []
 
     def _note(self, what):
         if self.closed:
@@ -105,7 +110,7 @@ class FakeProvider:
     async def close(self):
         self.closed = True
 
-    async def send_tool_running(self, cid, name):
+    async def send_tool_running(self, call_id, name):
         self._note('send_tool_running')
 
     async def send_context(self, text):
@@ -114,13 +119,13 @@ class FakeProvider:
     async def send_text(self, text):
         pass
 
-    async def send_tool_result(self, cid, name, result):
+    async def send_tool_result(self, call_id, name, result):
         self._note('send_tool_result')
-        self.results.append((cid, result))
+        self.results.append((call_id, result))
 
-    async def send_tool_ack(self, cid, name, text):
+    async def send_tool_ack(self, call_id, name, text):
         self._note('send_tool_ack')
-        self.acks.append((cid, text))
+        self.acks.append((call_id, text))
 
     async def read_result(self, text):
         self._note('read_result')
@@ -140,15 +145,14 @@ class FakeProvider:
 
     async def events(self):
         while True:
-            ev = await self.q.get()
-            if ev is None:
+            event = await self.q.get()
+            if event is None:
                 return
-            yield ev
+            yield event
 
 
+# A Gemini-3.1-shaped provider: tool calls must be answered at once, results arrive later.
 class DeferringProvider(FakeProvider):
-    """A Gemini-3.1-shaped provider: tool calls must be answered at once, results arrive later."""
-
     name = 'gemini'
     transport = 'pcm'
 
@@ -180,10 +184,10 @@ class LiveRouteMixin:
         self, script, answers, status_supported=True, live_overrides=None, after_call_limit=600.0
     ):
         with tempfile.TemporaryDirectory() as directory:
-            store = sessions.SessionStore(str(Path(directory) / 'sessions.db'))
+            sess_store = sessions.SessionStore(str(Path(directory) / 'sessions.db'))
             try:
                 return await self._run_in(
-                    store,
+                    sess_store,
                     directory,
                     script,
                     answers,
@@ -192,16 +196,23 @@ class LiveRouteMixin:
                     after_call_limit,
                 )
             finally:
-                store._conn.close()
+                sess_store._conn.close()
 
     async def _run_in(
-        self, store, directory, script, answers, status_supported, live_overrides, after_call_limit
+        self,
+        sess_store,
+        directory,
+        script,
+        answers,
+        status_supported,
+        live_overrides,
+        after_call_limit,
     ):
-        sid = store.get_or_create(None, brain='brain', engine='test', model='test')
+        session_id = sess_store.get_or_create(None, brain='brain', engine='test', model='test')
         frames, asks, keys, langs, progress = [], [], [], [], {}
         after_call, kept, late_sends = [], [], []
         inbox = asyncio.Queue()
-        prov = self.provider_class(status_supported)
+        provider = self.provider_class(status_supported)
 
         class Socket:
             closed = False
@@ -228,19 +239,19 @@ class LiveRouteMixin:
             return True
 
         async def ask(req, conv_sid, brain, key='', progress=None, call_lang=''):
-            n = len(asks)
+            gate_no = len(asks)
             asks.append(req)
             keys.append(key)
             langs.append(call_lang)
-            progress_cbs[n] = progress
-            gate = gates.setdefault(n, asyncio.Event())
-            await gate.wait()
-            return answers[n]
+            progress_cbs[gate_no] = progress
+            latch = gates.setdefault(gate_no, asyncio.Event())
+            await latch.wait()
+            return answers[gate_no]
 
         progress_cbs = progress
-        names = {n: getattr(voice_live, n, None) for n in _ROUTE_NAMES}
-        names.update(live_overrides)
-        namespace = dict(
+        route_names = {gate_no: getattr(voice_live, gate_no, None) for gate_no in _ROUTE_NAMES}
+        route_names.update(live_overrides)
+        route_ns = dict(
             asyncio=asyncio,
             json=json,
             sys=sys,
@@ -253,28 +264,30 @@ class LiveRouteMixin:
                 read_settings=lambda: {'voice': {'live_provider': 'chatgpt'}},
             ),
             voice_live=types.SimpleNamespace(
-                make_provider=lambda cfg, recognition_lang='vi-VN', memory_index='': prov,
+                make_provider=lambda cfg, recognition_lang='vi-VN', memory_index='': provider,
                 MEMORY_CHARS=4000,
-                **names,
+                **route_names,
             ),
             openai_oauth=types.SimpleNamespace(write_codex_auth=lambda: None),
             _brain_memory_dir=lambda root: Path(directory),
             _brain_root=lambda b: directory,
             _fit_memory_index=lambda mem, cap=None: mem[:cap],
             _voice_ask_naota=ask,
-            get_store=lambda: store,
+            get_store=lambda: sess_store,
             _brain_key=lambda b: b,
-            _voice_persona=lambda sid, b: None,
+            _voice_persona=lambda session_id, b: None,
             voice_call=types.SimpleNamespace(
                 live_settings=lambda c: c, select_call_engine=lambda c: {'engine': 'live'}
             ),
-            # Hang-up: handoffs still running are kept, then post their answer to the chat.
             _voice_after_call=after_call_fake,
+            # On hang-up, handoffs still running are kept and later post their answer to the chat.
             _nho_viec_nen_giong=lambda s, task: kept.append(task),
             VOICE_BG_TIMEOUT=after_call_limit,
         )
-        exec(compile(route_tree(), 'live-route', 'exec'), namespace)
-        route = asyncio.ensure_future(namespace['voice_live_ws'](Socket(), sid, 'brain', 'vi-VN'))
+        exec(compile(route_tree(), 'live-route', 'exec'), route_ns)
+        route = asyncio.ensure_future(
+            route_ns['voice_live_ws'](Socket(), session_id, 'brain', 'vi-VN')
+        )
 
         async def until(cond, what, tries=300):
             for _ in range(tries):
@@ -283,12 +296,12 @@ class LiveRouteMixin:
                 await asyncio.sleep(0.01)
             self.fail('waited too long for: ' + what)
 
-        def release(n):
-            gates.setdefault(n, asyncio.Event()).set()
+        def release(gate_no):
+            gates.setdefault(gate_no, asyncio.Event()).set()
 
         try:
             await script(
-                prov,
+                provider,
                 types.SimpleNamespace(
                     until=until,
                     release=release,
@@ -306,8 +319,8 @@ class LiveRouteMixin:
             )
         finally:
             await inbox.put({'type': 'stop'})
-            await prov.q.put(None)
-            for gate in gates.values():
-                gate.set()
+            await provider.q.put(None)
+            for latch in gates.values():
+                latch.set()
             await asyncio.wait_for(route, 5)
-        return prov, frames, asks, [m for m in store.get_messages(sid)]
+        return provider, frames, asks, [msg for msg in sess_store.get_messages(session_id)]

@@ -1,31 +1,32 @@
-"""Ô form RỖNG được coi là KHÔNG GỬI - luật của fastapi, ghim lại để không ai bị bất ngờ.
+"""FastAPI treats an EMPTY form field as NOT SENT. This file pins that rule so it surprises no one.
 
-    python tests/run.py form_chuoi_rong     (KHÔNG mạng)
+    python tests/run.py form_chuoi_rong     (no network)
 
-Bối cảnh: phát hiện khi nâng fastapi 0.115.0 -> 0.141.1: một phép thử đỏ vì gửi
-`path=""` không còn vào tới hàm nữa. Truy ra thì đây là thay đổi ngữ nghĩa của fastapi, và
-nó áp cho MỌI endpoint nhận form:
+Found while upgrading fastapi from 0.115.0 to 0.141.1: one check went red because posting
+`path=""` no longer reached the handler. The cause is a change in fastapi's semantics, and it
+applies to EVERY endpoint that takes form data:
 
-    fastapi 0.115: thân form lấy giá trị bằng `.get()` thẳng -> chuỗi rỗng VÀO TỚI HÀM.
-                   (luật "rỗng = không gửi" chỉ áp cho query/header/cookie)
-    fastapi 0.141: thân form cũng đi qua `_get_multidict_value` -> chuỗi rỗng bị coi là
-                   KHÔNG GỬI.
+    fastapi 0.115: the form body is read with a plain `.get()`, so "" REACHES the handler.
+                   (the "empty means absent" rule covered only query/header/cookie)
+    fastapi 0.141: the form body also goes through `_get_multidict_value`, so "" is treated as
+                   NOT SENT.
 
-Hệ quả có HAI mặt, mặt thứ hai mới đáng sợ:
-  1. `Form(...)` (bắt buộc) nhận "" -> 422, không vào hàm. Ồn ào, dễ thấy.
-  2. `Form(<mặc định>)` nhận "" -> hàm nhận chính CÁI MẶC ĐỊNH, không phải "". Im lặng. Với
-     `Form(None)` mà hàm hiểu None là "đừng đụng tới trường này" thì một cú "xoá trắng ô
-     này" biến thành "giữ nguyên" - không lỗi, không log, người dùng tưởng đã xoá.
+There are two consequences, and the second is the dangerous one:
+  1. A required `Form(...)` that receives "" answers 422 and never runs the handler. Loud and
+     easy to notice.
+  2. A `Form(<default>)` that receives "" hands the handler the DEFAULT, not "". Silent. If the
+     field is `Form(None)` and the handler reads None as "leave this field alone", then
+     "clear this box" quietly becomes "keep it": no error, no log, and the user thinks it is gone.
 
-ĐÃ SOI TOÀN BỘ khi nâng, và kết luận là mặt thứ hai KHÔNG chạm Naota hôm nay: cả chín
-chỗ dashboard gửi ô rỗng (`content`, `due`, `endpoint`, `path` của mkdir, `provider`/`model`/
-`brain` của sessions/model, `lang` của /stt, `id` của thu hồi token) đều rơi vào field khai
-`Form("")`, mà mặc định "" thì nhận "" hay nhận mặc định cũng như nhau. Riêng `id` của thu hồi
-token là `Form(...)`, nhưng nó chỉ rỗng khi hàng token không có id, và 422 hay lỗi của hàm thì
-đều là "không thu hồi được".
+The whole codebase was audited during the upgrade, and the second case does NOT touch Naota
+today. All nine places where the dashboard posts an empty field (`content`, `due`, `endpoint`,
+`path` of mkdir, `provider`/`model`/`brain` of sessions/model, `lang` of /stt, `id` of token
+revoke) land on fields declared `Form("")`, and with a default of "" receiving "" or receiving the
+default is the same thing. The token-revoke `id` is `Form(...)`, but it is only empty when the
+token row has no id, and a 422 or a handler error both mean "could not revoke".
 
-File này ghim LUẬT, để lần sau ai thêm một endpoint `Form(None)` rồi cho dashboard gửi ô rỗng
-vào đó thì còn có chỗ đọc mà hiểu vì sao trường của mình tự về mặc định.
+So this file records the RULE: whoever later adds a `Form(None)` endpoint and lets the dashboard
+post an empty box to it has a place to read why their field keeps snapping back to the default.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -38,73 +39,77 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-formrong
 from fastapi import FastAPI, Form  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
+def expect(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
-# ---- 1. Luật của fastapi, đo trên một app tí hon cho khỏi lẫn với logic của Naota ----
-_app = FastAPI()
+# -- 1. fastapi's own rule, measured on a tiny app so Naota's logic cannot interfere --
+probe_app = FastAPI()
 
 
-@_app.post('/bat-buoc')
-def _bb(x: str = Form(...)):
+@probe_app.post('/required')
+def required_field(x: str = Form(...)):
     return {'x': x}
 
 
-@_app.post('/mac-dinh-rong')
-def _mdr(x: str = Form('')):
+@probe_app.post('/default-empty')
+def empty_default(x: str = Form('')):
     return {'x': x}
 
 
-@_app.post('/mac-dinh-none')
-def _mdn(x: str = Form(None)):
-    return {'x': x, 'la_none': x is None}
+@probe_app.post('/default-none')
+def none_default(x: str = Form(None)):
+    return {'x': x, 'is_none': x is None}
 
 
-@_app.post('/mac-dinh-chu')
-def _mdc(x: str = Form('MAC_DINH')):
+@probe_app.post('/default-text')
+def text_default(x: str = Form('DEFAULT')):
     return {'x': x}
 
 
-_c = TestClient(_app)
+probe = TestClient(probe_app)
 
-r = _c.post('/bat-buoc', data={'x': ''})
-check('Form(...) nhận ô rỗng -> 422, KHÔNG vào hàm', r.status_code == 422)
-check(
-    "và lý do là 'thiếu trường' chứ không phải lỗi khác",
-    r.status_code == 422 and r.json()['detail'][0]['type'] == 'missing',
+
+def post_x(route, value):
+    return probe.post(route, data={'x': value})
+
+
+required_empty = post_x('/required', '')
+expect(
+    'Form(...) given an empty box -> 422, the handler never runs', required_empty.status_code == 422
 )
-check(
-    'Form(...) nhận giá trị thật thì vẫn vào hàm',
-    _c.post('/bat-buoc', data={'x': 'co'}).json() == {'x': 'co'},
+expect(
+    "and the reason is 'missing field', not some other error",
+    required_empty.status_code == 422 and required_empty.json()['detail'][0]['type'] == 'missing',
+)
+expect(
+    'Form(...) given a real value still reaches the handler',
+    post_x('/required', 'co').json() == {'x': 'co'},
+)
+expect(
+    "Form('') given an empty box -> handler gets '' (same as the default, so nothing changes)",
+    post_x('/default-empty', '').json() == {'x': ''},
+)
+expect(
+    "Form(None) given an empty box -> handler gets None, NOT ''",
+    post_x('/default-none', '').json().get('is_none') is True,
+)
+expect(
+    "Form('DEFAULT') given an empty box -> handler gets 'DEFAULT', NOT ''",
+    post_x('/default-text', '').json() == {'x': 'DEFAULT'},
 )
 
-check(
-    "Form('') nhận ô rỗng -> hàm nhận '' (mặc định trùng nên KHÔNG đổi hành vi)",
-    _c.post('/mac-dinh-rong', data={'x': ''}).json() == {'x': ''},
-)
+# -- 2. Every field the dashboard posts empty must be declared Form("") in main.py --
+# A real canary: it reads the source, so pointing an empty post at a Form(None) field turns red.
+MAIN_SOURCE = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
 
-check(
-    "Form(None) nhận ô rỗng -> hàm nhận None, KHÔNG phải ''",
-    _c.post('/mac-dinh-none', data={'x': ''}).json().get('la_none') is True,
-)
-
-check(
-    "Form('MAC_DINH') nhận ô rỗng -> hàm nhận 'MAC_DINH', KHÔNG phải ''",
-    _c.post('/mac-dinh-chu', data={'x': ''}).json() == {'x': 'MAC_DINH'},
-)
-
-# ---- 2. Chín chỗ dashboard gửi ô rỗng phải rơi vào field khai Form("") ----
-# Canary thật: nó đọc mã nguồn, nên thêm một chỗ gửi rỗng vào field Form(None) là đỏ.
-SRC = (SERVER / 'main.py').read_text(encoding='utf-8', errors='replace')
-
-# (đường dẫn endpoint, tên ô mà dashboard gửi rỗng)
-GUI_O_RONG = [
+# (endpoint path, form field the dashboard may send empty)
+EMPTY_POSTS = [
     ('/files/write', 'content'),
     ('/files/mkdir', 'path'),
     ('/files/taskadd', 'due'),
@@ -114,31 +119,34 @@ GUI_O_RONG = [
 ]
 
 
-def khai_cua(duong, o):
-    """Chuỗi khai tham số `o` trong hàm ngay dưới @app.post(duong). None nếu không thấy."""
-    m = re.search(
+def form_declaration(route, field):
+    """The `Form(...)` text that declares `field` in the handler right under @app.post(route).
+
+    None when the route or the field cannot be found.
+    """
+    handler = re.search(
         r'@app\.post\("'
-        + re.escape(duong)
+        + re.escape(route)
         + r'"\)\s*\n(?:async )?def [^(]+\((.*?)\)\s*(?:->[^:]+)?:',
-        SRC,
+        MAIN_SOURCE,
         re.S,
     )
-    if not m:
+    if not handler:
         return None
-    m2 = re.search(re.escape(o) + r'\s*:\s*[^=,]+=\s*(Form\([^)]*\))', m.group(1))
-    return m2.group(1) if m2 else None
+    parameter = re.search(re.escape(field) + r'\s*:\s*[^=,]+=\s*(Form\([^)]*\))', handler.group(1))
+    return parameter.group(1) if parameter else None
 
 
-for duong, o in GUI_O_RONG:
-    khai = khai_cua(duong, o)
-    check(f"đọc được khai báo của ô '{o}' ở {duong}", khai is not None)
-    if khai is not None:
-        check(
-            f"{duong}: ô '{o}' khai Form(\"\") nên ô rỗng vẫn là '' (đang là {khai})",
-            khai == 'Form("")',
+for route, field in EMPTY_POSTS:
+    declared = form_declaration(route, field)
+    expect(f"found the declaration of '{field}' at {route}", declared is not None)
+    if declared is not None:
+        expect(
+            f"{route}: '{field}' is declared Form(\"\") so an empty box stays '' (now {declared})",
+            declared == 'Form("")',
         )
 
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+if _failures:
+    print('\nFAIL:', len(_failures), _failures)
     raise SystemExit(1)
 print('\nOK - form_chuoi_rong')

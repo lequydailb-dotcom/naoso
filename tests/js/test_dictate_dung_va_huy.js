@@ -225,9 +225,13 @@ function fresh() {
   const mc = fs.readFileSync(path.join(ROOT, 'dashboard/mobile-chat.js'), 'utf8');
   check(
     'mobile-chat.js slides the page back when the keyboard goes down with focus kept',
-    /if \(mq\.matches && vuaMo && !mo && \(window\.scrollY \|\| document\.documentElement\.scrollTop\)\) window\.scrollTo\(0, 0\);/.test(
+    /if \(phone\.matches && keyboardWasUp && !keyboardUp && pageSlid\(\)\) window\.scrollTo\(0, 0\);/.test(
       mc,
-    ) && /vuaMo = mo;/.test(mc),
+    ) &&
+      /keyboardWasUp = keyboardUp;/.test(mc) &&
+      /function pageSlid\(\) \{\s*return window\.scrollY \|\| document\.documentElement\.scrollTop;/.test(
+        mc,
+      ),
   );
 
   if (fails.length) {

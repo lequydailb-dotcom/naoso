@@ -1,16 +1,16 @@
-"""Naota finds agy and grok where the official Windows installers really put them.
+"""agy and grok are found where their official Windows installers actually place them.
 
     python tests/run.py windows_brain_paths
 
-Found by the desktop installer smoke test on a clean windows-latest runner: the
-Antigravity installer writes %LOCALAPPDATA%\\agy\\bin\\agy.exe and the Grok installer writes
-%USERPROFILE%\\.grok\\bin\\grok.exe, and each only adds its folder to the USER PATH in the
-registry. A Naota started right after the install (the setup wizard's "Open now", or an
-already-running Explorer) still has the old PATH, and its finders did not look in either
-folder, so the Models page said "not installed" for two brains that were installed.
+Caught by the desktop installer smoke test on a clean windows-latest runner. The Antigravity
+installer drops %LOCALAPPDATA%\\agy\\bin\\agy.exe, the Grok installer drops
+%USERPROFILE%\\.grok\\bin\\grok.exe, and each one only adds its folder to the USER PATH in the
+registry. A Naota launched straight after installing (the wizard's "Open now", or from an Explorer
+that was already running) still carries the old PATH, and its finders checked neither folder, so
+the Models page reported two installed brains as "not installed".
 
-The test lays out exactly those two files in a temp home, empties PATH, and asks the server's
-own finders.
+This test recreates exactly those two files under a temporary home, blanks PATH, and asks the
+server's own finders.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -23,64 +23,71 @@ _fails = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    note = '  [' + str(extra) + ']' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
         _fails.append(name)
 
 
-tmp = Path(tempfile.mkdtemp())
-home = tmp / 'home'
-local = home / 'AppData' / 'Local'
-agy = local / 'agy' / 'bin' / 'agy.exe'
-grok = home / '.grok' / 'bin' / 'grok.exe'
-for f in (agy, grok):
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_bytes(b'MZ')
+def fake_windows_home(base: Path):
+    """Lay out the two installer outputs under `base` and point the environment at them."""
+    home = base / 'home'
+    local_appdata = home / 'AppData' / 'Local'
+    agy_exe = local_appdata / 'agy' / 'bin' / 'agy.exe'
+    grok_exe = home / '.grok' / 'bin' / 'grok.exe'
+    for executable in (agy_exe, grok_exe):
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.write_bytes(b'MZ')
 
-os.environ.update(
-    {
-        'USERPROFILE': str(home),
-        'HOME': str(home),
-        'LOCALAPPDATA': str(local),
-        'PATH': str(tmp / 'empty'),
-        'NAOTA_STATE_DIR': str(tmp / 'state'),
-    }
-)
-for k in ('NAOTA_AGY_BIN', 'NAOTA_GROK_BIN', 'APPDATA'):
-    os.environ.pop(k, None)
-(tmp / 'state').mkdir()
+    state_dir = base / 'state'
+    os.environ.update(
+        {
+            'USERPROFILE': str(home),
+            'HOME': str(home),
+            'LOCALAPPDATA': str(local_appdata),
+            'PATH': str(base / 'empty'),  # a folder that does not even exist
+            'NAOTA_STATE_DIR': str(state_dir),
+        }
+    )
+    # Explicit overrides would short-circuit the search we want to exercise.
+    for override in ('NAOTA_AGY_BIN', 'NAOTA_GROK_BIN', 'APPDATA'):
+        os.environ.pop(override, None)
+    state_dir.mkdir()
+    return agy_exe, grok_exe
+
+
+agy_exe, grok_exe = fake_windows_home(Path(tempfile.mkdtemp()))
 
 import claude_cli  # noqa: E402
 from antigravity_cli import find_antigravity_cli  # noqa: E402
 from grok_cli import find_grok_cli  # noqa: E402
 
+found_agy = find_antigravity_cli()
 check(
     'finds agy.exe in %LOCALAPPDATA%\\agy\\bin with that folder off PATH',
-    find_antigravity_cli() == str(agy),
-    find_antigravity_cli(),
+    found_agy == str(agy_exe),
+    found_agy,
 )
+found_grok = find_grok_cli()
 check(
     'finds grok.exe in %USERPROFILE%\\.grok\\bin with that folder off PATH',
-    find_grok_cli() == str(grok),
-    find_grok_cli(),
+    found_grok == str(grok_exe),
+    found_grok,
 )
+shared_search_dirs = claude_cli._THU_MUC_BIN_WINDOWS
 check(
     'both folders are in the shared Windows search list (every finder uses it)',
-    r'%LOCALAPPDATA%\agy\bin' in claude_cli._THU_MUC_BIN_WINDOWS
-    and r'%USERPROFILE%\.grok\bin' in claude_cli._THU_MUC_BIN_WINDOWS,
+    r'%LOCALAPPDATA%\agy\bin' in shared_search_dirs
+    and r'%USERPROFILE%\.grok\bin' in shared_search_dirs,
 )
-inst = (ROOT / 'install.ps1').read_text(encoding='utf-8')
+install_script = (ROOT / 'install.ps1').read_text(encoding='utf-8')
 check(
     'install.ps1 summary looks in the same two folders',
-    '"agy\\bin"' in inst and '".grok\\bin"' in inst,
+    '"agy\\bin"' in install_script and '".grok\\bin"' in install_script,
 )
 
 print()
 if _fails:
     print(f'{len(_fails)} FAILED: ' + ', '.join(_fails))
     sys.exit(1)
-print('All windows_brain_paths tests passed.')
+print('All windows_brain_paths checks passed.')

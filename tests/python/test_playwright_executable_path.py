@@ -1,31 +1,34 @@
-"""The Playwright connection must run on the browser Naota downloaded, whatever its revision.
+"""A Playwright connection must use the browser Naota downloaded, whatever its
+revision number.
 
     python tests/run.py playwright_executable_path
 
-Real failure, reported 16/11/2026 from a team chat: every Playwright tool call died with
+Reported from a team chat on 16/11/2026: every Playwright tool call failed with
 
     Browser "chrome-for-testing" is not installed; expected executable at
     /data/state/browsers/chromium-1254/chrome-linux64/chrome
 
-The connector runs `npx -y @playwright/mcp@latest` (0.0.85 that day, built on playwright-core
-1.66.0-alpha, which wants the FULL build `chromium-1254`). Naota's own download button runs
-`npx -y playwright@latest install --only-shell chromium` (1.65.1 that day), which fetches the
-headless shell `chromium_headless_shell-1255` and garbage-collects every build no registered
-Playwright version still references, `chromium-1254` included. Two packages released on their own
-schedule, two different revisions, and the MCP never falls back to a headless shell by itself.
+The connector starts `npx -y @playwright/mcp@latest` (0.0.85 at the time, on
+playwright-core 1.66.0-alpha, which expects the FULL build `chromium-1254`).
+Naota's own download button runs `npx -y playwright@latest install --only-shell
+chromium` (1.65.1 at the time), which fetches the headless shell
+`chromium_headless_shell-1255` and cleans out every build that no registered
+Playwright still refers to, `chromium-1254` among them. Two packages on separate
+release schedules want two different revisions, and the MCP never falls back to a
+headless shell on its own.
 
-Fix: Naota tells the MCP exactly which file to run (PLAYWRIGHT_MCP_EXECUTABLE_PATH) when it drives
-Chromium and Naota has downloaded one. Proven by hand on that machine: with the variable the same
-MCP 0.0.85 navigates and screenshots on `chromium_headless_shell-1255`.
+The fix: when the MCP drives Chromium and Naota has a downloaded build, Naota
+names the exact file to run (PLAYWRIGHT_MCP_EXECUTABLE_PATH). Checked by hand on
+the affected machine: with that variable, the same MCP 0.0.85 navigates and takes
+screenshots on `chromium_headless_shell-1255`.
 
-What this file holds:
-  1. A Playwright connection on a machine with only Naota's headless shell gets that file.
-  2. A full build wins over the headless shell when both are there.
-  3. Naota never overrides a browser the user chose: another browser, their own executable path,
+Covered here:
+  1. With only Naota's headless shell on disk, a Playwright connection is given that file.
+  2. When a full build sits next to the headless shell, the full build is used.
+  3. A browser the user picked is never overridden: another browser, their own executable path,
      a CDP endpoint, a browser flag in the args, a config file.
-  4. A headless shell is not handed over when the user asked to SEE the window (it cannot show one).
-  5. No download, no variable; a connection that is not Playwright gets nothing.
-"""
+  4. The headless shell is not handed over when the user wants to SEE the window (it has none).
+  5. Nothing downloaded, no variable; a connection that is not Playwright gets nothing."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -38,140 +41,140 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-pwexe-')
 import mcp_store  # noqa: E402
 import optional_tools as ot  # noqa: E402
 
-KEY = 'PLAYWRIGHT_MCP_EXECUTABLE_PATH'
-SHELL = 'chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell'
-FULL = 'chromium-1254/chrome-linux64/chrome'
+EXE_VAR = 'PLAYWRIGHT_MCP_EXECUTABLE_PATH'
+HEADLESS_SHELL = 'chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell'
+FULL_BUILD = 'chromium-1254/chrome-linux64/chrome'
+PLAYWRIGHT_ARGS = ['-y', '@playwright/mcp@latest']
 
-_fails = []
-
-
-def check(name, cond, them=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{them}]' if not cond and them else ''))
-    if not cond:
-        _fails.append(name)
+failed_labels = []
 
 
-def builds(*rel):
-    """Lay out fake browser builds under BROWSERS_DIR, replacing whatever was there."""
+def expect(label, passed, note=''):
+    print(('ok   ' if passed else 'FAIL ') + label + (f'  [{note}]' if not passed and note else ''))
+    if not passed:
+        failed_labels.append(label)
+
+
+def lay_out_builds(*relative_paths):
+    """Replace BROWSERS_DIR with empty stand-ins for the given browser builds and
+    return their absolute paths."""
     shutil.rmtree(ot.BROWSERS_DIR, ignore_errors=True)
-    for r in rel:
-        p = ot.BROWSERS_DIR / r
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text('')
-    return [str(ot.BROWSERS_DIR / r) for r in rel]
+    for relative in relative_paths:
+        target = ot.BROWSERS_DIR / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('')
+    return [str(ot.BROWSERS_DIR / relative) for relative in relative_paths]
 
 
-def env_of(args=None, env=None, command='npx'):
-    """Resolved env of a fresh Playwright connection, then remove it again."""
-    cid, err = mcp_store.add_connection(
+def connection_env(args=None, env=None, command='npx'):
+    """Add a stdio connection, read the env mcp_store resolves for it, then delete it."""
+    connection_id, error = mcp_store.add_connection(
         'custom',
         {
             'label': 'pw-test',
             'transport': 'stdio',
             'command': command,
-            'args': ['-y', '@playwright/mcp@latest'] if args is None else args,
+            'args': PLAYWRIGHT_ARGS if args is None else args,
             'env': env or {},
         },
     )
-    assert cid, err
+    assert connection_id, error
     try:
-        row = next(r for r in mcp_store.resolved(enabled_only=False) if r['id'] == cid)
-        return row['env']
+        rows = mcp_store.resolved(enabled_only=False)
+        return next(row for row in rows if row['id'] == connection_id)['env']
     finally:
-        mcp_store.delete_connection(cid)
+        mcp_store.delete_connection(connection_id)
 
 
-# ---- 1. only the headless shell Naota downloaded ----
-(shell,) = builds(SHELL)
-e = env_of()
-check(
-    'headless shell only: the connection gets the executable path',
-    e.get(KEY) == shell,
-    str(e.get(KEY)),
-)
-check(
+def expect_exe(label, env, wanted):
+    expect(label, env.get(EXE_VAR) == wanted, str(env.get(EXE_VAR)))
+
+
+def expect_no_exe(label, env):
+    expect(label, EXE_VAR not in env, str(env.get(EXE_VAR)))
+
+
+# ---- 1. Only Naota's headless shell is on disk ----
+(shell_path,) = lay_out_builds(HEADLESS_SHELL)
+env = connection_env()
+expect_exe('headless shell only: the connection gets the executable path', env, shell_path)
+expect(
     'headless shell only: the browsers folder is still passed',
-    e.get(ot.ENV_BROWSERS_PATH) == str(ot.BROWSERS_DIR),
+    env.get(ot.ENV_BROWSERS_PATH) == str(ot.BROWSERS_DIR),
 )
-e = env_of(env={'PLAYWRIGHT_MCP_BROWSER': 'chromium', 'PLAYWRIGHT_MCP_HEADLESS': 'true'})
-check(
+expect_exe(
     'user typed chromium (the advice given on 16/11): still gets the path',
-    e.get(KEY) == shell,
-    str(e.get(KEY)),
+    connection_env(env={'PLAYWRIGHT_MCP_BROWSER': 'chromium', 'PLAYWRIGHT_MCP_HEADLESS': 'true'}),
+    shell_path,
 )
 
-# ---- 2. full build preferred ----
-full, shell = builds(FULL, SHELL)
-e = env_of()
-check('full build and headless shell: the full build is used', e.get(KEY) == full, str(e.get(KEY)))
-e = env_of(env={'PLAYWRIGHT_MCP_HEADLESS': 'false'})
-check(
+# ---- 2. A full build is preferred ----
+full_path, shell_path = lay_out_builds(FULL_BUILD, HEADLESS_SHELL)
+expect_exe('full build and headless shell: the full build is used', connection_env(), full_path)
+expect_exe(
     'full build can show a window: still passed when headless is off',
-    e.get(KEY) == full,
-    str(e.get(KEY)),
+    connection_env(env={'PLAYWRIGHT_MCP_HEADLESS': 'false'}),
+    full_path,
 )
 
-# ---- 3. a browser the user chose is never overridden ----
-(shell,) = builds(SHELL)
-for name, kw in [
+# ---- 3. The user's own browser choice always wins ----
+lay_out_builds(HEADLESS_SHELL)
+USER_CHOICES = [
     ('browser firefox', {'env': {'PLAYWRIGHT_MCP_BROWSER': 'firefox'}}),
     ('browser chrome', {'env': {'PLAYWRIGHT_MCP_BROWSER': 'chrome'}}),
     ('CDP endpoint', {'env': {'PLAYWRIGHT_MCP_CDP_ENDPOINT': 'http://127.0.0.1:9222'}}),
     ('remote endpoint', {'env': {'PLAYWRIGHT_MCP_ENDPOINT': 'ws://127.0.0.1:3000'}}),
     ('browser extension', {'env': {'PLAYWRIGHT_MCP_EXTENSION': 'true'}}),
     ('config file', {'env': {'PLAYWRIGHT_MCP_CONFIG': '/tmp/pw.json'}}),
-    ('--browser in args', {'args': ['-y', '@playwright/mcp@latest', '--browser', 'chromium']}),
-    ('--browser= in args', {'args': ['-y', '@playwright/mcp@latest', '--browser=msedge']}),
-    (
-        '--executable-path in args',
-        {'args': ['-y', '@playwright/mcp@latest', '--executable-path', '/opt/c']},
-    ),
-    (
-        '--cdp-endpoint in args',
-        {'args': ['-y', '@playwright/mcp@latest', '--cdp-endpoint=http://x:9222']},
-    ),
-    ('--extension in args', {'args': ['-y', '@playwright/mcp@latest', '--extension']}),
-    ('--config in args', {'args': ['-y', '@playwright/mcp@latest', '--config', '/tmp/pw.json']}),
-]:
-    e = env_of(**kw)
-    check(
-        f'user chose their own browser ({name}): no executable path added',
-        KEY not in e,
-        str(e.get(KEY)),
+    ('--browser in args', {'args': PLAYWRIGHT_ARGS + ['--browser', 'chromium']}),
+    ('--browser= in args', {'args': PLAYWRIGHT_ARGS + ['--browser=msedge']}),
+    ('--executable-path in args', {'args': PLAYWRIGHT_ARGS + ['--executable-path', '/opt/c']}),
+    ('--cdp-endpoint in args', {'args': PLAYWRIGHT_ARGS + ['--cdp-endpoint=http://x:9222']}),
+    ('--extension in args', {'args': PLAYWRIGHT_ARGS + ['--extension']}),
+    ('--config in args', {'args': PLAYWRIGHT_ARGS + ['--config', '/tmp/pw.json']}),
+]
+for choice, connection_kwargs in USER_CHOICES:
+    expect_no_exe(
+        f'user chose their own browser ({choice}): no executable path added',
+        connection_env(**connection_kwargs),
     )
-e = env_of(env={KEY: '/opt/my/chrome'})
-check("user's own executable path is kept", e.get(KEY) == '/opt/my/chrome', str(e.get(KEY)))
+expect_exe(
+    "user's own executable path is kept",
+    connection_env(env={EXE_VAR: '/opt/my/chrome'}),
+    '/opt/my/chrome',
+)
 
-# ---- 4. headless shell cannot show a window ----
-for off in ('false', '0', 'no', 'FALSE'):
-    e = env_of(env={'PLAYWRIGHT_MCP_HEADLESS': off})
-    check(
-        f'headless={off} with only a headless shell: not handed over', KEY not in e, str(e.get(KEY))
+# ---- 4. A headless shell cannot open a visible window ----
+for headless_off in ('false', '0', 'no', 'FALSE'):
+    expect_no_exe(
+        f'headless={headless_off} with only a headless shell: not handed over',
+        connection_env(env={'PLAYWRIGHT_MCP_HEADLESS': headless_off}),
     )
 
-# ---- 5. nothing to point at, or not Playwright ----
-builds()
-e = env_of()
-check('no download: no executable path', KEY not in e, str(e.get(KEY)))
-builds(SHELL)
-e = env_of(args=['-y', 'some-other-mcp'], command='npx')
-check('a connection that is not Playwright gets nothing', KEY not in e, str(e.get(KEY)))
+# ---- 5. Nothing to point at, or not Playwright at all ----
+lay_out_builds()
+expect_no_exe('no download: no executable path', connection_env())
+lay_out_builds(HEADLESS_SHELL)
+expect_no_exe(
+    'a connection that is not Playwright gets nothing',
+    connection_env(args=['-y', 'some-other-mcp'], command='npx'),
+)
 
-# ---- the helper on its own, for callers other than mcp_store ----
-(full,) = builds(FULL)
-check(
+# ---- The helpers by themselves, for callers other than mcp_store ----
+(full_path,) = lay_out_builds(FULL_BUILD)
+expect(
     'executable_env answers on a plain env',
-    ot.executable_env({}) == {KEY: full},
+    ot.executable_env({}) == {EXE_VAR: full_path},
     str(ot.executable_env({})),
 )
-check(
+expect(
     'executable_env reads a browser flag from args',
     ot.executable_env({}, ['--browser', 'webkit']) == {},
 )
-check('downloaded_executable finds the build', ot.downloaded_executable() == full)
+expect('downloaded_executable finds the build', ot.downloaded_executable() == full_path)
 shutil.rmtree(ot.BROWSERS_DIR, ignore_errors=True)
-check('downloaded_executable is empty with no download', ot.downloaded_executable() == '')
+expect('downloaded_executable is empty with no download', ot.downloaded_executable() == '')
 
 print()
-print(f'{len(_fails)} failed' if _fails else 'all ok')
-raise SystemExit(1 if _fails else 0)
+print(f'{len(failed_labels)} failed' if failed_labels else 'all ok')
+raise SystemExit(1 if failed_labels else 0)

@@ -1,17 +1,18 @@
-"""An assistant chat on an API engine can build agents/workflows and explains missing account connectors.
+"""A chat assistant on an API engine can build agents and workflows, and explains missing account
+connectors.
 
     python tests/run.py agent_chat_api_engine      (no network, no engine)
 
-Bug seen: with Anthropic API or OpenAI API as the chat model, an assistant (a) said it could not
-create agents or workflows, nor give an agent its own model, and (b) said it had no browser-control tool, while the
-same request worked on Claude Code. Two causes:
+The bug: with the Anthropic API or the OpenAI API as the chat model, an assistant (a) claimed it
+could not create agents or workflows, or give an agent its own model, and (b) claimed it had no
+browser-control tool, while the same request worked on Claude Code. Two causes:
 
-1. `_agent_chat_prompt` leaves CLAUDE.md and the "LỚP AGENTIC" block out on purpose, and those were the only places
-   naming the agent/workflow paths. Claude Code coped (it runs inside the brain and loads naota-builder natively);
-   an API engine only knows its prompt.
-2. Browser control came from a connector on the owner's Claude account (claude.ai). Those only exist on Claude
-   Code; `naota_connections` on an API engine did not list them, so the model had nothing true to say.
-"""
+1. `_agent_chat_prompt` leaves CLAUDE.md and the "LỚP AGENTIC" block out on purpose, and those were
+   the only places that named the agent and workflow paths. Claude Code copes (it runs inside the
+   brain and loads naota-builder itself); an API engine knows only its prompt.
+2. Browser control came from a connector on the owner's Claude account (claude.ai). Those exist
+   only on Claude Code, and `naota_connections` on an API engine did not list them, so the model
+   had nothing true to say."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import json
@@ -25,90 +26,101 @@ os.environ['BRAINS_DIR'] = tempfile.mkdtemp(prefix='naota-agapi-brains-')
 import main  # noqa: E402
 import mcp_hub  # noqa: E402
 
-fails = []
+failed = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def record(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed.append(label)
 
 
-# ============================================================
-# 1. The assistant's chat prompt says where and how to build
-# ============================================================
-ag_dir = main._agents_dir('brain')
-ag_dir.mkdir(parents=True, exist_ok=True)
-(ag_dir / 'emma.md').write_text(
+# Part 1: the assistant's chat prompt tells it where and how to build agents and workflows.
+agents_folder = main._agents_dir('brain')
+agents_folder.mkdir(parents=True, exist_ok=True)
+(agents_folder / 'emma.md').write_text(
     '---\nname: Emma\nrole: COO\nskills: []\n---\nRun operations.\n', encoding='utf-8'
 )
-p = main._agent_chat_prompt('brain', 'emma')
+prompt = main._agent_chat_prompt('brain', 'emma')
 
-check('names the absolute agents/ path', f"{main._agents_dir('brain')}/<slug>.md" in p)
-check('names the absolute workflows/ path', f"{main._workflows_dir('brain')}/<slug>.md" in p)
-check('names the skills/ path', f"{main._skills_dir('brain')}/<slug>/SKILL.md" in p)
-check(
+record('names the absolute agents/ path', f"{main._agents_dir('brain')}/<slug>.md" in prompt)
+record('names the absolute workflows/ path', f"{main._workflows_dir('brain')}/<slug>.md" in prompt)
+record('names the skills/ path', f"{main._skills_dir('brain')}/<slug>/SKILL.md" in prompt)
+record(
     'tells it to load the naota-builder template first',
-    'naota-builder' in p and 'naota_use_skill' in p,
+    'naota-builder' in prompt and 'naota_use_skill' in prompt,
 )
-check(
+record(
     "gives the way to set an assistant's model on every engine",
-    'naota_team' in p and 'set_agent_model' in p and 'create_agent' in p and 'model_provider' in p,
+    'naota_team' in prompt
+    and 'set_agent_model' in prompt
+    and 'create_agent' in prompt
+    and 'model_provider' in prompt,
 )
-check(
+record(
     'still not the whole of CLAUDE.md (persona chat stays lean)',
-    'SWAPPABLE BRAIN' not in p and '# === LỚP AGENTIC' not in p,
+    'SWAPPABLE BRAIN' not in prompt and '# === LỚP AGENTIC' not in prompt,
 )
-check('no em dash in the new block', '\u2014' not in main._agent_builder_block('brain'))
+record('no em dash in the new block', '\u2014' not in main._agent_builder_block('brain'))
 
-# ============================================================
-# 2. naota_connections names Claude-account connectors on an API engine
-# ============================================================
+
+# Part 2: on an API engine, naota_connections names the connectors of the user's Claude account
+# (they exist but this engine cannot call them), so the assistant can explain what is missing.
 mcp_hub._ambient_cache.update(
     servers=[{'name': 'Composio_MCP', 'url': ''}], ts=10**12, refreshing=False
 )
 
-api_owner = json.loads(mcp_hub._connections_json(include_ambient=False, owner_chat=True))
-acc = [r for r in api_owner if r.get('source') == 'claude_account']
-check(
+owner_conns = json.loads(mcp_hub._connections_json(include_ambient=False, owner_chat=True))
+claude_accounts = [conn for conn in owner_conns if conn.get('source') == 'claude_account']
+record(
     'API engine, owner chat: the Claude-account connector is listed',
-    [r['connector'] for r in acc] == ['Composio_MCP'],
+    [conn['connector'] for conn in claude_accounts] == ['Composio_MCP'],
 )
-check('... marked not usable on this turn', acc and acc[0].get('dung_duoc_o_luot_nay') is False)
-check(
+record(
+    '... marked not usable on this turn',
+    claude_accounts and claude_accounts[0].get('dung_duoc_o_luot_nay') is False,
+)
+record(
     '... with the two real fixes (connect it in Naota, or switch to Claude Code)',
-    acc and 'trang Kết nối' in acc[0]['ly_do'] and 'Claude Code' in acc[0]['ly_do'],
+    claude_accounts
+    and 'trang Kết nối' in claude_accounts[0]['ly_do']
+    and 'Claude Code' in claude_accounts[0]['ly_do'],
 )
 
-bot = json.loads(mcp_hub._connections_json(include_ambient=False, owner_chat=False))
-check(
+bot_conns = json.loads(mcp_hub._connections_json(include_ambient=False, owner_chat=False))
+record(
     "CANARY: a customer-facing bot does not learn the owner's account connectors",
-    not any(r.get('source') == 'claude_account' for r in bot),
+    not any(conn.get('source') == 'claude_account' for conn in bot_conns),
 )
 
-claude = json.loads(mcp_hub._connections_json(include_ambient=True, owner_chat=True))
-cl = [r for r in claude if r.get('source') == 'claude_account']
-check(
+claude_conns = json.loads(mcp_hub._connections_json(include_ambient=True, owner_chat=True))
+claude_rows = [conn for conn in claude_conns if conn.get('source') == 'claude_account']
+record(
     'Claude engine keeps the old entry (call the native tool directly)',
-    len(cl) == 1 and 'goi_the_nao' in cl[0] and 'dung_duoc_o_luot_nay' not in cl[0],
+    len(claude_rows) == 1
+    and 'goi_the_nao' in claude_rows[0]
+    and 'dung_duoc_o_luot_nay' not in claude_rows[0],
 )
 
-_hub = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
-check(
+_hub_src = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
+record(
     'CANARY: the naota_connections tool passes the owner-chat flag',
-    '_connections_json(include_ambient, hidden, bo_qua, owner_chat=staging)' in _hub,
+    '_connections_json(include_ambient, hidden, bo_qua, owner_chat=staging)' in _hub_src,
 )
 
-# ============================================================
-# 3. The naota-builder agent template carries model_provider
-# ============================================================
-skill = (ROOT / '.claude' / 'skills' / 'naota-builder' / 'SKILL.md').read_text(encoding='utf-8')
-tpl = skill[skill.index('### Agent ->') : skill.index('### Skill ->')]
-check('agent template has a model_provider line', '\nmodel_provider:' in tpl)
-check('agent template points at naota_team set_agent_model', 'set_agent_model' in tpl)
+
+# Part 3: the naota-builder agent template carries model_provider.
+builder_skill = (ROOT / '.claude' / 'skills' / 'naota-builder' / 'SKILL.md').read_text(
+    encoding='utf-8'
+)
+agent_template = builder_skill[
+    builder_skill.index('### Agent ->') : builder_skill.index('### Skill ->')
+]
+record('agent template has a model_provider line', '\nmodel_provider:' in agent_template)
+record('agent template points at naota_team set_agent_model', 'set_agent_model' in agent_template)
 
 print()
-if fails:
-    print(f'{len(fails)} test FAILED: ' + ', '.join(fails))
+if failed:
+    print(f'{len(failed)} test FAILED: ' + ', '.join(failed))
     sys.exit(1)
 print('All agent_chat_api_engine tests passed.')

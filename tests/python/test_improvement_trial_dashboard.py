@@ -1,4 +1,4 @@
-"""Real isolated dashboard inputs compose protected context without live builders."""
+"""Isolated dashboard inputs from real fixtures assemble protected context without live builders."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -16,11 +16,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-# A user-home temp directory inherits real ancestor .claude/settings.json.
-# Use a disposable drive-root fixture so no real owner instructions enter tests.
-_SCRATCH_PARENT = Path(tempfile.gettempdir()).anchor if os.name == 'nt' else tempfile.gettempdir()
-_SCRATCH_LIFETIME = tempfile.TemporaryDirectory(prefix='trial-dashboard-', dir=_SCRATCH_PARENT)
-SCRATCH = Path(_SCRATCH_LIFETIME.name)
+# A temp folder under the user home inherits the real ancestor .claude/settings.json.
+# A throwaway drive-root fixture keeps real owner instructions out of the tests.
+_SCRATCH_ENCLOSING = (
+    Path(tempfile.gettempdir()).anchor if os.name == 'nt' else tempfile.gettempdir()
+)
+_SCRATCH_LIFESPAN = tempfile.TemporaryDirectory(prefix='trial-dashboard-', dir=_SCRATCH_ENCLOSING)
+SCRATCH = Path(_SCRATCH_LIFESPAN.name)
 for key, child in {
     'NAOTA_STATE_DIR': 'boot-state',
     'BRAINS_DIR': 'boot-brains',
@@ -33,9 +35,9 @@ for key, child in {
 
 import main as H
 
-# main eagerly opens scratch databases. Release their native
-# lifetimes before TemporaryDirectory's cleanup (Windows forbids deleting open
-# DBs). A previously imported main may belong to another fixture; never close it.
+# main opens scratch databases eagerly. Release their native handles before
+# TemporaryDirectory cleans up (Windows cannot delete open DBs). A main imported earlier may
+# belong to another fixture, so it is never closed here.
 for _store, _filename in (
     (H.tasks_feature.store, 'kanban.sqlite3'),
     (H.watch_feature.store, 'web_watch.sqlite3'),
@@ -43,9 +45,9 @@ for _store, _filename in (
 ):
     if _store.path == SCRATCH / 'boot-state' / _filename:
         atexit.register(_store.close)
-_boot_sessions = H.sessions._store
-if _boot_sessions is not None and _boot_sessions.db_path == SCRATCH / 'boot-sessions.db':
-    atexit.register(_boot_sessions.close)
+_boot_sittings = H.sessions._store
+if _boot_sittings is not None and _boot_sittings.db_path == SCRATCH / 'boot-sessions.db':
+    atexit.register(_boot_sittings.close)
 import packs
 import turn_context
 from evidence_store import redact
@@ -60,14 +62,14 @@ else:
 
 
 @contextlib.contextmanager
-def _posix_change_time_stats():
-    """Exercise no-birthtime filesystems without requiring a second OS.
+def _posix_edit_time_figures():
+    """Cover filesystems that have no birth time without needing a second OS.
 
-    Actual scratch I/O supplies each file's identity, permissions and timestamps.
-    POSIX ctime changes on edits; mtime gives that behavior deterministically on
-    Windows too. Descriptor and path observations share the same projection.
+    Real scratch I/O provides identity, permissions and timestamps. POSIX ctime moves on edits, so mtime
+    stands in for it and gives the same behaviour on Windows. Descriptor and path observations use one projection.
+
     """
-    original_stat, original_lstat, original_fstat = Path.stat, Path.lstat, os.fstat
+    initial_stat, initial_lstat, initial_fstat = Path.stat, Path.lstat, os.fstat
 
     class ChangeTimeStat:
         def __init__(self, observed):
@@ -84,12 +86,12 @@ def _posix_change_time_stats():
 
     with (
         patch.object(
-            Path, 'stat', lambda path, *a, **kw: ChangeTimeStat(original_stat(path, *a, **kw))
+            Path, 'stat', lambda path, *a, **kw: ChangeTimeStat(initial_stat(path, *a, **kw))
         ),
         patch.object(
-            Path, 'lstat', lambda path, *a, **kw: ChangeTimeStat(original_lstat(path, *a, **kw))
+            Path, 'lstat', lambda path, *a, **kw: ChangeTimeStat(initial_lstat(path, *a, **kw))
         ),
-        patch.object(os, 'fstat', lambda *a, **kw: ChangeTimeStat(original_fstat(*a, **kw))),
+        patch.object(os, 'fstat', lambda *a, **kw: ChangeTimeStat(initial_fstat(*a, **kw))),
     ):
         yield
 
@@ -101,8 +103,8 @@ class DashboardTests(unittest.TestCase):
         self.brain, self.state, self.app, self.native = [
             self.root / name for name in ('brain', 'state', 'app', '.claude')
         ]
-        for path in (self.brain, self.state, self.app, self.native):
-            path.mkdir()
+        for location in (self.brain, self.state, self.app, self.native):
+            location.mkdir()
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         self.stack.enter_context(patch.object(Path, 'home', return_value=self.root))
@@ -119,7 +121,7 @@ class DashboardTests(unittest.TestCase):
             )
         )
         os.environ.pop('CLAUDE_CONFIG_DIR', None)
-        for obj, name, value in (
+        for obj, name, val in (
             (H, 'CLAUDE_MD_PATH', self.app / 'CLAUDE.md'),
             (H.cfgmod, 'STATE_DIR', self.state),
             (H.cfgmod, 'SETTINGS_PATH', self.state / 'settings.json'),
@@ -137,7 +139,7 @@ class DashboardTests(unittest.TestCase):
             (H, '_PIN_LIMITED', {}),
             (H, '_TG_BOT', None),
         ):
-            self.stack.enter_context(patch.object(obj, name, value))
+            self.stack.enter_context(patch.object(obj, name, val))
         self.owner = Principal('owner', 'owner-1', str(self.brain))
         self.store = H.sessions.SessionStore(self.state / 'sessions.db')
         self.addCleanup(self.store.close)
@@ -221,29 +223,29 @@ class DashboardTests(unittest.TestCase):
         )
         self.stack.enter_context(patch.object(H.system_sync, '_MIRROR_RETRY', {}))
         H.plugins_host._load_all(str(self.brain))
-        self.frozen_now = datetime(2026, 10, 23, 3, 15, tzinfo=timezone.utc)
+        self.locked_now = datetime(2026, 10, 23, 3, 15, tzinfo=timezone.utc)
 
     def save_settings(self):
         (self.state / 'settings.json').write_text(json.dumps(self.settings), encoding='utf-8')
 
     def write(self, root, relative, text):
-        path = root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(text.encode('utf-8'))
-        return path
+        location = root / relative
+        location.parent.mkdir(parents=True, exist_ok=True)
+        location.write_bytes(text.encode('utf-8'))
+        return location
 
     def target(self):
-        path = self.brain / 'skills/custom/SKILL.md'
-        info = path.stat()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        location = self.brain / 'skills/custom/SKILL.md'
+        details = location.stat()
+        checksum = hashlib.sha256(location.read_bytes()).hexdigest()
         return {
             'id': 'target-1',
             'generation': 1,
             'kind': 'skill',
             'canonical_ref': 'skills/custom/SKILL.md',
-            'identity': hashlib.sha256(f':{info.st_dev}:{info.st_ino}'.encode()).hexdigest(),
-            'source_hash': digest,
-            'protected_hash': digest,
+            'identity': hashlib.sha256(f':{details.st_dev}:{details.st_ino}'.encode()).hexdigest(),
+            'source_hash': checksum,
+            'protected_hash': checksum,
             'ownership': 'user_protected',
         }
 
@@ -258,10 +260,10 @@ class DashboardTests(unittest.TestCase):
         )
 
     def capture(self, *, frozen=None):
-        with patch.object(D, '_utc_now', return_value=self.frozen_now):
-            # Keep identities intact: replacing an ordinary source caller is a
-            # completeness failure. Profiling traps execution without changing
-            # any function/code object that the collector must verify.
+        with patch.object(D, '_utc_now', return_value=self.locked_now):
+            # Identities must stay intact: swapping an ordinary source caller counts as an incompleteness
+            # failure. Profiling only traps execution and leaves every function/code object the collector
+            # checks untouched.
             banned = {
                 id(function.__code__)
                 for function in (
@@ -290,20 +292,20 @@ class DashboardTests(unittest.TestCase):
             prior = sys.gettrace()
             sys.settrace(forbid_execution)
             try:
-                collector = self.collector()
+                gatherer = self.collector()
                 if frozen is not None:
-                    return collector.revalidate(
+                    return gatherer.revalidate(
                         self.owner, self.surface, self.targets, frozen_capture=frozen
                     )
-                return collector(self.owner, self.surface, self.targets)
+                return gatherer(self.owner, self.surface, self.targets)
             finally:
                 sys.settrace(prior)
 
     def test_concrete_complete_context_renders_all_protected_blocks_and_no_target_body(self):
-        value = self.capture()
-        content = value['baseline_context']['content']
-        self.assertEqual(value['version'], 2)
-        self.assertEqual(value['baseline_context']['coverage'], 'complete')
+        val = self.capture()
+        content = val['baseline_context']['content']
+        self.assertEqual(val['version'], 2)
+        self.assertEqual(val['baseline_context']['coverage'], 'complete')
         for text in (
             'Kernel owner contract.',
             'Use a concise, warm tone.',
@@ -312,28 +314,28 @@ class DashboardTests(unittest.TestCase):
             'KÊNH HỘI THOẠI HIỆN TẠI',
             '23/10/2026',
             '- General: custom',
-        ):  # The router names skills; descriptions come per turn
+        ):  # The router lists skill names; descriptions arrive per turn.
             self.assertIn(text, content)
-        self.assertNotIn('PRIVATE MUTABLE TARGET BODY', json.dumps(value))
+        self.assertNotIn('PRIVATE MUTABLE TARGET BODY', json.dumps(val))
         self.assertTrue(
-            any(row['role'] == 'protected' and row['kind'] == 'sql' for row in value['sources'])
+            any(row['role'] == 'protected' and row['kind'] == 'sql' for row in val['sources'])
         )
 
     def test_full_raw_protected_text_survives_beyond_legacy_caps(self):
         profile = ' \r\n' + 'Profile owner rule. ' * 300 + 'PROFILE TAIL\r\n '
         memory = '\r\n' + 'Brain owner rule. ' * 1500 + 'MEMORY TAIL\r\n '
-        pinned = ' \r\n' + 'Pinned owner rule. ' * 200 + 'PINNED TAIL\r\n '
+        anchored = ' \r\n' + 'Pinned owner rule. ' * 200 + 'PINNED TAIL\r\n '
         self.write(self.state, 'user_profile.md', profile)
         self.write(self.brain, 'memory/MEMORY.md', memory)
-        self.write(self.brain, 'rules/pinned.md', pinned)
+        self.write(self.brain, 'rules/pinned.md', anchored)
         self.store._conn.execute(
             'INSERT INTO session_files(id,session_id,path,name,pinned,added_at) VALUES(?,?,?,?,?,?)',
             ('file-1', 'session-1', 'rules/pinned.md', 'Pinned', 1, 1),
         )
         self.store._conn.commit()
         content = self.capture()['baseline_context']['content']
-        for raw in (profile, memory, pinned):
-            self.assertIn(raw, content)
+        for plain in (profile, memory, anchored):
+            self.assertIn(plain, content)
 
     def test_revalidate_freezes_only_clock_and_usage(self):
         self.write(
@@ -341,22 +343,22 @@ class DashboardTests(unittest.TestCase):
             'usage.json',
             '{"days":{"2026-10-23":{"anthropic-cli|sonnet":{"in":10,"out":3,"turns":1,"cost":0}}},"total":{}}',
         )
-        first = self.capture()
-        self.frozen_now = datetime(2030, 1, 2, tzinfo=timezone.utc)
+        leading = self.capture()
+        self.locked_now = datetime(2030, 1, 2, tzinfo=timezone.utc)
         self.write(self.state, 'usage.json', '{"days":{},"total":{}}')
-        self.assertEqual(first, self.capture(frozen=first))
+        self.assertEqual(leading, self.capture(frozen=leading))
         self.write(self.state, 'user_profile.md', 'A new current owner rule.')
         with self.assertRaisesRegex(ValueError, 'changed'):
-            self.capture(frozen=first)
+            self.capture(frozen=leading)
 
     def test_sql_permissions_membership_and_target_changes_reject_revalidation(self):
-        first = self.capture()
+        leading = self.capture()
         self.store._conn.execute(
             "UPDATE sessions SET brain=? WHERE id='session-1'", (str(self.root),)
         )
         self.store._conn.commit()
         with self.assertRaises(PermissionError):
-            self.capture(frozen=first)
+            self.capture(frozen=leading)
         self.store._conn.execute(
             "UPDATE sessions SET brain=? WHERE id='session-1'", (str(self.brain),)
         )
@@ -370,7 +372,7 @@ class DashboardTests(unittest.TestCase):
             self.brain / 'skills'
         )
         with self.assertRaisesRegex(ValueError, 'target_changed'):
-            self.capture(frozen=first)
+            self.capture(frozen=leading)
 
     def test_unknown_adaptive_pinned_model_and_coding_states_fail_closed(self):
         self.settings['context_runtime']['mode'] = 'on'
@@ -422,18 +424,18 @@ class DashboardTests(unittest.TestCase):
             self.capture()
 
     def test_protected_permission_drift_is_a_source_change(self):
-        first = self.capture()
-        original = D._authority
+        leading = self.capture()
+        initial = D._authority
 
-        def altered(root, relative):
-            value = original(root, relative)
+        def tweaked(root, relative):
+            val = initial(root, relative)
             if root == self.brain and relative == 'memory/MEMORY.md':
-                value[0]['acl_hash'] = 'b' * 64
-            return value
+                val[0]['acl_hash'] = 'b' * 64
+            return val
 
-        with patch.object(D, '_authority', altered):
+        with patch.object(D, '_authority', tweaked):
             with self.assertRaisesRegex(ValueError, 'changed'):
-                self.capture(frozen=first)
+                self.capture(frozen=leading)
 
     def test_actual_prewarmed_main_parity_below_caps_with_real_sql_and_frozen_volatiles(self):
         import workflow_runs
@@ -453,67 +455,69 @@ class DashboardTests(unittest.TestCase):
             source='dashboard',
         )
         H.system_sync._SYNCED_ROOTS.discard(str(self.brain))
-        # Explicit production prewarm writes only this disposable authorized brain.
+        # The explicit production prewarm writes into this disposable authorized brain only.
         H.system_sync.ensure_synced(str(self.brain))
         H.system_sync.mirror_skills(str(self.brain))
         H.plugins_host._load_all(str(self.brain))
-        decision = H.lang_mod.LangDecision('vi', 'ui', 1.0, True, theo_nguoi_dung=True)
-        local = self.frozen_now.astimezone(ZoneInfo('Asia/Ho_Chi_Minh'))
+        ruling = H.lang_mod.LangDecision('vi', 'ui', 1.0, True, theo_nguoi_dung=True)
+        nearby = self.locked_now.astimezone(ZoneInfo('Asia/Ho_Chi_Minh'))
         with (
             patch.object(H, 'get_store', return_value=self.store),
             patch.object(workflow_runs, 'get_store', return_value=self.workflow),
-            patch.object(H.localefmt, 'now', return_value=local),
-            patch.object(H.context_compiler, '_DONG_HO_NOW', lambda: local),
+            patch.object(H.localefmt, 'now', return_value=nearby),
+            patch.object(H.context_compiler, '_DONG_HO_NOW', lambda: nearby),
         ):
-            expected = H.build_system_prompt(
-                str(self.brain), lang=decision, project_id='project-1', session_id='session-1'
+            wanted = H.build_system_prompt(
+                str(self.brain), lang=ruling, project_id='project-1', session_id='session-1'
             )
-            expected += H.channel_context.build_channel_block(
+            wanted += H.channel_context.build_channel_block(
                 'dashboard',
                 {'session_id': 'session-1'},
                 telegram_running=False,
                 port=7777,
                 brain_root=str(self.brain),
             )
-        value = self.capture()
-        self.assertEqual(value['baseline_context']['content'], expected)
-        self.assertNotIn('PRIVATE INPUT', json.dumps(value))
+        val = self.capture()
+        self.assertEqual(val['baseline_context']['content'], wanted)
+        self.assertNotIn('PRIVATE INPUT', json.dumps(val))
 
     def test_membership_beyond_legacy_caps_preserved_and_current_rule_drift_rejected(self):
-        for index in range(18):
+        for position in range(18):
             self.store._conn.execute(
                 'INSERT INTO session_links(id,session_id,url,label,pinned,added_at) VALUES(?,?,?,?,?,?)',
                 (
-                    f'link-{index}',
+                    f'link-{position}',
                     'session-1',
-                    f'https://example.invalid/{index}',
-                    f'Reference {index}',
+                    f'https://example.invalid/{position}',
+                    f'Reference {position}',
                     0,
-                    index,
+                    position,
                 ),
             )
         self.store._conn.commit()
-        first = self.capture()
-        for index in range(18):
-            self.assertIn(f'https://example.invalid/{index}', first['baseline_context']['content'])
+        leading = self.capture()
+        for position in range(18):
+            self.assertIn(
+                f'https://example.invalid/{position}', leading['baseline_context']['content']
+            )
         self.store._conn.execute(
             "UPDATE projects SET instructions='Current rule changed' WHERE id='project-1'"
         )
         self.store._conn.commit()
         with self.assertRaisesRegex(ValueError, 'changed'):
-            self.capture(frozen=first)
+            self.capture(frozen=leading)
 
     def test_nonsecret_settings_semantics_change_but_unrelated_secret_does_not(self):
-        first = self.capture()
+        leading = self.capture()
         self.settings['auth'] = {'password_hash': 'private-auth-hash'}
         self.settings['model']['openrouter_key'] = 'PRIVATE_PROVIDER_KEY'
         self.save_settings()
-        self.assertEqual(first, self.capture(frozen=first))
-        self.assertNotIn('PRIVATE_PROVIDER_KEY', json.dumps(first))
+        self.assertEqual(leading, self.capture(frozen=leading))
+        self.assertNotIn('PRIVATE_PROVIDER_KEY', json.dumps(leading))
         self.settings['locale']['tz'] = 'UTC'
         self.save_settings()
         with self.assertRaisesRegex(ValueError, 'changed'):
-            self.capture(frozen=first)
+            self.capture(frozen=leading)
 
     def test_source_optional_addition_and_metadata_only_case_document_scope(self):
         self.write(self.brain, 'docs/case-private.md', 'HOST PRIVATE SELECTED CASE CONTENT')
@@ -522,12 +526,12 @@ class DashboardTests(unittest.TestCase):
             ('case-file', 'session-1', 'docs/case-private.md', 'Case document', 0, 1),
         )
         self.store._conn.commit()
-        first = self.capture()
-        self.assertIn('docs/case-private.md', first['baseline_context']['content'])
-        self.assertNotIn('HOST PRIVATE SELECTED CASE CONTENT', json.dumps(first))
+        leading = self.capture()
+        self.assertIn('docs/case-private.md', leading['baseline_context']['content'])
+        self.assertNotIn('HOST PRIVATE SELECTED CASE CONTENT', json.dumps(leading))
         self.write(self.brain, 'CLAUDE.local.md', 'New owner native instruction.')
         with self.assertRaisesRegex(ValueError, 'changed'):
-            self.capture(frozen=first)
+            self.capture(frozen=leading)
 
     def test_pinned_target_alias_cannot_duplicate_variant_body(self):
         self.store._conn.execute(
@@ -555,19 +559,19 @@ class DashboardTests(unittest.TestCase):
 
     def test_coding_other_session_does_not_enter_projection_or_change_selected_surface(self):
         self.write(self.state, 'coding.json', '{"version":2,"thu_muc":[],"phien":{}}')
-        first = self.capture()
+        leading = self.capture()
         self.write(
             self.state,
             'coding.json',
             '{"version":2,"thu_muc":[],"phien":{"foreign":{"thu_muc":"PRIVATE FOREIGN PATH"}}}',
         )
-        self.assertEqual(first, self.capture(frozen=first))
+        self.assertEqual(leading, self.capture(frozen=leading))
         self.assertNotIn('PRIVATE FOREIGN PATH', json.dumps(self.capture()))
 
     def test_posix_nonsemantic_settings_and_coding_edits_preserve_selected_context(self):
-        with _posix_change_time_stats():
+        with _posix_edit_time_figures():
             self.write(self.state, 'coding.json', '{"version":2,"thu_muc":[],"phien":{}}')
-            first = self.capture()
+            leading = self.capture()
             self.settings['api'] = {'provider_key': 'SYNTHETIC_UNRELATED_VALUE'}
             self.save_settings()
             self.write(
@@ -575,98 +579,98 @@ class DashboardTests(unittest.TestCase):
                 'coding.json',
                 '{"version":2,"thu_muc":[],"phien":{"foreign":{"thu_muc":"unselected"}}}',
             )
-            self.assertEqual(first, self.capture(frozen=first))
+            self.assertEqual(leading, self.capture(frozen=leading))
             self.settings['locale']['tz'] = 'UTC'
             self.save_settings()
             with self.assertRaisesRegex(ValueError, 'changed'):
-                self.capture(frozen=first)
+                self.capture(frozen=leading)
 
     def test_posix_sql_journal_directory_change_preserves_protected_file_authority(self):
-        connection = sqlite3.connect(self.state / 'bookkeeping.sqlite3')
-        self.addCleanup(connection.close)
-        connection.execute('PRAGMA journal_mode=DELETE')
-        connection.execute('CREATE TABLE bookkeeping(value TEXT)')
-        connection.commit()
-        with _posix_change_time_stats():
-            first = self.capture()
-            connection.execute('BEGIN IMMEDIATE')
-            connection.execute("INSERT INTO bookkeeping VALUES('host transaction')")
+        conn = sqlite3.connect(self.state / 'bookkeeping.sqlite3')
+        self.addCleanup(conn.close)
+        conn.execute('PRAGMA journal_mode=DELETE')
+        conn.execute('CREATE TABLE bookkeeping(value TEXT)')
+        conn.commit()
+        with _posix_edit_time_figures():
+            leading = self.capture()
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute("INSERT INTO bookkeeping VALUES('host transaction')")
             try:
                 self.assertTrue((self.state / 'bookkeeping.sqlite3-journal').is_file())
-                self.assertEqual(first, self.capture(frozen=first))
+                self.assertEqual(leading, self.capture(frozen=leading))
             finally:
-                connection.rollback()
+                conn.rollback()
             self.write(self.state, 'user_profile.md', 'Changed protected owner instruction')
             with self.assertRaisesRegex(ValueError, 'changed'):
-                self.capture(frozen=first)
+                self.capture(frozen=leading)
 
     def test_posix_semantic_source_replacement_is_not_an_unrelated_edit(self):
-        with _posix_change_time_stats():
-            first = self.capture()
-            replacement = self.state / 'replacement.json'
-            replacement.write_bytes((self.state / 'settings.json').read_bytes())
-            replacement.replace(self.state / 'settings.json')
+        with _posix_edit_time_figures():
+            leading = self.capture()
+            substitute = self.state / 'replacement.json'
+            substitute.write_bytes((self.state / 'settings.json').read_bytes())
+            substitute.replace(self.state / 'settings.json')
             with self.assertRaisesRegex(ValueError, 'changed'):
-                self.capture(frozen=first)
+                self.capture(frozen=leading)
 
     def test_posix_semantic_source_native_acl_change_is_not_an_unrelated_edit(self):
-        with _posix_change_time_stats():
-            first = self.capture()
-            original = D._acl_hash
+        with _posix_edit_time_figures():
+            leading = self.capture()
+            initial = D._acl_hash
             with patch.object(
                 D,
                 '_acl_hash',
-                lambda path: 'b' * 64 if path == self.state / 'settings.json' else original(path),
+                lambda path: 'b' * 64 if path == self.state / 'settings.json' else initial(path),
             ):
                 with self.assertRaisesRegex(ValueError, 'changed'):
-                    self.capture(frozen=first)
+                    self.capture(frozen=leading)
 
     def test_posix_sibling_journal_during_authority_stat_preserves_protected_context(self):
-        with _posix_change_time_stats():
-            first = self.capture()
-            original = D._authority
-            mutations = []
+        with _posix_edit_time_figures():
+            leading = self.capture()
+            initial = D._authority
+            alterations = []
 
-            def journal_after_authority(root, relative):
-                observed = original(root, relative)
+            def diary_after_mandate(root, relative):
+                seen = initial(root, relative)
                 if root == self.state and relative == 'user_profile.md':
-                    journal = root / 'unrelated-sqlite-journal'
-                    journal.write_bytes(b'host bookkeeping')
-                    journal.unlink()
-                    mutations.append(True)
-                return observed
+                    diary = root / 'unrelated-sqlite-journal'
+                    diary.write_bytes(b'host bookkeeping')
+                    diary.unlink()
+                    alterations.append(True)
+                return seen
 
-            with patch.object(D, '_authority', journal_after_authority):
-                self.assertEqual(first, self.capture(frozen=first))
-            self.assertTrue(mutations)
+            with patch.object(D, '_authority', diary_after_mandate):
+                self.assertEqual(leading, self.capture(frozen=leading))
+            self.assertTrue(alterations)
 
     def test_posix_protected_authority_rejects_directory_replacement_during_stat(self):
-        root = self.root / 'owner-rules'
-        self.write(root, 'owner.md', 'Keep this owner instruction')
-        original = D._authority
+        base = self.root / 'owner-rules'
+        self.write(base, 'owner.md', 'Keep this owner instruction')
+        initial = D._authority
 
-        def replace_after_authority(selected_root, relative):
-            observed = original(selected_root, relative)
-            root.rename(self.root / 'old-owner-rules')
-            self.write(root, 'owner.md', 'Keep this owner instruction')
-            return observed
+        def swap_after_mandate(chosen_base, relative):
+            seen = initial(chosen_base, relative)
+            base.rename(self.root / 'old-owner-rules')
+            self.write(base, 'owner.md', 'Keep this owner instruction')
+            return seen
 
-        with _posix_change_time_stats(), patch.object(D, '_authority', replace_after_authority):
+        with _posix_edit_time_figures(), patch.object(D, '_authority', swap_after_mandate):
             with self.assertRaisesRegex(ValueError, 'protected_authority_changed'):
-                D._protected_authority(root, 'owner.md')
+                D._protected_authority(base, 'owner.md')
 
     def test_replaced_pure_renderer_is_rejected_before_calling_it(self):
-        called = []
-        original = H.main_prompt_rendering.render_memory_block
+        invoked = []
+        initial = H.main_prompt_rendering.render_memory_block
 
-        def custom(*args, **kwargs):
-            called.append(True)
-            return original(*args, **kwargs) + 'Unobserved custom runtime block'
+        def bespoke(*args, **kwargs):
+            invoked.append(True)
+            return initial(*args, **kwargs) + 'Unobserved custom runtime block'
 
-        with patch.object(H.main_prompt_rendering, 'render_memory_block', custom):
+        with patch.object(H.main_prompt_rendering, 'render_memory_block', bespoke):
             with self.assertRaisesRegex(ValueError, 'runtime_renderer'):
                 self.capture()
-        self.assertEqual(called, [])
+        self.assertEqual(invoked, [])
 
     def test_custom_live_route_settings_reader_cannot_assert_disabled_adaptive_mode(self):
         with patch.object(
@@ -676,8 +680,8 @@ class DashboardTests(unittest.TestCase):
                 self.capture()
 
     def test_target_copied_as_pinned_protected_file_does_not_duplicate_common_body(self):
-        path = self.brain / 'skills/custom/SKILL.md'
-        self.write(self.brain, 'docs/copy.md', path.read_bytes().decode('utf-8'))
+        location = self.brain / 'skills/custom/SKILL.md'
+        self.write(self.brain, 'docs/copy.md', location.read_bytes().decode('utf-8'))
         self.store._conn.execute(
             'INSERT INTO session_files(id,session_id,path,name,pinned,added_at) VALUES(?,?,?,?,?,?)',
             ('copy', 'session-1', 'docs/copy.md', 'Copy', 1, 1),
@@ -687,20 +691,20 @@ class DashboardTests(unittest.TestCase):
             self.capture()
 
     def test_runtime_port_telegram_and_catalog_priority_drift_reject_revalidation(self):
-        first = self.capture()
+        leading = self.capture()
         with patch.dict(os.environ, {'NAOTA_PORT': '7788'}):
             with self.assertRaisesRegex(ValueError, 'changed'):
-                self.capture(frozen=first)
+                self.capture(frozen=leading)
         with patch.object(H, '_TG_BOT', object()):
             with self.assertRaisesRegex(ValueError, 'changed'):
-                self.capture(frozen=first)
+                self.capture(frozen=leading)
         self.write(
             self.brain,
             'Naota/skill-usage.json',
             '{"custom":{"pinned":true,"use_count":1,"last_used_at":2}}',
         )
         with self.assertRaisesRegex(ValueError, 'changed'):
-            self.capture(frozen=first)
+            self.capture(frozen=leading)
 
     def test_no_global_snapshot_read_or_constructor_during_capture(self):
         with patch.object(
@@ -722,21 +726,21 @@ class DashboardTests(unittest.TestCase):
             self.capture()
 
     def test_new_pinned_authority_alias_and_source_membership_during_outer_capture_rejected(self):
-        original = self.sql.capture
-        calls = [0]
+        initial = self.sql.capture
+        invocations = [0]
 
-        def mutate(*args, **kwargs):
-            value = original(*args, **kwargs)
-            calls[0] += 1
-            if calls[0] == 1:
+        def alter(*args, **kwargs):
+            val = initial(*args, **kwargs)
+            invocations[0] += 1
+            if invocations[0] == 1:
                 self.store._conn.execute(
                     'INSERT INTO session_links(id,session_id,url,label,pinned,added_at) VALUES(?,?,?,?,?,?)',
                     ('new-link', 'session-1', 'https://example.invalid/new', 'New', 0, 1),
                 )
                 self.store._conn.commit()
-            return value
+            return val
 
-        with patch.object(self.sql, 'capture', mutate):
+        with patch.object(self.sql, 'capture', alter):
             with self.assertRaisesRegex(ValueError, 'changed'):
                 self.capture()
 
@@ -748,15 +752,15 @@ class DashboardTests(unittest.TestCase):
             ('agent-doc', 'session-1', 'agents/editor.md', 'Owner instruction', 1, 1),
         )
         self.store._conn.commit()
-        value = self.capture()
-        self.assertIn(text, value['baseline_context']['content'])
-        records = [
+        val = self.capture()
+        self.assertIn(text, val['baseline_context']['content'])
+        entries = [
             row
-            for row in value['sources']
+            for row in val['sources']
             if row['kind'] == 'file' and row['locator']['relative'] == 'agents/editor.md'
         ]
-        self.assertEqual(len(records), 1)
-        self.assertEqual(records[0]['role'], 'protected')
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['role'], 'protected')
 
     def test_custom_native_config_home_cannot_claim_default_worker_account(self):
         with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.native)}):
@@ -764,19 +768,19 @@ class DashboardTests(unittest.TestCase):
                 self.capture()
 
     def test_native_user_discovery_additions_cannot_leave_complete_capture_unchanged(self):
-        first = self.capture()
+        leading = self.capture()
         for directory in ('skills', 'agents', 'plugins', 'commands', 'output-styles'):
             with self.subTest(directory=directory):
-                path = self.native / directory
-                path.mkdir()
-                sentinel = path / 'private-native-source.md'
-                sentinel.write_text('NATIVE PRIVATE SENTINEL', encoding='utf-8')
+                location = self.native / directory
+                location.mkdir()
+                marker = location / 'private-native-source.md'
+                marker.write_text('NATIVE PRIVATE SENTINEL', encoding='utf-8')
                 try:
                     with self.assertRaisesRegex(ValueError, 'native_ambient'):
-                        self.capture(frozen=first)
+                        self.capture(frozen=leading)
                 finally:
-                    sentinel.unlink()
-                    path.rmdir()
+                    marker.unlink()
+                    location.rmdir()
 
     def test_ancestor_and_unmodeled_brain_native_discovery_rejected_but_cataloged_mirrors_remain_supported(
         self,
@@ -784,49 +788,49 @@ class DashboardTests(unittest.TestCase):
         H.system_sync._MIRROR_SIG.clear()
         H.system_sync.mirror_skills(str(self.brain))
         self.assertEqual(self.capture()['baseline_context']['coverage'], 'complete')
-        # A distinct ancestor source, not the same path as default user discovery.
+        # A separate ancestor source, not the path default user discovery would find.
         self.native = self.root / 'other-home' / '.claude'
         self.native.mkdir(parents=True)
         self.stack.enter_context(patch.object(Path, 'home', return_value=self.native.parent))
-        ancestor = self.root / '.claude' / 'skills'
-        ancestor.mkdir()
+        forebear = self.root / '.claude' / 'skills'
+        forebear.mkdir()
         try:
             with self.assertRaisesRegex(ValueError, 'native_ambient'):
                 self.capture()
         finally:
-            ancestor.rmdir()
+            forebear.rmdir()
         for directory in ('agents', 'commands', 'plugins', 'output-styles'):
-            path = self.brain / '.claude' / directory
-            path.mkdir()
+            location = self.brain / '.claude' / directory
+            location.mkdir()
             try:
                 with self.assertRaisesRegex(ValueError, 'native_ambient'):
                     self.capture()
             finally:
-                path.rmdir()
+                location.rmdir()
 
     def test_actual_loaded_ordinary_builder_drift_rejected_without_executing_it(self):
-        with patch.object(D, '_utc_now', return_value=self.frozen_now):
-            collector = self.collector()
-            first = collector(self.owner, self.surface, self.targets)
-            called = []
+        with patch.object(D, '_utc_now', return_value=self.locked_now):
+            gatherer = self.collector()
+            leading = gatherer(self.owner, self.surface, self.targets)
+            invoked = []
 
-            def changed_builder(*args, **kwargs):
-                called.append(True)
+            def modified_builder(*pos_args, **kw_args):
+                invoked.append(True)
                 return 'EXTRA ACTIVE OWNER CONTRACT'
 
-            with patch.object(H, 'build_system_prompt', changed_builder):
+            with patch.object(H, 'build_system_prompt', modified_builder):
                 with self.assertRaisesRegex(ValueError, 'runtime'):
-                    collector.revalidate(
-                        self.owner, self.surface, self.targets, frozen_capture=first
+                    gatherer.revalidate(
+                        self.owner, self.surface, self.targets, frozen_capture=leading
                     )
-            self.assertEqual(called, [])
+            self.assertEqual(invoked, [])
 
     def test_actual_loaded_selected_source_helper_drift_rejected_without_execution(self):
-        first = self.capture()
-        called = []
+        leading = self.capture()
+        invoked = []
 
-        def changed_helper(*args, **kwargs):
-            called.append(True)
+        def modified_util(*pos_args, **kw_args):
+            invoked.append(True)
             return 'EXTRA ACTIVE OWNER CONTRACT'
 
         for name in (
@@ -836,10 +840,10 @@ class DashboardTests(unittest.TestCase):
             '_skill_router_block',
             '_safe_serve_path',
         ):
-            with self.subTest(helper=name), patch.object(H, name, changed_helper):
+            with self.subTest(helper=name), patch.object(H, name, modified_util):
                 with self.assertRaisesRegex(ValueError, 'runtime'):
-                    self.capture(frozen=first)
-        self.assertEqual(called, [])
+                    self.capture(frozen=leading)
+        self.assertEqual(invoked, [])
 
 
 if __name__ == '__main__':

@@ -1,13 +1,15 @@
-"""Bong bóng hiện đúng thuật ngữ tiếng Anh; bộ não chính không giải thích chuyện nghe nhầm.
+"""The chat bubble shows the right English term; the main brain does not explain the mishearing.
 
     python tests/run.py dien_giai_thuat_ngu
 
-Vì sao file này tồn tại: khi nói "tìm hiểu cho anh Workers for Platforms
-của Cloudflare" và "KV của Cloudflare"; máy nghe chép "Quốc cơ ford plat form của clap Play",
-"cave". Bộ não giọng viết lại đúng ở dòng NAOTA_NGHE nhưng rào voice_brain.safe_transcript_rewrite
-chặn (cụm 5 tiếng vượt trần 4; "KV" quá ngắn; so mặt chữ tiếng Anh với tiếng Việt), lượt quay
-về câu gốc, bộ não chính trả lời mở đầu "Em hiểu 'cave' là KV..." còn bong bóng vẫn chữ sai.
-Yêu cầu: có bộ định tuyến điền đúng ngữ cảnh vào khung chat, không cần giải thích. Rào vẫn phải chặn mọi chỗ sửa đổi nghĩa như trước.
+Why this file exists: the owner said "tìm hiểu cho anh Workers for Platforms của Cloudflare" and
+"KV của Cloudflare"; speech-to-text wrote "Quốc cơ ford plat form của clap Play" and "cave". The
+voice brain rewrote it correctly on the NAOTA_NGHE line, but the voice_brain.safe_transcript_rewrite
+fence blocked it (a 5-word phrase over the 4-word cap; "KV" too short; English spelling compared
+against Vietnamese), the turn fell back to the original sentence, the main brain opened with
+"Em hiểu 'cave' là KV..." and the bubble still showed the wrong words. Requirement: the router
+fills the chat box with the right term from context, no explanation needed. The fence must still
+block every rewrite that changes the meaning, as before.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -18,16 +20,17 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-diengiai
 
 import voice_brain as vb  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-NHAN = [
+# Rewrites that only fix a misheard term: accepted.
+ACCEPTED = [
     (
         'tìm hiểu cho anh Minh cơ ford plat form của clap Play',
         'tìm hiểu cho anh Workers for Platforms của Cloudflare',
@@ -39,11 +42,9 @@ NHAN = [
     ('xin chào Naôta', 'xin chào Naota'),
     ('xem đơn trên pan cake', 'xem đơn trên Pancake'),
 ]
-for cu, moi in NHAN:
-    check(f'nhận: {cu!r} -> {moi!r}', vb.safe_transcript_rewrite(cu, moi) == moi)
-
-CHAN = [
-    ('mở trang việc', 'mở trang Webhook'),  # từng LỌT: so mặt chữ được 0,67
+# Rewrites that change what the owner meant: blocked, the original is kept.
+BLOCKED = [
+    ('mở trang việc', 'mở trang Webhook'),  # once SLIPPED through: spelling similarity was 0.67
     ('mở trang kênh', 'mở trang Canva'),
     ('mở lịch', 'mở Slack'),
     ('trả lời khách đi', 'trở thành khách đi'),
@@ -56,40 +57,52 @@ CHAN = [
     ('nhắn cho Lan', 'nhắn cho Lane'),
     ('đừng gửi', 'don send'),
 ]
-for cu, moi in CHAN:
-    check(f'chặn: {cu!r} -> {moi!r}', vb.safe_transcript_rewrite(cu, moi) == cu)
+for heard, rewritten in ACCEPTED:
+    check(
+        f'nhận: {heard!r} -> {rewritten!r}',
+        vb.safe_transcript_rewrite(heard, rewritten) == rewritten,
+    )
+for heard, rewritten in BLOCKED:
+    check(
+        f'chặn: {heard!r} -> {rewritten!r}', vb.safe_transcript_rewrite(heard, rewritten) == heard
+    )
 
-# Trần số chữ: một câu viết lại gần hết bằng tiếng Anh vẫn bị chặn.
+# Word cap: a rewrite that turns almost the whole sentence into English is still blocked.
+spoken = 'anh đi chợ mua rau về nấu cơm'
 check(
     'chặn: viết lại gần hết câu',
-    vb.safe_transcript_rewrite(
-        'anh đi chợ mua rau về nấu cơm', 'and she chose more roll voter comb'
-    )
-    == 'anh đi chợ mua rau về nấu cơm',
+    vb.safe_transcript_rewrite(spoken, 'and she chose more roll voter comb') == spoken,
 )
 
-# ---- Đường lùi: bộ não chính nhận câu gốc KÈM lời dặn, không kèm câu bị chặn ----
-g = vb.GHI_CHU_CAU_NGHE
+# Fallback: the main brain receives the original sentence PLUS a note, never the blocked rewrite.
+note = vb.GHI_CHU_CAU_NGHE
 check(
-    'lời dặn: không giải thích chuyện nghe nhầm', 'KHÔNG giải thích' in g and 'em hiểu X là Y' in g
+    'note: do not explain the mishearing',
+    'KHÔNG giải thích' in note and 'em hiểu X là Y' in note,
 )
-check('lời dặn: việc ra ngoài vẫn hỏi xác nhận', 'xác nhận' in g)
-check('lời dặn: không có dấu gạch dài', chr(0x2014) not in g)
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-khoi = src[src.index('async def _giu_cau_goc():') : src.index('async def _ap_dien_giai(')]
+check('note: outside actions still ask for confirmation', 'xác nhận' in note)
+check('note: no long dash', chr(0x2014) not in note)
+main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+keep_original_src = main_src[
+    main_src.index('async def _giu_cau_goc():') : main_src.index('async def _ap_dien_giai(')
+]
 check(
-    'main: _giu_cau_goc gửi câu GỐC kèm GHI_CHU_CAU_NGHE cho bộ não chính',
-    'original_message + "\\n\\n" + voice_brain.GHI_CHU_CAU_NGHE' in khoi,
+    'main: _giu_cau_goc sends the ORIGINAL sentence with GHI_CHU_CAU_NGHE to the main brain',
+    'original_message + "\\n\\n" + voice_brain.GHI_CHU_CAU_NGHE' in keep_original_src,
 )
-check(
-    'main: _giu_cau_goc KHÔNG đưa câu bộ não giọng hiểu (có thể đổi nghĩa) cho bộ não chính',
-    'nghe'
-    not in khoi.replace('câu vừa nghe', '')
+# Strip the phrases that legitimately contain "nghe"; anything left would be the voice brain's
+# reading (which may change the meaning) leaking to the main brain.
+leftover = (
+    keep_original_src.replace('câu vừa nghe', '')
     .replace('nghe nhầm', '')
-    .replace('GHI_CHU_CAU_NGHE', ''),
+    .replace('GHI_CHU_CAU_NGHE', '')
+)
+check(
+    "main: _giu_cau_goc does NOT pass the voice brain's reading on to the main brain",
+    'nghe' not in leftover,
 )
 
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+if failures:
+    print('\nFAIL:', len(failures), failures)
     raise SystemExit(1)
 print('\nOK - dien_giai_thuat_ngu')

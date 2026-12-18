@@ -197,7 +197,7 @@ main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 frames = len(re.findall(r'"detail": tool_label\.chi_tiet\((?:ev|event)\)', main_src))
 with_plan = len(
     re.findall(
-        r'"detail": tool_label\.chi_tiet\((ev|event)\), \*\*turn_plan\.fields\(\1\)', main_src
+        r'"detail": tool_label\.chi_tiet\((ev|event)\),\s*\*\*turn_plan\.fields\(\1\)', main_src
     )
 )
 check(

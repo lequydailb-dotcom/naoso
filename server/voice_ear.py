@@ -1,22 +1,26 @@
-"""Tai nghe lại (ear): một model đa ngôn ngữ nghe lại ÂM THANH rồi mới chốt chữ vào bong bóng.
+"""The re-listening ear: a multilingual model hears the recorded AUDIO before a dictated sentence
+is written into the chat bubble.
 
-Vì sao có (voice-call-spec mục 2 và phụ lục A4): Chrome Web Speech chỉ nghe được một
-ngôn ngữ (vi-VN), nên câu Việt pha tiếng Anh hỏng nặng. Đo trên 20 câu pha (tools/stt_bench),
-Chrome sai 41% số từ, "Mở dashboard Facebook ads" thành "Mở double Facebook add". Sửa chữ sau
-khi Chrome nghe không cứu được câu đã mất hẳn thông tin ("John Smith về deadline" thành "Dung
-biết về nick liên quân"), nên phải để một model nghe chính âm thanh.
+Why it exists (voice-call-spec section 2, appendix A4): Chrome's Web Speech recognizer handles one
+language at a time (vi-VN), so Vietnamese mixed with English comes out badly mangled. On the 20
+mixed sentences of tools/stt_bench Chrome got 41% of the words wrong ("Mở dashboard Facebook ads"
+came back as "Mở double Facebook add"). Fixing the text afterwards cannot recover a sentence whose
+meaning is already gone ("John Smith về deadline" heard as "Dung biết về nick liên quân"), so a
+model has to listen to the sound itself.
 
-Module này lo hai việc:
-  - CHỌN tai cho lượt nói (`select_ear`, `order`), từ khoá `voice.ear` = auto | chatgpt | groq | openai | off
-    (auto also reaches the Gemini ear).
-  - Chạy tai dạng TẢI LÊN (`transcribe_upload`): trình duyệt ghi âm, hết câu gửi file lên /stt.
+Two jobs live here:
+  - PICKING the ear for a sentence (`select_ear`, `order`) from the `voice.ear` setting:
+    auto | chatgpt | groq | openai | off (auto can also land on the Gemini ear).
+  - Running an UPLOAD ear (`transcribe_upload`): the browser records the sentence and posts the
+    file to /stt when it ends.
 
-Ba lớp rào cho chữ của tai, giống nhau với mọi tai:
-  - `stt.loc_ao_giac`: Whisper bịa câu outro YouTube khi gặp im lặng hay tiếng ồn.
-  - `stt.khop_ban_nhap`: chữ tai lệch hẳn bản nháp của trình duyệt thì giữ bản nháp. Rào này
-    bắt kiểu lỗi model nghe âm thanh trả về nguyên một câu không liên quan.
-  - `nghe_sua.sua`: sửa tên trợ lý nghe nhầm ("Nauta" thành "Naota").
+Every ear's text passes the same three guards:
+  - `stt.loc_ao_giac`: Whisper invents YouTube outro lines out of silence or noise.
+  - `stt.khop_ban_nhap`: text far from the browser's own draft loses to the draft. This catches an
+    audio model answering with a whole unrelated sentence.
+  - `nghe_sua.sua`: the assistant's misheard name is put right ("Nauta" becomes "Naota").
 """
+
 from __future__ import annotations
 
 import sys
@@ -24,281 +28,338 @@ import sys
 import nghe_sua
 import stt
 
-# Giá trị hợp lệ của `voice.ear`. "auto" là mặc định: tức là "tự chọn, bật
-# sẵn", vì máy suy ra được tai nào dùng được thì không bắt người dùng phải chọn.
-CHOICES = ("auto", "chatgpt", "groq", "openai", "off")
-DEFAULT = "auto"
+# Accepted values of `voice.ear`. "auto" is the default and means "pick one for me, switched on":
+# the machine can work out which ear is usable, so the owner is not made to choose.
+CHOICES = ('auto', 'chatgpt', 'groq', 'openai', 'off')
+DEFAULT = 'auto'
 
-# Các tai Naota biết chạy. `kind`:
-#   upload - trình duyệt ghi âm cả câu, hết câu mới gửi lên /stt.
-# `key_field`: the API key on the Models page this ear needs. `plan`: the signed-in plan it runs on instead.
+# The ears Naota can drive. Every one is kind "upload": the browser records the whole sentence and
+# sends it to /stt once it ends. `key_field` names the Models page API key the ear needs; `plan` names
+# the signed-in plan it uses instead of a key.
 EARS = {
-    # the ChatGPT plan's own dictation ear (stt.chatgpt_nghe), on the login Naota already holds. No key.
-    "chatgpt": {"label": "ChatGPT plan", "kind": "upload", "plan": "openai-oauth"},
-    "groq": {"label": "Groq Whisper", "kind": "upload", "key_field": "groq_api_key"},
-    # a machine with an OpenAI key but no Groq key used to have no ear at all, so a Vietnamese sentence with
-    # English words in it stayed as Chrome heard it ("Claude Code" -> "lót code"). gpt-4o-transcribe keeps both.
-    # The model is OpenAI's newest transcribe model (stt_models), so the label names no version.
-    "openai": {"label": "OpenAI transcribe", "kind": "upload", "key_field": "openai_api_key"},
-    # A Gemini key hears the dashboard mic too (voice messages already used it, stt.listen_any), so a
-    # Gemini brain dictates with its own model and a phone with only that key records instead of relying on the
-    # browser's recognizer. Not one of CHOICES: auto picks it, the settings list stays as it was.
-    "gemini": {"label": "Gemini", "kind": "upload", "key_field": "gemini_api_key"},
+    # Dictation from the ChatGPT plan itself (stt.chatgpt_nghe), on the sign-in Naota already keeps.
+    'chatgpt': {'label': 'ChatGPT plan', 'kind': 'upload', 'plan': 'openai-oauth'},
+    'groq': {'label': 'Groq Whisper', 'kind': 'upload', 'key_field': 'groq_api_key'},
+    # Without this entry a machine holding an OpenAI key but no Groq key had no ear, and mixed
+    # sentences kept Chrome's version ("Claude Code" came out "lót code"). OpenAI's latest transcribe
+    # model (picked in stt_models) keeps both languages, hence a label with no version in it.
+    'openai': {'label': 'OpenAI transcribe', 'kind': 'upload', 'key_field': 'openai_api_key'},
+    # A Gemini key can hear the dashboard mic as well (voice messages used it already through
+    # stt.listen_any): a Gemini brain dictates with its own model, and a phone with only that key
+    # records rather than trusting the browser recognizer. It is left out of CHOICES on purpose: auto
+    # can pick it while the settings list stays unchanged.
+    'gemini': {'label': 'Gemini', 'kind': 'upload', 'key_field': 'gemini_api_key'},
 }
 
-# Thứ tự khi `auto` mà bộ não chính không có tai cùng hãng. Xếp theo bộ đo tools/stt_bench:
-# có số mới thì sửa ở đây.
-# Groq stays first: it is the ear tools/stt_bench measured. The ChatGPT plan comes next: it costs the
-# owner nothing beyond the plan they pay for, so it goes before the OpenAI key, which bills every minute.
-# Gemini last: an LLM asked to write down the audio, slower than a transcription endpoint.
-RANKING = ("groq", "chatgpt", "openai", "gemini")
+# Order used by auto when the main brain's vendor has no ear of its own, from the tools/stt_bench
+# measurements (update it when new numbers come in). Groq leads because it is the measured one. The
+# ChatGPT plan follows: it costs nothing past the plan already paid, unlike an OpenAI key billed by the
+# minute. Gemini is last: a chat model asked to write the audio down is slower than a transcriber.
+RANKING = ('groq', 'chatgpt', 'openai', 'gemini')
 
-# Provider của bộ não chính (main._effective_main) -> tai cùng hãng. No setting: the ear follows
-# the main model in use, on ChatGPT the ChatGPT plan's ear, and the same for the others. Claude, Antigravity and
-# Grok have no ear Naota can reach on their plans (Claude's voice needs the login token Naota never reads, `agy` keeps
-# its session in the OS keyring, xAI bills speech-to-text as an API apart from SuperGrok), so those brains get the
-# best ear the machine has and stay the brain.
+# Main brain provider (main._effective_main) -> that vendor's ear, so the ear follows the model in use
+# with no setting (on ChatGPT, the ChatGPT plan's ear, and so on). Claude, Antigravity and Grok have
+# no ear Naota can use on their plans: Claude's voice needs the login token Naota never reads, `agy`
+# keeps its session in the OS keyring, and xAI sells speech to text as an API outside SuperGrok. Such
+# brains keep their brain and get the best ear the machine offers.
 BRAIN_EAR = {
-    "openai-oauth": "chatgpt",
-    "groq": "groq",
-    "openai": "openai",
-    "gemini": "gemini",
+    'openai-oauth': 'chatgpt',
+    'groq': 'groq',
+    'openai': 'openai',
+    'gemini': 'gemini',
 }
 
-# Mã lý do, trang Cài đặt dịch qua khoá i18n `settings.ear_reason_<mã>`.
-REASON_OFF = "off"
-REASON_CHOSEN = "chosen"
-REASON_CHOSEN_UNAVAILABLE = "chosen_unavailable"
-REASON_SAME_VENDOR = "same_vendor"
-REASON_BEST = "best"
-REASON_NONE = "none"
+# Reason codes; the Settings page shows them through the i18n keys `settings.ear_reason_<code>`.
+REASON_OFF = 'off'
+REASON_CHOSEN = 'chosen'
+REASON_CHOSEN_UNAVAILABLE = 'chosen_unavailable'
+REASON_SAME_VENDOR = 'same_vendor'
+REASON_BEST = 'best'
+REASON_NONE = 'none'
+
+# An ear that hears far fewer words than the browser probably dropped part of the sentence (the
+# ChatGPT plan once returned 2 words for a 9-word draft). That ear gets one more try before the next
+# ear or the draft wins.
+SHORT_MIN_DRAFT_WORDS = 6
+
+
+def _section(cfg: dict, name: str) -> dict:
+    return (cfg or {}).get(name) or {}
 
 
 def setting(cfg: dict) -> str:
-    """Lựa chọn hiệu lực của người dùng: auto | chatgpt | groq | openai | off.
+    """The owner's choice in force: auto | chatgpt | groq | openai | off.
 
-    Khoá cũ `voice.stt_provider`: "groq" là người dùng đã CHỌN thật nên vẫn tôn
-    trọng; "browser" bị bỏ qua vì nút Lưu của trang Cài đặt luôn gửi kèm mặc định đó, nó không
-    phải một lựa chọn.
-    """
-    v = (cfg or {}).get("voice") or {}
-    ear = v.get("ear")
-    if ear in CHOICES:
-        return ear
-    if v.get("stt_provider") == "groq":
-        return "groq"
-    return DEFAULT
+    The older `voice.stt_provider` key still counts when it says "groq", which was a real choice.
+    Its "browser" value is ignored: the Settings page's Save button always sent that default along,
+    so it never meant anything."""
+    voice = _section(cfg, 'voice')
+    chosen = voice.get('ear')
+    if chosen in CHOICES:
+        return chosen
+    return 'groq' if voice.get('stt_provider') == 'groq' else DEFAULT
+
+
+def _ear_ready(spec: dict, model_cfg: dict) -> bool:
+    if spec.get('plan') == 'openai-oauth':
+        login = model_cfg.get('openai_oauth') or {}
+        return bool(login.get('access_token') or login.get('refresh_token'))
+    field = spec.get('key_field')
+    return bool(model_cfg.get(field)) if field else True
 
 
 def availability(cfg: dict) -> dict:
-    """{tên tai: True/False}: tai nào chạy được NGAY bây giờ với cấu hình này."""
-    m = (cfg or {}).get("model") or {}
-    out = {}
-    for name, ear in EARS.items():
-        key_field = ear.get("key_field")
-        if ear.get("plan") == "openai-oauth":
-            o = m.get("openai_oauth") or {}
-            out[name] = bool(o.get("access_token") or o.get("refresh_token"))
-        else:
-            out[name] = bool(m.get(key_field)) if key_field else True
-    return out
+    """{ear name: bool}: which ears could run right now with this config."""
+    model_cfg = _section(cfg, 'model')
+    return {name: _ear_ready(spec, model_cfg) for name, spec in EARS.items()}
 
 
-def order(cfg: dict, brain_provider: str = "", choice: str = "") -> list:
-    """Every ear that can run now, best first: what one sentence tries, one after another, until an ear hears it.
+def order(cfg: dict, brain_provider: str = '', choice: str = '') -> list:
+    """All ears usable now, best first; one sentence walks this list until some ear hears it.
 
-    auto: the main brain's own vendor first (BRAIN_EAR), then RANKING. A chosen ear goes first and the others stay
-    behind it, so a vendor that is down still does not cost the sentence. off: none. `choice` overrides the setting
-    (voice messages pass "auto": `voice.ear` = off silences the dashboard mic's re-listen, not Telegram or Zalo)."""
-    choice = choice if choice in CHOICES else setting(cfg)
-    if choice == "off":
+    With auto the main brain's own vendor leads (BRAIN_EAR), then RANKING. A chosen ear leads with
+    the rest kept behind it, so one vendor being down does not lose the sentence. off gives nothing.
+    `choice` beats the setting: voice messages pass "auto", because `voice.ear` = off only mutes
+    re-listening for the dashboard mic, not for Telegram or Zalo."""
+    if choice not in CHOICES:
+        choice = setting(cfg)
+    if choice == 'off':
         return []
-    avail = availability(cfg)
-    first = [choice] if choice != "auto" else [BRAIN_EAR.get(brain_provider or "", "")]
-    out = []
-    for name in first + list(RANKING):
-        if name and avail.get(name) and name not in out:
-            out.append(name)
-    return out
+    usable = availability(cfg)
+    lead = BRAIN_EAR.get(brain_provider or '', '') if choice == 'auto' else choice
+    picked: list = []
+    for name in (lead, *RANKING):
+        if name and usable.get(name) and name not in picked:
+            picked.append(name)
+    return picked
 
 
-def select_ear(cfg: dict, brain_provider: str = "") -> dict:
-    """Chọn tai cho lượt nói. Trả:
+def _no_ear(choice: str, reason: str) -> dict:
+    return {
+        'provider': '',
+        'kind': '',
+        'label': '',
+        'setting': choice,
+        'reason': reason,
+        'fallbacks': [],
+    }
+
+
+def select_ear(cfg: dict, brain_provider: str = '') -> dict:
+    """The ear for a spoken sentence:
 
         {"provider": "chatgpt" | "groq" | "openai" | "", "kind": "upload" | "", "label": "...",
-         "setting": "auto|...|off", "reason": "<mã lý do>", "fallbacks": [tai dự phòng]}
+         "setting": "auto|...|off", "reason": "<reason code>", "fallbacks": [backup ears]}
 
-    provider rỗng nghĩa là không có tai: dùng chữ của trình duyệt như trước.
-    """
+    An empty provider means no ear: the browser's own text is used, as it was before ears."""
     choice = setting(cfg)
-    ears = order(cfg, brain_provider)
-
-    def none(reason):
-        return {"provider": "", "kind": "", "label": "", "setting": choice, "reason": reason, "fallbacks": []}
-
-    if choice == "off":
-        return none(REASON_OFF)
-    if choice != "auto" and (not ears or ears[0] != choice):
-        return none(REASON_CHOSEN_UNAVAILABLE)
-    if not ears:
-        return none(REASON_NONE)
-    name = ears[0]
-    if choice != "auto":
-        reason = REASON_CHOSEN
-    elif name == BRAIN_EAR.get(brain_provider or ""):
-        reason = REASON_SAME_VENDOR
+    lineup = order(cfg, brain_provider)
+    if choice == 'off':
+        return _no_ear(choice, REASON_OFF)
+    explicit = choice != 'auto'
+    if explicit and lineup[:1] != [choice]:
+        return _no_ear(choice, REASON_CHOSEN_UNAVAILABLE)
+    if not lineup:
+        return _no_ear(choice, REASON_NONE)
+    best = lineup[0]
+    if explicit:
+        why = REASON_CHOSEN
+    elif best == BRAIN_EAR.get(brain_provider or ''):
+        why = REASON_SAME_VENDOR
     else:
-        reason = REASON_BEST
-    ear = EARS.get(name) or {}
-    return {"provider": name, "kind": ear.get("kind", ""), "label": ear.get("label", ""),
-            "setting": choice, "reason": reason, "fallbacks": ears[1:]}
+        why = REASON_BEST
+    spec = EARS.get(best) or {}
+    return {
+        'provider': best,
+        'kind': spec.get('kind', ''),
+        'label': spec.get('label', ''),
+        'setting': choice,
+        'reason': why,
+        'fallbacks': lineup[1:],
+    }
 
 
 async def chatgpt_creds() -> dict:
-    """{"access_token", "account_id"} of the ChatGPT plan, refreshed when it has expired; {} when not connected.
+    """The ChatGPT plan's {"access_token", "account_id"}, refreshed when expired; {} if unconnected.
 
-    `openai_oauth.valid_creds` may refresh over the network with a blocking call, so it runs in a thread."""
+    `openai_oauth.valid_creds` can refresh over the network with a blocking call, hence the thread."""
     import asyncio
+
     try:
         import openai_oauth
-        return (await asyncio.to_thread(openai_oauth.valid_creds)) or {}
-    except Exception:   # noqa: BLE001 - a broken login is one ear less, never a lost sentence
+
+        creds = await asyncio.to_thread(openai_oauth.valid_creds)
+    except Exception:  # noqa: BLE001 - a broken sign-in costs one ear, never the sentence
         return {}
+    return creds or {}
 
 
 def _mcp_labels() -> list:
-    """Tên các kết nối MCP đang có ("Pancake POS", "Gmail"...): người dùng hay gọi tên chúng."""
+    """Names of the MCP connections in place ("Pancake POS", "Gmail"...), which people say aloud."""
     try:
         import mcp_store
-        return [str(c.get("label") or "").strip() for c in mcp_store.list_connections()
-                if str(c.get("label") or "").strip()]
+
+        names = (str(conn.get('label') or '').strip() for conn in mcp_store.list_connections())
+        return [name for name in names if name]
     except Exception:
         return []
 
 
 def vocab(cfg: dict) -> list:
-    """Bộ từ mồi cho tai: tên trợ lý + từ người dùng khai (`nghe_sua.vocabulary`) + tên các kết nối
-    MCP. Chỉ dùng làm MỒI cho model nghe, KHÔNG đưa vào lớp sửa mờ `nghe_sua.sua` (sửa mờ với
-    nhiều tên dễ đổi nhầm một từ tiếng Việt)."""
-    # The assistant's name and the owner's words go LAST: Whisper keeps only the end of its prompt, and a machine with
-    # thirty connections used to push "Naota" out of it.
-    own = list(nghe_sua.vocabulary(cfg))
-    seen = {t.lower() for t in own}
-    labels = []
+    """Words to prime the ear with: the assistant's name, the owner's own words
+    (`nghe_sua.vocabulary`) and the MCP connection names. Priming only: they never feed the fuzzy
+    fixer `nghe_sua.sua`, where many names would turn ordinary Vietnamese words into the wrong one."""
+    # Owner words and the assistant's name are placed LAST, since Whisper only keeps the tail of its
+    # prompt; thirty connections once pushed "Naota" out of it.
+    owner_words = list(nghe_sua.vocabulary(cfg))
+    taken = {word.lower() for word in owner_words}
+    extra = []
     for label in _mcp_labels():
-        if label.lower() not in seen:
-            seen.add(label.lower())
-            labels.append(label)
-    room = max(0, nghe_sua.MAX_VOCABULARY - len(own))
-    return labels[:room] + own[:nghe_sua.MAX_VOCABULARY]
+        folded = label.lower()
+        if folded in taken:
+            continue
+        taken.add(folded)
+        extra.append(label)
+    space_left = max(0, nghe_sua.MAX_VOCABULARY - len(owner_words))
+    return extra[:space_left] + owner_words[: nghe_sua.MAX_VOCABULARY]
 
 
 def whisper_lang(lang: str):
-    """Mã ngôn ngữ của trình duyệt -> gợi ý cho Whisper (xem ba giá trị trong stt.groq_nghe).
+    """Browser language code -> Whisper hint (the three values stt.groq_nghe understands).
 
-    "auto" (ô Ngôn ngữ nghe = Đa ngôn ngữ) -> "" để Whisper tự dò; "vi-VN" -> "vi"; rỗng -> None.
-    """
-    lang = (lang or "").strip()
-    if lang.lower() == "auto":
-        return ""
-    return lang.split("-")[0].strip() or None
-
-
-# A sentence the ear heard much shorter than the browser did is a sign the ear dropped part of it (the ChatGPT
-# plan wrote 2 words where the browser had 9). It is asked once more before the next ear or the draft takes over.
-SHORT_MIN_DRAFT_WORDS = 6
+    "auto" (the Multilingual choice of the listening language box) gives "" so Whisper detects it,
+    "vi-VN" gives "vi", and an empty code gives None."""
+    code = (lang or '').strip()
+    if code.lower() == 'auto':
+        return ''
+    return code.split('-')[0].strip() or None
 
 
-def _missed(draft: str, res: dict, text: str) -> bool:
-    """The ear lost speech the browser heard: a draft of at least SHORT_MIN_DRAFT_WORDS words, and the ear heard
-    nothing or under half as many words."""
-    n = len(str(draft or "").split())
-    if n < SHORT_MIN_DRAFT_WORDS:
+def _dropped_speech(draft: str, res: dict, text: str) -> bool:
+    """Did the ear lose words the browser caught? Only judged on drafts of SHORT_MIN_DRAFT_WORDS
+    words or more: true when the ear heard nothing, or fewer than half the draft's words."""
+    draft_words = len(str(draft or '').split())
+    if draft_words < SHORT_MIN_DRAFT_WORDS:
         return False
-    if not res.get("ok"):
-        return res.get("ly_do") == "khong_nghe_ro"
-    return len(str(text or "").split()) * 2 < n
+    if res.get('ok'):
+        return 2 * len(str(text or '').split()) < draft_words
+    return res.get('ly_do') == 'khong_nghe_ro'
 
 
-def _local_ear():
-    """The offline Whisper as the last ear of the chain when the owner installed it (voice messages do the same)."""
+def _offline_ear() -> list:
+    """["local"] when the owner installed the offline Whisper, used as the chain's last ear (voice
+    messages do likewise)."""
     try:
         import local_stt
-        return ["local"] if local_stt.installed() else []
-    except Exception:   # noqa: BLE001 - no offline ear is the usual case
+
+        installed = local_stt.installed()
+    except Exception:  # noqa: BLE001 - most machines have no offline ear
         return []
+    return ['local'] if installed else []
 
 
-async def transcribe_upload(cfg: dict, data: bytes, filename: str = "voice.webm", lang: str = "",
-                            draft: str = "", provider: str = "groq", fallbacks=()) -> dict:
-    """Chạy tai dạng tải lên cho một câu đã ghi âm. Trả cùng khuôn với route /stt:
+def _fixed_text(res: dict, fixes) -> str:
+    return nghe_sua.sua(res.get('text', ''), fixes) if res.get('ok') else ''
+
+
+def _word_count(text: str) -> int:
+    return len(text.split())
+
+
+async def transcribe_upload(
+    cfg: dict,
+    data: bytes,
+    filename: str = 'voice.webm',
+    lang: str = '',
+    draft: str = '',
+    provider: str = 'groq',
+    fallbacks=(),
+) -> dict:
+    """Run the upload ear on one recorded sentence. Same shape as the /stt route returns:
 
         {"ok": True, "text": "...", "model": "..."}
         {"ok": False, "text": "", "ly_do": "...", "model": "..."}
 
-    ok=False thì trình duyệt giữ chữ của Web Speech, không mất lượt.
+    With ok=False the browser keeps its Web Speech text, so the turn is not lost.
 
-    `fallbacks` (select_ear): the ears tried next, in order, then the offline Whisper when installed and there is no
-    draft. An ear goes to the
-    next one when it fails in a way another ear may fix (no login, the vendor down, a refused file), and
-    also when its text disagrees with the browser's draft, or it heard nothing while the draft has words. An ear whose
-    text is much shorter than the draft is asked once more first. Silence with no draft stays silence.
-    """
-    tv = nghe_sua.fix_vocabulary(cfg)
-    hotwords = nghe_sua.goi_y_whisper(vocab(cfg))
-    draft = str(draft or "").strip()
-    fname, wlang = filename or "voice.webm", whisper_lang(lang)
-    names = [provider] + [f for f in (fallbacks or ()) if f != provider]
+    `fallbacks` (from select_ear) are the ears tried next, in order, followed by the offline Whisper
+    when installed and no draft exists. The next ear takes over when one fails in a way another may
+    not (no sign-in, vendor down, file refused), when its text disagrees with the browser's draft,
+    and when it heard nothing although the draft has words. An ear far shorter than the draft is
+    asked a second time first. Silence without a draft stays silence."""
+    fixes = nghe_sua.fix_vocabulary(cfg)
+    hints = nghe_sua.goi_y_whisper(vocab(cfg))
+    draft = str(draft or '').strip()
+    fname = filename or 'voice.webm'
+    hint_lang = whisper_lang(lang)
+    chain = [provider, *(name for name in fallbacks or () if name != provider)]
     if not draft:
-        # The offline Whisper can run for minutes under one global lock, long after the browser stops waiting (45 s)
-        # and would have kept its draft anyway. So it only steps in when there is no draft to fall back on: the
-        # browser's recognizer died and only the recording holds the sentence.
-        names += [f for f in _local_ear() if f not in names]
-    res, retried, mismatch = {}, False, False
-    for name in names:
-        res = await _hear(cfg, name, data, fname, wlang, hotwords)
-        text = nghe_sua.sua(res.get("text", ""), tv) if res.get("ok") else ""
-        if not retried and _missed(draft, res, text):
-            retried = True
-            again = await _hear(cfg, name, data, fname, wlang, hotwords)
-            text2 = nghe_sua.sua(again.get("text", ""), tv) if again.get("ok") else ""
-            print(f"[stt] tai {name} hut cau ({len(text.split())}/{len(draft.split())}tu), nghe lai: "
-                  f"{len(text2.split())}tu", file=sys.stderr)
-            if again.get("ok") and len(text2.split()) > len(text.split()):
-                res, text = again, text2
-        if not res.get("ok"):
-            if res.get("ly_do") in stt._TRY_NEXT or _missed(draft, res, text):
-                print(f"[stt] tai {name} hỏng ({res.get('ly_do')}), thử tai kế tiếp", file=sys.stderr)
-                continue
-            break
-        # Log chỉ ghi SỐ ĐO (độ dài, độ giống), không ghi lời người dùng.
+        # The offline Whisper may hold one global lock for minutes, far beyond the 45 s the browser
+        # waits (after which it keeps its draft anyway). So it only joins when no draft exists, i.e.
+        # the browser recognizer died and the recording is all that holds the sentence.
+        chain.extend(name for name in _offline_ear() if name not in chain)
+
+    async def listen(name: str) -> dict:
+        return await _hear(cfg, name, data, fname, hint_lang, hints)
+
+    res: dict = {}
+    second_try_used = draft_disagreed = False
+    for name in chain:
+        res = await listen(name)
+        text = _fixed_text(res, fixes)
+        if not second_try_used and _dropped_speech(draft, res, text):
+            second_try_used = True
+            retry = await listen(name)
+            retry_text = _fixed_text(retry, fixes)
+            print(
+                f'[stt] tai {name} hut cau ({_word_count(text)}/{_word_count(draft)}tu), nghe lai: '
+                f'{_word_count(retry_text)}tu',
+                file=sys.stderr,
+            )
+            if retry.get('ok') and _word_count(retry_text) > _word_count(text):
+                res, text = retry, retry_text
+        if not res.get('ok'):
+            reason = res.get('ly_do')
+            if reason not in stt._TRY_NEXT and not _dropped_speech(draft, res, text):
+                break
+            print(f'[stt] tai {name} hỏng ({reason}), thử tai kế tiếp', file=sys.stderr)
+            continue
         if draft:
-            ok, word_sim, sound_sim = stt.khop_ban_nhap(draft, text)
-            print(f"[stt] tai={name} audio={len(data) // 1024}KB nhap={len(draft.split())}tu tai={len(text.split())}tu "
-                  f"giong_tu={word_sim} giong_am={sound_sim} -> {'tai' if ok else 'GIU NHAP'}", file=sys.stderr)
-            if not ok:
-                mismatch = True
+            # Only measurements go to the log (lengths, similarity), never what the owner said.
+            agrees, word_sim, sound_sim = stt.khop_ban_nhap(draft, text)
+            verdict = 'tai' if agrees else 'GIU NHAP'
+            print(
+                f'[stt] tai={name} audio={len(data) // 1024}KB nhap={_word_count(draft)}tu '
+                f'tai={_word_count(text)}tu giong_tu={word_sim} giong_am={sound_sim} -> {verdict}',
+                file=sys.stderr,
+            )
+            if not agrees:
+                draft_disagreed = True
                 continue
-        return {"ok": True, "text": text, "ly_do": "", "model": res.get("model", "")}
-    if mismatch:
-        return {"ok": False, "text": "", "ly_do": "lech_ban_nhap", "model": res.get("model", "")}
-    return {"ok": False, "text": res.get("text", ""), "ly_do": res.get("ly_do", ""), "model": res.get("model", "")}
+        return {'ok': True, 'text': text, 'ly_do': '', 'model': res.get('model', '')}
+    model = res.get('model', '')
+    if draft_disagreed:
+        return {'ok': False, 'text': '', 'ly_do': 'lech_ban_nhap', 'model': model}
+    return {'ok': False, 'text': res.get('text', ''), 'ly_do': res.get('ly_do', ''), 'model': model}
 
 
 async def _hear(cfg: dict, name: str, data: bytes, filename: str, lang, hotwords: str) -> dict:
-    """One ear, one try. Same contract as `stt.groq_nghe`."""
-    if name == "local":
+    """A single attempt with one ear; the result has the shape `stt.groq_nghe` returns."""
+    if name == 'local':
         import local_stt
+
         return await local_stt.transcribe(data, filename, lang)
-    m = (cfg or {}).get("model") or {}
-    v = (cfg or {}).get("voice") or {}
-    if name == "chatgpt":
+    keys = _section(cfg, 'model')
+    if name == 'chatgpt':
         creds = await chatgpt_creds()
-        return await stt.chatgpt_nghe(data, filename, creds.get("access_token") or "", creds.get("account_id") or "",
-                                      lang, hotwords=hotwords)
-    if name == "openai":
-        return await stt.openai_nghe(data, filename, m.get("openai_api_key", ""), "", lang, hotwords=hotwords)
-    if name == "gemini":
-        return await stt.gemini_nghe(data, filename, m.get("gemini_api_key", ""), "", lang, hotwords=hotwords)
-    return await stt.groq_nghe(data, filename, m.get("groq_api_key", ""), v.get("stt_model") or "", lang,
-                               hotwords=hotwords)
+        token, account = creds.get('access_token') or '', creds.get('account_id') or ''
+        return await stt.chatgpt_nghe(data, filename, token, account, lang, hotwords=hotwords)
+    if name in ('openai', 'gemini'):
+        hear = stt.openai_nghe if name == 'openai' else stt.gemini_nghe
+        return await hear(
+            data, filename, keys.get(f'{name}_api_key', ''), '', lang, hotwords=hotwords
+        )
+    model = _section(cfg, 'voice').get('stt_model') or ''
+    return await stt.groq_nghe(
+        data, filename, keys.get('groq_api_key', ''), model, lang, hotwords=hotwords
+    )

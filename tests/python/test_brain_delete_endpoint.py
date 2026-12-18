@@ -1,79 +1,95 @@
-"""Test endpoint /brains/delete + /brains/new (tombstone). Chạy:
-python tests/run.py brain_delete_endpoint"""
+"""Tests for the /brains/delete and /brains/new endpoints (tombstone).
+Run with: python tests/run.py brain_delete_endpoint"""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import os, sys, asyncio, tempfile
+from _paths import ROOT, SERVER  # noqa: E402,F401
+import os
+import sys
+import asyncio
+import tempfile
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='nt-del-state-'))
 import main  # noqa: E402
-import git_brain as gb  # noqa: E402
+import git_brain as git_brain_mod  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+_failures = []
 
 
-BR = Path(tempfile.mkdtemp(prefix='nt-del-brains-')).resolve()
-main.BRAINS_DIR = str(BR)
-(BR / 'Brain Default').mkdir(parents=True)  # não mặc định (không xóa được)
-foo = BR / 'Foo'
-foo.mkdir(parents=True)
-(foo / 'n.md').write_text('hi', encoding='utf-8')
+def record(name, passed):
+    print(('ok   ' if passed else 'FAIL ') + name)
+    if not passed:
+        _failures.append(name)
 
-# Xóa Foo hợp lệ (confirm khớp) -> vào thùng rác + tombstone, không còn trong brains
-r = asyncio.run(main.delete_brain(name='Foo', confirm='Foo'))
-check('xóa Foo trả ok', isinstance(r, dict) and r.get('ok'))
-check('Foo biến khỏi brains', not foo.exists())
-check('tombstone Foo được ghi', (BR / gb.TOMBSTONE_DIR / 'Foo.json').exists())
+
+BRAINS_DIR = Path(tempfile.mkdtemp(prefix='nt-del-brains-')).resolve()
+main.BRAINS_DIR = str(BRAINS_DIR)
+(BRAINS_DIR / 'Brain Default').mkdir(parents=True)
+foo_dir = BRAINS_DIR / 'Foo'
+foo_dir.mkdir(parents=True)
+(foo_dir / 'n.md').write_text('hi', encoding='utf-8')
+
+
+# Deleting Foo with a matching confirmation: it goes to the trash plus a tombstone, and leaves the brains list.
+del_foo = asyncio.run(main.delete_brain(name='Foo', confirm='Foo'))
+record('xóa Foo trả ok', isinstance(del_foo, dict) and del_foo.get('ok'))
+record('Foo biến khỏi brains', not foo_dir.exists())
+record('tombstone Foo được ghi', (BRAINS_DIR / git_brain_mod.TOMBSTONE_DIR / 'Foo.json').exists())
 import config as cfgmod
 
-trash = Path(cfgmod.STATE_DIR) / 'brain-trash'
-check('Foo nằm trong thùng rác', trash.is_dir() and len(list(trash.glob('Foo__*'))) == 1)
+trash_dir = Path(cfgmod.STATE_DIR) / 'brain-trash'
+record('Foo nằm trong thùng rác', trash_dir.is_dir() and len(list(trash_dir.glob('Foo__*'))) == 1)
 
-# Chặn xóa não mặc định
-r2 = asyncio.run(main.delete_brain(name='Brain Default', confirm='Brain Default'))
-check('chặn xóa não mặc định', hasattr(r2, 'status_code') and r2.status_code == 400)
 
-# confirm sai -> chặn
-bar = BR / 'Bar'
-bar.mkdir(parents=True)
-r3 = asyncio.run(main.delete_brain(name='Bar', confirm='sai'))
-check('confirm sai -> chặn, Bar còn nguyên', hasattr(r3, 'status_code') and bar.exists())
+# The default brain cannot be deleted.
+del_default = asyncio.run(main.delete_brain(name='Brain Default', confirm='Brain Default'))
+record(
+    'chặn xóa não mặc định', hasattr(del_default, 'status_code') and del_default.status_code == 400
+)
 
-# Nguyên tử: write_tombstone lỗi SAU KHI move_to_trash thành công -> phải HOÀN TÁC move (đưa não
-# trở lại brains), không được để lại trạng thái "mất mà không tombstone" (dễ bị hồi sinh oan).
-roll = BR / 'Roll'
-roll.mkdir(parents=True)
-(roll / 'n.md').write_text('hi', encoding='utf-8')
-_orig_write_tombstone = gb.write_tombstone
+
+bar_dir = BRAINS_DIR / 'Bar'
+bar_dir.mkdir(parents=True)
+# A wrong confirmation blocks the delete.
+del_bad = asyncio.run(main.delete_brain(name='Bar', confirm='sai'))
+record('confirm sai -> chặn, Bar còn nguyên', hasattr(del_bad, 'status_code') and bar_dir.exists())
+
+
+roll_dir = BRAINS_DIR / 'Roll'
+roll_dir.mkdir(parents=True)
+(roll_dir / 'n.md').write_text('hi', encoding='utf-8')
+# Atomicity: if write_tombstone fails AFTER move_to_trash succeeded, the move must be ROLLED BACK (the
+# brain returns to brains). A brain that is gone without a tombstone is the state we refuse, because it
+# can be resurrected by mistake.
+_real_write = git_brain_mod.write_tombstone
 
 
 def _boom(*a, **kw):
     raise RuntimeError('boom giả lập lỗi ghi tombstone')
 
 
-gb.write_tombstone = _boom
+git_brain_mod.write_tombstone = _boom
 try:
-    r5 = asyncio.run(main.delete_brain(name='Roll', confirm='Roll'))
+    del_roll = asyncio.run(main.delete_brain(name='Roll', confirm='Roll'))
 finally:
-    gb.write_tombstone = _orig_write_tombstone
-check('tombstone lỗi -> trả lỗi 500', hasattr(r5, 'status_code') and r5.status_code == 500)
-check('tombstone lỗi -> Roll được hoàn tác, còn nguyên trong brains', roll.is_dir())
-check(
+    git_brain_mod.write_tombstone = _real_write
+record(
+    'tombstone lỗi -> trả lỗi 500', hasattr(del_roll, 'status_code') and del_roll.status_code == 500
+)
+record('tombstone lỗi -> Roll được hoàn tác, còn nguyên trong brains', roll_dir.is_dir())
+record(
     'tombstone lỗi -> không để lại tombstone cho Roll',
-    not (BR / gb.TOMBSTONE_DIR / 'Roll.json').exists(),
+    not (BRAINS_DIR / git_brain_mod.TOMBSTONE_DIR / 'Roll.json').exists(),
 )
 
-# /brains/new gỡ tombstone cùng tên (dựng lại Foo)
-gb.write_tombstone(str(BR), 'Foo')
+
+# /brains/new removes the tombstone of the same name (re-creating Foo).
+git_brain_mod.write_tombstone(str(BRAINS_DIR), 'Foo')
 r4 = asyncio.run(main.new_brain(name='Foo'))
-check('tạo lại Foo -> gỡ tombstone Foo', not (BR / gb.TOMBSTONE_DIR / 'Foo.json').exists())
+record(
+    'tạo lại Foo -> gỡ tombstone Foo',
+    not (BRAINS_DIR / git_brain_mod.TOMBSTONE_DIR / 'Foo.json').exists(),
+)
 
 print()
-print('TẤT CẢ PASS' if not _fails else f'{len(_fails)} FAIL: {_fails}')
-sys.exit(1 if _fails else 0)
+print('TẤT CẢ PASS' if not _failures else f'{len(_failures)} FAIL: {_failures}')
+sys.exit(1 if _failures else 0)

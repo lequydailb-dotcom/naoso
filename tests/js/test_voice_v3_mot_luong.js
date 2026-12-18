@@ -114,7 +114,7 @@ const voiceJs = read('dashboard/voice.js'),
   css = read('dashboard/style.css');
 check(
   'voice.js: đếm từ đã ra tiếng (spokenWords / resetSpokenWords / demTu)',
-  /resetSpokenWords\(\) \{ this\._wordsDone = 0; \}/.test(voiceJs) &&
+  /resetSpokenWords\(\) \{\s*this\._wordsDone = 0;\s*\}/.test(voiceJs) &&
     /spokenWords\(\) \{/.test(voiceJs) &&
     /static demTu\(s\)/.test(voiceJs),
 );
@@ -125,12 +125,12 @@ check(
 check(
   'voice.js: enqueueSpeak(opts.uncounted) không tính vào số từ',
   /if \(opts\.uncounted\) this\._uncounted\.push\(clean\);/.test(voiceJs) &&
-    /this\._countThis = ui < 0;/.test(voiceJs),
+    /this\._countThis = skipAt < 0;/.test(voiceJs),
 );
 // (giữa hai dòng này còn một dòng áp âm lượng cho phép nhá tiếng, xem test_ngat_loi_nha_tieng.js)
 check(
   'voice.js: iOS cũng ghi _chunkIndex (spokenWords cần)',
-  /this\.currentAudio = a;[\s\S]{0,120}this\._chunkIndex = i;/.test(voiceJs),
+  /this\.currentAudio = player;[\s\S]{0,120}this\._chunkIndex = i;/.test(voiceJs),
 );
 check(
   'voice-live.js: progress() + resetProgress(), schedMs cộng theo từng khối, xả thì về 0',

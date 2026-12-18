@@ -1,4 +1,4 @@
-"""Actual tuning inputs/workspaces; no model execution or eligibility evidence."""
+"""Genuine tuning inputs and workspaces; no model execution and no eligibility evidence."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -21,78 +21,78 @@ class ViewMaterializationTests(sources.SourceFixture, unittest.IsolatedAsyncioTe
     live_request = reservations.ViewReservationTests.live_request
 
     def materialize(self, trials, metadata, position, key):
-        request = self.live_request(metadata, position)
-        reserved = trials.reserve(self.owner, request, event_key=key)
-        claimed = trials.claim(
+        req = self.live_request(metadata, position)
+        reserved = trials.reserve(self.owner, req, event_key=key)
+        asserted = trials.claim(
             self.owner, reserved['trial_id'], expected_generation=reserved['generation']
         )
-        context = self.host.context_loader(self.owner, request)
-        manifest = trials.materialize(
+        context = self.host.context_loader(self.owner, req)
+        listing = trials.materialize(
             self.owner,
             reserved['trial_id'],
-            expected_generation=claimed['generation'],
-            lease_token=claimed['lease_token'],
+            expected_generation=asserted['generation'],
+            lease_token=asserted['lease_token'],
             baseline_context=context,
         )
-        return request, claimed, manifest
+        return req, asserted, listing
 
     async def test_actual_pair_installs_exact_revision_and_candidate_without_canonical_bundle_fabrication(
         self,
     ):
-        trials, metadata = self.bound()
+        trials, meta_info = self.bound()
         skill = self.f.f.f.skill
-        original = skill.read_bytes()
+        initial = skill.read_bytes()
         manifests = {}
-        for position in (0, 1):
-            request, claimed, manifest = self.materialize(
-                trials, metadata, position, 'view-materialize-pair-' + str(position)
+        for slot in (0, 1):
+            req, asserted, listing = self.materialize(
+                trials, meta_info, slot, 'view-materialize-pair-' + str(slot)
             )
-            manifests[request['variant']] = manifest
-            self.assertEqual(manifest['version'], 3)
-            self.assertEqual(manifest['effective_view'], request['view'])
-            with closing(self.assets.store._conn()) as connection:
-                resolved, _ = self.host._views.resolve_request(
+            manifests[req['variant']] = listing
+            self.assertEqual(listing['version'], 3)
+            self.assertEqual(listing['effective_view'], req['view'])
+            with closing(self.assets.store._conn()) as conn:
+                settled, _ = self.host._views.resolve_request(
                     self.owner,
-                    request,
-                    connection=connection,
+                    req,
+                    connection=conn,
                     require_link=True,
-                    trial_id=claimed['trial_id'],
+                    trial_id=asserted['trial_id'],
                 )
-                candidate_bundle = connection.execute(
+                nominee_package = conn.execute(
                     'SELECT 1 FROM improvement_bundles WHERE manifest_hash=?',
-                    (request['pins']['candidate_bundle_hash'],),
+                    (req['pins']['candidate_bundle_hash'],),
                 ).fetchone()
-            asset = resolved.manifest['assets'][0]
+            resource = settled.manifest['assets'][0]
             self.assertEqual(
-                manifest['assets'],
+                listing['assets'],
                 [
                     {
-                        'id': asset['id'],
-                        'path': asset['canonical_ref'],
-                        'hash': asset['content_hash'],
-                        'content': resolved.content.decode('utf-8'),
+                        'id': resource['id'],
+                        'path': resource['canonical_ref'],
+                        'hash': resource['content_hash'],
+                        'content': settled.content.decode('utf-8'),
                     }
                 ],
             )
-            self.assertIsNone(candidate_bundle)
+            self.assertIsNone(nominee_package)
             self.assertEqual(
-                hashlib.sha256(manifest['assets'][0]['content'].encode()).hexdigest(),
-                asset['content_hash'],
+                hashlib.sha256(listing['assets'][0]['content'].encode()).hexdigest(),
+                resource['content_hash'],
             )
-            receipt = trials.workspace.prepare(claimed['trial_id'], 1, manifest)
+            voucher = trials.workspace.prepare(asserted['trial_id'], 1, listing)
             try:
-                self.assertEqual(trials.workspace.validate(receipt), manifest)
-                prepared = trials.prepared(
+                self.assertEqual(trials.workspace.validate(voucher), listing)
+                readied = trials.prepared(
                     self.owner,
-                    claimed['trial_id'],
-                    expected_generation=claimed['generation'],
-                    lease_token=claimed['lease_token'],
-                    receipt=receipt,
+                    asserted['trial_id'],
+                    expected_generation=asserted['generation'],
+                    lease_token=asserted['lease_token'],
+                    receipt=voucher,
                 )
-                self.assertEqual(prepared['status'], 'prepared')
+                self.assertEqual(readied['status'], 'prepared')
             finally:
-                trials.workspace.cleanup(claimed['trial_id'], 1)
-        self.assertEqual(skill.read_bytes(), original)
+                trials.workspace.cleanup(asserted['trial_id'], 1)
+        self.assertEqual(skill.read_bytes(), initial)
         self.assertEqual(
             manifests['baseline']['baseline_context'], manifests['candidate']['baseline_context']
         )
@@ -102,57 +102,57 @@ class ViewMaterializationTests(sources.SourceFixture, unittest.IsolatedAsyncioTe
         )
 
     async def test_source_changed_during_solver_read_rolls_back_exposure_and_materialization(self):
-        trials, metadata = self.bound()
-        request = self.live_request(metadata)
-        reserved = trials.reserve(self.owner, request, event_key='view-materialize-source-race')
-        claimed = trials.claim(
+        trials, meta_info = self.bound()
+        req = self.live_request(meta_info)
+        reserved = trials.reserve(self.owner, req, event_key='view-materialize-source-race')
+        asserted = trials.claim(
             self.owner, reserved['trial_id'], expected_generation=reserved['generation']
         )
-        context = self.host.context_loader(self.owner, request)
+        context = self.host.context_loader(self.owner, req)
         solver = trials.cases._solver
-        with closing(self.assets.store._conn()) as connection:
+        with closing(self.assets.store._conn()) as conn:
             exposures = tuple(
                 tuple(row)
-                for row in connection.execute(
+                for row in conn.execute(
                     'SELECT * FROM improvement_case_exposures ORDER BY fingerprint'
                 )
             )
-        changed = False
+        modified = False
 
-        def drift(*args, **kwargs):
-            nonlocal changed
-            value = solver(*args, **kwargs)
+        def skew(*args, **kwargs):
+            nonlocal modified
+            val = solver(*args, **kwargs)
             self.f.f.f.skill.write_bytes(
                 self.f.f.f.skill.read_bytes() + b'\nOwner edit during solver read.\n'
             )
-            changed = True
-            return value
+            modified = True
+            return val
 
         with (
-            patch.object(trials.cases, '_solver', side_effect=drift),
+            patch.object(trials.cases, '_solver', side_effect=skew),
             self.assertRaises((PermissionError, IM.ConflictError)),
         ):
             trials.materialize(
                 self.owner,
                 reserved['trial_id'],
-                expected_generation=claimed['generation'],
-                lease_token=claimed['lease_token'],
+                expected_generation=asserted['generation'],
+                lease_token=asserted['lease_token'],
                 baseline_context=context,
             )
         self.assertTrue(
-            changed, 'The test must reach the actual solver read before the source edit'
+            modified, 'The test must reach the actual solver read before the source edit'
         )
-        with closing(self.assets.store._conn()) as connection:
-            attempt = connection.execute(
+        with closing(self.assets.store._conn()) as conn:
+            tryout = conn.execute(
                 'SELECT materialization_hash,engine_at,workspace_json FROM improvement_trial_attempts '
                 'WHERE trial_id=?',
                 (reserved['trial_id'],),
             ).fetchone()
-            self.assertEqual(tuple(attempt), (None, None, None))
+            self.assertEqual(tuple(tryout), (None, None, None))
             self.assertEqual(
                 tuple(
                     tuple(row)
-                    for row in connection.execute(
+                    for row in conn.execute(
                         'SELECT * FROM improvement_case_exposures ORDER BY fingerprint'
                     )
                 ),
@@ -160,11 +160,11 @@ class ViewMaterializationTests(sources.SourceFixture, unittest.IsolatedAsyncioTe
             )
 
 
-class WorkspaceViewProtocolTests(unittest.TestCase):
+class SandboxViewProtocolTests(unittest.TestCase):
     def test_view_input_rejects_malformed_or_multiple_primary_assets(self):
         from test_improvement_sandbox import SandboxTests
 
-        current = SandboxTests().request() | {
+        active = SandboxTests().request() | {
             'version': 2,
             'effective_view': {
                 'view_id': 'iv_actual',
@@ -172,40 +172,40 @@ class WorkspaceViewProtocolTests(unittest.TestCase):
                 'binding_hash': 'b' * 64,
             },
         }
-        for assets in (
+        for resources in (
             [],
             [None],
-            [current['assets'][0], current['assets'][0]],
-            [current['assets'][0] | {'path': 'agents/report.md'}],
+            [active['assets'][0], active['assets'][0]],
+            [active['assets'][0] | {'path': 'agents/report.md'}],
         ):
-            with self.subTest(assets=assets), self.assertRaises(ValueError):
-                SB._manifest(current | {'assets': assets})
+            with self.subTest(assets=resources), self.assertRaises(ValueError):
+                SB._manifest(active | {'assets': resources})
 
     def test_version1_hash_and_prompt_are_exact_and_version2_identity_is_bound(self):
         from test_improvement_sandbox import SandboxTests
 
-        old = SandboxTests().request()
-        expected = IM._hash(
+        prev = SandboxTests().request()
+        wanted = IM._hash(
             {
-                'context': old['baseline_context']['hash'],
-                'bundle': old['bundle_hash'],
+                'context': prev['baseline_context']['hash'],
+                'bundle': prev['bundle_hash'],
                 'assets': [
-                    {key: asset[key] for key in ('id', 'path', 'hash')} for asset in old['assets']
+                    {key: asset[key] for key in ('id', 'path', 'hash')} for asset in prev['assets']
                 ],
             }
         )
-        self.assertEqual(SB._manifest(old), old)
-        self.assertEqual(SB._effective_hash(old), expected)
+        self.assertEqual(SB._manifest(prev), prev)
+        self.assertEqual(SB._effective_hash(prev), wanted)
         prompt = (
-            old['baseline_context']['content']
+            prev['baseline_context']['content']
             + '\n\n<effective_assets>\n'
-            + IM._json(old['assets'])
+            + IM._json(prev['assets'])
             + '\n</effective_assets>\n\n<public_acceptance>\n'
-            + IM._json(old['public_contract']['content'])
+            + IM._json(prev['public_contract']['content'])
             + '\n</public_acceptance>'
         )
-        self.assertEqual(SB.trial_system_prompt(old), prompt)
-        current = copy.deepcopy(old) | {
+        self.assertEqual(SB.trial_system_prompt(prev), prompt)
+        active = copy.deepcopy(prev) | {
             'version': 2,
             'effective_view': {
                 'view_id': 'iv_actual',
@@ -213,25 +213,25 @@ class WorkspaceViewProtocolTests(unittest.TestCase):
                 'binding_hash': 'b' * 64,
             },
         }
-        self.assertEqual(SB._manifest(current), current)
-        self.assertNotEqual(SB._effective_hash(current), expected)
-        changed = copy.deepcopy(current)
-        changed['effective_view']['view_hash'] = 'c' * 64
-        self.assertNotEqual(SB._effective_hash(current), SB._effective_hash(changed))
-        self.assertEqual(SB.trial_system_prompt(current), prompt)
-        extra = copy.deepcopy(current)
-        extra['effective_view']['extra'] = True
-        wrong_hash = copy.deepcopy(current)
-        wrong_hash['effective_view']['view_hash'] = 'invalid'
-        for broken in (
-            extra,
-            wrong_hash,
-            old | {'effective_view': current['effective_view']},
-            current | {'version': True},
-            {key: value for key, value in current.items() if key != 'effective_view'},
+        self.assertEqual(SB._manifest(active), active)
+        self.assertNotEqual(SB._effective_hash(active), wanted)
+        modified = copy.deepcopy(active)
+        modified['effective_view']['view_hash'] = 'c' * 64
+        self.assertNotEqual(SB._effective_hash(active), SB._effective_hash(modified))
+        self.assertEqual(SB.trial_system_prompt(active), prompt)
+        additional = copy.deepcopy(active)
+        additional['effective_view']['extra'] = True
+        incorrect_fingerprint = copy.deepcopy(active)
+        incorrect_fingerprint['effective_view']['view_hash'] = 'invalid'
+        for snapped in (
+            additional,
+            incorrect_fingerprint,
+            prev | {'effective_view': active['effective_view']},
+            active | {'version': True},
+            {key: value for key, value in active.items() if key != 'effective_view'},
         ):
             with self.assertRaises(ValueError):
-                SB._manifest(broken)
+                SB._manifest(snapped)
 
 
 if __name__ == '__main__':

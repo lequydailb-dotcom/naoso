@@ -1,13 +1,13 @@
-"""Bộ hạn mức gợi ý + endpoint khai quota profile.
+"""Suggested quota limits, and the endpoint that declares a quota profile.
 
     python tests/run.py model_limits
 
-Rào QUAN TRỌNG NHẤT file này: mỗi mục trong `KNOWN_LIMITS` phải PARSE ĐƯỢC thành một
-`QuotaRule` thật. `CanaryPolicy.from_settings` bỏ qua rule hỏng trong im lặng (continue),
-nên gõ sai một tên trường sẽ cho ra `quota_profiles` có phần tử mà sinh 0 rule. Người vận
-hành nhìn trang Chẩn đoán thấy "đã khai" rồi bật canary, và mọi task vẫn rơi về legacy mà
-không ai hiểu vì sao. Test này biến lỗi câm đó thành CI đỏ.
-"""
+The MOST IMPORTANT guard in this file: every entry of `KNOWN_LIMITS` has to PARSE
+into a real `QuotaRule`. `CanaryPolicy.from_settings` silently skips a broken rule
+(a plain `continue`), so one misspelled field name produces a `quota_profiles`
+entry that yields zero rules. The operator sees "declared" on the Diagnostics
+page, turns the canary on, and every task still falls back to legacy with nobody
+able to say why. This test turns that silent failure into a red CI run."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -22,123 +22,139 @@ import config as cfg  # noqa: E402
 import fast_path_runtime  # noqa: E402
 import model_limits  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. Mọi mục phải parse thành QuotaRule thật (rào chống lỗi câm) ----
-check('KNOWN_LIMITS không rỗng', len(model_limits.KNOWN_LIMITS) > 0)
-
-for _item in model_limits.KNOWN_LIMITS:
-    _profile = model_limits.as_quota_profile(_item)
-    _policy = fast_path_runtime.CanaryPolicy.from_settings(
+def policy_with(profile):
+    """A canary policy whose only quota profile is `profile`."""
+    return fast_path_runtime.CanaryPolicy.from_settings(
         {
             'context_runtime': {
                 'mode': 'canary',
-                'canary': {'allocation_basis_points': 100, 'quota_profiles': [_profile]},
+                'canary': {'allocation_basis_points': 100, 'quota_profiles': [profile]},
             }
         }
     )
-    _rid = _item['id']
-    check(f"'{_rid}' parse ra ĐÚNG 1 QuotaRule (không bị bỏ qua im lặng)", len(_policy.rules) == 1)
-    if _policy.rules:
-        _r = _policy.rules[0]
-        check(f"'{_rid}' giữ nguyên rolling_tpm", _r.rolling_tpm == _item['rolling_tpm'])
-        check(f"'{_rid}' suy ra hard_max_input_tokens > 0", _r.hard_max_input_tokens > 0)
-        check(f"'{_rid}' chừa chỗ cho câu trả lời", _r.reserved_output_tokens > 0)
-        check(
-            f"'{_rid}' hard_max_input nhỏ hơn cửa sổ ngữ cảnh",
-            _r.hard_max_input_tokens < _item['context_window'],
-        )
 
-# ---- 2. as_quota_profile chỉ giữ trường cấu hình, bỏ ghi chú cho người ----
-_p = model_limits.as_quota_profile(model_limits.KNOWN_LIMITS[0])
-check(
+
+# ---- 1. Every entry parses into a real QuotaRule (the guard against silent loss) ----
+expect('KNOWN_LIMITS không rỗng', len(model_limits.KNOWN_LIMITS) > 0)
+
+for limit in model_limits.KNOWN_LIMITS:
+    rules = policy_with(model_limits.as_quota_profile(limit)).rules
+    limit_id = limit['id']
+    expect(
+        f"'{limit_id}' parse ra ĐÚNG 1 QuotaRule (không bị bỏ qua im lặng)",
+        len(rules) == 1,
+    )
+    if not rules:
+        continue
+    rule = rules[0]
+    expect(f"'{limit_id}' giữ nguyên rolling_tpm", rule.rolling_tpm == limit['rolling_tpm'])
+    expect(f"'{limit_id}' suy ra hard_max_input_tokens > 0", rule.hard_max_input_tokens > 0)
+    expect(f"'{limit_id}' chừa chỗ cho câu trả lời", rule.reserved_output_tokens > 0)
+    expect(
+        f"'{limit_id}' hard_max_input nhỏ hơn cửa sổ ngữ cảnh",
+        rule.hard_max_input_tokens < limit['context_window'],
+    )
+
+# ---- 2. as_quota_profile keeps config fields only, not the notes meant for people ----
+profile_keys = set(model_limits.as_quota_profile(model_limits.KNOWN_LIMITS[0]))
+expect(
     'as_quota_profile bỏ note/source/verify khỏi cấu hình',
-    not ({'note', 'source', 'verify'} & set(_p)),
+    not ({'note', 'source', 'verify'} & profile_keys),
 )
-check(
+expect(
     'as_quota_profile giữ đủ trường bắt buộc',
     {'provider', 'model_pattern', 'rolling_tpm', 'context_window', 'reserved_output_tokens'}
-    <= set(_p),
+    <= profile_keys,
 )
 
 # ---- 3. suggest_profiles ----
-check('suggest_profiles: groq có gợi ý', len(model_limits.suggest_profiles('groq')) > 0)
-check(
+suggest = model_limits.suggest_profiles
+expect('suggest_profiles: groq có gợi ý', len(suggest('groq')) > 0)
+expect(
     'suggest_profiles: lọc đúng theo model',
-    all(
-        'llama' in s['model_pattern']
-        for s in model_limits.suggest_profiles('groq', 'llama-3.3-70b-versatile')
-    ),
+    all('llama' in s['model_pattern'] for s in suggest('groq', 'llama-3.3-70b-versatile')),
 )
-check(
-    'suggest_profiles: provider chưa tra → RỖNG, không bịa',
-    model_limits.suggest_profiles('provider-la-hoac') == [],
-)
-check('suggest_profiles: provider rỗng → rỗng', model_limits.suggest_profiles('') == [])
-check(
-    'suggest_profiles: không phân biệt hoa thường', len(model_limits.suggest_profiles('GROQ')) > 0
-)
-check('known_providers nêu groq', 'groq' in model_limits.known_providers())
+expect('suggest_profiles: provider chưa tra → RỖNG, không bịa', suggest('provider-la-hoac') == [])
+expect('suggest_profiles: provider rỗng → rỗng', suggest('') == [])
+expect('suggest_profiles: không phân biệt hoa thường', len(suggest('GROQ')) > 0)
+expect('known_providers nêu groq', 'groq' in model_limits.known_providers())
 
-# Mọi mục đều phải tự nhận là con số CẦN ĐỐI CHIẾU. Trình bày hạn mức gợi ý như thể đã biết
-# chắc là cách nhanh nhất để admission cho qua đúng request lẽ ra phải chặn.
-check('mọi mục đều mang cờ verify', all(i.get('verify') is True for i in model_limits.KNOWN_LIMITS))
-check(
+# Every entry has to admit it is a number TO BE CHECKED. Presenting a suggested limit as
+# certain is the quickest way for admission to let through the very request it should stop.
+expect(
+    'mọi mục đều mang cờ verify',
+    all(limit.get('verify') is True for limit in model_limits.KNOWN_LIMITS),
+)
+expect(
     'mọi mục đều ghi nguồn tra',
-    all(str(i.get('source') or '').strip() for i in model_limits.KNOWN_LIMITS),
+    all(str(limit.get('source') or '').strip() for limit in model_limits.KNOWN_LIMITS),
 )
 
-# ---- 4. Endpoint khai quota ----
+# ---- 4. The endpoint that declares a quota ----
 import main  # noqa: E402
 
 
-async def _endpoint_tests():
-    r = await main.runtime_quota_apply(provider='provider-la-hoac', model='', paths='')
-    check('endpoint: provider chưa biết → 404, không bịa số', getattr(r, 'status_code', 0) == 404)
+def runtime_section():
+    return cfg.read_settings()['context_runtime']
 
-    r = await main.runtime_quota_apply(provider='groq', model='', paths='khong_co_that')
-    check('endpoint: đường canary sai tên → 400', getattr(r, 'status_code', 0) == 400)
 
-    r = await main.runtime_quota_apply(provider='groq', model='', paths='canary')
-    check('endpoint: áp cho một đường → ok', isinstance(r, dict) and r.get('ok'))
-    check('endpoint: chỉ áp đúng đường được nêu', r.get('da_ap_cho') == ['canary'])
-    check(
+async def check_quota_endpoint():
+    apply_quota = main.runtime_quota_apply
+
+    result = await apply_quota(provider='provider-la-hoac', model='', paths='')
+    expect(
+        'endpoint: provider chưa biết → 404, không bịa số',
+        getattr(result, 'status_code', 0) == 404,
+    )
+
+    result = await apply_quota(provider='groq', model='', paths='khong_co_that')
+    expect('endpoint: đường canary sai tên → 400', getattr(result, 'status_code', 0) == 400)
+
+    result = await apply_quota(provider='groq', model='', paths='canary')
+    expect('endpoint: áp cho một đường → ok', isinstance(result, dict) and result.get('ok'))
+    expect('endpoint: chỉ áp đúng đường được nêu', result.get('da_ap_cho') == ['canary'])
+    expect(
         'endpoint: có nhắc phải đối chiếu gói cước thật',
-        bool(r.get('can_doi_chieu')) and 'GỢI Ý' in r.get('luu_y', ''),
+        bool(result.get('can_doi_chieu')) and 'GỢI Ý' in result.get('luu_y', ''),
     )
 
-    _saved = cfg.read_settings()['context_runtime']['canary']['quota_profiles']
-    check('endpoint: quota đã vào settings thật', len(_saved) > 0)
-    check(
+    expect(
+        'endpoint: quota đã vào settings thật',
+        len(runtime_section()['canary']['quota_profiles']) > 0,
+    )
+    expect(
         'endpoint: đường KHÁC không bị đụng',
-        cfg.read_settings()['context_runtime']['readonly_canary']['quota_profiles'] == [],
+        runtime_section()['readonly_canary']['quota_profiles'] == [],
     )
 
-    # Và điều thật sự quan trọng: khai xong thì bật canary KHÔNG còn bị chặn nữa.
-    _entry = cfg.read_settings()['context_runtime']['canary']
-    _st, _pl = main.canary_set_decision('canary', 100, _entry, False)
-    check('khai quota xong thì bật canary không còn bị chặn', _st == 0)
+    # What actually matters: once the quota is declared, turning the canary on is no longer
+    # blocked.
+    status, _payload = main.canary_set_decision('canary', 100, runtime_section()['canary'], False)
+    expect('khai quota xong thì bật canary không còn bị chặn', status == 0)
 
-    # Áp cho mọi đường
-    r = await main.runtime_quota_apply(provider='groq', model='', paths='')
-    check('endpoint: paths rỗng → áp cho nhiều đường', len(r.get('da_ap_cho') or []) > 1)
-    check(
+    # Empty paths: apply to every path that takes quota profiles.
+    result = await apply_quota(provider='groq', model='', paths='')
+    applied_to = result.get('da_ap_cho') or []
+    expect('endpoint: paths rỗng → áp cho nhiều đường', len(applied_to) > 1)
+    expect(
         "endpoint: KHÔNG áp cho đường dùng 'models' thay vì 'quota_profiles'",
-        'model_router_canary' not in (r.get('da_ap_cho') or []),
+        'model_router_canary' not in applied_to,
     )
 
 
-asyncio.run(_endpoint_tests())
+asyncio.run(check_quota_endpoint())
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failed_labels:
+    print(f'THẤT BẠI {len(failed_labels)}: {failed_labels}')
     sys.exit(1)
 print('OK - test_model_limits: tất cả pass')

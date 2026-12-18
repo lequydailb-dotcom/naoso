@@ -1,18 +1,19 @@
-"""File đã tạo và link đã nhắc trong MỘT cuộc trò chuyện.
+"""Files created and links mentioned within ONE conversation.
 
     python tests/run.py tai_san_cuoc_chat
 
-Lỗi đã gặp: chat dài đẻ ra hàng chục tài liệu (kế hoạch, landing page, bài quảng
-cáo) rồi muốn tìm lại phải đọc ngược cả cuộc.
+The problem: a long chat produces dozens of documents (plans, landing pages, ad copy), and
+finding one again meant reading the whole conversation backwards.
 
-Quyết định thiết kế được canh ở đây là chuyện SUY RA TỪ TIN NHẮN ĐÃ LƯU thay vì dựng một
-bảng ghi lúc tạo file. Bảng ghi chỉ đúng từ bản cập nhật trở đi, mà chỗ đang đau lại là các
-cuộc chat CŨ - những cuộc đã dài, đã tạo xong tài liệu, và giờ mới cần tìm.
+The design choice guarded here is to DERIVE the list from the stored messages instead of
+recording a table when each file is created. A table would only be right from the update
+onward, while the pain is in OLD chats: the ones that are already long, already produced their
+documents, and only now need searching.
 
-Hai luật giữ ứng viên KHÁC NHAU vì độ tin cậy khác nhau, và đó là phần dễ làm sai nhất:
-link markdown là cử chỉ cố ý "đây là file của bạn" nên giữ cả khi file đã dời; còn đường
-dẫn trần trong văn xuôi phải tự chứng minh bằng cách tồn tại, vì một đường dẫn giả định nêu
-trong lời giải thích trông y hệt đường dẫn thật.
+The two rules for keeping a candidate DIFFER because their reliability differs, and that is the
+easiest part to get wrong: a markdown link is a deliberate "here is your file", so it is kept
+even after the file moved; a bare path in prose must prove itself by existing, since a
+hypothetical path in an explanation looks exactly like a real one.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,118 +29,128 @@ import main  # noqa: E402
 from sessions import get_store  # noqa: E402
 
 fails = []
+SID = 'cuoc-dai'
+PRICE_LIST = 'https://noi-that-mau.vn/bang-gia'
+RIVAL_SITE = 'https://doi-thu-mau.vn/'
+PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'0' * 32
 
 
 def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if not cond and them else '')
-    )
+    detail = f'  [{them}]' if not cond and them else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
         fails.append(name)
 
 
-# Brain RIÊNG trong thư mục tạm, không dùng brain mặc định. `_brain_root` trả về chính
-# chuỗi truyền vào khi đó là một thư mục có thật, nên đây là lối cô lập mà API vốn đã mở.
-# Ghi vào brain mặc định thì test này rải file thật vào `brains/` của người chạy lẫn của CI,
-# và bất kỳ test nào sau đó soi brain mặc định cũng có thể đỏ tuỳ thứ tự chạy - đúng loại
-# lỗi chập chờn khó truy nhất.
+# A PRIVATE brain in a temp folder, not the default one. `_brain_root` returns the given string
+# as-is when it is an existing folder, so this is an isolation path the API already offers.
+# Writing into the default brain would scatter real files into `brains/` on every developer
+# machine and in CI, and any later test inspecting the default brain could go red depending on
+# run order, the hardest kind of flaky failure to trace.
 BRAIN = tempfile.mkdtemp(prefix='naota-brain-taisan-')
-broot = Path(BRAIN)
-(broot / '05 - Projects').mkdir(parents=True, exist_ok=True)
-(broot / 'attachments').mkdir(parents=True, exist_ok=True)
-(broot / '05 - Projects' / 'ke-hoach.md').write_text('# Kế hoạch', encoding='utf-8')
-(broot / 'attachments' / 'banner.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 32)
-(broot / '05 - Projects' / 'co-that.md').write_text('co that', encoding='utf-8')
+brain_dir = Path(BRAIN)
+projects = brain_dir / '05 - Projects'
+projects.mkdir(parents=True, exist_ok=True)
+(brain_dir / 'attachments').mkdir(parents=True, exist_ok=True)
+(projects / 'ke-hoach.md').write_text('# Kế hoạch', encoding='utf-8')
+(brain_dir / 'attachments' / 'banner.png').write_bytes(PNG_BYTES)
+(projects / 'co-that.md').write_text('co that', encoding='utf-8')
 
-st = get_store()
-SID = 'cuoc-dai'
-st.get_or_create(SID, brain=BRAIN, engine='cli', model='x')
-st.append_message(SID, 'user', 'Tham khảo giúp mình https://noi-that-mau.vn/bang-gia nhé')
-st.append_message(
-    SID,
-    'assistant',
-    'Xong rồi anh:\n'
-    '- [Kế hoạch quý 4](05 - Projects/ke-hoach.md)\n'
-    '- [Bài quảng cáo](05 - Projects/da-doi-ten.md)\n'
-    '- ![banner](attachments/banner.png)\n'
-    'Trong nháy: `' + str(broot / '05 - Projects' / 'co-that.md') + '`\n'
-    'Ví dụ minh hoạ: `' + str(broot / 'khong-ton-tai.md') + '`\n'
-    'Ngoài brain: /etc/passwd\n'
-    'Tham khảo https://doi-thu-mau.vn/ và lại https://noi-that-mau.vn/bang-gia.',
+chat_store = get_store()
+chat_store.get_or_create(SID, brain=BRAIN, engine='cli', model='x')
+chat_store.append_message(SID, 'user', f'Tham khảo giúp mình {PRICE_LIST} nhé')
+assistant_reply = '\n'.join(
+    [
+        'Xong rồi anh:',
+        '- [Kế hoạch quý 4](05 - Projects/ke-hoach.md)',
+        '- [Bài quảng cáo](05 - Projects/da-doi-ten.md)',
+        '- ![banner](attachments/banner.png)',
+        f'Trong nháy: `{projects / "co-that.md"}`',
+        f'Ví dụ minh hoạ: `{brain_dir / "khong-ton-tai.md"}`',
+        'Ngoài brain: /etc/passwd',
+        f'Tham khảo {RIVAL_SITE} và lại {PRICE_LIST}.',
+    ]
 )
+chat_store.append_message(SID, 'assistant', assistant_reply)
 
-c = TestClient(main.app, base_url='http://127.0.0.1')
-d = c.get(f'/sessions/{SID}/assets').json()
-files = {f['name']: f for f in d.get('files', [])}
-links = [l['url'] for l in d.get('links', [])]
+client = TestClient(main.app, base_url='http://127.0.0.1')
+assets = client.get(f'/sessions/{SID}/assets').json()
+files = {entry['name']: entry for entry in assets.get('files', [])}
+link_rows = assets.get('links', [])
+links = [row['url'] for row in link_rows]
 
-# ---- 1. Ứng viên nào được giữ ------------------------------------------------
+
+def file_field(name, field):
+    return files.get(name, {}).get(field)
+
+
+# ---- 1. Which candidates are kept ----
 check('file nhắc bằng link markdown và CÓ THẬT thì có', 'ke-hoach.md' in files)
 check('ảnh nhúng cũng tính là tài liệu', 'banner.png' in files)
-check('ảnh được đánh dấu là ảnh', files.get('banner.png', {}).get('image') is True)
-# Đây là điểm cốt lõi: file đã đổi tên/dời đi mà biến mất im lặng thì người dùng tưởng danh
-# sách hỏng, trong khi sự thật là file còn đó dưới tên khác.
+check('ảnh được đánh dấu là ảnh', file_field('banner.png', 'image') is True)
+# The core point: if a renamed or moved file silently vanished, the user would think the list
+# was broken, while in truth the file still exists under another name.
 check('file nhắc bằng link markdown nhưng ĐÃ DỜI vẫn hiện', 'da-doi-ten.md' in files)
-check('và được đánh dấu là không còn', files.get('da-doi-ten.md', {}).get('exists') is False)
-check('file còn thì đánh dấu là còn', files.get('ke-hoach.md', {}).get('exists') is True)
+check('và được đánh dấu là không còn', file_field('da-doi-ten.md', 'exists') is False)
+check('file còn thì đánh dấu là còn', file_field('ke-hoach.md', 'exists') is True)
 check('đường dẫn tuyệt đối trong backtick, CÓ THẬT, thì giữ', 'co-that.md' in files)
-# Một đường dẫn giả định trong lời giải thích trông y hệt đường dẫn thật, nên nó phải tồn tại
-# mới được vào danh sách - nếu không mỗi lời giải thích lại đẻ ra một dòng rác.
+# A hypothetical path in an explanation looks exactly like a real one, so it must exist to be
+# listed; otherwise every explanation would add a junk row.
 check('đường dẫn tuyệt đối KHÔNG có thật thì bỏ', 'khong-ton-tai.md' not in files)
 check('đường dẫn ngoài brain bị bỏ', 'passwd' not in files)
-# GIỚI HẠN CÓ THẬT, ghi ra để người sau khỏi tưởng là bug: đường dẫn tuyệt đối KHÔNG bọc
-# nháy/backtick mà có KHOẢNG TRẮNG thì bị cắt cụt ở chỗ khoảng trắng đầu tiên - regex đường
-# dẫn trần của channel_context cấm khoảng trắng, vì không cấm thì nó nuốt cả câu văn phía sau.
-# Chỗ này gần như luôn dính trong đời thật: brain mặc định tên là "Brain Default", tự nó đã
-# có khoảng trắng. Nên nhánh đường dẫn trần chỉ ăn với brain đặt ở đường không dấu cách (VPS
-# kiểu /opt/naota/brain), còn lối chính vẫn là link markdown - thứ CLAUDE.md đã dặn Naota
-# nhúng mỗi khi đưa file cho người dùng, và bắt được kể cả tên có khoảng trắng.
+# A REAL limitation, written down so nobody mistakes it for a bug: an absolute path with no
+# quotes or backticks that contains a SPACE is cut at the first space, because channel_context's
+# bare-path regex forbids spaces (otherwise it would swallow the rest of the sentence). That bites
+# almost always in practice: the default brain is called "Brain Default", a space already. So
+# the bare-path branch only helps brains on space-free paths (a VPS like /opt/naota/brain); the
+# main route remains the markdown link, which CLAUDE.md tells Naota to embed whenever it hands
+# over a file, and which catches names with spaces too.
 check(
     'CANARY: brain mặc định có khoảng trắng nên nhánh đường dẫn trần khó ăn',
     ' ' in str(main._default_brain_dir()),
     main._default_brain_dir(),
 )
 
-# ---- 2. Nhãn và đường dẫn ----------------------------------------------------
+# ---- 2. Labels and paths ----
 check(
     'giữ nhãn người dùng đọc được, không chỉ tên file',
-    files.get('ke-hoach.md', {}).get('label') == 'Kế hoạch quý 4',
+    file_field('ke-hoach.md', 'label') == 'Kế hoạch quý 4',
 )
 check(
     'có đường dẫn theo GỐC BRAIN để hiện cho người đọc',
-    files.get('ke-hoach.md', {}).get('brain_path') == '05 - Projects/ke-hoach.md',
+    file_field('ke-hoach.md', 'brain_path') == '05 - Projects/ke-hoach.md',
 )
-# `path` phải theo TRẦN duyệt vì giao diện đưa thẳng cho NaotaOpenNoteAt - hàm đó nhận path
-# trần. Trần có thể cao hơn gốc brain nên hai đường dẫn này KHÔNG phải lúc nào cũng giống nhau.
-_ceil = main._files_root(BRAIN)
+# `path` is relative to the BROWSE CEILING because the UI hands it straight to NaotaOpenNoteAt,
+# which takes a ceiling path. The ceiling can sit above the brain root, so the two paths are
+# NOT always the same.
+browse_ceiling = main._files_root(BRAIN)
 check(
     'và đường dẫn theo TRẦN để giao diện mở thẳng được',
-    files.get('ke-hoach.md', {}).get('path')
-    == main._files_rel(_ceil, broot / '05 - Projects' / 'ke-hoach.md'),
+    file_field('ke-hoach.md', 'path') == main._files_rel(browse_ceiling, projects / 'ke-hoach.md'),
 )
 
-# ---- 3. Link -----------------------------------------------------------------
-check('link của Naota có', 'https://doi-thu-mau.vn/' in links)
-check('link người dùng gửi cũng có', 'https://noi-that-mau.vn/bang-gia' in links)
-check('link nhắc hai lần chỉ hiện một dòng', links.count('https://noi-that-mau.vn/bang-gia') == 1)
-_vai = {l['url']: l['vai'] for l in d.get('links', [])}
+# ---- 3. Links ----
+check('link của Naota có', RIVAL_SITE in links)
+check('link người dùng gửi cũng có', PRICE_LIST in links)
+check('link nhắc hai lần chỉ hiện một dòng', links.count(PRICE_LIST) == 1)
+sender_of = {row['url']: row['vai'] for row in link_rows}
 check(
     'ghi rõ ai gửi link',
-    _vai.get('https://noi-that-mau.vn/bang-gia') == 'user'
-    and _vai.get('https://doi-thu-mau.vn/') == 'assistant',
+    sender_of.get(PRICE_LIST) == 'user' and sender_of.get(RIVAL_SITE) == 'assistant',
 )
-# Dấu chấm cuối câu không thuộc về địa chỉ.
-check('cắt dấu câu dính đuôi URL', all(not u.endswith('.') for u in links), links)
+# The full stop ending a sentence is not part of the address.
+check('cắt dấu câu dính đuôi URL', all(not url.endswith('.') for url in links), links)
 
-# ---- 4. Ca biên ---------------------------------------------------------------
-check('phiên không tồn tại trả 404', c.get('/sessions/khong-co-that/assets').status_code == 404)
-st.get_or_create('cuoc-trong', brain=BRAIN, engine='cli', model='x')
-d2 = c.get('/sessions/cuoc-trong/assets').json()
+# ---- 4. Edge cases ----
+check(
+    'phiên không tồn tại trả 404',
+    client.get('/sessions/khong-co-that/assets').status_code == 404,
+)
+chat_store.get_or_create('cuoc-trong', brain=BRAIN, engine='cli', model='x')
+empty_chat = client.get('/sessions/cuoc-trong/assets').json()
 check(
     'cuộc chưa có tin nhắn thì hai danh sách rỗng, không lỗi',
-    d2.get('ok') and d2.get('files') == [] and d2.get('links') == [],
+    empty_chat.get('ok') and empty_chat.get('files') == [] and empty_chat.get('links') == [],
 )
 
 print('')

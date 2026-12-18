@@ -1,21 +1,22 @@
-"""Vì sao mức Siêu tiết kiệm chưa chạy lần nào trên máy đấu nhiều MCP.
+"""Why the "Siêu tiết kiệm" level never ran once on machines with many MCPs connected.
 
     python tests/run.py duong_tat_bi_chan
 
-Lỗi đã gặp: chat không thấy chữ Tức thì, có chỗ không hiện gì. Hai
-triệu chứng, hai lỗi khác nhau, và cả hai đều KHÔNG lộ ra trên máy dev.
+What was seen: the chat never showed the word Tức thì, and some turns showed no label at all.
+Two symptoms, two separate bugs, and neither one shows up on a dev machine.
 
-1. ĐƯỜNG TẮT BỊ CHẶN Ở MỌI LƯỢT. Cửa nhận lượt xét `candidate_count > 0` - số ứng viên dò
-   được bằng CHỮ, đếm TRƯỚC khi chấm điểm và TRƯỚC khi lọc quyền. Máy đấu vài trăm tool MCP
-   (Gmail, Drive, Lịch, quảng cáo...) thì gần như câu tiếng Việt nào cũng dò trúng vài tool
-   qua một từ chung, nên điều kiện đó ĐÚNG với mọi lượt và đường tắt không bao giờ chạy. Càng
-   đấu nhiều nguồn càng không tiết kiệm được - ngược hẳn thứ nó hứa. Máy dev có kho tool gần
-   như rỗng nên mọi test đều xanh trong khi máy thật đứng hình.
+1. THE SHORTCUT WAS BLOCKED ON EVERY TURN. The admission door checked `candidate_count > 0`, the
+   number of candidates found by TEXT matching, counted BEFORE scoring and BEFORE permission
+   filtering. With a few hundred MCP tools attached (Gmail, Drive, Calendar, ads...) nearly every
+   Vietnamese sentence hits some tool through a common word, so the condition held on every turn
+   and the shortcut never ran. The more sources connected, the less was saved: the opposite of
+   the promise. A dev machine has an almost empty tool list, so every test stayed green while
+   the real machine sat still.
 
-2. NHIỀU NHÁNH TRẢ LỜI KHÔNG GẮN NHÃN. Dòng "chế độ + token" dưới câu trả lời do gói tin
-   `response` mang theo, mà chỉ vài nhánh gắn nó. Nhánh gateway (nhắc hẹn), nhánh tra cứu,
-   nhánh từ chối vì vượt hạn mức... đều gửi câu trả lời trần - và người dùng thấy đúng cái
-   họ mô tả: có lượt hiện, có lượt không hiện gì.
+2. SEVERAL REPLY BRANCHES CARRIED NO LABEL. The "mode + tokens" line under an answer travels in
+   the `response` packet, and only some branches attached it. The gateway branch (reminders),
+   the lookup branch, the over-quota refusal... all sent a bare answer, which is exactly what the
+   user described: some turns labelled, some with nothing.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,36 +30,19 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-duongtat-')
 import config as cfg  # noqa: E402
 import fast_path_runtime as fp  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
+def expect(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
-# ============================================================
-# 1. Cửa nhận lượt xét ĐIỂM, không xét số lần dò trúng chữ
-# ============================================================
-_pol = fp.CanaryPolicy.from_settings(cfg.read_settings())
-check('có ngưỡng điểm khớp', 0.0 < _pol.min_resolver_score <= 1.0)
-# Phải nằm trong settings.json để người vận hành chỉnh được. Mã có giá trị dự phòng, nên
-# thiếu khoá này thì hành vi vẫn đúng - chỉ có điều không ai tìm thấy nút mà vặn.
-check(
-    'ngưỡng có mặt trong cấu hình mặc định để chỉnh được',
-    'min_resolver_score' in ((cfg._DEFAULT['context_runtime'] or {}).get('canary') or {}),
-)
-check(
-    'ngưỡng đọc được từ cấu hình',
-    fp.CanaryPolicy.from_settings(
-        {'context_runtime': {'canary': {'min_resolver_score': 0.9}}}
-    ).min_resolver_score
-    == 0.9,
-)
+# Minimal stand-ins for the canary's collaborators: just enough surface for `prepare`.
 
 
-class _Runtime:
+class RecordingRuntime:
     def __init__(self):
         self.events = []
 
@@ -69,47 +53,48 @@ class _Runtime:
         self.events.append((ten, data))
 
     def admit_quota(self, *a, **k):
-        class _Ok:
+        class Admitted:
             allowed = True
             reason = ''
             reservation_id = 'r1'
 
-        return _Ok()
+        return Admitted()
 
 
-class _Registry:
+class FreshRegistry:
     def inventory_status(self, brain):
         return {'ready': True, 'age_seconds': 1.0, 'revision': 'reg_x'}
 
 
-class _Resolver:
-    """Giả lập máy THẬT: kho vài trăm tool nên câu nào cũng dò trúng, nhưng không cái nào
-    thật sự khớp. `ranked` là danh sách đã chấm điểm."""
+class CrowdedResolver:
+    """Behaves like a REAL machine: hundreds of tools, so every sentence finds candidates, yet
+    none truly matches. `ranked` is the scored list."""
 
-    def __init__(self, diem, so_ung_vien=180):
-        self.diem, self.so = diem, so_ung_vien
+    def __init__(self, top_score, candidate_count=180):
+        self.top_score = top_score
+        self.candidate_count = candidate_count
 
     def resolve(self, objective, brain, actor):
         return {
             'policy_version': 'p',
             'registry_revision': 'reg_x',
-            'candidate_count': self.so,
+            'candidate_count': self.candidate_count,
             'selected_count': 0,
-            'ranked': [{'capability_id': 'c1', 'name': 'x', 'score': self.diem}],
+            'ranked': [{'capability_id': 'c1', 'name': 'x', 'score': self.top_score}],
             'filtered': {'required_mode': 12},
             'miss_class': 'coverage',
         }
 
 
-class _Capsule:
+class FastCapsule:
     capsule_hash = 'h'
     rendered_request = {'messages': [{'role': 'system', 'content': 'x'}]}
     path = 'fast'
 
 
-class _Compiled:
+class CompiledFast:
     status = 'compiled'
-    capsule = _Capsule()
+    capsule = FastCapsule()
     trace_report = {
         'status': 'compiled',
         'path': 'fast',
@@ -120,12 +105,12 @@ class _Compiled:
     }
 
 
-class _Compiler:
+class AlwaysCompiles:
     def compile_canary(self, request, resolution):
-        return _Compiled()
+        return CompiledFast()
 
 
-class _Trace:
+class DashboardTrace:
     session_id = 's1'
     task_id = 't1'
     step_id = 'st1'
@@ -133,119 +118,160 @@ class _Trace:
     registry_revision = 'reg_x'
 
 
-def _lam(diem, so_ung_vien=180):
-    rt = _Runtime()
-    admission = fp.FastPathCanary(
-        runtime=rt,
-        registry=_Registry(),
-        resolver=_Resolver(diem, so_ung_vien),
-        compiler=_Compiler(),
-        settings_reader=lambda: {
-            'context_runtime': {
-                'mode': 'canary',
-                'subscription_context': {'context_window': 180000, 'reserved_output_tokens': 8000},
-                'canary': {
-                    'allocation_basis_points': 10000,
-                    'channels': ['dashboard'],
-                    'provider_kinds': ['api', 'oauth', 'cli'],
-                },
-            }
+CANARY_ON_FOR_EVERYONE = {
+    'context_runtime': {
+        'mode': 'canary',
+        'subscription_context': {'context_window': 180000, 'reserved_output_tokens': 8000},
+        'canary': {
+            'allocation_basis_points': 10000,
+            'channels': ['dashboard'],
+            'provider_kinds': ['api', 'oauth', 'cli'],
         },
+    }
+}
+
+
+def prepare_turn(top_score, candidate_count=180):
+    """Run one admission decision; return the plan and the runtime that logged its events."""
+    runtime = RecordingRuntime()
+    canary = fp.FastPathCanary(
+        runtime=runtime,
+        registry=FreshRegistry(),
+        resolver=CrowdedResolver(top_score, candidate_count),
+        compiler=AlwaysCompiles(),
+        settings_reader=lambda: CANARY_ON_FOR_EVERYONE,
     )
-    return admission.prepare(
-        _Trace(), 'giờ Việt Nam là mấy giờ', 'brain-a', 'dashboard', 'anthropic', 'claude', 'cli'
-    ), rt
+    plan = canary.prepare(
+        DashboardTrace(),
+        'giờ Việt Nam là mấy giờ',
+        'brain-a',
+        'dashboard',
+        'anthropic',
+        'claude',
+        'cli',
+    )
+    return plan, runtime
 
 
-# Đây là ca THẬT trên một máy chủ: 180 tool dò trúng, không cái nào khớp thật.
-_plan, _rt = _lam(diem=0.05)
-check('CANARY: dò trúng nhiều nhưng điểm thấp thì VẪN đi đường tắt', _plan.action == 'execute')
-check("và lý do không còn là 'mơ hồ'", _plan.reason != 'capability_ambiguous')
+def check_admission_uses_score():
+    """Part 1: the door judges the match SCORE, not how many tools the text happened to hit."""
+    policy = fp.CanaryPolicy.from_settings(cfg.read_settings())
+    threshold = policy.min_resolver_score
+    expect('có ngưỡng điểm khớp', 0.0 < threshold <= 1.0)
+    # It must sit in settings.json so an operator can tune it. The code has a fallback, so a
+    # missing key still behaves correctly; nobody would just find the knob to turn.
+    default_canary = (cfg._DEFAULT['context_runtime'] or {}).get('canary') or {}
+    expect(
+        'ngưỡng có mặt trong cấu hình mặc định để chỉnh được',
+        'min_resolver_score' in default_canary,
+    )
+    custom = fp.CanaryPolicy.from_settings(
+        {'context_runtime': {'canary': {'min_resolver_score': 0.9}}}
+    )
+    expect('ngưỡng đọc được từ cấu hình', custom.min_resolver_score == 0.9)
 
-# Có cái SUÝT khớp thì vẫn phải nhường đường thường - bộ lọc không được nới thành vô dụng.
-_plan, _ = _lam(diem=0.9)
-check(
-    'có capability suýt khớp thì nhường đường thường',
-    _plan.action == 'legacy' and _plan.reason == 'capability_ambiguous',
-)
+    # The real server case: 180 tools found, none actually matching.
+    plan, _ = prepare_turn(top_score=0.05)
+    expect('CANARY: dò trúng nhiều nhưng điểm thấp thì VẪN đi đường tắt', plan.action == 'execute')
+    expect("và lý do không còn là 'mơ hồ'", plan.reason != 'capability_ambiguous')
 
-# Ngay ở ngưỡng thì phải chặn (>=), không được lọt.
-_plan, _ = _lam(diem=_pol.min_resolver_score)
-check('đúng ngay ngưỡng thì chặn', _plan.reason == 'capability_ambiguous')
+    # A near match must still hand over to the full path: the filter may not become useless.
+    plan, _ = prepare_turn(top_score=0.9)
+    expect(
+        'có capability suýt khớp thì nhường đường thường',
+        plan.action == 'legacy' and plan.reason == 'capability_ambiguous',
+    )
+    # Exactly at the threshold counts as a match (>=).
+    plan, _ = prepare_turn(top_score=threshold)
+    expect('đúng ngay ngưỡng thì chặn', plan.reason == 'capability_ambiguous')
+    plan, _ = prepare_turn(top_score=0.0, candidate_count=0)
+    expect('kho tool rỗng thì đi tắt như cũ', plan.action == 'execute')
 
-# Không có ứng viên nào thì đương nhiên đi tắt.
-_plan, _ = _lam(diem=0.0, so_ung_vien=0)
-check('kho tool rỗng thì đi tắt như cũ', _plan.action == 'execute')
-
-# Điểm phải được ghi lại, nếu không thì lần sau lại đoán mò như lần này.
-_plan, _rt = _lam(diem=0.05)
-_ev = dict(_rt.events).get('resolver.canary') or {}
-check('có ghi lại điểm cao nhất để chẩn đoán', 'top_score' in _ev)
-check('và ghi cả ngưỡng đang dùng', 'min_resolver_score' in _ev)
-
-
-# ============================================================
-# 2. Mọi nhánh trả lời trong lượt chat phải gắn nhãn chế độ
-# ============================================================
-_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-_lines = _src.split('\n')
-_thieu = []
-for i, l in enumerate(_lines):
-    if '"type": "response"' not in l:
-        continue
-    j = i
-    while j < len(_lines) and not _lines[j].strip().startswith('}))'):
-        j += 1
-    if j >= len(_lines) or j - i > 10:
-        continue
-    if '_ctx_frame' not in '\n'.join(_lines[i : j + 1]):
-        _thieu.append(i + 1)
-check(f'CANARY: mọi gói trả lời đều mang nhãn chế độ (thiếu ở dòng {_thieu})', not _thieu)
-
-# Và nhãn đó phải nói được đường tắt, nếu không thì gắn cũng bằng thừa.
-_ast = ast.parse(_src)
-check(
-    'hàm dựng nhãn có thật',
-    any(isinstance(n, ast.FunctionDef) and n.name == '_ctx_frame' for n in ast.walk(_ast)),
-)
+    # The score must be logged, or the next investigation is guesswork again.
+    plan, runtime = prepare_turn(top_score=0.05)
+    resolver_event = dict(runtime.events).get('resolver.canary') or {}
+    expect('có ghi lại điểm cao nhất để chẩn đoán', 'top_score' in resolver_event)
+    expect('và ghi cả ngưỡng đang dùng', 'min_resolver_score' in resolver_event)
 
 
-# ============================================================
-# 3. Trang phải nói được lý do LẶP LẠI, không bắt người dùng tự đếm
-# ============================================================
-import main  # noqa: E402
+def response_packets_without_label(lines, max_span=10):
+    """Line numbers of `"type": "response"` packets whose literal lacks a `_ctx_frame` call.
 
-# Lý do nhiều nhất CỐ Ý đứng sau theo bảng chữ cái: xếp nhầm theo tên thay vì theo số lần
-# thì dữ liệu này lộ ra ngay, còn dữ liệu thuận chiều thì hai cách xếp cho cùng kết quả và
-# test đó không canh được gì.
-_vs = main._vi_sao_chua_di_tat(
-    [
+    A packet runs from its "type" line to the closing `}))`; spans longer than `max_span` lines
+    are not packet literals and are ignored.
+    """
+    unlabelled = []
+    for start, line in enumerate(lines):
+        if '"type": "response"' not in line:
+            continue
+        end = start
+        while end < len(lines) and not lines[end].strip().startswith('}))'):
+            end += 1
+        if end >= len(lines) or end - start > max_span:
+            continue
+        if '_ctx_frame' not in '\n'.join(lines[start : end + 1]):
+            unlabelled.append(start + 1)
+    return unlabelled
+
+
+def check_every_reply_is_labelled(main_source):
+    """Part 2: each reply packet of a chat turn carries the mode label."""
+    missing = response_packets_without_label(main_source.split('\n'))
+    expect(f'CANARY: mọi gói trả lời đều mang nhãn chế độ (thiếu ở dòng {missing})', not missing)
+    # The label is only useful if it can say "shortcut", so its builder must really exist.
+    tree = ast.parse(main_source)
+    expect(
+        'hàm dựng nhãn có thật',
+        any(
+            isinstance(node, ast.FunctionDef) and node.name == '_ctx_frame'
+            for node in ast.walk(tree)
+        ),
+    )
+
+
+def check_repeated_reasons_are_ranked(main_source):
+    """Part 3: the page names the REPEATING reason instead of making the user count."""
+    import main
+
+    # The most frequent reason deliberately sorts LAST alphabetically: ranking by name instead of
+    # by count would show up at once, whereas data already in order looks right either way.
+    turns = [
         {'execution_path': 'sources', 'ly_do': 'registry_stale'},
         {'execution_path': 'sources', 'ly_do': 'registry_stale'},
         {'execution_path': 'legacy', 'ly_do': 'capability_ambiguous'},
         {'execution_path': 'fast', 'ly_do': 'admitted'},
         {'execution_path': 'sources', 'ly_do': ''},
     ]
-)
-check('đếm đúng số lượt không đi tắt', _vs['tong'] == 3)
-check(
-    'xếp lý do nhiều nhất lên đầu',
-    _vs['top'] and _vs['top'][0]['ma'] == 'registry_stale' and _vs['top'][0]['so_lan'] == 2,
-)
-check('lượt đã đi tắt không bị tính là lý do', all(x['ma'] != 'admitted' for x in _vs['top']))
+    summary = main._vi_sao_chua_di_tat(turns)
+    expect('đếm đúng số lượt không đi tắt', summary['tong'] == 3)
+    expect(
+        'xếp lý do nhiều nhất lên đầu',
+        summary['top']
+        and summary['top'][0]['ma'] == 'registry_stale'
+        and summary['top'][0]['so_lan'] == 2,
+    )
+    expect(
+        'lượt đã đi tắt không bị tính là lý do',
+        all(reason['ma'] != 'admitted' for reason in summary['top']),
+    )
 
-# Khối "vì sao chưa đi tắt" đi cùng trang Tiết kiệm khi trang đó gộp vào Mức dùng.
-# Bảng xếp hạng lý do vẫn được tính và vẫn trả qua `/runtime/diagnostics` cho người vận hành;
-# chỉ là không còn màn hình nào bắt buộc phải vẽ nó cho người dùng cuối.
-_main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-check(
-    'máy chủ vẫn xếp hạng lý do và trả ra',
-    '_vi_sao_chua_di_tat(' in _main_src and '"vi_sao"' in _main_src,
-)
-check('máy chủ có trả khối đó', '"vi_sao"' in _src)
+    # The "why no shortcut yet" block moved with the Tiết kiệm page when that page merged into
+    # Mức dùng. The ranking is still computed and still served on `/runtime/diagnostics` for
+    # operators; no screen is obliged to draw it for end users any more.
+    expect(
+        'máy chủ vẫn xếp hạng lý do và trả ra',
+        '_vi_sao_chua_di_tat(' in main_source and '"vi_sao"' in main_source,
+    )
+    expect('máy chủ có trả khối đó', '"vi_sao"' in main_source)
+
+
+main_py = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+check_admission_uses_score()
+check_every_reply_is_labelled(main_py)
+check_repeated_reasons_are_ranked(main_py)
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if _failures:
+    print(f'THẤT BẠI {len(_failures)}: {_failures}')
     sys.exit(1)
 print('OK - test_duong_tat_bi_chan: tất cả pass')

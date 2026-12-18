@@ -1,55 +1,63 @@
-"""Test helpers giấy báo tử (tombstone) của git_brain. Chạy:
-    python tests/run.py brain_tombstone
-KHÔNG mạng."""
+"""Tests for the tombstone files that git_brain leaves when a brain is deleted.
+Run with: python tests/run.py brain_tombstone. No network needed."""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import os, sys, time, tempfile
+from _paths import ROOT, SERVER  # noqa: E402,F401
+import os
+import sys
+import time
+import tempfile
 from pathlib import Path
-import git_brain as gb  # noqa: E402
+import git_brain  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+failed_checks = []
 
 
-BR = Path(tempfile.mkdtemp(prefix='nt-tomb-')).resolve()
+def record(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
 
-# write -> đọc lại đúng nội dung, file đúng tên
-gb.write_tombstone(str(BR), 'Minh Thư Trần')
-p = BR / gb.TOMBSTONE_DIR / 'Minh Thư Trần.json'
-check('write_tombstone tạo đúng file', p.is_file())
-ts = gb._read_tombstones(str(BR))
-check('read_tombstones trả 1 mục', len(ts) == 1)
-check('mục có name đúng (giữ dấu)', ts and ts[0]['name'] == 'Minh Thư Trần')
-check(
+
+brain_dir = Path(tempfile.mkdtemp(prefix='nt-tomb-')).resolve()
+
+
+# Write, then read back the right content in a file with the right name.
+git_brain.write_tombstone(str(brain_dir), 'Minh Thư Trần')
+stone_file = brain_dir / git_brain.TOMBSTONE_DIR / 'Minh Thư Trần.json'
+record('write_tombstone tạo đúng file', stone_file.is_file())
+stones = git_brain._read_tombstones(str(brain_dir))
+record('read_tombstones trả 1 mục', len(stones) == 1)
+record('mục có name đúng (giữ dấu)', stones and stones[0]['name'] == 'Minh Thư Trần')
+record(
     'mục có deleted_at là số > 0',
-    ts and isinstance(ts[0]['deleted_at'], int) and ts[0]['deleted_at'] > 0,
+    stones and isinstance(stones[0]['deleted_at'], int) and stones[0]['deleted_at'] > 0,
 )
 
-# clear -> hết
-gb.clear_tombstone(str(BR), 'Minh Thư Trần')
-check('clear_tombstone gỡ file', not p.exists())
-check('read sau clear = rỗng', gb._read_tombstones(str(BR)) == [])
-check('clear tên không tồn tại không ném', (gb.clear_tombstone(str(BR), 'Không Có') or True))
 
-# gc_tombstones: mục quá hạn bị xóa, mục mới giữ
-gb.write_tombstone(str(BR), 'Cu')
-old = BR / gb.TOMBSTONE_DIR / 'Cu.json'
+# Clearing removes it.
+git_brain.clear_tombstone(str(brain_dir), 'Minh Thư Trần')
+record('clear_tombstone gỡ file', not stone_file.exists())
+record('read sau clear = rỗng', git_brain._read_tombstones(str(brain_dir)) == [])
+record(
+    'clear tên không tồn tại không ném',
+    (git_brain.clear_tombstone(str(brain_dir), 'Không Có') or True),
+)
+
+
+# gc_tombstones: expired entries are removed and fresh ones kept.
+git_brain.write_tombstone(str(brain_dir), 'Cu')
+stale_file = brain_dir / git_brain.TOMBSTONE_DIR / 'Cu.json'
 import json
 
-d = json.loads(old.read_text(encoding='utf-8'))
-d['deleted_at'] = int(time.time()) - (181 * 86400)
-old.write_text(json.dumps(d, ensure_ascii=False), encoding='utf-8')
-gb.write_tombstone(str(BR), 'Moi')
-n = gb.gc_tombstones(str(BR))
-check('gc xóa đúng 1 mục quá hạn', n == 1)
-names = {t['name'] for t in gb._read_tombstones(str(BR))}
-check('gc giữ mục mới, bỏ mục cũ', names == {'Moi'})
+payload = json.loads(stale_file.read_text(encoding='utf-8'))
+payload['deleted_at'] = int(time.time()) - (181 * 86400)
+stale_file.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+git_brain.write_tombstone(str(brain_dir), 'Moi')
+removed = git_brain.gc_tombstones(str(brain_dir))
+record('gc xóa đúng 1 mục quá hạn', removed == 1)
+left_names = {stone['name'] for stone in git_brain._read_tombstones(str(brain_dir))}
+record('gc giữ mục mới, bỏ mục cũ', left_names == {'Moi'})
 
 print()
-print('TẤT CẢ PASS' if not _fails else f'{len(_fails)} FAIL: {_fails}')
-sys.exit(1 if _fails else 0)
+print('TẤT CẢ PASS' if not failed_checks else f'{len(failed_checks)} FAIL: {failed_checks}')
+sys.exit(1 if failed_checks else 0)

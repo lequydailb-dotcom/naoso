@@ -124,7 +124,8 @@ if _hong:
 _main = (R / 'server' / 'main.py').read_text(encoding='utf-8')
 _defs = _main[_main.find('PROVIDER_DEFS = [') :]
 _defs = _defs[: _defs.find('\n]')]
-_so_provider = len(re.findall(r'^\s*\{"id":', _defs, re.MULTILINE))
+# Each row is one `_provider_card(...)` call (older code wrote dict literals `{"id": ...}`).
+_so_provider = len(re.findall(r'^\s*(?:\{"id":|_provider_card\()', _defs, re.MULTILINE))
 check(f'đọc được số nhà cung cấp từ mã nguồn ({_so_provider})', _so_provider >= 8)
 
 _console = (R / 'dashboard' / 'console.js').read_text(encoding='utf-8')

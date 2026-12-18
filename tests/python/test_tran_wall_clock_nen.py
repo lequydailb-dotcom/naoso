@@ -1,16 +1,18 @@
-"""Trần wall-clock của fork nền phải đủ cho việc nền THẬT, và chỉnh được không cần sửa code.
+"""The wall-clock ceiling on background forks has to fit REAL background work, and it can be
+changed without touching the code.
 
     python tests/run.py tran_wall_clock
 
-Lỗi thật: lịch 07:05 quét 11 phân mục Meta Ads + ghi Google
-Sheet + tổng hợp gửi Telegram bị chặt ngang ở giây 300 với "Fork vượt trần 300s - đã dừng
-(cap wall-clock nền)" - result rỗng, Sheet ghi dở, Telegram không có gì. Ba nơi ghim ba số
-cứng khác nhau (nhắc hẹn 300, bước workflow 300, việc Kanban 600) trong khi việc nền hợp lệ
-có thể chạy 30-60 phút.
+The incident: the 07:05 schedule walked 11 Meta Ads sections, wrote a Google Sheet and sent a
+summary to Telegram, and was cut off at second 300 with "Fork vượt trần 300s - đã dừng (cap
+wall-clock nền)". The result was empty, the Sheet half written and Telegram got nothing. Three
+places each pinned their own number (reminders 300, workflow steps 300, Kanban jobs 600) while
+legitimate background work can run 30 to 60 minutes.
 
-Trần này là LƯỚI ĐỠ chống fork treo vô hạn chứ không phải quản chi phí (fork đơ có
-idle-timeout riêng bắt sớm hơn), nên nó phải đặt theo việc dài nhất hợp lệ. Nay cả ba nơi
-dùng chung aux_engine.bg_max_wall_s(): mặc định 0 (không giới hạn), env NAOTA_BG_MAX_WALL_S đặt lại được.
+The ceiling is a SAFETY NET against a fork that never ends, not a cost control (a stuck fork has
+its own idle timeout that fires sooner), so it must allow the longest valid job. All three places
+now share aux_engine.bg_max_wall_s(): 0 by default (no limit), overridable with the env var
+NAOTA_BG_MAX_WALL_S.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -18,61 +20,69 @@ import os
 import re
 import sys
 
-_fails = []
+ENV_NAME = 'NAOTA_BG_MAX_WALL_S'
+
+failures = []
 
 
-def check(ten, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail=''):
+    shown = f'  [{detail}]' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(ten)
+        failures.append(name)
+
+
+def set_cap(value):
+    """Set the env override, or clear it when value is None."""
+    if value is None:
+        os.environ.pop(ENV_NAME, None)
+    else:
+        os.environ[ENV_NAME] = value
 
 
 import aux_engine  # noqa: E402
 
-# ---- 1. Helper: mặc định + env override + chống giá trị rác ----
-# the default is now 0 = no cap.
-os.environ.pop('NAOTA_BG_MAX_WALL_S', None)
+# Part 1: the helper's default, the env override, and junk values.
+set_cap(None)
 check('default is 0 = no cap', aux_engine.bg_max_wall_s() == 0)
-os.environ['NAOTA_BG_MAX_WALL_S'] = '7200'
-check('env NAOTA_BG_MAX_WALL_S đổi được trần', aux_engine.bg_max_wall_s() == 7200)
-for rac in ('abc', '-5', '0', ''):
-    os.environ['NAOTA_BG_MAX_WALL_S'] = rac
-    check(f'garbage {rac!r} falls back to the default (no cap)', aux_engine.bg_max_wall_s() == 0)
-os.environ.pop('NAOTA_BG_MAX_WALL_S', None)
+set_cap('7200')
+check(f'{ENV_NAME} changes the ceiling', aux_engine.bg_max_wall_s() == 7200)
+for junk in ('abc', '-5', '0', ''):
+    set_cap(junk)
+    check(f'garbage {junk!r} falls back to the default (no cap)', aux_engine.bg_max_wall_s() == 0)
+set_cap(None)
 
-# The Kanban worker timeout follows: no engine cap = no worker cap, a set cap = cap + 60 s (never below 900).
+# The Kanban worker timeout follows suit: no engine cap means no worker cap, and a set cap gives
+# the worker cap + 60 s (never under 900).
 import tasks  # noqa: E402
 
 check(
     'no cap: the Kanban worker waits without a timeout',
     tasks.TasksFeature._tran_giay_viec() is None,
 )
-os.environ['NAOTA_BG_MAX_WALL_S'] = '3600'
+set_cap('3600')
 check('a set cap: worker cap = cap + 60', tasks.TasksFeature._tran_giay_viec() == 3660.0)
-os.environ.pop('NAOTA_BG_MAX_WALL_S', None)
+set_cap(None)
 
-# ---- 2. Cả ba nơi chạy nền dùng CHUNG helper, không còn số cứng ----
-for f, mo_ta in (
-    ('reminders.py', 'nhắc hẹn/cron'),
-    ('tasks.py', 'việc Kanban'),
-    ('main.py', 'bước workflow'),
-):
-    src = (ROOT / 'server' / f).read_text(encoding='utf-8')
+# Part 2: all three background runners go through the SAME helper, no fixed number left.
+RUNNERS = (
+    ('reminders.py', 'reminders and cron'),
+    ('tasks.py', 'Kanban jobs'),
+    ('main.py', 'workflow steps'),
+)
+for file_name, role in RUNNERS:
+    source = (ROOT / 'server' / file_name).read_text(encoding='utf-8')
     check(
-        f'{f} ({mo_ta}) đặt trần qua aux_engine.bg_max_wall_s()',
-        'aux_engine.bg_max_wall_s()' in src,
+        f'{file_name} ({role}) takes its ceiling from aux_engine.bg_max_wall_s()',
+        'aux_engine.bg_max_wall_s()' in source,
     )
-    # Số cứng cũ không được quay lại: bắt đúng dạng gán `max_wall_s = <số>` (learn.py và
-    # test dùng số riêng của chúng, không nằm trong ba file này).
-    cung = re.findall(r'max_wall_s\s*=\s*\d+', src)
-    check(f'{f} không còn ghim số cứng cho max_wall_s (thấy: {cung})', not cung)
+    # The old fixed numbers must not creep back. Only the `max_wall_s = <number>` assignment is
+    # matched; learn.py and the tests keep numbers of their own, outside these three files.
+    pinned = re.findall(r'max_wall_s\s*=\s*\d+', source)
+    check(f'{file_name} no longer pins a number for max_wall_s (found: {pinned})', not pinned)
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} test HỎNG: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test tran_wall_clock_nen đã qua.')

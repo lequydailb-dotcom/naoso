@@ -1,42 +1,47 @@
-"""Nhà cung cấp gãy TẠM THỜI thì thử lại, đừng giết cả lượt trả lời.
+"""When a provider fails TEMPORARILY, try again instead of killing the whole reply.
 
-    python tests/run.py thu_lai_tam_thoi      (KHÔNG mạng)
+    python tests/run.py thu_lai_tam_thoi      (NO network)
 
-Lỗi đã gặp ở một con bot chuyên trách đang trực: khách nhắn "Tao đang có mấy khách",
-bot trả lời "Em đang gặp trục trặc kỹ thuật, anh chị nhắn lại giúp em sau ít phút ạ", và người
-trực bị gọi dậy kèm lý do:
+Seen on a dedicated bot while it was on duty: a customer wrote "Tao đang có mấy khách", the bot
+answered "Em đang gặp trục trặc kỹ thuật, anh chị nhắn lại giúp em sau ít phút ạ", and the
+person on call was woken up with this reason:
 
     ⚠ Anthropic 429: {"type":"error","error":{"type":"rate_limit_error","message":"Error"}}
 
-429 là lỗi TẠM THỜI. Việc đúng là chờ một nhịp rồi hỏi lại, không phải bỏ cuộc, xin lỗi khách
-và đánh thức người thật.
+A 429 is TEMPORARY. The right move is to wait a beat and ask again, not to give up, apologise
+to the customer and wake a human.
 
-Chuyện đã sai ở đâu: `engine.py` có sẵn ĐỦ bộ đồ nghề để thử lại từ lâu - `_RETRY_STATUS`,
-`_is_transient_body`, `_parse_retry_after`, `_jittered_backoff` - nhưng chỉ `openrouter_stream`
-dùng chúng. Bảy đường gọi model còn lại và cả bốn vòng tool đều bỏ cuộc ngay ở lần gãy đầu
-tiên. Không ai thấy vì trên máy sạch thì nhà cung cấp không 429 bao giờ.
+Where it went wrong: `engine.py` had the COMPLETE retry kit for a long time (`_RETRY_STATUS`,
+`_is_transient_body`, `_parse_retry_after`, `_jittered_backoff`), but only `openrouter_stream`
+used it. The seven other model paths and all four tool loops gave up at the first failure.
+Nobody noticed because on a clean machine a provider never returns 429.
 
-File này canh ba tầng, vì sửa hụt một tầng là lỗi quay lại nguyên vẹn:
+Three layers are guarded, because missing any one of them brings the bug straight back:
 
-1. **Dấu đặt tại nguồn.** Chỉ chỗ gọi HTTP mới còn status thật, body thật và header
-   `Retry-After`. Lên tới tầng trên thì tất cả đã thành một chuỗi chữ.
-2. **Thử lại có ĐIỀU KIỆN.** Đã nhả chữ ra ngoài thì thôi (câu trả lời sẽ hiện hai lần), đã
-   chạy tool thì càng thôi (lượt đó đã gửi tin, đã ghi file, đã đặt lịch).
-3. **Cả tám bộ não.** Sửa cho Anthropic rồi bỏ bảy đường kia là đúng kiểu hỏng đang sửa.
+1. **The mark is set at the source.** Only the HTTP call still has the real status, the real
+   body and the `Retry-After` header. One level up it has all become a plain string.
+2. **Retrying is CONDITIONAL.** Once text has gone out, stop (the reply would show twice); once
+   a tool has run, all the more so (that turn already sent a message, wrote a file, set a
+   schedule).
+3. **All eight brains.** Fixing Anthropic and leaving the other seven is exactly the kind of
+   break being fixed.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
 import os
 
-# vòng tool mặc định gọi model dạng stream. File này thử logic vòng tool trên đường non-stream
-# (giả lập client.post / máy chủ trả JSON), đường đó vẫn là đường lui. Đường stream: test_api_stream_vong.py.
+# The tool loop calls the model in streaming mode by default. This file exercises the tool loop
+# logic on the non-streaming path (a fake client.post / a server answering JSON), which remains
+# the fallback. The streaming path is covered by test_api_stream_vong.py.
 os.environ['NAOTA_API_STREAM_TOOLS'] = '0'
 import sys
 import tempfile
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 
-_STATE = tempfile.mkdtemp(prefix='naota-thulai-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-thulai-')
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -45,227 +50,243 @@ except Exception:
 
 import httpx  # noqa: E402
 import engine  # noqa: E402
+import limit_learner  # noqa: E402
 
-_fails = []
+EM_DASH = chr(0x2014)
+
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# Thử lại thật thì mỗi lần chờ 1-3 giây. Test không cần chờ, chỉ cần biết nó CÓ chờ.
-_da_cho = []
-engine._jittered_backoff = lambda attempt, **kw: (_da_cho.append((attempt, kw)), 0.001)[1]
+# A real retry waits 1 to 3 seconds each time. The test only needs to know a wait WAS asked for.
+backoff_requests = []
 
 
-def chay(gen):
-    async def _thu():
-        return [ev async for ev in gen()]
-
-    return asyncio.run(_thu())
+def record_backoff(attempt, **kwargs):
+    backoff_requests.append((attempt, kwargs))
+    return 0.001
 
 
-# Đúng body Anthropic đã trả trong ca thật. Giữ nguyên văn: `limit_learner` đọc
-# body để rút hạn mức, và body này KHÔNG có con số nào nên nó phải trả None - nếu nó rút ra
-# được một "fact" thì lượt này bị coi là hết quota thật và không được thử lại.
+engine._jittered_backoff = record_backoff
+
+
+def drain(make_stream):
+    async def collect():
+        return [event async for event in make_stream()]
+
+    return asyncio.run(collect())
+
+
+# The exact body Anthropic returned in the real incident, kept verbatim: `limit_learner` reads
+# the body to extract limits, and this one has NO number in it, so it must return None. If it
+# extracted a "fact", the turn would count as a real quota exhaustion and never be retried.
 BODY_429 = (
     '{"type":"error","error":{"type":"rate_limit_error","message":"Error"},'
     '"request_id":"req_011CdkmsAc4h815zVMMP33vs"}'
 )
 
-
-# ============================================================
-# 1. Dấu "tạm thời" đặt tại nguồn
-# ============================================================
-import limit_learner  # noqa: E402
-
+# ------------------------------------------------------------------
+# 1. The "temporary" mark is set at the source
+# ------------------------------------------------------------------
 check(
-    '429 kiểu Anthropic không rút ra hạn mức nào -> phải coi là tạm thời',
+    'an Anthropic-style 429 yields no limit -> must be treated as temporary',
     limit_learner.parse_limit_error(429, BODY_429) is None,
 )
 
-_ev = engine.ev_loi_http('Anthropic', 429, BODY_429)
-check('429 -> đánh dấu tạm thời', _ev.get('tam_thoi') is True)
+event = engine.ev_loi_http('Anthropic', 429, BODY_429)
+check('429 -> marked temporary', event.get('tam_thoi') is True)
 check(
-    'và vẫn giữ nguyên câu lỗi gốc cho người đọc',
-    'Anthropic 429' in _ev['content'] and 'rate_limit_error' in _ev['content'],
+    'and the original error text is kept for whoever reads it',
+    'Anthropic 429' in event['content'] and 'rate_limit_error' in event['content'],
 )
 
-for _s in (408, 429, 502, 503, 504, 529):
-    check(f'{_s} là lỗi tạm thời', engine.ev_loi_http('X', _s, 'bận').get('tam_thoi') is True)
-# Sai token, sai model, hết tiền: thử lại bao nhiêu lần cũng y hệt, chỉ tốn thêm lượt gọi.
-for _s in (400, 401, 403, 404, 422):
+for status in (408, 429, 502, 503, 504, 529):
     check(
-        f'{_s} KHÔNG phải lỗi tạm thời',
-        engine.ev_loi_http('X', _s, 'sai khoá').get('tam_thoi') is None,
+        f'{status} is a temporary error',
+        engine.ev_loi_http('X', status, 'bận').get('tam_thoi') is True,
+    )
+# Bad token, bad model, out of money: retrying gives the same answer and only burns calls.
+for status in (400, 401, 403, 404, 422):
+    check(
+        f'{status} is NOT a temporary error',
+        engine.ev_loi_http('X', status, 'sai khoá').get('tam_thoi') is None,
     )
 
 check(
-    'status không nằm trong danh sách nhưng body kêu quá tải -> vẫn tạm thời',
+    'a status off the list whose body says overloaded is still temporary',
     engine.ev_loi_http('X', 400, 'server is Overloaded, try again').get('tam_thoi') is True,
 )
 
 
-# Nhà cung cấp vừa nói hạn mức THẬT của tài khoản. Đó không phải sự cố chớp nhoáng, và thử lại
-# y nguyên chỉ để nhận lại đúng lỗi đó. Phải co payload lại hoặc chờ cửa sổ trượt qua trước.
-class _Fact:
-    kind, limit, requested, remedy, raw = 'context', 200000, 300000, 'shrink', ''
+# The provider has just stated the account's REAL limit. That is no passing glitch, and an
+# identical retry only earns the same error; the payload has to shrink or the window has to pass.
+class LearnedLimit:
+    kind = 'context'
+    limit = 200000
+    requested = 300000
+    remedy = 'shrink'
+    raw = ''
 
 
 check(
-    'đã đọc ra hạn mức thật -> KHÔNG thử lại',
-    engine.ev_loi_http('X', 429, 'quá dài', fact=_Fact()).get('tam_thoi') is None,
+    'a real limit was read -> NO retry',
+    engine.ev_loi_http('X', 429, 'quá dài', fact=LearnedLimit()).get('tam_thoi') is None,
 )
-
-_ev = engine.ev_loi_http('X', 429, 'bận', headers={'retry-after': '7'})
-check('có header Retry-After thì nghe theo nhà cung cấp', _ev.get('cho') == 7.0)
-
 check(
-    'lỗi mạng -> tạm thời',
+    "a Retry-After header means following the provider's word",
+    engine.ev_loi_http('X', 429, 'bận', headers={'retry-after': '7'}).get('cho') == 7.0,
+)
+check(
+    'a network error -> temporary',
     engine.ev_loi_exc('X lỗi', httpx.ReadTimeout('quá lâu')).get('tam_thoi') is True,
 )
 check(
-    'lỗi lập trình -> KHÔNG tạm thời',
+    'a programming error -> NOT temporary',
     engine.ev_loi_exc('X lỗi', ValueError('thiếu khoá')).get('tam_thoi') is None,
 )
 
 
-# ============================================================
-# 2. Vòng thử lại: khi nào chạy lại, khi nào chịu
-# ============================================================
-def lam_stream(kich_ban, dem):
-    """kich_ban = danh sách các lượt, mỗi lượt là danh sách sự kiện sẽ phát ra."""
+# ------------------------------------------------------------------
+# 2. The retry loop: when it runs again and when it gives in
+# ------------------------------------------------------------------
+def scripted_stream(attempts, call_log):
+    """Each attempt is the list of events that call will yield; the last one repeats."""
 
-    def _tao():
-        i = min(len(dem), len(kich_ban) - 1)
-        dem.append(1)
+    def start():
+        index = min(len(call_log), len(attempts) - 1)
+        call_log.append(1)
 
-        async def _gen():
-            for ev in kich_ban[i]:
-                yield ev
+        async def events():
+            for item in attempts[index]:
+                yield item
 
-        return _gen()
+        return events()
 
-    return _tao
+    return start
 
 
-LOI_429 = engine.ev_loi_http('Anthropic', 429, BODY_429)
-TRA_LOI = [
+def with_retry(attempts, call_log, label='t'):
+    return drain(
+        lambda: engine.thu_lai_khi_tam_thoi(scripted_stream(attempts, call_log), nhan=label)
+    )
+
+
+def errors_in(events):
+    return [e for e in events if e['type'] == 'error']
+
+
+RATE_LIMITED = engine.ev_loi_http('Anthropic', 429, BODY_429)
+GOOD_REPLY = [
     {'type': 'text', 'content': 'Dạ bên em còn hàng ạ.'},
     {'type': 'usage', 'input': 9, 'output': 4},
 ]
 
-_dem = []
-_evs = chay(
-    lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[LOI_429], [LOI_429], TRA_LOI], _dem), nhan='t')
+call_log = []
+events = with_retry([[RATE_LIMITED], [RATE_LIMITED], GOOD_REPLY], call_log)
+check(
+    'two temporary failures, then success -> still answers',
+    any(e['type'] == 'text' for e in events),
 )
-check('gãy tạm thời hai lần rồi được -> vẫn trả lời', any(e['type'] == 'text' for e in _evs))
-check('và không để lại lỗi nào cho tầng trên', not any(e['type'] == 'error' for e in _evs))
-check('đã gọi đủ ba lượt', len(_dem) == 3)
+check('and leaves no error for the layer above', not errors_in(events))
+check('three calls were made', len(call_log) == 3)
 
-_dem = []
-_evs = chay(lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[LOI_429]], _dem), nhan='t'))
-_loi = [e for e in _evs if e['type'] == 'error']
-check('hỏng cả ba lượt -> báo lỗi ĐÚNG MỘT lần', len(_loi) == 1 and len(_dem) == 3)
-check('lỗi cuối giữ nguyên câu gốc', 'Anthropic 429' in _loi[0]['content'])
-check('và nói rõ đã thử lại mấy lần', 'đã thử lại 3 lần' in _loi[0]['content'])
-# Gỡ dấu ở lượt cuối là thứ giữ cho bọc chồng hai lớp không nở thành chín lần gọi model, và
-# cũng là thứ giữ `openrouter_stream` (vốn tự thử lại bên trong) khỏi bị thử thêm một tầng.
-check('CANARY: lỗi cuối KHÔNG còn mời chạy lại', _loi[0].get('tam_thoi') is None)
+call_log = []
+final_errors = errors_in(with_retry([[RATE_LIMITED]], call_log))
+check(
+    'all three attempts fail -> the error is reported EXACTLY once',
+    len(final_errors) == 1 and len(call_log) == 3,
+)
+check('the final error keeps the original text', 'Anthropic 429' in final_errors[0]['content'])
+check('and states how many retries were made', 'đã thử lại 3 lần' in final_errors[0]['content'])
+# Clearing the mark on the last attempt is what stops two nested wrappers from growing into nine
+# model calls, and what keeps `openrouter_stream` (which retries internally) from another layer.
+check('CANARY: the final error NO longer invites a rerun', final_errors[0].get('tam_thoi') is None)
 
-_dem = []
-_evs = chay(
+call_log = []
+events = drain(
     lambda: engine.thu_lai_khi_tam_thoi(
-        lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[LOI_429]], _dem), nhan='trong'),
+        lambda: engine.thu_lai_khi_tam_thoi(
+            scripted_stream([[RATE_LIMITED]], call_log), nhan='trong'
+        ),
         nhan='ngoài',
     )
 )
-check('bọc chồng hai lớp KHÔNG nở thành chín lượt gọi model', len(_dem) == 3)
-check('và vẫn chỉ một câu lỗi đi ra', len([e for e in _evs if e['type'] == 'error']) == 1)
+check('two nested wrappers do NOT grow into nine model calls', len(call_log) == 3)
+check('and still only one error comes out', len(errors_in(events)) == 1)
 
-# Điều kiện 1: đã nhả chữ ra ngoài rồi thì thôi. Chạy lại là người ta đọc câu trả lời hai lần.
-_dem = []
-_evs = chay(
-    lambda: engine.thu_lai_khi_tam_thoi(
-        lam_stream([[{'type': 'text', 'content': 'Dạ bên em'}, LOI_429], TRA_LOI], _dem), nhan='t'
-    )
+# Condition 1: once text went out, stop. A rerun would make people read the answer twice.
+call_log = []
+events = with_retry(
+    [[{'type': 'text', 'content': 'Dạ bên em'}, RATE_LIMITED], GOOD_REPLY], call_log
 )
-check('đã nhả chữ rồi thì KHÔNG chạy lại', len(_dem) == 1)
-check('và lỗi vẫn tới được tầng trên', any(e['type'] == 'error' for e in _evs))
+check('text already went out -> NO rerun', len(call_log) == 1)
+check('and the error still reaches the layer above', any(e['type'] == 'error' for e in events))
 
-# Điều kiện 2, quan trọng hơn hẳn: vòng tool có thể đã gửi tin, đã ghi file, đã đặt lịch. Chạy
-# lại cả vòng là làm lại từ đầu những việc đó.
-_dem = []
-_evs = chay(
-    lambda: engine.thu_lai_khi_tam_thoi(
-        lam_stream([[{'type': 'tool_call', 'name': 'zalo_send_message'}, LOI_429], TRA_LOI], _dem),
-        nhan='t',
-    )
+# Condition 2, far more important: a tool loop may have sent a message, written a file or set a
+# schedule. Rerunning the loop would do all of that again.
+call_log = []
+with_retry(
+    [[{'type': 'tool_call', 'name': 'zalo_send_message'}, RATE_LIMITED], GOOD_REPLY], call_log
 )
-check('CANARY: đã chạy tool rồi thì TUYỆT ĐỐI không chạy lại', len(_dem) == 1)
+check('CANARY: once a tool has run there is ABSOLUTELY no rerun', len(call_log) == 1)
 
-# Nhà cung cấp bảo chờ lâu hơn ngưỡng người ta chịu ngồi im thì báo ngay, đừng để màn hình
-# đứng yên nửa phút rồi mới nói.
-_dem = []
-_lau = engine.ev_loi_http(
+# When the provider asks for a longer wait than anyone will sit through, report at once rather
+# than freezing the screen for half a minute first.
+call_log = []
+too_long = engine.ev_loi_http(
     'X', 429, 'bận', headers={'retry-after': str(engine._WINDOW_WAIT_MAX + 30)}
 )
-chay(lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[_lau]], _dem), nhan='t'))
-check('Retry-After dài quá ngưỡng -> báo ngay chứ không ngồi chờ', len(_dem) == 1)
+with_retry([[too_long]], call_log)
+check('Retry-After beyond the limit -> report now instead of waiting', len(call_log) == 1)
 
-_dem = []
-_evs = chay(
-    lambda: engine.thu_lai_khi_tam_thoi(
-        lam_stream(
-            [
-                [{'type': 'meta', 'model': 'opus'}, LOI_429],
-                [{'type': 'meta', 'model': 'opus'}] + TRA_LOI,
-            ],
-            _dem,
-        ),
-        nhan='t',
-    )
+call_log = []
+events = with_retry(
+    [
+        [{'type': 'meta', 'model': 'opus'}, RATE_LIMITED],
+        [{'type': 'meta', 'model': 'opus'}] + GOOD_REPLY,
+    ],
+    call_log,
 )
-check('meta chỉ phát MỘT lần dù chạy lại', len([e for e in _evs if e['type'] == 'meta']) == 1)
-
-# Lỗi KHÔNG mang dấu thì đi thẳng, không ai được tự đoán lại bằng cách dò chữ trong câu lỗi.
-_dem = []
-chay(
-    lambda: engine.thu_lai_khi_tam_thoi(
-        lam_stream([[{'type': 'error', 'content': 'Anthropic 429: bận'}]], _dem), nhan='t'
-    )
+check(
+    'meta is emitted only ONCE across reruns', len([e for e in events if e['type'] == 'meta']) == 1
 )
-check('lỗi không mang dấu -> không chạy lại', len(_dem) == 1)
 
+# An error WITHOUT the mark goes straight through; nobody may guess again by scanning its text.
+call_log = []
+with_retry([[{'type': 'error', 'content': 'Anthropic 429: bận'}]], call_log)
+check('an unmarked error -> no rerun', len(call_log) == 1)
 
-# ============================================================
-# 3. Cả tám bộ não đều được thử lại, không con nào bị bỏ lại
-# ============================================================
+# ------------------------------------------------------------------
+# 3. All eight brains retry; none is left behind
+# ------------------------------------------------------------------
 import main  # noqa: E402
 
 main.openai_oauth.valid_creds = lambda: {'access_token': 'tok', 'account_id': 'acc'}
 
-_lan = {}
+calls_per_engine = {}
 
 
-def _lam_engine(ten):
-    def _fn(*a, **kw):
-        _lan[ten] = _lan.get(ten, 0) + 1
+def fails_once_then_answers(name):
+    def stream(*args, **kwargs):
+        calls_per_engine[name] = calls_per_engine.get(name, 0) + 1
 
-        async def _gen():
-            if _lan[ten] == 1:
+        async def events():
+            if calls_per_engine[name] == 1:
                 yield engine.ev_loi_http('X', 429, BODY_429)
                 return
             yield {'type': 'text', 'content': 'xong'}
 
-        return _gen()
+        return events()
 
-    return _fn
+    return stream
 
 
-for _ten in (
+ENGINE_STREAMS = (
     'openrouter_stream',
     'openai_stream',
     'gemini_stream',
@@ -278,37 +299,42 @@ for _ten in (
     'anthropic_stream',
     'anthropic_compat_stream',
     'muse_stream',
-):
-    setattr(main.engine, _ten, _lam_engine(_ten))
-# Gói Claude Code KHÔNG đi qua engine.* nữa: Nó chạy binary `claude` (đường mượn
-# token OAuth đã gỡ, xem claude_auth.py). Nó vẫn phải nằm TRONG vòng thử lại - đó chính là
-# điều canary này canh - nên chỉ đổi chỗ cắm giả, không nới điều kiện.
-main._claude_sub_stream = _lam_engine('_claude_sub_stream')
-# Gemini CLI (bộ não thứ 9) cùng cảnh: chạy binary `gemini` chứ không qua engine.*, nhưng vẫn
-# phải nằm trong vòng thử lại như mọi bộ não khác.
-main._gemini_sub_stream = _lam_engine('_gemini_sub_stream')
-# Antigravity CLI (bộ não thứ 10) cùng cảnh: chạy binary `agy`, không qua engine.*.
-main._antigravity_sub_stream = _lam_engine('_antigravity_sub_stream')
-# Grok Build CLI (bộ não thứ 11) cùng cảnh: chạy binary `grok`, không qua engine.*.
-main._grok_sub_stream = _lam_engine('_grok_sub_stream')
+)
+for stream_name in ENGINE_STREAMS:
+    setattr(main.engine, stream_name, fails_once_then_answers(stream_name))
+# The Claude Code subscription no longer goes through engine.*: it runs the `claude` binary (the
+# borrowed OAuth token path is gone, see claude_auth.py). It still has to sit INSIDE the retry
+# loop, which is what this canary watches, so only the fake's plug point moves.
+main._claude_sub_stream = fails_once_then_answers('_claude_sub_stream')
+# Gemini CLI (the 9th brain) likewise runs the `gemini` binary instead of engine.*, and still
+# belongs inside the retry loop like every other brain.
+main._gemini_sub_stream = fails_once_then_answers('_gemini_sub_stream')
+# Antigravity CLI (the 10th brain) likewise runs the `agy` binary, outside engine.*.
+main._antigravity_sub_stream = fails_once_then_answers('_antigravity_sub_stream')
+# Grok Build CLI (the 11th brain) likewise runs the `grok` binary, outside engine.*.
+main._grok_sub_stream = fails_once_then_answers('_grok_sub_stream')
 
-_bo_sot = []
-for _p in [d['id'] for d in main.PROVIDER_DEFS]:
-    _lan.clear()
-    _evs = chay(lambda p=_p: main._api_stream(p, 'k', 'm', [{'role': 'user', 'content': 'hi'}]))
-    if not any(e['type'] == 'text' for e in _evs) or sum(_lan.values()) < 2:
-        _bo_sot.append(_p)
-check(f'CANARY: cả {len(main.PROVIDER_DEFS)} bộ não đều tự thử lại sau 429', _bo_sot == [])
-if _bo_sot:
-    print('     bị bỏ lại: ' + ', '.join(_bo_sot))
+left_behind = []
+for provider in [d['id'] for d in main.PROVIDER_DEFS]:
+    calls_per_engine.clear()
+    events = drain(
+        lambda p=provider: main._api_stream(p, 'k', 'm', [{'role': 'user', 'content': 'hi'}])
+    )
+    if not any(e['type'] == 'text' for e in events) or sum(calls_per_engine.values()) < 2:
+        left_behind.append(provider)
+check(
+    f'CANARY: all {len(main.PROVIDER_DEFS)} brains retry on their own after a 429',
+    left_behind == [],
+)
+if left_behind:
+    print('     left behind: ' + ', '.join(left_behind))
 
-
-# ============================================================
-# 4. Ca thật: bot chuyên trách gặp 429 giữa ca trực
-# ============================================================
-# Đây là mục đo THẲNG ca đó: một cú 429 chớp nhoáng không được phép biến thành lời xin
-# lỗi kỹ thuật gửi cho người đang nhắn, và càng không được đánh thức người trực.
-BOT = {
+# ------------------------------------------------------------------
+# 4. The real incident: a dedicated bot hits a 429 while on duty
+# ------------------------------------------------------------------
+# This measures that very case: a passing 429 must not become a technical apology to the person
+# writing in, and certainly must not wake the person on call.
+DUTY_BOT = {
     'id': 'bot_x',
     'name': 'CRM - Coaching',
     'brain': 'brain-bot',
@@ -316,192 +342,198 @@ BOT = {
     'agent': {'brain': 'brain-bot', 'slug': 'coach'},
     '_tai_lieu': {'co': True, 'khoi': '### Lịch\n\nHọc phí 5 triệu', 'nguon': ['gia.md']},
 }
+bot_calls = []
 
-_dem_bot = []
 
+def anthropic_limited_once(*args, **kwargs):
+    bot_calls.append(1)
 
-def _anthropic_429_roi_on(*a, **kw):
-    _dem_bot.append(1)
-
-    async def _gen():
-        if len(_dem_bot) == 1:
+    async def events():
+        if len(bot_calls) == 1:
             yield engine.ev_loi_http('Anthropic', 429, BODY_429)
             return
         yield {'type': 'text', 'content': 'Dạ lớp còn chỗ ạ.'}
         yield {'type': 'usage', 'input': 30, 'output': 9}
 
-    return _gen()
+    return events()
 
 
-main.engine.anthropic_stream = _anthropic_429_roi_on
+def anthropic_always_limited(*args, **kwargs):
+    bot_calls.append(1)
 
-_r = asyncio.run(
-    main._tg_answer_engine(
-        'còn chỗ không em',
-        {'chat_id': '1', 'chat_type': 'private'},
-        None,
-        chat_id='1',
-        sess={'last': None, 'sent': set()},
-        brain='brain-bot',
-        mcfg={},
-        prov='anthropic-api',
-        kind='api',
-        api_key='k',
-        api_model='opus',
-        bot=BOT,
-    )
-)
-check(
-    'CANARY: bot gặp 429 một nhịp -> vẫn trả lời khách bình thường',
-    isinstance(_r, dict) and 'còn chỗ' in (_r.get('text') or ''),
-)
-check('và không trả về chuỗi lỗi (chuỗi lỗi là thứ gọi người trực dậy)', not isinstance(_r, str))
-check('đã thật sự gọi lại lần hai', len(_dem_bot) == 2)
-
-# Hỏng thật thì vẫn phải báo hỏng - đây không phải cái cớ để nuốt lỗi.
-_dem_bot.clear()
-
-
-def _anthropic_429_mai(*a, **kw):
-    _dem_bot.append(1)
-
-    async def _gen():
+    async def events():
         yield engine.ev_loi_http('Anthropic', 429, BODY_429)
 
-    return _gen()
+    return events()
 
 
-main.engine.anthropic_stream = _anthropic_429_mai
-_r = asyncio.run(
-    main._tg_answer_engine(
-        'còn chỗ không em',
-        {'chat_id': '1', 'chat_type': 'private'},
-        None,
-        chat_id='1',
-        sess={'last': None, 'sent': set()},
-        brain='brain-bot',
-        mcfg={},
-        prov='anthropic-api',
-        kind='api',
-        api_key='k',
-        api_model='opus',
-        bot=BOT,
-    )
-)
-check('hết đường thì vẫn báo lỗi cho người trực', isinstance(_r, str) and '429' in _r)
-check('và nói luôn là đã thử lại rồi', isinstance(_r, str) and 'đã thử lại' in _r)
-
-check('KHÔNG có em dash trong câu lỗi trả ra', '—' not in (_r if isinstance(_r, str) else ''))
-
-
-# ============================================================
-# 5. Chờ ĐÚNG NHỊP: 429 không phải một cú vấp mạng
-# ============================================================
-# Cùng thẻ bot đó gặp lại, lần này kèm dòng "(đã thử lại 3 lần)".
-# Nghĩa là máy thử lại đủ ba lần rồi vẫn ăn 429. Nhìn con số thì thấy ngay vì sao: nhịp chờ
-# mặc định là 1s, 2s, 4s, nên cả ba lần hỏi lại gói gọn trong bảy giây, trong khi cửa sổ hạn
-# mức của Anthropic tính bằng phút. Ba lần hỏi trong bảy giây chỉ là ăn đúng cú 429 đó ba lần.
-from datetime import datetime, timedelta, timezone  # noqa: E402
-
-
-def _moc(sau_bao_giay):
-    return (datetime.now(timezone.utc) + timedelta(seconds=sau_bao_giay)).strftime(
-        '%Y-%m-%dT%H:%M:%SZ'
+def customer_asks():
+    return asyncio.run(
+        main._tg_answer_engine(
+            'còn chỗ không em',
+            {'chat_id': '1', 'chat_type': 'private'},
+            None,
+            chat_id='1',
+            sess={'last': None, 'sent': set()},
+            brain='brain-bot',
+            mcfg={},
+            prov='anthropic-api',
+            kind='api',
+            api_key='k',
+            api_model='opus',
+            bot=DUTY_BOT,
+        )
     )
 
 
-# 5a. Anthropic không phải lúc nào cũng gửi Retry-After, nhưng LUÔN gửi mốc cửa sổ mở lại.
-# Bỏ qua mấy header đó là tự bịt mắt rồi đoán, mà đoán 1 giây cho cửa sổ tính bằng phút.
-_h = {'anthropic-ratelimit-requests-reset': _moc(40), 'anthropic-ratelimit-tokens-reset': _moc(90)}
-_cho = engine._parse_retry_after(_h)
-check('thiếu Retry-After thì đọc mốc reset của Anthropic', _cho is not None)
+main.engine.anthropic_stream = anthropic_limited_once
+outcome = customer_asks()
 check(
-    'và lấy cửa sổ mở SỚM NHẤT (chờ hụt còn lượt sau, chờ dư là ngồi im vô ích)',
-    _cho is not None and 30 < _cho <= 45,
+    'CANARY: the bot hits a single 429 -> still answers the customer normally',
+    isinstance(outcome, dict) and 'còn chỗ' in (outcome.get('text') or ''),
+)
+check(
+    'and returns no error string (that string is what wakes the person on call)',
+    not isinstance(outcome, str),
+)
+check('a second call really happened', len(bot_calls) == 2)
+
+# A real outage must still be reported: this is no excuse to swallow errors.
+bot_calls.clear()
+main.engine.anthropic_stream = anthropic_always_limited
+outcome = customer_asks()
+check(
+    'out of options -> the person on call still gets the error',
+    isinstance(outcome, str) and '429' in outcome,
+)
+check(
+    'and it says the retries were already made',
+    isinstance(outcome, str) and 'đã thử lại' in outcome,
+)
+check(
+    'NO em dash in the returned error', EM_DASH not in (outcome if isinstance(outcome, str) else '')
 )
 
+
+# ------------------------------------------------------------------
+# 5. Waiting at the RIGHT pace: a 429 is not a network hiccup
+# ------------------------------------------------------------------
+# The same bot card came back, this time with "(đã thử lại 3 lần)". So the machine retried three
+# times and still got 429. The numbers show why: the default pace is 1 s, 2 s, 4 s, so all three
+# retries fit in seven seconds while Anthropic's limit window is counted in minutes. Three asks
+# in seven seconds just collect the same 429 three times.
+def utc_stamp(seconds_from_now):
+    moment = datetime.now(timezone.utc) + timedelta(seconds=seconds_from_now)
+    return moment.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+# 5a. Anthropic does not always send Retry-After, but ALWAYS sends when the window reopens.
+# Ignoring those headers means guessing blind, and guessing 1 second for a window of minutes.
+reset_headers = {
+    'anthropic-ratelimit-requests-reset': utc_stamp(40),
+    'anthropic-ratelimit-tokens-reset': utc_stamp(90),
+}
+wait = engine._parse_retry_after(reset_headers)
+check("without Retry-After, Anthropic's reset stamps are read", wait is not None)
 check(
-    'Retry-After vẫn thắng khi có cả hai',
-    engine._parse_retry_after(dict(_h, **{'retry-after': '3'})) == 3.0,
+    'and the EARLIEST window is used (too short leaves a retry, too long just idles)',
+    wait is not None and 30 < wait <= 45,
 )
 check(
-    'mốc đã trôi qua thì bỏ (đồng hồ hai máy lệch nhau là thường)',
-    engine._parse_retry_after({'anthropic-ratelimit-tokens-reset': _moc(-30)}) is None,
+    'Retry-After still wins when both are present',
+    engine._parse_retry_after(dict(reset_headers, **{'retry-after': '3'})) == 3.0,
 )
 check(
-    'mốc không đọc được thì bỏ, không nổ',
+    'a stamp already in the past is dropped (clocks on two machines often differ)',
+    engine._parse_retry_after({'anthropic-ratelimit-tokens-reset': utc_stamp(-30)}) is None,
+)
+check(
+    'an unreadable stamp is dropped without raising',
     engine._parse_retry_after({'anthropic-ratelimit-tokens-reset': 'hôm qua'}) is None,
 )
-check('không có header nào thì vẫn None như cũ', engine._parse_retry_after({}) is None)
+check('no headers at all still gives None as before', engine._parse_retry_after({}) is None)
 
-# 5b. Không nhà cung cấp nào nói gì thì tự đoán, nhưng đoán theo LOẠI lỗi.
+# 5b. When no provider says anything, guess, but guess by the KIND of error.
 check(
-    '429 mang theo status thật để tầng trên chọn nhịp',
+    'a 429 carries its real status so the layer above can pick a pace',
     engine.ev_loi_http('X', 429, 'bận').get('ma') == 429,
 )
 
-_da_cho.clear()
-chay(lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[LOI_429]], []), nhan='t'))
-_base_429 = [kw.get('base') for _, kw in _da_cho]
+backoff_requests.clear()
+with_retry([[RATE_LIMITED]], [])
+bases_for_429 = [kwargs.get('base') for _, kwargs in backoff_requests]
 check(
-    '429 chờ theo nhịp hạn mức, không phải nhịp vấp mạng',
-    _base_429 and all(b and b >= 5.0 for b in _base_429),
+    'a 429 waits at the quota pace, not the network-hiccup pace',
+    bases_for_429 and all(base and base >= 5.0 for base in bases_for_429),
 )
 
-_da_cho.clear()
-_loi502 = engine.ev_loi_http('X', 502, 'bận')
-chay(lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[_loi502]], []), nhan='t'))
+backoff_requests.clear()
+with_retry([[engine.ev_loi_http('X', 502, 'bận')]], [])
 check(
-    '5xx giữ nhịp nhanh như cũ (một giây sau thường đã ngon)',
-    _da_cho and all(not kw.get('base') for _, kw in _da_cho),
+    'a 5xx keeps the old fast pace (a second later it usually works)',
+    backoff_requests and all(not kwargs.get('base') for _, kwargs in backoff_requests),
 )
 
-# 5c. Câu cuối đi thẳng lên thẻ bot của CHỦ. Một cục JSON không nói được phải làm gì tiếp.
-_cuoi = chay(lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[LOI_429]], []), nhan='t'))[-1]
-check('hết đường thì nói rõ đây là hạn mức, không chỉ dán JSON', 'hạn mức' in _cuoi['content'])
-check('và chỉ luôn đường đi tiếp', 'Models' in _cuoi['content'])
+# 5c. The last sentence goes straight to the OWNER's bot card. A JSON blob says nothing about
+# what to do next.
+last_event = with_retry([[RATE_LIMITED]], [])[-1]
 check(
-    'vẫn giữ nguyên lỗi gốc để còn tra được',
-    'Anthropic 429' in _cuoi['content'] and 'rate_limit_error' in _cuoi['content'],
+    'out of options it says this is a quota limit, not just raw JSON',
+    'hạn mức' in last_event['content'],
 )
-check('không em dash', '—' not in _cuoi['content'])
+check('and points to the way forward', 'Models' in last_event['content'])
+check(
+    'the original error is still there for lookup',
+    'Anthropic 429' in last_event['content'] and 'rate_limit_error' in last_event['content'],
+)
+check('no em dash', EM_DASH not in last_event['content'])
 
-# Nhà cung cấp bảo chờ lâu hơn ngưỡng ngồi im được thì nói luôn còn bao lâu, thay vì bỏ lửng.
-_lau429 = engine.ev_loi_http(
+# When the provider asks for a longer wait than anyone can sit through, say how long is left.
+long_wait = engine.ev_loi_http(
     'X', 429, 'bận', headers={'retry-after': str(engine._WINDOW_WAIT_MAX + 40)}
 )
-_c2 = chay(lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[_lau429]], []), nhan='t'))[-1]
-check('chờ quá lâu thì báo ngay VÀ nói còn bao lâu', 'cửa sổ mở lại sau' in _c2['content'])
+last_event = with_retry([[long_wait]], [])[-1]
+check(
+    'a wait that is too long is reported at once WITH how long is left',
+    'cửa sổ mở lại sau' in last_event['content'],
+)
 
-# ============================================================
-# 6. Kết nối bị cắt giữa chừng
-# ============================================================
-# Ca thật trên máy Windows, bộ não OpenAI Compatible:
+# ------------------------------------------------------------------
+# 6. A connection cut halfway
+# ------------------------------------------------------------------
+# A real case on a Windows machine with the OpenAI Compatible brain:
 #   ⚠ OpenAI Compatible lỗi: ReadError <- ReadError <- BrokenResourceError <- ConnectionAbortedError(
 #     [WinError 1236] The network connection was aborted by the local system)
-# Kết nối mở được rồi bị cắt. Trước bản này `_RETRY_EXC` chỉ có ConnectError nên ReadError không
-# được thử lại lần nào, cả lượt chết ngay cú đầu.
-_rd = httpx.ReadError('[WinError 1236] The network connection was aborted by the local system')
-_ev = engine.ev_loi_exc('OpenAI Compatible lỗi', _rd)
-check('ReadError (kết nối bị cắt) là lỗi tạm thời', _ev.get('tam_thoi') is True)
-check('WriteError cũng vậy', engine.ev_loi_exc('X', httpx.WriteError('x')).get('tam_thoi') is True)
+# The connection opened and was then cut. Before this change `_RETRY_EXC` only held ConnectError,
+# so a ReadError was never retried and the turn died on the first hit.
+cut = httpx.ReadError('[WinError 1236] The network connection was aborted by the local system')
+cut_event = engine.ev_loi_exc('OpenAI Compatible lỗi', cut)
+check('ReadError (connection cut) is a temporary error', cut_event.get('tam_thoi') is True)
+check('so is WriteError', engine.ev_loi_exc('X', httpx.WriteError('x')).get('tam_thoi') is True)
 check(
-    'lỗi lập trình vẫn KHÔNG thử lại', engine.ev_loi_exc('X', KeyError('k')).get('tam_thoi') is None
+    'a programming error is still NOT retried',
+    engine.ev_loi_exc('X', KeyError('k')).get('tam_thoi') is None,
 )
 
-_cuoi = chay(lambda: engine.thu_lai_khi_tam_thoi(lam_stream([[_ev]] * 3, []), nhan='t'))[-1]
+last_event = with_retry([[cut_event]] * 3, [])[-1]
 check(
-    'rớt mạng mãi thì câu cuối nói phải làm gì, không chỉ dán chuỗi lỗi',
-    'Gửi lại tin' in _cuoi['content'] and 'WinError 1236' in _cuoi['content'],
+    'a network that keeps dropping ends with what to do, not just the error string',
+    'Gửi lại tin' in last_event['content'] and 'WinError 1236' in last_event['content'],
 )
-check('câu cuối không còn dấu nội bộ', 'mang' not in _cuoi and 'tam_thoi' not in _cuoi)
+check(
+    'the last event carries no internal marks',
+    'mang' not in last_event and 'tam_thoi' not in last_event,
+)
 
 
-# Vòng tool gọi model nhiều lần mỗi lượt. Rớt mạng ở một vòng thì gửi lại ĐÚNG vòng đó, kể cả
-# khi tool đã chạy ở vòng trước (tầng trên không chạy lại cả lượt được nữa).
-class _ClientGia:
-    kich_ban = []
-    goi = 0
+# The tool loop calls the model several times per turn. A network drop in one round resends
+# THAT round only, even if a tool ran in an earlier round (the layer above can no longer rerun
+# the whole turn).
+class ScriptedHttpClient:
+    """Each post() takes the next step: an exception is raised, a string becomes the reply."""
+
+    steps = []
+    posts = 0
 
     def __init__(self, *a, **kw):
         pass
@@ -513,27 +545,24 @@ class _ClientGia:
         return False
 
     async def post(self, *a, **kw):
-        _ClientGia.goi += 1
-        buoc = _ClientGia.kich_ban.pop(0)
-        if isinstance(buoc, BaseException):
-            raise buoc
-        return httpx.Response(
-            200,
-            json={
-                'choices': [{'message': {'content': buoc}}],
-                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
-            },
-            request=httpx.Request('POST', 'https://x'),
-        )
+        ScriptedHttpClient.posts += 1
+        step = ScriptedHttpClient.steps.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        body = {
+            'choices': [{'message': {'content': step}}],
+            'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+        }
+        return httpx.Response(200, json=body, request=httpx.Request('POST', 'https://x'))
 
 
-def _vong_tool(kich_ban):
-    _ClientGia.kich_ban = list(kich_ban)
-    _ClientGia.goi = 0
-    goc = engine.httpx.AsyncClient
-    engine.httpx.AsyncClient = _ClientGia
+def run_tool_loop(steps):
+    ScriptedHttpClient.steps = list(steps)
+    ScriptedHttpClient.posts = 0
+    real_client = engine.httpx.AsyncClient
+    engine.httpx.AsyncClient = ScriptedHttpClient
     try:
-        return chay(
+        return drain(
             lambda: engine._cc_tool_loop(
                 'https://x',
                 {},
@@ -546,37 +575,39 @@ def _vong_tool(kich_ban):
             )
         )
     finally:
-        engine.httpx.AsyncClient = goc
+        engine.httpx.AsyncClient = real_client
 
 
-_evs = _vong_tool([httpx.ReadError('cắt'), 'Dạ em đây'])
+events = run_tool_loop([httpx.ReadError('cắt'), 'Dạ em đây'])
 check(
-    'vòng tool: rớt mạng một lần thì gửi lại và trả lời được',
-    any(e.get('type') == 'text' and 'Dạ em đây' in e.get('content', '') for e in _evs)
-    and not any(e.get('type') == 'error' for e in _evs),
+    'tool loop: one network drop is resent and answered',
+    any(e.get('type') == 'text' and 'Dạ em đây' in e.get('content', '') for e in events)
+    and not any(e.get('type') == 'error' for e in events),
 )
-check('vòng tool: gửi đúng hai lần', _ClientGia.goi == 2)
+check('tool loop: exactly two sends', ScriptedHttpClient.posts == 2)
 
-_evs = _vong_tool([httpx.ReadError('cắt')] * engine._LAN_GUI_VONG)
-_loi = [e for e in _evs if e.get('type') == 'error']
+events = run_tool_loop([httpx.ReadError('cắt')] * engine._LAN_GUI_VONG)
+loop_errors = [e for e in events if e.get('type') == 'error']
 check(
-    'vòng tool: rớt mãi thì dừng đúng số lần, không gửi vô tận',
-    _ClientGia.goi == engine._LAN_GUI_VONG,
+    'tool loop: endless drops stop at the right count, no infinite resend',
+    ScriptedHttpClient.posts == engine._LAN_GUI_VONG,
 )
 check(
-    'vòng tool: hết lượt thì báo lỗi kèm số lần đã thử và lời dặn',
-    _loi and 'đã thử lại' in _loi[-1]['content'] and 'Gửi lại tin' in _loi[-1]['content'],
+    'tool loop: when out of tries the error has the retry count and the advice',
+    loop_errors
+    and 'đã thử lại' in loop_errors[-1]['content']
+    and 'Gửi lại tin' in loop_errors[-1]['content'],
 )
 check(
-    'vòng tool: lỗi cuối KHÔNG mời tầng trên chạy lại cả lượt (khỏi nở cấp số nhân)',
-    _loi and not _loi[-1].get('tam_thoi'),
-)
-
-_evs = _vong_tool([httpx.ReadTimeout('chậm')])
-check(
-    'vòng tool: hết giờ chờ thì KHÔNG gửi lại trong vòng (180 giây x 3 là quá lâu)',
-    _ClientGia.goi == 1,
+    'tool loop: the last error does NOT invite the layer above to rerun the turn (no blow-up)',
+    loop_errors and not loop_errors[-1].get('tam_thoi'),
 )
 
-print(('\nFAILED: ' + ', '.join(_fails)) if _fails else '\nAll passed')
-sys.exit(1 if _fails else 0)
+run_tool_loop([httpx.ReadTimeout('chậm')])
+check(
+    'tool loop: a timeout is NOT resent inside the loop (180 seconds x 3 is too long)',
+    ScriptedHttpClient.posts == 1,
+)
+
+print(('\nFAILED: ' + ', '.join(failures)) if failures else '\nAll passed')
+sys.exit(1 if failures else 0)

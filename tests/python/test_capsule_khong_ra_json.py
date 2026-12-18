@@ -1,27 +1,26 @@
-"""Bật tiết kiệm token KHÔNG được biến câu trả lời thành khối JSON.
+"""Turning on token saving must NOT turn the answer into a JSON block.
 
     python tests/run.py capsule_khong_ra_json
 
-Lỗi đã gặp ở khung chat trên điện thoại, chỗ đáng lẽ là lời chào thì hiện nguyên:
+Seen in the chat on a phone: where a greeting should have been, this showed up
+verbatim:
 
-    {
-    "channel": "dashboard",
-    "language": "match_user",
-    "must_report_missing_evidence": true,
-    "no_false_action_claim": true,
-    "type": "text",
-    "content": "Chào anh Nguyen Van A!"
-    }
+    { "channel": "dashboard", "language": "match_user",
+    "must_report_missing_evidence": true, "no_false_action_claim": true, "type":
+    "text", "content": "Chào anh Nguyen Van A!" }
 
-Nguyên nhân: capsule nhét thẳng object đó vào prompt dưới nhãn `Output contract: {...}`. Đặt
-một object JSON ngay trước chỗ model phải trả lời thì model yếu hiểu là "hãy phát ra object
-này" - và nó phát thật, kèm luôn câu trả lời nhét vào trường "content".
+The cause: the capsule pasted that object straight into the prompt under the
+label `Output contract: {...}`. Put a JSON object right where the model is about
+to answer, and a weaker model reads it as "emit this object", which it then did,
+stuffing its reply into the "content" field.
 
-Đây là lỗi NẶNG nhất trong ba lỗi từ tấm ảnh đó: hai lỗi kia làm giao diện xấu, lỗi này làm
-chính tính năng tiết kiệm token sinh ra rác. Bật lên là hỏng, nên thà đừng bật.
+This was the WORST of the three bugs in that screenshot: the other two only made
+the screen look bad, while this one made the token-saving feature itself produce
+garbage. Turning it on broke answers, so it was better left off.
 
-Object vẫn giữ nguyên trong CompileResult.output_contract cho trace đọc; chỉ phần ĐƯA CHO
-MODEL đổi sang lời. Máy đọc dữ liệu, model đọc chữ.
+The object is still kept in CompileResult.output_contract for traces; only the
+part GIVEN TO THE MODEL is now written as prose. Machines read data, models read
+words.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -33,85 +32,92 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-capsule-
 
 import context_compiler as cc  # noqa: E402
 
-_fails = []
+_failed_names = []
 
 
-def check(name, cond):
+def check(name, cond) -> None:
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
-_SRC = (ROOT / 'server' / 'context_compiler.py').read_text(encoding='utf-8')
+compiler_src = (ROOT / 'server' / 'context_compiler.py').read_text(encoding='utf-8')
+contract_text = cc.ContextCompiler._output_contract_text
 
-# ============================================================
-# 1. Không còn chỗ nào nhét JSON hợp đồng vào prompt
-# ============================================================
-# Ba chỗ dựng system prompt đều từng làm việc này. Sót một chỗ là còn một đường sinh ra rác.
+# Part 1: nowhere is the contract JSON pasted into the prompt. All three places
+# that build a system prompt used to do it; missing one leaves a path that still
+# produces garbage.
 check(
-    "CANARY: không còn nhãn 'Output contract: ' kèm JSON trong prompt",
-    'Output contract: "' not in _SRC,
+    "CANARY: no 'Output contract: ' label with JSON left in the prompt",
+    'Output contract: "' not in compiler_src,
 )
 check(
-    'và không còn json.dumps(output_contract) ở chỗ dựng prompt',
-    'json.dumps(output_contract' not in _SRC,
+    'and no json.dumps(output_contract) where the prompt is built',
+    'json.dumps(output_contract' not in compiler_src,
 )
-check('có hàm viết hợp đồng thành LỜI', '_output_contract_text' in _SRC)
-# Đếm theo tiền tố, không theo cả lời gọi: hàm nay nhận thêm `request.lang` (ngôn ngữ trả
-# lời cho đường tiết kiệm token), và sẽ còn nhận thêm tham số nữa. Khoá cứng cả chuỗi thì mỗi
-# lần thêm tham số là test đỏ vì một lý do chẳng liên quan gì tới thứ nó canh.
+check('a function writes the contract as WORDS', '_output_contract_text' in compiler_src)
+# Count by prefix rather than the full call: the function now also takes
+# `request.lang` (the answer language on the token-saving path) and will gain
+# more parameters. Pinning the whole call would fail on every new parameter for
+# a reason unrelated to what this check guards.
 check(
-    'cả ba chỗ dựng prompt đều dùng hàm đó',
-    _SRC.count('self._output_contract_text(request.channel') >= 3,
+    'all three prompt builders use that function',
+    compiler_src.count('self._output_contract_text(request.channel') >= 3,
 )
 
-# ============================================================
-# 2. Lời dặn phải CẤM ĐÍCH DANH việc bọc JSON
-# ============================================================
-# Không đủ nếu chỉ "hãy trả lời bằng văn xuôi": model vừa nhìn thấy một object thì mặc định
-# của nó là bắt chước. Phải nói thẳng là không được bọc.
-_loi = cc.ContextCompiler._output_contract_text('dashboard')
-check('cấm đích danh việc bọc trong JSON', 'never wrap the answer' in _loi.casefold())
-check('có nhắc JSON để lời cấm không mơ hồ', 'JSON' in _loi)
-check('cấm in lại chính lời dặn này', 'never repeat these rules' in _loi.casefold())
-check('vẫn giữ luật ngôn ngữ theo người dùng', "Reply in the user's language" in _loi)
-check('vẫn giữ luật thiếu dữ liệu phải nói', 'missing' in _loi.casefold())
-check('vẫn giữ luật không nhận bừa là đã làm xong', 'evidence' in _loi.casefold())
-check('nêu đúng kênh', 'Dashboard' in _loi)
+# Part 2: the instructions must forbid wrapping in JSON BY NAME. "Answer in
+# prose" alone is not enough: a model that has just seen an object tends to copy
+# it, so it has to be told plainly not to wrap.
+dashboard_text = contract_text('dashboard')
+lowered = dashboard_text.casefold()
+check('wrapping in JSON is forbidden by name', 'never wrap the answer' in lowered)
+check('JSON is named so the ban is unambiguous', 'JSON' in dashboard_text)
+check('repeating these instructions is forbidden', 'never repeat these rules' in lowered)
 check(
-    'kênh Telegram ra lời riêng', 'Telegram' in cc.ContextCompiler._output_contract_text('telegram')
+    "the reply-in-the-user's-language rule is kept",
+    "Reply in the user's language" in dashboard_text,
 )
-check('kênh lạ không làm nổ', isinstance(cc.ContextCompiler._output_contract_text(''), str))
+check('the say-what-is-missing rule is kept', 'missing' in lowered)
+check('the no-false-claims-of-done rule is kept', 'evidence' in lowered)
+check('the channel is named', 'Dashboard' in dashboard_text)
+check('the Telegram channel gets its own wording', 'Telegram' in contract_text('telegram'))
+check('an unknown channel does not crash', isinstance(contract_text(''), str))
 
-# Và bản thân lời dặn TUYỆT ĐỐI không được trông giống JSON, nếu không lại đúng cái bẫy cũ.
-for _dau in ('{', '}', '":'):
-    check(f'CANARY: lời dặn không chứa ký tự {_dau!r} của JSON', _dau not in _loi)
-check('KHÔNG dùng em dash', '—' not in _loi)
+for json_mark in ('{', '}', '":'):
+    check(
+        f'CANARY: the instructions contain no JSON mark {json_mark!r}',
+        json_mark not in dashboard_text,
+    )
+check('NO em dash', '\u2014' not in dashboard_text)
 
-# ============================================================
-# 3. Object vẫn còn nguyên cho MÁY đọc
-# ============================================================
-# Bỏ luôn object là mất dữ liệu trace và làm hỏng các chỗ kiểm hợp đồng.
-_oc = cc.ContextCompiler._output_contract('dashboard')
-check('object hợp đồng vẫn còn', isinstance(_oc, dict))
-for _k in ('type', 'language', 'channel', 'must_report_missing_evidence', 'no_false_action_claim'):
-    check(f"giữ nguyên trường '{_k}'", _k in _oc)
-check('capsule vẫn mang object ra ngoài', 'output_contract: dict' in _SRC)
+# Part 3: the object itself is still there for MACHINES. Dropping it would lose
+# trace data and break the places that check the contract.
+contract = cc.ContextCompiler._output_contract('dashboard')
+check('the contract object still exists', isinstance(contract, dict))
+CONTRACT_FIELDS = (
+    'type',
+    'language',
+    'channel',
+    'must_report_missing_evidence',
+    'no_false_action_claim',
+)
+for field in CONTRACT_FIELDS:
+    check(f"field '{field}' is kept", field in contract)
+check('the capsule still carries the object out', 'output_contract: dict' in compiler_src)
 
-# ============================================================
-# 4. Core Contract không được trỏ tới một cái tên không còn nữa
-# ============================================================
-# Câu "Trả lời đúng output contract" nay trỏ vào hư không vì không còn khối nào tên vậy -
-# model đi tìm một thứ không có là mở đường cho nó tự bịa ra.
+# Part 4: the Core Contract must not point at a name that no longer exists. A
+# line like "Answer per the output contract" would point at nothing, since no
+# block has that name any more, and a model hunting for something missing is
+# invited to make it up.
 check(
-    "CANARY: Core Contract không còn trỏ tới 'output contract'",
+    "CANARY: the Core Contract no longer points at 'output contract'",
     'output contract' not in cc.CORE_CONTRACT.casefold(),
 )
-check('mà trỏ đúng vào phần Cách trả lời', 'How to answer' in cc.CORE_CONTRACT)
-check('và phần đó có thật trong lời dặn', 'How to answer' in _loi)
+check('it points at the How to answer section instead', 'How to answer' in cc.CORE_CONTRACT)
+check('and that section really is in the instructions', 'How to answer' in dashboard_text)
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if _failed_names:
+    print(f'THẤT BẠI {len(_failed_names)}: {_failed_names}')
     sys.exit(1)
 print('OK - test_capsule_khong_ra_json: tất cả pass')

@@ -1,14 +1,14 @@
-"""Regression: a mode=task reminder whose answer opens or closes with [SILENT] posts nothing.
+"""Regression: a mode=task reminder whose answer starts or ends with [SILENT] posts nothing.
 
-Script jobs already went quiet on [SILENT]; task reminders pushed the empty "[SILENT] ..."
-answer to Telegram / the web chat on every idle run of a 10-minute watcher. The answer must
-still be saved on the reminder record so the run can be reviewed.
+Script jobs already stayed quiet on [SILENT], but task reminders kept pushing the empty
+"[SILENT] ..." answer to Telegram or the web chat on every idle run of a 10-minute watcher.
+The answer still has to be stored on the reminder record so each run can be reviewed later.
 
 Run:
     python tests/run.py reminder_task_silent
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see _paths.py)
 import asyncio
 import json
 import os
@@ -20,108 +20,120 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-reminder-silent-s
 
 import reminders  # noqa: E402
 
-fails = []
-sent = []
-brain = Path(tempfile.mkdtemp(prefix='naota-reminder-silent-brain-'))
+failures = []
+outbox = []
+brain_dir = Path(tempfile.mkdtemp(prefix='naota-reminder-silent-brain-'))
+BRAIN = str(brain_dir)
+CHAT = 'web:abc'
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-def atomic_write(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-async def fake_send(chat_id, text):
-    sent.append((chat_id, text))
+async def capture_send(chat_id, text):
+    outbox.append((chat_id, text))
     return True, ''
 
 
-deps = reminders.RemindersDeps(
-    brain_root=lambda _brain: str(brain),
-    atomic_write_text=atomic_write,
-    send_telegram=fake_send,
-    build_system_prompt=lambda _brain: '',
-    aux_model=lambda: None,
-    safe_tools=[],
-    readonly_tools=[],
-    scheduler_brains=lambda: [],
+feature = reminders.RemindersFeature(
+    reminders.RemindersDeps(
+        brain_root=lambda _brain: BRAIN,
+        atomic_write_text=write_file,
+        send_telegram=capture_send,
+        build_system_prompt=lambda _brain: '',
+        aux_model=lambda: None,
+        safe_tools=[],
+        readonly_tools=[],
+        scheduler_brains=lambda: [],
+    )
 )
-feature = reminders.RemindersFeature(deps)
 
 
-def stored(rid):
-    data = json.loads((brain / 'Naota' / 'reminders.json').read_text(encoding='utf-8'))
-    return next(r for r in data['reminders'] if r['id'] == rid)
+def saved(reminder_id):
+    data = json.loads((brain_dir / 'Naota' / 'reminders.json').read_text(encoding='utf-8'))
+    return next(item for item in data['reminders'] if item['id'] == reminder_id)
 
 
-async def fire_task(rid, answer, cron=None):
-    rem = {
-        'id': rid,
+async def fire_with_answer(reminder_id, engine_answer, cron=None):
+    """Store a due task reminder, fire it with a canned engine answer, return what was sent."""
+    reminder = {
+        'id': reminder_id,
         'mode': 'task',
         'text': 'watch the incident inbox',
         'label': 'Incident watcher',
-        'chat_id': 'web:abc',
+        'chat_id': CHAT,
         'status': 'pending',
         'due_at': reminders._now() - 1,
     }
     if cron:
-        rem['cron'] = cron
-    data = feature._load(str(brain))
-    data['reminders'].append(dict(rem))
-    feature._save(str(brain), data)
+        reminder['cron'] = cron
+    data = feature._load(BRAIN)
+    data['reminders'].append(dict(reminder))
+    feature._save(BRAIN, data)
 
-    async def task_stub(_brain, _text, _muc_quyen=''):
-        return answer, ''
+    async def canned_engine(_brain, _text, _muc_quyen=''):
+        return engine_answer, ''
 
-    feature._run_task = task_stub
-    before = len(sent)
-    await feature._fire(str(brain), rem)
-    return sent[before:]
+    feature._run_task = canned_engine
+    already_sent = len(outbox)
+    await feature._fire(BRAIN, reminder)
+    return outbox[already_sent:]
 
 
-async def run():
-    silent = '[SILENT] no new incident tickets'
-    out = await fire_task('r_silent', silent, cron='*/10 7-22 * * *')
-    check('task answering [SILENT] sends nothing', out == [])
-    rec = stored('r_silent')
-    check('silent task result is still saved on the record', rec.get('result') == silent)
-    check('silent task records no error', rec.get('error') == '')
-    check('silent cron task is rescheduled', rec.get('status') == 'pending')
+async def run_all():
+    # Flag at the start of the answer.
+    idle_answer = '[SILENT] no new incident tickets'
+    posted = await fire_with_answer('r_silent', idle_answer, cron='*/10 7-22 * * *')
+    expect('task answering [SILENT] sends nothing', posted == [])
+    record = saved('r_silent')
+    expect('silent task result is still saved on the record', record.get('result') == idle_answer)
+    expect('silent task records no error', record.get('error') == '')
+    expect('silent cron task is rescheduled', record.get('status') == 'pending')
 
-    out = await fire_task('r_silent_md', '  **[SILENT]** nothing to do')
-    check('[SILENT] wrapped in markdown emphasis also stays quiet', out == [])
+    posted = await fire_with_answer('r_silent_md', '  **[SILENT]** nothing to do')
+    expect('[SILENT] wrapped in markdown emphasis also stays quiet', posted == [])
 
-    normal = 'Opened ticket su-co-42 and asked the staff group to confirm.'
-    out = await fire_task('r_normal', normal)
-    check('ordinary task result is still sent', out == [('web:abc', normal)])
-    check('ordinary task result is saved on the record', stored('r_normal').get('result') == normal)
-
-    mention = 'Found 1 ticket. Idle runs answer [SILENT], this one did not.'
-    out = await fire_task('r_mention', mention)
-    check('[SILENT] mentioned mid-answer does not mute the result', out == [('web:abc', mention)])
-
-    # Seen in practice: the model wrote a sentence first and the flag LAST, and the bell got
-    # a report "Tôi sẽ đọc quy trình và kiểm tra các lượt POSCake bị lỗi. [SILENT]".
-    trailing = 'Tôi sẽ đọc quy trình và kiểm tra các lượt POSCake bị lỗi.\n\n[SILENT]'
-    out = await fire_task('r_trailing', trailing)
-    check('[SILENT] closing the answer also stays quiet', out == [])
-    check(
-        'trailing-flag result is still saved on the record',
-        stored('r_trailing').get('result') == trailing,
+    # Real answers, including one that only mentions the flag, still go out.
+    real_answer = 'Opened ticket su-co-42 and asked the staff group to confirm.'
+    posted = await fire_with_answer('r_normal', real_answer)
+    expect('ordinary task result is still sent', posted == [(CHAT, real_answer)])
+    expect(
+        'ordinary task result is saved on the record',
+        saved('r_normal').get('result') == real_answer,
     )
-    out = await fire_task('r_trailing_inline', 'Không có lượt lỗi mới. **[SILENT]**')
-    check('[SILENT] at the end of the last line stays quiet', out == [])
+
+    mentions_flag = 'Found 1 ticket. Idle runs answer [SILENT], this one did not.'
+    posted = await fire_with_answer('r_mention', mentions_flag)
+    expect(
+        '[SILENT] mentioned mid-answer does not mute the result',
+        posted == [(CHAT, mentions_flag)],
+    )
+
+    # Flag at the end. Seen in practice: the model wrote a sentence and put the flag LAST,
+    # and the bell received "Tôi sẽ đọc quy trình và kiểm tra các lượt POSCake bị lỗi. [SILENT]".
+    trailing_flag = 'Tôi sẽ đọc quy trình và kiểm tra các lượt POSCake bị lỗi.\n\n[SILENT]'
+    posted = await fire_with_answer('r_trailing', trailing_flag)
+    expect('[SILENT] closing the answer also stays quiet', posted == [])
+    expect(
+        'trailing-flag result is still saved on the record',
+        saved('r_trailing').get('result') == trailing_flag,
+    )
+    posted = await fire_with_answer('r_trailing_inline', 'Không có lượt lỗi mới. **[SILENT]**')
+    expect('[SILENT] at the end of the last line stays quiet', posted == [])
 
 
-asyncio.run(run())
+asyncio.run(run_all())
 
-if fails:
-    print(f'\nFAIL - test_reminder_task_silent: {len(fails)} failed: {fails}')
+if failures:
+    print(f'\nFAIL - test_reminder_task_silent: {len(failures)} failed: {failures}')
     sys.exit(1)
 print('\nOK - test_reminder_task_silent: all pass')

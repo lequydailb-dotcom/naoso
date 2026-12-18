@@ -326,7 +326,7 @@ def src(rel):
 
 
 routes = src('server/routes/conversations.py')
-check('route keeps the POS box', 'pos: str = Form("")' in routes and '"pos": st["pos"]' in routes)
+check('route keeps the POS box', "pos: str = Form('')" in routes and "'pos': st['pos']" in routes)
 main = src('server/main.py')
 check(
     'startup reads the POS at the read-only level only',

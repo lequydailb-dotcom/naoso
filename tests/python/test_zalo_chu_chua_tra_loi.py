@@ -213,8 +213,8 @@ async def chay():
     src = (SERVER / 'routes' / 'conversations.py').read_text(encoding='utf-8')
     check(
         'Hộp thư gọi bo_cho_chu sau khi gửi được vào chat Zalo cá nhân',
-        'zc.bo_cho_chu(raw' in src
-        and src.index('zc.bo_cho_chu(raw') > src.index('kq = await channels.gui('),
+        'zc.bo_cho_chu(account_id' in src
+        and src.index('zc.bo_cho_chu(account_id') > src.index('outcome = await channels.gui('),
     )
 
     # ---- 4. nhiều tin chờ: gộp một lượt, đủ ý, đúng thứ tự ----------------------------------------

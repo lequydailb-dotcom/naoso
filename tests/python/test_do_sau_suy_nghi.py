@@ -124,7 +124,7 @@ check(
 MAIN = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'CANARY: đường lưu dùng engine.REASONING_LEVELS',
-    re.search(r'm\["reasoning"\]\s*=\s*r if r in engine\.REASONING_LEVELS', MAIN) is not None,
+    re.search(r'mcfg\["reasoning"\]\s*=\s*level if level in engine\.REASONING_LEVELS', MAIN) is not None,
 )
 check(
     'CANARY: đường đọc dùng engine.REASONING_LEVELS',

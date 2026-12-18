@@ -310,7 +310,7 @@ main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check('GET /cli/updates exists', '@app.get("/cli/updates")' in main_src)
 check('POST /codex/update exists', '@app.post("/codex/update")' in main_src)
 check(
-    'the Codex switch is saved by POST /settings', 'codex_update.SETTING_KEY in patch' in main_src
+    'the Codex switch is saved by POST /settings', '("fast", claude_update.SETTING_KEY, codex_update.SETTING_KEY)' in main_src
 )
 js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 cu = (ROOT / 'dashboard' / 'cli-updates.js').read_text(encoding='utf-8')

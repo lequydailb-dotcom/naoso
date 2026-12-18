@@ -1,23 +1,26 @@
-"""Khối `on:` của CI: đủ ba cửa vào, và không cửa nào được lặng lẽ biến mất.
+"""The CI `on:` block: all three triggers are present, and none may quietly disappear.
 
-Ba dòng trong đó không phải chuyện thẩm mỹ, mỗi dòng bịt một khe hở KHÁC nhau:
+These three lines are not decoration; each one closes a DIFFERENT gap:
 
-- `push` nghe `claude/**`: phiên Claude Code luôn đẩy commit lên nhánh TRƯỚC rồi mới mở PR.
-  Lúc đẩy thì chưa có PR nên `pull_request` không bắt, mà mở PR sau đó có lúc GitHub không
-  sinh run cho commit đã nằm sẵn. Thiếu dòng này là quay lại cảnh phải vào tab Actions bấm
-  tay mỗi lần, và có lần sót thật (0.49.x).
-- `pull_request`: PR từ fork KHÔNG sinh sự kiện `push` ở repo gốc. Repo đang có hơn 100 fork
-  nên bỏ dòng này là đóng CI với mọi đóng góp bên ngoài - đúng nhóm PR cần soi nhất.
-- `workflow_dispatch`: lối thoát để chạy lại một commit cũ mà không phải đẩy commit rác.
+- `push` listening on `claude/**`: a Claude Code session always pushes its
+  commits to the branch BEFORE it opens the PR. At push time there is no PR yet,
+  so `pull_request` does not fire, and opening the PR afterwards sometimes does
+  not start a run for commits that were already there. Without this line someone
+  has to go to the Actions tab and start CI by hand each time, and a run really
+  was missed once (0.49.x).
+- `pull_request`: a PR from a fork never produces a `push` event in the main
+  repo. With more than 100 forks, dropping it would shut CI off for every outside
+  contribution, which are the PRs that most need checking.
+- `workflow_dispatch`: the way to rerun an old commit without pushing a junk one.
 
-Test này KHÔNG parse YAML bằng thư viện ngoài (CI chỉ cài requirements.txt + pytest), chỉ
-đọc thô khối `on:` - đủ để bắt việc xoá nhầm.
+No third-party YAML parser here (CI installs only requirements.txt and pytest);
+reading the raw `on:` block is enough to catch an accidental deletion.
 """
 
 import re  # noqa: E402
 from _paths import ROOT  # noqa: E402,F401
 
-CI = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
+CI_YML = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text(encoding='utf-8')
 
 fails = []
 
@@ -28,32 +31,46 @@ def check(name: str, condition: bool) -> None:
         fails.append(name)
 
 
-# Cắt đúng khối `on:` (từ dòng `on:` tới `jobs:`) rồi bỏ hết dòng chú thích. Soi nguyên file
-# thì một chữ nằm trong comment cũng làm test xanh oan - đúng kiểu canary vô dụng.
-_khoi = CI.split('\non:', 1)[1].split('\njobs:', 1)[0]
-ON = '\n'.join(d for d in _khoi.splitlines() if not d.strip().startswith('#'))
+def has_key_line(text, key):
+    return re.search(rf'^\s*{key}:\s*$', text, re.M) is not None
 
-check('có nghe sự kiện push', re.search(r'^\s*push:\s*$', ON, re.M) is not None)
-_br = re.search(r'^\s*branches:\s*\[(.*?)\]\s*$', ON, re.M)
-_ten = [t.strip().strip('\'"') for t in _br.group(1).split(',')] if _br else []
-check('push vẫn nghe main', 'main' in _ten)
-# CANARY chính của test này. Đây là dòng vừa thêm, và cũng là dòng dễ bị dọn nhầm
-# nhất về sau vì nhìn qua tưởng là nhánh rác của một phiên làm việc cũ.
-check('CANARY: push nghe nhánh claude/** (thiếu là phải bấm CI bằng tay)', 'claude/**' in _ten)
+
+# Take only the `on:` block (from the `on:` line up to `jobs:`) and drop comment
+# lines. Searching the whole file would let a word inside a comment turn the test
+# green by accident, which is exactly how a canary becomes useless.
+raw_on_block = CI_YML.split('\non:', 1)[1].split('\njobs:', 1)[0]
+ON = '\n'.join(line for line in raw_on_block.splitlines() if not line.strip().startswith('#'))
+
+check('listens to push', has_key_line(ON, 'push'))
+branches_line = re.search(r'^\s*branches:\s*\[(.*?)\]\s*$', ON, re.M)
+push_branches = (
+    [branch.strip().strip('\'"') for branch in branches_line.group(1).split(',')]
+    if branches_line
+    else []
+)
+check('push still listens on main', 'main' in push_branches)
+# The main canary of this file. It is the newest line and the one most likely to
+# be "cleaned up" later, since at a glance it looks like a leftover branch from
+# an old session.
 check(
-    'pull_request còn nguyên (cửa duy nhất của PR từ fork)',
-    re.search(r'^\s*pull_request:\s*$', ON, re.M) is not None,
+    'CANARY: push listens on claude/** (without it CI must be started by hand)',
+    'claude/**' in push_branches,
 )
 check(
-    'workflow_dispatch còn nguyên (lối chạy lại commit cũ)',
-    re.search(r'^\s*workflow_dispatch:\s*$', ON, re.M) is not None,
+    'pull_request is still there (the only way in for fork PRs)',
+    has_key_line(ON, 'pull_request'),
 )
-# Lý do ba dòng trên tồn tại nằm ở chú thích ngay cạnh chúng. Mất chú thích thì người sau
-# đọc file chỉ thấy ba dòng trơ và rất dễ rút gọn lại.
 check(
-    'lý do vì sao nghe claude/** được ghi ngay trong file', 'claude/**' in CI and 'chưa có PR' in CI
+    'workflow_dispatch is still there (the way to rerun an old commit)',
+    has_key_line(ON, 'workflow_dispatch'),
 )
-check('lý do vì sao KHÔNG bỏ pull_request được ghi ngay trong file', 'fork' in CI)
+# The reasons for these lines live in comments right beside them. Without those
+# comments a later reader sees three bare lines and is tempted to trim them.
+check(
+    'the reason for listening on claude/** is written in the file',
+    'claude/**' in CI_YML and 'chưa có PR' in CI_YML,
+)
+check('the reason pull_request must stay is written in the file', 'fork' in CI_YML)
 
 if fails:
     raise SystemExit(f'\nFAIL - test_ci_trigger: {len(fails)} lỗi')

@@ -1,14 +1,14 @@
-"""A Store pack channel names and draws the networks it reaches (`NETWORK_LOGOS`), for the inbox's chat logos.
+"""A Store pack channel names and draws the networks it reaches (`NETWORK_LOGOS`).
 
     python tests/run.py pack_network_logos
 
-No network. A pack channel bridging marketplaces (Pancake: Shopee, Lazada, TikTok Shop...) declares a logo and a
-display name per network; the channel list (`cho_giao_dien`, served to the inbox and the Chatbot page) carries them
-as `network_logos`, cleaned entry by entry:
-1. a good entry keeps its filtered logo, name and color,
-2. a logo with a script is refused but the network keeps its name; a bad color is dropped,
-3. a bad network id, a non-dict entry, and an entry with neither name nor logo are dropped,
-4. core channels carry an empty list, and a module whose table is not a dict carries none.
+Offline. A pack channel that bridges marketplaces (Pancake: Shopee, Lazada, TikTok Shop...)
+declares a logo and display name per network, and the channel list (`cho_giao_dien`, served
+to the inbox and the Chatbot page) exposes them as `network_logos`, cleaned per entry:
+1. a valid entry keeps its filtered logo, name and colour;
+2. a logo containing script is dropped but the network keeps its name; a bad colour is dropped;
+3. an invalid network id, a non-dict entry, or an entry with neither name nor logo is dropped;
+4. core channels expose an empty list, and a module whose table is not a dict exposes none.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -25,20 +25,18 @@ import packs  # noqa: E402
 import channels  # noqa: E402
 from plugins_host import _digest_thu_muc  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def expect(label, passed, note=''):
+    detail = ('  [' + str(note)[:400] + ']') if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        failures.append(label)
 
 
-DEMO = """
+# The channel module shipped by the fake pack, with one entry per cleaning rule.
+CHANNEL_MODULE = """
 from channels import KenhSpec
 SPEC = KenhSpec(id="marketbridge", nhan="Market Bridge", kind="bot")
 
@@ -55,59 +53,71 @@ NETWORK_LOGOS = {
     "notadict": "Shopee",
 }
 """
-d = Path(STATE) / 'packs' / 'market-pack'
-(d / 'channels').mkdir(parents=True)
-(d / 'naota-pack.yaml').write_text(
-    'format: naota-pack\nspec: 1\nid: market-pack\nversion: 1.0.0\nname: {vi: M, en: M}\ndescription: {vi: M}\n'
-    'compat: {app: ">=0.1.0"}\nprovides:\n  channels: [channels/marketbridge.py]\n',
-    encoding='utf-8',
+PACK_MANIFEST = (
+    'format: naota-pack\nspec: 1\nid: market-pack\nversion: 1.0.0\nname: {vi: M, en: M}\n'
+    'description: {vi: M}\n'
+    'compat: {app: ">=0.1.0"}\nprovides:\n  channels: [channels/marketbridge.py]\n'
 )
-(d / 'channels' / 'marketbridge.py').write_text(DEMO, encoding='utf-8')
-packs.LEDGER.write_text(
-    json.dumps({'market-pack': {'enabled': True, 'code_digest': _digest_thu_muc(d)}})
-)
-packs.invalidate()
 
-ui = {k['id']: k for k in channels.cho_giao_dien()}
-check('0. the pack channel is listed', 'marketbridge' in ui, list(ui))
-nets = {n['id']: n for n in (ui.get('marketbridge') or {}).get('network_logos') or []}
-sh = nets.get('shopee') or {}
-check(
+
+def install_enabled_pack():
+    pack_dir = Path(STATE) / 'packs' / 'market-pack'
+    (pack_dir / 'channels').mkdir(parents=True)
+    (pack_dir / 'naota-pack.yaml').write_text(PACK_MANIFEST, encoding='utf-8')
+    (pack_dir / 'channels' / 'marketbridge.py').write_text(CHANNEL_MODULE, encoding='utf-8')
+    ledger = {'market-pack': {'enabled': True, 'code_digest': _digest_thu_muc(pack_dir)}}
+    packs.LEDGER.write_text(json.dumps(ledger))
+    packs.invalidate()
+
+
+install_enabled_pack()
+
+listed = {channel['id']: channel for channel in channels.cho_giao_dien()}
+expect('0. the pack channel is listed', 'marketbridge' in listed, list(listed))
+networks = {
+    entry['id']: entry for entry in (listed.get('marketbridge') or {}).get('network_logos') or []
+}
+
+shopee = networks.get('shopee') or {}
+expect(
     '1. a good entry keeps its filtered logo, name and color',
-    sh.get('nhan') == 'Shopee'
-    and sh.get('mau') == '#EE4D2D'
-    and sh.get('logo_svg', '').startswith('<path')
-    and 'd="M2 2h20v20H2z"' in sh['logo_svg'],
-    sh,
+    shopee.get('nhan') == 'Shopee'
+    and shopee.get('mau') == '#EE4D2D'
+    and shopee.get('logo_svg', '').startswith('<path')
+    and 'd="M2 2h20v20H2z"' in shopee['logo_svg'],
+    shopee,
 )
-ts = nets.get('tiktok_shop') or {}
-check(
+tiktok = networks.get('tiktok_shop') or {}
+expect(
     '2. a logo with a script is refused, the {vi, en} name stays',
-    ts.get('logo_svg') == '' and ts.get('nhan') == 'TikTok Shop',
-    ts,
+    tiktok.get('logo_svg') == '' and tiktok.get('nhan') == 'TikTok Shop',
+    tiktok,
 )
-check('2. a color that is not a hex color is dropped', ts.get('mau') == '', ts)
-check(
+expect('2. a color that is not a hex color is dropped', tiktok.get('mau') == '', tiktok)
+expect(
     '2. a name-only network is kept',
-    (nets.get('tokopedia') or {}).get('nhan') == 'Tokopedia'
-    and nets['tokopedia']['logo_svg'] == '',
-    nets.get('tokopedia'),
+    (networks.get('tokopedia') or {}).get('nhan') == 'Tokopedia'
+    and networks['tokopedia']['logo_svg'] == '',
+    networks.get('tokopedia'),
 )
-check(
+expect(
     '3. bad ids, non-dicts and empty entries are dropped',
-    set(nets) == {'shopee', 'tiktok_shop', 'tokopedia'},
-    sorted(nets),
+    set(networks) == {'shopee', 'tiktok_shop', 'tokopedia'},
+    sorted(networks),
 )
-check(
+
+core_ids = [channel_id for channel_id in listed if not listed[channel_id].get('pack')]
+expect(
     '4. core channels carry an empty list',
-    all(ui[k].get('network_logos') == [] for k in ui if not ui[k].get('pack')),
-    [k for k in ui if not ui[k].get('pack') and ui[k].get('network_logos')],
+    all(listed[channel_id].get('network_logos') == [] for channel_id in core_ids),
+    [channel_id for channel_id in core_ids if listed[channel_id].get('network_logos')],
 )
-check(
+module_with_list_table = type('M', (), {'NETWORK_LOGOS': [1]})
+expect(
     '4. a table that is not a dict gives nothing',
-    channels._network_logos(type('M', (), {'NETWORK_LOGOS': [1]})) == [],
+    channels._network_logos(module_with_list_table) == [],
 )
 
 print()
-print('FAILED: ' + ', '.join(fails) if fails else 'all ok')
-raise SystemExit(1 if fails else 0)
+print('FAILED: ' + ', '.join(failures) if failures else 'all ok')
+raise SystemExit(1 if failures else 0)

@@ -666,7 +666,7 @@ check(
 )
 check(
     'loops still route with tag="loop"',
-    'tag="loop")' in LOOP_SRC and 'aux_engine.apply(self.deps, cli' in LOOP_SRC,
+    "tag='loop')" in LOOP_SRC and 'aux_engine.apply(self.deps, cli' in LOOP_SRC,
 )
 check(
     'unrestricted workflow Codex agents still built directly, without the background overrides',

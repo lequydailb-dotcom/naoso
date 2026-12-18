@@ -144,7 +144,7 @@ check(
 );
 check(
   'the ?v= key is the crc of the served bytes',
-  /_data, crc = tinh_gon\.ban_phuc_vu\(f, rel\)/.test(main),
+  /crc = tinh_gon\.ban_phuc_vu\(path, rel\)\[1\]/.test(main),
 );
 const tg = fs.readFileSync(path.join(ROOT, 'server/tinh_gon.py'), 'utf8');
 check(

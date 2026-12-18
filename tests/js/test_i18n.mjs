@@ -199,7 +199,7 @@ for (const [ten, o] of [
   check(
     'server đóng dấu Cache-Control: no-cache cho /static/i18n/*.json',
     mainPy.includes('startswith("/static/i18n/")') &&
-      mainPy.includes('resp.headers["Cache-Control"] = "no-cache"'),
+      mainPy.includes('response.headers["Cache-Control"] = "no-cache"'),
   );
 
   // i18n/index.js nạp qua ?v= immutable 1 năm - sửa nội dung file mà quên bump là client cũ

@@ -1,22 +1,26 @@
-"""Claude Code installed but not signed in never stands in front of a card that can run.
+"""A Claude Code that is installed but never signed in must not sit in front of a card that can run.
 
     python tests/run.py claude_not_signed_in_route     (no network, no real CLI)
 
-The case found that day: only OpenRouter was connected, on a machine where `claude` came installed
-but was never signed in. The status bar said "No AI model connected", the composer said "Using OpenRouter because
-Claude Code lost its sign-in", and a channel reply could be Claude Code's own "Not logged in · Please run /login". The
-server counted Claude Code as connected (it has no key to look at) and kept it MAIN, the app's default, while the
-Models page asked the CLI and drew OpenRouter as MAIN.
+What was seen that day: only OpenRouter was connected, on a machine that shipped with `claude`
+installed but never signed in. The status bar read "No AI model connected", the composer read
+"Using OpenRouter because Claude Code lost its sign-in", and a channel could reply with Claude
+Code's own "Not logged in · Please run /login". The server counted Claude Code as connected (it has
+no key to inspect) and kept it as MAIN, the app default, while the Models page asked the CLI and
+showed OpenRouter as MAIN.
 
 Covered here:
-  1. the CLI's own word (`claude_cli.last_signed_in`): none, fresh, stale, unknown;
-  2. routing skips Claude Code when the CLI says it is not signed in; an API key or a long-lived token saved in
-     Naota keeps it in;
-  3. the status bar's light follows the card a turn runs on (`connect_health.chat_route`);
-  4. the saved MAIN stands aside to the first card that can run, keeps that memory over MAIN's model saves, gives
-     the top back once Claude Code signs in, and forgets it when the owner puts another card on top;
-  5. the composer chip says "not signed in", never "lost its sign-in", for a Claude Code that never was;
-  6. a channel turn that fell through to Claude Code never posts its "Not logged in" line as an answer.
+  1. what the CLI itself last said (`claude_cli.last_signed_in`): nothing, fresh, stale, unknown;
+  2. routing skips Claude Code once the CLI says it is not signed in, while an API key or a
+     long-lived token saved in Naota keeps it in play;
+  3. the status bar lamp follows the card a turn actually runs on (`connect_health.chat_route`);
+  4. the saved MAIN steps aside for the first card that can run, keeps that memory through saves of
+     MAIN's model, hands the top back once Claude Code signs in, and forgets it when the owner puts
+     another card on top;
+  5. the composer chip says "not signed in", never "lost its sign-in", for a Claude Code that never
+     was signed in;
+  6. a channel turn that fell through to Claude Code never posts its "Not logged in" line as an
+     answer.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -39,146 +43,178 @@ import model_routing  # noqa: E402
 _fails = []
 CLAUDE = 'anthropic-cli'
 NOT_LOGGED_IN = 'Not logged in · Please run /login'
+FAKE_CLAUDE_PATH = '/opt/fake/claude'
+PINNED_TO_CLAUDE = {'pinned_provider': CLAUDE, 'pinned_model': 'opus'}
+
+# Model settings a fresh start would not have; cleared before every scenario.
+ROUTING_FIELDS = (
+    'order',
+    'main',
+    'profiles',
+    'main_stood_aside',
+    'main_stood_aside_order',
+    'routing_version',
+    'claude_auth',
+    'anthropic_api_key',
+    'claude_oauth_token',
+    'openrouter_key',
+    'groq_api_key',
+)
+KEY_FIELD = {'openrouter': 'openrouter_key', 'groq': 'groq_api_key'}
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if not cond and extra else ''))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, extra=''):
+    detail = f'  [{extra}]' if not passed and extra else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        _fails.append(label)
 
 
-def _word(connected, age=0.0, unknown=False):
-    """What `claude auth status` last said about account 1, as auth_status leaves it in its cache."""
+def cli_says(connected, age=0.0, unknown=False):
+    """Leave in the auth cache what `claude auth status` last reported for account 1.
+
+    connected=None (and not unknown) means the CLI has not been asked at all."""
     if connected is None and not unknown:
         claude_cli.auth_quen_cache()
         return
-    val = {'connected': bool(connected)}
-    if unknown:
-        val = {'connected': False, 'unknown': True}
-    claude_cli._AUTH_CACHE.update(ts=time.time() - age, val=val)
+    answer = {'connected': False, 'unknown': True} if unknown else {'connected': bool(connected)}
+    claude_cli._AUTH_CACHE.update(ts=time.time() - age, val=answer)
 
 
-def _fresh_settings(keys=('openrouter',)):
-    """A first start, then the owner pastes keys on the Models page (what POST /settings does for a key)."""
-    cfg = cfgmod.read_settings()
-    m = cfg.setdefault('model', {})
-    for k in list(m):
-        if k in (
-            'order',
-            'main',
-            'profiles',
-            'main_stood_aside',
-            'main_stood_aside_order',
-            'routing_version',
-            'claude_auth',
-            'anthropic_api_key',
-            'claude_oauth_token',
-            'openrouter_key',
-            'groq_api_key',
-        ):
-            m.pop(k, None)
-    m['main'] = {'provider': CLAUDE, 'model': ''}
-    cfgmod.write_settings(cfg)
-    cfg = cfgmod.read_settings()
-    main._routing_migrate(cfg)
-    m = cfg['model']
-    for k in keys:
-        field = {'openrouter': 'openrouter_key', 'groq': 'groq_api_key'}[k]
-        m[field] = 'sk-test-' + k
-        main._routing_key_saved(m, field)
-    cfgmod.write_settings(cfg)
+def first_start(keys=('openrouter',)):
+    """A first start, after which the owner pastes keys on the Models page (what POST /settings
+    does for a key)."""
+    settings = cfgmod.read_settings()
+    model = settings.setdefault('model', {})
+    for field in ROUTING_FIELDS:
+        model.pop(field, None)
+    model['main'] = {'provider': CLAUDE, 'model': ''}
+    cfgmod.write_settings(settings)
+    settings = cfgmod.read_settings()
+    main._routing_migrate(settings)
+    model = settings['model']
+    for card in keys:
+        field = KEY_FIELD[card]
+        model[field] = 'sk-test-' + card
+        main._routing_key_saved(model, field)
+    cfgmod.write_settings(settings)
     main._SIGNED_OUT.clear()
     return cfgmod.read_settings()['model']
 
 
-def _model():
+def model_settings():
     return cfgmod.read_settings().get('model') or {}
 
 
-def _cli_word(mp):
-    _word(None)
-    check('word: nobody asked the CLI yet -> unknown', claude_cli.last_signed_in() is None)
-    _word(False)
-    check('word: the CLI said not signed in -> False', claude_cli.last_signed_in() is False)
-    _word(True)
-    check('word: the CLI said signed in -> True', claude_cli.last_signed_in() is True)
-    _word(False, age=claude_cli.SIGNIN_WORD_MAX_AGE + 5)
-    check('word: an old answer is no answer', claude_cli.last_signed_in() is None)
-    _word(None, unknown=True)
-    check('word: a CLI that could not be asked is no answer', claude_cli.last_signed_in() is None)
-    _word(None)
+def update_model_settings(**fields):
+    settings = cfgmod.read_settings()
+    settings['model'].update(fields)
+    cfgmod.write_settings(settings)
 
 
-def _routing(mp):
-    mp.setattr(main, 'find_claude_cli', lambda: '/opt/fake/claude')
-    m = _fresh_settings()
+def post_model(payload):
+    return asyncio.run(main.settings_set(section='model', data=json.dumps(payload)))
+
+
+def top_card():
+    return model_routing.main_provider(model_settings())
+
+
+def card_order():
+    return model_settings().get('order')
+
+
+def claude_is_installed(mp):
+    mp.setattr(main, 'find_claude_cli', lambda: FAKE_CLAUDE_PATH)
+
+
+def check_cli_word(mp):
+    cases = [
+        ('word: nobody asked the CLI yet -> unknown', dict(connected=None), None),
+        ('word: the CLI said not signed in -> False', dict(connected=False), False),
+        ('word: the CLI said signed in -> True', dict(connected=True), True),
+        (
+            'word: an old answer is no answer',
+            dict(connected=False, age=claude_cli.SIGNIN_WORD_MAX_AGE + 5),
+            None,
+        ),
+        (
+            'word: a CLI that could not be asked is no answer',
+            dict(connected=None, unknown=True),
+            None,
+        ),
+    ]
+    for label, said, expected in cases:
+        cli_says(**said)
+        check(label, claude_cli.last_signed_in() is expected)
+    cli_says(None)
+
+
+def check_routing(mp):
+    claude_is_installed(mp)
+    model = first_start()
     check(
         'setup: Claude Code is MAIN by default, OpenRouter after it',
-        m.get('order') == [CLAUDE, 'openrouter'],
-        str(m.get('order')),
+        model.get('order') == [CLAUDE, 'openrouter'],
+        str(model.get('order')),
     )
-    _word(None)
+    cli_says(None)
     check(
         'route: with no word from the CLI Claude Code is tried, as before',
-        main._chat_provider(m)[0] == CLAUDE,
+        main._chat_provider(model)[0] == CLAUDE,
     )
-    _word(False)
+    cli_says(False)
     check(
         'route: the CLI says not signed in -> the turn starts on OpenRouter',
-        main._chat_provider(m)[0] == 'openrouter',
-        str(main._chat_provider(m)),
+        main._chat_provider(model)[0] == 'openrouter',
+        str(main._chat_provider(model)),
     )
     check(
         'route: an assistant pinned to Claude Code runs on the main route instead',
-        main._chat_provider_for_session(m, {'pinned_provider': CLAUDE, 'pinned_model': 'opus'})[0]
-        == 'openrouter',
+        main._chat_provider_for_session(model, PINNED_TO_CLAUDE)[0] == 'openrouter',
     )
-    _word(True)
-    check('route: signed in -> Claude Code again', main._chat_provider(m)[0] == CLAUDE)
+    cli_says(True)
+    check('route: signed in -> Claude Code again', main._chat_provider(model)[0] == CLAUDE)
 
     mp.setattr(main, 'find_claude_cli', lambda: None)
-    _word(None)
+    cli_says(None)
     check(
         'route: a machine without `claude` routes as before (the turn reports it)',
-        main._chat_provider(m)[0] == CLAUDE,
-        str(main._chat_provider(m)),
+        main._chat_provider(model)[0] == CLAUDE,
+        str(main._chat_provider(model)),
     )
-    mp.setattr(main, 'find_claude_cli', lambda: '/opt/fake/claude')
+    claude_is_installed(mp)
 
-    # Claude Code on a credential saved in Naota does not hang on the CLI's login.
-    _word(False)
-    cfg = cfgmod.read_settings()
-    cfg['model'].update(claude_auth='api_key', anthropic_api_key='sk-ant-api03-test')
-    cfgmod.write_settings(cfg)
+    # Claude Code running on a credential saved in Naota does not depend on the CLI's login.
+    cli_says(False)
+    update_model_settings(claude_auth='api_key', anthropic_api_key='sk-ant-api03-test')
     check(
         'route: Claude Code on an API key is kept, whatever the login says',
-        main._chat_provider(_model())[0] == CLAUDE,
+        main._chat_provider(model_settings())[0] == CLAUDE,
     )
-    cfg = cfgmod.read_settings()
-    cfg['model'].update(
+    update_model_settings(
         claude_auth='token', claude_oauth_token='sk-ant-oat01-test', anthropic_api_key=''
     )
-    cfgmod.write_settings(cfg)
     check(
         'route: Claude Code on a long-lived token is kept too',
-        main._chat_provider(_model())[0] == CLAUDE,
+        main._chat_provider(model_settings())[0] == CLAUDE,
     )
-    cfg = cfgmod.read_settings()
-    cfg['model'].update(claude_auth='subscription', claude_oauth_token='')
-    cfgmod.write_settings(cfg)
+    update_model_settings(claude_auth='subscription', claude_oauth_token='')
 
     # Nothing else can run: Claude Code stays, so the turn reports its own error as before.
-    m_alone = _fresh_settings(keys=())
-    _word(False)
-    check('route: Claude Code alone stays where it is', main._chat_provider(m_alone)[0] == CLAUDE)
-    _word(None)
+    only_claude = first_start(keys=())
+    cli_says(False)
+    check(
+        'route: Claude Code alone stays where it is', main._chat_provider(only_claude)[0] == CLAUDE
+    )
+    cli_says(None)
 
 
-def _status_bar(mp):
-    mp.setattr(main, 'find_claude_cli', lambda: '/opt/fake/claude')
-    mp.setattr(connect_health, 'chat_route', lambda: main._chat_provider(_model())[0])
-    _fresh_settings()
-    _word(False)
+def check_status_bar(mp):
+    claude_is_installed(mp)
+    mp.setattr(connect_health, 'chat_route', lambda: main._chat_provider(model_settings())[0])
+    first_start()
+    cli_says(False)
     check(
         'bar: no Claude light while every turn runs on OpenRouter',
         'claude' not in connect_health.engines_in_use(),
@@ -197,98 +233,89 @@ def _status_bar(mp):
         str(connect_health.engines_snapshot()),
     )
     connect_health._engines.pop('claude', None)
-    _word(True)
+    cli_says(True)
     check(
         'bar: Claude Code taking the turns again is watched again',
         'claude' in connect_health.engines_in_use(),
     )
-    _word(None)
+    cli_says(None)
 
 
-def _stand_aside(mp):
-    mp.setattr(main, 'find_claude_cli', lambda: '/opt/fake/claude')
-    asked = []
+def check_stand_aside(mp):
+    claude_is_installed(mp)
+    cli_asked = []
 
-    def fake_auth_status(bo_qua_cache=False):
-        asked.append(bo_qua_cache)
-        _word(False)
+    def cli_reports_signed_out(bo_qua_cache=False):
+        cli_asked.append(bo_qua_cache)
+        cli_says(False)
         return {'connected': False}
 
-    mp.setattr(claude_cli, 'auth_status', fake_auth_status)
+    def cli_reports_signed_in(bo_qua_cache=False):
+        cli_asked.append(bo_qua_cache)
+        cli_says(True)
+        return {'connected': True}
+
+    mp.setattr(claude_cli, 'auth_status', cli_reports_signed_out)
     login_file = {'ok': True}
     mp.setattr(connect_health, 'probe_claude_credentials', lambda path=None: (login_file['ok'], ''))
-    _fresh_settings()
-    _word(None)
+    first_start()
+    cli_says(None)
     check(
         'ask: a machine with a login file is not asked every round',
-        not main._routing_main_fix(ask_claude=True) and not asked,
-        str(asked),
+        not main._routing_main_fix(ask_claude=True) and not cli_asked,
+        str(cli_asked),
     )
     login_file['ok'] = False
     check(
         'aside: the health round asks the CLI when the login file is missing',
-        main._routing_main_fix(ask_claude=True) and asked == [True],
-        str(asked),
+        main._routing_main_fix(ask_claude=True) and cli_asked == [True],
+        str(cli_asked),
     )
-    m = _model()
+    model = model_settings()
     check(
         'aside: OpenRouter is MAIN, as the Models page shows',
-        model_routing.main_provider(m) == 'openrouter' and m.get('order') == ['openrouter', CLAUDE],
-        str(m.get('order')),
+        model_routing.main_provider(model) == 'openrouter'
+        and model.get('order') == ['openrouter', CLAUDE],
+        str(model.get('order')),
     )
     check(
-        'aside: the settings remember Claude Code stood aside', m.get('main_stood_aside') == CLAUDE
+        'aside: the settings remember Claude Code stood aside',
+        model.get('main_stood_aside') == CLAUDE,
     )
-    asked.clear()
+    cli_asked.clear()
     check(
         'aside: a fresh word is not asked again',
-        not main._routing_main_fix(ask_claude=True) and not asked,
-        str(asked),
+        not main._routing_main_fix(ask_claude=True) and not cli_asked,
+        str(cli_asked),
     )
 
-    # Saving MAIN's model or effort is not a choice against Claude Code.
-    r = asyncio.run(
-        main.settings_set(
-            section='model',
-            data=json.dumps(
-                {
-                    'profile': {
-                        'provider': 'openrouter',
-                        'model': 'openai/gpt-5.5',
-                        'reasoning': 'high',
-                    }
-                }
-            ),
-        )
+    # Saving MAIN's model or effort is not a decision against Claude Code.
+    reply = post_model(
+        {'profile': {'provider': 'openrouter', 'model': 'openai/gpt-5.5', 'reasoning': 'high'}}
     )
     check(
         'aside: a MAIN model save keeps the memory',
-        _model().get('main_stood_aside') == CLAUDE,
-        str(r),
+        model_settings().get('main_stood_aside') == CLAUDE,
+        str(reply),
     )
-    r = asyncio.run(
-        main.settings_set(
-            section='model',
-            data=json.dumps({'main': {'provider': 'openrouter', 'model': 'openai/gpt-5.6'}}),
-        )
-    )
+    reply = post_model({'main': {'provider': 'openrouter', 'model': 'openai/gpt-5.6'}})
     check(
         'aside: picking another model of MAIN keeps it too',
-        _model().get('main_stood_aside') == CLAUDE,
-        str(r),
+        model_settings().get('main_stood_aside') == CLAUDE,
+        str(reply),
     )
-    _word(None)
-    asked.clear()
-    asyncio.run(main.settings_set(section='model', data=json.dumps({'reasoning': 'high'})))
-    check('save: a model settings save never waits on the CLI', not asked, str(asked))
+    cli_says(None)
+    cli_asked.clear()
+    post_model({'reasoning': 'high'})
+    check('save: a model settings save never waits on the CLI', not cli_asked, str(cli_asked))
 
-    # The word grows old while Claude Code stands aside (no login file, so nobody asks again): it stays out.
-    _word(False, age=claude_cli.SIGNIN_WORD_MAX_AGE + 5)
-    pinned = {'pinned_provider': CLAUDE, 'pinned_model': 'opus'}
+    # The word goes stale while Claude Code stands aside (no login file, so nobody asks again):
+    # it stays out.
+    cli_says(False, age=claude_cli.SIGNIN_WORD_MAX_AGE + 5)
     check(
         'aside: an old word keeps a stood-aside Claude Code out of pinned turns',
-        main._chat_provider_for_session(_model(), pinned)[0] == 'openrouter',
-        str(main._chat_provider_for_session(_model(), pinned)),
+        main._chat_provider_for_session(model_settings(), PINNED_TO_CLAUDE)[0] == 'openrouter',
+        str(main._chat_provider_for_session(model_settings(), PINNED_TO_CLAUDE)),
     )
     note = main._agent_spec_available({'provider': CLAUDE, 'model': 'opus'})
     check(
@@ -297,133 +324,122 @@ def _stand_aside(mp):
         str(note),
     )
 
-    # Claude Code signs in: it takes the top back by itself.
-    _word(False)
+    # Claude Code signs in: it takes the top back on its own.
+    cli_says(False)
     main._plan_main_signed_in(CLAUDE)
-    m = _model()
+    model = model_settings()
     check(
         'return: signed in -> Claude Code is MAIN again',
-        model_routing.main_provider(m) == CLAUDE
-        and m.get('order') == [CLAUDE, 'openrouter']
-        and not m.get('main_stood_aside'),
-        str(m.get('order')),
+        model_routing.main_provider(model) == CLAUDE
+        and model.get('order') == [CLAUDE, 'openrouter']
+        and not model.get('main_stood_aside'),
+        str(model.get('order')),
     )
     check(
         'return: OpenRouter keeps its model',
-        model_routing.profile(m, 'openrouter').get('model') == 'openai/gpt-5.6',
-        str(model_routing.profile(m, 'openrouter')),
+        model_routing.profile(model, 'openrouter').get('model') == 'openai/gpt-5.6',
+        str(model_routing.profile(model, 'openrouter')),
     )
 
-    # The CLI's word alone brings it back too (signed in from a terminal, seen by the next health round).
-    _word(False)
+    # The CLI's word alone brings it back too (signed in from a terminal, noticed by the next
+    # health round).
+    cli_says(False)
     main._routing_main_fix()
-    check(
-        'aside: it stands aside again on the next word',
-        model_routing.main_provider(_model()) == 'openrouter',
-    )
-    _word(None)
-    asked.clear()
+    check('aside: it stands aside again on the next word', top_card() == 'openrouter')
+    cli_says(None)
+    cli_asked.clear()
     login_file['ok'] = False
     main._routing_main_fix(ask_claude=True)
-    check('ask: stood aside with still no login file -> not asked', not asked, str(asked))
+    check('ask: stood aside with still no login file -> not asked', not cli_asked, str(cli_asked))
 
-    def signed_in_now(bo_qua_cache=False):
-        asked.append(bo_qua_cache)
-        _word(True)
-        return {'connected': True}
-
-    mp.setattr(claude_cli, 'auth_status', signed_in_now)
+    mp.setattr(claude_cli, 'auth_status', cli_reports_signed_in)
     login_file['ok'] = True
     main._routing_main_fix(ask_claude=True)
     check(
         'return: a login file appeared -> the CLI is asked and Claude Code is MAIN again',
-        asked == [True] and model_routing.main_provider(_model()) == CLAUDE,
-        str(asked),
+        cli_asked == [True] and top_card() == CLAUDE,
+        str(cli_asked),
     )
-    mp.setattr(claude_cli, 'auth_status', fake_auth_status)
+    mp.setattr(claude_cli, 'auth_status', cli_reports_signed_out)
 
-    # The owner puts another card on top on purpose: Claude Code no longer takes the top back by itself.
-    _fresh_settings(keys=('openrouter', 'groq'))
-    _word(False)
+    # The owner deliberately puts another card on top: Claude Code no longer reclaims the top.
+    first_start(keys=('openrouter', 'groq'))
+    cli_says(False)
     main._routing_main_fix()
     check(
         'aside: with two cards the first one that can run is MAIN',
-        model_routing.main_provider(_model()) == 'openrouter',
-        str(_model().get('order')),
+        top_card() == 'openrouter',
+        str(card_order()),
     )
-    asyncio.run(
-        main.settings_set(section='model', data=json.dumps({'order': ['groq', 'openrouter']}))
-    )
+    post_model({'order': ['groq', 'openrouter']})
     check(
         'owner: a new top card chosen by hand clears the memory',
-        not _model().get('main_stood_aside'),
-        str(_model().get('main_stood_aside')),
+        not model_settings().get('main_stood_aside'),
+        str(model_settings().get('main_stood_aside')),
     )
-    _word(True)
+    cli_says(True)
     main._routing_main_fix()
     check(
         "owner: Claude Code signing in later leaves the owner's MAIN alone",
-        model_routing.main_provider(_model()) == 'groq',
-        str(_model().get('order')),
+        top_card() == 'groq',
+        str(card_order()),
     )
 
-    # A card that was not connected sat between Claude Code and OpenRouter: the return puts the old order back whole.
-    _fresh_settings()
-    cfg = cfgmod.read_settings()
-    cfg['model']['order'] = [CLAUDE, 'groq', 'openrouter']
-    cfgmod.write_settings(cfg)
-    _word(False)
+    # An unconnected card sat between Claude Code and OpenRouter: the return restores the old
+    # order in full.
+    first_start()
+    update_model_settings(order=[CLAUDE, 'groq', 'openrouter'])
+    cli_says(False)
     main._routing_main_fix()
     check(
         'aside: the first card that can run goes on top',
-        _model().get('order') == ['openrouter', CLAUDE, 'groq'],
-        str(_model().get('order')),
+        card_order() == ['openrouter', CLAUDE, 'groq'],
+        str(card_order()),
     )
-    _word(True)
+    cli_says(True)
     main._routing_main_fix()
     check(
         "return: the fallback order is the owner's again",
-        _model().get('order') == [CLAUDE, 'groq', 'openrouter'],
-        str(_model().get('order')),
+        card_order() == [CLAUDE, 'groq', 'openrouter'],
+        str(card_order()),
     )
 
-    # The Models page leaves out a Claude Code that is not signed in: reordering below the top keeps its claim.
-    _fresh_settings(keys=('openrouter', 'groq'))
-    _word(False)
+    # The Models page omits a Claude Code that is not signed in: reordering below the top keeps
+    # its claim.
+    first_start(keys=('openrouter', 'groq'))
+    cli_says(False)
     main._routing_main_fix()
-    asyncio.run(
-        main.settings_set(section='model', data=json.dumps({'order': ['openrouter', 'groq']}))
-    )
-    m = _model()
+    post_model({'order': ['openrouter', 'groq']})
+    model = model_settings()
     check(
         'page: a save without Claude Code keeps it in the order and remembers it',
-        CLAUDE in (m.get('order') or []) and m.get('main_stood_aside') == CLAUDE,
-        str(m.get('order')),
+        CLAUDE in (model.get('order') or []) and model.get('main_stood_aside') == CLAUDE,
+        str(model.get('order')),
     )
-    _word(True)
+    cli_says(True)
     main._routing_main_fix()
     check(
         'page: Claude Code still takes the top back once signed in',
-        model_routing.main_provider(_model()) == CLAUDE,
-        str(_model().get('order')),
+        top_card() == CLAUDE,
+        str(card_order()),
     )
 
     # No other card can run: nothing moves.
-    _fresh_settings(keys=())
-    _word(False)
+    first_start(keys=())
+    cli_says(False)
     check(
         'aside: Claude Code alone is never moved',
-        not main._routing_main_fix() and model_routing.main_provider(_model()) == CLAUDE,
+        not main._routing_main_fix() and top_card() == CLAUDE,
     )
-    _word(None)
+    cli_says(None)
 
 
-def _chip(mp):
-    mp.setattr(main, 'find_claude_cli', lambda: '/opt/fake/claude')
-    m = _fresh_settings()
-    _word(False)
-    view = main._route_view(m, {'pinned_provider': CLAUDE, 'pinned_model': 'opus'})
-    content = view.get('content', '')
+def check_composer_chip(mp):
+    claude_is_installed(mp)
+    model = first_start()
+    cli_says(False)
+    view = main._route_view(model, PINNED_TO_CLAUDE)
+    chip = view.get('content', '')
     check(
         'chip: the turn runs on OpenRouter',
         view.get('provider') == 'openrouter' and view.get('fallback') is True,
@@ -431,52 +447,52 @@ def _chip(mp):
     )
     check(
         'chip: it says Claude Code is not signed in',
-        'chưa đăng nhập' in content or 'is not signed in' in content,
-        content,
+        'chưa đăng nhập' in chip or 'is not signed in' in chip,
+        chip,
     )
     check(
         'chip: it never says Claude Code lost a sign-in it never had',
-        'mất đăng nhập' not in content and 'lost its sign-in' not in content,
-        content,
+        'mất đăng nhập' not in chip and 'lost its sign-in' not in chip,
+        chip,
     )
     main._note_signin_lost(CLAUDE)
-    view = main._route_view(m, {'pinned_provider': CLAUDE, 'pinned_model': 'opus'})
+    chip = main._route_view(model, PINNED_TO_CLAUDE).get('content', '')
     check(
         'chip: a sign-in lost during a turn is still called lost',
-        'mất đăng nhập' in view.get('content', '') or 'lost its sign-in' in view.get('content', ''),
-        view.get('content'),
+        'mất đăng nhập' in chip or 'lost its sign-in' in chip,
+        chip,
     )
     main._SIGNED_OUT.clear()
-    _word(None)
+    cli_says(None)
 
 
-def _channels(mp):
-    mp.setattr(main, 'find_claude_cli', lambda: '/opt/fake/claude')
-    _fresh_settings(keys=('groq',))
+def check_channels(mp):
+    claude_is_installed(mp)
+    first_start(keys=('groq',))
     mp.setattr(main.inbox, 'add', lambda text, **kw: {})
     check(
         "channel: an API card with no key is Claude Code's turn",
         main._tg_signin_card('ollama-local', 'api', '') == CLAUDE
         and main._tg_signin_card('groq', 'api', 'gsk') == 'groq',
     )
-    calls = []
+    tried = []
 
-    async def fake_engine(text, meta, progress, *, prov, kind, api_key, **_kw):
-        calls.append(prov)
+    async def engine_stub(text, meta, progress, *, prov, kind, api_key, **_kw):
+        tried.append(prov)
         if kind == 'api' and not api_key:
-            return {'text': NOT_LOGGED_IN, 'files': []}  # the Claude Code branch, signed out
+            return {'text': NOT_LOGGED_IN, 'files': []}  # the signed-out Claude Code branch
         return {'text': 'Doanh thu hôm nay 12 triệu.', 'files': []}
 
-    async def quiet(*_a, **_k):
+    async def silent(*_a, **_k):
         return ''
 
-    mp.setattr(main, '_tg_answer_engine', fake_engine)
+    mp.setattr(main, '_tg_answer_engine', engine_stub)
     mp.setattr(
         main, '_chat_provider_kenh', lambda _m, _c, _k='': ('ollama-local', 'api', '', 'qwen3')
     )
-    mp.setattr(main, '_canh_bao_hua_suong', quiet)
+    mp.setattr(main, '_canh_bao_hua_suong', silent)
     mp.setattr(main, '_record_quality_shadow', lambda *a, **k: None)
-    out = asyncio.run(
+    result = asyncio.run(
         main._tg_answer(
             'Doanh thu hôm nay?',
             {'chat_id': 'owner-z'},
@@ -485,7 +501,7 @@ def _channels(mp):
             ghi_kho=False,
         )
     )
-    text = out.get('text') if isinstance(out, dict) else str(out)
+    text = result.get('text') if isinstance(result, dict) else str(result)
     check(
         "channel: Claude Code's 'Not logged in' is never posted as the answer",
         NOT_LOGGED_IN not in text,
@@ -493,19 +509,22 @@ def _channels(mp):
     )
     check(
         'channel: the turn is answered by the next card',
-        calls[:1] == ['ollama-local'] and 'groq' in calls and isinstance(out, dict),
-        str(calls),
+        tried[:1] == ['ollama-local'] and 'groq' in tried and isinstance(result, dict),
+        str(tried),
     )
     main._SIGNED_OUT.clear()
 
 
 def main_test(mp, tmp):
-    _cli_word(mp)
-    _routing(mp)
-    _status_bar(mp)
-    _stand_aside(mp)
-    _chip(mp)
-    _channels(mp)
+    for scenario in (
+        check_cli_word,
+        check_routing,
+        check_status_bar,
+        check_stand_aside,
+        check_composer_chip,
+        check_channels,
+    ):
+        scenario(mp)
 
 
 def test_claude_not_signed_in_route(monkeypatch, tmp_path):
@@ -515,7 +534,9 @@ def test_claude_not_signed_in_route(monkeypatch, tmp_path):
 
 if __name__ == '__main__':
 
-    class _Patch:
+    class UndoablePatch:
+        """The slice of pytest's monkeypatch this file uses, for running without pytest."""
+
         def __init__(self):
             self._undo = []
 
@@ -527,11 +548,11 @@ if __name__ == '__main__':
             for obj, name, old in reversed(self._undo):
                 setattr(obj, name, old)
 
-    mp = _Patch()
-    tmp = Path(tempfile.mkdtemp(prefix='naota-claude-not-signed-in-run-'))
+    patcher = UndoablePatch()
+    scratch = Path(tempfile.mkdtemp(prefix='naota-claude-not-signed-in-run-'))
     try:
-        main_test(mp, tmp)
+        main_test(patcher, scratch)
     finally:
-        mp.undo()
+        patcher.undo()
     print(('\nFAILED: ' + ', '.join(_fails)) if _fails else '\nAll passed')
     sys.exit(1 if _fails else 0)

@@ -299,7 +299,10 @@ check(
     'ENV NAOTA_BROWSER_DEPS=${WITH_BROWSER_DEPS}' in df,
 )
 pp = open(os.path.join(ROOT, 'tests', 'python', '_paths.py'), encoding='utf-8').read()
-check('tests never download a real browser', '_os.environ["NAOTA_SKIP_BROWSER"] = "1"' in pp)
+check(
+    'tests never download a real browser',
+    "'NAOTA_SKIP_BROWSER': '1'," in pp and '_os.environ.update(_NO_REAL_SERVICES)' in pp,
+)
 
 # ---- 10. Chữ hiện cho người dùng phải có dấu, và không có em dash ----
 import json  # noqa: E402

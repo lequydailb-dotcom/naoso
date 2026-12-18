@@ -1,29 +1,29 @@
-"""Bật mức tiết kiệm thì nó phải CHẠY THẬT, trên MỌI bộ não, và phải TỰ KHAI đúng.
+"""Turning on a saving level has to REALLY work, on EVERY brain, and report itself honestly.
 
     python tests/run.py tiet_kiem_chay_that
 
-Vì sao có file này. Trang Tiết kiệm token đã nói được nó tiết kiệm bao nhiêu và đặt
-tên chế độ cho dễ hiểu, nhưng chưa ai kiểm chuyện cơ bản nhất: bấm vào rồi thì có
-thật sự tiết kiệm không. Rà lại thì thủng ở bốn chỗ, và cả bốn đều IM LẶNG - trang vẫn báo
-xanh, người dùng vẫn trả tiền như cũ:
+Why this file exists. The token saving page could already say how much it saves and give its
+modes friendly names, yet nobody had checked the most basic thing: after a click, does it really
+save? A review found four holes, all of them SILENT. The page stayed green and the user kept
+paying as before:
 
-  1. `_quota` fail-closed đòi hạn mức khai tay, mà bảng gợi ý `model_limits.KNOWN_LIMITS`
-     hiện CHỈ có Groq. Nên OpenRouter, OpenAI, Gemini, Anthropic API bấm mức Tối ưu là bật
-     một đường chết: mọi lượt trả về `hard_quota_unknown` rồi gửi nguyên CLAUDE.md. Bốn trên
-     năm engine API key dính.
-  2. `/runtime/preset` chỉ khai hạn mức khi danh sách còn TRỐNG. Đổi bộ não - đúng thứ Naota
-     mời chào - là kẹt lại với hạn mức của bộ não cũ, `_quota` lọc theo provider nên không
-     khớp cái nào, và mức tiết kiệm lặng lẽ ngừng chạy.
-  3. `pin_execution_path` cho ai ghim trước thắng. Trên engine API, các tầng Phase 9/7/6/5
-     chạy TRƯỚC Phase 8 và tầng nào không nhận lượt thì ghim luôn "legacy". Phase 8 nhận
-     lượt, gói ngữ cảnh nhỏ lại thật, nhưng ghim "sources" tới nơi thì đã muộn: dòng dưới
-     câu trả lời ghi "Đầy đủ" và bảng đo 24 giờ xếp lượt đó vào cột đường cũ.
-  4. Mức "Siêu tiết kiệm" hơn "Tối ưu" ở đúng đường tắt cho câu hỏi đơn giản, mà đường đó
-     chỉ chạy trên engine API key. Bộ não gói thuê bao bấm vào thì y hệt mức Tối ưu, trong
-     khi trang vẫn khoe giảm 96%.
+  1. `_quota` fails closed and wants a hand-declared limit, while the suggestion table
+     `model_limits.KNOWN_LIMITS` ONLY covers Groq. So OpenRouter, OpenAI, Gemini and the
+     Anthropic API, once set to Optimal, switched on a dead path: every turn came back
+     `hard_quota_unknown` and sent the whole CLAUDE.md. Four of the five API key engines.
+  2. `/runtime/preset` only declared limits while the list was still EMPTY. Switching brain,
+     which Naota actively invites, left the old brain's limits in place; `_quota` filters by
+     provider, nothing matched, and saving quietly stopped.
+  3. `pin_execution_path` let whoever pinned first win. On API engines the Phase 9/7/6/5 layers
+     run BEFORE Phase 8 and any layer that declines a turn pins "legacy". Phase 8 took the turn
+     and really shrank the context, but its "sources" pin came too late: the line under the
+     answer said "Đầy đủ" and the 24 hour table filed the turn under the old path.
+  4. "Siêu tiết kiệm" beats "Tối ưu" only through the shortcut for simple questions, and that
+     shortcut ran only on API key engines. A subscription brain got exactly the Optimal level,
+     while the page still boasted a 96% cut.
 
-File này chạy THẬT: dựng máy sạch, bấm mức như người dùng bấm, rồi hỏi thẳng lớp quyết định
-xem lượt này đi đường nào.
+The file runs FOR REAL: build a clean machine, pick a level the way a user does, then ask the
+decision layer directly which path the turn takes.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -41,48 +41,53 @@ import config as cfg  # noqa: E402
 import context_runtime  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+QUESTION = 'doanh thu hom nay the nao'
+
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# Brain tối thiểu nhưng THẬT: có bộ nhớ để Phase 8 còn thứ mà chọn lọc.
+def write_file(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+
+
+# A small but REAL brain: there is memory, so Phase 8 has something to select from.
 BRAIN = Path(tempfile.mkdtemp(prefix='naota-tkct-brain-'))
-(BRAIN / 'Memory' / 'facts').mkdir(parents=True, exist_ok=True)
-(BRAIN / 'Memory' / 'MEMORY.md').write_text(
-    '- [user] Chu ho kinh doanh nuoc mam\n', encoding='utf-8'
-)
-(BRAIN / 'Memory' / 'facts' / 'chu.md').write_text(
-    '---\ntype: user\n---\nChu ho kinh doanh nuoc mam truyen thong.\n', encoding='utf-8'
+write_file(BRAIN / 'Memory' / 'MEMORY.md', '- [user] Chu ho kinh doanh nuoc mam\n')
+write_file(
+    BRAIN / 'Memory' / 'facts' / 'chu.md',
+    '---\ntype: user\n---\nChu ho kinh doanh nuoc mam truyen thong.\n',
 )
 (BRAIN / 'skills').mkdir(exist_ok=True)
 
 
-def dat_bo_nao(provider, model, key_field=None):
-    s = cfg.read_settings()
-    m = s.setdefault('model', {})
-    m['main'] = {'provider': provider, 'model': model}
+def use_brain(provider, model, key_field=None):
+    settings = cfg.read_settings()
+    model_section = settings.setdefault('model', {})
+    model_section['main'] = {'provider': provider, 'model': model}
     if key_field:
-        m[key_field] = 'test-key'
-    cfg.write_settings(s)
+        model_section[key_field] = 'test-key'
+    cfg.write_settings(settings)
 
 
-def bam_muc(level):
+def pick_level(level):
     return asyncio.run(main.runtime_preset_set(level=level))
 
 
-def quyet_dinh(provider, model, kind, phien='s'):
-    """Hỏi thẳng lớp quyết định: lượt này đi đường tiết kiệm hay đường cũ."""
+def path_for_turn(provider, model, kind, session='s'):
+    """Ask the decision layer itself whether this turn takes the saving path or the old one."""
     return main._get_adaptive_context().prepare(
         None,
-        'doanh thu hom nay the nao',
+        QUESTION,
         BRAIN,
-        phien,
-        [{'role': 'user', 'content': 'doanh thu hom nay the nao', 'id': 1}],
+        session,
+        [{'role': 'user', 'content': QUESTION, 'id': 1}],
         'dashboard',
         provider,
         model,
@@ -91,11 +96,20 @@ def quyet_dinh(provider, model, kind, phien='s'):
     )
 
 
-# ============================================================
-# 1. MỌI bộ não bấm mức Tối ưu đều phải tiết kiệm thật
-# ============================================================
-# Đây là phần thủng nặng nhất và im lặng nhất: bốn trên năm engine API key.
-BO_NAO = [
+def declared_quota_profiles():
+    runtime = cfg.read_settings().get('context_runtime') or {}
+    return (runtime.get('context_sources') or {}).get('quota_profiles') or []
+
+
+def saving_estimate():
+    return asyncio.run(main._uoc_tinh_tiet_kiem('brain'))
+
+
+# ------------------------------------------------------------------
+# 1. EVERY brain set to Optimal must really save
+# ------------------------------------------------------------------
+# The worst and quietest hole: four of the five API key engines.
+BRAINS = [
     ('Groq', 'groq', 'llama-3.3-70b-versatile', 'groq_api_key', 'api'),
     ('OpenRouter', 'openrouter', 'openai/gpt-4o-mini', 'openrouter_key', 'api'),
     ('OpenAI', 'openai', 'gpt-4o-mini', 'openai_api_key', 'api'),
@@ -104,194 +118,188 @@ BO_NAO = [
     ('ChatGPT (gói)', 'openai-oauth', 'gpt-5.6-luna', None, 'oauth'),
     ('Claude Code (gói)', 'anthropic-cli', 'opus', None, 'cli'),
 ]
-for nhan, prov, model, kf, kind in BO_NAO:
-    dat_bo_nao(prov, model, kf)
-    bam_muc('saving')
-    ke = quyet_dinh(prov, model, kind, f's-{prov}')
+for label, provider, model, key_field, kind in BRAINS:
+    use_brain(provider, model, key_field)
+    pick_level('saving')
+    decision = path_for_turn(provider, model, kind, f's-{provider}')
     check(
-        f"'{nhan}' bấm Tối ưu thì đi đường tiết kiệm thật",
-        ke.action == 'use' and ke.reason == 'compiled',
+        f"'{label}' on Optimal really takes the saving path",
+        decision.action == 'use' and decision.reason == 'compiled',
     )
-    if ke.action != 'use':
-        print(f'     -> action={ke.action} reason={ke.reason}')
+    if decision.action != 'use':
+        print(f'     -> action={decision.action} reason={decision.reason}')
 
-# Và trần mặc định cho engine API phải có thật trong config, không thì mọi thứ trên chỉ
-# đang chạy nhờ một mặc định ngầm ở đâu đó.
-_rt_mac_dinh = cfg._DEFAULT.get('context_runtime') or {}
+# The default ceiling for API engines has to exist in the config itself, otherwise all of the
+# above only works thanks to some hidden default somewhere.
+default_runtime = cfg._DEFAULT.get('context_runtime') or {}
 check(
-    'config có trần ngữ cảnh mặc định cho engine API key',
-    isinstance(_rt_mac_dinh.get('api_context'), dict)
-    and int(_rt_mac_dinh['api_context'].get('context_window') or 0) > 0,
+    'the config has a default context ceiling for API key engines',
+    isinstance(default_runtime.get('api_context'), dict)
+    and int(default_runtime['api_context'].get('context_window') or 0) > 0,
 )
-_q = acr.AdaptiveContextCanary._api_context_quota({'context_runtime': _rt_mac_dinh})
-check('trần đó dựng được thành ngân sách dùng ngay', bool(_q) and _q['hard_input'] > 0)
-# SOFT là điểm mấu chốt: đây là con số của CHÍNH TA, không phải lời nhà cung cấp. Lấy nó ra
-# từ chối lượt chat của người dùng là vượt quyền.
+api_quota = acr.AdaptiveContextCanary._api_context_quota({'context_runtime': default_runtime})
 check(
-    'CANARY: trần tự khai phải là SOFT, không được dùng để chặn lượt chat', _q.get('soft') is True
+    'that ceiling turns into a ready-to-use budget', bool(api_quota) and api_quota['hard_input'] > 0
 )
+# SOFT is the crux: this number is OUR OWN, not a provider's promise. Using it to refuse the
+# user's chat turn would be overreach.
 check(
-    'trần thuê bao cũng vậy',
-    (acr.AdaptiveContextCanary._subscription_quota({'context_runtime': _rt_mac_dinh}) or {}).get(
-        'soft'
-    )
-    is True,
+    'CANARY: a self-declared ceiling must be SOFT, never used to block a chat turn',
+    api_quota.get('soft') is True,
 )
-_src = (SERVER / 'adaptive_context_runtime.py').read_text(encoding='utf-8')
-_i = _src.find('quota_reason = context_compiler.quota_block_reason(report)')
-_khoi = _src[_i : _i + 1800]
-check(
-    'CANARY: vượt ngân sách SOFT thì về đường cũ, KHÔNG reject',
-    'quota.get("soft")' in _khoi and '"legacy", "self_declared_soft_over_budget"' in _khoi,
+subscription_quota = (
+    acr.AdaptiveContextCanary._subscription_quota({'context_runtime': default_runtime}) or {}
 )
-check('nhánh reject cho hạn mức THẬT vẫn còn nguyên', '"reject", quota_reason' in _khoi)
-check(
-    'xét nhánh soft TRƯỚC nhánh reject',
-    _khoi.find('quota.get("soft")') < _khoi.find('"reject", quota_reason'),
-)
-# Hạn mức khai tay và hạn mức HỌC ĐƯỢC là số thật, phải xét trước mọi trần tự khai.
-_i2 = _src.find('quota = self._quota(settings, provider, model)')
-_thu_tu = _src[_i2 : _i2 + 700]
-check(
-    'CANARY: khai tay > học được > trần thuê bao > trần API mặc định',
-    _thu_tu.find('self._quota(')
-    < _thu_tu.find('self._learned_quota(')
-    < _thu_tu.find('self._subscription_quota(')
-    < _thu_tu.find('self._api_context_quota('),
-)
+check('the subscription ceiling too', subscription_quota.get('soft') is True)
 
-
-# ============================================================
-# 2. Đổi bộ não thì hạn mức phải theo, không kẹt lại ở bộ não cũ
-# ============================================================
-dat_bo_nao('groq', 'llama-3.3-70b-versatile', 'groq_api_key')
-bam_muc('saving')
-_qp1 = ((cfg.read_settings().get('context_runtime') or {}).get('context_sources') or {}).get(
-    'quota_profiles'
-) or []
+runtime_source = (SERVER / 'adaptive_context_runtime.py').read_text(encoding='utf-8')
+quota_check_at = runtime_source.find('quota_reason = context_compiler.quota_block_reason(report)')
+quota_branch = runtime_source[quota_check_at : quota_check_at + 1800]
 check(
-    'bấm mức trên Groq thì khai được hạn mức Groq',
-    any(str(x.get('provider')) == 'groq' for x in _qp1),
+    'CANARY: over a SOFT budget falls back to the old path, NO reject',
+    'quota.get("soft")' in quota_branch
+    and '"legacy", "self_declared_soft_over_budget"' in quota_branch,
 )
-# Đổi sang một model Groq khác: hạn mức mới phải được THÊM, không phải bị bỏ qua.
-dat_bo_nao('groq', 'qwen3-32b', 'groq_api_key')
-bam_muc('saving')
-_qp2 = ((cfg.read_settings().get('context_runtime') or {}).get('context_sources') or {}).get(
-    'quota_profiles'
-) or []
-check('CANARY: đổi model thì hạn mức mới được BỔ SUNG, không bị bỏ qua', len(_qp2) > len(_qp1))
+check('the reject branch for a REAL limit is still there', '"reject", quota_reason' in quota_branch)
 check(
-    'và hạn mức cũ vẫn còn (không xoá của người vận hành)',
-    {str(x.get('id')) for x in _qp1} <= {str(x.get('id')) for x in _qp2},
+    'the soft branch is tested BEFORE the reject branch',
+    quota_branch.find('quota.get("soft")') < quota_branch.find('"reject", quota_reason'),
 )
+# Hand-declared and LEARNED limits are real numbers and must come before any self-declared ceiling.
+lookup_at = runtime_source.find('quota = self._quota(settings, provider, model)')
+lookup_order = runtime_source[lookup_at : lookup_at + 700]
 check(
-    'bấm lại lần nữa không đẻ bản sao',
-    (bam_muc('saving') or True)
-    and len(
-        ((cfg.read_settings().get('context_runtime') or {}).get('context_sources') or {}).get(
-            'quota_profiles'
-        )
-        or []
-    )
-    == len(_qp2),
-)
-# Và sau khi đã có hạn mức của Groq, đổi sang provider khác vẫn phải tiết kiệm được.
-dat_bo_nao('openrouter', 'openai/gpt-4o-mini', 'openrouter_key')
-bam_muc('saving')
-check(
-    'CANARY: đổi hẳn sang bộ não khác vẫn tiết kiệm được',
-    quyet_dinh('openrouter', 'openai/gpt-4o-mini', 'api', 's-doi').action == 'use',
+    'CANARY: hand-declared > learned > subscription ceiling > default API ceiling',
+    lookup_order.find('self._quota(')
+    < lookup_order.find('self._learned_quota(')
+    < lookup_order.find('self._subscription_quota(')
+    < lookup_order.find('self._api_context_quota('),
 )
 
+# ------------------------------------------------------------------
+# 2. Switching brain brings its limits along, instead of sticking with the old brain's
+# ------------------------------------------------------------------
+use_brain('groq', 'llama-3.3-70b-versatile', 'groq_api_key')
+pick_level('saving')
+first_profiles = declared_quota_profiles()
+check(
+    'picking a level on Groq declares a Groq limit',
+    any(str(p.get('provider')) == 'groq' for p in first_profiles),
+)
+# Another Groq model: its limit has to be ADDED, not skipped.
+use_brain('groq', 'qwen3-32b', 'groq_api_key')
+pick_level('saving')
+second_profiles = declared_quota_profiles()
+check(
+    'CANARY: a model switch ADDS the new limit instead of skipping it',
+    len(second_profiles) > len(first_profiles),
+)
+check(
+    "and the old limit is still there (the operator's entries are never removed)",
+    {str(p.get('id')) for p in first_profiles} <= {str(p.get('id')) for p in second_profiles},
+)
+check(
+    'picking again creates no duplicate',
+    (pick_level('saving') or True) and len(declared_quota_profiles()) == len(second_profiles),
+)
+# With Groq limits already present, moving to a different provider must still save.
+use_brain('openrouter', 'openai/gpt-4o-mini', 'openrouter_key')
+pick_level('saving')
+check(
+    'CANARY: switching to another brain altogether still saves',
+    path_for_turn('openrouter', 'openai/gpt-4o-mini', 'api', 's-doi').action == 'use',
+)
 
-# ============================================================
-# 3. Lượt đi đường tiết kiệm phải được GHI NHẬN là đường tiết kiệm
-# ============================================================
-# Trên engine API, các tầng Phase 9/7/6/5 chạy trước và tầng nào không nhận lượt thì ghim
-# "legacy". Ai ghim trước thắng, nên Phase 8 nhận lượt rồi mà nhãn vẫn là đường cũ.
-_rt = context_runtime.ObserveRuntime(
+# ------------------------------------------------------------------
+# 3. A turn on the saving path must be RECORDED as the saving path
+# ------------------------------------------------------------------
+# On API engines the Phase 9/7/6/5 layers run first and any of them that declines a turn pins
+# "legacy". First pin won, so Phase 8 took the turn and the label still said old path.
+observer = context_runtime.ObserveRuntime(
     Path(tempfile.mkdtemp(prefix='naota-tkct-rt-')), lambda: cfg.read_settings()
 )
-_tr = _rt.start_turn('phien-ghim', 'brain', 'dashboard')
-_rt.pin_execution_path(_tr, 'legacy', 1, 'fast-path-canary-v1', 'outside_allocation')
-check('tầng không nhận lượt thì ghim đường cũ', _tr.execution_path == 'legacy')
-_sau = _rt.pin_execution_path(_tr, 'sources', None, 'adaptive-context-sources-v1', 'ctx')
+turn = observer.start_turn('phien-ghim', 'brain', 'dashboard')
+observer.pin_execution_path(turn, 'legacy', 1, 'fast-path-canary-v1', 'outside_allocation')
+check('a layer that declines the turn pins the old path', turn.execution_path == 'legacy')
+pinned = observer.pin_execution_path(turn, 'sources', None, 'adaptive-context-sources-v1', 'ctx')
 check(
-    'CANARY: tầng sau NHẬN lượt thì nhãn phải đổi thành đường tiết kiệm',
-    _sau == 'sources' and _tr.execution_path == 'sources',
+    'CANARY: when a later layer TAKES the turn the label becomes the saving path',
+    pinned == 'sources' and turn.execution_path == 'sources',
 )
-# Đường thật không được ghi đè đường thật: nếu không thì nhãn thành cái cuối cùng gọi tới,
-# chứ không phải cái đã thật sự chạy.
-_rt.pin_execution_path(_tr, 'fast', None, 'fast-path-canary-v1', 'sau')
-check('CANARY: đường thật KHÔNG ghi đè đường thật', _tr.execution_path == 'sources')
-# Và đường cũ không bao giờ ghi đè ngược lại.
-_rt.pin_execution_path(_tr, 'legacy', None, 'write-single-step-v1', 'sau')
-check('CANARY: đường cũ không ghi đè ngược lại đường thật', _tr.execution_path == 'sources')
-
-# Bất biến cũ vẫn phải giữ: CÙNG một tầng ghim lại là do allocation bị sửa giữa lượt, và
-# một lượt đang chạy không được đổi đường vì ai đó vừa xoay knob.
-_tr2 = _rt.start_turn('phien-knob', 'brain', 'dashboard')
-_rt.pin_execution_path(_tr2, 'legacy', 1, 'fast-path-canary-v1', 'outside_allocation')
-_rt.pin_execution_path(_tr2, 'fast', 1, 'fast-path-canary-v1', 'assigned')
+# A real path never overwrites a real path, or the label would show whoever called last
+# instead of what actually ran.
+observer.pin_execution_path(turn, 'fast', None, 'fast-path-canary-v1', 'sau')
+check('CANARY: a real path does NOT overwrite a real path', turn.execution_path == 'sources')
+# And the old path never overwrites it backwards either.
+observer.pin_execution_path(turn, 'legacy', None, 'write-single-step-v1', 'sau')
 check(
-    'CANARY: cùng một tầng ghim lại giữa lượt thì KHÔNG đổi đường', _tr2.execution_path == 'legacy'
+    'CANARY: the old path does not overwrite a real path backwards',
+    turn.execution_path == 'sources',
 )
 
+# The older invariant still holds: the SAME layer pinning again means the allocation was edited
+# mid-turn, and a running turn must not switch path because someone turned a knob.
+knob_turn = observer.start_turn('phien-knob', 'brain', 'dashboard')
+observer.pin_execution_path(knob_turn, 'legacy', 1, 'fast-path-canary-v1', 'outside_allocation')
+observer.pin_execution_path(knob_turn, 'fast', 1, 'fast-path-canary-v1', 'assigned')
+check(
+    'CANARY: the same layer pinning again mid-turn does NOT change the path',
+    knob_turn.execution_path == 'legacy',
+)
 
-# ============================================================
-# 4. Mức "Siêu tiết kiệm" không được khoe con số bộ não này không với tới
-# ============================================================
-# Nhãn này từng gõ cứng kind=="api", nên khi đường tắt mở cho gói thuê bao thì trang vẫn dán
-# "không áp" lên đúng mức vừa được mở, và người dùng bấm vào rồi tưởng mình bấm nhầm. Nay nó
-# đọc cấu hình thật, và cả ba loại bộ não đều ăn được mức này.
-for _nhan_bn, _p_bn, _m_bn, _kf_bn in (
+# ------------------------------------------------------------------
+# 4. "Siêu tiết kiệm" must not boast a figure this brain cannot reach
+# ------------------------------------------------------------------
+# The label used to hard-code kind=="api", so once the shortcut opened to subscriptions the page
+# still stuck "không áp" on the very level just unlocked, and the user thought they clicked the
+# wrong thing. It now reads the real config, and all three kinds of brain qualify.
+MAX_LEVEL_BRAINS = (
     ('gói ChatGPT', 'openai-oauth', 'gpt-5.6-luna', None),
     ('gói Claude Code', 'anthropic-cli', 'opus', None),
     ('API key', 'groq', 'llama-3.3-70b-versatile', 'groq_api_key'),
-):
-    dat_bo_nao(_p_bn, _m_bn, _kf_bn)
+)
+for label, provider, model, key_field in MAX_LEVEL_BRAINS:
+    use_brain(provider, model, key_field)
     check(
-        f'CANARY: {_nhan_bn} ĂN được mức Siêu tiết kiệm',
-        (asyncio.run(main._uoc_tinh_tiet_kiem('brain'))['muc']['max']).get('ap_dung') is True,
+        f'CANARY: {label} qualifies for Siêu tiết kiệm',
+        saving_estimate()['muc']['max'].get('ap_dung') is True,
     )
 
-dat_bo_nao('groq', 'llama-3.3-70b-versatile', 'groq_api_key')
-_uoc_api = asyncio.run(main._uoc_tinh_tiet_kiem('brain'))
-_m_api = _uoc_api.get('muc') or {}
-check('bộ não API key: Siêu tiết kiệm áp dụng được', _m_api.get('max', {}).get('ap_dung') is True)
+use_brain('groq', 'llama-3.3-70b-versatile', 'groq_api_key')
+levels = saving_estimate().get('muc') or {}
+check('an API key brain: Siêu tiết kiệm applies', levels.get('max', {}).get('ap_dung') is True)
 check(
-    'và thật sự tốn ít token hơn mức Tối ưu',
-    _m_api['max']['token_moi_request'] < _m_api['saving']['token_moi_request'],
+    'and it really spends fewer tokens than Optimal',
+    levels['max']['token_moi_request'] < levels['saving']['token_moi_request'],
 )
 
-# Giao diện phải VẼ được chuyện đó ra, không thì con số đúng nằm trong JSON mà người dùng
-# vẫn đọc nhầm.
-# Khối chọn mức nằm ở đầu trang Mức dùng (trước đó là trang riêng trong rail).
-_USAGE = (ROOT / 'dashboard' / 'usage.js').read_text(encoding='utf-8')
-# Câu tiếng Việt dời vào từ điển i18n, usage.js chỉ còn gọi window.t("khoa").
-# Nên kiểm CẢ HAI vế: trang gọi đúng khoá, và khoá đó trong vi.json nói đúng câu.
-_VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+# The UI has to DRAW that, or the right number sits in the JSON while the user still misreads.
+# The level picker lives at the top of the Usage page (it used to be its own rail page).
+usage_js = (ROOT / 'dashboard' / 'usage.js').read_text(encoding='utf-8')
+# The Vietnamese wording moved into the i18n dictionary and usage.js only calls window.t("key"),
+# so BOTH halves are checked: the page uses the right key, and vi.json says the right thing.
+vi_strings = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 check(
-    "trang có vẽ dấu 'không áp cho model đang dùng'",
-    'usage.muc.na' in _USAGE
-    and 'tk-muc-na' in _USAGE
-    and 'không áp cho model đang dùng' in _VI.get('usage.muc.na', ''),
+    "the page draws the 'không áp cho model đang dùng' mark",
+    'usage.muc.na' in usage_js
+    and 'tk-muc-na' in usage_js
+    and 'không áp cho model đang dùng' in vi_strings.get('usage.muc.na', ''),
 )
-check('CANARY: và THẬT SỰ gọi khi vẽ nút', 'm.ap_dung === false' in _USAGE)
-check('có CSS cho dấu đó', '.tk-muc-na{' in _USAGE)
+check('CANARY: and REALLY calls it when drawing the buttons', 'm.ap_dung === false' in usage_js)
+check('there is CSS for that mark', '.tk-muc-na{' in usage_js)
 
-
-# ============================================================
-# 5. Cảnh báo của máy chủ không được nuốt
-# ============================================================
-# Máy chủ trả `canh_bao` nhưng giao diện chưa bao giờ hiện nó: người dùng chỉ
-# thấy một dòng xanh "đã bật, có hiệu lực ngay" kể cả khi máy chủ vừa nói ngược lại.
-check('CANARY: giao diện đọc canh_bao từ máy chủ', 'res.j.canh_bao' in _USAGE)
-_i3 = _USAGE.find('res.j.canh_bao')
+# ------------------------------------------------------------------
+# 5. A warning from the server must not be swallowed
+# ------------------------------------------------------------------
+# The server returns `canh_bao` but the UI never showed it: the user only saw a green "đã bật,
+# có hiệu lực ngay" even when the server had just said the opposite.
+check('CANARY: the UI reads canh_bao from the server', 'res.j.canh_bao' in usage_js)
+warning_at = usage_js.find('res.j.canh_bao')
+warning_code = usage_js[warning_at : warning_at + 600]
 check(
-    'CANARY: và ghép nó vào đúng thông báo hiện ra',
-    'cb' in _USAGE[_i3 : _i3 + 600] and 'tk-muc-toast' in _USAGE[_i3 : _i3 + 600],
+    'CANARY: and puts it into the toast that is shown',
+    'cb' in warning_code and 'tk-muc-toast' in warning_code,
 )
 
-print(('\nFAILED: ' + ', '.join(_fails)) if _fails else '\nAll passed')
-sys.exit(1 if _fails else 0)
+print(('\nFAILED: ' + ', '.join(failures)) if failures else '\nAll passed')
+sys.exit(1 if failures else 0)

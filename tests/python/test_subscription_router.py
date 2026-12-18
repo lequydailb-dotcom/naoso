@@ -204,12 +204,12 @@ check(
 # rỗng là Naota tự khai mình không có skill nào rồi đi tạo lại thứ đã có.
 check(
     'CANARY: quét skill không phụ thuộc include_skills (chỉ mục phải nói thật)',
-    'if include_skills' not in _bsp[: _bsp.find('_skills = skill_router.list_skills(root')]
-    and '_skills = skill_router.list_skills(root' in _bsp,
+    'if include_skills' not in _bsp[: _bsp.find('skills = skill_router.list_skills(root')]
+    and 'skills = skill_router.list_skills(root' in _bsp,
 )
 check(
     'khối ROUTER SKILL dài mới là thứ bị gập lại',
-    'if include_skills:\n            base += _skill_router_block(' in _bsp,
+    'if include_skills:\n        try:\n            prompt += _skill_router_block(' in _bsp,
 )
 
 # Cố ý KHÔNG gọi build_system_prompt() thật ở đây: nó quét brains/ của chính người dùng (dữ

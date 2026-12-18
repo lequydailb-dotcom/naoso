@@ -211,7 +211,7 @@ def test_background_prompts_are_built_on_a_worker_thread():
     assert 'await asyncio.to_thread(self.deps.build_agent_prompt, brain, agent)' in rem
     loops = (SERVER / 'self_improve.py').read_text(encoding='utf-8')
     assert 'await asyncio.to_thread(self.deps.build_system_prompt, brain)' in loops
-    assert 'await asyncio.to_thread(self.deps.build_agent_prompt, brain, loop["agent"])' in loops
+    assert "await asyncio.to_thread(self.deps.build_agent_prompt, brain, loop['agent'])" in loops
 
 
 if __name__ == '__main__':

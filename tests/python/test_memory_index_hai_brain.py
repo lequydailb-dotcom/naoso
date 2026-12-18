@@ -1,18 +1,18 @@
-"""Hai brain có file bộ nhớ giống hệt nhau phải cùng dựng được chỉ mục bộ nhớ.
+"""Two brains holding byte-identical memory files can both build a memory index.
 
     python tests/run.py memory_index_hai_brain
 
-Lỗi thật: Brain Default và Brain Phụ cùng có
-`memory/facts/cach-lam-viec-chuan.md` và cùng một dòng ở `memory/MEMORY.md`. record_id chỉ
-băm (đường dẫn tương đối | dòng | nội dung), KHÔNG có scope, mà bảng memory_records lại khai
-record_id là khóa chính. rebuild() của brain thứ hai xóa bản ghi cũ theo scope của NÓ rồi
-INSERT, đụng ngay bản ghi cùng id còn nằm đó của brain thứ nhất:
+The real failure: Brain Default and a second brain both carried
+`memory/facts/cach-lam-viec-chuan.md` and the same line in `memory/MEMORY.md`. A record_id
+was a hash of (relative path | line | content) with no scope in it, yet memory_records uses
+record_id as its primary key. When the second brain rebuilt, it deleted the old rows of its
+OWN scope and inserted, colliding with the identical id still owned by the first brain:
 `sqlite3.IntegrityError: UNIQUE constraint failed: memory_records.record_id`.
 
-Hệ quả: nguồn bộ nhớ của đường tiết kiệm ở brain đó không dựng được, lượt nào cũng lỗi, và
-không có dòng nào báo cho người dùng. Cách né tạm là đổi tên file ở một brain, tức là bộ nhớ
-chung giữa hai brain bị coi là lỗi. Ba bài kiểm dưới đây khóa lại: cả hai cùng dựng được,
-truy vấn always_on của mỗi scope chỉ trả bản ghi của scope đó, và chỉ mục cũ (v2) tự dựng lại.
+The cheap-path memory source of that brain then failed on every turn, silently. The only
+workaround was renaming the file in one brain, which treated shared memory as a bug. The
+tests below lock in three things: both brains build, an always_on lookup per scope returns
+only that scope's rows, and an index left over from v2 rebuilds itself.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -33,69 +33,76 @@ MEMORY_MD = (
     '- [Cách làm việc chuẩn](facts/cach-lam-viec-chuan.md) - báo cáo ngắn, số thật, so kỳ trước\n'
 )
 FACT_REL = 'memory/facts/cach-lam-viec-chuan.md'
+BRAIN_NAMES = ('brain-default', 'japan-vip-content')
 
 
-def _write(path: Path, text: str):
+def write_text(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding='utf-8')
 
 
-def _brain(root: Path, name: str) -> Path:
-    """Hai brain chép chung một bộ file bộ nhớ - đúng tình huống gây lỗi."""
+def make_brain(root: Path, name: str) -> Path:
+    """A brain with the shared memory files: exactly the setup that used to crash."""
     brain = root / name
-    _write(brain / 'memory' / 'MEMORY.md', MEMORY_MD)
-    _write(brain / FACT_REL, FACT_MD)
+    write_text(brain / 'memory' / 'MEMORY.md', MEMORY_MD)
+    write_text(brain / FACT_REL, FACT_MD)
     return brain
 
 
-def _ids(db: sqlite3.Connection, scope: str) -> set[str]:
-    return {
-        row[0] for row in db.execute('SELECT record_id FROM memory_records WHERE scope=?', (scope,))
-    }
+def make_two_brains(root: Path):
+    return tuple(make_brain(root, name) for name in BRAIN_NAMES)
+
+
+def open_index_db(tmp_path) -> sqlite3.Connection:
+    return sqlite3.connect(tmp_path / 'state' / 'memory_index.db')
+
+
+def record_ids(db: sqlite3.Connection, scope: str) -> set[str]:
+    rows = db.execute('SELECT record_id FROM memory_records WHERE scope=?', (scope,))
+    return {row[0] for row in rows}
 
 
 def test_hai_brain_giong_het_cung_dung_duoc_chi_muc(tmp_path):
-    a = _brain(tmp_path, 'brain-default')
-    b = _brain(tmp_path, 'japan-vip-content')
+    first, second = make_two_brains(tmp_path)
     index = MemoryIndex(tmp_path / 'state')
 
-    built_a = index.rebuild(a)
-    built_b = index.rebuild(b)  # trước bản vá: IntegrityError ngay tại đây
-    assert built_a['rebuilt'] is True and built_b['rebuilt'] is True
-    assert built_a['record_count'] == built_b['record_count'] >= 2
+    first_build = index.rebuild(first)
+    second_build = index.rebuild(second)  # before the fix this raised IntegrityError
+    assert first_build['rebuilt'] is True and second_build['rebuilt'] is True
+    assert first_build['record_count'] == second_build['record_count'] >= 2
 
-    # Dựng brain sau không được xóa hay đè lên brain trước.
-    assert index.rebuild(a)['rebuilt'] is False
-    assert index.integrity_check(a)['ok'] is True
-    assert index.integrity_check(b)['ok'] is True
+    # Building the second brain must not have removed or overwritten the first one.
+    assert index.rebuild(first)['rebuilt'] is False
+    assert index.integrity_check(first)['ok'] is True
+    assert index.integrity_check(second)['ok'] is True
 
-    db = sqlite3.connect(tmp_path / 'state' / 'memory_index.db')
-    ids_a, ids_b = _ids(db, brain_scope(a)), _ids(db, brain_scope(b))
-    assert len(ids_a) == built_a['record_count']
-    assert len(ids_b) == built_b['record_count']
-    assert ids_a.isdisjoint(ids_b), 'cùng nội dung ở hai brain phải là hai bản ghi khác id'
+    db = open_index_db(tmp_path)
+    first_ids = record_ids(db, brain_scope(first))
+    second_ids = record_ids(db, brain_scope(second))
+    assert len(first_ids) == first_build['record_count']
+    assert len(second_ids) == second_build['record_count']
+    assert first_ids.isdisjoint(second_ids), 'cùng nội dung ở hai brain phải là hai bản ghi khác id'
     if index._fts:
-        fts_count = db.execute('SELECT COUNT(*) FROM memory_records_fts').fetchone()[0]
-        assert fts_count == len(ids_a) + len(ids_b)
+        fts_rows = db.execute('SELECT COUNT(*) FROM memory_records_fts').fetchone()[0]
+        assert fts_rows == len(first_ids) + len(second_ids)
     db.close()
 
 
 def test_always_on_cua_moi_scope_chi_tra_ban_ghi_cua_scope_do(tmp_path):
-    a = _brain(tmp_path, 'brain-default')
-    b = _brain(tmp_path, 'japan-vip-content')
+    brains = make_two_brains(tmp_path)
     index = MemoryIndex(tmp_path / 'state')
-    index.rebuild(a)
-    index.rebuild(b)
+    for brain in brains:
+        index.rebuild(brain)
 
-    db = sqlite3.connect(tmp_path / 'state' / 'memory_index.db')
-    for brain in (a, b):
+    db = open_index_db(tmp_path)
+    for brain in brains:
         scope = brain_scope(brain)
-        rows = db.execute(
+        always_on_rows = db.execute(
             'SELECT scope,content_ref FROM memory_records WHERE scope=? AND always_on=1',
             (scope,),
         ).fetchall()
-        assert [row[0] for row in rows] == [scope]
-        assert rows[0][1] == FACT_REL
+        assert [row_scope for row_scope, _ in always_on_rows] == [scope]
+        assert always_on_rows[0][1] == FACT_REL
 
         found = index.retrieve(brain, 'Cách làm việc chuẩn của mình là gì?')
         assert 'identity_core' in found.stages
@@ -106,28 +113,28 @@ def test_always_on_cua_moi_scope_chi_tra_ban_ghi_cua_scope_do(tmp_path):
 
 
 def test_chi_muc_cu_v2_tu_dung_lai_khi_len_ban_moi(tmp_path):
-    # Bản vá đổi cách đánh record_id, nên chỉ mục đã dựng bằng bản cũ phải được dựng lại dù
-    # không file nào đổi. Cơ chế là so schema_version; bài này khóa việc số hiệu đã nhích.
-    a = _brain(tmp_path, 'brain-default')
+    # The fix changed how record_id is derived, so an index built by the old code must be
+    # rebuilt even when no file changed. That is driven by schema_version; this test pins
+    # that the version number really moved on.
+    brain = make_brain(tmp_path, BRAIN_NAMES[0])
     index = MemoryIndex(tmp_path / 'state')
-    assert index.rebuild(a)['rebuilt'] is True
-    assert index.rebuild(a)['rebuilt'] is False
+    assert index.rebuild(brain)['rebuilt'] is True
+    assert index.rebuild(brain)['rebuilt'] is False
     index.close()
 
-    db = sqlite3.connect(tmp_path / 'state' / 'memory_index.db')
+    db = open_index_db(tmp_path)
     db.execute("UPDATE index_meta SET schema_version='memory-index-v2'")
     db.commit()
     db.close()
 
     assert INDEX_SCHEMA_VERSION != 'memory-index-v2'
-    index = MemoryIndex(tmp_path / 'state')
-    assert index.rebuild(a)['rebuilt'] is True
+    reopened = MemoryIndex(tmp_path / 'state')
+    assert reopened.rebuild(brain)['rebuilt'] is True
 
 
 if __name__ == '__main__':
-    # CI chạy TỪNG FILE như script (`python tests/python/test_x.py`), không gọi pytest.
-    # Thiếu block này thì file chỉ định nghĩa hàm rồi thoát 0 - test "xanh" mà chưa
-    # từng chạy một assertion nào.
+    # CI runs each file as a plain script, not through pytest. Without this block the file
+    # would only define functions and exit 0: green without a single assertion executed.
     import sys
 
     try:

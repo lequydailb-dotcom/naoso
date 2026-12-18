@@ -147,12 +147,12 @@ check(
 );
 check(
   'bung/thu xong phai canh lai do thi',
-  /refitGraph\(340\)/.test(MOBILE) && /typeof g\.refit === "function"/.test(MOBILE),
+  /refitGraph\(340\)/.test(MOBILE) && /typeof graph\.refit === 'function'/.test(MOBILE),
 );
 check(
   've man rong thi bo co bung (khong thi khung chat bien mat tren desktop)',
-  /function syncBrainMax\(\)/.test(MOBILE) &&
-    /if \(!mq\.matches && document\.body\.classList\.contains\("brain-max"\)\) setBrainMax\(false\)/.test(
+  /function leaveBrainMaxWhenWide\(\)/.test(MOBILE) &&
+    /if \(phone\.matches \|\| !document\.body\.classList\.contains\('brain-max'\)\) return;\s*setBrainMax\(false\)/.test(
       MOBILE,
     ),
 );

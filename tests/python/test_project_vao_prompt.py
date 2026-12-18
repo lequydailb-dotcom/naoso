@@ -1,21 +1,20 @@
-"""Hướng dẫn và tài liệu của project phải THỰC SỰ đi vào system prompt.
+"""A project's instructions and documents really do reach the system prompt.
 
-    python tests/run.py project_vao_prompt      (KHÔNG mạng, không spawn engine)
+    python tests/run.py project_vao_prompt      (offline, no engine is spawned)
 
-Đợt 1 dựng kho. Đợt này là chỗ Project thôi làm cái nhãn lọc giao diện và bắt đầu đổi hành xử
-của Naota. Hai quyết định đi KHÁC spec, cả hai đều vì cùng một lý do: một tính năng nửa vời
-tệ hơn không có, vì người dùng tin là nó đang chạy.
+The first round built the project store; this one makes a Project change how Naota behaves
+instead of being a mere UI filter. Two choices deliberately differ from the spec, for the
+same reason: a half-working feature is worse than none, because users believe it works.
 
-1. GHIM FILE = NẠP NỘI DUNG, không phải đổi thứ tự danh sách.
-   Spec chỉ liệt kê tên và thêm chữ "(ghim)". Nhưng người ghim bảng giá vào project thì họ
-   nghĩ Naota đã BIẾT bảng giá, chứ không phải biết TÊN nó. Ghim mà chỉ đổi thứ tự là một cái
-   nút trông như công tắc nhưng không nối vào đâu.
+1. PINNING A FILE LOADS ITS CONTENT; it does not just reorder a list. The spec only listed
+   names with "(ghim)" appended, but someone who pins a price list expects Naota to KNOW the
+   prices, not just the file name. A pin that only reorders is a switch wired to nothing.
 
-2. HƯỚNG DẪN ĐI CẢ VÀO ĐƯỜNG TIẾT KIỆM (Phase 8), danh sách tài liệu thì không.
-   Spec bỏ cả khối khi Phase 8 rút gọn. Nhưng hướng dẫn là HỢP ĐỒNG HÀNH XỬ ("luôn trả lời
-   bằng tiếng Anh"), vài trăm ký tự; bỏ nó nghĩa là cùng một project, cùng một câu hỏi, lượt
-   này tuân luật lượt kia không - và người dùng không có cách nào biết vì sao, chỉ thấy Naota
-   bướng. Danh sách tài liệu là dữ liệu tra cứu, bỏ thì cùng lắm model phải hỏi lại.
+2. INSTRUCTIONS ALSO GO INTO THE CHEAP PATH (Phase 8); the document list does not. The spec
+   dropped the whole block there. Instructions are a behaviour contract ("always answer in
+   English") of a few hundred characters; dropping them makes the same question in the same
+   project obey the rule on one turn and ignore it on the next, with no visible reason. The
+   document list is lookup data: losing it costs at most a follow-up question.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -23,159 +22,167 @@ import os
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-pvp-')
-os.environ.setdefault('NAOTA_STATE_DIR', _STATE)
-_BRAINS = tempfile.mkdtemp(prefix='naota-pvp-brains-')
-os.environ['BRAINS_DIR'] = _BRAINS
+STATE_DIR = tempfile.mkdtemp(prefix='naota-pvp-')
+os.environ.setdefault('NAOTA_STATE_DIR', STATE_DIR)
+BRAINS_DIR = tempfile.mkdtemp(prefix='naota-pvp-brains-')
+os.environ['BRAINS_DIR'] = BRAINS_DIR
 
 import main  # noqa: E402
 import sessions  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them)[:300] + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+def expect(label, passed, note=''):
+    detail = ('  [' + str(note)[:300] + ']') if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        _failures.append(label)
 
 
-st = main.get_store()
-_root = Path(main._brain_root('brain'))
-_root.mkdir(parents=True, exist_ok=True)
+RULE = 'TRÁNH XANH DƯƠNG'
+PRICE = '1.200.000đ'
 
-pid = st.create_project('Nội Thất Mẫu', brain='brain')
-st.update_project(pid, instructions='Tông xanh lá. TRÁNH XANH DƯƠNG.')
+store = main.get_store()
+brain_root = Path(main._brain_root('brain'))
+brain_root.mkdir(parents=True, exist_ok=True)
 
-# File thật trong brain để ghim (đường dẫn tương đối trần duyệt, như /files/list trả ra)
-(_root / 'bang-gia.md').write_text('Ghế gỗ: 1.200.000đ\nBàn trà: 2.500.000đ', encoding='utf-8')
-(_root / 'logo.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'x' * 50)
-f_md = st.add_project_file(pid, 'bang-gia.md')
-f_png = st.add_project_file(pid, 'logo.png')
-st.add_project_link(pid, 'https://doi-thu-mau.vn', 'Đối thủ')
+project_id = store.create_project('Nội Thất Mẫu', brain='brain')
+store.update_project(project_id, instructions='Tông xanh lá. ' + RULE + '.')
 
-# ============================================================
-# 1. Hướng dẫn vào prompt
-# ============================================================
-kh = main._project_block(pid)
-check('hướng dẫn có trong khối', 'TRÁNH XANH DƯƠNG' in kh, kh)
-check('kèm tên project để model biết luật này của ai', 'Nội Thất Mẫu' in kh, kh)
-check('không có project thì khối rỗng', main._project_block('khong-co-that') == '')
 
-_p2 = st.create_project('Trống trơn', brain='brain')
-check('project chưa có gì thì khối rỗng', main._project_block(_p2) == '', main._project_block(_p2))
+def add_brain_file(relative_path, content):
+    """Create a real file in the brain and attach it to the project (paths as /files/list gives)."""
+    target = brain_root / relative_path
+    if isinstance(content, bytes):
+        target.write_bytes(content)
+    else:
+        target.write_text(content, encoding='utf-8')
+    return store.add_project_file(project_id, relative_path)
 
-# ============================================================
-# 2. Chưa ghim = chỉ liệt kê tên. Ghim = NẠP NỘI DUNG
-# ============================================================
-check('file chưa ghim chỉ hiện tên + đường dẫn', '[file] bang-gia.md - bang-gia.md' in kh, kh)
-check('và nội dung file chưa ghim KHÔNG bị nạp vào', '1.200.000đ' not in kh, kh)
 
-st.set_project_file_pinned(pid, f_md, True)
-kh = main._project_block(pid)
-check('ghim rồi thì NỘI DUNG file được nạp thẳng vào prompt', '1.200.000đ' in kh, kh)
-check('có tiêu đề nói rõ đây là nội dung nạp sẵn', 'NỘI DUNG FILE ĐÃ GHIM' in kh, kh)
+def pin(file_id):
+    store.set_project_file_pinned(project_id, file_id, True)
+    return main._project_block(project_id)
 
-# ============================================================
-# 3. Tệp nhị phân: nói THẲNG là không nạp được
-# ============================================================
-st.set_project_file_pinned(pid, f_png, True)
-kh = main._project_block(pid)
-check('ảnh ghim KHÔNG bị nhét byte nhị phân vào prompt', '\x89PNG' not in kh)
-# Im lặng bỏ qua là tệ nhất: người dùng ghim xong tưởng Naota đã đọc rồi ngạc nhiên vì nó
-# trả lời như chưa thấy gì.
-check('mà nói thẳng là tệp nhị phân, tự mở khi cần', 'binary' in kh and 'logo.png' in kh, kh)
 
-# ============================================================
-# 4. Trần: một project không được nuốt hết ngân sách token
-# ============================================================
-(_root / 'to.md').write_text('A' * 50000, encoding='utf-8')
-f_to = st.add_project_file(pid, 'to.md')
-st.set_project_file_pinned(pid, f_to, True)
-kh = main._project_block(pid)
-check(
+price_list_id = add_brain_file('bang-gia.md', 'Ghế gỗ: ' + PRICE + '\nBàn trà: 2.500.000đ')
+logo_id = add_brain_file('logo.png', b'\x89PNG\r\n\x1a\n' + b'x' * 50)
+store.add_project_link(project_id, 'https://doi-thu-mau.vn', 'Đối thủ')
+
+# ---- 1. Instructions are in the block ------------------------------------------------------
+block = main._project_block(project_id)
+expect('hướng dẫn có trong khối', RULE in block, block)
+expect('kèm tên project để model biết luật này của ai', 'Nội Thất Mẫu' in block, block)
+expect('không có project thì khối rỗng', main._project_block('khong-co-that') == '')
+
+empty_project = store.create_project('Trống trơn', brain='brain')
+empty_block = main._project_block(empty_project)
+expect('project chưa có gì thì khối rỗng', empty_block == '', empty_block)
+
+# ---- 2. Unpinned files are listed by name; pinned files are loaded -------------------------
+expect(
+    'file chưa ghim chỉ hiện tên + đường dẫn', '[file] bang-gia.md - bang-gia.md' in block, block
+)
+expect('và nội dung file chưa ghim KHÔNG bị nạp vào', PRICE not in block, block)
+
+block = pin(price_list_id)
+expect('ghim rồi thì NỘI DUNG file được nạp thẳng vào prompt', PRICE in block, block)
+expect('có tiêu đề nói rõ đây là nội dung nạp sẵn', 'NỘI DUNG FILE ĐÃ GHIM' in block, block)
+
+# ---- 3. Binary files are named as such, never dumped as bytes ------------------------------
+block = pin(logo_id)
+expect('ảnh ghim KHÔNG bị nhét byte nhị phân vào prompt', '\x89PNG' not in block)
+# Skipping it silently would be the worst outcome: the user pins it, assumes Naota read it,
+# and is then surprised when the answer shows it never did.
+expect(
+    'mà nói thẳng là tệp nhị phân, tự mở khi cần',
+    'binary' in block and 'logo.png' in block,
+    block,
+)
+
+# ---- 4. Caps: one project cannot swallow the whole token budget ----------------------------
+block = pin(add_brain_file('to.md', 'A' * 50000))
+expect(
     f'file ghim to bị cắt về trần {main.PROJECT_GHIM_FILE_MAX} ký tự',
-    kh.count('A') <= main.PROJECT_GHIM_FILE_MAX + 50,
-    kh.count('A'),
+    block.count('A') <= main.PROJECT_GHIM_FILE_MAX + 50,
+    block.count('A'),
 )
-check('và nói rõ là đã cắt bớt chứ không lặng lẽ', '(clipped)' in kh, kh[-400:])
-check(
-    'tổng nội dung ghim không vượt trần chung', len(kh) < main.PROJECT_GHIM_TONG_MAX + 3000, len(kh)
+expect('và nói rõ là đã cắt bớt chứ không lặng lẽ', '(clipped)' in block, block[-400:])
+expect(
+    'tổng nội dung ghim không vượt trần chung',
+    len(block) < main.PROJECT_GHIM_TONG_MAX + 3000,
+    len(block),
 )
 
-# ============================================================
-# 5. Link: liệt kê, và DẶN model đừng đoán nội dung trang
-# ============================================================
-check('link có trong danh sách', 'doi-thu-mau.vn' in kh, kh)
-# Chỉ 3 engine CLI có tool duyệt web. Sáu engine API nhìn thấy URL mà không mở được, nên
-# prompt phải nói trước, không thì model bịa nội dung trang cho xong.
-check(
+# ---- 5. Links are listed, with a warning not to invent page contents -----------------------
+expect('link có trong danh sách', 'doi-thu-mau.vn' in block, block)
+# Only the three CLI engines can browse. The API engines see the URL but cannot open it, so
+# the prompt must say so up front or the model will make the page up.
+expect(
     'dặn thẳng: không có tool duyệt web thì nói, đừng đoán',
-    'instead of guessing the page' in kh,
-    kh,
+    'instead of guessing the page' in block,
+    block,
 )
-check(
-    'và dặn đừng đoán nội dung file từ cái tên', 'do not guess its content from its name' in kh, kh
+expect(
+    'và dặn đừng đoán nội dung file từ cái tên',
+    'do not guess its content from its name' in block,
+    block,
 )
 
-# ============================================================
-# 6. Đường tiết kiệm: giữ HƯỚNG DẪN, bỏ danh sách tài liệu
-# ============================================================
-gon = main._project_block(pid, chi_huong_dan=True)
-check('bản gọn vẫn có hướng dẫn (hợp đồng hành xử, không được rơi)', 'TRÁNH XANH DƯƠNG' in gon, gon)
-check('bản gọn KHÔNG kèm danh sách tài liệu', 'TÀI LIỆU & LINK' not in gon, gon)
-check('và không nạp nội dung file', '1.200.000đ' not in gon, gon)
-check('nên nó nhỏ hơn hẳn bản đầy đủ', len(gon) < len(kh) / 3, (len(gon), len(kh)))
+# ---- 6. Cheap path: instructions kept, document list dropped -------------------------------
+compact = main._project_block(project_id, chi_huong_dan=True)
+expect('bản gọn vẫn có hướng dẫn (hợp đồng hành xử, không được rơi)', RULE in compact, compact)
+expect('bản gọn KHÔNG kèm danh sách tài liệu', 'TÀI LIỆU & LINK' not in compact, compact)
+expect('và không nạp nội dung file', PRICE not in compact, compact)
+expect('nên nó nhỏ hơn hẳn bản đầy đủ', len(compact) < len(block) / 3, (len(compact), len(block)))
 
-# ============================================================
-# 7. Nối vào build_system_prompt
-# ============================================================
-day_du = main.build_system_prompt('brain', project_id=pid)
-check('build_system_prompt nhận project_id và ghép khối vào', 'TRÁNH XANH DƯƠNG' in day_du)
-khong = main.build_system_prompt('brain')
-check(
+# ---- 7. Wired into build_system_prompt ----------------------------------------------------
+expect(
+    'build_system_prompt nhận project_id và ghép khối vào',
+    RULE in main.build_system_prompt('brain', project_id=project_id),
+)
+expect(
     'không truyền project_id thì KHÔNG có khối nào (hành vi cũ nguyên vẹn)',
-    'TRÁNH XANH DƯƠNG' not in khong,
+    RULE not in main.build_system_prompt('brain'),
 )
-check(
+expect(
     'project_id sai cũng không làm hỏng prompt',
     'Naota' in main.build_system_prompt('brain', project_id='bay-gio-khong-co'),
 )
 
-# ============================================================
-# 8. CANARY nguồn: ba chỗ gọi THẬT phải truyền project_id
-# ============================================================
-_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-check(
-    'CANARY: đường chat dashboard truyền project_id',
-    'lang=_lang_qd, project_id=_row0.get("project_id") or ""' in _src,
-)
-check(
-    'CANARY: engine gói thuê bao cũng truyền',
-    'lang=_lang_qd, project_id=_row0.get("project_id") or "",' in _src,
-)
-check(
-    'CANARY: kênh Telegram cũng truyền',
-    'build_system_prompt(brain, lang=_lang_qd, project_id=_pid,' in _src,
-)
-# Chỗ thứ tư trong spec là hàm ƯỚC TÍNH của trang chẩn đoán (session_id "uoc-tinh" - phiên
-# giả). Nó đo prompt CHUNG chứ không đo một cuộc cụ thể, nên cố ý KHÔNG truyền project_id:
-# gắn vào là con số ước tính nhảy theo project đang mở, mà nó vốn không nói về project nào.
-check(
-    'CANARY: hàm ước tính KHÔNG gắn project (nó đo prompt chung)',
-    'return build_system_prompt(brain) + channel_context.build_channel_block(' in _src,
-)
-check(
-    'CANARY: đường tiết kiệm chỉ lấy phần hướng dẫn',
-    '_project_block(_pid, chi_huong_dan=True)' in _src,
-)
+# ---- 8. Source canaries: the real call sites pass project_id -------------------------------
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+# The estimate used by the diagnostics page (session_id "uoc-tinh", a fake session) measures
+# the GENERAL prompt, not one conversation, so it intentionally passes no project_id;
+# otherwise its number would jump with whichever project happens to be open.
+SOURCE_CANARIES = [
+    (
+        'CANARY: đường chat dashboard truyền project_id',
+        'lang=_lang_qd, project_id=_row0.get("project_id") or ""',
+    ),
+    (
+        'CANARY: engine gói thuê bao cũng truyền',
+        'lang=_lang_qd, project_id=_row0.get("project_id") or "",',
+    ),
+    (
+        'CANARY: kênh Telegram cũng truyền',
+        'build_system_prompt(brain, lang=_lang_qd, project_id=_pid,',
+    ),
+    (
+        'CANARY: hàm ước tính KHÔNG gắn project (nó đo prompt chung)',
+        'lambda: build_system_prompt(brain) + channel_block())',
+    ),
+    (
+        'CANARY: đường tiết kiệm chỉ lấy phần hướng dẫn',
+        '_project_block(_pid, chi_huong_dan=True)',
+    ),
+]
+for label, snippet in SOURCE_CANARIES:
+    expect(label, snippet in main_source)
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)}: ' + '; '.join(_fails))
+if _failures:
+    print(f'FAIL {len(_failures)}: ' + '; '.join(_failures))
     raise SystemExit(1)
 print('TẤT CẢ PASS')

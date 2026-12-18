@@ -1,13 +1,17 @@
-"""Kanban: steps only the owner can do go to "Left for you" instead of failing the job forever.
+"""Kanban: steps that only the owner can take go under "Left for you" instead of
+failing the job forever.
 
-A field report: the specifier wrote done-criteria no
-worker can meet ("uploaded to Drive" for a 67.8 MB file past the hub's 10 MB cap, "92 voice lines listened to",
-"DeepSeek's proof pass is in" which is another job's step). Four finished jobs failed the check on every run, each
-burning a fix run and calling the owner. Now:
+From a field report: the specifier wrote done-criteria no worker could satisfy
+("uploaded to Drive" for a 67.8 MB file, above the hub's 10 MB limit; "92 voice
+lines listened to"; "DeepSeek's proof pass is in", which belongs to a different
+job). Four finished jobs failed the check on every run, each time spending a
+fix run and pinging the owner. Now:
 
-- the specifier is told what the worker can reach and splits `acceptance` from a new `handoff` list;
+- the specifier is told what the worker can actually reach, and keeps
+  `acceptance` apart from a new `handoff` list;
 - the worker is told the handoff steps are not its job;
-- the checker can pass a job whose only misses are out of the worker's reach (and explained), moving them to handoff;
+- the checker may pass a job whose only misses are out of the worker's reach
+  (with an explanation), moving those to handoff;
 - the card and the chat report show "Left for you".
 
     python tests/python/test_kanban_handoff.py
@@ -18,110 +22,118 @@ import asyncio
 import json
 
 import aux_engine
-from tasks import HANDOFF, TasksDeps, TasksFeature, clean_lines, merge_handoff
+from tasks import HANDOFF
+from tasks import TasksDeps
+from tasks import TasksFeature
+from tasks import clean_lines
+from tasks import merge_handoff
+
+UPLOAD_STEP = 'Upload exports/deck.pptx (67.8 MB) to the Drive folder'
+LISTEN_STEP = 'Listen to the 92 lines'
+UPLOAD_TO_DRIVE = 'Upload exports/deck.pptx to Drive'
 
 
-async def _no_workflow(*_a, **_k):
+async def _empty_workflow_stream(*_args, **_kwargs):
     if False:
         yield {}
 
 
-def _feature(tmp_path, reports=None):
+def build_feature(tmp_path, sent_reports=None):
     brain = tmp_path / 'brain'
     brain.mkdir(parents=True, exist_ok=True)
-    reports = reports if reports is not None else []
+    sent_reports = sent_reports if sent_reports is not None else []
 
-    async def report(*a, **k):
-        reports.append((a, k))
+    async def record_report(*args, **kwargs):
+        sent_reports.append((args, kwargs))
         return True
 
     deps = TasksDeps(
-        brain_root=lambda b: str(brain),
-        atomic_write_text=lambda p, t: None,
-        execute_workflow=_no_workflow,
-        workflows_dir=lambda b: brain / 'workflows',
-        build_system_prompt=lambda b: '',
+        brain_root=lambda name: str(brain),
+        atomic_write_text=lambda path, text: None,
+        execute_workflow=_empty_workflow_stream,
+        workflows_dir=lambda name: brain / 'workflows',
+        build_system_prompt=lambda name: '',
         aux_model=lambda: None,
         safe_tools=['Read', 'Write', 'Edit', 'Glob', 'Grep', 'LS'],
         state_dir=tmp_path / 'state',
-        report=report,
+        report=record_report,
     )
     return TasksFeature(deps), brain
 
 
-class _Cli:
-    def __init__(self, out):
-        self.out = out
+class CannedCli:
+    """Answers every prompt with one fixed text."""
+
+    def __init__(self, reply_text):
+        self.reply_text = reply_text
         self.disallowed_tools = None
 
     def is_available(self):
         return True
 
     async def query(self, _prompt):
-        yield {'type': 'final', 'content': self.out}
+        yield {'type': 'final', 'content': self.reply_text}
 
 
-def _with_model(feature, monkeypatch, out, seen):
+def use_canned_model(feature, monkeypatch, reply_text, seen_prompts):
+    """Run on a 'deepseek' engine that always replies `reply_text`; prompts go to `seen_prompts`."""
     monkeypatch.setattr(aux_engine, 'read_spec', lambda *a, **k: {'provider': 'deepseek'})
-    feature._base_cli = lambda *a, **k: _Cli(out)
-    orig = feature._query
+    feature._base_cli = lambda *a, **k: CannedCli(reply_text)
+    real_query = feature._query
 
-    async def query(cli, prompt):
-        seen.append(prompt)
-        return await orig(cli, prompt)
+    async def capture_prompt(cli, prompt):
+        seen_prompts.append(prompt)
+        return await real_query(cli, prompt)
 
-    feature._query = query
+    feature._query = capture_prompt
 
 
-def _run_once(feature, tid):
-    async def go():
-        assert await feature._claim_and_spawn(tid)
-        await feature._workers[tid]
-        return feature.store.get_task(tid)
+def run_once(feature, task_id):
+    async def claim_and_wait():
+        assert await feature._claim_and_spawn(task_id)
+        await feature._workers[task_id]
+        return feature.store.get_task(task_id)
 
-    return asyncio.run(go())
+    return asyncio.run(claim_and_wait())
 
 
 def test_clean_lines_and_merge():
     assert clean_lines('not a list') == []
+    # Trims, drops blanks, duplicates and non-strings, folds newlines.
     assert clean_lines(['  a  ', '', 'a', {'x': 1}, 'b\n c']) == ['a', 'b c']
     assert merge_handoff(['a'], ['a', 'b']) == ['a', 'b']
-    assert len(clean_lines([str(i) for i in range(50)])) == 10
+    assert len(clean_lines([str(number) for number in range(50)])) == 10
+
+
+# Specifier and worker --------------------------------------------------------
 
 
 def test_specifier_is_told_what_the_worker_can_reach_and_returns_handoff(tmp_path, monkeypatch):
-    feature, brain = _feature(tmp_path)
-    seen = []
-    out = json.dumps(
-        {
-            'intent': 'Make the deck',
-            'capability': 'files',
-            'execution_mode': 'auto',
-            'acceptance': ['exports/deck.pptx exists'],
-            'handoff': [
-                'Upload exports/deck.pptx (67.8 MB) to the Drive folder',
-                'Listen to the 92 lines',
-            ],
-        }
-    )
-    _with_model(feature, monkeypatch, out, seen)
-    root = feature._ensure(str(brain))
+    feature, brain = build_feature(tmp_path)
+    seen_prompts = []
+    specifier_reply = {
+        'intent': 'Make the deck',
+        'capability': 'files',
+        'execution_mode': 'auto',
+        'acceptance': ['exports/deck.pptx exists'],
+        'handoff': [UPLOAD_STEP, LISTEN_STEP],
+    }
+    use_canned_model(feature, monkeypatch, json.dumps(specifier_reply), seen_prompts)
     task = {
         'id': 't1',
-        'brain_root': root,
+        'brain_root': feature._ensure(str(brain)),
         'title': 'Deck',
         'intent': 'make the deck and upload it',
         'idempotency_key': '',
         'execution_mode': 'auto',
     }
-    spec, err = asyncio.run(feature._specify(task))
-    assert not err
+
+    spec, error = asyncio.run(feature._specify(task))
+
+    assert not error
     assert spec['acceptance'] == ['exports/deck.pptx exists']
-    assert spec[HANDOFF] == [
-        'Upload exports/deck.pptx (67.8 MB) to the Drive folder',
-        'Listen to the 92 lines',
-    ]
-    prompt = seen[0]
+    assert spec[HANDOFF] == [UPLOAD_STEP, LISTEN_STEP]
+    prompt = seen_prompts[0]
     assert (
         'Engine: deepseek' in prompt and 'Shell (Bash): no' in prompt
     ), 'engine and shell are in the prompt'
@@ -129,135 +141,131 @@ def test_specifier_is_told_what_the_worker_can_reach_and_returns_handoff(tmp_pat
 
 
 def test_handoff_reaches_the_job_metadata_and_the_worker_prompt(tmp_path, monkeypatch):
-    feature, brain = _feature(tmp_path)
+    feature, brain = build_feature(tmp_path)
 
-    async def specify(task):
-        return {
+    async def fixed_spec(task):
+        spec = {
             'intent': 'Make the deck',
             'capability': 'files',
             'execution_mode': 'auto',
             'acceptance': ['exports/deck.pptx exists'],
-            HANDOFF: ['Listen to the 92 lines'],
-        }, ''
+            HANDOFF: [LISTEN_STEP],
+        }
+        return spec, ''
 
-    feature._specify = specify
-    tid = feature.enqueue(str(brain), 'Deck', 'make the deck')
-    t = _run_once(feature, tid)
-    assert t['metadata'].get(HANDOFF) == ['Listen to the 92 lines']
+    feature._specify = fixed_spec
+    task = run_once(feature, feature.enqueue(str(brain), 'Deck', 'make the deck'))
+    assert task['metadata'].get(HANDOFF) == [LISTEN_STEP]
 
-    seen = []
-    _with_model(feature, monkeypatch, 'Done: exports/deck.pptx', seen)
-    asyncio.run(feature._execute(t))
-    assert 'LEFT FOR THE OWNER' in seen[0] and 'Listen to the 92 lines' in seen[0]
-    assert TasksFeature._card(t)['metadata'].get(HANDOFF) == [
-        'Listen to the 92 lines'
+    seen_prompts = []
+    use_canned_model(feature, monkeypatch, 'Done: exports/deck.pptx', seen_prompts)
+    asyncio.run(feature._execute(task))
+    assert 'LEFT FOR THE OWNER' in seen_prompts[0] and LISTEN_STEP in seen_prompts[0]
+    assert TasksFeature._card(task)['metadata'].get(HANDOFF) == [
+        LISTEN_STEP
     ], 'the card gets the list'
 
 
-def _check(tmp_path, monkeypatch, verdict):
-    feature, brain = _feature(tmp_path)
-    seen = []
-    _with_model(feature, monkeypatch, json.dumps(verdict), seen)
+# Checker ---------------------------------------------------------------------
+
+
+def run_checker(tmp_path, monkeypatch, verdict):
+    """Run the acceptance check with the model returning `verdict`.
+
+    Returns ((passed, reason, method), prompts the model saw).
+    """
+    feature, brain = build_feature(tmp_path)
+    seen_prompts = []
+    use_canned_model(feature, monkeypatch, json.dumps(verdict), seen_prompts)
     task = {
         'id': 't1',
         'brain_root': str(brain),
         'intent': 'make the deck and upload it',
         'metadata': {'acceptance': ['deck exists', 'uploaded to Drive']},
     }
-    return asyncio.run(
-        feature._check_acceptance(
-            task, 'Deck at exports/deck.pptx. Upload: 67.8 MB is over the 10 MB cap.'
-        )
-    ), seen
+    worker_result = 'Deck at exports/deck.pptx. Upload: 67.8 MB is over the 10 MB cap.'
+    outcome = asyncio.run(feature._check_acceptance(task, worker_result))
+    return outcome, seen_prompts
 
 
 def test_checker_passes_when_only_out_of_reach_steps_are_left(tmp_path, monkeypatch):
-    (passed, why, how), seen = _check(
-        tmp_path,
-        monkeypatch,
-        {
-            'pass': False,
-            'missing': 'not uploaded',
-            'owner_only': True,
-            'handoff': ['Upload exports/deck.pptx (67.8 MB) to Drive: over the 10 MB tool cap'],
-        },
-    )
-    assert (passed, how) == (True, 'ai')
-    assert why == 'Upload exports/deck.pptx (67.8 MB) to Drive: over the 10 MB tool cap'
-    assert 'owner_only' in seen[0] and 'WHAT THE WORKER COULD REACH' in seen[0]
+    explained = 'Upload exports/deck.pptx (67.8 MB) to Drive: over the 10 MB tool cap'
+    verdict = {'pass': False, 'missing': 'not uploaded', 'owner_only': True, 'handoff': [explained]}
+    (passed, reason, method), seen_prompts = run_checker(tmp_path, monkeypatch, verdict)
+    assert (passed, method) == (True, 'ai')
+    assert reason == explained
+    assert 'owner_only' in seen_prompts[0] and 'WHAT THE WORKER COULD REACH' in seen_prompts[0]
 
 
 def test_checker_still_fails_real_misses(tmp_path, monkeypatch):
-    (passed, why, how), _ = _check(
-        tmp_path / 'a',
-        monkeypatch,
-        {'pass': False, 'missing': 'deck missing', 'owner_only': False, 'handoff': ['x']},
-    )
-    assert (passed, why, how) == (False, 'deck missing', 'ai')
-    # owner_only without saying what is left is not enough
-    (passed, why, how), _ = _check(
-        tmp_path / 'b',
-        monkeypatch,
-        {'pass': False, 'missing': 'not uploaded', 'owner_only': True, 'handoff': []},
-    )
-    assert (passed, how) == (False, 'ai')
-    (passed, why, how), _ = _check(
+    # A miss the worker could have fixed stays a failure, whatever handoff says.
+    real_miss = {'pass': False, 'missing': 'deck missing', 'owner_only': False, 'handoff': ['x']}
+    (passed, reason, method), _ = run_checker(tmp_path / 'a', monkeypatch, real_miss)
+    assert (passed, reason, method) == (False, 'deck missing', 'ai')
+
+    # owner_only without any handoff step explaining it is not enough either.
+    unexplained = {'pass': False, 'missing': 'not uploaded', 'owner_only': True, 'handoff': []}
+    (passed, reason, method), _ = run_checker(tmp_path / 'b', monkeypatch, unexplained)
+    assert (passed, method) == (False, 'ai')
+
+    (passed, reason, method), _ = run_checker(
         tmp_path / 'c', monkeypatch, {'pass': True, 'missing': 'nothing'}
     )
-    assert (passed, why, how) == (True, '', 'ai')
+    assert (passed, reason, method) == (True, '', 'ai')
+
+
+# End to end ------------------------------------------------------------------
 
 
 def test_a_job_passed_with_handoff_is_done_and_rings_with_left_for_you(tmp_path):
-    reports = []
-    feature, brain = _feature(tmp_path, reports)
+    sent_reports = []
+    feature, brain = build_feature(tmp_path, sent_reports)
 
     async def execute(task):
-        return (
-            'Deck at exports/deck.pptx. Upload blocked: 67.8 MB is over the 10 MB cap.',
-            '',
-            False,
-            {},
-        )
+        result = 'Deck at exports/deck.pptx. Upload blocked: 67.8 MB is over the 10 MB cap.'
+        return result, '', False, {}
 
-    async def check(task, result):
-        return True, 'Upload exports/deck.pptx to Drive', 'ai'
+    async def pass_with_handoff(task, result):
+        return True, UPLOAD_TO_DRIVE, 'ai'
 
     feature._execute = execute
-    feature._check_acceptance = check
-    root = feature._ensure(str(brain))
-    tid = feature.store.enqueue(
-        root,
+    feature._check_acceptance = pass_with_handoff
+    task_id = feature.store.enqueue(
+        feature._ensure(str(brain)),
         'Deck',
         'make the deck',
         capability='files',
         status='ready',
-        metadata={'acceptance': ['deck exists'], HANDOFF: ['Listen to the 92 lines']},
+        metadata={'acceptance': ['deck exists'], HANDOFF: [LISTEN_STEP]},
     )
-    t = _run_once(feature, tid)
-    assert t['status'] == 'done', (t['status'], t.get('block_reason'))
-    assert t['metadata'][HANDOFF] == ['Listen to the 92 lines', 'Upload exports/deck.pptx to Drive']
-    ((args, kwargs),) = reports
-    assert 'Upload exports/deck.pptx to Drive' in args[1]
+
+    task = run_once(feature, task_id)
+
+    assert task['status'] == 'done', (task['status'], task.get('block_reason'))
+    # The checker's step is appended after the ones the specifier set aside.
+    assert task['metadata'][HANDOFF] == [LISTEN_STEP, UPLOAD_TO_DRIVE]
+    ((report_args, report_kwargs),) = sent_reports
+    assert UPLOAD_TO_DRIVE in report_args[1]
     assert (
-        kwargs.get('quiet') is False
+        report_kwargs.get('quiet') is False
     ), 'a done job that leaves steps for the owner is not reported silently'
 
 
 def test_recheck_stores_handoff(tmp_path):
-    feature, brain = _feature(tmp_path)
-    root = feature._ensure(str(brain))
-    tid = feature.store.enqueue(
-        root,
+    feature, brain = build_feature(tmp_path)
+    store = feature.store
+    task_id = store.enqueue(
+        feature._ensure(str(brain)),
         'Deck',
         'make the deck',
         capability='files',
         status='ready',
         metadata={'acceptance': ['deck exists']},
     )
-    feature.store._db.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
-    feature.store._db.commit()
-    t = feature.store.set_acceptance(tid, 'ai', 'x', handoff=['Upload the deck'])
-    assert t['metadata'][HANDOFF] == ['Upload the deck'] and t['status'] == 'done'
+    store._db.execute("UPDATE tasks SET status='done' WHERE id=?", (task_id,))
+    store._db.commit()
+    task = store.set_acceptance(task_id, 'ai', 'x', handoff=['Upload the deck'])
+    assert task['metadata'][HANDOFF] == ['Upload the deck'] and task['status'] == 'done'
 
 
 if __name__ == '__main__':

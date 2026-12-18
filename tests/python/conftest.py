@@ -1,13 +1,12 @@
-"""Cho pytest tìm được module trong server/.
+"""pytest hook file: lets `pytest tests/python/<file>` import the modules under server/.
 
-Hiện CI KHÔNG chạy pytest mà chạy từng file như script (`python tests/python/test_x.py`),
-vì 61 trên 76 file gọi `sys.exit()` ngay ở mức module - dưới pytest thì bước collect import
-từng file là chạy luôn assertion rồi thoát, huỷ cả lượt chạy. Chuyển dần sang pytest thật là
-việc nền, không nằm trên đường găng.
+CI does not use pytest. It runs each file as a plain script (`python tests/python/test_x.py`)
+because most files call `sys.exit()` at module level, which would abort pytest's collection step
+as soon as the first one is imported. Moving file by file to real pytest style is background work.
 
-File này tồn tại để khi chạy `pytest tests/python/test_abc.py` với một file ĐÃ chuyển sang
-kiểu pytest thì nó import được module server. Import `_paths` là đủ: chính nó nạp server/
-vào sys.path, và trỏ thư mục tạm của tiến trình vào một thư mục riêng tự xoá khi thoát.
+Until then this file is enough for the files that ARE pytest-style: importing `_paths` puts
+server/ on sys.path and redirects the process temp folder to a private directory that is removed
+on exit.
 """
 
 import os
@@ -16,7 +15,9 @@ import _paths
 
 
 def pytest_configure(config):
-    # tmp_path nằm trong thư mục tạm của _paths (xoá cùng lúc), và NGẮN hơn mặc định
-    # `pytest-of-<user>/pytest-N/`: Windows chưa bật long path thì vượt 260 ký tự là ghi hỏng.
-    if not config.option.basetemp:
-        config.option.basetemp = os.path.join(_paths.TEST_TMP, 'p')
+    # Keep tmp_path inside the private temp folder, and shorter than pytest's default
+    # `pytest-of-<user>/pytest-N/`: on Windows without long paths, going past 260 characters
+    # makes file writes fail.
+    if config.option.basetemp:
+        return
+    config.option.basetemp = os.path.join(_paths.TEST_TMP, 'p')

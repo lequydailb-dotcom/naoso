@@ -1,23 +1,28 @@
-"""Cài gói từ tệp .zip: soi trước, hỏi rồi mới đặt vào kho, và gỡ thì sạch.
+"""Installing a pack from a .zip: inspect first, ask, only then place it in the store,
+and remove it cleanly.
 
     python tests/run.py cai_go_goi
 
-Không cần pytest, không chạm mạng, không đụng kho gói thật.
+No pytest, no network, and the real pack store is never touched.
 
-Một tệp zip từ người lạ là dữ liệu thù địch cho tới khi chứng minh ngược lại. Test này canh ba
-nhóm việc:
+A zip from a stranger is hostile data until shown otherwise. Three groups of
+behaviour are guarded:
 
-1. **Luật zip.** Traversal, đường dẫn tuyệt đối, symlink, bit thực thi, zip bomb, tên nhạy cảm.
-   Mỗi luật ở đây từng là lỗ thật ở đâu đó chứ không phải phòng xa. Đáng chú ý nhất là symlink:
-   `zipfile` KHÔNG tự chặn, nên một member tên `plugin.py` trỏ tới `.secret_key` sẽ được mọi
-   endpoint đọc tệp phục vụ lại nguyên vẹn.
+1. **Zip rules.** Path traversal, absolute paths, symlinks, executable bits, zip
+   bombs, sensitive file names. Each rule was a real hole somewhere, not a
+   hypothetical. Symlinks matter most: `zipfile` does NOT block them, so a member
+   called `plugin.py` pointing at `.secret_key` would be served back intact by
+   every file-reading endpoint.
 
-2. **Luồng hai bước.** `soi()` mở tệp và kiểm nhưng KHÔNG đặt gì vào kho; `cai()` chỉ nhận khi
-   người gọi đưa lại đúng `sha256` đã hiện ra. Ràng buộc đó làm cái người dùng đọc trên màn
-   hình phải chính là cái được cài, không có khe nào để nội dung đổi ở giữa.
+2. **The two-step flow.** `soi()` opens and checks the file but places NOTHING in
+   the store; `cai()` only proceeds when the caller hands back the exact
+   `sha256` that was shown. That binding makes what the user read on screen the
+   very thing that gets installed, with no window for the content to change in
+   between.
 
-3. **Gỡ sạch.** Thư mục gói biến mất, sổ cài đặt bỏ hàng, và kết nối tạo từ connector của gói
-   bị xoá THEO - để lại một hàng kết nối chết vẫn là để lại credential của nó trên đĩa.
+3. **Clean removal.** The pack folder disappears, the install ledger drops the
+   row, and connections created from the pack's connectors are deleted WITH it,
+   since a dead connection row still leaves its credentials on disk.
 """
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
@@ -34,383 +39,459 @@ import mcp_catalog
 import pack_install
 import packs
 
-_fails = []
+_failed_names = []
 
 
-def check(name, cond):
+def check(name, cond) -> None:
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
-MF = (
+MANIFEST = (
     'format: naota-pack\nspec: 1\nid: {pid}\nversion: 1.0.0\n'
     'name: {{vi: "Gói thử", en: "Test pack"}}\ncompat: {{app: ">=0.1.0"}}\n'
     'provides:\n  connectors: [connectors/demo.yaml]\n'
 )
-CON = (
+CONNECTOR = (
     'id: {cid}\nname: Demo\nicon: assets/x.png\ncategory: Bán hàng\n'
     'description: Connector thử.\ntransport: http\nurl: https://vi-du.dev/mcp\n'
     'auth: {{type: apikey, fields: [{{key: api_key, label: "API key"}}]}}\n'
     'tool_meta: {{read: [demo_list]}}\ndefault_perm: full\n'
 )
+SYMLINK_MODE = 0o120777 << 16  # S_IFLNK in the zip's external attributes
 
 
-def zip_goi(pid='acme.thu', cid='acme-thu-con', boc='', them=None, mf=None):
-    """Dựng một tệp zip trong bộ nhớ. `boc` mô phỏng lớp thư mục bọc của GitHub zipball."""
-    b = io.BytesIO()
-    tien = (boc + '/') if boc else ''
-    with zipfile.ZipFile(b, 'w') as z:
-        z.writestr(tien + 'naota-pack.yaml', mf if mf is not None else MF.format(pid=pid))
-        z.writestr(tien + 'connectors/demo.yaml', CON.format(cid=cid))
-        z.writestr(tien + 'assets/x.png', b'\x89PNG\r\n')
-        for ten, noi in (them or {}).items():
-            z.writestr(tien + ten if not ten.startswith(('/', '..')) else ten, noi)
-    return b.getvalue()
+def pack_zip(pid='acme.thu', cid='acme-thu-con', wrapper='', extra=None, manifest=None):
+    """Build a pack zip in memory. `wrapper` mimics the top folder a GitHub
+    zipball puts around everything."""
+    buffer = io.BytesIO()
+    prefix = (wrapper + '/') if wrapper else ''
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr(
+            prefix + 'naota-pack.yaml',
+            manifest if manifest is not None else MANIFEST.format(pid=pid),
+        )
+        archive.writestr(prefix + 'connectors/demo.yaml', CONNECTOR.format(cid=cid))
+        archive.writestr(prefix + 'assets/x.png', b'\x89PNG\r\n')
+        for name, content in (extra or {}).items():
+            escapes = name.startswith(('/', '..'))
+            archive.writestr(name if escapes else prefix + name, content)
+    return buffer.getvalue()
 
 
-def lam_moi():
+def raw_zip(members, symlink=None, bomb=False):
+    """A zip with exactly the given members, an optional symlink (name, target),
+    and optionally a highly compressible 2 MB file."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name, content in members.items():
+            archive.writestr(name, content)
+        if symlink:
+            link = zipfile.ZipInfo(symlink[0])
+            link.external_attr = SYMLINK_MODE
+            archive.writestr(link, symlink[1])
+        if bomb:
+            archive.writestr('phinh.txt', 'A' * (2 * 1024 * 1024))
+    return buffer.getvalue()
+
+
+def refresh_caches() -> None:
     packs.invalidate()
     mcp_catalog._cache.update(sig=None, by_id={})
 
 
-with tempfile.TemporaryDirectory() as td:
-    tmp = Path(td)
-    goc = (packs.PACKS_DIR, pack_install.LEDGER, pack_install.STAGING)
+def store_is_empty():
+    return not any(packs.PACKS_DIR.iterdir())
+
+
+def no_trash_left():
+    return not [entry for entry in packs.PACKS_DIR.iterdir() if entry.name.startswith('.trash')]
+
+
+def staging_folder(sha256):
+    return pack_install.staging_dir(pack_install.STAGING, sha256)
+
+
+with tempfile.TemporaryDirectory() as work_dir:
+    tmp = Path(work_dir)
+    original_paths = (packs.PACKS_DIR, pack_install.LEDGER, pack_install.STAGING)
     packs.PACKS_DIR = tmp / 'packs'
     packs.LEDGER = pack_install.LEDGER = tmp / 'packs.json'
     pack_install.STAGING = tmp / 'packs-staging'
     packs.PACKS_DIR.mkdir()
     try:
-        lam_moi()
-        so_goc = len(mcp_catalog.load())
+        refresh_caches()
+        catalog_size = len(mcp_catalog.load())
 
-        # ─────────────── 1. Vòng đời đầy đủ ───────────────
-        du = zip_goi(boc='repo-abc123')  # có lớp bọc, đúng như GitHub zipball
-        r = pack_install.soi(du, 'acme-thu.zip')
-        check('soi được tệp hợp lệ', r['ok'] and not r['error'])
-        check('bóc được lớp thư mục bọc ngoài của zipball', r['id'] == 'acme.thu')
-        check('soi nêu đúng connector sắp thêm', r['connectors'] == ['acme-thu-con'])
-        check('soi xếp bậc data cho gói không có mã', r['tier'] == 'data')
-        check('soi trả sha256 để đối chiếu lúc cài', len(r['sha256']) == 64)
-        check('SOI KHÔNG đặt gì vào kho', not any(packs.PACKS_DIR.iterdir()))
-        check('và catalog chưa đổi', len(mcp_catalog.load()) == so_goc)
-
-        # Windows 260-character path limit: the staging wrapper is a 16-character sha prefix, not
-        # the full 64, and a short or partial staging_id is refused rather than matched by prefix.
-        boc = pack_install.staging_dir(pack_install.STAGING, r['sha256'])
+        # Inspect a valid pack wrapped in a folder, exactly like a GitHub zipball.
+        report = pack_install.soi(pack_zip(wrapper='repo-abc123'), 'acme-thu.zip')
+        check('a valid file can be inspected', report['ok'] and not report['error'])
+        check("the zipball's outer folder is peeled off", report['id'] == 'acme.thu')
         check(
-            'staging dùng tên thư mục ngắn 16 ký tự',
-            boc.is_dir()
-            and boc.name == r['sha256'][:16]
-            and not (pack_install.STAGING / r['sha256']).exists(),
+            'inspection names the connector to be added', report['connectors'] == ['acme-thu-con']
         )
-        ngan = pack_install.cai(r['sha256'][:16], r['sha256'][:16])
-        check('staging_id không phải sha đầy đủ thì bị từ chối', not ngan['ok'])
-
-        xau = pack_install.cai(r['staging_id'], '0' * 64)
-        check('cài với dấu vân tay SAI thì bị từ chối', not xau['ok'] and 'đã đổi' in xau['error'])
-        check('và vẫn chưa đặt gì vào kho', not any(packs.PACKS_DIR.iterdir()))
-
-        ok = pack_install.cai(r['staging_id'], r['sha256'], enable=True)
-        check('cài với đúng dấu vân tay thì được', ok['ok'])
-        lam_moi()
-        check('connector của gói vào catalog', len(mcp_catalog.load()) == so_goc + 1)
-        check('sổ cài đặt ghi lại gói', 'acme.thu' in pack_install.doc_so())
-        hang = pack_install.doc_so()['acme.thu']
-        check('sổ ghi dấu vân tay đã cài', hang['sha256'] == r['sha256'])
-        check('gói không có mã thì chữ ký mã rỗng', hang['code_digest'] == '')
+        check('a pack without code is ranked data tier', report['tier'] == 'data')
         check(
-            'staging được dọn sau khi cài',
-            not pack_install.staging_dir(pack_install.STAGING, r['sha256']).exists(),
+            'inspection returns the sha256 to compare at install time', len(report['sha256']) == 64
         )
+        check('INSPECTION places nothing in the store', store_is_empty())
+        check('and the catalog is unchanged', len(mcp_catalog.load()) == catalog_size)
 
-        # Tắt rồi bật.
+        # Windows' 260-character path limit: the staging folder is named by the
+        # first 16 characters of the sha, not all 64, and a short or partial
+        # staging_id is refused instead of matched by prefix.
+        staged = staging_folder(report['sha256'])
+        check(
+            'staging uses a short 16-character folder name',
+            staged.is_dir()
+            and staged.name == report['sha256'][:16]
+            and not (pack_install.STAGING / report['sha256']).exists(),
+        )
+        partial_id = pack_install.cai(report['sha256'][:16], report['sha256'][:16])
+        check('a staging_id that is not the full sha is refused', not partial_id['ok'])
+
+        wrong_sha = pack_install.cai(report['staging_id'], '0' * 64)
+        check(
+            'installing with the WRONG fingerprint is refused',
+            not wrong_sha['ok'] and 'đã đổi' in wrong_sha['error'],
+        )
+        check('and still nothing is in the store', store_is_empty())
+
+        installed = pack_install.cai(report['staging_id'], report['sha256'], enable=True)
+        check('installing with the right fingerprint works', installed['ok'])
+        refresh_caches()
+        check("the pack's connector joins the catalog", len(mcp_catalog.load()) == catalog_size + 1)
+        check('the install ledger records the pack', 'acme.thu' in pack_install.doc_so())
+        ledger_row = pack_install.doc_so()['acme.thu']
+        check(
+            'the ledger records the installed fingerprint', ledger_row['sha256'] == report['sha256']
+        )
+        check('a pack without code has an empty code digest', ledger_row['code_digest'] == '')
+        check('staging is cleared after install', not staging_folder(report['sha256']).exists())
+
+        # Switching the pack off and on.
         pack_install.dat_bat_tat('acme.thu', False)
-        lam_moi()
-        check('tắt gói thì connector của nó rời khỏi catalog', len(mcp_catalog.load()) == so_goc)
+        refresh_caches()
         check(
-            'nhưng gói vẫn còn trong danh sách để bật lại',
-            any(p['id'] == 'acme.thu' and p.get('enabled') is False for p in packs.installed()),
+            'switching the pack off takes its connector out of the catalog',
+            len(mcp_catalog.load()) == catalog_size,
+        )
+        check(
+            'but the pack stays listed so it can be switched back on',
+            any(
+                row['id'] == 'acme.thu' and row.get('enabled') is False for row in packs.installed()
+            ),
         )
         pack_install.dat_bat_tat('acme.thu', True)
-        lam_moi()
-        check('bật lại thì connector quay về', len(mcp_catalog.load()) == so_goc + 1)
-
-        # Gỡ.
-        ke = pack_install.ke_hoach_go('acme.thu')
-        check('kế hoạch gỡ nêu đúng connector', ke['connectors'] == ['acme-thu-con'])
-        check('và nêu số kết nối bị ảnh hưởng', ke['connections'] == [])
-        g = asyncio.run(pack_install.go('acme.thu'))
-        lam_moi()
-        check('gỡ xong thì catalog trở lại như cũ', g['ok'] and len(mcp_catalog.load()) == so_goc)
-        check('thư mục gói biến mất', not (packs.PACKS_DIR / 'acme.thu').exists())
-        check('sổ cài đặt bỏ hàng', 'acme.thu' not in pack_install.doc_so())
+        refresh_caches()
         check(
-            'không để lại thư mục rác trong kho',
-            not [d for d in packs.PACKS_DIR.iterdir() if d.name.startswith('.trash')],
+            'switching it back on returns the connector',
+            len(mcp_catalog.load()) == catalog_size + 1,
         )
 
-        # ─────────────── 2. Cài đè bản cũ, và rollback ───────────────
-        r1 = pack_install.soi(zip_goi(), 'v1.zip')
-        pack_install.cai(r1['staging_id'], r1['sha256'], enable=True)
-        mf2 = MF.format(pid='acme.thu').replace('version: 1.0.0', 'version: 2.0.0')
-        r2 = pack_install.soi(zip_goi(mf=mf2), 'v2.zip')
+        # Removal.
+        removal_plan = pack_install.ke_hoach_go('acme.thu')
         check(
-            'nâng cấp chính gói mình thì KHÔNG bị báo trùng connector',
-            r2['ok'] and r2['connectors'] == ['acme-thu-con'],
+            'the removal plan names the connector', removal_plan['connectors'] == ['acme-thu-con']
         )
-        check('và soi biết máy đã có bản cũ', (r2.get('da_cai') or {}).get('version') == '1.0.0')
-        pack_install.cai(r2['staging_id'], r2['sha256'], enable=True)
+        check('and the connections affected', removal_plan['connections'] == [])
+        removed = asyncio.run(pack_install.go('acme.thu'))
+        refresh_caches()
         check(
-            'cài đè xong thì sổ ghi bản mới',
+            'after removal the catalog is back to how it was',
+            removed['ok'] and len(mcp_catalog.load()) == catalog_size,
+        )
+        check('the pack folder is gone', not (packs.PACKS_DIR / 'acme.thu').exists())
+        check('the install ledger drops the row', 'acme.thu' not in pack_install.doc_so())
+        check('no junk folder is left in the store', no_trash_left())
+
+        # Upgrading a pack over its own older version.
+        first_version = pack_install.soi(pack_zip(), 'v1.zip')
+        pack_install.cai(first_version['staging_id'], first_version['sha256'], enable=True)
+        manifest_v2 = MANIFEST.format(pid='acme.thu').replace('version: 1.0.0', 'version: 2.0.0')
+        second_version = pack_install.soi(pack_zip(manifest=manifest_v2), 'v2.zip')
+        check(
+            'upgrading your own pack is NOT reported as a duplicate connector',
+            second_version['ok'] and second_version['connectors'] == ['acme-thu-con'],
+        )
+        check(
+            'and inspection knows the older version is installed',
+            (second_version.get('da_cai') or {}).get('version') == '1.0.0',
+        )
+        pack_install.cai(second_version['staging_id'], second_version['sha256'], enable=True)
+        check(
+            'after installing over it the ledger records the new version',
             pack_install.doc_so()['acme.thu']['version'] == '2.0.0',
         )
-        check(
-            'không để lại thư mục .trash',
-            not [d for d in packs.PACKS_DIR.iterdir() if d.name.startswith('.trash')],
-        )
+        check('no .trash folder is left', no_trash_left())
         asyncio.run(pack_install.go('acme.thu'))
-        lam_moi()
+        refresh_caches()
 
-        # ─────────────── 3. Luật zip ───────────────
-        def zip_tho(cac_member, symlink=None, ti_le=False):
-            b = io.BytesIO()
-            with zipfile.ZipFile(b, 'w', zipfile.ZIP_DEFLATED) as z:
-                for ten, noi in cac_member.items():
-                    z.writestr(ten, noi)
-                if symlink:
-                    zi = zipfile.ZipInfo(symlink[0])
-                    zi.external_attr = 0o120777 << 16  # S_IFLNK
-                    z.writestr(zi, symlink[1])
-                if ti_le:
-                    z.writestr('phinh.txt', 'A' * (2 * 1024 * 1024))
-            return b.getvalue()
-
-        cac_ca = [
+        # Hostile archives: (what is wrong, archive, words expected in the error).
+        plain_manifest = MANIFEST.format(pid='x')
+        hostile_archives = [
             (
                 'leo ra ngoài bằng ..',
-                zip_tho({'naota-pack.yaml': MF.format(pid='x'), '../../trom.txt': 'x'}),
+                raw_zip({'naota-pack.yaml': plain_manifest, '../../trom.txt': 'x'}),
                 'leo ra ngoài',
             ),
             (
                 'đường dẫn tuyệt đối',
-                zip_tho({'naota-pack.yaml': MF.format(pid='x'), '/etc/passwd': 'x'}),
+                raw_zip({'naota-pack.yaml': plain_manifest, '/etc/passwd': 'x'}),
                 'tuyệt đối',
             ),
             (
                 'liên kết tượng trưng',
-                zip_tho(
-                    {'naota-pack.yaml': MF.format(pid='x')},
+                raw_zip(
+                    {'naota-pack.yaml': plain_manifest},
                     symlink=('plugin.py', '../../.secret_key'),
                 ),
                 'liên kết tượng trưng',
             ),
             (
                 'mang theo tệp .env',
-                zip_tho({'naota-pack.yaml': MF.format(pid='x'), '.env': 'SECRET=1'}),
+                raw_zip({'naota-pack.yaml': plain_manifest, '.env': 'SECRET=1'}),
                 'không cho phép',
             ),
             (
                 'mang theo khoá riêng',
-                zip_tho({'naota-pack.yaml': MF.format(pid='x'), 'khoa.pem': 'x'}),
+                raw_zip({'naota-pack.yaml': plain_manifest, 'khoa.pem': 'x'}),
                 'khoá riêng',
             ),
             ('không phải zip', b'khong phai zip', 'hợp lệ'),
         ]
-        for ten, du_lieu, dau_hieu in cac_ca:
-            b = pack_install.soi(du_lieu, 'xau.zip')
-            check(f'từ chối: {ten}', not b['ok'] and dau_hieu in b['error'])
-            check(f'   và không ghi gì vào kho: {ten}', not any(packs.PACKS_DIR.iterdir()))
+        for problem, archive_bytes, expected_words in hostile_archives:
+            refusal = pack_install.soi(archive_bytes, 'xau.zip')
+            check(f'refused: {problem}', not refusal['ok'] and expected_words in refusal['error'])
+            check(f'   and nothing written to the store: {problem}', store_is_empty())
 
-        # Tỉ lệ nén bất thường: 2MB toàn 'A' nén lại rất nhỏ.
-        b = pack_install.soi(
-            zip_tho({'naota-pack.yaml': MF.format(pid='x')}, ti_le=True), 'bom.zip'
-        )
-        check('từ chối: tỉ lệ nén bất thường', not b['ok'] and 'tỉ lệ' in b['error'])
+        # Further refusals: (what is wrong, archive, file name, words in the error).
+        # A bad id: via the ZIP path the folder is named after the manifest id, so
+        # "id does not match the folder name" only happens with a hand-dropped
+        # pack, which has its own test.
+        more_refusals = [
+            (
+                'tỉ lệ nén bất thường',
+                raw_zip({'naota-pack.yaml': plain_manifest}, bomb=True),
+                'bom.zip',
+                'tỉ lệ',
+            ),
+            (
+                'quá nhiều tệp',
+                raw_zip({f'f{number}.txt': 'x' for number in range(600)}),
+                'nhieu.zip',
+                'quá nhiều',
+            ),
+            (
+                'trong gói không có naota-pack.yaml',
+                raw_zip({'doc.txt': 'chao'}),
+                'khong-manifest.zip',
+                'naota-pack.yaml',
+            ),
+            (
+                'id gói không hợp lệ',
+                pack_zip(manifest='format: naota-pack\nspec: 1\nid: "Có Dấu"\n'),
+                'id-xau.zip',
+                'id gói',
+            ),
+            (
+                'tệp không phải gói Naota',
+                pack_zip(manifest='format: khong-phai\nspec: 1\nid: x\n'),
+                'sai-format.zip',
+                'format',
+            ),
+        ]
+        for problem, archive_bytes, file_name, expected_words in more_refusals:
+            refusal = pack_install.soi(archive_bytes, file_name)
+            check(f'refused: {problem}', not refusal['ok'] and expected_words in refusal['error'])
 
-        # Quá nhiều tệp.
-        b = pack_install.soi(zip_tho({f'f{i}.txt': 'x' for i in range(600)}), 'nhieu.zip')
-        check('từ chối: quá nhiều tệp', not b['ok'] and 'quá nhiều' in b['error'])
-
-        # Zip hợp lệ nhưng không có manifest.
-        b = pack_install.soi(zip_tho({'doc.txt': 'chao'}), 'khong-manifest.zip')
-        check(
-            'từ chối: trong gói không có naota-pack.yaml',
-            not b['ok'] and 'naota-pack.yaml' in b['error'],
-        )
-
-        # Id không hợp lệ. Lưu ý: qua đường ZIP thì id lấy TỪ MANIFEST rồi đặt tên thư
-        # mục theo nó, nên ca "id lệch tên thư mục" chỉ xảy ra với gói thả tay - đã có
-        # test riêng canh chuyện đó.
-        b = pack_install.soi(
-            zip_goi(mf='format: naota-pack\nspec: 1\nid: "Có Dấu"\n'), 'id-xau.zip'
-        )
-        check('từ chối id gói không hợp lệ', not b['ok'] and 'id gói' in b['error'])
-        b = pack_install.soi(zip_goi(mf='format: khong-phai\nspec: 1\nid: x\n'), 'sai-format.zip')
-        check('từ chối tệp không phải gói Naota', not b['ok'] and 'format' in b['error'])
-
-        # ─────────────── 4. Bậc code và chữ ký mã ───────────────
-        du_ma = zip_goi(
+        # A pack that ships Python code.
+        code_pack = pack_zip(
             pid='acme.ma',
             cid='acme-ma-con',
-            them={
+            extra={
                 'plugins/thu/plugin.py': 'def register(ctx):\n    pass\n',
                 'plugins/thu/plugin.yaml': 'name: Thu\nenabled: false\n',
             },
         )
-        rm = pack_install.soi(du_ma, 'co-ma.zip')
-        check('gói có tệp .py được xếp bậc code', rm['ok'] and rm['tier'] == 'code')
+        code_report = pack_install.soi(code_pack, 'co-ma.zip')
         check(
-            'và soi liệt kê từng tệp mã để hiện lên màn hình xác nhận',
-            'plugins/thu/plugin.py' in rm['py_files'],
+            'a pack with .py files is ranked code tier',
+            code_report['ok'] and code_report['tier'] == 'code',
         )
-        pack_install.cai(rm['staging_id'], rm['sha256'])
         check(
-            'gói có mã thì sổ ghi chữ ký nội dung mã',
+            'and inspection lists every code file for the confirmation screen',
+            'plugins/thu/plugin.py' in code_report['py_files'],
+        )
+        pack_install.cai(code_report['staging_id'], code_report['sha256'])
+        check(
+            'for a pack with code the ledger records a digest of the code',
             len(pack_install.doc_so()['acme.ma']['code_digest']) == 64,
         )
         check(
-            'cài mà không tick bật thì mặc định TẮT',
+            'installed without ticking enable, it stays OFF',
             pack_install.doc_so()['acme.ma']['enabled'] is False,
         )
         asyncio.run(pack_install.go('acme.ma'))
 
-        # ─────────────── 5. Dọn staging ───────────────
-        r = pack_install.soi(zip_goi(), 'bo-do.zip')
+        # Inspected but never installed: staging is swept later.
+        report = pack_install.soi(pack_zip(), 'bo-do.zip')
         check(
-            'soi mà không cài thì còn lại trong staging',
-            pack_install.staging_dir(pack_install.STAGING, r['sha256']).is_dir(),
+            'inspected but not installed stays in staging',
+            staging_folder(report['sha256']).is_dir(),
         )
-        check('dọn staging quá hạn', pack_install.don_staging(ttl=0) >= 1)
-        check(
-            'và thư mục đó biến mất',
-            not pack_install.staging_dir(pack_install.STAGING, r['sha256']).exists(),
-        )
+        check('expired staging is swept', pack_install.don_staging(ttl=0) >= 1)
+        check('and that folder is gone', not staging_folder(report['sha256']).exists())
     finally:
-        packs.PACKS_DIR, packs.LEDGER, pack_install.STAGING = goc[0], goc[1], goc[2]
-        pack_install.LEDGER = goc[1]
-        lam_moi()
+        packs.PACKS_DIR, packs.LEDGER, pack_install.STAGING = original_paths
+        pack_install.LEDGER = original_paths[1]
+        refresh_caches()
 
-# ─────────────── 6. Plugin đi kèm app phải gỡ được ───────────────
 import plugins_host  # noqa: E402
 
-with tempfile.TemporaryDirectory() as td:
-    goc_state = plugins_host._STATE_PATH
-    plugins_host._STATE_PATH = Path(td) / 'plugins.json'
+# Removing a plugin that ships with the app only marks it in STATE_DIR.
+with tempfile.TemporaryDirectory() as work_dir:
+    original_state_path = plugins_host._STATE_PATH
+    plugins_host._STATE_PATH = Path(work_dir) / 'plugins.json'
     plugins_host._STATE_CACHE.update(sig=None, data=None)
+
+    def plugins_by_slug():
+        return {plugin['slug']: plugin for plugin in plugins_host.describe()}
+
     try:
-        d = {x['slug']: x for x in plugins_host.describe()}
-        check('mọi thẻ plugin đều có trạng thái đã gỡ', all('removed' in x for x in d.values()))
-        mau = 'tool-audit'
-        check('plugin mẫu có trong bộ đi kèm app', mau in d)
-        plugins_host.set_removed(mau, True)
-        d2 = {x['slug']: x for x in plugins_host.describe()}
-        check('gỡ rồi thì đánh dấu removed', d2[mau]['removed'] is True)
-        check('và KHÔNG còn được nạp (tool biến khỏi mọi engine)', d2[mau]['loaded'] is False)
+        cards = plugins_by_slug()
         check(
-            'trạng thái ghi ở STATE_DIR, không sửa cây code',
+            'every plugin card has a removed state',
+            all('removed' in card for card in cards.values()),
+        )
+        SAMPLE = 'tool-audit'
+        check('the sample plugin ships with the app', SAMPLE in cards)
+        plugins_host.set_removed(SAMPLE, True)
+        after_removal = plugins_by_slug()
+        check('once removed it is marked removed', after_removal[SAMPLE]['removed'] is True)
+        check(
+            'and is NOT loaded any more (its tools vanish from every engine)',
+            after_removal[SAMPLE]['loaded'] is False,
+        )
+        check(
+            'the state is written in STATE_DIR, the code tree is not modified',
             plugins_host._STATE_PATH.is_file()
             and 'removed' in json.loads(plugins_host._STATE_PATH.read_text(encoding='utf-8')),
         )
         check(
-            'tệp của plugin vẫn nằm nguyên trong bản cài',
-            (ROOT / 'system' / 'plugins' / mau / 'plugin.py').is_file(),
+            "the plugin's files are still in the install",
+            (ROOT / 'system' / 'plugins' / SAMPLE / 'plugin.py').is_file(),
         )
-        plugins_host.set_removed(mau, False)
-        check(
-            'cài lại được', {x['slug']: x for x in plugins_host.describe()}[mau]['removed'] is False
-        )
+        plugins_host.set_removed(SAMPLE, False)
+        check('it can be reinstalled', plugins_by_slug()[SAMPLE]['removed'] is False)
     finally:
-        plugins_host._STATE_PATH = goc_state
+        plugins_host._STATE_PATH = original_state_path
         plugins_host._STATE_CACHE.update(sig=None, data=None)
         plugins_host.invalidate()
 
-# ─────────────── 7. Canary trên mã nguồn ───────────────
-src = (SERVER / 'pack_install.py').read_text(encoding='utf-8')
+# Source-level guarantees in the installer.
+installer_src = (SERVER / 'pack_install.py').read_text(encoding='utf-8')
 check(
-    'chỉ nhận zip, KHÔNG tar (extractall của tar vẫn theo symlink)',
-    'tarfile' not in src and 'import zipfile' in src,
+    "zip only, NO tar (tar's extractall still follows symlinks)",
+    'tarfile' not in installer_src and 'import zipfile' in installer_src,
 )
-# Soi lời GỌI, không soi chữ trong ghi chú: docstring có nhắc `TarFile.extractall` để
-# giải thích vì sao không dùng, và đó chính là thứ nên có trong file.
-check('giải nén thủ công, không gọi extractall', '.extractall(' not in src)
-check('mode do mình đặt, không nghe archive', 'os.chmod(ra, 0o644)' in src)
-check('có chốt dấu vân tay giữa lúc xem và lúc cài', 'consent_sha256' in src)
+# Look for the CALL, not the word in a comment: the docstring mentions
+# `TarFile.extractall` to explain why it is avoided, and that belongs there.
+check('extraction is done by hand, never extractall', '.extractall(' not in installer_src)
+check(
+    'file modes are set by Naota, not taken from the archive',
+    'os.chmod(ra, 0o644)' in installer_src,
+)
+check('a fingerprint lock sits between viewing and installing', 'consent_sha256' in installer_src)
 
-src_r = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
+routes_src = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
 check(
-    'router không bao giờ import main',
-    not any(L.strip().startswith(('import main', 'from main')) for L in src_r.splitlines()),
+    'the router never imports main',
+    not any(
+        line.strip().startswith(('import main', 'from main')) for line in routes_src.splitlines()
+    ),
 )
 check(
-    'mọi endpoint quản lý gói đòi phiên đăng nhập thật', src_r.count('_DEPS.co_phien(request)') >= 6
+    'every pack management endpoint requires a real sign-in',
+    routes_src.count('_DEPS.co_phien(request)') >= 6,
 )
 check(
-    'đọc tệp tải lên theo khối, không nạp cả tệp vào RAM rồi mới kiểm',
-    'await file.read(1 << 20)' in src_r,
+    'uploads are read in chunks, not loaded whole into RAM before checking',
+    'await file.read(1 << 20)' in routes_src,
 )
-check('KHÔNG phục vụ SVG', '.svg' not in src_r)
+check('SVG is NOT served', '.svg' not in routes_src)
 
-src_js = (DASHBOARD / 'packs.js').read_text(encoding='utf-8')
-# Chữ tiếng Việt của dashboard nằm trong từ điển i18n, giao diện chỉ gọi khoá. Nên
-# mỗi khẳng định về "màn hình phải nói câu X" kiểm ĐỦ HAI VẾ: packs.js gọi đúng khoá, VÀ khoá
-# đó trong vi.json mang đúng câu. Thiếu vế đầu thì gỡ hẳn dòng chữ khỏi giao diện vẫn xanh;
-# thiếu vế sau thì đổi nội dung khoá thành câu ngược nghĩa vẫn xanh.
-_VI = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
-check('màn hình xác nhận vẽ từ /packs/inspect', '/packs/inspect' in src_js)
-# Gói có mã KHÔNG còn bắt gõ lại mã gói (chủ app bỏ bước này). Cảnh báo đỏ vẫn
-# hiện, và nút bấm cài không được tự chặn vì một ô nhập đã không còn tồn tại trên màn hình.
+packs_js = (DASHBOARD / 'packs.js').read_text(encoding='utf-8')
+# The dashboard's Vietnamese text lives in the i18n dictionary; the UI only refers
+# to keys. So every claim that "the screen must say X" checks BOTH halves:
+# packs.js uses the right key, AND that key in vi.json holds the right sentence.
+# Without the first half, deleting the line from the UI would stay green; without
+# the second, rewording the key to mean the opposite would stay green.
+vi_strings = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+check('the confirmation screen is drawn from /packs/inspect', '/packs/inspect' in packs_js)
+# A pack with code no longer asks the user to retype its id (the owner dropped
+# that step). The red warning still shows, and the install button must not stay
+# blocked by an input that no longer exists.
 check(
-    'gói có mã không còn ô gõ lại mã gói',
-    'id="pkGo"' not in src_js and 'store.inspect.type_wrong' not in src_js,
+    'a pack with code no longer has a retype-the-id box',
+    'id="pkGo"' not in packs_js and 'store.inspect.type_wrong' not in packs_js,
 )
-_ic = src_js.index('getElementById("pkCai").onclick')
-check('nút Cài không còn chặn vì ô gõ mã', 'pkGo' not in src_js[_ic : _ic + 400])
-# Mặc định của công tắc "bật ngay sau khi cài" đi theo BẬC của gói, từ khi đó:
-#
-#   có mã   TẮT. Người dùng nên mở tệp ra xem trước khi cho nó chạy trong máy chủ mình.
-#   dữ liệu BẬT. Gói chỉ-dữ-liệu không chạy gì cả; cài xong mà nó nằm im là một cái bẫy -
-#           vấp thật khi thử đường di trú, kết nối đang chết mà bấm cài gói thì không có gì
-#           xảy ra.
-#
-# Phép kiểm cũ soi chuỗi "checked" quanh `id="pkBat"`. Nó vẫn XANH sau khi ô tích đổi thành
-# nút gạt `aria-pressed`, nhưng xanh vì không còn gì để tìm - một canary chết mà không ai
-# biết. Nên chốt thẳng vào biểu thức quyết định.
-_i = src_js.index('id="pkBat"')
-_o = src_js[_i - 40 : _i + 200]
-# lối vào "vừa quét QR Zalo xong, mời cài gói đi kèm" được bật sẵn công tắc (`tuy.batSan`), vì người dùng vừa
-# tự tay đấu đúng dịch vụ đó. Mọi lối vào khác vẫn theo bậc. Hành vi chạy thật nằm ở tests/js/test_cai_goi_di_kem.js.
+install_click_at = packs_js.index('getElementById("pkCai").onclick')
 check(
-    'CANARY: gói CÓ MÃ thì công tắc mặc định tắt (trừ khi lối vào xin bật sẵn)',
-    'const batSan = !coMa || !!tuy.batSan;' in src_js and '(batSan ? "true" : "false")' in _o,
+    'the Install button is no longer blocked by the retype box',
+    'pkGo' not in packs_js[install_click_at : install_click_at + 400],
 )
+# The default of the "enable right after install" switch follows the pack's TIER:
+# with code it is OFF, because the user should open the files before letting them
+# run on their server; data only is ON. A data-only pack runs nothing, so leaving
+# it idle after install is a trap (hit for real while testing migration: with a
+# dead connection, installing the pack did nothing). The old check looked for
+# "checked" near `id="pkBat"`. It stayed GREEN after the checkbox became an
+# `aria-pressed` toggle, but only because there was nothing left to find: a dead
+# canary nobody noticed. So pin the expression that actually decides it.
+toggle_at = packs_js.index('id="pkBat"')
+toggle_area = packs_js[toggle_at - 40 : toggle_at + 200]
+# The "you just scanned the Zalo QR, install the companion pack" entry has the
+# switch on already (`tuy.batSan`), since the user has just connected that very
+# service. Every other entry follows the tier. The runtime behaviour is in
+# tests/js/test_cai_goi_di_kem.js.
 check(
-    'nói thẳng gói chạy mã thật, không làm mềm',
-    'store.inspect.code.title' in src_js
-    and 'chạy Python thật' in _VI.get('store.inspect.code.title', '')
-    and 'máy chủ Naota' in _VI.get('store.inspect.code.title', ''),
+    'CANARY: a pack WITH CODE defaults to off (unless the entry point asks for on)',
+    'const batSan = !coMa || !!tuy.batSan;' in packs_js
+    and '(batSan ? "true" : "false")' in toggle_area,
+)
+code_title = vi_strings.get('store.inspect.code.title', '')
+check(
+    'it says plainly that the pack runs real code, no softening',
+    'store.inspect.code.title' in packs_js
+    and 'chạy Python thật' in code_title
+    and 'máy chủ Naota' in code_title,
 )
 
-src_c = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
-check('trang Gói đăng ký trong rail', '"packs"' in src_c and 'NaotaPacks' in src_c)
-for f in ('vi', 'en'):
-    d = json.loads((DASHBOARD / 'i18n' / f'{f}.json').read_text(encoding='utf-8'))
-    check(f'từ điển {f} có nhãn trang Gói', bool(d.get('page.packs.label')))
+console_js = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
+check(
+    'the Packs page is registered in the rail',
+    '"packs"' in console_js and 'NaotaPacks' in console_js,
+)
+for lang in ('vi', 'en'):
+    strings = json.loads((DASHBOARD / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
+    check(f'the {lang} dictionary has the Packs page label', bool(strings.get('page.packs.label')))
 
 check(
-    'hai thư mục plugin rỗng đã dọn',
+    'the two empty plugin folders were cleaned up',
     not (ROOT / 'system' / 'plugins' / 'zalo-rule').exists()
     and not (ROOT / 'system' / 'plugins' / 'zalo-send').exists(),
 )
 
-for f in ('.gitignore', '.dockerignore'):
-    t = (ROOT / f).read_text(encoding='utf-8')
+for ignore_file in ('.gitignore', '.dockerignore'):
+    ignore_text = (ROOT / ignore_file).read_text(encoding='utf-8')
     check(
-        f'{f} bỏ qua sổ gói và staging', 'server/packs.json' in t and 'server/packs-staging/' in t
+        f'{ignore_file} ignores the pack ledger and staging',
+        'server/packs.json' in ignore_text and 'server/packs-staging/' in ignore_text,
     )
 
-if _fails:
-    print(f'\nFAIL - test_cai_go_goi: {len(_fails)} lỗi: {_fails}')
+if _failed_names:
+    print(f'\nFAIL - test_cai_go_goi: {len(_failed_names)} lỗi: {_failed_names}')
     sys.exit(1)
 print('\nOK - test_cai_go_goi: tất cả pass')

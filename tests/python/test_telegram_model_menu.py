@@ -1,20 +1,20 @@
-"""Menu /model trên Telegram phải phủ ĐỦ nhà cung cấp mà app có, không phải một bảng chép tay.
+"""The /model menu on Telegram has to offer EVERY provider the app knows, not a hand-kept table.
 
-    python tests/run.py telegram_model_menu      (KHÔNG mạng)
+    python tests/run.py telegram_model_menu      (NO network)
 
-Yêu cầu: trên Telegram cũng phải chuyển được các model của Antigravity.
+The request: Antigravity models should be switchable from Telegram too.
 
-Gốc: `_TG_PROVIDERS` là một danh sách chép tay 5 dòng, viết hồi app mới có 5 nhà cung cấp. App
-lên 10 nhà thì Telegram vẫn 5, nên bộ não Antigravity - đường Google còn sống cho tài khoản cá
-nhân - không đổi model được từ điện thoại, mà cũng chẳng có câu
-nào nói vì sao. Đúng kiểu hỏng của mọi bảng chép tay: nó không sai lúc viết, nó sai dần.
+Cause: `_TG_PROVIDERS` was a hand-written list of 5 rows from when the app had 5 providers. The
+app grew to 10 and Telegram stayed at 5, so an Antigravity brain (the Google route still open to
+personal accounts) could not change model from a phone, and nothing said why. The usual fate of a
+hand-copied table: correct the day it was written, wrong a little more every release.
 
-Hai thứ test này canh:
-1. Danh sách nhà cung cấp của Telegram lấy từ `PROVIDER_DEFS` (một nguồn sự thật), nên thêm
-   nhà mới vào app là Telegram tự có. Kèm canary riêng cho `antigravity-cli`.
-2. `/model <tên>` chốt nhà cung cấp bằng DANH SÁCH THẬT chứ không đoán theo hình dạng tên. Luật
-   đoán cũ ("có dấu / là OpenRouter, còn lại là Claude") gán tên model Antigravity thành model
-   Claude một cách im lặng, và lượt chat sau mới báo lỗi.
+Two things are guarded:
+1. Telegram's provider list comes from `PROVIDER_DEFS` (one source of truth), so a provider
+   added to the app shows up on Telegram for free. `antigravity-cli` gets a canary of its own.
+2. `/model <name>` settles the provider from the REAL model lists instead of guessing from the
+   shape of the name. The old guess ("a slash means OpenRouter, anything else is Claude") quietly
+   turned an Antigravity model into a Claude model, and only the next chat turn failed.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -32,97 +32,99 @@ except Exception:
 
 import main  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail=''):
+    shown = f'  [{detail}]' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-def chay(coro):
+def run_async(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
-# ============================================================
-# 1. Danh sách nhà cung cấp: một nguồn sự thật
-# ============================================================
-_ids_tg = [pid for pid, _ in main._tg_providers()]
-_ids_app = [p['id'] for p in main.PROVIDER_DEFS]
+def settings_with_main(provider, model=''):
+    """A read_settings stand-in reporting which provider the main brain uses."""
+    return lambda: {'model': {'main': {'provider': provider, 'model': model}}}
+
+
+real_read_settings = main.cfgmod.read_settings
+
+# ------------------------------------------------------------------
+# Part 1: the provider list has one source of truth
+# ------------------------------------------------------------------
+telegram_ids = [pid for pid, _ in main._tg_providers()]
+app_ids = [p['id'] for p in main.PROVIDER_DEFS]
+labels = {pid: main._tg_prov_label(pid) for pid in telegram_ids}
 check(
-    'CANARY: Telegram thấy ĐỦ nhà cung cấp app có (không phải bảng chép tay)',
-    _ids_tg == _ids_app,
-    f'tg={_ids_tg} app={_ids_app}',
+    'CANARY: Telegram sees EVERY provider the app has (no hand-kept table)',
+    telegram_ids == app_ids,
+    f'tg={telegram_ids} app={app_ids}',
 )
-check('CANARY: có Antigravity CLI trong menu Telegram', 'antigravity-cli' in _ids_tg)
+check('CANARY: Antigravity CLI is in the Telegram menu', 'antigravity-cli' in telegram_ids)
 check(
-    'và mọi nhà đều có nhãn NGẮN, không lòi id thô ra nút bấm',
-    all(main._tg_prov_label(p) != p and len(main._tg_prov_label(p)) <= 20 for p in _ids_tg),
-    {p: main._tg_prov_label(p) for p in _ids_tg},
+    'every provider has a SHORT label, no raw id on a button',
+    all(label != pid and len(label) <= 20 for pid, label in labels.items()),
+    labels,
 )
 check(
-    'nhãn dài của dashboard bị cắt gọn cho vừa nút',
+    "the dashboard's long label is trimmed to fit a button",
     main._tg_prov_label('antigravity-cli') == 'Antigravity'
     and '(' not in main._tg_prov_label('gemini-cli'),
     main._tg_prov_label('gemini-cli'),
 )
 
-
-# ============================================================
-# 2. Bàn phím chọn nhà cung cấp
-# ============================================================
-_GIA = {
+# ------------------------------------------------------------------
+# Part 2: the provider keyboard
+# ------------------------------------------------------------------
+FAKE_MODEL_LISTS = {
     'anthropic-cli': ['opus', 'sonnet'],
     'antigravity-cli': ['gemini-3-flash-high', 'claude-sonnet-4-6'],
-    'gemini-cli': [],  # cài rồi nhưng chưa đăng nhập -> không liệt kê nổi model nào
+    # Installed but not signed in, so not a single model can be listed.
+    'gemini-cli': [],
 }
 
 
-async def _models_gia(pid):
-    ids = _GIA.get(pid, [])
-    main._TG_MODEL_LISTS[pid] = ids
-    return ids
+async def fake_models_for(pid):
+    models = FAKE_MODEL_LISTS.get(pid, [])
+    main._TG_MODEL_LISTS[pid] = models
+    return models
 
 
-_that_models_for = main._tg_models_for
-_that_read = main.cfgmod.read_settings
-main._tg_models_for = _models_gia
-main.cfgmod.read_settings = lambda: {
-    'model': {'main': {'provider': 'antigravity-cli', 'model': 'gemini-3-flash-high'}}
-}
+real_models_for = main._tg_models_for
+main._tg_models_for = fake_models_for
+main.cfgmod.read_settings = settings_with_main('antigravity-cli', 'gemini-3-flash-high')
 try:
-    _kb = chay(main._model_provider_kb())
+    keyboard = run_async(main._model_provider_kb())
 finally:
-    main._tg_models_for = _that_models_for
-    main.cfgmod.read_settings = _that_read
+    main._tg_models_for = real_models_for
+    main.cfgmod.read_settings = real_read_settings
 
-_nut = [b['callback_data'] for hang in _kb['inline_keyboard'] for b in hang]
-check('CANARY: Antigravity có nút riêng trong bàn phím /model', 'mp:antigravity-cli' in _nut, _nut)
+buttons = [button for row in keyboard['inline_keyboard'] for button in row]
+callbacks = [b['callback_data'] for b in buttons]
 check(
-    'nhà đang dùng được đánh dấu ✓',
-    any(
-        '✓' in b['text'] and b['callback_data'] == 'mp:antigravity-cli'
-        for hang in _kb['inline_keyboard']
-        for b in hang
-    ),
-    [b['text'] for hang in _kb['inline_keyboard'] for b in hang],
+    'CANARY: Antigravity gets its own button on the /model keyboard',
+    'mp:antigravity-cli' in callbacks,
+    callbacks,
 )
 check(
-    'CANARY: nhà không liệt kê nổi model nào thì ẩn (bấm vào chỉ ra trang trống)',
-    'mp:gemini-cli' not in _nut,
-    _nut,
+    'the provider in use is marked ✓',
+    any('✓' in b['text'] and b['callback_data'] == 'mp:antigravity-cli' for b in buttons),
+    [b['text'] for b in buttons],
 )
-check('nhưng vẫn còn nút Đóng', 'mx' in _nut)
+check(
+    'CANARY: a provider with no listable model is hidden (its page would be empty)',
+    'mp:gemini-cli' not in callbacks,
+    callbacks,
+)
+check('the Close button is still there', 'mx' in callbacks)
 
-
-# ============================================================
-# 3. `/model <tên>`: chốt theo DANH SÁCH THẬT, không đoán theo hình dạng tên
-# ============================================================
+# ------------------------------------------------------------------
+# Part 3: `/model <name>` decides from the REAL lists, not the shape of the name
+# ------------------------------------------------------------------
 main._TG_MODEL_LISTS.clear()
 main._TG_MODEL_LISTS.update(
     {
@@ -130,56 +132,58 @@ main._TG_MODEL_LISTS.update(
         'antigravity-cli': ['gemini-3-flash-high', 'claude-sonnet-4-6'],
     }
 )
-_m_cfg = {}  # chưa có API key nào -> chỉ hai nhà CLI ở trên là dùng được
+# No API key configured, so only the two CLI providers above are usable.
+no_api_keys = {}
 
 
-def _voi_nha_dang_dung(pid, model=''):
-    main.cfgmod.read_settings = lambda: {'model': {'main': {'provider': pid, 'model': model}}}
+def resolve(model_name):
+    return run_async(main._tg_provider_cho_model(model_name, no_api_keys))
 
 
 try:
-    _voi_nha_dang_dung('anthropic-cli', 'opus')
-    _pid, _uv = chay(main._tg_provider_cho_model('gemini-3-flash-high', _m_cfg))
+    main.cfgmod.read_settings = settings_with_main('anthropic-cli', 'opus')
+    provider, candidates = resolve('gemini-3-flash-high')
     check(
-        'CANARY: tên model của Antigravity KHÔNG còn bị gán nhầm sang Claude',
-        _pid == 'antigravity-cli',
-        (_pid, _uv),
+        'CANARY: an Antigravity model name is NO longer filed under Claude',
+        provider == 'antigravity-cli',
+        (provider, candidates),
     )
 
-    _voi_nha_dang_dung('openrouter', 'x/y')  # nhà đang dùng KHÔNG nằm trong ứng viên
-    _pid2, _uv2 = chay(main._tg_provider_cho_model('claude-sonnet-4-6', _m_cfg))
+    # The provider in use is not one of the candidates.
+    main.cfgmod.read_settings = settings_with_main('openrouter', 'x/y')
+    provider, candidates = resolve('claude-sonnet-4-6')
     check(
-        'CANARY: tên có ở nhiều nhà mà không nhà nào đang dùng -> KHÔNG đoán, hỏi lại',
-        _pid2 is None and set(_uv2) == {'anthropic-cli', 'antigravity-cli'},
-        (_pid2, _uv2),
+        'CANARY: a name offered by several providers, none in use -> NO guess, ask back',
+        provider is None and set(candidates) == {'anthropic-cli', 'antigravity-cli'},
+        (provider, candidates),
     )
 
-    _voi_nha_dang_dung('antigravity-cli', 'gemini-3-flash-high')
-    _pid3, _uv3 = chay(main._tg_provider_cho_model('claude-sonnet-4-6', _m_cfg))
+    main.cfgmod.read_settings = settings_with_main('antigravity-cli', 'gemini-3-flash-high')
+    provider, candidates = resolve('claude-sonnet-4-6')
     check(
-        'nhà ĐANG DÙNG thắng khi nó cũng có tên đó (đổi model trong cùng một nhà)',
-        _pid3 == 'antigravity-cli',
-        (_pid3, _uv3),
+        'the provider IN USE wins when it offers that name too (switching within one provider)',
+        provider == 'antigravity-cli',
+        (provider, candidates),
     )
 
-    _pid4, _uv4 = chay(main._tg_provider_cho_model('ten-la-hoac-moi-tinh', _m_cfg))
+    provider, candidates = resolve('ten-la-hoac-moi-tinh')
     check(
-        'tên không nhà nào khai -> trả None để nhánh đoán cũ còn cơ hội',
-        _pid4 is None and _uv4 == [],
-        (_pid4, _uv4),
+        'a name no provider lists gives None, leaving the old guessing branch its chance',
+        provider is None and candidates == [],
+        (provider, candidates),
     )
 finally:
-    main.cfgmod.read_settings = _that_read
+    main.cfgmod.read_settings = real_read_settings
 
-_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
-    'CANARY: nhánh /model hỏi danh sách thật TRƯỚC mấy luật đoán',
-    _src.index('_tg_provider_cho_model(a, m)') < _src.index('if "/" in a:'),
+    'CANARY: the /model branch consults the real lists BEFORE the guessing rules',
+    main_source.index('_tg_provider_cho_model(a, m)') < main_source.index('if "/" in a:'),
     '',
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} test HỎNG: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test telegram_model_menu đã qua.')

@@ -46,16 +46,17 @@ check(
 main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'provider label no longer says OAuth (Naota never reads that token)',
-    '"id": "anthropic-cli", "label": "Claude Code"' in main_src,
+    '_provider_card("anthropic-cli", "Claude Code", "cli"' in main_src,
 )
 check(
     'Claude and Codex cards learn whether this is the Docker build',
-    main_src.count('item["docker"] = deploy_info.deploy_mode() == "docker"') == 2,
+    '"docker": deploy_info.deploy_mode() == "docker"' in main_src
+    and main_src.count('item.update(_install_hint(find_') == 2,
 )
 check(
     'and which variable points at the binary',
-    'item["cli_env"] = "NAOTA_CLAUDE_BIN"' in main_src
-    and 'item["cli_env"] = "NAOTA_CODEX_BIN"' in main_src,
+    '/claude-code", "NAOTA_CLAUDE_BIN")' in main_src
+    and '/codex", "NAOTA_CODEX_BIN")' in main_src,
 )
 
 # ---- 2. The card ----

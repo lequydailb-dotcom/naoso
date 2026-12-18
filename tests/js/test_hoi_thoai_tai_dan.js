@@ -178,27 +178,26 @@ check(
 // ---- 4. server ----
 check(
   'server có after và has_more',
-  /def conversations_messages\(conv_id: int, limit: int = 100, before: int = 0, after: int = 0[,)]/.test(
+  /def conversations_messages\(\s*conv_id: int, limit: int = 100, before: int = 0, after: int = 0[,)]/.test(
     SRV,
   ) &&
-    /"has_more":/.test(SRV) &&
-    /co_tin_cu\(conv_id, msgs\[0\]\["id"\]\)/.test(SRV),
+    /'has_more':/.test(SRV) &&
+    /co_tin_cu\(conv_id, msgs\[0\]\['id'\]\)/.test(SRV),
 );
 check(
   'lý do bot im tính trên tin cuối THẬT của cuộc chat, không phải phần trả về',
-  /cuoi = msgs if \(not moi and not before\) else conversations\.tin_nhan\(conv_id, limit=1\)/.test(
-    SRV,
-  ),
+  /opening = not polling and not before/.test(SRV) &&
+    /tail = msgs if opening else conversations\.tin_nhan\(conv_id, limit=1\)/.test(SRV),
 );
 check(
   'trang thứ hai của danh sách không tính lại số đếm',
-  /if offset > 0:/.test(SRV) && /return \{"ok": True, "items": items\}/.test(SRV),
+  /if offset > 0:/.test(SRV) && /return \{'ok': True, 'items': items\}/.test(SRV),
 );
 
 // ---- 4b. mở hội thoại phản hồi ngay (chủ dự án 04/11/2026: "ấn sang nó không kiểu phản hồi ngay") ----
 check(
   'đánh dấu đã đọc đi chung lượt lấy tin (read=1), không còn một lượt POST /read riêng chặn trước',
-  /read: int = 0\)/.test(SRV) &&
+  /read: int = 0\s*\)/.test(SRV) &&
     /if read and not conversations\.danh_dau_da_doc\(conv_id\):/.test(SRV) &&
     /\(markRead \? '&read=1' : ''\)/.test(CV) &&
     /await loadThread\(false, true\);/.test(CV) &&

@@ -1,16 +1,17 @@
-"""Zalo OA customer names: every OA chat in the inbox showed a bare user id.
+"""Zalo OA customer names: every OA chat in the inbox used to show a bare user id.
 
     python tests/run.py zalo_oa_names      (no network: Zalo is faked)
 
-`_name_of` kept a failed `user/detail` call as an empty name until a restart, said nothing about why, and chats saved
-that way were never named afterwards. Guarded, in order of what would hurt most if it broke:
+`_name_of` cached a failed `user/detail` call as an empty name until restart, logged nothing
+about why, and chats saved that way never got a name later. Guarded, worst breakage first:
 
-  1. `user/detail` refused (OA package, app permission): the name comes from the OA's recent messages with that person
-     (`/v2.0/oa/conversation`, `from_display_name`). One full event hands that name to the bot as `user_name`.
-  2. Both fail: the name is empty, one log line carries Zalo's code, Zalo is not asked again on every message during
-     the cool-down, and it is asked again after it.
-  3. At start the bot names the customers the inbox already holds without a name, and their private chats; a name
-     already stored (the owner's own) is never replaced.
+  1. `user/detail` refused (OA package, app permission): the name is taken from the OA's recent
+     messages with that person (`/v2.0/oa/conversation`, `from_display_name`). A complete event
+     passes that name to the bot as `user_name`.
+  2. Both refused: the name stays empty, a single log line carries Zalo's codes, Zalo is not
+     asked again on every message during the cool-down, and it is asked again afterwards.
+  3. On start the bot names the customers already in the inbox without a name, plus their
+     private chats; a name already stored (set by the owner) is never overwritten.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -36,271 +37,282 @@ import httpx  # noqa: E402
 import conversations  # noqa: E402
 import zalo_oa_bot as zo  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, ok, detail=''):
     print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f'  [{detail}]'))
     if not ok:
-        _fails.append(name)
-
-
-def run(coro):
-    return asyncio.run(coro)
+        failures.append(name)
 
 
 OA_ID = '579745863508352884'
-USER = '2512523625412515'
-TOKEN = 'a1_' + 'y' * 80
-RAW = zo.dump_credentials(
+CUSTOMER_ID = '2512523625412515'
+ACCESS_TOKEN = 'a1_' + 'y' * 80
+CREDENTIALS = zo.dump_credentials(
     {
         'app_id': '4321987654321098765',
         'app_secret': 'AbCdEfGhIjKlMnOpQrSt',
         'oa_secret': 's' * 20,
         'refresh_token': 'r0_' + 'x' * 120,
         'oa_id': OA_ID,
-        'access_token': TOKEN,
+        'access_token': ACCESS_TOKEN,
         'expires_at': time.time() + 86400,
     }
 )
 
 
-class FakeZalo:
-    """`detail`: "name" / "error" / "empty"; `conv`: "name" / "error" / "other"."""
+def zalo_json(payload, status=200):
+    return httpx.Response(status, json=payload)
 
-    def __init__(self, detail='error', conv='name', names=None):
-        self.detail, self.conv, self.names = detail, conv, names or {}
+
+class FakeZaloApi:
+    """A scripted Zalo OA API.
+
+    `detail` drives /user/detail: "name", "error" or "empty".
+    `conversation` drives /oa/conversation: "name", "error" or "other" (someone else's chat).
+    """
+
+    def __init__(self, detail='error', conversation='name', names=None):
+        self.detail = detail
+        self.conversation = conversation
+        self.names = names or {}
         self.calls = []
 
-    def __call__(self, req):
-        path = req.url.path
-        uid = str(json.loads(req.url.params.get('data') or '{}').get('user_id') or '')
-        self.calls.append((path, uid))
-        if req.headers.get('access_token') != TOKEN:
-            return httpx.Response(200, json={'error': -216, 'message': 'Access token is invalid'})
+    def __call__(self, request):
+        path = request.url.path
+        params = json.loads(request.url.params.get('data') or '{}')
+        user_id = str(params.get('user_id') or '')
+        self.calls.append((path, user_id))
+        if request.headers.get('access_token') != ACCESS_TOKEN:
+            return zalo_json({'error': -216, 'message': 'Access token is invalid'})
         if path == '/v3.0/oa/user/detail':
-            if self.detail == 'error':
-                return httpx.Response(
-                    200, json={'error': -235, 'message': 'Oa type is not allowed'}
-                )
-            name = self.names.get(uid, 'Chị Lan') if self.detail == 'name' else ''
-            return httpx.Response(
-                200, json={'error': 0, 'data': {'user_id': uid, 'display_name': name}}
-            )
+            return self._user_detail(user_id)
         if path == '/v2.0/oa/conversation':
-            if self.conv == 'error':
-                return httpx.Response(200, json={'error': -224, 'message': 'package'})
-            who = uid if self.conv == 'name' else '999'
-            return httpx.Response(
-                200,
-                json={
-                    'error': 0,
-                    'data': [
-                        {
-                            'src': 0,
-                            'from_id': OA_ID,
-                            'from_display_name': 'Nước mắm Cô Ba',
-                            'to_id': who,
-                            'to_display_name': '',
-                            'message': 'Dạ',
-                        },
-                        {
-                            'src': 1,
-                            'from_id': who,
-                            'from_display_name': self.names.get(uid, 'Anh Tư'),
-                            'to_id': OA_ID,
-                            'message': 'Giá bao nhiêu',
-                        },
-                    ],
-                },
-            )
-        return httpx.Response(404, json={'error': -1})
+            return self._conversation(user_id)
+        return zalo_json({'error': -1}, status=404)
+
+    def _user_detail(self, user_id):
+        if self.detail == 'error':
+            return zalo_json({'error': -235, 'message': 'Oa type is not allowed'})
+        name = self.names.get(user_id, 'Chị Lan') if self.detail == 'name' else ''
+        return zalo_json({'error': 0, 'data': {'user_id': user_id, 'display_name': name}})
+
+    def _conversation(self, user_id):
+        if self.conversation == 'error':
+            return zalo_json({'error': -224, 'message': 'package'})
+        partner = user_id if self.conversation == 'name' else '999'
+        oa_line = {
+            'src': 0,
+            'from_id': OA_ID,
+            'from_display_name': 'Nước mắm Cô Ba',
+            'to_id': partner,
+            'to_display_name': '',
+            'message': 'Dạ',
+        }
+        customer_line = {
+            'src': 1,
+            'from_id': partner,
+            'from_display_name': self.names.get(user_id, 'Anh Tư'),
+            'to_id': OA_ID,
+            'message': 'Giá bao nhiêu',
+        }
+        return zalo_json({'error': 0, 'data': [oa_line, customer_line]})
 
 
-def bot(account_id=''):
-    return zo.ZaloOABot(RAW, '', None, giau_trang_thai=True, account_id=account_id)
+def new_bot(account_id=''):
+    return zo.ZaloOABot(CREDENTIALS, '', None, giau_trang_thai=True, account_id=account_id)
 
 
-async def lookup(b, fake, uid=USER):
-    async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as c:
-        return await b._name_of(c, uid)
+async def lookup_async(bot, api, user_id=CUSTOMER_ID):
+    async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as client:
+        return await bot._name_of(client, user_id)
 
 
-def quiet(fn):
-    buf = io.StringIO()
-    with contextlib.redirect_stderr(buf):
-        out = fn()
-    return out, buf.getvalue()
+def lookup(bot, api):
+    return asyncio.run(lookup_async(bot, api))
 
 
-# ============================================================
-# 1. Fallback to the OA's conversation
-# ============================================================
+def capture_stderr(fn):
+    """Run fn while collecting stderr; return (result, what it logged)."""
+    buffer = io.StringIO()
+    with contextlib.redirect_stderr(buffer):
+        result = fn()
+    return result, buffer.getvalue()
+
+
+# ------------------------------------------------------------
+# 1. Falling back to the OA's conversation
+# ------------------------------------------------------------
 check(
     'conversation_name reads the sender side',
-    zo.conversation_name([{'from_id': USER, 'from_display_name': 'Chị Lan'}], USER) == 'Chị Lan',
+    zo.conversation_name([{'from_id': CUSTOMER_ID, 'from_display_name': 'Chị Lan'}], CUSTOMER_ID)
+    == 'Chị Lan',
 )
 check(
     'conversation_name reads the receiver side',
-    zo.conversation_name([{'from_id': OA_ID, 'to_id': USER, 'to_display_name': 'Chị Lan'}], USER)
+    zo.conversation_name(
+        [{'from_id': OA_ID, 'to_id': CUSTOMER_ID, 'to_display_name': 'Chị Lan'}], CUSTOMER_ID
+    )
     == 'Chị Lan',
 )
 check(
     "conversation_name never takes the OA's own name",
     zo.conversation_name(
-        [{'from_id': OA_ID, 'from_display_name': 'Nước mắm Cô Ba', 'to_id': USER}], USER
+        [{'from_id': OA_ID, 'from_display_name': 'Nước mắm Cô Ba', 'to_id': CUSTOMER_ID}],
+        CUSTOMER_ID,
     )
     == '',
 )
 check(
-    'conversation_name survives junk',
-    zo.conversation_name({'x': 1}, USER) == '' and zo.conversation_name([None, 'a'], USER) == '',
+    'conversation_name copes with junk',
+    zo.conversation_name({'x': 1}, CUSTOMER_ID) == ''
+    and zo.conversation_name([None, 'a'], CUSTOMER_ID) == '',
 )
 
-b = bot()
-f = FakeZalo(detail='name')
-check('user/detail gives the name', run(lookup(b, f)) == 'Chị Lan', f.calls)
-check('a name found is cached', run(lookup(b, f)) == 'Chị Lan' and len(f.calls) == 1, f.calls)
+bot = new_bot()
+api = FakeZaloApi(detail='name')
+check('user/detail supplies the name', lookup(bot, api) == 'Chị Lan', api.calls)
+check('a found name is cached', lookup(bot, api) == 'Chị Lan' and len(api.calls) == 1, api.calls)
 
-b = bot()
-f = FakeZalo(detail='error', conv='name')
+api = FakeZaloApi(detail='error', conversation='name')
 check(
     'user/detail refused: the name comes from the conversation',
-    run(lookup(b, f)) == 'Anh Tư',
-    f.calls,
+    lookup(new_bot(), api) == 'Anh Tư',
+    api.calls,
 )
 
-b = bot()
-f = FakeZalo(detail='empty', conv='name')
-check('user/detail with no name: the conversation too', run(lookup(b, f)) == 'Anh Tư', f.calls)
+api = FakeZaloApi(detail='empty', conversation='name')
+check(
+    'user/detail with no name: also from the conversation',
+    lookup(new_bot(), api) == 'Anh Tư',
+    api.calls,
+)
 
-# One whole event: the name reaches the bot's turn.
-seen = {}
+# A complete event: the name ends up in the bot's turn.
+captured = {}
 
 
-async def answer(text, meta, progress):
-    seen['meta'] = meta
+async def capture_answer(text, meta, progress):
+    captured['meta'] = meta
     return ''
 
 
-async def one_event():
-    b2 = zo.ZaloOABot(RAW, '', answer, giau_trang_thai=True)
-    b2._client = httpx.AsyncClient(
-        transport=httpx.MockTransport(FakeZalo(detail='error', conv='name'))
+async def deliver_one_event():
+    event_bot = zo.ZaloOABot(CREDENTIALS, '', capture_answer, giau_trang_thai=True)
+    event_bot._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(FakeZaloApi(detail='error', conversation='name'))
     )
-    await b2._on_event(
+    await event_bot._on_event(
         {
             'event_name': 'user_send_text',
-            'sender': {'id': USER},
+            'sender': {'id': CUSTOMER_ID},
             'recipient': {'id': OA_ID},
             'timestamp': '1700000000000',
             'message': {'msg_id': 'n1', 'text': 'Còn hàng không'},
         }
     )
     for _ in range(50):
-        if 'meta' in seen:
+        if 'meta' in captured:
             break
         await asyncio.sleep(0.02)
-    await b2._client.aclose()
+    await event_bot._client.aclose()
 
 
-run(one_event())
+asyncio.run(deliver_one_event())
 check(
-    'a full event hands the fallback name to the turn',
-    (seen.get('meta') or {}).get('user_name') == 'Anh Tư',
-    seen,
+    'a complete event passes the fallback name to the turn',
+    (captured.get('meta') or {}).get('user_name') == 'Anh Tư',
+    captured,
 )
 
-# ============================================================
-# 2. Both fail: logged, cooled down, retried
-# ============================================================
-b = bot()
-f = FakeZalo(detail='error', conv='error')
-name, log = quiet(lambda: run(lookup(b, f)))
-check('both refused: empty name', name == '', name)
-check("the log names Zalo's codes", '-235' in log and '-224' in log and USER in log, log)
-check('the log never carries the token', TOKEN not in log, log)
-n = len(f.calls)
-name, _ = quiet(lambda: run(lookup(b, f)))
-check('no new call during the cool-down', name == '' and len(f.calls) == n, f.calls)
-b._name_retry[USER] = time.time() - 1
-f.detail = 'name'
-check('asked again after the cool-down, and found', run(lookup(b, f)) == 'Chị Lan', f.calls)
-check('a found name clears the cool-down', USER not in b._name_retry)
+# ------------------------------------------------------------
+# 2. Both refused: logged, cooled down, retried later
+# ------------------------------------------------------------
+bot = new_bot()
+api = FakeZaloApi(detail='error', conversation='error')
+name, log = capture_stderr(lambda: lookup(bot, api))
+check('both refused: the name is empty', name == '', name)
+check("the log carries Zalo's codes", '-235' in log and '-224' in log and CUSTOMER_ID in log, log)
+check('the log never contains the token', ACCESS_TOKEN not in log, log)
+calls_so_far = len(api.calls)
+name, _ = capture_stderr(lambda: lookup(bot, api))
+check('no new call during the cool-down', name == '' and len(api.calls) == calls_so_far, api.calls)
+bot._name_retry[CUSTOMER_ID] = time.time() - 1
+api.detail = 'name'
+check('asked again once the cool-down ends, and found', lookup(bot, api) == 'Chị Lan', api.calls)
+check('a found name clears the cool-down', CUSTOMER_ID not in bot._name_retry)
 
-# ============================================================
-# 3. Names the inbox already holds as bare ids
-# ============================================================
-ACC = 'acc-oa-1'
+# ------------------------------------------------------------
+# 3. Names for customers the inbox only knows by id
+# ------------------------------------------------------------
+OA_ACCOUNT = 'acc-oa-1'
 
 
-def customer_writes(uid, name=''):
+def customer_message(user_id, name=''):
     conversations.ghi_su_kien(
         {
             'channel': 'zalo_oa',
-            'account_id': ACC,
+            'account_id': OA_ACCOUNT,
             'account_name': 'OA',
             'bot_id': 'b1',
-            'external_chat_id': uid,
+            'external_chat_id': user_id,
             'chat_type': 'private',
             'sender_type': 'customer',
-            'sender_id': uid,
+            'sender_id': user_id,
             'sender_name': name,
             'text': 'chào shop',
         }
     )
 
 
-customer_writes('1001')
-customer_writes('1002')
-customer_writes('1003', 'Tên chủ đặt')
+customer_message('1001')
+customer_message('1002')
+customer_message('1003', 'Tên chủ đặt')
+nameless = conversations.nameless_customers('zalo_oa', OA_ACCOUNT)
+check('nameless_customers lists only the unnamed', sorted(nameless) == ['1001', '1002'], nameless)
 check(
-    'nameless_customers lists only the nameless',
-    sorted(conversations.nameless_customers('zalo_oa', ACC)) == ['1001', '1002'],
-    conversations.nameless_customers('zalo_oa', ACC),
-)
-check(
-    'nameless_customers keeps to its account',
+    'nameless_customers stays within its account',
     conversations.nameless_customers('zalo_oa', 'other') == [],
 )
 
-b = bot(ACC)
-f = FakeZalo(detail='name', names={'1001': 'Chị Mai', '1002': 'Anh Hùng', '1003': 'Tên Zalo'})
+backfill_bot = new_bot(OA_ACCOUNT)
+backfill_api = FakeZaloApi(
+    detail='name', names={'1001': 'Chị Mai', '1002': 'Anh Hùng', '1003': 'Tên Zalo'}
+)
 
 
-async def backfill():
-    async with httpx.AsyncClient(transport=httpx.MockTransport(f)) as c:
-        return await b.backfill_names(c)
+async def run_backfill():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backfill_api)) as client:
+        return await backfill_bot.backfill_names(client)
 
 
-n, _ = quiet(lambda: run(backfill()))
-check('backfill names every nameless customer', n == 2, n)
-rows = {r['external_chat_id']: r for r in conversations.danh_sach(channel='zalo_oa', limit=50)}
+named_count, _ = capture_stderr(lambda: asyncio.run(run_backfill()))
+check('backfill names every unnamed customer', named_count == 2, named_count)
+titles = {
+    row['external_chat_id']: row.get('title')
+    for row in conversations.danh_sach(channel='zalo_oa', limit=50)
+}
 check(
     'the inbox shows the new names',
-    rows.get('1001', {}).get('title') == 'Chị Mai'
-    and rows.get('1002', {}).get('title') == 'Anh Hùng',
-    {k: v.get('title') for k, v in rows.items()},
+    titles.get('1001') == 'Chị Mai' and titles.get('1002') == 'Anh Hùng',
+    titles,
 )
+check('a stored name is never overwritten', titles.get('1003') == 'Tên chủ đặt', titles.get('1003'))
 check(
-    'a stored name is never replaced',
-    rows.get('1003', {}).get('title') == 'Tên chủ đặt',
-    rows.get('1003', {}).get('title'),
+    'the owner-named customer is never looked up',
+    ('/v3.0/oa/user/detail', '1003') not in backfill_api.calls,
+    backfill_api.calls,
 )
+check('nobody is left unnamed', conversations.nameless_customers('zalo_oa', OA_ACCOUNT) == [])
 check(
-    'the owner-named customer was never looked up',
-    ('/v3.0/oa/user/detail', '1003') not in f.calls,
-    f.calls,
+    'set_customer_name refuses a blank name',
+    conversations.set_customer_name('zalo_oa', OA_ACCOUNT, '1001', '  ') is False,
 )
-check('nothing left nameless', conversations.nameless_customers('zalo_oa', ACC) == [])
-check(
-    'set_customer_name refuses an empty name',
-    conversations.set_customer_name('zalo_oa', ACC, '1001', '  ') is False,
-)
-check('backfill without an account id does nothing', run(bot('').backfill_names()) == 0)
+check('backfill without an account id does nothing', asyncio.run(new_bot('').backfill_names()) == 0)
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('all ok')

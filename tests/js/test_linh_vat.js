@@ -302,13 +302,13 @@ check(
 const mainPy = read('server/main.py');
 check(
   'server nhận khoá size, màu mắt và cỡ mắt',
-  /for k in \("shape", "palette", "side", "size", "eye", "eyeSize"\)/.test(mainPy),
+  /_PET_WORD_FIELDS = \("shape", "palette", "side", "size", "eye", "eyeSize"\)/.test(mainPy),
 );
 // "rat_lon" có GẠCH DƯỚI. Luật lọc cũ chỉ tha dấu gạch ngang nên cỡ lớn nhất bị bỏ trong im
 // lặng: chọn xong màn hình đổi ngay (localStorage), F5 là về cỡ cũ, không một dòng lỗi nào.
 check(
   'server không loại cỡ có gạch dưới (rat_lon)',
-  /v\.replace\("-", ""\)\.replace\("_", ""\)\.isalnum\(\)/.test(mainPy),
+  /value\.replace\("-", ""\)\.replace\("_", ""\)\.isalnum\(\)/.test(mainPy),
 );
 [...pet.matchAll(/key: "(pet\.size\.\w+)"/g)].forEach((m) => {
   check('i18n vi+en có ' + m[1], typeof vi[m[1]] === 'string' && typeof en[m[1]] === 'string');

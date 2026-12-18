@@ -1,4 +1,4 @@
-"""An unisolated command cannot automatically certify a Quality job."""
+"""A Quality job cannot be passed automatically by a command that runs outside isolation."""
 
 from _paths import SERVER  # noqa: F401
 from pathlib import Path
@@ -9,34 +9,47 @@ import team_acceptance
 import team_runner
 
 
+def runner_for(brain_folder, quality_on):
+    """A bare TeamRunner with only the two attributes _pin_checkers reads."""
+    team_runner_obj = object.__new__(team_runner.TeamRunner)
+    team_runner_obj.brain_root = lambda team: brain_folder
+    team_runner_obj.quality = SimpleNamespace(policy=lambda tid: {'enabled': quality_on})
+    return team_runner_obj
+
+
+COMMAND_CRITERION = {'kind': 'command_ok', 'command': 'python checker.py'}
+
+
 class CheckerIsolation(unittest.TestCase):
-    def test_quality_checker_requires_isolation_before_any_execution(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            (root / 'checker.py').write_text('import mutable_fixture', encoding='utf-8')
-            runner = object.__new__(team_runner.TeamRunner)
-            runner.brain_root = lambda team: root
-            runner.quality = SimpleNamespace(policy=lambda tid: {'enabled': True})
-            criterion = runner._pin_checkers(
-                {'team_id': 'quality'}, [{'kind': 'command_ok', 'command': 'python checker.py'}]
-            )[0]
-            calls = []
-            verdict, evidence = team_acceptance.check_one(
-                criterion, root, lambda *args: calls.append(args) or {'ran': True, 'exit': 0}
-            )
+    def test_unisolated_checker_is_blocked_before_it_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            brain_folder = Path(tmp)
+            # The checker imports a file the worker can edit, so its pass proves nothing.
+            (brain_folder / 'checker.py').write_text('import mutable_fixture', encoding='utf-8')
+            pinner = runner_for(brain_folder, quality_on=True)
+            pinned = pinner._pin_checkers({'team_id': 'quality'}, [COMMAND_CRITERION])[0]
+
+            executed = []
+
+            def fake_execute(*args):
+                executed.append(args)
+                return {'ran': True, 'exit': 0}
+
+            verdict, evidence = team_acceptance.check_one(pinned, brain_folder, fake_execute)
             self.assertEqual('unknown', verdict)
             self.assertEqual('checker_isolation_unavailable', evidence.get('reason'))
-            self.assertFalse(calls, 'mutable imports/fixtures cannot produce a trusted pass')
-            runner.quality = SimpleNamespace(policy=lambda tid: {'enabled': False})
-            preserved = runner._pin_checkers({'team_id': 'quality'}, [criterion])[0]
-            self.assertTrue(preserved['requires_isolated_checker'])
+            self.assertFalse(executed, 'mutable imports/fixtures cannot produce a trusted pass')
 
-    def test_legacy_command_keeps_existing_behavior(self):
-        with tempfile.TemporaryDirectory() as folder:
+            # Turning Quality off later must not strip the flag from an already pinned criterion.
+            pinner.quality = SimpleNamespace(policy=lambda tid: {'enabled': False})
+            repinned = pinner._pin_checkers({'team_id': 'quality'}, [pinned])[0]
+            self.assertTrue(repinned['requires_isolated_checker'])
+
+    def test_plain_command_without_quality_still_passes(self):
+        legacy = {'kind': 'command_ok', 'command': 'echo ok'}
+        with tempfile.TemporaryDirectory() as tmp:
             verdict, _ = team_acceptance.check_one(
-                {'kind': 'command_ok', 'command': 'echo ok'},
-                Path(folder),
-                lambda *args: {'ran': True, 'exit': 0},
+                legacy, Path(tmp), lambda *args: {'ran': True, 'exit': 0}
             )
             self.assertEqual('pass', verdict)
 

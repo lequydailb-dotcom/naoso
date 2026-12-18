@@ -1,21 +1,22 @@
-"""GitHub inside chat: the chat's engine can run git in the worktree on a machine that has no git identity.
+"""GitHub in chat: the chat's engine can run git in the worktree on a machine with no git identity.
 
-    python tests/run.py github_clone_identity      (no network: local fake GitHub and bare repos; needs git)
+    python tests/run.py github_clone_identity      (no network: a local fake GitHub and bare repos; needs git)
 
-Naota names itself through the environment of its own commits, so its clones never held `user.name`. The engine runs
-git in the worktree too: a conflict fix round asks it for `git merge origin/<base>`. There git falls back on the
-machine, and a container or a fresh server has no identity to offer: the merge stopped with "empty ident name" or
-"unable to auto-detect email address" before doing anything (found on a CI runner, 12/11/2026).
+Naota gives its own commits a name through the environment, so its clones never stored
+`user.name`. But the engine also runs git in the worktree: a conflict fix round asks it to run
+`git merge origin/<base>`. Then git falls back to the machine, and a container or a fresh server
+has no identity, so the merge stopped with "empty ident name" or "unable to auto-detect email
+address" before it did anything (seen on a CI runner, 12/11/2026).
 
-A clone now gets an identity of its own, the one Naota commits with, when it has none. Covered:
-  1. A repo attached to a chat: plain git in the worktree knows who commits.
-  2. A conflict fix round: the merge starts, stops on the real conflict, and is completed, as the same author as
-     Naota's own commits.
-  3. A worktree made before this change gets the identity when the conflict fix round is prepared.
-  4. An identity the clone already holds is kept.
+Now a clone without an identity gets one of its own, the same one Naota commits with. Covered:
+  1. A repo attached to a chat: plain git in the worktree knows who is committing.
+  2. A conflict fix round: the merge starts, stops on the real conflict and is completed, with the
+     same author as Naota's own commits.
+  3. A worktree created before this change receives the identity when the fix round is prepared.
+  4. An identity the clone already has is left as it is.
 
-This file makes the machine identity-free for itself (no global config, no auto-detection), so it tests the same
-thing on a developer's laptop and on CI.
+The file strips the machine's identity for its own process (no global config, no auto-detection),
+so it tests the same thing on a developer laptop as on CI.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -26,15 +27,17 @@ import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-ghi-')
-# A machine with no git identity: no global or system config, and git may not guess one from the login name.
-for name in (
+# A machine with no git identity: no global or system config, and git may not guess one from the
+# login name either.
+IDENTITY_VARIABLES = (
     'GIT_AUTHOR_NAME',
     'GIT_AUTHOR_EMAIL',
     'GIT_COMMITTER_NAME',
     'GIT_COMMITTER_EMAIL',
     'EMAIL',
-):
-    os.environ.pop(name, None)
+)
+for variable in IDENTITY_VARIABLES:
+    os.environ.pop(variable, None)
 os.environ.update(
     GIT_CONFIG_GLOBAL=os.devnull,
     GIT_CONFIG_NOSYSTEM='1',
@@ -56,16 +59,16 @@ import github_repos  # noqa: E402
 import github_store  # noqa: E402
 import github_work as w  # noqa: E402
 
-_fails = []
+_failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
-turns = []
+started_turns = []
 
 
 async def notify(sid, text, ok):
@@ -73,7 +76,7 @@ async def notify(sid, text, ok):
 
 
 async def start_turn(sid, text):
-    turns.append((sid, text))
+    started_turns.append((sid, text))
     return True
 
 
@@ -82,35 +85,53 @@ w.configure(
     start_turn=start_turn,
     session_info=lambda sid: {'title': f'Job {sid}', 'engine': 'x'},
 )
-run = lambda coro: asyncio.run(coro)  # noqa: E731
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
 BRAIN = tempfile.mkdtemp(prefix='brain-')
 github_repos.connect(GOOD_TOKEN)
-S = github_store.store
+work_store = github_store.store
 WHO = github_repos.identity()
+NAOTA_IDENT = f"{WHO['name']} <{WHO['email']}>"
 
 
 def committer(cwd):
-    """The committer plain git names in `cwd`, as the engine's shell would get it: "" when git has none."""
-    p = git(['var', 'GIT_COMMITTER_IDENT'], cwd, check=False)
-    return p.stdout.strip() if p.returncode == 0 else ''
+    """The committer plain git reports in `cwd`, as the engine's shell sees it; "" when none."""
+    answer = git(['var', 'GIT_COMMITTER_IDENT'], cwd, check=False)
+    return answer.stdout.strip() if answer.returncode == 0 else ''
 
 
 def setup(chat, repo):
+    """Create the repo on the fake GitHub, attach it to `chat` and return its worktree."""
     fake.add_repo(repo, files={'README.md': 'x\n', 'src/a.py': 'a = 1\n'})
     github_repos.attach(chat, BRAIN, BRAIN, [repo])
     github_repos.set_checks(BRAIN, repo, [])
     return Path(github_repos.session_repos(chat, BRAIN)[0]['worktree'])
 
 
-def conflicting_pr(chat, repo, wt):
-    """The chat changes a line, someone else changes the same line on the base, and the PR is reported unmergeable."""
-    (wt / 'src' / 'a.py').write_text("a = 'the chat'\n", encoding='utf-8')
+def clone_of(chat):
+    return github_repos.session_repos(chat, BRAIN)[0]['clone']
+
+
+def conflicting_pr(chat, repo, worktree):
+    """The chat edits a line, someone else edits the same line on the base, and GitHub reports
+    the PR as not mergeable."""
+    (worktree / 'src' / 'a.py').write_text("a = 'the chat'\n", encoding='utf-8')
     run(w.after_turn(chat, BRAIN, 'change a'))
-    row = S().get(chat, repo)
+    record = work_store().get(chat, repo)
     fake.push_to_default(repo, 'src/a.py', "a = 'someone else'\n")
     fake.pulls[repo][0]['mergeable'] = False
-    fake.set_checks(row['head_sha'], [('test', 'completed', 'success')])
-    return row
+    fake.set_checks(record['head_sha'], [('test', 'completed', 'success')])
+    return record
+
+
+def merge_base(worktree):
+    """Run the merge the fix round asks for; return (exit code, combined output)."""
+    merged = git(['merge', 'origin/main'], worktree, check=False)
+    return merged.returncode, merged.stdout + merged.stderr
 
 
 check('the test machine itself has no git identity', committer(BRAIN) == '')
@@ -119,74 +140,72 @@ check(
     WHO == {'name': 'tester', 'email': '4242+tester@users.noreply.github.com'},
 )
 
-# ---- 1. a repo attached to a chat ----
-wt = setup('c1', 'acme/app')
-check(
-    'plain git in the worktree knows who commits',
-    f"{WHO['name']} <{WHO['email']}>" in committer(wt),
-)
+# 1. A repo attached to a chat.
+first_worktree = setup('c1', 'acme/app')
+check('plain git in the worktree knows who commits', NAOTA_IDENT in committer(first_worktree))
 
-# ---- 2. the conflict fix round ----
-row = conflicting_pr('c1', 'acme/app', wt)
+# 2. The conflict fix round.
+conflicting_pr('c1', 'acme/app', first_worktree)
 run(w.tick())
-check('the conflict starts a fix round', len(turns) == 1 and 'git merge origin/main' in turns[0][1])
-merge = git(['merge', 'origin/main'], wt, check=False)
-said = merge.stdout + merge.stderr
 check(
-    f"the engine's merge starts and stops on the real conflict: {said.strip().splitlines()[-1] if said.strip() else ''}",
-    merge.returncode != 0 and 'CONFLICT' in said and 'ident' not in said and 'email' not in said,
+    'the conflict starts a fix round',
+    len(started_turns) == 1 and 'git merge origin/main' in started_turns[0][1],
 )
-(wt / 'src' / 'a.py').write_text("a = 'both'\n", encoding='utf-8')
-git(['add', '-A'], wt)
-done = git(['commit', '-q', '--no-edit'], wt, check=False)
-authors = git(['log', '-2', '--first-parent', '--format=%an <%ae>|%cn <%ce>'], wt).stdout.split(
-    '\n'
+exit_code, merge_output = merge_base(first_worktree)
+last_line = merge_output.strip().splitlines()[-1] if merge_output.strip() else ''
+check(
+    f"the engine's merge starts and stops on the real conflict: {last_line}",
+    exit_code != 0
+    and 'CONFLICT' in merge_output
+    and 'ident' not in merge_output
+    and 'email' not in merge_output,
 )
+(first_worktree / 'src' / 'a.py').write_text("a = 'both'\n", encoding='utf-8')
+git(['add', '-A'], first_worktree)
+finished = git(['commit', '-q', '--no-edit'], first_worktree, check=False)
+head_with_parents = git(['rev-list', '--parents', '-n', '1', 'HEAD'], first_worktree).stdout
 check(
     'the merge is completed with no identity given on the command line',
-    done.returncode == 0
-    and len(git(['rev-list', '--parents', '-n', '1', 'HEAD'], wt).stdout.split()) == 3,
+    finished.returncode == 0 and len(head_with_parents.split()) == 3,
 )
+log_format = '--format=%an <%ae>|%cn <%ce>'
+signatures = git(['log', '-2', '--first-parent', log_format], first_worktree).stdout.split('\n')
 check(
     "the engine's commit and Naota's own commit carry the same author and committer",
-    len(authors) >= 2
-    and authors[0]
-    == authors[1]
-    == f"{WHO['name']} <{WHO['email']}>|{WHO['name']} <{WHO['email']}>",
+    len(signatures) >= 2 and signatures[0] == signatures[1] == f'{NAOTA_IDENT}|{NAOTA_IDENT}',
 )
 
-# ---- 3. a worktree made before clones had an identity ----
-wt2 = setup('c2', 'acme/old')
-clone2 = github_repos.session_repos('c2', BRAIN)[0]['clone']
-git(['config', '--local', '--unset-all', 'user.name'], clone2, check=False)
-git(['config', '--local', '--unset-all', 'user.email'], clone2, check=False)
-check('such a worktree has no committer', committer(wt2) == '')
-conflicting_pr('c2', 'acme/old', wt2)
+# 3. A worktree created before clones carried an identity.
+old_worktree = setup('c2', 'acme/old')
+for key in ('user.name', 'user.email'):
+    git(['config', '--local', '--unset-all', key], clone_of('c2'), check=False)
+check('such a worktree has no committer', committer(old_worktree) == '')
+conflicting_pr('c2', 'acme/old', old_worktree)
 run(w.tick())
 check(
     'preparing the conflict fix round gives it one',
-    f"<{WHO['email']}>" in committer(wt2) and len(turns) == 2,
+    f"<{WHO['email']}>" in committer(old_worktree) and len(started_turns) == 2,
 )
-merge2 = git(['merge', 'origin/main'], wt2, check=False)
-check("and the engine's merge reaches the conflict", 'CONFLICT' in merge2.stdout + merge2.stderr)
+_, old_merge_output = merge_base(old_worktree)
+check("and the engine's merge reaches the conflict", 'CONFLICT' in old_merge_output)
 
-# ---- 4. an identity the clone already holds is kept ----
-wt3 = setup('c3', 'acme/own')
-clone3 = github_repos.session_repos('c3', BRAIN)[0]['clone']
-git(['config', '--local', 'user.name', 'Someone Else'], clone3)
-git(['config', '--local', 'user.email', 'someone@example.test'], clone3)
-github_repos.ensure_identity(str(wt3))
+# 4. An identity the clone already has is kept.
+own_worktree = setup('c3', 'acme/own')
+own_clone = clone_of('c3')
+git(['config', '--local', 'user.name', 'Someone Else'], own_clone)
+git(['config', '--local', 'user.email', 'someone@example.test'], own_clone)
+github_repos.ensure_identity(str(own_worktree))
 github_repos.attach('c3', BRAIN, BRAIN, ['acme/own'])
 check(
     'a name and an address set in the clone are left alone',
-    'Someone Else <someone@example.test>' in committer(wt3),
+    'Someone Else <someone@example.test>' in committer(own_worktree),
 )
-config_text = (Path(clone3) / '.git' / 'config').read_text()
-check("the clone's git config still holds no token", GOOD_TOKEN not in config_text)
+clone_config = (Path(own_clone) / '.git' / 'config').read_text()
+check("the clone's git config still holds no token", GOOD_TOKEN not in clone_config)
 
 fake.close()
 print()
-if _fails:
-    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
+if _failures:
+    print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
     sys.exit(1)
 print('TẤT CẢ PASS')

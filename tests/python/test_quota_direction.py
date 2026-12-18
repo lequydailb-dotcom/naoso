@@ -1,241 +1,215 @@
-"""Chiều phản ứng khi vượt hạn mức: KHÔNG được rơi về legacy.
+"""Which way to go when a quota is exceeded: NEVER fall back to legacy.
 
     python tests/run.py quota_direction
 
-Lỗi thiết kế được sửa ở đây: khi preflight từ chối, phản xạ mặc định của canary là rơi về
-legacy. Với lý do "câu này không hợp fast path" thì đúng. Nhưng với lý do NGÂN SÁCH thì sai
-chiều, vì legacy chính là đường gửi NHIỀU token hơn - phát hiện request quá to rồi đáp lại
-bằng một request còn to hơn, và provider trả lỗi.
+The design flaw fixed here: when preflight refused a turn, the canary's reflex was
+to fall back to legacy. That is right when the reason is "this request does not
+suit the fast path". For a BUDGET reason it is exactly backwards, because legacy
+is the path that sends MORE tokens: it spots a request that is too big and
+answers with an even bigger one, which the provider then rejects.
 
-Đây đúng là tình huống đã chặn Naota với gói Groq 12.000 TPM khi một lượt cần 21.446 token.
-"""
+That is the very case that stopped Naota on a 12,000 TPM Groq plan when a turn
+needed 21,446 tokens."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import inspect
 import os
+import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-quotadir-')
 
 import context_compiler  # noqa: E402
 import model_limits  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. quota_block_reason: phân biệt "hết ngân sách" với "không hợp đường này" ----
-check(
-    'would_allow → không phải chuyện quota',
-    context_compiler.quota_block_reason(
-        {'preflight_decision': 'would_allow', 'preflight_reasons': []}
-    )
-    == '',
-)
-check(
-    'vượt TPM → nhận ra là quota',
-    context_compiler.quota_block_reason(
-        {'preflight_decision': 'would_reject', 'preflight_reasons': ['rolling_tpm']}
-    )
-    == 'rolling_tpm',
-)
-check(
-    'vượt cửa sổ ngữ cảnh → nhận ra là quota',
-    context_compiler.quota_block_reason(
-        {'preflight_decision': 'would_reject', 'preflight_reasons': ['input_budget']}
-    )
-    == 'input_budget',
-)
-check(
-    'vượt ngân sách task → nhận ra là quota',
-    context_compiler.quota_block_reason(
-        {'preflight_decision': 'would_reject', 'preflight_reasons': ['task_budget']}
-    )
-    == 'task_budget',
-)
-check(
-    'riêng phần bắt buộc đã không vừa → nhận ra là quota (nén thêm vô ích)',
-    context_compiler.quota_block_reason(
-        {'preflight_decision': 'would_reject', 'preflight_reasons': ['required_items']}
-    )
-    == 'required_items',
-)
-check(
-    'lý do KHÁC quota → trả rỗng để còn rơi về legacy cho đúng',
-    context_compiler.quota_block_reason(
-        {'preflight_decision': 'would_reject', 'preflight_reasons': ['ly_do_la']}
-    )
-    == '',
-)
-check(
-    'would_allow thắng kể cả khi có mã lý do thừa',
-    context_compiler.quota_block_reason(
-        {'preflight_decision': 'would_allow', 'preflight_reasons': ['rolling_tpm']}
-    )
-    == '',
-)
-check('report rỗng không nổ', context_compiler.quota_block_reason({}) == '')
-check('report None không nổ', context_compiler.quota_block_reason(None) == '')
+GROQ_MODEL = 'llama-3.3-70b-versatile'
 
-# ---- 2. fits_within: chưa biết KHÁC không vừa ----
-check(
+
+# ---- 1. quota_block_reason tells "out of budget" apart from "wrong path for this" ----
+def block_reason(decision, reasons):
+    return context_compiler.quota_block_reason(
+        {'preflight_decision': decision, 'preflight_reasons': reasons}
+    )
+
+
+REASON_CASES = [
+    ('would_allow → không phải chuyện quota', 'would_allow', [], ''),
+    ('vượt TPM → nhận ra là quota', 'would_reject', ['rolling_tpm'], 'rolling_tpm'),
+    ('vượt cửa sổ ngữ cảnh → nhận ra là quota', 'would_reject', ['input_budget'], 'input_budget'),
+    ('vượt ngân sách task → nhận ra là quota', 'would_reject', ['task_budget'], 'task_budget'),
+    (
+        'riêng phần bắt buộc đã không vừa → nhận ra là quota (nén thêm vô ích)',
+        'would_reject',
+        ['required_items'],
+        'required_items',
+    ),
+    (
+        'lý do KHÁC quota → trả rỗng để còn rơi về legacy cho đúng',
+        'would_reject',
+        ['ly_do_la'],
+        '',
+    ),
+    ('would_allow thắng kể cả khi có mã lý do thừa', 'would_allow', ['rolling_tpm'], ''),
+]
+for label, decision, reasons, expected in REASON_CASES:
+    expect(label, block_reason(decision, reasons) == expected)
+expect('report rỗng không nổ', context_compiler.quota_block_reason({}) == '')
+expect('report None không nổ', context_compiler.quota_block_reason(None) == '')
+
+# ---- 2. fits_within: "unknown" is not the same as "does not fit" ----
+expect(
     'Groq 12k không chứa nổi 21.446 token (đúng ca gốc)',
-    model_limits.fits_within('groq', 'llama-3.3-70b-versatile', 21446) is False,
+    model_limits.fits_within('groq', GROQ_MODEL, 21446) is False,
 )
-check(
-    'Groq 12k chứa được 5.000 token',
-    model_limits.fits_within('groq', 'llama-3.3-70b-versatile', 5000) is True,
-)
-check(
+expect('Groq 12k chứa được 5.000 token', model_limits.fits_within('groq', GROQ_MODEL, 5000) is True)
+expect(
     'provider chưa tra → None (chưa biết), KHÔNG phải False',
     model_limits.fits_within('provider-la', 'm', 21446) is None,
 )
 
-# ---- 3. Câu báo cho người dùng phải NÊU SỐ và NÊU LỐI RA ----
-_hint = model_limits.blocked_hint(
-    'groq', 'llama-3.3-70b-versatile', 21446, ('groq', 'openai', 'gemini')
-)
-check('báo lỗi nêu số token cần', '21,446' in _hint)
-check('báo lỗi nêu hạn mức thật', '12,000' in _hint)
-check('báo lỗi gợi ý provider người dùng ĐANG có', 'openai' in _hint and 'gemini' in _hint)
-check('báo lỗi KHÔNG gợi ý lại chính provider đang bị chặn', _hint.count('groq') == 1)
-# Ca phân biệt thật: provider bị chặn vì CỬA SỔ NGỮ CẢNH nhưng vẫn vừa TPM. Nếu chỉ lọc
-# bằng fits_within thì groq lọt vào danh sách "đổi sang" - tức là bảo người dùng đổi sang
-# đúng cái vừa từ chối họ.
-_hint3 = model_limits.blocked_hint('groq', 'llama-3.3-70b-versatile', 5000, ('groq', 'openai'))
-check(
+# ---- 3. The message to the user STATES THE NUMBERS and A WAY OUT ----
+hint = model_limits.blocked_hint('groq', GROQ_MODEL, 21446, ('groq', 'openai', 'gemini'))
+expect('báo lỗi nêu số token cần', '21,446' in hint)
+expect('báo lỗi nêu hạn mức thật', '12,000' in hint)
+expect('báo lỗi gợi ý provider người dùng ĐANG có', 'openai' in hint and 'gemini' in hint)
+expect('báo lỗi KHÔNG gợi ý lại chính provider đang bị chặn', hint.count('groq') == 1)
+# The case that tells the filters apart: the provider is blocked by its CONTEXT WINDOW yet
+# still fits the TPM. Filtering on fits_within alone would put groq on the "switch to" list,
+# telling the user to switch to the very provider that just refused them.
+fits_tpm_hint = model_limits.blocked_hint('groq', GROQ_MODEL, 5000, ('groq', 'openai'))
+expect(
     'provider bị chặn nhưng vẫn vừa TPM cũng KHÔNG được gợi ý lại',
-    'đổi sang' in _hint3 and 'groq' not in _hint3.split('đổi sang', 1)[1],
+    'đổi sang' in fits_tpm_hint and 'groq' not in fits_tpm_hint.split('đổi sang', 1)[1],
 )
-check('báo lỗi luôn nêu lối ra không cần đổi provider', 'rút gọn' in _hint)
+expect('báo lỗi luôn nêu lối ra không cần đổi provider', 'rút gọn' in hint)
 
-_hint2 = model_limits.blocked_hint('groq', 'llama-3.3-70b-versatile', 21446, ())
-check('chưa cấu hình provider nào khác → không bịa ra lựa chọn', 'đổi sang' not in _hint2)
+alone_hint = model_limits.blocked_hint('groq', GROQ_MODEL, 21446, ())
+expect('chưa cấu hình provider nào khác → không bịa ra lựa chọn', 'đổi sang' not in alone_hint)
 
-# ---- 4. Đường THẬT bị hỏng là Phase 8, không phải fast path ----
+# ---- 4. The path that was REALLY broken is Phase 8, not the fast path ----
 #
-# Đính chính cho chính mình: fast path và readonly path ĐÃ từ chối-và-nói từ trước
-# (compile_rejected → reject kèm message), nên chúng không có lỗi này. Đường sai chiều là
-# Phase 8 (context_sources): nó tồn tại để THAY CLAUDE.md bằng capsule nhỏ, mà khi compiler
-# từ chối vì quá to thì nó rơi về legacy - đường gửi nguyên CLAUDE.md cộng MEMORY.md, tức
-# là còn to hơn hẳn cái vừa bị từ chối.
-import shutil  # noqa: E402
-from pathlib import Path  # noqa: E402
-
+# A correction to an earlier assumption: the fast path and the readonly path already refused
+# and explained (compile_rejected -> reject with a message), so they never had this bug. The
+# backwards one was Phase 8 (context_sources): it exists to REPLACE CLAUDE.md with a small
+# capsule, yet when the compiler refused for being too big it fell back to legacy, which
+# sends the whole CLAUDE.md plus MEMORY.md, far bigger than what was just refused.
 from adaptive_context_runtime import AdaptiveContextCanary  # noqa: E402
 from capability_registry import CapabilityRegistry  # noqa: E402
 from context_compiler import ContextCompiler  # noqa: E402
 from context_runtime import ObserveRuntime  # noqa: E402
 
+API_KEY_FIELDS = {'groq': 'groq_api_key', 'openai': 'openai_api_key', 'gemini': 'gemini_api_key'}
 
-def _p8_settings(rolling_tpm, max_input, providers=('groq', 'openai', 'gemini')):
-    keys = {'groq': 'groq_api_key', 'openai': 'openai_api_key', 'gemini': 'gemini_api_key'}
-    feature = {
+
+def phase8_settings(rolling_tpm, max_input, providers=('groq', 'openai', 'gemini')):
+    """Settings with every Phase 8 feature fully on and one Groq quota profile."""
+    feature_on = {
         'allocation_basis_points': 10_000,
         'channels': ['dashboard'],
         'provider_kinds': ['api'],
     }
+    groq_profile = {
+        'id': 'groq-test',
+        'provider': 'groq',
+        'model_pattern': 'llama-*',
+        'rolling_tpm': rolling_tpm,
+        'max_input_tokens': max_input,
+        'reserved_output_tokens': 600,
+        'window_seconds': 60,
+    }
     return {
-        'model': {keys[p]: 'khoa-gia' for p in providers},
+        'model': {API_KEY_FIELDS[p]: 'khoa-gia' for p in providers},
         'context_runtime': {
             'mode': 'canary',
             'retention_days': 14,
-            'conversation_state_canary': dict(feature, policy_version='cs-v1', salt='cs'),
-            'memory_canary': dict(feature, policy_version='mem-v1', salt='mem'),
-            'lazy_skill_canary': dict(feature, policy_version='sk-v1', salt='sk'),
-            'context_sources': {
-                'quota_profiles': [
-                    {
-                        'id': 'groq-test',
-                        'provider': 'groq',
-                        'model_pattern': 'llama-*',
-                        'rolling_tpm': rolling_tpm,
-                        'max_input_tokens': max_input,
-                        'reserved_output_tokens': 600,
-                        'window_seconds': 60,
-                    }
-                ],
-            },
+            'conversation_state_canary': dict(feature_on, policy_version='cs-v1', salt='cs'),
+            'memory_canary': dict(feature_on, policy_version='mem-v1', salt='mem'),
+            'lazy_skill_canary': dict(feature_on, policy_version='sk-v1', salt='sk'),
+            'context_sources': {'quota_profiles': [groq_profile]},
         },
     }
 
 
-def _p8_run(tmp, settings, objective='Giải thích entropy là gì'):
-    brain = Path(tmp) / 'brain'
-    brain.mkdir(parents=True, exist_ok=True)
-    registry = CapabilityRegistry(Path(tmp) / 'registry')
-    registry.refresh_tools(brain, [], {})
-    runtime = ObserveRuntime(Path(tmp) / 'runtime', settings_reader=lambda: settings)
-    trace = runtime.start_turn('session-quota', str(brain), 'dashboard')
-    trace.registry_revision = registry.revision(brain)
-    canary = AdaptiveContextCanary(
-        Path(tmp) / 'state',
-        registry,
-        ContextCompiler(registry),
-        runtime,
-        settings_reader=lambda: settings,
-    )
-    return canary.prepare(
-        trace,
-        objective,
-        brain,
-        'session-quota',
-        [],
-        'dashboard',
-        'groq',
-        'llama-3.3-70b-versatile',
-        'api',
-        lambda memory, skills: 'PROMPT LÕI',
-    )
+def plan_phase8_turn(settings, prefix, objective='Giải thích entropy là gì'):
+    """Build the whole Phase 8 stack in a fresh temp folder and plan one Groq turn."""
+    work_dir = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        brain = work_dir / 'brain'
+        brain.mkdir(parents=True, exist_ok=True)
+        registry = CapabilityRegistry(work_dir / 'registry')
+        registry.refresh_tools(brain, [], {})
+        runtime = ObserveRuntime(work_dir / 'runtime', settings_reader=lambda: settings)
+        trace = runtime.start_turn('session-quota', str(brain), 'dashboard')
+        trace.registry_revision = registry.revision(brain)
+        canary = AdaptiveContextCanary(
+            work_dir / 'state',
+            registry,
+            ContextCompiler(registry),
+            runtime,
+            settings_reader=lambda: settings,
+        )
+        return canary.prepare(
+            trace,
+            objective,
+            brain,
+            'session-quota',
+            [],
+            'dashboard',
+            'groq',
+            GROQ_MODEL,
+            'api',
+            lambda memory, skills: 'PROMPT LÕI',
+        )
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
-# Hạn mức rộng: phải chạy bình thường, để biết harness dựng đúng.
-_tmp = tempfile.mkdtemp(prefix='naota-p8-ok-')
-_plan = _p8_run(_tmp, _p8_settings(rolling_tpm=12_000, max_input=8_000))
-check('hạn mức rộng: Phase 8 không từ chối', _plan.action != 'reject')
-shutil.rmtree(_tmp, ignore_errors=True)
+# A roomy quota must run normally, which shows the harness is wired correctly.
+plan = plan_phase8_turn(phase8_settings(rolling_tpm=12_000, max_input=8_000), 'naota-p8-ok-')
+expect('hạn mức rộng: Phase 8 không từ chối', plan.action != 'reject')
 
-# Hạn mức siết tới mức không đủ cho cả phần BẮT BUỘC. Đây là toàn bộ lý do của Việc 5.
-_tmp = tempfile.mkdtemp(prefix='naota-p8-tight-')
-_plan = _p8_run(_tmp, _p8_settings(rolling_tpm=60, max_input=50))
-check('hạn mức siết: KHÔNG rơi về legacy (legacy còn to hơn)', _plan.action != 'legacy')
-check('hạn mức siết: từ chối hẳn', _plan.action == 'reject')
-check('hạn mức siết: nêu đúng mã lý do quota', _plan.reason in context_compiler.QUOTA_REASON_CODES)
-check(
-    'hạn mức siết: có câu giải thích cho người dùng', bool((_plan.rejection_message or '').strip())
+# A quota so tight that even the REQUIRED part does not fit: the whole reason for this fix.
+plan = plan_phase8_turn(phase8_settings(rolling_tpm=60, max_input=50), 'naota-p8-tight-')
+message = plan.rejection_message or ''
+expect('hạn mức siết: KHÔNG rơi về legacy (legacy còn to hơn)', plan.action != 'legacy')
+expect('hạn mức siết: từ chối hẳn', plan.action == 'reject')
+expect(
+    'hạn mức siết: nêu đúng mã lý do quota',
+    plan.reason in context_compiler.QUOTA_REASON_CODES,
 )
-check(
-    'hạn mức siết: nói rõ là CHƯA gửi request đi',
-    'chưa gửi' in (_plan.rejection_message or '').lower(),
-)
-check(
+expect('hạn mức siết: có câu giải thích cho người dùng', bool(message.strip()))
+expect('hạn mức siết: nói rõ là CHƯA gửi request đi', 'chưa gửi' in message.lower())
+expect(
     'hạn mức siết: gợi ý provider người dùng đang có',
-    'openai' in _plan.rejection_message or 'gemini' in _plan.rejection_message,
+    'openai' in plan.rejection_message or 'gemini' in plan.rejection_message,
 )
-shutil.rmtree(_tmp, ignore_errors=True)
 
-# Đường gọi trong main phải THẬT SỰ xử lý action reject, nếu không thì mọi thứ trên vô
-# nghĩa: plan trả reject mà chỗ gọi vẫn coi "khác use thì dùng legacy".
-import inspect  # noqa: E402
-
+# The caller in main must REALLY handle the reject action, or all of the above means nothing:
+# a plan returning reject while the caller still treats "anything but use" as legacy.
 import main  # noqa: E402
 
-_ws_src = inspect.getsource(main)
-_i_reject = _ws_src.find('_phase8_plan.action == "reject"')
-_i_use = _ws_src.find('_phase8_plan.system_prompt')
-check('main có nhánh riêng cho action reject', _i_reject != -1)
-check(
+main_src = inspect.getsource(main)
+reject_at = main_src.find('_phase8_plan.action == "reject"')
+use_at = main_src.find('_phase8_plan.system_prompt')
+expect('main có nhánh riêng cho action reject', reject_at != -1)
+expect(
     'nhánh reject đứng TRƯỚC nhánh rơi về legacy',
-    _i_reject != -1 and _i_use != -1 and _i_reject < _i_use,
+    reject_at != -1 and use_at != -1 and reject_at < use_at,
 )
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failed_labels:
+    print(f'THẤT BẠI {len(failed_labels)}: {failed_labels}')
     sys.exit(1)
 print('OK - test_quota_direction: tất cả pass')

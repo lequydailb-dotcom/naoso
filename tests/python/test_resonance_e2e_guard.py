@@ -358,10 +358,12 @@ check(
     G.content_contract('- Minh: kiểm lại lịch đăng, hạn 11/10\n', ITEMS[1:2])['verdict']
     == 'not_met',
 )
+# The note sits as a comment right above the function (the helper's rewrite moved it out of the docstring).
+_guard_src = Path(G.__file__).read_text(encoding='utf-8')
+_contract_note = _guard_src[: _guard_src.index('def content_contract(')].rsplit('\n\n\n', 1)[-1]
 check(
-    'docstring nói rõ đây là chỉ báo, không phải chứng nhận nội dung',
-    'CHỈ BÁO' in G.content_contract.__doc__
-    and 'không phải chứng nhận' in G.content_contract.__doc__.lower(),
+    'ghi chú nói rõ đây là chỉ báo, không phải chứng nhận nội dung',
+    'Only a REVIEW AID' in _contract_note and 'not proof the content is right' in _contract_note,
 )
 src_f = tmp / 'sp.md'
 src_f.write_text('# Việc\n- Lan: soạn kế hoạch\n', encoding='utf-8')

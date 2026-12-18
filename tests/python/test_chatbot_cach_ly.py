@@ -270,7 +270,7 @@ check(
 )
 check(
     'LỚP 2: chặn thẳng nhóm tool native (và Skill)',
-    'cli.disallowed_tools = (list(BOT_CAM_NATIVE) + ["Skill", "SlashCommand"]' in _ham_sub,
+    'cli.disallowed_tools = [*BOT_CAM_NATIVE, "Skill", "SlashCommand", *owner_only]' in _ham_sub,
 )
 for _t in (
     '"Bash"',
@@ -289,7 +289,7 @@ for _t in (
     )
 check(
     'LỚP 3: config hub mang brain CỦA BOT, nên tool file bị _safe_path khoá đúng brain đó',
-    'mcp_hub.claude_config_path(mode, vault_root=vault, bot=True)' in _ham_sub,
+    'mcp_hub.claude_config_path(mode, vault_root=bot_vault, bot=True)' in _ham_sub,
 )
 check(
     'LỚP 5: config hub đánh dấu là bot, và tool chỉ-của-chủ bị chặn thêm ở disallowed_tools',
@@ -322,7 +322,8 @@ check(
 _as = _SRC[_SRC.index('def _api_stream(prov, key, model') : _SRC.index('async def _api_stream_mcp')]
 for pid in [d['id'] for d in main.PROVIDER_DEFS]:
     check(
-        f"_api_stream phục vụ được '{pid}'", f'prov == "{pid}"' in _as or pid == 'anthropic-api'
+        f"_api_stream phục vụ được '{pid}'",
+        f'prov == "{pid}"' in _as or f'"{pid}": "' in _as or pid == 'anthropic-api',
     )  # anthropic-api là nhánh mặc định
 check('gói ChatGPT dùng token OAuth, không cần API key', 'openai_oauth.valid_creds()' in _as)
 # Gói Claude Code cũng không cần API key, nhưng KHÔNG phải bằng cách mượn token đăng nhập nữa:

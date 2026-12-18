@@ -183,7 +183,7 @@ check(
   'the model chip sits in #cpChips right before #effBtn, and the phone script leaves it there',
   /<div class="cp-chips" id="cpChips">\s*<button type="button" class="mb-chip" id="mbOpen"[\s\S]*?<\/button>\s*<button type="button" class="cp-eff" id="effBtn"/.test(
     card,
-  ) && !/getElementById\("mb(Open|Pop)"\)|insertBefore\(mb(Open|Pop)/.test(mobile),
+  ) && !/getElementById\(["']mb(Open|Pop)["']\)|insertBefore\(mb(Open|Pop)/.test(mobile),
 );
 check(
   'app.js no longer calls #attachBtn directly',

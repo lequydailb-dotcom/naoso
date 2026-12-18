@@ -2,70 +2,70 @@
 
     python tests/run.py brand_theme
 
-No network. Covers: no file = page unchanged, file present = <link> after the bundled
-stylesheets with a content hash, default-mode marker seeds localStorage before the inline
-theme script, the route serves the file and is public (login screen is themed too).
-"""
+No network. Covers: no file means the page is unchanged; a file present means a <link> after the
+bundled stylesheets with a content hash; the default-mode marker seeds localStorage before the
+inline theme script; the route serves the file and is public (the login screen is themed too)."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
 import tempfile
 
+
 # Always a fresh temp dir: this test deletes branding/theme.css, and with an inherited
 # NAOTA_STATE_DIR it would delete a real operator theme.
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-themetest-')
 
 import main  # noqa: E402
-import config as cfgmod  # noqa: E402
+import config as cfg_mod  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok  ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+_failures = []
 
 
-def page():
+def record(label, passed):
+    print(('ok  ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
+
+
+def fetch_page():
     return asyncio.run(main.root()).body.decode('utf-8')
 
 
-theme = cfgmod.BRANDING_DIR / 'theme.css'
-if theme.exists():
-    theme.unlink()
+theme_file = cfg_mod.BRANDING_DIR / 'theme.css'
+if theme_file.exists():
+    theme_file.unlink()
 
-html = page()
-check('no theme file -> no theme link', '/brand-theme.css' not in html)
+page_html = fetch_page()
+record('no theme file -> no theme link', '/brand-theme.css' not in page_html)
 
-cfgmod.BRANDING_DIR.mkdir(parents=True, exist_ok=True)
-theme.write_text(':root{--accent:#33B560}', encoding='utf-8')
-html = page()
-i_link = html.find('href="/brand-theme.css?v=')
-check('theme link injected', i_link > 0)
-check('theme loads after bundled css', i_link > html.find('/static/console.css'))
-check('no default-mode seed without marker', "localStorage.setItem('naota.theme'" not in html)
+cfg_mod.BRANDING_DIR.mkdir(parents=True, exist_ok=True)
+theme_file.write_text(':root{--accent:#33B560}', encoding='utf-8')
+page_html = fetch_page()
+link_idx = page_html.find('href="/brand-theme.css?v=')
+record('theme link injected', link_idx > 0)
+record('theme loads after bundled css', link_idx > page_html.find('/static/console.css'))
+record('no default-mode seed without marker', "localStorage.setItem('naota.theme'" not in page_html)
 
-v1 = html[i_link : i_link + 40]
-theme.write_text(':root{--accent:#1D3F4F}', encoding='utf-8')
-check('hash changes with content', page()[i_link : i_link + 40] != v1)
+link_ver = page_html[link_idx : link_idx + 40]
+theme_file.write_text(':root{--accent:#1D3F4F}', encoding='utf-8')
+record('hash changes with content', fetch_page()[link_idx : link_idx + 40] != link_ver)
 
-theme.write_text('/* naota-default-mode: light */\n:root{}', encoding='utf-8')
-html = page()
-i_seed = html.find("localStorage.setItem('naota.theme','light')")
-i_inline = html.find("localStorage.getItem('naota.theme')", i_seed + 1)
-check('default-mode seed injected', i_seed > 0)
-check('seed runs before inline theme script', 0 < i_seed < i_inline)
+theme_file.write_text('/* naota-default-mode: light */\n:root{}', encoding='utf-8')
+page_html = fetch_page()
+seed_idx = page_html.find("localStorage.setItem('naota.theme','light')")
+inline_idx = page_html.find("localStorage.getItem('naota.theme')", seed_idx + 1)
+record('default-mode seed injected', seed_idx > 0)
+record('seed runs before inline theme script', 0 < seed_idx < inline_idx)
 
-resp = asyncio.run(main.brand_theme_css())
-check('route serves css', getattr(resp, 'media_type', '') == 'text/css')
-check('route is public', '/brand-theme.css' in main._AUTH_PUBLIC_EXACT)
+response = asyncio.run(main.brand_theme_css())
+record('route serves css', getattr(response, 'media_type', '') == 'text/css')
+record('route is public', '/brand-theme.css' in main._AUTH_PUBLIC_EXACT)
 
-theme.write_bytes(b'x' * (main._BRAND_THEME_MAX_BYTES + 1))
-check('oversized file ignored', '/brand-theme.css' not in page())
-theme.unlink()
+theme_file.write_bytes(b'x' * (main._BRAND_THEME_MAX_BYTES + 1))
+record('oversized file ignored', '/brand-theme.css' not in fetch_page())
+theme_file.unlink()
 
-if _fails:
-    raise SystemExit(f'{len(_fails)} failed')
+if _failures:
+    raise SystemExit(f'{len(_failures)} failed')
 print('all ok')

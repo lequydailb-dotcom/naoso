@@ -1,31 +1,32 @@
-"""File người dùng đính kèm/dán vào khung chat phải ĐỌC ĐƯỢC trên mọi engine.
+"""A file the user attaches or pastes into the chat box must be READABLE on every engine.
 
-    python tests/run.py doc_file_dinh_kem        (KHÔNG mạng)
+    python tests/run.py doc_file_dinh_kem        (no network)
 
-Lỗi đã gặp: dán một đoạn văn dài vào khung chat (dashboard tự cắt thành
-`van-ban-dan-HHMMSS.txt` rồi tải lên) thì Naota bảo phải tự chép file vào thư mục Brain mới
-đọc được.
+The bug: pasting a long passage into the chat (the dashboard turns it into
+`van-ban-dan-HHMMSS.txt` and uploads it) made Naota answer that the file had to be copied into
+the Brain folder before it could be read.
 
-Đúng là hỏng, và hỏng ở chỗ nối: dashboard chèn vào câu hỏi khối "[File đính kèm để ĐỌC
-(đường dẫn): …]" với đường dẫn tuyệt đối trong `STATE_DIR/.staging`, rồi dặn model "đọc thẳng
-file rồi trả lời". Nhưng sáu engine API không có tool đọc file nào ngoài `naota_read_file`,
-mà tool đó đi qua `_safe_path` khoá trong vault → mọi lượt có đính kèm đều nổ
-`ValueError: nằm ngoài vault`, và model đọc lỗi đó xong tự nghĩ ra lời khuyên "chuyển file
-vào Brain đi". (Claude Code/Codex không dính vì chúng có tool đọc file native.)
+It really was broken, at the seam. The dashboard adds a "[File đính kèm để ĐỌC (đường dẫn): ...]"
+block with an absolute path under `STATE_DIR/.staging` and tells the model to read the file
+directly. Yet the six API engines have no file reader besides `naota_read_file`, which goes
+through `_safe_path` and is locked to the vault. Every turn with an attachment therefore hit
+`ValueError: nằm ngoài vault`, and the model turned that error into the advice "move the file into
+the Brain". (Claude Code and Codex were fine because they read files natively.)
 
-Test khoá ba việc:
-  1. `_safe_read_path` mở đúng MỘT thư mục và chỉ khi được xin tường minh.
-  2. Không mở kèm đường nào khác - `..`, thư mục cha của staging, chỗ khác trên ổ đĩa.
-  3. Ghi vẫn khoá trong vault, và bot chuyên trách (không truyền cờ) vẫn không thấy staging.
+Three things are locked here:
+  1. `_safe_read_path` opens exactly ONE extra folder, and only when asked explicitly.
+  2. Nothing else opens with it: no `..`, not the parent of staging, nowhere else on disk.
+  3. Writes stay locked to the vault, and a dedicated bot (which does not pass the flag) still
+     cannot see staging.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import os
 import sys
 import tempfile
 
-_TMP = tempfile.mkdtemp(prefix='naota-dinhkem-')
-os.environ.setdefault('NAOTA_STATE_DIR', _TMP)
+_SCRATCH = tempfile.mkdtemp(prefix='naota-dinhkem-')
+os.environ.setdefault('NAOTA_STATE_DIR', _SCRATCH)
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -33,225 +34,218 @@ except Exception:
     pass
 
 import asyncio  # noqa: E402
-import ast
+import ast  # noqa: E402
 import inspect  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 import mcp_hub  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
+def expect(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
-VAULT = Path(_TMP) / 'brains' / 'Brain Default'
-(VAULT / 'Sources').mkdir(parents=True, exist_ok=True)
-(VAULT / 'Sources' / 'ghi-chu.md').write_text('nội dung trong vault', encoding='utf-8')
+PASTED_TEXT = 'đoạn văn dài user vừa dán'
 
-STAGE = Path(_TMP) / '.staging'
+VAULT = Path(_SCRATCH) / 'brains' / 'Brain Default'
+VAULT_NOTE = VAULT / 'Sources' / 'ghi-chu.md'
+VAULT_NOTE.parent.mkdir(parents=True, exist_ok=True)
+VAULT_NOTE.write_text('nội dung trong vault', encoding='utf-8')
+
+STAGE = Path(_SCRATCH) / '.staging'
 STAGE.mkdir(parents=True, exist_ok=True)
-DAN = STAGE / 'van-ban-dan-165611.txt'
-DAN.write_text('đoạn văn dài user vừa dán', encoding='utf-8')
+PASTED = STAGE / 'van-ban-dan-165611.txt'
+PASTED.write_text(PASTED_TEXT, encoding='utf-8')
 
-NGOAI = Path(_TMP) / 'bi-mat.txt'  # cùng ổ đĩa nhưng không thuộc vault lẫn staging
-NGOAI.write_text('không được đọc', encoding='utf-8')
+# Same disk, but neither in the vault nor in staging.
+OUTSIDE = Path(_SCRATCH) / 'bi-mat.txt'
+OUTSIDE.write_text('không được đọc', encoding='utf-8')
 
 
-def _no(coro):
+def run(coro):
     return asyncio.get_event_loop().run_until_complete(coro)
 
 
-def _chan(fn, *a, **kw):
-    """True nếu gọi xong NÉM ValueError (tức bị chặn)."""
+def is_blocked(function, *args, **kwargs):
+    """True when the call raises ValueError, i.e. the path was refused."""
     try:
-        fn(*a, **kw)
+        function(*args, **kwargs)
         return False
     except ValueError:
         return True
 
 
-# ============================================================
-# 1) _vung_nhan_file trỏ đúng STATE_DIR/.staging
-# ============================================================
-check('vùng nhận file = STATE_DIR/.staging', mcp_hub._vung_nhan_file() == STAGE.resolve())
+def read_path(target, **flags):
+    return mcp_hub._safe_read_path(VAULT, target, **flags)
 
 
-# ============================================================
-# 2) _safe_read_path
-# ============================================================
-check(
-    'file trong vault vẫn đọc như cũ',
-    mcp_hub._safe_read_path(VAULT, 'Sources/ghi-chu.md')
-    == (VAULT / 'Sources' / 'ghi-chu.md').resolve(),
-)
+def read_blocked(target, **flags):
+    return is_blocked(mcp_hub._safe_read_path, VAULT, target, **flags)
 
-check(
-    'MẶC ĐỊNH vẫn chặn file staging (bot chuyên trách không được thấy)',
-    _chan(mcp_hub._safe_read_path, VAULT, str(DAN)),
-)
 
-check(
-    'xin tường minh thì đọc được file staging bằng ĐƯỜNG DẪN TUYỆT ĐỐI',
-    mcp_hub._safe_read_path(VAULT, str(DAN), cho_phep_staging=True) == DAN.resolve(),
-)
-check(
-    'đọc được bằng TÊN FILE trần (ca đường dẫn của máy khác)',
-    mcp_hub._safe_read_path(VAULT, DAN.name, cho_phep_staging=True) == DAN.resolve(),
-)
+# -- 1. _vung_nhan_file points at STATE_DIR/.staging --
+expect('the upload area is STATE_DIR/.staging', mcp_hub._vung_nhan_file() == STAGE.resolve())
 
-check(
-    'file khác trên ổ đĩa vẫn bị chặn dù đã bật staging',
-    _chan(mcp_hub._safe_read_path, VAULT, str(NGOAI), cho_phep_staging=True),
+# -- 2. _safe_read_path --
+expect('a vault file reads as before', read_path('Sources/ghi-chu.md') == VAULT_NOTE.resolve())
+expect(
+    'BY DEFAULT a staging file stays blocked (dedicated bots must not see it)',
+    read_blocked(str(PASTED)),
 )
-check(
-    'leo `..` từ staging vẫn bị chặn',
-    _chan(mcp_hub._safe_read_path, VAULT, str(STAGE / '..' / 'bi-mat.txt'), cho_phep_staging=True),
+expect(
+    'asked explicitly, a staging file reads by ABSOLUTE PATH',
+    read_path(str(PASTED), cho_phep_staging=True) == PASTED.resolve(),
 )
-check(
-    'thư mục cha của staging vẫn bị chặn',
-    _chan(mcp_hub._safe_read_path, VAULT, _TMP, cho_phep_staging=True),
+expect(
+    'it also reads by bare FILE NAME (when the path came from another machine)',
+    read_path(PASTED.name, cho_phep_staging=True) == PASTED.resolve(),
 )
-check(
-    'file staging KHÔNG tồn tại thì vẫn chặn chứ không trả path ma',
-    _chan(mcp_hub._safe_read_path, VAULT, str(STAGE / 'khong-co.txt'), cho_phep_staging=True),
+STILL_BLOCKED = (
+    ('another file on disk stays blocked even with staging on', str(OUTSIDE)),
+    ('climbing `..` out of staging stays blocked', str(STAGE / '..' / 'bi-mat.txt')),
+    ("staging's parent folder stays blocked", _SCRATCH),
+    (
+        'a staging file that does NOT exist is refused, never a phantom path',
+        str(STAGE / 'khong-co.txt'),
+    ),
 )
-# Vault luôn thắng: một file trùng tên nằm trong vault phải che file staging, không thì
-# staging âm thầm đổi nghĩa của đường dẫn tương đối mà người dùng đang gõ.
-(VAULT / DAN.name).write_text('bản trong vault', encoding='utf-8')
-check(
-    'trùng tên thì file trong VAULT thắng',
-    mcp_hub._safe_read_path(VAULT, DAN.name, cho_phep_staging=True) == (VAULT / DAN.name).resolve(),
+for label, target in STILL_BLOCKED:
+    expect(label, read_blocked(target, cho_phep_staging=True))
+
+# The vault always wins: a same-named file in the vault must hide the staging one, otherwise
+# staging would quietly change what a relative path the user types refers to.
+shadow = VAULT / PASTED.name
+shadow.write_text('bản trong vault', encoding='utf-8')
+expect(
+    'on a name clash the VAULT file wins',
+    read_path(PASTED.name, cho_phep_staging=True) == shadow.resolve(),
 )
-(VAULT / DAN.name).unlink()
-check(
-    '_safe_path gốc KHÔNG đổi hành vi (ghi vẫn khoá trong vault)',
-    _chan(mcp_hub._safe_path, VAULT, str(DAN)),
+shadow.unlink()
+expect(
+    'the original _safe_path is UNCHANGED (writes stay locked to the vault)',
+    is_blocked(mcp_hub._safe_path, VAULT, str(PASTED)),
 )
 
 
-# ============================================================
-# 3) Tool naota_read_file thật, qua đúng đường _builtin_tools
-# ============================================================
-def _route(staging):
-    _t, r = mcp_hub._builtin_tools('full', str(VAULT), staging=staging)
-    return r
+# -- 3. The real naota_read_file tool, built through _builtin_tools --
+def tool(name, staging):
+    _tools, routes = mcp_hub._builtin_tools('full', str(VAULT), staging=staging)
+    return routes[name]['call']
 
 
-mo = _route(True)['naota_read_file']['call']
-dong = _route(False)['naota_read_file']['call']
+read_with_staging = tool('naota_read_file', True)
+read_without_staging = tool('naota_read_file', False)
 
-check(
-    'bật staging: naota_read_file trả đúng nội dung file vừa dán',
-    'đoạn văn dài user vừa dán' in _no(mo({'path': str(DAN)})),
+expect(
+    'staging on: naota_read_file returns exactly the pasted text',
+    PASTED_TEXT in run(read_with_staging({'path': str(PASTED)})),
 )
-check(
-    'bật staging: file trong vault vẫn đọc bình thường',
-    'nội dung trong vault' in _no(mo({'path': 'Sources/ghi-chu.md'})),
+expect(
+    'staging on: vault files still read normally',
+    'nội dung trong vault' in run(read_with_staging({'path': 'Sources/ghi-chu.md'})),
 )
 
-loi = _no(dong({'path': str(DAN)}))
-check('tắt staging: từ chối đọc file ngoài brain', loi.startswith('ERROR:'))
-check(
-    'câu từ chối nói rõ đây là ranh giới brain, không phải lỗi máy',
-    'ngoài bộ não' in loi and 'khoá tool file trong brain' in loi,
+refusal = run(read_without_staging({'path': str(PASTED)}))
+expect('staging off: a file outside the brain is refused', refusal.startswith('ERROR:'))
+expect(
+    'the refusal names the brain boundary, not a machine fault',
+    'ngoài bộ não' in refusal and 'khoá tool file trong brain' in refusal,
 )
 
-loi_ngoai = _no(mo({'path': str(NGOAI)}))
-check('bật staging vẫn từ chối file khác trên ổ đĩa', loi_ngoai.startswith('ERROR:'))
+outside_refusal = run(read_with_staging({'path': str(OUTSIDE)}))
+expect('staging on still refuses other files on disk', outside_refusal.startswith('ERROR:'))
 
-# `_write` TRẢ VỀ câu "ERROR: …" thay vì ném ValueError (đã đổi, cùng lúc thêm gốc thứ
-# hai cho phiên Coding): engine Web chạy vòng tool bằng chữ, một exception bay ra giữa lô tool
-# là chết cả lượt, còn một câu lỗi thì model đọc rồi tự sửa đường dẫn ở vòng sau. Bất biến
-# "ghi ra staging bị chặn" KHÔNG đổi, chỉ đổi cách báo.
-_ghi_stage = _no(_route(True)['naota_write_file']['call']({'path': str(DAN), 'content': 'x'}))
-check(
-    'ghi file ra staging vẫn bị chặn (chỉ nới cho ĐỌC)',
-    isinstance(_ghi_stage, str) and _ghi_stage.startswith('ERROR:'),
+# `_write` RETURNS an "ERROR: ..." line instead of raising ValueError (changed together with the
+# second root for Coding sessions). The Web engine drives tools through text, so an exception in
+# the middle of a tool batch kills the whole turn, while an error line lets the model fix the path
+# next round. The rule "writing into staging is blocked" is the same; only the reporting changed.
+write_result = run(tool('naota_write_file', True)({'path': str(PASTED), 'content': 'x'}))
+expect(
+    'writing into staging stays blocked (only READ is opened)',
+    isinstance(write_result, str) and write_result.startswith('ERROR:'),
 )
-check(
-    'file vừa dán KHÔNG bị ghi đè', DAN.read_text(encoding='utf-8') == 'đoạn văn dài user vừa dán'
-)
+expect('the pasted file was NOT overwritten', PASTED.read_text(encoding='utf-8') == PASTED_TEXT)
 
 
-# ============================================================
-# 4) Ràng buộc kiến trúc: cờ phải fail-closed và phải nằm trong khoá cache
-# ============================================================
-check(
-    '_builtin_tools mặc định staging=False',
-    inspect.signature(mcp_hub._builtin_tools).parameters['staging'].default is False,
+# -- 4. Architecture: the flag fails closed and is part of the cache key --
+def default_of(function, parameter):
+    return inspect.signature(function).parameters[parameter].default
+
+
+expect(
+    '_builtin_tools defaults to staging=False',
+    default_of(mcp_hub._builtin_tools, 'staging') is False,
 )
-check(
-    'discover_all mặc định staging=False',
-    inspect.signature(mcp_hub.discover_all).parameters['staging'].default is False,
+expect(
+    'discover_all defaults to staging=False', default_of(mcp_hub.discover_all, 'staging') is False
 )
 
-src = Path(SERVER, 'mcp_hub.py').read_text(encoding='utf-8')
-# the cache key is one tuple; compare it with line breaks folded into single spaces
-_flat = ' '.join(src.split())
-check(
-    'staging nằm trong khoá cache của discover_all (hai lượt khác cờ không dùng chung cache)',
-    'bool(force_lazy), lang, bool(staging)' in _flat,
+hub_source = Path(SERVER, 'mcp_hub.py').read_text(encoding='utf-8')
+# the cache key is one tuple; fold line breaks into single spaces before searching it
+flat_hub_source = ' '.join(hub_source.split())
+expect(
+    'staging is in the discover_all cache key (turns with different flags never share a cache)',
+    'bool(force_lazy), lang, bool(staging)' in flat_hub_source,
 )
-check(
-    'workspace_root cũng nằm trong khoá cache (hai phiên coding khác repo không dùng chung)',
-    'bool(staging), _ten_goc(workspace_root)' in _flat,
+expect(
+    'workspace_root is in the cache key too (coding sessions on different repos never share)',
+    'bool(staging), _ten_goc(workspace_root)' in flat_hub_source,
 )
 
-# Cờ staging chỉ được bật trên ĐƯỜNG CHAT CỦA CHỦ. Mọc thêm ở nhánh bot chuyên trách là
-# khách lạ đọc được vùng nhận file của khung chat - đúng lỗ mà bản cũ đã phải vá.
+# The staging flag may only be switched on along the OWNER's chat path. If it appeared on the
+# dedicated-bot path, strangers could read the chat upload area, which is exactly the hole an
+# older version had to patch.
 #
-# Soi bằng AST chứ không đếm dòng: bản cũ khoá con số 2, nên engine Web thêm một
-# chỗ bật cờ Ở ĐÚNG đường chat dashboard cũng làm test đỏ, và cách sửa nhanh nhất lúc đó là
-# nâng con số lên - tức là khoá đúng thứ không cần khoá, rồi mất luôn thứ cần khoá. Cái phải
-# giữ là HÀM NÀO bật, không phải BAO NHIÊU chỗ bật.
+# This is checked with the AST, not by counting lines. The old test pinned the number 2, so when
+# the Web engine added one more switch on the right dashboard path the test went red and the
+# quickest fix was to bump the number: locking what did not need locking and losing what did.
+# What has to hold is WHICH function switches it on, not HOW MANY places do.
 #
-# `websocket_endpoint._do_turn` rời danh sách. Chỗ bật cờ DUY NHẤT của nó là nhánh
-# engine ChatGPT Web, và nhánh đó gỡ cùng model. Nếu cờ mọc lại ở hàm đó thì phép thử trên đỏ
-# và người sửa phải tự hỏi lại: đường mới đó có đúng là đường chat của chủ không.
-_HAM_DUOC_BAT = {
-    '_api_stream_mcp',  # engine API, đường chat của chủ (discover + inventory)
+# `websocket_endpoint._do_turn` left the list. Its ONLY switch was the ChatGPT Web engine branch,
+# which was removed together with that model. If the flag shows up there again, the check below
+# goes red and whoever changed it has to ask again whether the new path really is the owner's
+# chat.
+ALLOWED_FUNCTIONS = {
+    '_api_stream_mcp',  # the API engines, on the owner's chat path (discover + inventory)
 }
 
 
-def _cho_bat_staging(duong_dan):
-    """(tên hàm lồng nhau, số dòng) của mọi chỗ truyền staging=True."""
-    ra = []
+def staging_switches(path):
+    """(dotted nested function name, line) of every call passing staging=True."""
+    found = []
 
-    def di(node, chuoi):
-        for con in ast.iter_child_nodes(node):
-            ten = (
-                chuoi + [con.name]
-                if isinstance(con, (ast.FunctionDef, ast.AsyncFunctionDef))
-                else chuoi
-            )
-            if isinstance(con, ast.Call):
-                for kw in con.keywords:
+    def walk(node, enclosing):
+        for child in ast.iter_child_nodes(node):
+            is_function = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+            scope = enclosing + [child.name] if is_function else enclosing
+            if isinstance(child, ast.Call):
+                for keyword in child.keywords:
                     if (
-                        kw.arg == 'staging'
-                        and isinstance(kw.value, ast.Constant)
-                        and kw.value.value is True
+                        keyword.arg == 'staging'
+                        and isinstance(keyword.value, ast.Constant)
+                        and keyword.value.value is True
                     ):
-                        ra.append(('.'.join(ten), con.lineno))
-            di(con, ten)
+                        found.append(('.'.join(scope), child.lineno))
+            walk(child, scope)
 
-    di(ast.parse(Path(duong_dan).read_text(encoding='utf-8')), [])
-    return ra
+    walk(ast.parse(Path(path).read_text(encoding='utf-8')), [])
+    return found
 
 
-_bat = _cho_bat_staging(Path(SERVER, 'main.py'))
-_ham_la = sorted({h for h, _ in _bat} - _HAM_DUOC_BAT)
-check(f'chỉ đường chat của chủ bật staging (lạ: {_ham_la})', not _ham_la)
-check(
-    'và nó vẫn thực sự được bật ở đó (đừng xanh vì không còn chỗ nào bật)',
-    {h for h, _ in _bat} == _HAM_DUOC_BAT,
+switching_functions = {name for name, _line in staging_switches(Path(SERVER, 'main.py'))}
+unexpected = sorted(switching_functions - ALLOWED_FUNCTIONS)
+expect(f'only the owner chat path switches staging on (unexpected: {unexpected})', not unexpected)
+expect(
+    'and it really is still switched on there (not green just because nothing switches it)',
+    switching_functions == ALLOWED_FUNCTIONS,
 )
 
 print()
-if _fails:
-    print('FAILED (%d): %s' % (len(_fails), ', '.join(_fails)))
+if _failures:
+    print('FAILED (%d): %s' % (len(_failures), ', '.join(_failures)))
     sys.exit(1)
 print('ALL PASS')

@@ -179,14 +179,14 @@ check(
 p8 = (ROOT / 'tests' / 'python' / 'test_adaptive_context_phase8.py').read_text(encoding='utf-8')
 check(
     'test_adaptive_context_phase8 đặt chốt trước khi nạp máy chủ',
-    'os.environ["NAOTA_NO_REAL_JUDGE_ENGINE"] = "1"' in p8
-    and p8.index('os.environ["NAOTA_NO_REAL_JUDGE_ENGINE"]') < p8.index('import config'),
+    "os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'" in p8
+    and p8.index("os.environ['NAOTA_NO_REAL_JUDGE_ENGINE']") < p8.index('import config'),
 )
 pilot = (ROOT / 'tests' / 'python' / '_a5_pilot_server.py').read_text(encoding='utf-8')
 check(
     'pilot A5 dry đặt chốt trước khi nạp main',
-    'os.environ["NAOTA_NO_REAL_JUDGE_ENGINE"] = "1"' in pilot
-    and pilot.index('os.environ["NAOTA_NO_REAL_JUDGE_ENGINE"]') < pilot.index('import main'),
+    "os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'" in pilot
+    and pilot.index("os.environ['NAOTA_NO_REAL_JUDGE_ENGINE']") < pilot.index('import main'),
 )
 
 finish()

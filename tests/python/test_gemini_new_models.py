@@ -1,46 +1,44 @@
-"""Gemini 4 and the newer Gemini 3 models on the Gemini API brain (owner's report, 15/11/2026).
+"""Gemini 4 and the newer Gemini 3 models on the Gemini API brain (owner report, 15/11/2026).
 
-Two silent gaps once Gemini 4 (Hydrogen, Argon, Carbon) arrived:
+When Gemini 4 (Hydrogen, Argon, Carbon) arrived, two things went wrong without any error:
 
-1. The Effort level never reached Gemini 4. `engine._gemini_is_reasoning` listed versions by hand ("2.5",
-   "gemini-3"), so a `gemini-4-*` id read as a model that cannot think and no `reasoning_effort` was sent.
-2. The cost estimate fell to the bare "gemini" price row (0.30 USD per 1M input tokens), so Gemini 4 read
-   several times cheaper than it is, while Gemini 3.5 Flash-Lite was priced as Gemini 3 Pro.
+1. Effort never reached Gemini 4. `engine._gemini_is_reasoning` named versions one by one
+   ("2.5", "gemini-3"), so a `gemini-4-*` id looked like a model without thinking and no
+   `reasoning_effort` went out.
+2. Cost estimates dropped to the bare "gemini" price row (0.30 USD per 1M input tokens), making
+   Gemini 4 look several times cheaper than it is, while Gemini 3.5 Flash-Lite got Gemini 3 Pro's
+   price.
 
     python tests/run.py gemini_new_models
 
-No network: engine.httpx.AsyncClient is replaced by a fake that records every request.
+No network: engine.httpx.AsyncClient is swapped for a fake that keeps every request body.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import ast
 import asyncio
-import json
 import os
 import sys
 import tempfile
 
-os.environ['NAOTA_API_STREAM_TOOLS'] = (
-    '0'  # the tool loop on its non-stream path: one POST per round
-)
+# Keep the tool loop on its non-streaming path, so each round is exactly one POST.
+os.environ['NAOTA_API_STREAM_TOOLS'] = '0'
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-gemini-new-'))
 import engine  # noqa: E402
 import usage_parsers  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+def expect(name, cond, extra=''):
+    note = '  [' + str(extra) + ']' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-# 1. Which Gemini models take reasoning_effort.
-THINKS = [
+# -- 1. Which Gemini ids accept reasoning_effort --
+THINKING_MODELS = [
     'gemini-4-hydrogen',
     'gemini-4-argon',
     'gemini-4-carbon',
@@ -60,7 +58,7 @@ THINKS = [
     'gemini-2.0-flash-thinking-exp',
     'GEMINI-4-ARGON',
 ]
-NO_THINK = [
+NON_THINKING_MODELS = [
     'gemini-2.0-flash',
     'gemini-2.0-flash-001',
     'gemini-1.5-pro',
@@ -70,32 +68,28 @@ NO_THINK = [
     '',
     None,
 ]
-for mid in THINKS:
-    check('thinks, so Effort is sent: %s' % mid, engine._gemini_is_reasoning(mid))
-for mid in NO_THINK:
-    check(
-        'no thinking, so no Effort (a 400 otherwise): %r' % (mid,),
-        not engine._gemini_is_reasoning(mid),
+for model_id in THINKING_MODELS:
+    expect('thinks, so Effort is sent: %s' % model_id, engine._gemini_is_reasoning(model_id))
+for model_id in NON_THINKING_MODELS:
+    expect(
+        'no thinking, so no Effort (a 400 otherwise): %r' % (model_id,),
+        not engine._gemini_is_reasoning(model_id),
     )
 
 
-# 2. The real request: Gemini 4 carries the Effort level, Gemini 2.0 does not.
-class _Resp:
+# -- 2. The request actually sent: Gemini 4 carries Effort, Gemini 2.0 does not --
+class FakeResponse:
     status_code = 200
     headers = {}
     text = ''
 
     def json(self):
-        return {
-            'choices': [
-                {'message': {'role': 'assistant', 'content': 'ok'}, 'finish_reason': 'stop'}
-            ],
-            'usage': {},
-        }
+        reply = {'role': 'assistant', 'content': 'ok'}
+        return {'choices': [{'message': reply, 'finish_reason': 'stop'}], 'usage': {}}
 
 
-class _Client:
-    sent = []
+class RecordingClient:
+    bodies = []
 
     def __init__(self, *a, **k):
         pass
@@ -107,122 +101,130 @@ class _Client:
         return False
 
     async def post(self, url, headers=None, json=None, **k):
-        _Client.sent.append(dict(json or {}))
-        return _Resp()
+        RecordingClient.bodies.append(dict(json or {}))
+        return FakeResponse()
 
 
-engine.httpx.AsyncClient = _Client
+engine.httpx.AsyncClient = RecordingClient
 
 
-def sent_payload(model, reasoning):
-    _Client.sent = []
+def delivered_payload(model, reasoning):
+    """Run one chat turn and return the first request body posted to the API."""
+    RecordingClient.bodies = []
 
-    async def go():
-        async for _ in engine.gemini_chat_with_mcp(
+    async def drain():
+        turn = engine.gemini_chat_with_mcp(
             'k', model, [{'role': 'user', 'content': 'hi'}], reasoning, [], {}
-        ):
+        )
+        async for _ in turn:
             pass
 
-    asyncio.run(go())
-    return _Client.sent[0] if _Client.sent else {}
+    asyncio.run(drain())
+    return RecordingClient.bodies[0] if RecordingClient.bodies else {}
 
 
-p = sent_payload('gemini-4-hydrogen', 'low')
-check(
-    'Gemini 4 Hydrogen, Effort low: reasoning_effort=low is sent',
-    p.get('reasoning_effort') == 'low',
-    p,
+SENT_EFFORT = (
+    ('Gemini 4 Hydrogen, Effort low: reasoning_effort=low is sent', 'gemini-4-hydrogen', 'low'),
+    ('Gemini 4 Argon, Effort high: reasoning_effort=high is sent', 'gemini-4-argon', 'high'),
 )
-p = sent_payload('gemini-4-argon', 'high')
-check(
-    'Gemini 4 Argon, Effort high: reasoning_effort=high is sent',
-    p.get('reasoning_effort') == 'high',
-    p,
+for label, model_id, level in SENT_EFFORT:
+    body = delivered_payload(model_id, level)
+    expect(label, body.get('reasoning_effort') == level, body)
+
+NO_EFFORT = (
+    ('Gemini 2.0 Flash: no reasoning_effort even with Effort high', 'gemini-2.0-flash', 'high'),
+    ('Effort off: nothing is sent, as for every provider', 'gemini-4-argon', 'off'),
 )
-p = sent_payload('gemini-2.0-flash', 'high')
-check('Gemini 2.0 Flash: no reasoning_effort even with Effort high', 'reasoning_effort' not in p, p)
-p = sent_payload('gemini-4-argon', 'off')
-check('Effort off: nothing is sent, as for every provider', 'reasoning_effort' not in p, p)
+for label, model_id, level in NO_EFFORT:
+    body = delivered_payload(model_id, level)
+    expect(label, 'reasoning_effort' not in body, body)
 
 
-# 3. Price table (usage_pricing.json): the newest models each land on their own row.
+# -- 3. Price table (usage_pricing.json): each new model lands on its own row --
 prices = usage_parsers.load_prices()
 
 
-def row(model):
+def record(model):
     return prices.get(usage_parsers._khoa_gia(model, prices), {})
 
 
-check(
+def priced(model, price_in, price_out):
+    row = record(model)
+    return row.get('in') == price_in and row.get('out') == price_out
+
+
+expect(
     'Gemini 4 Hydrogen: 1.50 in / 7.50 out',
-    row('gemini-4-hydrogen').get('in') == 1.5 and row('gemini-4-hydrogen').get('out') == 7.5,
-    row('gemini-4-hydrogen'),
+    priced('gemini-4-hydrogen', 1.5, 7.5),
+    record('gemini-4-hydrogen'),
 )
-for mid in ('gemini-4-argon', 'gemini-4-carbon', 'google/gemini-4-argon'):
-    check(
-        '%s: the Gemini 4 row (4 in / 20 out), not the bare gemini row' % mid,
-        row(mid).get('in') == 4.0 and row(mid).get('out') == 20.0,
-        row(mid),
+for model_id in ('gemini-4-argon', 'gemini-4-carbon', 'google/gemini-4-argon'):
+    expect(
+        '%s: the Gemini 4 row (4 in / 20 out), not the bare gemini row' % model_id,
+        priced(model_id, 4.0, 20.0),
+        record(model_id),
     )
-check(
+expect(
     "Gemini 3.5 Flash-Lite: its own price, not Gemini 3 Pro's",
-    row('gemini-3.5-flash-lite').get('in') == 0.3
-    and row('gemini-3.5-flash-lite').get('out') == 2.5,
-    row('gemini-3.5-flash-lite'),
+    priced('gemini-3.5-flash-lite', 0.3, 2.5),
+    record('gemini-3.5-flash-lite'),
 )
-check(
+expect(
     'Gemini 3.1 Pro (and -preview): 2 in / 12 out',
-    row('gemini-3.1-pro-preview').get('in') == 2.0
-    and row('gemini-3.1-pro-preview').get('out') == 12.0,
-    row('gemini-3.1-pro-preview'),
+    priced('gemini-3.1-pro-preview', 2.0, 12.0),
+    record('gemini-3.1-pro-preview'),
 )
-check(
+expect(
     'older rows are untouched: gemini-2.5-flash stays 0.30',
-    row('gemini-2.5-flash').get('in') == 0.3,
+    record('gemini-2.5-flash').get('in') == 0.3,
 )
-cost = usage_parsers.estimate_cost(
-    {'model': 'gemini-4-hydrogen', 'input': 1_000_000, 'output': 1_000_000}, prices
-)
-check('estimate_cost: 1M in + 1M out on Hydrogen is 9 USD', abs(cost - 9.0) < 1e-9, cost)
+one_million_each = {'model': 'gemini-4-hydrogen', 'input': 1_000_000, 'output': 1_000_000}
+cost = usage_parsers.estimate_cost(one_million_each, prices)
+expect('estimate_cost: 1M in + 1M out on Hydrogen is 9 USD', abs(cost - 9.0) < 1e-9, cost)
 
 
-# 4. The input-price table behind the savings estimate (main._GIA_INPUT_1M) agrees with usage_pricing.json.
-#    Read from the source, so this file does not pay for importing the whole server.
-import ast  # noqa: E402
+# -- 4. The input price table behind the savings estimate (main._GIA_INPUT_1M) agrees with
+# usage_pricing.json. It is read from source so this test avoids importing the whole server.
+def literal_assignment(source, name):
+    found = None
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(target, 'id', '') == name for target in node.targets
+        ):
+            found = ast.literal_eval(node.value)
+    return found
 
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-table = None
-for node in ast.parse(src).body:
-    if isinstance(node, ast.Assign) and any(
-        getattr(t, 'id', '') == '_GIA_INPUT_1M' for t in node.targets
-    ):
-        table = ast.literal_eval(node.value)
-check('main._GIA_INPUT_1M found', isinstance(table, dict))
-table = table or {}
+
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+savings_table = literal_assignment(main_source, '_GIA_INPUT_1M')
+expect('main._GIA_INPUT_1M found', isinstance(savings_table, dict))
+savings_table = savings_table or {}
 
 
 def input_price(model):
-    m = model.lower()
-    for key in sorted(table, key=len, reverse=True):
-        if key in m:
-            return table[key]
+    """Longest key contained in the id wins, like the server's lookup."""
+    lowered = model.lower()
+    for key in sorted(savings_table, key=len, reverse=True):
+        if key in lowered:
+            return savings_table[key]
     return None
 
 
-for mid in (
+for model_id in (
     'gemini-4-hydrogen',
     'gemini-4-argon',
     'gemini-4-carbon',
     'gemini-3.5-flash-lite',
     'gemini-3.1-pro',
 ):
-    check(
-        'savings estimate matches the price table for %s' % mid,
-        input_price(mid) == row(mid).get('in'),
-        (input_price(mid), row(mid).get('in')),
+    table_price = record(model_id).get('in')
+    expect(
+        'savings estimate matches the price table for %s' % model_id,
+        input_price(model_id) == table_price,
+        (input_price(model_id), table_price),
     )
 
-if fails:
-    print('\nFAIL - test_gemini_new_models: %d' % len(fails))
+if failures:
+    print('\nFAIL - test_gemini_new_models: %d' % len(failures))
     sys.exit(1)
 print('\nOK - test_gemini_new_models: all pass')

@@ -1,19 +1,28 @@
-"""Updating never overwrites a password the owner set in the dashboard.
+"""Updating never overwrites a password the owner set in the
+dashboard.
 
     python tests/run.py login_env_upgrade      (NO network)
 
-Past bug: "after the update I cannot sign in". Affected servers set the admin from the environment
-(Docker, Hostinger) and the message shown was "Wrong username or password ... the username is NAOTA_ADMIN_USER".
+Past bug: "after the update I cannot sign in". Affected servers
+set the admin from the environment (Docker, Hostinger) and the
+message shown was "Wrong username or password ... the username
+is NAOTA_ADMIN_USER".
 
-Cause, reproduced by booting an older version then the current code on the same state: the newer code started cleaning surrounding whitespace off
-NAOTA_ADMIN_PASSWORD, but the `env_applied` marker written by older versions is the hash of the value WITH its whitespace. The
-first boot after the update compared only the cleaned value, read "the env changed", and reset the account to the env value:
-the owner's own password was overwritten and their username became "admin". This file pins:
-  1. same env value with whitespace + password changed in the dashboard: nothing is overwritten (password, username, 2FA,
+Cause, reproduced by booting an older version then the current
+code on the same state: the newer code started cleaning
+surrounding whitespace off NAOTA_ADMIN_PASSWORD, but the
+`env_applied` marker written by older versions is the hash of
+the value WITH its whitespace. The first boot after the update
+compared only the cleaned value, read "the env changed", and
+reset the account to the env value: the owner's own password was
+overwritten and their username became "admin". This file pins:
+  1. same env value with whitespace + password changed in the
+     dashboard: nothing is overwritten (password, username, 2FA,
      sessions);
-  2. same env value with whitespace + password never changed: stored clean, so the owner signs in without the invisible space;
-  3. a REAL change of the env value still resets, as before.
-"""
+  2. same env value with whitespace + password never changed:
+     stored clean, so the owner signs in without the invisible
+     space;
+  3. a REAL change of the env value still resets, as before."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -31,10 +40,14 @@ import config as c  # noqa: E402
 _fails = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{str(detail)[:300]}]'))
-    if not cond:
-        _fails.append(name)
+def verify(label, predicate, detail=''):
+    print(
+        ('ok   ' if predicate else 'FAIL ')
+        + label
+        + ('' if predicate else f'  [{str(detail)[:300]}]')
+    )
+    if not predicate:
+        _fails.append(label)
 
 
 CLEARED = []
@@ -47,8 +60,8 @@ def old_version_state(username, password_typed):
     """settings.json as an older version left it: the env value applied WITH its whitespace, then maybe changed in the dashboard."""
     m_salt = 'm-salt'
     h, salt = c.hash_password(password_typed)
-    cfg = c.read_settings()
-    cfg['auth'] = {
+    conf = c.read_settings()
+    conf['auth'] = {
         'username': username,
         'password_hash': h,
         'salt': salt,
@@ -59,79 +72,81 @@ def old_version_state(username, password_typed):
             'hash': c.hash_password(ENV_RAW, m_salt)[0],
         },
     }
-    c.write_settings(cfg)
+    c.write_settings(conf)
 
 
 os.environ['NAOTA_ADMIN_USER'] = 'admin'
 os.environ['NAOTA_ADMIN_PASSWORD'] = ENV_RAW
 
-# ---- 1. owner changed username and password in the dashboard, env unchanged (with its space) ----
+# == 1. owner changed username and password in the dashboard, env unchanged (with its space) ==
 old_version_state('long', 'Mat-khau-rieng-1')
 CLEARED.clear()
 res = c.provision_admin_from_env()
-cfg = c.read_settings()
-check('first boot after the update does NOT reset', res == '', res)
-check("the owner's own password still signs in", c.verify_password('Mat-khau-rieng-1', cfg))
-check('the env password does NOT replace it', not c.verify_password('Hostinger-Pass-9', cfg))
-check(
+conf = c.read_settings()
+verify('first boot after the update does NOT reset', res == '', res)
+verify("the owner's own password still signs in", c.verify_password('Mat-khau-rieng-1', conf))
+verify('the env password does NOT replace it', not c.verify_password('Hostinger-Pass-9', conf))
+verify(
     "the owner's username is kept (not turned into admin)",
-    cfg['auth']['username'] == 'long',
-    cfg['auth']['username'],
+    conf['auth']['username'] == 'long',
+    conf['auth']['username'],
 )
-check(
-    '2FA stays on', (cfg['auth'].get('totp') or {}).get('enabled') is True, cfg['auth'].get('totp')
+verify(
+    '2FA stays on',
+    (conf['auth'].get('totp') or {}).get('enabled') is True,
+    conf['auth'].get('totp'),
 )
-check('nobody is signed out', CLEARED == [])
-check(
+verify('nobody is signed out', CLEARED == [])
+verify(
     'the next boot does nothing either',
     c.provision_admin_from_env() == '' and c.verify_password('Mat-khau-rieng-1', c.read_settings()),
 )
 
-# ---- 2. password never changed: stored clean, both forms sign in ----
+# == 2. password never changed: stored clean, both forms sign in ==
 old_version_state('admin', ENV_RAW)
 CLEARED.clear()
 res = c.provision_admin_from_env()
-cfg = c.read_settings()
-check(
+conf = c.read_settings()
+verify(
     'unchanged password: no reset reported, nobody signed out',
     res == '' and CLEARED == [],
     (res, CLEARED),
 )
-check(
-    'unchanged password: the clean value now signs in', c.verify_password('Hostinger-Pass-9', cfg)
+verify(
+    'unchanged password: the clean value now signs in', c.verify_password('Hostinger-Pass-9', conf)
 )
-check('unchanged password: typed with the space still signs in', c.verify_password(ENV_RAW, cfg))
-check(
+verify('unchanged password: typed with the space still signs in', c.verify_password(ENV_RAW, conf))
+verify(
     'unchanged password: stored clean',
-    c.hash_password('Hostinger-Pass-9', cfg['auth']['salt'])[0] == cfg['auth']['password_hash'],
+    c.hash_password('Hostinger-Pass-9', conf['auth']['salt'])[0] == conf['auth']['password_hash'],
 )
 
-# ---- 3. a real change of the env value still resets ----
+# == 3. a real change of the env value still resets ==
 old_version_state('long', 'Mat-khau-rieng-1')
 os.environ['NAOTA_ADMIN_PASSWORD'] = 'Mat-khau-moi-tren-Hostinger'
 CLEARED.clear()
 res = c.provision_admin_from_env()
-cfg = c.read_settings()
-check(
+conf = c.read_settings()
+verify(
     'env really changed: reset, as before',
-    res == 'reset' and c.verify_password('Mat-khau-moi-tren-Hostinger', cfg),
+    res == 'reset' and c.verify_password('Mat-khau-moi-tren-Hostinger', conf),
     res,
 )
-check(
+verify(
     'env really changed: 2FA stays on and other sessions are dropped',
-    (cfg['auth'].get('totp') or {}).get('enabled') is True and CLEARED == [1],
-    (cfg['auth'].get('totp'), CLEARED),
+    (conf['auth'].get('totp') or {}).get('enabled') is True and CLEARED == [1],
+    (conf['auth'].get('totp'), CLEARED),
 )
-check(
+verify(
     'env really changed: the same new value next boot is a no-op',
     c.provision_admin_from_env() == '',
 )
 
-# ---- 4. a new env user name with the same password is a change too ----
+# == 4. a new env user name with the same password is a change too ==
 old_version_state('admin', ENV_RAW)
 os.environ['NAOTA_ADMIN_PASSWORD'] = ENV_RAW
 os.environ['NAOTA_ADMIN_USER'] = 'quan-tri'
-check(
+verify(
     'env user name changed: reset to the new name',
     c.provision_admin_from_env() == 'reset' and c.read_settings()['auth']['username'] == 'quan-tri',
 )
@@ -139,7 +154,7 @@ check(
 os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
 os.environ.pop('NAOTA_ADMIN_USER', None)
 for f in (SERVER / 'config.py', __import__('pathlib').Path(__file__)):
-    check(f'no em dash in {f.name}', chr(0x2014) not in f.read_text(encoding='utf-8'))
+    verify(f'no em dash in {f.name}', chr(0x2014) not in f.read_text(encoding='utf-8'))
 
 print()
 if _fails:

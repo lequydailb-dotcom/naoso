@@ -1,19 +1,18 @@
-"""Ảnh dán vào khung chat phải XEM LẠI ĐƯỢC, và hết hạn thì nói thẳng là hết hạn.
+"""An image pasted into the chat must be viewable AGAIN, and when it has expired the UI says so
+plainly.
 
-    python tests/run.py anh_dan_vao_chat      (KHÔNG mạng)
+    python tests/run.py anh_dan_vao_chat      (no network)
 
-Lỗi đã gặp: gửi ảnh vào Naota để đọc thì ảnh không được lưu lại ở đoạn chat, và khi dán ảnh vào cũng không phóng to lên được.
+The bug: an image sent to Naota to be read was not kept in the chat. The user bubble showed the
+image through `URL.createObjectURL(file)`, a URL that lives only in the open tab, and
+`clearAttachments()` revoked it RIGHT after sending. The history also stored only `{name, kind}`,
+with nothing to point at. So the image broke right after sending, a refresh made it vanish, and
+only the file name was left.
 
-Bong bóng tin của người dùng hiện ảnh bằng `URL.createObjectURL(file)` - một URL chỉ sống
-trong tab đang mở, mà `clearAttachments()` lại thu hồi nó NGAY sau khi gửi. Thêm nữa lịch sử
-chỉ lưu `{name, kind}`, không lưu chỗ nào để trỏ tới. Nên ảnh vừa gửi đã hỏng, F5 một cái là
-mất hẳn, còn trơ cái tên file.
-
-Chữa bằng một đường đọc lại chính file trong thư mục stage tạm. File này canh phần MÁY CHỦ:
-`/upload` trả kèm URL đó, `/upload/raw` phục vụ file có thật, chặn mọi kiểu trèo thư mục, và
-trả 404 khi file đã bị `media_gc.sweep_staging` dọn - 404 là TÍN HIỆU để dashboard vẽ khung
-"không còn xem lại được", nên nó phải là 404 chứ không phải 500 hay một trang lỗi.
-"""
+The fix is a route that reads the file back from the temporary staging folder. This file guards the
+SERVER side: `/upload` returns that URL, `/upload/raw` serves the real file, blocks every kind of
+path climbing, and answers 404 once `media_gc.sweep_staging` has cleaned the file. The 404 is the
+SIGNAL for the dashboard to draw an "expired" frame."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -24,101 +23,114 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-anhchat-test-')
 import main  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(ten, dieu_kien, them=''):
+def record(label, passed, extra=''):
     print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
+        ('ok   ' if passed else 'FAIL ')
+        + label
+        + (('  [' + str(extra) + ']') if extra and not passed else '')
     )
-    if not dieu_kien:
-        _fails.append(ten)
+    if not passed:
+        _failures.append(label)
 
 
-main.cfgmod.gate_active = lambda: False  # test không đụng auth thật
-# base_url phải là IP: chưa bật cổng đăng nhập thì web_security siết Host để chống
-# DNS-rebinding, mà "testserver" mặc định của TestClient không nằm trong allowlist.
-client = TestClient(main.app, base_url='http://127.0.0.1')
+main.cfgmod.gate_active = lambda: False
 
-# PNG 1x1 thật (không phải chuỗi bừa): endpoint đoán kiểu MIME theo đuôi file, và ta muốn
-# kiểm cả phần "trình duyệt nhận đúng image/png" chứ không chỉ mã 200.
-_PNG = bytes.fromhex(
+
+# base_url must be an IP: with the login gate off, web_security restricts Host to stop DNS rebinding,
+# and TestClient's default "testserver" is not in the allowlist.
+http = TestClient(main.app, base_url='http://127.0.0.1')
+
+
+# A real 1x1 PNG, not an arbitrary string: the endpoint guesses the MIME type from the file
+# extension, and we want to check that the browser receives image/png, not just a 200.
+_PNG_BYTES = bytes.fromhex(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4'
     '890000000a49444154789c6360000002000100fdff03fa0000000049454e44ae426082'
 )
 
 
-# ============================================================
-# 1. /upload trả kèm ĐƯỜNG XEM LẠI, không chỉ đường trên đĩa
-# ============================================================
-r = client.post('/upload', files={'file': ('anh dán.png', _PNG, 'image/png')})
-up = r.json()
-check('/upload nhận ảnh', r.status_code == 200 and up.get('ok'), up)
-check('nhận diện là ảnh', up.get('kind') == 'image', up.get('kind'))
-check(
-    'có trường `url` để bong bóng chat trỏ vào (thứ trước đây thiếu hẳn)', bool(up.get('url')), up
+# Part 1: /upload returns a URL to view the file again, not only the path on disk.
+post_resp = http.post('/upload', files={'file': ('anh dán.png', _PNG_BYTES, 'image/png')})
+upload_json = post_resp.json()
+record('/upload nhận ảnh', post_resp.status_code == 200 and upload_json.get('ok'), upload_json)
+record('nhận diện là ảnh', upload_json.get('kind') == 'image', upload_json.get('kind'))
+record(
+    'có trường `url` để bong bóng chat trỏ vào (thứ trước đây thiếu hẳn)',
+    bool(upload_json.get('url')),
+    upload_json,
 )
-check(
-    'url đi qua /upload/raw', str(up.get('url', '')).startswith('/upload/raw?name='), up.get('url')
+record(
+    'url đi qua /upload/raw',
+    str(upload_json.get('url', '')).startswith('/upload/raw?name='),
+    upload_json.get('url'),
 )
-# Tên có dấu và có khoảng trắng phải được mã hoá, không thì URL gãy ngay ở dấu cách.
-check('tên file có dấu được mã hoá trong url', ' ' not in str(up.get('url', '')), up.get('url'))
+
+# A name with diacritics and a space must be encoded, otherwise the URL breaks at the space.
+record(
+    'tên file có dấu được mã hoá trong url',
+    ' ' not in str(upload_json.get('url', '')),
+    upload_json.get('url'),
+)
 
 
-# ============================================================
-# 2. /upload/raw phục vụ lại đúng file đó
-# ============================================================
-r2 = client.get(up['url'])
-check('/upload/raw trả về ảnh', r2.status_code == 200, r2.status_code)
-check('đúng byte của file đã tải lên', r2.content == _PNG)
-check(
+# Part 2: /upload/raw serves back exactly that file.
+fetch_resp = http.get(upload_json['url'])
+record('/upload/raw trả về ảnh', fetch_resp.status_code == 200, fetch_resp.status_code)
+record('đúng byte của file đã tải lên', fetch_resp.content == _PNG_BYTES)
+record(
     'kiểu MIME là image/png (trình duyệt mới chịu vẽ trong <img>)',
-    'image/png' in (r2.headers.get('content-type') or ''),
-    r2.headers.get('content-type'),
+    'image/png' in (fetch_resp.headers.get('content-type') or ''),
+    fetch_resp.headers.get('content-type'),
 )
-check(
+record(
     'hiện INLINE chứ không ép tải về',
-    'inline' in (r2.headers.get('content-disposition') or ''),
-    r2.headers.get('content-disposition'),
+    'inline' in (fetch_resp.headers.get('content-disposition') or ''),
+    fetch_resp.headers.get('content-disposition'),
 )
-check(
+record(
     'có nosniff (file do người dùng tải lên - đừng để trình duyệt tự đoán kiểu)',
-    r2.headers.get('x-content-type-options') == 'nosniff',
+    fetch_resp.headers.get('x-content-type-options') == 'nosniff',
 )
 
-r2b = client.get(up['url'] + '&dl=1')
-check(
+download_resp = http.get(upload_json['url'] + '&dl=1')
+record(
     'dl=1 thì ép tải về kèm tên file (nút Tải về của lightbox)',
-    r2b.status_code == 200 and 'attachment' in (r2b.headers.get('content-disposition') or ''),
-    r2b.headers.get('content-disposition'),
+    download_resp.status_code == 200
+    and 'attachment' in (download_resp.headers.get('content-disposition') or ''),
+    download_resp.headers.get('content-disposition'),
 )
 
 
-# ============================================================
-# 3. Hết hạn -> 404, và 404 mới là thứ dashboard vẽ được khung "mất ảnh"
-# ============================================================
-r3 = client.get('/upload/raw?name=khong-he-ton-tai-9f3.png')
-check('file đã dọn -> 404 (không phải 500)', r3.status_code == 404, r3.status_code)
+# Part 3: after expiry the answer is 404, and that 404 is what lets the dashboard draw the "image
+# lost" frame.
+missing_resp = http.get('/upload/raw?name=khong-he-ton-tai-9f3.png')
+record(
+    'file đã dọn -> 404 (không phải 500)', missing_resp.status_code == 404, missing_resp.status_code
+)
 
-# Dọn thật bằng chính hàm media_gc chạy trong đời thật, rồi kiểm lại - để test không chỉ tin
-# vào một cái tên bịa ra.
+
 import media_gc  # noqa: E402
 import time  # noqa: E402
 
-# Lùi mtime 10 ngày = đúng cảnh đời thật (file nằm đó vài ngày rồi vòng dọn chạy qua), thay vì
-# ép max_age_days=0 - hạn 0 ngày là ca không bao giờ xảy ra và nó không chứng minh được gì.
-os.utime(up['staged'], (time.time() - 10 * 86400,) * 2)
+
+# Cleanup uses the same media_gc function the live system runs, then checks again, so the test does
+# not just trust an invented name. Moving the mtime back 10 days matches real life (a file sits for a
+# few days before the sweep passes), whereas max_age_days=0 never happens in practice and would prove nothing.
+os.utime(upload_json['staged'], (time.time() - 10 * 86400,) * 2)
 media_gc.sweep_staging(str(main.STAGING), max_age_days=3)
-r4 = client.get(up['url'])
-check('sau khi media_gc dọn staging thì cũng 404', r4.status_code == 404, r4.status_code)
+refetch_resp = http.get(upload_json['url'])
+record(
+    'sau khi media_gc dọn staging thì cũng 404',
+    refetch_resp.status_code == 404,
+    refetch_resp.status_code,
+)
 
 
-# ============================================================
-# 4. Không trèo ra khỏi staging
-# ============================================================
-_ac = [
+# Part 4: nothing may climb out of the staging folder.
+_attack_names = [
     '../config.json',
     '..%2Fconfig.json',
     '../../etc/passwd',
@@ -128,36 +140,41 @@ _ac = [
     '..',
     '',
 ]
-for ten in _ac:
-    rr = client.get('/upload/raw', params={'name': ten})
-    check(
-        f'chặn tên nguy hiểm: {ten!r} -> {rr.status_code}',
-        rr.status_code in (400, 404, 422),
-        rr.status_code,
+for label in _attack_names:
+    named_resp = http.get('/upload/raw', params={'name': label})
+    record(
+        f'chặn tên nguy hiểm: {label!r} -> {named_resp.status_code}',
+        named_resp.status_code in (400, 404, 422),
+        named_resp.status_code,
     )
 
-# Cả ở tầng hàm thuần, để lỗi hiện ra là ValueError chứ không phải một đường dẫn hợp lệ.
-for ten in ('../x', 'a/b', '..', '.', '', '  '):
+
+# Also at the pure-function layer, so the failure shows up as ValueError and not as a valid path.
+for label in ('../x', 'a/b', '..', '.', '', '  '):
     try:
-        main._duong_staging(ten)
-        check(f'_duong_staging({ten!r}) phải từ chối', False)
+        main._duong_staging(label)
+        record(f'_duong_staging({label!r}) phải từ chối', False)
     except ValueError:
-        check(f'_duong_staging({ten!r}) từ chối đúng', True)
-
-# Tên hợp lệ vẫn phải đi qua được, không thì rào siết quá tay.
-_ok = main._duong_staging('paste-123.png')
-check('_duong_staging nhận tên thường', _ok.parent == main.STAGING.resolve(), _ok)
+        record(f'_duong_staging({label!r}) từ chối đúng', True)
 
 
-# ============================================================
-# 5. CANARY: đừng ai gỡ `url` khỏi /upload
-# ============================================================
-_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-check('CANARY: /upload còn trả trường url', '"url": "/upload/raw?name="' in _src)
-check('CANARY: /upload/raw còn kiểm lại thư mục cha sau khi resolve', 'if f.parent != goc:' in _src)
+# A valid name must still pass, otherwise the guard is too tight.
+_staged_path = main._duong_staging('paste-123.png')
+record(
+    '_duong_staging nhận tên thường', _staged_path.parent == main.STAGING.resolve(), _staged_path
+)
+
+
+# Part 5, canary: nobody may remove `url` from /upload.
+_main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+record('CANARY: /upload còn trả trường url', '"url": "/upload/raw?name="' in _main_src)
+record(
+    'CANARY: /upload/raw còn kiểm lại thư mục cha sau khi resolve',
+    'if target.parent != staging_root:' in _main_src,
+)
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)}: ' + '; '.join(_fails))
+if _failures:
+    print(f'FAIL {len(_failures)}: ' + '; '.join(_failures))
     raise SystemExit(1)
 print('TẤT CẢ PASS')

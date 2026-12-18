@@ -1,17 +1,17 @@
-"""The reminder store hands a pending job to another assistant (or back to Naota) on update.
+"""Updating a pending reminder can hand it to another assistant, or back to Naota.
 
 Expected:
-  - update(agent=<slug>) stores the slug, the view shows it, other fields stay;
-  - update(agent=AGENT_CLEAR) takes the assistant off, so the job runs as Naota;
-  - a slug that is a path is refused and nothing changes;
-  - update without agent keeps the assistant it had;
-  - the /reminders/update route takes an `agent` form field and passes it on.
+  - update(agent=<slug>) stores the slug, the view shows it, and other fields are untouched;
+  - update(agent=AGENT_CLEAR) removes the assistant so the job runs as Naota again;
+  - a slug that looks like a path is refused and nothing changes;
+  - an update that omits agent keeps the current assistant;
+  - the /reminders/update route accepts an `agent` form field and passes it through.
 
 Run:
     python tests/python/test_reminder_agent_handoff.py
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see _paths.py)
 import inspect
 import os
 import sys
@@ -27,39 +27,41 @@ once_ledger.configure(
     Path(tempfile.mkdtemp(prefix='naota-reminder-agent-ledger-')) / 'ledger.sqlite3'
 )
 
-fails = []
-brain = Path(tempfile.mkdtemp(prefix='naota-reminder-agent-brain-'))
+failures = []
+BRAIN_DIR = str(Path(tempfile.mkdtemp(prefix='naota-reminder-agent-brain-')))
+HELPER = 'sales-helper'
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-def atomic_write(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-async def fake_send(chat_id, text, viec=None, web='', brain='', dedup=''):
+async def silent_send(chat_id, text, viec=None, web='', brain='', dedup=''):
     return True, ''
 
 
-deps = reminders.RemindersDeps(
-    brain_root=lambda _brain: str(brain),
-    atomic_write_text=atomic_write,
-    send_telegram=fake_send,
-    build_system_prompt=lambda _brain: '',
-    aux_model=lambda: None,
-    safe_tools=[],
-    readonly_tools=[],
-    scheduler_brains=lambda: [],
+feature = reminders.RemindersFeature(
+    reminders.RemindersDeps(
+        brain_root=lambda _brain: BRAIN_DIR,
+        atomic_write_text=write_file,
+        send_telegram=silent_send,
+        build_system_prompt=lambda _brain: '',
+        aux_model=lambda: None,
+        safe_tools=[],
+        readonly_tools=[],
+        scheduler_brains=lambda: [],
+    )
 )
-feature = reminders.RemindersFeature(deps)
 
-rem = feature._create(
+created = feature._create(
     'b',
     'Remind the customer list',
     cron='0 9 * * *',
@@ -68,43 +70,47 @@ rem = feature._create(
     label='Care',
     allow_no_channel=True,
 )
-rid = rem['id']
-check('a new job runs as Naota', not rem.get('agent'))
+reminder_id = created['id']
+expect('a new job runs as Naota', not created.get('agent'))
 
-out = feature.update('b', rid, agent='sales-helper')
-check('agent is stored and shown', out['ok'] and out['reminder']['agent'] == 'sales-helper')
-check(
+
+def update(**fields):
+    return feature.update('b', reminder_id, **fields)
+
+
+def assigned(result, slug):
+    return result['ok'] and result['reminder']['agent'] == slug
+
+
+result = update(agent=HELPER)
+expect('agent is stored and shown', assigned(result, HELPER))
+expect(
     'other fields stay',
-    out['reminder']['chat_id'] == 'web:s1' and out['reminder']['cron'] == '0 9 * * *',
+    result['reminder']['chat_id'] == 'web:s1' and result['reminder']['cron'] == '0 9 * * *',
 )
 
-out = feature.update('b', rid, label='Care 2')
-check(
-    'an update without agent keeps the assistant',
-    out['ok'] and out['reminder']['agent'] == 'sales-helper',
-)
+expect('an update without agent keeps the assistant', assigned(update(label='Care 2'), HELPER))
 
-out = feature.update('b', rid, agent='../etc/passwd')
-check('a path is refused', not out['ok'] and out['error'])
-check('and nothing changed', feature.live_views('b')[0]['agent'] == 'sales-helper')
+result = update(agent='../etc/passwd')
+expect('a path is refused', not result['ok'] and result['error'])
+expect('and nothing changed', feature.live_views('b')[0]['agent'] == HELPER)
 
-check('AGENT_CLEAR can never be a real slug', reminders.agent_slug(reminders.AGENT_CLEAR) == '')
-out = feature.update('b', rid, agent='none')
-check(
+# The sentinel must never collide with a real slug, while a slug spelled "none" is legitimate.
+expect('AGENT_CLEAR can never be a real slug', reminders.agent_slug(reminders.AGENT_CLEAR) == '')
+expect(
     "an assistant named 'none' is assigned, not read as clear",
-    out['ok'] and out['reminder']['agent'] == 'none',
+    assigned(update(agent='none'), 'none'),
 )
+expect('AGENT_CLEAR gives the job back to Naota', assigned(update(agent=reminders.AGENT_CLEAR), ''))
 
-out = feature.update('b', rid, agent=reminders.AGENT_CLEAR)
-check('AGENT_CLEAR gives the job back to Naota', out['ok'] and out['reminder']['agent'] == '')
-
-src = inspect.getsource(reminders.RemindersFeature)
-check(
+feature_source = inspect.getsource(reminders.RemindersFeature)
+expect(
     'the route takes an agent form field',
-    'agent: str = Form(None)' in src and 'call=call,\n                agent=agent,\n            )' in src,
+    'agent: str = Form(None)' in feature_source
+    and 'call=call,\n                agent=agent,\n            )' in feature_source,
 )
 
-if fails:
-    print(f'\nFAIL - {len(fails)}: {fails}')
+if failures:
+    print(f'\nFAIL - {len(failures)}: {failures}')
     sys.exit(1)
 print('\nOK - test_reminder_agent_handoff')

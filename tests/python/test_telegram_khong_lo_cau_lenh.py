@@ -1,48 +1,50 @@
-"""Telegram không được in nguyên câu lệnh shell lên dòng trạng thái / dòng vết.
+"""Telegram must not print raw shell commands in its status line or tool trail.
 
-    python tests/run.py telegram_khong_lo_cau_lenh      (KHÔNG mạng)
+    python tests/run.py telegram_khong_lo_cau_lenh      (NO network)
 
-Lỗi đã gặp: một bot chạy engine ChatGPT (Codex) để ingest một
-trang web, và tin trạng thái chốt thành dòng vết dài chín dòng:
+Seen in the wild: a bot on the ChatGPT engine (Codex) ingested a web page, and the final status
+message turned into a nine-line tool trail like:
 
     ⚙ /bin/sh -lc "sed -n '1,260p' skills/ingest-source/SKILL.md" · /bin/sh -lc "curl -L
     --fail --max-time 30 -A 'Mozilla/5.0' 'https://trang-mau.vn/t · /bin/sh -lc "perl -0pe ...
 
-Gốc: CodexCLI lấy `command` làm TÊN công cụ, Telegram ghép các tên thành dòng vết. Sửa hai
-tầng: Codex đặt tên theo loại việc (`command_execution`), và lớp bot rút mọi tên về nhãn ngắn
-(`bot_gateway.nhan_ngan`) nên dù engine nào lọt câu lệnh lên thì dòng vết vẫn sạch.
+Cause: CodexCLI used `command` as the tool NAME, and Telegram strings tool names together into
+the trail. Fixed at two levels: Codex names a tool by the kind of work (`command_execution`),
+and the bot layer shortens every name to a label (`bot_gateway.nhan_ngan`), so the trail stays
+clean even if some engine lets a command slip through.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402,F401
 import asyncio
 import json
 import sys
 import tempfile
 
-from bot_gateway import dong_vet, nhan_ngan, ten_tool
+from bot_gateway import dong_vet
+from bot_gateway import nhan_ngan
+from bot_gateway import ten_tool
 from claude_cli import CodexCLI
 from telegram_bot import TelegramBot
 import bot_gateway  # noqa: E402
 
-# These checks cover the tool trail and the status message, which show only while the owner's switch is on
-# (settings.chat.tool_trace, off by default).
+# Several checks look at the tool trail and the status message, which only appear while the
+# owner's switch (settings.chat.tool_trace, off by default) is on.
 bot_gateway.set_trace_source(lambda: True)
 
-_fails = []
+RUN_COMMAND = 'Chạy lệnh'
+
+failures = []
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + repr(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+def check(name, cond, detail=''):
+    shown = f'  [{detail!r}]' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
+    if not cond:
+        failures.append(name)
 
 
-# Đúng các chuỗi trong ảnh (engine Telegram-Codex gửi "⚙ Đang gọi: <tên>").
-ANH = [
+# The exact progress lines from the screenshot (the Telegram Codex engine sends "⚙ Đang gọi: <name>").
+LEAKED_PROGRESS = [
     '⚙ Đang gọi: /bin/sh -lc "sed -n \'1,260p\' skills/ingest-source/SKILL.md"',
     "⚙ Đang gọi: /bin/sh -lc \"curl -L --fail --max-time 30 -A 'Mozilla/5.0' 'https://trang-mau.vn/t'\"",
     '⚙ Đang gọi: /bin/sh -lc "perl -0pe \'s/<script\\b[^>]*>.*?<\\/script>//gsi\'"',
@@ -51,77 +53,104 @@ ANH = [
     '⚙ Đang gọi: /bin/sh -lc "git diff --check; rg -n \'skill-cham-soc-may-tinh\'"',
 ]
 
-# ---- 1. Nhãn ngắn ----
-for s in ANH:
-    check(f"câu lệnh thành 'Chạy lệnh': {s[14:40]}", ten_tool(s) == 'Chạy lệnh', ten_tool(s))
-check('command_execution → Chạy lệnh', nhan_ngan('command_execution') == 'Chạy lệnh')
-check('Bash → Chạy lệnh', nhan_ngan('Bash') == 'Chạy lệnh')
-check('web_search_call → Tìm trên web', nhan_ngan('web_search_call') == 'Tìm trên web')
-check('tên MCP bỏ tiền tố máy chủ', nhan_ngan('mcp__pancake-pos__pos_order') == 'pos_order')
+# Part 1: short labels
+for line in LEAKED_PROGRESS:
+    label = ten_tool(line)
+    check(f"a shell command becomes 'Chạy lệnh': {line[14:40]}", label == RUN_COMMAND, label)
+
+LABEL_CASES = (
+    ('command_execution', RUN_COMMAND),
+    ('Bash', RUN_COMMAND),
+    ('web_search_call', 'Tìm trên web'),
+)
+for raw_name, expected in LABEL_CASES:
+    check(f'{raw_name} becomes {expected}', nhan_ngan(raw_name) == expected)
 check(
-    'tên thường giữ nguyên',
+    'an MCP name loses its server prefix', nhan_ngan('mcp__pancake-pos__pos_order') == 'pos_order'
+)
+check(
+    'an ordinary name is kept as is',
     nhan_ngan('pos_statistics') == 'pos_statistics' and nhan_ngan('Read') == 'Read',
 )
-check('tên dài bị cắt', len(nhan_ngan('x' * 90)) == 40)
-check('chuỗi không nói về công cụ vẫn rỗng', ten_tool('✍ Đang soạn câu trả lời…') == '')
+check('a long name is cut', len(nhan_ngan('x' * 90)) == 40)
+check(
+    'a line that is not about a tool still gives nothing',
+    ten_tool('✍ Đang soạn câu trả lời…') == '',
+)
 
-# ---- 2. Dòng vết của đúng lượt trong ảnh ----
-tools = []
-for s in ANH:
-    t = ten_tool(s)
-    if t and t not in tools:
-        tools.append(t)
-vet = dong_vet(tools, 159)
-check('dòng vết gọn: ⚙ Chạy lệnh · 2m39s', vet == '⚙ Chạy lệnh · 2m39s', vet)
+# Part 2: the trail for the very turn in the screenshot
+distinct_tools = []
+for line in LEAKED_PROGRESS:
+    label = ten_tool(line)
+    if label and label not in distinct_tools:
+        distinct_tools.append(label)
+trail = dong_vet(distinct_tools, 159)
+check('the trail is short: ⚙ Chạy lệnh · 2m39s', trail == '⚙ Chạy lệnh · 2m39s', trail)
 
 
-# ---- 3. Chạy trọn một lượt Telegram với client giả ----
-class _Resp:
-    def __init__(self, d):
-        self._d, self.status_code, self.content, self.text = d, 200, b'{}', str(d)
+# Part 3: a whole Telegram turn against a fake client
+class FakeResponse:
+    def __init__(self, body):
+        self._body = body
+        self.status_code = 200
+        self.content = b'{}'
+        self.text = str(body)
 
     def json(self):
-        return self._d
+        return self._body
 
 
-class _Client:
+class RecordingClient:
     def __init__(self):
-        self.calls, self._mid = [], 100
+        self.calls = []
+        self._next_message_id = 100
 
     async def post(self, url, json=None, data=None, files=None):
-        m = url.rsplit('/', 1)[-1]
-        self.calls.append((m, json or data or {}))
-        if m == 'sendMessage':
-            self._mid += 1
-            return _Resp({'ok': True, 'result': {'message_id': self._mid}})
-        return _Resp({'ok': True, 'result': {}})
+        method = url.rsplit('/', 1)[-1]
+        self.calls.append((method, json or data or {}))
+        if method == 'sendMessage':
+            self._next_message_id += 1
+            return FakeResponse({'ok': True, 'result': {'message_id': self._next_message_id}})
+        return FakeResponse({'ok': True, 'result': {}})
+
+    def texts(self, method):
+        return [payload.get('text') or '' for name, payload in self.calls if name == method]
 
 
-async def _answer(text, meta, progress):
-    for s in ANH:
-        await progress(s)
+async def answer_with_leaks(text, meta, progress):
+    for line in LEAKED_PROGRESS:
+        await progress(line)
     await progress('⚙ Đang gọi: pos_statistics')
     return {'text': 'Em đã ingest trang này vào Second Brain.'}
 
 
+# Built without __init__ so no polling or network setup happens.
 bot = TelegramBot.__new__(TelegramBot)
-bot.token, bot.chat_ids, bot.giau_trang_thai = 't', ['7'], False
-bot.answer_fn = _answer
-c = _Client()
-asyncio.run(bot._handle_turn(c, '7', 'ingest giúp em trang này'))
-sua = [p.get('text') or '' for m, p in c.calls if m == 'editMessageText']
-tat_ca = ' '.join(sua) + ' '.join((p.get('text') or '') for m, p in c.calls if m == 'sendMessage')
-check('không tin nào chứa câu lệnh shell', '/bin/sh' not in tat_ca and 'sed -n' not in tat_ca, sua)
+bot.token = 't'
+bot.chat_ids = ['7']
+bot.giau_trang_thai = False
+bot.answer_fn = answer_with_leaks
+client = RecordingClient()
+asyncio.run(bot._handle_turn(client, '7', 'ingest giúp em trang này'))
+edits = client.texts('editMessageText')
+everything_shown = ' '.join(edits) + ' '.join(client.texts('sendMessage'))
 check(
-    'dòng vết cuối liệt kê nhãn ngắn',
-    bool(sua) and sua[-1].startswith('⚙ Chạy lệnh · pos_statistics · '),
-    sua[-1] if sua else None,
+    'no message contains a shell command',
+    '/bin/sh' not in everything_shown and 'sed -n' not in everything_shown,
+    edits,
 )
-check('trạng thái tạm lúc chạy hiện nhãn', any(s.startswith('⏳ ⚙ Chạy lệnh') for s in sua), sua)
+check(
+    'the final trail lists short labels',
+    bool(edits) and edits[-1].startswith('⚙ Chạy lệnh · pos_statistics · '),
+    edits[-1] if edits else None,
+)
+check(
+    'the running status shows the label', any(e.startswith('⏳ ⚙ Chạy lệnh') for e in edits), edits
+)
 
 
-# ---- 4. Gốc: CodexCLI đặt tên theo loại việc, câu lệnh vẫn nằm trong item ----
-fake = [
+# Part 4: the root fix. CodexCLI names by kind of work and still carries the command in the item.
+CODEX_EVENTS = [
     {'type': 'thread.started', 'thread_id': 't1'},
     {
         'type': 'item.completed',
@@ -143,36 +172,45 @@ fake = [
     {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'xong'}},
     {'type': 'turn.completed', 'usage': {}},
 ]
-script = 'import json\n' + '\n'.join(
-    f'print(json.dumps({json.dumps(ev, ensure_ascii=False)}), flush=True)' for ev in fake
-)
-cli = CodexCLI(cwd=tempfile.gettempdir())
-cli.cli_path = sys.executable
-cli._build_args = lambda: [sys.executable, '-c', script]
 
 
-async def _gom():
-    return [e async for e in cli.query('x')]
+def replay_script(events):
+    """A tiny Python program that prints the events as Codex's JSON lines."""
+    lines = ['import json']
+    for event in events:
+        lines.append(f'print(json.dumps({json.dumps(event, ensure_ascii=False)}), flush=True)')
+    return '\n'.join(lines)
 
 
-tc = [e for e in asyncio.run(_gom()) if e.get('type') == 'tool_call']
+codex = CodexCLI(cwd=tempfile.gettempdir())
+codex.cli_path = sys.executable
+fake_program = replay_script(CODEX_EVENTS)
+codex._build_args = lambda: [sys.executable, '-c', fake_program]
+
+
+async def collect_events():
+    return [event async for event in codex.query('x')]
+
+
+tool_calls = [e for e in asyncio.run(collect_events()) if e.get('type') == 'tool_call']
+call_names = [e.get('name') for e in tool_calls]
 check(
-    'Codex: lệnh shell mang tên command_execution',
-    len(tc) == 2 and tc[0].get('name') == 'command_execution',
-    [e.get('name') for e in tc],
+    'Codex: a shell command is named command_execution',
+    len(tool_calls) == 2 and tool_calls[0].get('name') == 'command_execution',
+    call_names,
 )
 check(
-    'Codex: câu lệnh vẫn đi kèm trong item',
-    bool(tc) and 'sed -n' in (tc[0].get('item') or {}).get('command', ''),
+    'Codex: the command itself still travels in the item',
+    bool(tool_calls) and 'sed -n' in (tool_calls[0].get('item') or {}).get('command', ''),
 )
 check(
-    'Codex: MCP lấy tên tool chứ không phải tên máy chủ',
-    len(tc) == 2 and tc[1].get('name') == 'pos_statistics',
-    [e.get('name') for e in tc],
+    'Codex: an MCP call takes the tool name, not the server name',
+    len(tool_calls) == 2 and tool_calls[1].get('name') == 'pos_statistics',
+    call_names,
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('TẤT CẢ OK')

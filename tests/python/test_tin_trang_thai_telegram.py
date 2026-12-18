@@ -1,25 +1,27 @@
-"""Tin trạng thái Telegram: gửi im lặng, KHÔNG xoá, chốt thành dòng vết. Chạy tay / CI:
+"""The Telegram status message: sent silently, NEVER deleted, finished off as a tool trail.
+Run by hand or in CI:
 
     python tests/python/test_tin_trang_thai_telegram.py
 
-Không cần pytest, không chạm mạng (client HTTP giả), không đụng CSDL.
+No pytest, no network (the HTTP client is fake), no database.
 
-Bệnh: mỗi lượt hỏi, bot gửi tin "🤔 Naota đang xử lý…" rồi XOÁ nó
-đi và gửi câu trả lời. Hai chỗ sai: người dùng thấy một tin nhấp nháy rồi biến mất (đọc như
-lỗi), và điện thoại nổ HAI thông báo mà cái đầu chỉ nói "đang xử lý".
+The problem: on every question the bot sent "🤔 Naota đang xử lý…", then DELETED it and sent the
+answer. Two things were wrong: the user saw a message flash and vanish (which reads as an error),
+and the phone buzzed TWICE when the first buzz only said "working on it".
 
-Đã kiểm với tài liệu Telegram: KHÔNG có bề mặt nào hiện chữ tuỳ ý ngoài tin nhắn
-(`sendChatAction` chỉ nhận một bộ hành động cố định, không nhận chữ). Nên "hiện trạng thái mà
-không gửi tin" là bất khả; thứ sửa được là đừng để tin nào biến mất và đừng nổ thông báo thừa.
+Checked against Telegram's documentation: NO surface shows free text other than a message
+(`sendChatAction` takes a fixed set of actions, no text). So "show a status without sending a
+message" cannot be done. What can be fixed is that no message disappears and no extra buzz goes
+off.
 
-Bốn điều file này ghim lại:
-  1. tin trạng thái gửi kèm `disable_notification` → không nổ chuông;
-  2. KHÔNG bao giờ gọi `deleteMessage` nữa;
-  3. lần sửa CUỐI biến nó thành dòng vết công cụ, và câu trả lời là một tin MỚI;
-  4. tên công cụ được gom TRƯỚC cửa throttle, nên tool chạy nhanh không rụng khỏi dòng vết.
+Four things pinned here:
+  1. the status message is sent with `disable_notification`, so no buzz;
+  2. `deleteMessage` is NEVER called any more;
+  3. the LAST edit turns it into the tool trail, and the answer is a NEW message;
+  4. tool names are collected BEFORE the throttle gate, so a fast tool never falls off the trail.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
 import sys
 
@@ -27,205 +29,205 @@ from bot_gateway import RE_TEN_TOOL
 from telegram_bot import TelegramBot
 import bot_gateway  # noqa: E402
 
-# These checks cover the tool trail and the status message, which show only while the owner's switch is on
-# (settings.chat.tool_trace, off by default).
+# Several checks look at the tool trail and the status message, which only appear while the
+# owner's switch (settings.chat.tool_trace, off by default) is on.
 bot_gateway.set_trace_source(lambda: True)
 
-loi = []
+failures = []
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + repr(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        loi.append(ten)
+def check(name, cond, detail=''):
+    shown = f'  [{detail!r}]' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
+    if not cond:
+        failures.append(name)
 
 
-# ---- 1. Bóc tên công cụ từ ĐÚNG ba khuôn main.py đang bắn ra ----
-
-MAU_CO_TOOL = [
-    ('⚙ Đang gọi: pos_statistics', 'pos_statistics'),  # engine Claude
-    ('⚙ Đang gọi công cụ: Read', 'Read'),  # engine API
-    (
-        '⚙ Đang dùng công cụ: mcp__pancake-pos__pos_order',
-        'mcp__pancake-pos__pos_order',
-    ),  # nhánh còn lại
-    ('⚙ Đang gọi: `Write`', 'Write'),  # có backtick bao quanh
+# Part 1: pulling the tool name out of exactly the three shapes main.py emits.
+LINES_WITH_TOOL = [
+    ('⚙ Đang gọi: pos_statistics', 'pos_statistics'),  # Claude engine
+    ('⚙ Đang gọi công cụ: Read', 'Read'),  # API engines
+    ('⚙ Đang dùng công cụ: mcp__pancake-pos__pos_order', 'mcp__pancake-pos__pos_order'),  # the rest
+    ('⚙ Đang gọi: `Write`', 'Write'),  # wrapped in backticks
 ]
-for chuoi, mong in MAU_CO_TOOL:
-    m = RE_TEN_TOOL.match(chuoi)
-    got = m.group(1).strip().strip('`').strip() if m else None
-    check(f'bóc tên tool: {chuoi[:28]}', got == mong, got)
-
-for chuoi in ('✓ Nhận kết quả - đang phân tích…', '✍ Đang soạn câu trả lời…', '⏳ Đang xử lý…'):
-    check(f'KHÔNG bóc nhầm: {chuoi[:26]}', RE_TEN_TOOL.match(chuoi) is None)
-
-
-# ---- 2. Dòng vết: lượt không gọi tool cũng phải nói được một điều thật ----
-
-bot_tron = TelegramBot.__new__(TelegramBot)
-check(
-    'không tool → nói rõ trả lời trực tiếp',
-    bot_tron._dong_vet([], 3.2) == '✓ Trả lời trực tiếp · 3s',
-    bot_tron._dong_vet([], 3.2),
-)
-check(
-    'có tool → liệt kê tên + thời gian',
-    bot_tron._dong_vet(['pos_statistics', 'Read'], 8.7) == '⚙ pos_statistics · Read · 9s',
-    bot_tron._dong_vet(['pos_statistics', 'Read'], 8.7),
-)
-check(
-    'quá 6 tool → gộp phần dư thành +n',
-    bot_tron._dong_vet(list('abcdefgh'), 75.4) == '⚙ a · b · c · d · e · f +2 · 1m15s',
-    bot_tron._dong_vet(list('abcdefgh'), 75.4),
-)
-check(
-    'lượt trên 1 phút → định dạng phút giây',
-    bot_tron._dong_vet(['X'], 61) == '⚙ X · 1m01s',
-    bot_tron._dong_vet(['X'], 61),
+LINES_WITHOUT_TOOL = (
+    '✓ Nhận kết quả - đang phân tích…',
+    '✍ Đang soạn câu trả lời…',
+    '⏳ Đang xử lý…',
 )
 
+for line, expected in LINES_WITH_TOOL:
+    found = RE_TEN_TOOL.match(line)
+    name = found.group(1).strip().strip('`').strip() if found else None
+    check(f'tool name extracted: {line[:28]}', name == expected, name)
 
-# ---- 3. Chạy trọn một lượt với client HTTP giả ----
+for line in LINES_WITHOUT_TOOL:
+    check(f'NOT mistaken for a tool: {line[:26]}', RE_TEN_TOOL.match(line) is None)
+
+# Part 2: the trail. Even a turn without tools has to say something true.
+bare_bot = TelegramBot.__new__(TelegramBot)
+TRAIL_CASES = (
+    ('no tool: says it answered directly', [], 3.2, '✓ Trả lời trực tiếp · 3s'),
+    (
+        'with tools: names plus duration',
+        ['pos_statistics', 'Read'],
+        8.7,
+        '⚙ pos_statistics · Read · 9s',
+    ),
+    (
+        'over 6 tools: the rest folds into +n',
+        list('abcdefgh'),
+        75.4,
+        '⚙ a · b · c · d · e · f +2 · 1m15s',
+    ),
+    ('a turn over a minute: minutes and seconds', ['X'], 61, '⚙ X · 1m01s'),
+)
+for label, tools, seconds, expected in TRAIL_CASES:
+    trail = bare_bot._dong_vet(tools, seconds)
+    check(label, trail == expected, trail)
 
 
-class FakeResp:
-    def __init__(self, data):
-        self._d, self.status_code, self.content = data, 200, b'{}'
-        self.text = str(data)
+# Part 3: whole turns against a fake HTTP client
+class FakeResponse:
+    def __init__(self, body):
+        self._body = body
+        self.status_code = 200
+        self.content = b'{}'
+        self.text = str(body)
 
     def json(self):
-        return self._d
+        return self._body
 
 
-class FakeClient:
-    """Ghi lại mọi lời gọi. `post(url, json=...)` là đủ cho đường đi của _handle_turn."""
+class RecordingClient:
+    """Logs every call; `post(url, json=...)` is all the _handle_turn path needs."""
 
     def __init__(self):
-        self.calls = []  # [(method, payload)]
-        self._mid = 100
+        self.calls = []
+        self._next_message_id = 100
 
     async def post(self, url, json=None, data=None, files=None):
         method = url.rsplit('/', 1)[-1]
         self.calls.append((method, json or data or {}))
         if method == 'sendMessage':
-            self._mid += 1
-            return FakeResp({'ok': True, 'result': {'message_id': self._mid}})
-        return FakeResp({'ok': True, 'result': {}})
+            self._next_message_id += 1
+            return FakeResponse({'ok': True, 'result': {'message_id': self._next_message_id}})
+        return FakeResponse({'ok': True, 'result': {}})
 
-    def goi(self, method):
-        return [p for m, p in self.calls if m == method]
+    def sent(self, method):
+        return [payload for name, payload in self.calls if name == method]
+
+    def methods(self):
+        return [name for name, _ in self.calls]
 
 
-def chay_luot(answer_fn, giau_trang_thai=False):
+def play_turn(answer_fn, human_mode=False):
     bot = TelegramBot.__new__(TelegramBot)
-    bot.token, bot.chat_ids, bot.giau_trang_thai = 't', ['7'], giau_trang_thai
+    bot.token = 't'
+    bot.chat_ids = ['7']
+    bot.giau_trang_thai = human_mode
     bot.answer_fn = answer_fn
-    c = FakeClient()
-    asyncio.run(bot._handle_turn(c, '7', 'doanh thu tuần này?'))
-    return c
+    client = RecordingClient()
+    asyncio.run(bot._handle_turn(client, '7', 'doanh thu tuần này?'))
+    return client
 
 
-async def _answer_hai_tool(text, meta, progress):
-    # HAI tool trong cùng một khoảnh khắc: cửa throttle 2.5s sẽ nuốt lần sửa thứ hai, nhưng
-    # TÊN thì không được phép rụng - đây đúng là con bọ mà việc gom-trước-throttle ngăn lại.
+async def answer_after_two_tools(text, meta, progress):
+    # TWO tools in the same instant: the 2.5 s throttle gate swallows the second edit, yet the
+    # NAME must not drop out. Collecting names before the gate exists to stop exactly that bug.
     await progress('⚙ Đang gọi: pos_statistics')
     await progress('⚙ Đang gọi: Read')
     await progress('✍ Đang soạn câu trả lời…')
     return {'text': 'Doanh thu 12,4 triệu, tăng 8%.'}
 
 
-c = chay_luot(_answer_hai_tool)
+client = play_turn(answer_after_two_tools)
+check('deleteMessage is NO longer called', not client.sent('deleteMessage'), client.methods())
 
-check('KHÔNG còn gọi deleteMessage', not c.goi('deleteMessage'), [m for m, _ in c.calls])
-
-gui = c.goi('sendMessage')
+messages = client.sent('sendMessage')
+status = messages[0] if messages else None
+answer = messages[-1] if len(messages) > 1 else None
 check(
-    'tin trạng thái gửi IM LẶNG',
-    bool(gui) and gui[0].get('disable_notification') is True,
-    gui[0] if gui else None,
+    'the status message is sent SILENTLY',
+    bool(messages) and messages[0].get('disable_notification') is True,
+    status,
 )
 check(
-    "tin trạng thái mở đầu bằng 'đang xử lý'",
-    bool(gui) and 'đang xử lý' in (gui[0].get('text') or '').lower(),
-    gui[0] if gui else None,
+    "the status message opens with 'đang xử lý'",
+    bool(messages) and 'đang xử lý' in (messages[0].get('text') or '').lower(),
+    status,
 )
-
-check('câu trả lời là tin MỚI, không phải sửa tin cũ', len(gui) == 2, len(gui))
+check('the answer is a NEW message, not an edit of the old one', len(messages) == 2, len(messages))
 check(
-    'tin cuối cùng chính là câu trả lời',
-    len(gui) == 2 and '12,4 triệu' in (gui[-1].get('text') or ''),
-    gui[-1] if len(gui) > 1 else None,
+    'the last message is the answer itself',
+    len(messages) == 2 and '12,4 triệu' in (messages[-1].get('text') or ''),
+    answer,
 )
 check(
-    'câu trả lời KHÔNG bị tắt chuông',
-    len(gui) == 2 and not gui[-1].get('disable_notification'),
-    gui[-1] if len(gui) > 1 else None,
+    'the answer is NOT muted',
+    len(messages) == 2 and not messages[-1].get('disable_notification'),
+    answer,
 )
 
-sua = c.goi('editMessageText')
-check('có sửa tin trạng thái', len(sua) >= 1, len(sua))
-vet = (sua[-1].get('text') or '') if sua else ''
-check('lần sửa CUỐI là dòng vết công cụ', vet.startswith('⚙ '), vet)
+edits = client.sent('editMessageText')
+check('the status message gets edited', len(edits) >= 1, len(edits))
+trail = (edits[-1].get('text') or '') if edits else ''
+check('the LAST edit is the tool trail', trail.startswith('⚙ '), trail)
 check(
-    'dòng vết giữ ĐỦ hai tool dù throttle nuốt bớt lần sửa',
-    'pos_statistics' in vet and 'Read' in vet,
-    vet,
+    'the trail keeps BOTH tools even though the throttle dropped an edit',
+    'pos_statistics' in trail and 'Read' in trail,
+    trail,
 )
 
 
-# ---- 4. /stop: tin trạng thái ở lại nói rõ đã dừng, không biến mất ----
-
-
-async def _answer_bi_cat(text, meta, progress):
+# Part 4: /stop leaves the status message saying it stopped instead of vanishing.
+async def answer_cancelled(text, meta, progress):
     await progress('⚙ Đang gọi: pos_order')
     raise asyncio.CancelledError()
 
 
-c2 = chay_luot(_answer_bi_cat)
-check('/stop cũng KHÔNG xoá tin', not c2.goi('deleteMessage'), [m for m, _ in c2.calls])
-sua2 = c2.goi('editMessageText')
+stopped = play_turn(answer_cancelled)
 check(
-    "/stop → tin trạng thái đổi thành 'Đã dừng'",
-    bool(sua2) and 'Đã dừng' in (sua2[-1].get('text') or ''),
-    sua2[-1] if sua2 else None,
+    '/stop does NOT delete the message either', not stopped.sent('deleteMessage'), stopped.methods()
+)
+stop_edits = stopped.sent('editMessageText')
+check(
+    "/stop turns the status message into 'Đã dừng'",
+    bool(stop_edits) and 'Đã dừng' in (stop_edits[-1].get('text') or ''),
+    stop_edits[-1] if stop_edits else None,
 )
 check(
-    '/stop → KHÔNG gửi thêm câu trả lời nào',
-    len(c2.goi('sendMessage')) == 1,
-    len(c2.goi('sendMessage')),
+    '/stop sends NO further answer',
+    len(stopped.sent('sendMessage')) == 1,
+    len(stopped.sent('sendMessage')),
 )
 
 
-# ---- 5. Bot chuyên trách (nói với KHÁCH) không đổi: không tin trạng thái, không dòng vết ----
-
-
-async def _answer_khach(text, meta, progress):
+# Part 5: a dedicated bot (talking to CUSTOMERS) is unchanged: no status message, no trail.
+async def answer_customer(text, meta, progress):
     await progress('⚙ Đang gọi: pos_product')
     return {'text': 'Dạ bên em còn hàng ạ.'}
 
 
-c3 = chay_luot(_answer_khach, giau_trang_thai=True)
+customer = play_turn(answer_customer, human_mode=True)
 check(
-    'chế độ người thật: không tin trạng thái, chỉ 1 tin trả lời',
-    len(c3.goi('sendMessage')) == 1,
-    len(c3.goi('sendMessage')),
+    'human mode: no status message, just the one answer',
+    len(customer.sent('sendMessage')) == 1,
+    len(customer.sent('sendMessage')),
 )
 check(
-    'chế độ người thật: không sửa tin nào', not c3.goi('editMessageText'), c3.goi('editMessageText')
+    'human mode: nothing is edited',
+    not customer.sent('editMessageText'),
+    customer.sent('editMessageText'),
 )
 check(
-    "chế độ người thật: có giữ chấm 'đang nhập'",
-    len(c3.goi('sendChatAction')) >= 1,
-    len(c3.goi('sendChatAction')),
+    "human mode: the 'typing' dots are still shown",
+    len(customer.sent('sendChatAction')) >= 1,
+    len(customer.sent('sendChatAction')),
 )
-
 
 print()
-if loi:
-    print(f'{len(loi)} test ĐỎ: ' + ', '.join(loi))
+if failures:
+    print(f'{len(failures)} test ĐỎ: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test xanh.')

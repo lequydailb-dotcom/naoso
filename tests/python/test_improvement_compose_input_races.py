@@ -1,4 +1,9 @@
-"""Late actual-store corruption/domain controls; no native/lifecycle proof."""
+"""Late tampering with the real store while compose inputs are being built.
+
+Each test changes stored state or the domain right after the projection is written and checks
+that no input gets published. These are negative controls only: nothing here proves native
+qualification or any lifecycle step.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -7,98 +12,109 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
-import improvement_store as IM
-import test_improvement_compose_inputs as fixtures
+import improvement_store as IM  # noqa: F401
+import test_improvement_compose_inputs as scaffolds
+
+PROJECTION_KIND = 'body_compose_projection'
+FIRST_ATTEMPT_CALL = (
+    "SELECT call_id FROM improvement_trial_attempts WHERE trial_id='it_technical_comparison_0'"
+)
+QUALIFICATION_EVENTS = (
+    "SELECT count(*) FROM improvement_events WHERE operation='native_qualification_session'"
+)
+
+
+def is_projection(raw):
+    return json.loads(raw).get('kind') == PROJECTION_KIND
 
 
 class ComposeInputRaceTests(unittest.TestCase):
     def setUp(self):
-        self.f = fixtures.ComposeInputTests()
+        self.f = scaffolds.ComposeInputTests()
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
 
     def test_actual_call_status_corruption_after_projection_prevents_input_publication(self):
-        # Deliberate stored corruption of an already-settled synthetic control,
-        # not a valid transition or an invented engine/account observation.
-        original = self.f.assets.blobs.write
-        changed = []
+        # The stored row of an already settled synthetic call is corrupted on purpose. This is
+        # not a legal transition and not a made-up engine or account observation.
+        real_write = self.f.assets.blobs.write
+        corrupted_calls = []
 
-        def write(brain, raw):
-            digest = original(brain, raw)
-            if json.loads(raw).get('kind') == 'body_compose_projection' and not changed:
+        def write_then_corrupt(brain, raw):
+            digest = real_write(brain, raw)
+            if is_projection(raw) and not corrupted_calls:
                 with self.f.store._Tx(self.f.store) as connection:
-                    call = connection.execute(
-                        "SELECT call_id FROM improvement_trial_attempts WHERE trial_id='it_technical_comparison_0'"
-                    ).fetchone()[0]
+                    call_id = connection.execute(FIRST_ATTEMPT_CALL).fetchone()[0]
                     connection.execute(
-                        "UPDATE agent_calls SET status='interrupted' WHERE id=?", (call,)
+                        "UPDATE agent_calls SET status='interrupted' WHERE id=?", (call_id,)
                     )
-                changed.append(call)
+                corrupted_calls.append(call_id)
             return digest
 
         with (
-            patch.object(self.f.assets.blobs, 'write', side_effect=write),
-            self.assertRaises(fixtures.DENIED),
+            patch.object(self.f.assets.blobs, 'write', side_effect=write_then_corrupt),
+            self.assertRaises(scaffolds.DENIED),
         ):
             self.f.build()
-        self.assertEqual(len(changed), 1)
+        self.assertEqual(len(corrupted_calls), 1)
         self.f.assert_no_publication()
 
     def test_domain_marker_added_in_final_event_rolls_back_input_and_exposures(self):
-        original = self.f.assets._event
-        changed = []
+        real_event = self.f.assets._event
+        injected = []
+        forged_run = 'b' * 64
 
-        def event(connection, principal, key, operation, payload, result):
+        def event_with_marker(connection, principal, key, operation, payload, result):
             if operation == 'compose_input':
-                original(
+                # Slip an unanchored qualification event into the same transaction.
+                real_event(
                     connection,
                     principal,
-                    'native-qualification:' + 'b' * 64,
+                    'native-qualification:' + forged_run,
                     'native_qualification_session',
-                    {'run_hash': 'b' * 64},
+                    {'run_hash': forged_run},
                     {'unanchored_refusal_control': True},
                 )
-                changed.append(True)
-            return original(connection, principal, key, operation, payload, result)
+                injected.append(True)
+            return real_event(connection, principal, key, operation, payload, result)
 
         with (
-            patch.object(self.f.assets, '_event', side_effect=event),
+            patch.object(self.f.assets, '_event', side_effect=event_with_marker),
             self.assertRaisesRegex(PermissionError, 'qualification_store_anchor_required'),
         ):
             self.f.build()
-        self.assertEqual(changed, [True])
+        self.assertEqual(injected, [True])
         self.f.assert_no_publication()
+        # The injected event went down with the rollback.
         with closing(self.f.store._conn()) as connection:
-            self.assertEqual(
-                connection.execute(
-                    "SELECT count(*) FROM improvement_events WHERE operation='native_qualification_session'"
-                ).fetchone()[0],
-                0,
-            )
+            self.assertEqual(connection.execute(QUALIFICATION_EVENTS).fetchone()[0], 0)
 
     def test_policy_identity_drift_after_projection_prevents_input_publication(self):
-        # Controlled policy-observer seam changes only after actual encrypted
-        # input bytes exist; no repository files/native qualification are forged.
-        original_write, original_policy = self.f.assets.blobs.write, self.f.service.reports._policy
-        changed = []
+        # Only the policy observer changes, and only once real encrypted input bytes exist.
+        # No repository file and no native qualification is forged.
+        real_write = self.f.assets.blobs.write
+        real_policy = self.f.service.reports._policy
+        projection_written = []
 
-        def write(brain, raw):
-            digest = original_write(brain, raw)
-            if json.loads(raw).get('kind') == 'body_compose_projection':
-                changed.append(True)
+        def write_and_note(brain, raw):
+            digest = real_write(brain, raw)
+            if is_projection(raw):
+                projection_written.append(True)
             return digest
 
-        def policy(value):
-            observed = original_policy(value)
-            return {**observed, 'source_hash': 'f' * 64} if changed else observed
+        def drifting_policy(value):
+            observed = real_policy(value)
+            if not projection_written:
+                return observed
+            return {**observed, 'source_hash': 'f' * 64}
 
         with (
-            patch.object(self.f.assets.blobs, 'write', side_effect=write),
-            patch.object(self.f.service.reports, '_policy', side_effect=policy),
-            self.assertRaises(fixtures.DENIED),
+            patch.object(self.f.assets.blobs, 'write', side_effect=write_and_note),
+            patch.object(self.f.service.reports, '_policy', side_effect=drifting_policy),
+            self.assertRaises(scaffolds.DENIED),
         ):
             self.f.build()
-        self.assertEqual(changed, [True])
+        self.assertEqual(projection_written, [True])
         self.f.assert_no_publication()
 
 

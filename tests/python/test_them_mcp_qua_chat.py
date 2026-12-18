@@ -1,18 +1,19 @@
-"""Nhờ Naota qua chat thêm một MCP thì nó phải HIỆN ở trang Kết nối.
+"""An MCP that Naota adds when asked in chat has to SHOW UP on the Connections page.
 
     python tests/run.py them_mcp_qua_chat
 
-Bug gốc: yêu cầu Naota thêm một MCP thì nó không hiện ra
-ở phần kết nối. Nguyên nhân: Naota không có tool nào ghi được vào kho kết nối, nên đường duy nhất
-là `claude mcp add` - thứ rơi vào config riêng của Claude Code, không nằm ở khu "Đã kết nối" của
-trang Kết nối mà lọt xuống khu gập "Kết nối sẵn của Claude Code và Codex" (mặc định ĐÓNG).
+The original bug: asking Naota to add an MCP left nothing on the connections page. Naota had no
+tool that could write to the connection store, so its only way was `claude mcp add`, which lands
+in Claude Code's own config. That is not the "Đã kết nối" area of the Connections page but the
+folded "Kết nối sẵn của Claude Code và Codex" section underneath, CLOSED by default.
 
-Test này canh plugin bundled `naota-connect`, và canh mạnh nhất đúng cái người dùng cần: kể cả khi
-thử kết nối THẤT BẠI, mục đó vẫn phải nằm lại kho để họ nhìn thấy và biết vì sao chưa chạy - khác
-hẳn `/connect/add` (xoá sạch khi validate lỗi, hợp lý cho form nhưng sai cho chat).
+This file guards the bundled `naota-connect` plugin, and most of all the thing the user needs:
+even when the test connection FAILS, the entry stays in the store so they can see it and learn
+why it is not working. That is the opposite of `/connect/add`, which wipes the entry when
+validation fails (right for a form, wrong for chat).
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
 import importlib.util
 import json
@@ -23,244 +24,260 @@ from pathlib import Path
 import mcp_store
 
 PLUGIN_DIR = ROOT / 'system' / 'plugins' / 'naota-connect'
+SIGN_IN_URL = 'https://auth.example/authorize?state=abc'
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-def nap_plugin():
+def load_plugin():
     spec = importlib.util.spec_from_file_location('naota_connect_plugin', PLUGIN_DIR / 'plugin.py')
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-plugin = nap_plugin()
+plugin = load_plugin()
 
-# Kho riêng cho test: KHÔNG đụng mcp_servers.json thật. Phải chặn cả _LEGACY_STORE, vì _load()
-# rơi về vị trí cũ (server/mcp_servers.json) khi STORE chưa tồn tại - trên máy dev file đó có thật.
-_tmp = Path(tempfile.mkdtemp(prefix='naota-mcp-test-'))
-mcp_store.STORE = _tmp / 'mcp_servers.json'
-mcp_store._LEGACY_STORE = _tmp / 'khong-co.json'
-mcp_store.CONFIG = _tmp / '.mcp_config.json'
-
-
-def chay(**kw):
-    return asyncio.run(plugin._chay(kw, None))
+# A private store for the test, never the real mcp_servers.json. _LEGACY_STORE has to be redirected
+# as well: _load() falls back to the old location (server/mcp_servers.json) when STORE does not
+# exist yet, and on a dev machine that file is real.
+scratch = Path(tempfile.mkdtemp(prefix='naota-mcp-test-'))
+mcp_store.STORE = scratch / 'mcp_servers.json'
+mcp_store._LEGACY_STORE = scratch / 'khong-co.json'
+mcp_store.CONFIG = scratch / '.mcp_config.json'
 
 
-def so_luong():
+def ask(**arguments):
+    """Call the plugin tool the way an engine would."""
+    return asyncio.run(plugin._chay(arguments, None))
+
+
+def stored_count():
     return len(mcp_store.list_connections())
 
 
-def tim_theo_ten(ten):
-    return next((c for c in mcp_store.list_connections() if c.get('label') == ten), None)
+def stored_named(label):
+    return next((c for c in mcp_store.list_connections() if c.get('label') == label), None)
 
 
-# ---- manifest ----
-raw_yaml = (PLUGIN_DIR / 'plugin.yaml').read_text(encoding='utf-8')
-raw_py = (PLUGIN_DIR / 'plugin.py').read_text(encoding='utf-8')
-check('manifest khai đúng tool naota_add_mcp', 'naota_add_mcp' in raw_yaml)
-check('manifest min_mode: safe (chế độ chỉ đọc không đấu được nguồn)', 'min_mode: safe' in raw_yaml)
-check('plugin không có em dash (U+2014)', '—' not in raw_yaml and '—' not in raw_py)
+def validation_result(ok, tools=0, error=''):
+    async def validate(cid):
+        return {'ok': ok, 'label': '', 'tools': tools, 'error': error}
 
-# ---- đọc header/env model gõ ra ----
+    return validate
+
+
+# The manifest
+manifest = (PLUGIN_DIR / 'plugin.yaml').read_text(encoding='utf-8')
+plugin_source = (PLUGIN_DIR / 'plugin.py').read_text(encoding='utf-8')
+check('the manifest declares the naota_add_mcp tool', 'naota_add_mcp' in manifest)
 check(
-    'headers dạng dict',
-    plugin._cap_key_value({'Authorization': 'Bearer x'}, ':') == {'Authorization': 'Bearer x'},
+    'the manifest says min_mode: safe (read-only mode cannot wire a source)',
+    'min_mode: safe' in manifest,
 )
 check(
-    "headers dạng dòng 'Khoá: giá trị'",
-    plugin._cap_key_value('Authorization: Bearer abc\nX-Shop: 12', ':')
-    == {'Authorization': 'Bearer abc', 'X-Shop': '12'},
+    'the plugin has no em dash (U+2014)',
+    chr(0x2014) not in manifest and chr(0x2014) not in plugin_source,
 )
-check('headers dạng chuỗi JSON', plugin._cap_key_value('{"X-Key":"abc"}', ':') == {'X-Key': 'abc'})
+
+# Reading the headers, env and args a model types out
+PARSE_CASES = (
+    ('headers as a dict', {'Authorization': 'Bearer x'}, ':', {'Authorization': 'Bearer x'}),
+    (
+        "headers as 'Key: value' lines",
+        'Authorization: Bearer abc\nX-Shop: 12',
+        ':',
+        {'Authorization': 'Bearer abc', 'X-Shop': '12'},
+    ),
+    ('headers as a JSON string', '{"X-Key":"abc"}', ':', {'X-Key': 'abc'}),
+    ("env as 'KEY=value' lines", 'API_KEY=abc\nMODE=live', '=', {'API_KEY': 'abc', 'MODE': 'live'}),
+)
+for label, typed, separator, expected in PARSE_CASES:
+    check(label, plugin._cap_key_value(typed, separator) == expected)
 check(
-    "env dạng dòng 'KHOA=giá trị'",
-    plugin._cap_key_value('API_KEY=abc\nMODE=live', '=') == {'API_KEY': 'abc', 'MODE': 'live'},
+    'args as a command line string',
+    plugin._tham_so('-y @abc/mcp-server') == ['-y', '@abc/mcp-server'],
+)
+check('args as a list', plugin._tham_so(['-y', 'abc']) == ['-y', 'abc'])
+
+# Unknown op or missing arguments
+check('an unknown op is refused', ask(op='xoa').startswith('ERROR'))
+check('a missing name is reported', ask(op='add', url='https://a.b/mcp').startswith('ERROR'))
+check(
+    'neither url nor command is reported',
+    ask(op='add', name='Nguồn lạ chưa từng có').startswith('ERROR'),
+)
+check('the store is still empty after those failures', stored_count() == 0)
+
+# A service that ALREADY exists in the connection catalog only points to its card instead of
+# spawning a parallel custom entry.
+reply = ask(op='add', name='Gmail')
+check('Gmail (in the catalog) is not added as a custom entry', 'Kho kết nối' in reply)
+check('Gmail does not create a connection without a token', stored_count() == 0)
+check('op=find searches the catalog', 'Gmail' in ask(op='find', name='gmail'))
+
+# stdio: added, but left OFF (a test dial would run a command on the server).
+reply = ask(op='add', name='Máy chủ thử', command='npx -y @abc/mcp-server')
+entry = stored_named('Máy chủ thử')
+check('a stdio server is added to the store', entry is not None)
+check(
+    'the stdio entry stays OFF until the user approves',
+    bool(entry) and entry.get('enabled') is False,
 )
 check(
-    'args dạng chuỗi dòng lệnh', plugin._tham_so('-y @abc/mcp-server') == ['-y', '@abc/mcp-server']
+    'a command typed as one string is split correctly',
+    bool(entry)
+    and entry.get('command') == 'npx'
+    and list(entry.get('args') or []) == ['-y', '@abc/mcp-server'],
 )
-check('args dạng mảng', plugin._tham_so(['-y', 'abc']) == ['-y', 'abc'])
+check('the reply points to the Connections page', 'trang Kết nối' in reply)
 
-# ---- op sai / thiếu tham số ----
-check('op lạ bị từ chối', chay(op='xoa').startswith('ERROR'))
-check('thiếu name thì báo lỗi', chay(op='add', url='https://a.b/mcp').startswith('ERROR'))
-r = chay(op='add', name='Nguồn lạ chưa từng có')
-check('thiếu cả url lẫn command thì báo lỗi', r.startswith('ERROR'))
-check('kho vẫn trống sau các lượt lỗi', so_luong() == 0)
+# http: a successful test turns it on, and the default permission is read-only.
+import mcp_hub  # noqa: E402  - loaded after the store points at the scratch folder
 
-# ---- dịch vụ ĐÃ CÓ trong Kho kết nối thì chỉ sang card, không đẻ bản custom song song ----
-r = chay(op='add', name='Gmail')
-check('Gmail (có sẵn trong kho) không bị thêm kiểu tự khai', 'Kho kết nối' in r)
-check('Gmail không tạo connection rỗng token', so_luong() == 0)
-r = chay(op='find', name='gmail')
-check('op=find tra được kho', 'Gmail' in r)
-
-# ---- stdio: thêm được nhưng ĐỂ TẮT (dial thử là chạy lệnh trên máy chủ) ----
-r = chay(op='add', name='Máy chủ thử', command='npx -y @abc/mcp-server')
-c = tim_theo_ten('Máy chủ thử')
-check('stdio được thêm vào kho', c is not None)
-check('stdio để TẮT, chờ người dùng duyệt', bool(c) and c.get('enabled') is False)
-check(
-    'lệnh gõ nguyên cụm được tách đúng',
-    bool(c)
-    and c.get('command') == 'npx'
-    and list(c.get('args') or []) == ['-y', '@abc/mcp-server'],
-)
-check('câu trả lời chỉ đường tới trang Kết nối', 'trang Kết nối' in r)
-
-# ---- http: thử kết nối OK thì bật, và mức quyền mặc định là chỉ đọc ----
-import mcp_hub  # noqa: E402  - nạp sau khi đã trỏ kho sang thư mục tạm
-
-
-async def _val_ok(cid):
-    return {'ok': True, 'label': '', 'tools': 7, 'error': ''}
-
-
-async def _val_fail(cid):
-    return {'ok': False, 'label': '', 'tools': 0, 'error': 'Không kết nối được (ConnectError)'}
-
-
-mcp_hub.validate_connection = _val_ok
-r = chay(
+mcp_hub.validate_connection = validation_result(True, tools=7)
+reply = ask(
     op='add',
     name='Context7',
     url='https://mcp.context7.com/mcp',
     headers='Authorization: Bearer abc',
 )
-c = tim_theo_ten('Context7')
-check('MCP qua mạng đấu được từ chat', c is not None)
-check('thử kết nối OK thì để BẬT', bool(c) and c.get('enabled') is True)
+entry = stored_named('Context7')
+check('a network MCP can be wired from chat', entry is not None)
+check('a successful test leaves it ON', bool(entry) and entry.get('enabled') is True)
 check(
-    'mức quyền mặc định là chỉ đọc (Naota không tự nâng quyền)',
-    bool(c) and c.get('perm') == 'readonly',
+    'the default permission is read-only (Naota never raises it on its own)',
+    bool(entry) and entry.get('perm') == 'readonly',
 )
-check('header xác thực có được lưu', bool(c) and 'Authorization' in (c.get('header_keys') or []))
-check('báo lại số tool tìm thấy', '7 tool' in r)
+check(
+    'the auth header is stored', bool(entry) and 'Authorization' in (entry.get('header_keys') or [])
+)
+check('the reply reports how many tools were found', '7 tool' in reply)
 
-# ---- ĐIỂM MẤU CHỐT: thử kết nối HỎNG thì vẫn phải nằm lại kho cho người dùng thấy ----
-mcp_hub.validate_connection = _val_fail
-truoc = so_luong()
-r = chay(op='add', name='Nguồn hỏng', url='https://khong-ton-tai.example/mcp')
-c = tim_theo_ten('Nguồn hỏng')
-check('kết nối lỗi vẫn được giữ lại trong kho (không xoá như form web)', c is not None)
-check('kho tăng đúng 1 mục', so_luong() == truoc + 1)
-check('mục lỗi để TẮT', bool(c) and c.get('enabled') is False)
-check('câu trả lời nêu nguyên văn lỗi', 'ConnectError' in r)
+# THE KEY POINT: a FAILED test still leaves the entry in the store for the user to see.
+mcp_hub.validate_connection = validation_result(False, error='Không kết nối được (ConnectError)')
+count_before = stored_count()
+reply = ask(op='add', name='Nguồn hỏng', url='https://khong-ton-tai.example/mcp')
+entry = stored_named('Nguồn hỏng')
+check('a failing connection is kept in the store (not wiped like the web form)', entry is not None)
+check('the store grows by exactly one', stored_count() == count_before + 1)
+check('the failing entry is OFF', bool(entry) and entry.get('enabled') is False)
+check('the reply quotes the error verbatim', 'ConnectError' in reply)
 
-# ---- không đẻ bản sao khi nhờ thêm lần nữa ----
-mcp_hub.validate_connection = _val_ok
-truoc = so_luong()
-r = chay(op='add', name='Context7 lần hai', url='https://mcp.context7.com/mcp/')
-check('URL trùng thì không thêm nữa', so_luong() == truoc)
-check('nói rõ là đã có sẵn', 'Đã có sẵn' in r)
-truoc = so_luong()
-chay(op='add', name='stdio lần hai', command='npx', args='-y @abc/mcp-server')
-check('lệnh stdio trùng thì không thêm nữa', so_luong() == truoc)
+# Asking again does not create a copy.
+mcp_hub.validate_connection = validation_result(True, tools=7)
+count_before = stored_count()
+reply = ask(op='add', name='Context7 lần hai', url='https://mcp.context7.com/mcp/')
+check('a duplicate URL is not added again', stored_count() == count_before)
+check('the reply says it already exists', 'Đã có sẵn' in reply)
+count_before = stored_count()
+ask(op='add', name='stdio lần hai', command='npx', args='-y @abc/mcp-server')
+check('a duplicate stdio command is not added again', stored_count() == count_before)
 
-# ---- perm chỉ nâng khi được truyền rõ ----
-r = chay(op='add', name='Nguồn full quyền', url='https://x.example/mcp', perm='full')
-c = tim_theo_ten('Nguồn full quyền')
-check('perm truyền rõ thì tôn trọng', bool(c) and c.get('perm') == 'full')
+# The permission only goes up when passed explicitly.
+ask(op='add', name='Nguồn full quyền', url='https://x.example/mcp', perm='full')
+entry = stored_named('Nguồn full quyền')
+check('an explicit perm is respected', bool(entry) and entry.get('perm') == 'full')
 
-# ---- 401 from a server that speaks OAuth: chat hands back the sign-in link (no dead end) ----
+# A 401 from a server that speaks OAuth: chat hands back the sign-in link, no dead end.
 import connect_health  # noqa: E402
 import mcp_probe  # noqa: E402
 import oauth_mcp  # noqa: E402
 import routes.domain as domain_routes  # noqa: E402
 
-
-async def _val_401(cid):
-    return {'ok': False, 'label': '', 'tools': 0, 'error': 'HTTP 401 Unauthorized'}
-
-
-_orig_probe = mcp_probe.probe_mcp
-_verdict = {'kind': 'oauth'}
-_started = {}
+real_probe = mcp_probe.probe_mcp
+probe_kind = {'kind': 'oauth'}
+sign_in_started = {}
 
 
-async def _fake_probe(url, key=''):
-    return {'ok': True, 'kind': _verdict['kind'], 'name': '', 'status': 401, 'error': ''}
+async def fake_probe(url, key=''):
+    return {'ok': True, 'kind': probe_kind['kind'], 'name': '', 'status': 401, 'error': ''}
 
 
-async def _fake_begin(cid, redirect_uri, after=None):
-    _started.update(cid=cid, redirect=redirect_uri, after=after)
-    return {'ok': True, 'url': 'https://auth.example/authorize?state=abc'}
+def fake_sign_in(url, paste=False):
+    async def begin(cid, redirect_uri, after=None):
+        sign_in_started.update(cid=cid, redirect=redirect_uri, after=after)
+        answer = {'ok': True, 'url': url}
+        if paste:
+            answer['paste'] = True
+        return answer
+
+    return begin
 
 
-async def _fake_check(cid):
+async def no_health_check(cid):
     return {}
 
 
-mcp_hub.validate_connection = _val_401
-mcp_probe.probe_mcp = _fake_probe
-oauth_mcp.begin_custom_sign_in = _fake_begin
-connect_health.check_by_id = _fake_check
+mcp_hub.validate_connection = validation_result(False, error='HTTP 401 Unauthorized')
+mcp_probe.probe_mcp = fake_probe
+oauth_mcp.begin_custom_sign_in = fake_sign_in(SIGN_IN_URL)
+connect_health.check_by_id = no_health_check
 domain_routes.public_base_url = lambda: 'https://naota.example'
 
-r = chay(op='add', name='Ví OAuth', url='https://wallet.example/mcp')
-c = tim_theo_ten('Ví OAuth')
-check('401 + OAuth: still saved, kept OFF until sign-in', bool(c) and c.get('enabled') is False)
+reply = ask(op='add', name='Ví OAuth', url='https://wallet.example/mcp')
+entry = stored_named('Ví OAuth')
 check(
-    '401 + OAuth: reply carries the sign-in link', 'https://auth.example/authorize?state=abc' in r
+    '401 + OAuth: still saved, kept OFF until sign-in',
+    bool(entry) and entry.get('enabled') is False,
 )
+check('401 + OAuth: reply carries the sign-in link', SIGN_IN_URL in reply)
 check(
     '401 + OAuth: callback goes to the public address',
-    _started.get('redirect') == 'https://naota.example/connect/oauth/callback',
+    sign_in_started.get('redirect') == 'https://naota.example/connect/oauth/callback',
 )
 check(
     '401 + OAuth: callback is told to switch it on',
-    (_started.get('after') or {}).get('enable') is True,
+    (sign_in_started.get('after') or {}).get('enable') is True,
 )
-check('401 + OAuth: reply names the permission level', 'readonly' in r)
+check('401 + OAuth: reply names the permission level', 'readonly' in reply)
 
-_verdict['kind'] = 'key'
-r = chay(op='add', name='Nguồn đòi key', url='https://key.example/mcp')
-check('401 without OAuth: asks for an API key', 'API key' in r and 'Bearer' in r)
+probe_kind['kind'] = 'key'
+reply = ask(op='add', name='Nguồn đòi key', url='https://key.example/mcp')
+check('401 without OAuth: asks for an API key', 'API key' in reply and 'Bearer' in reply)
 
-_verdict['kind'] = 'oauth'
-_started.clear()
-r = chay(
+probe_kind['kind'] = 'oauth'
+sign_in_started.clear()
+reply = ask(
     op='add',
     name='Nguồn có key sai',
     url='https://badkey.example/mcp',
     headers='Authorization: Bearer x',
 )
-check('401 with a key already given: no sign-in link, generic error', not _started and '401' in r)
+check(
+    '401 with a key already given: no sign-in link, generic error',
+    not sign_in_started and '401' in reply,
+)
 
-
-async def _fake_begin_paste(cid, redirect_uri, after=None):
-    _started.update(cid=cid, redirect=redirect_uri, after=after)
-    return {'ok': True, 'url': 'https://auth.example/authorize?state=loop', 'paste': True}
-
-
-# #2289: a server that only returns to 127.0.0.1 needs the card's paste box; a chat link would end on a dead page.
-oauth_mcp.begin_custom_sign_in = _fake_begin_paste
-r = chay(op='add', name='Loopback only', url='https://loop.example/mcp')
+# #2289: a server that only redirects back to 127.0.0.1 needs the paste box on the card; a link
+# in chat would end on a dead page.
+oauth_mcp.begin_custom_sign_in = fake_sign_in(
+    'https://auth.example/authorize?state=loop', paste=True
+)
+reply = ask(op='add', name='Loopback only', url='https://loop.example/mcp')
 check(
     "loopback-only sign-in: no link in chat, points to the card's Sign in and the paste box",
-    'authorize' not in r and 'Sign in' in r and 'paste' in r,
+    'authorize' not in reply and 'Sign in' in reply and 'paste' in reply,
 )
-oauth_mcp.begin_custom_sign_in = _fake_begin
-_started.clear()
+oauth_mcp.begin_custom_sign_in = fake_sign_in(SIGN_IN_URL)
+sign_in_started.clear()
 
 domain_routes.public_base_url = lambda: ''
-r = chay(op='add', name='Không tên miền', url='https://nodomain.example/mcp')
+reply = ask(op='add', name='Không tên miền', url='https://nodomain.example/mcp')
 check(
     "no public address: points to the card's Sign in button",
-    'nút Đăng nhập' in r and 'authorize' not in r,
+    'nút Đăng nhập' in reply and 'authorize' not in reply,
 )
-check('no public address: no link started', not _started)
+check('no public address: no link started', not sign_in_started)
 
-# ---- probe helpers ----
+# Probe helpers
 check('bearer_value adds the prefix', mcp_probe.bearer_value('abc') == 'Bearer abc')
 check(
     'bearer_value keeps a pasted prefix once',
@@ -274,21 +291,22 @@ check(
 check(
     'name_from_url keeps a bare domain', mcp_probe.name_from_url('https://api.com/x') == 'api.com'
 )
-check('probe refuses a non-http link', asyncio.run(_orig_probe('ftp://x')).get('ok') is False)
+check('probe refuses a non-http link', asyncio.run(real_probe('ftp://x')).get('ok') is False)
 
-# ---- luật trong system prompt: engine phải biết dùng tool này thay cho claude mcp add ----
-rule = (SERVER / 'channel_context.py').read_text(encoding='utf-8')
-check('system prompt dặn dùng naota_add_mcp', 'naota_add_mcp' in rule)
-check('system prompt cấm claude mcp add', 'claude mcp add' in rule)
+# The system prompt rule: engines must use this tool instead of claude mcp add.
+prompt_rules = (SERVER / 'channel_context.py').read_text(encoding='utf-8')
+check('the system prompt asks for naota_add_mcp', 'naota_add_mcp' in prompt_rules)
+check('the system prompt forbids claude mcp add', 'claude mcp add' in prompt_rules)
 
-# ---- kho ghi ra đúng file JSON v2 ----
-d = json.loads(mcp_store.STORE.read_text(encoding='utf-8'))
+# The store is written as a v2 JSON file.
+saved = json.loads(mcp_store.STORE.read_text(encoding='utf-8'))
 check(
-    'file kho đúng định dạng v2', d.get('version') == 2 and isinstance(d.get('connections'), list)
+    'the store file uses the v2 format',
+    saved.get('version') == 2 and isinstance(saved.get('connections'), list),
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} lỗi: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} lỗi: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả OK')

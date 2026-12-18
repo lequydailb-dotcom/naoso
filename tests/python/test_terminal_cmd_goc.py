@@ -1,19 +1,21 @@
-"""Terminal tab Code mở ở HOME (cmd gốc của máy) + PATH đủ để gõ `agy` chạy được.
+"""The Code tab terminal opens in HOME (like the machine's own command prompt) with a PATH good
+enough for `agy` to run.
 
-    python tests/run.py terminal_cmd_goc     (KHÔNG mạng)
+    python tests/run.py terminal_cmd_goc     (NO network)
 
-Báo cáo 16/08: nhiều máy cài Antigravity rồi mà "không đăng nhập được trên Naota, đăng
-nhập trong cmd của Naota cũng rất khó". Ba bệnh chồng nhau:
-1. Shell của tab Code mở ở GỐC BRAIN - agy coi thư mục đang đứng là project của nó nên
-   đăng nhập trong brain vừa trục trặc vừa vấy file cấu hình vào vault. Chủ chốt: mở ở
-   HOME như cmd gốc của máy.
-2. PATH của server (systemd/Docker) cụt, thiếu ~/.local/bin - đúng chỗ installer thả
-   `agy`. Gõ `agy` trong terminal của Naota ra "command not found", tưởng cài hỏng.
-3. Đăng nhập qua SSH bằng USER KHÁC (vd root) thì Naota (user riêng) không thấy gì -
-   lời hướng dẫn phải nói thẳng và chỉ vào trang Code của chính Naota.
+Report from 16/08: on many machines Antigravity was installed but "không đăng nhập được trên
+Naota, đăng nhập trong cmd của Naota cũng rất khó". Three problems stacked up:
+1. The Code tab shell started at the BRAIN ROOT. agy treats the current folder as its project,
+   so signing in from there misbehaved and also dropped config files into the vault. The owner's
+   decision: start in HOME, like the machine's own prompt.
+2. The server PATH (systemd, Docker) is trimmed and lacks ~/.local/bin, exactly where the
+   installer puts `agy`. Typing `agy` in Naota's terminal said "command not found", which looked
+   like a broken install.
+3. Signing in over SSH as ANOTHER user (root, say) leaves Naota, which runs as its own user,
+   seeing nothing. The instructions have to say so plainly and point to Naota's own Code page.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402,F401
 import os
 import sys
 import tempfile
@@ -24,75 +26,87 @@ try:
 except Exception:
     pass
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
+
+
+def server_source(file_name):
+    return (SERVER / file_name).read_text(encoding='utf-8')
 
 
 import main  # noqa: E402
 import terminal  # noqa: E402
 
-# ---- 1. cwd mặc định = HOME, không còn là gốc brain ----
-cu = os.environ.pop('NAOTA_TERMINAL_CWD', None)
+# Part 1: the default working folder is HOME, no longer the brain root.
+saved_cwd = os.environ.pop('NAOTA_TERMINAL_CWD', None)
 try:
     check(
-        'CANARY: terminal mở ở HOME của user chạy Naota (cmd gốc của máy)',
+        "CANARY: the terminal starts in the HOME of Naota's user (the machine's own prompt)",
         main._terminal_cwd('brain') == str(Path.home()),
     )
-    with tempfile.TemporaryDirectory() as td:
-        os.environ['NAOTA_TERMINAL_CWD'] = td
+    with tempfile.TemporaryDirectory() as override_dir:
+        os.environ['NAOTA_TERMINAL_CWD'] = override_dir
         check(
-            'NAOTA_TERMINAL_CWD vẫn ghi đè được (ai muốn brain thì tự đặt)',
-            main._terminal_cwd('brain') == td,
+            'NAOTA_TERMINAL_CWD still overrides it (whoever wants the brain sets it)',
+            main._terminal_cwd('brain') == override_dir,
         )
 finally:
     os.environ.pop('NAOTA_TERMINAL_CWD', None)
-    if cu is not None:
-        os.environ['NAOTA_TERMINAL_CWD'] = cu
+    if saved_cwd is not None:
+        os.environ['NAOTA_TERMINAL_CWD'] = saved_cwd
 
-# ---- 2. PATH của shell được bù ngăn ~/.local/bin ----
-lb = Path.home() / '.local' / 'bin'
-lb.mkdir(parents=True, exist_ok=True)  # tồn tại là điều kiện để được bù
-env = terminal._env()
-parts = env.get('PATH', '').split(os.pathsep)
-check('CANARY: ~/.local/bin nằm trong PATH của terminal (gõ `agy` là thấy lệnh)', str(lb) in parts)
-check('không nhân đôi ngăn đã có', parts.count(str(lb)) == 1)
-env2 = terminal._env()
-check('gọi lại vẫn không phình PATH', env2.get('PATH', '').split(os.pathsep).count(str(lb)) == 1)
+# Part 2: the shell PATH gets ~/.local/bin added.
+local_bin = str(Path.home() / '.local' / 'bin')
+# The folder has to exist before it is added, so make sure it does.
+Path(local_bin).mkdir(parents=True, exist_ok=True)
 
-# ---- 3. Biến NAOTA_BRAIN đi vào env của shell ----
+
+def path_entries():
+    return terminal._env().get('PATH', '').split(os.pathsep)
+
+
+first_entries = path_entries()
 check(
-    '_env nhận extra (NAOTA_BRAIN...)',
+    'CANARY: ~/.local/bin is on the terminal PATH (typing `agy` finds it)',
+    local_bin in first_entries,
+)
+check('an entry already there is not added twice', first_entries.count(local_bin) == 1)
+check('calling it again does not grow PATH', path_entries().count(local_bin) == 1)
+
+# Part 3: NAOTA_BRAIN reaches the shell environment.
+check(
+    '_env accepts extra variables (NAOTA_BRAIN and the like)',
     terminal._env({'NAOTA_BRAIN': '/duong/brain'}).get('NAOTA_BRAIN') == '/duong/brain',
 )
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
-    'WS terminal truyền NAOTA_BRAIN cho shell (cd "$NAOTA_BRAIN" là về brain)',
-    '"NAOTA_BRAIN": str(_brain_root(brain))' in src,
+    'the terminal socket hands NAOTA_BRAIN to the shell (cd "$NAOTA_BRAIN" goes to the brain)',
+    '"NAOTA_BRAIN": str(_brain_root(brain))' in server_source('main.py'),
 )
-src_t = (SERVER / 'terminal.py').read_text(encoding='utf-8')
+terminal_source = server_source('terminal.py')
 check(
-    'Phien nhận extra_env và trộn vào env lúc mở shell',
-    'extra_env' in src_t and '_env(self.extra_env)' in src_t,
+    'Phien takes extra_env and merges it when the shell starts',
+    'extra_env' in terminal_source and '_env(self.extra_env)' in terminal_source,
 )
 
-# ---- 4. Hướng dẫn agy nói thẳng chuyện ĐÚNG USER ----
+# Part 4: the agy instructions say plainly that it must be the RIGHT user.
 import antigravity_cli  # noqa: E402
 
-hd = antigravity_cli.login_huong_dan()
-check('hướng dẫn chỉ vào trang Code NGAY TRONG Naota', 'NGAY TRONG Naota' in hd['ghi_chu'])
-check('cảnh báo đăng nhập bằng user khác (root) là Naota không thấy', 'root' in hd['ghi_chu'])
-src_a = (SERVER / 'antigravity_cli.py').read_text(encoding='utf-8')
+login_note = antigravity_cli.login_huong_dan()['ghi_chu']
+check('the instructions point to the Code page INSIDE Naota', 'NGAY TRONG Naota' in login_note)
 check(
-    'auth_status lúc chưa đăng nhập cũng nói đúng bệnh đúng-user',
-    'ĐÚNG user đang chạy Naota' in src_a,
+    'they warn that signing in as another user (root) is invisible to Naota', 'root' in login_note
+)
+check(
+    'auth_status before sign-in names the same right-user problem',
+    'ĐÚNG user đang chạy Naota' in server_source('antigravity_cli.py'),
 )
 
-if _fails:
-    print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))
+if failures:
+    print(f'\nFAIL {len(failures)} muc: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_terminal_cmd_goc: tat ca pass')

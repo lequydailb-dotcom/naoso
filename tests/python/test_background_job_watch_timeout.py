@@ -1,12 +1,13 @@
-"""A background job past its watch time can still be stopped, and never reads "still running" once it is gone.
+"""A background job past its watch time can still be stopped, and never reads "still running" once it
+is gone.
 
-After TRAN_THEO_DOI the watcher marks a job `bo_theo_doi` and stops watching it while the process keeps running (a
-dev server never exits by itself). Before the fix `huy` only acted on `run` jobs, so `naota_job op=cancel` answered
-"no such running job" for a process that was still alive, and `op=list` kept saying "still running" after the
-group had died. Real processes, as in test_tien_trinh_nen.py.
+After TRAN_THEO_DOI the watcher marks a job `bo_theo_doi` and stops watching it while the process
+keeps running (a dev server never exits by itself). Before the fix `huy` only acted on `run` jobs,
+so `naota_job op=cancel` answered "no such running job" for a process that was still alive, and
+`op=list` kept saying "still running" after the group had died. Real processes, as in
+test_tien_trinh_nen.py.
 
-    python tests/run.py background_job_watch_timeout
-"""
+    python tests/run.py background_job_watch_timeout"""
 
 import os
 import sys
@@ -18,125 +19,139 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-ttn-timeout-')
 import subprocess  # noqa: E402
 
-import tien_trinh_nen as T  # noqa: E402
+import tien_trinh_nen as bg_mod  # noqa: E402
 
-fails = []
+failed = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
+def record(label, passed, detail=''):
+    print(
+        ('ok   ' if passed else 'FAIL ')
+        + label
+        + (f'  [{detail}]' if detail and not passed else '')
+    )
+    if not passed:
+        failed.append(label)
 
 
 if os.name == 'nt':
     print('SKIP: Windows has no process groups, every function is a no-op.')
     sys.exit(0)
 
-WD = tempfile.mkdtemp(prefix='naota-ttn-timeout-wd-')
+WORK_DIR = tempfile.mkdtemp(prefix='naota-ttn-timeout-wd-')
 
 
-def engine_leaves(cmd: str) -> int:
-    """A fake CLI engine: own session, starts `cmd` in the background, exits."""
-    p = subprocess.Popen(
-        ['sh', '-c', '(' + cmd + ') &\nexit 0'],
-        cwd=WD,
+# Fake CLI engine: has its own session, starts `cmdline` in the background, then exits.
+def engine_leaves(cmdline: str) -> int:
+    proc = subprocess.Popen(
+        ['sh', '-c', '(' + cmdline + ') &\nexit 0'],
+        cwd=WORK_DIR,
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    p.wait()
-    return p.pid
+    proc.wait()
+    return proc.pid
 
 
-def adopt(tag: str, chat: str, cmd: str) -> dict:
-    T.ghi_nhom(tag, engine_leaves(cmd))
-    ds = T.nhan_nuoi_theo_tag(tag, WD, chat)
-    return ds[0] if ds else {}
+def adopt_job(tag: str, chat: str, cmdline: str) -> dict:
+    bg_mod.ghi_nhom(tag, engine_leaves(cmdline))
+    adopted = bg_mod.nhan_nuoi_theo_tag(tag, WORK_DIR, chat)
+    return adopted[0] if adopted else {}
 
 
-def time_out(v: dict) -> list:
-    return T.kiem_mot_luot(now=float(v['bat_dau']) + T.TRAN_THEO_DOI + 1)
+def run_timeout(job: dict) -> list:
+    return bg_mod.kiem_mot_luot(now=float(job['bat_dau']) + bg_mod.TRAN_THEO_DOI + 1)
 
 
-def wait_dead(pgid: int, secs: float = 3.0) -> bool:
-    end = time.time() + secs
-    while time.time() < end:
-        if not T.nhom_con_song(pgid):
+def wait_group_dead(pgid: int, secs: float = 3.0) -> bool:
+    deadline = time.time() + secs
+    while time.time() < deadline:
+        if not bg_mod.nhom_con_song(pgid):
             return True
         time.sleep(0.1)
     return False
 
 
-# ---- 1. Past the watch time, the job can still be stopped and the stop is reported ----
-v = adopt('chat:svc:1', 'web:svc', 'sleep 60')
-check('the left-behind process is adopted', bool(v), v)
-out = time_out(v)
-check(
+# Case 1: past the watch time the job can still be stopped, and the stop is reported.
+job = adopt_job('chat:svc:1', 'web:svc', 'sleep 60')
+record('the left-behind process is adopted', bool(job), job)
+timed_out = run_timeout(job)
+record(
     'past the watch time the job is unwatched once',
-    len(out) == 1 and out[0]['trang_thai'] == 'bo_theo_doi',
-    out,
+    len(timed_out) == 1 and timed_out[0]['trang_thai'] == 'bo_theo_doi',
+    timed_out,
 )
-check('the group is still alive', T.nhom_con_song(v['pgid']))
-stopped = T.huy(v['id'])
-check('stop still works on a job past its watch time', bool(stopped), stopped)
-check('the group is really stopped', wait_dead(v['pgid']))
-out = T.kiem_mot_luot()
-check(
-    'the stop is reported once as cancelled', len(out) == 1 and out[0]['trang_thai'] == 'huy', out
+record('the group is still alive', bg_mod.nhom_con_song(job['pgid']))
+cancel_result = bg_mod.huy(job['id'])
+record('stop still works on a job past its watch time', bool(cancel_result), cancel_result)
+record('the group is really stopped', wait_group_dead(job['pgid']))
+timed_out = bg_mod.kiem_mot_luot()
+record(
+    'the stop is reported once as cancelled',
+    len(timed_out) == 1 and timed_out[0]['trang_thai'] == 'huy',
+    timed_out,
 )
-check('nothing is left running', T.dang_chay('web:svc') == [])
+record('nothing is left running', bg_mod.dang_chay('web:svc') == [])
 
-# ---- 2. A group gone after the watch time no longer reads as still running ----
-v = adopt('chat:gone:1', 'web:gone', 'sleep 60')
-time_out(v)
-os.killpg(v['pgid'], 9)
-check('group killed outside Naota', wait_dead(v['pgid']))
-st = {j['id']: j['trang_thai'] for j in T.gan_day('web:gone')}
-check('the recent list marks it gone, not still running', st.get(v['id']) == 'gone', st)
-check('stopping a gone job answers None', T.huy(v['id']) is None)
 
-# ---- 3. A live pgid that is not the watched group any more is never stopped ----
-v = adopt('chat:reuse:1', 'web:reuse', 'sleep 60')
-time_out(v)
-T._VIEC[v['id']]['ids'] = ['1:0']  # stands for a pgid reused by an unrelated group
-check('a group that is not ours is not stopped', T.huy(v['id']) is None)
-check('that group keeps running', T.nhom_con_song(v['pgid']))
-os.killpg(v['pgid'], 9)
+# Case 2: a group that is gone after the watch time no longer reads as still running.
+job = adopt_job('chat:gone:1', 'web:gone', 'sleep 60')
+run_timeout(job)
+os.killpg(job['pgid'], 9)
+record('group killed outside Naota', wait_group_dead(job['pgid']))
+states = {job_row['id']: job_row['trang_thai'] for job_row in bg_mod.gan_day('web:gone')}
+record('the recent list marks it gone, not still running', states.get(job['id']) == 'gone', states)
+record('stopping a gone job answers None', bg_mod.huy(job['id']) is None)
 
-# ---- 3b. Without /proc (macOS) the fingerprint has no start time, so a reused pgid's leader would match: never stop ----
-v = adopt('chat:mac:1', 'web:mac', 'sleep 60')
-time_out(v)
-_real_members = T._thanh_vien
-T._thanh_vien = lambda pgid: [
-    dict(m, start='') for m in _real_members(pgid)
-]  # what the ps fallback returns
-T._VIEC[v['id']]['ids'] = T._member_ids(T._thanh_vien(v['pgid']))
+
+# Case 3: a live pgid that is no longer the watched group (the number was reused) is never stopped.
+job = adopt_job('chat:reuse:1', 'web:reuse', 'sleep 60')
+run_timeout(job)
+bg_mod._VIEC[job['id']]['ids'] = ['1:0']
+record('a group that is not ours is not stopped', bg_mod.huy(job['id']) is None)
+record('that group keeps running', bg_mod.nhom_con_song(job['pgid']))
+os.killpg(job['pgid'], 9)
+
+
+# Case 3b: without /proc (macOS) the fingerprint has no start time, so a reused pgid's leader would
+# match on pid alone; stopping must still be refused.
+job = adopt_job('chat:mac:1', 'web:mac', 'sleep 60')
+run_timeout(job)
+_orig_members = bg_mod._thanh_vien
+bg_mod._thanh_vien = lambda pgid: [dict(m, start='') for m in _orig_members(pgid)]
+bg_mod._VIEC[job['id']]['ids'] = bg_mod._member_ids(bg_mod._thanh_vien(job['pgid']))
 try:
-    check(
+    record(
         'a pid-only fingerprint is not enough to stop',
-        T.huy(v['id']) is None and T.nhom_con_song(v['pgid']),
+        bg_mod.huy(job['id']) is None and bg_mod.nhom_con_song(job['pgid']),
     )
 finally:
-    T._thanh_vien = _real_members
-os.killpg(v['pgid'], 9)
-wait_dead(v['pgid'])
+    bg_mod._thanh_vien = _orig_members
+os.killpg(job['pgid'], 9)
+wait_group_dead(job['pgid'])
 
-# ---- 4. A job unwatched before the fingerprint existed: never stopped blindly, never called gone while alive ----
-v = adopt('chat:old:1', 'web:old', 'sleep 60')
-time_out(v)
-T._VIEC[v['id']].pop('ids', None)
-check(
+
+# Case 4: a job unwatched before the fingerprint existed is never stopped blindly, and never reported
+# as gone while it is alive.
+job = adopt_job('chat:old:1', 'web:old', 'sleep 60')
+run_timeout(job)
+bg_mod._VIEC[job['id']].pop('ids', None)
+record(
     'an old record without a fingerprint is not stopped',
-    T.huy(v['id']) is None and T.nhom_con_song(v['pgid']),
+    bg_mod.huy(job['id']) is None and bg_mod.nhom_con_song(job['pgid']),
 )
-st = {j['id']: j['trang_thai'] for j in T.gan_day('web:old')}
-check('an old record whose group lives is not called gone', st.get(v['id']) == 'bo_theo_doi', st)
-os.killpg(v['pgid'], 9)
-wait_dead(v['pgid'])
-st = {j['id']: j['trang_thai'] for j in T.gan_day('web:old')}
-check('an old record whose group died is called gone', st.get(v['id']) == 'gone', st)
+states = {job_row['id']: job_row['trang_thai'] for job_row in bg_mod.gan_day('web:old')}
+record(
+    'an old record whose group lives is not called gone',
+    states.get(job['id']) == 'bo_theo_doi',
+    states,
+)
+os.killpg(job['pgid'], 9)
+wait_group_dead(job['pgid'])
+states = {job_row['id']: job_row['trang_thai'] for job_row in bg_mod.gan_day('web:old')}
+record('an old record whose group died is called gone', states.get(job['id']) == 'gone', states)
 
-if fails:
-    raise SystemExit(f'\nFAIL - test_background_job_watch_timeout: {len(fails)} failed')
+if failed:
+    raise SystemExit(f'\nFAIL - test_background_job_watch_timeout: {len(failed)} failed')
 print('\nOK - test_background_job_watch_timeout: all pass')

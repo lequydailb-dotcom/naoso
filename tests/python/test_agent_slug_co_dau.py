@@ -1,20 +1,22 @@
-"""Trợ lý tên có dấu ("mây-work.md") mở Cài đặt, sửa, xoá, xuất được; trợ lý mới đặt tên không dấu.
+"""An assistant whose name has diacritics ("mây-work.md") can open Settings, be edited, deleted and
+exported, and a NEW assistant gets an ASCII file name.
 
-    python tests/run.py agent_slug_co_dau      (KHÔNG mạng, brain tạm)
+    python tests/run.py agent_slug_co_dau      (no network, temporary brain)
 
-Lỗi đã gặp: trang Cộng sự, tab Cài đặt của trợ lý "Mây Work" luôn báo "Không tải
-được trợ lý này" dù trợ lý vẫn chạy. File của nó là `agents/mây-work.md`: `_slugify` của POST /agents
-giữ nguyên chữ Việt, còn GET /agents/get (và xoá, xuất) kiểm slug bằng `valid_slug` chỉ nhận A-Z0-9,
-nên mọi trợ lý đặt tên có dấu đều hỏng ở mấy chỗ đó. Bộ mẫu Studio còn dính một lỗi cùng gốc: quy
-trình mẫu gọi bước kiểm chứng `kiem-chung-vien` nhưng file tạo ra là `kiểm-chứng-viên.md`.
+The bug: on the Colleagues page, the Settings tab of the assistant "Mây Work" always said "This
+assistant could not be loaded" although it kept running. Its file is `agents/mây-work.md`:
+`_slugify` of old kept the Vietnamese letters, while GET /agents/get (and delete, export) checked
+the slug with `valid_slug`, which only accepted plain ASCII, so every assistant named with
+diacritics broke in those places. The Studio template set had the same trouble: a sample workflow
+calls the verification step `kiem-chung-vien` but the file created was `kiểm-chứng-viên.md`.
 
-Điều được ghim:
-  1. Trợ lý tên có dấu đọc được qua GET /agents/get, cả khi tên file trên đĩa ở dạng tách dấu (NFD,
-     macOS) còn slug từ trình duyệt ở dạng dựng sẵn (NFC).
-  2. Xoá và xuất được trợ lý tên có dấu.
-  3. Vẫn chặn slug thoát thư mục: `../x`, `a/b`, `..\\x`, rỗng.
-  4. Trợ lý và quy trình MỚI đặt tên file không dấu; bộ mẫu Studio khớp tên quy trình mẫu gọi.
-"""
+What is pinned:
+  1. An assistant with diacritics can be read through GET /agents/get, also when the file name on
+     disk is decomposed (NFD, macOS) and the browser sends the composed form (NFC).
+  2. It can be deleted and exported.
+  3. Path-escaping slugs are still refused: `../x`, `a/b`, `..\\x`, empty.
+  4. NEW assistants and workflows get ASCII file names; the Studio templates match the names that
+     the sample workflows call."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -34,93 +36,102 @@ try:
 except Exception:
     pass
 
-_fails = []
+_failures = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+def record(label, passed, info=''):
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{info!r}]'))
+    if not passed:
+        _failures.append(label)
 
 
-BRAIN = pathlib.Path(tempfile.mkdtemp(prefix='naota-brain-agslug-'))
-AG = BRAIN / 'agents'
-AG.mkdir(parents=True)
+BRAIN_DIR = pathlib.Path(tempfile.mkdtemp(prefix='naota-brain-agslug-'))
+AGENTS_DIR = BRAIN_DIR / 'agents'
+AGENTS_DIR.mkdir(parents=True)
 
 
-def tao(slug, name):
-    (AG / f'{slug}.md').write_text(
-        f'---\ntype: agent\nname: {name}\nrole: vai\n---\nPrompt của {name}.', encoding='utf-8'
+def make_agent(slug, label):
+    (AGENTS_DIR / f'{slug}.md').write_text(
+        f'---\ntype: agent\nname: {label}\nrole: vai\n---\nPrompt của {label}.', encoding='utf-8'
     )
 
 
-tao('mây-work', 'Mây Work')
-tao(unicodedata.normalize('NFD', 'người-giải-thích'), 'Người giải thích')
-c = TestClient(main.app, base_url='http://127.0.0.1:8080')
-q = quote(str(BRAIN), safe='')
+make_agent('mây-work', 'Mây Work')
+make_agent(unicodedata.normalize('NFD', 'người-giải-thích'), 'Người giải thích')
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
+brain_q = quote(str(BRAIN_DIR), safe='')
 
-# ---- 1. Đọc ----
-r = c.get(f"/agents/get?slug={quote('mây-work')}&brain={q}")
-check(
+
+# Read: an assistant whose file name has diacritics must open.
+resp = client.get(f"/agents/get?slug={quote('mây-work')}&brain={brain_q}")
+record(
     'GET /agents/get đọc được trợ lý tên có dấu',
-    r.status_code == 200 and r.json().get('prompt') == 'Prompt của Mây Work.',
-    (r.status_code, r.text[:120]),
+    resp.status_code == 200 and resp.json().get('prompt') == 'Prompt của Mây Work.',
+    (resp.status_code, resp.text[:120]),
 )
-r = c.get(f"/agents/get?slug={quote(unicodedata.normalize('NFC', 'người-giải-thích'))}&brain={q}")
-check(
+resp = client.get(
+    f"/agents/get?slug={quote(unicodedata.normalize('NFC', 'người-giải-thích'))}&brain={brain_q}"
+)
+record(
     'file tên dạng tách dấu (NFD) vẫn tìm ra bằng slug dạng dựng sẵn (NFC)',
-    r.status_code == 200 and 'Người giải thích' in r.json().get('prompt', ''),
-    (r.status_code, r.text[:120]),
+    resp.status_code == 200 and 'Người giải thích' in resp.json().get('prompt', ''),
+    (resp.status_code, resp.text[:120]),
 )
 
-# ---- 2. Xuất, xoá ----
-r = c.get(f"/export?kind=agent&slug={quote('mây-work')}&brain={q}&deps=0")
-check(
+
+# Export works for the same name.
+resp = client.get(f"/export?kind=agent&slug={quote('mây-work')}&brain={brain_q}&deps=0")
+record(
     'xuất được trợ lý tên có dấu',
-    r.status_code == 200 and r.content[:2] == b'PK',
-    (r.status_code, r.text[:120]),
+    resp.status_code == 200 and resp.content[:2] == b'PK',
+    (resp.status_code, resp.text[:120]),
 )
-r = c.post('/agents/delete', data={'slug': 'mây-work', 'brain': str(BRAIN)})
-check(
+# Delete works for the same name.
+resp = client.post('/agents/delete', data={'slug': 'mây-work', 'brain': str(BRAIN_DIR)})
+record(
     'xoá được trợ lý tên có dấu',
-    r.status_code == 200 and not (AG / 'mây-work.md').exists(),
-    r.text[:120],
+    resp.status_code == 200 and not (AGENTS_DIR / 'mây-work.md').exists(),
+    resp.text[:120],
 )
 
-# ---- 3. Vẫn chặn thoát thư mục ----
-for xau in ('../x', 'a/b', '..\\x', 'a\\b', '', '-x', '.hidden', 'x:y'):
-    check(f'chặn slug {xau!r}', not skill_router.valid_file_slug(xau))
-check(
+
+# Escaping the agents folder is still refused: path separators, empty, leading dash or dot, drive colon.
+for bad_slug in ('../x', 'a/b', '..\\x', 'a\\b', '', '-x', '.hidden', 'x:y'):
+    record(f'chặn slug {bad_slug!r}', not skill_router.valid_file_slug(bad_slug))
+record(
     'slug skill vẫn chỉ ASCII như cũ',
     not skill_router.valid_slug('mây-work') and skill_router.valid_slug('may-work'),
 )
 
-# ---- 4. Tạo mới: tên file không dấu ----
-r = c.post(
-    '/agents', data={'name': 'Đội Mây Work', 'role': 'vai', 'prompt': 'p', 'brain': str(BRAIN)}
+
+# Creating a new assistant: the file name is ASCII, even though the display name has diacritics.
+resp = client.post(
+    '/agents', data={'name': 'Đội Mây Work', 'role': 'vai', 'prompt': 'p', 'brain': str(BRAIN_DIR)}
 )
-check(
+record(
     'trợ lý mới đặt tên file không dấu',
-    r.status_code == 200 and (AG / 'doi-may-work.md').is_file(),
-    (r.status_code, sorted(p.name for p in AG.iterdir())),
+    resp.status_code == 200 and (AGENTS_DIR / 'doi-may-work.md').is_file(),
+    (resp.status_code, sorted(md_file.name for md_file in AGENTS_DIR.iterdir())),
 )
-r = c.post('/workflows', data={'name': 'Quy trình Bống', 'steps': '[]', 'brain': str(BRAIN)})
-check(
+resp = client.post(
+    '/workflows', data={'name': 'Quy trình Bống', 'steps': '[]', 'brain': str(BRAIN_DIR)}
+)
+record(
     'quy trình mới đặt tên file không dấu',
-    r.status_code == 200 and (BRAIN / 'workflows' / 'quy-trinh-bong.md').is_file(),
-    (r.status_code, r.text[:120]),
+    resp.status_code == 200 and (BRAIN_DIR / 'workflows' / 'quy-trinh-bong.md').is_file(),
+    (resp.status_code, resp.text[:120]),
 )
 
-SEED = pathlib.Path(tempfile.mkdtemp(prefix='naota-brain-seed-'))
-r = c.post('/studio/seed', data={'brain': str(SEED)})
-check(
+SEED_DIR = pathlib.Path(tempfile.mkdtemp(prefix='naota-brain-seed-'))
+resp = client.post('/studio/seed', data={'brain': str(SEED_DIR)})
+record(
     'bộ mẫu: trợ lý kiểm chứng khớp tên quy trình mẫu gọi (kiem-chung-vien)',
-    (SEED / 'agents' / 'kiem-chung-vien.md').is_file(),
-    sorted(p.name for p in (SEED / 'agents').glob('*.md')),
+    (SEED_DIR / 'agents' / 'kiem-chung-vien.md').is_file(),
+    sorted(md_file.name for md_file in (SEED_DIR / 'agents').glob('*.md')),
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if _failures:
+    print(f'ĐỎ {len(_failures)} mục: ' + ', '.join(_failures))
     sys.exit(1)
 print('Tất cả xanh.')

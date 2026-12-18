@@ -1,14 +1,15 @@
-"""Mô tả skill theo ngôn ngữ - Đợt 5 của tầng đa ngôn ngữ.
+"""Skill descriptions per language: stage 5 of the multilingual layer.
 
     python tests/run.py skill_da_ngon_ngu
 
-Mô tả skill KHÔNG phải chữ trang trí. Nó là bề mặt ĐỐI CHIẾU giữa câu người dùng vừa gõ và
-danh sách skill: router bơm nguyên danh sách đó vào system prompt của mọi engine, rồi model tự
-chọn skill nào khớp. Cùng thứ tiếng với câu hỏi thì chọn sắc hơn.
+A skill description is NOT decoration. It is the surface the user's latest message is matched
+against: the router pours the whole skill list into every engine's system prompt and the model
+picks the skill that fits. Matching is sharper when both are in the same language.
 
-Nhưng luật quan trọng nhất ở đây là luật RƠI VỀ. Thiếu bản dịch phải rơi về mô tả gốc, KHÔNG
-được rơi về rỗng: mô tả tiếng Việt vẫn định tuyến được cho người hỏi tiếng Anh (model đọc được
-cả hai), còn mô tả rỗng thì skill BIẾN MẤT khỏi router. Hỏng thầm, và hỏng nặng hơn nhiều.
+But the most important rule here is the FALLBACK. A missing translation must fall back to the
+original description, NEVER to empty: a Vietnamese description still routes for an English
+speaker (the model reads both), while an empty one makes the skill VANISH from the router. That
+fails silently, and far worse.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -17,10 +18,15 @@ import shutil
 import sys
 import tempfile
 
+import capability_registry
+import lazy_skill_runtime
 import skill_router
 import system_sync
 
 _loi = []
+pick = skill_router.theo_ngon_ngu
+is_translation_key = skill_router.la_khoa_ngon_ngu
+DESC_CAP = skill_router.SKILL_DESC_MAX
 
 
 def check(ten, dieu_kien):
@@ -29,53 +35,40 @@ def check(ten, dieu_kien):
         _loi.append(ten)
 
 
-# ============================================================
-# 1. Chọn theo ngôn ngữ, và LUẬT RƠI VỀ
-# ============================================================
-_meta = {'name': 'Notes', 'description': 'Lưu note', 'description_en': 'Save a note'}
+def detail(text):
+    print('              ' + text)
 
-check(
-    'có bản dịch thì lấy bản dịch',
-    skill_router.theo_ngon_ngu(_meta, 'description', 'en') == 'Save a note',
-)
-check(
-    'ngôn ngữ gốc thì lấy bản gốc',
-    skill_router.theo_ngon_ngu(_meta, 'description', 'vi') == 'Lưu note',
-)
+
+# ---- 1. Picking by language, and the FALLBACK rule ----
+notes_meta = {'name': 'Notes', 'description': 'Lưu note', 'description_en': 'Save a note'}
+
+check('có bản dịch thì lấy bản dịch', pick(notes_meta, 'description', 'en') == 'Save a note')
+check('ngôn ngữ gốc thì lấy bản gốc', pick(notes_meta, 'description', 'vi') == 'Lưu note')
 check(
     'KHÔNG có bản dịch thì rơi về bản gốc, không rơi về rỗng',
-    skill_router.theo_ngon_ngu(_meta, 'description', 'th') == 'Lưu note',
+    pick(notes_meta, 'description', 'th') == 'Lưu note',
 )
-check(
-    'không truyền ngôn ngữ cũng ra bản gốc',
-    skill_router.theo_ngon_ngu(_meta, 'description') == 'Lưu note',
-)
+check('không truyền ngôn ngữ cũng ra bản gốc', pick(notes_meta, 'description') == 'Lưu note')
 check(
     'bản dịch RỖNG bị bỏ qua, rơi về gốc (chuỗi trắng không phải bản dịch)',
-    skill_router.theo_ngon_ngu(
-        {'description': 'Lưu note', 'description_en': '   '}, 'description', 'en'
-    )
-    == 'Lưu note',
+    pick({'description': 'Lưu note', 'description_en': '   '}, 'description', 'en') == 'Lưu note',
 )
 check(
     'mã ngôn ngữ dạng vùng vẫn khớp (en-US -> en)',
-    skill_router.theo_ngon_ngu(_meta, 'description', 'en-US') == 'Save a note',
+    pick(notes_meta, 'description', 'en-US') == 'Save a note',
 )
 check(
     'meta hỏng kiểu thì trả rỗng chứ không nổ',
-    skill_router.theo_ngon_ngu(None, 'description', 'en') == ''
-    and skill_router.theo_ngon_ngu({'description': 123}, 'description') == '',
+    pick(None, 'description', 'en') == '' and pick({'description': 123}, 'description') == '',
 )
 
 check(
     'nhận ra khoá bản dịch',
-    skill_router.la_khoa_ngon_ngu('description_en') and skill_router.la_khoa_ngon_ngu('name_th'),
+    is_translation_key('description_en') and is_translation_key('name_th'),
 )
 check(
     'KHÔNG nhận nhầm khoá thường',
-    not skill_router.la_khoa_ngon_ngu('description')
-    and not skill_router.la_khoa_ngon_ngu('group')
-    and not skill_router.la_khoa_ngon_ngu('description_long'),
+    not any(is_translation_key(key) for key in ('description', 'group', 'description_long')),
 )
 check(
     'liệt kê được mọi bản dịch có trong file',
@@ -84,163 +77,169 @@ check(
 )
 
 
-# ============================================================
-# 2. Skill HỆ THỐNG: đủ bản tiếng Anh, và bản dịch chịu đúng cái trần của bản gốc
-# ============================================================
-# Bản dịch đi vào ĐÚNG chỗ bản gốc đi vào (phần đầu cố định của mọi lượt chat), nên nó phải
-# chịu đúng trần đó. Miễn cho bản dịch là mở lại đúng cái lỗ 61% token mà trần này bịt.
-_sys = system_sync.SYSTEM_SKILLS_DIR
-_thieu, _dai, _sao_rong = [], [], []
-for _f in sorted(_sys.glob('*/SKILL.md')):
-    _m, _ = skill_router.split_frontmatter(_f.read_text(encoding='utf-8'))
-    _en = skill_router.theo_ngon_ngu(_m, 'description', 'en')
-    if not _en or _en == skill_router.theo_ngon_ngu(_m, 'description', 'vi'):
-        _thieu.append(_f.parent.name)
-        continue
-    if len(_en) > skill_router.SKILL_DESC_MAX:
-        _dai.append(f'{_f.parent.name}={len(_en)}')
-    if skill_router.validate_description(_en):
-        _sao_rong.append(_f.parent.name)
+# ---- 2. SYSTEM skills: an English version for each, under the same cap as the original ----
+# A translation goes into EXACTLY the place the original goes (the fixed opening of every chat
+# turn), so it lives under the same cap. Exempting translations would reopen exactly the 61%
+# token hole this cap closed.
+def audit_system_skills(skill_files):
+    """Return (untranslated, too_long, boilerplate) lists for the system skill files."""
+    untranslated, too_long, boilerplate = [], [], []
+    for skill_file in skill_files:
+        slug = skill_file.parent.name
+        meta, _ = skill_router.split_frontmatter(skill_file.read_text(encoding='utf-8'))
+        english = pick(meta, 'description', 'en')
+        if not english or english == pick(meta, 'description', 'vi'):
+            untranslated.append(slug)
+            continue
+        if len(english) > DESC_CAP:
+            too_long.append(f'{slug}={len(english)}')
+        if skill_router.validate_description(english):
+            boilerplate.append(slug)
+    return untranslated, too_long, boilerplate
 
-check(
-    f"mọi skill hệ thống có description_en ({len(list(_sys.glob('*/SKILL.md')))} skill)", not _thieu
+
+system_skill_files = sorted(system_sync.SYSTEM_SKILLS_DIR.glob('*/SKILL.md'))
+untranslated, too_long, boilerplate = audit_system_skills(system_skill_files)
+check(f'mọi skill hệ thống có description_en ({len(system_skill_files)} skill)', not untranslated)
+if untranslated:
+    detail('thiếu: ' + ', '.join(untranslated))
+check('bản tiếng Anh lọt trần SKILL_DESC_MAX', not too_long)
+if too_long:
+    detail(', '.join(too_long))
+check('bản tiếng Anh không mở đầu bằng cụm sáo rỗng', not boilerplate)
+
+
+# ---- 3. Reading the whole skill tree in a language ----
+def add_skill(root, slug, frontmatter, body):
+    folder = root / 'skills' / slug
+    folder.mkdir(parents=True)
+    (folder / 'SKILL.md').write_text(f'---\n{frontmatter}---\n\n{body}\n', encoding='utf-8')
+
+
+def by_slug(rows):
+    return {row['slug']: row for row in rows}
+
+
+brain = pathlib.Path(tempfile.mkdtemp(prefix='naota-skill-i18n-'))
+add_skill(
+    brain,
+    'co-ban-dich',
+    'name: Ghi chú\nname_en: Notes\ndescription: Lưu note nhanh\n'
+    'description_en: Save a note fast\ngroup: AI\n',
+    'thân skill',
 )
-if _thieu:
-    print('              thiếu: ' + ', '.join(_thieu))
-check('bản tiếng Anh lọt trần SKILL_DESC_MAX', not _dai)
-if _dai:
-    print('              ' + ', '.join(_dai))
-check('bản tiếng Anh không mở đầu bằng cụm sáo rỗng', not _sao_rong)
-
-
-# ============================================================
-# 3. Đọc cả cây skill theo ngôn ngữ
-# ============================================================
-_tmp = pathlib.Path(tempfile.mkdtemp(prefix='naota-skill-i18n-'))
-(_tmp / 'skills' / 'co-ban-dich').mkdir(parents=True)
-(_tmp / 'skills' / 'co-ban-dich' / 'SKILL.md').write_text(
-    '---\nname: Ghi chú\nname_en: Notes\ndescription: Lưu note nhanh\n'
-    'description_en: Save a note fast\ngroup: AI\n---\n\nthân skill\n',
-    encoding='utf-8',
-)
-(_tmp / 'skills' / 'chua-dich').mkdir(parents=True)
-(_tmp / 'skills' / 'chua-dich' / 'SKILL.md').write_text(
-    '---\nname: Chưa dịch\ndescription: Mô tả chỉ có tiếng Việt\ngroup: AI\n---\n\nthân\n',
-    encoding='utf-8',
+add_skill(
+    brain,
+    'chua-dich',
+    'name: Chưa dịch\ndescription: Mô tả chỉ có tiếng Việt\ngroup: AI\n',
+    'thân',
 )
 
-_en = {s['slug']: s for s in skill_router.list_skills(_tmp, 'en')}
-_vi = {s['slug']: s for s in skill_router.list_skills(_tmp, 'vi')}
+english_list = by_slug(skill_router.list_skills(brain, 'en'))
+vietnamese_list = by_slug(skill_router.list_skills(brain, 'vi'))
+translated_en = english_list['co-ban-dich']
+translated_vi = vietnamese_list['co-ban-dich']
 check(
     'list_skills(en) trả mô tả tiếng Anh',
-    _en['co-ban-dich']['description'] == 'Save a note fast'
-    and _en['co-ban-dich']['name'] == 'Notes',
+    translated_en['description'] == 'Save a note fast' and translated_en['name'] == 'Notes',
 )
 check(
     'list_skills(vi) trả mô tả gốc',
-    _vi['co-ban-dich']['description'] == 'Lưu note nhanh'
-    and _vi['co-ban-dich']['name'] == 'Ghi chú',
+    translated_vi['description'] == 'Lưu note nhanh' and translated_vi['name'] == 'Ghi chú',
 )
 check(
     'skill CHƯA dịch vẫn có mô tả khi đọc bằng tiếng Anh (không biến mất khỏi router)',
-    _en['chua-dich']['description'] == 'Mô tả chỉ có tiếng Việt',
+    english_list['chua-dich']['description'] == 'Mô tả chỉ có tiếng Việt',
 )
 check(
     'ngôn ngữ chưa ai dịch gì cũng không làm rỗng danh sách',
-    all(s['description'] for s in skill_router.list_skills(_tmp, 'th')),
+    all(row['description'] for row in skill_router.list_skills(brain, 'th')),
 )
 
-_mf = {s['slug']: s for s in skill_router.list_skill_manifests(_tmp, 'en')}
+manifests = by_slug(skill_router.list_skill_manifests(brain, 'en'))
 check(
-    'manifest (Phase 8) cũng theo ngôn ngữ', _mf['co-ban-dich']['description'] == 'Save a note fast'
+    'manifest (Phase 8) cũng theo ngôn ngữ',
+    manifests['co-ban-dich']['description'] == 'Save a note fast',
 )
 
-
-# ============================================================
-# 3b. Phase 8: chấm điểm skill là so TRÙNG TỪ, nên đây là chỗ ngôn ngữ đổi HÀNH VI
-# ============================================================
+# ---- 3b. Phase 8: skill scoring is WORD OVERLAP, so here language changes BEHAVIOUR ----
 # The Phase 8 source ranks with skill_finder, which compares the words of the request with the
-# skill's text; no model reads it. An English request against a Vietnamese description scores far lower, so the
-# description in the request's language (`description_<lang>`) is what makes the skill found.
-import lazy_skill_runtime
-import capability_registry
-
-_nguon = lazy_skill_runtime.LazySkillSource(capability_registry.CapabilityRegistry())
-_cau = 'save a note fast'
-_diem_en = _nguon.resolve(_tmp, _cau, lang='en').score
-_diem_vi = _nguon.resolve(_tmp, _cau, lang='vi').score
-check(f'câu tiếng Anh chấm trên mô tả tiếng Anh có điểm ({_diem_en:.2f})', _diem_en > 0.24)
+# skill's text; no model reads it. An English request against a Vietnamese description scores far
+# lower, so the description in the request's language (`description_<lang>`) is what makes the
+# skill found.
+lazy_source = lazy_skill_runtime.LazySkillSource(capability_registry.CapabilityRegistry())
+english_request = 'save a note fast'
+score_en = lazy_source.resolve(brain, english_request, lang='en').score
+score_vi = lazy_source.resolve(brain, english_request, lang='vi').score
+check(f'câu tiếng Anh chấm trên mô tả tiếng Anh có điểm ({score_en:.2f})', score_en > 0.24)
 check(
-    f'cùng câu đó chấm trên mô tả tiếng Việt thì KHÔNG đủ điểm ({_diem_vi:.2f})',
-    _diem_vi < _diem_en,
+    f'cùng câu đó chấm trên mô tả tiếng Việt thì KHÔNG đủ điểm ({score_vi:.2f})',
+    score_vi < score_en,
 )
 
-# Cache phải tách theo ngôn ngữ. Không tách thì lượt đầu nạp bộ manifest nào, mọi lượt sau
-# dùng bộ đó - đổi ngôn ngữ ở trang Cài đặt xong vẫn chấm trên thứ tiếng cũ, im lặng.
-check('CANARY: cache manifest tách theo ngôn ngữ', len({k for k in _nguon._refresh_cache}) == 2)
-check('và khoá cache có mang mã ngôn ngữ', {k[1] for k in _nguon._refresh_cache} == {'en', 'vi'})
+# The cache must be split by language. Otherwise whichever manifest set the first turn loaded is
+# used for every later turn, so changing language in Settings keeps scoring in the old one,
+# silently.
+cache_keys = set(lazy_source._refresh_cache)
+check('CANARY: cache manifest tách theo ngôn ngữ', len(cache_keys) == 2)
+check('và khoá cache có mang mã ngôn ngữ', {key[1] for key in cache_keys} == {'en', 'vi'})
 
-
-# ============================================================
-# 4. Cắt mô tả lúc mirror: cắt CẢ bản dịch, và KHÔNG đụng vào thân skill
-# ============================================================
-_cap = skill_router.SKILL_DESC_MAX
-_qua_dai_vi = 'V' * (_cap + 40)
-_qua_dai_en = 'E' * (_cap + 40)
-_goc = (
-    f'---\nname: X\ndescription: {_qua_dai_vi}\ndescription_en: {_qua_dai_en}\n'
+# ---- 4. Capping descriptions while mirroring: translations too, and NEVER the skill body ----
+overlong_vi = 'V' * (DESC_CAP + 40)
+overlong_en = 'E' * (DESC_CAP + 40)
+body_example = 'M' * (DESC_CAP + 40)
+original = (
+    f'---\nname: X\ndescription: {overlong_vi}\ndescription_en: {overlong_en}\n'
     'group: AI\n---\n\n# Hướng dẫn\n\nVí dụ frontmatter cho skill mới:\n\n'
-    '```yaml\ndescription: ' + 'M' * (_cap + 40) + '\n```\n'
+    f'```yaml\ndescription: {body_example}\n```\n'
 )
-_moi = system_sync._cap_desc(_goc, _cap)
-check('cắt được (có chỗ vượt trần)', _moi is not None)
-if _moi:
-    _m2, _body2 = skill_router.split_frontmatter(_moi)
+capped = system_sync._cap_desc(original, DESC_CAP)
+check('cắt được (có chỗ vượt trần)', capped is not None)
+if capped:
+    capped_meta, capped_body = skill_router.split_frontmatter(capped)
     check(
         'bản GỐC bị cắt về đúng trần',
-        len(skill_router.theo_ngon_ngu(_m2, 'description', 'vi')) <= _cap,
+        len(pick(capped_meta, 'description', 'vi')) <= DESC_CAP,
     )
-    # Đây là mục đích của cả thay đổi: trước Đợt 5 regex chỉ khớp đúng khoá `description`,
-    # nên mô tả tiếng Anh dài bao nhiêu cũng lọt vào phần đầu cố định của mọi lượt chat.
+    # The point of the whole change: before stage 5 the regex only matched the `description`
+    # key, so an English description of any length went into the fixed opening of every turn.
     check(
         'bản DỊCH cũng bị cắt về đúng trần',
-        len(skill_router.theo_ngon_ngu(_m2, 'description', 'en')) <= _cap,
+        len(pick(capped_meta, 'description', 'en')) <= DESC_CAP,
     )
-    # Bản một-khoá cũ né được chuyện này nhờ ăn may (nó lấy match ĐẦU TIÊN). Quét nhiều khoá
-    # mà không chặn ở hết frontmatter là sẽ sửa nhầm đoạn mẫu YAML nằm trong thân hướng dẫn.
+    # The old single-key version dodged this by luck (it took the FIRST match). Scanning several
+    # keys without stopping at the end of the frontmatter would edit the sample YAML in the body.
     check(
         'CANARY: dòng `description:` trong THÂN skill KHÔNG bị đụng tới',
-        ('M' * (_cap + 40)) in _body2,
+        body_example in capped_body,
     )
 
 check(
     'không có gì vượt trần thì trả None (không ghi lại file vô ích)',
     system_sync._cap_desc(
-        '---\nname: X\ndescription: ngắn\ndescription_en: short\n---\n\nthân\n', _cap
+        '---\nname: X\ndescription: ngắn\ndescription_en: short\n---\n\nthân\n', DESC_CAP
     )
     is None,
 )
 check(
     'file không có frontmatter thì không đụng vào',
-    system_sync._cap_desc('description: ' + 'Z' * 400 + '\n', _cap) is None,
+    system_sync._cap_desc('description: ' + 'Z' * 400 + '\n', DESC_CAP) is None,
 )
 
-
-# ============================================================
-# 5. CHỐT CHẶN: sửa skill qua giao diện KHÔNG được xoá bản dịch
-# ============================================================
-# Form của trang Kỹ năng chỉ gửi lên {name, description, group}. Ghi đè trắng frontmatter là
-# mỗi lần user bấm Lưu lại xoá sạch bản dịch mà không ai thấy - skill hệ thống sẽ lặng lẽ tụt
-# về mô tả tiếng Việt cho người dùng tiếng Anh.
-_src = pathlib.Path(SERVER, 'main.py').read_text(encoding='utf-8')
-_ghi = _src[_src.find('async def save_skill(') :]
-_ghi = _ghi[: _ghi.find('@app.post("/skills/delete")')]
+# ---- 5. GUARD: editing a skill in the UI must NOT erase its translations ----
+# The Skills page form only sends {name, description, group}. Blindly overwriting the
+# frontmatter would erase the translations on every Save without anyone noticing, and system
+# skills would quietly fall back to Vietnamese for English users.
+main_source = pathlib.Path(SERVER, 'main.py').read_text(encoding='utf-8')
+save_handler = main_source[main_source.find('async def save_skill(') :]
+save_handler = save_handler[: save_handler.find('@app.post("/skills/delete")')]
 check(
-    'CANARY: POST /skills đọc frontmatter cũ trước khi ghi đè', '_read_md(skill_md)' in _ghi
+    'CANARY: POST /skills đọc frontmatter cũ trước khi ghi đè',
+    '_read_md(skill_md)' in save_handler,
 )
-check('CANARY: POST /skills giữ lại khoá bản dịch', 'la_khoa_ngon_ngu' in _ghi)
+check('CANARY: POST /skills giữ lại khoá bản dịch', 'la_khoa_ngon_ngu' in save_handler)
 
-shutil.rmtree(_tmp, ignore_errors=True)
+shutil.rmtree(brain, ignore_errors=True)
 
 print()
 if _loi:

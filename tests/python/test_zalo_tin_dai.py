@@ -1,16 +1,16 @@
-"""Tin bot soạn quá dài thì cắt thành nhiều tin trên Zalo cá nhân.
+"""A reply too long for one personal-Zalo message is split into several messages.
 
-    python tests/run.py zalo_tin_dai      (KHÔNG mạng)
+    python tests/run.py zalo_tin_dai      (offline)
 
-Lỗi đã gặp: tin bot soạn quá dài thì Zalo từ chối, không gửi được gì. Lỗi này lặp lại
-nhiều lần. Hàm `gui` đẩy nguyên câu vào `zalo_send_message`
-một lần, Zalo từ chối tin quanh 2000 ký tự, khách không nhận gì.
+The recurring bug: `gui` pushed the whole reply into a single `zalo_send_message` call, Zalo
+rejects anything around 2000 characters, and the customer received nothing at all.
 
-File này canh bốn chuyện, thiếu một là lỗi quay lại dưới dạng khác:
-1. Cắt ở chỗ đọc tự nhiên (hết đoạn, hết câu), không cắt giữa chữ hay giữa link.
-2. Gửi đủ, đúng thứ tự, và dừng ở đoạn đầu tiên hỏng.
-3. Nhớ TỪNG đoạn là tiếng vọng, không thì vòng đọc tưởng chủ nhắn tay và bot im 10 phút.
-4. Trong nhóm chỉ tag người được trả lời một lần.
+Four things are guarded here; lose any one and the bug comes back in another shape:
+1. Splits fall where a reader would pause (paragraph, sentence), never inside a word or a link.
+2. Every piece is sent, in order, and sending stops at the first piece that fails.
+3. EACH piece is remembered as the bot's own echo, otherwise the read loop takes it for the
+   owner typing by hand and the bot goes quiet for 10 minutes.
+4. In a group the person being answered is tagged only once.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,136 +29,165 @@ except Exception:
 import zalo_personal_channel as zc  # noqa: E402
 from channels import zalo_personal as zp  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail=''):
+    suffix = f'  [{detail}]' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + suffix)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ============================================================
-# 1. Cắt
-# ============================================================
-check('tin ngắn giữ nguyên một tin', zp.cat_tin('Dạ em chào anh ạ') == ['Dạ em chào anh ạ'])
-check('tin rỗng thì không có đoạn nào', zp.cat_tin('   ') == [])
+def letters_only(text):
+    """Drop all whitespace so a split can be compared with the original character for character."""
+    return ''.join(text.split())
 
-doan_van = [
+
+def within_limit(pieces):
+    return all(len(piece) <= zp.TIN_TOI_DA for piece in pieces)
+
+
+SHORT_GREETING = 'Dạ em chào anh ạ'
+PARAGRAPHS = [
     'Đoạn ' + str(i) + '. ' + 'Nước mắm nhĩ cá cơm ủ chượp mười hai tháng. ' * 12 for i in range(6)
 ]
-dai = '\n\n'.join(doan_van)
-ds = zp.cat_tin(dai)
-check('tin dài bị cắt thành nhiều đoạn', len(ds) > 1, len(ds))
-check('không đoạn nào vượt trần', all(len(x) <= zp.TIN_TOI_DA for x in ds), [len(x) for x in ds])
-check('ghép lại không mất chữ nào', ''.join(dai.split()) == ''.join(''.join(ds).split()))
+LONG_REPLY = '\n\n'.join(PARAGRAPHS)
+
+# ------------------------------------------------------------
+# Part 1: where the text is cut
+# ------------------------------------------------------------
+check('a short reply stays a single message', zp.cat_tin(SHORT_GREETING) == [SHORT_GREETING])
+check('a blank reply yields no pieces', zp.cat_tin('   ') == [])
+
+pieces = zp.cat_tin(LONG_REPLY)
+check('a long reply is split into several pieces', len(pieces) > 1, len(pieces))
+check('no piece exceeds the limit', within_limit(pieces), [len(p) for p in pieces])
 check(
-    'cắt ở chỗ hết đoạn văn khi có',
-    all(x.rstrip().endswith('.') for x in ds[:-1]),
-    [x[-20:] for x in ds],
+    'joining the pieces loses no character',
+    letters_only(LONG_REPLY) == letters_only(''.join(pieces)),
+)
+check(
+    'cuts fall at paragraph ends when there are any',
+    all(p.rstrip().endswith('.') for p in pieces[:-1]),
+    [p[-20:] for p in pieces],
 )
 
-lien = ('Giá sỉ áp dụng từ 100 chai trở lên, giao toàn quốc trong ba ngày làm việc ' * 40).strip()
-ds = zp.cat_tin(lien)
+one_line = (
+    'Giá sỉ áp dụng từ 100 chai trở lên, giao toàn quốc trong ba ngày làm việc ' * 40
+).strip()
+pieces = zp.cat_tin(one_line)
 check(
-    'không có xuống dòng thì cắt ở khoảng trắng, không cắt giữa chữ',
-    all(len(x) <= zp.TIN_TOI_DA for x in ds)
-    and all(not x.endswith('ngà') for x in ds)
-    and ''.join(lien.split()) == ''.join(''.join(ds).split()),
+    'with no line breaks the cut lands on a space, never mid-word',
+    within_limit(pieces)
+    and all(not p.endswith('ngà') for p in pieces)
+    and letters_only(one_line) == letters_only(''.join(pieces)),
 )
 
 link = 'https://shop.example.vn/san-pham/nuoc-mam-nhi-ca-com?utm_source=zalo&utm_campaign=thang10'
-co_link = ('Anh xem thêm ở đây nhé ' + link + ' ') * 30
-ds = zp.cat_tin(co_link)
+pieces = zp.cat_tin(('Anh xem thêm ở đây nhé ' + link + ' ') * 30)
 check(
-    'CANARY: không link nào bị cắt đôi', sum(x.count(link) for x in ds) == 30, [x[-60:] for x in ds]
+    'CANARY: no link is split in two',
+    sum(p.count(link) for p in pieces) == 30,
+    [p[-60:] for p in pieces],
 )
 
-ds = zp.cat_tin('x' * (zp.TIN_TOI_DA * 2 + 10))
+unbroken_length = zp.TIN_TOI_DA * 2 + 10
+pieces = zp.cat_tin('x' * unbroken_length)
 check(
-    'chuỗi liền không khoảng trắng thì cắt cứng, vẫn đủ trần',
-    all(len(x) <= zp.TIN_TOI_DA for x in ds) and sum(len(x) for x in ds) == zp.TIN_TOI_DA * 2 + 10,
+    'a run with no spaces is hard-cut and still respects the limit',
+    within_limit(pieces) and sum(len(p) for p in pieces) == unbroken_length,
 )
 
-# ============================================================
-# 2. Gửi
-# ============================================================
-GUI = []
-HONG_O = {'lan': 0}
+# ------------------------------------------------------------
+# Part 2: sending the pieces
+# ------------------------------------------------------------
+sent = []
+reject_call_number = 0  # 0 means every send succeeds
 
 
-async def _goi_gia(conn, tool, args):
+async def fake_mcp(conn, tool, args):
     if tool == 'zalo_send_message':
-        GUI.append(dict(args))
-        if HONG_O['lan'] and len(GUI) == HONG_O['lan']:
+        sent.append(dict(args))
+        if reject_call_number and len(sent) == reject_call_number:
             return {'success': False, 'error': 'Zalo từ chối'}
         return {'success': True}
     return {}
 
 
 zc._ket_noi = lambda: [{'id': 'zalo-1', 'label': 'Zalo', 'connector_id': 'zalo'}]
-zc._goi = _goi_gia
+zc._goi = fake_mcp
 zp.NGHI_GIUA_DOAN = 0
+ACCOUNT = {'id': 'zalo-1'}
 
-dai = '\n\n'.join(doan_van)
-so_doan = len(zp.cat_tin(dai))
-ok, loi = asyncio.run(zp.gui({'id': 'zalo-1'}, 'u1', dai))
-check('tin dài: gửi được', ok and not loi, loi)
-check('tin dài: gửi đủ số đoạn, mỗi đoạn một lần gọi', len(GUI) == so_doan, len(GUI))
-check('tin dài: đúng thứ tự', [a['text'] for a in GUI] == zp.cat_tin(dai))
-check('tin dài: không lần gọi nào vượt trần', all(len(a['text']) <= zp.TIN_TOI_DA for a in GUI))
 
-# Tiếng vọng: người gọi (Transport._gui, Hộp thư) chỉ nhớ CẢ câu. Mỗi đoạn về vòng đọc như một tin
-# riêng, đoạn nào không nhận ra là bị coi như chủ vừa nhắn tay.
+def send(chat_id, text, *extra):
+    sent.clear()
+    return asyncio.run(zp.gui(ACCOUNT, chat_id, text, *extra))
+
+
+expected_pieces = zp.cat_tin(LONG_REPLY)
+ok, error = send('u1', LONG_REPLY)
+check('long reply: delivered', ok and not error, error)
+check(
+    'long reply: one call per piece, all of them',
+    len(sent) == len(expected_pieces),
+    len(sent),
+)
+check('long reply: in the right order', [a['text'] for a in sent] == expected_pieces)
+check('long reply: no call exceeds the limit', within_limit([a['text'] for a in sent]))
+
+# Echo memory: the caller (Transport._gui, the Inbox) only records the WHOLE reply. Each piece
+# comes back through the read loop as its own message, and any piece not recognised looks like
+# the owner typing by hand.
 zc._DA_GUI.clear()
-GUI.clear()
-zc.ghi_da_gui('zalo-1', 'u2', dai)  # y như Transport._gui làm trước khi gọi gui
-asyncio.run(zp.gui({'id': 'zalo-1'}, 'u2', dai))
+zc.ghi_da_gui('zalo-1', 'u2', LONG_REPLY)  # exactly what Transport._gui does before calling gui
+send('u2', LONG_REPLY)
 check(
-    'CANARY: mọi đoạn về vòng đọc đều được nhận là tiếng vọng của bot',
-    all(zc._la_tieng_vong('zalo-1', 'u2', a['text']) for a in GUI),
+    'CANARY: every piece read back is recognised as the bot echoing itself',
+    all(zc._la_tieng_vong('zalo-1', 'u2', a['text']) for a in sent),
 )
 
-GUI.clear()
-asyncio.run(zp.gui({'id': 'zalo-1'}, 'u3', 'Dạ em chào anh ạ'))
-check('tin ngắn: vẫn một lần gọi như cũ', len(GUI) == 1 and GUI[0]['text'] == 'Dạ em chào anh ạ')
-
-GUI.clear()
-HONG_O['lan'] = 2
-ok, loi = asyncio.run(zp.gui({'id': 'zalo-1'}, 'u4', dai))
-HONG_O['lan'] = 0
-check('đoạn hỏng thì dừng, không gửi tiếp các đoạn sau', not ok and len(GUI) == 2, len(GUI))
-check('lỗi nói rõ hỏng ở đoạn mấy', '2/' in loi, loi)
-
-# ============================================================
-# 3. Nhóm: chỉ tag người được trả lời ở đoạn đầu
-# ============================================================
-TAG = []
-
-
-async def _tag_gia(conn, chat_id, text, mention, styles=()):
-    TAG.append(mention)
-    return None  # để gửi thường, chỉ ghi lại ai được tag
-
-
-_goc = zp._send_tagged
-zp._send_tagged = _tag_gia
-GUI.clear()
-asyncio.run(zp.gui({'id': 'zalo-1'}, 'g1', dai, 'group', {'uid': '123', 'name': 'Lan'}))
-zp._send_tagged = _goc
+send('u3', SHORT_GREETING)
 check(
-    'nhóm: người được trả lời chỉ bị tag ở đoạn đầu',
-    TAG and TAG[0] == {'uid': '123', 'name': 'Lan'} and all(m is None for m in TAG[1:]),
-    TAG,
+    'short reply: still one call as before',
+    len(sent) == 1 and sent[0]['text'] == SHORT_GREETING,
 )
-check('nhóm: vẫn gửi đủ các đoạn', len(GUI) == so_doan)
+
+reject_call_number = 2
+ok, error = send('u4', LONG_REPLY)
+reject_call_number = 0
+check('a failed piece stops the rest from being sent', not ok and len(sent) == 2, len(sent))
+check('the error names which piece failed', '2/' in error, error)
+
+# ------------------------------------------------------------
+# Part 3: in a group only the first piece tags the person
+# ------------------------------------------------------------
+mentions = []
+
+
+async def record_mention(conn, chat_id, text, mention, styles=()):
+    mentions.append(mention)
+    return None  # fall back to a plain send; we only care who was tagged
+
+
+real_send_tagged = zp._send_tagged
+zp._send_tagged = record_mention
+try:
+    send('g1', LONG_REPLY, 'group', {'uid': '123', 'name': 'Lan'})
+finally:
+    zp._send_tagged = real_send_tagged
+check(
+    'group: the person answered is tagged on the first piece only',
+    mentions
+    and mentions[0] == {'uid': '123', 'name': 'Lan'}
+    and all(m is None for m in mentions[1:]),
+    mentions,
+)
+check('group: every piece is still sent', len(sent) == len(expected_pieces))
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} FAIL: ' + ', '.join(failures))
     sys.exit(1)
 print('ALL PASS')

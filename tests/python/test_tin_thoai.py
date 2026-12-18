@@ -1,26 +1,29 @@
-"""Ghi âm gửi qua Telegram / Zalo thì Naota NGHE được (Whisper qua Groq), chưa đấu key thì nói rõ.
+"""A voice recording sent over Telegram or Zalo is HEARD by Naota (Whisper on Groq), and when no
+key is wired it says so plainly.
 
     python tests/run.py tin_thoai
 
-Vì sao có file này. Tin thoại là loại tin duy nhất mà "hỏng" và "chạy" nhìn giống hệt nhau ở
-phía người gửi: bấm giữ, thả ra, thấy đã gửi. Mọi ngả hỏng (chưa đấu key, file to, nghe không
-ra chữ, Groq trả lỗi) đều phải quay lại thành MỘT CÂU NÓI, không được im.
+Why this file exists. A voice note is the one kind of message where "broken" and "working" look
+the same to the sender: hold, release, it shows as sent. Every way it can fail (no key, file too
+big, nothing intelligible, Groq error) has to come back as ONE SENTENCE, never silence.
 
-Bốn chỗ dễ vỡ khi sửa code sau này, test khoá cả bốn:
-  1. Chưa đấu key Groq -> phải nói ra là cần dán key ở trang Models, chứ không phải "chưa đọc
-     được loại này" như thời chưa có STT.
-  2. Khối tin thoại là NHIỀU dòng. `_caption_command_text` cắt lấy dòng đầu (đúng cho ảnh/file)
-     sẽ vứt luôn câu vừa nói - im lặng, không lỗi nào. Và marker phải nhận ra khối của CẢ HAI
-     kênh: Zalo mượn thẳng hàm này của Telegram.
-  3. Key đọc TẠI THỜI ĐIỂM NGHE. Đọc lúc dựng bot thì key mới dán nằm im tới lần khởi động sau.
-  4. Zalo KHÔNG có `getFile`: file thoại chỉ tới được qua URL nằm trong payload, mà khuôn
-     payload đó Zalo chưa công bố. Trượt hết tên trường thì phải kêu ra kèm mẫu, không im.
+Four places that break easily in later edits, all four pinned:
+  1. No Groq key: it must say the key goes on the Models page, not the old "chưa đọc được loại
+     này" from before speech-to-text existed.
+  2. The voice block spans SEVERAL lines. `_caption_command_text` keeps only the first line
+     (right for photos and files) and would silently drop what was just said. The marker must
+     also recognise the block from BOTH channels, because Zalo borrows this Telegram function.
+  3. The key is read AT LISTENING TIME. Reading it when the bot is built leaves a freshly pasted
+     key unused until the next restart.
+  4. Zalo has NO `getFile`: the audio only arrives as a URL inside the payload, and Zalo has not
+     published that payload's shape. If every field name misses, it must speak up with a sample
+     rather than stay quiet.
 
-Không chạm mạng: httpx của stt.py bị thay bằng client giả, phần tải file của hai kênh bị thay
-bằng hàm trả bytes sẵn.
+No network: stt.py's httpx is swapped for a fake client, and both channels' download step is
+swapped for a function that returns ready-made bytes.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
 import os
 import tempfile
@@ -31,54 +34,58 @@ import stt  # noqa: E402
 import telegram_bot as tb  # noqa: E402
 import zalo_bot as zb  # noqa: E402
 
-MAIN = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+MAIN_SOURCE = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+SPOKEN = 'doanh thu hôm nay bao nhiêu'
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-def chay(coro):
+def run_async(coro):
     return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
 
 
-# ============================================================
-# stt.py - lớp nghe, không biết gì về Telegram
-# ============================================================
-kq = chay(stt.groq_nghe(b'xxx', 'voice.ogg', ''))
-check('chưa có key -> không ok', not kq['ok'] and kq['ly_do'] == 'thieu_key')
-_cau = kq['noi_voi_naota']
-check('câu thiếu key gọi đúng tên Groq', 'Groq' in _cau)
-check('câu thiếu key chỉ đúng chỗ dán key', 'Models' in _cau)
+# ------------------------------------------------------------------
+# stt.py: the listening layer, which knows nothing about Telegram
+# ------------------------------------------------------------------
+heard = run_async(stt.groq_nghe(b'xxx', 'voice.ogg', ''))
+check('no key -> not ok', not heard['ok'] and heard['ly_do'] == 'thieu_key')
+missing_key_note = heard['noi_voi_naota']
+check('the missing-key sentence names Groq', 'Groq' in missing_key_note)
+check('the missing-key sentence points to where the key goes', 'Models' in missing_key_note)
 check(
-    'câu thiếu key nói được cả ca đóng vai người thật với khách',
-    'người thật' in _cau and 'đừng nhắc' in _cau,
+    'the missing-key sentence also covers playing a real person with customers',
+    'người thật' in missing_key_note and 'đừng nhắc' in missing_key_note,
 )
 
-kq = chay(stt.groq_nghe(b'x' * (stt.MAX_STT_MB * 1024 * 1024 + 10), 'v.ogg', 'k'))
-check('file vượt trần -> không gọi API, báo quá lớn', not kq['ok'] and kq['ly_do'] == 'qua_lon')
+oversized = b'x' * (stt.MAX_STT_MB * 1024 * 1024 + 10)
+heard = run_async(stt.groq_nghe(oversized, 'v.ogg', 'k'))
+check(
+    'a file over the limit -> no API call, reported as too big',
+    not heard['ok'] and heard['ly_do'] == 'qua_lon',
+)
+check('an empty file -> not ok', not run_async(stt.groq_nghe(b'', 'v.ogg', 'k'))['ok'])
 
-kq = chay(stt.groq_nghe(b'', 'v.ogg', 'k'))
-check('file rỗng -> không ok', not kq['ok'])
 
-
-class _Resp:
-    def __init__(self, code, data):
+class FakeResponse:
+    def __init__(self, code, body):
         self.status_code = code
-        self._d = data
+        self._body = body
 
     def json(self):
-        return self._d
+        return self._body
 
 
-class _FakeClient:
-    """Thay httpx.AsyncClient trong stt.py. Ghi lại lời gọi để soi tham số gửi đi."""
+class FakeGroqClient:
+    """Replaces httpx.AsyncClient inside stt.py and keeps each request so its fields can be checked."""
 
-    goi = []
+    requests = []
+    answer = (200, {})
 
     def __init__(self, *a, **k):
         pass
@@ -90,335 +97,364 @@ class _FakeClient:
         return False
 
     async def post(self, url, headers=None, data=None, files=None):
-        _FakeClient.goi.append({'url': url, 'headers': headers, 'data': data, 'files': files})
-        return _Resp(*_FakeClient.tra)
+        FakeGroqClient.requests.append(
+            {'url': url, 'headers': headers, 'data': data, 'files': files}
+        )
+        return FakeResponse(*FakeGroqClient.answer)
 
 
-_that = stt.httpx.AsyncClient
-stt.httpx.AsyncClient = _FakeClient
+real_async_client = stt.httpx.AsyncClient
+stt.httpx.AsyncClient = FakeGroqClient
 try:
-    _FakeClient.tra = (200, {'text': '  báo cáo doanh thu hôm nay  '})
-    kq = chay(stt.groq_nghe(b'audio', 'voice.ogg', 'gsk_test'))
-    check('nghe được -> trả chữ đã trim', kq['ok'] and kq['text'] == 'báo cáo doanh thu hôm nay')
-    g = _FakeClient.goi[-1]
-    check('gọi đúng endpoint Whisper của Groq', g['url'] == stt.GROQ_STT_URL)
-    check('gửi key dạng Bearer', g['headers']['Authorization'] == 'Bearer gsk_test')
-    check('gợi ý tiếng Việt cho Whisper', g['data'].get('language') == 'vi')
-    check('model mặc định là stt.STT_MODEL_MAC_DINH', g['data']['model'] == stt.STT_MODEL_MAC_DINH)
-
-    _FakeClient.tra = (200, {'text': '   '})
-    kq = chay(stt.groq_nghe(b'audio', 'voice.ogg', 'k'))
-    check('nghe ra chữ rỗng -> báo không nghe rõ', not kq['ok'] and kq['ly_do'] == 'khong_nghe_ro')
-
-    _FakeClient.tra = (401, {'error': {'message': 'Invalid API Key'}})
-    kq = chay(stt.groq_nghe(b'audio', 'voice.ogg', 'sai'))
+    FakeGroqClient.answer = (200, {'text': '  báo cáo doanh thu hôm nay  '})
+    heard = run_async(stt.groq_nghe(b'audio', 'voice.ogg', 'gsk_test'))
     check(
-        'Groq từ chối -> nhắc lại LÝ DO THẬT chứ không phải mã HTTP trơn',
-        not kq['ok'] and 'Invalid API Key' in kq['noi_voi_naota'],
+        'heard -> the text comes back trimmed',
+        heard['ok'] and heard['text'] == 'báo cáo doanh thu hôm nay',
+    )
+    sent = FakeGroqClient.requests[-1]
+    check("it calls Groq's Whisper endpoint", sent['url'] == stt.GROQ_STT_URL)
+    check('the key is sent as Bearer', sent['headers']['Authorization'] == 'Bearer gsk_test')
+    check('Whisper is hinted at Vietnamese', sent['data'].get('language') == 'vi')
+    check(
+        'the default model is stt.STT_MODEL_MAC_DINH',
+        sent['data']['model'] == stt.STT_MODEL_MAC_DINH,
+    )
+
+    FakeGroqClient.answer = (200, {'text': '   '})
+    heard = run_async(stt.groq_nghe(b'audio', 'voice.ogg', 'k'))
+    check(
+        'only blanks heard -> reported as not clear',
+        not heard['ok'] and heard['ly_do'] == 'khong_nghe_ro',
+    )
+
+    FakeGroqClient.answer = (401, {'error': {'message': 'Invalid API Key'}})
+    heard = run_async(stt.groq_nghe(b'audio', 'voice.ogg', 'sai'))
+    check(
+        'Groq refuses -> the REAL reason is repeated, not a bare HTTP code',
+        not heard['ok'] and 'Invalid API Key' in heard['noi_voi_naota'],
     )
 finally:
-    stt.httpx.AsyncClient = _that
+    stt.httpx.AsyncClient = real_async_client
 
 
-# ============================================================
-# telegram_bot.py - tin thoại đi đường riêng, không rơi vào nhánh file đính kèm
-# ============================================================
-def _bot(stt_fn=None):
+# ------------------------------------------------------------------
+# telegram_bot.py: voice takes its own path, not the attachment branch
+# ------------------------------------------------------------------
+def telegram_bot(stt_fn=None):
     return tb.TelegramBot('tok', '', answer_fn=None, stt_fn=stt_fn)
 
 
-def _voice_msg(caption=''):
-    m = {'message_id': 7, 'chat': {'id': '9'}, 'voice': {'file_id': 'F1', 'file_size': 1234}}
+def telegram_voice(caption=''):
+    message = {'message_id': 7, 'chat': {'id': '9'}, 'voice': {'file_id': 'F1', 'file_size': 1234}}
     if caption:
-        m['caption'] = caption
-    return m
+        message['caption'] = caption
+    return message
 
 
-async def _tai_gia(self, client, file_id):
+def telegram_ingest(bot, message):
+    return run_async(bot._ingest_attachment(None, message))
+
+
+async def canned_download(self, client, file_id):
     return b'AUDIO', ''
 
 
-tb.TelegramBot._tai_ve_ram = _tai_gia  # không chạm mạng Telegram
-
-# --- chưa đấu STT (stt_fn=None): phải nói cần key Groq ---
-out = chay(_bot(None)._ingest_attachment(None, _voice_msg()))
-check('chưa đấu STT -> vẫn trả một câu (không im lặng)', bool(out))
-check('chưa đấu STT -> câu nói về key Groq', 'Groq' in out and 'Models' in out)
-check("chưa đấu STT -> KHÔNG còn câu cũ 'chưa đọc được loại này'", 'chưa đọc được' not in out)
+async def stt_hears_question(data, name):
+    return {'ok': True, 'text': SPOKEN}
 
 
-# --- nghe được: khối gồm dòng dặn + câu đã nghe ---
-async def _stt_ok(data, ten):
-    return {'ok': True, 'text': 'doanh thu hôm nay bao nhiêu'}
-
-
-out = chay(_bot(_stt_ok)._ingest_attachment(None, _voice_msg()))
-check('nghe được -> khối mở đầu bằng marker thoại', out.startswith(tb.MARK_THOAI))
-check('nghe được -> có câu vừa nói', 'doanh thu hôm nay bao nhiêu' in out)
-check("nghe được -> KHÔNG báo 'đã tải về path' như file thường", 'đã tải về' not in out)
-check(
-    'nghe được -> dặn xác nhận trước khi làm việc có tác động ra ngoài',
-    'Mình nghe:' in out and 'xác nhận' in out,
-)
-
-# --- caption thường thì ghép vào cuối; caption LỆNH thì để _caption_command_text lo ---
-out_cap = chay(_bot(_stt_ok)._ingest_attachment(None, _voice_msg('gấp nhé')))
-check('caption thường -> ghép vào cuối khối', out_cap.rstrip().endswith('gấp nhé'))
-
-out_cmd = chay(_bot(_stt_ok)._ingest_attachment(None, _voice_msg('/notes')))
-check(
-    'caption LỆNH -> không ghép vào khối (tránh lệnh xuất hiện hai lần)',
-    out_cmd.count('/notes') == 0,
-)
-
-# Đây là chỗ đã suýt mất câu vừa nói: cắt dòng đầu như ảnh/file thì transcript bay mất.
-ghep = tb._caption_command_text(out_cmd, '/notes')
-check('thoại + caption lệnh -> lệnh lên đầu', ghep.startswith('/notes'))
-check('thoại + caption lệnh -> GIỮ NGUYÊN câu đã nghe', 'doanh thu hôm nay bao nhiêu' in ghep)
-# Ảnh/file vẫn giữ hành vi cũ (cắt lấy dòng marker) - không được sửa lây.
-MARK_ANH = '[Người dùng gửi ảnh qua Telegram, gateway đã tải về: /inbox/p.jpg]'
-check(
-    'ảnh + caption lệnh -> vẫn chỉ lấy dòng marker như trước',
-    tb._caption_command_text(MARK_ANH + '\n/notes x', '/notes x') == '/notes x\n' + MARK_ANH,
-)
-
-
-# --- nghe hỏng: vẫn phải ra một câu ---
-async def _stt_loi(data, ten):
+async def stt_reports_error(data, name):
     return {'ok': False, 'ly_do': 'loi', 'noi_voi_naota': stt.loi_thanh_dong('loi', 'mạng chết')}
 
 
-out = chay(_bot(_stt_loi)._ingest_attachment(None, _voice_msg()))
-check('nghe hỏng -> vẫn nói ra lý do', 'mạng chết' in out)
-
-
-async def _stt_no(data, ten):
+async def stt_crashes(data, name):
     raise RuntimeError('bùm')
 
 
-out = chay(_bot(_stt_no)._ingest_attachment(None, _voice_msg()))
+# Keep Telegram's network out of it.
+tb.TelegramBot._tai_ve_ram = canned_download
+
+# No speech-to-text wired (stt_fn=None): it must say a Groq key is needed.
+note = telegram_ingest(telegram_bot(None), telegram_voice())
+check('no STT -> still one sentence (never silent)', bool(note))
+check('no STT -> the sentence is about the Groq key', 'Groq' in note and 'Models' in note)
+check("no STT -> NO more of the old 'chưa đọc được loại này'", 'chưa đọc được' not in note)
+
+# Heard: the block holds an instruction line plus what was said.
+note = telegram_ingest(telegram_bot(stt_hears_question), telegram_voice())
+check('heard -> the block starts with the voice marker', note.startswith(tb.MARK_THOAI))
+check('heard -> it holds what was just said', SPOKEN in note)
+check("heard -> NOT the 'đã tải về path' line of an ordinary file", 'đã tải về' not in note)
 check(
-    'stt_fn ném ngoại lệ -> nuốt lại thành câu nói, không gãy vòng nhận tin',
-    bool(out) and 'bùm' in out,
+    'heard -> it asks for confirmation before anything with outside effects',
+    'Mình nghe:' in note and 'xác nhận' in note,
 )
 
-# --- video (2026-11-20): saved and handed to the runtime to watch; never mixed up with voice ---
-_vdir = tempfile.mkdtemp(prefix='naota-tgvideo-')
-_vbot = tb.TelegramBot('tok', '', answer_fn=None, stt_fn=_stt_ok, download_dir=_vdir)
-_vmsg = {'message_id': 8, 'chat': {'id': '9'}, 'video': {'file_id': 'V', 'file_size': 1000}}
-out = chay(_vbot._ingest_attachment(None, _vmsg))
+# A plain caption is appended; a COMMAND caption is left to _caption_command_text.
+with_caption = telegram_ingest(telegram_bot(stt_hears_question), telegram_voice('gấp nhé'))
+check(
+    'a plain caption -> appended to the end of the block', with_caption.rstrip().endswith('gấp nhé')
+)
+with_command = telegram_ingest(telegram_bot(stt_hears_question), telegram_voice('/notes'))
+check(
+    'a COMMAND caption -> not appended (or the command would appear twice)',
+    with_command.count('/notes') == 0,
+)
+
+# This is where what was said nearly got lost: keeping only the first line, as for photos and
+# files, would throw the transcript away.
+routed = tb._caption_command_text(with_command, '/notes')
+check('voice + command caption -> the command comes first', routed.startswith('/notes'))
+check('voice + command caption -> what was heard is KEPT', SPOKEN in routed)
+# Photos and files keep the old behaviour (only the marker line): the fix must not spread.
+PHOTO_MARKER = '[Người dùng gửi ảnh qua Telegram, gateway đã tải về: /inbox/p.jpg]'
+check(
+    'photo + command caption -> still only the marker line, as before',
+    tb._caption_command_text(PHOTO_MARKER + '\n/notes x', '/notes x')
+    == '/notes x\n' + PHOTO_MARKER,
+)
+
+# Listening failed: there still has to be a sentence.
+note = telegram_ingest(telegram_bot(stt_reports_error), telegram_voice())
+check('listening failed -> the reason is still said', 'mạng chết' in note)
+note = telegram_ingest(telegram_bot(stt_crashes), telegram_voice())
+check(
+    'stt_fn raising -> turned into a sentence, the receive loop does not break',
+    bool(note) and 'bùm' in note,
+)
+
+# Video (2026-11-20): saved and handed to the runtime to watch, never mixed up with voice.
+video_dir = tempfile.mkdtemp(prefix='naota-tgvideo-')
+video_bot = tb.TelegramBot(
+    'tok', '', answer_fn=None, stt_fn=stt_hears_question, download_dir=video_dir
+)
+video_message = {'message_id': 8, 'chat': {'id': '9'}, 'video': {'file_id': 'V', 'file_size': 1000}}
+note = telegram_ingest(video_bot, video_message)
 check(
     'video -> saved in the download folder and marked for the runtime',
-    'video' in out.lower()
-    and _vmsg.get('_video_path', '').startswith(_vdir)
-    and os.path.isfile(_vmsg['_video_path']),
+    'video' in note.lower()
+    and video_message.get('_video_path', '').startswith(video_dir)
+    and os.path.isfile(video_message['_video_path']),
 )
 check(
     'video -> meta carries video_path',
-    _vbot._build_meta(_vmsg).get('video_path') == _vmsg['_video_path'],
+    video_bot._build_meta(video_message).get('video_path') == video_message['_video_path'],
 )
-check('câu về video KHÔNG nhắc voice', 'voice' not in out.lower())
-_hbot = tb.TelegramBot('tok', '', answer_fn=None, download_dir=_vdir, giau_trang_thai=True)
-_hmsg = {'message_id': 9, 'chat': {'id': '9'}, 'video': {'file_id': 'V'}}
-out = chay(_hbot._ingest_attachment(None, _hmsg))
+check('the video sentence does NOT mention voice', 'voice' not in note.lower())
+
+customer_bot = tb.TelegramBot(
+    'tok', '', answer_fn=None, download_dir=video_dir, giau_trang_thai=True
+)
+customer_video = {'message_id': 9, 'chat': {'id': '9'}, 'video': {'file_id': 'V'}}
+note = telegram_ingest(customer_bot, customer_video)
 check(
     'customer bot -> no server path in the text',
-    _vdir not in out and bool(_hmsg.get('_video_path')),
+    video_dir not in note and bool(customer_video.get('_video_path')),
 )
-_big = {
+big_video = {
     'message_id': 10,
     'chat': {'id': '9'},
     'video': {'file_id': 'V', 'file_size': 30 * 1024 * 1024},
 }
-out = chay(_vbot._ingest_attachment(None, _big))
+note = telegram_ingest(video_bot, big_video)
 check(
     'video over 20MB -> says it cannot be watched, nothing saved',
-    '20MB' in out and not _big.get('_video_path'),
+    '20MB' in note and not big_video.get('_video_path'),
 )
 
-# --- audio (file nhạc/ghi âm gửi dạng audio) đi chung đường thoại ---
-out = chay(
-    _bot(_stt_ok)._ingest_attachment(
-        None, {'message_id': 9, 'chat': {'id': '9'}, 'audio': {'file_id': 'A', 'file_size': 10}}
-    )
-)
-check('audio cũng được nghe', out.startswith(tb.MARK_THOAI))
-
-# --- file quá to so với trần TẢI VỀ của Telegram: chặn trước khi tải ---
-out = chay(
-    _bot(_stt_ok)._ingest_attachment(
-        None,
-        {
-            'message_id': 10,
-            'chat': {'id': '9'},
-            'voice': {'file_id': 'B', 'file_size': (tb.MAX_DOWNLOAD_MB + 5) * 1024 * 1024},
-        },
-    )
-)
-check('thoại quá dài -> báo quá lớn thay vì tải về rồi hỏng', 'quá dài' in out)
-
-
-# ============================================================
-# zalo_bot.py - cùng luật, khác đúng khâu LẤY FILE
-# ============================================================
-# Zalo không có getFile: đường duy nhất là URL trong payload, mà khuôn payload chưa công bố.
+# Audio files (music or recordings sent as audio) share the voice path.
+audio_message = {'message_id': 9, 'chat': {'id': '9'}, 'audio': {'file_id': 'A', 'file_size': 10}}
 check(
-    'moi được URL dạng chuỗi',
-    zb._lay_url({'voice_url': 'https://a/v.ogg'}, ('voice_url', 'voice')) == 'https://a/v.ogg',
+    'audio is listened to as well',
+    telegram_ingest(telegram_bot(stt_hears_question), audio_message).startswith(tb.MARK_THOAI),
 )
-check(
-    'moi được URL lồng trong dict',
-    zb._lay_url({'voice': {'url': 'https://b/v.ogg'}}, ('voice_url', 'voice')) == 'https://b/v.ogg',
+
+# Larger than Telegram's DOWNLOAD limit: stopped before downloading.
+long_voice = {
+    'message_id': 10,
+    'chat': {'id': '9'},
+    'voice': {'file_id': 'B', 'file_size': (tb.MAX_DOWNLOAD_MB + 5) * 1024 * 1024},
+}
+note = telegram_ingest(telegram_bot(stt_hears_question), long_voice)
+check('voice too long -> reported as too big instead of downloading and failing', 'quá dài' in note)
+
+
+# ------------------------------------------------------------------
+# zalo_bot.py: same rules, only FETCHING the file differs
+# ------------------------------------------------------------------
+# Zalo has no getFile: the only way is a URL in the payload, whose shape is unpublished.
+URL_CASES = (
+    (
+        'a plain string URL is found',
+        {'voice_url': 'https://a/v.ogg'},
+        ('voice_url', 'voice'),
+        'https://a/v.ogg',
+    ),
+    (
+        'a URL nested in a dict is found',
+        {'voice': {'url': 'https://b/v.ogg'}},
+        ('voice_url', 'voice'),
+        'https://b/v.ogg',
+    ),
+    (
+        'a URL under download_url is found',
+        {'voice': {'download_url': 'https://c/v.ogg'}},
+        ('voice',),
+        'https://c/v.ogg',
+    ),
+    ('no URL -> empty, no crash', {'voice': 123}, ('voice',), ''),
+    ('a value that is not http is skipped', {'voice': 'abc'}, ('voice',), ''),
 )
-check(
-    'moi được URL ở khoá download_url',
-    zb._lay_url({'voice': {'download_url': 'https://c/v.ogg'}}, ('voice',)) == 'https://c/v.ogg',
-)
-check('không có URL -> trả rỗng chứ không nổ', zb._lay_url({'voice': 123}, ('voice',)) == '')
-check('bỏ qua giá trị không phải http', zb._lay_url({'voice': 'abc'}, ('voice',)) == '')
+for label, payload, keys, expected in URL_CASES:
+    check(label, zb._lay_url(payload, keys) == expected)
 
 
-class _ZClient:
-    """Client giả cho phần TẢI FILE của Zalo (bot tự gọi client.get vào URL trong payload). Now the voice
-    download goes through `zb.fetch_media` on this same client (it honours HTTPS_PROXY), with retries on an empty body."""
-
-    def __init__(self, body=b'AUDIO', status=200, ctype=''):
-        self.body, self.status, self.ctype = body, status, ctype
-        self.calls = 0
-
-    async def get(self, url, **kw):
-        self.calls += 1
-        return _ZResp(self.body, self.status, self.ctype)
-
-
-class _ZResp:
+class FakeZaloResponse:
     def __init__(self, body, status=200, ctype=''):
         self.content = body
         self.status_code = status
         self.headers = {'content-type': ctype} if ctype else {}
 
 
-async def _no_wait(_s):
+class FakeZaloDownloader:
+    """Stands in for the client the Zalo bot uses to GET the URL from the payload. The voice
+    download now goes through `zb.fetch_media` on this same client (it honours HTTPS_PROXY) and
+    retries on an empty body."""
+
+    def __init__(self, body=b'AUDIO', status=200, ctype=''):
+        self.body = body
+        self.status = status
+        self.ctype = ctype
+        self.calls = 0
+
+    async def get(self, url, **kw):
+        self.calls += 1
+        return FakeZaloResponse(self.body, self.status, self.ctype)
+
+
+async def skip_waiting(_seconds):
     return None
 
 
-zb._sleep = _no_wait
+zb._sleep = skip_waiting
 
 
-def _zbot(stt_fn=None):
+def zalo_bot(stt_fn=None):
     return zb.ZaloBot('tok', '', answer_fn=None, stt_fn=stt_fn)
 
 
-def _zvoice(caption=''):
-    m = {'message_id': 'abc', 'chat': {'id': 'z1'}, 'voice': {'url': 'https://x/v.ogg'}}
+def zalo_voice(caption=''):
+    message = {'message_id': 'abc', 'chat': {'id': 'z1'}, 'voice': {'url': 'https://x/v.ogg'}}
     if caption:
-        m['caption'] = caption
-    return m
+        message['caption'] = caption
+    return message
 
 
-out = chay(_zbot(None)._ingest_attachment(_ZClient(), zb.SK_VOICE, _zvoice()))
-check('Zalo chưa đấu STT -> nói về key Groq', 'Groq' in out and 'Models' in out)
+def zalo_ingest(bot, downloader, kind, message):
+    return run_async(bot._ingest_attachment(downloader, kind, message))
 
-out = chay(_zbot(_stt_ok)._ingest_attachment(_ZClient(), zb.SK_VOICE, _zvoice()))
-check('Zalo nghe được -> khối mở đầu bằng marker thoại', out.startswith(stt.MARK_THOAI))
-check('Zalo nghe được -> ghi đúng tên kênh trong khối', 'qua Zalo' in out)
-check('Zalo nghe được -> có câu vừa nói', 'doanh thu hôm nay bao nhiêu' in out)
-check('Zalo nghe được -> KHÔNG lưu file .ogg vào inbox', 'đã tải về' not in out)
 
-# Marker dùng chung: hàm cắt caption-lệnh của Telegram phải nhận ra cả khối của Zalo.
-ghep = tb._caption_command_text(out, '/notes')
+note = zalo_ingest(zalo_bot(None), FakeZaloDownloader(), zb.SK_VOICE, zalo_voice())
+check('Zalo without STT -> talks about the Groq key', 'Groq' in note and 'Models' in note)
+
+note = zalo_ingest(zalo_bot(stt_hears_question), FakeZaloDownloader(), zb.SK_VOICE, zalo_voice())
+check('Zalo heard -> the block starts with the voice marker', note.startswith(stt.MARK_THOAI))
+check('Zalo heard -> the block names the right channel', 'qua Zalo' in note)
+check('Zalo heard -> it holds what was just said', SPOKEN in note)
+check('Zalo heard -> NO .ogg saved into the inbox', 'đã tải về' not in note)
+
+# The marker is shared: Telegram's caption-command function must recognise a Zalo block too.
+routed = tb._caption_command_text(note, '/notes')
 check(
-    'Zalo + caption lệnh -> lệnh lên đầu mà vẫn giữ câu đã nghe',
-    ghep.startswith('/notes') and 'doanh thu hôm nay bao nhiêu' in ghep,
+    'Zalo + command caption -> the command comes first and what was heard stays',
+    routed.startswith('/notes') and SPOKEN in routed,
 )
 
-# Không tìm ra URL: phải nói thẳng + kêu MỘT lần ra stderr (đây là ca dễ xảy ra nhất vì
-# Zalo chưa công bố khuôn payload của tin thoại).
-b = _zbot(_stt_ok)
-out = chay(b._ingest_attachment(_ZClient(), zb.SK_VOICE, {'message_id': 'm', 'chat': {'id': 'z'}}))
-check(
-    'Zalo thiếu đường dẫn file -> nói thẳng chứ không im',
-    'không tải về nghe được' in out or 'không kèm đường dẫn' in out,
+# No URL found: say so plainly and warn ONCE on stderr (the likeliest case, since Zalo has not
+# published the voice payload shape).
+puzzled_bot = zalo_bot(stt_hears_question)
+note = zalo_ingest(
+    puzzled_bot, FakeZaloDownloader(), zb.SK_VOICE, {'message_id': 'm', 'chat': {'id': 'z'}}
 )
-check('kêu khuôn lạ đúng MỘT lần (không spam log mỗi tin)', b._da_bao_khuon_thoai is True)
-
-# Ảnh Zalo vẫn đi đường cũ (tải về đĩa, báo path) - không được sửa lây.
 check(
-    'ảnh Zalo vẫn dùng _lay_url với bộ khoá của ảnh',
+    'Zalo without a file link -> says so instead of staying quiet',
+    'không tải về nghe được' in note or 'không kèm đường dẫn' in note,
+)
+check(
+    'the unknown shape is reported exactly ONCE (no log spam per message)',
+    puzzled_bot._da_bao_khuon_thoai is True,
+)
+
+# Zalo photos keep the old path (saved to disk, path reported): the fix must not spread.
+check(
+    'Zalo photos still use _lay_url with the photo keys',
     '_lay_url(msg, ("photo_url", "photo", "image_url", "url", "file_url"))'
     in (ROOT / 'server' / 'zalo_bot.py').read_text(encoding='utf-8'),
 )
 
-# Sticker giữ nguyên hành vi cũ.
-out = chay(
-    _zbot(_stt_ok)._ingest_attachment(
-        _ZClient(), zb.SK_STICKER, {'message_id': 's', 'chat': {'id': 'z'}}
-    )
+# Stickers behave as before.
+note = zalo_ingest(
+    zalo_bot(stt_hears_question),
+    FakeZaloDownloader(),
+    zb.SK_STICKER,
+    {'message_id': 's', 'chat': {'id': 'z'}},
 )
-check('sticker Zalo vẫn báo không có chữ để đọc', 'sticker' in out.lower())
+check('a Zalo sticker still says there is no text to read', 'sticker' in note.lower())
 
 # Bug: an empty body or an error page never reaches speech-to-text, and the note names the failing step.
-_stt_calls = []
+stt_received = []
 
 
-async def _count_stt(data, name):
-    _stt_calls.append(data)
+async def stt_should_not_run(data, name):
+    stt_received.append(data)
     return {'ok': True, 'text': 'must not get here'}
 
 
-_empty = _ZClient(b'')
-out = chay(_zbot(_count_stt)._ingest_attachment(_empty, zb.SK_VOICE, _zvoice()))
+empty_download = FakeZaloDownloader(b'')
+note = zalo_ingest(zalo_bot(stt_should_not_run), empty_download, zb.SK_VOICE, zalo_voice())
 check(
     'Zalo voice: an empty body is asked again, then the note says the download failed',
-    _empty.calls == 2 * (1 + len(zb.MEDIA_RETRY_WAITS))
-    and 'could NOT download the recording' in out
-    and 'not ready' in out,
+    empty_download.calls == 2 * (1 + len(zb.MEDIA_RETRY_WAITS))
+    and 'could NOT download the recording' in note
+    and 'not ready' in note,
 )
-out = chay(
-    _zbot(_count_stt)._ingest_attachment(
-        _ZClient(b'<html><body>403 Forbidden</body></html>', ctype='text/html'),
-        zb.SK_VOICE,
-        _zvoice(),
-    )
-)
+html_page = FakeZaloDownloader(b'<html><body>403 Forbidden</body></html>', ctype='text/html')
+note = zalo_ingest(zalo_bot(stt_should_not_run), html_page, zb.SK_VOICE, zalo_voice())
 check(
-    'Zalo voice: an HTML error page is named as such', 'error page instead of the recording' in out
+    'Zalo voice: an HTML error page is named as such', 'error page instead of the recording' in note
 )
-out = chay(
-    _zbot(_count_stt)._ingest_attachment(
-        _ZClient(b'Expired', ctype='text/plain'), zb.SK_VOICE, _zvoice()
-    )
-)
+plain_error = FakeZaloDownloader(b'Expired', ctype='text/plain')
+note = zalo_ingest(zalo_bot(stt_should_not_run), plain_error, zb.SK_VOICE, zalo_voice())
 check(
     'Zalo voice: a text/plain error body is refused too',
-    'error page instead of the recording' in out,
+    'error page instead of the recording' in note,
 )
-out = chay(
-    _zbot(_count_stt)._ingest_attachment(_ZClient(b'gone', status=404), zb.SK_VOICE, _zvoice())
+note = zalo_ingest(
+    zalo_bot(stt_should_not_run), FakeZaloDownloader(b'gone', status=404), zb.SK_VOICE, zalo_voice()
 )
 check(
     'Zalo voice: an HTTP error names the status',
-    'could NOT download the recording' in out and 'HTTP 404' in out,
+    'could NOT download the recording' in note and 'HTTP 404' in note,
 )
-check('...and none of them reached speech-to-text', _stt_calls == [])
-check('...nor claimed it was heard', stt.MARK_THOAI not in out)
+check('...and none of them reached speech-to-text', stt_received == [])
+check('...nor claimed it was heard', stt.MARK_THOAI not in note)
 
 
-# ============================================================
-# main.py - đấu dây
-# ============================================================
-check('bot Telegram được cấp hàm nghe', 'stt_fn=_stt_nghe' in MAIN)
-check('bot Zalo cũng được cấp hàm nghe (cùng một key Groq)', MAIN.count('stt_fn=_stt_nghe') >= 2)
-_fn = MAIN.split('async def _stt_nghe(', 1)[1].split('\n\n\n', 1)[0]
-check('hàm nghe đọc key Groq', 'get("groq_api_key")' in _fn)
+# ------------------------------------------------------------------
+# main.py: the wiring
+# ------------------------------------------------------------------
+check('the Telegram bot is given the listening function', 'stt_fn=_stt_nghe' in MAIN_SOURCE)
+check('the Zalo bot is given it too (same Groq key)', MAIN_SOURCE.count('stt_fn=_stt_nghe') >= 2)
+listen_body = MAIN_SOURCE.split('async def _stt_nghe(', 1)[1].split('\n\n\n', 1)[0]
+check('the listening function reads the Groq key', 'get("groq_api_key")' in listen_body)
 check(
-    'đọc key TẠI THỜI ĐIỂM GỌI (dán key xong không phải tắt bật lại bot)',
-    'cfgmod.read_settings()' in _fn,
+    'the key is read WHEN CALLED (no bot restart after pasting it)',
+    'cfgmod.read_settings()' in listen_body,
 )
-# the voice message goes through every ear in turn (Groq first), see test_nghe_khong_can_groq.py.
-check('hàm nghe gọi đúng module stt', 'stt.listen_any(' in _fn and '{"groq": key' in _fn)
+# The voice message tries every listener in turn (Groq first), see test_nghe_khong_can_groq.py.
+check('it calls the stt module', 'stt.listen_any(' in listen_body and '{"groq": key' in listen_body)
 
-
-if _fails:
-    raise SystemExit(f'\nFAIL - test_tin_thoai: {len(_fails)} lỗi')
+if failures:
+    raise SystemExit(f'\nFAIL - test_tin_thoai: {len(failures)} lỗi')
 print('\nOK - test_tin_thoai: tất cả pass')

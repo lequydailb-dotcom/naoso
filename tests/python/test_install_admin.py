@@ -2,16 +2,19 @@
 
     python tests/run.py install_admin      (KHÔNG mạng; cần bash + python3)
 
-Bối cảnh: chạy Naota ra công khai mà chưa có admin thì ai mở link trước sẽ tạo được admin. Trước
-đây khoảng trống đó được che bằng MÃ THIẾT LẬP in trong log server; mã này đã bỏ
-(lần đầu chỉ cần tên + mật khẩu, bảo vệ tiếp theo là 2FA). Nên đường tạo admin SẴN từ `.env`
-lúc boot càng là đường CHÍNH: người đang chạy `install.sh` vốn đã ngồi trên máy chủ, hỏi họ một
-câu là server boot lên đã có admin, không còn khoảnh khắc nào để người lạ chen vào.
+Bối cảnh: chạy Naota ra công khai mà chưa có admin thì ai mở
+link trước sẽ tạo được admin. Trước đây khoảng trống đó được che
+bằng MÃ THIẾT LẬP in trong log server; mã này đã bỏ (lần đầu chỉ
+cần tên + mật khẩu, bảo vệ tiếp theo là 2FA). Nên đường tạo
+admin SẴN từ `.env` lúc boot càng là đường CHÍNH: người đang
+chạy `install.sh` vốn đã ngồi trên máy chủ, hỏi họ một câu là
+server boot lên đã có admin, không còn khoảnh khắc nào để người
+lạ chen vào.
 
-File này canh đúng hai thứ dễ hỏng khi sửa shell: khối tự sinh có chạy không, và `.env` ghi ra
-có đọc lại được nguyên vẹn không (mật khẩu người ta gõ có thể chứa dấu nháy, gạch đứng, ký tự
-thoát - mọi thứ làm vỡ một lệnh sed viết theo lối thường gặp).
-"""
+File này canh đúng hai thứ dễ hỏng khi sửa shell: khối tự sinh
+có chạy không, và `.env` ghi ra có đọc lại được nguyên vẹn không
+(mật khẩu người ta gõ có thể chứa dấu nháy, gạch đứng, ký tự
+thoát - mọi thứ làm vỡ một lệnh sed viết theo lối thường gặp)."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import re
@@ -24,15 +27,15 @@ from pathlib import Path
 _fails = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, predicate):
+    print(('ok   ' if predicate else 'FAIL ') + label)
+    if not predicate:
+        _fails.append(label)
 
 
 SRC = (ROOT / 'install.sh').read_text(encoding='utf-8')
 
-# ---- 1. Cú pháp + hợp đồng của khối ----
+# == 1. Cú pháp + hợp đồng của khối ==
 check(
     'install.sh còn chạy được (bash -n)',
     subprocess.run(['bash', '-n', str(ROOT / 'install.sh')]).returncode == 0,
@@ -55,8 +58,9 @@ check('đã có sẵn trong .env thì GIỮ NGUYÊN, không ghi đè', '_env_has
 check('.env bị siết quyền sau khi ghi mật khẩu vào', 'chmod 600 .env' in SRC)
 
 # MÃ THIẾT LẬP đã bỏ (bảo vệ tài khoản giao cho 2FA). Vì thế
-# đường tạo admin SẴN lúc boot từ .env càng quan trọng: nó đóng khoảng trống "server public
-# vừa dựng, chưa có admin" mà trước đây mã thiết lập che. Khoá: server vẫn tự tạo admin từ env.
+# đường tạo admin SẴN lúc boot từ .env càng quan trọng: nó đóng
+# khoảng trống "server public vừa dựng, chưa có admin" mà trước
+# đây mã thiết lập che. Khoá: server vẫn tự tạo admin từ env.
 _cfg = (SERVER / 'config.py').read_text(encoding='utf-8')
 check(
     'CANARY: server vẫn tự tạo admin từ NAOTA_ADMIN_PASSWORD lúc khởi động',
@@ -64,43 +68,44 @@ check(
 )
 
 
-# ---- 2. Chạy THẬT khối đó trong thư mục tạm ----
+# == 2. Chạy THẬT khối đó trong thư mục tạm ==
 def _chay_khoi(env_ban_dau: str, lan: int = 1):
-    """Trích khối 7b ra chạy độc lập (không tty → nhánh tự sinh). Trả (.env sau khi chạy, stdout)."""
-    tmp = Path(tempfile.mkdtemp(prefix='naota-install-'))
+    """Trích khối 7b ra chạy độc lập (không tty → nhánh tự sinh). Trả (.env sau
+    khi chạy, stdout)."""
+    scratch = Path(tempfile.mkdtemp(prefix='naota-install-'))
     try:
-        (tmp / '.env').write_text(env_ban_dau, encoding='utf-8')
+        (scratch / '.env').write_text(env_ban_dau, encoding='utf-8')
         khoi = SRC[SRC.index('# --- 7b.') : SRC.index('# --- 8.')]
-        (tmp / 'blok.sh').write_text(
+        (scratch / 'blok.sh').write_text(
             'log(){ echo "-> $*"; }\nok(){ echo "OK $*"; }\nwarn(){ echo "!! $*"; }\n'
             'set -euo pipefail\n' + khoi,
             encoding='utf-8',
         )
-        out = ''
+        output = ''
         for _ in range(lan):
             r = subprocess.run(
                 ['bash', 'blok.sh'],
-                cwd=tmp,
+                cwd=scratch,
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
             )
-            out += r.stdout + r.stderr
-        return (tmp / '.env').read_text(encoding='utf-8'), out
+            output += r.stdout + r.stderr
+        return (scratch / '.env').read_text(encoding='utf-8'), output
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _doc(env_text: str, key: str):
     from dotenv import dotenv_values
 
-    tmp = Path(tempfile.mkdtemp(prefix='naota-dotenv-'))
+    scratch = Path(tempfile.mkdtemp(prefix='naota-dotenv-'))
     try:
-        p = tmp / '.env'
+        p = scratch / '.env'
         p.write_text(env_text, encoding='utf-8')
         return dotenv_values(str(p)).get(key)
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 _mau = (ROOT / 'env.example').read_text(encoding='utf-8')
@@ -113,12 +118,15 @@ check(
     bool(_pw1) and _pw1.isalnum(),
 )
 check('tên đăng nhập mặc định là admin', _doc(_env1, 'NAOTA_ADMIN_USER') == 'admin')
-# Một `.env` ĐÃ CÓ dòng comment cho hai biến này (file của người dùng cũ, hoặc chép từ tài
-# liệu) không được làm script tưởng là đã đặt rồi bỏ qua; mà ghi đè vào chính dòng comment
-# cũng sai, vì .env có biến nhưng vẫn nằm sau dấu #, server không thấy gì và người dùng lại
-# phải về đọc log. Thử bằng một .env dựng riêng chứ không dựa vào nội dung env.example: từ
-# file mẫu không còn dòng chú thích nào (xem test_env_example_may_doc_duoc), nên bám
-# vào nó là phép thử xanh vì lý do sai.
+# Một `.env` ĐÃ CÓ dòng comment cho hai biến này (file của người
+# dùng cũ, hoặc chép từ tài liệu) không được làm script tưởng là
+# đã đặt rồi bỏ qua; mà ghi đè vào chính dòng comment cũng sai,
+# vì .env có biến nhưng vẫn nằm sau dấu #, server không thấy gì
+# và người dùng lại phải về đọc log. Thử bằng một .env dựng
+# riêng chứ không dựa vào nội dung env.example: từ file mẫu
+# không còn dòng chú thích nào (xem
+# test_env_example_may_doc_duoc), nên bám vào nó là phép thử
+# xanh vì lý do sai.
 _co_thich = '# NAOTA_ADMIN_USER=admin\n# NAOTA_ADMIN_PASSWORD=doi-mat-khau-manh-o-day\n'
 _env_ct, _ = _chay_khoi(_co_thich)
 _pw_ct = _doc(_env_ct, 'NAOTA_ADMIN_PASSWORD')
@@ -131,18 +139,15 @@ check(
     '# NAOTA_ADMIN_PASSWORD=doi-mat-khau-manh-o-day' in _env_ct,
 )
 
-# Chạy lại lần hai: cài lại / chạy lại script là chuyện thường, không được đổi mật khẩu đang dùng.
 _env2, _out2 = _chay_khoi(_env1)
 check('chạy lần hai KHÔNG đổi mật khẩu đang dùng', _doc(_env2, 'NAOTA_ADMIN_PASSWORD') == _pw1)
 check('và nói rõ là giữ nguyên', 'keeping it' in _out2)
 
-# Không có .env sẵn (người dùng xoá đi) cũng phải chạy được.
 _env3, _ = _chay_khoi('')
 check('file .env rỗng vẫn đặt được tài khoản', bool(_doc(_env3, 'NAOTA_ADMIN_PASSWORD')))
 
 
-# ---- 3. Ghi .env an toàn với mật khẩu hiểm ----
-# Đây là chỗ một lệnh sed sẽ chết: dấu nháy kép, gạch chéo ngược, gạch đứng, & và #.
+# == 3. Ghi .env an toàn với mật khẩu hiểm ==
 _HIEM = 'a"b\\c|d&e$f\'g #h i'
 _tmp = Path(tempfile.mkdtemp(prefix='naota-hiem-'))
 try:

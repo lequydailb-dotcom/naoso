@@ -1,8 +1,9 @@
-"""Naota calls you at a set time.
+"""Naota can ring you at a scheduled time.
 
-A reminder created with `call` keeps the flag, shows it, can be switched off, and when it fires its
-NAOTA_VIEC block carries "call" so the open dashboard rings (dashboard/incoming-call.js). A failed run
-or a script job never rings. The naota_schedule tool passes `call` on create and update.
+A reminder made with `call` keeps that flag, shows it, lets it be turned off, and when it fires its
+NAOTA_VIEC block includes "call" so an open dashboard starts ringing (dashboard/incoming-call.js).
+Failed runs and script jobs never ring. The naota_schedule tool forwards `call` on both create and
+update.
 
 Run:
     python tests/run.py scheduled_call
@@ -16,129 +17,143 @@ import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-call-')
-sys.path.insert(0, str(ROOT / 'system' / 'plugins' / 'naota-schedule'))
+SCHEDULE_PLUGIN_DIR = ROOT / 'system' / 'plugins' / 'naota-schedule'
+sys.path.insert(0, str(SCHEDULE_PLUGIN_DIR))
 
 import reminders  # noqa: E402
 import plugin as sched  # noqa: E402
 
-fails = []
+failed_names = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(name, passed):
+    print(('ok   ' if passed else 'FAIL ') + name)
+    if not passed:
+        failed_names.append(name)
 
 
 brain = Path(tempfile.mkdtemp(prefix='naota-call-brain-'))
-sent = []
+brain_path = str(brain)
+outbox = []
 
 
-async def send(chat_id, text, viec=None, web=None, **kw):
-    sent.append({'text': text, 'viec': viec, 'web': web})
+async def record_send(chat_id, text, viec=None, web=None, **kw):
+    outbox.append({'text': text, 'viec': viec, 'web': web})
     return True, ''
 
 
-def atomic(p, t):
-    Path(p).parent.mkdir(parents=True, exist_ok=True)
-    Path(p).write_text(t, encoding='utf-8')
+def write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-feat = reminders.RemindersFeature(
+def last_block():
+    return outbox[-1]['viec'] or {}
+
+
+feature = reminders.RemindersFeature(
     reminders.RemindersDeps(
-        brain_root=lambda _b: str(brain),
-        atomic_write_text=atomic,
-        send_telegram=send,
+        brain_root=lambda _b: brain_path,
+        atomic_write_text=write_file,
+        send_telegram=record_send,
         build_system_prompt=lambda _b: '',
         aux_model=lambda: None,
         safe_tools=[],
         readonly_tools=[],
-        scheduler_brains=lambda: [str(brain)],
+        scheduler_brains=lambda: [brain_path],
     )
 )
 
 
-async def main():
-    rem = feat._create(
-        str(brain),
-        'đọc báo cáo doanh thu',
-        delay_min=1,
-        mode='notify',
-        call=True,
-        allow_no_channel=True,
-        label='Báo cáo sáng',
+def new_reminder(text, delay, **options):
+    return feature._create(
+        brain_path, text, delay_min=delay, mode='notify', allow_no_channel=True, **options
     )
-    check('call stored and shown', rem['call'] is True and feat._view(rem)['call'] is True)
-    await feat._fire(str(brain), dict(rem, chat_id='123'))
-    v = sent[-1]['viec'] or {}
-    check('fired message marked as a call', v.get('kind') == 'reminder' and v.get('call') == '1')
-    plain = feat._create(str(brain), 'uống nước', delay_min=1, mode='notify', allow_no_channel=True)
-    await feat._fire(str(brain), dict(plain, chat_id='123'))
-    check('plain reminder does not ring', 'call' not in (sent[-1]['viec'] or {}))
-    check('old records read as no call', feat._view({'id': 'x'})['call'] is False)
-    later = feat._create(str(brain), 'họp', delay_min=30, mode='notify', allow_no_channel=True)
-    upd = feat.update(str(brain), later['id'], call='true')
-    check('update turns call on', upd['ok'] and upd['reminder']['call'] is True)
-    upd = feat.update(str(brain), later['id'], call='false')
-    check('update turns call off', upd['ok'] and upd['reminder']['call'] is False)
 
 
-asyncio.run(main())
+async def reminder_checks():
+    ringing = new_reminder('đọc báo cáo doanh thu', 1, call=True, label='Báo cáo sáng')
+    check(
+        'call stored and shown',
+        ringing['call'] is True and feature._view(ringing)['call'] is True,
+    )
+    await feature._fire(brain_path, dict(ringing, chat_id='123'))
+    block = last_block()
+    check(
+        'fired message marked as a call',
+        block.get('kind') == 'reminder' and block.get('call') == '1',
+    )
+
+    silent = new_reminder('uống nước', 1)
+    await feature._fire(brain_path, dict(silent, chat_id='123'))
+    check('plain reminder does not ring', 'call' not in last_block())
+    check('old records read as no call', feature._view({'id': 'x'})['call'] is False)
+
+    meeting = new_reminder('họp', 30)
+    for flag, expected, label in (
+        ('true', True, 'update turns call on'),
+        ('false', False, 'update turns call off'),
+    ):
+        result = feature.update(brain_path, meeting['id'], call=flag)
+        check(label, result['ok'] and result['reminder']['call'] is expected)
+
+
+asyncio.run(reminder_checks())
 
 import main as app_main  # noqa: E402
 
-blk = app_main.khoi_viec(
+call_block = app_main.khoi_viec(
     {'kind': 'reminder', 'status': 'done', 'title': 'T', 'id': 'r', 'call': '1'}
 )
-check('NAOTA_VIEC block keeps the call flag', '"call": "1"' in blk)
+check('NAOTA_VIEC block keeps the call flag', '"call": "1"' in call_block)
 check(
     'block without call stays as before',
     'call' not in app_main.khoi_viec({'kind': 'reminder', 'status': 'done'}),
 )
 
-# naota_schedule tool: create and update pass `call`
-captured = {}
+# The naota_schedule tool: capture what create and update would send to the server.
+sent_fields = {}
 
 
-async def fake_post(payload, brain_name=''):
-    captured.clear()
-    captured.update(payload)
+def remember(fields):
+    sent_fields.clear()
+    sent_fields.update(fields)
     return 'ok'
 
 
-async def fake_update(vault_root, rid, fields):
-    captured.clear()
-    captured.update(fields)
-    return 'ok'
+async def capture_post(payload, brain_name=''):
+    return remember(payload)
+
+
+async def capture_update(vault_root, rid, fields):
+    return remember(fields)
 
 
 vault = tempfile.mkdtemp(prefix='naota-call-vault-')
-real_post, real_upd = sched._post_reminder, sched._update_reminder
-sched._post_reminder, sched._update_reminder = fake_post, fake_update
+original_hooks = (sched._post_reminder, sched._update_reminder)
+sched._post_reminder = capture_post
+sched._update_reminder = capture_update
 try:
-    asyncio.run(
-        sched._do_create(
-            vault,
-            {
-                'name': 'Gọi báo cáo',
-                'prompt': 'Đọc báo cáo doanh thu',
-                'schedule': '7h sáng mai',
-                'call': True,
-            },
-        )
-    )
-    check('tool create sends call', captured.get('call') is True)
-    asyncio.run(sched._do_create(vault, {'name': 'Nhắc', 'prompt': 'x', 'schedule': '30 phut nua'}))
-    check('tool create without call sends none', 'call' not in captured)
+    ringing_job = {
+        'name': 'Gọi báo cáo',
+        'prompt': 'Đọc báo cáo doanh thu',
+        'schedule': '7h sáng mai',
+        'call': True,
+    }
+    asyncio.run(sched._do_create(vault, ringing_job))
+    check('tool create sends call', sent_fields.get('call') is True)
+    quiet_job = {'name': 'Nhắc', 'prompt': 'x', 'schedule': '30 phut nua'}
+    asyncio.run(sched._do_create(vault, quiet_job))
+    check('tool create without call sends none', 'call' not in sent_fields)
     asyncio.run(sched._do_update(vault, {'id': 'r_1', 'call': False}))
-    check('tool update can switch call alone', captured.get('call') == 'false')
+    check('tool update can switch call alone', sent_fields.get('call') == 'false')
 finally:
-    sched._post_reminder, sched._update_reminder = real_post, real_upd
-schema_src = (ROOT / 'system' / 'plugins' / 'naota-schedule' / 'plugin.py').read_text(
-    encoding='utf-8'
-)
-check('tool schema documents call', '"call": {"type": "boolean"' in schema_src)
+    sched._post_reminder, sched._update_reminder = original_hooks
+
+plugin_source = (SCHEDULE_PLUGIN_DIR / 'plugin.py').read_text(encoding='utf-8')
+check('tool schema documents call', '"call": {"type": "boolean"' in plugin_source)
 
 print()
-print('FAIL' if fails else 'PASS', f'({len(fails)} failed)')
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failed_names else 'PASS', f'({len(failed_names)} failed)')
+raise SystemExit(1 if failed_names else 0)

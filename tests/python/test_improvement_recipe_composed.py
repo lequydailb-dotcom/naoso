@@ -1,4 +1,4 @@
-"""Actual SQL/Fernet/source owners; synthetic fixtures prove no native readiness."""
+"""Real SQL, Fernet and source owners; synthetic fixtures say nothing about native readiness."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -16,14 +16,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from unittest.mock import patch
 
-import improvement_store as IM
+import improvement_store as improvement_store_mod
 from improvement_blobs import AssetUnavailable
 from improvement_trial_context import ContextSource, capture_context
 from improvement_trial_semantics import capture_semantics
-import test_improvement_host_snapshots as sources
-import test_improvement_preparation as fixtures
-import test_improvement_experiment_selection as selections
-import test_improvement_improver_inputs as prepared_inputs
+import test_improvement_host_snapshots as source_module
+import test_improvement_preparation as fixture_module
+import test_improvement_experiment_selection as selection_module
+import test_improvement_improver_inputs as prepared_module
 from test_improvement_recipe_archive import semantic_capture, traced_selection_cells
 
 import test_improvement_composed_arms as composed
@@ -57,19 +57,19 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
         from improvement_view_lineage import load_view_lineage
         from improvement_views import EffectiveViews
 
-        # Existing parent-cell controls and synthetic operation packets remain
-        # labelled. New v4 cells use real Trial/Call/Runner/Results/trace owners.
+        # Controls for parent cells and the synthetic operation packets stay as
+        # labelled. New v4 cells run on genuine Trial, Call, Runner, Results and trace owners.
         with (
-            patch.object(sources.HostSnapshotTests, 'context_capture', semantic_capture),
+            patch.object(source_module.HostSnapshotTests, 'context_capture', semantic_capture),
             patch.object(
-                selections.ExperimentSelectionTests,
+                selection_module.ExperimentSelectionTests,
                 'seed_technical_complete_cells',
                 traced_selection_cells,
             ),
         ):
             await self.published()
         bound = self.bind(self.exact_diff())
-        frozen = self.frozen(bound)
+        locked = self.frozen(bound)
         semantic = self.semantic()
         reviewed = await semantic.review(
             self.owner,
@@ -77,12 +77,12 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
             expected_generation=self.generation(),
             event_key='recipe-typed-three-independent-semantic',
         )
-        evidence = semantic.current_evidence(self.owner, self.candidate['id'])
-        self.assertEqual(evidence['verdict'], 'unknown')
+        proof_data = semantic.current_evidence(self.owner, self.candidate['id'])
+        self.assertEqual(proof_data['verdict'], 'unknown')
         views = EffectiveViews(self.plans, semantic)
-        metadata = views.freeze_comparison(
+        meta = views.freeze_comparison(
             self.owner,
-            frozen['comparison_id'],
+            locked['comparison_id'],
             expected_generation=self.generation(),
             event_key='recipe-typed-three-independent-views',
         )
@@ -95,65 +95,66 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
         admission = ViewExperimentAdmission(
             self.plans, views, ComparisonSchedule(self.plans, self.trials)
         )
-        actual = []
-        # Operation2 is the existing labelled semantic storage control. Trials
-        # retain this synthetic profile's actual legacy view input3; their
-        # effective-view request/result lineage is v4, as in ViewExecutionTests.
+        observed_value = []
+        # Operation2 is the labelled storage control for semantics. Its trials keep
+        # the legacy view input3 of this synthetic profile, while their effective-view
+        # request and result lineage is v4, as in ViewExecutionTests.
         with patch(
             'improvement_native_formats.input_version',
             side_effect=lambda pin, surface: 2
             if surface == 'operation'
             else actual_input_version(pin, surface),
         ):
-            for position in (0, 1):
+            for offset in (0, 1):
                 with patch.object(
                     native.ClaudeTrialAdapter,
                     'verify',
                     return_value={'supported': True, 'capability_hash': 'd' * 64},
                 ):
-                    admitted = admission.admit_next(
+                    accepted = admission.admit_next(
                         self.owner,
                         self.saved['experiment_id'],
-                        frozen['comparison_id'],
+                        locked['comparison_id'],
                         expected_generation=self.generation(),
-                        event_key='recipe-typed-three-owned-v4-' + str(position),
+                        event_key='recipe-typed-three-owned-v4-' + str(offset),
                     )
-                runner = TrialRunner(
+                exec_runner = TrialRunner(
                     self.trials,
                     context_loader=self.execution.host.context_loader,
                     live_guard=self.execution.host.live_guard,
-                    adapter_factory=lambda *args,
-                    **kwargs: view_execution.ViewExecutionTests.view_adapter_factory(
-                        self, *args, **kwargs
+                    adapter_factory=lambda *positional,
+                    **named: view_execution.ViewExecutionTests.view_adapter_factory(
+                        self, *positional, **named
                     ),
                 )
-                result = await runner.run(self.owner, admitted.trial_id)
-                self.assertEqual(result['status'], 'completed', result)
-                self.assertEqual(result['result']['version'], 4)
-                self.assertNotEqual(result['result']['verdict'], 'pass')
-                actual.append(admitted.trial_id)
-                with closing(self.store._conn()) as connection:
-                    proof = load_view_lineage(
-                        connection,
+                outcome = await exec_runner.run(self.owner, accepted.trial_id)
+                self.assertEqual(outcome['status'], 'completed', outcome)
+                self.assertEqual(outcome['result']['version'], 4)
+                self.assertNotEqual(outcome['result']['verdict'], 'pass')
+                observed_value.append(accepted.trial_id)
+                with closing(self.store._conn()) as conn:
+                    evidence_blob = load_view_lineage(
+                        conn,
                         self.owner.brain_id,
-                        admitted.request,
+                        accepted.request,
                         blobs=self.assets.blobs,
                         current=False,
                         require_link=True,
-                        trial_id=admitted.trial_id,
+                        trial_id=accepted.trial_id,
                     )
-                    self.assertEqual(proof['arm']['ordinal'], 3)
+                    self.assertEqual(evidence_blob['arm']['ordinal'], 3)
                     self.assertEqual(
-                        proof['view']['manifest_hash'], admitted.request['view']['view_hash']
+                        evidence_blob['view']['manifest_hash'],
+                        accepted.request['view']['view_hash'],
                     )
-                self.assertEqual(admitted.request['view']['binding_hash'], metadata['binding_hash'])
+                self.assertEqual(accepted.request['view']['binding_hash'], meta['binding_hash'])
         comparison = ComparisonResults(self.plans).create(
             self.owner,
-            frozen['comparison_id'],
+            locked['comparison_id'],
             expected_generation=self.generation(),
             event_key='recipe-typed-three-own-report',
         )
-        decision = {
+        verdict = {
             'kind': 'procedure',
             'cue': 'When checking composed view totals',
             'procedure': 'Check the controlling subtotal.',
@@ -161,204 +162,214 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
             'exclusions': [],
             'expires_at': time.time() + 4000000,
         }
-        saved = RecipeArchive(self.plans).capture(
+        persisted = RecipeArchive(self.plans).capture(
             self.owner,
             self.saved['experiment_id'],
             self.candidate['id'],
-            decision,
+            verdict,
             expected_generation=self.generation(),
             expected_context_generation=1,
             event_key='recipe-typed-three-view-capture',
         )
-        manifest = json.loads(self.assets.blobs.read(self.owner.brain_id, saved['manifest_hash']))
-        self.assertEqual(manifest['source_basis']['candidate']['ordinal'], 3)
-        self.assertEqual(manifest['comparison']['report_id'], comparison['report_id'])
-        self.assertEqual(manifest['verdict'], 'confounded')
-        self.assertEqual(manifest['confidence_basis']['transfer'], 'unverified')
-        self.assertFalse(manifest['confidence_basis']['business_proof'])
-        with closing(self.store._conn()) as connection:
-            refs = [
-                dict(row)
-                for row in connection.execute(
+        spec = json.loads(self.assets.blobs.read(self.owner.brain_id, persisted['manifest_hash']))
+        self.assertEqual(spec['source_basis']['candidate']['ordinal'], 3)
+        self.assertEqual(spec['comparison']['report_id'], comparison['report_id'])
+        self.assertEqual(spec['verdict'], 'confounded')
+        self.assertEqual(spec['confidence_basis']['transfer'], 'unverified')
+        self.assertFalse(spec['confidence_basis']['business_proof'])
+        with closing(self.store._conn()) as conn:
+            references = [
+                dict(db_row)
+                for db_row in conn.execute(
                     'SELECT * FROM improvement_recipe_trial_refs ORDER BY position'
                 )
             ]
-            self.assertEqual(len(refs), len(manifest['trial_refs']))
-            for position, pin in enumerate(manifest['trial_refs']):
+            self.assertEqual(len(references), len(spec['trial_refs']))
+            for offset, pin in enumerate(spec['trial_refs']):
                 self.assertEqual(
-                    refs[position],
+                    references[offset],
                     {
-                        'recipe_id': saved['recipe_id'],
+                        'recipe_id': persisted['recipe_id'],
                         'brain_id': self.owner.brain_id,
-                        'position': position,
-                        **{key: value for key, value in pin.items() if key != 'request_hash'},
+                        'position': offset,
+                        **{
+                            lookup_key: item_value
+                            for lookup_key, item_value in pin.items()
+                            if lookup_key != 'request_hash'
+                        },
                     },
                 )
-            self.assertTrue(set(actual) <= {ref['trial_id'] for ref in manifest['trial_refs']})
+            self.assertTrue(
+                set(observed_value) <= {reference['trial_id'] for reference in spec['trial_refs']}
+            )
             self.assertEqual(
-                connection.execute(
+                conn.execute(
                     'SELECT count(*) FROM improvement_view_trial_links WHERE comparison_id=?',
-                    (frozen['comparison_id'],),
+                    (locked['comparison_id'],),
                 ).fetchone()[0],
                 2,
             )
             self.assertEqual(
-                connection.execute(
+                conn.execute(
                     'SELECT semantic_receipt_id FROM improvement_comparison_views WHERE comparison_id=?',
-                    (frozen['comparison_id'],),
+                    (locked['comparison_id'],),
                 ).fetchone()[0],
                 reviewed['receipt_id'],
             )
 
-    async def test_conflicting_required_parent_result_pins_refuse_all_recipe_publication(self):
-        # Removing the conflicting-pin check would select one of these two
-        # required historical results and incorrectly publish a recipe.
+    async def test_conflicting_required_parent_result_pins_decline_all_recipe_publication(self):
+        # Without the check for conflicting pins, one of these two required
+        # historical results would be chosen and a recipe published wrongly.
         from improvement_recipe_archive import RecipeArchive
         from improvement_comparison_results import ComparisonResults
         from improvement_trial_results import TrialResults
 
         with (
-            patch.object(sources.HostSnapshotTests, 'context_capture', semantic_capture),
+            patch.object(source_module.HostSnapshotTests, 'context_capture', semantic_capture),
             patch.object(
-                selections.ExperimentSelectionTests,
+                selection_module.ExperimentSelectionTests,
                 'seed_technical_complete_cells',
                 traced_selection_cells,
             ),
         ):
             await self.published()
-        archive = RecipeArchive(self.plans)
-        reports = ComparisonResults(self.plans)
-        publication = self.rows('improvement_compositions')[-1]
-        basis = json.loads(self.assets.blobs.read(self.owner.brain_id, publication['basis_hash']))
-        original_ref = basis['report_refs'][0]
-        original = reports.read(self.owner, original_ref['id'])
-        with closing(self.store._conn()) as connection:
-            result = dict(
-                connection.execute(
+        bundle = RecipeArchive(self.plans)
+        summaries = ComparisonResults(self.plans)
+        publication_record = self.rows('improvement_compositions')[-1]
+        foundation = json.loads(
+            self.assets.blobs.read(self.owner.brain_id, publication_record['basis_hash'])
+        )
+        original_ref = foundation['report_refs'][0]
+        pristine = summaries.read(self.owner, original_ref['id'])
+        with closing(self.store._conn()) as conn:
+            outcome = dict(
+                conn.execute(
                     'SELECT * FROM improvement_trial_results WHERE id=?',
-                    (original['result_refs'][0][1],),
+                    (pristine['result_refs'][0][1],),
                 ).fetchone()
             )
         trials = self.plans.admission.trials
-        current = trials.get(self.owner, result['trial_id'])
+        present = trials.get(self.owner, outcome['trial_id'])
         TrialResults(trials).reevaluate(
             self.owner,
-            result['trial_id'],
-            result['attempt'],
-            expected_generation=current['generation'],
+            outcome['trial_id'],
+            outcome['attempt'],
+            expected_generation=present['generation'],
             event_key='duplicate-pin-owner-recheck',
             checker_registry={},
         )
-        newer = reports.create(
+        fresher = summaries.create(
             self.owner,
-            original['comparison_id'],
+            pristine['comparison_id'],
             expected_generation=self.generation(),
             event_key='duplicate-pin-new-parent-report',
         )
-        revised = reports.read(self.owner, newer['report_id'])
-        old_pin, new_pin = original['result_refs'][0], revised['result_refs'][0]
+        revised = summaries.read(self.owner, fresher['report_id'])
+        old_pin, new_pin = pristine['result_refs'][0], revised['result_refs'][0]
         self.assertEqual(old_pin[0], new_pin[0])
         self.assertNotEqual(old_pin[1:], new_pin[1:])
-        with closing(self.store._conn()) as connection:
-            required = [
+        with closing(self.store._conn()) as conn:
+            mandatory = [
                 dict(
-                    connection.execute(
-                        'SELECT * FROM improvement_trial_results WHERE id=?', (pin[1],)
+                    conn.execute(
+                        'SELECT * FROM improvement_trial_results WHERE id=?', (anchor[1],)
                     ).fetchone()
                 )
-                for pin in (old_pin, new_pin)
+                for anchor in (old_pin, new_pin)
             ]
-            event = dict(
-                connection.execute(
+            occurrence = dict(
+                conn.execute(
                     "SELECT * FROM improvement_events WHERE operation='comparison_report' "
                     "AND event_key='duplicate-pin-new-parent-report'"
                 ).fetchone()
             )
             consent = dict(
-                connection.execute(
+                conn.execute(
                     "SELECT * FROM improvement_events WHERE operation='compose_authorize' "
                     "AND json_extract(result_json,'$.authorization_id')=?",
-                    (publication['authorization_id'],),
+                    (publication_record['authorization_id'],),
                 ).fetchone()
             )
         self.assertEqual(
-            [(row['trial_id'], row['attempt']) for row in required],
-            [(result['trial_id'], result['attempt'])] * 2,
+            [(db_row['trial_id'], db_row['attempt']) for db_row in mandatory],
+            [(outcome['trial_id'], outcome['attempt'])] * 2,
         )
-        self.assertNotEqual(required[0]['result_hash'], required[1]['result_hash'])
-        for row in required:
-            report = TrialResults(trials).read(
-                self.owner, row['trial_id'], row['attempt'], result_id=row['id']
+        self.assertNotEqual(mandatory[0]['result_hash'], mandatory[1]['result_hash'])
+        for db_row in mandatory:
+            summary = TrialResults(trials).read(
+                self.owner, db_row['trial_id'], db_row['attempt'], result_id=db_row['id']
             )
-            self.assertEqual(IM._hash(report), row['result_hash'])
+            self.assertEqual(improvement_store_mod._hash(summary), db_row['result_hash'])
 
-        # An ordinary composer cannot request conflicting parent histories.
-        # This forensic storage fixture retains both actual immutable reports
-        # and their publication events, but corrupts the basis to require both.
-        # Rebind its hash links so real proposal authentication succeeds first;
-        # no reader, evidence normalizer, source guard or result is replaced.
-        basis['report_refs'] = [
+        # A normal composer cannot ask for histories of conflicting parents.
+        # This forensic storage fixture keeps both immutable reports and their
+        # publication events, but corrupts the basis so that both are needed.
+        # Its hash links are re-bound so that authentication of the proposal succeeds first;
+        # no reader, evidence normalizer, source guard or result gets replaced.
+        foundation['report_refs'] = [
             original_ref,
             {
-                'id': newer['report_id'],
-                'report_hash': newer['report_hash'],
-                'publication_id': event['id'],
+                'id': fresher['report_id'],
+                'report_hash': fresher['report_hash'],
+                'publication_id': occurrence['id'],
             },
         ]
-        basis_hash = self.assets.blobs.write(self.owner.brain_id, IM._json(basis).encode('utf-8'))
+        basis_hash = self.assets.blobs.write(
+            self.owner.brain_id, improvement_store_mod._json(foundation).encode('utf-8')
+        )
         decisions = json.loads(
-            self.assets.blobs.read(self.owner.brain_id, publication['decisions_blob_hash'])
+            self.assets.blobs.read(self.owner.brain_id, publication_record['decisions_blob_hash'])
         )
         decisions['basis_hash'] = basis_hash
         decisions_hash = self.assets.blobs.write(
-            self.owner.brain_id, IM._json(decisions).encode('utf-8')
+            self.owner.brain_id, improvement_store_mod._json(decisions).encode('utf-8')
         )
-        metadata = json.loads(consent['result_json'])
-        metadata['basis_hash'] = basis_hash
+        meta = json.loads(consent['result_json'])
+        meta['basis_hash'] = basis_hash
         tables = (
             'improvement_compositions',
             'improvement_compose_authorizations',
             'improvement_events',
         )
-        with self.store._Tx(self.store) as connection:
+        with self.store._Tx(self.store) as conn:
             triggers = list(
-                connection.execute(
+                conn.execute(
                     "SELECT name,sql FROM sqlite_master WHERE type='trigger' "
                     'AND tbl_name IN (?,?,?)',
                     tables,
                 )
             )
-            for trigger in triggers:
-                connection.execute('DROP TRIGGER ' + trigger['name'])
-            connection.execute(
+            for cause in triggers:
+                conn.execute('DROP TRIGGER ' + cause['name'])
+            conn.execute(
                 'UPDATE improvement_compositions SET basis_hash=?,decisions_hash=?,decisions_blob_hash=? WHERE id=?',
-                (basis_hash, decisions_hash, decisions_hash, publication['id']),
+                (basis_hash, decisions_hash, decisions_hash, publication_record['id']),
             )
-            connection.execute(
+            conn.execute(
                 'UPDATE improvement_compose_authorizations SET basis_hash=? WHERE id=?',
-                (basis_hash, publication['authorization_id']),
+                (basis_hash, publication_record['authorization_id']),
             )
-            connection.execute(
+            conn.execute(
                 'UPDATE improvement_events SET result_json=? WHERE id=?',
-                (IM._json(metadata), consent['id']),
+                (improvement_store_mod._json(meta), consent['id']),
             )
-            for trigger in triggers:
-                connection.execute(trigger['sql'])
-        with closing(self.store._conn()) as connection:
-            state = self.plans.authoring._state(
-                connection,
+            for cause in triggers:
+                conn.execute(cause['sql'])
+        with closing(self.store._conn()) as conn:
+            condition = self.plans.authoring._state(
+                conn,
                 self.owner,
                 self.candidate['experiment_id'],
                 self.candidate['target_id'],
                 self.candidate['base_revision_id'],
                 self.candidate['base_hash'],
             )
-            observed, raw = self.plans.authoring.observe(self.owner, state['target'])
+            seen, unparsed = self.plans.authoring.observe(self.owner, condition['target'])
             proposal = self.plans.authoring.read_proposal(
-                connection, self.owner, self.candidate, state, observed, raw
+                conn, self.owner, self.candidate, condition, seen, unparsed
             )
-            self.assertEqual(proposal['provenance']['composition_id'], publication['id'])
-        decision = {
+            self.assertEqual(proposal['provenance']['composition_id'], publication_record['id'])
+        verdict = {
             'kind': 'procedure',
             'cue': 'When checking composed totals',
             'procedure': 'Check the controlling subtotal.',
@@ -366,33 +377,39 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
             'exclusions': [],
             'expires_at': time.time() + 4000000,
         }
-        with self.assertRaisesRegex(IM.ConflictError, '^recipe_conflicting_trial_pins$'):
-            archive.capture(
+        with self.assertRaisesRegex(
+            improvement_store_mod.ConflictError, '^recipe_conflicting_trial_pins$'
+        ):
+            bundle.capture(
                 self.owner,
                 'association-experiment',
                 self.candidate['id'],
-                decision,
+                verdict,
                 expected_generation=self.generation(),
                 expected_context_generation=1,
                 event_key='archive-conflicting-parent-pins',
             )
-        for table in (
+        for relation in (
             'improvement_recipes',
             'improvement_recipe_states',
             'improvement_recipe_trial_refs',
         ):
-            self.assertEqual(self.rows(table), [], table)
+            self.assertEqual(self.rows(relation), [], relation)
         self.assertFalse(
-            [row for row in self.rows('improvement_events') if row['operation'] == 'recipe_capture']
+            [
+                db_row
+                for db_row in self.rows('improvement_events')
+                if db_row['operation'] == 'recipe_capture'
+            ]
         )
 
-    async def test_typed_three_keeps_actual_composed_provenance_and_own_tuning_refs(self):
-        # The existing publisher uses labelled synthetic adapters/availability;
-        # all consent, encrypted inputs, operation/result and candidate owners run.
+    async def test_typed_three_holds_actual_composed_provenance_and_own_tuning_refs(self):
+        # The publisher in place uses labelled synthetic adapters and availability;
+        # consent, encrypted inputs, operation and result owners and candidates all run.
         with (
-            patch.object(sources.HostSnapshotTests, 'context_capture', semantic_capture),
+            patch.object(source_module.HostSnapshotTests, 'context_capture', semantic_capture),
             patch.object(
-                selections.ExperimentSelectionTests,
+                selection_module.ExperimentSelectionTests,
                 'seed_technical_complete_cells',
                 traced_selection_cells,
             ),
@@ -400,7 +417,7 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
             await self.published()
         from improvement_recipe_archive import RecipeArchive
 
-        decision = {
+        verdict = {
             'kind': 'procedure',
             'cue': 'When checking composed totals',
             'procedure': 'Check each controlling subtotal.',
@@ -408,37 +425,37 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
             'exclusions': [],
             'expires_at': time.time() + 4000000,
         }
-        saved = RecipeArchive(self.plans).capture(
+        persisted = RecipeArchive(self.plans).capture(
             self.owner,
             'association-experiment',
             self.candidate['id'],
-            decision,
+            verdict,
             expected_generation=self.generation(),
             expected_context_generation=1,
             event_key='archive-actual-typed-three',
         )
-        manifest = json.loads(self.assets.blobs.read(self.owner.brain_id, saved['manifest_hash']))
-        self.assertEqual(manifest['source_basis']['candidate']['ordinal'], 3)
-        self.assertEqual(manifest['provenance_hash'], self.candidate['provenance_hash'])
-        self.assertEqual(manifest['verdict'], 'untested')
-        self.assertIsNone(manifest['comparison'])
-        self.assertTrue(manifest['source_basis']['candidate_evidence_refs'])
+        spec = json.loads(self.assets.blobs.read(self.owner.brain_id, persisted['manifest_hash']))
+        self.assertEqual(spec['source_basis']['candidate']['ordinal'], 3)
+        self.assertEqual(spec['provenance_hash'], self.candidate['provenance_hash'])
+        self.assertEqual(spec['verdict'], 'untested')
+        self.assertIsNone(spec['comparison'])
+        self.assertTrue(spec['source_basis']['candidate_evidence_refs'])
 
-    async def test_changed_composed_basis_report_publication_and_late_parent_trace_refuse(self):
+    async def test_changed_composed_basis_report_publication_and_tardy_parent_trace_decline(self):
         from improvement_recipe_archive import RecipeArchive
         from improvement_trial_evidence import _packet
 
         with (
-            patch.object(sources.HostSnapshotTests, 'context_capture', semantic_capture),
+            patch.object(source_module.HostSnapshotTests, 'context_capture', semantic_capture),
             patch.object(
-                selections.ExperimentSelectionTests,
+                selection_module.ExperimentSelectionTests,
                 'seed_technical_complete_cells',
                 traced_selection_cells,
             ),
         ):
             await self.published()
-        archive = RecipeArchive(self.plans)
-        decision = {
+        bundle = RecipeArchive(self.plans)
+        verdict = {
             'kind': 'procedure',
             'cue': 'When checking composed totals',
             'procedure': 'Check the controlling subtotal.',
@@ -448,67 +465,72 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
         }
 
         def capture():
-            return archive.capture(
+            return bundle.capture(
                 self.owner,
                 'association-experiment',
                 self.candidate['id'],
-                decision,
+                verdict,
                 expected_generation=self.generation(),
                 expected_context_generation=1,
                 event_key='archive-damaged-composition',
             )
 
-        publication = self.rows('improvement_compositions')[-1]
-        basis = json.loads(self.assets.blobs.read(self.owner.brain_id, publication['basis_hash']))
-        parent = basis['report_refs'][0]
-        for digest in (publication['basis_hash'], parent['report_hash']):
-            path = self.assets.blobs._path(self.owner.brain_id, digest)
-            ciphertext = path.read_bytes()
+        publication_record = self.rows('improvement_compositions')[-1]
+        foundation = json.loads(
+            self.assets.blobs.read(self.owner.brain_id, publication_record['basis_hash'])
+        )
+        ancestor = foundation['report_refs'][0]
+        for checksum in (publication_record['basis_hash'], ancestor['report_hash']):
+            file_path = self.assets.blobs._path(self.owner.brain_id, checksum)
+            ciphertext = file_path.read_bytes()
             try:
-                path.write_bytes(b'enc:damaged-synthetic-storage')
+                file_path.write_bytes(b'enc:damaged-synthetic-storage')
                 with self.assertRaises((AssetUnavailable, ValueError)):
                     capture()
             finally:
-                path.write_bytes(ciphertext)
-        # Deliberate forensic-corruption fixture only: restore the original SQL
-        # trigger before reading, and restore the event afterwards. No production
-        # history rewrite is introduced or used to make a positive test pass.
-        store = self.assets.store
-        with closing(store._conn()) as connection:
-            event = dict(
-                connection.execute(
-                    'SELECT * FROM improvement_events WHERE id=?', (parent['publication_id'],)
+                file_path.write_bytes(ciphertext)
+        # Forensic corruption fixture only: put the original SQL trigger back before
+        # reading and the event back afterwards. Production history is neither rewritten
+        # nor used to make any positive test pass.
+        repo_store = self.assets.store
+        with closing(repo_store._conn()) as conn:
+            occurrence = dict(
+                conn.execute(
+                    'SELECT * FROM improvement_events WHERE id=?', (ancestor['publication_id'],)
                 ).fetchone()
             )
-            trigger = connection.execute(
+            cause = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE name='improvement_events_update'"
             ).fetchone()[0]
-        damaged = json.loads(event['result_json'])
-        damaged['report_hash'] = '0' * 64
+        broken = json.loads(occurrence['result_json'])
+        broken['report_hash'] = '0' * 64
 
         def event_json(raw):
-            with store._Tx(store) as connection:
-                connection.execute('DROP TRIGGER improvement_events_update')
-                connection.execute(
-                    'UPDATE improvement_events SET result_json=? WHERE id=?', (raw, event['id'])
+            with repo_store._Tx(repo_store) as conn:
+                conn.execute('DROP TRIGGER improvement_events_update')
+                conn.execute(
+                    'UPDATE improvement_events SET result_json=? WHERE id=?',
+                    (raw, occurrence['id']),
                 )
-                connection.execute(trigger)
+                conn.execute(cause)
 
         try:
-            event_json(IM._json(damaged))
-            with self.assertRaises((AssetUnavailable, PermissionError, IM.ConflictError)):
+            event_json(improvement_store_mod._json(broken))
+            with self.assertRaises(
+                (AssetUnavailable, PermissionError, improvement_store_mod.ConflictError)
+            ):
                 capture()
         finally:
-            event_json(event['result_json'])
-        report = self.plans.authoring.blobs.read(self.owner.brain_id, parent['report_hash'])
-        refs = json.loads(report)['result_refs']
-        with closing(store._conn()) as connection:
-            child = dict(
-                connection.execute(
-                    'SELECT * FROM improvement_trial_results WHERE id=?', (refs[-1][1],)
+            event_json(occurrence['result_json'])
+        summary = self.plans.authoring.blobs.read(self.owner.brain_id, ancestor['report_hash'])
+        references = json.loads(summary)['result_refs']
+        with closing(repo_store._conn()) as conn:
+            subproc = dict(
+                conn.execute(
+                    'SELECT * FROM improvement_trial_results WHERE id=?', (references[-1][1],)
                 ).fetchone()
             )
-        packet, raw = _packet(
+        frame, raw = _packet(
             {
                 'version': 1,
                 'sequence': 2,
@@ -517,34 +539,38 @@ class RecipeComposedTests(unittest.IsolatedAsyncioTestCase):
                 'error_type': 'SyntheticFixture',
             }
         )
-        digest = self.assets.blobs.write(self.owner.brain_id, raw)
-        write, injected = self.assets.blobs.write, False
+        checksum = self.assets.blobs.write(self.owner.brain_id, raw)
+        do_write, injected = self.assets.blobs.write, False
 
-        def late(brain, raw):
+        def tardy(brain, raw):
             nonlocal injected
-            result = write(brain, raw)
+            outcome = do_write(brain, raw)
             if not injected:
                 injected = True
-                with store._Tx(store) as connection:
-                    connection.execute(
+                with repo_store._Tx(repo_store) as conn:
+                    conn.execute(
                         'INSERT INTO improvement_trial_observations VALUES(?,?,1,2,?,?,?,1,?)',
                         (
-                            child['trial_id'],
+                            subproc['trial_id'],
                             brain,
                             'worker_error',
-                            digest,
-                            IM._json([digest]),
+                            checksum,
+                            improvement_store_mod._json([checksum]),
                             time.time(),
                         ),
                     )
-            return result
+            return outcome
 
         with (
-            patch.object(self.assets.blobs, 'write', side_effect=late),
-            self.assertRaises(IM.ConflictError),
+            patch.object(self.assets.blobs, 'write', side_effect=tardy),
+            self.assertRaises(improvement_store_mod.ConflictError),
         ):
             capture()
         self.assertEqual(self.rows('improvement_recipes'), [])
         self.assertFalse(
-            [row for row in self.rows('improvement_events') if row['operation'] == 'recipe_capture']
+            [
+                db_row
+                for db_row in self.rows('improvement_events')
+                if db_row['operation'] == 'recipe_capture'
+            ]
         )

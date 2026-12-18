@@ -1,108 +1,125 @@
-"""Scoped actual role crash recovery preserves fresh/live owners and audit rows."""
+"""Crash recovery for one role operation.
+
+Recovery may refund and clean up an expired attempt, but it must leave alone an owner whose
+lease is still fresh or whose execution lock is still held, and it keeps the audit rows.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
+import contextlib
 import importlib.util
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import test_improvement_operation_execution as F
+import test_improvement_operation_execution as execution_tests
+
+# Far enough ahead that every lease from the fixture has expired.
+EXPIRY_MARGIN = 600
 
 
 class OperationRecoveryTests(unittest.TestCase):
     def setUp(self):
-        self.f = F.OperationExecutionTests()
+        self.f = execution_tests.OperationExecutionTests()
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
-        self.execution, self.owner = self.f.execution(), self.f.owner
+        self.execution = self.f.execution()
+        self.owner = self.f.owner
 
-    def recovery(self):
+    def prepare_operation(self):
+        """Leave one operation in `prepared` and build the recovery service for it."""
+        self.operation, self.lease_token, receipt = self.f.prepared(self.execution)
+        self.operation_id = self.operation['operation_id']
+        self.attempt_dir = Path(receipt['path'])
         self.assertIsNotNone(
             importlib.util.find_spec('improvement_operation_recovery'),
             'Actual role crash recovery is absent',
         )
         from improvement_operation_recovery import OperationRecovery
 
-        return OperationRecovery(self.execution)
+        self.recovery = OperationRecovery(self.execution)
+
+    def recover(self, *, expired=True):
+        if expired:
+            return self.recovery.recover(
+                self.owner, self.operation_id, now=time.time() + EXPIRY_MARGIN
+            )
+        return self.recovery.recover(self.owner, self.operation_id)
+
+    def current(self):
+        return self.execution.get(self.owner, self.operation_id)
+
+    def last_call(self, operation):
+        return self.execution.ledger.get(operation['attempts'][-1]['call_id'])
+
+    @contextlib.contextmanager
+    def live_owner(self):
+        """Hold the execution lock the way a still-running worker would."""
+        lock = self.execution.workspace.acquire_execution(self.owner.brain_id, self.operation_id, 1)
+        try:
+            yield
+        finally:
+            self.execution.workspace.release_execution(lock)
 
     def test_expired_prepared_crash_refunds_and_cleans_without_live_source_or_native_query(self):
-        row, token, receipt = self.f.prepared(self.execution)
-        recovery = self.recovery()
+        self.prepare_operation()
         self.f.assets.set_policy(
             self.owner, 'off', expected_version=0, event_key='off-before-crash-recovery'
         )
-        with patch.object(
+        # Recovery works from stored state only; touching live sources is a bug.
+        no_live_reads = patch.object(
             self.f.f.host,
             '_snapshot_observe',
             side_effect=AssertionError('Recovery observed live sources'),
-        ):
-            result = recovery.recover(self.owner, row['operation_id'], now=time.time() + 600)
-        self.assertEqual((result['recovered'], result['cleaned']), (1, 1))
-        self.assertFalse(Path(receipt['path']).exists())
-        current = self.execution.get(self.owner, row['operation_id'])
-        self.assertEqual(current['status'], 'not_run')
-        self.assertEqual(
-            self.execution.ledger.get(current['attempts'][-1]['call_id'])['status'], 'refunded'
         )
+        with no_live_reads:
+            summary = self.recover()
+        self.assertEqual((summary['recovered'], summary['cleaned']), (1, 1))
+        self.assertFalse(self.attempt_dir.exists())
+        operation = self.current()
+        self.assertEqual(operation['status'], 'not_run')
+        self.assertEqual(self.last_call(operation)['status'], 'refunded')
 
     def test_live_lock_blocks_expired_recovery_until_actual_lifetime_closes(self):
-        row, token, receipt = self.f.prepared(self.execution)
-        recovery = self.recovery()
-        lifetime = self.execution.workspace.acquire_execution(
-            self.owner.brain_id, row['operation_id'], 1
-        )
-        try:
-            result = recovery.recover(self.owner, row['operation_id'], now=time.time() + 600)
-            self.assertEqual(result['busy'], 1)
-            self.assertEqual(
-                self.execution.get(self.owner, row['operation_id'])['status'], 'prepared'
-            )
-            self.assertTrue(Path(receipt['path']).exists())
-        finally:
-            self.execution.workspace.release_execution(lifetime)
-        self.assertEqual(
-            recovery.recover(self.owner, row['operation_id'], now=time.time() + 600)['cleaned'], 1
-        )
+        self.prepare_operation()
+        with self.live_owner():
+            summary = self.recover()
+            self.assertEqual(summary['busy'], 1)
+            self.assertEqual(self.current()['status'], 'prepared')
+            self.assertTrue(self.attempt_dir.exists())
+        self.assertEqual(self.recover()['cleaned'], 1)
 
-    def test_terminal_database_does_not_allow_live_workspace_cleanup(self):
-        row, token, receipt = self.f.prepared(self.execution)
-        recovery = self.recovery()
-        lifetime = self.execution.workspace.acquire_execution(
-            self.owner.brain_id, row['operation_id'], 1
-        )
-        try:
+    def test_terminal_database_does_not_allow_live_workspace_teardown(self):
+        self.prepare_operation()
+        with self.live_owner():
+            # The row is already terminal, yet the worker still owns its folder.
             self.execution.cancel(
                 self.owner,
-                row['operation_id'],
-                expected_generation=row['generation'],
+                self.operation_id,
+                expected_generation=self.operation['generation'],
                 event_key='cancel-during-live-owner',
             )
-            result = recovery.recover(self.owner, row['operation_id'], now=time.time() + 600)
-            self.assertEqual(result['busy'], 1)
-            self.assertTrue(Path(receipt['path']).exists())
-        finally:
-            self.execution.workspace.release_execution(lifetime)
-        self.assertEqual(recovery.recover(self.owner, row['operation_id'])['cleaned'], 1)
+            summary = self.recover()
+            self.assertEqual(summary['busy'], 1)
+            self.assertTrue(self.attempt_dir.exists())
+        self.assertEqual(self.recover(expired=False)['cleaned'], 1)
 
-    def test_fresh_foreign_lease_is_not_stolen_and_marked_crash_is_counted(self):
-        row, token, receipt = self.f.prepared(self.execution)
-        recovery = self.recovery()
-        self.assertEqual(recovery.recover(self.owner, row['operation_id'])['fresh'], 1)
-        self.assertEqual(self.execution.get(self.owner, row['operation_id'])['status'], 'prepared')
-        row = self.execution.start_engine(
+    def test_fresh_alien_lease_is_not_stolen_and_marked_crash_is_counted(self):
+        self.prepare_operation()
+        self.assertEqual(self.recover(expired=False)['fresh'], 1)
+        self.assertEqual(self.current()['status'], 'prepared')
+        self.execution.start_engine(
             self.owner,
-            row['operation_id'],
-            expected_generation=row['generation'],
-            lease_token=token,
+            self.operation_id,
+            expected_generation=self.operation['generation'],
+            lease_token=self.lease_token,
         )
-        self.assertEqual(
-            recovery.recover(self.owner, row['operation_id'], now=time.time() + 600)['recovered'], 1
-        )
-        current = self.execution.get(self.owner, row['operation_id'])
-        self.assertEqual(current['status'], 'interrupted')
-        call = self.execution.ledger.get(current['attempts'][-1]['call_id'])
+        # Once the engine has started, an expired crash is interrupted and its call counted.
+        self.assertEqual(self.recover()['recovered'], 1)
+        operation = self.current()
+        self.assertEqual(operation['status'], 'interrupted')
+        call = self.last_call(operation)
         self.assertEqual((call['status'], call['counted']), ('interrupted', 1))
 
 

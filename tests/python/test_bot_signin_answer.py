@@ -2,25 +2,15 @@
 
     python tests/run.py bot_signin_answer     (no network, no real CLI, fake Telegram)
 
-Seen in use, a customer Telegram group with four members: the bot "Naota Shop" quoted a member and
-posted, as its reply:
+Seen in use, in a customer Telegram group with four members: the bot "Naota Shop" quoted a member
+and posted, as its reply:
 
-    Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in
-    again, or use claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs
+    Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth
+    login to sign in again, or use claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs
 
-System notices like this must never reach a bot's chat. Claude Code prints this sentence as the
-ANSWER (a `final`), not as an error, so every guard that waits for an error string let it through, and the last gate
-before the channel (`chatbot_runtime.engine_notice`) only knew "Not logged in" and "Please run /login".
-
-Covered here:
-  1. the strict detector `signin_loss.is_signin_answer`: every CLI's own wording, never a support bot's real advice;
-  2. `chatbot_runtime.engine_notice`, the last gate before every channel, catches it;
-  3. the bot's own turn (`main._bot_doc_stream`) takes it as the turn's error, and keeps it out of the chat history;
-  4. a channel turn (`main._tg_answer`): a Full-access bot's answer is turned into the failed turn it is, the next
-     connected model answers the customer, nothing is sent when no model can, and the owner reads a plain sentence;
-  5. END TO END, as in the screenshot: a group message to a human-mode Telegram bot sends nothing to the group, and the
-     owner's bell names the fix (sign in again on the Models page).
-"""
+System notices like this must never reach a bot's chat. Claude Code prints that sentence as the
+ANSWER (a `final`), not as an error, so every guard that waits for an error string let it through,
+and the last gate failed as well."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -41,111 +31,122 @@ import model_routing  # noqa: E402
 import signin_loss  # noqa: E402
 from telegram_bot import TelegramBot  # noqa: E402
 
-_fails = []
+_failures = []
+
 
 # Exactly what the bot posted in the owner's screenshot.
-SHOT = (
+SHOT_TEXT = (
     'Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to '
     'sign in again, or use claude setup-token and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs'
 )
-CLAUDE = 'anthropic-cli'
+CLAUDE_PROV = 'anthropic-cli'
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if not cond and extra else ''))
+def record(label, cond, detail=''):
+    print(('ok   ' if cond else 'FAIL ') + label + (f'  [{detail}]' if not cond and detail else ''))
     if not cond:
-        _fails.append(name)
+        _failures.append(label)
 
 
 class _Patch:
     def __init__(self):
         self._undo = []
 
-    def setattr(self, obj, name, value):
-        self._undo.append((obj, name, getattr(obj, name)))
-        setattr(obj, name, value)
+    def setattr(self, target, label, value):
+        self._undo.append((target, label, getattr(target, label)))
+        setattr(target, label, value)
 
     def undo(self):
-        for obj, name, old in reversed(self._undo):
-            setattr(obj, name, old)
+        for target, label, old in reversed(self._undo):
+            setattr(target, label, old)
 
 
-def _reset():
-    model_routing.clear_rest(CLAUDE, 'main')
+def _reset_state():
+    model_routing.clear_rest(CLAUDE_PROV, 'main')
     for store in (main._PIN_LIMITED, main._SIGNED_OUT, main._SIGNED_OUT_TOLD):
         store.clear()
 
 
-# ============================================================
-# 1. The strict detector
-# ============================================================
+# Part 1: the strict detector.
 def _detector():
-    yes = signin_loss.is_signin_answer
-    check('CANARY: the sentence in the screenshot is a sign-in failure', yes(SHOT))
-    check(
+    is_signin = signin_loss.is_signin_answer
+    record('CANARY: the sentence in the screenshot is a sign-in failure', is_signin(SHOT_TEXT))
+    record(
         "Claude Code's older sentences too",
-        yes('Not logged in · Please run /login')
-        and yes('Failed to authenticate: OAuth session expired and could ' 'not be refreshed')
-        and yes(
+        is_signin('Not logged in · Please run /login')
+        and is_signin('Failed to authenticate: OAuth session expired and could ' 'not be refreshed')
+        and is_signin(
             'OAuth token has expired. Please obtain a new token or refresh your existing token.'
         ),
     )
-    check(
+    record(
         "Codex's refusal printed as an answer",
-        yes(
+        is_signin(
             'Your access token could not be refreshed because your refresh token was already used. '
             'Please log out and sign in again.'
         ),
     )
-    check('with a leading warning sign or spaces', yes('  ⚠ ' + SHOT))
-    check("a support bot's real advice is still sent", not yes('Please log out and sign in again.'))
-    check('and in Vietnamese too', not yes('Dạ anh chị đăng xuất rồi sign in again giúp em nhé ạ.'))
-    check('an ordinary answer is left alone', not yes('Dạ bên em còn hàng, anh chị cần mấy cái ạ?'))
-    check(
+    record('with a leading warning sign or spaces', is_signin('  ⚠ ' + SHOT_TEXT))
+    record(
+        "a support bot's real advice is still sent",
+        not is_signin('Please log out and sign in again.'),
+    )
+    record(
+        'and in Vietnamese too',
+        not is_signin('Dạ anh chị đăng xuất rồi sign in again giúp em nhé ạ.'),
+    )
+    record(
+        'an ordinary answer is left alone',
+        not is_signin('Dạ bên em còn hàng, anh chị cần mấy cái ạ?'),
+    )
+    record(
         'a long answer that quotes the sentence is left alone',
-        not yes(
+        not is_signin(
             'Dạ khi máy báo "'
-            + SHOT
+            + SHOT_TEXT
             + '" thì anh mở terminal gõ lệnh đăng nhập lại ạ. '
             + 'Ngoài ra ' * 40
         ),
     )
-    check(
+    record(
         "an MCP server's 401 is not the plan's sign-in",
-        not yes('MCP server zalo: 401 Unauthorized, run /login'),
+        not is_signin('MCP server zalo: 401 Unauthorized, run /login'),
     )
-    check('empty is nothing', not yes('') and not yes(None))
+    record('empty is nothing', not is_signin('') and not is_signin(None))
 
 
-# ============================================================
-# 2. The last gate before every channel
-# ============================================================
+# Part 2: the last gate before every channel.
 def _gate():
-    en = chatbot_runtime.engine_notice
-    check("CANARY: engine_notice catches the screenshot's sentence", en(SHOT) == SHOT)
-    check(
+    engine_notice_fn = chatbot_runtime.engine_notice
+    record(
+        "CANARY: engine_notice catches the screenshot's sentence",
+        engine_notice_fn(SHOT_TEXT) == SHOT_TEXT,
+    )
+    record(
         'engine_notice still catches the older ones',
-        bool(en('Not logged in · Please run /login'))
-        and bool(en('Invalid API key · Please run /login')),
+        bool(engine_notice_fn('Not logged in · Please run /login'))
+        and bool(engine_notice_fn('Invalid API key · Please run /login')),
     )
-    check(
+    record(
         "engine_notice catches 'API key not found' and an OAuth line",
-        bool(en('API key not found')) and bool(en('OAuth token has expired.')),
+        bool(engine_notice_fn('API key not found'))
+        and bool(engine_notice_fn('OAuth token has expired.')),
     )
-    check('engine_notice leaves a real reply alone', not en('Dạ còn hàng ạ, anh chị lấy size nào?'))
-    check(
+    record(
+        'engine_notice leaves a real reply alone',
+        not engine_notice_fn('Dạ còn hàng ạ, anh chị lấy size nào?'),
+    )
+    record(
         "engine_notice leaves a support bot's advice alone",
-        not en('Please log out and sign in again.'),
+        not engine_notice_fn('Please log out and sign in again.'),
     )
-    check(
+    record(
         "engine_notice leaves a tech bot's answer about OAuth alone",
-        not en('OAuth token là mã truy cập tạm thời, anh chị không cần lo ạ.'),
+        not engine_notice_fn('OAuth token là mã truy cập tạm thời, anh chị không cần lo ạ.'),
     )
 
 
-# ============================================================
-# 3. The bot's own turn
-# ============================================================
+# Part 3: the bot's own turn.
 def _bot_stream():
     async def stream(text):
         yield {'type': 'meta', 'model': 'sonnet'}
@@ -156,24 +157,34 @@ def _bot_stream():
 
     async def run(text):
         return await main._bot_doc_stream(
-            stream(text), progress=progress, runtime_trace=None, prov=CLAUDE, api_model='sonnet'
+            stream(text),
+            progress=progress,
+            runtime_trace=None,
+            prov=CLAUDE_PROV,
+            api_model='sonnet',
         )
 
-    out, loi = asyncio.run(run(SHOT))
-    check(
-        "CANARY: the bot's turn has no answer when the CLI printed a lost sign-in", out == '', out
+    result, err_seen = asyncio.run(run(SHOT_TEXT))
+    record(
+        "CANARY: the bot's turn has no answer when the CLI printed a lost sign-in",
+        result == '',
+        result,
     )
-    check("the sentence is the turn's error", bool(loi) and loi[0] == SHOT, str(loi))
-    out, loi = asyncio.run(run('Dạ còn hàng ạ.'))
-    check(
-        'an ordinary answer stays the answer', out == 'Dạ còn hàng ạ.' and not loi, str((out, loi))
+    record(
+        "the sentence is the turn's error",
+        bool(err_seen) and err_seen[0] == SHOT_TEXT,
+        str(err_seen),
+    )
+    result, err_seen = asyncio.run(run('Dạ còn hàng ạ.'))
+    record(
+        'an ordinary answer stays the answer',
+        result == 'Dạ còn hàng ạ.' and not err_seen,
+        str((result, err_seen)),
     )
 
 
-# ============================================================
-# 4. A channel turn
-# ============================================================
-def _channel_turns(mp):
+# Part 4: a channel turn.
+def _channel_turns(patcher):
     bot = {
         'id': 'b1',
         'slug': 'shop',
@@ -181,63 +192,67 @@ def _channel_turns(mp):
         'muc_quyen': 'full',
         'agent': {'brain': 'brain', 'slug': 'sales'},
     }
-    f = main._tg_signin_answer
-    check(
+    tg_fn = main._tg_signin_answer
+    record(
         "a bot's dict answer that is the sentence becomes the failed turn",
-        f({'text': SHOT, 'files': []}, CLAUDE, bot=bot) == '⚠ ' + SHOT,
+        tg_fn({'text': SHOT_TEXT, 'files': []}, CLAUDE_PROV, bot=bot) == '⚠ ' + SHOT_TEXT,
     )
-    check(
+    record(
         'after a tool ran it is left alone',
-        isinstance(f({'text': SHOT, 'files': []}, CLAUDE, bot=bot, acted=True), dict),
+        isinstance(tg_fn({'text': SHOT_TEXT, 'files': []}, CLAUDE_PROV, bot=bot, acted=True), dict),
     )
-    check(
+    record(
         'an answer with files is left alone',
-        isinstance(f({'text': SHOT, 'files': ['/x.png']}, CLAUDE, bot=bot), dict),
+        isinstance(tg_fn({'text': SHOT_TEXT, 'files': ['/x.png']}, CLAUDE_PROV, bot=bot), dict),
     )
-    check(
+    record(
         "a bot's real advice is left alone",
         isinstance(
-            f({'text': 'Please log out and sign in again.', 'files': []}, CLAUDE, bot=bot), dict
+            tg_fn({'text': 'Please log out and sign in again.', 'files': []}, CLAUDE_PROV, bot=bot),
+            dict,
         ),
     )
-    check(
-        "the owner's turn is recognised too", f({'text': SHOT, 'files': []}, CLAUDE) == '⚠ ' + SHOT
+    record(
+        "the owner's turn is recognised too",
+        tg_fn({'text': SHOT_TEXT, 'files': []}, CLAUDE_PROV) == '⚠ ' + SHOT_TEXT,
     )
-    check('an error string passes through', f('⚠ boom', CLAUDE, bot=bot) == '⚠ boom')
+    record('an error string passes through', tg_fn('⚠ boom', CLAUDE_PROV, bot=bot) == '⚠ boom')
 
     m = {
-        'order': [CLAUDE, 'groq'],
-        'main': {'provider': CLAUDE, 'model': 'sonnet'},
+        'order': [CLAUDE_PROV, 'groq'],
+        'main': {'provider': CLAUDE_PROV, 'model': 'sonnet'},
         'groq_api_key': 'gsk_test',
         'profiles': {'groq': {'model': 'llama-4', 'reasoning': 'off'}},
     }
-    mp.setattr(main.cfgmod, 'read_settings', lambda: {'model': m})
-    connected = [CLAUDE, 'groq']
-    mp.setattr(main, '_routing_connected_ids', lambda _s: list(connected))
-    mp.setattr(main.inbox, 'add', lambda text, **kw: {})
-    mp.setattr(main, '_record_quality_shadow', lambda *a, **k: None)
-    mp.setattr(main, '_chat_provider_bot', lambda _m, _b: (CLAUDE, 'cli', '', 'sonnet'))
-    mp.setattr(main, '_chat_provider_kenh', lambda _m, _c, _k='': (CLAUDE, 'cli', '', 'sonnet'))
+    patcher.setattr(main.cfgmod, 'read_settings', lambda: {'model': m})
+    connected = [CLAUDE_PROV, 'groq']
+    patcher.setattr(main, '_routing_connected_ids', lambda _s: list(connected))
+    patcher.setattr(main.inbox, 'add', lambda text, **kw: {})
+    patcher.setattr(main, '_record_quality_shadow', lambda *a, **k: None)
+    patcher.setattr(main, '_chat_provider_bot', lambda _m, _b: (CLAUDE_PROV, 'cli', '', 'sonnet'))
+    patcher.setattr(
+        main, '_chat_provider_kenh', lambda _m, _c, _k='': (CLAUDE_PROV, 'cli', '', 'sonnet')
+    )
 
     async def quiet(*_a, **_k):
         return ''
 
-    mp.setattr(main, '_canh_bao_hua_suong', quiet)
-    calls, lines = [], []
+    patcher.setattr(main, '_canh_bao_hua_suong', quiet)
+    call_log, line_log = [], []
 
     async def fake_engine(text, meta, progress, *, prov, **_kw):
-        calls.append(prov)
-        if prov == CLAUDE:
-            # What `_tg_answer_engine`'s Claude Code branch returns: the CLI's sentence as the answer.
-            return {'text': SHOT, 'files': []}
+        call_log.append(prov)
+        if prov == CLAUDE_PROV:
+            # What the Claude Code branch of `_tg_answer_engine` returns: the CLI's own sentence as the answer.
+            return {'text': SHOT_TEXT, 'files': []}
         return {'text': 'Dạ, shop còn hàng ạ.', 'files': []}
 
     async def progress(s):
-        lines.append(s)
+        line_log.append(s)
 
-    mp.setattr(main, '_tg_answer_engine', fake_engine)
-    _reset()
-    out = asyncio.run(
+    patcher.setattr(main, '_tg_answer_engine', fake_engine)
+    _reset_state()
+    result = asyncio.run(
         main._tg_answer(
             'Shop còn hàng không?',
             {'chat_id': 'c1'},
@@ -247,31 +262,32 @@ def _channel_turns(mp):
             ghi_kho=False,
         )
     )
-    check(
+    record(
         "CANARY: a Full-access bot's turn moves to the next connected model",
-        calls == [CLAUDE, 'groq'],
-        str(calls),
+        call_log == [CLAUDE_PROV, 'groq'],
+        str(call_log),
     )
-    check(
+    record(
         'the customer gets the real answer',
-        isinstance(out, dict) and out.get('text') == 'Dạ, shop còn hàng ạ.',
-        str(out),
+        isinstance(result, dict) and result.get('text') == 'Dạ, shop còn hàng ạ.',
+        str(result),
     )
-    check(
+    record(
         'the customer never sees the sentence or a routing line',
-        SHOT not in str(out) and not any('↻' in str(s) for s in lines),
-        str(lines),
+        SHOT_TEXT not in str(result) and not any('↻' in str(s) for s in line_log),
+        str(line_log),
     )
-    check(
+    record(
         'Claude Code is marked signed out, so the next turns start elsewhere',
-        main._signed_out_until(CLAUDE) > 0,
+        main._signed_out_until(CLAUDE_PROV) > 0,
     )
 
-    # No other model: the turn fails, and a failed turn is what the bot layer keeps away from the customer.
-    _reset()
-    calls.clear()
-    connected[:] = [CLAUDE]
-    out = asyncio.run(
+    # No other model is available: the turn fails, and a failed turn is exactly what the bot layer keeps
+    # away from the customer.
+    _reset_state()
+    call_log.clear()
+    connected[:] = [CLAUDE_PROV]
+    result = asyncio.run(
         main._tg_answer(
             'Shop còn hàng không?',
             {'chat_id': 'c2'},
@@ -281,32 +297,30 @@ def _channel_turns(mp):
             ghi_kho=False,
         )
     )
-    check(
+    record(
         "CANARY: no other model -> the bot's turn is a failed turn, not an answer",
-        isinstance(out, str),
-        str(out),
+        isinstance(result, str),
+        str(result),
     )
 
-    # The owner's own channel: a plain sentence naming the fix, not the CLI's advice about a terminal.
-    _reset()
-    out = asyncio.run(
+    # The owner's own channel gets a plain sentence naming the fix, not the CLI's advice about a terminal.
+    _reset_state()
+    result = asyncio.run(
         main._tg_answer(
             'Doanh thu hôm nay?', {'chat_id': 'owner1'}, progress, channel='telegram', ghi_kho=False
         )
     )
-    check(
+    record(
         'owner channel: told the sign-in was lost and where to sign in again',
-        isinstance(out, str)
-        and 'Models' in out
-        and ('mất đăng nhập' in out or 'lost its sign-in' in out),
-        str(out),
+        isinstance(result, str)
+        and 'Models' in result
+        and ('mất đăng nhập' in result or 'lost its sign-in' in result),
+        str(result),
     )
-    _reset()
+    _reset_state()
 
 
-# ============================================================
-# 5. End to end, as in the screenshot
-# ============================================================
+# Part 5: end to end, as in the screenshot.
 class _Resp:
     status_code = 200
     text = ''
@@ -331,18 +345,18 @@ class _FakeTelegram:
 
 
 def _end_to_end():
-    bell = []
+    bell_log = []
 
     async def engine(text, meta, progress, *, channel='', bot=None, **_kw):
-        # The Claude Code branch before this fix: the sentence came back as the answer.
-        return {'text': SHOT, 'files': []}
+        # The Claude Code branch as it was before this fix: the sentence came back as the answer.
+        return {'text': SHOT_TEXT, 'files': []}
 
     brain = tempfile.mkdtemp(prefix='brain-')
     chatbot_runtime.wire(
         answer=engine,
         brain_root=lambda b: brain,
         read_agent=lambda b, slug: ({'name': 'Shop', 'role': 'Trợ lý'}, 'Ngắn gọn.'),
-        notify=lambda text: bell.append(text),
+        notify=lambda text: bell_log.append(text),
     )
     bid, err = chatbot_store.create_bot(
         {
@@ -353,7 +367,7 @@ def _end_to_end():
             'channel': 'telegram',
         }
     )
-    check('a test bot is made', bool(bid) and not err, err)
+    record('a test bot is made', bool(bid) and not err, err)
     tg = _FakeTelegram()
     tb = TelegramBot('TOKEN', '', chatbot_runtime._make_answer_fn(bid), giau_trang_thai=True)
     meta = {
@@ -365,26 +379,26 @@ def _end_to_end():
         'platform': 'telegram',
     }
     asyncio.run(tb._handle_turn(tg, '-100777', 'Lãi hôm nay tới 10h15 khoảng 4,71tr', meta))
-    check('CANARY: nothing at all is sent to the chat', not tg.sent(), str(tg.sent()))
-    check("the owner's bell rings once for the failed turn", len(bell) == 1, str(bell))
-    check(
+    record('CANARY: nothing at all is sent to the chat', not tg.sent(), str(tg.sent()))
+    record("the owner's bell rings once for the failed turn", len(bell_log) == 1, str(bell_log))
+    record(
         'the bell names the fix: sign in again on the Models page',
-        bool(bell) and 'Models' in bell[0] and SHOT[:40] in bell[0],
-        str(bell),
+        bool(bell_log) and 'Models' in bell_log[0] and SHOT_TEXT[:40] in bell_log[0],
+        str(bell_log),
     )
 
 
-def main_test(mp):
+def main_test(patcher):
     _detector()
     _gate()
     _bot_stream()
-    _channel_turns(mp)
+    _channel_turns(patcher)
     _end_to_end()
 
 
 def test_bot_signin_answer(monkeypatch):
     main_test(monkeypatch)
-    assert not _fails, _fails
+    assert not _failures, _failures
 
 
 if __name__ == '__main__':
@@ -393,5 +407,5 @@ if __name__ == '__main__':
         main_test(_mp)
     finally:
         _mp.undo()
-    print(('\nFAILED: ' + ', '.join(_fails)) if _fails else '\nAll passed')
-    sys.exit(1 if _fails else 0)
+    print(('\nFAILED: ' + ', '.join(_failures)) if _failures else '\nAll passed')
+    sys.exit(1 if _failures else 0)

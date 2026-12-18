@@ -1,15 +1,18 @@
-"""Phát hành nhóm chat team: kho nhóm của bản dựng đời trước (lược đồ lúc T1, chưa có các cột thêm về sau) mở bằng
-mã phát hành thì tự nâng, giữ nguyên dữ liệu, và mọi thao tác mới chạy được.
+"""Shipping team chat: a team store written by an earlier build (the T1 schema, before the later
+columns existed) is upgraded in place when the release code opens it, keeps its data, and accepts
+every new operation.
 
     python tests/run.py team_release -v
 
-Các cột thêm sau T1: `team_turns.committed_at` (bài học ghi một lần), `teams.pinned_at` (ghim), `team_members.identity_json`
-(nhân dạng lịch sử theo agent_key). Lược đồ T1 chép nguyên văn dưới đây để test không cần lịch sử git. SQLite tạm.
+Columns added after T1: `team_turns.committed_at` (a lesson is written once), `teams.pinned_at`
+(pinning), `team_members.identity_json` (historical identity per agent_key). The T1 schema is
+copied verbatim below so the test needs no git history. The database is a throwaway SQLite file.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import sqlite3
+import subprocess
 import tempfile
 import time
 from contextlib import closing
@@ -18,21 +21,19 @@ from pathlib import Path
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-team-release-')
 
 import team_store  # noqa: E402
+import ui_targets  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-# Lược đồ kho nhóm lúc T1, nguyên văn.
+# The team store schema as it was at T1, verbatim.
 T1_SCHEMA = """
 CREATE TABLE IF NOT EXISTS teams(
   team_id TEXT PRIMARY KEY, brain_id TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
@@ -67,114 +68,127 @@ CREATE TABLE IF NOT EXISTS agent_busy(
   agent_key TEXT PRIMARY KEY, team_id TEXT NOT NULL, turn_id TEXT NOT NULL, lease_until REAL NOT NULL);
 """
 
-d = Path(tempfile.mkdtemp(prefix='naota-team-release-store-'))
-path = d / 'team.sqlite3'
+# One team from the T1 era: a leader, a member who left, one settled turn and its creation event.
 now = time.time()
-with closing(sqlite3.connect(str(path))) as c:
-    c.executescript(T1_SCHEMA)
-    c.execute(
-        "INSERT INTO teams VALUES('tm_old','B','Nhóm cũ','mô tả','s1','ag_lan','limited','active','{\"daily_turns\": 40, \"task_turns\": 30}',?,?)",
+T1_ROWS = (
+    (
+        "INSERT INTO teams VALUES('tm_old','B','Nhóm cũ','mô tả','s1','ag_lan','limited','active',"
+        '\'{"daily_turns": 40, "task_turns": 30}\',?,?)',
         (now - 100, now - 100),
-    )
-    c.execute(
+    ),
+    (
         "INSERT INTO team_members VALUES('tm_old','ag_lan','lan','leader','active',0,?,NULL)",
         (now - 100,),
-    )
-    c.execute(
+    ),
+    (
         "INSERT INTO team_members VALUES('tm_old','ag_cu','cu','member','removed',0,?,?)",
         (now - 100, now - 50),
-    )
-    c.execute(
-        "INSERT INTO team_turns(turn_id,team_id,agent_key,role,status,created_at) VALUES('tu_1','tm_old','ag_lan',"
-        "'leader_reply','ok',?)",
+    ),
+    (
+        'INSERT INTO team_turns(turn_id,team_id,agent_key,role,status,created_at) '
+        "VALUES('tu_1','tm_old','ag_lan','leader_reply','ok',?)",
         (now - 90,),
-    )
-    c.execute(
+    ),
+    (
         "INSERT INTO team_events(team_id,kind,by,created_at) VALUES('tm_old','created','owner',?)",
         (now - 100,),
-    )
-    c.commit()
+    ),
+)
 
-ts = team_store.TeamStore(path)
-with closing(sqlite3.connect(str(path))) as c:
-    cols = {
-        t: {r[1] for r in c.execute(f'PRAGMA table_info({t})').fetchall()}
-        for t in ('teams', 'team_members', 'team_turns')
+db_path = Path(tempfile.mkdtemp(prefix='naota-team-release-store-')) / 'team.sqlite3'
+with closing(sqlite3.connect(str(db_path))) as db:
+    db.executescript(T1_SCHEMA)
+    for sql, params in T1_ROWS:
+        db.execute(sql, params)
+    db.commit()
+
+teams = team_store.TeamStore(db_path)
+with closing(sqlite3.connect(str(db_path))) as db:
+    columns = {
+        table: {row[1] for row in db.execute(f'PRAGMA table_info({table})').fetchall()}
+        for table in ('teams', 'team_members', 'team_turns')
     }
 check(
-    'kho đời T1 mở bằng mã phát hành: tự thêm pinned_at, identity_json, committed_at',
-    'pinned_at' in cols['teams']
-    and 'identity_json' in cols['team_members']
-    and 'committed_at' in cols['team_turns'],
-    cols,
+    'a T1 store opened by the release code gains pinned_at, identity_json and committed_at',
+    'pinned_at' in columns['teams']
+    and 'identity_json' in columns['team_members']
+    and 'committed_at' in columns['team_turns'],
+    columns,
 )
-t = ts.get('tm_old')
-check(
-    'nhóm cũ giữ nguyên: tên, trưởng nhóm, trần đã đổi, chưa ghim',
-    t
-    and t['name'] == 'Nhóm cũ'
-    and t['leader_key'] == 'ag_lan'
-    and t['caps']['task_turns'] == 30
-    and t['pinned_at'] is None,
-    t,
-)
-check(
-    'nhóm cũ đã lưu trần ngày 40: trần đó không còn áp (17/11/2026), không giới hạn',
-    t['caps']['daily_turns'] is None,
-    t['caps'],
-)
-mem = ts.members('tm_old', include_removed=True)
-check(
-    'thành viên cũ giữ nguyên (cả người đã rời), chưa có ảnh chụp nhân dạng',
-    {m['agent_key']: m['status'] for m in mem} == {'ag_lan': 'active', 'ag_cu': 'removed'}
-    and all(m['identity'] is None for m in mem),
-    mem,
-)
-check('lượt cũ vẫn đếm (trần ngày)', ts.count_team_turns('tm_old', now - 1000) == 1)
-check('danh sách nhóm đọc được', [x['team_id'] for x in ts.list_teams('B')] == ['tm_old'])
-ts.set_pinned('tm_old', True)
-ts.set_identity('tm_old', 'ag_cu', {'slug': 'cu', 'name': 'Cũ', 'avatar': None})
-check(
-    'thao tác mới chạy được trên kho cũ: ghim, chụp nhân dạng',
-    ts.get('tm_old')['pinned_at'] is not None
-    and next(m for m in ts.members('tm_old', include_removed=True) if m['agent_key'] == 'ag_cu')[
-        'identity'
-    ]['name']
-    == 'Cũ',
-)
-check(
-    'bản ghi chặn tra theo việc chạy được trên kho cũ (chưa có bản ghi thì None)',
-    ts.cap_record('tm_old', 't_x') is None,
-)
-ts2 = team_store.TeamStore(path)
-check('mở lại lần hai: không lỗi, dữ liệu mới còn', ts2.get('tm_old')['pinned_at'] is not None)
 
-# Review tích hợp: snapshot và bản giữ lại của MỌI kho bị nâng (chứa toàn bộ chat, việc) không được lên git khi
-# Naota chạy với thư mục state mặc định server/ (bản fork phải sạch).
-import subprocess  # noqa: E402
+old_team = teams.get('tm_old')
+check(
+    'the old team is intact: name, leader, the changed cap, not pinned',
+    old_team
+    and old_team['name'] == 'Nhóm cũ'
+    and old_team['leader_key'] == 'ag_lan'
+    and old_team['caps']['task_turns'] == 30
+    and old_team['pinned_at'] is None,
+    old_team,
+)
+check(
+    'the stored daily cap of 40 no longer applies (17/11/2026): unlimited',
+    old_team['caps']['daily_turns'] is None,
+    old_team['caps'],
+)
 
-names = [
-    f'server/{base}{tag}'
+roster = teams.members('tm_old', include_removed=True)
+check(
+    'old members are intact (the one who left too), with no identity snapshot yet',
+    {m['agent_key']: m['status'] for m in roster} == {'ag_lan': 'active', 'ag_cu': 'removed'}
+    and all(m['identity'] is None for m in roster),
+    roster,
+)
+check('the old turn still counts (daily cap)', teams.count_team_turns('tm_old', now - 1000) == 1)
+check('the team list can be read', [x['team_id'] for x in teams.list_teams('B')] == ['tm_old'])
+
+teams.set_pinned('tm_old', True)
+teams.set_identity('tm_old', 'ag_cu', {'slug': 'cu', 'name': 'Cũ', 'avatar': None})
+
+
+def departed_member():
+    roster_now = teams.members('tm_old', include_removed=True)
+    return next(m for m in roster_now if m['agent_key'] == 'ag_cu')
+
+
+check(
+    'new operations work on the old store: pinning and the identity snapshot',
+    teams.get('tm_old')['pinned_at'] is not None and departed_member()['identity']['name'] == 'Cũ',
+)
+check(
+    'the per-job block record works on the old store (None when there is none)',
+    teams.cap_record('tm_old', 't_x') is None,
+)
+reopened = team_store.TeamStore(db_path)
+check(
+    'opening a second time: no error, the new data is there',
+    reopened.get('tm_old')['pinned_at'] is not None,
+)
+
+# Integration review: the snapshot and the kept copy of EVERY upgraded store (holding all chats
+# and jobs) must stay out of git when Naota runs with the default state folder server/ (a fork
+# has to stay clean).
+upgrade_leftovers = [
+    f'server/{base}{suffix}'
     for base in ('conversations.db', 'kanban.sqlite3', 'team.sqlite3')
-    for tag in ('.pre-team-chat', '.post-team-chat-20261014-120000')
+    for suffix in ('.pre-team-chat', '.post-team-chat-20261014-120000')
 ]
-not_ignored = [
-    n
-    for n in names
-    if subprocess.run(['git', 'check-ignore', '-q', n], cwd=str(ROOT)).returncode != 0
+tracked = [
+    name
+    for name in upgrade_leftovers
+    if subprocess.run(['git', 'check-ignore', '-q', name], cwd=str(ROOT)).returncode != 0
 ]
 check(
-    'snapshot .pre-team-chat và bản giữ lại .post-team-chat-* của ba kho đều bị gitignore',
-    not not_ignored,
-    not_ignored,
+    'the .pre-team-chat snapshot and the .post-team-chat-* copy of all three stores are gitignored',
+    not tracked,
+    tracked,
 )
 
-# Review tích hợp: bí danh "nhom" trơn của trang Nhóm khớp cụm con nên cướp các câu nói về NHÓM thanh bên ("nhóm
-# việc", "nhóm code"...). Kết quả của những câu đó phải giữ như trước; chỉ câu gọi đúng trang Nhóm mới ra trang Nhóm.
-import ui_targets  # noqa: E402
-
-# Kanban became the Tasks page, so "việc" now lands on "tasks" (same place, new id).
-same_as_0137 = {
+# Integration review: a bare "nhom" alias for the Teams page matched as a sub-phrase and hijacked
+# phrases about sidebar GROUPS ("nhóm việc", "nhóm code"...). Those must land where they used to;
+# only phrases that really ask for the Teams page go there.
+# Kanban became the Tasks page, so "việc" now resolves to "tasks" (same place, new id).
+UNCHANGED_SINCE_0137 = {
     'nhóm việc': 'tasks',
     'nhóm code': 'terminal',
     'mở nhóm trợ lý': 'workspace',
@@ -184,13 +198,17 @@ same_as_0137 = {
     'mở cộng sự': 'workspace',
     'trang việc': 'tasks',
 }
-got = {s: ui_targets.resolve_page(s) for s in same_as_0137}
+resolved = {phrase: ui_targets.resolve_page(phrase) for phrase in UNCHANGED_SINCE_0137}
 check(
-    'giọng nói: câu nói về nhóm thanh bên giữ đúng trang như trước',
-    got == same_as_0137,
-    {s: (got[s], same_as_0137[s]) for s in got if got[s] != same_as_0137[s]},
+    'voice: phrases about sidebar groups keep their old page',
+    resolved == UNCHANGED_SINCE_0137,
+    {
+        p: (resolved[p], UNCHANGED_SINCE_0137[p])
+        for p in resolved
+        if resolved[p] != UNCHANGED_SINCE_0137[p]
+    },
 )
-to_teams = [
+TEAMS_PAGE_PHRASES = [
     'nhóm',
     'mở trang nhóm',
     'trang nhóm',
@@ -200,10 +218,12 @@ to_teams = [
     'teams',
     'mở trang teams',
 ]
-got = {s: ui_targets.resolve_page(s) for s in to_teams}
+resolved = {phrase: ui_targets.resolve_page(phrase) for phrase in TEAMS_PAGE_PHRASES}
 check(
-    'giọng nói: gọi đúng trang Nhóm thì ra trang Nhóm', all(v == 'teams' for v in got.values()), got
+    'voice: asking for the Teams page lands on the Teams page',
+    all(page == 'teams' for page in resolved.values()),
+    resolved,
 )
 
-print(f"\n{'FAIL' if fails else 'PASS'} - test_team_release: {len(fails)} lỗi")
-raise SystemExit(1 if fails else 0)
+print(f'\n{"FAIL" if failures else "PASS"} - test_team_release: {len(failures)} lỗi')
+raise SystemExit(1 if failures else 0)

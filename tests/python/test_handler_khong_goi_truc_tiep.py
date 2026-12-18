@@ -1,125 +1,139 @@
-"""Không code nội bộ nào được gọi thẳng một route handler như hàm Python thường.
+"""No internal code may call a route handler as if it were an ordinary Python function.
 
-    python tests/run.py handler_khong_goi_truc_tiep     (KHÔNG mạng)
+    python tests/run.py handler_khong_goi_truc_tiep     (no network)
 
-Bối cảnh: khối Telegram gọi thẳng 5 handler (`await list_agents(brain)`,
-`await provider_models(provider=pid)`, `await list_brains()`, `await list_skills(brain)`,
-`await list_workflows(brain)` - 6 chỗ). Chạy được nên không ai thấy, nhưng đó là bom hẹn giờ:
-tham số mặc định của handler là ĐỐI TƯỢNG `fastapi.params.Query`, không phải chuỗi. Ngày nào
-có người gọi thiếu đối số thì `brain` thành một Query object, `_brain_root` nhận vào rồi
-`os.path.isdir(Query)` ném TypeError - và nó nổ ở Telegram chứ không ở chỗ vừa sửa.
+Background: the Telegram block called five handlers directly, in six places
+(`await list_agents(brain)`, `await provider_models(provider=pid)`, `await list_brains()`,
+`await list_skills(brain)`, `await list_workflows(brain)`). It worked, so nobody noticed, but it
+was a time bomb: a handler's default arguments are `fastapi.params.Query` OBJECTS, not strings.
+The day someone left an argument out, `brain` would arrive as a Query object, `_brain_root`
+would pass it to `os.path.isdir(Query)`, and the TypeError would surface in Telegram, far away
+from the edit that caused it.
 
-Cách chữa đã áp dụng: handler chỉ còn là lớp vỏ HTTP mỏng bọc quanh một hàm THUẦN
-(`agents_index`, `workflows_index`, `skills_index`, `provider_models_index`,
-`_list_brains_sync`), và nội bộ gọi hàm thuần đó.
+The fix: each handler is now a thin HTTP shell around a PLAIN function (`agents_index`,
+`workflows_index`, `skills_index`, `provider_models_index`, `_list_brains_sync`), and internal
+code calls the plain function.
 
-Test này quét bằng AST nên bắt được cả các khối khác, không chỉ Telegram.
+The scan works on the AST, so it catches every module, not only the Telegram one.
 """
 
 import ast
 import sys
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
+def expect(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
-HTTP = {'get', 'post', 'put', 'delete', 'patch', 'websocket'}
+HTTP_VERBS = {'get', 'post', 'put', 'delete', 'patch', 'websocket'}
+PLAIN_CORES = ('agents_index', 'workflows_index', 'skills_index')
 
 
-def cay(path):
+def parse(path):
     return ast.parse(path.read_text(encoding='utf-8', errors='replace'), filename=str(path))
 
 
-def handlers_cua(tree):
-    """{tên handler -> dòng khai báo} trong một file."""
-    out = {}
+def route_handlers(tree):
+    """Map each route handler defined in a module to the line it is declared on."""
+    handlers = {}
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        for dec in node.decorator_list:
-            f = dec.func if isinstance(dec, ast.Call) else dec
-            # bắt cả @app.get(...) lẫn @router.get(...)
-            if isinstance(f, ast.Attribute) and f.attr in HTTP:
-                out[node.name] = node.lineno
-    return out
+        for decorator in node.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            # Matches @app.get(...) and @router.get(...) alike.
+            if isinstance(target, ast.Attribute) and target.attr in HTTP_VERBS:
+                handlers[node.name] = node.lineno
+    return handlers
 
 
-# Quét TOÀN BỘ server/, không riêng main.py + routes/: bản trước chỉ soi hai chỗ đó nên
-# `bench_hotpath.py` gọi `main.list_brains()` lọt lưới suốt.
-FILES = sorted(SERVER.rglob('*.py'))
-TREES = {}
-for f in FILES:
-    try:
-        TREES[f] = cay(f)
-    except SyntaxError:
-        pass
+def parse_server_tree():
+    """Every .py under server/, not just main.py and routes/: the earlier version looked at only
+    those two, and `bench_hotpath.py` calling `main.list_brains()` slipped through."""
+    trees = {}
+    for path in sorted(SERVER.rglob('*.py')):
+        try:
+            trees[path] = parse(path)
+        except SyntaxError:
+            pass
+    return trees
 
-# handler theo TỪNG MODULE (không gộp một rổ): cần biết `main.` hay `skill_router.` mới
-# phân biệt được `main.list_brains()` (vi phạm) với `skill_router.list_skills()` (hàm khác
-# trùng tên, hoàn toàn hợp lệ). Gộp một rổ là báo động giả hàng loạt.
-H_THEO_MODULE = {f.stem: handlers_cua(t) for f, t in TREES.items()}
-tong_h = sum(len(v) for v in H_THEO_MODULE.values())
 
-vi_pham = []
-for f, tree in TREES.items():
-    cua_minh = H_THEO_MODULE.get(f.stem, {})
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        if isinstance(fn, ast.Name):  # gọi trần: list_brains()
-            if fn.id in cua_minh:
-                vi_pham.append(
-                    f'{f.name}:{node.lineno} gọi {fn.id}() ' f'(khai báo dòng {cua_minh[fn.id]})'
-                )
-        elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
-            # qua module khác: main.list_brains(). Chỉ tính khi module ĐÓ thật sự khai báo
-            # handler tên đó -> không dính hàm thường trùng tên ở module không có route nào.
-            khac = H_THEO_MODULE.get(fn.value.id)
-            if khac and fn.attr in khac:
-                vi_pham.append(
-                    f'{f.name}:{node.lineno} gọi {fn.value.id}.{fn.attr}() '
-                    f'(handler khai báo ở {fn.value.id}.py dòng {khac[fn.attr]})'
-                )
+def find_direct_calls(trees, handlers_by_module):
+    """List every call site that invokes a route handler directly."""
+    violations = []
+    for path, tree in trees.items():
+        own_handlers = handlers_by_module.get(path.stem, {})
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = node.func
+            if isinstance(callee, ast.Name):
+                # A bare call inside the same module: list_brains()
+                if callee.id in own_handlers:
+                    violations.append(
+                        f'{path.name}:{node.lineno} gọi {callee.id}() '
+                        f'(khai báo dòng {own_handlers[callee.id]})'
+                    )
+            elif isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+                # Through another module: main.list_brains(). It only counts when THAT module
+                # really declares a handler of that name, so a same-named plain function in a
+                # module without routes is left alone.
+                module = callee.value.id
+                other_handlers = handlers_by_module.get(module)
+                if other_handlers and callee.attr in other_handlers:
+                    violations.append(
+                        f'{path.name}:{node.lineno} gọi {module}.{callee.attr}() '
+                        f'(handler khai báo ở {module}.py dòng {other_handlers[callee.attr]})'
+                    )
+    return violations
 
-check(f'quét được {tong_h} route handler trong {len(TREES)} file', tong_h > 100)
-check(
-    'không chỗ nào gọi route handler như hàm thường'
-    + ('\n       ' + '\n       '.join(vi_pham) if vi_pham else ''),
-    not vi_pham,
-)
 
-# ---- Các hàm lõi phải tồn tại và gọi được KHÔNG cần đối số kiểu FastAPI ----
+trees = parse_server_tree()
+# Handlers are kept PER MODULE, not in one pool: only the `main.` or `skill_router.` prefix tells
+# `main.list_brains()` (a violation) apart from `skill_router.list_skills()` (a different,
+# perfectly fine function that shares a name). One pool would raise false alarms everywhere.
+handlers_by_module = {path.stem: route_handlers(tree) for path, tree in trees.items()}
+handler_total = sum(len(handlers) for handlers in handlers_by_module.values())
+violations = find_direct_calls(trees, handlers_by_module)
+
+expect(f'quét được {handler_total} route handler trong {len(trees)} file', handler_total > 100)
+violation_lines = '\n       ' + '\n       '.join(violations) if violations else ''
+expect('không chỗ nào gọi route handler như hàm thường' + violation_lines, not violations)
+
+# The plain cores must exist and work WITHOUT any FastAPI-style argument.
 import main  # noqa: E402
 
-for ten in ('agents_index', 'workflows_index', 'skills_index', '_list_brains_sync'):
-    check(f'main.{ten} tồn tại (lõi thuần cho nội bộ dùng)', callable(getattr(main, ten, None)))
-check('main.provider_models_index tồn tại', callable(getattr(main, 'provider_models_index', None)))
+for label in (*PLAIN_CORES, '_list_brains_sync'):
+    expect(
+        f'main.{label} tồn tại (lõi thuần cho nội bộ dùng)', callable(getattr(main, label, None))
+    )
+expect('main.provider_models_index tồn tại', callable(getattr(main, 'provider_models_index', None)))
 
-# Gọi thật với chuỗi thường - đây chính là thứ trước đây sẽ nổ nếu ai đó gọi handler thiếu đối số.
-for ten in ('agents_index', 'workflows_index', 'skills_index'):
+# Call them for real with a plain string: exactly what used to blow up when a handler was called
+# with an argument missing.
+for label in PLAIN_CORES:
     try:
-        getattr(main, ten)('brain')
-        ok = True
-    except Exception as e:
-        ok = False
-        print(f'       {ten} lỗi: {type(e).__name__}: {e}')
-    check(f"{ten}('brain') chạy được với chuỗi thường", ok)
+        getattr(main, label)('brain')
+        worked = True
+    except Exception as error:
+        worked = False
+        print(f'       {label} lỗi: {type(error).__name__}: {error}')
+    expect(f"{label}('brain') chạy được với chuỗi thường", worked)
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
+if _failures:
+    print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
     sys.exit(1)
 print('TẤT CẢ PASS')

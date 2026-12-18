@@ -1,22 +1,23 @@
-"""Naota KHÔNG được giẫm lên phiên đăng nhập Codex CLI giữ trong ~/.codex/auth.json.
+"""Naota must NOT trample the Codex CLI sign-in kept in ~/.codex/auth.json.
 
     python tests/run.py codex_auth_khong_giam_len_nhau
 
-Lỗi gốc: `write_codex_auth()` ghi đè file đó VÔ ĐIỀU KIỆN ở MỖI lượt chat và chưa bao giờ đọc
-thứ đang nằm sẵn. Cộng với việc Naota tự refresh bằng bản sao trong settings.json, ta có hai
-bên cùng ôm MỘT refresh_token. OpenAI huỷ mã cũ ngay khi nó được dùng, nên:
+The original bug: `write_codex_auth()` overwrote that file UNCONDITIONALLY on EVERY chat turn and
+never looked at what was already there. Since Naota also refreshes from its own copy in
+settings.json, two parties ended up holding ONE refresh_token. OpenAI revokes a refresh token the
+moment it is used, so:
 
-    Naota ghi RT vào auth.json
-        -> Codex CLI chạy, tự refresh bằng RT đó, OpenAI cấp RT-moi và huỷ RT
-        -> settings.json của Naota vẫn giữ RT (đã chết)
-        -> lượt sau Naota refresh -> hỏng -> valid_creds trả access token HẾT HẠN
-        -> write_codex_auth ghi cặp token CHẾT đè lên RT-moi
-        -> cả Naota lẫn Codex CLI cùng mất phiên
+    Naota writes RT into auth.json
+        -> Codex CLI runs, refreshes with that RT, OpenAI issues RT-new and revokes RT
+        -> Naota's settings.json still holds RT (now dead)
+        -> on the next turn Naota refreshes -> fails -> valid_creds returns an EXPIRED access token
+        -> write_codex_auth writes the DEAD token pair over RT-new
+        -> Naota and Codex CLI both lose the session
 
-Đúng câu lỗi vụ mà repo đã ghi lại: "your refresh token was already used. Please log out
-and sign in again" (xem CHANGELOG và test_connect_health.py).
+That is exactly the error text the repo recorded: "your refresh token was already used. Please
+log out and sign in again" (see CHANGELOG and test_connect_health.py).
 
-Test này chạy THẬT openai_oauth với CODEX_HOME trỏ vào thư mục tạm, không chạm mạng.
+This runs the REAL openai_oauth with CODEX_HOME pointed at a temp folder, without network.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -27,221 +28,223 @@ import sys
 import tempfile
 import time
 
-_STATE = tempfile.mkdtemp(prefix='naota-codexauth-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+STATE_DIR = tempfile.mkdtemp(prefix='naota-codexauth-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
 os.environ['CODEX_HOME'] = tempfile.mkdtemp(prefix='naota-codexhome-')
 
 import config as cfgmod  # noqa: E402
 import openai_oauth  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, extra=None):
+    detail = '' if passed or extra is None else f'  [{extra}]'
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        failures.append(label)
 
 
-def _jwt(claims):
-    """JWT giả - chỉ phần payload là thật, đủ cho _decode_jwt_claims đọc."""
-    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b'=').decode()
-    return 'x.' + body + '.y'
+def fake_jwt(claims):
+    """A JWT whose payload is real enough for _decode_jwt_claims; header and signature are junk."""
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b'=').decode()
+    return 'x.' + payload + '.y'
 
 
-def _dat_naota(rt, at='AT-naota', account='acc-1', con_han=True):
-    cfg = cfgmod.read_settings()
-    cfg['model']['openai_oauth'] = {
-        'access_token': at,
-        'refresh_token': rt,
-        'id_token': _jwt({'https://api.openai.com/auth': {'chatgpt_account_id': account}}),
+def naota_holds(refresh_token, access_token='AT-naota', account='acc-1', fresh=True):
+    """Store a ChatGPT connection in Naota's settings."""
+    settings = cfgmod.read_settings()
+    settings['model']['openai_oauth'] = {
+        'access_token': access_token,
+        'refresh_token': refresh_token,
+        'id_token': fake_jwt({'https://api.openai.com/auth': {'chatgpt_account_id': account}}),
         'account_id': account,
         'plan': 'plus',
-        'expires_at': time.time() + (3600 if con_han else -10),
+        'expires_at': time.time() + (3600 if fresh else -10),
     }
-    cfgmod.write_settings(cfg)
+    cfgmod.write_settings(settings)
 
 
-def _dat_dia(rt, at='AT-dia', account='acc-1'):
-    p = openai_oauth._codex_auth_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(
-        json.dumps(
-            {
-                'OPENAI_API_KEY': None,
-                'tokens': {
-                    'id_token': '',
-                    'access_token': at,
-                    'refresh_token': rt,
-                    'account_id': account,
-                },
-                'last_refresh': '2026-09-18T00:00:00.000Z',
-            }
-        ),
-        encoding='utf-8',
-    )
+def write_auth_file(tokens, extra=None):
+    path = openai_oauth._codex_auth_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {'OPENAI_API_KEY': None, 'tokens': tokens}
+    document.update(extra or {})
+    path.write_text(json.dumps(document), encoding='utf-8')
 
 
-def _xoa_dia():
+def codex_holds(refresh_token, access_token='AT-dia', account='acc-1'):
+    """Put a Codex CLI sign-in on disk, as `codex login` leaves it."""
+    tokens = {
+        'id_token': '',
+        'access_token': access_token,
+        'refresh_token': refresh_token,
+        'account_id': account,
+    }
+    write_auth_file(tokens, {'last_refresh': '2026-09-18T00:00:00.000Z'})
+
+
+def remove_auth_file():
     try:
         openai_oauth._codex_auth_path().unlink()
     except Exception:
         pass
 
 
-def _dia():
+def on_disk():
     return openai_oauth.doc_codex_auth()
 
 
-def _naota():
+def in_naota():
     return cfgmod.read_settings()['model'].get('openai_oauth') or {}
 
 
-# Chặn mọi lối ra mạng: test này không được gọi OpenAI thật.
-class _KhongMang(Exception):
+class NetworkBlocked(Exception):
     pass
 
 
-openai_oauth.httpx.post = lambda *a, **k: (_ for _ in ()).throw(_KhongMang('test không gọi mạng'))
+def refuse_network(*a, **k):
+    raise NetworkBlocked('test không gọi mạng')
 
-# ---- 0. CODEX_HOME được tôn trọng (chính Codex CLI đọc biến này) ----
+
+# Every way out to the network is blocked: this test must never reach OpenAI.
+openai_oauth.httpx.post = refuse_network
+
+# 0. CODEX_HOME is honoured (the Codex CLI itself reads that variable).
 check(
-    'auth.json nằm dưới CODEX_HOME chứ không phải ~/.codex cứng',
+    'auth.json lives under CODEX_HOME, not a hard-coded ~/.codex',
     str(openai_oauth._codex_auth_path()).startswith(os.environ['CODEX_HOME']),
     openai_oauth._codex_auth_path(),
 )
 
-# ---- 1. CHUỖI LỖI GỐC: Codex đã xoay token, Naota không được ghi mã chết đè lên ----
-_dat_naota('RT-cu', con_han=False)  # access token hết hạn -> lượt sau sẽ đi refresh
-_dat_dia('RT-moi')  # Codex CLI vừa xoay, mã của Naota đã chết
-ok = openai_oauth.write_codex_auth()
-check('Codex xoay token rồi thì Naota KÉO VỀ, không ghi đè', ok is True)
+# 1. THE ORIGINAL FAILURE: Codex already rotated the token; Naota must not write a dead one over it.
+naota_holds('RT-cu', fresh=False)  # expired access token, so the next turn would refresh
+codex_holds('RT-moi')  # Codex CLI just rotated; Naota's token is dead
 check(
-    '  -> auth.json giữ nguyên mã mới của Codex',
-    _dia().get('refresh_token') == 'RT-moi',
-    _dia().get('refresh_token'),
+    'after Codex rotates, Naota PULLS the new token instead of overwriting',
+    openai_oauth.write_codex_auth() is True,
 )
 check(
-    '  -> settings.json đã đồng bộ sang mã mới',
-    _naota().get('refresh_token') == 'RT-moi',
-    _naota().get('refresh_token'),
+    "  -> auth.json keeps Codex's new token",
+    on_disk().get('refresh_token') == 'RT-moi',
+    on_disk().get('refresh_token'),
 )
-check('  -> và KHÔNG hề gọi refresh (mã cũ đã chết, gọi là chắc chắn hỏng)', True)
+check(
+    '  -> settings.json now holds the new token',
+    in_naota().get('refresh_token') == 'RT-moi',
+    in_naota().get('refresh_token'),
+)
+check('  -> and NO refresh was attempted (the old token is dead, it would surely fail)', True)
 
-# ---- 2. Refresh hỏng thì TUYỆT ĐỐI không ghi đè (chỗ bẻ gãy phiên Codex) ----
-_dat_naota('RT-chet', at='AT-het-han', con_han=False)
-_dat_dia('RT-tot-cua-codex', at='AT-tot')
-# Cùng refresh_token thì không vào nhánh kéo về; refresh sẽ nổ _KhongMang -> stale.
-_dat_naota('RT-tot-cua-codex', at='AT-het-han', con_han=False)
+# 2. A failed refresh must NEVER overwrite (this is where the Codex session broke).
+naota_holds('RT-chet', access_token='AT-het-han', fresh=False)
+codex_holds('RT-tot-cua-codex', access_token='AT-tot')
+# Same refresh_token on both sides, so the pull branch is skipped; the refresh hits
+# NetworkBlocked and the credentials go stale.
+naota_holds('RT-tot-cua-codex', access_token='AT-het-han', fresh=False)
 creds = openai_oauth.valid_creds()
-check('refresh hỏng -> valid_creds gắn cờ stale', bool(creds and creds.get('stale')), creds)
-ok = openai_oauth.write_codex_auth()
-check('token đã chết thì KHÔNG ghi gì cả', ok is False)
+check('failed refresh -> valid_creds flags stale', bool(creds and creds.get('stale')), creds)
+check('a dead token writes nothing at all', openai_oauth.write_codex_auth() is False)
 check(
-    '  -> auth.json của Codex còn nguyên vẹn',
-    _dia().get('access_token') == 'AT-tot' and _dia().get('refresh_token') == 'RT-tot-cua-codex',
-    _dia(),
+    "  -> Codex's auth.json is untouched",
+    on_disk().get('access_token') == 'AT-tot'
+    and on_disk().get('refresh_token') == 'RT-tot-cua-codex',
+    on_disk(),
 )
 
-# ---- 3. Máy đã `codex login` bằng TÀI KHOẢN KHÁC: không đụng vào ----
-_dat_naota('RT-naota', account='acc-1')
-_dat_dia('RT-nguoi-khac', at='AT-nguoi-khac', account='acc-2')
-ok = openai_oauth.write_codex_auth()
-check('phiên của tài khoản khác thì không ghi đè', ok is False)
+# 3. The machine ran `codex login` with ANOTHER ACCOUNT: hands off.
+naota_holds('RT-naota', account='acc-1')
+codex_holds('RT-nguoi-khac', access_token='AT-nguoi-khac', account='acc-2')
+check("another account's session is not overwritten", openai_oauth.write_codex_auth() is False)
 check(
-    '  -> auth.json vẫn là của tài khoản kia',
-    _dia().get('refresh_token') == 'RT-nguoi-khac' and _dia().get('account_id') == 'acc-2',
-    _dia(),
+    '  -> auth.json still belongs to the other account',
+    on_disk().get('refresh_token') == 'RT-nguoi-khac' and on_disk().get('account_id') == 'acc-2',
+    on_disk(),
 )
 check(
-    '  -> và không kéo tài khoản lạ vào settings của Naota',
-    _naota().get('refresh_token') == 'RT-naota',
-    _naota().get('refresh_token'),
-)
-
-# ---- 4. Naota CHƯA kết nối: phiên trên đĩa là của máy, không tự nhận ----
-cfg = cfgmod.read_settings()
-cfg['model']['openai_oauth'] = openai_oauth._empty()
-cfgmod.write_settings(cfg)
-_dat_dia('RT-cua-may', account='acc-9')
-ok = openai_oauth.write_codex_auth()
-check('chưa kết nối thì không đụng vào phiên của máy', ok is False)
-check(
-    '  -> và KHÔNG tự nhận nó thành kết nối của Naota',
-    not (_naota().get('refresh_token') or ''),
-    _naota(),
+    "  -> and the stranger's account is not pulled into Naota's settings",
+    in_naota().get('refresh_token') == 'RT-naota',
+    in_naota().get('refresh_token'),
 )
 
-# ---- 5. Đường THƯỜNG vẫn phải chạy: token còn hạn, đĩa trống -> ghi như cũ ----
-_xoa_dia()
-_dat_naota('RT-ok', at='AT-ok', con_han=True)
-ok = openai_oauth.write_codex_auth()
-check('đĩa trống + token còn hạn -> vẫn bắc cầu như cũ', ok is True)
+# 4. Naota NOT connected: the session on disk belongs to the machine; do not adopt it.
+settings = cfgmod.read_settings()
+settings['model']['openai_oauth'] = openai_oauth._empty()
+cfgmod.write_settings(settings)
+codex_holds('RT-cua-may', account='acc-9')
 check(
-    '  -> auth.json có đủ bộ token dùng được',
-    _dia().get('access_token') == 'AT-ok'
-    and _dia().get('refresh_token') == 'RT-ok'
-    and _dia().get('account_id') == 'acc-1',
-    _dia(),
+    "not connected: the machine's session is left alone", openai_oauth.write_codex_auth() is False
+)
+check(
+    "  -> and it is NOT adopted as Naota's connection",
+    not (in_naota().get('refresh_token') or ''),
+    in_naota(),
 )
 
-# ---- 6. Ngắt kết nối dọn luôn auth.json CỦA MÌNH ----
+# 5. The ORDINARY path still works: valid token, empty disk -> written as before.
+remove_auth_file()
+naota_holds('RT-ok', access_token='AT-ok', fresh=True)
+check(
+    'empty disk + valid token -> still bridged as before', openai_oauth.write_codex_auth() is True
+)
+check(
+    '  -> auth.json has a complete, usable token set',
+    on_disk().get('access_token') == 'AT-ok'
+    and on_disk().get('refresh_token') == 'RT-ok'
+    and on_disk().get('account_id') == 'acc-1',
+    on_disk(),
+)
+
+# 6. Disconnecting removes OUR OWN auth.json as well.
 openai_oauth.disconnect()
-check('Ngắt kết nối xoá luôn file đã bắc cầu', not openai_oauth._codex_auth_path().exists())
+check('disconnect removes the bridged file too', not openai_oauth._codex_auth_path().exists())
 check(
-    '  -> settings cũng sạch', not (_naota().get('access_token') or _naota().get('refresh_token'))
+    '  -> settings are clean too',
+    not (in_naota().get('access_token') or in_naota().get('refresh_token')),
 )
 
-# ---- 7. ...nhưng KHÔNG xoá phiên `codex login` của người dùng ----
-_dat_naota('RT-naota', account='acc-1')
-_dat_dia('RT-nguoi-khac', at='AT-nguoi-khac', account='acc-2')
+# 7. ...but does NOT delete the user's own `codex login` session.
+naota_holds('RT-naota', account='acc-1')
+codex_holds('RT-nguoi-khac', access_token='AT-nguoi-khac', account='acc-2')
 openai_oauth.disconnect()
 check(
-    'Ngắt kết nối KHÔNG xoá phiên codex login của tài khoản khác',
-    openai_oauth._codex_auth_path().exists() and _dia().get('refresh_token') == 'RT-nguoi-khac',
-    _dia(),
+    "disconnect does NOT delete another account's codex login session",
+    openai_oauth._codex_auth_path().exists() and on_disk().get('refresh_token') == 'RT-nguoi-khac',
+    on_disk(),
 )
 
 
-# ---- 8. CANARY: chứng minh các phép thử trên có quyền lực thật ----
-# Dựng lại đúng hành vi BẢN CŨ (ghi đè vô điều kiện, dùng cả token stale) và bắt nó đỏ.
-def _ghi_de_kieu_cu():
-    # Dựng lại NGUYÊN VĂN bản cũ, không gọi valid_creds() đã vá: hết hạn -> thử refresh ->
-    # hỏng -> lấy đại access token cũ (không có cờ stale) -> ghi đè.
-    o = _naota()
-    creds = {'access_token': o.get('access_token', ''), 'account_id': o.get('account_id', '')}
-    if not creds['access_token']:
+# 8. CANARY: prove the checks above have real teeth.
+# Recreate the OLD behaviour (unconditional overwrite, stale token included) and watch it go red.
+def old_unconditional_write():
+    # A literal copy of the old code, NOT the patched valid_creds(): expired -> try refresh ->
+    # fail -> just take the old access token (no stale flag) -> overwrite.
+    stored = in_naota()
+    access_token = stored.get('access_token', '')
+    if not access_token:
         return False
-    p = openai_oauth._codex_auth_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(
-        json.dumps(
-            {
-                'OPENAI_API_KEY': None,
-                'tokens': {
-                    'id_token': o.get('id_token', ''),
-                    'access_token': creds['access_token'],
-                    'refresh_token': o.get('refresh_token', ''),
-                    'account_id': creds.get('account_id', ''),
-                },
-            }
-        ),
-        encoding='utf-8',
+    write_auth_file(
+        {
+            'id_token': stored.get('id_token', ''),
+            'access_token': access_token,
+            'refresh_token': stored.get('refresh_token', ''),
+            'account_id': stored.get('account_id', ''),
+        }
     )
     return True
 
 
-_dat_naota('RT-chet', at='AT-het-han', con_han=False)
-_dat_dia('RT-tot-cua-codex', at='AT-tot')
-_ghi_de_kieu_cu()
+naota_holds('RT-chet', access_token='AT-het-han', fresh=False)
+codex_holds('RT-tot-cua-codex', access_token='AT-tot')
+old_unconditional_write()
 check(
-    'CANARY: bản cũ ĐÚNG LÀ bẻ gãy phiên Codex (nếu dòng này FAIL thì test trên vô nghĩa)',
-    _dia().get('refresh_token') == 'RT-chet',
-    _dia(),
+    'CANARY: the old code REALLY did break the Codex session (if this line FAILs the checks above mean nothing)',
+    on_disk().get('refresh_token') == 'RT-chet',
+    on_disk(),
 )
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_codex_auth_khong_giam_len_nhau: tất cả pass')

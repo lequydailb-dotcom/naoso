@@ -1,6 +1,12 @@
-"""A completed Claude response must not wait forever for the CLI result envelope."""
+"""Once Claude has clearly finished answering, Naota must not hang waiting for the CLI result.
 
-from _paths import ROOT, SERVER  # noqa: F401
+The CLI normally closes a turn with a ResultMessage carrying cost and usage. Sometimes that
+envelope never arrives; the turn should then be closed from the answer itself (marked as
+recovered), but only when nothing else is still running: tools, sub-agents, hooks, tasks or
+a stream that has started a new message all mean the turn is not over yet.
+"""
+
+import _paths  # noqa: F401
 import asyncio
 import os
 import tempfile
@@ -10,6 +16,14 @@ from unittest.mock import patch
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-completion-'))
 import claude_agent_sdk as sdk
 from claude_sdk_engine import ClaudeSDK
+
+FAST_TIMEOUTS = {
+    'NAOTA_CLAUDE_RESULT_TIMEOUT': '0.05',
+    'NAOTA_CLAUDE_IDLE_TIMEOUT': '0',
+    'NAOTA_CLAUDE_FIRST_TIMEOUT': '0',
+}
+# Longer than the result timeout above, so a late result proves Naota really waited.
+LATE = 0.12
 
 
 def answer(text='Xong', stop='end_turn', parent=None):
@@ -35,206 +49,223 @@ def result():
     )
 
 
-async def run_case(messages, monitored=True):
-    class Client:
-        def __init__(self, options=None):
-            self.closed = False
+def stream(event, parent=None):
+    return sdk.StreamEvent(uuid='u1', session_id='s1', event=event, parent_tool_use_id=parent)
 
-        async def connect(self):
-            pass
 
-        async def query(self, prompt):
-            pass
+def system(subtype, **data):
+    return sdk.SystemMessage(subtype=subtype, data=data)
 
-        async def interrupt(self):
-            raise AssertionError('completed answer needs no interrupt request')
 
-        async def disconnect(self):
-            self.closed = True
+class FakeClient:
+    """Stands in for ClaudeSDKClient and replays a scripted message stream."""
 
-        def receive_response(self):
-            return messages()
+    def __init__(self, script) -> None:
+        self.script = script
+        self.closed = False
 
-    client = Client()
+    async def connect(self) -> None:
+        pass
+
+    async def query(self, prompt) -> None:
+        pass
+
+    async def interrupt(self) -> None:
+        raise AssertionError('completed answer needs no interrupt request')
+
+    async def disconnect(self) -> None:
+        self.closed = True
+
+    def receive_response(self):
+        return self.script()
+
+
+async def run_case(script, monitored=True):
+    client = FakeClient(script)
+    fake_options = SimpleNamespace(include_hook_events=monitored)
     with (
         patch.object(sdk, 'ClaudeSDKClient', return_value=client),
         patch.object(ClaudeSDK, 'is_available', return_value=True),
-        patch.object(
-            ClaudeSDK, '_options', return_value=SimpleNamespace(include_hook_events=monitored)
-        ),
+        patch.object(ClaudeSDK, '_options', return_value=fake_options),
         patch('claude_token_gate.xep_hang', return_value=''),
-        patch.dict(
-            os.environ,
-            {
-                'NAOTA_CLAUDE_RESULT_TIMEOUT': '0.05',
-                'NAOTA_CLAUDE_IDLE_TIMEOUT': '0',
-                'NAOTA_CLAUDE_FIRST_TIMEOUT': '0',
-            },
-        ),
+        patch.dict(os.environ, FAST_TIMEOUTS),
     ):
         engine = ClaudeSDK(tag='completion-test')
         engine.session_id = 's1'
-        events = []
+        collected = []
 
-        async def consume():
+        async def drain() -> None:
             async for event in engine.query('test'):
-                events.append(event)
+                collected.append(event)
 
         try:
-            await asyncio.wait_for(consume(), 0.5)
+            await asyncio.wait_for(drain(), 0.5)
         except asyncio.TimeoutError:
             raise AssertionError(
                 'Claude reported end_turn but Naota kept waiting for result'
             ) from None
     assert client.closed, 'SDK connection must be closed'
-    return events
+    return collected
 
 
-async def main():
-    async def missing_result():
+def finals_in(events):
+    return [event for event in events if event['type'] == 'final']
+
+
+async def final_of(script, monitored=True):
+    return finals_in(await run_case(script, monitored=monitored))[0]
+
+
+async def check_missing_and_normal_result():
+    async def result_never_comes():
         yield answer()
         await asyncio.Event().wait()
 
-    evs = await run_case(missing_result)
-    finals = [e for e in evs if e['type'] == 'final']
+    events = await run_case(result_never_comes)
+    finals = finals_in(events)
     assert len(finals) == 1 and finals[0]['content'] == 'Xong'
     assert finals[0]['session_id'] == 's1'
     assert finals[0].get('completion_recovered') is True
-    assert not any(e['type'] == 'error' for e in evs)
+    assert not any(event['type'] == 'error' for event in events)
     assert 'cost_usd' not in finals[0], 'do not fabricate missing billing data'
 
-    async def normal():
+    async def answer_then_result():
         yield answer()
         yield result()
 
-    evs = await run_case(normal)
-    final = [e for e in evs if e['type'] == 'final']
-    assert len(final) == 1 and final[0]['cost_usd'] == 0.01
-    assert final[0]['tokens_in'] == 7 and not final[0].get('completion_recovered')
+    finals = finals_in(await run_case(answer_then_result))
+    assert len(finals) == 1 and finals[0]['cost_usd'] == 0.01
+    assert finals[0]['tokens_in'] == 7 and not finals[0].get('completion_recovered')
 
-    # Text alone, a subagent answer, and a tool result cannot finish the parent turn.
-    for msg in [
+
+async def check_unfinished_answers_wait_for_result():
+    # None of these answers ends the turn on its own, so the real result must be awaited.
+    unfinished_answers = [
         answer(stop=None),
         answer(parent='child-tool'),
         answer(stop='tool_use'),
         answer(stop='max_tokens'),
-    ]:
+    ]
+    for first_message in unfinished_answers:
 
-        async def still_working():
-            yield msg
-            await asyncio.sleep(0.12)
+        async def result_arrives_late():
+            yield first_message
+            await asyncio.sleep(LATE)
             yield result()
 
-        evs = await run_case(still_working)
-        assert [e for e in evs if e['type'] == 'final'][0].get('cost_usd') == 0.01
+        assert (await final_of(result_arrives_late)).get('cost_usd') == 0.01
 
-    async def pending_tool():
+    async def tool_still_running():
         yield sdk.AssistantMessage(
             content=[sdk.ToolUseBlock(id='t1', name='mail', input={})], model='m'
         )
         yield answer()
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(LATE)
         yield sdk.UserMessage(content=[sdk.ToolResultBlock(tool_use_id='t1', content='sent')])
         yield result()
 
-    evs = await run_case(pending_tool)
-    assert [e for e in evs if e['type'] == 'final'][0].get('cost_usd') == 0.01
+    assert (await final_of(tool_still_running)).get('cost_usd') == 0.01
 
-    async def continues_after_answer():
+    async def keeps_talking_after_answer():
         yield answer()
         yield answer('Continuing', stop=None)
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(LATE)
         yield result()
 
-    evs = await run_case(continues_after_answer)
-    assert [e for e in evs if e['type'] == 'final'][0].get('cost_usd') == 0.01
+    assert (await final_of(keeps_talking_after_answer)).get('cost_usd') == 0.01
 
-    async def heartbeat_after_answer():
+
+async def check_status_pings_do_not_block():
+    async def endless_status_pings():
         yield answer()
         while True:
             await asyncio.sleep(0.01)
-            yield sdk.SystemMessage(subtype='status', data={})
+            yield system('status')
 
-    evs = await run_case(heartbeat_after_answer)
-    assert [e for e in evs if e['type'] == 'final'][0].get('completion_recovered')
+    assert (await final_of(endless_status_pings)).get('completion_recovered')
 
-    # Hooks and background tasks can outlive an end_turn. Both orderings matter.
-    for busy in [
-        sdk.SystemMessage(subtype='hook_started', data={'hook_id': 'h1'}),
-        sdk.SystemMessage(subtype='task_started', data={'task_id': 't1'}),
-    ]:
-        for before in [True, False]:
 
-            async def active_work():
-                if before:
-                    yield busy
+async def check_hooks_and_tasks_keep_turn_open():
+    busy_signals = [
+        system('hook_started', hook_id='h1'),
+        system('task_started', task_id='t1'),
+    ]
+    for signal in busy_signals:
+        for signal_first in [True, False]:
+
+            async def busy_around_answer():
+                if signal_first:
+                    yield signal
                 yield answer()
-                if not before:
-                    yield busy
-                await asyncio.sleep(0.12)
+                if not signal_first:
+                    yield signal
+                await asyncio.sleep(LATE)
                 yield result()
 
-            evs = await run_case(active_work)
-            assert [e for e in evs if e['type'] == 'final'][0].get('cost_usd') == 0.01
+            assert (await final_of(busy_around_answer)).get('cost_usd') == 0.01
 
-    def stream(event, parent=None):
-        return sdk.StreamEvent(uuid='u1', session_id='s1', event=event, parent_tool_use_id=parent)
 
-    async def partial_end():
+async def check_stream_driven_endings():
+    text_delta = {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Xong'}}
+    end_turn_delta = {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}
+
+    async def stream_says_end_turn():
         yield stream({'type': 'message_start', 'message': {'id': 'm1'}})
-        yield stream(
-            {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Xong'}}
-        )
+        yield stream(text_delta)
         yield answer(stop=None)
-        yield stream({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}})
+        yield stream(end_turn_delta)
         yield stream({'type': 'message_stop'})
         await asyncio.Event().wait()
 
-    evs = await run_case(partial_end)
-    assert [e for e in evs if e['type'] == 'final'][0].get('completion_recovered')
+    assert (await final_of(stream_says_end_turn)).get('completion_recovered')
 
-    async def complete_message_after_stop():
+    async def full_message_after_stream_stop():
         yield stream({'type': 'message_start', 'message': {'id': 'm1'}})
-        yield stream(
-            {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Xong'}}
-        )
-        yield stream({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}})
+        yield stream(text_delta)
+        yield stream(end_turn_delta)
         yield stream({'type': 'message_stop'})
-        msg = answer(stop=None)
-        msg.message_id = 'm1'
-        yield msg
+        same_message = answer(stop=None)
+        same_message.message_id = 'm1'
+        yield same_message
         await asyncio.Event().wait()
 
-    evs = await run_case(complete_message_after_stop)
-    assert [e for e in evs if e['type'] == 'final'][0].get('completion_recovered')
+    assert (await final_of(full_message_after_stream_stop)).get('completion_recovered')
 
-    async def killed_task():
-        yield sdk.SystemMessage(subtype='task_started', data={'task_id': 't1'})
-        yield sdk.SystemMessage(
-            subtype='task_updated', data={'task_id': 't1', 'patch': {'status': 'killed'}}
-        )
+    async def task_killed_before_answer():
+        yield system('task_started', task_id='t1')
+        yield system('task_updated', task_id='t1', patch={'status': 'killed'})
         yield answer()
         await asyncio.Event().wait()
 
-    evs = await run_case(killed_task)
-    assert [e for e in evs if e['type'] == 'final'][0].get('completion_recovered')
+    assert (await final_of(task_killed_before_answer)).get('completion_recovered')
 
-    async def stream_continues():
+    async def new_message_starts_after_answer():
         yield answer()
         yield stream({'type': 'message_start', 'message': {'id': 'm2'}})
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(LATE)
         yield result()
 
-    evs = await run_case(stream_continues)
-    assert [e for e in evs if e['type'] == 'final'][0].get('cost_usd') == 0.01
+    assert (await final_of(new_message_starts_after_answer)).get('cost_usd') == 0.01
 
-    async def old_cli():
+
+async def check_cli_without_monitoring():
+    # An older CLI emits no hook events, so Naota cannot tell when it is idle: wait.
+    async def plain_answer_then_late_result():
         yield answer()
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(LATE)
         yield result()
 
-    evs = await run_case(old_cli, monitored=False)
-    assert [e for e in evs if e['type'] == 'final'][0].get('cost_usd') == 0.01
+    final = await final_of(plain_answer_then_late_result, monitored=False)
+    assert final.get('cost_usd') == 0.01
+
+
+async def main() -> None:
+    await check_missing_and_normal_result()
+    await check_unfinished_answers_wait_for_result()
+    await check_status_pings_do_not_block()
+    await check_hooks_and_tasks_keep_turn_open()
+    await check_stream_driven_endings()
+    await check_cli_without_monitoring()
     print(
         'OK - Claude completion: missing result, normal billing, tool/subagent safety, continuation, heartbeat'
     )
@@ -242,7 +273,7 @@ async def main():
 
 asyncio.run(main())
 
-# Never pass new flags to an older or differently selected CLI binary.
+# Monitoring is switched on only when the CLI that will actually run supports it.
 with (
     patch('claude_cli.tim_binary', return_value='/test/claude'),
     patch('claude_cli.find_claude_cli', return_value='/test/claude'),
@@ -250,11 +281,11 @@ with (
     patch.dict(os.environ, {'NAOTA_CLAUDE_CLI': '/test/claude'}),
 ):
     with patch('claude_cli.co_co', return_value=True):
-        opts = ClaudeSDK()._options()
-        assert opts.include_hook_events and opts.include_partial_messages
+        capable = ClaudeSDK()._options()
+        assert capable.include_hook_events and capable.include_partial_messages
     with patch('claude_cli.co_co', return_value=False):
-        opts = ClaudeSDK()._options()
-        assert not opts.include_hook_events and not opts.include_partial_messages
+        limited = ClaudeSDK()._options()
+        assert not limited.include_hook_events and not limited.include_partial_messages
     with (
         patch('claude_cli.co_co', return_value=True),
         patch('claude_cli.find_claude_cli', return_value='/other/claude'),

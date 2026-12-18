@@ -1,12 +1,11 @@
-"""Exact sources of unreleased intermediate improvement schemas, vendored for migration tests.
+"""Verbatim sources of improvement-schema versions that never shipped, kept for migration tests.
 
-Schema 7 to 10 were built on the M2D1 engineering branch and never shipped on their own; the
-branch was squash-merged into main, so those commits are not reachable from main and CI's
-shallow checkout cannot `git show` them. The bytes below were copied verbatim with `git show`
-from the named commits; the hashes pin them so a changed fixture fails loudly instead of
-silently testing something else. Stored as .py.txt so nothing imports or lints them as live code.
-Released readers  are still fetched from their release commits by CI.
-"""
+Schemas 7 to 10 were built on the M2D1 engineering branch and were never released alone: the
+branch was squash-merged into main, so those commits cannot be reached from main and CI's shallow
+checkout cannot `git show` them. The files under fixtures/ were copied byte for byte from the
+named commits, and the SHA-256 values below pin them, so an edited fixture fails loudly instead
+of quietly testing something else. They are stored as .py.txt so nothing imports or lints them as
+live code. Readers of released versions are still fetched from their release commits by CI."""
 
 from __future__ import annotations
 
@@ -15,8 +14,8 @@ import sys
 import types
 from pathlib import Path
 
-ROOT = Path(__file__).with_name('fixtures') / 'improvement_history'
-COMMITS = {
+FIXTURE_DIR = Path(__file__).with_name('fixtures') / 'improvement_history'
+COMMIT_ALIASES = {
     '79e5985c': '79e5985c',
     '3fad8de8': '3fad8de8',
     'c93cb71825accbb7f07cb5633902d706ce0f51c9': 'c93cb718',
@@ -24,7 +23,7 @@ COMMITS = {
     'dbdec4eb622bc46a0b025753a079b5f8821ef4a6': 'dbdec4eb',
     'dbdec4eb': 'dbdec4eb',
 }
-HASHES = {
+PINNED_SHA256 = {
     (
         '3fad8de8',
         'improvement_store',
@@ -72,17 +71,20 @@ HASHES = {
 }
 
 
-def source(commit: str, name: str) -> bytes:
-    short = COMMITS[commit]
-    raw = (ROOT / short / (name + '.py.txt')).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != HASHES[(short, name)]:
-        raise AssertionError(f'historical fixture {short}/{name} changed')
-    return raw
+def source(rev: str, module_file: str) -> bytes:
+    short_id = COMMIT_ALIASES[rev]
+    blob = (FIXTURE_DIR / short_id / (module_file + '.py.txt')).read_bytes()
+    if hashlib.sha256(blob).hexdigest() != PINNED_SHA256[(short_id, module_file)]:
+        raise AssertionError(f'historical fixture {short_id}/{module_file} changed')
+    return blob
 
 
-def load(commit: str, name: str, module_name: str):
-    module = types.ModuleType(module_name)
-    sys.modules[module_name] = module
-    short = COMMITS[commit]
-    exec(compile(source(commit, name), f'{short}/server/{name}.py', 'exec'), module.__dict__)
-    return module
+def load(rev: str, module_file: str, mod_name: str):
+    mod = types.ModuleType(mod_name)
+    sys.modules[mod_name] = mod
+    short_id = COMMIT_ALIASES[rev]
+    exec(
+        compile(source(rev, module_file), f'{short_id}/server/{module_file}.py', 'exec'),
+        mod.__dict__,
+    )
+    return mod

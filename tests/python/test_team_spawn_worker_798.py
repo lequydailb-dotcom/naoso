@@ -1,108 +1,112 @@
-"""Re-checking a Team job after the owner saves new acceptance criteria stayed stuck in acceptance_checking.
+"""Saving new acceptance criteria on a Team job left the recheck parked in acceptance_checking.
 
     python tests/run.py team_spawn_worker_798
 
-Route bodies run in a worker thread (`TeamApi.io` -> run_io). `PUT /teams/{id}/tasks/{task}/acceptance` scheduled the
-recheck from there with `api._spawn(api.runner().recheck(task_id))`, and `_spawn` used `asyncio.ensure_future`, which
-needs an event loop in the CALLING thread: "RuntimeError: There is no current event loop in thread 'asyncio_0'". The job
-had already moved to acceptance_checking, so it stayed there. `_spawn` now hands work from a worker thread to the main
-loop. This test goes through `io` the same way the route does.
+Why it broke: route bodies execute on a worker thread (`TeamApi.io` goes through run_io). The
+`PUT /teams/{id}/tasks/{task}/acceptance` body queued its recheck with
+`api._spawn(api.runner().recheck(task_id))`, and `_spawn` relied on `asyncio.ensure_future`,
+which wants an event loop on the thread that CALLS it. From the worker thread that raised
+"RuntimeError: There is no current event loop in thread 'asyncio_0'" after the job had already
+switched to acceptance_checking, so nothing ever moved it on. `_spawn` now forwards work from a
+worker thread to the main loop, and this test calls it through `io` exactly like the route.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402,F401
 import asyncio
 import os
 import tempfile
+import threading
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-team-spawn-798-'))
 
 import team_api  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  {extra}'))
+    detail = '' if cond or extra is None else f'  {extra}'
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def make_api():
-    return team_api.TeamApi(
-        team_api.TeamApiDeps(
-            brain_key=str,
-            session_store=lambda: None,
-            task_store=lambda: None,
-            resonance_store=lambda: None,
-            agents_meta=lambda root: [],
-            agent_info=lambda root, key: None,
-            engine_for=lambda *a: None,
-        )
+def bare_team_api():
+    """A TeamApi whose stores and lookups are all empty stubs: only scheduling is exercised."""
+    deps = team_api.TeamApiDeps(
+        brain_key=str,
+        session_store=lambda: None,
+        task_store=lambda: None,
+        resonance_store=lambda: None,
+        agents_meta=lambda root: [],
+        agent_info=lambda root, key: None,
+        engine_for=lambda *a: None,
     )
+    return team_api.TeamApi(deps)
 
 
-async def from_worker():
-    api = make_api()
-    ran = asyncio.Event()
+async def schedule_from_route_body():
+    api = bare_team_api()
+    recheck_ran = asyncio.Event()
 
-    async def recheck():
-        ran.set()
+    async def fake_recheck():
+        recheck_ran.set()
 
     def route_body():
-        api._spawn(recheck())  # what teams_acceptance_put does inside `io`
+        # Mirrors what teams_acceptance_put does inside `io`.
+        api._spawn(fake_recheck())
         return {'ok': True}
 
-    out = await api.io(route_body)
+    reply = await api.io(route_body)
     try:
-        await asyncio.wait_for(ran.wait(), 2)
+        await asyncio.wait_for(recheck_ran.wait(), 2)
     except asyncio.TimeoutError:
         pass
     await asyncio.sleep(0)
-    return out, ran.is_set(), len(api._bg)
+    return reply, recheck_ran.is_set(), len(api._bg)
 
 
-out, ran, held = asyncio.run(from_worker())
-check(
-    'a recheck scheduled from a route body (worker thread) really runs',
-    out == {'ok': True} and ran,
-    (out, ran),
-)
-check('the scheduled job is released once it finished', held == 0, held)
-
-
-async def on_loop():
-    api = make_api()
+async def schedule_on_loop_thread():
+    api = bare_team_api()
     api._loop = asyncio.get_running_loop()
-    import threading
-
     api._loop_thread = threading.get_ident()
-    ran = asyncio.Event()
+    job_ran = asyncio.Event()
 
     async def job():
-        ran.set()
+        job_ran.set()
 
     api._spawn(job())
-    await asyncio.wait_for(ran.wait(), 2)
-    return ran.is_set()
+    await asyncio.wait_for(job_ran.wait(), 2)
+    return job_ran.is_set()
 
 
-check('scheduling on the loop thread itself still works as before', asyncio.run(on_loop()))
-
-src = (SERVER / 'team_api.py').read_text(encoding='utf-8')
-put = src[
-    src.index('async def teams_acceptance_put(') : src.index('async def teams_acceptance_decide(')
-]
+reply, recheck_ran, still_held = asyncio.run(schedule_from_route_body())
 check(
-    'the acceptance route still schedules the recheck inside its io body',
-    'api._spawn(api.runner().recheck(task_id))' in put
-    and 'return await _in_job(team_id, task_id, brain, set_criteria)' in put
-    and 'return api.io(body)' in src,
+    'a recheck queued from a route body (worker thread) actually runs',
+    reply == {'ok': True} and recheck_ran,
+    (reply, recheck_ran),
 )
+check('a finished background job is no longer held', still_held == 0, still_held)
 check(
-    '_spawn hands work from another thread to the main loop',
-    'loop.call_soon_threadsafe(self._spawn, value)' in src,
+    'queuing from the loop thread itself behaves as it always did',
+    asyncio.run(schedule_on_loop_thread()),
 )
 
-if fails:
-    raise SystemExit(f'{len(fails)} FAIL')
+source = (SERVER / 'team_api.py').read_text(encoding='utf-8')
+route_start = source.index('async def teams_acceptance_put(')
+route_end = source.index('async def teams_acceptance_decide(')
+acceptance_route = source[route_start:route_end]
+check(
+    'the acceptance route still queues the recheck from inside its io body',
+    'api._spawn(api.runner().recheck(task_id))' in acceptance_route
+    and 'return await _in_job(team_id, task_id, brain, set_criteria)' in acceptance_route
+    and 'return api.io(body)' in source,
+)
+check(
+    '_spawn forwards work from another thread to the main loop',
+    'loop.call_soon_threadsafe(self._spawn, value)' in source,
+)
+
+if failures:
+    raise SystemExit(f'{len(failures)} FAIL')
 print('\nPASS - test_team_spawn_worker_798')

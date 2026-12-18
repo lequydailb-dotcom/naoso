@@ -1,30 +1,34 @@
-"""Trang .html chia sẻ không còn chết vì localStorage.
+"""Shared .html pages no longer die because of localStorage.
 
     python tests/run.py chia_se_kho_luu_tru
 
-Lỗi đã gặp: app .html chia sẻ qua `/s/<token>/` mở ra TRẮNG TRANG, trong khi tab
-Network xanh hết và `data.json` bên cạnh đã tải xong.
+The problem seen: an .html app shared at `/s/<token>/` opened as a BLANK page,
+even though the Network tab was all green and the `data.json` next to it had
+loaded.
 
-Nguyên nhân nằm ở chính chốt an toàn của tính năng. `CSP_HTML` cố ý không có
-`allow-same-origin`, nên trang nhận gốc "null"; mà theo chuẩn, tài liệu gốc null KHÔNG có kho
-lưu trữ - chạm vào `window.localStorage` là trình duyệt ném SecurityError. Lỗi ném ở DÒNG ĐẦU
-chạm vào kho nên nó giết cả script, chứ không chỉ hỏng cái tính năng nhớ tông màu. Mà lưu một
-bộ lọc hay một tông màu thì gần như mọi trang dashboard do AI viết đều làm.
+The cause is the feature's own safety lock. `CSP_HTML` deliberately leaves out
+`allow-same-origin`, so the page gets the "null" origin, and by the standard a
+null-origin document has NO storage: touching `window.localStorage` makes the
+browser throw a SecurityError. The error is thrown on the FIRST line that touches
+storage, so it kills the whole script, not just a remember-the-theme feature. And
+saving a filter or a colour theme is something almost every AI-written dashboard
+page does.
 
-Ba điểm đáng canh, vì cả ba đều có cách làm sai trông hợp lý hơn:
+Three things deserve a guard, because each has a wrong fix that looks sensible:
 
-1. CHỖ CHÈN. Bản vá phải chạy TRƯỚC mọi script của trang. Nhét trước `<!doctype>` là trình
-   duyệt rơi vào chế độ quirks và bố cục của người ta vỡ - đổi một lỗi lấy một lỗi khác.
+1. WHERE IT GOES. The patch must run BEFORE every script on the page. Putting it
+   in front of `<!doctype>` drops the browser into quirks mode and breaks the
+   page's layout, trading one bug for another.
 
-2. CHỈ VÁ KHI CẦN. Trang mở ở nơi có kho thật thì phải giữ kho thật, không thì dữ liệu người
-   ta đã lưu bỗng biến mất sau một bản cập nhật.
+2. ONLY WHEN NEEDED. Where the page has real storage, the real storage must stay,
+   or data the user had saved would vanish after an update.
 
-3. KHÔNG NỚI LỚP CÁCH LY. Cách "dễ" là thêm `allow-same-origin` vào CSP; làm thế là gỡ đúng
-   cái chốt khiến Naota dám phục vụ HTML người dùng viết trên cùng tên miền với dashboard.
-   Test này khoá chuyện đó lại.
+3. NO LOOSER ISOLATION. The "easy" fix is adding `allow-same-origin` to the CSP,
+   which removes exactly the lock that lets Naota serve user-written HTML on the
+   same domain as the dashboard. This test keeps that shut.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import os
 import tempfile
 
@@ -35,122 +39,140 @@ os.environ['BRAINS_DIR'] = _BRAINS
 
 BRAIN = os.path.join(_BRAINS, 'brain')
 os.makedirs(os.path.join(BRAIN, 'apps'), exist_ok=True)
-with open(os.path.join(BRAIN, 'apps', 'bang.html'), 'w', encoding='utf-8') as f:
-    f.write(
-        '<!doctype html><html><head><meta charset="utf-8"><title>Bảng</title></head>'
-        "<body><h1>Bảng giá</h1><script>localStorage.setItem('tong','toi')</script>"
-        '</body></html>'
-    )
-with open(os.path.join(BRAIN, 'ghi-chu.md'), 'w', encoding='utf-8') as f:
-    f.write('# Ghi chú\n\nChữ thường.\n')
+
+
+def write_brain_file(relative_path, text):
+    with open(os.path.join(BRAIN, relative_path), 'w', encoding='utf-8') as out:
+        out.write(text)
+
+
+write_brain_file(
+    os.path.join('apps', 'bang.html'),
+    '<!doctype html><html><head><meta charset="utf-8"><title>Bảng</title></head>'
+    "<body><h1>Bảng giá</h1><script>localStorage.setItem('tong','toi')</script>"
+    '</body></html>',
+)
+write_brain_file('ghi-chu.md', '# Ghi chú\n\nChữ thường.\n')
 
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 import share_render  # noqa: E402
 
 fails = []
+MARKER = '__naota_thu__'
+POLYFILL = share_render.POLYFILL_LUU_TRU
 
 
-def check(ten, dk, them=''):
-    print(
-        ('ok   ' if dk else 'FAIL ') + ten + (('  [' + str(them) + ']') if not dk and them else '')
-    )
-    if not dk:
-        fails.append(ten)
+def check(name, cond, detail='') -> None:
+    note = ('  [' + str(detail) + ']') if not cond and detail else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
+    if not cond:
+        fails.append(name)
 
 
-# ============================================================
-# 1. Chỗ chèn: trước mọi script, sau doctype
-# ============================================================
-VA = share_render.chen_polyfill_luu_tru
+# Part 1: where the patch is inserted (before every script, after the doctype).
+inject = share_render.chen_polyfill_luu_tru
 
-r = VA('<!doctype html><html><head><title>x</title></head><body><script>a()</script></body></html>')
-check(
-    'có <head> thì chèn ngay sau <head>',
-    r.index('__naota_thu__') > r.index('<head>') and r.index('__naota_thu__') < r.index('<title>'),
-    r[:120],
+with_head = inject(
+    '<!doctype html><html><head><title>x</title></head><body><script>a()</script></body></html>'
 )
-check('và vẫn đứng trước script của trang', r.index('__naota_thu__') < r.index('a()'))
-
-r2 = VA('<!doctype html><h1>App</h1><script>a()</script>')
-check('không có <head> thì chèn sau doctype', r2.lower().startswith('<!doctype html>'), r2[:60])
-check('và vẫn trước script của trang', r2.index('__naota_thu__') < r2.index('a()'))
-
-r3 = VA('<html><body>x</body></html>')
 check(
-    'không doctype nhưng có <html> thì chèn sau <html>',
-    r3.index('__naota_thu__') > r3.index('<html>'),
-    r3[:80],
+    'with a <head>, it goes right after <head>',
+    with_head.index('<head>') < with_head.index(MARKER) < with_head.index('<title>'),
+    with_head[:120],
+)
+check('and still before the page script', with_head.index(MARKER) < with_head.index('a()'))
+
+no_head = inject('<!doctype html><h1>App</h1><script>a()</script>')
+check(
+    'with no <head>, it goes after the doctype',
+    no_head.lower().startswith('<!doctype html>'),
+    no_head[:60],
+)
+check('and still before the page script', no_head.index(MARKER) < no_head.index('a()'))
+
+no_doctype = inject('<html><body>x</body></html>')
+check(
+    'no doctype but an <html>: it goes after <html>',
+    no_doctype.index(MARKER) > no_doctype.index('<html>'),
+    no_doctype[:80],
 )
 
-r4 = VA('<div>manh vun</div>')
-check('mảnh HTML rời cũng vá được', '__naota_thu__' in r4 and r4.endswith('<div>manh vun</div>'))
+fragment = inject('<div>manh vun</div>')
+check(
+    'a bare HTML fragment is patched too',
+    MARKER in fragment and fragment.endswith('<div>manh vun</div>'),
+)
 
-# Doctype phải là thứ ĐẦU TIÊN trong file, không thì trình duyệt vào chế độ quirks.
-for goc in ('<!doctype html><html><head></head></html>', '<!DOCTYPE HTML><html></html>'):
+for original in ('<!doctype html><html><head></head></html>', '<!DOCTYPE HTML><html></html>'):
+    patched = inject(original)
     check(
-        'doctype vẫn đứng đầu file sau khi vá (không rơi vào quirks mode)',
-        VA(goc).lstrip().lower().startswith('<!doctype'),
-        VA(goc)[:40],
+        'the doctype still leads the file after patching (no quirks mode)',
+        patched.lstrip().lower().startswith('<!doctype'),
+        patched[:40],
     )
 
 check(
-    'bản vá là script nội tuyến, không tải gì từ ngoài',
-    '<script>' in share_render.POLYFILL_LUU_TRU and 'src=' not in share_render.POLYFILL_LUU_TRU,
+    'the patch is an inline script that loads nothing from outside',
+    '<script>' in POLYFILL and 'src=' not in POLYFILL,
 )
 
-# ============================================================
-# 2. Chạy thật qua route /s/<token>/
-# ============================================================
+# Part 2: for real, through the /s/<token>/ route.
 main.cfgmod.gate_active = lambda: False
-c = TestClient(main.app, base_url='http://127.0.0.1')
+client = TestClient(main.app, base_url='http://127.0.0.1')
 
-rs = c.post('/share/create', json={'brain': BRAIN, 'path': 'apps/bang.html'})
-TOK = (rs.json() or {}).get('token', '')
-check('chia sẻ được trang .html', bool(TOK), rs.text[:160])
 
-h = c.get('/s/' + TOK + '/')
-check('mở được trang', h.status_code == 200, h.status_code)
-check('nội dung của người dùng còn NGUYÊN VĂN', '<h1>Bảng giá</h1>' in h.text)
-check('bản vá kho lưu trữ được chèn vào', '__naota_thu__' in h.text)
+def share(path):
+    return client.post('/share/create', json={'brain': BRAIN, 'path': path})
+
+
+html_share = share('apps/bang.html')
+html_token = (html_share.json() or {}).get('token', '')
+check('the .html page can be shared', bool(html_token), html_share.text[:160])
+
+page = client.get('/s/' + html_token + '/')
+check('the page opens', page.status_code == 200, page.status_code)
+check("the user's content is kept WORD FOR WORD", '<h1>Bảng giá</h1>' in page.text)
+check('the storage patch is inserted', MARKER in page.text)
 check(
-    'và đứng trước script của trang',
-    h.text.index('__naota_thu__') < h.text.index('localStorage.setItem'),
+    'and sits before the page script',
+    page.text.index(MARKER) < page.text.index('localStorage.setItem'),
 )
 
-# Đây là cái chốt chính của cả tính năng chia sẻ. Thêm allow-same-origin để "chữa"
-# localStorage là trao cookie đăng nhập của chủ cho một file .html do AI viết.
-csp = h.headers.get('content-security-policy') or ''
+# The main lock of the whole sharing feature. Adding allow-same-origin to "fix"
+# localStorage would hand the owner's sign-in cookie to an AI-written .html file.
+csp = page.headers.get('content-security-policy') or ''
 check(
-    'CSP KHÔNG hề nới ra: vẫn sandbox, vẫn không allow-same-origin',
+    'CSP is NOT loosened: still sandboxed, still no allow-same-origin',
     'sandbox' in csp and 'allow-same-origin' not in csp,
     csp,
 )
 
-# Trang .md/.txt do server tự dựng, không có script nào và bị cách ly chặt hơn (CSP_TINH).
-# Nhét một thẻ <script> vào đó là phá đúng cái tính chất ấy.
-rm = c.post('/share/create', json={'brain': BRAIN, 'path': 'ghi-chu.md'})
-m = c.get('/s/' + (rm.json() or {}).get('token', ''))
-check('trang .md KHÔNG bị chèn script', '<script' not in m.text.lower(), m.text[:120])
+# .md/.txt pages are rendered by the server, carry no script and are isolated
+# even more tightly (CSP_TINH). Adding a <script> there would break that.
+note_share = share('ghi-chu.md')
+note_page = client.get('/s/' + (note_share.json() or {}).get('token', ''))
 check(
-    'và vẫn cách ly ở mức chặt nhất',
-    (m.headers.get('content-security-policy') or '') == share_render.CSP_TINH,
+    'a .md page gets NO script inserted',
+    '<script' not in note_page.text.lower(),
+    note_page.text[:120],
+)
+check(
+    'and keeps the strictest isolation',
+    (note_page.headers.get('content-security-policy') or '') == share_render.CSP_TINH,
 )
 
-# ============================================================
-# 3. Hành vi của chính đoạn script
-# ============================================================
-# Chạy THẬT bằng node (kho hỏng thì thay, kho thật thì giữ nguyên, thăm dò không để lại rác):
-# xem tests/js/test_kho_luu_tru_trang_chia_se.js. Ở đây chỉ canh hai tính chất thuộc về phía
-# máy chủ.
+# Part 3: what the script itself does is run for REAL in node (replace a broken
+# store, keep a working one, leave no probe behind): see
+# tests/js/test_kho_luu_tru_trang_chia_se.js. Only the two server-side
+# properties are guarded here.
 check(
-    'bản vá thăm dò bằng một lượt ghi-rồi-xoá thật, không chỉ xem biến có tồn tại',
-    'setItem(' in share_render.POLYFILL_LUU_TRU and 'removeItem(' in share_render.POLYFILL_LUU_TRU,
+    'the patch probes with a real write-then-remove, not just by checking the name exists',
+    'setItem(' in POLYFILL and 'removeItem(' in POLYFILL,
 )
 check(
-    'vá cả sessionStorage chứ không riêng localStorage',
-    'sessionStorage' in share_render.POLYFILL_LUU_TRU
-    and 'localStorage' in share_render.POLYFILL_LUU_TRU,
+    'it patches sessionStorage as well as localStorage',
+    'sessionStorage' in POLYFILL and 'localStorage' in POLYFILL,
 )
 
 if fails:

@@ -1,4 +1,5 @@
-"""New composer: the Fast mode settings key and resolving a file already in the brain.
+"""Server side of the new composer: the Fast mode setting, and resolving a file already in the
+brain to its absolute path.
 
 python tests/run.py khung_go_server
 """
@@ -20,80 +21,90 @@ import config as cfgmod  # noqa: E402
 fails = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = ('  [' + str(detail) + ']') if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        fails.append(label)
 
 
-client = TestClient(
-    main.app, base_url='http://localhost'
-)  # fresh STATE_DIR: no account yet, so no login needed (like test_messenger)
+# A fresh STATE_DIR has no account yet, so no login is needed (same as test_messenger).
+client = TestClient(main.app, base_url='http://localhost')
 
-# 1. fast is saved and only accepts a boolean
-s = cfgmod.read_settings()
-check('fast is off by default', (s.get('model') or {}).get('fast') is False, s.get('model'))
-r = client.post('/settings', data={'section': 'model', 'data': json.dumps({'fast': True})})
+
+def save_model_setting(value):
+    return client.post('/settings', data={'section': 'model', 'data': json.dumps({'fast': value})})
+
+
+def fast_setting():
+    return cfgmod.read_settings()['model']['fast']
+
+
+def resolve(path):
+    return client.get('/files/resolve', params={'brain': 'brain', 'path': path})
+
+
+# == 1. Fast mode ==
+settings = cfgmod.read_settings()
+model_settings = settings.get('model') or {}
+check('fast is off by default', model_settings.get('fast') is False, settings.get('model'))
+saved = save_model_setting(True)
 check(
     'POST /settings saves fast=true',
-    r.status_code == 200 and cfgmod.read_settings()['model']['fast'] is True,
-    r.text,
+    saved.status_code == 200 and fast_setting() is True,
+    saved.text,
 )
-client.post('/settings', data={'section': 'model', 'data': json.dumps({'fast': 'yes'})})
-check('a non-boolean value is read as false', cfgmod.read_settings()['model']['fast'] is False)
+save_model_setting('yes')
+check('a non-boolean value is read as false', fast_setting() is False)
 
-# 2. /files/resolve
-# _brain_root points at the checkout's REAL brain: use a randomly named folder and always remove it.
-brain = Path(main._brain_root('brain'))
-TMPDIR = brain / ('_test-khung-go-' + uuid.uuid4().hex[:8])
-TMPDIR.mkdir(parents=True, exist_ok=True)
+# == 2. /files/resolve ==
+# _brain_root points at the REAL brain of this checkout, so work in a randomly named folder and
+# always remove it afterwards.
+scratch = Path(main._brain_root('brain')) / ('_test-khung-go-' + uuid.uuid4().hex[:8])
+scratch.mkdir(parents=True, exist_ok=True)
 outside_dir = Path(tempfile.mkdtemp(prefix='outside-'))
 try:
-    f = TMPDIR / 'bao-cao.md'
-    f.write_text('doanh thu', encoding='utf-8')
-    root = Path(main._files_root('brain')).resolve()
-    rel = f.resolve().relative_to(root).as_posix()
-    r = client.get('/files/resolve', params={'brain': 'brain', 'path': rel})
-    d = r.json()
+    report = scratch / 'bao-cao.md'
+    report.write_text('doanh thu', encoding='utf-8')
+    files_root = Path(main._files_root('brain')).resolve()
+
+    def relative(path):
+        return path.relative_to(files_root).as_posix()
+
+    response = resolve(relative(report.resolve()))
+    body = response.json()
     check(
         'resolve returns the absolute path inside the brain',
-        r.status_code == 200
-        and d.get('ok')
-        and Path(d['path']) == f.resolve()
-        and d['name'] == 'bao-cao.md'
-        and d['kind'] == 'file',
-        d,
+        response.status_code == 200
+        and body.get('ok')
+        and Path(body['path']) == report.resolve()
+        and body['name'] == 'bao-cao.md'
+        and body['kind'] == 'file',
+        body,
     )
-    for bad in (
-        '../../etc/passwd',
-        str(f.resolve()),
-        '',
-        TMPDIR.relative_to(root).as_posix() + '/missing.md',
-    ):
-        r = client.get('/files/resolve', params={'brain': 'brain', 'path': bad})
+    # Escaping the brain, an absolute path, nothing, and a file that does not exist.
+    for bad in ('../../etc/passwd', str(report.resolve()), '', relative(scratch) + '/missing.md'):
+        response = resolve(bad)
         check(
-            f'resolve rejects {bad!r}', r.status_code == 400 and r.json().get('ok') is False, r.text
+            f'resolve rejects {bad!r}',
+            response.status_code == 400 and response.json().get('ok') is False,
+            response.text,
         )
-    outside = outside_dir / 'x.txt'
-    outside.write_text('x', encoding='utf-8')
+    outside_file = outside_dir / 'x.txt'
+    outside_file.write_text('x', encoding='utf-8')
     try:
-        (TMPDIR / 'link-out.txt').symlink_to(outside)
-        r = client.get(
-            '/files/resolve',
-            params={
-                'brain': 'brain',
-                'path': (TMPDIR / 'link-out.txt').relative_to(root).as_posix(),
-            },
+        link = scratch / 'link-out.txt'
+        link.symlink_to(outside_file)
+        response = resolve(relative(link))
+        check(
+            'resolve rejects a symlink pointing outside the brain',
+            response.status_code == 400,
+            response.text,
         )
-        check('resolve rejects a symlink pointing outside the brain', r.status_code == 400, r.text)
     except OSError:
         print('skip symlink (this machine cannot create symlinks)')
 finally:
-    shutil.rmtree(TMPDIR, ignore_errors=True)
+    shutil.rmtree(scratch, ignore_errors=True)
     shutil.rmtree(outside_dir, ignore_errors=True)
 
 if fails:

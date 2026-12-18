@@ -296,7 +296,7 @@ check(
   // The speaker never reads Naota's hidden blocks or an assistant's marker lines.
   const voiceJs = fs.readFileSync(path.join(D, 'voice.js'), 'utf8');
   const body = voiceJs.slice(voiceJs.indexOf('_cleanForTTS(text) {'));
-  const fn = new Function('text', body.slice(body.indexOf('return text'), body.indexOf('\n  }\n')));
+  const fn = new Function('text', body.slice(body.indexOf('return text'), body.indexOf('\n\t}\n')));
   const said = fn(
     'Dạ em cảm ơn anh.\nNAOTA_REACT: love\nNAOTA_LESSON: x\n<!-- NAOTA_REACT: wow -->\nHết <!-- NAOTA_AS',
   );

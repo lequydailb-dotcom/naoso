@@ -74,7 +74,7 @@ check(
 // là câm luôn, và chính vì thế một tiếng "thôi" ngắn không bao giờ ngắt được lời Naota.
 check(
   'voice.js: 2 nhịp = 200 ms để nghi ngờ',
-  /this\.bargeMinTicks = 2;/.test(voice) && /hits >= this\.bargeMinTicks/.test(voice),
+  /this\.bargeMinTicks = 2;/.test(voice) && /streak < this\.bargeMinTicks/.test(voice),
 );
 check(
   'voice.js: _bargeIn ưu tiên onBargeConfirm (đã chắc), rồi mới tới onBargeStart cũ',
@@ -92,12 +92,12 @@ check(
 check(
   'voice.js: lastSpokenPrefix có thật',
   /lastSpokenPrefix\(\) \{/.test(voice) &&
-    /_spokenChunks\.push\(this\.ttsChunks\[i\]\)/.test(voice),
+    /_finishedChunks\.push\(this\.ttsChunks\[i\]\)/.test(voice),
 );
 check('voice.js: độ trễ im lặng hỏi endpointDelay', /this\.endpointDelay\(display\)/.test(voice));
 check(
   'voice.js: startListening(tuDong, giuTieng) không giết tiếng khi giữ',
-  /if \(!giuTieng\) \{ this\.synth\.cancel\(\); this\.stopSpeaking\(\); \}/.test(voice),
+  /if \(!giuTieng\) \{\s*this\.synth\.cancel\(\);\s*this\.stopSpeaking\(\);\s*\}/.test(voice),
 );
 check(
   'voice.js: đo mạng chậm qua onplaying',

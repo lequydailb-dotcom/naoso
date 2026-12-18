@@ -1,4 +1,4 @@
-"""Standalone broker evidence, without SDK, engine, or native receipt claims."""
+"""Evidence of the broker on its own, with no SDK, engine or native receipt claims."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-import improvement_sandbox as SB
+import improvement_sandbox as sandbox_mod
 import mcp_client
 
 if importlib.util.find_spec('improvement_skill_asset_broker'):
@@ -63,7 +63,7 @@ def manifest():
             'hash': sha('Owner rule'),
             'coverage': 'complete',
         },
-        'public_contract': {'content': public, 'hash': SB._hash(public)},
+        'public_contract': {'content': public, 'hash': sandbox_mod._hash(public)},
         'effective_view': {
             'view_id': 'view-a',
             'view_hash': sha('view'),
@@ -91,14 +91,14 @@ def request(value):
     }
 
 
-class SkillAssetBrokerTests(unittest.TestCase):
+class AbilityAssetBrokerTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(
             SkillAssetBroker, 'The immutable skill asset broker is not implemented'
         )
         self.value = manifest()
         self.args = request(self.value)
-        self.input_hash = SB._hash(self.value)
+        self.input_hash = sandbox_mod._hash(self.value)
 
     def broker(self, **bindings):
         return SkillAssetBroker(
@@ -107,13 +107,13 @@ class SkillAssetBrokerTests(unittest.TestCase):
         )
 
     def test_exact_materialized_bytes_and_all_host_bindings_are_returned(self):
-        result = self.broker().read(self.args)
-        self.assertEqual(result['status'], 'skill_asset_hit')
-        self.assertEqual(result['content'].encode('utf-8'), CONTENT.encode('utf-8'))
+        outcome = self.broker().read(self.args)
+        self.assertEqual(outcome['status'], 'skill_asset_hit')
+        self.assertEqual(outcome['content'].encode('utf-8'), CONTENT.encode('utf-8'))
         self.assertEqual(
             {
-                key: result[key]
-                for key in (
+                lookup_key: outcome[lookup_key]
+                for lookup_key in (
                     'trial_id',
                     'attempt',
                     'input_hash',
@@ -131,26 +131,26 @@ class SkillAssetBrokerTests(unittest.TestCase):
                 'content_hash': sha(CONTENT),
             },
         )
-        self.assertRegex(result['observation_id'], r'^[A-Za-z0-9_-]{32,128}$')
-        self.assertNotIn('path', result)
+        self.assertRegex(outcome['observation_id'], r'^[A-Za-z0-9_-]{32,128}$')
+        self.assertNotIn('path', outcome)
 
-    def test_foreign_view_asset_or_hash_returns_the_same_content_free_miss(self):
-        broker = self.broker()
-        for key, foreign in (
+    def test_alien_view_asset_or_hash_returns_the_same_content_free_miss(self):
+        mediator = self.broker()
+        for lookup_key, alien in (
             ('view_id', 'view-b'),
             ('view_hash', sha('other view')),
             ('asset_id', 'asset-b'),
             ('content_hash', sha('other content')),
         ):
-            with self.subTest(key=key):
+            with self.subTest(key=lookup_key):
                 self.assertEqual(
-                    broker.read({**self.args, key: foreign}),
+                    mediator.read({**self.args, lookup_key: alien}),
                     {'status': 'skill_asset_miss', 'reason': 'skill_asset_miss'},
                 )
-        self.assertEqual(broker.observations, ())
+        self.assertEqual(mediator.observations, ())
 
-    def test_malformed_missing_extra_path_and_non_string_arguments_do_not_leak(self):
-        broker = self.broker()
+    def test_garbled_absent_additional_path_and_non_string_arguments_do_not_leak(self):
+        mediator = self.broker()
         invalid = [
             None,
             [],
@@ -162,16 +162,23 @@ class SkillAssetBrokerTests(unittest.TestCase):
             {**self.args, 'trial_id': 'trial-a'},
             {**self.args, 'asset_id': '../report'},
         ]
-        for key in self.args:
-            invalid.append({name: value for name, value in self.args.items() if name != key})
-            for value in (None, [], {}, 1, True, b'asset-a'):
-                invalid.append({**self.args, key: value})
-        for args in invalid:
-            with self.subTest(args=args):
+        for lookup_key in self.args:
+            invalid.append(
+                {
+                    label: item_value
+                    for label, item_value in self.args.items()
+                    if label != lookup_key
+                }
+            )
+            for item_value in (None, [], {}, 1, True, b'asset-a'):
+                invalid.append({**self.args, lookup_key: item_value})
+        for arguments in invalid:
+            with self.subTest(args=arguments):
                 self.assertEqual(
-                    broker.read(args), {'status': 'skill_asset_miss', 'reason': 'skill_asset_miss'}
+                    mediator.read(arguments),
+                    {'status': 'skill_asset_miss', 'reason': 'skill_asset_miss'},
                 )
-        self.assertEqual(broker.observations, ())
+        self.assertEqual(mediator.observations, ())
 
     def test_string_and_dict_subclasses_are_refused_without_coercion(self):
         class String(str):
@@ -180,91 +187,101 @@ class SkillAssetBrokerTests(unittest.TestCase):
         class Arguments(dict):
             pass
 
-        broker = self.broker()
-        for args in (Arguments(self.args), {**self.args, 'asset_id': String('asset-a')}):
-            self.assertEqual(broker.read(args)['status'], 'skill_asset_miss')
+        mediator = self.broker()
+        for arguments in (Arguments(self.args), {**self.args, 'asset_id': String('asset-a')}):
+            self.assertEqual(mediator.read(arguments)['status'], 'skill_asset_miss')
 
-    def test_constructor_validates_complete_manifest_before_serving_content(self):
+    def test_constructor_validates_finished_manifest_before_serving_content(self):
         variants = []
-        for key in ('baseline_context', 'public_contract', 'assets', 'case'):
-            value = copy.deepcopy(self.value)
-            if key in ('baseline_context', 'public_contract'):
-                value[key]['hash'] = sha('tampered')
-            elif key == 'assets':
-                value[key][0]['content'] = 'Unpinned instructions'
+        for lookup_key in ('baseline_context', 'public_contract', 'assets', 'case'):
+            item_value = copy.deepcopy(self.value)
+            if lookup_key in ('baseline_context', 'public_contract'):
+                item_value[lookup_key]['hash'] = sha('tampered')
+            elif lookup_key == 'assets':
+                item_value[lookup_key][0]['content'] = 'Unpinned instructions'
             else:
-                value[key]['private_checker'] = 'not public'
-            variants.append(value)
+                item_value[lookup_key]['private_checker'] = 'not public'
+            variants.append(item_value)
         variants.extend((None, [], {**self.value, 'unexpected': 'field'}))
-        for value in variants:
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                SkillAssetBroker(value, trial_id='trial-a', attempt=2, input_hash=SB._hash(value))
+        for item_value in variants:
+            with self.subTest(value=item_value), self.assertRaises(ValueError):
+                SkillAssetBroker(
+                    item_value,
+                    trial_id='trial-a',
+                    attempt=2,
+                    input_hash=sandbox_mod._hash(item_value),
+                )
 
     def test_legacy_and_unbound_agent_roles_are_refused(self):
-        legacy = copy.deepcopy(self.value)
-        legacy['version'] = 1
-        legacy.pop('effective_view')
+        old_style = copy.deepcopy(self.value)
+        old_style['version'] = 1
+        old_style.pop('effective_view')
         unbound = copy.deepcopy(self.value)
         unbound['assets'][0]['path'] = 'agents/report.md'
         missing = copy.deepcopy(self.value)
         missing.pop('effective_view')
-        for value in (legacy, unbound, missing):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                SkillAssetBroker(value, trial_id='trial-a', attempt=2, input_hash=SB._hash(value))
+        for item_value in (old_style, unbound, missing):
+            with self.subTest(value=item_value), self.assertRaises(ValueError):
+                SkillAssetBroker(
+                    item_value,
+                    trial_id='trial-a',
+                    attempt=2,
+                    input_hash=sandbox_mod._hash(item_value),
+                )
 
-    def test_strict_trial_identity_attempt_and_canonical_input_hash_are_required(self):
-        for trial in (None, '', '../trial', 'trial/a', 'trial.a', 'a' * 129, 1, True):
-            with self.subTest(trial=trial), self.assertRaises(ValueError):
-                self.broker(trial_id=trial)
-        for attempt in (None, 0, -1, True, '2', 2.0, 1_000_001):
-            with self.subTest(attempt=attempt), self.assertRaises(ValueError):
-                self.broker(attempt=attempt)
+    def test_strict_trial_identity_attempt_and_normal_input_hash_are_required(self):
+        for experiment in (None, '', '../trial', 'trial/a', 'trial.a', 'a' * 129, 1, True):
+            with self.subTest(trial=experiment), self.assertRaises(ValueError):
+                self.broker(trial_id=experiment)
+        for try_no in (None, 0, -1, True, '2', 2.0, 1_000_001):
+            with self.subTest(attempt=try_no), self.assertRaises(ValueError):
+                self.broker(attempt=try_no)
         for input_hash in (None, self.input_hash.upper(), '', '0' * 64, 1):
             with self.subTest(input_hash=input_hash), self.assertRaises(ValueError):
                 self.broker(input_hash=input_hash)
-        changed = copy.deepcopy(self.value)
-        changed['case']['task'] = 'A different authorized task'
+        altered = copy.deepcopy(self.value)
+        altered['case']['task'] = 'A different authorized task'
         with self.assertRaises(ValueError):
-            SkillAssetBroker(changed, trial_id='trial-a', attempt=2, input_hash=self.input_hash)
+            SkillAssetBroker(altered, trial_id='trial-a', attempt=2, input_hash=self.input_hash)
 
     def test_different_trials_and_attempts_keep_their_own_observation_binding(self):
-        first = self.broker().read(self.args)
-        second = self.broker(trial_id='trial-b', attempt=3).read(self.args)
-        self.assertEqual((first['trial_id'], first['attempt']), ('trial-a', 2))
-        self.assertEqual((second['trial_id'], second['attempt']), ('trial-b', 3))
-        self.assertNotEqual(first['observation_id'], second['observation_id'])
+        initial = self.broker().read(self.args)
+        next_one = self.broker(trial_id='trial-b', attempt=3).read(self.args)
+        self.assertEqual((initial['trial_id'], initial['attempt']), ('trial-a', 2))
+        self.assertEqual((next_one['trial_id'], next_one['attempt']), ('trial-b', 3))
+        self.assertNotEqual(initial['observation_id'], next_one['observation_id'])
 
-    def test_mutating_constructor_input_request_and_returns_cannot_change_assets_or_history(self):
-        broker = self.broker()
+    def test_mutating_constructor_input_request_and_returns_may_not_change_assets_or_history(self):
+        mediator = self.broker()
         expected_request = dict(self.args)
-        result = broker.read(self.args)
-        original_result = copy.deepcopy(result)
+        outcome = mediator.read(self.args)
+        original_result = copy.deepcopy(outcome)
         self.value['assets'][0]['content'] = 'Replaced instructions'
         self.value['effective_view']['view_id'] = 'view-b'
         self.args.clear()
-        result['content'] = 'Changed response'
-        result['effective_view']['view_id'] = 'changed response view'
-        history = broker.observations
+        outcome['content'] = 'Changed response'
+        outcome['effective_view']['view_id'] = 'changed response view'
+        history = mediator.observations
         history[0]['request']['asset_id'] = 'changed history request'
         history[0]['effective_view']['view_id'] = 'changed history view'
         history[0]['response_text'] = 'changed history response'
-        retained = broker.observations[0]
-        self.assertEqual(retained['request'], expected_request)
-        self.assertEqual(json.loads(retained['response_text']), original_result)
-        self.assertEqual(retained['effective_view']['view_id'], 'view-a')
-        self.assertEqual(broker.read(expected_request)['content'], CONTENT)
+        kept = mediator.observations[0]
+        self.assertEqual(kept['request'], expected_request)
+        self.assertEqual(json.loads(kept['response_text']), original_result)
+        self.assertEqual(kept['effective_view']['view_id'], 'view-a')
+        self.assertEqual(mediator.read(expected_request)['content'], CONTENT)
 
-    def test_observation_preserves_exact_canonical_request_response_and_raw_hash(self):
-        broker = self.broker()
-        result = broker.read(self.args)
-        (observation,) = broker.observations
+    def test_observation_retains_exact_normal_request_response_and_raw_hash(self):
+        mediator = self.broker()
+        outcome = mediator.read(self.args)
+        (sighting,) = mediator.observations
         expected_text = json.dumps(
-            result, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False
+            outcome, ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False
         )
-        self.assertEqual(observation['request'], self.args)
-        self.assertEqual(observation['response_text'], expected_text)
-        self.assertEqual(observation['response_hash'], sha(expected_text))
-        for key in (
+        self.assertEqual(sighting['request'], self.args)
+        self.assertEqual(sighting['response_text'], expected_text)
+        self.assertEqual(sighting['response_hash'], sha(expected_text))
+        for lookup_key in (
             'observation_id',
             'trial_id',
             'attempt',
@@ -273,20 +290,22 @@ class SkillAssetBrokerTests(unittest.TestCase):
             'asset_id',
             'content_hash',
         ):
-            self.assertEqual(observation[key], result[key])
-        self.assertEqual(len(broker.observations), 1)
+            self.assertEqual(sighting[lookup_key], outcome[lookup_key])
+        self.assertEqual(len(mediator.observations), 1)
 
-    def test_concurrent_and_repeated_reads_have_unique_unpredictable_observation_ids(self):
-        broker = self.broker()
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            results = list(executor.map(lambda _: broker.read(self.args), range(48)))
-        results.append(broker.read(self.args))
-        identifiers = {result['observation_id'] for result in results}
+    def test_parallel_and_recurring_reads_have_unique_unpredictable_observation_ids(self):
+        mediator = self.broker()
+        with ThreadPoolExecutor(max_workers=8) as runner_instance:
+            outcomes = list(runner_instance.map(lambda _: mediator.read(self.args), range(48)))
+        outcomes.append(mediator.read(self.args))
+        identifiers = {outcome['observation_id'] for outcome in outcomes}
         self.assertEqual(len(identifiers), 49)
-        self.assertEqual({event['observation_id'] for event in broker.observations}, identifiers)
-        for result in results:
-            self.assertEqual(result['content'], CONTENT)
-            self.assertRegex(result['observation_id'], r'^[A-Za-z0-9_-]{32,128}$')
+        self.assertEqual(
+            {occurrence['observation_id'] for occurrence in mediator.observations}, identifiers
+        )
+        for outcome in outcomes:
+            self.assertEqual(outcome['content'], CONTENT)
+            self.assertRegex(outcome['observation_id'], r'^[A-Za-z0-9_-]{32,128}$')
 
     def test_constructor_hits_and_misses_do_not_read_files_or_dispatch_connectors(self):
         with ExitStack() as stack:
@@ -303,14 +322,15 @@ class SkillAssetBrokerTests(unittest.TestCase):
                 stack.enter_context(
                     patch(entrypoint, side_effect=AssertionError('External access forbidden'))
                 )
-            broker = self.broker()
-            self.assertEqual(broker.read(self.args)['content'], CONTENT)
+            mediator = self.broker()
+            self.assertEqual(mediator.read(self.args)['content'], CONTENT)
             self.assertEqual(
-                broker.read({**self.args, 'path': str(Path('skills/report/SKILL.md'))})['status'],
+                mediator.read({**self.args, 'path': str(Path('skills/report/SKILL.md'))})['status'],
                 'skill_asset_miss',
             )
             self.assertEqual(
-                broker.read({**self.args, 'asset_id': 'unavailable'})['status'], 'skill_asset_miss'
+                mediator.read({**self.args, 'asset_id': 'unavailable'})['status'],
+                'skill_asset_miss',
             )
 
 

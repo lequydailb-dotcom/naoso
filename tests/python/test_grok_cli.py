@@ -497,7 +497,7 @@ check(
 )
 check('có nhánh chat dashboard', 'elif prov == "grok-cli":' in _MAIN)
 check('có hàm gắn MCP hub riêng', 'def _apply_grok_hub(' in _MAIN)
-check('có nhánh _set_main_model', 'm["engine"] = "grok-cli"' in _MAIN)
+check('có nhánh _set_main_model', '"grok-cli"' in _MAIN.split('_SAME_NAME_ENGINES = (', 1)[1].split(')', 1)[0])
 check('có nhánh _provider_models_live', 'grok_cli.list_models' in _MAIN)
 
 import config as _cfgmod  # noqa: E402

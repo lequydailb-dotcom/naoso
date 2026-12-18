@@ -1,30 +1,38 @@
-"""Bot chuyên trách: ba mức quyền, và cái giá của mỗi mức.
+"""Dedicated bots: three permission levels, and what each one costs.
 
-    python tests/run.py chatbot_muc_quyen      (KHÔNG mạng)
+    python tests/run.py chatbot_muc_quyen      (offline)
 
-Yêu cầu: bot có thêm mức ghi và Toàn quyền (trước đó chỉ đọc), kèm thông báo nguy cơ khi dùng.
+The request: bots gain a write level and Full access (before, read only), with a
+risk notice when used.
 
-Nới quyền cho một con bot đang nói chuyện với NGƯỜI LẠ là thay đổi nguy hiểm nhất tính năng
-này từng có, nên file này canh đúng bốn chỗ mà một lần sửa ẩu là mở toang:
+Loosening permissions for a bot that talks to STRANGERS is the most dangerous
+change this feature has had, so this file guards exactly the four places where a
+careless edit would throw it wide open:
 
-1. **Fail-closed.** Chỉ đúng hai chữ đã khai mới mở tool. Bản ghi cũ thiếu khoá, file sửa tay
-   gõ sai, giá trị None - tất cả rơi về Chỉ đọc. Viết ngược lại ("khác suggest thì mở tool")
-   là một lỗi chính tả trong chatbots.json cũng đủ cấp tool cho bot đang chat với khách.
+1. **Fail-closed.** Only the two declared words open tools. An old record missing
+   the key, a hand-edited file with a typo, a None value: all fall back to Read
+   only. Written the other way round ("anything but suggest opens tools"), a
+   single typo in chatbots.json would be enough to hand tools to a bot chatting
+   with customers.
 
-2. **Nâng mức phải CÓ Ý THỨC.** Cùng lý do "bot mới luôn tắt": từ lúc bấm xong, mọi câu khách
-   nhắn đều chạy ở mức mới. Rào nằm ở KHO chứ không chỉ ở route, vì route chỉ là một trong
-   nhiều đường vào.
+2. **Raising the level must be DELIBERATE.** Same reason as "new bots start off":
+   from the moment it is clicked, every customer message runs at the new level.
+   The guard lives in the STORE, not just the route, because the route is only
+   one of several ways in.
 
-3. **Mức đi thẳng xuống hub, đúng brain của bot.** `muc_quyen` thành `mode` của hub mà không
-   qua bảng dịch nào, và `vault_root` là brain CỦA BOT. Sai một trong hai là hoặc cấp nhầm
-   quyền, hoặc mở toang brain của chủ.
+3. **The level goes straight to the hub, on the bot's own brain.** `muc_quyen`
+   becomes the hub's `mode` with no mapping table, and `vault_root` is the BOT'S
+   brain. Get either wrong and the bot either gets the wrong rights or the
+   owner's brain is laid open.
 
-4. **Cả tám bộ não đều có tool.** Lời hứa gốc của Naota: đổi bộ não thì năng lực không đổi.
-   Cấp tool cho sáu engine API rồi bỏ hai gói thuê bao lại là kiểu hỏng im lặng tệ nhất - chủ
-   đặt Toàn quyền, bot vẫn lễ phép trả lời, và không làm gì cả.
+4. **All eight brains get tools.** Naota's founding promise: switching brains
+   does not change capabilities. Giving tools to the six API engines while
+   leaving the two subscription plans behind is the worst kind of silent
+   failure: the owner sets Full access, the bot keeps answering politely, and
+   does nothing.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
 import os
 import sys
@@ -40,137 +48,135 @@ except Exception:
 
 import chatbot_store  # noqa: E402
 
-_fails = []
+_failed_names = []
 
 
-def check(name, cond):
+def check(name, cond) -> None:
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
-# CHỐT CHẶN - kho ghi ra STATE_DIR thật thì test này đè lên danh sách bot THẬT của người dùng.
 if _STATE not in str(chatbot_store.STORE_PATH):
     print(f'FAIL kho không nằm trong thư mục tạm: {chatbot_store.STORE_PATH}. DỪNG.')
     sys.exit(1)
 
 
-# ============================================================
-# 1. Kho: mặc định Chỉ đọc, nâng mức thì phải xác nhận
-# ============================================================
-bid, why = chatbot_store.create_bot(
-    {'name': 'Bot mặc định', 'agent_slug': 'cskh', 'brain': 'shop', 'token': '1:AA'}
-)
+def level_of(bot_id):
+    return chatbot_store.get_bot(bot_id)['muc_quyen']
+
+
+def new_bot(name, **fields):
+    return chatbot_store.create_bot({'name': name, 'agent_slug': 'cskh', 'brain': 'shop', **fields})
+
+
+def warning_text(level):
+    return ' '.join(chatbot_store.canh_bao_muc(level)).lower()
+
+
+# Part 1: the store. Read only by default; raising the level needs confirmation.
+plain_id, reason = new_bot('Bot mặc định', token='1:AA')
 check(
-    'tạo bot không nói gì về quyền -> Chỉ đọc',
-    bool(bid) and chatbot_store.get_bot(bid)['muc_quyen'] == 'suggest',
+    'a bot created with no word on permissions is Read only',
+    bool(plain_id) and level_of(plain_id) == 'suggest',
 )
 
-bad, why = chatbot_store.create_bot(
-    {'name': 'Bot ghi', 'agent_slug': 'cskh', 'brain': 'shop', 'muc_quyen': 'auto'}
-)
-check('tạo bot mức Được ghi mà chưa xác nhận -> TỪ CHỐI', bad is None and why)
-bad, why = chatbot_store.create_bot(
-    {'name': 'Bot full', 'agent_slug': 'cskh', 'brain': 'shop', 'muc_quyen': 'full'}
-)
-check('tạo bot mức Toàn quyền mà chưa xác nhận -> TỪ CHỐI', bad is None and why)
+for level, label in (('auto', 'Write'), ('full', 'Full access')):
+    refused_id, reason = new_bot('Bot ' + level, muc_quyen=level)
+    check(f'creating a {label} bot without confirming is REFUSED', refused_id is None and reason)
 
-bid2, _ = chatbot_store.create_bot(
-    {
-        'name': 'Bot ghi',
-        'agent_slug': 'cskh',
-        'brain': 'shop',
-        'muc_quyen': 'auto',
-        'xac_nhan_rui_ro': True,
-        'token': '2:BB',
-    }
-)
+writer_id, _ = new_bot('Bot ghi', muc_quyen='auto', xac_nhan_rui_ro=True, token='2:BB')
 check(
-    'có xác nhận thì tạo được mức Được ghi',
-    bool(bid2) and chatbot_store.get_bot(bid2)['muc_quyen'] == 'auto',
+    'with confirmation a Write bot can be created',
+    bool(writer_id) and level_of(writer_id) == 'auto',
 )
 
-# Đây mới là đường hay đi hơn: bot sống nhiều tháng ở Chỉ đọc rồi một hôm được nâng lên. Thiếu
-# rào ở update thì cái gate lúc tạo chỉ là trang trí.
-ok, why = chatbot_store.update_bot(bid, {'muc_quyen': 'full'})
-check('NÂNG mức qua bản vá mà chưa xác nhận -> TỪ CHỐI', ok is False and why)
-check('và bot vẫn ở mức cũ', chatbot_store.get_bot(bid)['muc_quyen'] == 'suggest')
+# This is the more common path: a bot lives for months at Read only, then one day
+# is raised. Without a guard on update the creation gate is mere decoration.
+updated, reason = chatbot_store.update_bot(plain_id, {'muc_quyen': 'full'})
+check('RAISING the level by patch without confirming is REFUSED', updated is False and reason)
+check('and the bot stays at its old level', level_of(plain_id) == 'suggest')
 
-ok, _ = chatbot_store.update_bot(bid, {'muc_quyen': 'full', 'xac_nhan_rui_ro': True})
-check('có xác nhận thì nâng được', ok and chatbot_store.get_bot(bid)['muc_quyen'] == 'full')
+updated, _ = chatbot_store.update_bot(plain_id, {'muc_quyen': 'full', 'xac_nhan_rui_ro': True})
+check('with confirmation it can be raised', updated and level_of(plain_id) == 'full')
 
-# HẠ mức thì không đòi gì cả: hạ quyền luôn an toàn, bắt xác nhận chỉ làm chủ ngại bấm đúng
-# lúc họ đang muốn dập một sự cố.
-ok, _ = chatbot_store.update_bot(bid, {'muc_quyen': 'suggest'})
+# LOWERING asks for nothing: dropping rights is always safe, and demanding a
+# confirmation only makes the owner hesitate right when they want to stop an
+# incident.
+updated, _ = chatbot_store.update_bot(plain_id, {'muc_quyen': 'suggest'})
 check(
-    'HẠ mức xuống Chỉ đọc thì không đòi xác nhận',
-    ok and chatbot_store.get_bot(bid)['muc_quyen'] == 'suggest',
+    'LOWERING to Read only needs no confirmation',
+    updated and level_of(plain_id) == 'suggest',
 )
 
-# Giá trị lạ GIỮ NGUYÊN mức cũ chứ không rơi về mặc định: bot đang Toàn quyền mà một bản vá gõ
-# sai chữ lại lặng lẽ hạ nó xuống thì chủ tưởng bot vẫn làm việc, còn nó thì từ chối mọi tool.
-chatbot_store.update_bot(bid2, {'muc_quyen': 'toan-quyen-luon'})
-check('mức lạ bị bỏ qua, giữ nguyên mức cũ', chatbot_store.get_bot(bid2)['muc_quyen'] == 'auto')
+# An unknown value KEEPS the old level rather than falling back to the default:
+# if a Full-access bot were quietly lowered by a mistyped patch, the owner would
+# think it was still working while it refused every tool.
+chatbot_store.update_bot(writer_id, {'muc_quyen': 'toan-quyen-luon'})
+check('an unknown level is ignored and the old one kept', level_of(writer_id) == 'auto')
 
-# Bản ghi tạo trước đây không có khoá này. Thiếu nó mà đọc bằng .get() thì ra None, và None
-# rơi vào nhánh mặc định của NGƯỜI GỌI chứ không phải nhánh mình chọn.
-_raw = chatbot_store._load()
-for b in _raw['bots']:
-    b.pop('muc_quyen', None)
-chatbot_store._save(_raw)
+# Records created earlier have no such key. Read with .get() a missing key is
+# None, and None lands in the CALLER's default branch, not the one chosen here.
+stored = chatbot_store._load()
+for stored_bot in stored['bots']:
+    stored_bot.pop('muc_quyen', None)
+chatbot_store._save(stored)
 check(
-    'bản ghi CŨ (chưa có khoá) đọc ra vẫn là Chỉ đọc',
-    all(x['muc_quyen'] == 'suggest' for x in chatbot_store.list_bots()),
+    'an OLD record (without the key) still reads as Read only',
+    all(row['muc_quyen'] == 'suggest' for row in chatbot_store.list_bots()),
 )
-chatbot_store.update_bot(bid2, {'muc_quyen': 'auto', 'xac_nhan_rui_ro': True})
+chatbot_store.update_bot(writer_id, {'muc_quyen': 'auto', 'xac_nhan_rui_ro': True})
 
 
-# ============================================================
-# 2. Cảnh báo: nói ra cái MẤT ĐƯỢC, không phải "hãy cẩn thận"
-# ============================================================
+# Part 2: warnings name what can be LOST, not just "be careful".
 check(
-    'mức Chỉ đọc không có cảnh báo nào (nó không lấy đi gì)',
+    'Read only carries no warning (it takes nothing away)',
     chatbot_store.canh_bao_muc('suggest') == [],
 )
-for m in ('auto', 'full'):
-    cb = chatbot_store.canh_bao_muc(m)
-    check(f"mức '{m}' có danh sách cảnh báo", len(cb) >= 3)
-    check(f"mức '{m}' có nhãn tiếng Việt", bool(chatbot_store.MUC_NHAN.get(m)))
+for level in ('auto', 'full'):
+    check(f"level '{level}' has a list of warnings", len(chatbot_store.canh_bao_muc(level)) >= 3)
+    check(f"level '{level}' has a Vietnamese label", bool(chatbot_store.MUC_NHAN.get(level)))
 
-_full = ' '.join(chatbot_store.canh_bao_muc('full')).lower()
+full_warning = warning_text('full')
 check(
-    'cảnh báo Toàn quyền kể ra loại thao tác mất được',
-    'gửi đi' in _full and 'thanh toán' in _full and 'xoá' in _full,
+    'the Full access warning names the kinds of action that can be lost',
+    'gửi đi' in full_warning and 'thanh toán' in full_warning and 'xoá' in full_warning,
 )
-check('cảnh báo Toàn quyền nói rõ ai là người điều khiển', 'người nhắn cho nó' in _full)
-check('cảnh báo Toàn quyền nói rõ không hoàn tác được', 'hoàn tác' in _full)
+check('the Full access warning says who is in control', 'người nhắn cho nó' in full_warning)
+check('the Full access warning says it cannot be undone', 'hoàn tác' in full_warning)
 
-# Toàn quyền = kênh admin (theo quyết định). Cảnh báo phải nói ĐÚNG cái trao đi: lệnh
-# máy, mọi file kể cả brain khác, mọi kết nối của chủ. Câu cũ "không chạy lệnh máy, không thấy brain
-# khác" giờ là lời nói dối, và chủ đọc nó TRƯỚC khi bấm đồng ý.
-check('cảnh báo Toàn quyền nói thẳng là quyền của kênh admin', 'kênh admin' in _full)
+# Full access = the admin channel (as decided). The warning must state EXACTLY
+# what is handed over: shell commands, every file including other brains, every
+# connection the owner has. The old line "no shell commands, cannot see other
+# brains" is now a lie, and the owner reads it BEFORE agreeing.
 check(
-    'và kể ra lệnh máy, mọi file kể cả brain khác, mọi kết nối',
-    'chạy lệnh' in _full and 'bộ não khác' in _full and 'kết nối' in _full,
+    'the Full access warning says plainly it is admin channel rights', 'kênh admin' in full_warning
 )
 check(
-    'KHÔNG còn hứa rào lệnh máy hay bộ não khác ở mức Toàn quyền',
-    'không chạy lệnh máy' not in _full and 'không thấy bộ não khác' not in _full,
+    'and lists shell commands, every file including other brains, every connection',
+    'chạy lệnh' in full_warning and 'bộ não khác' in full_warning and 'kết nối' in full_warning,
 )
-check('chỉ cách giảm rủi ro: chỉ cho người tin cậy nhắn', 'bot trả lời ai' in _full)
-_auto = ' '.join(chatbot_store.canh_bao_muc('auto')).lower()
 check(
-    'cảnh báo Được ghi nói rõ vẫn CHẶN nhóm thao tác ra ngoài',
-    'không gửi đi' in _auto and 'không thanh toán' in _auto,
+    'it NO LONGER promises a fence around shell or other brains at Full access',
+    'không chạy lệnh máy' not in full_warning and 'không thấy bộ não khác' not in full_warning,
+)
+check(
+    'it shows how to reduce the risk: only trusted people may message',
+    'bot trả lời ai' in full_warning,
+)
+write_warning = warning_text('auto')
+check(
+    'the Write warning says outside actions are still BLOCKED',
+    'không gửi đi' in write_warning and 'không thanh toán' in write_warning,
 )
 
-# CANARY - cảnh báo phải tả theo LOẠI THAO TÁC, không kể tên việc của một ngành.
-#
-# Bản đầu viết "tạo đơn, tiêu tiền quảng cáo, đăng bài": đọc lọt tai với người bán hàng, vô
-# nghĩa với người dùng Naota để quản lý dự án, chăm sức khoẻ hay dạy học. Tệ hơn: người đó đọc
-# xong tưởng cảnh báo không áp cho mình, rồi bật Toàn quyền vì nghĩ mình không có gì để mất.
-# Đúng chỗ này: bot không được cá nhân hoá theo chủ quá mức.
-for nganh in (
+# CANARY: warnings describe KINDS OF ACTION, not one industry's jobs. The first
+# version said "create orders, spend ad money, publish posts": fine for a seller,
+# meaningless for someone using Naota for projects, health or teaching. Worse,
+# that person reads it, decides it does not apply to them, and turns on Full
+# access thinking there is nothing to lose. Exactly here the bot must not be
+# over-tailored to the owner.
+INDUSTRY_WORDS = (
     'đơn hàng',
     'tạo đơn',
     'quảng cáo',
@@ -180,32 +186,33 @@ for nganh in (
     'bảng giá',
     'POS',
     'shop',
-):
+)
+for industry_word in INDUSTRY_WORDS:
     check(
-        f"CANARY: cảnh báo KHÔNG kể tên việc của một ngành - '{nganh}'",
-        all(
-            nganh.lower() not in ' '.join(chatbot_store.canh_bao_muc(m)).lower()
-            for m in chatbot_store.MUC_QUYEN
-        ),
+        f"CANARY: warnings do NOT name one industry's job - '{industry_word}'",
+        all(industry_word.lower() not in warning_text(level) for level in chatbot_store.MUC_QUYEN),
     )
-# Hai rào giữ nguyên ở mức Được ghi. Không nói ra thì chủ ngại nâng mức một cách vô cớ; nói sai thì
-# chủ tin vào một rào không tồn tại. (Toàn quyền thì KHÔNG còn hai rào này, xem ngay trên.)
-for m in ('auto',):
-    t = ' '.join(chatbot_store.canh_bao_muc(m)).lower()
+# Two fences stay in place at the Write level. Not saying so makes owners wary of
+# raising the level for no reason; saying it wrongly makes them trust a fence
+# that does not exist. (Full access NO LONGER has these two, see just above.)
+for level in ('auto',):
+    text = warning_text(level)
     check(
-        f"mức '{m}' nhắc hai rào giữ nguyên (bộ não khác + lệnh máy)",
-        'bộ não khác' in t and 'lệnh máy' in t,
+        f"level '{level}' mentions the two fences that stay (other brains + shell)",
+        'bộ não khác' in text and 'lệnh máy' in text,
     )
 
 check(
-    'KHÔNG có em dash trong cảnh báo',
-    all('—' not in s for m in chatbot_store.MUC_QUYEN for s in chatbot_store.canh_bao_muc(m)),
+    'NO em dash in the warnings',
+    all(
+        '\u2014' not in line
+        for level in chatbot_store.MUC_QUYEN
+        for line in chatbot_store.canh_bao_muc(level)
+    ),
 )
 
 
-# ============================================================
-# 3. Lượt chạy: rẽ đúng đường, và fail-closed
-# ============================================================
+# Part 3: a turn takes the right path, and fails closed.
 import main  # noqa: E402
 import mcp_hub  # noqa: E402
 
@@ -216,57 +223,53 @@ BOT = {
     'agent': {'brain': 'brain', 'slug': 'coach'},
     '_tai_lieu': {'co': True, 'khoi': '### Giá\n\n185.000đ', 'nguon': ['gia.md']},
 }
+READ_TOOL = {
+    'fn': 'naota_doc_file',
+    'server': 'naota',
+    'name': 'naota_doc_file',
+    'schema': {'type': 'object', 'properties': {}},
+}
 
-_da_goi = {}
+hub_request = {}  # what the hub was asked for: mode and vault_root
+engine_calls = []  # one entry per stream the turn opened
 
 
-async def _discover_gia(mode='full', vault_root=None, **kw):
-    _da_goi['mode'] = mode
-    _da_goi['vault_root'] = str(vault_root or '')
-    return (
-        [
-            {
-                'fn': 'naota_doc_file',
-                'server': 'naota',
-                'name': 'naota_doc_file',
-                'schema': {'type': 'object', 'properties': {}},
-            }
-        ],
-        {'naota_doc_file': {'call': None}},
+async def fake_discover(mode='full', vault_root=None, **kw):
+    hub_request['mode'] = mode
+    hub_request['vault_root'] = str(vault_root or '')
+    return [READ_TOOL], {'naota_doc_file': {'call': None}}
+
+
+mcp_hub.discover_all = fake_discover
+
+
+def plain_stream(prov, key, model, messages, reasoning='off'):
+    engine_calls.append(
+        {'prov': prov, 'co_tool': False, 'messages': [dict(item) for item in messages]}
     )
 
-
-mcp_hub.discover_all = _discover_gia
-
-_goi = []
-
-
-def _stream_khong_tool(prov, key, model, messages, reasoning='off'):
-    _goi.append({'prov': prov, 'co_tool': False, 'messages': [dict(m) for m in messages]})
-
-    async def _gen():
+    async def events():
         yield {'type': 'text', 'content': 'Chào anh chị.'}
         yield {'type': 'usage', 'input': 10, 'output': 5}
 
-    return _gen()
+    return events()
 
 
-def _lam_stream_co_tool(prov):
-    def _fn(*a, **kw):
-        _goi.append({'prov': prov, 'co_tool': True})
+def tool_stream_for(prov):
+    def stream(*a, **kw):
+        engine_calls.append({'prov': prov, 'co_tool': True})
 
-        async def _gen():
+        async def events():
             yield {'type': 'tool_call', 'name': 'naota_doc_file'}
             yield {'type': 'text', 'content': 'Em làm xong rồi ạ.'}
             yield {'type': 'usage', 'input': 20, 'output': 7}
 
-        return _gen()
+        return events()
 
-    return _fn
+    return stream
 
 
-main._api_stream = _stream_khong_tool
-for _ten in (
+MCP_ENGINE_FUNCTIONS = (
     'openrouter_chat_with_mcp',
     'openai_chat_with_mcp',
     'gemini_chat_with_mcp',
@@ -279,24 +282,29 @@ for _ten in (
     'anthropic_compat_chat_with_mcp',
     'muse_chat_with_mcp',
     'responses_with_mcp',
-):
-    setattr(main.engine, _ten, _lam_stream_co_tool(_ten))
-# Gói ChatGPT: đường có tool đọc creds OAuth. Không giả thì nó rơi vào nhánh "chưa đăng nhập".
+)
+
+main._api_stream = plain_stream
+for function_name in MCP_ENGINE_FUNCTIONS:
+    setattr(main.engine, function_name, tool_stream_for(function_name))
 main.openai_oauth.valid_creds = lambda: {'access_token': 'tok', 'account_id': 'acc'}
-# Gói Claude Code KHÔNG đi qua engine.*_chat_with_mcp nữa: Nó dựng engine Claude Code
-# thật (đường mượn token OAuth đã gỡ - xem server/claude_auth.py). Giả ở đúng tầng đó. Rào an
-# toàn của nhánh này được canh riêng ở test_chatbot_cach_ly.py mục "bốn lớp".
-main._claude_sub_stream_tools = _lam_stream_co_tool('_claude_sub_stream_tools')
-# Antigravity: the bot's hub tools in an isolated `agy acp` session. Its layers are tested in
-# test_agy_bot_isolated.py; faked here at the same level as Claude Code's.
-main._antigravity_bot_stream = _lam_stream_co_tool('_antigravity_bot_stream')
+# The Claude Code plan no longer goes through engine.*_chat_with_mcp: it builds
+# the real Claude Code engine (the borrowed OAuth token path was removed, see
+# server/claude_auth.py). Faked at that level. This branch's safety fences are
+# guarded separately in test_chatbot_cach_ly.py, section "bốn lớp".
+main._claude_sub_stream_tools = tool_stream_for('_claude_sub_stream_tools')
+# Antigravity: the bot's hub tools in an isolated `agy acp` session. Its layers
+# are tested in test_agy_bot_isolated.py; faked here at the same level as Claude
+# Code's.
+main._antigravity_bot_stream = tool_stream_for('_antigravity_bot_stream')
 
 
-# Mức Toàn quyền đi ĐƯỜNG CỦA KÊNH ADMIN. Giả đúng các tầng của đường đó: engine API qua
-# `_api_stream_mcp`, bốn engine CLI/gói thuê bao qua object engine của chúng. Mỗi lượt ghi lại prompt
-# để kiểm vai Agent có mặt.
-async def _api_mcp_admin(prov, key, model, messages, reasoning='off', brain=None, **kw):
-    _goi.append(
+# Full access takes THE ADMIN CHANNEL'S PATH. Fake exactly the layers of that
+# path: API engines through `_api_stream_mcp`, the four CLI/subscription engines
+# through their engine objects. Every turn records its prompt so the Agent role
+# can be checked.
+async def fake_admin_api(prov, key, model, messages, reasoning='off', brain=None, **kw):
+    engine_calls.append(
         {
             'prov': prov,
             'co_tool': True,
@@ -307,22 +315,23 @@ async def _api_mcp_admin(prov, key, model, messages, reasoning='off', brain=None
         }
     )
 
-    async def _g():
+    async def events():
         yield {'type': 'text', 'content': 'Em làm xong rồi ạ.'}
 
-    return _g()
+    return events()
 
 
-class _EngineAdminGia:
-    def __init__(self, *a, **kw):
+class FakeAdminEngine:
+    def __init__(self, *a, **kw) -> None:
         self.session_id = None
         self.cwd = kw.get('cwd')
         self.model = kw.get('model')
         self.instructions = kw.get('instructions', '')
         self.system_prompt = kw.get('system_prompt', '')
         self.tag = kw.get('tag', '')
-        # Codex takes its thinking level as `-c model_reasoning_effort=...` here (claude_cli.CodexCLI). Since the default
-        # level became "high" a turn with no settings reaches that code, as it does on a real machine.
+        # Codex takes its thinking level as `-c model_reasoning_effort=...` here
+        # (claude_cli.CodexCLI). Since the default level became "high", a turn
+        # with no settings reaches that code, as it does on a real machine.
         self.extra_config = []
         self.effort = None
 
@@ -330,7 +339,7 @@ class _EngineAdminGia:
         return True
 
     async def query(self, prompt):
-        _goi.append(
+        engine_calls.append(
             {
                 'prov': 'cli',
                 'co_tool': True,
@@ -343,26 +352,25 @@ class _EngineAdminGia:
         yield {'type': 'final', 'content': 'Em làm xong rồi ạ.'}
 
 
-main._api_stream_mcp = _api_mcp_admin
-main.grok_cli.GrokCLI = _EngineAdminGia
-main.antigravity_cli.AntigravityCLI = _EngineAdminGia
-main.CodexCLI = _EngineAdminGia
-main.claude_engine = lambda **kw: _EngineAdminGia(**kw)
-for _f in ('_apply_grok_hub', '_apply_antigravity_hub', '_apply_codex_hub', '_apply_mcp'):
-    setattr(main, _f, lambda *a, **kw: None)
+main._api_stream_mcp = fake_admin_api
+main.grok_cli.GrokCLI = FakeAdminEngine
+main.antigravity_cli.AntigravityCLI = FakeAdminEngine
+main.CodexCLI = FakeAdminEngine
+main.claude_engine = lambda **kw: FakeAdminEngine(**kw)
+for hub_setup in ('_apply_grok_hub', '_apply_antigravity_hub', '_apply_codex_hub', '_apply_mcp'):
+    setattr(main, hub_setup, lambda *a, **kw: None)
 main.openai_oauth.write_codex_auth = lambda *a, **kw: None
 
 
-def chay(prov, kind, bot, sess=None, hoi='giá bao nhiêu'):
+def run_turn(prov, kind, bot, sess=None, hoi='giá bao nhiêu'):
+    session = sess if sess is not None else {'last': None, 'sent': set(), 'or': None, 'cli': None}
     return asyncio.run(
         main._tg_answer_engine(
             hoi,
             {'chat_id': '1', 'chat_type': 'private'},
             None,
             chat_id='1',
-            sess=sess
-            if sess is not None
-            else {'last': None, 'sent': set(), 'or': None, 'cli': None},
+            sess=session,
             brain='brain-bot',
             mcfg={},
             prov=prov,
@@ -374,290 +382,325 @@ def chay(prov, kind, bot, sess=None, hoi='giá bao nhiêu'):
     )
 
 
-_goi.clear()
-r = chay('openrouter', 'api', {**BOT, 'muc_quyen': 'suggest'})
+def bot_at(level, **extra):
+    return {**BOT, 'muc_quyen': level, **extra}
+
+
+def last_call():
+    return engine_calls[-1] if engine_calls else {}
+
+
+def answered(outcome):
+    return isinstance(outcome, dict) and outcome.get('text')
+
+
+engine_calls.clear()
+outcome = run_turn('openrouter', 'api', bot_at('suggest'))
 check(
-    'mức Chỉ đọc -> đi đường KHÔNG tool',
-    isinstance(r, dict) and _goi and _goi[-1]['co_tool'] is False,
+    'Read only takes the path WITHOUT tools',
+    isinstance(outcome, dict) and engine_calls and engine_calls[-1]['co_tool'] is False,
 )
 
-# Fail-closed, và đây là mục quan trọng nhất cả file: mọi giá trị KHÔNG nằm trong danh sách đã
-# khai đều phải rơi về đường không tool, không phải "khác suggest thì mở".
-for xau in (None, '', 'sugest', 'toan_quyen', 'FULL ', 'auto ', 1, True, 'readonly'):
-    _goi.clear()
-    chay('openrouter', 'api', {**BOT, 'muc_quyen': xau})
-    mo = bool(_goi) and _goi[-1]['co_tool']
-    # "FULL " và "auto " có khoảng trắng thừa: mã chuẩn hoá bằng strip().lower() nên chúng HỢP
-    # LỆ và mở tool. Giữ chúng trong danh sách để ai đó bỏ strip() thì test đỏ ngay.
-    nen_mo = str(xau).strip().lower() in chatbot_store.MUC_NANG
-    check(f"mức lạ {xau!r} -> {'có' if nen_mo else 'KHÔNG'} tool", mo is nen_mo)
-
-# Bản ghi thiếu hẳn khoá (bot tạo trước đây, đọc thẳng từ file cũ chứ không qua _public).
-_goi.clear()
-_khong_khoa = {k: v for k, v in BOT.items()}
-chay('openrouter', 'api', _khong_khoa)
-check('bản ghi THIẾU HẲN khoá muc_quyen -> không tool', _goi[-1]['co_tool'] is False)
-
-
-# ============================================================
-# 4. Mức đi thẳng xuống hub, cắm vào ĐÚNG brain của bot
-# ============================================================
-for m in ('auto',):
-    _goi.clear()
-    _da_goi.clear()
-    r = chay('openrouter', 'api', {**BOT, 'muc_quyen': m})
-    check(f"mức '{m}' -> đi đường CÓ tool", isinstance(r, dict) and _goi[-1]['co_tool'] is True)
-    check(f"mức '{m}' truyền THẲNG xuống hub, không qua bảng dịch", _da_goi.get('mode') == m)
+# Fail-closed, and the most important part of the file: every value NOT in the
+# declared list must fall back to the no-tool path, not "anything but suggest
+# opens tools".
+for odd_value in (None, '', 'sugest', 'toan_quyen', 'FULL ', 'auto ', 1, True, 'readonly'):
+    engine_calls.clear()
+    run_turn('openrouter', 'api', bot_at(odd_value))
+    used_tools = bool(engine_calls) and engine_calls[-1]['co_tool']
+    # "FULL " and "auto " have stray spaces: the code normalises with
+    # strip().lower(), so they are VALID and do open tools. They stay in the list
+    # so that dropping strip() turns the test red at once.
+    should_open = str(odd_value).strip().lower() in chatbot_store.MUC_NANG
     check(
-        f"mức '{m}' cắm hub vào brain của BOT",
-        _da_goi.get('vault_root') == str(main._brain_root('brain-bot')),
+        f"odd level {odd_value!r} -> {'with' if should_open else 'NO'} tools",
+        used_tools is should_open,
+    )
+
+# A record missing the key entirely (an old bot read straight from the old file,
+# not through _public).
+engine_calls.clear()
+run_turn('openrouter', 'api', dict(BOT))
+check('a record WITHOUT the muc_quyen key -> no tools', engine_calls[-1]['co_tool'] is False)
+
+
+# Part 4: the level goes straight to the hub, plugged into the BOT's brain.
+for level in ('auto',):
+    engine_calls.clear()
+    hub_request.clear()
+    outcome = run_turn('openrouter', 'api', bot_at(level))
+    check(
+        f"level '{level}' takes the path WITH tools",
+        isinstance(outcome, dict) and engine_calls[-1]['co_tool'] is True,
+    )
+    check(
+        f"level '{level}' goes STRAIGHT to the hub, no mapping table",
+        hub_request.get('mode') == level,
+    )
+    check(
+        f"level '{level}' plugs the hub into the BOT's brain",
+        hub_request.get('vault_root') == str(main._brain_root('brain-bot')),
     )
 
 
-# ============================================================
-# 4b. Toàn quyền = kênh admin
-# ============================================================
-# Lỗi đã gặp: bật Toàn quyền trong bot mà không dùng được MCP; Toàn quyền phải giống kênh admin. Trước đó Toàn quyền vẫn đi đường hẹp của bot: Grok Build và
-# Antigravity không có nhánh (gọi Anthropic API sai khoá), Claude Code tắt kết nối claude.ai, ChatGPT
-# đi vòng tool tự dựng. Giờ mọi bộ não chạy ĐÚNG nhánh engine của kênh admin, giữ vai Agent.
-_le = []
-for prov, kind in [(d['id'], d['kind']) for d in main.PROVIDER_DEFS]:
-    _goi.clear()
-    r = chay(prov, kind, {**BOT, 'muc_quyen': 'full'})
-    g = _goi[-1] if _goi else {}
-    if not (g.get('duong') == 'admin' and isinstance(r, dict) and r.get('text')):
-        _le.append(prov)
-    elif not (g.get('prompt') or '').startswith(
-        main.BOT_FULL_HEAD
-    ) or 'YOUR ROLE IN THIS CHAT' not in (g.get('prompt') or ''):
-        _le.append(prov + ' (thiếu vai Agent)')
-    elif str(g.get('brain') or '') not in ('brain-bot', str(main._brain_root('brain-bot'))):
-        _le.append(prov + f" (sai brain: {g.get('brain')})")
+# Part 4b: Full access = the admin channel. The problem seen: Full access on a bot
+# could not use MCP, while it should behave like the admin channel. Before, Full
+# access still took the bot's narrow path: Grok Build and Antigravity had no
+# branch (they called the Anthropic API with the wrong key), Claude Code switched
+# off claude.ai connections, ChatGPT went through a home-made tool loop. Now every
+# brain runs the admin channel's OWN engine branch while keeping the Agent role.
+BOT_BRAIN_VALUES = ('brain-bot', str(main._brain_root('brain-bot')))
+off_track = []
+for prov, kind in [(entry['id'], entry['kind']) for entry in main.PROVIDER_DEFS]:
+    engine_calls.clear()
+    outcome = run_turn(prov, kind, bot_at('full'))
+    call = last_call()
+    prompt = call.get('prompt') or ''
+    if not (call.get('duong') == 'admin' and answered(outcome)):
+        off_track.append(prov)
+    elif not prompt.startswith(main.BOT_FULL_HEAD) or 'YOUR ROLE IN THIS CHAT' not in prompt:
+        off_track.append(prov + ' (thiếu vai Agent)')
+    elif str(call.get('brain') or '') not in BOT_BRAIN_VALUES:
+        off_track.append(prov + f" (sai brain: {call.get('brain')})")
 check(
-    f'cả {len(main.PROVIDER_DEFS)} bộ não ở mức Toàn quyền chạy đường kênh admin, giữ vai Agent, brain của bot',
-    _le == [],
+    f'all {len(main.PROVIDER_DEFS)} brains at Full access take the admin path, keep the Agent role, use the bot brain',
+    off_track == [],
 )
-if _le:
-    print('     lệch: ' + ', '.join(_le))
-_goi.clear()
-r = chay('openrouter', 'api', {**BOT, 'muc_quyen': 'full', '_anh': ['/tmp/anh-khach.jpg']})
+if off_track:
+    print('     lệch: ' + ', '.join(off_track))
+
+engine_calls.clear()
+run_turn('openrouter', 'api', bot_at('full', _anh=['/tmp/anh-khach.jpg']))
 check(
-    'Toàn quyền: ảnh khách gửi tới engine dưới dạng đường dẫn để mở bằng công cụ',
-    '/tmp/anh-khach.jpg' in str((_goi[-1] if _goi else {}).get('hoi')),
+    "Full access: the customer's image reaches the engine as a path to open with a tool",
+    '/tmp/anh-khach.jpg' in str(last_call().get('hoi')),
 )
-# A full-access bot's first "Xin chào" was answered as Naota greeting the owner. Its prompt now opens with
-# the bot's identity, and the message carries the customer label the narrow paths have had.
-_goi.clear()
-chay('openrouter', 'api', {**BOT, 'muc_quyen': 'full'}, hoi='Xin chào')
-_g = _goi[-1] if _goi else {}
+# A full-access bot's first "Xin chào" was answered as Naota greeting the owner.
+# Its prompt now opens with the bot's identity, and the message carries the
+# customer label the narrow paths already had.
+engine_calls.clear()
+run_turn('openrouter', 'api', bot_at('full'), hoi='Xin chào')
+greeting_call = last_call()
 check(
-    'Toàn quyền: tin của khách mang nhãn tin khách',
-    (main.chatbot_runtime.customer_label() + '\nXin chào') in str(_g.get('hoi')),
+    'Full access: the customer message carries the customer label',
+    (main.chatbot_runtime.customer_label() + '\nXin chào') in str(greeting_call.get('hoi')),
 )
 check(
-    'Toàn quyền: prompt mở đầu bằng danh tính của bot, không phải Naota',
-    str(_g.get('prompt') or '').startswith(main.BOT_FULL_HEAD)
+    "Full access: the prompt opens with the bot's identity, not Naota's",
+    str(greeting_call.get('prompt') or '').startswith(main.BOT_FULL_HEAD)
     and 'You are not Naota here' in main.BOT_FULL_HEAD,
 )
 
-# ============================================================
-# 5. Mức Được ghi: mọi bộ não có đường công cụ hẹp đều dùng được, hai CLI còn lại nói thật
-# ============================================================
-# Đây là lời hứa gốc của Naota, và là chỗ dễ hụt nhất: `_api_stream_mcp` chỉ phục vụ sáu engine
-# API, nên copy nguyên nó sang là hai gói thuê bao lặng lẽ chạy không tool. Chủ đặt Toàn quyền,
-# bot vẫn lễ phép trả lời, và không làm gì cả.
-# Grok Build không có đường hẹp an toàn (CLI có lệnh máy riêng). Trước đây nó rơi vào
-# `anthropic_chat_with_mcp` với khoá sai, và section này vẫn XANH vì hàm đó bị giả thành công ở trên
-# - đúng cách lỗi chủ báo đã lọt qua. Giờ nó được tách riêng và phải nói thật với chủ. Antigravity has a narrow
-# path (`_antigravity_bot_stream`), so it joins the loop above.
-_CLI_KHONG_HEP = ('grok-cli',)
-_thieu = []
+# Part 5: at the Write level every brain with a narrow tool path can use it; the
+# remaining CLI tells the truth. This is Naota's founding promise and the easiest
+# place to fall short: `_api_stream_mcp` only serves the six API engines, so
+# copying it over leaves the two subscription plans silently running without
+# tools. The owner sets Full access, the bot keeps answering politely, and does
+# nothing. Grok Build has no safe narrow path (the CLI has its own shell). It
+# used to fall into `anthropic_chat_with_mcp` with the wrong key, and this section
+# stayed GREEN because that function is faked as succeeding above, which is just
+# how the bug the owner reported slipped through. Now it is handled separately
+# and must tell the owner the truth. Antigravity has a narrow path
+# (`_antigravity_bot_stream`), so it joins the loop.
+CLI_WITHOUT_NARROW_PATH = ('grok-cli',)
+left_behind = []
 for prov, kind in [
-    (d['id'], d['kind']) for d in main.PROVIDER_DEFS if d['id'] not in _CLI_KHONG_HEP
+    (entry['id'], entry['kind'])
+    for entry in main.PROVIDER_DEFS
+    if entry['id'] not in CLI_WITHOUT_NARROW_PATH
 ]:
-    _goi.clear()
-    r = chay(prov, kind, {**BOT, 'muc_quyen': 'auto'})
-    if not (_goi and _goi[-1]['co_tool'] and isinstance(r, dict) and r.get('text')):
-        _thieu.append(prov)
-check(f'mọi bộ não có đường hẹp đều gọi được tool ở mức Được ghi', _thieu == [])
-if _thieu:
-    print('     bị bỏ lại: ' + ', '.join(_thieu))
-_ao = {'anthropic_chat_with_mcp': main.engine.anthropic_chat_with_mcp}
+    engine_calls.clear()
+    outcome = run_turn(prov, kind, bot_at('auto'))
+    if not (engine_calls and engine_calls[-1]['co_tool'] and answered(outcome)):
+        left_behind.append(prov)
+check(f'every brain with a narrow path can call tools at the Write level', left_behind == [])
+if left_behind:
+    print('     bị bỏ lại: ' + ', '.join(left_behind))
+
+real_anthropic = main.engine.anthropic_chat_with_mcp
 main.engine.anthropic_chat_with_mcp = lambda *a, **kw: (_ for _ in ()).throw(
     AssertionError('gọi sai engine')
 )
-main._grok_sub_stream = main._antigravity_sub_stream = lambda *a, **kw: _stream_khong_tool(
+main._grok_sub_stream = main._antigravity_sub_stream = lambda *a, **kw: plain_stream(
     'cli', '', '', []
 )
-for prov in _CLI_KHONG_HEP:
-    _goi.clear()
-    r = chay(prov, 'cli', {**BOT, 'muc_quyen': 'auto'})
-    cb = (r or {}).get('canh_bao') if isinstance(r, dict) else ''
+for prov in CLI_WITHOUT_NARROW_PATH:
+    engine_calls.clear()
+    outcome = run_turn(prov, 'cli', bot_at('auto'))
+    warning = (outcome or {}).get('canh_bao') if isinstance(outcome, dict) else ''
     check(
-        f'{prov} ở mức Được ghi: vẫn trả lời, KHÔNG gọi nhầm Anthropic API',
-        isinstance(r, dict) and r.get('text') and not any(g.get('co_tool') for g in _goi),
+        f'{prov} at the Write level: still answers, does NOT wrongly call the Anthropic API',
+        answered(outcome) and not any(call.get('co_tool') for call in engine_calls),
     )
     check(
-        f'{prov} ở mức Được ghi: nói thật với chủ và chỉ đường ra (Toàn quyền)',
-        bool(cb) and 'Toàn quyền' in cb,
+        f'{prov} at the Write level: tells the owner the truth and the way out (Full access)',
+        bool(warning) and 'Toàn quyền' in warning,
     )
-main.engine.anthropic_chat_with_mcp = _ao['anthropic_chat_with_mcp']
+main.engine.anthropic_chat_with_mcp = real_anthropic
 
 
-# ============================================================
-# 5b. Engine không chạy nổi vòng tool -> bot vẫn phải TRẢ LỜI
-# ============================================================
-# Đây là ca ĐÃ XẢY RA THẬT, không phải phòng xa. Bản cũ nối mức Được ghi của gói ChatGPT
-# vào `engine.responses_with_mcp` - một hàm tới lúc đó CHƯA TỪNG được gọi từ đâu và tự ghi
-# EXPERIMENTAL trong docstring. Chạy thật thì nó trả rỗng, và hậu quả không dừng ở "tính năng
-# mới chưa chạy": MỌI câu người ta nhắn cho bot đều nhận một lời xin lỗi kỹ thuật.
-#
-# Luật rút ra, và đây là thứ file này canh: **nâng mức quyền không được phép LẤY ĐI năng lực
-# đã có.** Bot chạy tốt ở mức Chỉ đọc thì nâng lên Được ghi, xấu nhất, phải vẫn chạy như mức
-# Chỉ đọc - kèm một câu nói rõ cho chủ, chứ không được chết.
-def _lam_stream_rong(prov):
-    def _fn(*a, **kw):
-        _goi.append({'prov': prov, 'co_tool': True})
+# Part 5b: when an engine cannot run the tool loop, the bot must still ANSWER.
+# This really HAPPENED, it is not hypothetical. An old version wired the ChatGPT
+# plan's Write level to `engine.responses_with_mcp`, a function nobody had ever
+# called and whose own docstring said EXPERIMENTAL. For real it returned nothing,
+# and the damage went beyond "a new feature does not work yet": EVERY message
+# sent to the bot got a technical apology. The rule drawn, which this file
+# guards: **raising the permission level must never TAKE AWAY an ability the bot
+# already had.** A bot that works at Read only, raised to Write, must at worst
+# still work like Read only, with a clear note to the owner, never die.
+def empty_tool_stream_for(prov):
+    def stream(*a, **kw):
+        engine_calls.append({'prov': prov, 'co_tool': True})
 
-        async def _gen():
+        async def events():
             yield {
                 'type': 'error',
                 'content': 'ChatGPT trả về rỗng (backend Codex chưa hỗ trợ tool).',
             }
 
-        return _gen()
+        return events()
 
-    return _fn
+    return stream
 
 
-for _ten in ('openrouter_chat_with_mcp', 'responses_with_mcp'):
-    setattr(main.engine, _ten, _lam_stream_rong(_ten))
+FLAKY_TOOL_FUNCTIONS = ('openrouter_chat_with_mcp', 'responses_with_mcp')
+for function_name in FLAKY_TOOL_FUNCTIONS:
+    setattr(main.engine, function_name, empty_tool_stream_for(function_name))
 
-_goi.clear()
-r = chay('openai-oauth', 'oauth', {**BOT, 'muc_quyen': 'auto'})
-check('engine không gọi nổi tool -> bot VẪN trả lời được', isinstance(r, dict) and r.get('text'))
+engine_calls.clear()
+outcome = run_turn('openai-oauth', 'oauth', bot_at('auto'))
+check('an engine that cannot call tools -> the bot STILL answers', answered(outcome))
 check(
-    'và lượt đó chạy lại bằng stream KHÔNG tool',
-    len(_goi) == 2 and _goi[0]['co_tool'] is True and _goi[1]['co_tool'] is False,
+    'and that turn is rerun on the stream WITHOUT tools',
+    len(engine_calls) == 2
+    and engine_calls[0]['co_tool'] is True
+    and engine_calls[1]['co_tool'] is False,
 )
-# Trả lời được nhưng chạy THIẾU QUYỀN so với mức chủ đặt. Im lặng ở đây là kiểu hỏng tệ nhất:
-# chủ tưởng bot đang làm việc thật, còn nó chỉ đang nói chuyện.
-_cb = (r or {}).get('canh_bao') or ''
-check('và kèm cảnh báo cho chủ, không im lặng hạ mức', bool(_cb))
-check('cảnh báo nói rõ mức đang chạy khác mức đã đặt', 'Chỉ đọc' in _cb and 'Được ghi' in _cb)
-check('cảnh báo nói luôn việc cần làm', 'trang Models' in _cb or 'hạ mức' in _cb)
+# It answers, but with FEWER rights than the owner set. Silence here is the worst
+# kind of failure: the owner thinks the bot is doing real work while it is only
+# talking.
+fallback_warning = (outcome or {}).get('canh_bao') or ''
+check('and a warning goes to the owner, no silent downgrade', bool(fallback_warning))
+check(
+    'the warning says the running level differs from the set one',
+    'Chỉ đọc' in fallback_warning and 'Được ghi' in fallback_warning,
+)
+check(
+    'the warning also says what to do',
+    'trang Models' in fallback_warning or 'hạ mức' in fallback_warning,
+)
 
-# Cảnh báo phải đi tới THẺ BOT, không chỉ nằm trong biến. Và phải tách khỏi `loi` - `loi` kéo
-# theo bộ đếm bí rồi kéo theo gọi người trực, trong khi đây là lượt trả lời bình thường.
+# The warning must reach the BOT CARD, not just sit in a variable. And it must be
+# kept apart from `loi`: `loi` drives the stuck counter, which calls in the person
+# on duty, while this is a normal answered turn.
 import chatbot_log  # noqa: E402
 
 chatbot_log.ghi('bot_cb', {'hoi': 'x', 'dap': 'y', 'canh_bao': 'chạy thiếu quyền'})
 check(
-    'nhật ký giữ cảnh báo tách khỏi lỗi',
+    'the log keeps the warning separate from errors',
     chatbot_log.canh_bao_gan_nhat('bot_cb') == 'chạy thiếu quyền'
     and chatbot_log.loi_gan_nhat('bot_cb') == '',
 )
 check(
-    'lượt có cảnh báo KHÔNG bị tính là bí (không gọi người trực oan)',
+    'a turn with a warning is NOT counted as stuck (nobody is called in for nothing)',
     chatbot_log.doc('bot_cb')[0].get('bi') is False,
 )
 check(
-    'thẻ bot nhận được cảnh báo lượt gần nhất',
-    'b["canh_bao_luot"] = chatbot_log.canh_bao_gan_nhat(b["id"])'
+    "the bot card receives the last turn's warning",
+    'card["canh_bao_luot"] = chatbot_log.canh_bao_gan_nhat(bot_id)'
     in (SERVER / 'main.py').read_text(encoding='utf-8'),
 )
 
-# Cả hai engine cùng gãy (tool rỗng VÀ không-tool cũng rỗng) thì mới được báo hỏng.
-main._api_stream = _stream_hong_luon = lambda *a, **kw: _gen_rong()
 
-
-def _gen_rong():
-    async def _g():
+def quota_error_stream():
+    async def events():
         yield {'type': 'error', 'content': 'hết quota'}
 
-    return _g()
+    return events()
 
 
-r = chay('openai-oauth', 'oauth', {**BOT, 'muc_quyen': 'auto'})
-check('gãy cả hai đường -> mới báo hỏng, và nói đúng lý do', isinstance(r, str) and 'quota' in r)
-main._api_stream = _stream_khong_tool
-for _ten in ('openrouter_chat_with_mcp', 'responses_with_mcp'):
-    setattr(main.engine, _ten, _lam_stream_co_tool(_ten))
+main._api_stream = lambda *a, **kw: quota_error_stream()
+outcome = run_turn('openai-oauth', 'oauth', bot_at('auto'))
+check(
+    'only when both paths break is it reported as failed, with the real reason',
+    isinstance(outcome, str) and 'quota' in outcome,
+)
+main._api_stream = plain_stream
+for function_name in FLAKY_TOOL_FUNCTIONS:
+    setattr(main.engine, function_name, tool_stream_for(function_name))
 
 
-# Hub không trả tool nào (chưa đấu nguồn nào, hoặc hub tắt): bot vẫn phải TRẢ LỜI được thay vì
-# im. Nhưng lượt đó là "chỉ chat", nên nó phải đi đúng stream không tool chứ không gọi vòng
-# tool rỗng - vòng tool rỗng thì engine API nào cũng có con báo lỗi schema.
-async def _discover_rong(mode='full', vault_root=None, **kw):
+# The hub returns no tools (nothing connected yet, or the hub is off): the bot
+# must still ANSWER instead of going quiet. But that turn is "chat only", so it
+# must take the proper no-tool stream rather than an empty tool loop, which some
+# API engine or other always rejects as a schema error.
+async def discover_nothing(mode='full', vault_root=None, **kw):
     return [], {}
 
 
-mcp_hub.discover_all = _discover_rong
-_goi.clear()
-r = chay('openrouter', 'api', {**BOT, 'muc_quyen': 'auto'})
-check('hub không có tool nào -> bot vẫn trả lời được', isinstance(r, dict) and r.get('text'))
-check('và lượt đó rơi về stream không tool', _goi[-1]['co_tool'] is False)
+mcp_hub.discover_all = discover_nothing
+engine_calls.clear()
+outcome = run_turn('openrouter', 'api', bot_at('auto'))
+check('a hub with no tools -> the bot still answers', answered(outcome))
+check('and that turn falls back to the no-tool stream', engine_calls[-1]['co_tool'] is False)
 check(
-    'chưa đấu nguồn nào cũng phải cảnh báo, đừng để chủ tưởng bot đang làm việc',
-    bool((r or {}).get('canh_bao')),
+    'with nothing connected there must be a warning too, so the owner does not think the bot is working',
+    bool((outcome or {}).get('canh_bao')),
 )
 
 
-# Hub NỔ giữa chừng cũng không được làm gãy lượt của khách đang chờ.
-async def _discover_no(mode='full', vault_root=None, **kw):
+async def discover_crashes(mode='full', vault_root=None, **kw) -> None:
     raise RuntimeError('hub sập')
 
 
-mcp_hub.discover_all = _discover_no
-r = chay('openrouter', 'api', {**BOT, 'muc_quyen': 'auto'})
-check('hub nổ -> bot vẫn trả lời, không gãy lượt', isinstance(r, dict) and r.get('text'))
-mcp_hub.discover_all = _discover_gia
+mcp_hub.discover_all = discover_crashes
+outcome = run_turn('openrouter', 'api', bot_at('auto'))
+check('the hub blows up -> the bot still answers, the turn does not break', answered(outcome))
+mcp_hub.discover_all = fake_discover
 
 
-# ============================================================
-# 6. Nhật ký ghi lại mức lượt đó CHẠY THẬT
-# ============================================================
-# Chủ hạ mức sau một sự cố thì cấu hình hiện tại không còn nói lên được "hôm đó bot làm gì".
-import chatbot_log  # noqa: E402
-
+# Part 6: the log records the level the turn ACTUALLY ran at. Once the owner
+# lowers the level after an incident, the current settings no longer tell "what
+# the bot did that day".
 chatbot_log.ghi('bot_test_muc', {'hoi': 'x', 'dap': 'y', 'muc_quyen': 'full'})
 check(
-    'nhật ký giữ mức quyền của từng lượt',
+    'the log keeps the permission level of each turn',
     chatbot_log.doc('bot_test_muc')[0].get('muc_quyen') == 'full',
 )
 chatbot_log.ghi('bot_test_muc2', {'hoi': 'x', 'dap': 'y'})
 check(
-    'lượt không khai mức -> ghi là Chỉ đọc',
+    'a turn with no level declared is logged as Read only',
     chatbot_log.doc('bot_test_muc2')[0].get('muc_quyen') == 'suggest',
 )
 
 
-# ============================================================
-# 7. Route: chặn nâng quyền, và trả về ĐỦ thứ giao diện cần để hỏi lại
-# ============================================================
-_SRC = (SERVER / 'main.py').read_text(encoding='utf-8')
+# Part 7: the route blocks raising the level, and returns EVERYTHING the UI needs
+# to ask again.
+MAIN_SRC = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
-    'route tạo bot nhận mức quyền + xác nhận',
-    'muc_quyen: str = Form("")' in _SRC and 'xac_nhan_rui_ro: str = Form("")' in _SRC,
+    'the create-bot route accepts a level and a confirmation',
+    'muc_quyen: str = Form("")' in MAIN_SRC and 'xac_nhan_rui_ro: str = Form("")' in MAIN_SRC,
 )
 check(
-    'route trả can_force kèm lý do, không im lặng hạ mức',
-    '"can_force": True' in _SRC and 'chatbot_store.canh_bao_muc(m)' in _SRC,
+    'the route returns can_force with the reason, no silent downgrade',
+    '"can_force": True' in MAIN_SRC
+    and 'body["canh_bao"] = chatbot_store.canh_bao_muc(level)' in MAIN_SRC,
 )
 check(
-    'danh sách bot kèm luôn nhãn + cảnh báo từng mức (giao diện không chép cứng)',
-    '"muc_quyen": [' in _SRC and 'chatbot_store.nhan_muc(m)' in _SRC,
+    'the bot list carries labels and warnings for each level (the UI hard-codes nothing)',
+    '"muc_quyen": levels,' in MAIN_SRC and '"nhan": chatbot_store.nhan_muc(level),' in MAIN_SRC,
 )
-# 404 CHỈ dành cho "không có bot nào id đó". Mọi lý do từ chối khác (xác nhận rủi ro, slug
-# Agent hỏng) là 400 - bot có thật, chỉ yêu cầu sai. Liệt kê ngược lại (mặc định 404, trừ ra
-# một trường hợp) thì mỗi lý do mới thêm vào kho lại đi ra ngoài dưới dạng "không tìm thấy bot".
+# 404 is ONLY for "no bot with that id". Every other refusal (risk confirmation,
+# broken Agent slug) is a 400: the bot exists, the request is just wrong. Listing
+# it the other way round (404 by default, minus one case) would send every new
+# refusal reason out as "bot not found".
 check(
-    'rào xác nhận trả 400 chứ không phải 404',
-    'status_code=404 if err == chatbot_store.LOI_KHONG_CO_BOT else 400' in _SRC,
+    'the confirmation fence answers 400, not 404',
+    'status = 404 if problem == chatbot_store.LOI_KHONG_CO_BOT else 400' in MAIN_SRC,
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if _failed_names:
+    print(f'ĐỎ {len(_failed_names)} mục: ' + ', '.join(_failed_names))
     sys.exit(1)
 print('Tất cả xanh.')

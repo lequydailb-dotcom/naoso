@@ -68,14 +68,14 @@ check(
 check(
   'page is slid back to the top on scroll, touch, pageshow and return from background',
   /function pageToTop\(\)/.test(SRC) &&
-    /addEventListener\("scroll", pageToTop/.test(SRC) &&
-    /addEventListener\("touchstart", pageToTop, \{ capture: true, passive: true \}\)/.test(SRC) &&
-    /addEventListener\("pageshow"/.test(SRC) &&
+    /addEventListener\('scroll', pageToTop/.test(SRC) &&
+    /addEventListener\('touchstart', pageToTop, \{ capture: true, passive: true \}\)/.test(SRC) &&
+    /addEventListener\('pageshow'/.test(SRC) &&
     /visibilitychange[\s\S]{0,80}pageToTop/.test(SRC),
 );
 check(
   'slide-back leaves the page alone while the keyboard is up',
-  /function pageToTop\(\) \{\s*if \(!mq\.matches \|\| dangGo\(\)\) return;/.test(SRC),
+  /function pageToTop\(\) \{\s*if \(!phone\.matches \|\| isTyping\(\)\) return;/.test(SRC),
 );
 check(
   'nền mờ mặc định ẩn, kể cả khi thiếu thuộc tính hidden',
@@ -222,7 +222,9 @@ check('sang màn rộng thì đóng', !open());
 // Bấm gì trong ngăn kéo thì đóng nó. Lỗi đã gặp (03/11/2026, điện thoại): bấm nút Cập nhật ở đáy, trang Cập nhật mở
 // ra nhưng menu vẫn che. Nút đó không phải .rail-item nên lọt khỏi bộ chọn đóng ngăn kéo.
 var sel =
-  (SRC.match(/e\.target\.closest\("([^"]+)"\) && mq\.matches\) closeNav\(\)/) || [])[1] || '';
+  (SRC.match(
+    /var picked = e\.target\.closest\('([^']+)'\);\s*if \(picked && phone\.matches\) closeNav\(\)/,
+  ) || [])[1] || '';
 check('tìm thấy bộ chọn đóng ngăn kéo', !!sel);
 function khop(cls) {
   // đủ cho dạng ".a" và ".a:not(.b)" mà bộ chọn này dùng

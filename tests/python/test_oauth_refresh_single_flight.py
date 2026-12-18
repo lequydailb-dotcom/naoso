@@ -1,13 +1,17 @@
-"""OAuth MCP connections keep working across a token refresh.
+"""An OAuth MCP connection survives its token being refreshed.
 
-Reported symptom: Canva often loses its connection mid-session, or only says it is
-connecting. Four causes, one check each:
+Symptom reported: Canva kept dropping its connection mid-session, or sat on "connecting".
+There were four causes, and each section below pins one fix:
 
-1. Parallel callers near expiry each refreshed with the SAME refresh token. Canva's refresh tokens are single use,
-   so the second use fails and may revoke the grant. One refresh per connection now; the rest read its result.
-2. A refresh forced by a 401 is skipped when another caller already replaced the rejected token.
-3. A tool call answered 401 refreshes once and runs again (the server refused before doing anything).
-4. A new bearer no longer closes the open MCP session (hash ignores it, the session gets the new header).
+1. Several callers close to expiry each refreshed with the SAME refresh token. Canva issues
+   single-use refresh tokens, so the second attempt failed and could revoke the grant. Now a
+   connection refreshes once and the other callers reuse that result.
+2. A refresh forced by a 401 is skipped if another caller has already replaced the token
+   that was rejected.
+3. A tool call answered with 401 refreshes once and is sent again (the server refused before
+   doing any work, so a retry is safe).
+4. A new bearer no longer tears down the open MCP session: the spec hash ignores it and the
+   existing session simply picks up the new header.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -25,16 +29,21 @@ import secrets_store  # noqa: E402
 fails = []
 
 
-def check(name, ok, detail=''):
-    print(('ok   ' if ok else 'FAIL ') + name + (f'  ({detail})' if detail and not ok else ''))
-    if not ok:
-        fails.append(name)
+def check(label, passed, note=''):
+    print(('ok   ' if passed else 'FAIL ') + label + (f'  ({note})' if note and not passed else ''))
+    if not passed:
+        fails.append(label)
 
 
-def seed(conn_id, token, refresh, expires_in):
+def bearer(token):
+    return {'Authorization': f'Bearer {token}'}
+
+
+def store_tokens(conn_id, access, refresh, expires_in):
+    """Save an OAuth entry for `conn_id` that expires `expires_in` seconds from now."""
     store = oauth_mcp._load()
     store[conn_id] = {
-        'access_token': secrets_store.encrypt(token),
+        'access_token': secrets_store.encrypt(access),
         'refresh_token': secrets_store.encrypt(refresh),
         'token_endpoint': 'https://auth.example/token',
         'client_id': 'cid',
@@ -43,66 +52,76 @@ def seed(conn_id, token, refresh, expires_in):
     oauth_mcp._save(store)
 
 
-# ---- 1. concurrent refresh hits the network once ----
-calls = []
+# ---- 1. Concurrent callers near expiry trigger exactly one refresh --------------------------
+refresh_tokens_used = []
 
 
-async def fake_refresh(conn_id, ent):
-    calls.append(secrets_store.decrypt(ent.get('refresh_token', '')))
-    await asyncio.sleep(0.05)  # let the other callers pile up behind the lock
-    ent = dict(
-        ent,
+async def fake_refresh(conn_id, entry):
+    refresh_tokens_used.append(secrets_store.decrypt(entry.get('refresh_token', '')))
+    await asyncio.sleep(0.05)  # give the other callers time to queue behind the lock
+    rotated = dict(
+        entry,
         access_token=secrets_store.encrypt('tok-2'),
         refresh_token=secrets_store.encrypt('rt-2'),
         expires_at=time.time() + 3600,
     )
     store = oauth_mcp._load()
-    store[conn_id] = ent
+    store[conn_id] = rotated
     oauth_mcp._save(store)
-    return ent
+    return rotated
 
 
 real_refresh = oauth_mcp._refresh
 oauth_mcp._refresh = fake_refresh
-oauth_mcp.mcp_store.connection_secrets = lambda cid: {}
+oauth_mcp.mcp_store.connection_secrets = lambda conn_id: {}
 
-seed('c1', 'tok-1', 'rt-1', expires_in=10)  # inside the 60 s margin
+store_tokens('c1', 'tok-1', 'rt-1', expires_in=10)  # within the 60 s refresh margin
 
 
-async def many():
+async def five_callers_at_once():
     return await asyncio.gather(*(oauth_mcp.auth_headers('c1') for _ in range(5)))
 
 
-res = asyncio.run(many())
-check('five callers near expiry: one refresh request', calls == ['rt-1'], calls)
+headers_seen = asyncio.run(five_callers_at_once())
 check(
-    'every caller gets the new token', all(r == {'Authorization': 'Bearer tok-2'} for r in res), res
+    'five callers near expiry: one refresh request',
+    refresh_tokens_used == ['rt-1'],
+    refresh_tokens_used,
+)
+check(
+    'every caller gets the new token',
+    all(headers == bearer('tok-2') for headers in headers_seen),
+    headers_seen,
 )
 check(
     'the rotated refresh token is stored',
     secrets_store.decrypt(oauth_mcp._load()['c1']['refresh_token']) == 'rt-2',
 )
 
-# ---- 2. forced refresh only when the rejected token is still the stored one ----
-calls.clear()
-seed('c2', 'tok-new', 'rt-x', expires_in=3000)
-r = asyncio.run(oauth_mcp.auth_headers('c2', force=True, rejected='Bearer tok-old'))
+# ---- 2. A forced refresh happens only if the rejected token is still the stored one ---------
+refresh_tokens_used.clear()
+store_tokens('c2', 'tok-new', 'rt-x', expires_in=3000)
+headers = asyncio.run(oauth_mcp.auth_headers('c2', force=True, rejected='Bearer tok-old'))
 check(
     '401 on a token someone already replaced: no refresh',
-    calls == [] and r == {'Authorization': 'Bearer tok-new'},
-    (calls, r),
+    refresh_tokens_used == [] and headers == bearer('tok-new'),
+    (refresh_tokens_used, headers),
 )
-r = asyncio.run(oauth_mcp.auth_headers('c2', force=True, rejected='Bearer tok-new'))
-check('401 on the stored token: refresh even before expires_at', calls == ['rt-x'], calls)
-calls.clear()
-r = asyncio.run(oauth_mcp.auth_headers('c2'))
-check('a fresh token needs no network', calls == [], calls)
+asyncio.run(oauth_mcp.auth_headers('c2', force=True, rejected='Bearer tok-new'))
+check(
+    '401 on the stored token: refresh even before expires_at',
+    refresh_tokens_used == ['rt-x'],
+    refresh_tokens_used,
+)
+refresh_tokens_used.clear()
+asyncio.run(oauth_mcp.auth_headers('c2'))
+check('a fresh token needs no network', refresh_tokens_used == [], refresh_tokens_used)
 oauth_mcp._refresh = real_refresh
 
 
-# ---- 3. tool call answered 401: refresh once, run again ----
-class FakeHttp(mcp_client.McpHttpSession):
-    """Answers 401 to an old bearer, works with the new one. No network."""
+# ---- 3. A tool call answered 401 refreshes once and runs again ------------------------------
+class FakeHttpSession(mcp_client.McpHttpSession):
+    """Rejects any bearer except 'good' with a 401; never touches the network."""
 
     sent = []
 
@@ -113,9 +132,9 @@ class FakeHttp(mcp_client.McpHttpSession):
         return None
 
     async def call_tool(self, name, arguments):
-        auth = self.base_headers.get('Authorization', '')
-        FakeHttp.sent.append(auth)
-        if auth != 'Bearer good':
+        authorization = self.base_headers.get('Authorization', '')
+        FakeHttpSession.sent.append(authorization)
+        if authorization != 'Bearer good':
             raise mcp_client.McpHttpError('HTTP 401: invalid_token')
         return 'design created'
 
@@ -123,18 +142,23 @@ class FakeHttp(mcp_client.McpHttpSession):
         return None
 
 
-pool = mcp_client.SessionPool()
-pool._make = lambda spec: FakeHttp(spec.get('url', ''), spec.get('headers'))
-asked = []
+def fake_pool():
+    pool = mcp_client.SessionPool()
+    pool._make = lambda spec: FakeHttpSession(spec.get('url', ''), spec.get('headers'))
+    return pool
 
 
-async def fake_auth(cid, force=False, rejected=''):
-    asked.append((cid, force, rejected))
-    return {'Authorization': 'Bearer good' if force else 'Bearer stale'}
+pool = fake_pool()
+auth_requests = []
 
 
-oauth_mcp.auth_headers = fake_auth
-spec = {
+async def auth_that_refreshes(conn_id, force=False, rejected=''):
+    auth_requests.append((conn_id, force, rejected))
+    return bearer('good' if force else 'stale')
+
+
+oauth_mcp.auth_headers = auth_that_refreshes
+CANVA_SPEC = {
     'key': 'canva',
     'transport': 'http',
     'url': 'https://mcp.canva.example/mcp',
@@ -142,49 +166,53 @@ spec = {
     'oauth_conn_id': 'canva',
     'label': 'Canva',
 }
-out = asyncio.run(pool.call_tool(spec, 'generate-design', {'query': 'poster'}))
-check('401 then refresh: the call succeeds', out == 'design created', out)
+result = asyncio.run(pool.call_tool(CANVA_SPEC, 'generate-design', {'query': 'poster'}))
+check('401 then refresh: the call succeeds', result == 'design created', result)
 check(
-    'the forced refresh names the rejected bearer', ('canva', True, 'Bearer stale') in asked, asked
+    'the forced refresh names the rejected bearer',
+    ('canva', True, 'Bearer stale') in auth_requests,
+    auth_requests,
 )
 check(
-    'the tool ran once with the good token', FakeHttp.sent.count('Bearer good') == 1, FakeHttp.sent
+    'the tool ran once with the good token',
+    FakeHttpSession.sent.count('Bearer good') == 1,
+    FakeHttpSession.sent,
 )
 
 
-async def same_token(cid, force=False, rejected=''):
-    return {'Authorization': 'Bearer stale'}
+async def auth_that_cannot_refresh(conn_id, force=False, rejected=''):
+    return bearer('stale')
 
 
-oauth_mcp.auth_headers = same_token
-FakeHttp.sent = []
-out = asyncio.run(pool.call_tool(dict(spec, key='canva2'), 'generate-design', {}))
+oauth_mcp.auth_headers = auth_that_cannot_refresh
+FakeHttpSession.sent = []
+result = asyncio.run(pool.call_tool(dict(CANVA_SPEC, key='canva2'), 'generate-design', {}))
 check(
     'no new token (refresh token revoked): the 401 comes back, no loop',
-    str(out).startswith('ERROR') and '401' in str(out) and len(FakeHttp.sent) == 1,
-    (out, FakeHttp.sent),
+    str(result).startswith('ERROR') and '401' in str(result) and len(FakeHttpSession.sent) == 1,
+    (result, FakeHttpSession.sent),
 )
 
-# ---- 4. a new bearer keeps the open session ----
-a = dict(spec, headers={'Authorization': 'Bearer one'})
-b = dict(spec, headers={'Authorization': 'Bearer two'})
+# ---- 4. A new bearer keeps the session that is already open ---------------------------------
+spec_token_one = dict(CANVA_SPEC, headers={'Authorization': 'Bearer one'})
+spec_token_two = dict(CANVA_SPEC, headers={'Authorization': 'Bearer two'})
 check(
-    'the spec hash ignores the OAuth bearer', mcp_client._spec_hash(a) == mcp_client._spec_hash(b)
+    'the spec hash ignores the OAuth bearer',
+    mcp_client._spec_hash(spec_token_one) == mcp_client._spec_hash(spec_token_two),
 )
 check(
     'a non-OAuth header still changes the hash',
-    mcp_client._spec_hash(dict(a, oauth_conn_id=''))
-    != mcp_client._spec_hash(dict(b, oauth_conn_id='')),
+    mcp_client._spec_hash(dict(spec_token_one, oauth_conn_id=''))
+    != mcp_client._spec_hash(dict(spec_token_two, oauth_conn_id='')),
 )
-p2 = mcp_client.SessionPool()
-p2._make = lambda sp: FakeHttp(sp.get('url', ''), sp.get('headers'))
-k1, s1 = p2._get(a)
-k2, s2 = p2._get(b)
-check('same session object after the token changed', s1 is s2)
+session_pool = fake_pool()
+_, session_before = session_pool._get(spec_token_one)
+_, session_after = session_pool._get(spec_token_two)
+check('same session object after the token changed', session_before is session_after)
 check(
     'and it now sends the new bearer',
-    s2.base_headers.get('Authorization') == 'Bearer two',
-    s2.base_headers,
+    session_after.base_headers.get('Authorization') == 'Bearer two',
+    session_after.base_headers,
 )
 check(
     'the connection spec carries the OAuth id',

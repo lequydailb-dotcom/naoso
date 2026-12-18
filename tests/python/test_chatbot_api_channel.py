@@ -856,7 +856,7 @@ check(
 )
 check(
     'main.py: the route runs the gate first and reads the body with a cap',
-    'api_channel.gate(auth, ip, hdrs)' in src
+    'api_channel.gate(authorization, caller_ip, headers_seen)' in src
     and 'request.stream()' in src
     and 'api_channel.BODY_MAX' in src,
 )

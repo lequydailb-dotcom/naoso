@@ -1,11 +1,16 @@
-"""Browser page with a real Chromium (spec docs/dev/2026-12-trinh-duyet-tren-naota-spec.txt, section 9).
+"""End-to-end run of the browser page against a real Chromium.
 
-Skipped when the machine has no Chromium, Chrome or Edge (and none was downloaded on the Tools page), so CI without
-a browser stays green. The Windows CI job runs it with the Chrome that windows-latest ships, and fails on a skip. With one: the browser starts over the pipe, frames arrive, Vietnamese text lands as typed,
-a cookie set in the private context never reaches the profile on disk, and stopping leaves no process behind.
+Design notes: docs/dev/2026-12-trinh-duyet-tren-naota-spec.txt, section 9.
+
+The test skips itself when neither Chromium, Chrome nor Edge can be found (nor one fetched
+from the Tools page), so a CI runner without a browser stays green. The Windows CI job uses
+the Chrome bundled with windows-latest and treats a skip as a failure. When a browser is
+present we check that it launches over the pipe, sends frames, receives Vietnamese text
+exactly as typed, keeps cookies of the private context off the on-disk profile, and leaves
+no process behind once stopped.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
+import _paths  # noqa: F401
 import asyncio
 import http.server
 import json
@@ -19,202 +24,242 @@ import browser_panel as bp
 
 pytestmark = pytest.mark.skipif(not bp.find_executable()[0], reason='no Chromium on this machine')
 
-PAGE = (
-    b'<!doctype html><html><head><meta charset="utf-8"><title>Smoke</title></head><body style="margin:0">'
-    b'<input id="f" style="position:absolute;left:10px;top:10px;width:300px;height:40px"></body></html>'
+TYPED_RESULT = 'Quý ơi đây'
+COOKIE_SECRET = 'SMOKEVALUE'
+TEST_PAGE = (
+    b'<!doctype html><html><head><meta charset="utf-8"><title>Smoke</title></head>'
+    b'<body style="margin:0">'
+    b'<input id="f" style="position:absolute;left:10px;top:10px;width:300px;height:40px">'
+    b'</body></html>'
 )
 
 
-class _Site(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a):
+class _StaticPage(http.server.BaseHTTPRequestHandler):
+    """Serves the one-field test page for every path, quietly."""
+
+    def log_message(self, *args) -> None:
         pass
 
-    def do_GET(self):
+    def do_GET(self) -> None:
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
-        self.send_header('Content-Length', str(len(PAGE)))
+        self.send_header('Content-Length', str(len(TEST_PAGE)))
         self.end_headers()
-        self.wfile.write(PAGE)
+        self.wfile.write(TEST_PAGE)
 
 
-def _children(pid: int) -> list:
+def _child_pids(pid: int) -> list:
+    """Linux-only view of a process's children; elsewhere it is simply empty."""
     try:
-        with open(f'/proc/{pid}/task/{pid}/children') as f:
-            return [int(x) for x in f.read().split()]
+        with open(f'/proc/{pid}/task/{pid}/children') as listing:
+            return [int(child) for child in listing.read().split()]
     except OSError:
         return []
 
 
-async def _next(viewer, want, timeout=15):
-    """The next JSON message of type `want` (frames and other messages are skipped)."""
-
-    async def loop():
+async def _drain_until(viewer, accept, timeout=15):
+    async def pull():
         while True:
             item = await viewer.outbox.get()
-            if isinstance(item, dict) and item.get('type') == want:
-                return item
+            picked = accept(item)
+            if picked is not None:
+                return picked
 
-    return await asyncio.wait_for(loop(), timeout)
-
-
-async def _frame(viewer, timeout=15):
-    async def loop():
-        while True:
-            item = await viewer.outbox.get()
-            if isinstance(item, (bytes, bytearray)):
-                n = struct.unpack('>I', item[:4])[0]
-                return json.loads(item[4 : 4 + n]), bytes(item[4 + n :])
-
-    return await asyncio.wait_for(loop(), timeout)
+    return await asyncio.wait_for(pull(), timeout)
 
 
-def test_real_browser_end_to_end(tmp_path):
-    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Site)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f'http://127.0.0.1:{srv.server_address[1]}/'
+async def _next_message(viewer, kind, timeout=15):
+    """Return the next JSON message of the given type, discarding anything else."""
 
-    async def run():
-        panel = bp.BrowserPanel(
-            bp.PanelDeps(
-                state_dir=lambda: tmp_path,
-                naota_port=lambda: 1,
-                vault=lambda: None,
-                ui_lang=lambda: 'vi',
-            )
+    def accept(item):
+        if isinstance(item, dict) and item.get('type') == kind:
+            return item
+        return None
+
+    return await _drain_until(viewer, accept, timeout)
+
+
+async def _next_frame(viewer, timeout=15):
+    """Return (header, jpeg bytes) of the next binary frame: 4-byte length, JSON, image."""
+
+    def accept(item):
+        if not isinstance(item, (bytes, bytearray)):
+            return None
+        header_size = struct.unpack('>I', item[:4])[0]
+        return json.loads(item[4 : 4 + header_size]), bytes(item[4 + header_size :])
+
+    return await _drain_until(viewer, accept, timeout)
+
+
+async def _retry(probe, done, attempts, pause):
+    """Call probe() up to `attempts` times until done(result); return the last result."""
+    result = None
+    for _ in range(attempts):
+        result = await probe()
+        if done(result):
+            break
+        await asyncio.sleep(pause)
+    return result
+
+
+def _expect_profile_free_of(profile, secret):
+    for folder, _, file_names in os.walk(profile):
+        for file_name in file_names:
+            try:
+                with open(os.path.join(folder, file_name), 'rb') as stored:
+                    assert secret not in stored.read(), file_name
+            except OSError:
+                pass
+
+
+def _process_alive(pid):
+    status_path = f'/proc/{pid}/status'
+    if not os.path.exists(status_path):
+        return False
+    with open(status_path) as status:
+        return 'zombie' not in status.read()
+
+
+def test_real_browser_end_to_end(tmp_path) -> None:
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _StaticPage)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    site_url = f'http://127.0.0.1:{server.server_address[1]}/'
+
+    async def scenario() -> None:
+        deps = bp.PanelDeps(
+            state_dir=lambda: tmp_path,
+            naota_port=lambda: 1,
+            vault=lambda: None,
+            ui_lang=lambda: 'vi',
         )
+        panel = bp.BrowserPanel(deps)
         viewer = bp.Viewer(brain_root=str(tmp_path / 'brain'))
+
+        async def send(**message):
+            await panel.handle(viewer, message)
+
+        async def evaluate(tab, params):
+            return await panel._run.conn.call('Runtime.evaluate', params, session=tab.session)
+
         await panel.connect(viewer)
-        hello = await _next(viewer, 'hello')
+        hello = await _next_message(viewer, 'hello')
         assert hello['max_tabs'] == bp.max_tabs()
-        # The first tab is Naota's own, so the dashboard puts its start page on it.
-        assert [t['own'] for t in hello['tabs']] == [True]
-        pid = panel._run.proc.pid
-        proc = panel._run.proc
+        # Naota owns the first tab, which is where the dashboard shows its start page.
+        assert [tab_info['own'] for tab_info in hello['tabs']] == [True]
+
+        browser_proc = panel._run.proc
+        browser_pid = browser_proc.pid
         profile = panel._run.profile
         if os.name == 'nt':
-            # DevTools is a port there, so a crashed Naota would leave the browser running without the job.
+            # On Windows DevTools listens on a port; without the job object a crashed
+            # Naota would leave the browser running on its own.
             assert panel._run.job, 'the browser runs inside a Windows job object'
         try:
-            await panel.handle(
-                viewer, {'type': 'resize', 'w': 800, 'h': 600, 'dpr': 1, 'mode': 'desktop'}
+            await send(type='resize', w=800, h=600, dpr=1, mode='desktop')
+            await send(type='navigate', url=site_url)
+
+            async def active_tab():
+                return panel._tabs.get(panel._active)
+
+            await _retry(
+                active_tab, lambda tab: tab and tab.title == 'Smoke' and not tab.loading, 60, 0.25
             )
-            await panel.handle(viewer, {'type': 'navigate', 'url': url})
-            for _ in range(60):
-                tab = panel._tabs.get(panel._active)
-                if tab and tab.title == 'Smoke' and not tab.loading:
-                    break
-                await asyncio.sleep(0.25)
-            header, jpeg = await _frame(viewer)
+            header, jpeg = await _next_frame(viewer)
             assert jpeg[:2] == b'\xff\xd8' and header['w'] and header['tab'] == panel._active
-            await panel.handle(viewer, {'type': 'ack', 'seq': header['seq']})
+            await send(type='ack', seq=header['seq'])
 
-            # Click into the field, then type the way the dashboard does: text, a backspace, more text.
-            for kind in ('down', 'up'):
-                await panel.handle(
-                    viewer, {'type': 'mouse', 'kind': kind, 'x': 50, 'y': 30, 'button': 'left'}
-                )
-            await panel.handle(viewer, {'type': 'text', 'text': 'Quý ơii'})
-            await panel.handle(viewer, {'type': 'backspace', 'count': 1})
-            await panel.handle(viewer, {'type': 'text', 'text': ' đây'})
-            tab = panel._tabs[panel._active]
-            val = ''
-            for _ in range(40):
-                r = await panel._run.conn.call(
-                    'Runtime.evaluate',
+            # Click into the field, type with a typo, fix it, keep typing.
+            for button_state in ('down', 'up'):
+                await send(type='mouse', kind=button_state, x=50, y=30, button='left')
+            await send(type='text', text='Quý ơii')
+            await send(type='backspace', count=1)
+            await send(type='text', text=' đây')
+            page_tab = panel._tabs[panel._active]
+
+            async def field_value():
+                reply = await evaluate(
+                    page_tab,
                     {'expression': "document.getElementById('f').value", 'returnByValue': True},
-                    session=tab.session,
                 )
-                val = (r.get('result') or {}).get('value')
-                if val == 'Quý ơi đây':
-                    break
-                await asyncio.sleep(0.1)
-            assert val == 'Quý ơi đây'
+                return (reply.get('result') or {}).get('value')
 
-            # A cookie in the private context lives in RAM only.
+            typed = await _retry(field_value, lambda value: value == TYPED_RESULT, 40, 0.1)
+            assert typed == TYPED_RESULT
+
+            cookie = {
+                'name': 'smoke_sid',
+                'value': COOKIE_SECRET,
+                'url': site_url,
+                'expires': 4102444800,
+            }
             await panel._run.conn.call(
                 'Storage.setCookies',
-                {
-                    'browserContextId': panel._run.context,
-                    'cookies': [
-                        {
-                            'name': 'smoke_sid',
-                            'value': 'SMOKEVALUE',
-                            'url': url,
-                            'expires': 4102444800,
-                        }
-                    ],
-                },
+                {'browserContextId': panel._run.context, 'cookies': [cookie]},
             )
-            assert any(c['name'] == 'smoke_sid' for c in await panel._context_cookies())
+            assert any(item['name'] == 'smoke_sid' for item in await panel._context_cookies())
+            # Give Chromium time to flush anything it would write to disk.
             await asyncio.sleep(1.5)
-            for root, _, files in os.walk(profile):
-                for name in files:
-                    try:
-                        with open(os.path.join(root, name), 'rb') as f:
-                            assert b'SMOKEVALUE' not in f.read(), name
-                    except OSError:
-                        pass
+            _expect_profile_free_of(profile, COOKIE_SECRET.encode())
 
-            # A refused address is said, not opened.
-            await panel.handle(viewer, {'type': 'navigate', 'url': 'file:///etc/passwd'})
-            err = await _next(viewer, 'error')
-            assert err['code'] == 'bad_url'
+            await send(type='navigate', url='file:///etc/passwd')
+            refusal = await _next_message(viewer, 'error')
+            assert refusal['code'] == 'bad_url'
 
-            # A blank window the page opens and writes into (a receipt) is not Naota's own: no start page covers it.
-            tab = panel._tabs[panel._active]
-            await panel._run.conn.call(
-                'Runtime.evaluate',
+            # A blank window the page opens itself (say, a printed receipt) belongs to the
+            # site, not to Naota, so no start page may be drawn over it.
+            page_tab = panel._tabs[panel._active]
+            await evaluate(
+                page_tab,
                 {
                     'expression': "window.open('').document.write('<h1>Receipt</h1>')",
                     'userGesture': True,
                 },
-                session=tab.session,
-            )
-            popup = None
-            for _ in range(40):
-                popup = next((t for t in panel._tabs.values() if t.id != tab.id), None)
-                if popup:
-                    break
-                await asyncio.sleep(0.1)
-            assert (
-                popup is not None and popup.public()['own'] is False and tab.public()['own'] is True
             )
 
-            # New tab: its very first nav already says `own`, so the dashboard's start page never hides in between
-            # (which would drop what the user is typing).
+            async def opened_popup():
+                others = (item for item in panel._tabs.values() if item.id != page_tab.id)
+                return next(others, None)
+
+            popup = await _retry(opened_popup, lambda found: found, 40, 0.1)
+            assert (
+                popup is not None
+                and popup.public()['own'] is False
+                and page_tab.public()['own'] is True
+            )
+
+            # A tab the user opens is marked `own` from its very first nav message, so the
+            # start page never flickers away and swallows what is being typed.
             while not viewer.outbox.empty():
                 viewer.outbox.get_nowait()
-            await panel.handle(viewer, {'type': 'tab_new'})
+            await send(type='tab_new')
+            known_tabs = (page_tab.id, popup.id)
             nav = None
             for _ in range(40):
-                nav = await _next(viewer, 'nav')
-                if nav['tab'] not in (tab.id, popup.id):
+                nav = await _next_message(viewer, 'nav')
+                if nav['tab'] not in known_tabs:
                     break
-            assert nav['tab'] not in (tab.id, popup.id) and nav['own'] is True
+            assert nav['tab'] not in known_tabs and nav['own'] is True
 
-            # New tab twice in a row: the second one stays on screen, even when the first attaches late.
-            await panel.handle(viewer, {'type': 'tab_new'})
-            first = panel._active
-            await panel.handle(viewer, {'type': 'tab_new'})
-            second = panel._active
+            await send(type='tab_new')
+            earlier_tab = panel._active
+            await send(type='tab_new')
+            latest_tab = panel._active
             await asyncio.sleep(1.0)
-            assert first != second and panel._active == second
+            assert earlier_tab != latest_tab and panel._active == latest_tab
         finally:
             await panel.stop('manual', save_back=False)
+
         assert panel._run is None and not profile.exists()
         if os.name == 'nt':
-            assert proc.poll() is not None  # /proc below only exists on Linux
+            assert browser_proc.poll() is not None  # the /proc checks below are Linux only
         for _ in range(20):
-            if not _children(pid) and not os.path.exists(f'/proc/{pid}/status'):
+            if not _child_pids(browser_pid) and not os.path.exists(f'/proc/{browser_pid}/status'):
                 break
             await asyncio.sleep(0.25)
-        alive = os.path.exists(f'/proc/{pid}/status')
-        if alive:
-            with open(f'/proc/{pid}/status') as f:
-                alive = 'zombie' not in f.read()
-        assert not alive and not _children(pid)
+        still_running = _process_alive(browser_pid)
+        assert not still_running and not _child_pids(browser_pid)
 
     try:
-        asyncio.run(run())
+        asyncio.run(scenario())
     finally:
-        srv.shutdown()
+        server.shutdown()

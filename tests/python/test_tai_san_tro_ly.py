@@ -1,26 +1,28 @@
-"""Tài liệu & link gắn vào MỘT TRỢ LÝ.
+"""Documents and links attached to ONE ASSISTANT.
 
     python tests/run.py tai_san_tro_ly
 
-Yêu cầu: agent cũng thêm được file và link kiểu như bên gom project của cuộc trò
-chuyện. Project và cuộc trò chuyện đã có; trợ lý thì chưa, nên muốn một trợ lý luôn biết
-bảng giá thì phải dán lại vào từng cuộc.
+The request: an agent should also take files and links, the way a conversation's project
+does. Projects and conversations had this; assistants did not, so keeping an assistant aware of
+a price list meant pasting it into every conversation.
 
-Bốn quyết định đáng canh, vì cả bốn đều có cách làm sai trông hợp lý hơn:
+Four decisions are guarded, because each has a wrong version that looks more reasonable:
 
-1. CHỖ LƯU là frontmatter của chính file trợ lý, không phải SQLite như project. Trợ lý là một
-   file trong brain: xuất ra gửi người khác, copy brain sang máy mới, hay mở lên sửa tay đều
-   phải còn nguyên danh sách. Để trong DB thì trợ lý qua tay người khác thành cái vỏ rỗng.
+1. STORAGE is the assistant file's own frontmatter, not SQLite like projects. An assistant is a
+   file in the brain: exported to someone else, copied to a new machine with the brain, or
+   edited by hand, it must keep its list. Stored in a DB, an assistant handed to someone else
+   becomes an empty shell.
 
-2. GIỮ MỌI KHOÁ KHÁC. Sáu route ở đây ghi đè file trợ lý; quên giữ phần thân hay các khoá
-   frontmatter khác là mỗi lần gắn một file lại xoá mất prompt hoặc danh sách skill.
+2. KEEP EVERY OTHER KEY. Six routes here rewrite the assistant file; forgetting the body or the
+   other frontmatter keys means attaching one file wipes the prompt or the skill list.
 
-3. `brain` phải đi theo mọi lời gọi. Project và hội thoại nằm trong DB nên server tự tra ra
-   brain của chúng; trợ lý thì không, và thiếu nó là mọi thao tác rơi vào brain mặc định -
-   im lặng và sai.
+3. `brain` must travel with every call. Projects and conversations live in the DB so the server
+   can look up their brain; an assistant cannot, and without it every action lands in the
+   default brain, silently and wrongly.
 
-4. Gắn vào thì trợ lý phải THẤY. Không bơm vào system prompt của nó thì danh sách chỉ để
-   ngắm: người dùng gắn bảng giá xong hỏi ngay, và trợ lý trả lời như chưa hề thấy gì.
+4. Attached means the assistant SEES it. Not injected into its system prompt, the list is just
+   for show: the user attaches a price list, asks straight away, and the assistant answers as if
+   it had seen nothing.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -35,223 +37,244 @@ import agent_assets  # noqa: E402
 import main  # noqa: E402
 
 fails = []
+PRICE_FILE = 'sources/bang-gia.md'
+PRICE_LINK = 'https://noi-that-mau.vn/gia'
+PRICE_TEXT = 'Nước mắm 500ml: 120k'
 
 
 def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if not cond and them else '')
-    )
+    detail = f'  [{them}]' if not cond and them else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
         fails.append(name)
 
 
-# ============================================================
-# 0. Hàm thuần: kho nằm trong meta, không cần dựng brain
-# ============================================================
-m = {'type': 'agent', 'name': 'Người viết', 'skills': ['viet-email']}
-m, fid = agent_assets.them_file(m, 'sources/bang-gia.md')
-m, lid = agent_assets.them_link(m, 'https://noi-that-mau.vn/gia', 'Bảng giá')
-check('thêm file rồi thì đọc ra đúng một hàng', len(agent_assets.doc(m)['files']) == 1)
-check('tên file tự suy từ đường dẫn', agent_assets.doc(m)['files'][0]['name'] == 'bang-gia.md')
+# ---- 0. Pure functions: the store lives in the meta, no brain needed ----
+meta = {'type': 'agent', 'name': 'Người viết', 'skills': ['viet-email']}
+meta, price_id = agent_assets.them_file(meta, PRICE_FILE)
+meta, link_id = agent_assets.them_link(meta, PRICE_LINK, 'Bảng giá')
+listed_files = agent_assets.doc(meta)['files']
+check('thêm file rồi thì đọc ra đúng một hàng', len(listed_files) == 1)
+check('tên file tự suy từ đường dẫn', listed_files[0]['name'] == 'bang-gia.md')
 check(
     'KHÔNG đụng vào các khoá khác của frontmatter',
-    m.get('skills') == ['viet-email'] and m.get('name') == 'Người viết',
-    m,
+    meta.get('skills') == ['viet-email'] and meta.get('name') == 'Người viết',
+    meta,
 )
-m2, fid2 = agent_assets.them_file(m, 'sources/bang-gia.md')
+again, again_id = agent_assets.them_file(meta, PRICE_FILE)
 check(
     'thêm CÙNG file lần hai trả id cũ, không đẻ hàng trùng',
-    fid2 == fid and len(agent_assets.doc(m2)['files']) == 1,
+    again_id == price_id and len(agent_assets.doc(again)['files']) == 1,
 )
-m, ok = agent_assets.ghim_file(m, fid, True)
-check('ghim được', ok and agent_assets.doc(m)['files'][0]['pinned'] is True)
-m, ok = agent_assets.ghim_file(m, 'khong-co-id', True)
-check('ghim một id không có thì trả False, không ném', ok is False)
-m, ok = agent_assets.go_link(m, lid)
-check('gỡ link được', ok and agent_assets.doc(m)['links'] == [])
-m, ok = agent_assets.go_file(m, fid)
+meta, done = agent_assets.ghim_file(meta, price_id, True)
+check('ghim được', done and agent_assets.doc(meta)['files'][0]['pinned'] is True)
+meta, done = agent_assets.ghim_file(meta, 'khong-co-id', True)
+check('ghim một id không có thì trả False, không ném', done is False)
+meta, done = agent_assets.go_link(meta, link_id)
+check('gỡ link được', done and agent_assets.doc(meta)['links'] == [])
+meta, done = agent_assets.go_file(meta, price_id)
 check(
-    'gỡ hết thì XOÁ hẳn khoá assets (đừng để lại khoá rỗng trong frontmatter)', 'assets' not in m, m
+    'gỡ hết thì XOÁ hẳn khoá assets (đừng để lại khoá rỗng trong frontmatter)',
+    'assets' not in meta,
+    meta,
 )
-# Trần: danh sách này đi vào prompt ở MỌI lượt, và nằm trong một file người ta còn đọc bằng mắt.
-mt = {}
-for i in range(agent_assets.TRAN_MOI_LOAI):
-    mt, _ = agent_assets.them_file(mt, f'sources/f{i}.md')
+
+# The cap: this list goes into the prompt on EVERY turn and lives in a file people read by eye.
+full_meta = {}
+for index in range(agent_assets.TRAN_MOI_LOAI):
+    full_meta, _ = agent_assets.them_file(full_meta, f'sources/f{index}.md')
 try:
-    agent_assets.them_file(mt, 'sources/qua-tran.md')
+    agent_assets.them_file(full_meta, 'sources/qua-tran.md')
     check('chạm trần thì từ chối', False, 'không ném ValueError')
 except ValueError:
     check('chạm trần thì từ chối', True)
-# File sửa tay hỏng (thiếu id, sai kiểu) không được làm sập cả trang.
-xau = {
+
+# A badly hand-edited file (missing id, wrong types) must not take the whole page down.
+hand_edited = {
     'assets': {
         'files': ['chuỗi lạc', {'name': 'thiếu path'}, {'path': 'sources/ok.md'}],
         'links': None,
     }
 }
-doc_xau = agent_assets.doc(xau)
+salvaged = agent_assets.doc(hand_edited)
 check(
     'frontmatter sửa tay hỏng thì bỏ hàng rác, giữ hàng đọc được',
-    len(doc_xau['files']) == 1 and doc_xau['files'][0]['path'] == 'sources/ok.md',
-    doc_xau,
+    len(salvaged['files']) == 1 and salvaged['files'][0]['path'] == 'sources/ok.md',
+    salvaged,
 )
-check('và hàng thiếu id vẫn được cấp id để gỡ được', bool(doc_xau['files'][0]['id']))
+check('và hàng thiếu id vẫn được cấp id để gỡ được', bool(salvaged['files'][0]['id']))
 
-# ============================================================
-# 1. Route: brain riêng trong thư mục tạm
-# ============================================================
+# ---- 1. Routes: a private brain in a temp folder ----
 BRAIN = tempfile.mkdtemp(prefix='naota-brain-tsag-')
-broot = Path(BRAIN)
-os.environ['NAOTA_FILES_ROOT'] = BRAIN  # khoá trần duyệt vào đúng brain này
-(broot / 'sources').mkdir(parents=True, exist_ok=True)
-(broot / 'sources' / 'bang-gia.md').write_text('Nước mắm 500ml: 120k', encoding='utf-8')
-(broot / 'sources' / 'anh.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 16)
+brain_dir = Path(BRAIN)
+os.environ['NAOTA_FILES_ROOT'] = BRAIN  # pin the browse ceiling to exactly this brain
+(brain_dir / 'sources').mkdir(parents=True, exist_ok=True)
+(brain_dir / PRICE_FILE).write_text(PRICE_TEXT, encoding='utf-8')
+(brain_dir / 'sources' / 'anh.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 16)
 
 main.cfgmod.gate_active = lambda: False
-c = TestClient(main.app, base_url='http://127.0.0.1')
+client = TestClient(main.app, base_url='http://127.0.0.1')
+in_brain = {'brain': BRAIN}
 
-r = c.post(
-    '/agents',
-    data={
-        'name': 'Nguoi viet',
-        'role': 'Viết bài',
-        'group': 'Marketing',
-        'prompt': 'Bạn viết bài bán hàng.',
-        'skills': 'viet-email',
-        'brain': BRAIN,
-    },
+
+def save_agent(**fields):
+    return client.post('/agents', data={**fields, 'brain': BRAIN})
+
+
+created = save_agent(
+    name='Nguoi viet',
+    role='Viết bài',
+    group='Marketing',
+    prompt='Bạn viết bài bán hàng.',
+    skills='viet-email',
 )
-SLUG = r.json()['slug']
+SLUG = created.json()['slug']
 API = f'/agents/{SLUG}/assets'
 
-r = c.post(API + '/files', data={'path': 'sources/bang-gia.md', 'brain': BRAIN})
-check('thêm được file có thật trong brain', r.status_code == 200 and r.json().get('ok'), r.text)
-FID = r.json().get('id')
+
+def post_asset(route, **fields):
+    return client.post(API + route, data={**fields, 'brain': BRAIN})
+
+
+def assets():
+    return client.get(API, params=in_brain).json()
+
+
+def prompt_of(slug=SLUG):
+    return main._agent_chat_prompt(BRAIN, slug)
+
+
+added = post_asset('/files', path=PRICE_FILE)
+check(
+    'thêm được file có thật trong brain',
+    added.status_code == 200 and added.json().get('ok'),
+    added.text,
+)
+FID = added.json().get('id')
 check(
     'file không có trong brain thì từ chối',
-    c.post(API + '/files', data={'path': 'sources/khong-co.md', 'brain': BRAIN}).status_code == 404,
+    post_asset('/files', path='sources/khong-co.md').status_code == 404,
 )
-# Rào path là thứ duy nhất chặn một trợ lý trỏ ra ngoài brain, và nó phải nói KHÔNG ngay ở
-# cửa ghi chứ không để lỗi nổ lúc dựng prompt.
+# The path guard is the only thing stopping an assistant pointing outside the brain, and it must
+# say NO at the write door rather than letting an error blow up while building the prompt.
 check(
     'đường dẫn trèo ra ngoài trần bị chặn',
-    c.post(API + '/files', data={'path': '../../etc/passwd', 'brain': BRAIN}).status_code == 400,
+    post_asset('/files', path='../../etc/passwd').status_code == 400,
 )
-# 2026-11-12 (owner: "chọn được cả thư mục"): a real folder is accepted, as ONE row whose path ends in "/". The full
-# behaviour is measured in test_folder_documents.py; here it is added and removed so the counts below stay as they were.
-_dir = c.post(API + '/files', data={'path': 'sources', 'brain': BRAIN})
+# 2026-11-12 (owner: "chọn được cả thư mục"): a real folder is accepted as ONE row whose path ends
+# in "/". The full behaviour is measured in test_folder_documents.py; here it is added and removed
+# again so the counts below stay as they were.
+folder_row = post_asset('/files', path='sources')
 check(
     'a folder is accepted and stored with a trailing slash',
-    _dir.status_code == 200
-    and _dir.json().get('dir') is True
-    and 'sources/' in [f['path'] for f in c.get(API, params={'brain': BRAIN}).json()['files']],
-    _dir.text,
+    folder_row.status_code == 200
+    and folder_row.json().get('dir') is True
+    and 'sources/' in [row['path'] for row in assets()['files']],
+    folder_row.text,
 )
-c.post(API + '/files/' + str(_dir.json().get('id')) + '/delete', data={'brain': BRAIN})
+post_asset(f"/files/{folder_row.json().get('id')}/delete")
 check(
     'trợ lý không tồn tại trả 404',
-    c.post(
-        '/agents/khong-co-that/assets/files', data={'path': 'sources/bang-gia.md', 'brain': BRAIN}
+    client.post(
+        '/agents/khong-co-that/assets/files', data={'path': PRICE_FILE, 'brain': BRAIN}
     ).status_code
     == 404,
 )
-# slug đi thẳng từ URL vào tên file, nên nó phải qua valid_slug trước mọi thứ khác.
+# The slug goes straight from the URL into a file name, so it must pass valid_slug first.
 check(
     'slug trèo thư mục bị chặn',
-    c.get('/agents/..%2F..%2Fetc/assets', params={'brain': BRAIN}).status_code in (400, 404),
+    client.get('/agents/..%2F..%2Fetc/assets', params=in_brain).status_code in (400, 404),
 )
 
-r = c.post(
-    API + '/links', data={'url': 'https://noi-that-mau.vn/gia', 'label': 'Bảng giá', 'brain': BRAIN}
+added_link = post_asset('/links', url=PRICE_LINK, label='Bảng giá')
+check(
+    'thêm được link',
+    added_link.status_code == 200 and added_link.json().get('ok'),
+    added_link.text,
 )
-check('thêm được link', r.status_code == 200 and r.json().get('ok'), r.text)
-LID = r.json().get('id')
+LID = added_link.json().get('id')
 check(
     'javascript: bị từ chối',
-    c.post(API + '/links', data={'url': 'javascript:alert(1)', 'brain': BRAIN}).status_code == 400,
+    post_asset('/links', url='javascript:alert(1)').status_code == 400,
 )
 
-d = c.get(API, params={'brain': BRAIN}).json()
-check('GET trả về đủ file và link', len(d['files']) == 1 and len(d['links']) == 1, d)
-check('GET kèm tên trợ lý để vẽ đầu khung', d.get('name') == 'Nguoi viet', d)
+listing = assets()
+check(
+    'GET trả về đủ file và link', len(listing['files']) == 1 and len(listing['links']) == 1, listing
+)
+check('GET kèm tên trợ lý để vẽ đầu khung', listing.get('name') == 'Nguoi viet', listing)
 
-# ============================================================
-# 2. Sáu route ghi đè file trợ lý: KHÔNG được làm mất gì khác
-# ============================================================
-meta, body = main._read_md(Path(BRAIN) / 'agents' / f'{SLUG}.md')
+# ---- 2. Six routes rewrite the assistant file: nothing else may be lost ----
+agent_meta, agent_body = main._read_md(brain_dir / 'agents' / f'{SLUG}.md')
 check(
     'prompt (thân file) còn nguyên sau khi gắn tài liệu',
-    body.strip() == 'Bạn viết bài bán hàng.',
-    body,
+    agent_body.strip() == 'Bạn viết bài bán hàng.',
+    agent_body,
 )
 check(
     'skill và nhóm còn nguyên',
-    meta.get('skills') == ['viet-email'] and meta.get('group') == 'Marketing',
-    meta,
+    agent_meta.get('skills') == ['viet-email'] and agent_meta.get('group') == 'Marketing',
+    agent_meta,
 )
 
-# Sửa trợ lý ở trình sửa xong bấm Lưu: POST /agents dựng lại meta từ `previous`, nên tài liệu
-# phải sống sót. Quên chuyện này là gắn xong, sửa một chữ trong prompt là mất sạch danh sách.
-c.post(
-    '/agents',
-    data={
-        'name': 'Nguoi viet',
-        'role': 'Viết bài hay hơn',
-        'prompt': 'Bạn viết bài bán hàng.',
-        'skills': 'viet-email',
-        'slug': SLUG,
-        'brain': BRAIN,
-    },
+# Editing the assistant and pressing Save: POST /agents rebuilds the meta from `previous`, so the
+# documents must survive. Forgetting this means changing one word of the prompt after attaching
+# wipes the whole list.
+save_agent(
+    name='Nguoi viet',
+    role='Viết bài hay hơn',
+    prompt='Bạn viết bài bán hàng.',
+    skills='viet-email',
+    slug=SLUG,
 )
-d = c.get(API, params={'brain': BRAIN}).json()
-check('lưu lại trợ lý từ trình sửa KHÔNG làm mất tài liệu đã gắn', len(d['files']) == 1, d)
-
-# ============================================================
-# 3. Ghim = NẠP NỘI DUNG vào prompt của trợ lý
-# ============================================================
-sp = main._agent_chat_prompt(BRAIN, SLUG)
-check('chưa ghim thì prompt chỉ có TÊN file', 'sources/bang-gia.md' in sp)
-check('và CHƯA có nội dung file', 'Nước mắm 500ml' not in sp, sp[-600:])
-check('link cũng được liệt kê', 'https://noi-that-mau.vn/gia' in sp)
-
-c.post(API + f'/files/{FID}/pin', data={'pinned': '1', 'brain': BRAIN})
-sp = main._agent_chat_prompt(BRAIN, SLUG)
-check('ghim rồi thì NỘI DUNG file nằm sẵn trong prompt', 'Nước mắm 500ml: 120k' in sp)
-# Bốn trần token của project dùng chung cho cả ba chỗ (main._liet_ke_tai_lieu), nên không có
-# đường nào để một trợ lý nạp nhiều hơn một project.
+listing = assets()
 check(
-    'dùng chung trần token với project',
-    '_liet_ke_tai_lieu'
-    in (ROOT / 'server' / 'main.py')
-    .read_text(encoding='utf-8')
-    .split('def _agent_assets_block')[1][:900],
+    'lưu lại trợ lý từ trình sửa KHÔNG làm mất tài liệu đã gắn', len(listing['files']) == 1, listing
 )
 
-# File nhị phân ghim vào thì nói THẲNG là không nạp được. Im lặng bỏ qua thì người dùng ghim
-# xong tưởng trợ lý đã đọc.
-r = c.post(API + '/files', data={'path': 'sources/anh.png', 'brain': BRAIN})
-c.post(API + f"/files/{r.json()['id']}/pin", data={'pinned': '1', 'brain': BRAIN})
-sp = main._agent_chat_prompt(BRAIN, SLUG)
-check('file nhị phân ghim vào thì nói rõ không nạp được', 'binary' in sp, sp[-800:])
+# ---- 3. Pinning = LOADING THE CONTENT into the assistant's prompt ----
+system_prompt = prompt_of()
+check('chưa ghim thì prompt chỉ có TÊN file', PRICE_FILE in system_prompt)
+check('và CHƯA có nội dung file', 'Nước mắm 500ml' not in system_prompt, system_prompt[-600:])
+check('link cũng được liệt kê', PRICE_LINK in system_prompt)
 
-# Trợ lý chưa gắn gì thì KHÔNG được có khối rỗng trong prompt - mỗi dòng thừa lặp lại ở mọi lượt.
-r2 = c.post('/agents', data={'name': 'Trong tron', 'role': 'x', 'prompt': 'y', 'brain': BRAIN})
+post_asset(f'/files/{FID}/pin', pinned='1')
+check('ghim rồi thì NỘI DUNG file nằm sẵn trong prompt', PRICE_TEXT in prompt_of())
+# The project's four token caps are shared by all three places (main._liet_ke_tai_lieu), so an
+# assistant has no way to load more than a project can.
+assets_block_source = (
+    (ROOT / 'server' / 'main.py')
+    .read_text(encoding='utf-8')
+    .split('def _agent_assets_block')[1][:900]
+)
+check('dùng chung trần token với project', '_liet_ke_tai_lieu' in assets_block_source)
+
+# A pinned binary file is reported PLAINLY as not loadable. Skipping it silently would let the
+# user pin it and believe the assistant read it.
+image_row = post_asset('/files', path='sources/anh.png')
+post_asset(f"/files/{image_row.json()['id']}/pin", pinned='1')
+system_prompt = prompt_of()
+check(
+    'file nhị phân ghim vào thì nói rõ không nạp được',
+    'binary' in system_prompt,
+    system_prompt[-800:],
+)
+
+# An assistant with nothing attached must have NO empty block in its prompt: every extra line
+# repeats on every turn.
+bare_agent = save_agent(name='Trong tron', role='x', prompt='y')
 check(
     'trợ lý chưa gắn gì thì prompt không có khối tài liệu',
-    'TÀI LIỆU & LINK CỦA BẠN' not in main._agent_chat_prompt(BRAIN, r2.json()['slug']),
+    'TÀI LIỆU & LINK CỦA BẠN' not in prompt_of(bare_agent.json()['slug']),
 )
 
-# ============================================================
-# 4. Gỡ: khỏi trợ lý, KHÔNG xoá file trên đĩa
-# ============================================================
-c.post(API + f'/files/{FID}/delete', data={'brain': BRAIN})
-d = c.get(API, params={'brain': BRAIN}).json()
-check('gỡ khỏi trợ lý thì hàng biến mất', all(f['id'] != FID for f in d['files']), d['files'])
-check('nhưng file vẫn còn trong brain', (broot / 'sources' / 'bang-gia.md').exists())
-c.post(API + f'/links/{LID}/delete', data={'brain': BRAIN})
-check('gỡ link được', c.get(API, params={'brain': BRAIN}).json()['links'] == [])
+# ---- 4. Removing: off the assistant, NOT deleted from disk ----
+post_asset(f'/files/{FID}/delete')
+remaining = assets()['files']
+check('gỡ khỏi trợ lý thì hàng biến mất', all(row['id'] != FID for row in remaining), remaining)
+check('nhưng file vẫn còn trong brain', (brain_dir / PRICE_FILE).exists())
+post_asset(f'/links/{LID}/delete')
+check('gỡ link được', assets()['links'] == [])
 
 if fails:
     print(f'\nFAIL {len(fails)} muc: ' + ', '.join(fails))

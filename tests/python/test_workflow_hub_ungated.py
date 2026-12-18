@@ -1,17 +1,18 @@
-"""A Claude workflow step that is not gated gets the Naota hub, at the run's level.
+"""An ungated Claude workflow step is connected to the Naota hub at the run's own level.
 
     python tests/run.py workflow_hub_ungated      (no network, spawns nothing)
 
-The bug: `_workflow_agent_helpers._mk` built the Claude engine of an ungated step (a workflow run from chat, or a Kanban
-`wf:` job at `full`, where tools is None) with only `naota_vault` set. In-process plugins worked; every MCP registered
-in Naota did not, so the agent reported "missing tool" and the Kanban job stopped at its acceptance check. The Codex
-branch of the same function already attached the hub (_apply_codex_hub), and route `auto` at `full` did too.
+The bug: for an ungated step (a workflow run from chat, or a Kanban `wf:` job at `full`, i.e.
+tools is None) `_workflow_agent_helpers._mk` built the Claude engine with only `naota_vault`
+set. In-process plugins still worked, but none of the MCPs registered in Naota did, so the agent
+reported a missing tool and the Kanban job failed its acceptance check. The Codex branch of the
+same helper already attached the hub (_apply_codex_hub), as did route `auto` at `full`.
 
 Pinned here:
-  1. Kanban `wf:` at full: the Claude step's engine points at the hub config for `full`
-  2. a run started from chat (no mode): the hub at `full`, the owner's own run
+  1. Kanban `wf:` at full: the Claude step's engine uses the hub config for `full`
+  2. a run started from chat (no mode): the hub at `full`, since it is the owner's own run
   3. the gated run (tools is not None) is unchanged: empty MCP file, strict
-  4. an unknown level falls back to the strictest one
+  4. an unrecognised level falls back to the strictest one
 """
 
 import os
@@ -23,84 +24,91 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-wf-hub-'
 
 import main  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, condition, extra=None):
-    print(
-        ('ok   ' if condition else 'FAIL ')
-        + name
-        + ('' if condition or extra is None else f'  [{extra}]')
-    )
+    detail = '' if condition or extra is None else f'  [{extra}]'
+    print(('ok   ' if condition else 'FAIL ') + name + detail)
     if not condition:
-        fails.append(name)
+        failures.append(name)
 
 
-saved = {n: getattr(main, n) for n in ('_hub_enabled', '_empty_mcp_file')}
-saved_cfg = main.mcp_hub.claude_config_path
+def build_claude_step(tools, *mode):
+    """Build the engine one workflow step would get, always a pinned Claude Sonnet agent."""
+    make_engine = main._workflow_agent_helpers('brain', tools, *mode)[0]
+    return make_engine('prompt', 'sonnet', 'anthropic-cli')
+
+
+def mcp_config(engine):
+    return getattr(engine, 'mcp_config', None)
+
+
+def hub_mode(engine):
+    return getattr(engine, 'naota_mode', None)
+
+
+originals = {
+    (main, '_hub_enabled'): main._hub_enabled,
+    (main, '_empty_mcp_file'): main._empty_mcp_file,
+    (main.mcp_hub, 'claude_config_path'): main.mcp_hub.claude_config_path,
+}
 try:
     main._hub_enabled = lambda: True
     main.mcp_hub.claude_config_path = lambda mode, vault_root=None: f'/hub/claude-{mode}.json'
     main._empty_mcp_file = lambda: '/tmp/empty-mcp.json'
 
-    # 1. Kanban wf: at full
-    mk = main._workflow_agent_helpers('brain', None, 'full')[0]
-    c = mk('prompt', 'sonnet', 'anthropic-cli')
+    # 1. A Kanban wf: job at full.
+    engine = build_claude_step(None, 'full')
     check(
         '1. Kanban wf: at full: the Claude step is on the hub',
-        getattr(c, 'mcp_config', None) == '/hub/claude-full.json',
-        getattr(c, 'mcp_config', None),
+        mcp_config(engine) == '/hub/claude-full.json',
+        mcp_config(engine),
+    )
+    check("1. the hub level matches the job's level", hub_mode(engine) == 'full', hub_mode(engine))
+    check(
+        '1. the brain is still set for in-process plugins',
+        bool(getattr(engine, 'naota_vault', None)),
     )
     check(
-        "1. the hub level is the job's level",
-        getattr(c, 'naota_mode', None) == 'full',
-        getattr(c, 'naota_mode', None),
-    )
-    check('1. the brain is still set for in-process plugins', bool(getattr(c, 'naota_vault', None)))
-    check(
-        '1. full is not strict (ambient account connectors stay reachable)',
-        not getattr(c, 'mcp_strict', False),
+        '1. full is not strict (account-wide connectors stay reachable)',
+        not getattr(engine, 'mcp_strict', False),
     )
 
-    # 2. run from chat
-    mk = main._workflow_agent_helpers('brain', None)[0]
-    c = mk('prompt', 'sonnet', 'anthropic-cli')
+    # 2. A run started from chat passes no mode.
+    engine = build_claude_step(None)
     check(
-        '2. a run from chat gets the hub at full',
-        getattr(c, 'mcp_config', None) == '/hub/claude-full.json'
-        and getattr(c, 'naota_mode', None) == 'full',
-        (getattr(c, 'mcp_config', None), getattr(c, 'naota_mode', None)),
+        '2. a run from chat is on the hub at full',
+        mcp_config(engine) == '/hub/claude-full.json' and hub_mode(engine) == 'full',
+        (mcp_config(engine), hub_mode(engine)),
     )
 
-    # 3. gated run unchanged
-    mk = main._workflow_agent_helpers('brain', ['Read', 'Write'], 'auto')[0]
-    c = mk('prompt', 'sonnet', 'anthropic-cli')
+    # 3. The gated run stays exactly as it was.
+    engine = build_claude_step(['Read', 'Write'], 'auto')
     check(
         '3. the gated run keeps the empty MCP file',
-        getattr(c, 'mcp_config', None) == '/tmp/empty-mcp.json',
-        getattr(c, 'mcp_config', None),
+        mcp_config(engine) == '/tmp/empty-mcp.json',
+        mcp_config(engine),
     )
-    check('3. and stays strict', getattr(c, 'mcp_strict', False) is True)
+    check('3. and remains strict', getattr(engine, 'mcp_strict', False) is True)
 
-    # 4. unknown level
-    mk = main._workflow_agent_helpers('brain', None, 'weird')[0]
-    c = mk('prompt', 'sonnet', 'anthropic-cli')
+    # 4. A level nobody knows.
+    engine = build_claude_step(None, 'weird')
     check(
         '4. an unknown level falls back to suggest',
-        getattr(c, 'mcp_config', None) == '/hub/claude-suggest.json',
-        getattr(c, 'mcp_config', None),
+        mcp_config(engine) == '/hub/claude-suggest.json',
+        mcp_config(engine),
     )
 finally:
-    for n, v in saved.items():
-        setattr(main, n, v)
-    main.mcp_hub.claude_config_path = saved_cfg
+    for (owner, name), value in originals.items():
+        setattr(owner, name, value)
 
-src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 check(
     'the ungated branch attaches the hub',
-    '_apply_mcp(claude, mode=ungated_mode, brain=vault_root)' in src,
+    '_apply_mcp(claude, mode=ungated_mode, brain=vault_root)' in main_source,
 )
 
-if fails:
-    raise SystemExit(f'{len(fails)} check(s) failed: {fails}')
+if failures:
+    raise SystemExit(f'{len(failures)} check(s) failed: {failures}')
 print('all ok')

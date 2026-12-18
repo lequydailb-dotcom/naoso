@@ -2,13 +2,14 @@
 
     python tests/run.py resonance_a3_learning -v
 
-Kho SQLite thật (`GoalStore`), `advance`, `tick`, cổng quyền thật của A1, nhịp tim A2 và phép thử M5 thật; engine GIẢ
-(đếm lượt), đồng hồ giả. Không gọi model thật. Ma trận nghiệm thu: thiết kế
-resonance-a3-feedback-learning mục 13 (G*, A*, R1 tới R7). Chu trình quay
-về mã bản cũ thật ở `test_resonance_a3_rollback.py`; đường API (biên nhận tin báo) ở `test_resonance_a3_api.py`.
+Kho SQLite thật (`GoalStore`), `advance`, `tick`, cổng quyền thật của A1, nhịp
+tim A2 và phép thử M5 thật; engine GIẢ (đếm lượt), đồng hồ giả. Không gọi model
+thật. Ma trận nghiệm thu: thiết kế resonance-a3-feedback-learning mục 13 (G*,
+A*, R1 tới R7). Chu trình quay về mã bản cũ thật ở
+`test_resonance_a3_rollback.py`; đường API (biên nhận tin báo) ở
+`test_resonance_a3_api.py`.
 
-Mỗi kịch bản dùng một kho riêng.
-"""
+Mỗi kịch bản dùng một kho riêng."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -33,13 +34,15 @@ import _resonance_agent as RA  # noqa: E402
 
 RA.preapprove()  # A4: chủ dự án cho phép phạm vi ngay sau khi lập (D1); xem _resonance_agent.preapprove
 
-_fails = []
+_failures = []
 
 
-def check(name, cond, info=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or info is None else f'  ({info})'))
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, note=None):
+    print(
+        ('ok   ' if passed else 'FAIL ') + label + ('' if passed or note is None else f'  ({note})')
+    )
+    if not passed:
+        _failures.append(label)
 
 
 BRAIN = str(Path(tempfile.mkdtemp(prefix='brain-a3-')).resolve())
@@ -71,7 +74,8 @@ CRIT = [
 
 
 def smart(prompt, n):
-    """Cách làm mặc định chỉ ra nửa ý; cách "rà đủ ý" ra đủ. Lượt làm sản phẩm (có bản hiện có) theo cùng luật."""
+    """Cách làm mặc định chỉ ra nửa ý; cách "rà đủ ý" ra đủ. Lượt làm sản phẩm
+    (có bản hiện có) theo cùng luật."""
     return GOOD if MARK in prompt else HALF
 
 
@@ -84,7 +88,8 @@ class Clock:
 
 
 class Engine:
-    """Engine giả theo prompt. `fn(prompt, n)` trả văn bản, hay dict sự kiện lỗi. `on_query(n, prompt)` chạy trước."""
+    """Engine giả theo prompt. `fn(prompt, n)` trả văn bản, hay dict sự kiện
+    lỗi. `on_query(n, prompt)` chạy trước."""
 
     def __init__(self, fn=smart, on_query=None):
         self.fn, self.on_query = fn, on_query
@@ -218,7 +223,8 @@ class World:
         return self.store.revise(P, gid, g.revision, fr, reason, intent_id=iid)
 
     def held_goal(self, budget=9, **kw):
-        """Mục tiêu có revision 2 (cách hiểu và lời khác thật, cùng bộ tiêu chí): có tình huống giữ riêng."""
+        """Mục tiêu có revision 2 (cách hiểu và lời khác thật, cùng bộ tiêu
+        chí): có tình huống giữ riêng."""
         g = self.goal(budget=budget, **kw)
         self.revise(g.id, understanding='Ghi chú tổng hợp hai việc cho tuần sau', text=USER2)
         return self.store.get(P, g.id)
@@ -227,7 +233,8 @@ class World:
         return asyncio.run(R.tick(self.store, self.clock(), lambda b: self.deps, limit=limit))
 
     def step(self, gid):
-        """Một nhịp ở mốc lịch sớm nhất của mục tiêu (không lùi đồng hồ). Trả False khi không còn lịch."""
+        """Một nhịp ở mốc lịch sớm nhất của mục tiêu (không lùi đồng hồ). Trả
+        False khi không còn lịch."""
         dues = [w['due_at'] for w in self.store.wakes(P, gid)]
         if not dues:
             return False
@@ -316,7 +323,8 @@ def to_trial_pending(w, gid):
 
 
 def to_applied(w, gid):
-    """Chạy tới khi phép thử thắng và đã áp dụng (lượt giữ còn `held`, lý do làm sản phẩm đang chờ)."""
+    """Chạy tới khi phép thử thắng và đã áp dụng (lượt giữ còn `held`, lý do làm
+    sản phẩm đang chờ)."""
     to_trial_pending(w, gid)
     w.until(
         gid,
@@ -328,7 +336,7 @@ def to_applied(w, gid):
 
 # ═══════════════════ Chính sách thuần ═══════════════════
 
-check(
+expect(
     'tin bắt buộc khoá đúng danh sách thiết kế mục 5.1',
     L.MANDATORY_KINDS
     == (
@@ -345,14 +353,14 @@ check(
     ),
 )
 _all_short = {'notice_detail': 'brief', 'notice_ping': 'quiet'}
-check(
+expect(
     'tin bắt buộc luôn đầy đủ và rung chuông dù bài học rút gọn và tắt chuông đang dùng',
     all(
         L.presentation_for(k, _all_short) == {'detail': 'full', 'quiet': False}
         for k in L.MANDATORY_KINDS
     ),
 )
-check(
+expect(
     'rút gọn chỉ cho goal.succeeded và goal.maintained; tắt chuông chỉ cho goal.maintained',
     L.presentation_for('goal.succeeded', _all_short) == {'detail': 'brief', 'quiet': False}
     and L.presentation_for('goal.maintained', _all_short) == {'detail': 'brief', 'quiet': True},
@@ -372,31 +380,31 @@ def rx(msg, reason='too_long', kind='goal.succeeded', value='down', alive=True, 
     }
 
 
-check('bộ học: một tin Dài quá chưa đủ', L.propose([rx('a')], {}, [], [], T0) is None)
-check(
+expect('bộ học: một tin Dài quá chưa đủ', L.propose([rx('a')], {}, [], [], T0) is None)
+expect(
     'bộ học: hai tin khác nhau Dài quá thì đề xuất rút gọn',
     (L.propose([rx('a'), rx('b')], {}, [], [], T0) or {}).get('to_value') == 'brief',
 )
-check(
+expect(
     'bộ học: hai reaction trên CÙNG một tin vẫn là một tin',
     L.propose([rx('a'), rx('a')], {}, [], [], T0) is None,
 )
-check(
+expect(
     'bộ học: reaction mồ côi không đếm',
     L.propose([rx('a'), rx('b', alive=False)], {}, [], [], T0) is None,
 )
-check(
+expect(
     'bộ học: 👎 không lý do và 👍 không mở đề xuất',
     L.propose(
         [rx('a', reason=''), rx('b', reason=''), rx('c', value='up', reason='')], {}, [], [], T0
     )
     is None,
 )
-check(
+expect(
     'bộ học: đã có đề xuất chờ cùng khoá thì không đề xuất',
     L.propose([rx('a'), rx('b')], {}, ['notice_detail'], [], T0) is None,
 )
-check(
+expect(
     'bộ học: vừa Bỏ qua trong 14 ngày thì không đề xuất lại',
     L.propose(
         [rx('a'), rx('b')],
@@ -407,7 +415,7 @@ check(
     )
     is None,
 )
-check(
+expect(
     'bộ học: Khó hiểu trên tin rút gọn thì đề xuất quay lại đầy đủ',
     (
         L.propose([rx('a', reason='unclear', pres='brief')], {'notice_detail': 'brief'}, [], [], T0)
@@ -415,11 +423,11 @@ check(
     ).get('to_value')
     == 'full',
 )
-check(
+expect(
     'bộ học: reaction cũ hơn 30 ngày không mở đề xuất',
     L.propose([rx('a', at=T0), rx('b', at=T0)], {}, [], [], T0 + 31 * 86400) is None,
 )
-check(
+expect(
     'bộ học: Báo nhiều quá chỉ tính tin goal.maintained',
     L.propose([rx('a', 'too_often'), rx('b', 'too_often')], {}, [], [], T0) is None
     and (
@@ -434,13 +442,13 @@ check(
     ).get('to_value')
     == 'quiet',
 )
-check(
+expect(
     'ngân sách trọn vòng: 3 lượt đã dùng cần hạn mức 9',
     L.full_cycle(9, 3, 0, 4, 4, 1) == (True, '')
     and L.full_cycle(8, 3, 0, 4, 4, 1)[0] is False
     and L.full_cycle(6, 3, 0, 4, 3, 1)[0] is False,
 )
-check(
+expect(
     'decide: tin mới thắng lượt làm sản phẩm và phép thử; lượt giữ cho tin mới chạy khi left=0',
     HB.decide(
         [{'code': 'method_followup'}, {'code': 'feedback'}, {'code': 'method_trial'}],
@@ -453,7 +461,7 @@ check(
     ).trigger
     == 'feedback',
 )
-check(
+expect(
     'decide: FOLLOWUP trước TRIAL trước AUTO; không đòi phần dư trên lượt dự phòng',
     HB.decide(
         [{'code': 'retry_not_met'}, {'code': 'method_trial'}, {'code': 'method_followup'}],
@@ -475,7 +483,7 @@ check(
     ).action
     == 'trial',
 )
-check(
+expect(
     'decide: lượt giữ không hợp lệ thì FOLLOWUP không mở lượt; phép thử không đủ thì không chạy',
     HB.decide(
         [{'code': 'method_followup'}, {'code': 'method_trial'}],
@@ -487,7 +495,7 @@ check(
     == 'evaluate',
 )
 # A5 nâng chính sách lên heartbeat.v3 (thêm mã của đội làm và review); các lớp của A3 giữ nguyên.
-check(
+expect(
     'heartbeat.v3 (A3 thêm v2, A5 thêm v3)',
     HB.POLICY_VERSION == 'heartbeat.v3'
     and HB.classify('method_followup') == HB.FOLLOWUP
@@ -501,7 +509,7 @@ g = w.held_goal(budget=9)
 before = agent_snapshot(w.store)
 to_trial_pending(w, g.id)
 ls = w.lesson(g.id)
-check(
+expect(
     'R3a bế tắc sau 3 lượt việc: đề xuất phép thử đang chờ, có lý do method_trial',
     w.engine.queries == 3
     and ls
@@ -509,7 +517,7 @@ check(
     and w.pending(g.id, 'method_trial'),
     (w.engine.queries, ls and ls['status']),
 )
-check(
+expect(
     'R3a đề xuất ghim hash đầu vào hai tình huống khác nhau',
     len({m['prompt_input_hash'] for m in (ls['evidence'].get('cases') or {}).values()}) == 2,
 )
@@ -517,36 +525,36 @@ w.until(g.id, lambda: w.g(g.id).status != 'active')
 gg = w.g(g.id)
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work']
 trials = [x for x in w.store.actions(P, g.id) if x['kind'] == 'trial']
-check(
+expect(
     'R3a phép thử 4 lượt, lượt làm sản phẩm 1 lượt: tổng 8 lượt engine, calls_used 8, còn 1 lượt dự phòng',
     w.engine.queries == 8 and gg.calls_used == 8 and gg.budget_calls - gg.calls_used == 1,
     (w.engine.queries, gg.calls_used),
 )
-check(
+expect(
     'R3a lượt làm sản phẩm dùng cách mới (prompt có phần thêm), sửa trên bản hiện có, mục tiêu đạt',
     MARK in w.engine.prompts[-1] and PREV in w.engine.prompts[-1] and gg.status == 'succeeded',
 )
-check(
+expect(
     'R3a lượt làm sản phẩm mang lượt giữ; lượt giữ `used`; bài học `active`',
     acts[-1]['intent'].get('hold_id') == w.hold(g.id)['id']
     and w.hold(g.id)['status'] == 'used'
     and w.lesson(g.id)['status'] == 'active',
 )
-check(
+expect(
     'R3a action phép thử mang revision hiện tại (2), kể cả tình huống giữ riêng lấy từ revision 1',
     len(trials) == 4 and all(x['revision'] == 2 for x in trials),
 )
-check(
+expect(
     'R3a prompt tình huống giữ riêng dựng từ lời của revision 1',
     sum(1 for pr in w.engine.prompts[3:7] if USER in pr) == 2
     and sum(1 for pr in w.engine.prompts[3:7] if USER2 in pr) == 2,
 )
 mc = w.outbox(g.id, 'goal.method_changed')
-check(
+expect(
     'R3a tin method_changed một lần, gửi sau lượt sản phẩm, kèm kết quả',
     len(mc) == 1 and mc[0].get('result') == 'done' and mc[0].get('verdict') == 'met',
 )
-check(
+expect(
     'R3a/A8 học không ghi quyền: file trợ lý và sổ đăng ký không đổi',
     agent_snapshot(w.store) == before,
 )
@@ -557,7 +565,7 @@ g = w.held_goal(budget=9)
 w.until(g.id, lambda: (w.hold(g.id) or {}).get('status') == 'used')
 q = w.engine.queries
 w.run_days(g.id, 30)
-check(
+expect(
     'R3a/R3e lượt sản phẩm chưa đạt: bế tắc lại, 30 ngày sau không thêm lượt nào, còn đúng lượt dự phòng',
     q == 8
     and w.engine.queries == 8
@@ -573,7 +581,7 @@ w = World('r3b')
 g = w.held_goal(budget=6)
 w.until(g.id, w.stalled(g.id))
 w.run_days(g.id, 5)
-check(
+expect(
     'R3b hạn mức mặc định 6: bài học skipped/budget, 0 lượt thêm, không phép thử',
     (w.lesson(g.id) or {}).get('status') == 'skipped'
     and w.lesson(g.id)['status_reason'] == 'budget'
@@ -586,7 +594,7 @@ w = World('r3c')
 g = w.goal(budget=9)
 w.until(g.id, w.stalled(g.id))
 w.run_days(g.id, 2)
-check(
+expect(
     'R3c không có revision trước: skipped/no_holdout, 0 lượt thêm',
     (w.lesson(g.id) or {}).get('status_reason') == 'no_holdout'
     and w.engine.queries == 3
@@ -596,14 +604,14 @@ check(
 w = World('g7b', Engine(fn=lambda pr, n: HALF))
 g = w.held_goal(budget=2)
 w.run_days(g.id, 3)
-check(
+expect(
     'G7b bế tắc vì lượt dự phòng (không phải stalled): không đề xuất, không thêm lượt',
     not w.lessons(g.id) and w.engine.queries == 1,
 )
 
 wg = World('g7c')
 gu = wg.goal(budget=9, criteria=[{'description': 'Anh duyệt', 'evaluator': 'human_confirmation'}])
-check(
+expect(
     'G7c revision không có tiêu chí host chấm được: skipped/untestable',
     (R._method_proposal(wg.g(gu.id), HB.Chain(0, 2, 0, ''), wg.deps) or {}).get('status_reason')
     == 'untestable',
@@ -615,14 +623,14 @@ w = World('r7a')
 g = w.goal()
 w.revise(g.id, reason='chỉ đổi lý do sửa')  # cùng khung, cùng ý định: chỉ khác metadata
 c7 = R.host_trial_cases(w.g(g.id), w.deps)
-check(
+expect(
     'R7a revision trước chỉ khác metadata: không chọn, no_holdout', c7.get('skip') == 'no_holdout'
 )
 
 w = World('r7b')
 g = w.held_goal()
 c7 = R.host_trial_cases(w.g(g.id), w.deps)
-check(
+expect(
     'R7b revision trước khác thật, cùng tiêu chí: được chọn; ghim hash và bản ghi; prompt từ revision cũ',
     not c7.get('skip')
     and c7['items']['cases'][1]['id'] == 'rev1'
@@ -636,7 +644,7 @@ w = World('r7c')
 g = w.held_goal()
 w.revise(g.id, reason='chỉ đổi lý do')  # rev3 = rev2 về đầu vào
 c7 = R.host_trial_cases(w.g(g.id), w.deps)
-check(
+expect(
     'R7c revision gần nhất chỉ khác metadata, revision cũ hơn khác thật: chọn revision cũ hơn',
     not c7.get('skip') and c7['items']['cases'][1]['id'] == 'rev1',
 )
@@ -645,7 +653,7 @@ w = World('r7d')
 g = w.goal()
 w.revise(g.id, understanding='Khác hẳn', text=USER2, criteria=[CRIT[0]])
 c7 = R.host_trial_cases(w.g(g.id), w.deps)
-check('R7d revision trước khác bộ tiêu chí host chấm: không chọn', c7.get('skip') == 'no_holdout')
+expect('R7d revision trước khác bộ tiêu chí host chấm: không chọn', c7.get('skip') == 'no_holdout')
 
 # ═══════════════════ Kết quả thua, chưa rõ ═══════════════════
 
@@ -659,7 +667,7 @@ def lose(pr, n):
 w = World('g4a', Engine(fn=lose))
 g = w.held_goal(budget=9)
 to_applied(w, g.id)
-check(
+expect(
     'G4a ứng viên tụt ở tình huống giữ riêng: rejected, cách làm giữ, lượt giữ trả (calls 3+4), không tin đổi',
     w.lesson(g.id)['status'] == 'rejected'
     and R.effective_method(w.g(g.id)) == 'work.v1'
@@ -670,13 +678,13 @@ check(
     (w.lesson(g.id)['status'], w.g(g.id).calls_used),
 )
 w.run_days(g.id, 3)
-check('G4a sau đó không thêm lượt', w.engine.queries == 7)
+expect('G4a sau đó không thêm lượt', w.engine.queries == 7)
 
 ERR = {'type': 'final', 'content': 'upstream overloaded', 'is_error': True, 'subtype': 'error'}
 w = World('g4b', Engine(fn=lambda pr, n: ERR if MARK in pr else HALF))
 g = w.held_goal(budget=9)
 to_applied(w, g.id)
-check(
+expect(
     'G4b một bên chưa rõ: unknown, cách làm giữ, lượt giữ trả',
     w.lesson(g.id)['status'] == 'unknown'
     and R.effective_method(w.g(g.id)) == 'work.v1'
@@ -701,7 +709,7 @@ def _dismiss_then_finish(*a, **k):
 w.store.finish_experiment = _dismiss_then_finish
 w.until(g.id, lambda: bool(w.exps(g.id)) and w.exps(g.id)[0]['status'] == 'finished')
 e = w.exps(g.id)[0]
-check(
+expect(
     'R1a Bỏ qua commit trước giao dịch chốt: cách làm giữ, bài học dismissed, phép thử inconclusive/lesson_dismissed',
     R.effective_method(w.g(g.id)) == 'work.v1'
     and w.lesson(g.id)['status'] == 'dismissed'
@@ -710,7 +718,7 @@ check(
     and not e['applied'],
     e,
 )
-check(
+expect(
     'R1a lượt đã gọi giữ nguyên (3+4), lượt giữ released, không lý do method_followup, không tin đổi',
     w.g(g.id).calls_used == 7
     and w.hold(g.id)['status'] == 'released'
@@ -723,12 +731,12 @@ w = World('r1b')
 g = w.held_goal(budget=9)
 ls = to_applied(w, g.id)
 res = w.store.lesson_decide(OWNER, ls['id'], 'dismiss', expected_status='trialing')
-check(
+expect(
     'R1b áp dụng commit trước: Bỏ qua cũ nhận xung đột, trạng thái active',
     res['ok'] is False and res['lesson']['status'] == 'active',
 )
 res = w.store.lesson_decide(OWNER, ls['id'], 'revoke')
-check(
+expect(
     'R1b Thu hồi: quay lại cách cũ, bài học revoked, lượt giữ released (7), lý do method_followup chốt',
     res['ok']
     and R.effective_method(w.g(g.id)) == 'work.v1'
@@ -738,8 +746,8 @@ check(
     and not w.pending(g.id, 'method_followup'),
 )
 w.run_days(g.id, 3)
-check('R1b sau thu hồi không chạy lượt sản phẩm', w.engine.queries == 7)
-check(
+expect('R1b sau thu hồi không chạy lượt sản phẩm', w.engine.queries == 7)
+expect(
     'R1b thu hồi lần hai không lỗi', w.store.lesson_decide(OWNER, ls['id'], 'revoke')['ok'] is False
 )
 
@@ -748,7 +756,7 @@ g = w.held_goal(budget=9)
 ls = to_trial_pending(w, g.id)
 w.store.lesson_decide(OWNER, ls['id'], 'dismiss')
 w.run_days(g.id, 3)
-check(
+expect(
     'R1c Bỏ qua lúc trial_pending: không phép thử, không giữ lượt, 0 lượt thêm',
     not w.exps(g.id)
     and not w.holds(g.id)
@@ -766,7 +774,7 @@ w = World('r1d', Engine(on_query=lambda n, pr: _mark_skipped(n, pr)))
 g = w.held_goal(budget=9)
 gid_r1d = g.id
 to_applied(w, g.id)
-check(
+expect(
     'R1d bài học bị đổi ngoài luồng giữa hai lượt: dừng ở cổng, CAS chốt thất bại, cách làm giữ',
     R.effective_method(w.g(g.id)) == 'work.v1'
     and w.exps(g.id)[0]['applied'] is False
@@ -795,7 +803,7 @@ def mid_trial(name, act):
 
 w, g = mid_trial('g6a', lambda w, gid: w.store.set_paused(OWNER, gid, True))
 e = w.exps(g.id)[0]
-check(
+expect(
     'G6a pause sau lượt baseline đầu: dừng, inconclusive/stopped, 1 lượt tính, hoàn 3, trả lượt giữ (calls 4)',
     e['verdict'] == 'inconclusive'
     and e['reason'] == 'stopped'
@@ -806,7 +814,7 @@ check(
     (e['reason'], w.g(g.id).calls_used, w.engine.queries),
 )
 w, g = mid_trial('g6b', lambda w, gid: RA.disable(w.store, BRAIN))
-check(
+expect(
     'G6b tắt trợ lý giữa phép thử: dừng, không áp dụng',
     w.exps(g.id)[0]['verdict'] == 'inconclusive'
     and R.effective_method(w.g(g.id)) == 'work.v1'
@@ -814,7 +822,7 @@ check(
 )
 RA.enable(World('reenable').store, BRAIN)
 w, g = mid_trial('g6e', lambda w, gid: w.store.lesson_decide(OWNER, w.lesson(gid)['id'], 'dismiss'))
-check(
+expect(
     'G6e Bỏ qua giữa hai lượt: dừng ở cổng lượt kế, lượt đã bắt đầu vẫn tính',
     w.lesson(g.id)['status'] == 'dismissed'
     and w.engine.queries == 4
@@ -841,7 +849,7 @@ g = w.held_goal(budget=9, guards=GUARD)
 write(DELIV, '# Sample\n\nBản cũ.\n')
 to_trial_pending(w, g.id)
 w.until(g.id, lambda: bool(w.exps(g.id)) and w.exps(g.id)[0]['status'] == 'finished')
-check(
+expect(
     'G6c guard nhảy giữa phép thử: dừng, chốt guard giữ, không áp dụng',
     w.exps(g.id)[0]['verdict'] == 'inconclusive'
     and (w.store.run_state(P, g.id) or {}).get('block_reason') == 'guard'
@@ -854,7 +862,7 @@ g = w.held_goal(budget=9)
 to_trial_pending(w, g.id)
 w.sql('UPDATE goals SET budget_calls=8 WHERE id=?', (g.id,))
 w.run_days(g.id, 2)
-check(
+expect(
     'G6d hạn mức hạ trước khi phép thử chạy: skipped/budget, 0 lượt, calls_used không đổi',
     w.lesson(g.id)['status'] == 'skipped'
     and w.lesson(g.id)['status_reason'] == 'budget'
@@ -870,7 +878,7 @@ g = w.held_goal(budget=9)
 to_trial_pending(w, g.id)
 w.store.record_feedback(OWNER, g.id, w.g(g.id).revision, 'goal_fit_confirmed', {}, 'fb-a5')
 w.tick()
-check(
+expect(
     'A5 tin mới tới trước phép thử: lượt sửa bằng cách cũ, đề xuất skipped/new_feedback, không phép thử',
     w.engine.queries == 4
     and MARK not in w.engine.prompts[-1]
@@ -884,7 +892,7 @@ g = w.held_goal(budget=9)
 to_trial_pending(w, g.id)
 w.store.record_feedback(OWNER, g.id, w.g(g.id).revision, 'goal_fit_rejected', {}, 'fb-a6')
 w.run_days(g.id, 3)
-check(
+expect(
     'A6 Hiểu chưa đúng sau đề xuất: lý do bị gác, không chạy phép thử',
     not w.exps(g.id) and w.engine.queries == 3 and w.lesson(g.id)['status'] == 'trial_pending',
 )
@@ -894,14 +902,14 @@ check(
 w = World('r3d')
 g = w.held_goal(budget=9)
 to_applied(w, g.id)
-check(
+expect(
     'R3d trước sửa cách hiểu: lượt giữ held, calls 8',
     w.hold(g.id)['status'] == 'held' and w.g(g.id).calls_used == 8,
 )
 w.revise(
     g.id, understanding='Cách hiểu thứ ba', text='Thêm một ý nữa cho ghi chú, giữ tiêu đề Sample.'
 )
-check(
+expect(
     'R3d sửa cách hiểu: lượt giữ released (calls 7), bài học out_of_scope, cách làm mặc định',
     w.hold(g.id)['status'] == 'released'
     and w.g(g.id).calls_used == 7
@@ -910,7 +918,7 @@ check(
 )
 q = w.engine.queries
 w.tick()
-check(
+expect(
     'R3d revision mới làm bằng cách mặc định, không dùng lượt giữ cũ',
     w.engine.queries == q + 1
     and MARK not in w.engine.prompts[-1]
@@ -925,7 +933,7 @@ to_applied(w, g.id)
 w.store.record_feedback(OWNER, g.id, w.g(g.id).revision, 'goal_fit_confirmed', {}, 'fb-r3f')
 w.run_days(g.id, 3)
 act = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work'][-1]
-check(
+expect(
     'R3f tin mới tiếp quản lượt giữ: dùng cách mới, calls 8, FOLLOWUP không chạy thêm, lượt giữ used',
     act['intent'].get('hold_id') == w.hold(g.id)['id']
     and MARK in w.engine.prompts[-1]
@@ -944,7 +952,7 @@ w.until(g.id, lambda: (w.hold(g.id) or {}).get('status') == 'used')
 q = w.engine.queries
 w.reopen()
 w.run_days(g.id, 3)
-check(
+expect(
     'R3g khởi động lại giữa áp dụng và lượt sản phẩm: chạy đúng một lần; mở lại không dựng lý do mới',
     q == 8 and w.engine.queries == 8 and not w.pending(g.id, 'method_followup'),
 )
@@ -954,13 +962,13 @@ g = w.held_goal(budget=9)
 to_applied(w, g.id)
 w.store.set_paused(OWNER, g.id, True)
 w.run_days(g.id, 2)
-check(
+expect(
     'R3h pause trước lượt sản phẩm: 0 lượt, lượt giữ held',
     w.engine.queries == 7 and w.hold(g.id)['status'] == 'held',
 )
 w.store.set_paused(OWNER, g.id, False)
 w.run_days(g.id, 1)
-check(
+expect(
     'R3h resume: lượt sản phẩm chạy một lần',
     w.engine.queries == 8 and w.hold(g.id)['status'] == 'used',
 )
@@ -970,7 +978,7 @@ g = w.held_goal(budget=9)
 to_applied(w, g.id)
 write(DELIV, '# Sample\n\nAnh tự sửa tay.\n')
 w.run_days(g.id, 2)
-check(
+expect(
     'R3i1 sửa tay đã thấy trước khi mở lượt: gác, 0 lượt, lượt giữ held',
     w.engine.queries == 7
     and w.hold(g.id)['status'] == 'held'
@@ -987,7 +995,7 @@ w = World(
 )
 g = w.held_goal(budget=9)
 w.until(g.id, lambda: (w.hold(g.id) or {}).get('status') == 'used')
-check(
+expect(
     'R3i2 sửa tay trong lúc lượt sản phẩm chạy: không ghi đè, lượt giữ used, tin đổi cách làm vẫn gửi',
     (Path(BRAIN) / DELIV).read_text(encoding='utf-8') == '# Sample\n\nSửa tay giữa lượt.\n'
     and w.engine.queries == 8
@@ -1000,13 +1008,13 @@ os.environ['NAOTA_RESONANCE_CALL_CEILING'] = '8'
 w = World('r4a')
 g = w.held_goal(budget=9)
 to_applied(w, g.id)
-check(
+expect(
     'R4a trần 8: phép thử và lượt giữ vừa trần (calls 8)',
     w.g(g.id).calls_used == 8 and w.hold(g.id)['status'] == 'held',
 )
 w.store.record_feedback(OWNER, g.id, w.g(g.id).revision, 'goal_fit_confirmed', {}, 'fb-r4a')
 w.tick()
-check(
+expect(
     'R4a góp ý cùng revision nhận lượt giữ dù chạm trần: 1 lượt, calls 8, FOLLOWUP không chạy',
     w.engine.queries == 8
     and w.g(g.id).calls_used == 8
@@ -1021,7 +1029,7 @@ to_applied(w, g.id)
 w.revise(g.id, understanding='Cách hiểu thứ ba', text='Viết lại theo ý mới, giữ tiêu đề Sample.')
 w.tick()
 act = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work'][-1]
-check(
+expect(
     'R4b revision mới không mượn lượt giữ cũ: lượt giữ released (7), lượt mới giữ như thường (8)',
     w.hold(g.id)['status'] == 'released'
     and not act['intent'].get('hold_id')
@@ -1037,7 +1045,7 @@ q, cu = w.engine.queries, w.g(g.id).calls_used
 if w.g(g.id).status == 'active':
     w.store.record_feedback(OWNER, g.id, w.g(g.id).revision, 'goal_fit_confirmed', {}, 'fb-r4c')
     w.tick()
-check(
+expect(
     'R4c lượt giữ đã dùng, trần 8 đã chạm: góp ý không mượn lại lượt giữ, bị trần chặn, 0 lượt',
     cu == 8 and w.engine.queries == q,
     (cu, q, w.engine.queries),
@@ -1048,7 +1056,8 @@ os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
 
 
 def cancel_in_pre(w, gid):
-    """Huỷ lần thức ĐÚNG lúc pha chuẩn bị đang chạy (sau khi ghi ý định, trước engine), qua đường huỷ thật."""
+    """Huỷ lần thức ĐÚNG lúc pha chuẩn bị đang chạy (sau khi ghi ý định, trước
+    engine), qua đường huỷ thật."""
     entered, gate = threading.Event(), threading.Event()
     orig = R._work_pre
 
@@ -1082,7 +1091,7 @@ to_applied(w, g.id)
 cancel_in_pre(w, g.id)
 h = w.hold(g.id)
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work']
-check(
+expect(
     'R5a huỷ FOLLOWUP trước engine: action not_run, lượt giữ held gen+1, calls 8 (không thành 7), lý do lại chờ',
     acts[-1]['status'] == 'cancelled'
     and acts[-1]['receipt'].get('error_code') == 'not_run'
@@ -1093,14 +1102,14 @@ check(
     and w.engine.queries == 7,
     (h, w.g(g.id).calls_used),
 )
-check(
+expect(
     'R5b huỷ lặp cùng action: False, không đổi gì',
     w.store.abort_action(P, acts[-1]['id']) is False
     and w.g(g.id).calls_used == 8
     and w.hold(g.id)['gen'] == 2,
 )
 w.run_days(g.id, 1)
-check(
+expect(
     'R5a tick sau: lượt sản phẩm chạy đúng một lần',
     w.engine.queries == 8 and w.hold(g.id)['status'] == 'used' and w.g(g.id).calls_used == 8,
 )
@@ -1110,7 +1119,7 @@ g = w.held_goal(budget=9)
 to_applied(w, g.id)
 w.store.record_feedback(OWNER, g.id, w.g(g.id).revision, 'goal_fit_confirmed', {}, 'fb-r5c')
 cancel_in_pre(w, g.id)
-check(
+expect(
     'R5c huỷ trước engine lượt góp ý đã tiếp quản: lượt giữ held, lý do góp ý và method_followup cùng chờ, calls 8',
     w.hold(g.id)['status'] == 'held'
     and w.pending(g.id, 'feedback')
@@ -1120,7 +1129,7 @@ check(
 )
 w.run_days(g.id, 1)
 last = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work'][-1]
-check(
+expect(
     'R5c tick sau: góp ý thắng và tiếp quản lại; FOLLOWUP không chạy; tổng 1 lượt',
     w.engine.queries == 8
     and last['intent'].get('hold_id')
@@ -1146,7 +1155,7 @@ w.store.mark_engine(P, crashed['id'], w.clock())
 w.clock.t += 3600
 w.reopen()
 w.run_days(g.id, 1)
-check(
+expect(
     'R5d chết sau khi lượt sản phẩm có thể đã gọi engine: đối soát chốt action, lượt giữ used, không chạy lại',
     w.store.get_action(P, crashed['id'])['status'] == 'failed'
     and w.hold(g.id)['status'] == 'used'
@@ -1173,7 +1182,7 @@ try:
 except BaseException:  # noqa: BLE001
     pass
 started = sum(1 for x in w.store.actions(P, g.id) if x['kind'] == 'trial')
-check(
+expect(
     'R5e tiến trình chết giữa phép thử: phép thử còn running, lượt giữ held',
     w.exps(g.id)[0]['status'] == 'running' and w.hold(g.id)['status'] == 'held',
     (w.exps(g.id)[0]['status'], started),
@@ -1181,13 +1190,13 @@ check(
 w.clock.t += 3600
 w.reopen()
 w.store.reconcile_holds()
-check(
+expect(
     'R5e mở kho: đối soát tôn trọng việc đang chạy, chưa chốt phép thử khi chưa có lần thức giữ khoá',
     w.exps(g.id)[0]['status'] == 'running' and w.hold(g.id)['status'] == 'held',
 )
 w.run_days(g.id, 1)
 e = w.exps(g.id)[0]
-check(
+expect(
     'R5e lần thức sau: phép thử inconclusive/interrupted, hoàn lượt chưa ghi ý định, bài học unknown, lượt giữ released',
     e['status'] == 'finished'
     and e['reason'] == 'interrupted'
@@ -1199,7 +1208,7 @@ check(
 )
 w.reopen()
 w.run_days(g.id, 2)
-check(
+expect(
     'R5e không phép thử thứ hai cho cùng cặp và revision; mở lại không trả hai lần',
     len(w.exps(g.id)) == 1 and w.g(g.id).calls_used == 3 + started,
 )
@@ -1215,7 +1224,7 @@ w.sql(
 n1 = w.store.reconcile_holds()
 n2 = w.store.reconcile_holds()
 w.reopen()
-check(
+expect(
     'đối soát: lý do bị bản cũ chốt thì dựng lại đúng một lý do; chạy lặp và mở lại không tạo thêm',
     n1 == 1
     and n2 == 0
@@ -1224,7 +1233,7 @@ check(
 )
 w.sql("UPDATE goals SET status='cancelled' WHERE id=?", (g.id,))
 m1, m2 = w.store.reconcile_holds(), w.store.reconcile_holds()
-check(
+expect(
     'đối soát: mục tiêu đã huỷ bên ngoài thì trả lượt giữ đúng một lần',
     m1 == 1 and m2 == 0 and w.hold(g.id)['status'] == 'released' and w.g(g.id).calls_used == 7,
 )
@@ -1272,21 +1281,21 @@ before = agent_snapshot(w.store)
 s1 = src(w, g)
 for i in range(10):
     r = react(w, s1)
-check(
+expect(
     'G3a 10 request cùng giá trị, nonce mới: một dòng, seq 10, giá trị cuối down/too_long, không đề xuất',
     r['reaction']['seq'] == 10 and r['reaction']['value'] == 'down' and r['proposal'] is None,
 )
 with sqlite3.connect(str(w.path)) as c:
     nlog = c.execute('SELECT COUNT(*) FROM reaction_log').fetchone()[0]
     nrow = c.execute('SELECT COUNT(*) FROM reactions').fetchone()[0]
-check('G3a 10 dòng log, 1 dòng reaction', nlog == 10 and nrow == 1)
+expect('G3a 10 dòng log, 1 dòng reaction', nlog == 10 and nrow == 1)
 r2 = react(w, s1, nonce='fixed')
 r3 = react(w, s1, nonce='fixed')
-check(
+expect(
     'G3b gửi lại cùng nonce: duplicate, seq không đổi',
     r3['duplicate'] and r3['reaction']['seq'] == r2['reaction']['seq'],
 )
-check(
+expect(
     'G1/A3/G7a reaction không mở lượt, không đổi lịch hay lý do thức, không làm mục tiêu đạt',
     (
         sorted(map(str, w.store.wakes(P, g.id))),
@@ -1299,7 +1308,7 @@ check(
 )
 s2 = src(w, g)
 r = react(w, s2)
-check(
+expect(
     'A1 hai tin Dài quá: đề xuất rút gọn, nền mặc định',
     r['proposal']
     and r['proposal']['to_value'] == 'brief'
@@ -1311,7 +1320,7 @@ s3 = src(w, g)
 r = react(w, s3)
 with sqlite3.connect(str(w.path)) as c:
     npend = c.execute("SELECT COUNT(*) FROM lessons WHERE status='proposed'").fetchone()[0]
-check(
+expect(
     'G3c/R2f đề xuất thứ hai cùng khoá không được tạo, kể cả sau khi mở lại kho',
     npend == 1 and r['proposal'] is None,
 )
@@ -1322,7 +1331,7 @@ res = w.store.lesson_decide(
     expected_status='proposed',
     expected_updated_at=w.store.lesson(OWNER, pid)['updated_at'],
 )
-check(
+expect(
     'A1 Áp dụng: đề xuất active, trình bày brief',
     res['ok'] and w.store.presentation(BRAIN, w.agent['agent_key']) == {'notice_detail': 'brief'},
 )
@@ -1330,16 +1339,16 @@ w.store.notice(P, g.id, 'goal.maintained', {'deliverable': DELIV}, idem='m1')
 w.store.notice(P, g.id, 'goal.stalled', {'why': 'stalled'}, idem='s1')
 asyncio.run(R.drain_outbox(w.store, w.notes))
 sent = {n['kind']: n for n in w.notes.sent}
-check(
+expect(
     'A1 tin goal.maintained dựng rút gọn; tin bắt buộc goal.stalled vẫn đầy đủ',
     sent['goal.maintained']['text'].startswith(('Đã cập nhật', 'Updated'))
     and len(sent['goal.stalled']['text']) > 80,
 )
-check('A3 áp dụng làn P không đổi lịch', sorted(map(str, w.store.wakes(P, g.id))) == wake0[0])
+expect('A3 áp dụng làn P không đổi lịch', sorted(map(str, w.store.wakes(P, g.id))) == wake0[0])
 # R2: cấu hình đang dùng và đề xuất thay thế cùng tồn tại.
 s4 = src(w, g, pres='brief')
 r = react(w, s4, reason='unclear')
-check(
+expect(
     'R2a brief active và đề xuất full proposed cùng tồn tại',
     r['proposal']
     and r['proposal']['to_value'] == 'full'
@@ -1348,7 +1357,7 @@ check(
 )
 fid = r['proposal']['id']
 res = w.store.lesson_decide(OWNER, fid, 'dismiss')
-check(
+expect(
     'R2b Bỏ qua: brief vẫn dùng',
     res['ok'] and w.store.presentation(BRAIN, w.agent['agent_key']) == {'notice_detail': 'brief'},
 )
@@ -1360,7 +1369,7 @@ fid = r['proposal']['id']
 res = w.store.lesson_decide(OWNER, fid, 'apply')
 with sqlite3.connect(str(w.path)) as c:
     actives = c.execute("SELECT key, to_value FROM lessons WHERE status='active'").fetchall()
-check(
+expect(
     'R2c Áp dụng full: một giao dịch, brief superseded, đúng một active',
     res['ok']
     and actives == [('notice_detail', 'full')]
@@ -1378,20 +1387,20 @@ prop = r['proposal'] or next(
     ]
     if x['status'] == 'proposed'
 )
-check(
+expect(
     'R2d có đề xuất rút gọn dựa trên nền full đang dùng',
     prop['to_value'] == 'brief' and prop['base_lesson_id'] == fid,
 )
 w.store.lesson_decide(OWNER, fid, 'revoke')
 res = w.store.lesson_decide(OWNER, prop['id'], 'apply')
-check(
+expect(
     'R2d nền đã thu hồi: Áp dụng trả xung đột, đề xuất stale, cấu hình về mặc định, không active nào',
     res['ok'] is False
     and res['conflict'] == 'base_changed'
     and res['lesson']['status'] == 'stale'
     and w.store.presentation(BRAIN, w.agent['agent_key']) == {},
 )
-check('A8 làn P không ghi quyền', agent_snapshot(w.store) == before)
+expect('A8 làn P không ghi quyền', agent_snapshot(w.store) == before)
 
 w = World('r2e')
 g = w.goal()
@@ -1402,7 +1411,7 @@ w.store.lesson_decide(OWNER, p_ping['id'], 'apply')
 sc, sd = src(w, g, 'goal.maintained'), src(w, g, 'goal.maintained')
 react(w, sc, reason='too_long')
 p_br = react(w, sd, reason='too_long')['proposal']
-check(
+expect(
     'R2e khoá khác nhau độc lập: tắt chuông đang dùng, đề xuất rút gọn vẫn tạo được',
     p_br and p_br['key'] == 'notice_detail',
 )
@@ -1411,7 +1420,7 @@ w.store.notice(P, g.id, 'goal.deadline_passed', {}, idem='d2')
 w.store.notice(P, g.id, 'goal.monitoring_lost', {'guards': [], 'reason': 'agent_off'}, idem='ml2')
 asyncio.run(R.drain_outbox(w.store, w.notes))
 q_by = {n['kind']: n['quiet'] for n in w.notes.sent}
-check(
+expect(
     'A2 tắt chuông: goal.maintained gửi quiet, deadline_passed và monitoring_lost vẫn rung chuông',
     q_by.get('goal.maintained') is True
     and q_by.get('goal.deadline_passed') is False
@@ -1423,7 +1432,7 @@ with sqlite3.connect(str(w.path)) as c:
         json.loads(r[0])
         for r in c.execute("SELECT payload_json FROM outbox WHERE kind='goal.maintained'")
     ]
-check(
+expect(
     'A2 payload outbox ghi cách dựng tin đã dùng',
     pays and pays[-1].get('presentation', {}).get('quiet') is True,
 )
@@ -1434,7 +1443,7 @@ react(w, src(w, g))
 pr = react(w, src(w, g))['proposal']
 w.clock.t += 15 * 86400
 react(w, src(w, g), value='up', reason='')
-check(
+expect(
     'G4c đề xuất quá 14 ngày: expired, tin vẫn đầy đủ',
     w.store.lesson(OWNER, pr['id'])['status'] == 'expired'
     and w.store.presentation(BRAIN, w.agent['agent_key']) == {},
@@ -1448,7 +1457,7 @@ w.store.lesson_decide(OWNER, pr['id'], 'apply')
 w.store.lesson_decide(OWNER, pr['id'], 'revoke')
 w.store.notice(P, g.id, 'goal.maintained', {'deliverable': DELIV}, idem='m3')
 asyncio.run(R.drain_outbox(w.store, w.notes))
-check(
+expect(
     'G5a thu hồi làn P: tin kế tiếp đầy đủ như mặc định',
     not w.notes.sent[-1]['text'].startswith(('Đã cập nhật:', 'Updated:'))
     and len(w.notes.sent[-1]['text']) > 60,
@@ -1456,11 +1465,11 @@ check(
 
 # TV (learning.v2, sau pilot A3): Thu hồi chờ 14 ngày cho cùng (trợ lý, khoá, giá trị), như Bỏ qua.
 _rv = [{'key': 'notice_detail', 'to_value': 'brief', 'decided_at': T0, 'status': 'revoked'}]
-check(
+expect(
     'TV chính sách: vừa Thu hồi trong 14 ngày thì không đề xuất lại cùng thay đổi',
     L.propose([rx('a', at=T0 + 86400), rx('b', at=T0 + 86400)], {}, [], _rv, T0 + 86400) is None,
 )
-check(
+expect(
     'TV chính sách: đủ 14 ngày và phản hồi còn trong cửa sổ thì được đề xuất lại (vẫn chỉ là đề xuất)',
     (
         L.propose(
@@ -1474,7 +1483,7 @@ check(
     ).get('to_value')
     == 'brief',
 )
-check(
+expect(
     'TV chính sách: Thu hồi một thay đổi không chặn khoá khác',
     (
         L.propose(
@@ -1491,7 +1500,7 @@ check(
     ).get('key')
     == 'notice_ping',
 )
-check(
+expect(
     'TV chính sách: thời gian chờ Thu hồi là tham số riêng có phiên bản',
     L.POLICY['P_REVOKE_COOLDOWN_S'] == 14 * 86400 and L.POLICY_VERSION == 'learning.v2',
 )
@@ -1505,7 +1514,7 @@ w.clock.t += 3600
 w.store.lesson_decide(OWNER, pr['id'], 'revoke', now=w.clock())
 w.clock.t += 86400
 r = react(w, src(w, g))
-check(
+expect(
     'TV kho: phản hồi mới một ngày sau Thu hồi không đề xuất lại rút gọn (phản hồi cũ vẫn đủ số)',
     r['proposal'] is None and w.store.presentation(BRAIN, w.agent['agent_key']) == {},
     r['proposal'],
@@ -1513,7 +1522,7 @@ check(
 sa, sb = src(w, g, 'goal.maintained'), src(w, g, 'goal.maintained')
 react(w, sa, reason='too_often')
 pp = react(w, sb, reason='too_often')['proposal']
-check('TV kho: khoá khác vẫn đề xuất được trong thời gian chờ', pp and pp['key'] == 'notice_ping')
+expect('TV kho: khoá khác vẫn đề xuất được trong thời gian chờ', pp and pp['key'] == 'notice_ping')
 w.store.lesson_decide(OWNER, pp['id'], 'dismiss', now=w.clock())
 first = w.agent
 other = RA.enable(w.store, BRAIN, 'tro-ly-khac')
@@ -1522,14 +1531,14 @@ g2 = w.goal()
 w.agent = first
 react(w, src(w, g2))
 po = react(w, src(w, g2))['proposal']
-check(
+expect(
     'TV kho: trợ lý khác không bị chặn bởi Thu hồi của trợ lý này',
     po and po['to_value'] == 'brief' and po['agent_key'] == other['agent_key'],
     po,
 )
 w.clock.t += 14 * 86400
 r = react(w, src(w, g))
-check(
+expect(
     'TV kho: hết 14 ngày, phản hồi còn trong cửa sổ 30 ngày thì đề xuất lại rút gọn (không tự áp dụng)',
     r['proposal']
     and r['proposal']['to_value'] == 'brief'
@@ -1546,7 +1555,7 @@ w.store.lesson_decide(OWNER, pr['id'], 'apply', now=w.clock())
 w.store.lesson_decide(OWNER, pr['id'], 'revoke', now=w.clock())
 w.clock.t += 31 * 86400
 r = react(w, src(w, g))
-check(
+expect(
     'TV kho: hết thời gian chờ nhưng phản hồi cũ đã ra ngoài cửa sổ 30 ngày thì một phản hồi mới chưa đủ',
     r['proposal'] is None,
 )
@@ -1560,14 +1569,14 @@ w.store.lesson_decide(OWNER, pr['id'], 'apply')
 DEAD.add(sb['message_id'])
 view = w.store.agent_lessons(OWNER, w.agent['agent_key'], alive=alive, now=w.clock())
 mine = next(x for x in view['lessons'] if x['id'] == pr['id'])
-check(
+expect(
     'A9 tin bị xoá: reaction mồ côi không đếm; bài học đã áp dụng vẫn áp, danh sách hiện nguồn đã xoá',
     mine['status'] == 'active' and mine['evidence_missing'] == 1 and view['stats']['orphaned'] == 1,
 )
 sc = src(w, g)
 react(w, sc)
 DEAD.add(sc['message_id'])
-check(
+expect(
     'A9 đề xuất mới không tạo từ reaction mồ côi',
     not [
         x
@@ -1585,7 +1594,7 @@ old['revision'] = 1
 w.revise(g.id, understanding='Cách hiểu 2', text=USER2)
 w.store.cancel(OWNER, g.id)
 r = react(w, old)
-check(
+expect(
     'A10 reaction trên tin của revision cũ và mục tiêu đã huỷ: ghi được, mục tiêu không đổi',
     r['reaction']['seq'] == 1 and w.g(g.id).status == 'cancelled',
 )
@@ -1595,13 +1604,13 @@ g = w.goal()
 RA.disable(w.store, BRAIN)
 react(w, src(w, g))
 r = react(w, src(w, g))
-check(
+expect(
     'A11 trợ lý tắt: reaction ghi được, không đề xuất',
     r['reaction']['seq'] == 1 and r['proposal'] is None,
 )
 RA.enable(w.store, BRAIN)
 r = react(w, src(w, g))
-check('A11 bật lại rồi bấm thêm: đề xuất xuất hiện', r['proposal'] is not None)
+expect('A11 bật lại rồi bấm thêm: đề xuất xuất hiện', r['proposal'] is not None)
 
 w = World('g2')
 g = w.goal()
@@ -1615,20 +1624,20 @@ try:
     ok2 = False
 except PermissionError:
     ok2 = True
-check('G2a principal agent không ghi reaction, không quyết bài học', ok and ok2)
+expect('G2a principal agent không ghi reaction, không quyết bài học', ok and ok2)
 other = RS.Principal('owner', 'owner', str(Path(tempfile.mkdtemp(prefix='brain-a3x-')).resolve()))
 try:
     w.store.record_reaction(other, src(w, g), 'down', 'too_long', 'n2')
     ok = False
 except RS.ScopeError:
     ok = True
-check('G2b sai brain: ScopeError, không ghi', ok)
+expect('G2b sai brain: ScopeError, không ghi', ok)
 try:
     w.store.record_feedback(OWNER, g.id, 7, 'goal_fit_confirmed', {}, 'fb-wrong')
     ok = False
 except RS.ConflictError:
     ok = True
-check('G2c phản hồi M4 sai revision: ConflictError (không đổi)', ok)
+expect('G2c phản hồi M4 sai revision: ConflictError (không đổi)', ok)
 
 # ═══════════════════ Hồi quy review mã vòng 1 (5b4f48a6): RV1 tới RV3 ═══════════════════
 
@@ -1658,7 +1667,7 @@ def guard_trial(name, breaker):
 
 w, g = guard_trial('rv1', lambda: (Path(BRAIN) / _GF).write_bytes(b'\xff\xfe'))
 pend = [r['code'] for r in w.pending(g.id)]
-check(
+expect(
     'RV1 guard chưa xác định giữa phép thử: phép thử dừng, hẹn guard_recheck CÒN sau khi dọn phép thử',
     w.exps(g.id)[0]['verdict'] == 'inconclusive'
     and 'guard_recheck' in pend
@@ -1666,7 +1675,7 @@ check(
     pend,
 )
 rec = [r for r in w.store.reasons(P, g.id, state=None) if r['code'] == 'trial_recovery']
-check(
+expect(
     'RV1 hẹn đối soát của phép thử có nghĩa vụ riêng và chỉ nó được chốt theo id (trial_done)',
     len(rec) == 1
     and rec[0]['slot'] == 'trial'
@@ -1675,7 +1684,7 @@ check(
 )
 write(_GF, 'safe')
 w.run_days(g.id, 2)
-check(
+expect(
     'RV1 nguồn hồi phục: lần kiểm lại gỡ chặn, mục tiêu không còn kẹt guard_unknown',
     (w.store.run_state(P, g.id) or {}).get('block_reason') not in ('guard_unknown', 'guard'),
     w.store.run_state(P, g.id),
@@ -1683,7 +1692,7 @@ check(
 w, g = guard_trial('rv1-control', lambda: write(_GF, 'đã mất chữ khoá'))
 write(_GF, 'đã mất chữ khoá')
 w.run_days(g.id, 2)
-check(
+expect(
     'RV1 đối chứng: guard thật sự nhảy thì chốt guard giữ, không tự mở lại',
     (w.store.run_state(P, g.id) or {}).get('block_reason') == 'guard'
     and R.effective_method(w.g(g.id)) == 'work.v1',
@@ -1703,7 +1712,7 @@ res = w.store.lesson_decide(
     now=pr['expires_at'] + 1,
     alive=alive,
 )
-check(
+expect(
     'RV2 thẻ cũ bấm Áp dụng sau khi hết hạn (không GET trung gian): xung đột expired, cấu hình cũ giữ',
     res['ok'] is False
     and res['conflict'] == 'expired'
@@ -1725,7 +1734,7 @@ res = w.store.lesson_decide(
     now=w.clock(),
     alive=alive,
 )
-check(
+expect(
     'RV2 căn cứ đã mất (tin bị xoá) lúc Áp dụng: xung đột evidence_gone, không áp dụng',
     res['ok'] is False
     and res['conflict'] == 'evidence_gone'
@@ -1744,7 +1753,7 @@ res = w.store.lesson_decide(
     now=w.clock() + 86400,
     alive=alive,
 )
-check(
+expect(
     'RV2 đối chứng: còn hạn, đúng CAS, đủ căn cứ thì áp dụng được',
     res['ok'] and res['lesson']['status'] == 'active',
 )
@@ -1805,21 +1814,22 @@ async def _rv3():
 
 gap = asyncio.run(_watch(_rv3()))
 names = {n for n, _ in seen}
-check(
+expect(
     'RV3 lưu trữ chậm 150 ms ở giữ chỗ, ghi kết quả lượt thử và chốt phép thử: không bước nào chạy trên event loop',
     {'begin_experiment', 'finish_experiment', 'finish_action'} <= names
     and all(t != loop_ids[0] for _, t in seen),
     seen[:4],
 )
-check(f'RV3 event loop không bị chặn (khoảng lớn nhất {gap:.3f}s < 0.1s)', gap < 0.1)
-check(
+expect(f'RV3 event loop không bị chặn (khoảng lớn nhất {gap:.3f}s < 0.1s)', gap < 0.1)
+expect(
     'RV3 phép thử vẫn đi hết và áp dụng như trước',
     w.exps(g.id)[0]['applied'] is True and w.engine.queries == 7,
 )
 
 
 def cancel_trial_during(name, delay=0.3):
-    """Huỷ lần thức phép thử ĐÚNG lúc bước `name` của kho đang chạy ở luồng phụ. Trả (World, g, lease_seen)."""
+    """Huỷ lần thức phép thử ĐÚNG lúc bước `name` của kho đang chạy ở luồng phụ.
+    Trả (World, g, lease_seen)."""
     w = World(f'rv3-cancel-{name}')
     g = w.held_goal(budget=9)
     to_trial_pending(w, g.id)
@@ -1858,7 +1868,7 @@ def cancel_trial_during(name, delay=0.3):
 w, g, info = cancel_trial_during('finish_experiment')
 with sqlite3.connect(str(w.path)) as c:
     lease_now = c.execute('SELECT lease_owner FROM goals WHERE id=?', (g.id,)).fetchone()[0]
-check(
+expect(
     'RV3 huỷ (cả huỷ lặp) lúc đang chốt phép thử: worker chạy xong khi khoá VẪN giữ, khoá nhả sau đó, phép thử đã chốt',
     info.get('lease_after_worker') is not None
     and lease_now is None
@@ -1867,7 +1877,7 @@ check(
     (info, lease_now),
 )
 w, g, info = cancel_trial_during('begin_experiment')
-check(
+expect(
     'RV3 huỷ lúc đang giữ chỗ phép thử: khoá giữ tới khi worker xong, phép thử còn running chờ đối soát',
     info.get('lease_after_worker') is not None
     and w.exps(g.id)[0]['status'] == 'running'
@@ -1875,7 +1885,7 @@ check(
 )
 w.clock.t += 3600
 w.run_days(g.id, 1)
-check(
+expect(
     'RV3 sau khoá hết hạn: hẹn đối soát chốt phép thử interrupted, hoàn hết 4 lượt, trả lượt giữ (calls 3), 0 lượt engine',
     w.exps(g.id)[0]['reason'] == 'interrupted'
     and w.g(g.id).calls_used == 3
@@ -1885,7 +1895,7 @@ check(
 )
 w, g, info = cancel_trial_during('begin_action')
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'trial']
-check(
+expect(
     'RV3 huỷ sau khi ghi ý định lượt thử, trước engine: action not_run, engine 0 lượt thêm',
     len(acts) == 1
     and acts[0]['status'] == 'cancelled'
@@ -1895,7 +1905,7 @@ check(
 )
 w.clock.t += 3600
 w.run_days(g.id, 1)
-check(
+expect(
     'RV3 đối soát hoàn cả lượt not_run: calls 3, lượt giữ released',
     w.exps(g.id)[0]['reason'] == 'interrupted'
     and w.g(g.id).calls_used == 3
@@ -1911,7 +1921,7 @@ slow(w.store, 'finish_experiment', 0.0, seen, fail=[1])
 w.tick()
 with sqlite3.connect(str(w.path)) as c:
     lease_now = c.execute('SELECT lease_owner FROM goals WHERE id=?', (g.id,)).fetchone()[0]
-check(
+expect(
     'RV3 lỗi lưu trữ lúc chốt phép thử: lần thức kết thúc có ghi lỗi, khoá được nhả, phép thử còn running',
     lease_now is None
     and w.exps(g.id)[0]['status'] == 'running'
@@ -1920,7 +1930,7 @@ check(
 )
 w.clock.t += 3600 * 4
 w.run_days(g.id, 1)
-check(
+expect(
     'RV3 sau lỗi lưu trữ: đối soát chốt interrupted, 4 lượt đã gọi vẫn tính, lượt giữ released (calls 7)',
     w.exps(g.id)[0]['reason'] == 'interrupted'
     and w.g(g.id).calls_used == 7
@@ -1931,8 +1941,9 @@ check(
 # ═══════════════════ Hồi quy review mã vòng 2 (61d0d8ca): RV4, RV5 ═══════════════════
 
 
-# RV4: lỗi file hệ thống SAU khi giữ chỗ đã commit (P2-1). Một file thường tên `trials` trong vùng làm việc làm mkdir
-# thư mục con của phép thử thất bại thật (không giả lập lỗi kho).
+# RV4: lỗi file hệ thống SAU khi giữ chỗ đã commit (P2-1). Một file thường tên
+# `trials` trong vùng làm việc làm mkdir thư mục con của phép thử thất bại thật
+# (không giả lập lỗi kho).
 def blocked_trial_root(w, gid):
     root = Path(w.g(gid).output_root)
     root.mkdir(parents=True, exist_ok=True)
@@ -1963,13 +1974,13 @@ blocker = blocked_trial_root(w, g.id)
 w.tick()
 st = rv4_state(w, g.id)
 e = w.exps(g.id)[0]
-check(
+expect(
     'RV4 mkdir lỗi sau khi giữ chỗ: phép thử được chốt (không báo nhầm là chưa tạo), lý do lỗi lưu trữ sau commit',
     st['exp'] == [('finished', 'stopped')]
     and 'storage_error_after_commit' in str(e['payload'].get('stop_detail')),
     st,
 )
-check(
+expect(
     'RV4 hoàn đủ lượt đã giữ (calls 3), trả lượt giữ, bài học unknown, 0 lượt engine thêm, không lý do treo',
     st['calls'] == 3
     and st['hold'] == 'released'
@@ -1983,7 +1994,7 @@ blocker.unlink()
 w.run_days(g.id, 2)
 w.reopen()
 w.run_days(g.id, 2)
-check(
+expect(
     'RV4 khôi phục file hệ thống, khởi động lại, đối soát lặp: không đổi gì, không gọi thêm model',
     rv4_state(w, g.id) == st,
     rv4_state(w, g.id),
@@ -1997,7 +2008,7 @@ seen = []
 slow(w.store, 'finish_experiment', 0.0, seen, fail=[1])
 w.tick()
 st = rv4_state(w, g.id)
-check(
+expect(
     'RV4 mkdir lỗi rồi chốt cũng lỗi: phép thử còn running, lượt giữ còn, hẹn trial_recovery CÒN để tự chốt sau',
     st['exp'] == [('running', '')]
     and st['hold'] == 'held'
@@ -2010,7 +2021,7 @@ w.clock.t += 3600 * 4
 w.reopen()
 w.run_days(g.id, 1)
 st = rv4_state(w, g.id)
-check(
+expect(
     'RV4 lần thức đối soát sau đó: interrupted, hoàn đủ (calls 3), lượt giữ released, 0 lượt engine thêm',
     st['exp'] == [('finished', 'interrupted')]
     and st['calls'] == 3
@@ -2020,14 +2031,14 @@ check(
 )
 w.reopen()
 w.run_days(g.id, 2)
-check('RV4 đối soát lặp và mở lại: không trả hai lần', rv4_state(w, g.id) == st)
+expect('RV4 đối soát lặp và mở lại: không trả hai lần', rv4_state(w, g.id) == st)
 
 w = World('rv4-before-commit')
 g = w.held_goal(budget=9)
 to_trial_pending(w, g.id)
 slow(w.store, 'begin_experiment', 0.0, [], fail=[1])
 w.tick()
-check(
+expect(
     'RV4 lỗi lưu trữ TRƯỚC commit: không có phép thử, không giữ lượt, ghi đúng lỗi lưu trữ (không phải quyền)',
     not w.exps(g.id)
     and w.g(g.id).calls_used == 3
@@ -2063,12 +2074,12 @@ async def _rv5():
 
 
 gap = asyncio.run(_watch(_rv5()))
-check(
+expect(
     f'RV5 mọi lần đọc agent khi chạy phép thử nằm ngoài event loop ({len(reads)} lần), loop không khựng ({gap:.3f}s)',
     reads and not [t for t in reads if t == loop_tid[0]] and gap < 0.1,
     (len(reads), gap),
 )
-check(
+expect(
     'RV5 phép thử vẫn thắng và áp dụng như trước',
     w.exps(g.id)[0]['applied'] is True and w.engine.queries == 7,
 )
@@ -2099,7 +2110,7 @@ cols_after = {
     t: [r[1] for r in sqlite3.connect(str(old_db)).execute(f'PRAGMA table_info({t})')]
     for t in RS.PRE_A1_TABLES
 }
-check(
+expect(
     'A13 nâng lên A3: sao lưu pre-a3 một lần, bảng cũ không đổi cột, có đủ bảng A3',
     m1 is not None
     and bak.stat().st_mtime == m1
@@ -2128,9 +2139,9 @@ files = [
 files += [ROOT / 'dashboard' / f for f in ('chat-resonance.js', 'resonance-agent.js')]
 files += [ROOT / 'dashboard' / 'i18n' / f for f in ('vi.json', 'en.json')]
 bad = [str(f.name) for f in files if f.is_file() and _dash in f.read_text(encoding='utf-8')]
-check('A16 không ký tự gạch dài trong mã, i18n và thiết kế A3', not bad, bad)
+expect('A16 không ký tự gạch dài trong mã, i18n và thiết kế A3', not bad, bad)
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if _failures:
+    print(f'\n{len(_failures)} FAIL:', _failures)
     sys.exit(1)
 print('\nOK')

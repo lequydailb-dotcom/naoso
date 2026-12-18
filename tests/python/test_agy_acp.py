@@ -2,11 +2,10 @@
 
     python tests/python/test_agy_acp.py
 
-Measured on agy 1.5.15: the stream-json mode sends nothing while the model thinks (12 to 18 s on Gemini Flash High
-before the first word), while `agy acp` sends a summary of the thinking about every 3 s. These tests drive the real
-AntigravityCLI and agy_acp against _fake_agy_acp.py, which follows the measured protocol, and against
-_fake_agy_stream.py for the fallback.
-"""
+Measured on agy 1.5.15: the stream-json mode sends nothing while the model thinks (12 to 18 s on
+Gemini Flash before the first word), while `agy acp` sends a summary of the thinking about every
+3 s. These tests drive AntigravityCLI and agy_acp against _fake_agy_acp.py, which follows the
+measured protocol, and against _fake_agy_stream.py for the fallback."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -37,18 +36,22 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(
         agy, 'co_co', lambda *names: any(n in (agy_acp.HELP_MARK, '--input-format') for n in names)
     )
-    pool = warm_pool.Pool()
-    monkeypatch.setattr(warm_pool, 'POOL', pool)
-    yield pool
-    asyncio.run(pool.close_all())
+    warm = warm_pool.Pool()
+    monkeypatch.setattr(warm_pool, 'POOL', warm)
+    yield warm
+    asyncio.run(warm.close_all())
 
 
-def received(tmp_path):
-    p = tmp_path / 'agy' / 'received.jsonl'
-    return [json.loads(x) for x in p.read_text(encoding='utf-8').splitlines()] if p.exists() else []
+def read_received(tmp_path):
+    log_file = tmp_path / 'agy' / 'received.jsonl'
+    return (
+        [json.loads(x) for x in log_file.read_text(encoding='utf-8').splitlines()]
+        if log_file.exists()
+        else []
+    )
 
 
-def make_cli(
+def build_cli(
     tmp_path,
     *,
     key='chat-1',
@@ -60,312 +63,332 @@ def make_cli(
     effort=None,
     tag='chat:acp-test:1',
 ):
-    cli = agy.AntigravityCLI(cwd=str(tmp_path), tag=tag, instructions='RULES OF NAOTA', model=model)
-    cli.cli_path = sys.executable
-    cli.mode = mode
-    cli.effort = effort
-    cli.stream_turns = True
-    cli.warm_key = key
-    cli.session_id = session
-    cli.resume_prompt = resume
-    cli.acp_args = lambda: [sys.executable, '-u', FAKE_ACP, *extra]
-    cli.stream_args = lambda cid='': [
+    agy_cli = agy.AntigravityCLI(
+        cwd=str(tmp_path), tag=tag, instructions='RULES OF NAOTA', model=model
+    )
+    agy_cli.cli_path = sys.executable
+    agy_cli.mode = mode
+    agy_cli.effort = effort
+    agy_cli.stream_turns = True
+    agy_cli.warm_key = key
+    agy_cli.session_id = session
+    agy_cli.resume_prompt = resume
+    agy_cli.acp_args = lambda: [sys.executable, '-u', FAKE_ACP, *extra]
+    agy_cli.stream_args = lambda cid='': [
         sys.executable,
         '-u',
         FAKE_STREAM,
         *(['--conversation', cid] if cid else []),
     ]
-    return cli
+    return agy_cli
 
 
-async def turn(cli, prompt='BOOTSTRAP transcript + question'):
-    return [ev async for ev in cli.query(prompt)]
+async def run_turn(agy_cli, prompt='BOOTSTRAP transcript + question'):
+    return [events async for events in agy_cli.query(prompt)]
 
 
-def run(coro):
+def run_async(coro):
     return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
 
 
-def kinds(ev):
-    return [e['type'] for e in ev]
+def kinds(events):
+    return [evt['type'] for evt in events]
 
 
 def test_thinking_streams_before_the_answer_and_the_thread_continues_warm(tmp_path, env):
-    pool = env
+    warm = env
 
-    async def go():
-        first = make_cli(tmp_path)
-        ev1 = await turn(first)
-        session = ev1[0]
+    async def drive():
+        first_ev = build_cli(tmp_path)
+        events_1 = await run_turn(first_ev)
+        session = events_1[0]
         assert (
             session['type'] == 'session'
             and session['warm'] is False
             and session['cold'] == 'new_thread'
         )
-        k = kinds(ev1)
+        k = kinds(events_1)
         assert k.index('thinking') < k.index(
             'delta'
         ), 'the thinking shows while the answer is not written yet'
-        thought = [e for e in ev1 if e['type'] == 'thinking'][0]['content']
+        thought = [evt for evt in events_1 if evt['type'] == 'thinking'][0]['content']
         assert thought.startswith('**Weighing the question**')
-        assert ''.join(e['content'] for e in ev1 if e['type'] == 'delta') == 'answer 1'
-        assert [e['content'] for e in ev1 if e['type'] == 'final'] == ['answer 1']
-        assert first.resumable and first.session_id == session['session_id']
-        assert pool.peek('chat-1') is not None and not pool.peek('chat-1').busy
+        assert ''.join(evt['content'] for evt in events_1 if evt['type'] == 'delta') == 'answer 1'
+        assert [evt['content'] for evt in events_1 if evt['type'] == 'final'] == ['answer 1']
+        assert first_ev.resumable and first_ev.session_id == session['session_id']
+        assert warm.peek('chat-1') is not None and not warm.peek('chat-1').busy
 
-        second = make_cli(tmp_path, session=first.session_id)
-        ev2 = await turn(second)
+        second = build_cli(tmp_path, session=first_ev.session_id)
+        ev2 = await run_turn(second)
         assert ev2[0]['warm'] is True, 'the next turn runs on the warm process'
-        assert [e['content'] for e in ev2 if e['type'] == 'final'] == ['answer 2']
-        sent = received(tmp_path)
-        assert sent[0]['text'] == 'RULES OF NAOTA\n\nBOOTSTRAP transcript + question'
+        assert [evt['content'] for evt in ev2 if evt['type'] == 'final'] == ['answer 2']
+        sent_last = read_received(tmp_path)
+        assert sent_last[0]['text'] == 'RULES OF NAOTA\n\nBOOTSTRAP transcript + question'
         assert (
-            sent[1]['text'] == 'HDR\nnext question'
+            sent_last[1]['text'] == 'HDR\nnext question'
         ), 'a continued thread gets only the facts and the message'
-        assert sent[0]['pid'] == sent[1]['pid'], 'one process served both turns'
-        assert sent[0]['model'] == 'gemini-3.8-flash-high', 'the model is set on the session'
+        assert sent_last[0]['pid'] == sent_last[1]['pid'], 'one process served both turns'
+        assert sent_last[0]['model'] == 'gemini-3.8-flash-high', 'the model is set on the session'
 
-    run(go())
+    run_async(drive())
 
 
 def test_resume_on_a_new_process_after_the_warm_one_is_gone(tmp_path, env):
-    pool = env
+    warm = env
 
-    async def go():
-        first = make_cli(tmp_path)
-        await turn(first)
-        pool.forget('chat-1')
+    async def drive():
+        first_ev = build_cli(tmp_path)
+        await run_turn(first_ev)
+        warm.forget('chat-1')
         await asyncio.sleep(0.5)
-        again = make_cli(tmp_path, session=first.session_id)
-        ev = await turn(again)
-        assert ev[0]['warm'] is False and ev[0]['session_id'] == first.session_id
-        assert [e['content'] for e in ev if e['type'] == 'final'] == [
+        cli_again = build_cli(tmp_path, session=first_ev.session_id)
+        events = await run_turn(cli_again)
+        assert events[0]['warm'] is False and events[0]['session_id'] == first_ev.session_id
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == [
             'answer 2'
         ], 'the conversation came back'
-        sent = received(tmp_path)
-        assert sent[-1]['text'] == 'HDR\nnext question'
-        assert sent[0]['pid'] != sent[-1]['pid']
+        sent_last = read_received(tmp_path)
+        assert sent_last[-1]['text'] == 'HDR\nnext question'
+        assert sent_last[0]['pid'] != sent_last[-1]['pid']
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_thread_agy_does_not_know_gets_the_whole_context(tmp_path, env):
-    async def go():
-        cli = make_cli(tmp_path, session='11111111-2222-3333-4444-555555555555')
-        ev = await turn(cli)
-        assert ev[0]['cold'] == 'thread_lost'
-        assert cli.session_id == ev[0]['session_id'] != '11111111-2222-3333-4444-555555555555'
-        assert received(tmp_path)[-1]['text'].startswith(
+    async def drive():
+        agy_cli = build_cli(tmp_path, session='11111111-2222-3333-4444-555555555555')
+        events = await run_turn(agy_cli)
+        assert events[0]['cold'] == 'thread_lost'
+        assert (
+            agy_cli.session_id == events[0]['session_id'] != '11111111-2222-3333-4444-555555555555'
+        )
+        assert read_received(tmp_path)[-1]['text'].startswith(
             'RULES OF NAOTA\n\nBOOTSTRAP'
         ), 'agy opened a new conversation, so it must get the instructions and the transcript'
-        assert cli.resumable
+        assert agy_cli.resumable
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_thread_opened_on_stream_json_resumes_on_acp(tmp_path, env, monkeypatch):
-    async def go():
+    async def drive():
         monkeypatch.setenv('NAOTA_AGY_ACP', '0')
-        old = make_cli(tmp_path)
-        ev = await turn(old)
-        assert not any(e['type'] == 'thinking' for e in ev), 'the stream-json path served this one'
+        old_cli = build_cli(tmp_path)
+        events = await run_turn(old_cli)
+        assert not any(
+            evt['type'] == 'thinking' for evt in events
+        ), 'the stream-json path served this one'
         monkeypatch.setenv('NAOTA_AGY_ACP', '1')
-        new = make_cli(tmp_path, session=old.session_id)
-        ev = await turn(new)
-        assert ev[0]['session_id'] == old.session_id and ev[0].get('cold') != 'thread_lost'
-        assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 2']
-        assert received(tmp_path)[-1]['text'] == 'HDR\nnext question'
-        assert any(e['type'] == 'thinking' for e in ev)
+        new = build_cli(tmp_path, session=old_cli.session_id)
+        events = await run_turn(new)
+        assert (
+            events[0]['session_id'] == old_cli.session_id and events[0].get('cold') != 'thread_lost'
+        )
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == ['answer 2']
+        assert read_received(tmp_path)[-1]['text'] == 'HDR\nnext question'
+        assert any(evt['type'] == 'thinking' for evt in events)
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_model_acp_does_not_take_falls_back_to_stream_json(tmp_path, env):
-    async def go():
-        cli = make_cli(tmp_path, model='no-such-model')
-        ev = await turn(cli)
-        assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 1']
-        assert not any(e['type'] == 'thinking' for e in ev)
-        assert 'model' not in received(tmp_path)[-1], 'the stream-json fake served the turn'
-        assert cli.resumable
+    async def drive():
+        agy_cli = build_cli(tmp_path, model='no-such-model')
+        events = await run_turn(agy_cli)
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == ['answer 1']
+        assert not any(evt['type'] == 'thinking' for evt in events)
+        assert 'model' not in read_received(tmp_path)[-1], 'the stream-json fake served the turn'
+        assert agy_cli.resumable
 
-    run(go())
+    run_async(drive())
 
 
 def test_an_agy_without_acp_falls_back_to_stream_json(tmp_path, env):
-    async def go():
-        cli = make_cli(tmp_path, extra=('NOACP',))
-        ev = await turn(cli)
-        assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 1']
-        assert ev[0]['type'] == 'session'
+    async def drive():
+        agy_cli = build_cli(tmp_path, extra=('NOACP',))
+        events = await run_turn(agy_cli)
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == ['answer 1']
+        assert events[0]['type'] == 'session'
 
-    run(go())
+    run_async(drive())
 
 
 def test_tool_steps_carry_their_output_and_hub_calls_their_real_name(tmp_path, env):
-    pool = env
+    warm = env
 
-    async def go():
-        cli = make_cli(tmp_path)
-        ev = await turn(cli, 'BOOTSTRAP RUNCMD MCPCALL')
-        calls = [e for e in ev if e['type'] == 'tool_call']
+    async def drive():
+        agy_cli = build_cli(tmp_path)
+        events = await run_turn(agy_cli, 'BOOTSTRAP RUNCMD MCPCALL')
+        calls = [evt for evt in events if evt['type'] == 'tool_call']
         assert [c['name'] for c in calls] == ['run_command', 'naota_connections']
         assert calls[0]['input']['CommandLine'] == 'git status'
         assert calls[1]['input'] == {'op': 'list', 'toolSummary': 'List connections'}
-        results = [e for e in ev if e['type'] == 'tool_result']
+        results = [evt for evt in events if evt['type'] == 'tool_result']
         assert [r['id'] for r in results] == ['call_1', 'call_2']
         assert results[0]['content'].startswith('Command exited with code 0')
-        assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 1']
-        assert pool.peek('chat-1') is not None, 'a command that finished leaves nothing behind'
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == ['answer 1']
+        assert warm.peek('chat-1') is not None, 'a command that finished leaves nothing behind'
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_command_left_running_hands_the_process_back(tmp_path, env):
-    pool = env
+    warm = env
 
-    async def go():
-        cli = make_cli(tmp_path)
-        await turn(cli, 'BOOTSTRAP BGCMD')
+    async def drive():
+        agy_cli = build_cli(tmp_path)
+        await run_turn(agy_cli, 'BOOTSTRAP BGCMD')
         assert (
-            pool.peek('chat-1') is None
+            warm.peek('chat-1') is None
         ), 'tien_trinh_nen must be able to adopt what it left running'
-        assert cli.resumable and 'chat-1' in pool._recipes
+        assert agy_cli.resumable and 'chat-1' in warm._recipes
         assert not [
-            p for p in list(claude_cli._ACTIVE_PROCS) if claude_cli._ACTIVE_PROCS.get(p) == cli.tag
+            log_file
+            for log_file in list(claude_cli._ACTIVE_PROCS)
+            if claude_cli._ACTIVE_PROCS.get(log_file) == agy_cli.tag
         ]
 
-    run(go())
+    run_async(drive())
 
 
 def test_permission_requests_follow_the_mode(tmp_path, env):
-    async def go():
-        await turn(make_cli(tmp_path, key='c-full'), 'BOOTSTRAP ASKPERM')
+    async def drive():
+        await run_turn(build_cli(tmp_path, key='c-full'), 'BOOTSTRAP ASKPERM')
         assert (tmp_path / 'agy' / 'permission.txt').read_text() == 'a1'
-        await turn(make_cli(tmp_path, key='c-sug', mode='suggest'), 'BOOTSTRAP ASKPERM')
+        await run_turn(build_cli(tmp_path, key='c-sug', mode='suggest'), 'BOOTSTRAP ASKPERM')
         assert (
             tmp_path / 'agy' / 'permission.txt'
         ).read_text() == 'r1', 'suggest never approves a tool'
-        await turn(make_cli(tmp_path, key='c-other'), 'BOOTSTRAP UNKNOWNREQ')
+        await run_turn(build_cli(tmp_path, key='c-other'), 'BOOTSTRAP UNKNOWNREQ')
         r = json.loads((tmp_path / 'agy' / 'unknown_req.txt').read_text())
         assert r['error']['code'] == -32601, 'agy never waits on a request Naota does not serve'
 
-    run(go())
+    run_async(drive())
 
 
 def test_effort_goes_on_the_session_only_for_a_model_without_one(tmp_path, env):
-    async def go():
-        await turn(make_cli(tmp_path, key='e1', model='claude-sonnet-4-6', effort='low'))
-        assert received(tmp_path)[-1]['effort'] == 'low'
-        await turn(make_cli(tmp_path, key='e2', model='gemini-3.8-flash-high', effort='low'))
-        assert received(tmp_path)[-1]['effort'] == '', "the model's name already carries its effort"
-        ev = await turn(make_cli(tmp_path, key='e3', model='claude-sonnet-4-6', effort='max'))
-        assert [e['content'] for e in ev if e['type'] == 'final'] == [
+    async def drive():
+        await run_turn(build_cli(tmp_path, key='e1', model='claude-sonnet-4-6', effort='low'))
+        assert read_received(tmp_path)[-1]['effort'] == 'low'
+        await run_turn(build_cli(tmp_path, key='e2', model='gemini-3.8-flash-high', effort='low'))
+        assert (
+            read_received(tmp_path)[-1]['effort'] == ''
+        ), "the model's name already carries its effort"
+        events = await run_turn(
+            build_cli(tmp_path, key='e3', model='claude-sonnet-4-6', effort='max')
+        )
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == [
             'answer 1'
         ], 'a level it lacks is skipped'
-        assert received(tmp_path)[-1]['effort'] == ''
+        assert read_received(tmp_path)[-1]['effort'] == ''
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_busy_provider_before_any_work_retries_one_shot(tmp_path, env):
-    async def go():
-        cli = make_cli(tmp_path)
-        cli._build_args = lambda *a, **kw: [
+    async def drive():
+        agy_cli = build_cli(tmp_path)
+        agy_cli._build_args = lambda *a, **kw: [
             sys.executable,
             '-u',
             '-c',
             'print(\'{"event":"result","result":{"status":"SUCCESS",'
             '"response":"after retry"}}\', flush=True)',
         ]
-        cli._chon_duong = lambda full: 'argv'
-        ev = await turn(cli, 'BOOTSTRAP FAIL503')
-        assert [e['content'] for e in ev if e['type'] == 'final'] == ['after retry']
-        assert not any(e['type'] == 'error' for e in ev), 'the 503 was handled, not shown'
-        assert not cli.resumable
+        agy_cli._chon_duong = lambda full: 'argv'
+        events = await run_turn(agy_cli, 'BOOTSTRAP FAIL503')
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == ['after retry']
+        assert not any(evt['type'] == 'error' for evt in events), 'the 503 was handled, not shown'
+        assert not agy_cli.resumable
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_refusal_is_an_error_and_the_thread_is_not_kept(tmp_path, env):
-    pool = env
+    warm = env
 
-    async def go():
-        cli = make_cli(tmp_path)
-        ev = await turn(cli, 'BOOTSTRAP REFUSE')
-        assert any(e['type'] == 'error' for e in ev)
-        assert not cli.resumable and pool.peek('chat-1') is None
+    async def drive():
+        agy_cli = build_cli(tmp_path)
+        events = await run_turn(agy_cli, 'BOOTSTRAP REFUSE')
+        assert any(evt['type'] == 'error' for evt in events)
+        assert not agy_cli.resumable and warm.peek('chat-1') is None
 
-    run(go())
+    run_async(drive())
 
 
 def test_stop_mid_turn_ends_the_process_and_keeps_nothing(tmp_path, env):
-    pool = env
+    warm = env
 
-    async def go():
-        cli = make_cli(tmp_path)
-        task = asyncio.create_task(turn(cli, 'BOOTSTRAP SLOW'))
-        end = time.monotonic() + 10
-        while not received(tmp_path) and time.monotonic() < end:
+    async def drive():
+        agy_cli = build_cli(tmp_path)
+        task = asyncio.create_task(run_turn(agy_cli, 'BOOTSTRAP SLOW'))
+        deadline = time.monotonic() + 10
+        while not read_received(tmp_path) and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
         procs = [
-            p for p in list(claude_cli._ACTIVE_PROCS) if claude_cli._ACTIVE_PROCS.get(p) == cli.tag
+            log_file
+            for log_file in list(claude_cli._ACTIVE_PROCS)
+            if claude_cli._ACTIVE_PROCS.get(log_file) == agy_cli.tag
         ]
         assert procs
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        end = time.monotonic() + 8
-        while procs[0].poll() is None and time.monotonic() < end:
+        deadline = time.monotonic() + 8
+        while procs[0].poll() is None and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
         assert procs[0].poll() is not None
-        assert pool.peek('chat-1') is None and not cli.resumable
+        assert warm.peek('chat-1') is None and not agy_cli.resumable
 
-    run(go())
+    run_async(drive())
 
 
 def test_typing_reopens_an_expired_process_on_the_same_thread(tmp_path, env):
-    pool = env
+    warm = env
 
-    async def go():
-        first = make_cli(tmp_path)
-        await turn(first)
-        assert pool.reap(now=time.monotonic() + 10**6) == 1
-        assert pool.prewarm('chat-1'), 'the owner started typing: reopen it ahead of the message'
-        end = time.monotonic() + 10
-        while pool.peek('chat-1') is None and time.monotonic() < end:
+    async def drive():
+        first_ev = build_cli(tmp_path)
+        await run_turn(first_ev)
+        assert warm.reap(now=time.monotonic() + 10**6) == 1
+        assert warm.prewarm('chat-1'), 'the owner started typing: reopen it ahead of the message'
+        deadline = time.monotonic() + 10
+        while warm.peek('chat-1') is None and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
-        assert pool.peek('chat-1') is not None
-        nxt = make_cli(tmp_path, session=first.session_id)
-        ev = await turn(nxt)
-        assert ev[0]['warm'] is True
-        assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 2']
+        assert warm.peek('chat-1') is not None
+        nxt = build_cli(tmp_path, session=first_ev.session_id)
+        events = await run_turn(nxt)
+        assert events[0]['warm'] is True
+        assert [evt['content'] for evt in events if evt['type'] == 'final'] == ['answer 2']
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_stream_json_slot_is_not_taken_for_an_acp_turn(tmp_path, env, monkeypatch):
-    pool = env
+    warm = env
 
-    async def go():
+    async def drive():
         monkeypatch.setenv('NAOTA_AGY_ACP', '0')
-        old = make_cli(tmp_path)
-        await turn(old)
-        assert pool.peek('chat-1') is not None
+        old_cli = build_cli(tmp_path)
+        await run_turn(old_cli)
+        assert warm.peek('chat-1') is not None
         monkeypatch.setenv('NAOTA_AGY_ACP', '1')
-        new = make_cli(tmp_path, session=old.session_id)
-        ev = await turn(new)
-        assert ev[0]['warm'] is False and ev[0]['cold'] == 'config_changed'
+        new = build_cli(tmp_path, session=old_cli.session_id)
+        events = await run_turn(new)
+        assert events[0]['warm'] is False and events[0]['cold'] == 'config_changed'
 
-    run(go())
+    run_async(drive())
 
 
 def servers_sent(tmp_path):
-    p = tmp_path / 'agy' / 'servers.jsonl'
-    return [json.loads(x) for x in p.read_text(encoding='utf-8').splitlines()] if p.exists() else []
+    log_file = tmp_path / 'agy' / 'servers.jsonl'
+    return (
+        [json.loads(x) for x in log_file.read_text(encoding='utf-8').splitlines()]
+        if log_file.exists()
+        else []
+    )
 
 
-HUB = {
+HUB_CFG = {
     'serverUrl': 'http://127.0.0.1:7777/hub/mcp',
     'url': 'http://127.0.0.1:7777/hub/mcp',
     'headers': {'Authorization': 'Bearer t0k', 'X-Naota-Vault': '/brains/a'},
@@ -373,9 +396,10 @@ HUB = {
 }
 
 
+# agy acp reads the HOME mcp_config but not <cwd>/.agents/mcp_config.json (measured on 1.5.15). So
+# Naota hands the workspace entries and this turn's hub entry to the session itself, for a new
+# thread and for a resume alike.
 def test_the_session_gets_this_turn_s_hub_and_the_workspace_servers(tmp_path, env):
-    """agy acp reads the HOME mcp_config but not <cwd>/.agents/mcp_config.json (measured on 1.5.15), so Naota passes
-    the workspace entries and this turn's hub entry on the session, on a new thread and on a resume alike."""
     (tmp_path / '.agents').mkdir()
     (tmp_path / '.agents' / 'mcp_config.json').write_text(
         json.dumps(
@@ -393,19 +417,19 @@ def test_the_session_gets_this_turn_s_hub_and_the_workspace_servers(tmp_path, en
         encoding='utf-8',
     )
 
-    async def go():
-        first = make_cli(tmp_path)
-        first.hub_entry = HUB
-        await turn(first)
-        sent = servers_sent(tmp_path)[-1]
-        assert sent['method'] == 'session/new'
-        by_name = {s['name']: s for s in sent['mcpServers']}
-        assert set(by_name) == {'naota', 'notes'}, 'a disabled entry stays out'
-        heads = by_name['naota']['headers']
+    async def drive():
+        first_ev = build_cli(tmp_path)
+        first_ev.hub_entry = HUB_CFG
+        await run_turn(first_ev)
+        sent_last = servers_sent(tmp_path)[-1]
+        assert sent_last['method'] == 'session/new'
+        server_by_name = {server['name']: server for server in sent_last['mcpServers']}
+        assert set(server_by_name) == {'naota', 'notes'}, 'a disabled entry stays out'
+        heads = server_by_name['naota']['headers']
         assert (
             heads[-1]['name'] == 'X-Naota-Turn' and heads[-1]['value']
         ), 'the hub entry carries the lane key'
-        assert dict(by_name['naota'], headers=heads[:-1]) == {
+        assert dict(server_by_name['naota'], headers=heads[:-1]) == {
             'type': 'http',
             'name': 'naota',
             'url': 'http://127.0.0.1:7777/hub/mcp',
@@ -414,7 +438,7 @@ def test_the_session_gets_this_turn_s_hub_and_the_workspace_servers(tmp_path, en
                 {'name': 'X-Naota-Vault', 'value': '/brains/a'},
             ],
         }, "this turn's hub wins over the workspace file"
-        assert by_name['notes'] == {
+        assert server_by_name['notes'] == {
             'name': 'notes',
             'command': 'node',
             'args': ['notes.js'],
@@ -422,62 +446,66 @@ def test_the_session_gets_this_turn_s_hub_and_the_workspace_servers(tmp_path, en
         }
         env.forget('chat-1')
         await asyncio.sleep(0.5)
-        again = make_cli(tmp_path, session=first.session_id)
-        again.hub_entry = HUB
-        await turn(again)
-        sent = servers_sent(tmp_path)[-1]
-        assert sent['method'] == 'session/resume' and {s['name'] for s in sent['mcpServers']} == {
+        cli_again = build_cli(tmp_path, session=first_ev.session_id)
+        cli_again.hub_entry = HUB_CFG
+        await run_turn(cli_again)
+        sent_last = servers_sent(tmp_path)[-1]
+        assert sent_last['method'] == 'session/resume' and {
+            server['name'] for server in sent_last['mcpServers']
+        } == {
             'naota',
             'notes',
         }
 
-    run(go())
+    run_async(drive())
 
 
 def _turn_key(tmp_path):
-    sent = servers_sent(tmp_path)[-1]
-    hub = [s for s in sent['mcpServers'] if s['name'] == 'naota'][0]
+    sent_last = servers_sent(tmp_path)[-1]
+    hub = [server for server in sent_last['mcpServers'] if server['name'] == 'naota'][0]
     keys = [h['value'] for h in hub['headers'] if h['name'] == 'X-Naota-Turn']
     assert len(keys) == 1
     return keys[0]
 
 
+# The owner's dashboard chat on Antigravity used to reach the hub without X-Naota-Turn, so every hub
+# tool read as "no turn". The turn key is valid while the turn runs and for nobody after it, and the
+# warm process keeps the same key for the next turn.
 def test_hub_tools_know_the_owner_turn_and_nobody_between_turns(tmp_path, env):
-    """The owner's dashboard chat on Antigravity reached the hub without X-Naota-Turn, so every hub tool read
-    the turn as nobody and naota_improve refused to save. The session carries a lane key: it names the running turn
-    while the turn runs, nobody after it, and the warm process keeps the same key for the next turn."""
     import self_upgrade
     import turn_context
 
-    async def one(cli, turn):
-        tok = turn_context.bind(turn)
-        seen = None
+    async def one(agy_cli, run_turn):
+        tok = turn_context.bind(run_turn)
+        captured = None
         try:
-            async for ev in cli.query('BOOTSTRAP transcript + question'):
-                if seen is None:
-                    seen = turn_context.resolve_key(_turn_key(tmp_path))
+            async for events in agy_cli.query('BOOTSTRAP transcript + question'):
+                if captured is None:
+                    captured = turn_context.resolve_key(_turn_key(tmp_path))
         finally:
             turn_context.reset(tok)
-        return seen
+        return captured
 
-    async def go():
-        first = make_cli(tmp_path)
-        first.hub_entry = HUB
+    async def drive():
+        first_ev = build_cli(tmp_path)
+        first_ev.hub_entry = HUB_CFG
         owner = turn_context.make('dashboard', chat_id='s1', la_chu=True)
-        seen = await one(first, owner)
-        assert seen and seen['la_chu'] is True and self_upgrade.owner_turn(seen)
+        captured = await one(first_ev, owner)
+        assert captured and captured['la_chu'] is True and self_upgrade.owner_turn(captured)
         key = _turn_key(tmp_path)
         assert turn_context.resolve_key(key) is None, 'the key names nobody between turns'
-        nxt = make_cli(tmp_path, session=first.session_id)
-        nxt.hub_entry = HUB
-        seen = await one(
+        nxt = build_cli(tmp_path, session=first_ev.session_id)
+        nxt.hub_entry = HUB_CFG
+        captured = await one(
             nxt, turn_context.make('dashboard', chat_id='s1', la_chu=True, message_id=2)
         )
-        assert seen and seen['message_id'] == 2, "the warm process's key follows the next turn"
+        assert (
+            captured and captured['message_id'] == 2
+        ), "the warm process's key follows the next turn"
         assert _turn_key(tmp_path) == key, 'the warm process was reused, not reopened'
         assert turn_context.resolve_key(key) is None
 
-    run(go())
+    run_async(drive())
 
 
 def test_no_hub_entry_no_turn_key(tmp_path, env):
@@ -487,69 +515,73 @@ def test_no_hub_entry_no_turn_key(tmp_path, env):
         encoding='utf-8',
     )
 
-    async def go():
-        await turn(make_cli(tmp_path))
-        hub = [s for s in servers_sent(tmp_path)[-1]['mcpServers'] if s['name'] == 'naota'][0]
+    async def drive():
+        await run_turn(build_cli(tmp_path))
+        hub = [
+            server
+            for server in servers_sent(tmp_path)[-1]['mcpServers']
+            if server['name'] == 'naota'
+        ][0]
         assert all(
             h['name'] != 'X-Naota-Turn' for h in hub['headers']
         ), 'a workspace entry Naota did not write for this turn never gets the key'
 
-    run(go())
+    run_async(drive())
 
 
 def test_another_brain_s_hub_opens_another_process(tmp_path, env):
-    async def go():
-        first = make_cli(tmp_path)
-        first.hub_entry = HUB
-        await turn(first)
-        other = make_cli(tmp_path, session=first.session_id)
+    async def drive():
+        first_ev = build_cli(tmp_path)
+        first_ev.hub_entry = HUB_CFG
+        await run_turn(first_ev)
+        other = build_cli(tmp_path, session=first_ev.session_id)
         other.hub_entry = dict(
-            HUB, headers={'Authorization': 'Bearer t0k', 'X-Naota-Vault': '/brains/b'}
+            HUB_CFG, headers={'Authorization': 'Bearer t0k', 'X-Naota-Vault': '/brains/b'}
         )
-        ev = await turn(other)
+        events = await run_turn(other)
         assert (
-            ev[0]['warm'] is False and ev[0]['cold'] == 'config_changed'
+            events[0]['warm'] is False and events[0]['cold'] == 'config_changed'
         ), "a process opened with another brain's hub must not serve this turn"
 
-    run(go())
+    run_async(drive())
 
 
 def test_a_hub_tool_named_the_acp_way_shows_its_real_name(tmp_path, env):
-    async def go():
-        cli = make_cli(tmp_path)
-        cli.hub_entry = HUB
-        ev = await turn(cli, 'BOOTSTRAP MCPACP')
-        call = [e for e in ev if e['type'] == 'tool_call'][0]
+    async def drive():
+        agy_cli = build_cli(tmp_path)
+        agy_cli.hub_entry = HUB_CFG
+        events = await run_turn(agy_cli, 'BOOTSTRAP MCPACP')
+        call = [evt for evt in events if evt['type'] == 'tool_call'][0]
         assert call['name'] == 'naota_connections'
         assert call['input'] == {'op': 'list', 'toolSummary': 'List connections'}
-        assert [e for e in ev if e['type'] == 'tool_result'][0]['id'] == 'call_4'
+        assert [evt for evt in events if evt['type'] == 'tool_result'][0]['id'] == 'call_4'
 
-    run(go())
-
-
-# ---- pure parts ----
+    run_async(drive())
 
 
+# Pure parts (no process involved).
 def test_unwrap_mcp_name():
-    servers = agy_acp.server_names(type('C', (), {})(), [{'name': 'naota'}, {'name': 'probe_ws'}])
+    server_list = agy_acp.server_names(
+        type('C', (), {})(), [{'name': 'naota'}, {'name': 'probe_ws'}]
+    )
     assert agy_acp.unwrap_mcp_name(
         'mcp_naota_naota_run_tool',
         {'name': 'pos_order', 'args': {'id': 1}, 'toolSummary': 'Read order'},
-        servers,
+        server_list,
     ) == ('pos_order', {'id': 1, 'toolSummary': 'Read order'})
-    assert agy_acp.unwrap_mcp_name('mcp_naota_naota_task', {'op': 'list'}, servers) == (
+    assert agy_acp.unwrap_mcp_name('mcp_naota_naota_task', {'op': 'list'}, server_list) == (
         'naota_task',
         {'op': 'list'},
     )
-    assert agy_acp.unwrap_mcp_name('mcp_probe_ws_probe_secret_word', {}, servers) == (
+    assert agy_acp.unwrap_mcp_name('mcp_probe_ws_probe_secret_word', {}, server_list) == (
         'probe_secret_word',
         {},
     ), 'a server name with an underscore is matched whole'
-    assert agy_acp.unwrap_mcp_name('run_command', {'CommandLine': 'ls'}, servers) == (
+    assert agy_acp.unwrap_mcp_name('run_command', {'CommandLine': 'ls'}, server_list) == (
         'run_command',
         {'CommandLine': 'ls'},
     )
-    assert agy_acp.unwrap_mcp_name('mcp_unknown_tool', {}, servers) == ('mcp_unknown_tool', {})
+    assert agy_acp.unwrap_mcp_name('mcp_unknown_tool', {}, server_list) == ('mcp_unknown_tool', {})
 
 
 def test_acp_server_shapes():
@@ -571,24 +603,26 @@ def test_acp_server_shapes():
 
 
 def test_translate_maps_every_update():
-    st = agy_acp.new_state()
+    acp_state = agy_acp.new_state()
     assert agy_acp.translate(
-        {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Hi'}}, st
+        {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'Hi'}},
+        acp_state,
     ) == [{'type': '_text', 'content': 'Hi'}]
     assert agy_acp.translate(
         {
             'sessionUpdate': 'agent_thought_chunk',
             'content': {'type': 'text', 'text': '  Planning.\n\n'},
         },
-        st,
+        acp_state,
     ) == [{'type': 'thinking', 'content': 'Planning.'}]
     assert (
         agy_acp.translate(
-            {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': ' '}}, st
+            {'sessionUpdate': 'agent_thought_chunk', 'content': {'type': 'text', 'text': ' '}},
+            acp_state,
         )
         == []
     )
-    first = agy_acp.translate(
+    first_ev = agy_acp.translate(
         {
             'sessionUpdate': 'tool_call',
             'toolCallId': 't1',
@@ -596,9 +630,9 @@ def test_translate_maps_every_update():
             'rawInput': {'Path': 'a.md'},
             'status': 'in_progress',
         },
-        st,
+        acp_state,
     )
-    assert first == [
+    assert first_ev == [
         {'type': 'tool_call', 'name': 'read_file', 'id': 't1', 'input': {'Path': 'a.md'}}
     ]
     done = agy_acp.translate(
@@ -608,16 +642,17 @@ def test_translate_maps_every_update():
             'status': 'failed',
             'content': [{'type': 'content', 'content': {'type': 'text', 'text': 'no file'}}],
         },
-        st,
+        acp_state,
     )
     assert done == [{'type': 'tool_result', 'id': 't1', 'status': 'error', 'content': 'no file'}]
     assert (
         agy_acp.translate(
-            {'sessionUpdate': 'tool_call_update', 'toolCallId': 't1', 'status': 'failed'}, st
+            {'sessionUpdate': 'tool_call_update', 'toolCallId': 't1', 'status': 'failed'}, acp_state
         )
         == []
     )
-    # an update for a step never announced still shows the step first
+
+    # An update for a step that was never announced still shows the step first.
     late = agy_acp.translate(
         {
             'sessionUpdate': 'tool_call_update',
@@ -626,12 +661,14 @@ def test_translate_maps_every_update():
             'status': 'completed',
             'rawOutput': {},
         },
-        st,
+        acp_state,
     )
-    assert [e['type'] for e in late] == ['tool_call', 'tool_result']
-    agy_acp.translate({'sessionUpdate': 'usage_update', 'used': 4321, 'size': 1}, st)
-    assert st['context'] == 4321
-    assert agy_acp.translate({'sessionUpdate': 'session_info_update', 'title': 'x'}, st) == []
+    assert [evt['type'] for evt in late] == ['tool_call', 'tool_result']
+    agy_acp.translate({'sessionUpdate': 'usage_update', 'used': 4321, 'size': 1}, acp_state)
+    assert acp_state['context'] == 4321
+    assert (
+        agy_acp.translate({'sessionUpdate': 'session_info_update', 'title': 'x'}, acp_state) == []
+    )
 
 
 def test_usage_is_the_turn_s_own_with_the_thread_size():
@@ -697,19 +734,19 @@ def test_the_wire_carries_ascii_only():
 
 def test_acp_args_carry_the_permission_flags_and_no_model(monkeypatch):
     monkeypatch.setattr(agy, 'co_co', lambda *names: True)
-    cli = agy.AntigravityCLI(cwd='.', model='gemini-3.8-flash-low')
-    cli.cli_path, cli.mode = 'agy', 'full'
-    cli.include_dirs = ['/data/x']
-    assert cli.acp_args() == [
+    agy_cli = agy.AntigravityCLI(cwd='.', model='gemini-3.8-flash-low')
+    agy_cli.cli_path, agy_cli.mode = 'agy', 'full'
+    agy_cli.include_dirs = ['/data/x']
+    assert agy_cli.acp_args() == [
         'agy',
         'acp',
         '--dangerously-skip-permissions',
         '--add-dir',
         '/data/x',
     ]
-    cli.mode = 'suggest'
-    assert cli.acp_args()[:3] == ['agy', 'acp', '--sandbox']
-    assert '--model' not in cli.acp_args()
+    agy_cli.mode = 'suggest'
+    assert agy_cli.acp_args()[:3] == ['agy', 'acp', '--sandbox']
+    assert '--model' not in agy_cli.acp_args()
 
 
 def test_main_relays_the_thinking():

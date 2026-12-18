@@ -1,22 +1,25 @@
-"""Khung chat tải dần: mở hội thoại chỉ kéo phần đuôi, cuộn lên mới lấy khúc cũ hơn.
+"""The chat view loads gradually: opening a conversation fetches only its tail, and
+older parts arrive as the user scrolls up.
 
     python tests/run.py chat_tai_dan
 
-Lỗi đã gặp: vào một cuộc chat siêu dài thì màn dựng cả nghìn bong bóng một lượt,
-khựng vài giây rồi hay đứng lưng chừng thay vì rơi xuống câu trả lời gần nhất.
+The problem seen: opening a very long chat drew a thousand bubbles at once,
+froze for a few seconds, and often stopped half-way up instead of landing on the
+latest answer.
 
-Hai chỗ dễ làm sai, và test này canh đúng hai chỗ đó:
+Two things are easy to get wrong, and this test guards exactly those:
 
-1. `limit` PHẢI không bắt buộc. Rất nhiều đường khác trong server vẫn gọi get_messages để
-   dựng ngữ cảnh cho engine; đổi mặc định thành "chỉ 30 tin cuối" là im lặng cắt trí nhớ
-   của Naota giữa cuộc mà không ai thấy lỗi nào.
+1. `limit` MUST stay optional. Many other paths in the server still call
+   get_messages to build the engine's context; making "last 30 only" the default
+   would silently cut Naota's memory mid-conversation with no visible error.
 
-2. Con trỏ phải là CẶP (ts, id) chứ không chỉ mỗi id. Thứ tự hiển thị là `ORDER BY ts, id`,
-   mà tin ghi bù (bot, việc nền) có id lớn trong khi mốc giờ nhỏ. Con trỏ chỉ có id sẽ nhảy
-   cóc qua vài tin hoặc trả lại tin đã hiện - cả hai đều lặng thinh.
+2. The cursor must be the PAIR (ts, id), not the id alone. Messages are shown in
+   `ORDER BY ts, id` order, and back-filled messages (bots, background work) get
+   a large id but an early timestamp. An id-only cursor would skip messages or
+   repeat ones already shown, and both failures are silent.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import os
 import sys
 import tempfile
@@ -30,121 +33,137 @@ from sessions import get_store  # noqa: E402
 fails = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if not cond and them else '')
-    )
+def check(name, cond, detail='') -> None:
+    note = ('  [' + str(detail) + ']') if not cond and detail else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
         fails.append(name)
 
 
 BRAIN = tempfile.mkdtemp(prefix='naota-brain-taidan-')
-st = get_store()
-SID = 'cuoc-sieu-dai'
-st.get_or_create(SID, brain=BRAIN, engine='cli', model='x')
-for i in range(100):
-    st.append_message(SID, 'user' if i % 2 == 0 else 'assistant', f'tin so {i}')
-
-c = TestClient(main.app, base_url='http://127.0.0.1')
+store = get_store()
+client = TestClient(main.app, base_url='http://127.0.0.1')
 
 
-def chu(ds):
-    return [m['content'] for m in ds]
+def new_conversation(sid):
+    store.get_or_create(sid, brain=BRAIN, engine='cli', model='x')
+    return sid
 
 
-# ---- 1. Khuôn cũ không đổi ----------------------------------------------------
-d = c.get(f'/sessions/{SID}').json()
-check('không truyền limit thì vẫn trả CẢ hội thoại', len(d.get('messages', [])) == 100)
-check('thiếu limit thì không kèm has_more (giữ nguyên khuôn cũ)', 'has_more' not in d)
-check('get_messages của kho phiên vẫn trả đủ', len(st.get_messages(SID)) == 100)
+def texts(messages):
+    return [message['content'] for message in messages]
 
-# ---- 2. Mở hội thoại: chỉ phần ĐUÔI ------------------------------------------
-d = c.get(f'/sessions/{SID}?limit=30').json()
-ds = d.get('messages', [])
-check('limit=30 trả đúng 30 tin', len(ds) == 30)
-check('và đó là 30 tin CUỐI', chu(ds)[0] == 'tin so 70' and chu(ds)[-1] == 'tin so 99')
-check(
-    'xếp xuôi (cũ trước) để dựng bong bóng đúng thứ tự',
-    [m['ts'] for m in ds] == sorted(m['ts'] for m in ds),
-)
-check('báo còn tin phía trên', d.get('has_more') is True)
-check('kèm tổng số tin của cả cuộc', d.get('total') == 100)
 
-# ---- 3. Cuộn lên: khúc cũ hơn -------------------------------------------------
-dau = ds[0]
-d2 = c.get(
-    f'/sessions/{SID}/messages',
-    params={'limit': 30, 'before_ts': dau['ts'], 'before_id': dau['id']},
-).json()
-ds2 = d2.get('messages', [])
-check('khúc kế trả đúng 30 tin', len(ds2) == 30)
-check(
-    'nối LIỀN ngay trước khúc trước, không sót không lặp',
-    chu(ds2)[0] == 'tin so 40' and chu(ds2)[-1] == 'tin so 69',
-)
-check('vẫn còn tin phía trên', d2.get('has_more') is True)
-
-# Kéo cho tới hết để chắc chắn con trỏ không đứng yên tại chỗ (vòng lặp vô hạn) và không bỏ sót.
-gom, truoc, vong = [], ds2[0], 0
-while vong < 20:
-    vong += 1
-    r = c.get(
-        f'/sessions/{SID}/messages',
-        params={'limit': 30, 'before_ts': truoc['ts'], 'before_id': truoc['id']},
+def page_before(sid, anchor, limit):
+    """The page of messages just before `anchor`, using the (ts, id) cursor."""
+    return client.get(
+        f'/sessions/{sid}/messages',
+        params={'limit': limit, 'before_ts': anchor['ts'], 'before_id': anchor['id']},
     ).json()
-    lo = r.get('messages', [])
-    if not lo:
-        break
-    gom = lo + gom
-    truoc = lo[0]
-    if not r.get('has_more'):
-        break
-check('kéo tiếp tới đầu cuộc thì gom đủ 40 tin còn lại', len(gom) == 40, len(gom))
-check('và đúng từ tin đầu tiên', chu(gom)[0] == 'tin so 0' if gom else False)
-check('vòng kéo dừng lại chứ không quay mãi', vong < 20, vong)
 
-# ---- 4. Mốc giờ KHÔNG tăng đều -------------------------------------------------
-# Tin ghi bù có id lớn mà ts nhỏ. Con trỏ chỉ dựa vào id sẽ trả lại chính tin đang hiện.
-SID2 = 'cuoc-lech-gio'
-st.get_or_create(SID2, brain=BRAIN, engine='cli', model='x')
-st.append_message(SID2, 'user', 'A')
-st.append_message(SID2, 'assistant', 'B')
-with st._lock:  # ghi thẳng một tin có id LỚN NHẤT nhưng mốc giờ SỚM NHẤT
-    st._conn.execute(
+
+LONG_CHAT = new_conversation('cuoc-sieu-dai')
+for number in range(100):
+    role = 'user' if number % 2 == 0 else 'assistant'
+    store.append_message(LONG_CHAT, role, f'tin so {number}')
+
+# Part 1: the old shape is unchanged when no limit is given.
+full = client.get(f'/sessions/{LONG_CHAT}').json()
+check('without limit the WHOLE conversation is returned', len(full.get('messages', [])) == 100)
+check('without limit there is no has_more (old shape kept)', 'has_more' not in full)
+check(
+    "the session store's get_messages still returns everything",
+    len(store.get_messages(LONG_CHAT)) == 100,
+)
+
+# Part 2: opening a conversation returns only its TAIL.
+opened = client.get(f'/sessions/{LONG_CHAT}?limit=30').json()
+tail = opened.get('messages', [])
+check('limit=30 returns exactly 30 messages', len(tail) == 30)
+check(
+    'and they are the LAST 30',
+    texts(tail)[0] == 'tin so 70' and texts(tail)[-1] == 'tin so 99',
+)
+check(
+    'in forward order (oldest first) so bubbles are drawn in order',
+    [message['ts'] for message in tail] == sorted(message['ts'] for message in tail),
+)
+check('it says there is more above', opened.get('has_more') is True)
+check('with the total count for the whole conversation', opened.get('total') == 100)
+
+# Part 3: scrolling up returns the older part.
+second_page = page_before(LONG_CHAT, tail[0], 30)
+second_messages = second_page.get('messages', [])
+check('the next page has exactly 30 messages', len(second_messages) == 30)
+check(
+    'it joins RIGHT before the previous page, nothing missed or repeated',
+    texts(second_messages)[0] == 'tin so 40' and texts(second_messages)[-1] == 'tin so 69',
+)
+check('there is still more above', second_page.get('has_more') is True)
+
+collected = []
+anchor = second_messages[0]
+rounds = 0
+while rounds < 20:
+    rounds += 1
+    reply = page_before(LONG_CHAT, anchor, 30)
+    older = reply.get('messages', [])
+    if not older:
+        break
+    collected = older + collected
+    anchor = older[0]
+    if not reply.get('has_more'):
+        break
+check(
+    'scrolling on to the start collects the remaining 40 messages',
+    len(collected) == 40,
+    len(collected),
+)
+check(
+    'starting at the very first message', texts(collected)[0] == 'tin so 0' if collected else False
+)
+check('the paging loop stops instead of running forever', rounds < 20, rounds)
+
+# Part 4: timestamps that do NOT grow with the id.
+SKEWED_CHAT = new_conversation('cuoc-lech-gio')
+store.append_message(SKEWED_CHAT, 'user', 'A')
+store.append_message(SKEWED_CHAT, 'assistant', 'B')
+# Insert directly a message with the LARGEST id but the EARLIEST timestamp.
+with store._lock:
+    store._conn.execute(
         'INSERT INTO messages (session_id, role, content, ts) VALUES (?,?,?,?)',
-        (SID2, 'user', 'Z-som-nhat', 1.0),
+        (SKEWED_CHAT, 'user', 'Z-som-nhat', 1.0),
     )
-    st._conn.commit()
-d3 = c.get(f'/sessions/{SID2}?limit=2').json()
-ds3 = d3.get('messages', [])
+    store._conn.commit()
+skewed_tail = client.get(f'/sessions/{SKEWED_CHAT}?limit=2').json().get('messages', [])
 check(
-    'tin mốc giờ sớm nhất không lọt vào khúc cuối dù id lớn nhất', chu(ds3) == ['A', 'B'], chu(ds3)
+    'the earliest message is not in the tail even though its id is largest',
+    texts(skewed_tail) == ['A', 'B'],
+    texts(skewed_tail),
 )
-d4 = c.get(
-    f'/sessions/{SID2}/messages',
-    params={'limit': 5, 'before_ts': ds3[0]['ts'], 'before_id': ds3[0]['id']},
-).json()
+skewed_older = page_before(SKEWED_CHAT, skewed_tail[0], 5)
 check(
-    'cuộn lên lấy đúng tin ghi bù, không trả lại tin đang hiện',
-    chu(d4.get('messages', [])) == ['Z-som-nhat'],
-    chu(d4.get('messages', [])),
+    'scrolling up returns the back-filled message, not one already shown',
+    texts(skewed_older.get('messages', [])) == ['Z-som-nhat'],
+    texts(skewed_older.get('messages', [])),
 )
-check('tới đầu cuộc thì has_more tắt', d4.get('has_more') is False)
+check('at the start of the conversation has_more is off', skewed_older.get('has_more') is False)
 
-# ---- 5. Ca biên ---------------------------------------------------------------
-check('phiên không tồn tại trả 404', c.get('/sessions/khong-co-that/messages').status_code == 404)
-st.get_or_create('cuoc-rong', brain=BRAIN, engine='cli', model='x')
-d5 = c.get('/sessions/cuoc-rong?limit=30').json()
+# Part 5: edge cases.
 check(
-    'cuộc chưa có tin nào: rỗng và không còn gì phía trên',
-    d5.get('messages') == [] and d5.get('has_more') is False and d5.get('total') == 0,
+    'a session that does not exist gives 404',
+    client.get('/sessions/khong-co-that/messages').status_code == 404,
 )
+EMPTY_CHAT = new_conversation('cuoc-rong')
+empty = client.get(f'/sessions/{EMPTY_CHAT}?limit=30').json()
 check(
-    'thiếu con trỏ thì rơi về khúc cuối, không nổ',
-    chu(c.get(f'/sessions/{SID}/messages', params={'limit': 3}).json()['messages'])
-    == ['tin so 97', 'tin so 98', 'tin so 99'],
+    'a conversation with no messages: empty and nothing above',
+    empty.get('messages') == [] and empty.get('has_more') is False and empty.get('total') == 0,
+)
+no_cursor = client.get(f'/sessions/{LONG_CHAT}/messages', params={'limit': 3}).json()
+check(
+    'without a cursor it falls back to the tail instead of failing',
+    texts(no_cursor['messages']) == ['tin so 97', 'tin so 98', 'tin so 99'],
 )
 
 print('')

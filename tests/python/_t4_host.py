@@ -1,12 +1,13 @@
-"""Host thật cho test T4: `main.app` qua TestClient, state và brain tạm, engine GIẢ cho mọi loại lượt.
+"""A real host for the T4 tests: `main.app` through TestClient with a temporary state and brain, and
+FAKE engines for every call that could reach a model.
 
-Chốt chặn engine thật dùng chung với tools/team_adaptive_bench.py (`install_guards`): engine nhóm, Claude, Codex, engine
-Cộng hưởng, engine phán xử (`_agent_judge_ask`, chốt `NAOTA_NO_REAL_JUDGE_ENGINE` trong `Judge._run_engine`: engine giả
-được đánh dấu bằng `agent_judge.mark_test_fake`), engine quét của nhịp, engine lượt học (`_learn_engine_for`,
-`NAOTA_NO_REAL_REVIEW_ENGINE`) và sandbox của engine chỉ chữ đều ném lỗi NGAY nếu bị dựng. Việc nền (lượt trả lời, lô phán xử, điều phối) gom lại rồi chạy trong test.
+The guards against real engines are shared with tools/team_adaptive_bench.py (`install_guards`).
+The Resonance engine, the judge engine (`_agent_judge_ask`, guarded by `NAOTA_NO_REAL_JUDGE_ENGINE`
+in `Judge`, fakes are marked with `agent_judge.mark_test_fake`), the sweep engine of the tick, the
+team-turn engine (`NAOTA_NO_REAL_REVIEW_ENGINE`) and the text-only engine sandbox all raise at
+once if something calls them for real.
 
-Không phải file test (tên bắt đầu bằng `_`).
-"""
+Not a test file (the name starts with `_`)."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -16,9 +17,7 @@ import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-t4-host-')
-os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = (
-    '1'  # chốt trung tâm (tests/run.py, _paths.py đặt sẵn; đặt lại cho chắc)
-)
+os.environ['NAOTA_NO_REAL_JUDGE_ENGINE'] = '1'
 os.environ['NAOTA_NO_REAL_REVIEW_ENGINE'] = '1'
 os.environ['NAOTA_NO_REAL_TEAM_ENGINE'] = '1'
 os.environ['NAOTA_PULSE_TICK_PAUSED'] = '1'
@@ -27,21 +26,21 @@ os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
 BR = Path(tempfile.mkdtemp(prefix='naota-t4-host-brain-'))
 (BR / 'agents').mkdir()
 SLUGS = ('lan', 'minh', 'hoa', 'tuan')
-for _slug in SLUGS:
-    (BR / 'agents' / f'{_slug}.md').write_text(
-        f'---\nname: {_slug.capitalize()}\nrole: Thành viên phụ trách {_slug}\n---\nBạn là {_slug.capitalize()}.\n',
+for _agent_slug in SLUGS:
+    (BR / 'agents' / f'{_agent_slug}.md').write_text(
+        f'---\nname: {_agent_slug.capitalize()}\nrole: Thành viên phụ trách {_agent_slug}\n---\nBạn là {_agent_slug.capitalize()}.\n',
         encoding='utf-8',
         newline='\n',
     )
 
 sys.path.insert(0, str(Path(ROOT) / 'tools'))
 import main  # noqa: E402
-import team_adaptive_bench as TAB  # noqa: E402
+import team_adaptive_bench as bench_mod  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-fakes = TAB.install_guards(main)
+fakes = bench_mod.install_guards(main)
 api = main._TEAM_API
-sent, spawned = [], []
+sent, spawned_jobs = [], []
 
 
 async def _publish(ev):
@@ -49,7 +48,7 @@ async def _publish(ev):
 
 
 main._CHAT_RUNTIME.publish = _publish
-api.deps.spawn = spawned.append
+api.deps.spawn = spawned_jobs.append
 api.deps.notify = lambda session_id, text: None
 c = TestClient(main.app, base_url='http://127.0.0.1:8080')
 Q = f'?brain={BR}'
@@ -66,29 +65,30 @@ def check(name, cond, extra=''):
         fails.append(name)
 
 
+# Runs all gathered background work, including work spawned by background work, then waits for the
+# runner's own jobs. With `tolerate`, an error in one job (for example sending to a closed
+# websocket) is swallowed the way a real event loop treats a background task; the errors are returned.
 def drain(tolerate=False):
-    """Chạy hết việc nền đã gom, kể cả việc nền do việc nền sinh ra, rồi chờ việc nền của bộ chạy. `tolerate`: lỗi của
-    một việc nền (vd. gửi gói WS khi socket đã đóng) được nuốt như event loop thật làm với tác vụ nền, trả số lỗi."""
-    errors = []
+    collected_errors = []
 
     async def go():
         api.runner()._bind_loop()
         for _ in range(50):
-            while spawned:
-                job = spawned.pop(0)
-                if asyncio.iscoroutine(job):
+            while spawned_jobs:
+                queued_job = spawned_jobs.pop(0)
+                if asyncio.iscoroutine(queued_job):
                     try:
-                        await job
+                        await queued_job
                     except Exception as ex:  # noqa: BLE001
                         if not tolerate:
                             raise
-                        errors.append(ex)
+                        collected_errors.append(ex)
             await api.runner().wait_jobs()
-            if not spawned:
+            if not spawned_jobs:
                 break
 
     asyncio.run(go())
-    return errors
+    return collected_errors
 
 
 def dispatch():
@@ -97,24 +97,28 @@ def dispatch():
 
 
 def new_team(name, members=('lan', 'minh', 'hoa'), leader='lan'):
-    r = c.post(f'/teams{Q}', json={'name': name, 'members': list(members), 'leader_slug': leader})
-    assert r.status_code == 200, r.text
-    t = r.json()['team']
-    c.post(f"/teams/{t['team_id']}/caps{Q}", json={'caps': {'daily_turns': 1000}})
-    return t, {m['slug']: m['agent_key'] for m in t['members']}
+    resp = c.post(
+        f'/teams{Q}', json={'name': name, 'members': list(members), 'leader_slug': leader}
+    )
+    assert resp.status_code == 200, resp.text
+    team = resp.json()['team']
+    c.post(f"/teams/{team['team_id']}/caps{Q}", json={'caps': {'daily_turns': 1000}})
+    return team, {member['slug']: member['agent_key'] for member in team['members']}
 
 
+# Drops gathered background work without running it, for tests that want a job to stay queued
+# (for example a wake-up of the scheduler).
 def discard_spawned():
-    """Bỏ việc nền đã gom mà không chạy (vd. lần đánh thức bộ điều phối khi test muốn việc còn nằm ở hàng chờ)."""
-    while spawned:
-        job = spawned.pop(0)
-        if asyncio.iscoroutine(job):
-            job.close()
+    while spawned_jobs:
+        queued_job = spawned_jobs.pop(0)
+        if asyncio.iscoroutine(queued_job):
+            queued_job.close()
 
 
+# Owner sends a message through the route. `run=False` skips background work: team work stays in the
+# queue and the replies have not run.
 def send(team_id, text, mentions=(), as_job=False, cm=None, run=True):
-    """Chủ gửi tin qua route. `run=False`: không chạy việc nền (việc nhóm còn ở hàng chờ, lượt trả lời chưa chạy)."""
-    r = c.post(
+    resp = c.post(
         f'/teams/{team_id}/messages{Q}',
         json={
             'text': text,
@@ -123,30 +127,30 @@ def send(team_id, text, mentions=(), as_job=False, cm=None, run=True):
             'client_msg_id': cm or f'cm-{len(sent)}-{text[:10]}',
         },
     )
-    assert r.status_code == 200, r.text
+    assert resp.status_code == 200, resp.text
     if run:
         drain()
     else:
         discard_spawned()
-    return r.json()
+    return resp.json()
 
 
 def toggle_auto(slug, on):
-    r = c.post(f'/resonance/agents/toggle{Q}', json={'slug': slug, 'enabled': bool(on)})
-    assert r.status_code == 200, r.text
-    return r.json()
+    resp = c.post(f'/resonance/agents/toggle{Q}', json={'slug': slug, 'enabled': bool(on)})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
 
 
+# True when the guards are still intact AND no path tried to build a real engine (the guard counts every call).
 def guards_ok():
-    """Chốt còn nguyên VÀ chưa có đường nào thử dựng engine thật (chốt đếm mỗi lần bị gọi)."""
-    return not TAB.guards_hold(main) and not TAB.REAL_ATTEMPTS
+    return not bench_mod.guards_hold(main) and not bench_mod.REAL_ATTEMPTS
 
 
 def finish():
     check(
         'không engine thật nào được dựng hay gọi (chốt còn nguyên)',
         guards_ok(),
-        (TAB.guards_hold(main), len(TAB.REAL_ATTEMPTS)),
+        (bench_mod.guards_hold(main), len(bench_mod.REAL_ATTEMPTS)),
     )
     if fails:
         print(f'\n{len(fails)} FAIL')

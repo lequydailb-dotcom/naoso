@@ -327,7 +327,7 @@ _agentic = main.main_prompt_rendering.render_agentic_paths(
 )
 check(
     'production nối đúng renderer LỚP AGENTIC dùng chung',
-    'base += main_prompt_rendering.render_agentic_paths(root, ag, wf, lp, sk)' in MAIN,
+    'prompt += main_prompt_rendering.render_agentic_paths(' in MAIN,
 )
 check(
     'LỚP AGENTIC dặn ghi FILE THƯỜNG vào trong vault bằng đường dẫn tuyệt đối',

@@ -1,25 +1,27 @@
-"""Resonance A5 trên nền main hiện tại: engine THẬT của lượt làm và lượt review với SDK GIẢ, và kho phiên cũ nâng lên.
+"""Resonance A5 on today's main: the REAL engine of the work and review turns over a FAKE SDK, and an old session store upgraded.
 
     python tests/run.py resonance_a5_engine_session_gate
 
-Không gọi model, không cần Claude CLI hay đăng nhập. Kiểm hai chỗ main đổi bên dưới A5 mà không đụng
-file Cộng hưởng nào:
+No model, no Claude CLI, no sign-in. Two places main changed underneath A5 without touching any
+Resonance file are checked:
 
-1. `claude_sdk_engine._mcp_servers`: phiên có `allowed_tools` giờ được nạp plugin tool khi danh sách nêu ĐÍCH DANH
-   `mcp__naota-plugins__<tên>`. Lượt việc nền A5 dựng bằng `main._resonance_engine` (thư mục trống, MCP rỗng strict,
-   `allowed_tools` là một tên canh gác không khớp công cụ nào, swap theo model việc nền, `strip_tools`,
-   `pick_text_only_link`). Test dựng ĐÚNG đường đó cho system prompt của vai làm và vai review, thay
-   `ClaudeSDKClient` bằng client giả để bắt `options` thật mà engine đưa cho SDK, rồi kiểm: không hub, không plugin,
-   không công cụ native, cổng `can_use_tool` từ chối mọi lời gọi công cụ, không chuỗi dự phòng, không tự đổi
-   provider. Ca đối chứng: một phiên nêu đích danh plugin tool THẬT thì có server plugin, chứng tỏ cách kiểm thấy
-   được nếu A5 bị rò.
-2. `sessions`: thêm bảng `cli_session_history` và ghi lịch sử trong `set_cli_session_id`. Kho phiên kiểu cũ (không
-   có bảng đó) phải mở và nâng được, giữ nguyên dòng phiên của agent (kênh `agent:<slug>`, nguồn danh tính A5).
-   CI chỉ fetch nông một commit nền, nên kho kiểu cũ được tạo bằng cách bỏ đúng bảng mới; đó là khác biệt schema
-   duy nhất của thay đổi đó trong `sessions.py`.
+1. `claude_sdk_engine._mcp_servers`: a session with `allowed_tools` now gets plugin tools when the
+   list NAMES `mcp__naota-plugins__<name>`. An A5 background turn is built by
+   `main._resonance_engine` (empty folder, strict empty MCP, `allowed_tools` holding one sentinel
+   name that matches no tool, swapped to the background model, `strip_tools`,
+   `pick_text_only_link`). The test builds EXACTLY that path for the work and review system
+   prompts, swaps `ClaudeSDKClient` for a fake to capture the real `options` the engine hands to
+   the SDK, and checks: no hub, no plugins, no native tools, a `can_use_tool` gate refusing every
+   tool call, no fallback chain, no silent provider switch. Control case: a session naming a REAL
+   plugin tool does get the plugin server, proving the check would see an A5 leak.
+2. `sessions`: the `cli_session_history` table was added and `set_cli_session_id` writes history.
+   An old-style store (without that table) must open and upgrade, keeping the agent's session row
+   (channel `agent:<slug>`, A5's identity source). CI fetches only one shallow base commit, so the
+   old-style store is made by dropping exactly the new table; that is the only schema difference
+   of that change in `sessions.py`.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
 import json
 import os
@@ -29,16 +31,9 @@ from pathlib import Path
 
 _STATE = tempfile.mkdtemp(prefix='naota-a5-engine-')
 os.environ['NAOTA_STATE_DIR'] = _STATE
+CLAUDE_SONNET = {'provider': 'anthropic-cli', 'model': 'sonnet'}
 Path(_STATE, 'settings.json').write_text(
-    json.dumps(
-        {
-            'model': {
-                'auxiliary': {'provider': 'anthropic-cli', 'model': 'sonnet'},
-                'main': {'provider': 'anthropic-cli', 'model': 'sonnet'},
-            },
-            'setup_done': True,
-        }
-    ),
+    json.dumps({'model': {'auxiliary': CLAUDE_SONNET, 'main': CLAUDE_SONNET}, 'setup_done': True}),
     encoding='utf-8',
 )
 
@@ -49,11 +44,28 @@ import resonance as R  # noqa: E402
 import sessions  # noqa: E402
 import workflow_chat  # noqa: E402
 import claude_agent_sdk  # noqa: E402
-from claude_agent_sdk import PermissionResultDeny, ResultMessage  # noqa: E402
+from claude_agent_sdk import PermissionResultDeny  # noqa: E402
+from claude_agent_sdk import ResultMessage  # noqa: E402
 from claude_cli import claude_engine  # noqa: E402
 from claude_sdk_engine import ClaudeSDK  # noqa: E402
 
 fails = []
+SENTINEL = 'naota_reply_policy_khong_cong_cu'
+NATIVE_TOOLS = [
+    'Bash',
+    'Write',
+    'Edit',
+    'Read',
+    'WebFetch',
+    'WebSearch',
+    'Task',
+    'Skill',
+    'NotebookEdit',
+]
+AGENT_CHANNEL = 'agent:nguoi-lam-tom-tat'
+SESSION_COLUMNS = 'SELECT id, brain, channel, cli_session_id, created_at FROM sessions ORDER BY id'
+HISTORY_TABLE_EXISTS = "SELECT 1 FROM sqlite_master WHERE name='cli_session_history'"
+captured_options = []
 
 
 def check(name, cond, extra=''):
@@ -62,15 +74,11 @@ def check(name, cond, extra=''):
         fails.append(name)
 
 
-SENTINEL = 'naota_reply_policy_khong_cong_cu'
-captured = []
-
-
 class FakeClient:
-    """Thay ClaudeSDKClient: không mở tiến trình `claude`, chỉ ghi lại options rồi trả một kết quả chữ."""
+    """Stands in for ClaudeSDKClient: never starts `claude`, records the options, returns one text result."""
 
     def __init__(self, options=None):
-        captured.append(options)
+        captured_options.append(options)
 
     async def connect(self):
         pass
@@ -85,7 +93,7 @@ class FakeClient:
         pass
 
     def receive_response(self):
-        async def gen():
+        async def one_result():
             yield ResultMessage(
                 subtype='success',
                 duration_ms=1,
@@ -96,20 +104,104 @@ class FakeClient:
                 result='BAN_CHU',
             )
 
-        return gen()
+        return one_result()
 
 
-async def collect(eng, prompt='x'):
-    return [ev async for ev in eng.query(prompt)]
+def run_query(engine, prompt='x'):
+    async def collect():
+        return [event async for event in engine.query(prompt)]
+
+    return asyncio.run(collect())
 
 
-_orig_client, _orig_avail = claude_agent_sdk.ClaudeSDKClient, ClaudeSDK.is_available
+def tool_names_to_probe(plugin_names):
+    """Every kind of tool name a leak could use: native, hub, plugin (full, bare, server only)."""
+    if not plugin_names:
+        return ['Bash']
+    first_plugin = plugin_names[0]
+    return NATIVE_TOOLS + [
+        'mcp__naota__naota_goal',
+        'mcp__naota__pos_order',
+        f'mcp__naota-plugins__{first_plugin}',
+        first_plugin,
+        'mcp__naota-plugins',
+    ]
+
+
+def denied_names(options, names):
+    return [
+        name
+        for name in names
+        if isinstance(asyncio.run(options.can_use_tool(name, {}, None)), PermissionResultDeny)
+    ]
+
+
+def check_text_only_role(role, system_prompt, plugin_names):
+    engine, info = main._resonance_engine(system_prompt, 'resonance')
+    check(
+        f'{role}: engine Claude SDK, không chuỗi dự phòng',
+        isinstance(engine, ClaudeSDK) and not isinstance(engine, aux_engine._FallbackChain),
+        type(engine).__name__,
+    )
+    check(
+        f'{role}: đúng provider và model đã chọn, chỉ chữ',
+        info.get('requested_provider') == 'anthropic-cli'
+        and info.get('provider') == 'anthropic-cli'
+        and info.get('model') == 'sonnet'
+        and info.get('text_only') is True,
+        json.dumps(info, ensure_ascii=False),
+    )
+    if not isinstance(engine, ClaudeSDK):
+        return
+    captured_before = len(captured_options)
+    events = run_query(engine)
+    check(
+        f'{role}: lượt chạy qua SDK giả, trả chữ, không lỗi',
+        len(captured_options) == captured_before + 1
+        and any(e.get('type') == 'final' and e.get('content') == 'BAN_CHU' for e in events)
+        and not any(e.get('type') == 'error' for e in events),
+        json.dumps(events, ensure_ascii=False)[:300],
+    )
+    options = captured_options[-1]
+    servers = getattr(options, 'mcp_servers', None)
+    check(
+        f'{role}: không hub, không plugin (MCP rỗng, strict)',
+        isinstance(servers, dict)
+        and not servers
+        and getattr(options, 'strict_mcp_config', False) is True,
+        repr(servers)[:200],
+    )
+    check(
+        f'{role}: chỉ tên canh gác trong allowed_tools, cổng từng lần gọi bật',
+        list(options.allowed_tools or []) == [SENTINEL]
+        and options.permission_mode == 'default'
+        and options.can_use_tool is not None,
+    )
+    check(
+        f'{role}: không nạp settings máy người dùng',
+        not getattr(options, 'setting_sources', None),
+    )
+    check(
+        f'{role}: công cụ native bị cấm sẵn',
+        set(main.BOT_CAM_NATIVE) <= set(options.disallowed_tools or []),
+        repr(options.disallowed_tools),
+    )
+    probe = tool_names_to_probe(plugin_names)
+    denied = denied_names(options, probe)
+    check(
+        f'{role}: cổng từ chối mọi lời gọi công cụ ({len(probe)} tên)',
+        denied == probe,
+        f'lọt: {sorted(set(probe) - set(denied))}',
+    )
+
+
+saved_client, saved_available = claude_agent_sdk.ClaudeSDKClient, ClaudeSDK.is_available
 claude_agent_sdk.ClaudeSDKClient = FakeClient
 ClaudeSDK.is_available = lambda self: True
 try:
-    # ---- 1. Engine của lượt làm và lượt review ----
-    p_tools, _ = plugins_host.plugin_tools('full', None, scope_vault=False)
-    plugin_names = sorted(t['fn'] for t in p_tools)
+    # ---- 1. The engine of the work and review turns ----
+    plugin_tools, _ = plugins_host.plugin_tools('full', None, scope_vault=False)
+    plugin_names = sorted(tool['fn'] for tool in plugin_tools)
     check('có plugin tool thật trên máy test (nếu A5 bị rò thì thấy được)', bool(plugin_names))
     check(
         'tên canh gác của A5 không cấp plugin tool nào',
@@ -121,173 +213,95 @@ try:
         ('vai review', R.REVIEW_SYSTEM),
     )
     for role, system_prompt in roles:
-        eng, info = main._resonance_engine(system_prompt, 'resonance')
-        check(
-            f'{role}: engine Claude SDK, không chuỗi dự phòng',
-            isinstance(eng, ClaudeSDK) and not isinstance(eng, aux_engine._FallbackChain),
-            type(eng).__name__,
-        )
-        check(
-            f'{role}: đúng provider và model đã chọn, chỉ chữ',
-            info.get('requested_provider') == 'anthropic-cli'
-            and info.get('provider') == 'anthropic-cli'
-            and info.get('model') == 'sonnet'
-            and info.get('text_only') is True,
-            json.dumps(info, ensure_ascii=False),
-        )
-        if not isinstance(eng, ClaudeSDK):
-            continue
-        n0 = len(captured)
-        evs = asyncio.run(collect(eng))
-        check(
-            f'{role}: lượt chạy qua SDK giả, trả chữ, không lỗi',
-            len(captured) == n0 + 1
-            and any(e.get('type') == 'final' and e.get('content') == 'BAN_CHU' for e in evs)
-            and not any(e.get('type') == 'error' for e in evs),
-            json.dumps(evs, ensure_ascii=False)[:300],
-        )
-        opt = captured[-1]
-        servers = getattr(opt, 'mcp_servers', None)
-        check(
-            f'{role}: không hub, không plugin (MCP rỗng, strict)',
-            isinstance(servers, dict)
-            and not servers
-            and getattr(opt, 'strict_mcp_config', False) is True,
-            repr(servers)[:200],
-        )
-        check(
-            f'{role}: chỉ tên canh gác trong allowed_tools, cổng từng lần gọi bật',
-            list(opt.allowed_tools or []) == [SENTINEL]
-            and opt.permission_mode == 'default'
-            and opt.can_use_tool is not None,
-        )
-        check(
-            f'{role}: không nạp settings máy người dùng', not getattr(opt, 'setting_sources', None)
-        )
-        check(
-            f'{role}: công cụ native bị cấm sẵn',
-            set(main.BOT_CAM_NATIVE) <= set(opt.disallowed_tools or []),
-            repr(opt.disallowed_tools),
-        )
-        probe = (
-            [
-                'Bash',
-                'Write',
-                'Edit',
-                'Read',
-                'WebFetch',
-                'WebSearch',
-                'Task',
-                'Skill',
-                'NotebookEdit',
-                'mcp__naota__naota_goal',
-                'mcp__naota__pos_order',
-                f'mcp__naota-plugins__{plugin_names[0]}',
-                plugin_names[0],
-                'mcp__naota-plugins',
-            ]
-            if plugin_names
-            else ['Bash']
-        )
-        denied = [
-            n
-            for n in probe
-            if isinstance(asyncio.run(opt.can_use_tool(n, {}, None)), PermissionResultDeny)
-        ]
-        check(
-            f'{role}: cổng từ chối mọi lời gọi công cụ ({len(probe)} tên)',
-            denied == probe,
-            f'lọt: {sorted(set(probe) - set(denied))}',
-        )
+        check_text_only_role(role, system_prompt, plugin_names)
 
-    # Đối chứng: phiên nêu ĐÍCH DANH một plugin tool thật thì SDK mới nạp server plugin cho nó.
+    # Control: only a session that NAMES a real plugin tool makes the SDK load the plugin server.
     if plugin_names:
-        ctl = claude_engine(
+        control = claude_engine(
             system_prompt='x',
             cwd=_STATE,
             tag='a5-ctl',
             allowed_tools=[f'mcp__{plugins_host.PLUGIN_SERVER}__{plugin_names[0]}'],
         )
-        ctl.mcp_config, ctl.mcp_strict = main._empty_mcp_file(), True
-        asyncio.run(collect(ctl))
+        control.mcp_config = main._empty_mcp_file()
+        control.mcp_strict = True
+        run_query(control)
         check(
             'đối chứng: nêu đích danh plugin thì có server plugin (cách kiểm thấy được rò rỉ)',
-            plugins_host.PLUGIN_SERVER in (getattr(captured[-1], 'mcp_servers', None) or {}),
+            plugins_host.PLUGIN_SERVER
+            in (getattr(captured_options[-1], 'mcp_servers', None) or {}),
         )
 
-    # Không tự đổi provider: model việc nền là provider chưa sẵn sàng thì swap lùi về Claude, A5 phải từ chối chạy.
-    _orig_spec = aux_engine.read_spec
+    # No silent provider switch: when the background model's provider is not ready, the swap
+    # would fall back to Claude, so A5 must refuse to run.
+    saved_read_spec = aux_engine.read_spec
     aux_engine.read_spec = lambda settings=None: {
         'provider': 'openrouter',
         'model': 'khong/co-khoa',
     }
     try:
-        eng, info = main._resonance_engine(R.REVIEW_SYSTEM, 'resonance')
+        engine, info = main._resonance_engine(R.REVIEW_SYSTEM, 'resonance')
     finally:
-        aux_engine.read_spec = _orig_spec
+        aux_engine.read_spec = saved_read_spec
     check(
         'provider đã chọn chưa sẵn sàng: không chạy thay bằng provider khác',
-        eng is None
+        engine is None
         and info.get('text_only') is False
         and info.get('requested_provider') == 'openrouter',
         json.dumps(info, ensure_ascii=False),
     )
 finally:
-    claude_agent_sdk.ClaudeSDKClient, ClaudeSDK.is_available = _orig_client, _orig_avail
+    claude_agent_sdk.ClaudeSDKClient, ClaudeSDK.is_available = saved_client, saved_available
 
-# ---- 2. Kho phiên kiểu cũ nâng lên ----
-db = Path(_STATE) / 'sessions-old.db'
-old = sessions.SessionStore(db_path=db)
-sid = old.create_session(
+# ---- 2. An old-style session store is upgraded ----
+db_path = Path(_STATE) / 'sessions-old.db'
+old_store = sessions.SessionStore(db_path=db_path)
+agent_sid = old_store.create_session(
     brain='Brain Default',
     engine='cli',
     title='Phiên agent cũ',
-    channel='agent:nguoi-lam-tom-tat',
+    channel=AGENT_CHANNEL,
     cli_session_id='cli-cu-1',
 )
-web = old.create_session(brain='Brain Default', channel='web', cli_session_id='cli-web-1')
-with sqlite3.connect(db) as c:
-    c.execute('DROP TABLE cli_session_history')  # đúng khác biệt schema
-    before = c.execute(
-        'SELECT id, brain, channel, cli_session_id, created_at FROM sessions ORDER BY id'
-    ).fetchall()
+web_sid = old_store.create_session(brain='Brain Default', channel='web', cli_session_id='cli-web-1')
+with sqlite3.connect(db_path) as db:
+    db.execute('DROP TABLE cli_session_history')  # exactly the schema difference
+    rows_before = db.execute(SESSION_COLUMNS).fetchall()
     check(
         'kho kiểu cũ: không có bảng cli_session_history',
-        not c.execute("SELECT 1 FROM sqlite_master WHERE name='cli_session_history'").fetchone(),
+        not db.execute(HISTORY_TABLE_EXISTS).fetchone(),
     )
-del old
+del old_store
 
-new = sessions.SessionStore(db_path=db)
-with sqlite3.connect(db) as c:
-    has_table = bool(
-        c.execute("SELECT 1 FROM sqlite_master WHERE name='cli_session_history'").fetchone()
-    )
-    after = c.execute(
-        'SELECT id, brain, channel, cli_session_id, created_at FROM sessions ORDER BY id'
-    ).fetchall()
-check('mã mới mở kho cũ: tạo bảng mới', has_table)
+upgraded = sessions.SessionStore(db_path=db_path)
+with sqlite3.connect(db_path) as db:
+    has_history_table = bool(db.execute(HISTORY_TABLE_EXISTS).fetchone())
+    rows_after = db.execute(SESSION_COLUMNS).fetchall()
+check('mã mới mở kho cũ: tạo bảng mới', has_history_table)
 check(
     'dòng phiên cũ giữ nguyên (id, brain, kênh, phiên CLI, thời điểm tạo)',
-    before == after and len(after) == 2,
+    rows_before == rows_after and len(rows_after) == 2,
 )
-row = new.get_session(sid) or {}
+agent_row = upgraded.get_session(agent_sid) or {}
 check(
     'phiên agent cũ vẫn ra đúng danh tính agent (nguồn danh tính A5)',
-    workflow_chat.persona_cua_phien(row) == ('agent', 'nguoi-lam-tom-tat')
-    and row.get('brain') == 'Brain Default',
+    workflow_chat.persona_cua_phien(agent_row) == ('agent', 'nguoi-lam-tom-tat')
+    and agent_row.get('brain') == 'Brain Default',
 )
 check(
     'phiên web không thành phiên agent',
-    workflow_chat.persona_cua_phien(new.get_session(web) or {}) is None,
+    workflow_chat.persona_cua_phien(upgraded.get_session(web_sid) or {}) is None,
 )
-new.set_cli_session_id(sid, 'cli-moi-2')
-with sqlite3.connect(db) as c:
-    hist = c.execute('SELECT cli_session_id, session_id FROM cli_session_history').fetchall()
-    cur = c.execute('SELECT channel, cli_session_id FROM sessions WHERE id=?', (sid,)).fetchone()
+upgraded.set_cli_session_id(agent_sid, 'cli-moi-2')
+with sqlite3.connect(db_path) as db:
+    history = db.execute('SELECT cli_session_id, session_id FROM cli_session_history').fetchall()
+    current = db.execute(
+        'SELECT channel, cli_session_id FROM sessions WHERE id=?', (agent_sid,)
+    ).fetchone()
 check(
     'gắn phiên CLI mới: ghi lịch sử, dòng phiên giữ kênh agent',
-    hist == [('cli-moi-2', sid)] and cur == ('agent:nguoi-lam-tom-tat', 'cli-moi-2'),
-    f'{hist} {cur}',
+    history == [('cli-moi-2', agent_sid)] and current == (AGENT_CHANNEL, 'cli-moi-2'),
+    f'{history} {current}',
 )
 
 print(f"\n{'OK' if not fails else 'FAIL'}: {len(fails)} kiểm hỏng")

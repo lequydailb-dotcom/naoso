@@ -1,4 +1,4 @@
-"""Release must refresh Codex even when the Docker install layer was cached."""
+"""A release must pull a fresh Codex CLI even if Docker reused its cached install layer."""
 
 from _paths import ROOT
 import os
@@ -6,46 +6,59 @@ from pathlib import Path
 import shutil
 import subprocess
 
-docker = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
-workflow = (ROOT / '.github/workflows/docker-publish.yml').read_text(encoding='utf-8')
-assert 'ARG CODEX_CLI_VERSION=' in docker
-assert '@openai/codex@${CODEX_CLI_VERSION}' in docker
-assert 'npm view @openai/codex@latest version' in workflow
-assert 'CODEX_CLI_VERSION=${{ env.CODEX_CLI_VERSION }}' in workflow
 
-# Execute the actual installer function with an already installed codex.
-# The old early return would skip npm entirely in this scenario.
-bash = shutil.which('bash')
-if not bash and os.name == 'nt':
-    candidate = Path('C:/Program Files/Git/bin/bash.exe')
-    if candidate.exists():
-        bash = str(candidate)
+def read_repo_file(relative):
+    return (ROOT / relative).read_text(encoding='utf-8')
+
+
+def find_bash():
+    found = shutil.which('bash')
+    if not found and os.name == 'nt':
+        git_bash = Path('C:/Program Files/Git/bin/bash.exe')
+        if git_bash.exists():
+            found = str(git_bash)
+    return found
+
+
+def shell_function(source, name):
+    """Cut one `name() { ... }` block out of a shell script."""
+    body = source[source.index(f'{name}() {{') :]
+    return body[: body.index('\n}') + 2]
+
+
+# The CLI version is a build argument, so a new version changes the cache key.
+dockerfile = read_repo_file('Dockerfile')
+publish_workflow = read_repo_file('.github/workflows/docker-publish.yml')
+assert 'ARG CODEX_CLI_VERSION=' in dockerfile
+assert '@openai/codex@${CODEX_CLI_VERSION}' in dockerfile
+assert 'npm view @openai/codex@latest version' in publish_workflow
+assert 'CODEX_CLI_VERSION=${{ env.CODEX_CLI_VERSION }}' in publish_workflow
+
+# Run the real installer function while a `codex` command already exists. The old code
+# returned early in exactly this situation and never called npm.
+bash = find_bash()
 assert bash, 'bash required for installer regression'
-source = (ROOT / 'install.sh').read_text(encoding='utf-8')
-function = source[source.index('cai_them_cli() {') :]
-function = function[: function.index('\n}') + 2]
-script = (
-    """
+installer_fn = shell_function(read_repo_file('install.sh'), 'cai_them_cli')
+# The installer silences npm's output, so the stub reports its calls on fd 3 instead,
+# which the wrapper below points at stdout.
+stubs = """
 set -e
 log() { :; }
 ok() { :; }
 warn() { :; }
 codex() { echo old-cli; }
-npm() { echo "NPM:$*" >&2; }
+npm() { echo "NPM:$*" >&3; }
 SUDO=""
 """
-    + function
-    + '\ncai_them_cli @openai/codex@latest codex "Codex CLI"\n'
+harness = stubs + installer_fn + '\ncai_them_cli @openai/codex@latest codex "Codex CLI"\n'
+run = subprocess.run(
+    [bash, '-c', 'exec 3>&1\n' + harness], capture_output=True, text=True, timeout=15
 )
-# npm's output is redirected by the installer; record calls in a shell variable
-# through a file descriptor that isn't redirected.
-script = script.replace('echo "NPM:$*" >&2', 'echo "NPM:$*" >&3')
-result = subprocess.run(
-    [bash, '-c', 'exec 3>&1\n' + script], capture_output=True, text=True, timeout=15
-)
-assert result.returncode == 0, result.stderr
-assert 'NPM:install -g @openai/codex@latest' in result.stdout, result.stdout
-for filename in ('install.sh', 'update.sh'):
-    result = subprocess.run([bash, '-n', str(ROOT / filename)], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
+assert run.returncode == 0, run.stderr
+assert 'NPM:install -g @openai/codex@latest' in run.stdout, run.stdout
+
+# Both shell entry points must at least parse.
+for script_name in ('install.sh', 'update.sh'):
+    syntax = subprocess.run([bash, '-n', str(ROOT / script_name)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
 print('ok: release cache key, installed CLI upgrade, shell syntax')

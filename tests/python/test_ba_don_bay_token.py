@@ -475,7 +475,7 @@ _src_main = (SERVER / 'main.py').read_text(encoding='utf-8')
 _dong_code = [ln.strip() for ln in _src_main.split('\n') if ln.strip().startswith('fast_hop =')]
 check(
     "CANARY: nhãn 'mức này có áp không' đọc cấu hình THẬT, không gõ cứng",
-    _dong_code == ['fast_hop = _kind in _kinds_tat'],
+    _dong_code == ['fast_hop = kind in shortcut_kinds'],
 )
 
 

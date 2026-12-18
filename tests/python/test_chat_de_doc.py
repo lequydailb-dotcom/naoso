@@ -1,27 +1,33 @@
-"""Câu trả lời trên khung chat web phải ĐỌC ĐƯỢC, không phải một khối văn xuôi.
+"""Answers in the web chat must be EASY TO READ, not one block of prose.
 
     python tests/run.py chat_de_doc
 
-Lỗi đã gặp: những câu trả lời dài trên khung chat đổ ra thành hết đoạn
-văn xuôi này tới đoạn văn xuôi khác, không gạch đầu dòng, không tiêu đề, không chỗ nào cho mắt
-bám. Lý do: trước đây Naota được chỉnh cho dễ đọc thành tiếng (voice), còn giờ phần lớn là
-chat, và văn xuôi liền khối render ra rất khó đọc.
+The problem seen: long answers in the chat came out as paragraph after paragraph
+of prose, with no bullets, no headings, nothing for the eye to hold on to. The
+reason: Naota had been tuned to sound good read aloud (voice), but it is now
+mostly used as a chat, and unbroken prose renders very hard to read.
 
-Gốc rễ là một luật trong CLAUDE.md có thật: "KHÔNG dùng bảng markdown, dấu gạch ngang dày, hay
-header khi báo cáo trong chat. Prose ngắn gọn". Luật đó viết cho thời dùng bằng giọng nói và nó
-đúng cho thời đó. Nhưng nó cấm nguyên cả bộ công cụ trình bày trên một kênh vẽ được đủ markdown,
-và nút loa của dashboard thì đã tự bóc markdown trước khi đọc (`dashboard/voice.js::_cleanForTTS`)
-nên nỗi lo hỏng giọng đọc không còn cơ sở.
+At the root was a real rule in CLAUDE.md: "KHÔNG dùng bảng markdown, dấu gạch
+ngang dày, hay header khi báo cáo trong chat. Prose ngắn gọn". It was written for
+the voice era and was right then. But it banned the whole formatting toolkit on a
+channel that renders full markdown, and the dashboard's speaker button already
+strips markdown before reading (`dashboard/voice.js::_cleanForTTS`), so the
+worry about spoiling the voice no longer holds.
 
-Ba lớp phải cùng đổi, thiếu một lớp là hành vi quay về cũ ở đúng đường đó:
-  1. CLAUDE.md - luật gốc nạp vào mọi lượt của mọi engine.
-  2. `channel_context.build_channel_block("dashboard")` - khối kênh, đứng CUỐI system prompt
-     nên nó là tiếng nói to nhất khi model chọn cách trình bày.
-  3. `context_compiler` - đường tiết kiệm token không đi qua CLAUDE.md, chỉ có capsule.
+Three layers had to change together; miss one and that path falls back to the
+old behaviour:
+  1. CLAUDE.md, the base rules loaded into every turn of every engine.
+  2. `channel_context.build_channel_block("dashboard")`, the channel block. It
+     sits LAST in the system prompt, so it has the loudest voice when the model
+     decides how to lay out an answer.
+  3. `context_compiler`, because the token-saving path skips CLAUDE.md and only
+     has the capsule.
 
-Và một luật ngược chiều, quan trọng ngang phần trên: nới cho web KHÔNG được nới sang kênh chữ
-thuần. Telegram và Zalo không vẽ được bảng, terminal thì không render gì cả. Bốn check cuối
-canh đúng chỗ đó, vì đây là kiểu hồi quy dễ lọt nhất khi ai đó đi nới luật trình bày.
+And an opposite rule that matters just as much: loosening things for the web
+must NOT spill over to plain-text channels. Telegram and Zalo cannot draw tables,
+and the terminal renders nothing at all. The last group of checks guards that,
+since it is the regression most likely to slip in when someone relaxes the
+formatting rules.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -34,130 +40,133 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-dedoc-')
 import channel_context  # noqa: E402
 import context_compiler  # noqa: E402
 
-_fails = []
+_failed_names = []
 
 
-def check(name, cond):
+def check(name, cond) -> None:
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
-_CLAUDE_MD = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
-_VOICE_JS = (ROOT / 'dashboard' / 'voice.js').read_text(encoding='utf-8')
+CLAUDE_MD = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
+VOICE_JS = (ROOT / 'dashboard' / 'voice.js').read_text(encoding='utf-8')
+compiler = context_compiler.ContextCompiler
 
-_WEB = channel_context.build_channel_block('dashboard', {'session_id': 's1'})
-_TG = channel_context.build_channel_block('telegram', {'chat_id': '42'})
-_ZL = channel_context.build_channel_block('zalo', {'chat_id': 'z1'})
-_CLI = channel_context.build_channel_block('cli', {'host': 'may-chu'})
+web_block = channel_context.build_channel_block('dashboard', {'session_id': 's1'})
+telegram_block = channel_context.build_channel_block('telegram', {'chat_id': '42'})
+zalo_block = channel_context.build_channel_block('zalo', {'chat_id': 'z1'})
+cli_block = channel_context.build_channel_block('cli', {'host': 'may-chu'})
 
 
-# ============================================================
-# 1. CLAUDE.md: luật gốc không còn cấm bộ công cụ trình bày
-# ============================================================
-# CANARY: đúng câu cũ. Nó là thứ đã sinh ra mấy bức tường chữ ngoài thực tế, nên nó quay lại
-# là bệnh quay lại - dù phần còn lại của file có dặn gì đi nữa.
+# Part 1: CLAUDE.md no longer bans the formatting toolkit.
+# CANARY on the exact old sentence. It is what produced the walls of text in
+# practice, so if it comes back the problem comes back, whatever the rest of the
+# file says.
 check(
-    'CANARY: câu cấm cũ đã biến khỏi CLAUDE.md',
+    'CANARY: the old ban is gone from CLAUDE.md',
     'KHÔNG dùng bảng markdown, dấu gạch ngang dày, hay header khi báo cáo trong chat'
-    not in _CLAUDE_MD,
+    not in CLAUDE_MD,
 )
 
-# CLAUDE.md nay là TIẾNG ANH - soi câu tiếng Anh tương đương. Luật thì không đổi.
-for tu in ('bullets', 'Bold what people scan for', '###', 'Short paragraphs'):
-    check(f"CLAUDE.md dạy dùng '{tu}'", tu in _CLAUDE_MD)
+# CLAUDE.md is now in ENGLISH, so look for the English wording; the rule is the same.
+for phrase in ('bullets', 'Bold what people scan for', '###', 'Short paragraphs'):
+    check(f"CLAUDE.md teaches '{phrase}'", phrase in CLAUDE_MD)
 check(
-    'CLAUDE.md nói rõ TTS tự bóc markdown (hết cớ viết xấu vì sợ voice)',
-    'TTS' in _CLAUDE_MD and 'strips markdown' in _CLAUDE_MD,
-)
-# Nới không phải là xổ toẹt: một câu hỏi nhỏ vẫn phải được trả lời bằng một câu.
-check('CLAUDE.md vẫn chặn thói bẻ ý nhỏ thành báo cáo', 'Structure serves length' in _CLAUDE_MD)
-# Ký ức cũ "không thích bảng markdown" được nạp vào MỌI lượt và sẽ lặng lẽ kéo hành vi về cũ
-# nếu luật mới không nói thẳng ai thắng ai.
-check(
-    'CLAUDE.md xử lý ký ức cũ về định dạng (luật mới thắng)',
-    'memory' in _CLAUDE_MD and 'beats that memory' in _CLAUDE_MD,
-)
-# Luật em dash là luật riêng, không được cuốn theo lúc dọn luật trình bày.
-check('luật cấm em dash còn nguyên', 'NEVER use the em dash character' in _CLAUDE_MD)
-check('chính CLAUDE.md không chứa em dash', '—' not in _CLAUDE_MD)
-
-
-# ============================================================
-# 2. Cơ sở của luật: TTS thật sự bóc markdown trước khi đọc
-# ============================================================
-# Nếu chỗ này hỏng thì luật ở trên thành lời hứa suông, và người dùng bật loa lên sẽ nghe
-# "thăng thăng thăng doanh thu" thay vì "doanh thu".
-# Lấy phần SAU lần nhắc cuối cùng: tên này xuất hiện ở chỗ gọi trước, chỗ định nghĩa sau.
-_clean = _VOICE_JS.split('_cleanForTTS')[-1] if '_cleanForTTS' in _VOICE_JS else ''
-check('voice.js có bộ lọc _cleanForTTS', bool(_clean))
-check('TTS bóc tiêu đề markdown', '#{1,6}' in _clean)
-check('TTS bóc dấu gạch đầu dòng', '[-*•]' in _clean)
-check('TTS bóc chữ in đậm', '\\*\\*(.+?)\\*\\*' in _clean)
-check('TTS bóc ô bảng markdown', '\\|' in _clean)
-
-
-# ============================================================
-# 3. Khối kênh dashboard: dạy trình bày, vì nó đứng cuối prompt
-# ============================================================
-# The block is English since 2026-11-15 (the core prompt is English; people still write any language).
-check('khối web có hẳn mục cách trình bày', 'How to lay out answers in this chat' in _WEB)
-check('web: nói rõ khung chat render đủ markdown', 'renders FULL markdown' in _WEB)
-for tu in ('bullets', 'bold', '###', 'tables'):
-    check(f"web: có dạy '{tu}'", tu in _WEB.lower() or tu in _WEB)
-check('web: gọi tên đúng cái bệnh (văn xuôi liền mạch)', 'unbroken prose paragraphs' in _WEB)
-check('web: trấn an chuyện giọng đọc để khỏi tự siết lại', 'strips markdown' in _WEB)
-check(
-    'web: vẫn dặn ngắn gọn, không lấy định dạng làm cớ viết dài',
-    'voice of a person speaking' in _WEB and 'write longer' in _WEB,
-)
-check('khối web không dính em dash', '—' not in _WEB)
-
-
-# ============================================================
-# 4. Đường tiết kiệm token (capsule) nói cùng một thứ
-# ============================================================
-# Đường này KHÔNG đọc CLAUDE.md. Bỏ quên nó thì bật "Siêu tiết kiệm" là văn xuôi quay lại,
-# mà người dùng không có cách nào đoán ra vì sao cùng một câu hỏi lại ra hai kiểu trình bày.
-_hd_web = context_compiler.ContextCompiler._channel_contract('dashboard')
-check('capsule web: dạy chia đoạn', 'paragraphs of 1-3 sentences' in _hd_web)
-check('capsule web: dạy gạch đầu dòng', 'bullets' in _hd_web)
-check('capsule web: cho dùng bảng khi so sánh', 'a table when comparing' in _hd_web)
-_loi = context_compiler.ContextCompiler._output_contract_text('dashboard')
-check("phần 'Cách trả lời' vẫn còn (Core Contract trỏ vào đây)", 'How to answer' in _loi)
-check("phần 'Cách trả lời' nay có luật trình bày", 'bullets' in _loi)
-check('capsule không dính em dash', '—' not in _hd_web and '—' not in _loi)
-
-
-# ============================================================
-# 5. Nới cho web KHÔNG được tràn sang kênh chữ thuần
-# ============================================================
-check('Telegram: vẫn cấm bảng', 'do not use tables' in _TG)
-check('Zalo: vẫn cấm bảng', 'do not use tables' in _ZL)
-check('CLI: vẫn cấm bảng', 'NEVER use tables' in _CLI)
-check(
-    'CLI: vẫn cấm ảnh nhúng và link markdown',
-    'do not embed images' in _CLI and 'do not use markdown links' in _CLI,
-)
-# Hợp đồng capsule của hai kênh này cũng vậy - cùng một luật, hai đường đi.
-check(
-    'capsule Telegram: vẫn cấm bảng',
-    'no Markdown tables' in context_compiler.ContextCompiler._channel_contract('telegram'),
+    'CLAUDE.md says TTS strips markdown (no more excuse to write badly for voice)',
+    'TTS' in CLAUDE_MD and 'strips markdown' in CLAUDE_MD,
 )
 check(
-    'capsule CLI: vẫn cấm bảng',
-    'NO Markdown tables' in context_compiler.ContextCompiler._channel_contract('cli'),
+    'CLAUDE.md still stops small points being blown up into reports',
+    'Structure serves length' in CLAUDE_MD,
 )
-# Nhưng gạch đầu dòng thì kênh nào cũng hiện được, nên kênh nào cũng được dạy dùng.
-for ten, khoi in (('Telegram', _TG), ('Zalo', _ZL), ('CLI', _CLI)):
-    check(f'{ten}: vẫn được dùng gạch đầu dòng khi liệt kê', '`- ` bullets' in khoi)
-# CLI không tô đậm được: dạy nó dùng ** là dạy nó in ra nguyên dấu sao.
+# An old memory saying "dislikes markdown tables" is loaded into EVERY turn and
+# would quietly pull behaviour back unless the new rule says which one wins.
 check(
-    'CLI: không dạy dùng ** để in đậm',
-    not re.search(r'bold[^.\n]*\*\*', _CLI) and 'do not wrap words in `**`' in _CLI,
+    'CLAUDE.md deals with the old formatting memory (the new rule wins)',
+    'memory' in CLAUDE_MD and 'beats that memory' in CLAUDE_MD,
+)
+check('the em dash ban is intact', 'NEVER use the em dash character' in CLAUDE_MD)
+check('CLAUDE.md itself has no em dash', '\u2014' not in CLAUDE_MD)
+
+
+# Part 2: the basis for the rule, that TTS really strips markdown before reading.
+# If this broke, the rule above would be an empty promise and a user pressing
+# the speaker would hear "hash hash hash revenue" instead of "revenue". Take the
+# part AFTER the last mention: the name appears first where it is called and
+# later where it is defined.
+tts_cleaner = VOICE_JS.split('_cleanForTTS')[-1] if '_cleanForTTS' in VOICE_JS else ''
+check('voice.js has the _cleanForTTS filter', bool(tts_cleaner))
+for label, pattern in (
+    ('TTS strips markdown headings', '#{1,6}'),
+    ('TTS strips bullet marks', '[-*•]'),
+    ('TTS strips bold text', '\\*\\*(.+?)\\*\\*'),
+    ('TTS strips markdown table cells', '\\|'),
+):
+    check(label, pattern in tts_cleaner)
+
+
+# Part 3: the dashboard channel block teaches layout, since it comes last in the
+# prompt. The block is English since 2026-11-15 (the core prompt is English;
+# people still write in any language).
+check(
+    'the web block has a whole layout section', 'How to lay out answers in this chat' in web_block
+)
+check('web: says the chat renders full markdown', 'renders FULL markdown' in web_block)
+for phrase in ('bullets', 'bold', '###', 'tables'):
+    check(f"web: teaches '{phrase}'", phrase in web_block.lower() or phrase in web_block)
+check('web: names the actual problem (unbroken prose)', 'unbroken prose paragraphs' in web_block)
+check(
+    'web: reassures about the voice so it does not clamp down again', 'strips markdown' in web_block
+)
+check(
+    'web: still asks for brevity, formatting is no excuse to write more',
+    'voice of a person speaking' in web_block and 'write longer' in web_block,
+)
+check('the web block has no em dash', '\u2014' not in web_block)
+
+
+# Part 4: the token-saving path (capsule) says the same thing. This path does NOT
+# read CLAUDE.md. Forgetting it would bring prose back as soon as "Siêu tiết kiệm"
+# is switched on, and the user could never guess why the same question gets two
+# different layouts.
+web_capsule = compiler._channel_contract('dashboard')
+check('web capsule: teaches short paragraphs', 'paragraphs of 1-3 sentences' in web_capsule)
+check('web capsule: teaches bullets', 'bullets' in web_capsule)
+check('web capsule: allows a table when comparing', 'a table when comparing' in web_capsule)
+answer_rules = compiler._output_contract_text('dashboard')
+check(
+    "the 'How to answer' section is still there (the Core Contract points to it)",
+    'How to answer' in answer_rules,
+)
+check("the 'How to answer' section now has layout rules", 'bullets' in answer_rules)
+check('the capsule has no em dash', '\u2014' not in web_capsule and '\u2014' not in answer_rules)
+
+
+# Part 5: loosening for the web must NOT spill over to plain-text channels.
+check('Telegram: tables still banned', 'do not use tables' in telegram_block)
+check('Zalo: tables still banned', 'do not use tables' in zalo_block)
+check('CLI: tables still banned', 'NEVER use tables' in cli_block)
+check(
+    'CLI: embedded images and markdown links still banned',
+    'do not embed images' in cli_block and 'do not use markdown links' in cli_block,
+)
+check(
+    'Telegram capsule: tables still banned',
+    'no Markdown tables' in compiler._channel_contract('telegram'),
+)
+check(
+    'CLI capsule: tables still banned',
+    'NO Markdown tables' in compiler._channel_contract('cli'),
+)
+for channel_name, block in (('Telegram', telegram_block), ('Zalo', zalo_block), ('CLI', cli_block)):
+    check(f'{channel_name}: bullets are still allowed for lists', '`- ` bullets' in block)
+check(
+    'CLI: does not teach ** for bold',
+    not re.search(r'bold[^.\n]*\*\*', cli_block) and 'do not wrap words in `**`' in cli_block,
 )
 
 
-if _fails:
-    raise SystemExit(f'\nFAIL - test_chat_de_doc: {len(_fails)} lỗi')
+if _failed_names:
+    raise SystemExit(f'\nFAIL - test_chat_de_doc: {len(_failed_names)} lỗi')
 print('\nOK - test_chat_de_doc: tất cả pass')

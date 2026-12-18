@@ -1,74 +1,89 @@
-"""Cách tests/run.py chia test thành nhóm cho CI: không sót, không trùng, xác định được.
+"""Shard split of tests/run.py: every test lands in exactly one shard, and the split is stable.
 
     python tests/run.py run_chia_nhom
 
-CI chạy test Python trên 2 máy, mỗi máy một nhóm (`--shard i/2`). Một lỗi chia nhóm ở đây là
-test lặng lẽ không bao giờ chạy mà CI vẫn xanh, nên canary này kiểm đúng các khe đó, và kiểm
-luôn trên danh sách test THẬT đang có trong repo.
+CI spreads the Python tests over two runners (`--shard i/2`). If the split drops a file, that test
+simply never runs and CI still shows green, so this canary probes those gaps directly, using the
+real list of test files in the repo rather than a made-up one.
 """
 
 from _paths import ROOT  # noqa: E402
 import importlib.util
 import unittest
 
-_spec = importlib.util.spec_from_file_location('naota_tests_run', ROOT / 'tests' / 'run.py')
-R = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(R)
+
+def _load_runner():
+    # tests/run.py is a script, not a package module, so load it from its path.
+    spec = importlib.util.spec_from_file_location('naota_tests_run', ROOT / 'tests' / 'run.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def _ten_that():
-    return sorted(f.name for f in R.PY_DIR.glob('test_*.py'))
+runner = _load_runner()
 
 
-class ChiaNhom(unittest.TestCase):
-    def test_danh_sach_that_khong_sot_khong_trung(self):
-        ten = _ten_that()
-        self.assertGreater(len(ten), 100, 'quét thư mục test ra quá ít file, sai đường dẫn?')
-        for so_nhom in (1, 2, 3, 4):
-            nhom = R.chia_nhom(ten, so_nhom, R.doc_thoi_gian())
-            gop = [t for n in nhom for t in n]
-            self.assertEqual(sorted(gop), ten)
-            self.assertEqual(len(gop), len(set(gop)))
-            self.assertTrue(all(nhom))
+def repo_test_files():
+    return sorted(path.name for path in runner.PY_DIR.glob('test_*.py'))
 
-    def test_file_moi_chua_co_so_do_van_vao_dung_mot_nhom(self):
-        ten = _ten_that() + ['test_zz_moi_tinh.py']
-        nhom = R.chia_nhom(ten, 2, R.doc_thoi_gian())
-        self.assertEqual(sum(n.count('test_zz_moi_tinh.py') for n in nhom), 1)
 
-    def test_xac_dinh_duoc(self):
-        ten = _ten_that()
-        g = R.doc_thoi_gian()
-        self.assertEqual(R.chia_nhom(ten, 2, g), R.chia_nhom(list(reversed(ten)), 2, g))
+def flatten(shards):
+    return [name for shard in shards for name in shard]
 
-    def test_can_bang_theo_thoi_gian_va_nang_truoc(self):
-        g = {'a.py': 100, 'b.py': 60, 'c.py': 50, 'd.py': 10}
-        nhom = R.chia_nhom(list(g), 2, g)
-        self.assertEqual(nhom, [['a.py', 'd.py'], ['b.py', 'c.py']])
 
-    def test_dau_vao_hong_la_loi_ro_rang(self):
-        with self.assertRaises(ValueError):
-            R.chia_nhom([], 2, {})
-        with self.assertRaises(ValueError):
-            R.chia_nhom(['a.py', 'a.py'], 2, {})
-        with self.assertRaises(ValueError):
-            R.chia_nhom(['a.py'], 2, {})  # nhóm 2 rỗng
-        with self.assertRaises(ValueError):
-            R.chia_nhom(['a.py'], 0, {})
+class ShardSplit(unittest.TestCase):
+    def test_real_list_has_no_gap_and_no_duplicate(self):
+        names = repo_test_files()
+        self.assertGreater(len(names), 100, 'quét thư mục test ra quá ít file, sai đường dẫn?')
+        timings = runner.doc_thoi_gian()
+        for shard_count in (1, 2, 3, 4):
+            shards = runner.chia_nhom(names, shard_count, timings)
+            merged = flatten(shards)
+            self.assertEqual(sorted(merged), names)
+            self.assertEqual(len(merged), len(set(merged)))
+            self.assertTrue(all(shards))
 
-    def test_chay_rieng_tro_dung_file_that(self):
-        # Đổi tên một test đo thời gian mà quên sửa CHAY_RIENG thì nó lặng lẽ quay lại chạy chung và đỏ oan.
-        self.assertEqual(sorted(R.CHAY_RIENG - set(_ten_that())), [])
+    def test_untimed_new_file_lands_in_one_shard(self):
+        newcomer = 'test_zz_moi_tinh.py'
+        shards = runner.chia_nhom(repo_test_files() + [newcomer], 2, runner.doc_thoi_gian())
+        self.assertEqual(sum(shard.count(newcomer) for shard in shards), 1)
 
-    def test_tham_so(self):
-        ts = R.doc_tham_so(['--py', '--shard', '2/2', '--jobs=4', '-v', 'zalo'])
-        self.assertEqual(
-            (ts['shard'], ts['jobs'], ts['py'], ts['ver'], ts['loc']),
-            ((2, 2), 4, True, True, ['zalo']),
+    def test_split_ignores_input_order(self):
+        names = repo_test_files()
+        timings = runner.doc_thoi_gian()
+        forward = runner.chia_nhom(names, 2, timings)
+        backward = runner.chia_nhom(list(reversed(names)), 2, timings)
+        self.assertEqual(forward, backward)
+
+    def test_heaviest_first_balances_seconds(self):
+        seconds = {'a.py': 100, 'b.py': 60, 'c.py': 50, 'd.py': 10}
+        shards = runner.chia_nhom(list(seconds), 2, seconds)
+        self.assertEqual(shards, [['a.py', 'd.py'], ['b.py', 'c.py']])
+
+    def test_bad_input_raises(self):
+        bad_calls = (
+            ([], 2),
+            (['a.py', 'a.py'], 2),
+            (['a.py'], 2),  # one file cannot fill two shards
+            (['a.py'], 0),
         )
-        for xau in (['--shard', '3/2'], ['--shard', '0/2'], ['--jobs', '0'], ['--jobs'], ['--la']):
-            with self.assertRaises(ValueError, msg=xau):
-                R.doc_tham_so(xau)
+        for names, shard_count in bad_calls:
+            with self.assertRaises(ValueError):
+                runner.chia_nhom(names, shard_count, {})
+
+    def test_solo_list_names_real_files(self):
+        # A timing test renamed without updating CHAY_RIENG would quietly rejoin the shared pool
+        # and turn red for no real reason.
+        self.assertEqual(sorted(runner.CHAY_RIENG - set(repo_test_files())), [])
+
+    def test_argument_parsing(self):
+        parsed = runner.doc_tham_so(['--py', '--shard', '2/2', '--jobs=4', '-v', 'zalo'])
+        picked = (parsed['shard'], parsed['jobs'], parsed['py'], parsed['ver'], parsed['loc'])
+        self.assertEqual(picked, ((2, 2), 4, True, True, ['zalo']))
+        rejected = (['--shard', '3/2'], ['--shard', '0/2'], ['--jobs', '0'], ['--jobs'], ['--la'])
+        for argv in rejected:
+            with self.assertRaises(ValueError, msg=argv):
+                runner.doc_tham_so(argv)
 
 
 if __name__ == '__main__':

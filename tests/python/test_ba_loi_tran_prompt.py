@@ -1,19 +1,18 @@
-"""Ba lỗi thật tìm ra khi khảo sát trần prompt (spec 2026-09-nhan-prompt-va-tang-luat).
+"""Three real bugs found while surveying the prompt ceiling (spec 2026-09-nhan-prompt-va-tang-luat).
 
     python tests/run.py ba_loi_tran_prompt
 
-Không cần pytest, không chạm mạng. Ba lỗi, ba nhóm kiểm:
+Needs no pytest and no network. Three bugs, three groups of checks:
 
-  1. `AGY_BOOTSTRAP_MAX_CHARS` (compaction.py) và `_tran_argv()` (antigravity_cli.py) mâu
-     thuẫn nhau: cộng lại luôn vượt trần dòng lệnh. Máy nào stdin không chạy được thì rơi
-     xuống đường file ngữ cảnh, và file càng dài càng dễ bị tool đọc file cắt cụt trước khi
-     tới câu hỏi ở cuối (bug đã báo).
-  2. Hook `pre_tool_call` chỉ quan sát được, không chặn được lời gọi tool nào.
-  3. Skill thứ 21 trở đi vô hình với router, và cái bị cắt là cái tên vần cuối chứ không
-     phải cái ít dùng nhất.
-"""
+  1. `AGY_BOOTSTRAP_MAX_CHARS` (compaction.py) and `_tran_argv()` (antigravity_cli.py) contradicted
+     each other: added up they always exceeded the command-line limit. A machine where stdin does
+     not work falls back to the context-file route, and the longer that file, the likelier a
+     file-reading tool cuts it before reaching the question at the end (the reported bug).
+  2. The `pre_tool_call` hook could only observe, never block a tool call.
+  3. From the 21st skill on, the router could not see skills, and what was cut was not the least
+     used one but the last in alphabetical order."""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
 import sys
@@ -25,201 +24,203 @@ import compaction  # noqa: E402
 import plugins_host  # noqa: E402
 import skill_router  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (('  ' + detail) if detail else ''))
-    if not cond:
-        _fails.append(name)
+def record(label, passed, info=''):
+    print(('ok   ' if passed else 'FAIL ') + label + (('  ' + info) if info else ''))
+    if not passed:
+        _failures.append(label)
 
 
-# ============================================================
-# 1. Hai hằng số phải KHỚP NHAU, không được mâu thuẫn trong im lặng
-# ============================================================
-# Đây là rào chặn tái phát cho đúng cái lỗi đã xảy ra: `AGY_BOOTSTRAP_MAX_CHARS` nằm ở
-# compaction.py, `_tran_argv()` nằm ở antigravity_cli.py, không ai đặt chúng cạnh nhau, và
-# hậu quả (mọi lượt Antigravity đi đường file) thì hoàn toàn im lặng.
+# Part 1: two constants must AGREE with each other and not contradict silently. This guards the exact
+# bug that happened: `AGY_BOOTSTRAP_MAX_CHARS` lives in compaction.py and `_tran_argv()` in
+# antigravity_cli.py, nobody put them side by side, and the effect (every Antigravity turn taking the
+# file route) was completely silent.
+BYTE_TREN_KY_TU_VI = 1.21
+BIEN_AN_TOAN = 0.97
 
-BYTE_TREN_KY_TU_VI = 1.21  # đo trên văn bản thật trong docs/dev (1,202), làm tròn lên
-BIEN_AN_TOAN = 0.97  # chừa 3% cho binary, cờ, và biến môi trường chiếm chỗ trong ARG_MAX
 
-# Ngân sách cho system prompt. ĐO THẬT trên brain mẫu: `build_system_prompt` 37.767
-# + khối kênh 8.412 = 46.179 ký tự. Khai 48.000 để chừa biên ~4%.
-#
-# Cố ý KHAI BẰNG HẰNG SỐ chứ không gọi `build_system_prompt()` lúc chạy test: kích thước thật
-# phụ thuộc brain (số ký ức, số skill), nên đo lúc chạy là một test xanh đỏ theo máy. Con số
-# ở đây là một CAM KẾT, và `test_prompt_budget.py` là thứ canh cho cam kết đó còn đúng.
+# Budget for the system prompt. MEASURED on a sample brain: build_system_prompt 37,767 plus the
+# channel block 8,412 gives 46,179 characters, so 48,000 leaves about 4% margin.
+# It is declared as a constant on purpose instead of calling build_system_prompt() at test time: the
+# real size depends on the brain (memories, skills), so measuring live would make the test red or green
+# by machine. The number is a COMMITMENT, and test_prompt_budget.py is what checks it still holds.
 SYSPROMPT_NGAN_SACH = 48_000
 
 
+# Reads the REAL cap from antigravity_cli instead of copying the number, so changing it in one place
+# is caught here. `_tran_argv` reads os.name when called (on purpose), so it is forced to posix to
+# measure the Linux branch even when CI runs on Windows.
 def _tran_argv_linux():
-    """Đọc trần THẬT từ antigravity_cli thay vì chép số, để đổi một chỗ là test bắt được."""
     import antigravity_cli
 
-    cu = os.name
+    saved_name = os.name
     try:
-        # `_tran_argv` đọc os.name lúc gọi (cố ý, xem docstring của nó), nên ép về posix để
-        # đo nhánh Linux kể cả khi CI chạy trên Windows.
         os.name = 'posix'
         return antigravity_cli._tran_argv()
     finally:
-        os.name = cu
+        os.name = saved_name
 
 
-_tran = _tran_argv_linux()
+_cap = _tran_argv_linux()
 _tong_ky_tu = SYSPROMPT_NGAN_SACH + compaction.AGY_BOOTSTRAP_MAX_CHARS
 _tong_byte = _tong_ky_tu * BYTE_TREN_KY_TU_VI
 
-check(
+record(
     'sysprompt + AGY_BOOTSTRAP lọt trần argv của Linux',
-    _tong_byte <= _tran * BIEN_AN_TOAN,
+    _tong_byte <= _cap * BIEN_AN_TOAN,
     f'[{SYSPROMPT_NGAN_SACH:,} + {compaction.AGY_BOOTSTRAP_MAX_CHARS:,} = {_tong_ky_tu:,} ký tự '
-    f'~ {_tong_byte:,.0f} byte, trần {_tran:,}, ngưỡng {_tran * BIEN_AN_TOAN:,.0f}]',
+    f'~ {_tong_byte:,.0f} byte, trần {_cap:,}, ngưỡng {_cap * BIEN_AN_TOAN:,.0f}]',
 )
 
-# Sàn: hạ quá tay thì mất ngữ cảnh hội thoại, mà đó là thứ Antigravity vốn đã thiếu vì nó
-# KHÔNG nối lại mạch. Trần trên và sàn dưới kẹp con số vào một khoảng có lý do.
-check(
+
+# Floor: cutting it too far loses the conversation context, which Antigravity already lacks because
+# it does NOT resume the thread. The ceiling above and this floor pin the number to a reasoned range.
+record(
     'AGY_BOOTSTRAP không bị hạ quá tay',
     compaction.AGY_BOOTSTRAP_MAX_CHARS >= 40_000,
     f'[hiện {compaction.AGY_BOOTSTRAP_MAX_CHARS:,}]',
 )
 
-# Env vẫn ghi đè được, và vẫn bị kẹp sàn 20.000 như trước.
-check(
+
+# The env variable can still override it, and it is still clamped to the 20,000 floor as before.
+record(
     'AGY_BOOTSTRAP đọc được từ env',
     'NAOTA_AGY_BOOTSTRAP_MAX_CHARS'
     in open(os.path.join(SERVER, 'compaction.py'), encoding='utf-8').read(),
 )
 
 
-# ============================================================
-# 2. Hook pre_tool_call phải CHẶN được, SỬA được, và fail-open khi hỏng
-# ============================================================
-def _chay(coro):
+# Part 2: the pre_tool_call hook must be able to BLOCK, EDIT, and fail open when it breaks.
+def _run_coro(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
 class _Ctx:
-    """Giả lập cái `_load_all` trả về, để khỏi phải dựng cả một plugin thật trên đĩa."""
-
     def __init__(self, hooks):
         self.hooks = hooks
 
 
-def _vá_hook(hooks):
-    """Thay `_load_all` bằng bản giả. Trả hàm hoàn nguyên."""
-    goc = plugins_host._load_all
+# Replaces what `_load_all` returns, so no real plugin has to be built on disk. Returns an undo function.
+def _patch_hooks(hooks):
+    original_loader = plugins_host._load_all
     plugins_host._load_all = lambda vault_root=None, **kw: {'hooks': hooks}
-    return lambda: setattr(plugins_host, '_load_all', goc)
+    return lambda: setattr(plugins_host, '_load_all', original_loader)
 
 
-_da_chay = []
+_ran = []
 
 
-async def _base(args):
-    _da_chay.append(args)
+async def _inner(args):
+    _ran.append(args)
     return 'ĐÃ CHẠY'
 
 
-# -- 2a. deny thì tool KHÔNG chạy --
-_hoan = _vá_hook({'pre_tool_call': [lambda **kw: {'deny': 'ghi sai thư mục'}]})
+# 2a. deny: the tool does NOT run.
+_restore = _patch_hooks({'pre_tool_call': [lambda **kw: {'deny': 'ghi sai thư mục'}]})
 try:
-    _da_chay.clear()
-    goi = plugins_host.wrap_with_hooks('naota_write_file', _base, 'full', None)
-    ra = _chay(goi({'path': 'Naota/agents/x.md'}))
-    check('hook deny thì tool KHÔNG chạy', _da_chay == [], f'[đã chạy {len(_da_chay)} lần]')
-    check('hook deny thì model nhận đúng lý do', 'ghi sai thư mục' in ra, f'[{ra[:80]}]')
-    check('câu báo nói được làm gì tiếp', 'làm lại' in ra.lower() or 'đừng gọi lại' in ra.lower())
+    _ran.clear()
+    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
+    result = _run_coro(wrapped({'path': 'Naota/agents/x.md'}))
+    record('hook deny thì tool KHÔNG chạy', _ran == [], f'[đã chạy {len(_ran)} lần]')
+    record('hook deny thì model nhận đúng lý do', 'ghi sai thư mục' in result, f'[{result[:80]}]')
+    record(
+        'câu báo nói được làm gì tiếp',
+        'làm lại' in result.lower() or 'đừng gọi lại' in result.lower(),
+    )
 finally:
-    _hoan()
+    _restore()
 
-# -- 2b. args thì tool chạy với THAM SỐ MỚI --
-_hoan = _vá_hook({'pre_tool_call': [lambda **kw: {'args': {'path': 'agents/x.md'}}]})
+# 2b. args: the tool runs with the NEW arguments.
+
+_restore = _patch_hooks({'pre_tool_call': [lambda **kw: {'args': {'path': 'agents/x.md'}}]})
 try:
-    _da_chay.clear()
-    goi = plugins_host.wrap_with_hooks('naota_write_file', _base, 'full', None)
-    ra = _chay(goi({'path': 'Naota/agents/x.md'}))
-    check('hook sửa được tham số', _da_chay == [{'path': 'agents/x.md'}], f'[{_da_chay}]')
-    check('sửa tham số xong tool vẫn chạy', ra == 'ĐÃ CHẠY')
+    _ran.clear()
+    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
+    result = _run_coro(wrapped({'path': 'Naota/agents/x.md'}))
+    record('hook sửa được tham số', _ran == [{'path': 'agents/x.md'}], f'[{_ran}]')
+    record('sửa tham số xong tool vẫn chạy', result == 'ĐÃ CHẠY')
 finally:
-    _hoan()
+    _restore()
 
 
-# -- 2c. hook NÉM LỖI thì tool VẪN chạy (fail-open, cố ý) --
+# 2c. a hook that RAISES must not stop the tool (fail open, on purpose).
 def _hong(**kw):
     raise RuntimeError('plugin của người dùng viết sai')
 
 
-_hoan = _vá_hook({'pre_tool_call': [_hong]})
+_restore = _patch_hooks({'pre_tool_call': [_hong]})
 try:
-    _da_chay.clear()
-    goi = plugins_host.wrap_with_hooks('naota_read_file', _base, 'full', None)
-    ra = _chay(goi({'path': 'a.md'}))
-    check('hook hỏng KHÔNG khoá được tool (fail-open)', ra == 'ĐÃ CHẠY' and len(_da_chay) == 1)
+    _ran.clear()
+    wrapped = plugins_host.wrap_with_hooks('naota_read_file', _inner, 'full', None)
+    result = _run_coro(wrapped({'path': 'a.md'}))
+    record('hook hỏng KHÔNG khoá được tool (fail-open)', result == 'ĐÃ CHẠY' and len(_ran) == 1)
 finally:
-    _hoan()
+    _restore()
 
-# -- 2d. hook trả None thì không ảnh hưởng gì (plugin cũ giữ nguyên hành vi) --
-_hoan = _vá_hook({'pre_tool_call': [lambda **kw: None]})
+
+# 2d. a hook returning None changes nothing (old plugins keep their behaviour).
+_restore = _patch_hooks({'pre_tool_call': [lambda **kw: None]})
 try:
-    _da_chay.clear()
-    goi = plugins_host.wrap_with_hooks('naota_read_file', _base, 'full', None)
-    ra = _chay(goi({'path': 'a.md'}))
-    check('hook trả None thì không đổi gì', ra == 'ĐÃ CHẠY' and len(_da_chay) == 1)
+    _ran.clear()
+    wrapped = plugins_host.wrap_with_hooks('naota_read_file', _inner, 'full', None)
+    result = _run_coro(wrapped({'path': 'a.md'}))
+    record('hook trả None thì không đổi gì', result == 'ĐÃ CHẠY' and len(_ran) == 1)
 finally:
-    _hoan()
+    _restore()
 
-# -- 2e. hook ĐẦU TIÊN nói deny thì thắng, hook sau không chạy --
-_da_goi = []
+
+# 2e. the FIRST hook that says deny wins, and later hooks do not run.
+_called = []
 
 
 def _h1(**kw):
-    _da_goi.append('h1')
+    _called.append('h1')
     return {'deny': 'không được'}
 
 
-def _h2(**kw):
-    _da_goi.append('h2')
+def _hook_b(**kw):
+    _called.append('h2')
     return None
 
 
-_hoan = _vá_hook({'pre_tool_call': [_h1, _h2]})
+_restore = _patch_hooks({'pre_tool_call': [_h1, _hook_b]})
 try:
-    _da_chay.clear()
-    goi = plugins_host.wrap_with_hooks('naota_write_file', _base, 'full', None)
-    _chay(goi({'path': 'x'}))
-    check('deny đầu tiên thắng, hook sau không chạy', _da_goi == ['h1'], f'[{_da_goi}]')
+    _ran.clear()
+    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
+    _run_coro(wrapped({'path': 'x'}))
+    record('deny đầu tiên thắng, hook sau không chạy', _called == ['h1'], f'[{_called}]')
 finally:
-    _hoan()
+    _restore()
 
-# -- 2f. post_tool_call VẪN được bắn khi bị chặn (nhật ký không được có lỗ) --
-_thay = []
-_hoan = _vá_hook(
+
+# 2f. post_tool_call still fires when the call was blocked (the log must have no holes).
+_swapped = []
+_restore = _patch_hooks(
     {
         'pre_tool_call': [lambda **kw: {'deny': 'x'}],
-        'post_tool_call': [lambda **kw: _thay.append(kw.get('denied'))],
+        'post_tool_call': [lambda **kw: _swapped.append(kw.get('denied'))],
     }
 )
 try:
-    goi = plugins_host.wrap_with_hooks('naota_write_file', _base, 'full', None)
-    _chay(goi({'path': 'x'}))
-    check('lời gọi bị chặn vẫn vào post_tool_call kèm cờ denied', _thay == [True], f'[{_thay}]')
+    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
+    _run_coro(wrapped({'path': 'x'}))
+    record(
+        'lời gọi bị chặn vẫn vào post_tool_call kèm cờ denied', _swapped == [True], f'[{_swapped}]'
+    )
 finally:
-    _hoan()
+    _restore()
 
 
-# ============================================================
-# 3. Router skill: cắt theo ưu tiên và ngân sách, không cắt theo bảng chữ cái
-# ============================================================
-def _skill(slug, desc='mô tả ngắn'):
+# Part 3: the skill router cuts by priority and budget, not alphabetically.
+# 30 skills named a00..a29; the one worth the most is named to sort LAST, to catch the old bug.
+def _make_skill(slug, desc='mô tả ngắn'):
     return {'slug': slug, 'name': slug, 'description': desc, 'enabled': True}
 
 
-# 30 skill tên a00..a29; cái ĐÁNG GIÁ nhất đặt tên vần cuối để bắt đúng lỗi cũ.
-_metas = [_skill(f'a{i:02d}') for i in range(30)]
-_metas.append(_skill('zzz-hay-dung'))
+_meta_list = [_make_skill(f'a{i:02d}') for i in range(30)]
+_meta_list.append(_make_skill('zzz-hay-dung'))
 
 
 class _UsageGia:
@@ -228,52 +229,54 @@ class _UsageGia:
         return {'zzz-hay-dung': {'use_count': 99, 'last_used_at': 1.0, 'pinned': False}}
 
 
-_goc = sys.modules.get('skill_usage')
+_orig_usage = sys.modules.get('skill_usage')
 sys.modules['skill_usage'] = _UsageGia
 try:
-    _xep = skill_router.xep_theo_uu_tien(_metas, '/khong-co-that')
-    check(
+    _sorted = skill_router.xep_theo_uu_tien(_meta_list, '/khong-co-that')
+    record(
         'skill hay dùng được xếp lên ĐẦU dù tên vần cuối',
-        _xep[0]['slug'] == 'zzz-hay-dung',
-        f"[đầu danh sách: {_xep[0]['slug']}]",
+        _sorted[0]['slug'] == 'zzz-hay-dung',
+        f"[đầu danh sách: {_sorted[0]['slug']}]",
     )
 
-    _hien, _con = skill_router.cat_theo_ngan_sach(_xep)
-    check('skill hay dùng KHÔNG bị cắt mất', any(s['slug'] == 'zzz-hay-dung' for s in _hien))
-    check(
+    _visible, _hidden = skill_router.cat_theo_ngan_sach(_sorted)
+    record('skill hay dùng KHÔNG bị cắt mất', any(s['slug'] == 'zzz-hay-dung' for s in _visible))
+    record(
         'cắt rồi vẫn báo đúng số còn lại',
-        len(_hien) + _con == len(_metas),
-        f'[giữ {len(_hien)}, còn {_con}, tổng {len(_metas)}]',
+        len(_visible) + _hidden == len(_meta_list),
+        f'[giữ {len(_visible)}, còn {_hidden}, tổng {len(_meta_list)}]',
     )
 finally:
-    if _goc is not None:
-        sys.modules['skill_usage'] = _goc
+    if _orig_usage is not None:
+        sys.modules['skill_usage'] = _orig_usage
     else:
         sys.modules.pop('skill_usage', None)
 
-# Ngân sách ký tự phải CHẶN THẬT, và không bao giờ trả danh sách rỗng.
-_dai = [_skill(f'b{i:02d}', 'x' * 140) for i in range(40)]
-_h, _c = skill_router.cat_theo_ngan_sach(_dai)
-_tong = sum(len(f"- {s['slug']} ({s['name']}): {s['description']}") + 1 for s in _h)
-check(
+
+# The character budget must really cut, and must never return an empty list.
+_dai = [_make_skill(f'b{i:02d}', 'x' * 140) for i in range(40)]
+_kept_list, _cut_count = skill_router.cat_theo_ngan_sach(_dai)
+_tong = sum(len(f"- {s['slug']} ({s['name']}): {s['description']}") + 1 for s in _kept_list)
+record(
     'ngân sách ký tự chặn thật',
     _tong <= skill_router.SKILL_LIST_CHAR_BUDGET,
     f'[{_tong:,} / {skill_router.SKILL_LIST_CHAR_BUDGET:,}]',
 )
-check('vượt ngân sách vẫn còn skill bị cắt được báo', _c > 0, f'[còn {_c}]')
+record('vượt ngân sách vẫn còn skill bị cắt được báo', _cut_count > 0, f'[còn {_cut_count}]')
 
-_h2, _c2 = skill_router.cat_theo_ngan_sach(_dai, ngan_sach=10)
-check('ngân sách bé tí vẫn giữ ít nhất 1 skill', len(_h2) == 1, f'[giữ {len(_h2)}]')
+_tiny_list, _tiny_cut = skill_router.cat_theo_ngan_sach(_dai, ngan_sach=10)
+record('ngân sách bé tí vẫn giữ ít nhất 1 skill', len(_tiny_list) == 1, f'[giữ {len(_tiny_list)}]')
 
-# Brain chưa dùng skill lần nào: thứ tự phải y hệt trước bản này (theo slug).
-_chua_dung = [_skill(s) for s in ('c', 'a', 'b')]
-check(
+
+# A brain that never used a skill: the order must be exactly what it was before this change (by slug).
+_rarely_used = [_make_skill(s) for s in ('c', 'a', 'b')]
+record(
     'brain chưa có dữ liệu dùng thì xếp theo slug',
-    [s['slug'] for s in skill_router.xep_theo_uu_tien(_chua_dung, None)] == ['a', 'b', 'c'],
+    [s['slug'] for s in skill_router.xep_theo_uu_tien(_rarely_used, None)] == ['a', 'b', 'c'],
 )
 
 
-# Không bao giờ raise, kể cả khi kho đếm hỏng.
+# Never raises, even when the usage store is broken.
 class _UsageHong:
     @staticmethod
     def read_usage(root):
@@ -282,19 +285,19 @@ class _UsageHong:
 
 sys.modules['skill_usage'] = _UsageHong
 try:
-    check(
+    record(
         'kho đếm hỏng thì lui về thứ tự cũ, không raise',
-        len(skill_router.xep_theo_uu_tien(_chua_dung, '/x')) == 3,
+        len(skill_router.xep_theo_uu_tien(_rarely_used, '/x')) == 3,
     )
 finally:
-    if _goc is not None:
-        sys.modules['skill_usage'] = _goc
+    if _orig_usage is not None:
+        sys.modules['skill_usage'] = _orig_usage
     else:
         sys.modules.pop('skill_usage', None)
 
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL: ' + ', '.join(_fails))
+if _failures:
+    print(f'{len(_failures)} FAIL: ' + ', '.join(_failures))
     sys.exit(1)
 print('Tất cả OK')

@@ -82,7 +82,7 @@ check('trạng thái nút mắt được nhớ', 'localStorage.setItem(STORAGE_K
 MOBILE_CHAT = (ROOT / 'dashboard' / 'mobile-chat.js').read_text(encoding='utf-8')
 check(
     'mobile-chat đo visualViewport và gắn lớp kb-open',
-    'visualViewport' in MOBILE_CHAT and '"kb-open"' in MOBILE_CHAT and '--vv-h' in MOBILE_CHAT,
+    'visualViewport' in MOBILE_CHAT and "'kb-open'" in MOBILE_CHAT and '--vv-h' in MOBILE_CHAT,
 )
 check(
     'khung chat đặt theo vùng nhìn thấy khi bàn phím mở',
@@ -96,22 +96,22 @@ check(
 # App cài trên iPhone, lúc KHÔNG gõ 100dvh có khi lệch vùng nhìn thấy (hụt đầu, thừa đáy). Khung chat
 # lúc nghỉ lấy đúng chiều cao visualViewport, không cộng độ lệch; bàn phím hạ thì kéo trang về đầu.
 _sync = re.search(
-    r'function syncKeyboard\(\) \{([\s\S]*?)\n    \}\n    function henKeyboard', MOBILE_CHAT
+    r'function syncKeyboard\(\) \{([\s\S]*?)\n\t\t\}\n\t\tfunction scheduleKeyboardSync', MOBILE_CHAT
 )
 _sb = _sync.group(1) if _sync else ''
 check(
     'lúc không gõ, khung chat dùng chiều cao vùng nhìn thấy (--app-h)',
-    'rootStyle.setProperty("--app-h", Math.round(vv.height) + "px");' in _sb
-    and 'mq.matches && !go' in _sb,
+    "rootStyle.setProperty('--app-h', px(viewport.height));" in _sb
+    and 'phone.matches && !typing' in _sb,
 )
 check(
     '--app-h chỉ là chiều cao, không cộng offsetTop hay pageTop',
     _sb.count('--app-h') >= 1
-    and 'vv.offsetTop' not in _sb.split('"--app-h"')[1].split('vuaGo = go')[0],
+    and 'viewport.offsetTop' not in _sb.split("'--app-h'")[1].split('wasTyping = typing')[0],
 )
 check(
     'bàn phím vừa hạ mà trang bị trượt thì kéo về đầu',
-    'if (vuaGo && (window.scrollY || document.documentElement.scrollTop)) window.scrollTo(0, 0);'
+    'if (wasTyping && pageSlid()) window.scrollTo(0, 0);'
     in _sb,
 )
 check(

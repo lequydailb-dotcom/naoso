@@ -1,15 +1,16 @@
-"""Signing in to Claude from the Models page only says yes when the CLI really is signed in.
+"""The Models page may only report a Claude sign-in once the CLI is truly signed in.
 
-    python tests/run.py claude_login_verify      (no network: a fake `claude` stands in for the CLI)
+    python tests/run.py claude_login_verify      (offline: a fake `claude` plays the CLI)
 
-Why this file exists: `claude auth login` prints "Login successful." and exits 0 even when it could not SAVE the
-credentials (on a Mac they go to the Keychain). Naota believed that line, told the card the sign-in worked, and the
-card's own check then read "Not signed in" with no reason given. A customer on a MacBook tried 4-5 times
-. Also pinned: a bare "logged in" no longer counts as success (it matched "not logged in"), and a wrong
-code followed by a right one is not answered with the first code's error.
+Background: `claude auth login` prints "Login successful." and exits 0 even when it failed
+to STORE the credentials (on macOS they belong in the Keychain). Naota trusted that line,
+showed a success, and the card's follow-up check then said "Not signed in" with no
+explanation; one MacBook user retried four or five times. Two more traps are covered here:
+a plain "logged in" no longer counts as success (it also matches "not logged in"), and a
+wrong code followed by a correct one is not answered with the first code's error.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import os
 import stat
 import sys
@@ -21,7 +22,7 @@ import claude_cli  # noqa: E402
 _fails = []
 
 
-def check(name, cond):
+def check(name, cond) -> None:
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
         _fails.append(name)
@@ -31,17 +32,21 @@ if os.name == 'nt':
     print('skip: the fake CLI is a POSIX script')
     sys.exit(0)
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-claude-login-'))
-_STATE = _TMP / 'main-state'
-_FAKE = _TMP / 'claude'
-# auth login: prints like the real 2.1.x CLI, then reads codes. "good#s" saves and succeeds, "nosave#s" says
-# success WITHOUT saving (the Keychain case), "wrong#s" is refused and exits 1, a code with no "#" is rejected
-# and the CLI keeps waiting. auth status: signed in when the state file exists.
-_FAKE.write_text(
+_WORKDIR = Path(tempfile.mkdtemp(prefix='naota-claude-login-'))
+_MACHINE_LOGIN = _WORKDIR / 'main-state'
+_FAKE_CLI = _WORKDIR / 'claude'
+
+# Behaviour of the stand-in CLI.
+#   auth login  -> prints the same banner as the real 2.1.x CLI, then reads codes:
+#                  "good#s" stores the login and succeeds, "nosave#s" claims success
+#                  without storing (the Keychain failure), "wrong#s" is refused with exit 1,
+#                  and a code without "#" is rejected while the CLI keeps waiting.
+#   auth status -> signed in exactly when the state file exists.
+_FAKE_CLI.write_text(
     f"""#!{sys.executable}
 import json, os, sys
 state = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "state") if os.environ.get("CLAUDE_CONFIG_DIR") \\
-    else {str(_STATE)!r}
+    else {str(_MACHINE_LOGIN)!r}
 if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps({{"loggedIn": os.path.exists(state), "email": "a@b.c", "subscriptionType": "max"}}))
     sys.exit(0)
@@ -64,75 +69,97 @@ sys.exit(2)
 """,
     encoding='utf-8',
 )
-_FAKE.chmod(_FAKE.stat().st_mode | stat.S_IEXEC)
-claude_cli.find_claude_cli = lambda: str(_FAKE)
+_FAKE_CLI.chmod(_FAKE_CLI.stat().st_mode | stat.S_IEXEC)
+claude_cli.find_claude_cli = lambda: str(_FAKE_CLI)
 
 
-def start(env=None):
+def begin_sign_in(env=None):
+    """Forget any earlier login, open a new sign-in and confirm the link comes back."""
+    _MACHINE_LOGIN.unlink(missing_ok=True)
     claude_cli.auth_quen_cache()
-    d = claude_cli.auth_login_ui_start(env)
+    opened = claude_cli.auth_login_ui_start(env)
     check(
         'the sign-in link comes back',
-        d.get('ok') and d.get('url', '').startswith('https://claude.com/'),
+        opened.get('ok') and opened.get('url', '').startswith('https://claude.com/'),
     )
-    return d
+    return opened
 
 
-# ---- 1. The CLI says success but saved nothing: the card must hear why, not a silent yes ----
-_STATE.unlink(missing_ok=True)
-start()
-r = claude_cli.auth_login_ui_code('nosave#s')
-check('success line without saved credentials -> ok False', r.get('ok') is False)
-check('the error says the sign-in was not saved', 'claude auth login' in (r.get('error') or ''))
-check('the error has no em dash', '—' not in (r.get('error') or ''))
+def submit(code):
+    return claude_cli.auth_login_ui_code(code)
 
-# ---- 2. A real sign-in still goes through, and the card's cache is fresh ----
-_STATE.unlink(missing_ok=True)
-start()
-r = claude_cli.auth_login_ui_code('good#s')
-check('a saved sign-in -> ok True', r.get('ok') is True)
-check(
-    "the card reads signed in right away (no stale 'not signed in' cache)",
-    claude_cli.auth_status().get('connected') is True,
-)
 
-# ---- 3. A malformed code, then the right one: the first error must not answer the second ----
-_STATE.unlink(missing_ok=True)
-start()
-r1 = claude_cli.auth_login_ui_code('nohash')
-check(
-    "malformed code -> the CLI's own reason",
-    r1.get('ok') is False and 'Invalid code' in (r1.get('error') or ''),
-)
-r2 = claude_cli.auth_login_ui_code('good#s')
-check('the next, right code signs in', r2.get('ok') is True)
+def error_text(reply):
+    return reply.get('error') or ''
 
-# ---- 4. A refused code ends the CLI; the reason reaches the card ----
-_STATE.unlink(missing_ok=True)
-start()
-r = claude_cli.auth_login_ui_code('wrong#s')
-check(
-    "refused code -> ok False with the CLI's reason",
-    r.get('ok') is False and 'accepted' in (r.get('error') or ''),
-)
-r = claude_cli.auth_login_ui_code('good#s')
-check('pasting into an ended sign-in asks for a new link', r.get('ok') is False and r.get('error'))
 
-# ---- 5. An extra plan account verifies against ITS folder, not the machine's login ----
-_STATE.unlink(missing_ok=True)
-_acc = _TMP / 'acc2'
-_acc.mkdir()
-start({'CLAUDE_CONFIG_DIR': str(_acc)})
-r = claude_cli.auth_login_ui_code('good#s')
-check('extra account saved in its folder -> ok True', r.get('ok') is True)
-check("the machine's own login was not touched", not _STATE.exists())
+def case_success_line_without_saved_login():
+    # The card has to learn why it failed instead of getting a silent yes.
+    begin_sign_in()
+    reply = submit('nosave#s')
+    check('success line without saved credentials -> ok False', reply.get('ok') is False)
+    check('the error says the sign-in was not saved', 'claude auth login' in error_text(reply))
+    check('the error has no em dash', '\u2014' not in error_text(reply))
 
-# ---- 6. Success detection no longer matches "not logged in" ----
-check(
-    "'Not logged in' is not success",
-    not claude_cli._login_line_done('not logged in. run claude auth login'),
-)
-check("'Login successful.' is success", claude_cli._login_line_done('login successful.'))
+
+def case_real_sign_in():
+    begin_sign_in()
+    reply = submit('good#s')
+    check('a saved sign-in -> ok True', reply.get('ok') is True)
+    check(
+        "the card reads signed in right away (no stale 'not signed in' cache)",
+        claude_cli.auth_status().get('connected') is True,
+    )
+
+
+def case_bad_code_then_good_code():
+    begin_sign_in()
+    first_reply = submit('nohash')
+    check(
+        "malformed code -> the CLI's own reason",
+        first_reply.get('ok') is False and 'Invalid code' in error_text(first_reply),
+    )
+    second_reply = submit('good#s')
+    check('the next, right code signs in', second_reply.get('ok') is True)
+
+
+def case_refused_code_ends_the_cli():
+    begin_sign_in()
+    reply = submit('wrong#s')
+    check(
+        "refused code -> ok False with the CLI's reason",
+        reply.get('ok') is False and 'accepted' in error_text(reply),
+    )
+    late_reply = submit('good#s')
+    check(
+        'pasting into an ended sign-in asks for a new link',
+        late_reply.get('ok') is False and late_reply.get('error'),
+    )
+
+
+def case_extra_account_uses_its_own_folder():
+    extra_account_dir = _WORKDIR / 'acc2'
+    extra_account_dir.mkdir()
+    begin_sign_in({'CLAUDE_CONFIG_DIR': str(extra_account_dir)})
+    reply = submit('good#s')
+    check('extra account saved in its folder -> ok True', reply.get('ok') is True)
+    check("the machine's own login was not touched", not _MACHINE_LOGIN.exists())
+
+
+def case_success_wording():
+    check(
+        "'Not logged in' is not success",
+        not claude_cli._login_line_done('not logged in. run claude auth login'),
+    )
+    check("'Login successful.' is success", claude_cli._login_line_done('login successful.'))
+
+
+case_success_line_without_saved_login()
+case_real_sign_in()
+case_bad_code_then_good_code()
+case_refused_code_ends_the_cli()
+case_extra_account_uses_its_own_folder()
+case_success_wording()
 
 if _fails:
     print(f'\n{len(_fails)} FAIL')

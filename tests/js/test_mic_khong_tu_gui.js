@@ -43,7 +43,7 @@ check(
 // Opening-state and deferred-stop behavior execute in test_voice_capture_lifecycle.js.
 check(
   'stopListening ghi nợ khi phiên đang mở dở',
-  /else if \(this\._starting\) \{[\s\S]{0,400}this\._stopPending = true;/.test(voice),
+  /if \(this\._starting\) this\._stopPending = true;/.test(voice),
 );
 check(
   'onstart trả nợ: abort ngay, không báo onStart',
@@ -53,16 +53,16 @@ check(
 );
 check(
   'start() ném InvalidStateError thì GIỮ cờ _starting (phiên cũ vẫn sắp mở)',
-  /if \(!e \|\| e\.name !== "InvalidStateError"\) this\._starting = false;/.test(voice),
+  /if \(!e \|\| e\.name !== 'InvalidStateError'\) this\._starting = false;/.test(voice),
 );
 check(
   'onstart hạ cờ _starting',
-  /onstart = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice),
+  /_onRecognizerStart\(\) \{\s*\n\s*this\._starting = false;/.test(voice),
 );
-check('onend hạ cờ _starting', /onend = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice));
+check('onend hạ cờ _starting', /_onRecognizerEnd\(\) \{\s*\n\s*this\._starting = false;/.test(voice));
 check(
   'onerror hạ cờ _starting',
-  /onerror = \(event\) => \{\s*\n\s*this\._starting = false;/.test(voice),
+  /_onRecognizerError\(event\) \{\s*\n\s*this\._starting = false;/.test(voice),
 );
 
 // ---- 2. Barge-in chỉ rình khi người dùng ĐANG nói chuyện bằng giọng ----

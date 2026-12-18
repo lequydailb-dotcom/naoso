@@ -1,13 +1,15 @@
-"""Các thao tác TỐN LƯỢT của bộ chạy pilot achieve (lần 3), tách khỏi script để test được bằng ca âm.
+"""The COST-BEARING steps of the achieve pilot runner (third run), kept out of the script so that
+negative cases can test them.
 
-Review bộ chạy achieve (P2-1): một kiểm hỏng chỉ được ghi lại, còn luồng vẫn dựng server giai đoạn 2 và cấp
-lượt bản sửa. Sửa bằng CỔNG CHI PHÍ đặt ngay trong ba thao tác có thể dẫn tới lượt gọi model: dựng server (nhịp chạy
-là lịch được nhận), gửi tin chat, bấm xác nhận. Đã có bất kỳ kiểm nào hỏng thì cả ba từ chối, nên không nhánh điều
-phối nào (kể cả nhánh viết sau này) cấp thêm lượt sau khi tiền điều kiện đã hỏng.
+Review of the runner (P2-1): a failed check was only recorded, and the flow still started the
+phase-2 server and granted the fix turn. The fix is a COST GATE inside the three operations that
+can lead to a model call: starting the server (its tick is the schedule being accepted), sending a
+chat message and pressing confirm. Once any check has failed, all three refuse, so no dispatch
+branch (including one written later) can grant another call after a precondition broke.
 
-P2-2: tin báo của một giai đoạn phải là tin MỚI của đúng giai đoạn đó: dòng outbox đúng mục tiêu, đúng loại, đúng
-revision, và tin `outbox:<id>` có biên nhận nằm trong ĐÚNG phiên người giao việc. Cờ `delivered` của outbox không đủ.
-"""
+P2-2: the notice of a phase must be a NEW message of exactly that phase: an outbox row with the
+right goal, kind and revision, and an `outbox:<id>` message with a receipt inside the right
+session of the person who gave the task. The outbox `delivered` flag alone is not enough."""
 
 from __future__ import annotations
 
@@ -19,13 +21,12 @@ import time
 
 
 class GateClosed(Exception):
-    """Cổng chi phí đóng: không cấp thêm lượt hay thao tác nào nữa."""
+    pass
 
 
+# Records check results and owns the cost gate. A technical failure (host or runner) and a
+# contract failure (script mismatch) both close the gate.
 class Checks:
-    """Ghi kết quả kiểm và giữ CỔNG CHI PHÍ. kind=technical: lỗi host/bộ chạy; kind=contract: lệch hợp đồng kịch bản.
-    Cả hai đều đóng cổng."""
-
     def __init__(self, echo=print):
         self.log, self.fails, self.contract, self.echo = [], [], [], echo
 
@@ -40,17 +41,16 @@ class Checks:
         return self.fails + self.contract
 
     def require(self, action: str) -> None:
-        bad = self.failures()
-        if bad:
+        broken = self.failures()
+        if broken:
             raise GateClosed(
-                f'{action}: không làm vì đã có {len(bad)} kiểm hỏng (đầu tiên: {bad[0]})'
+                f'{action}: không làm vì đã có {len(broken)} kiểm hỏng (đầu tiên: {broken[0]})'
             )
 
 
+# The real Naota server of the checkout. start() passes the cost gate before spawning;
+# kill() does not, because stopping must always be allowed.
 class Server:
-    """Server Naota thật của checkout. start() đi qua cổng chi phí TRƯỚC khi dựng tiến trình; kill() không qua cổng
-    (dừng luôn được phép). popen/health thay được trong test."""
-
     def __init__(
         self, *, root, port, base, env0, phase_ceiling, checks, cli='', popen=None, health=None
     ):
@@ -108,12 +108,12 @@ class Server:
             stderr=subprocess.STDOUT,
             creationflags=flags,
         )
-        t0 = time.time()
-        while time.time() - t0 < wait_s:
+        started_at = time.time()
+        while time.time() - started_at < wait_s:
             if self.proc.poll() is not None:
                 raise RuntimeError(f'server thoát sớm, xem server-{self.n}.log')
             if self.health():
-                return round(time.time() - t0, 1)
+                return round(time.time() - started_at, 1)
             time.sleep(1)
         raise RuntimeError('server không lên kịp')
 
@@ -132,39 +132,34 @@ class Server:
             time.sleep(2)
 
 
+# One chat turn: cost gate first, then a ledger slot BEFORE sending. An error or a timeout still
+# counts and is never retried; unclear outcomes close the gate instead of resending.
 def chat_turn(checks, ledger, label, send):
-    """MỘT lượt chat: qua cổng chi phí, rồi giữ chỗ trong sổ TRƯỚC khi gửi. Lỗi hay hết giờ vẫn tính, không thử lại.
-    `send()` trả (session_id, frames, tools, answer, turn_done) với turn_done là khung kết thúc lượt (có `engine_status`).
-
-    `turn_done` chỉ nói lượt đã KẾT THÚC (pilot lần 4: lỗi đăng nhập đi ra như câu trả lời thường rồi turn_done). Engine
-    phải báo `engine_status == "ok"` thì lượt mới được tính là bộ não đã chạy và mới được đánh giá định tuyến. Lỗi engine,
-    không rõ kết cục, hay thiếu trường: ghi lỗi KỸ THUẬT, đóng cổng, không gửi lại. Trả (kết quả của send, trạng thái sổ)."""
     checks.require(f'gửi tin chat {label}')
     if not ledger.reserve(label):
         raise GateClosed(
             f'{label}: hết lượt chat đã duyệt ({ledger.used()}/{ledger.limit}), không gửi'
         )
     try:
-        res = send()
-    except Exception as e:  # noqa: BLE001
-        ledger.settle(label, f'error:{type(e).__name__}')
+        reply = send()
+    except Exception as err:  # noqa: BLE001
+        ledger.settle(label, f'error:{type(err).__name__}')
         raise GateClosed(
-            f'{label}: lượt chat lỗi ({type(e).__name__}); đã tính vào hạn mức, không thử lại'
+            f'{label}: lượt chat lỗi ({type(err).__name__}); đã tính vào hạn mức, không thử lại'
         )
-    frames = res[1] or []
-    done = (res[4] if len(res) > 4 else None) or {}
-    status = 'done' if frames and frames[-1] == 'turn_done' else 'incomplete'
-    eng = done.get('engine_status')
+    frame_types = reply[1] or []
+    done = (reply[4] if len(reply) > 4 else None) or {}
+    status = 'done' if frame_types and frame_types[-1] == 'turn_done' else 'incomplete'
+    engine_state = done.get('engine_status')
     turn = done.get('turn_status')
-    if status == 'done' and eng != 'ok':
-        status = f"engine_{eng or 'missing'}"
+    if status == 'done' and engine_state != 'ok':
+        status = f"engine_{engine_state or 'missing'}"
     elif status == 'done' and turn != 'completed':
-        # Engine đã trả final nhưng LƯỢT bị huỷ hay lỗi sau đó (review sửa pilot 4, P2-2): không phải lượt hợp lệ.
         status = f"turn_{turn or 'missing'}"
     ledger.settle(label, status)
     if status != 'done':
         checks.check(
-            f"{label} engine chạy thành công và lượt hoàn tất (engine_status={eng!r}, turn_status={turn!r}, "
+            f"{label} engine chạy thành công và lượt hoàn tất (engine_status={engine_state!r}, turn_status={turn!r}, "
             f"{done.get('engine_error')!r}); turn_done một mình không chứng minh bộ não đã chạy",
             False,
         )
@@ -172,13 +167,13 @@ def chat_turn(checks, ledger, label, send):
             f'{label}: lượt chat kết thúc mà engine không chạy thành công ({status}); lỗi kỹ thuật, '
             'không đánh giá định tuyến, không gửi lại'
         )
-        exc.result = res  # bộ chạy vẫn ghi trace của lượt hỏng vào báo cáo
+        exc.result = reply
         raise exc
-    return res, status
+    return reply, status
 
 
+# Simulates the user pressing the accept button for one criterion through the API.
 def accept(checks, http, goal_id, view, criterion, tag='pilot3'):
-    """Bấm "Đạt yêu cầu" cho MỘT tiêu chí qua API (thao tác mô phỏng). Qua cổng chi phí trước."""
     checks.require(f"bấm Đạt yêu cầu cho {criterion.get('id')}")
     return http(
         'POST',
@@ -194,168 +189,162 @@ def accept(checks, http, goal_id, view, criterion, tag='pilot3'):
 
 
 def outbox_rows(raw_rows) -> list:
-    """Chuẩn hoá dòng outbox (id, goal_id, kind, payload_json, delivered_at) thành dict có revision."""
-    out = []
-    for r in raw_rows:
+    collected = []
+    for row in raw_rows:
         try:
-            payload = json.loads(r[3] or '{}')
+            payload = json.loads(row[3] or '{}')
         except Exception:  # noqa: BLE001
             payload = {}
-        out.append(
+        collected.append(
             {
-                'id': int(r[0]),
-                'goal_id': r[1],
-                'kind': r[2],
+                'id': int(row[0]),
+                'goal_id': row[1],
+                'kind': row[2],
                 'revision': payload.get('revision'),
-                'delivered': r[4] is not None,
+                'delivered': row[4] is not None,
             }
         )
-    return out
+    return collected
 
 
+# The notice for exactly this stage must reach exactly this session; an earlier revision or a
+# different session does not count.
 def stage_notice(rows, session_reports, goal_id, kind, revision) -> tuple:
-    """Tin báo của ĐÚNG giai đoạn đã về ĐÚNG phiên chưa. rows: outbox_rows(); session_reports: các khối báo cáo đọc
-    từ phiên người giao việc ({goal_id, report, receipt}).
-
-    Đạt khi: có ít nhất một dòng outbox của goal_id, loại `kind`, revision `revision`; MỌI dòng như thế đã giao; và
-    mỗi dòng có tin `outbox:<id>` của goal_id kèm biên nhận trong phiên. Tin của loại khác (thẻ reframe), revision
-    khác (bản đầu) hay phiên khác không được tính. Trả (ok, lý do)."""
-    want = [
-        r
-        for r in rows
-        if r['goal_id'] == goal_id and r['kind'] == kind and r['revision'] == revision
+    wanted = [
+        row
+        for row in rows
+        if row['goal_id'] == goal_id and row['kind'] == kind and row['revision'] == revision
     ]
-    if not want:
+    if not wanted:
         return False, f'không có tin {kind} nào cho revision {revision}'
-    for r in want:
-        if not r['delivered']:
-            return False, f"tin outbox:{r['id']} chưa giao"
-        key = f"outbox:{r['id']}"
-        hits = [
-            x for x in session_reports if x.get('report') == key and x.get('goal_id') == goal_id
+    for row in wanted:
+        if not row['delivered']:
+            return False, f"tin outbox:{row['id']} chưa giao"
+        key = f"outbox:{row['id']}"
+        matches = [
+            entry
+            for entry in session_reports
+            if entry.get('report') == key and entry.get('goal_id') == goal_id
         ]
-        if not hits:
+        if not matches:
             return False, f'tin {key} không có trong phiên người giao việc'
-        if not all(x.get('receipt') for x in hits):
+        if not all(entry.get('receipt') for entry in matches):
             return False, f'tin {key} trong phiên không có biên nhận của host'
-    return True, f'{len(want)} tin {kind} của revision {revision} có trong phiên, có biên nhận'
+    return True, f'{len(wanted)} tin {kind} của revision {revision} có trong phiên, có biên nhận'
 
 
+# Keep every background output of a goal verbatim so a reviewer can read it later. If any copy
+# fails, or an action reports success but the file is missing, return ok=False so the runner
+# KEEPS the sandbox.
 def preserve_work_outputs(store, principal, goal_id, deliv, out_path, preserve):
-    """Lưu NGUYÊN VẸN mọi đầu ra việc nền của một mục tiêu (review mã bàn giao, P2-1). `preserve(src, label)` chép file
-    ra cạnh báo cáo, trả {"ok", "sha256", ...}.
-
-    Đầu ra có thể đã nằm trên đĩa mà action chưa có receipt (khe giữa lúc ghi và finish_action, hay tiến trình chết).
-    Nên tìm cả theo đường dẫn host quy định (`output_root/<action id>.md`, đúng chỗ `_reconcile` đối soát) và mọi file
-    .md còn lại trong vùng làm việc. Bản không có receipt thành công được lưu với nhãn `unverified`, KHÔNG nâng thành
-    succeeded. Không lưu được bản nào, hay action succeeded mà không thấy file: ok=False để bộ chạy GIỮ sandbox."""
     import os as _os
     from pathlib import Path as _P
 
-    out, ok = [], True
-    g0 = store.get(principal, goal_id)
-    root = _P(g0.output_root) if g0 is not None and getattr(g0, 'output_root', '') else None
-    pub = store.published(principal, goal_id, deliv) or {}
+    collected, ok = [], True
+    goal_before = store.get(principal, goal_id)
+    root = (
+        _P(goal_before.output_root)
+        if goal_before is not None and getattr(goal_before, 'output_root', '')
+        else None
+    )
+    published_info = store.published(principal, goal_id, deliv) or {}
     events = [
-        {'kind': e.get('kind'), 'revision': e.get('revision'), 'payload': e.get('payload')}
-        for e in store.events(principal, goal_id)
-        if str(e.get('kind') or '').startswith(('publish', 'artifact_'))
+        {'kind': err.get('kind'), 'revision': err.get('revision'), 'payload': err.get('payload')}
+        for err in store.events(principal, goal_id)
+        if str(err.get('kind') or '').startswith(('publish', 'artifact_'))
     ]
-    seen = set()
+    visited = set()
 
-    def _save(src, label, item):
+    def _save(src, label, record):
         nonlocal ok
         if not out_path:
-            item['saved'] = {'ok': False, 'why': 'thiếu nơi lưu báo cáo'}
+            record['saved'] = {'ok': False, 'why': 'thiếu nơi lưu báo cáo'}
             ok = False
             return
-        item['saved'] = preserve(src, label)
-        ok = ok and item['saved'].get('ok') is True
+        record['saved'] = preserve(src, label)
+        ok = ok and record['saved'].get('ok') is True
 
-    for a in [x for x in store.actions(principal, goal_id) if x['kind'] == 'work']:
-        r = a.get('receipt') or {}
-        cands = [_P(r['output_ref'])] if r.get('output_ref') else []
+    for act in [entry for entry in store.actions(principal, goal_id) if entry['kind'] == 'work']:
+        row = act.get('receipt') or {}
+        candidates = [_P(row['output_ref'])] if row.get('output_ref') else []
         if root is not None:
-            cands.append(root / f"{a['id']}.md")
-        f = next((c for c in cands if c.is_file()), None)
-        verified = a['status'] == 'succeeded' and bool(r.get('output_ref'))
-        item = {
-            'action': a['id'],
-            'revision': a['revision'],
-            'status': a['status'],
+            candidates.append(root / f"{act['id']}.md")
+        found = next((c for c in candidates if c.is_file()), None)
+        verified = act['status'] == 'succeeded' and bool(row.get('output_ref'))
+        record = {
+            'action': act['id'],
+            'revision': act['revision'],
+            'status': act['status'],
             'verified': verified,
-            'receipt_output_sha256': r.get('output_sha256'),
-            'published': bool(pub) and pub.get('sha256') == r.get('output_sha256'),
+            'receipt_output_sha256': row.get('output_sha256'),
+            'published': bool(published_info)
+            and published_info.get('sha256') == row.get('output_sha256'),
         }
-        if f is not None:
-            seen.add(_os.path.normcase(str(f.resolve())))
+        if found is not None:
+            visited.add(_os.path.normcase(str(found.resolve())))
             _save(
-                f,
-                f"work-r{a['revision']}-{a['id'][-8:]}" + ('' if verified else '-unverified'),
-                item,
+                found,
+                f"work-r{act['revision']}-{act['id'][-8:]}" + ('' if verified else '-unverified'),
+                record,
             )
-        elif a['status'] == 'succeeded':
-            item['saved'] = {'ok': False, 'why': 'action succeeded mà không thấy file đầu ra'}
+        elif act['status'] == 'succeeded':
+            record['saved'] = {'ok': False, 'why': 'action succeeded mà không thấy file đầu ra'}
             ok = False
-        out.append(item)
+        collected.append(record)
     if root is not None and root.is_dir():
-        for f in sorted(root.glob('*.md')):
-            if _os.path.normcase(str(f.resolve())) in seen:
+        for found in sorted(root.glob('*.md')):
+            if _os.path.normcase(str(found.resolve())) in visited:
                 continue
-            item = {'action': None, 'file': f.name, 'status': 'orphan', 'verified': False}
-            _save(f, f'work-orphan-{f.stem[-8:]}-unverified', item)
-            out.append(item)
-    return {'items': out, 'publish_events': events, 'published_sha256': pub.get('sha256')}, ok
+            record = {'action': None, 'file': found.name, 'status': 'orphan', 'verified': False}
+            _save(found, f'work-orphan-{found.stem[-8:]}-unverified', record)
+            collected.append(record)
+    return {
+        'items': collected,
+        'publish_events': events,
+        'published_sha256': published_info.get('sha256'),
+    }, ok
 
 
+# Receipt contract for every background work turn; a missing field is never treated as correct.
 def work_receipt_ok(receipt, expected: dict) -> tuple:
-    """Hợp đồng receipt của MỌI lượt việc nền trong pilot, dùng chung cho đường có và không có bản tiếp nhận (review mã
-    bàn giao vòng 2, P2-2). `expected` = {"provider", "model"} của engine việc nền người dùng đã duyệt.
-
-    Đạt khi: status succeeded; engine.provider == engine.requested_provider == provider đã duyệt; engine.model ==
-    engine.requested_model == model đã duyệt; tool_calls_observed là số 0. Thiếu trường nào cần nghiệm thu thì KHÔNG đạt
-    (không coi thiếu là đúng). Trả (đạt, lý do)."""
-    r = receipt or {}
-    eng = r.get('engine') or {}
+    row = receipt or {}
+    engine_state = row.get('engine') or {}
     want_p, want_m = (
         str((expected or {}).get('provider') or ''),
         str((expected or {}).get('model') or ''),
     )
-    if r.get('status') != 'succeeded':
-        return False, f"status {r.get('status')!r}"
+    if row.get('status') != 'succeeded':
+        return False, f"status {row.get('status')!r}"
     if not want_p or not want_m:
         return False, 'thiếu engine đã duyệt để đối chiếu'
-    if not (eng.get('provider') == eng.get('requested_provider') == want_p):
+    if not (engine_state.get('provider') == engine_state.get('requested_provider') == want_p):
         return (
             False,
-            f"provider {eng.get('provider')!r}/{eng.get('requested_provider')!r}, duyệt {want_p!r}",
+            f"provider {engine_state.get('provider')!r}/{engine_state.get('requested_provider')!r}, duyệt {want_p!r}",
         )
-    if not (eng.get('model') == eng.get('requested_model') == want_m):
-        return False, f"model {eng.get('model')!r}/{eng.get('requested_model')!r}, duyệt {want_m!r}"
-    if not isinstance(r.get('tool_calls_observed'), int) or r.get('tool_calls_observed') != 0:
-        return False, f"tool_calls_observed {r.get('tool_calls_observed')!r}"
+    if not (engine_state.get('model') == engine_state.get('requested_model') == want_m):
+        return (
+            False,
+            f"model {engine_state.get('model')!r}/{engine_state.get('requested_model')!r}, duyệt {want_m!r}",
+        )
+    if not isinstance(row.get('tool_calls_observed'), int) or row.get('tool_calls_observed') != 0:
+        return False, f"tool_calls_observed {row.get('tool_calls_observed')!r}"
     return True, 'đúng engine đã duyệt, không gọi công cụ'
 
 
+# Contract for a stage that has a chat adoption note: tells a useless redo apart from real
+# progress.
 def adoption_contract(acts, ceiling_left, expected: dict) -> tuple:
-    """Hợp đồng của một giai đoạn có bản tiếp nhận từ chat (review mã bàn giao, P2-2): phân biệt làm lại vô ích với sửa
-    vì chưa đạt. Lý do của TỪNG lượt việc nền nằm trên chính lượt đó (`intent.last_verdict`, host ghi trước khi gọi
-    model): đánh giá chưa đạt ngay trước lượt làm không được lưu thành dòng riêng khi việc nền chạy luôn trong cùng bước.
-
-    - 0 lượt: bản tiếp nhận đã đủ phần khách quan, đúng đường không viết lại.
-    - Có lượt: mọi lượt phải có lý do `not_met` (bản đang có chưa đạt tiêu chí khách quan), receipt succeeded, và số lượt
-      không vượt phần trần còn lại. Lượt nào chạy khi bản đã đạt (lý do khác) là làm lại vô ích: bác.
-    Trả (đạt, tên kiểm)."""
     if not acts:
         return True, 'bản tiếp nhận đủ phần khách quan: không có lượt việc nền viết lại'
-    why = [str((a.get('intent') or {}).get('last_verdict') or '') for a in acts]
-    rec = [work_receipt_ok(a.get('receipt'), expected) for a in acts]
+    why = [str((act.get('intent') or {}).get('last_verdict') or '') for act in acts]
+    rec = [work_receipt_ok(act.get('receipt'), expected) for act in acts]
     ok = (
         len(acts) <= int(ceiling_left)
         and all(w == 'not_met' for w in why)
-        and all(x[0] for x in rec)
+        and all(entry[0] for entry in rec)
     )
     return ok, (
         f'bản tiếp nhận chưa đạt: việc nền sửa vì not_met ({len(acts)}/{ceiling_left} lượt, lý do {why}), '
-        f'receipt: {[x[1] for x in rec]}'
+        f'receipt: {[entry[1] for entry in rec]}'
     )

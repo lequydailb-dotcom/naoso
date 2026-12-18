@@ -72,7 +72,7 @@ check('the same loop at auto still is', scope.restricted(eng) is True)
 si = (SERVER / 'self_improve.py').read_text(encoding='utf-8')
 check(
     'the code branch sets the level (verify stays read-only)',
-    'cli.naota_mode = "suggest" if for_verify else mode' in si,
+    "cli.naota_mode = 'suggest' if for_verify else mode" in si,
 )
 
 # ---- a path to one long text or an object is read, not refused.

@@ -1,4 +1,8 @@
-"""Composio Connect key failures must point to the Naota-side credential."""
+"""A rejected Composio Connect key must send the user to the key stored in Naota.
+
+Composio answers 401 with a message about AuthKit JWTs; read literally it sounds like an
+expired login, so both the health check and the manual test must rephrase it.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -11,58 +15,62 @@ import mcp_hub
 import mcp_store
 
 
-REJECTED = (
+COMPOSIO_401 = (
     'HTTP 401: {"error":"Authorization required","reason":'
     '"Bearer token rejected: not a valid AuthKit JWT for this resource, '
     'or no matching Composio account"}'
 )
+RECONNECT_HINT = 'Kết nối hoặc Kết nối lại'
 
 
-def _composio():
+def _composio_entry():
     return {
-        'id': 'composio-test',
-        'connector_id': 'composio',
-        'label': 'Composio',
         'auth': 'apikey',
+        'connector_id': 'composio',
+        'headers': {'x-consumer-api-key': 'ck_invalid'},
+        'id': 'composio-test',
+        'label': 'Composio',
+        'perm': 'readonly',
         'transport': 'http',
         'url': 'https://connect.composio.dev/mcp',
-        'headers': {'x-consumer-api-key': 'ck_invalid'},
-        'perm': 'readonly',
     }
 
 
-class _RejectedPool:
-    async def list_tools(self, spec, fresh=False):
-        raise mcp_client.McpHttpError(REJECTED)
+class _PoolThatRejects:
+    async def list_tools(self, spec, fresh=False) -> None:
+        raise mcp_client.McpHttpError(COMPOSIO_401)
 
 
-def test_health_names_rejected_composio_consumer_key():
-    rec = asyncio.run(connect_health.check_one(_composio(), _RejectedPool()))
-    assert rec['ok'] is False and rec['kind'] == 'auth'
-    assert 'consumer key' in rec['message'].lower()
-    assert 'Connect my agent' in rec['message']
-    assert 'Naota' in rec['message']
-    assert 'Kết nối hoặc Kết nối lại' in rec['message']
-    assert 'Hết phiên đăng nhập' not in rec['message']
+def test_health_names_rejected_composio_consumer_key() -> None:
+    report = asyncio.run(connect_health.check_one(_composio_entry(), _PoolThatRejects()))
+    text = report['message']
+    assert report['ok'] is False and report['kind'] == 'auth'
+    assert 'consumer key' in text.lower()
+    assert 'Connect my agent' in text
+    assert 'Naota' in text
+    assert RECONNECT_HINT in text
+    # It is a bad key, not an expired session, so the session wording must not appear.
+    assert 'Hết phiên đăng nhập' not in text
 
 
-def test_connect_test_names_rejected_composio_consumer_key(monkeypatch):
-    monkeypatch.setattr(mcp_store, 'resolved', lambda enabled_only=False: [_composio()])
-    monkeypatch.setattr(mcp_client, 'pool', _RejectedPool())
-    result = asyncio.run(mcp_hub.validate_connection('composio-test'))
-    assert result['ok'] is False
-    assert 'consumer key' in result['error'].lower()
-    assert 'Connect my agent' in result['error']
-    assert 'Kết nối hoặc Kết nối lại' in result['error']
+def test_connect_test_names_rejected_composio_consumer_key(monkeypatch) -> None:
+    monkeypatch.setattr(mcp_store, 'resolved', lambda enabled_only=False: [_composio_entry()])
+    monkeypatch.setattr(mcp_client, 'pool', _PoolThatRejects())
+    outcome = asyncio.run(mcp_hub.validate_connection('composio-test'))
+    assert outcome['ok'] is False
+    assert 'consumer key' in outcome['error'].lower()
+    assert 'Connect my agent' in outcome['error']
+    assert RECONNECT_HINT in outcome['error']
 
 
-def test_catalog_uses_consumer_connect_instructions():
-    catalog = json.loads((ROOT / 'system' / 'mcp-catalog.json').read_text(encoding='utf-8'))
-    composio = next(c for c in catalog['connectors'] if c['id'] == 'composio')
-    guide = composio['auth']['guide']
-    assert 'Connect my agent' in guide
-    assert 'x-consumer-api-key' in guide
-    assert 'platform.composio.dev' not in guide
+def test_catalog_uses_consumer_connect_instructions() -> None:
+    catalog_file = ROOT / 'system' / 'mcp-catalog.json'
+    connectors = json.loads(catalog_file.read_text(encoding='utf-8'))['connectors']
+    setup_text = next(item for item in connectors if item['id'] == 'composio')['auth']['guide']
+    assert 'Connect my agent' in setup_text
+    assert 'x-consumer-api-key' in setup_text
+    # The old platform dashboard flow is the wrong place to get this key.
+    assert 'platform.composio.dev' not in setup_text
 
 
 if __name__ == '__main__':

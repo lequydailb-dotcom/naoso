@@ -1,91 +1,114 @@
-"""T0 nhóm chat team: bật, tắt, xác nhận Cộng hưởng phát gói `resonance_agents` qua WebSocket để tab khác tải lại.
+"""Team chat T0: turning a Resonance assistant on or off, or confirming it, broadcasts a
+`resonance_agents` packet over the WebSocket so other open tabs reload their list.
 
     python tests/run.py team_t0_broadcast
 
-Không gọi model. Lỗi (404) không phát gói; gói phụ lỗi không làm hỏng lệnh của chủ dự án.
+No model is called. A failed request (404) broadcasts nothing, and a broken broadcast never
+spoils the owner's own command.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import os
 import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-t0-')
-BR = Path(tempfile.mkdtemp(prefix='naota-t0-brain-'))
-(BR / 'agents').mkdir()
-(BR / 'agents' / 'viet-bai.md').write_text(
-    '---\nname: Viết bài\n---\nBạn viết bài.\n', encoding='utf-8', newline='\n'
-)
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-t0-brain-'))
+AGENT_FILE = BRAIN / 'agents' / 'viet-bai.md'
+AGENT_FILE.parent.mkdir()
+AGENT_FILE.write_text('---\nname: Viết bài\n---\nBạn viết bài.\n', encoding='utf-8', newline='\n')
 
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  {extra}' if extra and not cond else ''))
+    detail = f'  {extra}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-sent = []
+broadcasts = []
 
 
-async def fake_publish(ev):
-    sent.append(ev)
+async def capture_publish(event):
+    broadcasts.append(event)
 
 
-main._CHAT_RUNTIME.publish = fake_publish
-c = TestClient(main.app, base_url='http://127.0.0.1:8080')
-r = c.post(f'/resonance/agents/toggle?brain={BR}', json={'slug': 'viet-bai', 'enabled': True})
-check('bật: 200', r.status_code == 200 and r.json().get('ok'), r.text)
-check(
-    'bật: phát đúng một gói resonance_agents',
-    [e.get('type') for e in sent] == ['resonance_agents'],
-    str(sent),
-)
-sent.clear()
-r = c.post(f'/resonance/agents/toggle?brain={BR}', json={'slug': 'khong-co', 'enabled': True})
-check('lỗi 404: không phát gói nào', r.status_code == 404 and sent == [], f'{r.status_code} {sent}')
-r = c.post(f'/resonance/agents/toggle?brain={BR}', json={'slug': 'viet-bai', 'enabled': False})
-check(
-    'tắt: phát gói',
-    r.status_code == 200 and [e.get('type') for e in sent] == ['resonance_agents'],
-    str(sent),
-)
-sent.clear()
-
-
-# Xác nhận trợ lý `missing` cũng phát gói: file mất (host đánh dấu missing khi đọc), có lại, chủ bấm "Đúng trợ lý cũ".
-# 2026-11-11: Auto is turned back on first. With Auto off and no open goal the host restores the assistant by itself
-# when the file is back (nothing to decide), so there would be nothing left to confirm.
-c.post(f'/resonance/agents/toggle?brain={BR}', json={'slug': 'viet-bai', 'enabled': True})
-f = BR / 'agents' / 'viet-bai.md'
-tmp = BR / 'viet-bai.tmp'
-f.rename(tmp)
-c.get(f'/resonance/agents?brain={BR}')
-tmp.rename(f)
-key = next(
-    a for a in c.get(f'/resonance/agents?brain={BR}').json()['agents'] if a['slug'] == 'viet-bai'
-)['agent_key']
-sent.clear()
-r = c.post(f'/resonance/agents/confirm?brain={BR}', json={'agent_key': key, 'same': True})
-check(
-    'xác nhận trợ lý missing: 200 và phát gói',
-    r.status_code == 200 and [e.get('type') for e in sent] == ['resonance_agents'],
-    f'{r.status_code} {r.text} {sent}',
-)
-sent.clear()
-
-
-async def broken_publish(ev):
+async def failing_publish(event):
     raise RuntimeError('socket chết')
 
 
-main._CHAT_RUNTIME.publish = broken_publish
-r = c.post(f'/resonance/agents/toggle?brain={BR}', json={'slug': 'viet-bai', 'enabled': True})
+def broadcast_types():
+    return [event.get('type') for event in broadcasts]
+
+
+main._CHAT_RUNTIME.publish = capture_publish
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
+
+
+def toggle(slug, enabled):
+    return client.post(
+        f'/resonance/agents/toggle?brain={BRAIN}', json={'slug': slug, 'enabled': enabled}
+    )
+
+
+def listed_agents():
+    return client.get(f'/resonance/agents?brain={BRAIN}').json()['agents']
+
+
+reply = toggle('viet-bai', True)
+check('switching on answers 200', reply.status_code == 200 and reply.json().get('ok'), reply.text)
 check(
-    'gói phụ lỗi: lệnh của chủ vẫn thành công', r.status_code == 200 and r.json().get('ok'), r.text
+    'switching on broadcasts exactly one resonance_agents packet',
+    broadcast_types() == ['resonance_agents'],
+    str(broadcasts),
 )
-raise SystemExit(1 if fails else 0)
+broadcasts.clear()
+
+reply = toggle('khong-co', True)
+check(
+    'a 404 broadcasts nothing',
+    reply.status_code == 404 and broadcasts == [],
+    f'{reply.status_code} {broadcasts}',
+)
+reply = toggle('viet-bai', False)
+check(
+    'switching off broadcasts a packet',
+    reply.status_code == 200 and broadcast_types() == ['resonance_agents'],
+    str(broadcasts),
+)
+broadcasts.clear()
+
+# Confirming a `missing` assistant broadcasts too. The file disappears (the host marks it missing
+# when it next reads the list), comes back, and the owner clicks "Đúng trợ lý cũ".
+# 2026-11-11: Auto is switched back on first. With Auto off and no open goal the host restores
+# the assistant on its own once the file returns (nothing to decide), leaving nothing to confirm.
+toggle('viet-bai', True)
+parked = BRAIN / 'viet-bai.tmp'
+AGENT_FILE.rename(parked)
+listed_agents()
+parked.rename(AGENT_FILE)
+agent_key = next(a for a in listed_agents() if a['slug'] == 'viet-bai')['agent_key']
+broadcasts.clear()
+reply = client.post(
+    f'/resonance/agents/confirm?brain={BRAIN}', json={'agent_key': agent_key, 'same': True}
+)
+check(
+    'confirming a missing assistant answers 200 and broadcasts',
+    reply.status_code == 200 and broadcast_types() == ['resonance_agents'],
+    f'{reply.status_code} {reply.text} {broadcasts}',
+)
+broadcasts.clear()
+
+main._CHAT_RUNTIME.publish = failing_publish
+reply = toggle('viet-bai', True)
+check(
+    "a failing broadcast still lets the owner's command succeed",
+    reply.status_code == 200 and reply.json().get('ok'),
+    reply.text,
+)
+raise SystemExit(1 if failures else 0)

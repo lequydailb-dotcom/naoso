@@ -1,10 +1,10 @@
-"""Gemini Live ignores speech not meant for it, and the reply pace has three presets.
+"""Gemini Live can ignore speech aimed elsewhere, and reply timing comes in three presets.
 
     python tests/run.py voice_live_tuning
 
-No network. Proactive audio (the TV-in-the-room fix) and the turn presets are preview fields: a
-server that refuses them must not kill the call, so the provider reconnects once without them.
-"Normal" must leave today's payload untouched.
+Offline. Proactive audio (the fix for a TV talking in the room) and the turn presets are preview
+fields. If a server rejects them the call must survive, so the provider reconnects once without
+them. The "normal" preset has to send exactly the payload sent before these options existed.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -13,99 +13,111 @@ import unittest
 
 import voice_live
 
+GEMINI_KEY_SETTINGS = {'gemini_api_key': 'x'}
 
-def gemini(**kw):
-    return voice_live.GeminiLive('k', model='gemini-3.1-flash-live-preview', **kw)
+
+def gemini(**options):
+    return voice_live.GeminiLive('k', model='gemini-3.1-flash-live-preview', **options)
+
+
+def setup_of(provider):
+    return provider.setup_message()['setup']
+
+
+def activity_detection(turn):
+    return setup_of(gemini(turn=turn))['realtimeInputConfig']['automaticActivityDetection']
+
+
+def openai_silence_ms(turn):
+    message = voice_live.OpenAIRealtime('k', turn=turn).setup_message()
+    return message['session']['audio']['input']['turn_detection']['silence_duration_ms']
+
+
+def replace_connect_once(provider, attempt):
+    """Swap the single-connection step so connect() can run without a socket."""
+    provider._connect_once = attempt
 
 
 class SetupTests(unittest.TestCase):
     def test_defaults_keep_the_old_payload(self):
-        g = gemini()
-        setup = g.setup_message()['setup']
+        provider = gemini()
+        setup = setup_of(provider)
         self.assertNotIn('proactivity', setup)
         self.assertNotIn('realtimeInputConfig', setup)
-        self.assertIn('.v1beta.', g.url())
+        self.assertIn('.v1beta.', provider.url())
 
     def test_proactive_audio_uses_v1alpha(self):
-        g = gemini(proactive=True)
-        self.assertEqual(g.setup_message()['setup']['proactivity'], {'proactiveAudio': True})
-        self.assertIn('.v1alpha.', g.url())
+        provider = gemini(proactive=True)
+        self.assertEqual(setup_of(provider)['proactivity'], {'proactiveAudio': True})
+        self.assertIn('.v1alpha.', provider.url())
 
     def test_turn_presets(self):
-        fast = gemini(turn='fast').setup_message()['setup']['realtimeInputConfig'][
-            'automaticActivityDetection'
-        ]
-        slow = gemini(turn='slow').setup_message()['setup']['realtimeInputConfig'][
-            'automaticActivityDetection'
-        ]
+        fast = activity_detection('fast')
+        slow = activity_detection('slow')
         self.assertLess(fast['silenceDurationMs'], slow['silenceDurationMs'])
         self.assertEqual(fast['endOfSpeechSensitivity'], 'END_SENSITIVITY_HIGH')
         self.assertEqual(slow['endOfSpeechSensitivity'], 'END_SENSITIVITY_LOW')
-        self.assertNotIn('realtimeInputConfig', gemini(turn='normal').setup_message()['setup'])
+        self.assertNotIn('realtimeInputConfig', setup_of(gemini(turn='normal')))
+        # Unknown values fall back to the safe default.
         self.assertEqual(voice_live.turn_preset('weird'), 'normal')
 
     def test_openai_presets_keep_500ms_as_normal(self):
-        def silence(turn):
-            msg = voice_live.OpenAIRealtime('k', turn=turn).setup_message()
-            return msg['session']['audio']['input']['turn_detection']['silence_duration_ms']
-
-        self.assertEqual(silence('normal'), 500)
-        self.assertLess(silence('fast'), 500)
-        self.assertGreater(silence('slow'), 500)
+        self.assertEqual(openai_silence_ms('normal'), 500)
+        self.assertLess(openai_silence_ms('fast'), 500)
+        self.assertGreater(openai_silence_ms('slow'), 500)
 
     def test_make_provider_reads_settings_and_defaults_proactive_on(self):
-        p = voice_live.make_provider(
-            {'voice': {'live_provider': 'gemini'}, 'model': {'gemini_api_key': 'x'}}
+        defaults = voice_live.make_provider(
+            {'voice': {'live_provider': 'gemini'}, 'model': GEMINI_KEY_SETTINGS}
         )
-        self.assertTrue(p.proactive)
-        self.assertEqual(p.turn, 'normal')
-        p = voice_live.make_provider(
-            {
-                'voice': {'live_provider': 'gemini', 'live_proactive': False, 'live_turn': 'slow'},
-                'model': {'gemini_api_key': 'x'},
-            }
-        )
-        self.assertFalse(p.proactive)
-        self.assertEqual(p.turn, 'slow')
-        p = voice_live.make_provider(
+        self.assertTrue(defaults.proactive)
+        self.assertEqual(defaults.turn, 'normal')
+
+        tuned_voice = {'live_provider': 'gemini', 'live_proactive': False, 'live_turn': 'slow'}
+        tuned = voice_live.make_provider({'voice': tuned_voice, 'model': GEMINI_KEY_SETTINGS})
+        self.assertFalse(tuned.proactive)
+        self.assertEqual(tuned.turn, 'slow')
+
+        gpt = voice_live.make_provider(
             {'voice': {'live_provider': 'gpt-live'}, 'model': {'openai_api_key': 'x'}}
         )
-        self.assertIsInstance(p, voice_live.GPTLive)
+        self.assertIsInstance(gpt, voice_live.GPTLive)
 
 
 class FallbackTests(unittest.TestCase):
     def test_refused_setup_reconnects_without_optional_fields(self):
-        g = gemini(proactive=True, turn='fast')
-        tried = []
+        provider = gemini(proactive=True, turn='fast')
+        attempts = []
 
-        async def once():
-            tried.append((g.url(), dict(g.setup_message()['setup'])))
-            if len(tried) == 1:
+        async def reject_first_attempt():
+            attempts.append((provider.url(), dict(setup_of(provider))))
+            if len(attempts) == 1:
                 raise RuntimeError('Gemini Live rejected session setup.')
 
-        g._connect_once = once
-        asyncio.run(g.connect())
-        self.assertEqual(len(tried), 2)
-        self.assertIn('proactivity', tried[0][1])
-        self.assertNotIn('proactivity', tried[1][1])
-        self.assertNotIn('realtimeInputConfig', tried[1][1])
-        self.assertIn('.v1beta.', tried[1][0])
+        replace_connect_once(provider, reject_first_attempt)
+        asyncio.run(provider.connect())
+        self.assertEqual(len(attempts), 2)
+        (_, first_setup), (retry_url, retry_setup) = attempts
+        self.assertIn('proactivity', first_setup)
+        self.assertNotIn('proactivity', retry_setup)
+        self.assertNotIn('realtimeInputConfig', retry_setup)
+        self.assertIn('.v1beta.', retry_url)
         self.assertFalse(
-            g.optional_fields, 'stays off for the rest of the call, reconnects included'
+            provider.optional_fields, 'remains off for the whole call, later reconnects too'
         )
 
     def test_plain_setup_failure_is_not_retried(self):
-        g = gemini()
-        calls = []
+        provider = gemini()
+        attempt_count = []
 
-        async def once():
-            calls.append(1)
+        async def always_fail():
+            attempt_count.append(1)
             raise RuntimeError('bad key')
 
-        g._connect_once = once
+        replace_connect_once(provider, always_fail)
         with self.assertRaises(RuntimeError):
-            asyncio.run(g.connect())
-        self.assertEqual(len(calls), 1)
+            asyncio.run(provider.connect())
+        self.assertEqual(len(attempt_count), 1)
 
 
 if __name__ == '__main__':

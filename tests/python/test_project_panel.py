@@ -224,7 +224,7 @@ _main = (SERVER / 'main.py').read_text(encoding='utf-8')
 _add_route = _main.split('def projects_add_file', 1)[1].split('\n@app.', 1)[0]
 check(
     'CANARY: the add-file route takes the brain from the PROJECT, not from the client',
-    'p.get("brain")' in _add_route and 'brain: str = Form' not in _add_route,
+    'project.get("brain")' in _add_route and 'brain: str = Form' not in _add_route,
     _add_route[:200],
 )
 # 2026-11-12: the fence moved one call down. The three add routes (project, chat, agent) share `_asset_target`, which
@@ -286,7 +286,12 @@ check(
 )
 
 _link = _main.split('def projects_add_link', 1)[1].split('\n@app.', 1)[0]
-check('CANARY: links accept only http/https', '^https?://' in _link, _link[:200])
+_url_fence = _main.split('def _http_url_refusal', 1)[1].split('\n\n\n', 1)[0]
+check(
+    'CANARY: links accept only http/https',
+    '_http_url_refusal(clean)' in _link and '^https?://' in _url_fence,
+    _link[:200],
+)
 
 # ── One real upload, not just source inspection ──────────────────────────────────────────
 # Inspecting strings only proves the code SAYS the right thing; it does not prove the file

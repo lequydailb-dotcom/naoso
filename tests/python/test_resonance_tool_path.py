@@ -1,14 +1,16 @@
-"""Resonance: naota_goal phải tới được tay bộ não theo ĐÚNG đường mà prompt chỉ, trên từng engine.
+"""Resonance: naota_goal must reach the brain by EXACTLY the route the prompt describes, on every engine.
 
     python tests/run.py resonance_tool_path
 
-Lỗi thật, tìm ra khi kiểm bằng mã sau pilot lần 2: dòng gợi ý trong system prompt bảo
-"chưa thấy tool thì tìm bằng naota_search_tools". Trên engine Claude Code, plugin đi bằng MCP in-process
-"naota-plugins" và hub bị báo bỏ nhóm plugin (X-Naota-No-Plugins), nên naota_search_tools không bao giờ
-trả về naota_goal ở đó. Gợi ý đúng cho mọi engine trừ engine dùng nhiều nhất.
+A real bug, found by checking the code after pilot 2: the hint in the system prompt said "if you
+do not see the tool, look it up with naota_search_tools". On the Claude Code engine, plugins
+travel through the in-process MCP "naota-plugins" and the hub is told to drop the plugin group
+(X-Naota-No-Plugins), so naota_search_tools never returns naota_goal there. The hint was right for
+every engine except the most used one.
 
-Test chỉ kiểm cơ chế (đăng ký, danh sách tới engine, đường tìm, nguồn tin người dùng). Nó KHÔNG chứng
-minh model sẽ chọn đúng; việc đó chỉ pilot thật mới trả lời được. Không gọi model, không đọc settings thật.
+This checks only the mechanics (registration, the list reaching the engine, the search route, the
+user-message source). It does NOT prove the model will choose correctly; only a real pilot can
+answer that. No model is called and real settings are never read.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -26,8 +28,14 @@ import luot_dang_chay  # noqa: E402
 import main  # noqa: E402
 import mcp_hub  # noqa: E402
 import plugins_host  # noqa: E402
+import resonance_store as RS  # noqa: E402
+import turn_context  # noqa: E402
+import _resonance_agent as RA  # noqa: E402
 
 _fails = []
+IN_PROCESS_SERVER = 'naota-plugins'
+FULL_GOAL_NAME = 'mcp__naota-plugins__naota_goal'
+USER_WORDS = 'lời thật của người dùng'
 
 
 def check(name, cond):
@@ -36,210 +44,200 @@ def check(name, cond):
         _fails.append(name)
 
 
-import resonance_store as RS  # noqa: E402
-import turn_context  # noqa: E402
-import _resonance_agent as RA  # noqa: E402
+def make_brain():
+    folder = Path(tempfile.mkdtemp(prefix='brain-toolpath-')).resolve()
+    (folder / 'Naota').mkdir()
+    return str(folder)
 
 
-def _brain():
-    d = Path(tempfile.mkdtemp(prefix='brain-toolpath-')).resolve()
-    (d / 'Naota').mkdir()
-    return str(d)
+# A1: "on" means the turn of an agent with Resonance enabled (turn context), no longer a brain switch.
+BRAIN_ON = make_brain()
+BRAIN_OFF = make_brain()
+enabled_agent = RA.enable(RS.GoalStore(), BRAIN_ON)
 
 
-# A1: "bật" là lượt của một agent đã bật Cộng hưởng (ngữ cảnh lượt), không còn là công tắc brain.
-ON, OFF = _brain(), _brain()
-AG = RA.enable(RS.GoalStore(), ON)
+def plugin_tool_names(vault):
+    return {tool['fn'] for tool in plugins_host.plugin_tools('full', vault, scope_vault=False)[0]}
 
 
-def _names(vault):
-    return {t['fn'] for t in plugins_host.plugin_tools('full', vault, scope_vault=False)[0]}
+def in_agent_turn(action):
+    with RA.turn(enabled_agent, 'sess-tp', 1, 'x', BRAIN_ON):
+        return action()
 
 
-def _in_agent_turn(fn):
-    with RA.turn(AG, 'sess-tp', 1, 'x', ON):
-        return fn()
-
-
-def _in_plain_turn(fn):
-    tok = turn_context.bind(
+def in_plain_turn(action):
+    token = turn_context.bind(
         turn_context.make(
             'dashboard', chat_id='sess-plain', la_chu=True, session_id='sess-plain', message_id=1
         )
     )
     try:
-        return fn()
+        return action()
     finally:
-        turn_context.reset(tok)
+        turn_context.reset(token)
 
 
-# 1. Đăng ký theo đúng lượt và brain
+# ---- 1. Registration follows the turn and the brain ----
 check(
     'lượt của agent đã bật: plugin_tools có naota_goal',
-    'naota_goal' in _in_agent_turn(lambda: _names(ON)),
+    'naota_goal' in in_agent_turn(lambda: plugin_tool_names(BRAIN_ON)),
 )
 check(
     'lượt chat thường cùng brain: plugin_tools không có naota_goal',
-    'naota_goal' not in _in_plain_turn(lambda: _names(ON)),
+    'naota_goal' not in in_plain_turn(lambda: plugin_tool_names(BRAIN_ON)),
 )
 check(
     'ngoài lượt (danh sách hub dùng chung), brain có agent bật: có naota_goal (chỉ gợi ý)',
-    'naota_goal' in _names(ON),
+    'naota_goal' in plugin_tool_names(BRAIN_ON),
 )
-check('brain không có agent nào bật: không có naota_goal', 'naota_goal' not in _names(OFF))
-check('không biết brain: không có naota_goal', 'naota_goal' not in _names(None))
-
-# 2. Danh sách tới engine Claude: server in-process "naota-plugins", hub được báo bỏ plugin
-_seen = {}
-_real = claude_agent_sdk.create_sdk_mcp_server
-
-
-def _spy(name, tools=None, **kw):
-    _seen[name] = {getattr(t, 'name', None): getattr(t, 'description', '') for t in (tools or [])}
-    return _real(name, tools=tools, **kw)
-
-
-claude_agent_sdk.create_sdk_mcp_server = _spy
-_cfg = Path(tempfile.mkdtemp(prefix='cfg-toolpath-')) / 'mcp.json'
-_cfg.write_text(
-    json.dumps(
-        {
-            'mcpServers': {
-                'naota': {
-                    'type': 'http',
-                    'url': 'http://127.0.0.1:1/mcp/hub',
-                    'headers': {'X-Naota-Engine': 'claude'},
-                }
-            }
-        }
-    ),
-    encoding='utf-8',
+check(
+    'brain không có agent nào bật: không có naota_goal',
+    'naota_goal' not in plugin_tool_names(BRAIN_OFF),
 )
+check('không biết brain: không có naota_goal', 'naota_goal' not in plugin_tool_names(None))
+
+# ---- 2. The list reaching the Claude engine: in-process "naota-plugins", hub told to drop plugins ----
+real_create_server = claude_agent_sdk.create_sdk_mcp_server
+tool_descriptions_by_server = {}
 
 
-def _servers(vault):
-    _seen.clear()
-    _desc_seen.clear()
-    e = claude_sdk_engine.ClaudeSDK(cwd=vault or ON)
-    e.mcp_config = str(_cfg)
-    e.naota_vault = vault
-    out = e._mcp_servers()[0] or {}
-    _desc_seen.update(_seen.get('naota-plugins') or {})
-    return out
+def recording_create_server(name, tools=None, **kwargs):
+    tool_descriptions_by_server[name] = {
+        getattr(tool, 'name', None): getattr(tool, 'description', '') for tool in (tools or [])
+    }
+    return real_create_server(name, tools=tools, **kwargs)
 
 
-_desc_seen = {}
+mcp_config = Path(tempfile.mkdtemp(prefix='cfg-toolpath-')) / 'mcp.json'
+hub_entry = {
+    'type': 'http',
+    'url': 'http://127.0.0.1:1/mcp/hub',
+    'headers': {'X-Naota-Engine': 'claude'},
+}
+mcp_config.write_text(json.dumps({'mcpServers': {'naota': hub_entry}}), encoding='utf-8')
 
 
+def claude_servers(vault):
+    """Build the Claude engine's MCP servers; return (servers, naota-plugins tool descriptions)."""
+    tool_descriptions_by_server.clear()
+    claude = claude_sdk_engine.ClaudeSDK(cwd=vault or BRAIN_ON)
+    claude.mcp_config = str(mcp_config)
+    claude.naota_vault = vault
+    servers = claude._mcp_servers()[0] or {}
+    return servers, dict(tool_descriptions_by_server.get(IN_PROCESS_SERVER) or {})
+
+
+claude_agent_sdk.create_sdk_mcp_server = recording_create_server
 try:
-    s_on = _in_agent_turn(lambda: _servers(ON))
-    desc_on = dict(_desc_seen)
-    check('Claude: có server naota-plugins', 'naota-plugins' in s_on)
-    check('Claude: naota-plugins mang naota_goal', 'naota_goal' in _seen.get('naota-plugins', []))
+    servers_on, described_on = in_agent_turn(lambda: claude_servers(BRAIN_ON))
+    check('Claude: có server naota-plugins', IN_PROCESS_SERVER in servers_on)
+    check('Claude: naota-plugins mang naota_goal', 'naota_goal' in described_on)
     check(
         'Claude: hub nhận X-Naota-No-Plugins=1',
-        (s_on.get('naota', {}).get('headers') or {}).get('X-Naota-No-Plugins') == '1',
+        (servers_on.get('naota', {}).get('headers') or {}).get('X-Naota-No-Plugins') == '1',
     )
-    _servers(OFF)
-    desc_off = dict(_desc_seen)
+    _, described_off = claude_servers(BRAIN_OFF)
     check(
-        'Claude, brain tắt: naota-plugins không mang naota_goal',
-        'naota_goal' not in _seen.get('naota-plugins', []),
+        'Claude, brain tắt: naota-plugins không mang naota_goal', 'naota_goal' not in described_off
     )
-    _servers(None)
+    _, described_unset = claude_servers(None)
     check(
         'Claude, chưa đặt naota_vault: không mang naota_goal (main._apply_mcp phải đặt)',
-        'naota_goal' not in _seen.get('naota-plugins', []),
+        'naota_goal' not in described_unset,
     )
 finally:
-    claude_agent_sdk.create_sdk_mcp_server = _real
+    claude_agent_sdk.create_sdk_mcp_server = real_create_server
 
 
-# 3. Đường tìm: hub tìm ra naota_goal khi có plugin (engine API/Codex), KHÔNG khi đi đường Claude
-async def _search(include_plugins):
+# ---- 3. Search route: the hub finds naota_goal with plugins (API/Codex), NOT on the Claude route ----
+async def hub_search_finds_goal(include_plugins):
     _, route = await mcp_hub.discover_all(
         'full',
-        vault_root=ON,
+        vault_root=BRAIN_ON,
         include_plugins=include_plugins,
         include_ambient=not include_plugins,
         force_refresh=True,
         force_lazy=True,
     )
-    res = await route[mcp_hub._LAZY_SEARCH]['call']({'query': 'naota_goal mục tiêu'})
-    return 'naota_goal' in str(res)
+    found = await route[mcp_hub._LAZY_SEARCH]['call']({'query': 'naota_goal mục tiêu'})
+    return 'naota_goal' in str(found)
 
 
 check(
     'hub có plugin (engine API/Codex): naota_search_tools tìm ra naota_goal',
-    asyncio.run(_search(True)),
+    asyncio.run(hub_search_finds_goal(True)),
 )
 check(
     'hub đường Claude (No-Plugins): naota_search_tools KHÔNG tìm ra naota_goal',
-    not asyncio.run(_search(False)),
+    not asyncio.run(hub_search_finds_goal(False)),
 )
 
-# 4. Prompt chỉ đúng đường cho từng engine (dòng gợi ý chỉ có trong lượt của agent đã bật)
-p_on = _in_agent_turn(lambda: main.build_system_prompt(ON))
-p_off = main.build_system_prompt(OFF)
+# ---- 4. The prompt names the right route per engine (the hint exists only in an enabled agent's turn) ----
+prompt_on = in_agent_turn(lambda: main.build_system_prompt(BRAIN_ON))
+prompt_off = main.build_system_prompt(BRAIN_OFF)
 check(
     'lượt chat thường cùng brain: prompt không nhắc naota_goal',
-    'naota_goal' not in _in_plain_turn(lambda: main.build_system_prompt(ON)),
+    'naota_goal' not in in_plain_turn(lambda: main.build_system_prompt(BRAIN_ON)),
 )
-_full = 'mcp__naota-plugins__naota_goal'
 check(
     'prompt nêu ToolSearch kèm tên đầy đủ đúng server in-process',
-    'ToolSearch' in p_on and _full in p_on and _full == 'mcp__' + 'naota-plugins' + '__naota_goal',
+    'ToolSearch' in prompt_on
+    and FULL_GOAL_NAME in prompt_on
+    and FULL_GOAL_NAME == f'mcp__{IN_PROCESS_SERVER}__naota_goal',
 )
-check('prompt vẫn nêu naota_search_tools cho engine khác', 'naota_search_tools' in p_on)
+check('prompt vẫn nêu naota_search_tools cho engine khác', 'naota_search_tools' in prompt_on)
 check(
     'prompt nêu đủ ranh giới: làm luôn, naota_task, naota_schedule, naota_goal',
-    all(x in p_on for x in ('just do it', 'naota_task', 'naota_schedule', 'naota_goal op=create')),
+    all(
+        phrase in prompt_on
+        for phrase in ('just do it', 'naota_task', 'naota_schedule', 'naota_goal op=create')
+    ),
 )
 check(
     'brain tắt: prompt không nhắc naota_goal hay ToolSearch',
-    'naota_goal' not in p_off and _full not in p_off,
+    'naota_goal' not in prompt_off and FULL_GOAL_NAME not in prompt_off,
 )
 
-# 5. Mô tả tool THẬT SỰ tới engine Claude (metadata của server in-process), brain bật và tắt.
-# Brain tắt Resonance không được nhận chỉ dẫn mới nào: mô tả naota_task giữ nguyên, không nhắc naota_goal
-# (review, P2). Ranh giới chỉ nằm ở mô tả naota_goal và dòng gợi ý, hai thứ chỉ có khi bật.
+# ---- 5. The tool descriptions that REALLY reach Claude (in-process server metadata), brain on and off ----
+# A brain with Resonance off must get no new instructions: naota_task's description stays the
+# same and never mentions naota_goal (review, P2). The boundary lives only in naota_goal's
+# description and the hint line, both present only when on.
+task_on = described_on.get('naota_task')
+task_off = described_off.get('naota_task', '')
 check(
     'naota_task: mô tả tới engine giống hệt nhau khi bật và khi tắt',
-    bool(desc_on.get('naota_task')) and desc_on.get('naota_task') == desc_off.get('naota_task'),
+    bool(task_on) and task_on == described_off.get('naota_task'),
 )
 check(
     'naota_task: mô tả không nhắc naota_goal hay ranh giới Resonance',
-    'naota_goal' not in desc_off.get('naota_task', '')
-    and 'hết trách nhiệm' not in desc_off.get('naota_task', ''),
+    'naota_goal' not in task_off and 'hết trách nhiệm' not in task_off,
 )
-check('brain tắt: engine không nhận naota_goal', 'naota_goal' not in desc_off)
+check('brain tắt: engine không nhận naota_goal', 'naota_goal' not in described_off)
+goal_on = described_on.get('naota_goal', '')
 check(
     'naota_goal (brain bật): nhắc sửa theo phản hồi và chỉ việc một lần sang naota_task',
-    'sửa theo phản hồi' in desc_on.get('naota_goal', '')
-    and 'naota_task' in desc_on.get('naota_goal', ''),
+    'sửa theo phản hồi' in goal_on and 'naota_task' in goal_on,
 )
 
-# 6. Nguồn tin người dùng: tool đọc đúng lượt đang chạy của brain
-k = luot_dang_chay.bat_dau('web:sess-tp', ON, msg_id=11, user_text='lời thật của người dùng')
-lu = luot_dang_chay.doan_luot(ON) or {}
+# ---- 6. The user-message source: the tool reads the brain's running turn ----
+running_key = luot_dang_chay.bat_dau('web:sess-tp', BRAIN_ON, msg_id=11, user_text=USER_WORDS)
+running = luot_dang_chay.doan_luot(BRAIN_ON) or {}
 check(
     'lượt đang chạy: đúng phiên, id tin, lời người dùng',
-    lu.get('chat_id') == 'web:sess-tp'
-    and int(lu.get('msg_id') or 0) == 11
-    and lu.get('user_text') == 'lời thật của người dùng',
+    running.get('chat_id') == 'web:sess-tp'
+    and int(running.get('msg_id') or 0) == 11
+    and running.get('user_text') == USER_WORDS,
 )
+words_of = luot_dang_chay.loi_cua_luot
 check(
     'A1: đọc lời theo ĐÚNG khoá (phiên, id tin) của ngữ cảnh lượt',
-    luot_dang_chay.loi_cua_luot('web:sess-tp', 11, ON) == 'lời thật của người dùng'
-    and luot_dang_chay.loi_cua_luot('web:sess-tp', 12, ON) is None
-    and luot_dang_chay.loi_cua_luot('web:khac', 11, ON) is None,
+    words_of('web:sess-tp', 11, BRAIN_ON) == USER_WORDS
+    and words_of('web:sess-tp', 12, BRAIN_ON) is None
+    and words_of('web:khac', 11, BRAIN_ON) is None,
 )
-luot_dang_chay.ket_thuc(k)
-check('hết lượt: không còn lượt để đoán', not luot_dang_chay.doan_luot(ON))
-check(
-    'hết lượt: khoá chính xác cũng không còn',
-    luot_dang_chay.loi_cua_luot('web:sess-tp', 11, ON) is None,
-)
+luot_dang_chay.ket_thuc(running_key)
+check('hết lượt: không còn lượt để đoán', not luot_dang_chay.doan_luot(BRAIN_ON))
+check('hết lượt: khoá chính xác cũng không còn', words_of('web:sess-tp', 11, BRAIN_ON) is None)
 
 print(f"\n{'FAIL' if _fails else 'OK'}: {len(_fails)} lỗi")
 raise SystemExit(1 if _fails else 0)

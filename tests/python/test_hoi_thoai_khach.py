@@ -423,12 +423,12 @@ check(
     all(
         x in _src
         for x in (
-            '"/conversations"',
-            '"/conversations/{conv_id}/messages"',
-            '"/conversations/{conv_id}/read"',
-            '"/conversations/{conv_id}/mode"',
-            '"/conversations/channels"',
-            '"/conversations/zalo/{conn_id}/watch"',
+            "'/conversations'",
+            "'/conversations/{conv_id}/messages'",
+            "'/conversations/{conv_id}/read'",
+            "'/conversations/{conv_id}/mode'",
+            "'/conversations/channels'",
+            "'/conversations/zalo/{conn_id}/watch'",
         )
     )
     and not hasattr(rc, 'main'),

@@ -1,18 +1,21 @@
-"""Codex hiện bước đang chạy NGAY lúc bắt đầu, không im tới khi xong.
+"""Codex shows the running step AS SOON AS it starts instead of staying silent until it ends.
 
-    python tests/run.py codex_tien_do      (KHÔNG mạng, Codex giả)
+    python tests/run.py codex_tien_do      (NO network, fake Codex)
 
-Khách báo: ra lệnh xong Naota "xử lý một lúc rồi đứng im". Một phần của chuyện đó:
-nhánh Codex chỉ nghe `item.completed`, nên suốt lúc một lệnh dài chạy (cài thư viện, quét file),
-khung chat không có gì mới, chỉ chữ "Naota đang suy nghĩ..." đếm giờ, trông như treo. Đo trên
-Codex 0.160 thật: lệnh `ping` 5 giây có `item.started` ở giây 8,8, `item.completed` ở giây 14.
+A customer reported that after a command Naota "worked for a while and then just stood still".
+Part of that: the Codex branch only listened to `item.completed`, so during a long command
+(installing packages, scanning files) nothing new appeared in the chat besides the ticking
+"Naota đang suy nghĩ..." line, which looks frozen. Measured on real Codex 0.160: a 5-second `ping`
+emits `item.started` at 8.8 s and `item.completed` at 14 s.
 
-Điều được ghim:
-  1. CodexCLI phát `progress` ngay lúc `item.started`, TRƯỚC khi bước đó xong; `tool_call` lúc xong
-     vẫn y như cũ (Telegram, việc nền, workflow đọc nó), kèm `id` để ghép cặp.
-  2. Lượt chat web: bước bắt đầu thành khung `tool_call` (bước đang chạy + chip "Chạy lệnh: ..."),
-     bước xong thành `tool_result` (đánh dấu xong), không thành bước đôi.
-  3. Bước không có `item.started` (bản CLI cũ) vẫn hiện như trước, một `tool_call` lúc xong.
+Pinned here:
+  1. CodexCLI emits `progress` the moment `item.started` arrives, BEFORE the step finishes; the
+     `tool_call` on completion is unchanged (Telegram, background jobs and workflows read it) and
+     carries an `id` so the two can be paired.
+  2. Web chat turn: a started step becomes a `tool_call` frame (running step plus the
+     "Chạy lệnh: ..." chip), a finished one becomes `tool_result` (marked done), never a doubled step.
+  3. A step without `item.started` (older CLI builds) still shows as before: one `tool_call` when
+     it completes.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -22,7 +25,7 @@ import sys
 import tempfile
 import time
 
-import test_luot_chat_codex as harness  # dựng WebSocket giả + đẩy một lượt qua websocket_endpoint
+import test_luot_chat_codex as harness  # fake WebSocket + pushes one turn through websocket_endpoint
 from claude_cli import CodexCLI
 
 try:
@@ -30,93 +33,96 @@ try:
 except Exception:
     pass
 
-_fails = []
+failures = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    suffix = '' if passed else f'  [{detail!r}]'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-# ---- 1. CodexCLI: progress tới trước khi bước xong ----
-cmd = {
+# 1. CodexCLI: progress arrives before the step finishes.
+running_command = {
     'id': 'item_1',
     'type': 'command_execution',
     'command': 'npm install',
     'status': 'in_progress',
 }
-done = dict(cmd, status='completed', aggregated_output='added 312 packages')
-script = '\n'.join(
+finished_command = dict(running_command, status='completed', aggregated_output='added 312 packages')
+
+
+def emit_line(event):
+    """A line of the fake CLI script that prints one JSONL event."""
+    return f'print(json.dumps({json.dumps(event)}), flush=True)'
+
+
+fake_cli_script = '\n'.join(
     [
         'import json, time',
-        f"print(json.dumps({json.dumps({'type': 'thread.started', 'thread_id': 't1'})}), flush=True)",
-        f"print(json.dumps({json.dumps({'type': 'item.started', 'item': cmd})}), flush=True)",
+        emit_line({'type': 'thread.started', 'thread_id': 't1'}),
+        emit_line({'type': 'item.started', 'item': running_command}),
         'time.sleep(1.2)',
-        f"print(json.dumps({json.dumps({'type': 'item.completed', 'item': done})}), flush=True)",
-        f"print(json.dumps({json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'xong'}})}), flush=True)",
-        f"print(json.dumps({json.dumps({'type': 'turn.completed', 'usage': {}})}), flush=True)",
+        emit_line({'type': 'item.completed', 'item': finished_command}),
+        emit_line({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'xong'}}),
+        emit_line({'type': 'turn.completed', 'usage': {}}),
     ]
 )
-cli = CodexCLI(cwd=tempfile.gettempdir())
-cli.cli_path = sys.executable
-cli._build_args = lambda: [sys.executable, '-c', script]
+codex = CodexCLI(cwd=tempfile.gettempdir())
+codex.cli_path = sys.executable
+codex._build_args = lambda: [sys.executable, '-c', fake_cli_script]
 
 
-async def _gom():
-    t0, out = time.monotonic(), []
-    async for e in cli.query('x'):
-        out.append((round(time.monotonic() - t0, 2), e))
-    return out
+async def timed_events():
+    started, collected = time.monotonic(), []
+    async for event in codex.query('x'):
+        collected.append((round(time.monotonic() - started, 2), event))
+    return collected
 
 
-evs = asyncio.run(_gom())
-loai = [e['type'] for _, e in evs]
-prog = [(t, e) for t, e in evs if e['type'] == 'progress']
-tc = [(t, e) for t, e in evs if e['type'] == 'tool_call']
+timeline = asyncio.run(timed_events())
+kinds = [event['type'] for _, event in timeline]
+progress = [(at, event) for at, event in timeline if event['type'] == 'progress']
+tool_calls = [(at, event) for at, event in timeline if event['type'] == 'tool_call']
 check(
-    'Codex: item.started thành progress',
-    len(prog) == 1 and prog[0][1]['name'] == 'command_execution',
-    loai,
+    'Codex: item.started becomes progress',
+    len(progress) == 1 and progress[0][1]['name'] == 'command_execution',
+    kinds,
 )
 check(
-    'Codex: progress mang câu lệnh và id',
-    bool(prog)
-    and prog[0][1]['item'].get('command') == 'npm install'
-    and prog[0][1]['id'] == 'item_1',
+    'Codex: progress carries the command and the id',
+    bool(progress)
+    and progress[0][1]['item'].get('command') == 'npm install'
+    and progress[0][1]['id'] == 'item_1',
 )
 check(
-    'Codex: progress tới TRƯỚC lúc bước xong (không đợi lệnh chạy hết)',
-    bool(prog) and bool(tc) and tc[0][0] - prog[0][0] >= 1.0,
-    [(t, e['type']) for t, e in evs],
+    'Codex: progress arrives BEFORE the step finishes (no waiting for the command)',
+    bool(progress) and bool(tool_calls) and tool_calls[0][0] - progress[0][0] >= 1.0,
+    [(at, event['type']) for at, event in timeline],
 )
 check(
-    'Codex: tool_call lúc xong vẫn như cũ, kèm cùng id',
-    len(tc) == 1 and tc[0][1]['name'] == 'command_execution' and tc[0][1]['id'] == 'item_1',
+    'Codex: the tool_call on completion is unchanged and has the same id',
+    len(tool_calls) == 1
+    and tool_calls[0][1]['name'] == 'command_execution'
+    and tool_calls[0][1]['id'] == 'item_1',
 )
 
 
-# ---- 2. Lượt chat web: bắt đầu = bước đang chạy, xong = đánh dấu xong ----
-class _CodexTienDo(harness._CodexGia):
+# 2. Web chat turn: start = running step, finish = marked done.
+NPM_ITEM = {'id': 'i1', 'type': 'command_execution', 'command': 'npm install'}
+
+
+class CodexWithProgress(harness.FakeCodexCli):
     async def query(self, prompt):
-        yield {
-            'type': 'progress',
-            'name': 'command_execution',
-            'id': 'i1',
-            'item': {'id': 'i1', 'type': 'command_execution', 'command': 'npm install'},
-        }
+        yield {'type': 'progress', 'name': 'command_execution', 'id': 'i1', 'item': NPM_ITEM}
         yield {
             'type': 'tool_call',
             'name': 'command_execution',
             'id': 'i1',
-            'item': {
-                'id': 'i1',
-                'type': 'command_execution',
-                'command': 'npm install',
-                'aggregated_output': 'added 312 packages',
-            },
+            'item': dict(NPM_ITEM, aggregated_output='added 312 packages'),
         }
-        # Bản CLI cũ không có item.started: vẫn phải hiện một bước lúc xong.
+        # Older CLI builds have no item.started: a step must still appear on completion.
         yield {
             'type': 'tool_call',
             'name': 'pos_statistics',
@@ -133,7 +139,9 @@ class _CodexTienDo(harness._CodexGia):
         }
 
 
-class _Patch:
+class UndoablePatch:
+    """The setattr/undo part of pytest's monkeypatch that the harness expects."""
+
     def __init__(self):
         self._undo = []
 
@@ -146,45 +154,48 @@ class _Patch:
             setattr(obj, name, old)
 
 
-harness._CodexGia = _CodexTienDo
-mp = _Patch()
+harness.FakeCodexCli = CodexWithProgress
+patcher = UndoablePatch()
 try:
     import pathlib
 
-    ws, _store = harness._chay_mot_luot(
-        mp, pathlib.Path(tempfile.mkdtemp(prefix='naota-codex-td-'))
+    ws, _store = harness.run_one_turn(
+        patcher, pathlib.Path(tempfile.mkdtemp(prefix='naota-codex-td-'))
     )
 finally:
-    mp.undo()
-khung = [
-    (g.get('type'), g.get('tool') or g.get('content'))
-    for g in ws.sent
-    if g.get('type') in ('tool_call', 'tool_result')
+    patcher.undo()
+step_frames = [
+    (frame.get('type'), frame.get('tool') or frame.get('content'))
+    for frame in ws.received
+    if frame.get('type') in ('tool_call', 'tool_result')
 ]
 check(
-    'web: bước bắt đầu thành tool_call, xong thành tool_result, không bước đôi',
-    khung[:2] == [('tool_call', 'command_execution'), ('tool_result', 'added 312 packages')],
-    khung,
+    'web: a started step is a tool_call, a finished one a tool_result, never doubled',
+    step_frames[:2] == [('tool_call', 'command_execution'), ('tool_result', 'added 312 packages')],
+    step_frames,
 )
 check(
-    'web: bước không có item.started vẫn hiện một tool_call',
-    khung[2:] == [('tool_call', 'pos_statistics')],
-    khung,
+    'web: a step without item.started still shows one tool_call',
+    step_frames[2:] == [('tool_call', 'pos_statistics')],
+    step_frames,
 )
-first = next((g for g in ws.sent if g.get('type') == 'tool_call'), {})
+first_step = next((frame for frame in ws.received if frame.get('type') == 'tool_call'), {})
 check(
-    'web: bước đang chạy có chi tiết câu lệnh cho chip',
-    'npm install' in str(first.get('detail') or ''),
-    first,
+    'web: the running step carries the command for the chip',
+    'npm install' in str(first_step.get('detail') or ''),
+    first_step,
 )
 check(
-    'web: lượt vẫn chạy trọn',
-    any(g.get('type') == 'response' and g.get('content') == 'Xong rồi anh.' for g in ws.sent)
-    and not [g for g in ws.sent if g.get('type') == 'error'],
+    'web: the turn still runs to the end',
+    any(
+        frame.get('type') == 'response' and frame.get('content') == 'Xong rồi anh.'
+        for frame in ws.received
+    )
+    and not [frame for frame in ws.received if frame.get('type') == 'error'],
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả xanh.')

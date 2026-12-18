@@ -97,7 +97,7 @@ check(
 )
 check(
     'mobile không kéo nút cài đặt cũ vào drawer',
-    'moveEl(document.getElementById("settingsBtn")' not in MOBILE,
+    re.search(r'getElementById\(\s*["\']settingsBtn["\']', MOBILE) is None,
 )
 
 if fails:

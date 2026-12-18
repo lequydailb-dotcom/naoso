@@ -75,7 +75,7 @@ check(
 // child of the card, is never wider than the screen.
 check(
   'phone: the chip stays in the composer next to Effort, nothing moves it into the header',
-  !/getElementById\("mb(Open|Pop)"\)|insertBefore\(mb(Open|Pop)/.test(mobile) &&
+  !/getElementById\(["']mb(Open|Pop)["']\)|insertBefore\(mb(Open|Pop)/.test(mobile) &&
     !/#mbOpen|#mbPop/.test(ccss) &&
     ccss.includes('.hud-top .new-chat-btn { margin-left: auto; }') &&
     css.includes('.hud-voice .mb-pop { width: min(340px, calc(100vw - 32px)); }'),

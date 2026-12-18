@@ -1,8 +1,7 @@
-"""Regression: a Zalo chatbot uses the NEXT ChatGPT OAuth account on quota.
+"""Regression test: a Zalo chatbot uses the NEXT ChatGPT OAuth account when quota runs out.
 
-NO network, NO actual Zalo messages, NO real credentials.
-python tests/python/test_bot_oauth_rotation.py
-"""
+No network, no real Zalo messages, no real credentials.
+    python tests/python/test_bot_oauth_rotation.py"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -25,13 +24,13 @@ import model_routing  # noqa: E402
 import config  # noqa: E402
 import turn_context  # noqa: E402
 
-errors = []
+errs = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        errors.append(name)
+def record(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        errs.append(label)
 
 
 settings = {
@@ -49,11 +48,11 @@ orig_has_extra = plan_accounts.has_extra
 orig_usable = plan_accounts.usable
 orig_creds = openai_oauth.valid_creds_for
 orig_rest = model_routing.mark_rest
-calls, rests = [], []
+calls_log, rest_log = [], []
 
 
-def creds(aid):
-    return {'access_token': 'token-' + aid, 'account_id': 'chat-' + aid}
+def creds(account_id):
+    return {'access_token': 'token-' + account_id, 'account_id': 'chat-' + account_id}
 
 
 config.read_settings = lambda: settings
@@ -62,34 +61,38 @@ plan_accounts.usable = lambda m, prov: [
     {'id': a['id'], 'enabled': True} for a in m['accounts'][prov]
 ]
 openai_oauth.valid_creds_for = creds
-model_routing.mark_rest = lambda prov, aid, seconds=0, **kw: rests.append((prov, aid, seconds))
+model_routing.mark_rest = lambda prov, account_id, seconds=0, **kw: rest_log.append(
+    (prov, account_id, seconds)
+)
 
-BOT = turn_context.make('zalo_personal', 'user', 'group', 'group-mdn', la_chu=False)
-BOT['bot_id'] = 'bot_lyly'
+BOT_CTX = turn_context.make('zalo_personal', 'user', 'group', 'group-mdn', la_chu=False)
+BOT_CTX['bot_id'] = 'bot_lyly'
 
 
-async def collect(factory, context=None):
-    token = turn_context.bind(context) if context else None
+async def gather(factory, context=None):
+    token_val = turn_context.bind(context) if context else None
     try:
-        return [ev async for ev in R.stream(factory, 'token-main-original', 'chat-main-original')]
+        return [
+            event async for event in R.stream(factory, 'token-main-original', 'chat-main-original')
+        ]
     finally:
-        if token:
-            turn_context.reset(token)
+        if token_val:
+            turn_context.reset(token_val)
 
 
-async def _collect_mcp(token, aid, msg, tools, routing):
+async def _collect_mcp(token_val, account_id, message, tool_list, route_cfg):
     return [
-        ev
-        async for ev in engine.responses_with_mcp(
-            token, aid, 'gpt-test', msg, 'off', tools, routing
+        event
+        async for event in engine.responses_with_mcp(
+            token_val, account_id, 'gpt-test', message, 'off', tool_list, route_cfg
         )
     ]
 
 
-async def account_stream(token, aid):
-    calls.append(aid)
+async def account_stream(token_val, account_id):
+    calls_log.append(account_id)
     yield {'type': 'meta', 'model': 'gpt-test'}
-    if aid == 'chat-assistant':
+    if account_id == 'chat-assistant':
         yield {'type': 'limit_exceeded', 'raw': '{"error":{"code":"usage_limit_reached"}}'}
         yield {
             'type': 'error',
@@ -102,64 +105,64 @@ async def account_stream(token, aid):
 
 
 try:
-    result = asyncio.run(collect(account_stream, BOT))
-    check(
+    result = asyncio.run(gather(account_stream, BOT_CTX))
+    record(
         'Models order assistant first, second account takes over',
-        calls == ['chat-assistant', 'chat-main'],
+        calls_log == ['chat-assistant', 'chat-main'],
     )
-    check(
+    record(
         "the failed account's meta/error never reaches the customer",
-        [ev['type'] for ev in result] == ['meta', 'text'],
+        [event['type'] for event in result] == ['meta', 'text'],
     )
-    check(
+    record(
         'one failed account is rested without resting both accounts',
-        len(rests) == 1 and rests[0][1] == 'assistant',
+        len(rest_log) == 1 and rest_log[0][1] == 'assistant',
     )
-    check(
+    record(
         "successful account's answer preserved",
-        any('còn lượt' in ev.get('content', '') for ev in result),
+        any('còn lượt' in event.get('content', '') for event in result),
     )
 
-    calls.clear()
-    rests.clear()
-    plain = asyncio.run(collect(account_stream))
-    check(
+    calls_log.clear()
+    rest_log.clear()
+    plain = asyncio.run(gather(account_stream))
+    record(
         'non-bot caller never touches saved account order',
-        calls == ['chat-main-original'] and plain[0]['type'] == 'meta' and not rests,
+        calls_log == ['chat-main-original'] and plain[0]['type'] == 'meta' and not rest_log,
     )
 
-    async def tool_then_error(token, aid):
-        calls.append(aid)
+    async def tool_then_error(token_val, account_id):
+        calls_log.append(account_id)
         yield {'type': 'meta', 'model': 'gpt-test'}
         yield {'type': 'tool_call', 'name': 'write_order', 'input': {}}
         yield {'type': 'error', 'ma': 429, 'tam_thoi': True, 'content': 'usage_limit_reached'}
 
-    calls.clear()
-    rests.clear()
-    got = asyncio.run(collect(tool_then_error, BOT))
-    check(
+    calls_log.clear()
+    rest_log.clear()
+    collected = asyncio.run(gather(tool_then_error, BOT_CTX))
+    record(
         'tool call before quota prevents any account switch',
-        len(calls) == 1
-        and calls == ['chat-assistant']
-        and not rests
-        and any(ev.get('type') == 'tool_call' for ev in got),
+        len(calls_log) == 1
+        and calls_log == ['chat-assistant']
+        and not rest_log
+        and any(event.get('type') == 'tool_call' for event in collected),
     )
 
-    async def text_then_error(token, aid):
-        calls.append(aid)
+    async def text_then_error(token_val, account_id):
+        calls_log.append(account_id)
         yield {'type': 'text', 'content': 'partial'}
         yield {'type': 'error', 'ma': 429, 'tam_thoi': True, 'content': 'usage_limit_reached'}
 
-    calls.clear()
-    rests.clear()
-    got = asyncio.run(collect(text_then_error, BOT))
-    check(
+    calls_log.clear()
+    rest_log.clear()
+    collected = asyncio.run(gather(text_then_error, BOT_CTX))
+    record(
         'partial answer never reruns on another account',
-        calls == ['chat-assistant'] and not rests and got[0]['content'] == 'partial',
+        calls_log == ['chat-assistant'] and not rest_log and collected[0]['content'] == 'partial',
     )
 
-    async def always_quota(token, aid):
-        calls.append(aid)
+    async def always_quota(token_val, account_id):
+        calls_log.append(account_id)
         yield {
             'type': 'error',
             'ma': 429,
@@ -167,43 +170,43 @@ try:
             'content': 'ChatGPT usage_limit_reached',
         }
 
-    calls.clear()
-    rests.clear()
-    got = asyncio.run(collect(always_quota, BOT))
-    check(
+    calls_log.clear()
+    rest_log.clear()
+    collected = asyncio.run(gather(always_quota, BOT_CTX))
+    record(
         'two exhausted accounts tried only once each',
-        calls == ['chat-assistant', 'chat-main'] and len(rests) == 2,
+        calls_log == ['chat-assistant', 'chat-main'] and len(rest_log) == 2,
     )
-    check(
+    record(
         'final quota error not marked transient (prevents outer triple retry)',
-        len(got) == 1
-        and got[0]['type'] == 'error'
-        and not got[0].get('tam_thoi')
-        and '2 tài khoản' in got[0]['content'],
+        len(collected) == 1
+        and collected[0]['type'] == 'error'
+        and not collected[0].get('tam_thoi')
+        and '2 tài khoản' in collected[0]['content'],
     )
 
-    async def auth_then_success(token, aid):
-        calls.append(aid)
-        if aid == 'chat-assistant':
+    async def auth_then_success(token_val, account_id):
+        calls_log.append(account_id)
+        if account_id == 'chat-assistant':
             yield {'type': 'error', 'ma': 401, 'content': 'ChatGPT 401: Unauthorized'}
         else:
             yield {'type': 'text', 'content': 'ok'}
 
-    calls.clear()
-    rests.clear()
-    got = asyncio.run(collect(auth_then_success, BOT))
-    check(
+    calls_log.clear()
+    rest_log.clear()
+    collected = asyncio.run(gather(auth_then_success, BOT_CTX))
+    record(
         'a bad login does not block the next signed-in account',
-        calls == ['chat-assistant', 'chat-main'] and got[-1]['content'] == 'ok',
+        calls_log == ['chat-assistant', 'chat-main'] and collected[-1]['content'] == 'ok',
     )
 
-    # Actual engine wrappers preserve the exact message and MCP tool scope.
+    # The real engine wrappers must preserve the exact message and the MCP tool scope.
     orig_engine = engine._responses_with_mcp_account
-    captured = []
+    captured_calls = []
 
-    async def fake_mcp(token, aid, model, messages, reasoning, tools, route):
-        captured.append((aid, model, messages, reasoning, tools, route))
-        if aid == 'chat-assistant':
+    async def fake_mcp(token_val, account_id, model, messages, reasoning, tool_list, route):
+        captured_calls.append((account_id, model, messages, reasoning, tool_list, route))
+        if account_id == 'chat-assistant':
             yield {
                 'type': 'error',
                 'ma': 429,
@@ -215,31 +218,38 @@ try:
 
     engine._responses_with_mcp_account = fake_mcp
     try:
-        t = turn_context.bind(BOT)
+        t = turn_context.bind(BOT_CTX)
         try:
-            tools = [{'fn': 'naota_read_file', 'schema': {}}]
-            routing = {'naota_read_file': 'fake-sandbox-route'}
-            msg = [{'role': 'user', 'content': 'Hello'}]
-            got = asyncio.run(_collect_mcp('token-old', 'chat-old', msg, tools, routing))
+            tool_list = [{'fn': 'naota_read_file', 'schema': {}}]
+            route_cfg = {'naota_read_file': 'fake-sandbox-route'}
+            message = [{'role': 'user', 'content': 'Hello'}]
+            collected = asyncio.run(
+                _collect_mcp('token-old', 'chat-old', message, tool_list, route_cfg)
+            )
         finally:
             turn_context.reset(t)
-        check(
+        record(
             'MCP wrapper rotates without modifying permissions or history',
-            len(captured) == 2
-            and got[-1].get('content') == 'MCP answer'
-            and all(x[2] is msg and x[4] is tools and x[5] is routing for x in captured),
+            len(captured_calls) == 2
+            and collected[-1].get('content') == 'MCP answer'
+            and all(
+                call[2] is message and call[4] is tool_list and call[5] is route_cfg
+                for call in captured_calls
+            ),
         )
     finally:
         engine._responses_with_mcp_account = orig_engine
 
-    # Extra auth.json is not the global default credentials slot.
+    # An extra auth.json is not the global default credentials slot.
     with tempfile.TemporaryDirectory(prefix='naota-bot-auth-') as dirname:
-        folder = Path(dirname)
-        auth = folder / 'auth.json'
+        cred_dir = Path(dirname)
+        auth_path = cred_dir / 'auth.json'
         orig_home = plan_accounts.home
         orig_extra_creds = openai_oauth.valid_creds_for
         plan_accounts.home = (
-            lambda provider, aid, create=False: folder if aid == 'assistant' else None
+            lambda provider, account_id, create=False: cred_dir
+            if account_id == 'assistant'
+            else None
         )
         openai_oauth.valid_creds_for = orig_creds
         try:
@@ -250,7 +260,7 @@ try:
                 )
                 return 'h.' + payload + '.s'
 
-            auth.write_text(
+            auth_path.write_text(
                 json.dumps(
                     {
                         'tokens': {
@@ -263,13 +273,13 @@ try:
                 ),
                 encoding='utf-8',
             )
-            good = openai_oauth.valid_creds_for('assistant')
-            check(
+            valid = openai_oauth.valid_creds_for('assistant')
+            record(
                 "reads the extra account's auth.json without changing global login",
-                good and good['account_id'] == 'extra-account' and 'access_token' in good,
+                valid and valid['account_id'] == 'extra-account' and 'access_token' in valid,
             )
 
-            auth.write_text(
+            auth_path.write_text(
                 json.dumps(
                     {
                         'tokens': {
@@ -300,20 +310,20 @@ try:
                 Response(),
             )[1]
             try:
-                good = openai_oauth.valid_creds_for('assistant')
+                valid = openai_oauth.valid_creds_for('assistant')
             finally:
                 openai_oauth.httpx.post = orig_post
-            saved = json.loads(auth.read_text(encoding='utf-8'))
-            check(
+            saved = json.loads(auth_path.read_text(encoding='utf-8'))
+            record(
                 'extra refresh rotates its own credential, never account 1',
-                good
-                and good['account_id'] == 'extra-account'
+                valid
+                and valid['account_id'] == 'extra-account'
                 and saved['tokens']['refresh_token'] == 'refresh-next'
                 and len(refreshes) == 1,
             )
-            check(
+            record(
                 'extra auth remains private after atomic write',
-                (stat.S_IMODE(auth.stat().st_mode) & 0o077) == 0,
+                (stat.S_IMODE(auth_path.stat().st_mode) & 0o077) == 0,
             )
         finally:
             plan_accounts.home = orig_home
@@ -326,6 +336,6 @@ finally:
     model_routing.mark_rest = orig_rest
 
 
-if errors:
-    raise SystemExit(f'FAILED {len(errors)}: {errors}')
+if errs:
+    raise SystemExit(f'FAILED {len(errs)}: {errs}')
 print('ALL PASS')

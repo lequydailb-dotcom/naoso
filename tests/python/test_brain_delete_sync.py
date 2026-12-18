@@ -1,22 +1,26 @@
-"""Test tích hợp: xóa não lan sang máy khác qua sync (remote file:// cục bộ). Chạy:
-    python tests/run.py brain_delete_sync
-Cần git trong PATH. KHÔNG mạng thật."""
+"""Integration test: deleting a brain spreads to other machines through sync (a local file:// remote).
+Run with: python tests/run.py brain_delete_sync
+Needs git on PATH. NO real network."""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import os, sys, time, tempfile, subprocess
+from _paths import ROOT, SERVER  # noqa: E402,F401
+import os
+import sys
+import time
+import tempfile
+import subprocess
 from pathlib import Path
-import git_brain as gb  # noqa: E402
+import git_brain as git_brain_mod  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+_failures = []
 
 
-if not gb.has_git():
+def record(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
+
+
+if not git_brain_mod.has_git():
     print('SKIP: máy không có git')
     sys.exit(0)
 
@@ -24,10 +28,10 @@ ROOT = Path(tempfile.mkdtemp(prefix='nt-delsync-')).resolve()
 REMOTE = ROOT / 'remote.git'
 subprocess.run(['git', 'init', '--bare', str(REMOTE)], capture_output=True)
 URL = 'file:///' + str(REMOTE).replace('\\', '/').lstrip('/')
-TOKEN = 'x'  # file:// không dùng token nhưng sync_brains yêu cầu non-empty
+TOKEN = 'x'
 
 
-def machine(tag):
+def make_machine(tag):
     b = ROOT / tag / 'brains'
     m = ROOT / tag / 'mirror'
     t = ROOT / tag / 'trash'
@@ -35,128 +39,145 @@ def machine(tag):
     return str(b), str(m), str(t)
 
 
-def seed(brains, name, text='hi'):
-    d = Path(brains) / name
+def seed_brain(brains, label, text='hi'):
+    d = Path(brains) / label
     d.mkdir(parents=True, exist_ok=True)
     (d / 'note.md').write_text(text, encoding='utf-8')
 
 
-def sync(brains, mirror, trash):
-    return gb.sync_brains(
+def run_sync(brains, mirror, trash):
+    return git_brain_mod.sync_brains(
         brains, mirror, URL, TOKEN, 'main', trash_dir=trash, protected_names={'Brain Default'}
     )
 
 
-# --- Dựng: A tạo Foo, đẩy lên; B kéo về -> cả hai + remote đều có Foo ---
-Ab, Am, At = machine('A')
-Bb, Bm, Bt = machine('B')
-seed(Ab, 'Foo')
-sync(Ab, Am, At)
-sync(Bb, Bm, Bt)
-check('B nhận được Foo từ remote', (Path(Bb) / 'Foo' / 'note.md').exists())
+# Setup: A creates Foo and pushes; B pulls; both machines and the remote have Foo.
+a_brains, a_mirror, a_trash = make_machine('A')
+b_brains, b_mirror, b_trash = make_machine('B')
+seed_brain(a_brains, 'Foo')
+run_sync(a_brains, a_mirror, a_trash)
+run_sync(b_brains, b_mirror, b_trash)
+record('B nhận được Foo từ remote', (Path(b_brains) / 'Foo' / 'note.md').exists())
 
-# --- A xóa Foo (move trash + tombstone) rồi sync ---
-gb.move_to_trash(str(Path(Ab) / 'Foo'), At, 'Foo')
-gb.write_tombstone(Ab, 'Foo')
-r = sync(Ab, Am, At)
-check('A: sync sau xóa ok', r.get('ok'))
-check('A: Foo không còn trong brains', not (Path(Ab) / 'Foo').exists())
 
-# --- B sync -> Foo bị xóa ở B + vào thùng rác B, remote sạch ---
-r2 = sync(Bb, Bm, Bt)
-check('B: sync ok', r2.get('ok'))
-check('B: Foo bị xóa khỏi brains', not (Path(Bb) / 'Foo').exists())
-trashed = list(Path(Bt).glob('Foo__*')) if Path(Bt).is_dir() else []
-check('B: Foo nằm trong thùng rác B', len(trashed) == 1 and (trashed[0] / 'note.md').exists())
+# A deletes Foo (move to trash plus tombstone), then syncs.
+git_brain_mod.move_to_trash(str(Path(a_brains) / 'Foo'), a_trash, 'Foo')
+git_brain_mod.write_tombstone(a_brains, 'Foo')
+r = run_sync(a_brains, a_mirror, a_trash)
+record('A: sync sau xóa ok', r.get('ok'))
+record('A: Foo không còn trong brains', not (Path(a_brains) / 'Foo').exists())
 
-# --- Chốt thời gian: tạo LẠI Foo mới ở A (mtime mới) rồi sync -> KHÔNG bị xóa, tombstone gỡ ---
-seed(Ab, 'Foo', 'moi')
-# mtime phải RÕ RÀNG > deleted_at + 1 (dung sai chống lệch đồng hồ trong _dir_newer_than). Đặt
-# hẳn về tương lai, KHÔNG dùng "bây giờ": cả test chạy dưới 1 giây trên CI nhanh nên mtime=now
-# chỉ nhỉnh hơn deleted_at chút, không vượt +1s -> Foo bị coi là vẫn xóa (đua giây, fail CI).
+
+# B syncs: Foo is deleted on B and goes to B's trash, and the remote is clean.
+r2 = run_sync(b_brains, b_mirror, b_trash)
+record('B: sync ok', r2.get('ok'))
+record('B: Foo bị xóa khỏi brains', not (Path(b_brains) / 'Foo').exists())
+trashed = list(Path(b_trash).glob('Foo__*')) if Path(b_trash).is_dir() else []
+record('B: Foo nằm trong thùng rác B', len(trashed) == 1 and (trashed[0] / 'note.md').exists())
+
+
+# Time guard: re-create Foo on A (fresh mtime) and sync. It must NOT be deleted, and the tombstone is lifted.
+seed_brain(a_brains, 'Foo', 'moi')
+
+
+# The mtime must be CLEARLY greater than deleted_at + 1 (the tolerance against clock skew in
+# _dir_newer_than). It is set well into the future and NOT to "now": the whole test runs in under a
+# second on a fast CI, so mtime=now would exceed deleted_at by less than 1s and Foo would count as
+# still deleted (a one-second race that fails CI).
 _future = time.time() + 10
-os.utime(Path(Ab) / 'Foo' / 'note.md', (_future, _future))
-r3 = sync(Ab, Am, At)
-check('A: Foo dựng lại KHÔNG bị xóa (chốt thời gian)', (Path(Ab) / 'Foo' / 'note.md').exists())
-check('A: tombstone Foo đã gỡ', not (Path(Ab) / gb.TOMBSTONE_DIR / 'Foo.json').exists())
+os.utime(Path(a_brains) / 'Foo' / 'note.md', (_future, _future))
+r3 = run_sync(a_brains, a_mirror, a_trash)
+record(
+    'A: Foo dựng lại KHÔNG bị xóa (chốt thời gian)', (Path(a_brains) / 'Foo' / 'note.md').exists()
+)
+record(
+    'A: tombstone Foo đã gỡ',
+    not (Path(a_brains) / git_brain_mod.TOMBSTONE_DIR / 'Foo.json').exists(),
+)
 
-# --- Bảo vệ khi KHÔNG tombstone: xóa tay Bar khỏi brains B -> sync khôi phục, không mất ---
-Cb, Cm, Ct = machine('C')
-seed(Cb, 'Bar')
-sync(Cb, Cm, Ct)  # đẩy Bar lên remote
-Db, Dm, Dt = machine('D')
-sync(Db, Dm, Dt)  # D kéo Bar về
+
+# Protection WITHOUT a tombstone: Bar deleted by hand from B's brains is restored by sync, never lost.
+c_brains, c_mirror, c_trash = make_machine('C')
+seed_brain(c_brains, 'Bar')
+run_sync(c_brains, c_mirror, c_trash)
+d_brains, d_mirror, d_trash = make_machine('D')
+run_sync(d_brains, d_mirror, d_trash)
 import shutil as _sh
 
-_sh.rmtree(str(Path(Db) / 'Bar'))  # xóa TAY, KHÔNG tombstone
-sync(Db, Dm, Dt)
-check('Bảo vệ: Bar biến mất không tombstone -> được khôi phục', (Path(Db) / 'Bar').exists())
+_sh.rmtree(str(Path(d_brains) / 'Bar'))
+run_sync(d_brains, d_mirror, d_trash)
+record('Bảo vệ: Bar biến mất không tombstone -> được khôi phục', (Path(d_brains) / 'Bar').exists())
 
-# --- Não mặc định miễn nhiễm: tombstone giả trỏ 'Brain Default' -> không bị xóa ---
-Eb, Em, Et = machine('E')
-seed(Eb, 'Brain Default')
-gb.write_tombstone(Eb, 'Brain Default')
-sync(Eb, Em, Et)
-check('Não mặc định miễn nhiễm tombstone', (Path(Eb) / 'Brain Default').exists())
 
-# --- Bảo vệ ĐA NÃO khi KHÔNG tombstone (case THẬT của _restore_missing_brains): máy có
-# NHIỀU não, xóa tay chỉ MỘT não -> não đó được khôi phục, não còn lại không đụng, remote
-# không mất não đã xóa tay. Khác case "Bảo vệ" phía trên (chỉ 1 não Bar -> sau khi rmtree
-# brains RỖNG hẳn -> _brains_has_content=False -> đi nhánh "restored", KHÔNG chạy nhánh
-# snapshot/prune nên KHÔNG thật sự gọi tới _restore_missing_brains; test đó sẽ PASS VÔ CỚ
-# dù có xóa hẳn hàm _restore_missing_brains đi). Ở đây "Keep" giữ brains không trống nên
-# _brains_has_content=True, nhánh snapshot/prune chạy thật, mới đi qua đúng hàm cần bảo vệ.
-Fb, Fm, Ft = machine('F')
-Gb, Gm, Gt = machine('G')
-seed(Fb, 'Keep')
-seed(Fb, 'Gone')
-sync(Fb, Fm, Ft)
-sync(Gb, Gm, Gt)
-check(
+# The default brain is immune: a forged tombstone pointing at 'Brain Default' does not delete it.
+e_brains, e_mirror, e_trash = make_machine('E')
+seed_brain(e_brains, 'Brain Default')
+git_brain_mod.write_tombstone(e_brains, 'Brain Default')
+run_sync(e_brains, e_mirror, e_trash)
+record('Não mặc định miễn nhiễm tombstone', (Path(e_brains) / 'Brain Default').exists())
+
+
+# Multi-brain protection WITHOUT a tombstone (the REAL case of _restore_missing_brains): a machine
+# with several brains has only ONE removed by hand; that one is restored, the other is untouched, and
+# the remote does not lose the hand-deleted brain. This differs from the single-brain Bar case above:
+# after rmtree the brains folder is completely empty, so _brains_has_content is False and the
+# "restored" branch runs, the snapshot/prune branch does not, and _restore_missing_brains is never
+# really reached (that test would pass vacuously even if the function were deleted). Here "Keep"
+# keeps the folder non-empty, so _brains_has_content is True and the snapshot/prune branch really runs,
+# which is the path that needs protecting.
+f_brains, f_mirror, f_trash = make_machine('F')
+g_brains, g_mirror, g_trash = make_machine('G')
+seed_brain(f_brains, 'Keep')
+seed_brain(f_brains, 'Gone')
+run_sync(f_brains, f_mirror, f_trash)
+run_sync(g_brains, g_mirror, g_trash)
+record(
     'Đa não: G nhận cả Keep lẫn Gone từ remote',
-    (Path(Gb) / 'Keep' / 'note.md').exists() and (Path(Gb) / 'Gone' / 'note.md').exists(),
+    (Path(g_brains) / 'Keep' / 'note.md').exists()
+    and (Path(g_brains) / 'Gone' / 'note.md').exists(),
 )
-_sh.rmtree(str(Path(Gb) / 'Gone'))  # xóa TAY chỉ Gone, KHÔNG tombstone; Keep giữ nguyên
-sync(Gb, Gm, Gt)
-check('Đa não: Gone xóa tay được khôi phục trên G', (Path(Gb) / 'Gone' / 'note.md').exists())
-check('Đa não: Keep không bị đụng tới', (Path(Gb) / 'Keep' / 'note.md').exists())
-Hb, Hm, Ht = machine('H')
-sync(Hb, Hm, Ht)  # máy thứ ba sync từ remote để soi remote còn Gone
-check('Đa não: remote không mất Gone', (Path(Hb) / 'Gone').exists())
+_sh.rmtree(str(Path(g_brains) / 'Gone'))
+run_sync(g_brains, g_mirror, g_trash)
+record('Đa não: Gone xóa tay được khôi phục trên G', (Path(g_brains) / 'Gone' / 'note.md').exists())
+record('Đa não: Keep không bị đụng tới', (Path(g_brains) / 'Keep' / 'note.md').exists())
+h_brains, h_mirror, h_trash = make_machine('H')
+run_sync(h_brains, h_mirror, h_trash)
+record('Đa não: remote không mất Gone', (Path(h_brains) / 'Gone').exists())
 
-# --- Rollback khi áp giấy báo tử LỖI: move_to_trash ném lỗi giữa chừng -> sync KHÔNG được
-# push nửa vời (bất biến "áp giấy báo tử lỗi -> rollback mirror -> hoãn push" ở
+
+# Rollback when applying a tombstone FAILS: move_to_trash raising halfway must not let sync push a half
+# result (invariant "tombstone apply failed -> roll the mirror back -> postpone the push" in
 # _apply_tombstones/_sync_brains_locked).
-Ib, Im, It = machine('I')
-Jb, Jm, Jt = machine('J')
-seed(Ib, 'Doomed')
-sync(Ib, Im, It)
-sync(Jb, Jm, Jt)
-check('Rollback: J nhận Doomed từ remote', (Path(Jb) / 'Doomed' / 'note.md').exists())
-gb.move_to_trash(str(Path(Ib) / 'Doomed'), It, 'Doomed')
-gb.write_tombstone(Ib, 'Doomed')
-sync(Ib, Im, It)  # I đẩy tombstone + việc xóa Doomed lên remote
+i_brains, i_mirror, i_trash = make_machine('I')
+j_brains, j_mirror, j_trash = make_machine('J')
+seed_brain(i_brains, 'Doomed')
+run_sync(i_brains, i_mirror, i_trash)
+run_sync(j_brains, j_mirror, j_trash)
+record('Rollback: J nhận Doomed từ remote', (Path(j_brains) / 'Doomed' / 'note.md').exists())
+git_brain_mod.move_to_trash(str(Path(i_brains) / 'Doomed'), i_trash, 'Doomed')
+git_brain_mod.write_tombstone(i_brains, 'Doomed')
+run_sync(i_brains, i_mirror, i_trash)
 
-_orig_move_to_trash = gb.move_to_trash
+_orig_move_to_trash = git_brain_mod.move_to_trash
 
 
 def _boom_move_to_trash(*a, **k):
     raise RuntimeError('boom')
 
 
-gb.move_to_trash = _boom_move_to_trash
+git_brain_mod.move_to_trash = _boom_move_to_trash
 try:
-    r_fail = sync(Jb, Jm, Jt)
+    r_fail = run_sync(j_brains, j_mirror, j_trash)
 finally:
-    gb.move_to_trash = _orig_move_to_trash
+    git_brain_mod.move_to_trash = _orig_move_to_trash
 
-check('Rollback: sync báo KHÔNG ok khi áp giấy báo tử lỗi', r_fail.get('ok') is not True)
-check('Rollback: sync báo lỗi cụ thể', bool(r_fail.get('error')))
-check(
+record('Rollback: sync báo KHÔNG ok khi áp giấy báo tử lỗi', r_fail.get('ok') is not True)
+record('Rollback: sync báo lỗi cụ thể', bool(r_fail.get('error')))
+record(
     'Rollback: Doomed vẫn còn nguyên trên J (không nửa vời)',
-    (Path(Jb) / 'Doomed' / 'note.md').exists(),
+    (Path(j_brains) / 'Doomed' / 'note.md').exists(),
 )
 
 print()
-print('TẤT CẢ PASS' if not _fails else f'{len(_fails)} FAIL: {_fails}')
-sys.exit(1 if _fails else 0)
+print('TẤT CẢ PASS' if not _failures else f'{len(_failures)} FAIL: {_failures}')
+sys.exit(1 if _failures else 0)

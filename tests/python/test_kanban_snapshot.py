@@ -1,19 +1,23 @@
-"""Snapshot Kanban: bỏ N+1, và đẩy khỏi event loop mà KHÔNG làm mirror thiu.
+"""Kanban snapshot: no more N+1 queries, and off the event loop without the
+mirror file going stale.
 
-    python tests/run.py kanban_snapshot     (KHÔNG mạng)
+    python tests/run.py kanban_snapshot     (no network)
 
-Bối cảnh: _snapshot lấy list_tasks(limit=5000) rồi gọi list_events cho TỪNG task -
-đúng khuôn N+1 - rồi serialize và ghi file, tất cả ĐỒNG BỘ trên event loop. Nó chạy sau mỗi
-lần giao việc, mỗi lần worker xong, mỗi nhịp dọn 5 giây, và ở 10 route handler async.
-Hiện bảng đang rỗng nên chưa ai thấy, nhưng chi phí tăng tuyến tính tới trần 5000.
+Background: _snapshot fetched list_tasks(limit=5000) and then called
+list_events once PER task (the classic N+1), serialised everything and wrote
+the file, all synchronously on the event loop. That runs after every queued job,
+every finished worker, every 5-second sweep and inside ten async route
+handlers. Boards were empty at the time so nobody noticed, but the cost grows
+linearly up to the 5000 cap.
 
-Test giữ hai thứ đối nghịch nhau:
-- NHANH: một truy vấn thay vì N, và không khoá event loop.
-- ĐÚNG: đẩy ra thread rồi thì hai lần snapshot song song có thể ghi ĐÈ NGƯỢC nhau, để lại
-  mirror thiu. Đó là lý do có khoá theo brain, và test phải chứng minh khoá hoạt động.
+This test pins two goals that pull against each other:
+- FAST: one query instead of N, and the event loop is never held.
+- CORRECT: once the work moves to a thread, two snapshots running side by side
+  could finish in the wrong order and leave an outdated mirror behind. That is
+  why there is a per-brain lock, and the test has to prove the lock works.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
@@ -29,58 +33,60 @@ try:
 except Exception:
     pass
 
-from fastapi import FastAPI  # noqa: E402,F401
-from tasks import TasksDeps, TasksFeature  # noqa: E402
+from tasks import TasksDeps  # noqa: E402
+from tasks import TasksFeature  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+failed_labels = []
 
 
-TMP = Path(tempfile.mkdtemp(prefix='naota-kbsnap-brain-'))
-BRAIN = TMP / 'Brain X'
-BRAIN.mkdir(parents=True, exist_ok=True)
+def verify(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-def _atomic(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+WORK_DIR = Path(tempfile.mkdtemp(prefix='naota-kbsnap-brain-'))
+BRAIN_DIR = WORK_DIR / 'Brain X'
+BRAIN_DIR.mkdir(parents=True, exist_ok=True)
 
 
-async def _workflow(*_a, **_k):
+def _write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
+
+
+async def _empty_workflow_stream(*_args, **_kwargs):
     if False:
         yield {}
 
 
-feat = TasksFeature(
+feature = TasksFeature(
     TasksDeps(
-        brain_root=lambda v: str(BRAIN),
-        atomic_write_text=_atomic,
-        execute_workflow=_workflow,
-        workflows_dir=lambda b: BRAIN / 'workflows',
-        build_system_prompt=lambda b: 'system',
+        brain_root=lambda vault: str(BRAIN_DIR),
+        atomic_write_text=_write_file,
+        execute_workflow=_empty_workflow_stream,
+        workflows_dir=lambda name: BRAIN_DIR / 'workflows',
+        build_system_prompt=lambda name: 'system',
         aux_model=lambda: None,
         safe_tools=['Read'],
-        state_dir=TMP / 'state',
-        scheduler_brains=lambda: [str(BRAIN)],
+        state_dir=WORK_DIR / 'state',
+        scheduler_brains=lambda: [str(BRAIN_DIR)],
     )
 )
-store = feat.store
-ROOT = str(BRAIN.resolve())
+store = feature.store
+BRAIN_ROOT = str(BRAIN_DIR.resolve())
 
-# ---- Dựng bảng có việc + nhật ký ----
-N_TASK, N_EVENT = 120, 5
-ids = []
-for i in range(N_TASK):
-    tid = store.enqueue(
-        ROOT,
-        f'Việc {i}',
-        f'làm việc {i}',
+# Fill a board: many jobs, each with a few log lines -------------------------
+TASK_COUNT = 120
+NOTES_PER_TASK = 5
+task_ids = []
+for number in range(TASK_COUNT):
+    # Positional arguments on purpose, as the older callers pass them.
+    task_id = store.enqueue(
+        BRAIN_ROOT,
+        f'Việc {number}',
+        f'làm việc {number}',
         'auto',
         2,
         None,
@@ -92,202 +98,209 @@ for i in range(N_TASK):
         '',
         'todo',
     )
-    ids.append(tid)
-    for k in range(N_EVENT):
-        store._event(tid, 'note', f'ghi chú {i}-{k}')
+    task_ids.append(task_id)
+    for note in range(NOTES_PER_TASK):
+        store._event(task_id, 'note', f'ghi chú {number}-{note}')
 
-check(
-    f'dựng được {N_TASK} việc',
-    len(store.list_tasks(ROOT, include_archived=True, limit=5000)) == N_TASK,
+all_tasks = store.list_tasks(BRAIN_ROOT, include_archived=True, limit=5000)
+verify(f'board holds {TASK_COUNT} jobs', len(all_tasks) == TASK_COUNT)
+
+# 1. The bulk read matches the one-by-one read exactly ------------------------
+bulk_events = store.list_events_bulk(task_ids, 20)
+mismatched = [tid for tid in task_ids if bulk_events.get(tid) != store.list_events(tid, 20)]
+verify(
+    f'bulk read equals single reads for all {TASK_COUNT} jobs'
+    + (f' ({len(mismatched)} DIFFER)' if mismatched else ''),
+    not mismatched,
 )
 
-# ---- 1. list_events_bulk phải TRÙNG KHỚP từng cái với list_events ----
-bulk = store.list_events_bulk(ids, 20)
-lech = [t for t in ids if bulk.get(t) != store.list_events(t, 20)]
-check(
-    f'bulk khớp tuyệt đối với gọi lẻ trên cả {N_TASK} việc'
-    + (f' (LỆCH {len(lech)})' if lech else ''),
-    not lech,
+# 2. The per-job cap holds and order stays oldest -> newest -------------------
+capped = store.list_events_bulk(task_ids[:3], 2)
+verify(
+    'a cap of 2 events per job is respected', all(len(events) == 2 for events in capped.values())
+)
+capped_messages = [event['message'] for event in capped[task_ids[0]]]
+single_messages = [event['message'] for event in store.list_events(task_ids[0], 2)]
+verify(
+    'events per job run oldest -> newest, as list_events does', capped_messages == single_messages
 )
 
-# ---- 2. Trần mỗi task được tôn trọng, thứ tự giữ nguyên cũ -> mới ----
-bulk2 = store.list_events_bulk(ids[:3], 2)
-check('trần 2 sự kiện mỗi việc được tôn trọng', all(len(v) == 2 for v in bulk2.values()))
-mot = bulk2[ids[0]]
-check(
-    'thứ tự trong mỗi việc là cũ -> mới (giống list_events)',
-    [e['message'] for e in mot] == [e['message'] for e in store.list_events(ids[0], 2)],
+# 3. Batching: still right past 500 ids in one call --------------------------
+many_ids = task_ids * 6  # 720 ids with repeats, forcing several batches
+many_events = store.list_events_bulk(many_ids, 20)
+distinct_count = len(set(many_ids))
+verify(
+    f'past 500 ids every key is returned ({len(many_events)} keys for {distinct_count} distinct ids)',
+    len(many_events) == distinct_count,
 )
-
-# ---- 3. Cắt lô: phải đúng cả khi vượt 500 id một lượt ----
-nhieu = ids * 6  # 720 id (có lặp) -> ép đi qua nhiều lô
-b3 = store.list_events_bulk(nhieu, 20)
-check(
-    f'vượt 500 id một lượt vẫn trả đủ ({len(b3)} khoá cho {len(set(nhieu))} id phân biệt)',
-    len(b3) == len(set(nhieu)),
-)
-check(
-    'id không tồn tại trả danh sách rỗng chứ không thiếu khoá',
+verify(
+    'an unknown id comes back with an empty list rather than missing',
     store.list_events_bulk(['khong-co-that'], 20) == {'khong-co-that': []},
 )
-check('danh sách id rỗng trả dict rỗng', store.list_events_bulk([], 20) == {})
+verify('an empty id list gives an empty dict', store.list_events_bulk([], 20) == {})
 
-# ---- 4. Đếm số truy vấn: N+1 phải biến mất ----
-# sqlite3.Connection.execute chỉ đọc, không vá được -> dùng set_trace_callback,
-# đây cũng là cách đo trung thực hơn vì nó bắt MỌI câu lệnh thật sự chạy xuống engine.
-dem = {'n': 0}
+# 4. Count the queries: the N+1 must be gone ---------------------------------
+# sqlite3.Connection.execute is read-only and cannot be patched. The trace
+# callback is the more honest gauge anyway: it sees every statement the engine
+# actually runs.
+event_queries = {'count': 0}
 
 
-def theo_doi(sql):
+def count_event_queries(sql):
     if 'task_events' in sql:
-        dem['n'] += 1
+        event_queries['count'] += 1
 
 
-store._db.set_trace_callback(theo_doi)
+store._db.set_trace_callback(count_event_queries)
 try:
-    dem['n'] = 0
-    feat._snapshot(ROOT)
-    n_truy_van = dem['n']
+    event_queries['count'] = 0
+    feature._snapshot(BRAIN_ROOT)
+    queries_used = event_queries['count']
 finally:
     store._db.set_trace_callback(None)
-check(
-    f'1 snapshot của {N_TASK} việc chỉ tốn {n_truy_van} truy vấn task_events (trước là {N_TASK})',
-    n_truy_van <= 2,
+verify(
+    f'one snapshot of {TASK_COUNT} jobs costs {queries_used} task_events queries'
+    f' (it used to be {TASK_COUNT})',
+    queries_used <= 2,
 )
 
-# ---- 5. Mirror ghi ra đúng nội dung ----
-mirror = json.loads((BRAIN / 'Naota' / 'kanban.json').read_text(encoding='utf-8'))
-check(f'mirror có đủ {N_TASK} việc', len(mirror['tasks']) == N_TASK)
-co_log = [t for t in mirror['tasks'] if t.get('log')]
-check(f'mọi việc đều có nhật ký trong mirror ({len(co_log)}/{N_TASK})', len(co_log) == N_TASK)
-# N_EVENT ghi chú TỰ THÊM, cộng 1 sự kiện 'created' do chính enqueue sinh ra.
-check(
-    f"mỗi việc giữ đủ {N_EVENT + 1} dòng nhật ký ({N_EVENT} ghi chú + 1 'created' của enqueue)",
-    all(len(t['log']) == N_EVENT + 1 for t in mirror['tasks']),
+# 5. The mirror file has the right content -----------------------------------
+mirror = json.loads((BRAIN_DIR / 'Naota' / 'kanban.json').read_text(encoding='utf-8'))
+verify(f'the mirror lists all {TASK_COUNT} jobs', len(mirror['tasks']) == TASK_COUNT)
+jobs_with_log = [job for job in mirror['tasks'] if job.get('log')]
+verify(
+    f'every job carries its log in the mirror ({len(jobs_with_log)}/{TASK_COUNT})',
+    len(jobs_with_log) == TASK_COUNT,
+)
+verify(
+    f"each job keeps {NOTES_PER_TASK + 1} log lines ({NOTES_PER_TASK} notes + the 'created' from enqueue)",
+    all(len(job['log']) == NOTES_PER_TASK + 1 for job in mirror['tasks']),
 )
 
 
-# ---- 6. _asnapshot không khoá event loop ----
-async def do_tre(chay):
-    tre = []
+# 6. _asnapshot leaves the event loop free -----------------------------------
+async def worst_loop_lag_ms(take_snapshot):
+    """Run a 5 ms heartbeat while `take_snapshot` runs; return its worst delay."""
+    delays = []
 
-    async def nhip():
+    async def heartbeat():
         while True:
-            t = time.perf_counter()
+            started = time.perf_counter()
             await asyncio.sleep(0.005)
-            tre.append((time.perf_counter() - t) * 1000)
+            delays.append((time.perf_counter() - started) * 1000)
 
-    tk = asyncio.create_task(nhip())
+    beat = asyncio.create_task(heartbeat())
     await asyncio.sleep(0.05)
-    await chay()
-    # BẮT BUỘC nhường loop trước khi huỷ nhịp: hàm đồng bộ không có điểm await nào nên
-    # nhịp tim chỉ ghi được con số trễ SAU khi loop chạy lại. Huỷ ngay là mất đúng phép
-    # đo cần đo, và test sẽ xanh cho cả hai đường - tức vô nghĩa.
+    await take_snapshot()
+    # Give the loop a turn before cancelling. A synchronous call has no await
+    # inside, so the heartbeat can only record its delay AFTER the loop resumes;
+    # cancelling at once would drop the very sample we need and both paths
+    # would pass, making the test meaningless.
     await asyncio.sleep(0.02)
-    tk.cancel()
+    beat.cancel()
     try:
-        await tk
+        await beat
     except asyncio.CancelledError:
         pass
-    return max(tre) if tre else 0.0
+    return max(delays) if delays else 0.0
 
 
-async def _duong_that():
-    return await feat._asnapshot(ROOT)
+async def threaded_path():
+    return await feature._asnapshot(BRAIN_ROOT)
 
 
-async def _duong_dong_bo():
-    return feat._snapshot(ROOT)  # hành vi TRƯỚC khi sửa: chạy thẳng trên loop
+async def blocking_path():
+    # What the code did before the fix: run straight on the loop.
+    return feature._snapshot(BRAIN_ROOT)
 
 
-# Ép bước GHI chậm một cách TẤT ĐỊNH thay vì trông vào 120 việc là đủ nặng. Bản trước
-# dùng ngưỡng tương đối và ĐỎ trên CI: máy runner nhanh nên snapshot chỉ mất 20ms, không
-# đủ biên để phân biệt. Việc nặng bao nhiêu phụ thuộc máy; độ trễ do sleep thì không.
-DO_TRE_GIA = 0.15
-_ghi_that = feat.deps.atomic_write_text
+# Make the WRITE step slow in a fixed, predictable way instead of hoping 120
+# jobs are heavy enough. An earlier version relied on a relative threshold and
+# went red on CI: the runner was fast, a snapshot took 20 ms, and there was no
+# margin left to tell the paths apart. How heavy real work is depends on the
+# machine; a sleep does not.
+FORCED_WRITE_DELAY = 0.15
+real_write = feature.deps.atomic_write_text
 
 
-def _ghi_cham(path, text):
-    time.sleep(DO_TRE_GIA)  # giả lập đĩa chậm / bảng việc lớn
-    _ghi_that(path, text)
+def slow_write(path, text):
+    time.sleep(FORCED_WRITE_DELAY)  # pretend the disk is slow or the board is huge
+    real_write(path, text)
 
 
 try:
-    feat.deps.atomic_write_text = _ghi_cham
-    tre_async = asyncio.run(do_tre(_duong_that))
-    tre_sync = asyncio.run(do_tre(_duong_dong_bo))
+    feature.deps.atomic_write_text = slow_write
+    threaded_lag = asyncio.run(worst_loop_lag_ms(threaded_path))
+    blocking_lag = asyncio.run(worst_loop_lag_ms(blocking_path))
 finally:
-    feat.deps.atomic_write_text = _ghi_that
+    feature.deps.atomic_write_text = real_write
 
-nguong = DO_TRE_GIA * 1000
+delay_ms = FORCED_WRITE_DELAY * 1000
 print(
-    f'     (mỗi lần ghi mất {nguong:.0f} ms | độ trễ nhịp tim: qua to_thread '
-    f'{tre_async:.0f} ms, gọi thẳng trên loop {tre_sync:.0f} ms)'
+    f'     (each write takes {delay_ms:.0f} ms | heartbeat lag: via to_thread '
+    f'{threaded_lag:.0f} ms, called on the loop {blocking_lag:.0f} ms)'
 )
-# Đối chứng: không có bước này thì con số bên trên có thể nhỏ vì việc quá nhẹ chứ không
-# phải vì code đúng.
-check(
-    f'phép đo có răng: gọi thẳng trên loop khoá loop >= {nguong:.0f} ms ({tre_sync:.0f} ms)',
-    tre_sync >= nguong,
+# Control check: without it a small number above could just mean the work was
+# too light, not that the code is right.
+verify(
+    f'the measurement has teeth: calling on the loop blocks it >= {delay_ms:.0f} ms'
+    f' ({blocking_lag:.0f} ms)',
+    blocking_lag >= delay_ms,
 )
-# Ngưỡng đo THEO ĐƯỜNG ĐỒNG BỘ chứ không phải một con số cứng, và đây là chỗ test này đã đỏ
-# oan hai lần theo hai hướng ngược nhau:
-#
-#   - Ngưỡng tương đối mà KHÔNG ép sleep: runner nhanh nên snapshot chỉ mất 20ms, hai đường
-#     gần bằng nhau, phép đo không phân biệt được gì. (Đã chữa bằng DO_TRE_GIA ở trên.)
-#   - Ngưỡng CỨNG 75ms: máy đang chạy cả bộ test thì nhịp tim của event loop trễ vì TRANH CPU,
-#     không phải vì bị khoá. Đo được 133ms rồi đỏ, trong khi code không có gì sai - CI đã đỏ
-#     oan đúng kiểu này một lần.
-#
-# So với `tre_sync` thì cả hai bệnh cùng hết: sleep ép sẵn bảo đảm có biên để so, còn khi máy
-# tải nặng thì HAI con số cùng phình lên nên tỉ lệ giữa chúng vẫn nói đúng một chuyện - đường
-# thật có nhả event loop ra hay không. Điều kiện "có răng" ngay trên đã chốt tre_sync >= 150ms
-# nên phép chia này không bao giờ rỗng nghĩa.
-check(
-    f'đường thật KHÔNG khoá loop dù mỗi lần ghi mất {nguong:.0f} ms '
-    f'({tre_async:.0f} ms, phải dưới nửa đường đồng bộ {tre_sync / 2:.0f} ms)',
-    tre_async < tre_sync / 2,
+# The bar is set relative to the blocking path, not as a fixed number. This
+# test was once wrongly red in each direction. With a relative bar and no forced
+# sleep, a fast runner made both paths look alike and nothing was measured (the
+# forced delay above fixes that). With a fixed 75 ms bar, a machine busy running
+# the whole suite delayed the heartbeat through CPU contention rather than a
+# blocked loop: 133 ms was measured and CI failed although nothing was wrong.
+# Comparing with `blocking_lag` cures both. The forced sleep guarantees a margin,
+# and under heavy load BOTH numbers grow, so their ratio still answers the one
+# question that matters: does the real path release the loop? The control check
+# already ensures blocking_lag >= 150 ms, so this ratio is never empty.
+verify(
+    f'the real path does NOT block the loop even though each write takes {delay_ms:.0f} ms'
+    f' ({threaded_lag:.0f} ms, must stay under half the blocking path {blocking_lag / 2:.0f} ms)',
+    threaded_lag < blocking_lag / 2,
 )
 
-# ---- 7. Snapshot song song phải NỐI TIẾP, không ghi đè ngược ----
-# Không có khoá thì lần chạy CŨ có thể hạ cánh sau lần MỚI và để lại mirror thiu.
-dang_chay = {'n': 0, 'max': 0}
-_snap_that = feat._snapshot
+# 7. Concurrent snapshots run one after another, never overlapping ------------
+overlap = {'running': 0, 'peak': 0}
+real_snapshot = feature._snapshot
 
 
-def _snap_cham(root):
-    dang_chay['n'] += 1
-    dang_chay['max'] = max(dang_chay['max'], dang_chay['n'])
+def slow_snapshot(root):
+    overlap['running'] += 1
+    overlap['peak'] = max(overlap['peak'], overlap['running'])
     time.sleep(0.05)
-    _snap_that(root)
-    dang_chay['n'] -= 1
+    real_snapshot(root)
+    overlap['running'] -= 1
 
 
-async def chay_song_song():
-    feat._snapshot = _snap_cham
+async def fire_six_at_once():
+    feature._snapshot = slow_snapshot
     try:
-        await asyncio.gather(*(feat._asnapshot(ROOT) for _ in range(6)))
+        await asyncio.gather(*(feature._asnapshot(BRAIN_ROOT) for _ in range(6)))
     finally:
-        feat._snapshot = _snap_that
+        feature._snapshot = real_snapshot
 
 
-asyncio.run(chay_song_song())
-check(
-    f"6 snapshot cùng lúc chạy NỐI TIẾP, không chồng nhau (đỉnh {dang_chay['max']})",
-    dang_chay['max'] == 1,
+asyncio.run(fire_six_at_once())
+verify(
+    f"6 simultaneous snapshots run strictly one at a time (peak {overlap['peak']})",
+    overlap['peak'] == 1,
 )
 
-# ---- 8. Brain khác nhau KHÔNG chặn nhau (khoá theo brain, không phải khoá toàn cục) ----
-BRAIN2 = TMP / 'Brain Y'
-BRAIN2.mkdir(parents=True, exist_ok=True)
-ROOT2 = str(BRAIN2.resolve())
-feat._snap_locks.clear()
-asyncio.run(feat._asnapshot(ROOT))
-asyncio.run(feat._asnapshot(ROOT2))
-check('khoá tách riêng theo từng brain', set(feat._snap_locks) == {ROOT, ROOT2})
+# 8. Different brains do not wait on each other (one lock per brain) ----------
+SECOND_BRAIN_DIR = WORK_DIR / 'Brain Y'
+SECOND_BRAIN_DIR.mkdir(parents=True, exist_ok=True)
+SECOND_BRAIN_ROOT = str(SECOND_BRAIN_DIR.resolve())
+feature._snap_locks.clear()
+asyncio.run(feature._asnapshot(BRAIN_ROOT))
+asyncio.run(feature._asnapshot(SECOND_BRAIN_ROOT))
+verify('each brain gets its own lock', set(feature._snap_locks) == {BRAIN_ROOT, SECOND_BRAIN_ROOT})
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
+if failed_labels:
+    print(f'FAIL {len(failed_labels)} test: ' + ', '.join(failed_labels))
     sys.exit(1)
 print('TẤT CẢ PASS')

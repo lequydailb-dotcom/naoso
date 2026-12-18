@@ -1,13 +1,16 @@
-"""A step whose writes are not hooked (Codex) planted a git repository deep in its folders, and the protected-file
-snapshot, which only looked at the root, did not notice. A later step's read-only `git status` there would run the
-config's fsmonitor command.
+"""The protected-file snapshot catches a git repository planted deep inside the brain.
+
+A step whose file writes are not hooked (Codex) created a git repository several folders down,
+and the snapshot, which only looked at the brain root, missed it. A later step running a
+read-only `git status` in that folder would then execute the config's fsmonitor command.
 
     python tests/python/test_team_gate_planted_git.py
 
-Real files in a temporary brain, no model and no network.
+Real files in a temporary brain, no model, no network.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import itertools
 import os
 import shutil
 import subprocess
@@ -20,137 +23,154 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-gate-planted-')
 import team_gate  # noqa: E402
 
 fails = []
+# A repo config whose fsmonitor hook would create a PLANTED marker file when git runs it.
+FSMONITOR = '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ..\n\tfsmonitor = touch PLANTED; false\n'
+HEAD_MAIN = 'ref: refs/heads/main\n'
+# Each write lands one second later than the previous, so every change shows in mtime.
+_mtime_offsets = itertools.count(1)
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
         fails.append(name)
 
 
-def touch(p: Path, text: str) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
-    t = time.time() + touch.n
-    touch.n += 1
-    os.utime(p, (t, t))
+def touch(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+    stamp = time.time() + next(_mtime_offsets)
+    os.utime(path, (stamp, stamp))
 
 
-touch.n = 1
-FSMONITOR = '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ..\n\tfsmonitor = touch PLANTED; false\n'
+def add_repo(folder: Path, head=HEAD_MAIN):
+    touch(folder / '.git' / 'config', '[core]\n')
+    touch(folder / '.git' / 'HEAD', head)
+    touch(folder / '.git' / 'index', 'idx')
 
 
-def brain() -> Path:
-    b = Path(tempfile.mkdtemp(prefix='naota-gate-planted-brain-')).resolve()
-    touch(b / '.git' / 'config', '[core]\n')
-    touch(b / '.git' / 'HEAD', 'ref: refs/heads/main\n')
-    touch(b / '.git' / 'index', 'idx')
-    touch(b / 'notes' / 'a.md', 'hi')
-    touch(b / 'projects' / 'app' / '.git' / 'config', '[core]\n')
-    touch(b / 'projects' / 'app' / '.git' / 'HEAD', 'ref: refs/heads/main\n')
-    touch(b / 'projects' / 'app' / '.git' / 'index', 'idx')
-    touch(b / 'projects' / 'app' / 'src.py', 'x = 1\n')
-    return b
+def new_brain() -> Path:
+    """A brain that is itself a repo, with notes and a nested app repository."""
+    brain = Path(tempfile.mkdtemp(prefix='naota-gate-planted-brain-')).resolve()
+    add_repo(brain)
+    touch(brain / 'notes' / 'a.md', 'hi')
+    add_repo(brain / 'projects' / 'app')
+    touch(brain / 'projects' / 'app' / 'src.py', 'x = 1\n')
+    return brain
 
 
-def changes(b: Path, act) -> list:
-    roots = [str(b)]
-    snap = team_gate.protect_snapshot(roots)
-    act()
-    return [str(Path(p).relative_to(b)) for p in team_gate.protect_changes(roots, snap)]
+def reported_changes(brain: Path, step) -> list:
+    """Run `step` between a snapshot and a comparison; return changed paths relative to brain."""
+    roots = [str(brain)]
+    snapshot = team_gate.protect_snapshot(roots)
+    step()
+    return [str(Path(p).relative_to(brain)) for p in team_gate.protect_changes(roots, snapshot)]
 
 
-def plant(folder: Path):
-    def act():
-        touch(folder / 'HEAD', 'ref: refs/heads/main\n')
+def plant_git_dir(folder: Path):
+    """A step that turns `folder` into a bare-looking git dir with the fsmonitor config."""
+
+    def step():
+        touch(folder / 'HEAD', HEAD_MAIN)
         (folder / 'objects').mkdir(parents=True, exist_ok=True)
         (folder / 'refs').mkdir(parents=True, exist_ok=True)
         touch(folder / 'config', FSMONITOR)
 
-    return act
+    return step
+
+
+def config_of(relative):
+    return os.path.normpath(os.path.join(relative, 'config'))
 
 
 for where in ('evil', 'a/b/c/evil', 'node_modules/x', 'Naota/x', 'plugins/x', '.'):
-    b = brain()
-    got = changes(b, plant(b / where))
-    want = os.path.normpath(os.path.join(where, 'config'))
-    check(f'a git repository planted at {where}/ is reported', want in got, got)
-    shutil.rmtree(b, ignore_errors=True)
+    brain = new_brain()
+    changed = reported_changes(brain, plant_git_dir(brain / where))
+    check(f'a git repository planted at {where}/ is reported', config_of(where) in changed, changed)
+    shutil.rmtree(brain, ignore_errors=True)
 
-b = brain()
-got = changes(b, lambda: touch(b / 'sub' / '.git' / 'config', FSMONITOR))
+brain = new_brain()
+changed = reported_changes(brain, lambda: touch(brain / 'sub' / '.git' / 'config', FSMONITOR))
 check(
     'a nested .git folder created by the step is reported',
-    os.path.join('sub', '.git', 'config') in got,
-    got,
+    os.path.join('sub', '.git', 'config') in changed,
+    changed,
 )
-got = changes(b, lambda: touch(b / 'projects' / 'app' / '.git' / 'config', FSMONITOR))
+app_config = brain / 'projects' / 'app' / '.git' / 'config'
+changed = reported_changes(brain, lambda: touch(app_config, FSMONITOR))
 check(
     'a change to the config of a repository already in the brain is reported',
-    os.path.join('projects', 'app', '.git', 'config') in got,
-    got,
+    os.path.join('projects', 'app', '.git', 'config') in changed,
+    changed,
 )
-got = changes(b, lambda: touch(b / 'wt' / '.git', 'gitdir: /tmp/x\n'))
-check('a .git file (a linked worktree) is reported', os.path.join('wt', '.git') in got, got)
+changed = reported_changes(brain, lambda: touch(brain / 'wt' / '.git', 'gitdir: /tmp/x\n'))
+check('a .git file (a linked worktree) is reported', os.path.join('wt', '.git') in changed, changed)
 
-# A git dir hidden inside a .git's refs/ or objects/ (churn that is not watched), reached through a symlinked folder,
-# which os.walk does not enter but git does.
-for hide in ('.git/refs/hid', 'projects/app/.git/objects/ab/hid', 'projects/app/.git/logs/hid'):
-    got = changes(b, plant(b / hide))
-    check(
-        f'a git dir hidden in {hide} is reported',
-        os.path.normpath(os.path.join(hide, 'config')) in got,
-        got,
-    )
+# A git dir tucked into a .git's refs/ or objects/ (churn that is otherwise ignored), and later
+# reached through a symlinked folder, which os.walk does not follow but git does.
+for hidden in ('.git/refs/hid', 'projects/app/.git/objects/ab/hid', 'projects/app/.git/logs/hid'):
+    changed = reported_changes(brain, plant_git_dir(brain / hidden))
+    check(f'a git dir hidden in {hidden} is reported', config_of(hidden) in changed, changed)
 if hasattr(os, 'symlink'):
     try:
-        got = changes(
-            b, lambda: os.symlink(b / '.git' / 'refs' / 'hid', b / 'work', target_is_directory=True)
+        hidden_dir = brain / '.git' / 'refs' / 'hid'
+        changed = reported_changes(
+            brain, lambda: os.symlink(hidden_dir, brain / 'work', target_is_directory=True)
         )
-        check('a symlinked folder created by the step is reported', 'work' in got, got)
-        got = changes(
-            b, lambda: os.symlink(b / 'missing', b / 'dangling', target_is_directory=True)
+        check('a symlinked folder created by the step is reported', 'work' in changed, changed)
+        changed = reported_changes(
+            brain,
+            lambda: os.symlink(brain / 'missing', brain / 'dangling', target_is_directory=True),
         )
-        check('even when its target does not exist yet', 'dangling' in got, got)
-        got = changes(b, lambda: os.symlink(b / 'notes' / 'a.md', b / 'notes' / 'link.md'))
-        check('a link to a file (node_modules/.bin) stops nothing', not got, got)
+        check('even when its target does not exist yet', 'dangling' in changed, changed)
+        note = brain / 'notes' / 'a.md'
+        changed = reported_changes(brain, lambda: os.symlink(note, brain / 'notes' / 'link.md'))
+        check('a link to a file (node_modules/.bin) stops nothing', not changed, changed)
     except OSError:
         print('skip symlink checks: this system does not allow symlinks here')
 
 
-def commit_noise():
-    touch(b / 'projects' / 'app' / '.git' / 'index', 'idx2')
-    touch(b / 'projects' / 'app' / '.git' / 'HEAD', 'ref: refs/heads/dev\n')
-    touch(b / 'projects' / 'app' / '.git' / 'refs' / 'heads' / 'dev', 'bbb\n')
-    touch(b / 'projects' / 'app' / '.git' / 'objects' / 'ab' / 'cdef', 'obj')
-    touch(b / 'projects' / 'app' / 'src.py', 'x = 2\n')
-    touch(b / '.git' / 'logs' / 'HEAD', 'log\n')
-    touch(b / '.git' / 'refs' / 'remotes' / 'origin' / 'HEAD', 'ref: refs/remotes/origin/main\n')
-    touch(b / '.git' / 'objects' / '12' / '3456', 'obj')
+def everyday_git_work():
+    """Commits, checkouts and edits in the repos: the noise that must not raise an alarm."""
+    app = brain / 'projects' / 'app'
+    touch(app / '.git' / 'index', 'idx2')
+    touch(app / '.git' / 'HEAD', 'ref: refs/heads/dev\n')
+    touch(app / '.git' / 'refs' / 'heads' / 'dev', 'bbb\n')
+    touch(app / '.git' / 'objects' / 'ab' / 'cdef', 'obj')
+    touch(app / 'src.py', 'x = 2\n')
+    touch(brain / '.git' / 'logs' / 'HEAD', 'log\n')
+    touch(
+        brain / '.git' / 'refs' / 'remotes' / 'origin' / 'HEAD', 'ref: refs/remotes/origin/main\n'
+    )
+    touch(brain / '.git' / 'objects' / '12' / '3456', 'obj')
 
 
-got = changes(b, commit_noise)
-check('ordinary work and commits in a nested repository stop nothing', not got, got)
-got = changes(b, lambda: (touch(b / 'notes' / 'head.md', 'h'), touch(b / 'head' / 'notes.md', 'n')))
-check('files merely called head.md or kept in a head/ folder stop nothing', not got, got)
-shutil.rmtree(b, ignore_errors=True)
+def head_named_files():
+    touch(brain / 'notes' / 'head.md', 'h')
+    touch(brain / 'head' / 'notes.md', 'n')
+
+
+changed = reported_changes(brain, everyday_git_work)
+check('ordinary work and commits in a nested repository stop nothing', not changed, changed)
+changed = reported_changes(brain, head_named_files)
+check('files merely called head.md or kept in a head/ folder stop nothing', not changed, changed)
+shutil.rmtree(brain, ignore_errors=True)
 
 if shutil.which('git'):
-    # The reason for the check: with these files git runs the config's command on a plain `git status`.
-    b = brain()
-    plant(b / 'evil')()
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
-    env['GIT_CEILING_DIRECTORIES'] = str(b)
-    subprocess.run(['git', 'status'], cwd=b / 'evil', env=env, capture_output=True, timeout=30)
+    # Why this is watched at all: with these files a plain `git status` runs the config command.
+    brain = new_brain()
+    plant_git_dir(brain / 'evil')()
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    git_env['GIT_CEILING_DIRECTORIES'] = str(brain)
+    subprocess.run(
+        ['git', 'status'], cwd=brain / 'evil', env=git_env, capture_output=True, timeout=30
+    )
     check(
         "git really runs a planted repository's fsmonitor (why it is watched)",
-        (b / 'evil' / 'PLANTED').exists() or (b / 'PLANTED').exists(),
+        (brain / 'evil' / 'PLANTED').exists() or (brain / 'PLANTED').exists(),
     )
-    shutil.rmtree(b, ignore_errors=True)
+    shutil.rmtree(brain, ignore_errors=True)
 
 if fails:
     print(f'\n{len(fails)} FAIL')

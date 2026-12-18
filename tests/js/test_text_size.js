@@ -236,12 +236,12 @@ if (boot) {
 check(
   'mobile-chat.js accepts the chosen scale as the resting one',
   /NaotaTextSize\.scale\(\)/.test(MC) &&
-    /Math\.abs\(sc - coChu\) < 0\.01/.test(MC) &&
-    /Math\.abs\(sc - 1\) < 0\.01/.test(MC),
+    /Math\.abs\(zoom - chosenScale\) < 0\.01/.test(MC) &&
+    /Math\.abs\(zoom - 1\) < 0\.01/.test(MC),
 );
 check(
   'it no longer requires the scale to be exactly 1',
-  !/Math\.abs\(\(vv\.scale \|\| 1\) - 1\) < 0\.01 && vv\.height/.test(MC),
+  !/Math\.abs\(\(viewport\.scale \|\| 1\) - 1\) < 0\.01 && viewport\.height/.test(MC),
 );
 
 // ---- The box in Settings ----

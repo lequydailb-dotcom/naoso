@@ -315,7 +315,7 @@ def _list_loops(vault_root: str) -> list:
 # counts too: a job with no assistant already runs as Naota Core.
 _AGENT_BACK_TO_NAOTA = {"naota", "naota-core", "core", "none", "-"}
 _AGENT_CLEAR = "-"        # reminders.AGENT_CLEAR, the value /reminders/update reads as "back to Naota"
-# The slug shape both runners accept (reminders.agent_slug, self_improve._agent_slug). A file stem outside it would be
+# The slug shape both runners accept (reminders.agent_slug, self_improve._clean_assistant_slug). A file stem outside it would be
 # stored and then dropped at run time, so the job would quietly run as Naota.
 _AGENT_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,119}")
 

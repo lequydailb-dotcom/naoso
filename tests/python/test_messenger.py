@@ -15,8 +15,7 @@ No network. What is guarded, in order of what would hurt most if it broke:
   5. Credentials pasted in one field split correctly; Meta errors read as words.
   6. Start-up: a wrong or missing App secret stops the bot with a reason (otherwise every webhook
      fails its signature and the bot hears nothing while looking healthy); a failed automatic
-     subscribe only warns, because a Page subscribed by hand in the Meta app still delivers.
-"""
+     subscribe only warns, because a Page subscribed by hand in the Meta app still delivers."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -38,13 +37,13 @@ import channels  # noqa: E402
 import chatbot_store  # noqa: E402
 import messenger_bot  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, ok, detail=''):
-    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f'  [{detail}]'))
-    if not ok:
-        _fails.append(name)
+def check(label, passed, note=''):
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{note}]'))
+    if not passed:
+        _failures.append(label)
 
 
 def run(coro):
@@ -270,15 +269,15 @@ async def _turn():
         giau_trang_thai=True,
     )
 
-    async def fake_post(client, path, payload):
+    async def stub_post(client, path, payload):
         calls.append((path, payload))
         return {'ok': True}
 
-    async def fake_name(client, psid):
+    async def stub_name(client, psid):
         return 'Phụ huynh A'
 
-    bot._post_json = fake_post
-    bot._name_of = fake_name
+    bot._post_json = stub_post
+    bot._name_of = stub_name
     await bot._on_event(ev('mid.1', 'Lớp 9 học khi nào ạ?'))
     await bot._on_event(ev('mid.1', 'Lớp 9 học khi nào ạ?'))  # Meta retry
     for task in list(bot._current.values()):
@@ -334,14 +333,14 @@ async def _silent():
         giau_trang_thai=True,
     )
 
-    async def fake_post(client, path, payload):
+    async def stub_post(client, path, payload):
         calls.append(payload)
         return {'ok': True}
 
-    async def fake_name(client, psid):
+    async def stub_name(client, psid):
         return ''
 
-    bot._post_json, bot._name_of = fake_post, fake_name
+    bot._post_json, bot._name_of = stub_post, stub_name
     await bot._on_event(ev('mid.2', 'ok'))
     for task in list(bot._current.values()):
         await task
@@ -363,14 +362,14 @@ async def _precheck():
         precheck_fn=lambda text, meta: {},
     )
 
-    async def fake_post(client, path, payload):
+    async def stub_post(client, path, payload):
         calls.append(payload)
         return {'ok': True}
 
-    async def fake_name(client, psid):
+    async def stub_name(client, psid):
         return ''
 
-    bot._post_json, bot._name_of = fake_post, fake_name
+    bot._post_json, bot._name_of = stub_post, stub_name
     await bot._on_event(ev('mid.3', '3h sáng hỏi'))
     if bot._client:
         await bot._client.aclose()
@@ -384,7 +383,8 @@ check(
 
 
 # ============================================================
-# 4b. Start-up: App secret checked through appsecret_proof, subscribe failure only warns
+# 4b. Start-up: App secret checked through appsecret_proof, subscribe failure
+# only warns
 # ============================================================
 import httpx  # noqa: E402
 
@@ -477,8 +477,9 @@ check(
     bot.last_error,
 )
 
-# Owner 2026-11-19: a Page added by pasting its token showed its numeric id on the bot card. Starting the bot asks
-# Graph for the Page name anyway; it is now kept on the account, and replaces only a label Naota made up itself.
+# Owner 2026-11-19: a Page added by pasting its token showed its numeric id on
+# the bot card. Starting the bot asks Graph for the Page name anyway; it is now
+# kept on the account, and replaces only a label Naota made up itself.
 import channel_accounts  # noqa: E402
 
 
@@ -554,7 +555,7 @@ async def fake_handle(payload):
 
 messenger_bot.handle_webhook = fake_handle
 try:
-    r = client.get(
+    response = client.get(
         '/messenger/webhook',
         params={
             'hub.mode': 'subscribe',
@@ -564,34 +565,38 @@ try:
     )
     check(
         'GET handshake echoes the challenge for the right verify token',
-        r.status_code == 200 and r.text == '1158201444',
-        (r.status_code, r.text),
+        response.status_code == 200 and response.text == '1158201444',
+        (response.status_code, response.text),
     )
-    r = client.get(
+    response = client.get(
         '/messenger/webhook',
         params={'hub.mode': 'subscribe', 'hub.verify_token': 'nope', 'hub.challenge': '1'},
     )
-    check('GET handshake refuses a wrong verify token', r.status_code == 403, r.status_code)
+    check(
+        'GET handshake refuses a wrong verify token',
+        response.status_code == 403,
+        response.status_code,
+    )
     body = json.dumps({'object': 'page', 'entry': []}).encode()
-    r = client.post(
+    response = client.post(
         '/messenger/webhook', content=body, headers={'X-Hub-Signature-256': 'sha256=00'}
     )
     check(
         'POST with a bad signature is refused and not parsed',
-        r.status_code == 401 and not handled,
-        r.status_code,
+        response.status_code == 401 and not handled,
+        response.status_code,
     )
-    r = client.post('/messenger/webhook', content=body)
-    check('POST without a signature is refused', r.status_code == 401, r.status_code)
+    response = client.post('/messenger/webhook', content=body)
+    check('POST without a signature is refused', response.status_code == 401, response.status_code)
     sig = 'sha256=' + hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest()
-    r = client.post('/messenger/webhook', content=body, headers={'X-Hub-Signature-256': sig})
+    response = client.post('/messenger/webhook', content=body, headers={'X-Hub-Signature-256': sig})
     check(
         "POST signed with a Messenger account's app secret is accepted",
-        r.status_code == 200 and len(handled) == 1,
-        (r.status_code, r.text),
+        response.status_code == 200 and len(handled) == 1,
+        (response.status_code, response.text),
     )
-    r = client.get('/channels/webhook-info', params={'channel': 'messenger'})
-    d = r.json()
+    response = client.get('/channels/webhook-info', params={'channel': 'messenger'})
+    d = response.json()
     check(
         'webhook info gives the address and verify token to paste into Meta',
         d.get('webhook_url', '').endswith('/messenger/webhook')
@@ -599,8 +604,12 @@ try:
         and d.get('https') is False,
         d,
     )
-    r = client.get('/channels/webhook-info', params={'channel': 'telegram'})
-    check('webhook info refuses a channel without a webhook', r.status_code == 400, r.status_code)
+    response = client.get('/channels/webhook-info', params={'channel': 'telegram'})
+    check(
+        'webhook info refuses a channel without a webhook',
+        response.status_code == 400,
+        response.status_code,
+    )
 finally:
     (
         main.cfgmod.read_settings,
@@ -627,14 +636,14 @@ async def _audit_turns():
         giau_trang_thai=True,
     )
 
-    async def fake_post(client, path, payload):
+    async def stub_post(client, path, payload):
         return {'ok': True}
 
-    async def fake_name(client, psid, instagram=False):
+    async def stub_name(client, psid, instagram=False):
         return 'Khách'
 
-    bot._post_json = fake_post
-    bot._name_of = fake_name
+    bot._post_json = stub_post
+    bot._name_of = stub_name
 
     async def turn(event):
         await bot._on_event(event)
@@ -812,9 +821,9 @@ d, n = run(_retry(551))
 check('a real refusal (551 blocked) is not retried', not d.get('ok') and n == 1, (d, n))
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL:')
-    for f in _fails:
+if _failures:
+    print(f'{len(_failures)} FAIL:')
+    for f in _failures:
         print('  - ' + f)
     sys.exit(1)
 print('OK - test_messenger: all passed')

@@ -34,7 +34,7 @@ function check(name, cond, extra) {
 }
 
 // ---- 1. Nhận giọng: dựng lại, không cộng dồn ----
-const onres = (voice.match(/onresult = \(event\) => \{[\s\S]*?\n    \};/) || [''])[0];
+const onres = (voice.match(/_onRecognizerResult\(event\) \{[\s\S]*?\n\t\}\n/) || [''])[0];
 check('tìm được onresult', !!onres);
 check(
   'CANARY: không còn `accumulatedTranscript +=` (cộng dồn qua sự kiện là gốc lỗi)',
@@ -42,25 +42,27 @@ check(
 );
 check(
   'đọc lại TOÀN BỘ results từ 0, không từ resultIndex',
-  /for \(let i = 0; i < event\.results\.length; i\+\+\)/.test(onres) &&
+  /for \(const result of Array\.from\(event\.results\)\)/.test(onres) &&
     !/event\.resultIndex/.test(onres),
 );
 check(
   'phần final được GÁN LẠI qua _ghepChuyenBien, không nối thêm',
-  /this\.accumulatedTranscript = this\._ghepChuyenBien\(final\.trim\(\)\);/.test(onres),
+  /this\.accumulatedTranscript = this\._ghepChuyenBien\(finalPart\.trim\(\)\);/.test(onres),
 );
 
 // Chạy thật hàm ghép bằng cách nhấc nó ra khỏi class.
-const ghepSrc = (voice.match(/_ghepChuyenBien\(finalNay\) \{[\s\S]*?\n  \}/) || [''])[0];
+const ghepSrc = (voice.match(/_ghepChuyenBien\(finalNay\) \{[\s\S]*?\n\t\}/) || [''])[0];
 check('tìm được _ghepChuyenBien', !!ghepSrc);
 // _ghepChuyenBien gọi NaotaVoice.ghepSua (bản SỬA của câu đã chốt) nên nhấc kèm.
-const suaSrc = (voice.match(/static ghepSua\(daCo, manh\) \{[\s\S]*?\n  \}/) || [''])[0];
+const suaSrc = (voice.match(/static ghepSua\(daCo, manh\) \{[\s\S]*?\n\t\}/) || [''])[0];
+const overlapSrc = (voice.match(/static _overlap\(left, right\) \{[\s\S]*?\n\t\}/) || [''])[0];
 check('tìm được ghepSua', !!suaSrc);
 const ghep = new Function(
   'committed',
   'finalNay',
   'const NaotaVoice = class { ' +
     suaSrc +
+    overlapSrc +
     ' };' +
     'const self = { _committed: committed, ' +
     ghepSrc.replace(/^_ghepChuyenBien/, '_ghepChuyenBien') +
@@ -85,32 +87,32 @@ check('chưa chốt gì thì lấy nguyên final', ghep('', 'Ok') === 'Ok');
 // Real restart/committed fallback is exercised by test_voice_mobile_regressions.js.
 check(
   'mở nghe CHỦ ĐỘNG là lượt mới: xoá _committed',
-  /startListening\([^)]*\) \{[\s\S]*?this\._committed = "";/.test(voice),
+  /startListening\([^)]*\) \{[\s\S]*?this\._committed = '';/.test(voice),
 );
 // Luật: hai ô nhớ của lượt phải dọn NGAY TRƯỚC khi gửi, không phải sau (gửi trước rồi dọn thì
 // onTranscript gọi lại startListening là đọc trúng chữ cũ). Khuôn cho phép chèn thêm dòng dọn ô
 // khác (đã thêm _batDauLuot cho trần một lượt), nhưng chỉ dòng gán field, không gì khác.
 check(
   'gửi xong dọn _committed',
-  /this\._committed = "";\s*\n\s*this\._duoiTam = "";\s*\n(?:\s*this\._\w+ = [^\n]*\n)*\s*if \(finalText\) this\.onTranscript\(finalText\);/.test(
+  /this\._committed = '';\s*\n\s*this\._duoiTam = '';\s*\n(?:\s*this\._\w+ = [^\n]*\n)*\s*if \(finalText\) this\.onTranscript\(finalText\);/.test(
     voice,
   ),
 );
 // Các chốt cũ của test_mic_khong_tu_gui phải còn nguyên (không được phá lúc sửa onresult).
 check(
   'onstart/onend/onerror vẫn hạ _starting ở dòng đầu',
-  /onstart = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice) &&
-    /onend = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice),
+  /_onRecognizerStart\(\) \{\s*\n\s*this\._starting = false;/.test(voice) &&
+    /_onRecognizerEnd\(\) \{\s*\n\s*this\._starting = false;/.test(voice),
 );
 
 // ---- 3. Naota không đọc trùng ----
 check(
   'enqueueSpeak bỏ đoạn y hệt đoạn vừa xếp',
-  /if \(clean === this\._lastQueued && !opts\.force\) return;/.test(voice),
+  /clean === this\._lastQueued && !opts\.force\)\) return;/.test(voice),
 );
 check(
   'stopSpeaking xoá dấu vết đoạn cuối để lượt sau đọc lại được',
-  /this\._lastQueued = "";/.test(voice),
+  /this\._lastQueued = '';/.test(voice),
 );
 
 // ---- 4. Loa đi theo mic ----
@@ -153,14 +155,14 @@ check('quick-settings không còn tra cứu nút đã gỡ', !/\$\("ttsToggleBar
 check('có hàm nhận diện iOS', /_laIOS\(\) \{/.test(voice) && /iP\(hone\|ad\|od\)/.test(voice));
 check(
   'iOS: không nghe liên tục',
-  /if \(this\._laIOS\(\)\) this\.recognition\.continuous = false;/.test(voice),
+  /if \(this\._laIOS\(\)\) rec\.continuous = false;/.test(voice),
 );
 // Khớp theo HÀNH VI, không theo chuỗi y nguyên: điều kiện mở lại phải có cả "người dùng
 // chưa dừng" lẫn "không phải iOS", nhưng cho phép chen thêm điều kiện khác (đã chen
 // thêm chốt mic hỏng hẳn). Canary dò chuỗi cứng thì mỗi lần sửa đúng cũng đỏ giả.
 check(
   'iOS: onend KHÔNG tự mở lại phiên (hết câu là gửi)',
-  /if \(!this\.userStopped &&[^\n]*!this\._laIOS\(\) \|\| this\.managedEndpoint\)\)/.test(voice),
+  /const keepAlive = !this\.userStopped &&[^\n]*\n\s*if \(keepAlive && \(!this\._laIOS\(\) \|\| this\.managedEndpoint\)\)/.test(voice),
 );
 check(
   'iOS: mở khoá phần tử phát tiếng NGAY trong cử chỉ bấm mic',
@@ -172,7 +174,7 @@ check(
     ),
 );
 const iosNhanh = (voice.match(
-  /if \(this\._laIOS\(\)\) \{\s*\n\s*\/\/ Đường iOS[\s\S]*?\n      return;\n    \}/,
+  /if \(this\._laIOS\(\)\) \{\s*\n\s*\/\/ iOS: one reused[\s\S]*?\n\t\t\treturn;\n\t\t\}/,
 ) || [''])[0];
 check(
   'iOS: _playChunk dùng MỘT phần tử Audio dùng lại',

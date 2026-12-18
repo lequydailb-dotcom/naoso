@@ -1,22 +1,30 @@
-"""Extra Claude accounts sign in with a long-lived token too.
+"""Extra Claude accounts also sign in with a one-year token.
 
-    python tests/run.py claude_extra_account_token     (no network; a fake `claude` plays setup-token)
+    python tests/run.py claude_extra_account_token     (offline; a stand-in `claude` plays setup-token)
 
-After account 1 moved to a long-lived token from `claude setup-token` (extra
-accounts on the "Add an account" button the same way). Their old sign-in (`claude auth login` into the account's own
-folder) could run out midway just like account 1's.
+Account 1 already runs on a long-lived token from `claude setup-token`; accounts
+added with the "Add an account" button now go the same way. Their earlier sign-in
+(`claude auth login` into the account's own folder) could expire in the middle of
+work, exactly as account 1's used to.
 
-Covered here:
-  1. the token is kept in the account's folder, encrypted, readable by this user only, and goes with the folder;
-  2. the account counts as signed in, and the card's row gets the token's dates (account 1's from the card's token);
-  3. a turn on an extra account runs on that account's token, never account 1's; one without a token runs on its folder;
-  4. `claude auth status` for an extra account asks with its own token, never the server's;
-  5. END TO END through the API: Add an account -> the link -> the code -> the token is in the folder and the account
-     is on the card; a browser that finishes without a code is caught by the poll; cancelling stops the command;
-  6. a week before an extra account's token ends, one bell notice a day names that account.
+Sections below:
+  1. the token lives in the account's folder, encrypted, readable only by this
+     user, and travels with the folder;
+  2. such an account counts as signed in, and its row on the card shows the
+     token's dates (account 1 takes them from the card's own token);
+  3. a turn on an extra account uses that account's token and never account 1's;
+     an account without a token uses its folder;
+  4. `claude auth status` for an extra account carries its own token, never the
+     server's;
+  5. end to end through the API: Add an account, then the link, then the code,
+     and the token lands in the folder with the account listed on the card; a
+     browser that finishes with no code is picked up by the poll; Cancel stops
+     the command;
+  6. one week before an extra account's token expires, a daily bell notice names
+     that account.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import json
 import os
 import stat
@@ -35,112 +43,117 @@ except Exception:
 import config as cfgmod  # noqa: E402
 import plan_accounts  # noqa: E402
 
-_fails = []
+_failed_names = []
 CLAUDE = 'anthropic-cli'
-TOK1 = 'sk-ant-oat01-' + 'One1_-' * 15 + 'AAAA'
-TOK2 = 'sk-ant-oat01-' + 'Two2_-' * 15 + 'BBBB'
+MAIN_TOKEN = 'sk-ant-oat01-' + 'One1_-' * 15 + 'AAAA'
+WORK_TOKEN = 'sk-ant-oat01-' + 'Two2_-' * 15 + 'BBBB'
+DAY = 86400
 
 
-def check(name, cond, extra=''):
+def check(name, cond, extra='') -> None:
     print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if not cond and extra else ''))
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
-# ============================================================
-# 1. Kept in the folder, encrypted
-# ============================================================
-folder = plan_accounts.home(CLAUDE, 'acc2')
-check('an extra account has its own folder', folder is not None and folder.exists(), folder)
+def claude_accounts():
+    return plan_accounts.accounts(cfgmod.read_settings()['model'], CLAUDE)
+
+
+# Section 1: where and how the token is stored.
+work_folder = plan_accounts.home(CLAUDE, 'acc2')
+check(
+    'an extra account has its own folder',
+    work_folder is not None and work_folder.exists(),
+    work_folder,
+)
 check(
     "CANARY: the token is saved in the account's folder",
-    plan_accounts.save_claude_token(folder, TOK2),
+    plan_accounts.save_claude_token(work_folder, WORK_TOKEN),
 )
-f = Path(folder) / plan_accounts._CLAUDE_TOKEN
-raw = f.read_text(encoding='utf-8')
-check('encrypted on disk', TOK2 not in raw, raw[:80])
-check(
-    'readable by this user only',
-    os.name != 'posix' or stat.S_IMODE(f.stat().st_mode) == 0o600,
-    oct(stat.S_IMODE(f.stat().st_mode)),
-)
-check('and reads back as is', plan_accounts.claude_token(folder) == TOK2)
+token_file = Path(work_folder) / plan_accounts._CLAUDE_TOKEN
+file_text = token_file.read_text(encoding='utf-8')
+file_mode = stat.S_IMODE(token_file.stat().st_mode)
+check('encrypted on disk', WORK_TOKEN not in file_text, file_text[:80])
+check('readable by this user only', os.name != 'posix' or file_mode == 0o600, oct(file_mode))
+check('and reads back as is', plan_accounts.claude_token(work_folder) == WORK_TOKEN)
 check(
     'no folder, no token',
-    plan_accounts.claude_token(None) == '' and not plan_accounts.save_claude_token(None, TOK2),
+    plan_accounts.claude_token(None) == ''
+    and not plan_accounts.save_claude_token(None, WORK_TOKEN),
 )
 
-# ============================================================
-# 2. Signed in, and the row's dates
-# ============================================================
-cfg = cfgmod.read_settings()
-m = cfg['model']
-plan_accounts.add(m, CLAUDE, 'acc2', 'Work')
-m.update(
+# Section 2: signed-in state and the dates on each row.
+settings = cfgmod.read_settings()
+plan_accounts.add(settings['model'], CLAUDE, 'acc2', 'Work')
+settings['model'].update(
     claude_auth='token',
-    claude_oauth_token=TOK1,
-    claude_oauth_token_at=int(time.time()) - 10 * 86400,
+    claude_oauth_token=MAIN_TOKEN,
+    claude_oauth_token_at=int(time.time()) - 10 * DAY,
 )
-cfgmod.write_settings(cfg)
+cfgmod.write_settings(settings)
 check(
     'CANARY: an extra account on a token counts as signed in',
     plan_accounts.signed_in(CLAUDE, 'acc2'),
 )
-rows = {r['id']: r for r in plan_accounts.view(cfgmod.read_settings()['model'], CLAUDE)}
-r2, r1 = rows.get('acc2') or {}, rows.get(plan_accounts.MAIN) or {}
+rows_by_id = {row['id']: row for row in plan_accounts.view(cfgmod.read_settings()['model'], CLAUDE)}
+work_row = rows_by_id.get('acc2') or {}
+main_row = rows_by_id.get(plan_accounts.MAIN) or {}
 check(
     "the extra account's row gets its token's dates",
-    r2.get('token_set') and r2.get('token_days_left') == 365,
-    r2,
+    work_row.get('token_set') and work_row.get('token_days_left') == 365,
+    work_row,
 )
 check(
     "account 1's row gets the card's token dates",
-    r1.get('token_set') and r1.get('token_days_left') == 355,
-    r1,
+    main_row.get('token_set') and main_row.get('token_days_left') == 355,
+    main_row,
 )
-check('never a token in the rows', TOK1 not in json.dumps(rows) and TOK2 not in json.dumps(rows))
-
-# ============================================================
-# 3. A turn on an extra account runs on its own token
-# ============================================================
+rows_json = json.dumps(rows_by_id)
+check('never a token in the rows', MAIN_TOKEN not in rows_json and WORK_TOKEN not in rows_json)
 
 
-class _Eng:
+# Section 3: the environment a turn gets on each account. Every engine starts out
+# carrying account 1's token, as the server would hand it.
+class EngineWithMainToken:
     def _options(self):
-        return SimpleNamespace(env={'PATH': '/bin', 'CLAUDE_CODE_OAUTH_TOKEN': TOK1})
+        return SimpleNamespace(env={'PATH': '/bin', 'CLAUDE_CODE_OAUTH_TOKEN': MAIN_TOKEN})
 
 
-e2 = _Eng()
-plan_accounts.use(e2, CLAUDE, 'acc2')
-env = e2._options().env
+def env_for_account(account_id):
+    engine = EngineWithMainToken()
+    plan_accounts.use(engine, CLAUDE, account_id)
+    return engine._options().env
+
+
+work_env = env_for_account('acc2')
 check(
     "CANARY: an extra account runs on ITS token, never account 1's",
-    env.get('CLAUDE_CODE_OAUTH_TOKEN') == TOK2 and env.get('CLAUDE_CONFIG_DIR') == str(folder),
-    env,
+    work_env.get('CLAUDE_CODE_OAUTH_TOKEN') == WORK_TOKEN
+    and work_env.get('CLAUDE_CONFIG_DIR') == str(work_folder),
+    work_env,
 )
 plan_accounts.home(CLAUDE, 'acc3')
-e3 = _Eng()
-plan_accounts.use(e3, CLAUDE, 'acc3')
 check(
     "an extra account still on its old sign-in runs on its folder, without account 1's token",
-    'CLAUDE_CODE_OAUTH_TOKEN' not in e3._options().env,
+    'CLAUDE_CODE_OAUTH_TOKEN' not in env_for_account('acc3'),
 )
-e1 = _Eng()
-plan_accounts.use(e1, CLAUDE, plan_accounts.MAIN)
-check("account 1 keeps the card's token", e1._options().env.get('CLAUDE_CODE_OAUTH_TOKEN') == TOK1)
+check(
+    "account 1 keeps the card's token",
+    env_for_account(plan_accounts.MAIN).get('CLAUDE_CODE_OAUTH_TOKEN') == MAIN_TOKEN,
+)
 
-# ============================================================
-# 4. `claude auth status` for an extra account
-# ============================================================
+# Section 4: `claude auth status` for an extra account, with a token also set
+# server-wide to prove it never leaks in.
 import claude_cli  # noqa: E402
 
-seen = {}
-_real_run = claude_cli.subprocess.run
-_real_find = claude_cli.find_claude_cli
+last_status_env = {}
+original_run = claude_cli.subprocess.run
+original_find = claude_cli.find_claude_cli
 
 
-def _fake_run(args, **kw):
-    seen['env'] = kw.get('env') or {}
+def answer_auth_status(args, **kw):
+    last_status_env['env'] = kw.get('env') or {}
     return SimpleNamespace(
         stdout=json.dumps({'loggedIn': True, 'authMethod': 'oauth_token'}), returncode=0
     )
@@ -148,33 +161,34 @@ def _fake_run(args, **kw):
 
 os.environ['CLAUDE_CODE_OAUTH_TOKEN'] = 'sk-ant-oat01-server-wide-token-xxxxxxxxxxxxxxxx'
 claude_cli.find_claude_cli = lambda: '/usr/bin/claude'
-claude_cli.subprocess.run = _fake_run
-st2 = claude_cli.auth_status_folder(folder)
-env2 = dict(seen.get('env') or {})
+claude_cli.subprocess.run = answer_auth_status
+work_status = claude_cli.auth_status_folder(work_folder)
+work_status_env = dict(last_status_env.get('env') or {})
 claude_cli.auth_status_folder(plan_accounts.home(CLAUDE, 'acc3'))
-env3 = dict(seen.get('env') or {})
-claude_cli.subprocess.run = _real_run
-claude_cli.find_claude_cli = _real_find
+tokenless_status_env = dict(last_status_env.get('env') or {})
+claude_cli.subprocess.run = original_run
+claude_cli.find_claude_cli = original_find
 os.environ.pop('CLAUDE_CODE_OAUTH_TOKEN', None)
 check(
     "CANARY: an extra account's status is asked with its own token",
-    env2.get('CLAUDE_CODE_OAUTH_TOKEN') == TOK2 and st2.get('connected'),
-    env2.get('CLAUDE_CODE_OAUTH_TOKEN'),
+    work_status_env.get('CLAUDE_CODE_OAUTH_TOKEN') == WORK_TOKEN and work_status.get('connected'),
+    work_status_env.get('CLAUDE_CODE_OAUTH_TOKEN'),
 )
 check(
     "never with the server's token",
-    'CLAUDE_CODE_OAUTH_TOKEN' not in env3,
-    env3.get('CLAUDE_CODE_OAUTH_TOKEN'),
+    'CLAUDE_CODE_OAUTH_TOKEN' not in tokenless_status_env,
+    tokenless_status_env.get('CLAUDE_CODE_OAUTH_TOKEN'),
 )
 
-# ============================================================
-# 5. END TO END through the API
-# ============================================================
+# Section 5: end to end through the HTTP API.
 import claude_setup_token  # noqa: E402
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-FAKE = r"""#!/usr/bin/env python3
+# The stand-in prints a different token depending on whose folder it runs in, so
+# the test can tell an extra account's token from account 1's. FAKE_MODE=browser
+# finishes without ever reading a code.
+STAND_IN_SCRIPT = r"""#!/usr/bin/env python3
 import os, sys, time
 if sys.argv[1:] == ["--version"]:   # Every sign-in first checks the CLI is new enough
     print("2.1.332 (Claude Code)"); sys.exit(0)
@@ -194,57 +208,52 @@ tok = "sk-ant-oat01-" + ("Acc4_-" if cfg.endswith(os.sep + "claude") else "Main_
 sys.stdout.write("\r\nYour OAuth token (valid for 1 year):\r\n\r\n" + tok + "\r\n\r\nStore this token securely.\r\n")
 sys.stdout.flush(); time.sleep(0.3)
 """
-TOK4 = 'sk-ant-oat01-' + 'Acc4_-' * 15 + 'CCCC'
-fake = Path(tempfile.mkdtemp(prefix='fake-claude-')) / 'claude'
-fake.write_text(FAKE, encoding='utf-8')
-fake.chmod(fake.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+NEW_ACCOUNT_TOKEN = 'sk-ant-oat01-' + 'Acc4_-' * 15 + 'CCCC'
+stand_in_cli = Path(tempfile.mkdtemp(prefix='fake-claude-')) / 'claude'
+stand_in_cli.write_text(STAND_IN_SCRIPT, encoding='utf-8')
+stand_in_cli.chmod(stand_in_cli.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
 if not claude_setup_token.supported():
     print('skip the end-to-end checks: no pseudo-terminal on this machine')
 else:
-    main.find_claude_cli = lambda: str(fake)
+    main.find_claude_cli = lambda: str(stand_in_cli)
     main.warm_pool.POOL.drop_kind = lambda kind: None
-    c = TestClient(main.app, base_url='http://127.0.0.1:8080')
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Shop'}).json()
-    aid = r.get('account_id')
+    client = TestClient(main.app, base_url='http://127.0.0.1:8080')
+
+    def api_post(path, **body):
+        return client.post(path, json={'provider': CLAUDE, **body}).json()
+
+    start_reply = api_post('/plan-accounts/login-start', label='Shop')
+    shop_id = start_reply.get('account_id')
     check(
         'CANARY: Add an account gives the sign-in link and asks for a code',
-        r.get('ok')
-        and r.get('url') == 'https://claude.ai/oauth/authorize?Extra42'
-        and r.get('needs_code'),
-        r,
+        start_reply.get('ok')
+        and start_reply.get('url') == 'https://claude.ai/oauth/authorize?Extra42'
+        and start_reply.get('needs_code'),
+        start_reply,
     )
-    bad = c.post(
-        '/plan-accounts/login-code', json={'provider': CLAUDE, 'account_id': aid, 'code': 'wrong'}
-    ).json()
+    wrong_code_reply = api_post('/plan-accounts/login-code', account_id=shop_id, code='wrong')
     check(
         'a refused code says so and adds nothing',
-        bad.get('ok') is False and 'accepted' in bad.get('error', ''),
-        bad,
+        wrong_code_reply.get('ok') is False and 'accepted' in wrong_code_reply.get('error', ''),
+        wrong_code_reply,
     )
     claude_setup_token.stop()
-    r = c.post(
-        '/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Shop', 'account_id': aid}
-    ).json()
-    d = c.post(
-        '/plan-accounts/login-code',
-        json={'provider': CLAUDE, 'account_id': aid, 'code': 'good#state'},
-    ).json()
-    f4 = plan_accounts.home(CLAUDE, aid)
-    ids = [a['id'] for a in plan_accounts.accounts(cfgmod.read_settings()['model'], CLAUDE)]
+    api_post('/plan-accounts/login-start', label='Shop', account_id=shop_id)
+    code_reply = api_post('/plan-accounts/login-code', account_id=shop_id, code='good#state')
+    shop_folder = plan_accounts.home(CLAUDE, shop_id)
+    listed_ids = [account['id'] for account in claude_accounts()]
     check(
         'CANARY: the code gives the account its own token, kept in its folder',
-        d.get('ok') and d.get('connected') and plan_accounts.claude_token(f4) == TOK4,
-        d,
+        code_reply.get('ok')
+        and code_reply.get('connected')
+        and plan_accounts.claude_token(shop_folder) == NEW_ACCOUNT_TOKEN,
+        code_reply,
     )
     check(
         'and the account is on the card, named',
-        aid in ids
-        and any(
-            a['label'] == 'Shop'
-            for a in plan_accounts.accounts(cfgmod.read_settings()['model'], CLAUDE)
-        ),
-        ids,
+        shop_id in listed_ids and any(account['label'] == 'Shop' for account in claude_accounts()),
+        listed_ids,
     )
     check(
         'the command was stopped and forgets the token',
@@ -252,60 +261,56 @@ else:
     )
     check(
         "account 1's token is untouched",
-        cfgmod.read_settings()['model']['claude_oauth_token'] == TOK1,
+        cfgmod.read_settings()['model']['claude_oauth_token'] == MAIN_TOKEN,
     )
 
-    # A browser on the machine running Naota finishes it without a code: the poll keeps the token.
+    # When a browser on the Naota machine completes the sign-in, no code is ever
+    # typed; polling has to notice and keep the token.
     os.environ['FAKE_MODE'] = 'browser'
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Home'}).json()
-    aid5 = r.get('account_id')
-    got = {}
+    home_id = api_post('/plan-accounts/login-start', label='Home').get('account_id')
+    poll_reply = {}
     for _ in range(40):
-        got = c.get(f'/plan-accounts/login-poll?provider={CLAUDE}&account_id={aid5}').json()
-        if got.get('connected'):
+        poll_reply = client.get(
+            f'/plan-accounts/login-poll?provider={CLAUDE}&account_id={home_id}'
+        ).json()
+        if poll_reply.get('connected'):
             break
         time.sleep(0.2)
     check(
         'a sign-in finished in the browser is caught by the poll',
-        got.get('connected') and plan_accounts.claude_token(plan_accounts.home(CLAUDE, aid5)),
-        got,
+        poll_reply.get('connected')
+        and plan_accounts.claude_token(plan_accounts.home(CLAUDE, home_id)),
+        poll_reply,
     )
     os.environ.pop('FAKE_MODE', None)
 
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Later'}).json()
-    c.post(
-        '/plan-accounts/login-cancel', json={'provider': CLAUDE, 'account_id': r.get('account_id')}
-    )
+    later_id = api_post('/plan-accounts/login-start', label='Later').get('account_id')
+    api_post('/plan-accounts/login-cancel', account_id=later_id)
+    later_folder = plan_accounts.home(CLAUDE, later_id, create=False) or Path('/nonexistent')
     check(
         "cancelling stops the command and drops the unfinished account's folder",
-        claude_setup_token.poll() == {'waiting': False}
-        and not (
-            plan_accounts.home(CLAUDE, r.get('account_id'), create=False) or Path('/nonexistent')
-        ).exists(),
+        claude_setup_token.poll() == {'waiting': False} and not later_folder.exists(),
     )
 
-# ============================================================
-# 6. The reminder a week before an extra account's token ends
-# ============================================================
-bell = []
-main.inbox.add = lambda text, **kw: bell.append((text, kw))
+# Section 6: the reminder shortly before an extra account's token runs out.
+bell_notices = []
+main.inbox.add = lambda text, **kw: bell_notices.append((text, kw))
 main._claude_account_tokens_soon()
-check('a fresh token: no reminder', bell == [], bell)
-tf = Path(folder) / plan_accounts._CLAUDE_TOKEN
-d = json.loads(tf.read_text(encoding='utf-8'))
-d['at'] = int(time.time()) - 360 * 86400
-tf.write_text(json.dumps(d), encoding='utf-8')
+check('a fresh token: no reminder', bell_notices == [], bell_notices)
+stored_entry = json.loads(token_file.read_text(encoding='utf-8'))
+stored_entry['at'] = int(time.time()) - 360 * DAY
+token_file.write_text(json.dumps(stored_entry), encoding='utf-8')
 main._claude_account_tokens_soon()
 check(
     'CANARY: a week before, one bell notice names the account and the step',
-    len(bell) == 1
-    and 'Work' in bell[0][0]
-    and bell[0][1].get('dedup', '').startswith('claude-token-soon:acc2:'),
-    bell,
+    len(bell_notices) == 1
+    and 'Work' in bell_notices[0][0]
+    and bell_notices[0][1].get('dedup', '').startswith('claude-token-soon:acc2:'),
+    bell_notices,
 )
 
 print()
-if _fails:
-    print(f'FAILED {len(_fails)}: {_fails}')
+if _failed_names:
+    print(f'FAILED {len(_failed_names)}: {_failed_names}')
     sys.exit(1)
 print('All passed')

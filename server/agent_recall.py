@@ -1,33 +1,35 @@
-"""Agent recall: an assistant's memory loaded by search instead of whole.
+"""An assistant's long-term memory, searched per message rather than pasted whole into every prompt.
 
-However many documents an assistant holds, a search loads the context that fits the message, not the whole
-long-term memory.
+Why it exists: each run of an assistant used to read all of `memory/agents/<slug>/MEMORY.md` into the prompt. One
+assistant's file had reached 52.8 KB, roughly 16k tokens on every turn even for a yes or no question, and Antigravity
+truncated the end of the first message, which is exactly where the question sits. With this module the price of a turn
+no longer rises with the size of the memory.
 
-Before this module every run of an assistant loaded its whole `memory/agents/<slug>/MEMORY.md`. One assistant had grown
-it to 52.8 KB: about 16k tokens on every turn, even for a yes/no question, and Antigravity cut the end of the first
-message, where the question was. The cost of a turn grew with the memory. Here it does not:
+The memory is served in four layers:
 
-    Layer 0  constitution   always loaded, capped (CORE_MAX)    the opening text, "## Luật chủ dặn", sections named as
-                                                                rules or marked "(luôn nạp)"
-    Layer 1  map            always loaded, capped (MAP_MAX)     which sections and documents exist, and how big
-    Layer 2  recall         per message, capped (RECALL_MAX)    the passages that match this message
-    Layer 3  self lookup    tool `naota_recall`                 the model searches when it needs more
+    0  constitution  always in the prompt, at most CORE_MAX characters: the text before the first section,
+                     "## Luật chủ dặn", sections whose name says they are rules, sections tagged "(luôn nạp)"
+    1  map           always in the prompt, at most MAP_MAX: which sections and documents exist and how large
+    2  recall        added to each message, at most RECALL_MAX: the passages that match that message
+    3  lookup        the `naota_recall` tool, for when the model wants more
 
-The owner's rules never depend on a search hit: they are layer 0. Rules that do not fit the cap are not cut silently:
-they are indexed as kind "rule" (ranked first), the map says how many are not shown, and `constitution_overflow`
-lets the dashboard warn the owner.
+What the owner set as a rule never depends on a lucky search: it is layer 0. Rules beyond the cap are not dropped
+without a word either. They go into the index as kind "rule" (ranked highest), the map counts what is hidden, and
+`constitution_overflow` gives the dashboard a number to warn the owner with.
 
-Memory at or under `min_chars()` (12,000 characters by default) is loaded whole, exactly as before: no change for a
-small assistant. Any error falls back to the whole memory for that turn.
+A memory of `min_chars()` characters or less (12,000 unless configured) is still loaded whole, so a small assistant
+sees no change at all. If anything goes wrong the caller falls back to the whole memory for that turn.
 
-The index (`STATE_DIR/agent_recall.db`) is derived data: Markdown stays the source of truth, and deleting the file only
-costs a rebuild. It is incremental: each source (the memory file, each attached document) has a fingerprint, and only
-a changed source is re-chunked. Each assistant is a scope token that FTS5 indexes, so a search never scans another
-assistant's rows. Measured: 50,000 passages (about 30 MB of text), one search 6 to 15 ms, one insert 1 ms.
+The index lives in `STATE_DIR/agent_recall.db` and is only a derived copy: the Markdown files remain the truth, and a
+deleted database just gets rebuilt. Updates are incremental. Every source (the memory file, every attached document)
+carries a fingerprint, and only a source whose fingerprint moved is split again. Each assistant is reduced to one scope
+token inside FTS5, so a search never walks through another assistant's rows. Measured on 50,000 passages (about 30 MB
+of text): 6 to 15 ms per search, 1 ms per insert.
 
-Write-time enrichment (`enrich_pending`): a new or changed passage gets, once, the questions it answers and other words
-for its subject, written by a background model call. They are indexed with the passage, never shown to the model, so
-"giá sỉ" finds a note that says "giá đại lý" while a search stays a plain FTS5 query. Cached by the passage's hash.
+Enrichment at write time (`enrich_pending`): once per new or edited passage, a background model call writes the
+questions that passage answers and other words for its topic. Those words are indexed beside the passage but never
+shown to the model. That is how "giá sỉ" can find a note that only says "giá đại lý", while each search remains a plain
+FTS5 query. Results are cached by the passage hash.
 """
 
 from __future__ import annotations
@@ -50,39 +52,45 @@ ENV_MIN = 'NAOTA_AGENT_RECALL_MIN'
 ENV_ENRICH = 'NAOTA_AGENT_RECALL_ENRICH'
 ENV_ENRICH_DAILY = 'NAOTA_AGENT_RECALL_ENRICH_DAILY'
 
-MIN_CHARS = 12000  # memory up to this size is loaded whole, as before
+# Size limits, all in characters unless noted.
+MIN_CHARS = 12000  # a memory this small or smaller is still sent whole
 CORE_MAX = 8000  # layer 0
 MAP_MAX = 1500  # layer 1
 RECALL_MAX = 6000  # layer 2
-CHUNK_MAX = 1200  # one passage
-RECALL_LIMIT = 8  # passages per message, at most
-DOC_MAX_CHARS = 2_000_000  # an attached document larger than this is indexed up to here
-FOLDER_FILES_MAX = 200  # files indexed from one attached folder
-ENRICH_DAILY = 60  # background model calls per day for enrichment
-ENRICH_BATCH = 8  # passages per call
+CHUNK_MAX = 1200  # a single passage
+RECALL_LIMIT = 8  # most passages recalled for one message
+DOC_MAX_CHARS = 2_000_000  # an attached document is indexed up to this point and no further
+FOLDER_FILES_MAX = 200  # most files taken from one attached folder
+ENRICH_DAILY = 60  # background enrichment calls allowed per day
+ENRICH_BATCH = 8  # passages sent in one enrichment call
 
 OWNER_RULES_TITLE = 'Luật chủ dặn'
 LEGACY_LESSONS_TITLE = 'Bài học (tự học)'
 ALWAYS_MARKS = ('(luôn nạp)', '(luon nap)', '(always)', '(always on)')
-# A section whose name starts with one of these (diacritics removed) is a rule section: always loaded.
+# Section names that, once stripped of diacritics, begin with one of these hold rules and are always loaded.
 RULE_PREFIXES = ('luat', 'quy tac', 'nguyen tac', 'rule', 'rules')
 
 KIND_WEIGHT = {'rule': 1.35, 'memory': 1.0, 'doc': 0.95, 'lesson': 0.85}
 
 _WORD_RE = re.compile(r'[^\W_]+', re.UNICODE)
 _HEADING_RE = re.compile(r'^(#{1,6})\s+(.+?)\s*#*\s*$')
-_STOP = frozenset(
-    """
+# Pronouns, particles and filler (Vietnamese without diacritics, then English) that carry nothing to search for.
+_FILLER_WORDS = """
 em anh chi toi minh ban ta no ho chung cac nhung mot nay kia do day the thi ma va hay hoac nhe a oi di roi da dang se
 can lam nao sao nhu vay nua cung rat qua trong tren duoi de khi neu vi nen bi ra vao len xuong lai ve tu den o tai co
 khong la gi cua cho voi duoc phai muon biet giup xem bao nhieu gium ah u uh ok
 the a an and or to of in on for with is are be it this that what how do does can you i me my your we our please
-""".split()
-)
+"""
+_STOP = frozenset(_FILLER_WORDS.split())
+_OFF_VALUES = ('0', 'false', 'no', 'off')
+
+
+def _switched_off(name: str) -> bool:
+    return str(os.getenv(name, '1')).strip().lower() in _OFF_VALUES
 
 
 def enabled() -> bool:
-    return str(os.getenv(ENV_SWITCH, '1')).strip().lower() not in ('0', 'false', 'no', 'off')
+    return not _switched_off(ENV_SWITCH)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -97,23 +105,26 @@ def min_chars() -> int:
 
 
 def normalize(text: str) -> str:
-    """Lower case, no diacritics, "đ" as "d", words joined by one space. Index and query use the same function."""
-    raw = str(text or '').replace('đ', 'd').replace('Đ', 'D')
-    raw = unicodedata.normalize('NFKD', raw.casefold())
-    raw = ''.join(c for c in raw if not unicodedata.combining(c))
-    return ' '.join(_WORD_RE.findall(raw))
+    """Casefolded, diacritics removed, "đ" read as "d", words separated by single spaces.
+
+    The index and the queries both pass through this one function, so they always agree on spelling.
+    """
+    plain = str(text or '').replace('đ', 'd').replace('Đ', 'D')
+    decomposed = unicodedata.normalize('NFKD', plain.casefold())
+    bare = ''.join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return ' '.join(_WORD_RE.findall(bare))
 
 
 def terms(query: str, cap: int = 16) -> list:
-    """The searchable words of a query: normalized, no pronouns or filler, each once, in order."""
-    out = []
-    for w in normalize(query).split():
-        if len(w) < 2 or w in _STOP or w in out:
+    """The words of a query worth searching for: normalized, filler dropped, no repeats, original order."""
+    picked: list = []
+    for word in normalize(query).split():
+        if len(word) < 2 or word in _STOP or word in picked:
             continue
-        out.append(w)
-        if len(out) >= cap:
+        picked.append(word)
+        if len(picked) >= cap:
             break
-    return out
+    return picked
 
 
 def _sha(text: str) -> str:
@@ -121,20 +132,27 @@ def _sha(text: str) -> str:
 
 
 def scope_token(scope_key: str) -> str:
-    """One FTS token per assistant. A raw path would split into many tokens and one scope could match inside another."""
+    """A single FTS token naming one assistant.
+
+    A raw path would be tokenized into several words, and then one scope could match inside another.
+    """
     return 's' + _sha(str(scope_key or '').casefold())[:20]
 
 
+def _clip_body(body: str) -> str:
+    return body if len(body) <= CHUNK_MAX else body[:CHUNK_MAX].rstrip() + '...'
+
+
 # ---------------------------------------------------------------------------------------------------------------------
-# Splitting a memory file: constitution, overflow, the rest
+# Cutting a memory file into constitution, overflow and everything else
 # ---------------------------------------------------------------------------------------------------------------------
 
 
 @dataclass
 class Section:
-    title: str  # "" for the text before the first "## " heading
-    text: str  # with its heading line
-    line_start: int  # 1-based
+    title: str  # empty for whatever precedes the first "## " heading
+    text: str  # includes the heading line itself
+    line_start: int  # counted from 1
     core: bool = False
     lessons: bool = False
 
@@ -144,90 +162,116 @@ def _clean_title(title: str) -> str:
 
 
 def is_core_title(title: str) -> bool:
-    t = _clean_title(title)
-    if not t:
+    name = _clean_title(title)
+    if not name:
         return True
-    low = t.casefold()
-    if any(low.endswith(m) for m in ALWAYS_MARKS):
+    if any(name.casefold().endswith(mark) for mark in ALWAYS_MARKS):
         return True
-    n = normalize(t)
-    if n == normalize(LEGACY_LESSONS_TITLE):
+    plain = normalize(name)
+    if plain == normalize(LEGACY_LESSONS_TITLE):
         return False
-    return any(n == p or n.startswith(p + ' ') for p in RULE_PREFIXES)
+    return any(plain == prefix or plain.startswith(prefix + ' ') for prefix in RULE_PREFIXES)
 
 
 def split_sections(text: str) -> list:
-    """Sections at "## " headings. Deeper headings stay inside their section; "# " stays in the opening text."""
-    lines = str(text or '').split('\n')
-    out, buf, title, start = [], [], '', 1
-    in_fence = False
-    for i, line in enumerate(lines, 1):
+    """Split at "## " headings.
+
+    Deeper headings stay inside the section that holds them, and a "# " heading stays in the opening text. Lines inside
+    a fenced code block never start a section.
+    """
+    sections: list = []
+    pending: list = []
+    current_title = ''
+    first_line = 1
+    fenced = False
+
+    def close_section():
+        if pending and (''.join(pending).strip() or current_title):
+            sections.append(Section(current_title, '\n'.join(pending).rstrip(), first_line))
+
+    for number, line in enumerate(str(text or '').split('\n'), 1):
         if line.lstrip().startswith('```'):
-            in_fence = not in_fence
-        if not in_fence and line.startswith('## ') and not line.startswith('###'):
-            if buf and (''.join(buf).strip() or title):
-                out.append(Section(title, '\n'.join(buf).rstrip(), start))
-            title, buf, start = _clean_title(line[3:]), [line], i
-        else:
-            buf.append(line)
-    if buf and (''.join(buf).strip() or title):
-        out.append(Section(title, '\n'.join(buf).rstrip(), start))
-    lessons_n = normalize(LEGACY_LESSONS_TITLE)
-    for s in out:
-        s.core = is_core_title(s.title)
-        s.lessons = normalize(s.title) == lessons_n
-    return out
+            fenced = not fenced
+        starts_section = not fenced and line.startswith('## ') and not line.startswith('###')
+        if not starts_section:
+            pending.append(line)
+            continue
+        close_section()
+        current_title, pending, first_line = _clean_title(line[3:]), [line], number
+    close_section()
+
+    lessons_name = normalize(LEGACY_LESSONS_TITLE)
+    for section in sections:
+        section.core = is_core_title(section.title)
+        section.lessons = normalize(section.title) == lessons_name
+    return sections
 
 
 @dataclass
 class MemoryPlan:
-    whole: bool  # small memory: load it all, as before
-    core: str  # layer 0 text
-    core_parts: list  # Sections (or their loaded heads) in layer 0
-    overflow: list  # core Sections, or tails of them, that did not fit layer 0
-    rest: list  # everything else
+    whole: bool  # a small memory, sent in full as it always was
+    core: str  # the layer 0 text
+    core_parts: list  # Sections, or the leading part of one, that made it into layer 0
+    overflow: list  # rule Sections, or their tails, left out of layer 0 by the cap
+    rest: list  # every other Section
     total_chars: int
 
     @property
     def overflow_chars(self) -> int:
-        return sum(len(s.text) for s in self.overflow)
+        return sum(len(section.text) for section in self.overflow)
+
+
+def _split_at_room(section: Section, room: int) -> Optional[tuple]:
+    """(head, tail) of a rule section cut on a line boundary so the head fits `room`, or None when no useful cut."""
+    lines = section.text.split('\n')
+    kept: list = []
+    size = 0
+    for line in lines:
+        if size + len(line) + 1 > room - 120:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    if not kept or len(kept) >= len(lines):
+        return None
+    head = Section(section.title, '\n'.join(kept).rstrip(), section.line_start, True)
+    tail = Section(
+        section.title, '\n'.join(lines[len(kept) :]), section.line_start + len(kept), True
+    )
+    return head, tail
 
 
 def plan_memory(text: str, core_max: int = CORE_MAX, whole_max: Optional[int] = None) -> MemoryPlan:
     text = str(text or '')
-    whole_max = min_chars() if whole_max is None else whole_max
+    limit_whole = min_chars() if whole_max is None else whole_max
     sections = split_sections(text)
-    if len(text) <= whole_max:
+    if len(text) <= limit_whole:
         return MemoryPlan(True, text, sections, [], [], len(text))
-    core_parts, overflow, rest, used = [], [], [], 0
-    for s in sections:
-        if not s.core:
-            rest.append(s)
+
+    in_core: list = []
+    left_out: list = []
+    others: list = []
+    filled = 0
+    for section in sections:
+        if not section.core:
+            others.append(section)
             continue
-        size = len(s.text) + 2
-        if used + size <= core_max:
-            core_parts.append(s)
-            used += size
+        cost = len(section.text) + 2
+        if filled + cost <= core_max:
+            in_core.append(section)
+            filled += cost
             continue
-        room = core_max - used
-        if room >= 1000:
-            # Take whole lines up to the cap, keep the tail searchable as a rule.
-            head, taken = [], 0
-            lines = s.text.split('\n')
-            for line in lines:
-                if taken + len(line) + 1 > room - 120:
-                    break
-                head.append(line)
-                taken += len(line) + 1
-            if head and len(head) < len(lines):
-                core_parts.append(Section(s.title, '\n'.join(head).rstrip(), s.line_start, True))
-                tail = '\n'.join(lines[len(head) :])
-                overflow.append(Section(s.title, tail, s.line_start + len(head), True))
-                used = core_max
-                continue
-        overflow.append(s)
-    core = '\n\n'.join(s.text for s in core_parts).strip()
-    return MemoryPlan(False, core, core_parts, overflow, rest, len(text))
+        # Not enough room for the whole section. With a fair amount left, load its first lines and keep the rest
+        # searchable as rules; otherwise all of it goes to the searchable part.
+        room = core_max - filled
+        parts = _split_at_room(section, room) if room >= 1000 else None
+        if parts is None:
+            left_out.append(section)
+            continue
+        in_core.append(parts[0])
+        left_out.append(parts[1])
+        filled = core_max
+    core_text = '\n\n'.join(section.text for section in in_core).strip()
+    return MemoryPlan(False, core_text, in_core, left_out, others, len(text))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -245,118 +289,125 @@ class Passage:
 
 
 def _paragraph_chunks(text: str, first_line: int, max_chars: int = CHUNK_MAX) -> list:
-    """(body, line_start, line_end) pieces of at most `max_chars`, cut at blank lines first, then at lines."""
-    out = []
-    lines = str(text or '').split('\n')
-    buf: list = []
-    size = 0
+    """Pieces (body, line_start, line_end) of at most `max_chars`.
 
-    def flush(end_line: int):
-        nonlocal buf, size
-        body = '\n'.join(x for _, x in buf).strip()
+    A piece ends at a blank line once it is at least half full, otherwise at the line that would overflow it. A single
+    line longer than the limit is cut into fixed slices. Pieces shorter than 4 characters are dropped.
+    """
+    pieces: list = []
+    held: list = []  # (line number, line)
+    held_size = 0
+
+    def emit(last_line: int):
+        nonlocal held, held_size
+        body = '\n'.join(line for _, line in held).strip()
         if body:
-            out.append((body, buf[0][0], end_line))
-        buf, size = [], 0
+            pieces.append((body, held[0][0], last_line))
+        held, held_size = [], 0
 
-    for offset, line in enumerate(lines):
-        n = first_line + offset
+    for offset, line in enumerate(str(text or '').split('\n')):
+        number = first_line + offset
         if not line.strip():
-            if size >= max_chars // 2:
-                flush(n - 1)
+            if held_size >= max_chars // 2:
+                emit(number - 1)
             continue
         if len(line) > max_chars:
-            if buf:
-                flush(n - 1)
-            for i in range(0, len(line), max_chars):
-                out.append((line[i : i + max_chars].strip(), n, n))
+            if held:
+                emit(number - 1)
+            pieces.extend(
+                (line[cut : cut + max_chars].strip(), number, number)
+                for cut in range(0, len(line), max_chars)
+            )
             continue
-        if buf and size + len(line) + 1 > max_chars:
-            flush(n - 1)
-        buf.append((n, line))
-        size += len(line) + 1
-    if buf:
-        flush(buf[-1][0])
-    return [x for x in out if len(x[0]) >= 4]
+        if held and held_size + len(line) + 1 > max_chars:
+            emit(number - 1)
+        held.append((number, line))
+        held_size += len(line) + 1
+    if held:
+        emit(held[-1][0])
+    return [piece for piece in pieces if len(piece[0]) >= 4]
 
 
-def _section_passages(s: Section, kind: str) -> list:
-    body = s.text
-    first = s.line_start
-    if s.title and body.startswith('## '):
-        nl = body.find('\n')
-        body = body[nl + 1 :] if nl >= 0 else ''
+def _passages_of(kind: str, title: str, lines: list, first_line: int) -> list:
+    return [
+        Passage(kind, title, body, start, end)
+        for body, start, end in _paragraph_chunks('\n'.join(lines), first_line)
+    ]
+
+
+def _section_passages(section: Section, kind: str) -> list:
+    body = section.text
+    first = section.line_start
+    if section.title and body.startswith('## '):
+        newline = body.find('\n')
+        body = body[newline + 1 :] if newline >= 0 else ''
         first += 1
-    title = s.title or '(mở đầu)'
-    out = []
-    sub = title
-    # Keep "### " headings as part of the passage title, so a hit says where it is.
-    part, part_start = [], first
+    title = section.title or '(mở đầu)'
+    # A "### " heading becomes part of the passage title, so a hit tells where in the section it was found.
+    found: list = []
+    label = title
+    block: list = []
+    block_start = first
     for offset, line in enumerate(body.split('\n')):
-        m = _HEADING_RE.match(line)
-        if m and len(m.group(1)) >= 3:
-            if part:
-                out += [
-                    Passage(kind, sub, b, a, z)
-                    for b, a, z in _paragraph_chunks('\n'.join(part), part_start)
-                ]
-            sub = f'{title} › {_clean_title(m.group(2))}'
-            part, part_start = [], first + offset + 1
-        else:
-            if not part:
-                part_start = first + offset
-            part.append(line)
-    if part:
-        out += [
-            Passage(kind, sub, b, a, z)
-            for b, a, z in _paragraph_chunks('\n'.join(part), part_start)
-        ]
-    return out
+        heading = _HEADING_RE.match(line)
+        if heading and len(heading.group(1)) >= 3:
+            if block:
+                found += _passages_of(kind, label, block, block_start)
+            label = f'{title} › {_clean_title(heading.group(2))}'
+            block, block_start = [], first + offset + 1
+            continue
+        if not block:
+            block_start = first + offset
+        block.append(line)
+    if block:
+        found += _passages_of(kind, label, block, block_start)
+    return found
 
 
 def memory_passages(plan: MemoryPlan) -> list:
-    out = []
-    for s in plan.core_parts:
-        out += _section_passages(s, 'core')
-    for s in plan.overflow:
-        out += _section_passages(s, 'rule')
-    for s in plan.rest:
-        out += _section_passages(s, 'lesson' if s.lessons else 'memory')
-    return out
+    passages: list = []
+    for section in plan.core_parts:
+        passages += _section_passages(section, 'core')
+    for section in plan.overflow:
+        passages += _section_passages(section, 'rule')
+    for section in plan.rest:
+        passages += _section_passages(section, 'lesson' if section.lessons else 'memory')
+    return passages
 
 
 def document_passages(name: str, text: str) -> list:
-    text = str(text or '')[:DOC_MAX_CHARS]
-    out = []
-    title, part, start = name, [], 1
-    for i, line in enumerate(text.split('\n'), 1):
-        m = _HEADING_RE.match(line)
-        if m:
-            if part:
-                out += [
-                    Passage('doc', title, b, a, z)
-                    for b, a, z in _paragraph_chunks('\n'.join(part), start)
-                ]
-            title, part, start = f'{name} › {_clean_title(m.group(2))}', [], i + 1
-        else:
-            if not part:
-                start = i
-            part.append(line)
-    if part:
-        out += [
-            Passage('doc', title, b, a, z) for b, a, z in _paragraph_chunks('\n'.join(part), start)
-        ]
-    return out
+    found: list = []
+    label = name
+    block: list = []
+    block_start = 1
+    for number, line in enumerate(str(text or '')[:DOC_MAX_CHARS].split('\n'), 1):
+        heading = _HEADING_RE.match(line)
+        if heading:
+            if block:
+                found += _passages_of('doc', label, block, block_start)
+            label = f'{name} › {_clean_title(heading.group(2))}'
+            block, block_start = [], number + 1
+            continue
+        if not block:
+            block_start = number
+        block.append(line)
+    if block:
+        found += _passages_of('doc', label, block, block_start)
+    return found
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# The index
+# The search index
 # ---------------------------------------------------------------------------------------------------------------------
 
 
 @dataclass
 class Source:
-    """One thing to index. `fingerprint` is cheap (a hash of text in hand, or mtime:size); `load` runs only when it
-    changed and returns the passages."""
+    """Something to index.
+
+    `fingerprint` must be cheap to get (a hash of text already in memory, or mtime:size of a file). `load` is called
+    only when the fingerprint differs from the stored one, and returns the passages.
+    """
 
     source_id: str
     fingerprint: str
@@ -377,6 +428,60 @@ class Hit:
     matched: list = field(default_factory=list)
 
 
+_TABLES_SQL = """
+    CREATE TABLE IF NOT EXISTS sources(
+        scope TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        chunk_count INTEGER NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(scope, source));
+    CREATE TABLE IF NOT EXISTS chunks(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, source TEXT NOT NULL,
+        kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+        line_start INTEGER NOT NULL, line_end INTEGER NOT NULL, chunk_hash TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS chunks_by_source ON chunks(scope, source);
+    CREATE INDEX IF NOT EXISTS chunks_by_hash ON chunks(chunk_hash);
+    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+        scope, title, body, extra, tokenize='unicode61 remove_diacritics 2');
+    CREATE TABLE IF NOT EXISTS enrich(
+        chunk_hash TEXT PRIMARY KEY, extra TEXT NOT NULL, summary TEXT NOT NULL, created_at REAL NOT NULL);
+    CREATE TABLE IF NOT EXISTS enrich_budget(day TEXT PRIMARY KEY, calls INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS usage(
+        scope TEXT NOT NULL, chunk_hash TEXT NOT NULL, recalled INTEGER NOT NULL, used INTEGER NOT NULL,
+        last_at REAL NOT NULL, PRIMARY KEY(scope, chunk_hash));
+"""
+# Tables rebuilt when the layout version changes. `enrich` is not among them: it is keyed by passage hash and stays valid.
+_REBUILT_TABLES = ('chunks_fts', 'chunks', 'sources', 'usage')
+_SEARCH_SQL = (
+    'SELECT c.*, bm25(chunks_fts, 0.0, 3.0, 1.0, 1.5) AS rank, chunks_fts.extra AS extra, '
+    'COALESCE(u.used, 0) AS used FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid '
+    'LEFT JOIN usage u ON u.scope = c.scope AND u.chunk_hash = c.chunk_hash '
+    'WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 80'
+)
+_ENRICH_ORDER = (
+    "ORDER BY CASE c.kind WHEN 'rule' THEN 0 WHEN 'memory' THEN 1 WHEN 'lesson' THEN 2 ELSE 3 END, "
+    'c.id DESC LIMIT ?'
+)
+
+
+def _fts_query(words: list) -> str:
+    # Words of 4 letters or more also match as a prefix ("khach" finds "khachhang").
+    return ' OR '.join('"' + word + '"' + ('*' if len(word) >= 4 else '') for word in words)
+
+
+def _words_matched(words: list, row) -> list:
+    haystack = ' '.join(
+        (normalize(row['title']), normalize(row['body']), row['extra'] or '')
+    ).split()
+    present = set(haystack)
+    return [
+        word
+        for word in words
+        if word in present or (len(word) >= 4 and any(x.startswith(word) for x in present))
+    ]
+
+
+def _passage_hash(passage: Passage) -> str:
+    return _sha(normalize(passage.title) + '\n' + passage.body)
+
+
 class RecallIndex:
     def __init__(self, path):
         self.path = Path(path)
@@ -385,150 +490,139 @@ class RecallIndex:
 
     def _conn(self) -> sqlite3.Connection:
         with self._lock:
-            if self._db is not None:
-                return self._db
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            db = sqlite3.connect(str(self.path), timeout=10, check_same_thread=False)
-            db.row_factory = sqlite3.Row
-            try:
-                import sqlite_tune
+            if self._db is None:
+                self._db = self._open()
+            return self._db
 
-                sqlite_tune.wal_normal(db)
-            except Exception:  # noqa: BLE001 - durability tuning is optional
-                pass
-            db.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
-            row = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
-            if not row or row[0] != SCHEMA_VERSION:
-                # Derived data: a new layout drops and rebuilds. Enrichment is kept (keyed by passage hash).
-                for t in ('chunks_fts', 'chunks', 'sources', 'usage'):
-                    db.execute(f'DROP TABLE IF EXISTS {t}')
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS sources(
-                    scope TEXT NOT NULL, source TEXT NOT NULL, fingerprint TEXT NOT NULL,
-                    chunk_count INTEGER NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(scope, source));
-                CREATE TABLE IF NOT EXISTS chunks(
-                    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, source TEXT NOT NULL,
-                    kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
-                    line_start INTEGER NOT NULL, line_end INTEGER NOT NULL, chunk_hash TEXT NOT NULL);
-                CREATE INDEX IF NOT EXISTS chunks_by_source ON chunks(scope, source);
-                CREATE INDEX IF NOT EXISTS chunks_by_hash ON chunks(chunk_hash);
-                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-                    scope, title, body, extra, tokenize='unicode61 remove_diacritics 2');
-                CREATE TABLE IF NOT EXISTS enrich(
-                    chunk_hash TEXT PRIMARY KEY, extra TEXT NOT NULL, summary TEXT NOT NULL, created_at REAL NOT NULL);
-                CREATE TABLE IF NOT EXISTS enrich_budget(day TEXT PRIMARY KEY, calls INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS usage(
-                    scope TEXT NOT NULL, chunk_hash TEXT NOT NULL, recalled INTEGER NOT NULL, used INTEGER NOT NULL,
-                    last_at REAL NOT NULL, PRIMARY KEY(scope, chunk_hash));
-            """)
-            db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
-            db.commit()
-            self._db = db
-            return db
+    def _open(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(str(self.path), timeout=10, check_same_thread=False)
+        db.row_factory = sqlite3.Row
+        try:
+            import sqlite_tune
+
+            sqlite_tune.wal_normal(db)
+        except Exception:  # noqa: BLE001 - WAL tuning helps but nothing depends on it
+            pass
+        db.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        stored = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+        if not stored or stored[0] != SCHEMA_VERSION:
+            for table in _REBUILT_TABLES:
+                db.execute(f'DROP TABLE IF EXISTS {table}')
+        db.executescript(_TABLES_SQL)
+        db.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?)", (SCHEMA_VERSION,))
+        db.commit()
+        return db
 
     def exists(self) -> bool:
         return self._db is not None or self.path.exists()
 
     def close(self):
         with self._lock:
-            if self._db is not None:
-                self._db.close()
-                self._db = None
+            if self._db is None:
+                return
+            self._db.close()
+            self._db = None
 
-    # -- writing ----------------------------------------------------------------------------------------------------
+    # ---- writing ----
 
     def sync(self, scope_key: str, sources: Iterable[Source]) -> dict:
-        """Bring one assistant's passages in line with `sources`. Only changed sources are re-chunked; sources no
-        longer listed are removed. Returns counts."""
+        """Make one assistant's passages match `sources`.
+
+        A source whose fingerprint is unchanged is left alone, a changed one is split again, and one no longer listed
+        is deleted. Returns {'changed': n, 'removed': n}.
+        """
         scope = scope_token(scope_key)
         db = self._conn()
-        sources = list(sources)
-        changed = removed = 0
+        wanted = list(sources)
         with self._lock:
-            known = {
-                r['source']: r['fingerprint']
-                for r in db.execute(
+            stored = {
+                row['source']: row['fingerprint']
+                for row in db.execute(
                     'SELECT source, fingerprint FROM sources WHERE scope=?', (scope,)
                 )
             }
-            todo = [s for s in sources if known.get(s.source_id) != s.fingerprint]
-            gone = set(known) - {s.source_id for s in sources}
-            if not todo and not gone:
+            stale = [src for src in wanted if stored.get(src.source_id) != src.fingerprint]
+            vanished = set(stored) - {src.source_id for src in wanted}
+            if not stale and not vanished:
                 return {'changed': 0, 'removed': 0}
-            loaded = []
-            for s in todo:
-                try:
-                    loaded.append((s, list(s.load() or [])))
-                except Exception:  # noqa: BLE001 - one unreadable document must not block the rest
-                    loaded.append((s, []))
+            reloaded = [(src, self._load_quietly(src)) for src in stale]
             with db:
-                for source_id in list(gone) + [s.source_id for s, _ in loaded]:
+                for source_id in [*vanished, *(src.source_id for src, _ in reloaded)]:
                     self._drop_source(db, scope, source_id)
-                removed = len(gone)
-                now = time.time()
-                for s, passages in loaded:
-                    for p in passages:
-                        h = _sha(normalize(p.title) + '\n' + p.body)
-                        cur = db.execute(
-                            'INSERT INTO chunks(scope,source,kind,title,body,line_start,line_end,chunk_hash) '
-                            'VALUES(?,?,?,?,?,?,?,?)',
-                            (
-                                scope,
-                                s.source_id,
-                                p.kind,
-                                p.title,
-                                p.body,
-                                p.line_start,
-                                p.line_end,
-                                h,
-                            ),
-                        )
-                        extra = db.execute(
-                            'SELECT extra FROM enrich WHERE chunk_hash=?', (h,)
-                        ).fetchone()
-                        db.execute(
-                            'INSERT INTO chunks_fts(rowid,scope,title,body,extra) VALUES(?,?,?,?,?)',
-                            (
-                                cur.lastrowid,
-                                scope,
-                                normalize(p.title),
-                                normalize(p.body),
-                                normalize(extra[0]) if extra else '',
-                            ),
-                        )
+                stamp = time.time()
+                for src, passages in reloaded:
+                    for passage in passages:
+                        self._insert_passage(db, scope, src.source_id, passage)
                     db.execute(
                         'INSERT INTO sources VALUES(?,?,?,?,?)',
-                        (scope, s.source_id, s.fingerprint, len(passages), now),
+                        (scope, src.source_id, src.fingerprint, len(passages), stamp),
                     )
-                    changed += 1
-        return {'changed': changed, 'removed': removed}
+        return {'changed': len(reloaded), 'removed': len(vanished)}
+
+    @staticmethod
+    def _load_quietly(src: Source) -> list:
+        try:
+            return list(src.load() or [])
+        except Exception:  # noqa: BLE001 - a document that cannot be read must not stop the others
+            return []
+
+    @staticmethod
+    def _insert_passage(db, scope: str, source_id: str, passage: Passage) -> None:
+        digest = _passage_hash(passage)
+        inserted = db.execute(
+            'INSERT INTO chunks(scope,source,kind,title,body,line_start,line_end,chunk_hash) '
+            'VALUES(?,?,?,?,?,?,?,?)',
+            (
+                scope,
+                source_id,
+                passage.kind,
+                passage.title,
+                passage.body,
+                passage.line_start,
+                passage.line_end,
+                digest,
+            ),
+        )
+        # A passage enriched before (same hash, perhaps under another assistant) gets its extra words back at once.
+        known = db.execute('SELECT extra FROM enrich WHERE chunk_hash=?', (digest,)).fetchone()
+        db.execute(
+            'INSERT INTO chunks_fts(rowid,scope,title,body,extra) VALUES(?,?,?,?,?)',
+            (
+                inserted.lastrowid,
+                scope,
+                normalize(passage.title),
+                normalize(passage.body),
+                normalize(known[0]) if known else '',
+            ),
+        )
 
     @staticmethod
     def _drop_source(db, scope: str, source_id: str):
-        ids = [
-            r[0]
-            for r in db.execute(
+        row_ids = [
+            row[0]
+            for row in db.execute(
                 'SELECT id FROM chunks WHERE scope=? AND source=?', (scope, source_id)
             )
         ]
-        for i in range(0, len(ids), 500):
-            part = ids[i : i + 500]
-            marks = ','.join('?' * len(part))
-            db.execute(f'DELETE FROM chunks_fts WHERE rowid IN ({marks})', part)
-            db.execute(f'DELETE FROM chunks WHERE id IN ({marks})', part)
+        # In slices of 500, well under SQLite's limit on bound parameters.
+        for offset in range(0, len(row_ids), 500):
+            batch = row_ids[offset : offset + 500]
+            slots = ','.join('?' * len(batch))
+            db.execute(f'DELETE FROM chunks_fts WHERE rowid IN ({slots})', batch)
+            db.execute(f'DELETE FROM chunks WHERE id IN ({slots})', batch)
         db.execute('DELETE FROM sources WHERE scope=? AND source=?', (scope, source_id))
 
     def drop_scope(self, scope_key: str):
         scope = scope_token(scope_key)
         db = self._conn()
         with self._lock, db:
-            for (source_id,) in db.execute(
-                'SELECT source FROM sources WHERE scope=?', (scope,)
-            ).fetchall():
+            listed = db.execute('SELECT source FROM sources WHERE scope=?', (scope,)).fetchall()
+            for (source_id,) in listed:
                 self._drop_source(db, scope, source_id)
             db.execute('DELETE FROM usage WHERE scope=?', (scope,))
 
-    # -- reading ----------------------------------------------------------------------------------------------------
+    # ---- reading ----
 
     def search(
         self,
@@ -539,207 +633,221 @@ class RecallIndex:
         per_title: int = 2,
         weights: Optional[dict] = None,
     ) -> list:
-        """`weights`: kind -> score factor, for an index whose kinds are not an assistant's (wiki_recall)."""
-        weights = KIND_WEIGHT if weights is None else weights
-        t = terms(query)
-        if not t:
+        """Passages of one scope that match `query`, best first.
+
+        `weights` maps kind to a score factor; wiki_recall passes its own because its kinds are not an assistant's.
+        """
+        factors = KIND_WEIGHT if weights is None else weights
+        words = terms(query)
+        if not words:
             return []
-        scope = scope_token(scope_key)
-        match = ' OR '.join('"' + w + '"' + ('*' if len(w) >= 4 else '') for w in t)
+        fts_match = f'scope:{scope_token(scope_key)} AND ({_fts_query(words)})'
         db = self._conn()
-        exclude = set(exclude_kinds or ())
         with self._lock:
             try:
-                rows = db.execute(
-                    'SELECT c.*, bm25(chunks_fts, 0.0, 3.0, 1.0, 1.5) AS rank, chunks_fts.extra AS extra, '
-                    'COALESCE(u.used, 0) AS used FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid '
-                    'LEFT JOIN usage u ON u.scope = c.scope AND u.chunk_hash = c.chunk_hash '
-                    'WHERE chunks_fts MATCH ? ORDER BY rank LIMIT 80',
-                    (f'scope:{scope} AND ({match})',),
-                ).fetchall()
+                rows = db.execute(_SEARCH_SQL, (fts_match,)).fetchall()
             except sqlite3.OperationalError:
                 return []
-        need = 1 if len(t) <= 2 else 2
-        scored = []
-        for r in rows:
-            if r['kind'] in exclude:
+        skipped = set(exclude_kinds or ())
+        # A short query must match one word, a longer one at least two.
+        required = min(1 if len(words) <= 2 else 2, len(words))
+        ranked: list = []
+        for row in rows:
+            if row['kind'] in skipped:
                 continue
-            words = set(
-                (
-                    normalize(r['title']) + ' ' + normalize(r['body']) + ' ' + (r['extra'] or '')
-                ).split()
-            )
-            matched = [
-                w for w in t if w in words or (len(w) >= 4 and any(x.startswith(w) for x in words))
-            ]
-            if len(matched) < min(need, len(t)):
+            matched = _words_matched(words, row)
+            if len(matched) < required:
                 continue
-            coverage = len(matched) / len(t)
-            bm = min(max(-float(r['rank'] or 0), 0.0), 12.0) / 12.0
-            score = (0.6 * coverage + 0.4 * bm) * weights.get(r['kind'], 1.0)
-            score += min(0.12, 0.03 * int(r['used'] or 0))
-            scored.append(
+            coverage = len(matched) / len(words)
+            # bm25 is negative, better when lower: flip it and squash into 0..1.
+            relevance = min(max(-float(row['rank'] or 0), 0.0), 12.0) / 12.0
+            score = (0.6 * coverage + 0.4 * relevance) * factors.get(row['kind'], 1.0)
+            # Passages the model has opened on purpose before get a small, capped lift.
+            score += min(0.12, 0.03 * int(row['used'] or 0))
+            ranked.append(
                 Hit(
-                    r['id'],
-                    r['source'],
-                    r['kind'],
-                    r['title'],
-                    r['body'],
-                    r['line_start'],
-                    r['line_end'],
-                    r['chunk_hash'],
+                    row['id'],
+                    row['source'],
+                    row['kind'],
+                    row['title'],
+                    row['body'],
+                    row['line_start'],
+                    row['line_end'],
+                    row['chunk_hash'],
                     round(score, 6),
                     matched,
                 )
             )
-        scored.sort(key=lambda h: (-h.score, h.id))
-        out, per = [], {}
-        for h in scored:
-            key = (h.source, h.title)
-            if per.get(key, 0) >= per_title:
-                continue
-            per[key] = per.get(key, 0) + 1
-            out.append(h)
-            if len(out) >= limit:
-                break
-        return out
+        ranked.sort(key=lambda hit: (-hit.score, hit.id))
+        return _spread(ranked, limit, per_title)
 
     def get(self, scope_key: str, chunk_id: int, around: int = 1) -> list:
-        """One passage and its neighbours in the same source, in order. Only within `scope_key`."""
+        """A passage with its neighbours from the same source, in order, never outside `scope_key`."""
         scope = scope_token(scope_key)
         db = self._conn()
         with self._lock:
-            row = db.execute(
+            centre = db.execute(
                 'SELECT * FROM chunks WHERE id=? AND scope=?', (int(chunk_id), scope)
             ).fetchone()
-            if not row:
+            if not centre:
                 return []
             rows = db.execute(
                 'SELECT * FROM chunks WHERE scope=? AND source=? AND id BETWEEN ? AND ? ORDER BY id',
-                (scope, row['source'], row['id'] - around, row['id'] + around),
+                (scope, centre['source'], centre['id'] - around, centre['id'] + around),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(row) for row in rows]
 
     def outline(self, scope_key: str) -> list:
-        """(source, title, kind, passages, chars) per section, in index order, for the map."""
-        scope = scope_token(scope_key)
+        """For the map: (source, title, kind, passage count, characters) per section, in index order."""
         db = self._conn()
         with self._lock:
             rows = db.execute(
                 'SELECT source, title, kind, COUNT(*) n, SUM(LENGTH(body)) chars, MIN(id) first FROM chunks '
                 'WHERE scope=? GROUP BY source, title, kind ORDER BY first',
-                (scope,),
+                (scope_token(scope_key),),
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(row) for row in rows]
 
     def summaries(self, scope_key: str) -> dict:
-        """source -> first enrichment summary line, for documents in the map."""
-        scope = scope_token(scope_key)
+        """For the map: each document's first enrichment summary."""
         db = self._conn()
         with self._lock:
             rows = db.execute(
                 'SELECT c.source, e.summary FROM chunks c JOIN enrich e ON e.chunk_hash = c.chunk_hash '
                 "WHERE c.scope=? AND c.kind='doc' AND e.summary != '' ORDER BY c.id",
-                (scope,),
+                (scope_token(scope_key),),
             ).fetchall()
-        out = {}
-        for r in rows:
-            out.setdefault(r['source'], r['summary'])
-        return out
+        first_lines: dict = {}
+        for row in rows:
+            first_lines.setdefault(row['source'], row['summary'])
+        return first_lines
 
-    # -- usage signal -----------------------------------------------------------------------------------------------
+    # ---- how passages get used ----
 
     def record(self, scope_key: str, chunk_hashes: Iterable[str], used: bool = False):
-        """A passage was recalled into a turn (`used=False`) or opened by the model on purpose (`used=True`)."""
+        """Count passages either recalled into a turn (`used=False`) or opened by the model itself (`used=True`)."""
         scope = scope_token(scope_key)
         db = self._conn()
-        now = time.time()
+        stamp = time.time()
+        recalled_step, used_step = (0, 1) if used else (1, 0)
         with self._lock, db:
-            for h in set(chunk_hashes or ()):
+            for digest in set(chunk_hashes or ()):
                 db.execute(
                     'INSERT INTO usage VALUES(?,?,?,?,?) ON CONFLICT(scope, chunk_hash) DO UPDATE SET '
                     'recalled = recalled + excluded.recalled, used = used + excluded.used, last_at = excluded.last_at',
-                    (scope, h, 0 if used else 1, 1 if used else 0, now),
+                    (scope, digest, recalled_step, used_step, stamp),
                 )
 
     def stats(self, scope_key: str) -> dict:
         scope = scope_token(scope_key)
         db = self._conn()
         with self._lock:
-            n = db.execute(
+            count, chars = db.execute(
                 'SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0) FROM chunks WHERE scope=?', (scope,)
             ).fetchone()
             enriched = db.execute(
                 'SELECT COUNT(*) FROM chunks c JOIN enrich e ON e.chunk_hash = c.chunk_hash WHERE c.scope=?',
                 (scope,),
             ).fetchone()[0]
-            used = db.execute(
+            opened = db.execute(
                 'SELECT COUNT(*) FROM usage WHERE scope=? AND used > 0', (scope,)
             ).fetchone()[0]
         return {
-            'passages': int(n[0]),
-            'chars': int(n[1]),
+            'passages': int(count),
+            'chars': int(chars),
             'enriched': int(enriched),
-            'used': int(used),
+            'used': int(opened),
         }
 
-    # -- write-time enrichment --------------------------------------------------------------------------------------
+    # ---- enrichment at write time ----
 
     def pending_enrichment(
         self, limit: int = ENRICH_BATCH, scope_key: Optional[str] = None
     ) -> list:
-        """Passages (one per hash) with no enrichment yet, rules and memory first, newest sources first."""
+        """Passages not enriched yet, one per hash: rules first, then memory, lessons, documents; newest first."""
         db = self._conn()
-        args: list = []
-        where = ''
-        if scope_key:
-            where = 'AND c.scope=?'
-            args.append(scope_token(scope_key))
+        scope_filter, params = (
+            ('AND c.scope=?', [scope_token(scope_key)]) if scope_key else ('', [])
+        )
+        sql = (
+            'SELECT c.chunk_hash, c.title, c.body, c.kind FROM chunks c LEFT JOIN enrich e '
+            "ON e.chunk_hash = c.chunk_hash WHERE e.chunk_hash IS NULL AND c.kind != 'core' "
+            f'{scope_filter} GROUP BY c.chunk_hash {_ENRICH_ORDER}'
+        )
         with self._lock:
-            rows = db.execute(
-                'SELECT c.chunk_hash, c.title, c.body, c.kind FROM chunks c LEFT JOIN enrich e '
-                f"ON e.chunk_hash = c.chunk_hash WHERE e.chunk_hash IS NULL AND c.kind != 'core' {where} "
-                "GROUP BY c.chunk_hash ORDER BY CASE c.kind WHEN 'rule' THEN 0 WHEN 'memory' THEN 1 "
-                "WHEN 'lesson' THEN 2 ELSE 3 END, c.id DESC LIMIT ?",
-                (*args, int(limit)),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            rows = db.execute(sql, (*params, int(limit))).fetchall()
+        return [dict(row) for row in rows]
 
     def store_enrichment(self, chunk_hash: str, extra: str, summary: str = ''):
         db = self._conn()
-        extra = str(extra or '')[:1500]
-        summary = str(summary or '')[:200]
+        extra_text = str(extra or '')[:1500]
+        short_summary = str(summary or '')[:200]
         with self._lock, db:
             db.execute(
                 'INSERT OR REPLACE INTO enrich VALUES(?,?,?,?)',
-                (chunk_hash, extra, summary, time.time()),
+                (chunk_hash, extra_text, short_summary, time.time()),
             )
-            ids = [
-                r[0] for r in db.execute('SELECT id FROM chunks WHERE chunk_hash=?', (chunk_hash,))
-            ]
-            for i in ids:
-                db.execute('UPDATE chunks_fts SET extra=? WHERE rowid=?', (normalize(extra), i))
+            # Every copy of the passage (any assistant) becomes findable by the new words.
+            for (row_id,) in db.execute(
+                'SELECT id FROM chunks WHERE chunk_hash=?', (chunk_hash,)
+            ).fetchall():
+                db.execute(
+                    'UPDATE chunks_fts SET extra=? WHERE rowid=?', (normalize(extra_text), row_id)
+                )
 
     def take_enrich_budget(self, daily: int) -> bool:
-        """Count one background call against today's cap. False when the cap is reached."""
-        day = time.strftime('%Y-%m-%d')
+        """Spend one of today's background calls; False once the daily cap is used up."""
+        today = time.strftime('%Y-%m-%d')
+        week_ago = time.strftime('%Y-%m-%d', time.localtime(time.time() - 8 * 86400))
         db = self._conn()
         with self._lock, db:
-            row = db.execute('SELECT calls FROM enrich_budget WHERE day=?', (day,)).fetchone()
-            calls = int(row[0]) if row else 0
-            if calls >= daily:
+            row = db.execute('SELECT calls FROM enrich_budget WHERE day=?', (today,)).fetchone()
+            spent = int(row[0]) if row else 0
+            if spent >= daily:
                 return False
-            db.execute('INSERT OR REPLACE INTO enrich_budget VALUES(?,?)', (day, calls + 1))
-            db.execute(
-                'DELETE FROM enrich_budget WHERE day < ?',
-                (time.strftime('%Y-%m-%d', time.localtime(time.time() - 8 * 86400)),),
-            )
+            db.execute('INSERT OR REPLACE INTO enrich_budget VALUES(?,?)', (today, spent + 1))
+            db.execute('DELETE FROM enrich_budget WHERE day < ?', (week_ago,))
         return True
 
 
+def _spread(ranked: list, limit: int, per_title: int) -> list:
+    """The best hits, with no more than `per_title` from one section of one source, up to `limit`."""
+    chosen: list = []
+    taken: dict = {}
+    for hit in ranked:
+        where = (hit.source, hit.title)
+        if taken.get(where, 0) >= per_title:
+            continue
+        taken[where] = taken.get(where, 0) + 1
+        chosen.append(hit)
+        if len(chosen) >= limit:
+            break
+    return chosen
+
+
 # ---------------------------------------------------------------------------------------------------------------------
-# Rendering
+# Text for the prompt
 # ---------------------------------------------------------------------------------------------------------------------
+
+
+def _map_lines(outline: list, summaries: dict) -> tuple:
+    """(lines, passage total) for the map: one line per memory section, one per document."""
+    grouped: dict = {}
+    for row in outline:
+        if row['kind'] != 'core':
+            grouped.setdefault(row['source'], []).append(row)
+    lines: list = []
+    total = 0
+    for source, rows in grouped.items():
+        total += sum(row['n'] for row in rows)
+        if source != 'memory':
+            note = f' - {summaries[source]}' if summaries.get(source) else ''
+            lines.append(f'- document {source}: {sum(row["n"] for row in rows)} passages{note}')
+            continue
+        for row in rows:
+            flag = ' (rules not shown above)' if row['kind'] == 'rule' else ''
+            lines.append(f'- {row["title"]}: {row["n"]} notes{flag}')
+    return lines, total
 
 
 def render_map(
@@ -748,43 +856,28 @@ def render_map(
     summaries: Optional[dict] = None,
     max_chars: int = MAP_MAX,
 ) -> str:
-    """Layer 1: what the memory holds, so the model knows what it can look up. Capped; grouped by source."""
-    summaries = summaries or {}
-    lines = []
-    total = 0
-    by_source: dict = {}
-    for row in outline:
-        if row['kind'] == 'core':
-            continue
-        by_source.setdefault(row['source'], []).append(row)
-    for source, rows in by_source.items():
-        n = sum(r['n'] for r in rows)
-        total += n
-        if source == 'memory':
-            for r in rows:
-                tag = ' (rules not shown above)' if r['kind'] == 'rule' else ''
-                lines.append(f"- {r['title']}: {r['n']} notes{tag}")
-        else:
-            hint = f' - {summaries[source]}' if summaries.get(source) else ''
-            lines.append(f'- document {source}: {n} passages{hint}')
+    """Layer 1: a short table of contents, so the model knows what it could look up. Capped, grouped by source."""
+    lines, total = _map_lines(outline, summaries or {})
     if not lines:
         return ''
-    head = f'Memory map ({total} searchable passages):'
-    out, size, hidden = [head], len(head), 0
+    title = f'Memory map ({total} searchable passages):'
+    shown = [title]
+    used = len(title)
+    skipped = 0
     for line in lines:
-        if size + len(line) + 1 > max_chars - 80:
-            hidden += 1
+        if used + len(line) + 1 > max_chars - 80:
+            skipped += 1
             continue
-        out.append(line)
-        size += len(line) + 1
-    if hidden:
-        out.append(f'- ... and {hidden} more sections')
+        shown.append(line)
+        used += len(line) + 1
+    if skipped:
+        shown.append(f'- ... and {skipped} more sections')
     if plan is not None and plan.overflow:
-        out.append(
+        shown.append(
             f'Warning: {plan.overflow_chars:,} characters of your rules did not fit above. Search them '
             '(`naota_recall`) before acting on anything they may cover.'
         )
-    return '\n'.join(out)
+    return '\n'.join(shown)
 
 
 RECALL_HEAD = '[RECALLED MEMORY:'
@@ -792,55 +885,62 @@ RECALL_END = '[END RECALLED MEMORY]'
 
 
 def strip_block(message: str) -> str:
-    """The message without a recall block in front: stored history, titles and logs keep the owner's own words."""
-    m = str(message or '')
-    if m.startswith(RECALL_HEAD):
-        end = m.find(RECALL_END)
-        if end >= 0:
-            rest = m[end + len(RECALL_END) :]
-            return rest[2:] if rest.startswith('\n\n') else rest.lstrip('\n')
-    return m
+    """The message with any leading recall block removed, so history, titles and logs keep only the owner's words."""
+    text = str(message or '')
+    if not text.startswith(RECALL_HEAD):
+        return text
+    close = text.find(RECALL_END)
+    if close < 0:
+        return text
+    after = text[close + len(RECALL_END) :]
+    return after[2:] if after.startswith('\n\n') else after.lstrip('\n')
 
 
 def query_for_turn(message: str, earlier: Iterable[str] = ()) -> str:
-    """What to search for: the message, plus the owner's previous message when this one is a short follow-up
-    ("còn cái kia thì sao?") that names nothing by itself."""
-    message = str(message or '')
-    if len(terms(message)) >= 3:
-        return message
-    prev = [
-        str(x or '')
-        for x in earlier
-        if str(x or '').strip() and str(x or '').strip() != message.strip()
+    """The text to search with.
+
+    Usually the message itself. A short follow-up that names nothing on its own ("còn cái kia thì sao?") is searched
+    together with the end of the owner's previous message.
+    """
+    text = str(message or '')
+    if len(terms(text)) >= 3:
+        return text
+    current = text.strip()
+    previous = [
+        str(item or '')
+        for item in earlier
+        if str(item or '').strip() and str(item or '').strip() != current
     ]
-    return (prev[-1][-600:] + '\n' + message) if prev else message
+    if not previous:
+        return text
+    return previous[-1][-600:] + '\n' + text
 
 
 def render_recall(hits: list, max_chars: int = RECALL_MAX) -> str:
-    """Layer 2: the passages for this message, as a block at the head of the message."""
+    """Layer 2: the matching passages, as a block placed before the message."""
     if not hits:
         return ''
-    head = (
+    opening = (
         RECALL_HEAD
         + ' notes from your long-term memory that match this message. Your rules in the system '
         'prompt still come first. Search for more with `naota_recall` if these are not enough.]'
     )
-    out, size = [head], len(head)
-    for h in hits:
-        body = h.body if len(h.body) <= CHUNK_MAX else h.body[:CHUNK_MAX].rstrip() + '...'
-        item = f'- ({h.title}, id {h.id}) {body}'
-        if size + len(item) + 1 > max_chars:
+    block = [opening]
+    used = len(opening)
+    for hit in hits:
+        entry = f'- ({hit.title}, id {hit.id}) {_clip_body(hit.body)}'
+        if used + len(entry) + 1 > max_chars:
             break
-        out.append(item)
-        size += len(item) + 1
-    if len(out) == 1:
+        block.append(entry)
+        used += len(entry) + 1
+    if len(block) == 1:
         return ''
-    out.append(RECALL_END)
-    return '\n'.join(out)
+    block.append(RECALL_END)
+    return '\n'.join(block)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# The facade main.py uses
+# What main.py calls
 # ---------------------------------------------------------------------------------------------------------------------
 
 
@@ -848,124 +948,140 @@ def render_recall(hits: list, max_chars: int = RECALL_MAX) -> str:
 class Prepared:
     scope_key: str
     plan: MemoryPlan
-    indexed: bool  # something is searchable for this assistant (large memory or documents)
-    memory_text: str  # what goes under "# Your memory" in the system prompt
+    indexed: bool  # this assistant has something searchable (a large memory or documents)
+    memory_text: str  # the text placed under "# Your memory" in its system prompt
     doc_sources: int = 0
+
+
+def _document_stats(documents: list) -> list:
+    """(source id, Path, "mtime_ns:size") for each attached document that can be stat'ed; the rest are skipped."""
+    found: list = []
+    for source_id, path in documents:
+        try:
+            info = Path(path).stat()
+        except OSError:
+            continue
+        found.append((str(source_id), Path(path), f'{info.st_mtime_ns}:{info.st_size}'))
+    return found
+
+
+def _document_source(name: str, path: Path, fingerprint: str) -> Source:
+    def load():
+        return document_passages(name, path.read_text(encoding='utf-8', errors='replace'))
+
+    return Source(name, fingerprint, load)
 
 
 class AgentRecall:
     def __init__(self, state_dir):
         self.index = RecallIndex(Path(state_dir) / 'agent_recall.db')
         self._enrich_lock = threading.Lock()
-        # scope -> (key, Prepared). An unchanged memory skips planning, hashing into the index and the map query:
-        # a 3 MB memory took 0.77 s to re-prepare without it, and every turn prepares.
+        # scope -> (key, Prepared). Every turn prepares, and without this an unchanged 3 MB memory spent 0.77 s on
+        # planning, hashing against the index and querying the map, every time.
         self._cache: dict = {}
         self._generation = 0
 
     def prepare(self, scope_key: str, memory_text: str, documents: Iterable = ()) -> Prepared:
-        """Index this assistant's memory and text documents (incrementally) and build the memory text for its system
-        prompt. `documents`: (source_id, Path) for each attached text file. Raises nothing the caller must handle
-        beyond a plain Exception, on which the caller loads the whole memory (fail-open)."""
-        memory_text = str(memory_text or '')
-        documents = list(documents or ())
-        stats = []
-        for source_id, path in documents:
-            try:
-                st = Path(path).stat()
-                stats.append((str(source_id), Path(path), f'{st.st_mtime_ns}:{st.st_size}'))
-            except OSError:
-                continue
-        mem_fp = _sha(SCHEMA_VERSION + str(CORE_MAX) + str(min_chars()) + memory_text)
-        key = (mem_fp, tuple((s, fp) for s, _, fp in stats), self._generation)
-        hit = self._cache.get(scope_key)
-        if hit and hit[0] == key:
-            return hit[1]
-        prepared = self._prepare(scope_key, memory_text, mem_fp, stats)
+        """Bring this assistant's memory and attached text files into the index (only what changed) and build the
+        memory text of its system prompt.
+
+        `documents` lists (source_id, Path) for each attached text file. Any failure surfaces as an ordinary
+        Exception, and the caller then loads the whole memory instead.
+        """
+        text = str(memory_text or '')
+        stats = _document_stats(list(documents or ()))
+        memory_print = _sha(SCHEMA_VERSION + str(CORE_MAX) + str(min_chars()) + text)
+        cache_key = (memory_print, tuple((name, fp) for name, _, fp in stats), self._generation)
+        cached = self._cache.get(scope_key)
+        if cached and cached[0] == cache_key:
+            return cached[1]
+        prepared = self._prepare(scope_key, text, memory_print, stats)
         if len(self._cache) > 256:
             self._cache.clear()
-        self._cache[scope_key] = (key, prepared)
+        self._cache[scope_key] = (cache_key, prepared)
         return prepared
 
     def _prepare(self, scope_key: str, memory_text: str, mem_fp: str, stats: list) -> Prepared:
         plan = plan_memory(memory_text)
-        documents = stats
-        if plan.whole and not documents:
-            # Small assistant without documents: exactly as before, and its old rows (it may have been large) go.
-            # No index file is created just for that: most assistants never need one.
+        if plan.whole and not stats:
+            # A small assistant with nothing attached behaves as it always did. Rows left from a time it was large are
+            # removed, but no index file is created only for that: most assistants never need one.
             if self.index.exists():
                 self.index.drop_scope(scope_key)
             return Prepared(scope_key, plan, False, memory_text)
-        sources = []
+        sources = [_document_source(name, path, fp) for name, path, fp in stats]
         if not plan.whole:
-            sources.append(Source('memory', mem_fp, lambda: memory_passages(plan)))
-        for name, p, fp in documents:
-
-            def load(p=p, name=name):
-                return document_passages(name, p.read_text(encoding='utf-8', errors='replace'))
-
-            sources.append(Source(name, fp, load))
+            sources.insert(0, Source('memory', mem_fp, lambda: memory_passages(plan)))
         self.index.sync(scope_key, sources)
         if plan.whole:
-            return Prepared(scope_key, plan, True, memory_text, len(documents))
-        outline = self.index.outline(scope_key)
-        mp = render_map(outline, plan, self.index.summaries(scope_key))
-        text = (plan.core or '(no always-loaded rules)') + ('\n\n' + mp if mp else '')
-        return Prepared(scope_key, plan, True, text, len(documents))
+            return Prepared(scope_key, plan, True, memory_text, len(stats))
+        contents = render_map(self.index.outline(scope_key), plan, self.index.summaries(scope_key))
+        prompt_text = plan.core or '(no always-loaded rules)'
+        if contents:
+            prompt_text += '\n\n' + contents
+        return Prepared(scope_key, plan, True, prompt_text, len(stats))
 
     def recall(self, prepared: Prepared, query: str, max_chars: int = RECALL_MAX) -> tuple:
-        """(block, hits) for one message. Empty when nothing is indexed or nothing matches well enough."""
+        """(block, hits) for one message; empty when nothing is indexed or nothing matches well enough."""
         if not prepared.indexed or not str(query or '').strip():
             return '', []
         hits = self.index.search(prepared.scope_key, query, exclude_kinds=('core',))
         block = render_recall(hits, max_chars)
         if block:
             try:
-                self.index.record(prepared.scope_key, [h.chunk_hash for h in hits])
-            except Exception:  # noqa: BLE001 - the usage signal is best effort
+                self.index.record(prepared.scope_key, [hit.chunk_hash for hit in hits])
+            except Exception:  # noqa: BLE001 - counting usage is a nice-to-have
                 pass
         return block, hits
 
     def constitution_overflow(self, memory_text: str) -> int:
-        """Characters of always-loaded rules that do not fit layer 0 (0 when all fit). For the owner's warning."""
+        """How many characters of always-loaded rules miss layer 0 (0 if they all fit), for the owner's warning."""
         plan = plan_memory(memory_text)
         return 0 if plan.whole else plan.overflow_chars
 
-    # -- write-time enrichment --------------------------------------------------------------------------------------
+    # ---- enrichment at write time ----
 
     def enrich_pending(
         self, call: Callable[[str, str], str], daily: Optional[int] = None, max_calls: int = 3
     ) -> int:
-        """Enrich passages that have none yet, a few calls at a time. `call(system, prompt) -> text` is the
-        background model. Returns how many passages were enriched. Never raises; one run at a time."""
-        if str(os.getenv(ENV_ENRICH, '1')).strip().lower() in ('0', 'false', 'no', 'off'):
+        """Enrich a few batches of passages that have no enrichment yet.
+
+        `call(system, prompt) -> text` is the background model. Returns the number of passages enriched. Never raises,
+        and only one run goes at a time.
+        """
+        if _switched_off(ENV_ENRICH):
             return 0
-        daily = _env_int(ENV_ENRICH_DAILY, ENRICH_DAILY) if daily is None else daily
+        cap = _env_int(ENV_ENRICH_DAILY, ENRICH_DAILY) if daily is None else daily
         if not self._enrich_lock.acquire(blocking=False):
             return 0
-        done = 0
         try:
-            for _ in range(max_calls):
-                batch = self.index.pending_enrichment(ENRICH_BATCH)
-                if not batch or not self.index.take_enrich_budget(daily):
-                    break
-                try:
-                    reply = call(ENRICH_SYSTEM, enrich_prompt(batch))
-                except Exception:  # noqa: BLE001 - a failed call leaves the passages for the next run
-                    break
-                parsed = parse_enrichment(reply, len(batch))
-                if not parsed:
-                    # Mark them so a model that cannot follow the format does not burn the budget on them forever.
-                    for item in batch:
-                        self.index.store_enrichment(item['chunk_hash'], '', '')
-                    continue
-                for i, item in enumerate(batch):
-                    extra, summary = parsed.get(i, ('', ''))
-                    self.index.store_enrichment(item['chunk_hash'], extra, summary)
-                    done += 1
-                self._generation += 1  # document summaries feed the map
+            return self._enrich_batches(call, cap, max_calls)
         finally:
             self._enrich_lock.release()
-        return done
+
+    def _enrich_batches(self, call: Callable[[str, str], str], cap: int, max_calls: int) -> int:
+        enriched = 0
+        for _ in range(max_calls):
+            batch = self.index.pending_enrichment(ENRICH_BATCH)
+            if not batch or not self.index.take_enrich_budget(cap):
+                break
+            try:
+                reply = call(ENRICH_SYSTEM, enrich_prompt(batch))
+            except Exception:  # noqa: BLE001 - the batch simply waits for the next run
+                break
+            results = parse_enrichment(reply, len(batch))
+            if not results:
+                # Stored empty, so a model that never follows the format cannot spend the budget on them every day.
+                for item in batch:
+                    self.index.store_enrichment(item['chunk_hash'], '', '')
+                continue
+            for position, item in enumerate(batch):
+                extra, summary = results.get(position, ('', ''))
+                self.index.store_enrichment(item['chunk_hash'], extra, summary)
+                enriched += 1
+            # Document summaries appear in the map, so prepared prompts must be rebuilt.
+            self._generation += 1
+        return enriched
 
 
 ENRICH_SYSTEM = (
@@ -978,48 +1094,51 @@ ENRICH_SYSTEM = (
 
 
 def enrich_prompt(batch: list) -> str:
-    parts = []
-    for i, item in enumerate(batch):
+    notes = []
+    for position, item in enumerate(batch):
+        title = str(item.get('title') or '')[:120]
         body = str(item.get('body') or '')[:CHUNK_MAX]
-        parts.append(
-            f"<note n=\"{i}\" title=\"{str(item.get('title') or '')[:120]}\">\n{body}\n</note>"
-        )
-    return '\n\n'.join(parts)
+        notes.append(f'<note n="{position}" title="{title}">\n{body}\n</note>')
+    return '\n\n'.join(notes)
+
+
+def _short_strings(values, keep: int, width: int) -> list:
+    if not values:
+        return []
+    return [str(v)[:width] for v in values if isinstance(v, (str, int, float))][:keep]
 
 
 def parse_enrichment(reply: str, count: int) -> dict:
-    """{index: (extra text, summary)} from the model's JSON, tolerant of a code fence or text around it."""
+    """{note position: (extra words, summary)} from the model's JSON, which may sit in a code fence or among text."""
     text = str(reply or '')
-    start, end = text.find('['), text.rfind(']')
-    if start < 0 or end <= start:
+    opening, closing = text.find('['), text.rfind(']')
+    if opening < 0 or closing <= opening:
         return {}
     try:
-        data = json.loads(text[start : end + 1])
+        notes = json.loads(text[opening : closing + 1])
     except (ValueError, TypeError):
         return {}
-    out = {}
-    for obj in data if isinstance(data, list) else []:
-        if not isinstance(obj, dict):
+    if not isinstance(notes, list):
+        return {}
+    results: dict = {}
+    for note in notes:
+        if not isinstance(note, dict):
             continue
         try:
-            n = int(obj.get('n'))
+            position = int(note.get('n'))
         except (TypeError, ValueError):
             continue
-        if not 0 <= n < count:
+        if not 0 <= position < count:
             continue
-        qs = [
-            str(x)[:200] for x in (obj.get('questions') or []) if isinstance(x, (str, int, float))
-        ][:5]
-        al = [str(x)[:80] for x in (obj.get('aliases') or []) if isinstance(x, (str, int, float))][
-            :8
-        ]
-        summary = str(obj.get('summary') or '')[:200].replace('\n', ' ').strip()
-        out[n] = (' '.join(qs + al), summary)
-    return out
+        questions = _short_strings(note.get('questions'), 5, 200)
+        aliases = _short_strings(note.get('aliases'), 8, 80)
+        summary = str(note.get('summary') or '')[:200].replace('\n', ' ').strip()
+        results[position] = (' '.join(questions + aliases), summary)
+    return results
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Layer 3: the `naota_recall` hub tool
+# Layer 3: the `naota_recall` tool on the hub
 # ---------------------------------------------------------------------------------------------------------------------
 
 TOOL = 'naota_recall'
@@ -1053,7 +1172,7 @@ SCHEMA = {
     },
 }
 
-# host(vault_root, slug) -> (AgentRecall, Prepared or None). Set by main.py; None = no tool.
+# Installed by main.py: host(vault_root, slug) -> (AgentRecall, Prepared or None). While None the tool is off.
 _HOST: Optional[Callable] = None
 
 
@@ -1075,12 +1194,49 @@ def _turn_assistant() -> str:
         return ''
 
 
+def _read_passage(engine: AgentRecall, scope: str, slug: str, raw_id) -> str:
+    try:
+        passage_id = int(raw_id)
+    except (TypeError, ValueError):
+        return 'ERROR: op=read needs the numeric id of a passage.'
+    rows = engine.index.get(scope, passage_id, around=1)
+    if not rows:
+        return f"ERROR: no passage {passage_id} in the memory of '{slug}'."
+    engine.index.record(
+        scope, [row['chunk_hash'] for row in rows if row['id'] == passage_id], used=True
+    )
+    return '\n\n'.join(
+        f'[{row["id"]}] {row["title"]} (lines {row["line_start"]}-{row["line_end"]}, {row["source"]})\n'
+        f'{row["body"]}'
+        for row in rows
+    )
+
+
+def _search_passages(engine: AgentRecall, scope: str, slug: str, args: dict) -> str:
+    query = str(args.get('query') or '').strip()
+    if not query:
+        return 'ERROR: op=search needs a query.'
+    try:
+        limit = max(1, min(int(args.get('limit') or RECALL_LIMIT), 20))
+    except (TypeError, ValueError):
+        limit = RECALL_LIMIT
+    hits = engine.index.search(scope, query, limit=limit)
+    if not hits:
+        return (
+            f'Nothing in the memory of \'{slug}\' matches "{query[:120]}". Try other words (a product name, a '
+            'customer name, a number), or say plainly that it is not recorded.'
+        )
+    engine.index.record(scope, [hit.chunk_hash for hit in hits], used=True)
+    listing = [f"{len(hits)} passages from the memory of '{slug}':"]
+    listing += [f'[{hit.id}] {hit.title} ({hit.kind})\n{_clip_body(hit.body)}' for hit in hits]
+    return '\n\n'.join(listing)
+
+
 def run_tool(vault_root: str, args: dict) -> str:
     args = args if isinstance(args, dict) else {}
     op = str(args.get('op') or 'search').strip().lower()
-    slug = re.sub(
-        r'[^a-z0-9_-]', '', str(args.get('agent') or _turn_assistant() or '').strip().lower()
-    )
+    named = str(args.get('agent') or _turn_assistant() or '').strip().lower()
+    slug = re.sub(r'[^a-z0-9_-]', '', named)
     if not slug:
         return (
             "ERROR: no assistant here. Pass agent=<slug> (the assistant's file name without .md)."
@@ -1095,51 +1251,23 @@ def run_tool(vault_root: str, args: dict) -> str:
             f"Assistant '{slug}' has a small memory with no attached text documents: all of it is already in its "
             'prompt, there is nothing more to search.'
         )
-    scope = prepared.scope_key
     if op == 'read':
-        try:
-            cid = int(args.get('id'))
-        except (TypeError, ValueError):
-            return 'ERROR: op=read needs the numeric id of a passage.'
-        rows = engine.index.get(scope, cid, around=1)
-        if not rows:
-            return f"ERROR: no passage {cid} in the memory of '{slug}'."
-        engine.index.record(scope, [r['chunk_hash'] for r in rows if r['id'] == cid], used=True)
-        return '\n\n'.join(
-            f"[{r['id']}] {r['title']} (lines {r['line_start']}-{r['line_end']}, {r['source']})\n"
-            f"{r['body']}"
-            for r in rows
-        )
-    query = str(args.get('query') or '').strip()
-    if not query:
-        return 'ERROR: op=search needs a query.'
-    try:
-        limit = max(1, min(int(args.get('limit') or RECALL_LIMIT), 20))
-    except (TypeError, ValueError):
-        limit = RECALL_LIMIT
-    hits = engine.index.search(scope, query, limit=limit)
-    if not hits:
-        return (
-            f'Nothing in the memory of \'{slug}\' matches "{query[:120]}". Try other words (a product name, a '
-            'customer name, a number), or say plainly that it is not recorded.'
-        )
-    engine.index.record(scope, [h.chunk_hash for h in hits], used=True)
-    out = [f"{len(hits)} passages from the memory of '{slug}':"]
-    for h in hits:
-        body = h.body if len(h.body) <= CHUNK_MAX else h.body[:CHUNK_MAX].rstrip() + '...'
-        out.append(f'[{h.id}] {h.title} ({h.kind})\n{body}')
-    return '\n\n'.join(out)
+        return _read_passage(engine, prepared.scope_key, slug, args.get('id'))
+    return _search_passages(engine, prepared.scope_key, slug, args)
 
 
 def build(vault_root, mode: str) -> tuple:
-    """(tool spec, route entry) for one tool list. A core tool (`hat_nhan`): the system prompt of an assistant with
-    a large memory names it, so it must not hide behind the tool search."""
+    """(tool spec, route entry) for one tool list.
+
+    It is a core tool (`hat_nhan`): the system prompt of an assistant with a large memory mentions it by name, so it
+    must always be listed rather than wait to be found through the tool search.
+    """
     import asyncio
 
+    root = str(vault_root or '')
+
     async def _call(args):
-        return await asyncio.to_thread(
-            run_tool, str(vault_root or ''), args if isinstance(args, dict) else {}
-        )
+        return await asyncio.to_thread(run_tool, root, args if isinstance(args, dict) else {})
 
     spec = {
         'fn': TOOL,
@@ -1162,11 +1290,11 @@ def build(vault_root, mode: str) -> tuple:
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# The dashboard turn hook
+# The hook a dashboard turn goes through
 # ---------------------------------------------------------------------------------------------------------------------
 
-# hook(store, conv_sid, brain, user_text) -> block. Set by main.py; run_turn calls `turn_block` through a local import,
-# because tests execute run_turn from its source in a namespace without main's globals.
+# Installed by main.py: hook(store, conv_sid, brain, user_text) -> block. run_turn reaches `turn_block` through a local
+# import because the tests run run_turn from its source text in a namespace that has none of main's globals.
 _TURN_HOOK: Optional[Callable] = None
 
 
@@ -1180,4 +1308,5 @@ async def turn_block(store, conv_sid: str, brain, user_text: str) -> str:
         return ''
     import asyncio
 
-    return str(await asyncio.to_thread(_TURN_HOOK, store, conv_sid, brain, user_text) or '')
+    block = await asyncio.to_thread(_TURN_HOOK, store, conv_sid, brain, user_text)
+    return str(block or '')

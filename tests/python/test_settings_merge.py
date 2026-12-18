@@ -1,15 +1,19 @@
-"""Merge cấu hình ĐỆ QUY + endpoint đặt canary an toàn.
+"""RECURSIVE settings merge, plus the endpoint that sets a canary safely.
 
     python tests/run.py settings_merge
 
-Vì sao file này tồn tại: `read_settings()` từng gộp cấu hình người dùng lên mặc định bằng
-`.update()` MỘT TẦNG, trong khi knob quan trọng nằm sâu HAI tầng
-(`context_runtime.canary.allocation_basis_points`). Ghi tay đúng một trường là thay thế trọn
-sub-dict, làm `quota_profiles` biến mất; mà fail-closed nói thiếu quota thì rơi về legacy.
-Kết quả: bật canary lên rồi ngồi đợi một thứ không bao giờ chạy, im lặng, không lỗi.
+Why this file exists: `read_settings()` used to lay the user's settings over the defaults with
+a ONE-LEVEL `.update()`, while the important knob sits TWO levels deep
+(`context_runtime.canary.allocation_basis_points`). Hand-writing that one field replaced the
+whole sub-dict and dropped `quota_profiles`; with fail-closed treating missing quota as a
+reason to fall back to legacy, the result was turning the canary on and waiting for something
+that never ran, silently, with no error.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import asyncio
+import copy
+import itertools
 import json
 import os
 import sys
@@ -20,6 +24,14 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-merge-')
 import config as cfg  # noqa: E402
 
 _fails = []
+# Each write gets a clearly DIFFERENT mtime, independent of the wall clock.
+_write_times = itertools.count(1_600_000_000 + 60, 60)
+USER_CHOSE_LEVEL = {'level': 'off', 'source': 'user', 'at': '2026-01-01T00:00:00+00:00'}
+QUOTA_DECLARED = {
+    'quota_profiles': [{'model': 'm', 'rolling_tpm': 12000}],
+    'capability_profiles': ['x'],
+}
+NOTHING_DECLARED = {'quota_profiles': [], 'capability_profiles': []}
 
 
 def check(name, cond):
@@ -29,206 +41,225 @@ def check(name, cond):
 
 
 def _write(data):
-    """Ghi settings.json THÔ, kèm chữ ký "người dùng đã tự chọn mức".
+    """Write a RAW settings.json carrying the "the user picked a level" stamp.
 
-    Chữ ký đó không phải chi tiết vặt. Mức xuất xưởng là Siêu tiết kiệm, nên
-    `read_settings` tự NÂNG allocation của máy chưa từng chọn mức lên 10000 (xem
-    `config._ap_muc_mac_dinh`). File này đo chuyện khác hẳn - `_deep_merge` có giữ được
-    field anh em không - nên nếu để cơ chế nâng mặc định chạy vào thì mọi con số ghi ở đây
-    đều bị viết đè, và test đỏ vì một lý do chẳng liên quan gì tới thứ nó kiểm.
+    That stamp is not a detail. The factory level is Super saver, so `read_settings` RAISES the
+    allocation of a machine that never picked a level to 10000 (see
+    `config._ap_muc_mac_dinh`). This file measures something else entirely, whether
+    `_deep_merge` keeps sibling fields, so if the default-raise ran here every number written
+    would be overwritten and the test would go red for a reason unrelated to what it checks.
     """
-    data = json.loads(json.dumps(data))
-    rt = data.setdefault('context_runtime', {})
-    rt.setdefault(
-        'preset_choice', {'level': 'off', 'source': 'user', 'at': '2026-01-01T00:00:00+00:00'}
-    )
+    data = copy.deepcopy(data)
+    data.setdefault('context_runtime', {}).setdefault('preset_choice', dict(USER_CHOSE_LEVEL))
     cfg.SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     cfg.SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-    # Đẩy mốc thời gian lùi lại một chút sau mỗi lần ghi.
+    # Move the timestamp after every write.
     #
-    # `read_settings` cache theo (mtime_ns, size). Test này ghi hai nội dung CÙNG ĐỘ DÀI liên
-    # tiếp (allocation 100 rồi 250), nên nếu hệ tệp trả cùng một mtime_ns thì lần đọc thứ hai
-    # trúng cache cũ và phép kiểm hot reload đỏ oan. Đo được: đỏ ngẫu nhiên khoảng 1 trên 3
-    # lượt, trên cả cây sạch từ origin/main.
+    # `read_settings` caches by (mtime_ns, size). This test writes two contents of the SAME
+    # LENGTH in a row (allocation 100, then 250), so if the file system reports the same
+    # mtime_ns the second read hits the stale cache and the hot-reload check fails wrongly.
+    # Measured: random red about 1 run in 3, even on a clean tree from origin/main.
     #
-    # Đây là giới hạn THẬT của cách cache chứ không riêng của test: người dùng sửa tay hai lần
-    # trong cùng một nhịp đồng hồ, giữ nguyên độ dài, cũng trượt y hệt. Không siết cache bằng
-    # hash nội dung vì `read_settings` nằm trên đường nóng của mọi lượt chat; đổi lại thì ghi
-    # rõ giới hạn ra đây.
-    import os as _os
-
-    _write.lan = getattr(_write, 'lan', 0) + 1
-    _t = 1_600_000_000 + _write.lan * 60  # mỗi lần ghi một mốc KHÁC HẲN, không phụ thuộc đồng hồ
-    _os.utime(cfg.SETTINGS_PATH, (_t, _t))
+    # This is a REAL limit of the cache, not only of the test: a user editing by hand twice
+    # within one clock tick, keeping the length, slips the same way. The cache is not tightened
+    # with a content hash because `read_settings` is on the hot path of every chat turn; the
+    # limit is written down here instead.
+    stamp = next(_write_times)
+    os.utime(cfg.SETTINGS_PATH, (stamp, stamp))
 
 
-# ---- 1. _deep_merge thuần ----
-check(
-    '_deep_merge: gộp sâu, giữ field anh em',
-    cfg._deep_merge({'a': {'b': {'x': 1, 'y': 2}}}, {'a': {'b': {'x': 9}}})
-    == {'a': {'b': {'x': 9, 'y': 2}}},
-)
-check(
-    '_deep_merge: giữ nhánh anh em cùng cấp',
-    cfg._deep_merge({'a': {'b': 1, 'c': 2}}, {'a': {'b': 9}}) == {'a': {'b': 9, 'c': 2}},
-)
-check(
-    '_deep_merge: kiểu khác nhau thì THAY, không gộp',
-    cfg._deep_merge({'a': {'b': 1}}, {'a': 'chuỗi'}) == {'a': 'chuỗi'},
-)
-check(
-    '_deep_merge: list THAY chứ không nối (luật trùng là ý sai)',
-    cfg._deep_merge({'a': [1, 2]}, {'a': [3]}) == {'a': [3]},
-)
-check('_deep_merge: patch rỗng không đụng gì', cfg._deep_merge({'a': 1}, {}) == {'a': 1})
-check('_deep_merge: patch None không nổ', cfg._deep_merge({'a': 1}, None) == {'a': 1})
+def runtime_settings():
+    return cfg.read_settings()['context_runtime']
 
-# ---- 2. Đúng cái bẫy đã tìm ra, kiểm qua read_settings thật ----
+
+def canary_allocation(name='canary'):
+    return runtime_settings()[name]['allocation_basis_points']
+
+
+# ---- 1. _deep_merge on its own ----
+# (label, base, patch, expected)
+MERGE_CASES = [
+    (
+        '_deep_merge: gộp sâu, giữ field anh em',
+        {'a': {'b': {'x': 1, 'y': 2}}},
+        {'a': {'b': {'x': 9}}},
+        {'a': {'b': {'x': 9, 'y': 2}}},
+    ),
+    (
+        '_deep_merge: giữ nhánh anh em cùng cấp',
+        {'a': {'b': 1, 'c': 2}},
+        {'a': {'b': 9}},
+        {'a': {'b': 9, 'c': 2}},
+    ),
+    (
+        '_deep_merge: kiểu khác nhau thì THAY, không gộp',
+        {'a': {'b': 1}},
+        {'a': 'chuỗi'},
+        {'a': 'chuỗi'},
+    ),
+    (
+        '_deep_merge: list THAY chứ không nối (luật trùng là ý sai)',
+        {'a': [1, 2]},
+        {'a': [3]},
+        {'a': [3]},
+    ),
+    ('_deep_merge: patch rỗng không đụng gì', {'a': 1}, {}, {'a': 1}),
+    ('_deep_merge: patch None không nổ', {'a': 1}, None, {'a': 1}),
+]
+for label, base, patch, expected in MERGE_CASES:
+    check(label, cfg._deep_merge(base, patch) == expected)
+
+# ---- 2. The exact trap that was found, through the real read_settings ----
 _write({'context_runtime': {'canary': {'allocation_basis_points': 100}}})
-_rt = cfg.read_settings()['context_runtime']
-_c = _rt['canary']
-check('bẫy đã chết: ghi 1 field không làm mất quota_profiles', 'quota_profiles' in _c)
-check('bẫy đã chết: ghi 1 field không làm mất salt/channels', 'salt' in _c and 'channels' in _c)
-check('bẫy đã chết: policy_version của canary còn nguyên', bool(_c.get('policy_version')))
-# readonly_canary CÓ capability_profiles (fast path thì không, vì nó không gọi tool)
+context_runtime = runtime_settings()
+canary = context_runtime['canary']
+check('bẫy đã chết: ghi 1 field không làm mất quota_profiles', 'quota_profiles' in canary)
+check(
+    'bẫy đã chết: ghi 1 field không làm mất salt/channels',
+    'salt' in canary and 'channels' in canary,
+)
+check('bẫy đã chết: policy_version của canary còn nguyên', bool(canary.get('policy_version')))
+# readonly_canary HAS capability_profiles (the fast path does not: it calls no tools).
 check(
     'bẫy đã chết: canary có allowlist thì allowlist cũng còn',
-    'capability_profiles' in cfg.read_settings()['context_runtime']['readonly_canary'],
+    'capability_profiles' in runtime_settings()['readonly_canary'],
 )
-check('giá trị mới vẫn ăn', _c.get('allocation_basis_points') == 100)
-check('nhánh anh em cùng cấp (mode) còn nguyên', _rt.get('mode') == 'shadow')
+check('giá trị mới vẫn ăn', canary.get('allocation_basis_points') == 100)
+check('nhánh anh em cùng cấp (mode) còn nguyên', context_runtime.get('mode') == 'shadow')
 check(
     'canary KHÁC không bị đụng tới',
-    _rt.get('readonly_canary', {}).get('allocation_basis_points') == 0,
+    context_runtime.get('readonly_canary', {}).get('allocation_basis_points') == 0,
 )
 
-# ---- 3. Hot reload: sửa file là ăn ngay, không cần restart ----
-# Đây là tính chất làm cho rollback một canary trở thành tức thì. Nếu nó hỏng thì mọi quy
-# trình triển khai dựa trên "đặt về 0 là xong" đều sai.
+# ---- 3. Hot reload: editing the file takes effect at once, no restart ----
+# This is what makes rolling a canary back instant. If it broke, every rollout procedure built on
+# "set it back to 0 and you are done" would be wrong.
 _write({'context_runtime': {'canary': {'allocation_basis_points': 250}}})
-check(
-    'sửa settings.json ăn ngay, không cần restart',
-    cfg.read_settings()['context_runtime']['canary']['allocation_basis_points'] == 250,
-)
+check('sửa settings.json ăn ngay, không cần restart', canary_allocation() == 250)
 
-# ---- 4. Endpoint đặt canary ----
+# ---- 4. The canary endpoint ----
 os.environ.setdefault('NAOTA_SKIP_HEAVY_IMPORT', '1')
 import main  # noqa: E402
 
+canary_keys = main._canary_keys()
 check(
     '_canary_keys lấy từ _DEFAULT, phủ đủ 10 đường',
-    len(main._canary_keys()) == 10 and 'write_canary' in main._canary_keys(),
+    len(canary_keys) == 10 and 'write_canary' in canary_keys,
 )
 
-# Khoá hai chiều: mọi key _canary_keys trả về phải là dict có allocation trong _DEFAULT.
-_default_rt = cfg._DEFAULT['context_runtime']
-for _k in main._canary_keys():
+# Both directions: every key _canary_keys returns must be a dict with an allocation in _DEFAULT.
+default_runtime = cfg._DEFAULT['context_runtime']
+for key in canary_keys:
     check(
-        f"_canary_keys '{_k}' trỏ đúng một đường có thật",
-        isinstance(_default_rt.get(_k), dict) and 'allocation_basis_points' in _default_rt[_k],
+        f"_canary_keys '{key}' trỏ đúng một đường có thật",
+        isinstance(default_runtime.get(key), dict)
+        and 'allocation_basis_points' in default_runtime[key],
     )
 
-# Entry CÓ trường quota_profiles nhưng RỖNG = khai thiếu thật → phải cảnh báo.
+inert_reason = main._canary_inert_reason
+# An entry that HAS a quota_profiles field but leaves it EMPTY really is under-declared: warn.
 check(
     '_canary_inert_reason: có trường quota nhưng rỗng → nêu lý do',
-    'quota' in main._canary_inert_reason({'quota_profiles': [], 'capability_profiles': ['x']}),
+    'quota' in inert_reason({'quota_profiles': [], 'capability_profiles': ['x']}),
 )
 check(
     '_canary_inert_reason: có quota nhưng allowlist RỖNG → nêu lý do',
-    'allowlist'
-    in main._canary_inert_reason({'quota_profiles': [{'a': 1}], 'capability_profiles': []}),
+    'allowlist' in inert_reason({'quota_profiles': [{'a': 1}], 'capability_profiles': []}),
 )
 check(
     '_canary_inert_reason: đủ cả hai → không cản',
-    main._canary_inert_reason({'quota_profiles': [{'a': 1}], 'capability_profiles': ['x']}) == '',
+    inert_reason({'quota_profiles': [{'a': 1}], 'capability_profiles': ['x']}) == '',
 )
-# Fast path KHÔNG có capability_profiles vì nó không gọi tool. Đòi trường đó ở đây là từ
-# chối oan một cấu hình hợp lệ, nên chỉ soát trường mà đường đó thật sự có.
+# The fast path has NO capability_profiles because it calls no tools. Requiring that field there
+# would wrongly refuse a valid configuration, so only fields the path really has are checked.
 check(
     '_canary_inert_reason: đường không có allowlist thì không đòi allowlist',
-    main._canary_inert_reason({'quota_profiles': [{'a': 1}]}) == '',
+    inert_reason({'quota_profiles': [{'a': 1}]}) == '',
 )
-# Ba canary Phase 8 không có quota_profiles riêng, chúng đọc ké từ context_sources/canary.
-# Rào bản đầu chặn cả ba với lý do SAI ("chưa khai quota") - phát hiện khi bản deploy thật
-# vẫn lỗi hạn mức. Lý do sai còn khó hiểu hơn là không chặn.
-for _k in ('memory_canary', 'lazy_skill_canary', 'conversation_state_canary'):
-    _entry = dict(cfg._DEFAULT['context_runtime'][_k])
-    _st2, _pl2 = main.canary_set_decision(_k, 10000, _entry, False, mode='canary')
-    check(f"'{_k}' bật được, không bị đòi quota mà nó không có", _st2 == 0)
+# The three Phase 8 canaries have no quota_profiles of their own; they borrow
+# context_sources/canary's. The first version of the guard blocked all three with the WRONG
+# reason ("quota not declared"), found when a real deployment still hit quota errors. A wrong
+# reason is more confusing than no block at all.
+for key in ('memory_canary', 'lazy_skill_canary', 'conversation_state_canary'):
+    status, _payload = main.canary_set_decision(
+        key, 10000, dict(default_runtime[key]), False, mode='canary'
+    )
+    check(f"'{key}' bật được, không bị đòi quota mà nó không có", status == 0)
 
-# ---- 5. Hàm quyết định (THUẦN) - đây mới là hàng rào thật ----
-_EMPTY = {'quota_profiles': [], 'capability_profiles': []}
-_READY = {'quota_profiles': [{'model': 'm', 'rolling_tpm': 12000}], 'capability_profiles': ['x']}
 
-_st, _pl = main.canary_set_decision('khong_co_that', 100, _READY, False)
-check('quyết định: tên đường sai → 400', _st == 400)
+# ---- 5. The PURE decision function: this is the real guard ----
+def decide(*args, **kwargs):
+    return main.canary_set_decision(*args, **kwargs)
 
-_st, _pl = main.canary_set_decision('canary', 99999, _READY, False)
-check('quyết định: allocation ngoài 0..10000 → 400', _st == 400)
-_st, _pl = main.canary_set_decision('canary', -1, _READY, False)
-check('quyết định: allocation âm → 400', _st == 400)
-_st, _pl = main.canary_set_decision('canary', 'abc', _READY, False)
-check('quyết định: allocation không phải số → 400', _st == 400)
 
-# `mode` là điều kiện TRÙM: mọi canary đòi mode canary/on. Bản đầu của rào này soát quota mà
-# QUÊN mode, nên nó để lọt đúng kiểu hỏng nó sinh ra để chặn - endpoint trả ok mà không có gì
-# chạy. Phát hiện khi bản deploy thật vẫn lỗi hạn mức dù đã bật.
-_st, _pl = main.canary_set_decision('canary', 100, _READY, False, mode='shadow')
-check('quyết định: mode còn shadow → chặn 409 dù quota đã khai đủ', _st == 409)
-check('quyết định: nêu đúng nguyên nhân là mode', 'mode' in _pl.get('error', ''))
-_st, _pl = main.canary_set_decision('canary', 100, _READY, False, mode='off')
-check('quyết định: mode off cũng chặn', _st == 409)
-_st, _pl = main.canary_set_decision('canary', 100, _READY, False, mode='on')
-check('quyết định: mode on thì cho qua', _st == 0)
-_st, _pl = main.canary_set_decision('canary', 0, _READY, False, mode='shadow')
-check('quyết định: tắt về 0 không bị mode chặn', _st == 0)
+# Bad input is refused with 400 before anything else is weighed: (label, path, allocation).
+for label, path, allocation in [
+    ('quyết định: tên đường sai → 400', 'khong_co_that', 100),
+    ('quyết định: allocation ngoài 0..10000 → 400', 'canary', 99999),
+    ('quyết định: allocation âm → 400', 'canary', -1),
+    ('quyết định: allocation không phải số → 400', 'canary', 'abc'),
+]:
+    status, _payload = decide(path, allocation, QUOTA_DECLARED, False)
+    check(label, status == 400)
 
-_st, _pl = main.canary_set_decision('canary', 100, _EMPTY, False)
-check('quyết định: bật đường sẽ fail-closed → chặn 409', _st == 409)
-check('quyết định: chặn kèm can_force để user còn quyết', _pl.get('can_force') is True)
+# `mode` is the OVERRIDING condition: every canary needs mode canary/on. The first version of
+# this guard checked quota but FORGOT mode, letting through exactly the failure it was built to
+# block: the endpoint said ok and nothing ran. Found when a real deployment still hit quota
+# errors after being switched on.
+status, payload = decide('canary', 100, QUOTA_DECLARED, False, mode='shadow')
+check('quyết định: mode còn shadow → chặn 409 dù quota đã khai đủ', status == 409)
+check('quyết định: nêu đúng nguyên nhân là mode', 'mode' in payload.get('error', ''))
+status, _payload = decide('canary', 100, QUOTA_DECLARED, False, mode='off')
+check('quyết định: mode off cũng chặn', status == 409)
+status, _payload = decide('canary', 100, QUOTA_DECLARED, False, mode='on')
+check('quyết định: mode on thì cho qua', status == 0)
+status, _payload = decide('canary', 0, QUOTA_DECLARED, False, mode='shadow')
+check('quyết định: tắt về 0 không bị mode chặn', status == 0)
+
+status, payload = decide('canary', 100, NOTHING_DECLARED, False)
+check('quyết định: bật đường sẽ fail-closed → chặn 409', status == 409)
+check('quyết định: chặn kèm can_force để user còn quyết', payload.get('can_force') is True)
 check(
-    'quyết định: nêu ĐÚNG lý do (quota) chứ không nói chung chung', 'quota' in _pl.get('error', '')
+    'quyết định: nêu ĐÚNG lý do (quota) chứ không nói chung chung',
+    'quota' in payload.get('error', ''),
 )
 
-_st, _pl = main.canary_set_decision('canary', 100, _EMPTY, True)
-check('quyết định: allow_inert=true thì cho qua', _st == 0 and _pl.get('ok'))
+status, payload = decide('canary', 100, NOTHING_DECLARED, True)
+check('quyết định: allow_inert=true thì cho qua', status == 0 and payload.get('ok'))
 
-_st, _pl = main.canary_set_decision('canary', 100, _READY, False)
-check('quyết định: khai đủ quota rồi thì bật thẳng, không cần ép', _st == 0)
+status, _payload = decide('canary', 100, QUOTA_DECLARED, False)
+check('quyết định: khai đủ quota rồi thì bật thẳng, không cần ép', status == 0)
 
-# Đường lui phải RẺ HƠN đường tiến, nếu không người vận hành sẽ ngại thử.
-_st, _pl = main.canary_set_decision('canary', 0, _EMPTY, False)
-check('quyết định: tắt về 0 luôn được phép, kể cả khi cấu hình còn thiếu', _st == 0)
+# The way back must be CHEAPER than the way forward, or operators will hesitate to try.
+status, _payload = decide('canary', 0, NOTHING_DECLARED, False)
+check('quyết định: tắt về 0 luôn được phép, kể cả khi cấu hình còn thiếu', status == 0)
 
 
 async def _endpoint_tests():
-    """Endpoint chỉ còn là lớp vỏ: đọc settings, hỏi hàm quyết định, ghi. Kiểm phần GHI."""
-    r = await main.runtime_canary_set(path='canary', allocation_basis_points=100, allow_inert=True)
-    check('endpoint: ghi được khi quyết định cho phép', isinstance(r, dict) and r.get('ok'))
-    check(
-        'endpoint: giá trị đã vào settings thật',
-        cfg.read_settings()['context_runtime']['canary']['allocation_basis_points'] == 100,
+    """The endpoint is now only a shell: read settings, ask the decision, write. The write is checked."""
+    response = await main.runtime_canary_set(
+        path='canary', allocation_basis_points=100, allow_inert=True
     )
+    check(
+        'endpoint: ghi được khi quyết định cho phép',
+        isinstance(response, dict) and response.get('ok'),
+    )
+    check('endpoint: giá trị đã vào settings thật', canary_allocation() == 100)
     check(
         'endpoint: ghi xong KHÔNG làm mất quota_profiles',
-        'quota_profiles' in cfg.read_settings()['context_runtime']['canary'],
+        'quota_profiles' in runtime_settings()['canary'],
     )
+    check('endpoint: ghi xong KHÔNG đụng canary khác', canary_allocation('readonly_canary') == 0)
+
+    await main.runtime_canary_set(path='canary', allocation_basis_points=0)
+    check('endpoint: tắt rồi thì settings về 0', canary_allocation() == 0)
+
+    response = await main.runtime_canary_set(path='khong_co_that', allocation_basis_points=100)
     check(
-        'endpoint: ghi xong KHÔNG đụng canary khác',
-        cfg.read_settings()['context_runtime']['readonly_canary']['allocation_basis_points'] == 0,
+        'endpoint: quyết định từ chối thì trả đúng status',
+        getattr(response, 'status_code', 0) == 400,
     )
 
-    r = await main.runtime_canary_set(path='canary', allocation_basis_points=0)
-    check(
-        'endpoint: tắt rồi thì settings về 0',
-        cfg.read_settings()['context_runtime']['canary']['allocation_basis_points'] == 0,
-    )
-
-    r = await main.runtime_canary_set(path='khong_co_that', allocation_basis_points=100)
-    check('endpoint: quyết định từ chối thì trả đúng status', getattr(r, 'status_code', 0) == 400)
-
-
-import asyncio  # noqa: E402
 
 asyncio.run(_endpoint_tests())
 

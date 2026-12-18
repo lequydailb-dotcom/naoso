@@ -1,19 +1,21 @@
-"""Nhóm Zalo: gửi ẢNH TRƠN rồi gọi bot thì bot thấy ảnh, không còn "lúc thấy lúc không".
+"""Zalo groups: post a BARE photo, then call the bot, and the bot sees it every time.
 
-    python tests/run.py zalo_anh_tron_nhom      (KHÔNG mạng)
+    python tests/run.py zalo_anh_tron_nhom      (offline)
 
-Lỗi đã gặp: trong nhóm Zalo, bot thỉnh thoảng nói chưa thấy ảnh. Không phải do trả lời quá nhanh:
-`Transport.xu_ly` bỏ ảnh KHÔNG chú thích ngay ở đầu, trước bước nhớ ảnh (nằm trong precheck). Nên cách gửi hay
-gặp nhất, ảnh trơn rồi "@bot xem giúp", không bao giờ chạy; ảnh có vài chữ chú thích thì lại chạy. Kèm hai chỗ
-hở: chế độ Tự đánh giá trả lời "xem giúp ảnh trên" không tag nhưng không đưa ảnh, và tải ảnh lỗi thoáng qua
-không thử lại lần nào.
+The bug: in Zalo groups the bot sometimes claimed it saw no photo. Speed was not the cause:
+`Transport.xu_ly` discarded captionless photos at the very top, before the step that remembers
+photos (which lives in precheck). So the most common pattern, a bare photo followed by "@bot xem
+giúp", never worked, while a photo with a few words of caption did. Two more gaps came with it:
+the self-judging mode answered an untagged "xem giúp ảnh trên" without passing the photo, and a
+passing download error was never retried.
 
-Điều được ghim:
-  1. Ảnh trơn trong nhóm được NHỚ (qua PolicyHooks.nho_anh), không trả lời, không tốn lượt model; chạy trước mọi
-     await nên ảnh về cùng nhịp đọc với câu tag đã được nhớ trước khi lượt kia cần.
-  2. Không nhớ ảnh của chính nick bot, ảnh quá cũ, ảnh trong chat riêng.
-  3. Lượt bot TRẢ LỜI người đó (có tag hay không) được gắn ảnh vừa nhớ.
-  4. Tải ảnh lỗi tạm thì thử lại đúng một lần; lỗi vĩnh viễn (không phải ảnh) thì không.
+Pinned here:
+  1. A bare group photo is REMEMBERED (through PolicyHooks.nho_anh), not answered, and costs no
+     model turn; it runs before any await, so a photo arriving in the same read pass as the tag
+     is stored before that turn needs it.
+  2. The bot's own photos, stale photos and private-chat photos are not remembered.
+  3. A bot turn ANSWERING that person (tagged or not) gets the remembered photo attached.
+  4. A temporary download failure is retried exactly once; a permanent one (not an image) is not.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -35,276 +37,263 @@ import image_vision  # noqa: E402
 import zalo_personal_channel as zc  # noqa: E402
 from channels.zalo_personal import Transport  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond, detail=''):
     print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{str(detail)[:300]}]'))
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-class _Policy:
+PHOTO_URL = 'https://f21-zpc.zdn.vn/jpg/abc.jpg'
+PNG_HEADER = b'\x89PNG\r\n\x1a\n'
+
+
+class RememberingPolicy:
     def __init__(self):
-        self.nho = []
+        self.remembered = []
 
     def nho_anh(self, meta):
-        self.nho.append(meta)
+        self.remembered.append(meta)
 
     def prepare(self, text, meta):
         raise AssertionError('ảnh trơn không được đi tới bộ phán xử')
 
 
-goi = []
+bot_activity = []  # answer texts and precheck calls, in order
 
 
-async def _answer(text, meta, _p):
-    goi.append(text)
+async def record_answer(text, meta, _progress):
+    bot_activity.append(text)
     return {'text': 'x'}
 
 
-def _pre(text, meta):
-    goi.append('precheck:' + text)
+def record_precheck(text, meta):
+    bot_activity.append('precheck:' + text)
 
 
-def bot():
-    pol = _Policy()
-    return Transport('conn-1', [], _answer, precheck_fn=_pre, policy=pol), pol
-
-
-def anh(**kw):
-    ev = {
+def handle_photo(**overrides):
+    """Push one group photo through a fresh Transport; return what its policy remembered."""
+    event = {
         'chat_type': 'group',
         'message_type': 'image',
-        'text': 'https://f21-zpc.zdn.vn/jpg/abc.jpg',
+        'text': PHOTO_URL,
         'external_chat_id': 'g1',
         'external_message_id': 'm1',
         'sender_id': 'u7',
         'sender_name': 'Lan',
         'created_at': time.time(),
-        'metadata': {'image_url': 'https://f21-zpc.zdn.vn/jpg/abc.jpg'},
+        'metadata': {'image_url': PHOTO_URL},
     }
-    ev.update(kw)
-    return ev
+    event.update(overrides)
+    policy = RememberingPolicy()
+    transport = Transport('conn-1', [], record_answer, precheck_fn=record_precheck, policy=policy)
+    asyncio.run(transport.xu_ly(event))
+    return policy.remembered
 
 
-# ---- 1. Ảnh trơn trong nhóm được nhớ, không trả lời ----
-t, pol = bot()
-asyncio.run(t.xu_ly(anh()))
+# ---- 1. A bare group photo is remembered and not answered ----
+remembered = handle_photo()
 check(
-    'ảnh trơn trong nhóm được nhớ',
-    len(pol.nho) == 1
-    and pol.nho[0]['image_url'].endswith('abc.jpg')
-    and pol.nho[0]['user_id'] == 'u7'
-    and pol.nho[0]['chat_id'] == 'g1',
-    pol.nho,
+    'a bare group photo is remembered',
+    len(remembered) == 1
+    and remembered[0]['image_url'].endswith('abc.jpg')
+    and remembered[0]['user_id'] == 'u7'
+    and remembered[0]['chat_id'] == 'g1',
+    remembered,
 )
-check('ảnh trơn không tốn lượt trả lời, không qua precheck', goi == [], goi)
-t, pol = bot()
-asyncio.run(t.xu_ly(anh(text='[chat.photo]')))
-check('ảnh trơn dạng [chat.photo] cũng được nhớ', len(pol.nho) == 1)
+check('a bare photo costs no answer turn and skips precheck', bot_activity == [], bot_activity)
+check(
+    'a bare photo given as [chat.photo] is remembered too',
+    len(handle_photo(text='[chat.photo]')) == 1,
+)
 
-# ---- 2. Những ảnh không được nhớ ----
+# ---- 2. Photos that are not remembered ----
 zc._ID_MINH['conn-1'] = {'uid': 'u-bot'}
-t, pol = bot()
-asyncio.run(t.xu_ly(anh(sender_id='u-bot')))
-check('không nhớ ảnh của chính nick bot', pol.nho == [])
-t, pol = bot()
-asyncio.run(t.xu_ly(anh(created_at=time.time() - zc.TUOI_TOI_DA - 5)))
-check('không nhớ ảnh quá cũ', pol.nho == [])
-t, pol = bot()
-asyncio.run(t.xu_ly(anh(chat_type='private')))
-check('chat riêng không nhớ (không có ai để gọi bot sau)', pol.nho == [])
+check("the bot account's own photo is not remembered", handle_photo(sender_id='u-bot') == [])
+check(
+    'a stale photo is not remembered',
+    handle_photo(created_at=time.time() - zc.TUOI_TOI_DA - 5) == [],
+)
+check(
+    'a private-chat photo is not remembered (nobody will call the bot later)',
+    handle_photo(chat_type='private') == [],
+)
 
-# ---- 3. Lượt bot trả lời được gắn ảnh vừa nhớ ----
-BRAIN = Path(tempfile.mkdtemp(prefix='naota-brain-anhtron-'))
-cr.chatbot_store.get_bot = lambda b: {'brain': str(BRAIN), 'enabled': True}
+# ---- 3. The answering turn gets the remembered photo ----
+brain_dir = Path(tempfile.mkdtemp(prefix='naota-brain-anhtron-'))
+cr.chatbot_store.get_bot = lambda b: {'brain': str(brain_dir), 'enabled': True}
 cr._nhom_duoc_phep = lambda cfg, cid: True
-cr._deps['brain_root'] = lambda b: BRAIN
-G = {'chat_id': 'g1', 'chat_type': 'group', 'user_id': 'u7'}
-cr.PolicyHooks('bot1').nho_anh(
-    dict(G, co_anh=True, image_url='https://f21-zpc.zdn.vn/jpg/abc.jpg', message_id='m1')
-)
-m = cr.gan_anh_cho('bot1', dict(G, mentioned=True), '@bot xem giúp')
+cr._deps['brain_root'] = lambda b: brain_dir
+LAN_IN_G1 = {'chat_id': 'g1', 'chat_type': 'group', 'user_id': 'u7'}
+
+
+def remember(url, message_id):
+    cr.PolicyHooks('bot1').nho_anh(
+        dict(LAN_IN_G1, co_anh=True, image_url=url, message_id=message_id)
+    )
+
+
+def zdn(name):
+    return f'https://f21-zpc.zdn.vn/jpg/{name}.jpg'
+
+
+def attached(meta):
+    return meta.get('_anh_cho_urls', [])
+
+
+remember(PHOTO_URL, 'm1')
+meta = cr.gan_anh_cho('bot1', dict(LAN_IN_G1, mentioned=True), '@bot xem giúp')
 check(
-    'gọi bot ngay sau ảnh trơn: lượt có ảnh',
-    [x['url'][-7:] for x in m.get('_anh_cho_urls', [])] == ['abc.jpg'],
-    m,
+    'calling the bot right after a bare photo: the turn has the photo',
+    [a['url'][-7:] for a in attached(meta)] == ['abc.jpg'],
+    meta,
 )
-cr.PolicyHooks('bot1').nho_anh(
-    dict(G, co_anh=True, image_url='https://f21-zpc.zdn.vn/jpg/b.jpg', message_id='m2')
-)
-m = cr.gan_anh_cho('bot1', dict(G), 'xem giúp ảnh trên')
+remember(zdn('b'), 'm2')
+meta = cr.gan_anh_cho('bot1', dict(LAN_IN_G1), 'xem giúp ảnh trên')
 check(
-    'Tự đánh giá trả lời câu không tag: lượt vẫn có ảnh',
-    [x['url'][-5:] for x in m.get('_anh_cho_urls', [])] == ['b.jpg'],
-    m,
+    'self-judging mode answering an untagged line: the turn still has the photo',
+    [a['url'][-5:] for a in attached(meta)] == ['b.jpg'],
+    meta,
 )
-cr.PolicyHooks('bot1').nho_anh(
-    dict(G, co_anh=True, image_url='https://f21-zpc.zdn.vn/jpg/c.jpg', message_id='m3')
+remember(zdn('c'), 'm3')
+meta = cr.gan_anh_cho('bot1', dict(LAN_IN_G1, user_id='u8', mentioned=True), '@bot ?')
+check(
+    "SOMEONE ELSE calling the bot does not take this person's photo",
+    '_anh_cho_urls' not in meta,
+    meta,
 )
-m = cr.gan_anh_cho('bot1', dict(G, user_id='u8', mentioned=True), '@bot ?')
-check('người KHÁC gọi bot thì không lấy ảnh của người này', '_anh_cho_urls' not in m, m)
 cr._ANH_CHO.clear()
 
-# ---- 3b. An album of plain photos, then a tag: the turn has EVERY photo, not only the last ----
-for i in range(1, 4):
-    cr.PolicyHooks('bot1').nho_anh(
-        dict(G, co_anh=True, image_url=f'https://f21-zpc.zdn.vn/jpg/al{i}.jpg', message_id=f'a{i}')
-    )
-m = cr.gan_anh_cho('bot1', dict(G, mentioned=True), '@bot cập nhật giúp')
+# ---- 3b. An album of bare photos then a tag: the turn gets EVERY photo, not only the last ----
+for n in range(1, 4):
+    remember(zdn(f'al{n}'), f'a{n}')
+meta = cr.gan_anh_cho('bot1', dict(LAN_IN_G1, mentioned=True), '@bot cập nhật giúp')
 check(
     'album then tag: all three photos, oldest first',
-    [(x['url'][-7:], x['msg']) for x in m.get('_anh_cho_urls', [])]
+    [(a['url'][-7:], a['msg']) for a in attached(meta)]
     == [('al1.jpg', 'a1'), ('al2.jpg', 'a2'), ('al3.jpg', 'a3')],
-    m,
+    meta,
 )
-for i in range(1, 8):
-    cr.PolicyHooks('bot1').nho_anh(
-        dict(G, co_anh=True, image_url=f'https://f21-zpc.zdn.vn/jpg/b{i}.jpg', message_id=f'b{i}')
-    )
-m = cr.gan_anh_cho('bot1', dict(G, mentioned=True), '@bot xem')
+for n in range(1, 8):
+    remember(zdn(f'b{n}'), f'b{n}')
+meta = cr.gan_anh_cho('bot1', dict(LAN_IN_G1, mentioned=True), '@bot xem')
+newest_allowed = [f'b{n}' for n in range(8 - cr.vision_input.MAX_IMAGES, 8)]
 check(
-    'a long album keeps the newest photos a turn can show',
-    [x['msg'] for x in m.get('_anh_cho_urls', [])]
-    == [f'b{i}' for i in range(8 - cr.vision_input.MAX_IMAGES, 8)],
-    m,
+    'a long album keeps the newest photos one turn can show',
+    [a['msg'] for a in attached(meta)] == newest_allowed,
+    meta,
 )
-cr.PolicyHooks('bot1').nho_anh(
-    dict(G, co_anh=True, image_url='https://f21-zpc.zdn.vn/jpg/old.jpg', message_id='o1')
-)
-for x in cr._ANH_CHO[('bot1', 'g1', 'u7')]:
-    x['ts'] -= cr.ANH_CHO_GIAY + 1
-cr.PolicyHooks('bot1').nho_anh(
-    dict(G, co_anh=True, image_url='https://f21-zpc.zdn.vn/jpg/new.jpg', message_id='n1')
-)
-m = cr.gan_anh_cho('bot1', dict(G, mentioned=True), '@bot xem')
+remember(zdn('old'), 'o1')
+for entry in cr._ANH_CHO[('bot1', 'g1', 'u7')]:
+    entry['ts'] -= cr.ANH_CHO_GIAY + 1
+remember(zdn('new'), 'n1')
+meta = cr.gan_anh_cho('bot1', dict(LAN_IN_G1, mentioned=True), '@bot xem')
 check(
-    'a stale photo is not attached with a fresh one',
-    [x['msg'] for x in m.get('_anh_cho_urls', [])] == ['n1'],
-    m,
+    'a stale photo is not attached alongside a fresh one',
+    [a['msg'] for a in attached(meta)] == ['n1'],
+    meta,
 )
-cr.PolicyHooks('bot1').nho_anh(
-    dict(G, co_anh=True, image_url='https://f21-zpc.zdn.vn/jpg/al9.jpg', message_id='a9')
+remember(zdn('al9'), 'a9')
+gathered_turn = dict(
+    LAN_IN_G1,
+    co_anh=True,
+    image_url=zdn('al10'),
+    message_id='a10',
+    more_images=[{'url': zdn('al9'), 'msg': 'a9'}],
 )
-m = cr.gan_anh_cho(
-    'bot1',
-    dict(
-        G,
-        co_anh=True,
-        image_url='https://f21-zpc.zdn.vn/jpg/al10.jpg',
-        message_id='a10',
-        more_images=[{'url': 'https://f21-zpc.zdn.vn/jpg/al9.jpg', 'msg': 'a9'}],
-    ),
-    '',
-)
+cr.gan_anh_cho('bot1', gathered_turn, '')
 check(
-    'a gathered photo turn uses up the remembered photos (not shown twice)',
+    'a collected photo turn uses up the remembered photos (none shown twice)',
     ('bot1', 'g1', 'u7') not in cr._ANH_CHO,
 )
 
-# ---- 4. Thử lại khi tải ảnh lỗi tạm ----
-lan = []
+# ---- 4. Retrying a download that failed for a passing reason ----
+fetch_log = []
 
 
-def _fake(ly_do_dau):
+def write_png(folder, file_name):
+    target = Path(folder)
+    target.mkdir(parents=True, exist_ok=True)
+    image_file = target / file_name
+    image_file.write_bytes(PNG_HEADER)
+    return str(image_file)
+
+
+def fetch_failing_first(first_error):
     async def fetch(url, folder, msg):
-        lan.append(url)
-        if len(lan) == 1:
-            return None, ly_do_dau
-        p = Path(folder)
-        p.mkdir(parents=True, exist_ok=True)
-        f = p / 'x.png'
-        f.write_bytes(b'\x89PNG\r\n\x1a\n')
-        return str(f), ''
+        fetch_log.append(url)
+        if len(fetch_log) == 1:
+            return None, first_error
+        return write_png(folder, 'x.png'), ''
 
     return fetch
 
 
-goc_fetch, goc_sleep = image_vision.fetch_image, cr.asyncio.sleep
+async def fetch_named_by_message(url, folder, msg):
+    fetch_log.append((url, msg))
+    return write_png(folder, msg + '.png'), ''
 
 
-async def _nhanh(_s):
+async def no_wait(_seconds):
     return None
 
 
+def photos_for_turn(text, meta):
+    fetch_log.clear()
+    _text, paths = asyncio.run(cr.anh_cho_bot(text, meta, {'brain': str(brain_dir)}))
+    return paths
+
+
+def single_photo(url, message_id, **extra):
+    return dict(LAN_IN_G1, co_anh=True, image_url=url, message_id=message_id, **extra)
+
+
+real_fetch = image_vision.fetch_image
+real_sleep = cr.asyncio.sleep
 try:
-    cr.asyncio.sleep = _nhanh
-    image_vision.fetch_image = _fake('tải ảnh lỗi: ReadTimeout: ')
-    _t, paths = asyncio.run(
-        cr.anh_cho_bot(
-            '@bot xem',
-            dict(G, co_anh=True, image_url='https://f1.zdn.vn/a.jpg', message_id='z9'),
-            {'brain': str(BRAIN)},
-        )
-    )
+    cr.asyncio.sleep = no_wait
+    image_vision.fetch_image = fetch_failing_first('tải ảnh lỗi: ReadTimeout: ')
+    paths = photos_for_turn('@bot xem', single_photo('https://f1.zdn.vn/a.jpg', 'z9'))
     check(
-        'lỗi tạm (hết giờ): thử lại một lần rồi có ảnh',
-        len(lan) == 2 and len(paths) == 1,
-        (lan, paths),
+        'temporary failure (timeout): retried once, then the photo arrives',
+        len(fetch_log) == 2 and len(paths) == 1,
+        (fetch_log, paths),
     )
-    lan.clear()
-    image_vision.fetch_image = _fake('link không phải ảnh (text/html)')
-    _t, paths = asyncio.run(
-        cr.anh_cho_bot(
-            '@bot xem',
-            dict(G, co_anh=True, image_url='https://f1.zdn.vn/b.jpg', message_id='z8'),
-            {'brain': str(BRAIN)},
-        )
-    )
+    image_vision.fetch_image = fetch_failing_first('link không phải ảnh (text/html)')
+    paths = photos_for_turn('@bot xem', single_photo('https://f1.zdn.vn/b.jpg', 'z8'))
     check(
-        'lỗi vĩnh viễn (không phải ảnh): không thử lại', len(lan) == 1 and paths == [], (lan, paths)
+        'permanent failure (not an image): no retry',
+        len(fetch_log) == 1 and paths == [],
+        (fetch_log, paths),
     )
-    lan.clear()
 
-    async def _ok(url, folder, msg):
-        lan.append((url, msg))
-        p = Path(folder)
-        p.mkdir(parents=True, exist_ok=True)
-        f = p / (msg + '.png')
-        f.write_bytes(b'\x89PNG\r\n\x1a\n')
-        return str(f), ''
-
-    image_vision.fetch_image = _ok
-    urls = [{'url': f'https://f1.zdn.vn/al{i}.jpg', 'msg': f'al{i}'} for i in range(1, 4)]
-    _t, paths = asyncio.run(
-        cr.anh_cho_bot('@bot cập nhật', dict(G, _anh_cho_urls=urls), {'brain': str(BRAIN)})
-    )
+    image_vision.fetch_image = fetch_named_by_message
+    album = [{'url': f'https://f1.zdn.vn/al{n}.jpg', 'msg': f'al{n}'} for n in range(1, 4)]
+    paths = photos_for_turn('@bot cập nhật', dict(LAN_IN_G1, _anh_cho_urls=album))
     check(
-        'album then tag: the bot gets every photo of the album',
+        'album then tag: the bot receives every photo in the album',
         [Path(p).stem for p in paths] == ['al1', 'al2', 'al3'],
-        (lan, paths),
+        (fetch_log, paths),
     )
-    lan.clear()
-    _t, paths = asyncio.run(
-        cr.anh_cho_bot(
-            '',
-            dict(
-                G,
-                co_anh=True,
-                image_url='https://f1.zdn.vn/g3.jpg',
-                message_id='g3',
-                more_images=urls[:2],
-            ),
-            {'brain': str(BRAIN)},
-        )
+    paths = photos_for_turn(
+        '', single_photo('https://f1.zdn.vn/g3.jpg', 'g3', more_images=album[:2])
     )
     check(
-        'a turn with several photos of its own shows all of them, its own photo last',
+        'a turn carrying several photos of its own shows them all, its own photo last',
         [Path(p).stem for p in paths] == ['al1', 'al2', 'g3'],
-        (lan, paths),
+        (fetch_log, paths),
     )
-    lan.clear()
-    nameless = [{'url': f'https://f1.zdn.vn/n{i}.jpg', 'msg': ''} for i in range(2)]
-    _t, paths = asyncio.run(
-        cr.anh_cho_bot('@bot', dict(G, _anh_cho_urls=nameless), {'brain': str(BRAIN)})
-    )
-    check('photos without a message id never share one file', len(set(paths)) == 2, paths)
+    unnamed = [{'url': f'https://f1.zdn.vn/n{n}.jpg', 'msg': ''} for n in range(2)]
+    paths = photos_for_turn('@bot', dict(LAN_IN_G1, _anh_cho_urls=unnamed))
+    check('photos without a message id never share a file', len(set(paths)) == 2, paths)
 finally:
-    image_vision.fetch_image, cr.asyncio.sleep = goc_fetch, goc_sleep
+    image_vision.fetch_image = real_fetch
+    cr.asyncio.sleep = real_sleep
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả xanh.')

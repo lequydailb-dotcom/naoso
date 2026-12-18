@@ -1,18 +1,19 @@
-"""The usage block of a team stays cheap however much the team has worked (customer report 2026-11-13: pages lose their
-connection when a Team is used a lot).
+"""A team's usage block stays cheap no matter how much the team has worked (customer report
+2026-11-13: pages lose their connection after heavy Team use).
 
     python tests/python/test_team_usage_scale.py
 
-1. `usage_execution._attempts` gives the same selection as the version before it, on random histories (shared CLI
-   sessions, ambiguous sessions, request details, repeated request ids), and no longer rescans every event for every
-   attempt: that was 59 s for one open of a team of 3,000 turns.
-2. `team_api._team_usage_cached`: calls that arrive while a team is being added up do not start the same work again,
-   and figures that took long to add up are kept longer.
+1. `usage_execution._attempts` picks the same attempts as the version before it, on random
+   histories (shared CLI sessions, ambiguous sessions, request details, repeated request ids),
+   but stops rescanning every event for every attempt: that cost 59 s for a single open of a
+   team with 3,000 turns.
+2. `team_api._team_usage_cached`: calls arriving while a team is being added up do not redo the
+   same work, and figures that were slow to add up are kept for longer.
 
 Self-contained: NAOTA_STATE_DIR points at a temp dir. No network, no model.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402,F401
 import os
 import random
 import tempfile
@@ -22,329 +23,343 @@ from collections import defaultdict
 from pathlib import Path
 from unittest.mock import patch
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-team-usage-scale-'))
-os.environ['NAOTA_STATE_DIR'] = str(_TMP / 'state')
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-team-usage-scale-'))
+os.environ['NAOTA_STATE_DIR'] = str(SCRATCH / 'state')
 os.environ['NAOTA_NO_REAL_TEAM_ENGINE'] = '1'
-(_TMP / 'state').mkdir(parents=True, exist_ok=True)
+(SCRATCH / 'state').mkdir(parents=True, exist_ok=True)
 
 import team_api  # noqa: E402
 import team_usage  # noqa: E402
 import usage_execution as ue  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:300]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:300]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def attempts_before(events, details=()):
-    """`usage_execution._attempts` as it was before 2026-11-13, kept here as the reference."""
-    groups = defaultdict(list)
+# ------------------------------------------------------------------
+# The reference: `_attempts` as it stood before 2026-11-13
+# ------------------------------------------------------------------
+def _session_is_ambiguous(events, details, session_id):
+    if not session_id:
+        return False
+    keys_on_session = {
+        ue._attempt_key(e)
+        for e in events
+        if e.get('execution', {}).get('cli_session_id') == session_id
+    }
+    if len(keys_on_session) > 1:
+        return True
+    return any(d.get('session_id') == session_id and d.get('ambiguous_session') for d in details)
+
+
+def _detail_as_request(detail, execution, provider):
+    return {
+        **detail,
+        'event_kind': 'cli_detail',
+        'execution': execution,
+        'provider': provider,
+        'raw_observation': True,
+        'in': detail['input'] + detail['cache_read'] + detail['cache_create'],
+        'out': detail['output'],
+        'tokens_known': True,
+    }
+
+
+def _dedupe_requests(requests, session_id):
+    """Requests sharing an id collapse to the last one; a corrected request keeps the first time."""
+    by_identity = {}
+    without_id = []
+    for request in requests:
+        if not request.get('request_id'):
+            without_id.append(request)
+            continue
+        execution_session = (request.get('execution') or {}).get('cli_session_id') or session_id
+        identity = (request.get('provider'), execution_session, request['request_id'])
+        earlier = by_identity.get(identity)
+        if earlier and not request.get('raw_observation') and not earlier.get('raw_observation'):
+            request = {**request, 'ts': earlier.get('ts'), 'day': earlier.get('day')}
+        by_identity[identity] = request
+    return without_id + list(by_identity.values())
+
+
+def reference_attempts(events, details=()):
+    """The old quadratic selection, kept as the yardstick for the new one."""
+    grouped = defaultdict(list)
     for event in events:
-        groups[ue._attempt_key(event)].append(event)
-    for key, group in groups.items():
+        grouped[ue._attempt_key(event)].append(event)
+    for key, group in grouped.items():
         fallback = [e for e in group if e.get('event_kind') == 'cli_fallback']
         requests = [e for e in group if e.get('event_kind') in ('request', 'cli_detail')]
         anchor = (fallback or requests or group)[-1]
-        ex = anchor.get('execution') or {}
-        sid = ex.get('cli_session_id')
-        same_session = {
-            ue._attempt_key(e)
-            for e in events
-            if e.get('execution', {}).get('cli_session_id') == sid
-        }
-        ambiguous = bool(
-            sid
-            and (
-                len(same_session) > 1
-                or any(d.get('session_id') == sid and d.get('ambiguous_session') for d in details)
-            )
-        )
-        raw = (
-            [d for d in details if d.get('session_id') == sid]
-            if (sid and ex.get('cli_session_new') and not ambiguous)
-            else []
-        )
-        for detail in raw:
-            requests.append(
-                {
-                    **detail,
-                    'event_kind': 'cli_detail',
-                    'execution': ex,
-                    'provider': anchor.get('provider'),
-                    'raw_observation': True,
-                    'in': detail['input'] + detail['cache_read'] + detail['cache_create'],
-                    'out': detail['output'],
-                    'tokens_known': True,
-                }
-            )
-        identified, anonymous = {}, []
-        for request in requests:
-            if request.get('request_id'):
-                identity = (
-                    request.get('provider'),
-                    (request.get('execution') or {}).get('cli_session_id') or sid,
-                    request['request_id'],
-                )
-                prior = identified.get(identity)
-                if (
-                    prior
-                    and not request.get('raw_observation')
-                    and not prior.get('raw_observation')
-                ):
-                    request = {**request, 'ts': prior.get('ts'), 'day': prior.get('day')}
-                identified[identity] = request
-            else:
-                anonymous.append(request)
+        execution = anchor.get('execution') or {}
+        session_id = execution.get('cli_session_id')
+        ambiguous = _session_is_ambiguous(events, details, session_id)
+        own_details = []
+        if session_id and execution.get('cli_session_new') and not ambiguous:
+            own_details = [d for d in details if d.get('session_id') == session_id]
+        for detail in own_details:
+            requests.append(_detail_as_request(detail, execution, anchor.get('provider')))
         yield {
             'key': key,
             'group': group,
             'fallback': fallback,
-            'requests': anonymous + list(identified.values()),
-            'raw': raw,
+            'requests': _dedupe_requests(requests, session_id),
+            'raw': own_details,
             'ambiguous_session': ambiguous,
         }
 
 
-def history(rng, turns):
-    """A random team history: API turns (several requests, no CLI session) and CLI turns (one summary, a session that is
-    its own, shared with another turn, or flagged ambiguous by the index), with request details for some sessions."""
-    events, details = [], []
-    for i in range(turns):
-        turn = f'tu_{i}'
-        ex = {
+# ------------------------------------------------------------------
+# Random team histories
+# ------------------------------------------------------------------
+def _api_turn(rng, index, execution, events):
+    """Several requests without a CLI session; ids repeat sometimes (a corrected request)."""
+    for k in range(rng.randint(1, 6)):
+        request_id = f'rq_{index}_{rng.randint(0, 3)}' if rng.random() < 0.8 else None
+        events.append(
+            {
+                'provider': 'deepseek',
+                'event_kind': 'request',
+                'event_id': f'ev_{index}_{k}',
+                'request_id': request_id,
+                'execution': dict(execution),
+                'tokens_known': True,
+                'in': 100 + k,
+                'out': 10,
+                'ts': 1000 + index * 10 + k,
+                'day': '2026-11-13',
+            }
+        )
+    if rng.random() < 0.7:
+        events.append(
+            {
+                'provider': 'deepseek',
+                'event_kind': 'execution',
+                'event_id': f'x_{index}',
+                'execution': dict(execution),
+                'tokens_known': False,
+                'expected_requests': rng.randint(0, 6),
+                'status': 'completed',
+                'ts': 1000 + index * 10 + 9,
+            }
+        )
+
+
+def _cli_turn(rng, index, execution, events, details):
+    """One summary on a session that is its own, shared with the previous turn, or ambiguous."""
+    shares_previous = rng.random() < 0.15 and index > 0
+    session_id = f'sess_{index - 1}' if shares_previous else f'sess_{index}'
+    execution.update(cli_session_id=session_id, cli_session_new=rng.random() < 0.8)
+    events.append(
+        {
+            'provider': 'anthropic-cli',
+            'event_kind': 'cli_fallback',
+            'event_id': f's_{index}',
+            'execution': execution,
+            'tokens_known': rng.random() < 0.9,
+            'in': 900,
+            'out': 90,
+            'status': 'completed',
+            'ts': 1000 + index * 10,
+        }
+    )
+    if rng.random() < 0.6:
+        for k in range(rng.randint(1, 4)):
+            details.append(
+                {
+                    'session_id': session_id,
+                    'request_id': f'cli_{index}_{k}',
+                    'input': 300,
+                    'output': 30,
+                    'cache_read': 5,
+                    'cache_create': 1,
+                    'ts': 1000 + index * 10 + k,
+                }
+            )
+    if rng.random() < 0.05:
+        details.append({'session_id': session_id, 'ambiguous_session': True})
+
+
+def random_history(rng, turns):
+    events = []
+    details = []
+    for index in range(turns):
+        execution = {
             'team_id': 'tm_1',
-            'task_id': f't_{i % 7}',
-            'turn_id': turn,
-            'execution_id': f'ex_{i}',
+            'task_id': f't_{index % 7}',
+            'turn_id': f'tu_{index}',
+            'execution_id': f'ex_{index}',
             'attempt': 1,
             'role': rng.choice(['work', 'plan', 'leader_reply']),
         }
         if rng.random() < 0.5:
-            for k in range(rng.randint(1, 6)):
-                rid = (
-                    f'rq_{i}_{rng.randint(0, 3)}' if rng.random() < 0.8 else None
-                )  # repeats: a corrected request
-                events.append(
-                    {
-                        'provider': 'deepseek',
-                        'event_kind': 'request',
-                        'event_id': f'ev_{i}_{k}',
-                        'request_id': rid,
-                        'execution': dict(ex),
-                        'tokens_known': True,
-                        'in': 100 + k,
-                        'out': 10,
-                        'ts': 1000 + i * 10 + k,
-                        'day': '2026-11-13',
-                    }
-                )
-            if rng.random() < 0.7:
-                events.append(
-                    {
-                        'provider': 'deepseek',
-                        'event_kind': 'execution',
-                        'event_id': f'x_{i}',
-                        'execution': dict(ex),
-                        'tokens_known': False,
-                        'expected_requests': rng.randint(0, 6),
-                        'status': 'completed',
-                        'ts': 1000 + i * 10 + 9,
-                    }
-                )
+            _api_turn(rng, index, execution, events)
         else:
-            shared = rng.random() < 0.15 and i > 0
-            sid = f'sess_{i - 1}' if shared else f'sess_{i}'
-            ex.update(cli_session_id=sid, cli_session_new=rng.random() < 0.8)
-            events.append(
-                {
-                    'provider': 'anthropic-cli',
-                    'event_kind': 'cli_fallback',
-                    'event_id': f's_{i}',
-                    'execution': ex,
-                    'tokens_known': rng.random() < 0.9,
-                    'in': 900,
-                    'out': 90,
-                    'status': 'completed',
-                    'ts': 1000 + i * 10,
-                }
-            )
-            if rng.random() < 0.6:
-                for k in range(rng.randint(1, 4)):
-                    details.append(
-                        {
-                            'session_id': sid,
-                            'request_id': f'cli_{i}_{k}',
-                            'input': 300,
-                            'output': 30,
-                            'cache_read': 5,
-                            'cache_create': 1,
-                            'ts': 1000 + i * 10 + k,
-                        }
-                    )
-            if rng.random() < 0.05:
-                details.append({'session_id': sid, 'ambiguous_session': True})
+            _cli_turn(rng, index, execution, events, details)
     rng.shuffle(details)
     return events, details
 
 
-# ===== 1. same selection as before, on random histories =====
-same, total = 0, 0
+# ------------------------------------------------------------------
+# 1. Same selection as before
+# ------------------------------------------------------------------
+matching = 0
+histories = 0
 for seed in range(60):
     rng = random.Random(seed)
-    events, details = history(rng, rng.randint(1, 60))
-    total += 1
-    if list(ue._attempts(events, details)) == list(attempts_before(events, details)):
-        same += 1
-    if ue._aggregate(events, details) != ue._aggregate(
-        events, details
-    ):  # and it is stable across calls
-        same -= 1
+    events, details = random_history(rng, rng.randint(1, 60))
+    histories += 1
+    if list(ue._attempts(events, details)) == list(reference_attempts(events, details)):
+        matching += 1
+    # The aggregate must also be stable from one call to the next.
+    if ue._aggregate(events, details) != ue._aggregate(events, details):
+        matching -= 1
 check(
     'the attempt selection is the same as before on 60 random team histories',
-    same == total,
-    (same, total),
+    matching == histories,
+    (matching, histories),
 )
 check('no events: no attempts', list(ue._attempts([], [])) == [] and list(ue._attempts([])) == [])
 check(
     'an event whose execution is null does not break the selection',
     len(list(ue._attempts([{'event_kind': 'request', 'event_id': 'a', 'execution': None}]))) == 1,
 )
-gen = (
-    d
-    for d in [
-        {
-            'session_id': 'sess_0',
-            'request_id': 'r',
-            'input': 1,
-            'output': 1,
-            'cache_read': 0,
-            'cache_create': 0,
-        }
-    ]
-)
-ev = [
-    {
-        'provider': 'anthropic-cli',
-        'event_kind': 'cli_fallback',
-        'event_id': 's',
-        'execution': {
-            'team_id': 'tm',
-            'execution_id': 'e',
-            'attempt': 1,
-            'cli_session_id': 'sess_0',
-            'cli_session_new': True,
-        },
-    }
-]
+
+one_detail = {
+    'session_id': 'sess_0',
+    'request_id': 'r',
+    'input': 1,
+    'output': 1,
+    'cache_read': 0,
+    'cache_create': 0,
+}
+one_pass_details = (d for d in [one_detail])
+fresh_cli_summary = {
+    'provider': 'anthropic-cli',
+    'event_kind': 'cli_fallback',
+    'event_id': 's',
+    'execution': {
+        'team_id': 'tm',
+        'execution_id': 'e',
+        'attempt': 1,
+        'cli_session_id': 'sess_0',
+        'cli_session_new': True,
+    },
+}
 check(
     'details given as a one-pass iterator are still all read',
-    len(list(ue._attempts(ev, gen))[0]['raw']) == 1,
+    len(list(ue._attempts([fresh_cli_summary], one_pass_details))[0]['raw']) == 1,
 )
 
-# ===== 2. the work no longer grows with the square of the history =====
-rng = random.Random(7)
-events, details = history(rng, 1500)
-calls = {'n': 0}
-real_key = ue._attempt_key
+# ------------------------------------------------------------------
+# 2. The work no longer grows with the square of the history
+# ------------------------------------------------------------------
+events, details = random_history(random.Random(7), 1500)
+key_lookups = {'n': 0}
+real_attempt_key = ue._attempt_key
 
 
-def counting_key(event):
-    calls['n'] += 1
-    return real_key(event)
+def counted_attempt_key(event):
+    key_lookups['n'] += 1
+    return real_attempt_key(event)
 
 
-with patch.object(ue, '_attempt_key', counting_key):
-    n_attempts = len(list(ue._attempts(events, details)))
+with patch.object(ue, '_attempt_key', counted_attempt_key):
+    attempt_count = len(list(ue._attempts(events, details)))
 check(
     'one identity lookup per event, not one per event per attempt',
-    calls['n'] <= 2 * len(events),
-    (calls['n'], len(events), n_attempts),
+    key_lookups['n'] <= 2 * len(events),
+    (key_lookups['n'], len(events), attempt_count),
 )
 
-# ===== 3. one call adds a team up at a time; the others reuse its figures =====
-computed = []
-gate = threading.Event()
+# ------------------------------------------------------------------
+# 3. One call adds a team up at a time; the others reuse its figures
+# ------------------------------------------------------------------
+computed_for = []
+release = threading.Event()
 
 
-def slow_usage(team_id):
-    computed.append(team_id)
-    gate.wait(5)
-    return {'team_id': team_id, 'n': len(computed)}
+def slow_team_usage(team_id):
+    computed_for.append(team_id)
+    release.wait(5)
+    return {'team_id': team_id, 'n': len(computed_for)}
+
+
+def run_threads(threads):
+    for thread in threads:
+        thread.start()
 
 
 team_api._usage_cache.clear()
 team_api._usage_flights.clear()
-results = []
-with patch.object(team_usage, 'team_usage', slow_usage):
-    threads = [
-        threading.Thread(target=lambda: results.append(team_api._team_usage_cached('tm_a')))
+answers = []
+with patch.object(team_usage, 'team_usage', slow_team_usage):
+    openers = [
+        threading.Thread(target=lambda: answers.append(team_api._team_usage_cached('tm_a')))
         for _ in range(8)
     ]
-    for t in threads:
-        t.start()
+    run_threads(openers)
     time.sleep(0.3)
-    started = len(computed)
-    gate.set()
-    for t in threads:
-        t.join(10)
+    started_while_waiting = len(computed_for)
+    release.set()
+    for thread in openers:
+        thread.join(10)
 check(
     '8 opens of the same team at once start ONE computation',
-    started == 1 and len(computed) == 1,
-    computed,
+    started_while_waiting == 1 and len(computed_for) == 1,
+    computed_for,
 )
 check(
     'and all 8 get its figures',
-    len(results) == 8 and all(r == {'team_id': 'tm_a', 'n': 1} for r in results),
-    results[:3],
+    len(answers) == 8 and all(a == {'team_id': 'tm_a', 'n': 1} for a in answers),
+    answers[:3],
 )
 
-# Figures past their time while a refresh is already running: the last ones are returned at once.
+# Figures past their time while a refresh is already running: the last ones come back at once.
 with team_api._usage_lock:
-    at, val, ttl = team_api._usage_cache['tm_a']
-    team_api._usage_cache['tm_a'] = (at - ttl - 1, val, ttl)
-gate.clear()
-computed.clear()
-with patch.object(team_usage, 'team_usage', slow_usage):
+    stored_at, cached_value, ttl = team_api._usage_cache['tm_a']
+    team_api._usage_cache['tm_a'] = (stored_at - ttl - 1, cached_value, ttl)
+release.clear()
+computed_for.clear()
+with patch.object(team_usage, 'team_usage', slow_team_usage):
     refresher = threading.Thread(target=lambda: team_api._team_usage_cached('tm_a'))
     refresher.start()
     time.sleep(0.2)
-    t0 = time.monotonic()
-    stale = team_api._team_usage_cached('tm_a')
-    waited = time.monotonic() - t0
-    gate.set()
+    began = time.monotonic()
+    served_meanwhile = team_api._team_usage_cached('tm_a')
+    waited = time.monotonic() - began
+    release.set()
     refresher.join(10)
 check(
     'a refresh in flight: another call gets the last figures without waiting',
-    waited < 0.15 and stale == val,
-    (round(waited, 3), stale),
+    waited < 0.15 and served_meanwhile == cached_value,
+    (round(waited, 3), served_meanwhile),
 )
-check('and does not start a second refresh', computed == ['tm_a'], computed)
-with patch.object(team_usage, 'team_usage', slow_usage):
-    fresh = team_api._team_usage_cached('tm_a')
+check('and does not start a second refresh', computed_for == ['tm_a'], computed_for)
+with patch.object(team_usage, 'team_usage', slow_team_usage):
+    after_refresh = team_api._team_usage_cached('tm_a')
 check(
     'after the refresh the new figures are served from the cache',
-    fresh['n'] == 1 and computed == ['tm_a'],
-    fresh,
+    after_refresh['n'] == 1 and computed_for == ['tm_a'],
+    after_refresh,
 )
 
-# A computation that raises must not leave the team locked.
+# A computation that raises must not leave the team marked as busy.
 team_api._usage_cache.clear()
 
 
-def broken_usage(team_id):
+def failing_team_usage(team_id):
     raise RuntimeError('boom')
 
 
 try:
-    with patch.object(team_usage, 'team_usage', broken_usage):
+    with patch.object(team_usage, 'team_usage', failing_team_usage):
         team_api._team_usage_cached('tm_b')
     raised = False
 except RuntimeError:
@@ -355,7 +370,9 @@ check(
     dict(team_api._usage_flights),
 )
 
-# ===== 4. figures that took long to add up are kept longer =====
+# ------------------------------------------------------------------
+# 4. Figures that were slow to add up are kept longer
+# ------------------------------------------------------------------
 check(
     'a quick team is refreshed every 15 s as before',
     team_api._usage_ttl(0.02) == team_api._USAGE_TTL_S == 15.0,
@@ -371,7 +388,7 @@ check(
 )
 
 print()
-if fails:
-    print(f'{len(fails)} FAILED: {fails}')
+if failures:
+    print(f'{len(failures)} FAILED: {failures}')
     raise SystemExit(1)
 print('ALL OK')

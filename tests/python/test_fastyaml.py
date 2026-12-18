@@ -1,15 +1,15 @@
-"""fastyaml (bộ nạp C) phải cho KẾT QUẢ Y HỆT yaml.safe_load (bộ nạp Python).
+"""fastyaml (the C loader) must give EXACTLY what yaml.safe_load (the pure Python loader) gives.
 
-    python tests/run.py fastyaml     (KHÔNG mạng)
+    python tests/run.py fastyaml     (no network)
 
-Đây là lưới an toàn của việc đổi bộ nạp YAML. Đổi bộ nạp là đụng vào đường
-đọc frontmatter của MỌI skill/agent/workflow/plugin/note, nên nhanh mà sai thì hỏng
-diện rộng và im lặng. Test đối chiếu trên chính corpus thật của repo chứ không phải
-ví dụ tự bịa, cộng vài góc hiểm mà hai bộ nạp hay lệch nhau.
+This is the safety net for swapping the YAML loader. The loader sits on the frontmatter path of
+EVERY skill, agent, workflow, plugin and note, so a faster loader that is subtly wrong breaks
+things widely and silently. The comparison runs over the repo's own real files rather than
+made-up samples, plus a handful of edge cases where the two loaders tend to disagree.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import os
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+import re
 import sys
 from pathlib import Path
 
@@ -19,94 +19,34 @@ try:
 except Exception:
     pass
 
-import yaml  # noqa: E402  - bộ nạp Python làm CHUẨN đối chiếu
+import yaml  # noqa: E402  - the pure Python loader is the reference
 import fastyaml  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
+def expect(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
-def pure(stream):
-    """yaml.safe_load ép dùng bộ nạp Python, không phụ thuộc mặc định của PyYAML."""
+def reference_load(stream):
+    """Force the pure Python SafeLoader, whatever PyYAML would pick by default."""
     return yaml.load(stream, Loader=yaml.SafeLoader)
 
 
-# ---- 1. libyaml phải thật sự có mặt, không thì đổi bộ nạp chẳng được gì ----
-# Cố tình để FAIL chứ không cảnh báo suông: nếu môi trường deploy thiếu libyaml thì
-# toàn bộ lý do của thay đổi này biến mất, và ta cần biết ngay chứ không phải đoán.
-check(
-    'libyaml có mặt (fastyaml.HAS_C) - nếu FAIL thì mất sạch phần tăng tốc', fastyaml.HAS_C is True
-)
-
-# ---- 2. Đối chiếu trên CORPUS THẬT của repo ----
-CORPUS = []
-for pat, base in (
+# Where real YAML lives in the repo: (glob patterns, folder).
+CORPUS_SOURCES = (
     (('**/SKILL.md',), ROOT / 'system'),
     (('**/plugin.yaml',), ROOT / 'system'),
     (('**/SKILL.md', '**/plugin.yaml'), ROOT / 'brains'),
     (('**/*.md',), ROOT / 'brains'),
-):
-    if not base.is_dir():
-        continue
-    for g in pat:
-        CORPUS.extend(base.glob(g))
-CORPUS = sorted(set(CORPUS))[:400]  # đủ đại diện, không để test chạy hàng phút
-
-
-def frontmatter_of(p: Path):
-    """Trả phần YAML thô giữa hai dấu ---, hoặc cả file nếu là .yaml."""
-    try:
-        text = p.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        return None
-    if p.suffix in ('.yaml', '.yml'):
-        return text
-    if not text.startswith('---'):
-        return None
-    parts = text.split('---', 2)
-    return parts[1] if len(parts) >= 3 else None
-
-
-n_cmp, lech, py_loi_c_khong = 0, [], []
-for p in CORPUS:
-    raw = frontmatter_of(p)
-    if raw is None or not raw.strip():
-        continue
-    try:
-        want = pure(raw)
-    except yaml.YAMLError:
-        # Bộ nạp Python đã chê thì fastyaml chê hay không đều chấp nhận được,
-        # miễn là KHÔNG nổ ra loại lỗi khác. Chỉ ghi nhận, không tính là lệch.
-        try:
-            fastyaml.safe_load(raw)
-        except yaml.YAMLError:
-            pass
-        except Exception as e:
-            py_loi_c_khong.append(f'{p.name}: {type(e).__name__}')
-        continue
-    got = fastyaml.safe_load(raw)
-    n_cmp += 1
-    if got != want:
-        lech.append(p.name)
-
-check(
-    f'đối chiếu {n_cmp} frontmatter thật trong repo: khớp tuyệt đối'
-    + (f' (LỆCH: {lech[:5]})' if lech else ''),
-    not lech,
 )
-check(
-    'file YAML hỏng không đổi loại ngoại lệ'
-    + (f' ({py_loi_c_khong[:3]})' if py_loi_c_khong else ''),
-    not py_loi_c_khong,
-)
+CORPUS_LIMIT = 400  # plenty to be representative without making the test take minutes
 
-# ---- 3. Góc hiểm: nơi hai bộ nạp hay lệch ----
-GOC_HIEM = {
+# Inputs where C and Python loaders have been known to drift apart.
+EDGE_CASES = {
     'tiếng Việt có dấu': 'name: Viết email cho khách\ndescription: Soạn thư ngỏ\n',
     'chuỗi nhiều dòng dấu |': 'desc: |\n  dòng một\n  dòng hai\n',
     'chuỗi gấp dấu >': 'desc: >\n  câu dài\n  bị gấp\n',
@@ -122,59 +62,143 @@ GOC_HIEM = {
     'chuỗi rất dài': 'd: ' + ('x' * 5000) + '\n',
     'frontmatter rỗng': '\n',
 }
-sai = []
-for ten, src in GOC_HIEM.items():
-    try:
-        want = pure(src)
-    except yaml.YAMLError:
-        want = '<<YAMLError>>'
-    try:
-        got = fastyaml.safe_load(src)
-    except yaml.YAMLError:
-        got = '<<YAMLError>>'
-    if got != want:
-        sai.append(f'{ten}: {got!r} != {want!r}')
-check('14 góc hiểm cho kết quả giống nhau' + (f' (SAI: {sai})' if sai else ''), not sai)
+PARSE_ERROR = '<<YAMLError>>'
 
 
-# ---- 4. Nhánh rơi về bộ nạp Python có chạy thật không ----
-# Giả lập bộ nạp C từ chối một chuỗi mà bộ nạp Python đọc được: fastyaml phải trả về
-# kết quả của bộ nạp Python chứ không ném lỗi ra ngoài.
-class _LoaderLuonHong(yaml.SafeLoader):
+def collect_corpus():
+    found = []
+    for patterns, folder in CORPUS_SOURCES:
+        if not folder.is_dir():
+            continue
+        for pattern in patterns:
+            found.extend(folder.glob(pattern))
+    return sorted(set(found))[:CORPUS_LIMIT]
+
+
+def yaml_part(path: Path):
+    """The raw YAML between the two --- lines, the whole file for .yaml, else None."""
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    if path.suffix in ('.yaml', '.yml'):
+        return text
+    if not text.startswith('---'):
+        return None
+    pieces = text.split('---', 2)
+    return pieces[1] if len(pieces) >= 3 else None
+
+
+def load_or_marker(loader, text):
+    try:
+        return loader(text)
+    except yaml.YAMLError:
+        return PARSE_ERROR
+
+
+def check_libyaml_present():
+    # A hard FAIL rather than a mere warning: without libyaml on the deploy machine the whole point
+    # of this change is gone, and that must be known at once, not guessed at.
+    expect(
+        'libyaml có mặt (fastyaml.HAS_C) - nếu FAIL thì mất sạch phần tăng tốc',
+        fastyaml.HAS_C is True,
+    )
+
+
+def check_real_corpus():
+    compared = 0
+    mismatched = []
+    wrong_exception = []
+    for path in collect_corpus():
+        text = yaml_part(path)
+        if text is None or not text.strip():
+            continue
+        try:
+            expected = reference_load(text)
+        except yaml.YAMLError:
+            # The reference already rejects it, so fastyaml may accept or reject as it likes, as
+            # long as it does not raise some OTHER kind of error. Noted, not counted as a mismatch.
+            try:
+                fastyaml.safe_load(text)
+            except yaml.YAMLError:
+                pass
+            except Exception as error:
+                wrong_exception.append(f'{path.name}: {type(error).__name__}')
+            continue
+        compared += 1
+        if fastyaml.safe_load(text) != expected:
+            mismatched.append(path.name)
+
+    expect(
+        f'đối chiếu {compared} frontmatter thật trong repo: khớp tuyệt đối'
+        + (f' (LỆCH: {mismatched[:5]})' if mismatched else ''),
+        not mismatched,
+    )
+    expect(
+        'file YAML hỏng không đổi loại ngoại lệ'
+        + (f' ({wrong_exception[:3]})' if wrong_exception else ''),
+        not wrong_exception,
+    )
+
+
+def check_edge_cases():
+    differences = []
+    for label, text in EDGE_CASES.items():
+        expected = load_or_marker(reference_load, text)
+        actual = load_or_marker(fastyaml.safe_load, text)
+        if actual != expected:
+            differences.append(f'{label}: {actual!r} != {expected!r}')
+    expect(
+        '14 góc hiểm cho kết quả giống nhau' + (f' (SAI: {differences})' if differences else ''),
+        not differences,
+    )
+
+
+class AlwaysRejectingLoader(yaml.SafeLoader):
     def __init__(self, *a, **k):
         raise yaml.YAMLError('giả lập bộ nạp C chê')
 
 
-_that = fastyaml._CLoader
-try:
-    fastyaml._CLoader = _LoaderLuonHong
-    ket_qua = fastyaml.safe_load('name: cuu duoc\nn: 3\n')
-    check(
-        'bộ nạp C chê thì rơi về bộ nạp Python, không ném ra ngoài',
-        ket_qua == {'name': 'cuu duoc', 'n': 3},
+def check_python_fallback():
+    """Pretend the C loader rejects input the Python loader accepts: fastyaml must quietly return
+    the Python result instead of raising."""
+    real_loader = fastyaml._CLoader
+    try:
+        fastyaml._CLoader = AlwaysRejectingLoader
+        recovered = fastyaml.safe_load('name: cuu duoc\nn: 3\n')
+        expect(
+            'bộ nạp C chê thì rơi về bộ nạp Python, không ném ra ngoài',
+            recovered == {'name': 'cuu duoc', 'n': 3},
+        )
+    finally:
+        fastyaml._CLoader = real_loader
+    expect('khôi phục lại bộ nạp C sau khi giả lập', fastyaml._CLoader is real_loader)
+
+
+def check_no_bare_safe_load():
+    """Server modules (tests aside) must all go through fastyaml."""
+    stragglers = []
+    for path in sorted(SERVER.glob('*.py')):
+        if path.name.startswith('test_') or path.name == 'fastyaml.py':
+            continue
+        source = path.read_text(encoding='utf-8', errors='replace')
+        if re.search(r'(^|[^a-z])yaml\.safe_load', source):
+            stragglers.append(path.name)
+    expect(
+        'không module nguồn nào còn gọi yaml.safe_load trần'
+        + (f' (còn: {stragglers})' if stragglers else ''),
+        not stragglers,
     )
-finally:
-    fastyaml._CLoader = _that
 
-check('khôi phục lại bộ nạp C sau khi giả lập', fastyaml._CLoader is _that)
 
-# ---- 5. Không còn ai gọi yaml.safe_load trần trong mã nguồn (ngoài test) ----
-import re  # noqa: E402
-
-con_sot = []
-for f in sorted(SERVER.glob('*.py')):
-    if f.name.startswith('test_') or f.name == 'fastyaml.py':
-        continue
-    if re.search(r'(^|[^a-z])yaml\.safe_load', f.read_text(encoding='utf-8', errors='replace')):
-        con_sot.append(f.name)
-check(
-    'không module nguồn nào còn gọi yaml.safe_load trần'
-    + (f' (còn: {con_sot})' if con_sot else ''),
-    not con_sot,
-)
+check_libyaml_present()
+check_real_corpus()
+check_edge_cases()
+check_python_fallback()
+check_no_bare_safe_load()
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
+if _failures:
+    print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
     sys.exit(1)
 print('TẤT CẢ PASS')

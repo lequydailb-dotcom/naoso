@@ -1,1521 +1,1853 @@
-// ============================================
-// NAOTA - Voice Layer (Web Speech API)
-// ============================================
+// NAOTA voice: the ear (Web Speech + optional server transcription) and the mouth (Edge TTS
+// through /tts, browser speech as a fallback) of the dashboard.
 
 class NaotaVoice {
-  // Lỗi mic KHÔNG bao giờ tự khỏi khi thử lại. Thử lại chỉ đẻ ra đúng lỗi đó, và nếu nơi gọi
-  // báo bằng alert thì thành vòng lặp chặn cứng cả trang.
-  //   not-allowed         người dùng từ chối quyền, hoặc trang không chạy ở ngữ cảnh bảo mật
-  //   service-not-allowed trình duyệt chặn dịch vụ nhận giọng
-  //   audio-capture       máy không có mic (hay gặp trên phiên điều khiển từ xa)
-  static LOI_CHET = ["not-allowed", "service-not-allowed", "audio-capture"];
-  // Trần cho MỘT lượt nói: nói liên tục quá chừng này ms mà chưa từng có khoảng im thì chốt
-  // luôn, không chờ im lặng nữa (xem chú thích dài ở onresult). Người thật ra lệnh gần như
-  // luôn ngắt hơi trước mốc này, nên nó chỉ cắt đúng thứ đáng cắt: một dòng tiếng liên tục
-  // của TV hay của người khác trong phòng.
-  static TRAN_LUOT_MS = 30000;
-  // how long start()/stop() may go unanswered (no onstart, onend or onerror) before the recognizer counts as
-  // wedged. Chrome sometimes stops answering after many open/close cycles, which is exactly what the wait-for-name
-  // loop of a long ChatGPT Live call does (after 5 minutes it stops hearing, calling again does
-  // not help either). The flags then stayed set for good: no more listening, and every new call said "mic not
-  // closed yet" until the page was reloaded. See _goKet.
-  static KET_MS = 5000;
-
-  // ---- Ngắt lời bằng giọng: mẹo NHÁ TIẾNG ----
-  // Đo mức âm mic KHÔNG phân biệt nổi giọng người với tiếng LOA NGOÀI vọng lại, nên bản cũ
-  // kẹt giữa hai cái sai: ngưỡng thấp thì Naota nghe chính mình rồi tự câm, ngưỡng cao thì
-  // nói kiểu gì nó cũng đọc tiếp. Cách thoát: đừng đoán, hãy THỬ. Nghi có người nói thì hạ
-  // âm lượng loa xuống một nhá rồi đo lại. Tiếng vọng đi theo âm lượng nên tụt cả chục lần;
-  // giọng người thì không tụt. So mức sau khi nhá với mức trước khi nhá là biết ngay, không
-  // cần hiệu chỉnh tay, không cần chờ nhận dạng trả chữ (Web Speech mất 0,5 đến 1,5 giây mới
-  // có chữ đầu, lâu hơn cả một tiếng "thôi" - đó là lý do bản cũ không sao ngắt được).
-  static BARGE_SAN = 0.045;     // sàn tuyệt đối của ngưỡng nghi ngờ (0..1)
-  static NHA_GAIN = 0.12;       // nhá: còn 12% âm lượng
-  static NHA_TICKS = 4;         // thăm dò 4 nhịp 100 ms
-  static NHA_MIN_HIT = 2;       // 2 nhịp còn tiếng khi đã nhá = người thật
-  static NHA_TI_LE = 0.45;      // còn trên 45% mức trước khi nhá thì không phải vọng
-  static NHA_SAN = 0.02;        // dưới mức này coi như phòng im, đừng bắt
-
-  // Khúc audio đứng im bao nhiêu giây thì coi là TREO (xem _canhTreo).
-  static TREO_CHUA_PHAT = 12;   // chưa ra tiếng lần nào: chờ rộng tay cho mạng chậm
-  static TREO_DANG_PHAT = 6;    // đang phát mà đứng im: stream đứt, cắt sớm
-
-  // Mẫu đo trong lúc nhá tiếng có phải giọng NGƯỜI không. Thuần, không đụng DOM, để test
-  // được bằng node: vọng của loa tụt theo âm lượng, giọng người giữ nguyên mức.
-  static laNguoiThat(preLevel, samples) {
-    const nguong = Math.max((preLevel || 0) * NaotaVoice.NHA_TI_LE, NaotaVoice.NHA_SAN);
-    let hit = 0;
-    for (let i = 0; i < (samples || []).length; i++) if (samples[i] > nguong) hit++;
-    return hit >= NaotaVoice.NHA_MIN_HIT;
-  }
-
-  constructor(opts = {}) {
-    this.lang = opts.lang || "vi-VN";
-    this.inputOnly = !!opts.inputOnly;
-    // Đa ngôn ngữ (ô "Ngôn ngữ nghe" = auto): không cố định tiếng nào. this.lang vẫn giữ mã
-    // cụ thể gần nhất cho phần ĐỌC; chỉ phần NGHE mới bỏ ghim (xem setRecognitionLang).
-    this.langAuto = false;
-    this.onTranscript = opts.onTranscript || (() => {});
-    this.onInterim = opts.onInterim || (() => {});
-    this.onStart = opts.onStart || (() => {});
-    this.onEnd = opts.onEnd || (() => {});
-    this.onError = opts.onError || (() => {});
-    this.onTranscribing = opts.onTranscribing || (() => {});
-    this.preserveTranscript = !!opts.preserveTranscript;
-    this.onTranscriptSuggestion = opts.onTranscriptSuggestion || (() => {});
-    this.onPlaybackError = opts.onPlaybackError || (() => {});
-    this._sttEpoch = 0;
-    this._sttPending = 0;
-    this._earPending = 0;                              // commitWithEar đang chờ tai
-    this._sttControllers = new Set();
-    this._sttDelivery = Promise.resolve();
-    this._micEpoch = 0;
-    this._ttsEpoch = 0;
-    this._endpointText = "";
-    this._captureWaiters = new Set();
-
-    this.recognition = null;
-    this.synth = window.speechSynthesis;
-    this.isListening = false;
-    // Mỗi lần nạp trang đều bắt đầu TẮT, không nhớ lựa chọn cũ: mở trang lên mà máy tự nói là
-    // điều không ai chờ đợi. Chỉ thao tác BẬT MIC mới bật đọc, và chỉ trong phiên trang này
-    // (quick-settings.js gọi window.NaotaTts.set theo mic).
-    this.ttsEnabled = false;
-    this.vietnameseVoice = null;
-
-    // Edge TTS backend (server)
-    this.ttsBackend = opts.ttsBackend || "/tts"; // "/tts" hoặc null để dùng browser
-    this.ttsVoice = opts.ttsVoice || "en-US-EmmaMultilingualNeural"; // nhãn UI: Hoài My (nữ) | Nam Minh (nam) | 5 giọng đa ngôn ngữ (Ava, Emma, Andrew, Brian, William)
-    this.ttsRate = opts.ttsRate || "+5%";
-    this.currentAudio = null;
-    this.ttsQueue = [];
-    this.speechQueue = [];   // hàng đợi đọc nối tiếp (các bước trung gian + kết quả)
-    this.isPlaying = false;
-    this._resumeAfterTTS = false;  // mic đang mở khi TTS bắt đầu → đọc xong tự mở nghe lại
-    this._resumeTimer = null;
-
-    // ---- Voice V1 (voice-call-spec phụ lục A1): móc nối với đạo diễn voice-turn.js ----
-    // voice.js chỉ lo TAI và MIỆNG; luật "chờ bao lâu rồi gửi, có được ngắt không" nằm ở đạo
-    // diễn, app.js gắn các móc này. Không gắn thì hành vi cũ giữ nguyên (silenceMs cố định,
-    // chen ngang giết ngay).
-    this.endpointDelay = opts.endpointDelay || null;   // (text) -> ms im lặng trước khi gửi
-    this.managedEndpoint = false; // adaptive controller owns commit; capture end is only rollover
-    this.onBargeStart = opts.onBargeStart || null;     // NGHI có người chen ngang (đường cũ: tạm dừng chờ chữ)
-    this.onBargeConfirm = opts.onBargeConfirm || null; // ĐÃ CHẮC là người thật (nhá tiếng xong): dừng hẳn
-    this.onSpeakStart = opts.onSpeakStart || null;     // bắt đầu phát tiếng
-    this.onSpeakEnd = opts.onSpeakEnd || null;         // hết hàng đợi hoặc bị dừng
-    this.onSlow = opts.onSlow || null;                 // (bool) khúc TTS tải quá chậm
-    this.bargeEnabled = true;                          // công tắc "ngắt lời bằng giọng"
-    this.handsFree = false;                            // app.js bật khi đang nói chuyện bằng giọng
-    // 2 nhịp 100 ms là đủ để NGHI NGỜ, vì nghi ngờ chỉ dẫn tới một cú nhá tiếng 400 ms chứ
-    // không còn dừng hẳn. Tiếng ho hay tiếng đặt cốc chết ngay trong lúc nhá nên không cắt
-    // được câu nữa; đổi lại một tiếng "thôi" ngắn cũng kịp lọt vào cửa sổ thăm dò. Bản cũ
-    // phải để 5 nhịp vì lúc ấy chạm ngưỡng là câm luôn.
-    this.bargeMinTicks = 2;
-    // Mức vọng của phòng, TỰ HỌC theo từng câu và nhớ qua các lần mở trang. Chặn trên 0.3 để
-    // một giá trị rác trong localStorage không làm ngắt lời chết hẳn.
-    this._echoFloor = Math.min(0.3, parseFloat(localStorage.getItem("naota.nenVong")) || 0);
-    this._dangNha = false;                             // đang nhá tiếng để thăm dò
-    this._nhaTimer = null;
-    this._paused = false;                              // đang TẠM DỪNG vì nghi chen ngang
-    this._spokenChunks = [];                           // khúc đã phát xong trong lượt đọc này
-    // ---- Voice V3: đếm số TỪ đã ra tiếng, để bong bóng hiện chữ THEO LỜI ĐỌC (karaoke) ----
-    // Khác _spokenChunks (reset mỗi lượt đọc), số này chỉ reset khi app.js mở lượt chat mới, nên
-    // model chậm hơn loa (hàng đợi cạn rồi đầy lại) vẫn đếm liền. Câu tiến độ và tin nền đọc
-    // với opts.uncounted thì không tính, vì chúng không nằm trong câu trả lời.
-    this._wordsDone = 0;
-    this._countThis = true;
-    this._uncounted = [];
-
-    // ---- Voice V2: nghe bằng Groq Whisper (voice-call-spec phụ lục A4) ----
-    // Web Speech vẫn cho chữ tạm và điểm dừng câu; song song đó MediaRecorder ghi âm, hết câu
-    // thì gửi file lên /stt và chữ Groq THAY chữ Chrome. Groq lỗi thì giữ chữ Chrome. Bọc
-    // onTranscript ở đây để onend của recognition không phải biết gì về chuyện này.
-    this.sttUpload = false;                            // app.js bật khi cài đặt stt_provider = groq
-    this.sttUrl = "/stt";
-    this.sttSession = null;                            // app.js: () => id of the open chat, so its model's ear hears
-    this._rec = null;
-    this._recChunks = [];
-    const _userTranscript = this.onTranscript;
-    this.onTranscript = (text) => {
-      // Decide on the raw utterance before any optional upload, send or persistence.
-      if (opts.acceptTranscript && !opts.acceptTranscript(text)) {
-        // Web Speech hay nghe lệch tên gọi ("Nau ta ơi") nên rào chú ý chặn nhầm. Có tai thì để
-        // tai nghe lại rồi xét lại trên chữ đã chốt. Chỉ với câu mở đầu GẦN GIỐNG
-        // tên gọi, để tiếng TV trong phòng vẫn bị chặn trước khi tải lên.
-        if (this.sttUpload && opts.wakeCandidate && opts.wakeCandidate(text)) {
-          this._quaStt(text, (final) => { if (opts.acceptTranscript(final)) _userTranscript(final); });
-          return;
-        }
-        this._stopRecorder().catch(() => {});
-        return;
-      }
-      this._quaStt(text, _userTranscript);
-    };
-
-    // Audio analysis - cho hiệu ứng phát sáng theo âm thanh
-    this.audioCtx = null;
-    this.outAnalyser = null;   // âm Naota đọc (TTS)
-    this.inAnalyser = null;    // âm mic (khi nghe)
-    this.micStream = null;
-    this._freqData = new Uint8Array(64);
-
-    this._initRecognition();
-    if (!opts.inputOnly) this._loadVoices();
-  }
-
-  _ensureCtx() {
-    if (!this.audioCtx) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      this.audioCtx = new AC();
-      NaotaVoice.toSpeaker(this.audioCtx);   // read-aloud is routed through this context when it runs
-    }
-    if (this.audioCtx.state === "suspended") this.audioCtx.resume();
-    return this.audioCtx;
-  }
-
-  async _startMicMeter() {
-    if (this.inputOnly) return; // wake-only recognition needs no second capture or TTS graph
-    const epoch = this._micEpoch;
-    try {
-      const ctx = this._ensureCtx();
-      if (!this.micStream) {
-        // Bật khử vọng/khử ồn: giảm việc mic nghe lại chính giọng TTS (chống tự-kích-hoạt + lồng tiếng).
-        // The mic picked in Settings > Voice (audio-devices.js), the default one when it is gone.
-        const micOptions = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-        const st = await (window.NaotaAudioDevices ? window.NaotaAudioDevices.getMic(micOptions)
-          : navigator.mediaDevices.getUserMedia({ audio: micOptions }));
-        // Chỗ này là ASYNC, và cái chờ có thể rất lâu (hộp xin quyền chờ người bấm Cho phép).
-        // Trong lúc chờ, trên ĐIỆN THOẠI ta có thể đã quay lại NGHE: nhận luồng này vào là hai
-        // đường lại tranh mic và nhận dạng câm, đúng lỗi _nhaMicStream sinh ra để chặn. Trả
-        // ngay, đừng gán - lần đọc sau sẽ tự xin lại.
-        if (epoch !== this._micEpoch || (this._laDiDong() && (this.isListening || this._starting))) {
-          try { (st.getTracks ? st.getTracks() : []).forEach((t) => { try { t.stop(); } catch (e) {} }); } catch (e) {}
-          return;
-        }
-        this.micStream = st;
-      }
-      if (this.inAnalyser) { this._startRecorder(); return; }
-      const src = ctx.createMediaStreamSource(this.micStream);
-      const an = ctx.createAnalyser();
-      an.fftSize = 128;
-      src.connect(an);
-      this._micSource = src;
-      this.inAnalyser = an;
-    } catch (e) { /* mic meter optional */ }
-    this._startRecorder();   // Voice V2: có luồng mic rồi thì ghi âm cho Groq (nếu bật)
-  }
-
-  // ---- Voice V2: ghi âm song song với Web Speech, gửi Groq khi hết câu ----
-  _startRecorder() {
-    if (!this.sttUpload || !this.micStream || !this.isListening && !this._starting) return;
-    if (this._rec && this._rec.state === "recording") return;
-    if (typeof MediaRecorder === "undefined") return;
-    try {
-      let opts = {};
-      if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) opts = { mimeType: "audio/webm;codecs=opus" };
-      const rec = new MediaRecorder(this.micStream, opts);
-      const chunks = [];
-      this._recChunks = chunks;
-      // stop() giao chunk CUỐI trước onstop; nó vẫn thuộc recorder này dù lượt mới đã mở.
-      rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-      this._recComplete = !this._recognitionStarted;
-      rec.start(250);
-      this._rec = rec;
-    } catch (e) { this._rec = null; }
-  }
-
-  // Dừng ghi và trả Blob (null nếu không ghi gì). Gọi với giu=false để bỏ luôn (mic tắt vì TTS).
-  _stopRecorder() {
-    const rec = this._rec;
-    this._rec = null;
-    if (!rec || rec.state === "inactive") return Promise.resolve(null);
-    return new Promise((resolve) => {
-      const chunks = this._recChunks; this._recChunks = [];
-      rec.onstop = () => resolve(chunks.length ? new Blob(chunks, { type: rec.mimeType || "audio/webm" }) : null);
-      try { rec.stop(); } catch (e) { resolve(null); }
-    });
-  }
-
-  _quaStt(text, cb) {
-    // Đóng băng cấu hình lúc chốt, không lấy cài đặt của lượt mới sau một await.
-    const epoch = this._sttEpoch, upload = this.sttUpload, complete = this._recComplete;
-    const lang = this.langAuto ? "auto" : this.lang, url = this.sttUrl;
-    this._sttPending++;
-    this.onTranscribing(true);
-    const result = (async () => {
-      const blob = await this._stopRecorder();
-      // Bằng chứng về thời điểm thu, không phải số từ, quyết định bản audio có đủ câu không.
-      if (epoch !== this._sttEpoch || !upload || !complete) return text;
-      return this._taiNghe(blob, text, lang, url);
-    })();
-    const delivery = this._sttDelivery.catch(() => {}).then(async () => {
-      const finalText = await result;
-      if (epoch === this._sttEpoch) {
-        // Dashboard has already shown this utterance. A second recognizer can offer an
-        // alternative, but cannot silently change the user's committed words.
-        if (this.preserveTranscript && finalText !== text) this.onTranscriptSuggestion(finalText);
-        cb(this.preserveTranscript ? text : finalText);
-      }
-    }).finally(() => {
-      if (epoch === this._sttEpoch) {
-        this._sttPending--;
-        this.onTranscribing(this.isTranscribing);
-      }
-    });
-    this._sttDelivery = delivery;
-    return delivery;
-  }
-
-  // Gửi bản ghi một câu cho tai (POST /stt), trả chữ đã chốt; lỗi, quá 8 giây hay bản ghi quá
-  // ngắn thì trả chữ nháp. Dùng chung cho đường chốt thường (_quaStt) và commitWithEar.
-  async _taiNghe(blob, text, lang, url) {
-    if (!blob || blob.size < 2000) return text;
-    const ctl = new AbortController();
-    this._sttControllers.add(ctl);
-    const timer = setTimeout(() => ctl.abort(), 8000);
-    try {
-      const fd = new FormData();
-      const ext = blob.type.includes("mp4") ? "m4a" : blob.type.includes("ogg") ? "ogg" : "webm";
-      fd.append("file", blob, "voice." + ext);
-      fd.append("lang", lang);
-      // Bản nháp của Web Speech đi kèm: server đối chiếu, Groq BỊA câu kết video (audio thiếu
-      // tiếng) thì trả ok=false và ta giữ bản nháp (stt.khop_ban_nhap).
-      fd.append("draft", text);
-      let sid = "";
-      try { sid = typeof this.sttSession === "function" ? String(this.sttSession() || "") : ""; } catch (e) { sid = ""; }
-      if (sid) fd.append("session", sid);
-      const r = await fetch(url || this.sttUrl, { method: "POST", body: fd, signal: ctl.signal });
-      const d = await r.json();
-      return r.ok && d && d.ok && String(d.text || "").trim() ? String(d.text).trim() : text;
-    } catch (e) { return text; }
-    finally { clearTimeout(timer); this._sttControllers.delete(ctl); }
-  }
-
-  // Chế độ tự nhiên (voice-adaptive-ui.js) tự quyết điểm chốt câu rồi HUỶ phiên nhận dạng. Bản
-  // cũ huỷ luôn cả bản ghi nên câu không bao giờ tới tai. Ở đây tách bản ghi ra
-  // TRƯỚC khi huỷ, đưa cho tai, và trả Promise chữ đã chốt; không có tai thì trả chữ nháp.
-  commitWithEar(text) {
-    const upload = this.sttUpload, complete = this._recComplete;
-    const lang = this.langAuto ? "auto" : this.lang, url = this.sttUrl;
-    const blobP = this._stopRecorder();
-    this.cancelListening();
-    if (!upload || !complete) return blobP.then(() => text, () => text);
-    this._earPending++;
-    this.onTranscribing(true);
-    return blobP.then((blob) => this._taiNghe(blob, text, lang, url), () => text)
-      .finally(() => { this._earPending--; this.onTranscribing(this.isTranscribing); });
-  }
-
-  get isTranscribing() { return this._sttPending > 0 || this._earPending > 0; }
-
-  getInputLevel() {
-    if (!this.inAnalyser || !this.isListening) return 0;
-    this.inAnalyser.getByteFrequencyData(this._freqData);
-    let s = 0;
-    for (let i = 0; i < this._freqData.length; i++) s += this._freqData[i];
-    return Math.min(1, (s / this._freqData.length) / 200);
-  }
-
-  getOutputLevel() {
-    if (!this.outAnalyser) return 0;
-    this.outAnalyser.getByteFrequencyData(this._freqData);
-    let s = 0;
-    for (let i = 0; i < this._freqData.length; i++) s += this._freqData[i];
-    return Math.min(1, (s / this._freqData.length) / 180);
-  }
-
-  getLevel() {
-    return Math.max(this.getInputLevel(), this.getOutputLevel());
-  }
-
-  _initRecognition() {
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) {
-      console.warn("This browser does not support SpeechRecognition. Use Chrome or Edge.");
-      return;
-    }
-
-    this.recognition = new SR();
-    // Web Speech chỉ nhận một ngôn ngữ mỗi phiên. Khi Groq tự dò ngôn ngữ, dùng tiếng Việt
-    // làm bản dự phòng của trình duyệt; để lang rỗng có thể âm thầm chọn locale khác của máy.
-    this.recognition.lang = this.lang;
-    this.recognition.continuous = true;       // nghe liên tục, không dừng giữa câu
-    // iPhone/iPad: WebKit KHÔNG nghe liên tục được. Đặt continuous=true thì nó vào một phiên
-    // "ghi âm" không bao giờ tự kết thúc câu, và onend tự mở lại càng làm nó kéo dài - đúng
-    // cảnh bật mic mà nó thành chế độ ghi âm. Trên iOS mỗi lượt nói là một
-    // phiên: nói xong -> gửi -> vòng rảnh tay bên app.js mở lại khi Naota đọc xong.
-    if (this._laIOS()) this.recognition.continuous = false;
-    this.recognition.interimResults = true;
-    this.recognition.maxAlternatives = 1;
-
-    this.accumulatedTranscript = "";
-    this._committed = "";                     // chữ đã nghe ở các phiên trước trong CÙNG một lượt nói
-    this._duoiTam = "";                       // đuôi chữ TẠM (chưa final) của sự kiện onresult cuối
-    this._batDauLuot = 0;                     // mốc ms chữ đầu tiên của lượt này (trần TRAN_LUOT_MS)
-    this.userStopped = false;                 // user chủ động dừng?
-    this.silenceMs = 1500;                    // im lặng bao lâu thì tự gửi
-    this._silenceTimer = null;
-    this._starting = false;                   // đã gọi start() nhưng onstart chưa chạy
-    this._stopPending = false;                // có lệnh dừng tới trong lúc đang mở phiên
-    this._micHong = "";                       // lỗi mic KHÔNG thể tự thử lại (xem LOI_CHET)
-
-    this.recognition.onstart = () => {
-      this._starting = false;
-      this.isListening = true;
-      this.userStopped = false;
-      this.accumulatedTranscript = "";
-      this._duoiTam = "";
-      // Lệnh dừng tới TRƯỚC khi phiên kịp mở (bấm rồi thả Space thật nhanh, bấm nút mic hai
-      // lần liền): lúc đó isListening còn false nên stopListening() không dừng được gì, mic ở
-      // lại MỞ vĩnh viễn và onend còn tự khởi động lại. Người dùng tưởng đã tắt, thực ra Naota
-      // vẫn nghe: tiếng nhạc hay TV trong phòng được chép thành chữ rồi TỰ GỬI như tin của họ.
-      // Nợ đó trả ở đây - đóng phiên ngay khi nó vừa mở, không nhận chữ, không gửi gì.
-      if (this._stopPending) {
-        this._stopPending = false;
-        this.userStopped = true;             // chặn auto-restart trong onend
-        try { this.recognition.abort(); } catch (e) {}
-        return;
-      }
-      this.onStart();
-    };
-
-    this.recognition.onresult = (event) => {
-      // Đang phát TTS thì BỎ mọi kết quả nhận dạng: đó là mic nghe lại chính giọng Naota
-      // (SpeechRecognition thu riêng, KHÔNG được khử vọng như luồng đo mức âm), không phải
-      // user nói. Không chặn thì giọng Naota bị chép vào khung chat rồi tự gửi đi.
-      if ((this.isSpeaking() && !this._awaitingFirstAudio) || this._discardRecognition || (this._stopping && this._endpointText)) return;
-      // DỰNG LẠI từ TOÀN BỘ event.results mỗi lần, KHÔNG cộng dồn qua từng sự kiện.
-      // Bản cũ làm `accumulated += final` từ resultIndex trở đi. Chrome máy tính giao đúng
-      // từng mảnh một nên không sao; Chrome Android thì resultIndex thường đứng ở 0 và mỗi
-      // "final" lại chứa CẢ câu tới lúc đó, nên cộng dồn là chép câu ấy thêm một lần ở mỗi
-      // sự kiện: "Ok" + "Ok có" + "Ok có vẻ" + ... - tin dài cả trang
-      // Còn results là bức ảnh đầy đủ của phiên nên đọc lại từ 0 luôn đúng, và
-      // phần đã nghe ở phiên trước (Chrome tự đóng rồi ta mở lại) giữ ở _committed.
-      // Nối các mảnh bằng ghepManh chứ KHÔNG phải `+=`. Chrome Android giao nhiều mảnh cùng
-      // lúc trong một event, mà mảnh sau thường là BẢN DÀI HƠN của mảnh trước (cùng câu, thêm
-      // chữ) chứ không phải đoạn tiếp theo. Cộng thẳng là chép lại cả câu ở mỗi mảnh:
-      // "Em có" + "Em có nghe" + "Em có nghe thấy" ... - tin dài dần
-      // khi bật mic trên điện thoại. ghepManh thấy mảnh mới phủ đoạn đang có thì
-      // THAY, thấy đoạn mới thật thì mới nối thêm.
-      let interim = "", final = "";
-      for (let i = 0; i < event.results.length; i++) {
-        const transcript = (event.results[i][0] || {}).transcript || "";
-        if (event.results[i].isFinal) final = NaotaVoice.ghepManh(final, transcript);
-        else interim = NaotaVoice.ghepManh(interim, transcript);
-      }
-      this.accumulatedTranscript = this._ghepChuyenBien(final.trim());
-      // Nhớ ĐUÔI CHỮ TẠM của sự kiện cuối. WebKit trên iOS hay giao toàn chữ tạm rồi kết
-      // thúc phiên mà không bao giờ chốt final (nhất là sau nhiều lượt mở/đóng), nên onend
-      // chỉ nhìn accumulatedTranscript là mất trắng câu đã hiện trên màn hình - đúng cảnh
-      // chữ cam nhạt hiện rồi biến mất, không vào khung chat. Chrome
-      // máy tính chốt final trước onend nên tới đó đuôi này rỗng, không đổi gì.
-      this._duoiTam = interim.trim();
-      // Show user toàn bộ tích lũy + đoạn đang nghe
-      const display = NaotaVoice.ghepDuoiTam(this.accumulatedTranscript, interim);
-      if (display) {
-        this.onInterim(display);
-        if (this.managedEndpoint) {
-          clearTimeout(this._silenceTimer);
-          if (!this._batDauLuot) this._batDauLuot = Date.now();
-          if (Date.now() - this._batDauLuot >= NaotaVoice.TRAN_LUOT_MS && !this.userStopped) {
-            this._batDauLuot = Date.now();
-            try { this.recognition.stop(); } catch (e) { this.onError('rollover-failed'); }
-          }
-          return;
-        }
-        if (!this._batDauLuot) this._batDauLuot = Date.now();
-        // Reset đồng hồ im lặng - nói tiếp thì hoãn, im đủ lâu thì tự gửi. Có đạo diễn thì
-        // độ trễ tính theo câu (kết bằng liên từ thì chờ lâu hơn), không thì số cố định.
-        clearTimeout(this._silenceTimer);
-        // TRẦN CHO MỘT LƯỢT. Đồng hồ trên được hẹn lại ở MỌI mẩu chữ tạm, nên tiếng TV hay hai
-        // người nói chuyện trong phòng giữ nó không bao giờ nổ: chữ cứ dồn vào một lượt khổng
-        // lồ và Naota trông như điếc suốt cả đoạn đó (một lượt dài cả
-        // trang, lẫn tiếng TV, mà cuối mới có câu hỏi thật). Quá trần thì chốt NGAY thay vì hẹn
-        // tiếp: mỗi mẩu 30 giây đi qua cửa tạp âm ở bộ não giọng và bị bỏ nếu không nói với
-        // Naota, còn câu thật thì được trả lời trong vòng nửa phút chứ không phải hai phút.
-        if (Date.now() - this._batDauLuot >= NaotaVoice.TRAN_LUOT_MS) { this.stopListening(); return; }
-        let ms = this.silenceMs;
-        try { if (this.endpointDelay) ms = this.endpointDelay(display) || ms; } catch (e) {}
-        this._silenceTimer = setTimeout(() => this.stopListening(), ms);
-      }
-    };
-
-    this.recognition.onerror = (event) => {
-      this._starting = false;
-      // 'no-speech' không phải lỗi thật - auto-restart
-      if (event.error === "no-speech" || event.error === "aborted") {
-        return;
-      }
-      this.isListening = false;
-      // Ba lỗi này KHÔNG bao giờ tự khỏi khi thử lại: người dùng đã từ chối quyền, trình duyệt
-      // chặn dịch vụ nhận giọng, hoặc máy không có mic. Thử lại chỉ đẻ ra đúng lỗi đó.
-      //
-      // Không chốt ở đây thì thành VÒNG LẶP KHÔNG THOÁT ĐƯỢC, và đã xảy ra thật:
-      // onend thấy `userStopped` còn false nên mở lại phiên; phiên mới lại
-      // 'not-allowed'; app.js lại alert. Alert là hộp CHẶN, nên bấm OK xong là vòng kế tiếp
-      // nổ ngay - không còn đường nào bấm vào trang nữa. Đánh dấu `userStopped` để chặn luôn
-      // nhánh mở lại trong onend, chứ không chỉ ghi nhớ suông.
-      if (NaotaVoice.LOI_CHET.includes(event.error)) {
-        this._micHong = event.error;
-        this.userStopped = true;
-      }
-      this.onError(event.error);
-    };
-
-    this.recognition.onend = () => {
-      this._starting = false;
-      this._stopping = false;
-      // Nếu user chưa chủ động dừng → tự restart (giữ session sống khi user dừng nghĩ).
-      // iOS không: phiên kết thúc là hết một câu, gửi luôn (xem chú thích ở continuous).
-      if (!this.userStopped && !this._micHong && (!this._laIOS() || this.managedEndpoint)) {
-        try {
-          // Phiên mới thì event.results bắt đầu lại từ trống. Gói phần đã nghe vào
-          // _committed trước (kể cả đuôi tạm chưa kịp chốt), không thì onstart xoá trắng và
-          // nửa câu đầu biến mất.
-          this._committed = NaotaVoice.ghepDuoiTam(this.accumulatedTranscript || this._committed, this._duoiTam);
-          this._duoiTam = "";
-          this._chuyenLuc = Date.now();
-          this._starting = true;
-          this.recognition.start();
-          return;
-        } catch (e) {
-          this._starting = false;
-          if (this.managedEndpoint) {
-            this.isListening = false;
-            this.onError('restart-failed');
-            this.onEnd();
-            return;
-          }
-        }
-      }
-      this.isListening = false;
-      this._recognitionStarted = false;
-      for (const done of this._captureWaiters) done(true);
-      clearTimeout(this._silenceTimer);
-      // Gửi toàn bộ text đã tích luỹ khi user dừng. Đuôi chữ tạm chưa được chốt final thì
-      // ghép vào (iOS không bao giờ chốt; Chrome hiếm khi để sót), cùng phép ghép chống lặp
-      // với _committed: final đã phủ đuôi thì không ghép hai lần.
-      const finalText = NaotaVoice.ghepDuoiTam(
-        this.accumulatedTranscript || this._committed, this._duoiTam);
-      this._endpointText = "";
-      this._committed = "";
-      this._duoiTam = "";
-      this._batDauLuot = 0;            // lượt này khép lại: trần tính lại từ đầu ở lượt sau
-      if (finalText) this.onTranscript(finalText);
-      else this._stopRecorder().catch(() => {});
-      this.onEnd();
-    };
-  }
-
-  // Ghép phần đã chốt ở phiên trước với phần final của phiên này. Android đôi khi giao một
-  // final là BẢN DÀI HƠN của final trước (cùng câu, thêm chữ), nên câu mới mà mở đầu bằng câu
-  // cũ thì lấy câu mới thay vì nối - đó chính là cách "Ok có vẻ" không thành "Ok Ok có vẻ".
-  _ghepChuyenBien(finalNay) {
-    const cu = (this._committed || "").trim();
-    const moi = (finalNay || "").trim();
-    if (!moi) return cu;
-    if (!cu) return moi;
-    if (moi.startsWith(cu)) return moi;
-    if (cu.endsWith(moi)) return cu;
-    const sua = NaotaVoice.ghepSua(cu, moi);   // phiên mới giao lại BẢN SỬA của câu đã chốt
-    if (sua !== null) return sua;
-    return (cu + " " + moi).trim();
-  }
-
-  // Ghép MỘT MẢNH của event.results vào đoạn đang dựng trong CÙNG một sự kiện onresult.
-  // Thuần để test bằng node. Ba nước, so không phân biệt hoa thường và dấu câu cuối:
-  //   - mảnh mới mở đầu bằng cả đoạn đang có -> nó là bản dài hơn, THAY (gồm cả trùng khít);
-  //   - mảnh nhiều chữ đã nằm ở cuối đoạn -> đã chép rồi, BỎ;
-  //   - còn lại là đoạn mới thật -> nối thêm.
-  // Mảnh một chữ trùng đuôi thì vẫn nối, vì người ta có nói lặp thật ("không không").
-  static ghepManh(daCo, manh) {
-    const cu = String(daCo || "").trim();
-    const moi = String(manh || "").trim();
-    if (!moi) return cu;
-    if (!cu) return moi;
-    const chuan = (s) => s.toLowerCase().replace(/[.,!?;:…]+$/, "").trim();
-    const a = chuan(cu), b = chuan(moi);
-    if (b.startsWith(a)) return moi;
-    if (a.endsWith(b) && /\s/.test(b)) return cu;
-    const sua = NaotaVoice.ghepSua(cu, moi);
-    if (sua !== null) return sua;
-    return cu + " " + moi;
-  }
-
-  // Mảnh mới là BẢN SỬA của đoạn cuối câu đang có không? Có thì trả câu đã thay đoạn cuối bằng
-  // mảnh mới, không thì null. Thuần để test bằng node.
-  // Vì sao: Chrome Android không chỉ KÉO DÀI câu mà còn SỬA LẠI nó giữa các mảnh:
-  // "tìm hiểu cho anh Ford plat for" -> "tìm hiểu cho anh ford plat" (ngắn đi, đổi hoa thường)
-  // -> "... ford plat form". Luật tiền tố ở ghepManh không nhận ra nên nối thêm, và người dùng
-  // nhận được năm bản của cùng một câu nối nhau (máy tính bảng Android).
-  // Là bản sửa khi mảnh mới (từ 3 chữ) mở đầu ĐÚNG chữ mở đầu một đoạn cuối, và hai bên chỉ
-  // khác nhau ở MỘT chữ cuối, hoặc giống nhau từ 80% số chữ trở lên. Hai câu nói khác nhau
-  // thật ("xem báo cáo doanh thu" rồi "xem báo cáo chi phí", khác hai chữ, giống 71%) vẫn nối.
-  static ghepSua(daCo, manh) {
-    const cu = String(daCo || "").trim();
-    const moi = String(manh || "").trim();
-    const tokA = cu.match(/\S+/g) || [];
-    const tokB = moi.match(/\S+/g) || [];
-    if (tokB.length < 3 || !tokA.length) return null;
-    const chuan = (w) => w.toLowerCase().replace(/^[("'“‘]+|[.,!?;:…)"'”’]+$/g, "");
-    const na = tokA.map(chuan), nb = tokB.map(chuan);
-    const giong = (x, y) => {                // tỉ lệ chữ chung (dãy con chung dài nhất)
-      const d = Array.from({ length: x.length + 1 }, () => new Array(y.length + 1).fill(0));
-      for (let i = 1; i <= x.length; i++)
-        for (let j = 1; j <= y.length; j++)
-          d[i][j] = x[i - 1] === y[j - 1] ? d[i - 1][j - 1] + 1 : Math.max(d[i - 1][j], d[i][j - 1]);
-      return (2 * d[x.length][y.length]) / (x.length + y.length);
-    };
-    for (let p = Math.max(0, na.length - nb.length - 3); p < na.length; p++) {
-      if (na[p] !== nb[0]) continue;
-      const duoi = na.slice(p);
-      let chung = 0;
-      while (chung < duoi.length && chung < nb.length && duoi[chung] === nb[chung]) chung++;
-      if ((chung >= 3 && chung >= duoi.length - 1) || giong(duoi, nb) >= 0.8) {
-        let vt = 0;                           // vị trí ký tự của chữ thứ p trong câu gốc
-        const re = /\S+/g;
-        for (let k = 0; k <= p; k++) { const m = re.exec(cu); vt = m.index; }
-        const truoc = cu.slice(0, vt).trim();
-        return truoc ? truoc + " " + moi : moi;
-      }
-    }
-    return null;
-  }
-
-  // Ghép đuôi chữ TẠM (chưa final) vào phần đã chốt, lúc phiên kết thúc. Thuần để test bằng
-  // node. So không phân biệt hoa thường và dấu câu cuối, vì Chrome khi chốt final hay đổi
-  // "xem doanh thu" thành "Xem doanh thu." - cùng câu, không được ghép hai lần.
-  static ghepDuoiTam(daChot, duoi) {
-    const cu = String(daChot || "").trim();
-    const moi = String(duoi || "").trim();
-    if (!moi) return cu;
-    if (!cu) return moi;
-    const chuan = (s) => s.toLowerCase().replace(/[.,!?;:…]+$/, "").trim();
-    const a = chuan(cu), b = chuan(moi);
-    if (a === b || a.endsWith(b) || b.startsWith(a)) return b.startsWith(a) && b.length > a.length ? moi : cu;
-    const sua = NaotaVoice.ghepSua(cu, moi);
-    if (sua !== null) return sua;
-    return (cu + " " + moi).trim();
-  }
-
-  // Mic đang hỏng hẳn không? Nơi gọi dùng nó để TẮT chế độ rảnh tay thay vì cứ thử mãi.
-  micHong() { return this._micHong; }
-
-  _laIOS() {
-    if (this._iosCache === undefined) {
-      const ua = navigator.userAgent || "";
-      this._iosCache = /iP(hone|ad|od)/.test(ua)
-        || (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1);
-    }
-    return this._iosCache;
-  }
-
-  // Máy ĐIỆN THOẠI (Android hoặc iOS). Quan trọng vì điện thoại chỉ cho MỘT thứ thu mic một
-  // lúc, xem chú thích ở _nhaMicStream.
-  _laDiDong() {
-    if (this._diDongCache === undefined) {
-      const ua = navigator.userAgent || "";
-      this._diDongCache = this._laIOS() || /Android/i.test(ua);
-    }
-    return this._diDongCache;
-  }
-
-  // TRẢ mic về cho máy: tắt track, bỏ bộ đo, bỏ bộ ghi.
-  //
-  // VÌ SAO PHẢI CÓ. Trang này thu mic bằng HAI đường độc lập: luồng getUserMedia
-  // (đo mức âm cho hiệu ứng phát sáng, ngắt lời, ghi âm Groq) và SpeechRecognition, thứ tự
-  // thu bằng luồng RIÊNG của nó (xem 0.9.x, chính vì luồng riêng đó không được khử vọng nên
-  // mới có cả cơ chế tạm ngừng nhận dạng lúc TTS đọc). Máy tính chạy hai đường song song
-  // được. ĐIỆN THOẠI THÌ KHÔNG: đường nào chiếm mic trước thì đường kia câm.
-  //
-  // Bản cũ mở luồng getUserMedia rồi GIỮ SUỐT ĐỜI TRANG, không bao giờ tắt track, và mở nó
-  // ngay trước recognition.start(). Hệ quả:
-  //   - Lần đầu vào trang, quyền CHƯA cấp: getUserMedia treo lại chờ người bấm Cho phép, nên
-  //     nhận dạng kịp chiếm mic trước -> nghe được ĐÚNG MỘT LƯỢT.
-  //   - Xong lượt đó luồng mic đã nằm sẵn, lượt sau nhận dạng không còn mic -> câm.
-  //   - Tải lại trang: quyền đã cấp nên getUserMedia trả về gần như tức thì, chiếm mic trước
-  //     nhận dạng -> câm ngay từ lượt đầu. "Refresh là không nghe được."
-  //   - Reset quyền: hộp xin phép quay lại, lại có độ trễ, lại nghe được một lượt. "Phải
-  //     reset quyền mới nghe tiếp."
-  // Ba triệu chứng đó là một nguyên nhân, và nó là cuộc đua giữa hai đường thu mic.
-  //
-  // Chữa: trên điện thoại, lúc NGHE thì chỉ để SpeechRecognition giữ mic. Luồng getUserMedia
-  // chỉ sống trong lúc Naota ĐỌC, là lúc nhận dạng đã bị abort (xem _muteRecognition), nên
-  // ngắt lời vẫn nguyên vẹn. Thứ mất đi trên điện thoại chỉ là hiệu ứng phát sáng theo giọng
-  // lúc đang nghe, và bản ghi gửi Groq - hai thứ trang trí và tuỳ chọn, đổi lấy cái mic chạy.
-  _nhaMicStream() {
-    this._micEpoch++;
-    this._stopRecorder().catch(() => {});
-    try { if (this._micSource) this._micSource.disconnect(); } catch (e) {}
-    this._micSource = null;
-    const st = this.micStream;
-    this.micStream = null;
-    this.inAnalyser = null;
-    if (!st) return;
-    try {
-      (st.getTracks ? st.getTracks() : []).forEach((t) => { try { t.stop(); } catch (e) {} });
-    } catch (e) {}
-  }
-
-  // iOS chỉ cho phát âm thanh do CỬ CHỈ người dùng khởi động, và mỗi `new Audio()` là một
-  // phần tử mới chưa được "mở khoá". Bản cũ tạo Audio mới cho từng đoạn + một Audio preload,
-  // nên trên iPhone đoạn đầu phát được còn các đoạn sau bị chặn hoặc trễ - "đọc ngập ngừng,
-  // ngắt giữa chừng". Chữa: MỘT phần tử Audio dùng lại, mở khoá ngay trong cử chỉ bấm mic
-  // bằng một file WAV im lặng, sau đó chỉ đổi src.
-  _moKhoaAudioIOS() {
-    if (!this._laIOS() || this._iosUnlocked || this._iosUnlocking) return;
-    const a = this._iosAudio || new Audio();
-    a.setAttribute("playsinline", "");
-    // WAV PCM có 80 mẫu im lặng (10 ms), không phải tệp có data dài 0.
-    a.src = "data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0Ya" + "A".repeat(218);
-    this._iosAudio = a;
-    this._iosUnlocking = true;
-    a.play().then(() => { this._iosUnlocked = true; }, () => {
-      this._iosUnlocked = false;
-    }).finally(() => { this._iosUnlocking = false; });
-  }
-
-  _loadVoices() {
-    const load = () => {
-      const voices = this.synth.getVoices();
-      // Tìm giọng Vietnamese tốt nhất theo thứ tự ưu tiên
-      this.vietnameseVoice =
-        voices.find(v => v.lang === "vi-VN" && v.name.includes("Google")) ||
-        voices.find(v => v.lang === "vi-VN") ||
-        voices.find(v => v.lang.startsWith("vi")) ||
-        null;
-    };
-    load();
-    if (this.synth.onvoiceschanged !== undefined) {
-      this.synth.onvoiceschanged = load;
-    }
-  }
-
-  // `tuDong` = true nghĩa là máy tự gọi (vòng giữ mic của chế độ rảnh tay, mở lại sau TTS).
-  // Đường tự động KHÔNG được thử lại khi mic đã hỏng hẳn - đó chính là chỗ sinh vòng lặp.
-  // Còn người dùng bấm nút mic thì LUÔN được thử lại: họ có thể vừa mới cấp quyền trong cài
-  // đặt trình duyệt, và một cái nút bấm không lên là thứ không ai chẩn đoán nổi.
-  // `giuTieng` = true: mở nghe trong lúc audio đang TẠM DỪNG vì nghi chen ngang (Voice V1).
-  // Không được giết tiếng đang đọc ở đây, vì nếu hoá ra là chen ngang giả thì phải phát tiếp.
-  startListening(tuDong, giuTieng) {
-    // Tắt mic giữa cuộc gọi (thanh gọi): không mở nghe cho tới khi bật lại.
-    if (this.muted) return;
-    if (!this.recognition) {
-      this.onError("not-supported");
-      return;
-    }
-    if (this._dangKet()) this._goKet();
-    if (this.isListening || this._starting || this._stopping || (tuDong && this.isTranscribing)) return;
-    if (this._micHong) {
-      if (tuDong) return;
-      this._micHong = "";
-    }
-    // Mở nghe chủ động → huỷ mọi lịch tự-mở-lại còn treo
-    if (!giuTieng) this._resumeAfterTTS = false;
-    clearTimeout(this._resumeTimer);
-    this._endpointText = "";
-    this._committed = "";                     // lượt nói MỚI, không kéo chữ của lượt trước sang
-    this._batDauLuot = 0;                     // đồng hồ trần tính lại từ chữ đầu của lượt mới
-    // Stop TTS đang đọc nếu user bấm nói
-    if (!giuTieng) { this.synth.cancel(); this.stopSpeaking(); }
-    if (!tuDong) this._moKhoaAudioIOS(); // iOS: chỉ mở khoá trong cử chỉ bấm mic
-    this._starting = true;
-    this._recognitionStarted = false;
-    this._discardRecognition = false;
-    // Hạ nợ dừng của phiên TRƯỚC ở đây, không phải trong _moNhanDang: lệnh dừng tới trong lúc
-    // lượt đầu đang chờ luồng mic phải được giữ lại cho onstart trả.
-    this._stopPending = false;
-    // Điện thoại: TRẢ mic lại trước khi mở nhận dạng, không thì hai đường thu tranh nhau và
-    // nhận dạng câm (xem chú thích dài ở _nhaMicStream). Máy tính chạy song song được nên giữ
-    // nguyên hiệu ứng phát sáng như cũ.
-    if (this._laDiDong()) this._nhaMicStream();
-    else if (this.sttUpload && !this.micStream && !this.inputOnly) {
-      // Lượt ĐẦU sau khi tải trang mà có tai dạng tải lên: chờ luồng mic rồi mới mở
-      // nhận dạng. Không chờ thì bộ ghi bắt đầu SAU Web Speech, _recComplete = false, và câu
-      // đầu tiên không bao giờ tới tai. Chỉ chờ một lần: lượt sau luồng mic đã nằm sẵn. Bị
-      // dừng hay huỷ trong lúc chờ thì onstart tự đóng phiên (nợ _stopPending), như mọi lượt.
-      this._startMicMeter().then(() => this._moNhanDang());
-      return;
-    }
-    else this._startMicMeter();  // đo âm mic cho hiệu ứng phát sáng (kèm ghi âm Groq nếu bật)
-    this._moNhanDang();
-  }
-
-  _moNhanDang() {
-    try {
-      this._startRecorder(); // nếu đã có stream, bắt đầu thu TRƯỚC SpeechRecognition
-      this._recognitionStarted = true;
-      this._chuyenLuc = Date.now();
-      this.recognition.start();
-    } catch (e) {
-      // "InvalidStateError" = phiên trước đã/đang mở (vòng lặp giữ mic của chế độ rảnh tay gọi
-      // lại trong lúc phiên đầu chưa kịp onstart). Phiên đó vẫn sắp mở, nên KHÔNG được hạ cờ
-      // _starting: hạ là lệnh dừng tới sau không có chỗ ghi nợ, và mic kẹt mở lần nữa.
-      if (!e || e.name !== "InvalidStateError") this._starting = false;
-      this.onError("start-failed: " + e.message);
-    }
-  }
-
-  stopListening() {
-    clearTimeout(this._silenceTimer);
-    // User chủ động tắt nghe → không tự mở lại sau khi TTS đọc xong
-    this._resumeAfterTTS = false;
-    clearTimeout(this._resumeTimer);
-    if (this._stopping) return;
-    // Freeze only text already shown. If no result has arrived, stop() may deliver
-    // the very first final, which still needs to reach the conversation.
-    this._endpointText = NaotaVoice.ghepDuoiTam(this.accumulatedTranscript || this._committed, this._duoiTam);
-    if (this.recognition && this.isListening) {
-      this.userStopped = true;     // đánh dấu user chủ động dừng → không auto-restart
-      this._stopping = true;
-      this._chuyenLuc = Date.now();
-      try { this.recognition.stop(); } catch (e) { this._stopping = false; }
-    } else if (this._starting) {
-      // Phiên đang mở dở (start() đã gọi, onstart chưa chạy) nên chưa có gì để dừng. Ghi nợ
-      // lại, onstart sẽ đóng ngay. Bỏ nhánh này là mic kẹt mở - xem chú thích ở onstart.
-      this._stopPending = true;
-    }
-  }
-
-  // Rời phiên / đổi chế độ / Escape: kết quả đang chờ không được gửi vào hội thoại mới.
-  waitForCaptureEnd() {
-    if (!this.isListening && !this._starting && !this._stopping) return Promise.resolve(true);
-    return new Promise(resolve => {
-      const done = ok => { clearTimeout(timer); this._captureWaiters.delete(done); resolve(ok); };
-      // two silent seconds used to return false, and the caller then hung the call up with "mic not closed
-      // yet". A recognizer that does not close when told to is wedged: rebuild it, which releases the capture.
-      const timer = setTimeout(() => this._goKet(), 2000);
-      this._captureWaiters.add(done);
-    });
-  }
-
-  // stopListening vẫn CHỐT câu (thả Space); cancelListening HỦY câu và nhả tài nguyên.
-  cancelListening() {
-    this._sttEpoch++;
-    for (const ctl of this._sttControllers) ctl.abort();
-    this._sttControllers.clear();
-    this._sttDelivery = Promise.resolve();
-    this._sttPending = 0;
-    this._muteRecognition();
-    this.userStopped = true;
-    this._discardRecognition = true;
-    this._endpointText = "";
-    this.accumulatedTranscript = this._committed = this._duoiTam = "";
-    this._resumeAfterTTS = false;
-    clearTimeout(this._resumeTimer);
-    clearTimeout(this._silenceTimer);
-    this._nhaMicStream();
-    this.onInterim("");
-    this.onTranscribing(false);
-  }
-
-  toggleListening() {
-    if (this.isListening) this.stopListening();
-    else this.startListening();
-  }
-
-  // Đọc NGAY: ngắt phần đang đọc + xoá hàng đợi, rồi đọc đoạn này.
-  // opts.force = đọc kể cả khi đang tắt tiếng (dùng cho nút "nghe thử giọng").
-  speak(text, opts = {}) {
-    this.stopSpeaking();
-    this.enqueueSpeak(text, opts);
-  }
-
-  // Đọc NỐI TIẾP: thêm vào cuối hàng đợi, KHÔNG cắt ngang đoạn đang đọc.
-  // Dùng cho các cập nhật ở bước trung gian (stream).
-  enqueueSpeak(text, opts = {}) {
-    if (!this.ttsEnabled && !opts.force) return;
-    const clean = this._cleanForTTS(text);
-    if (!clean) return;
-    // Cùng một đoạn tới hai lần liền (socket nối lại giao trùng sự kiện, hay lượt cuối lặp
-    // lại đúng đoạn vừa stream) thì đọc một lần là đủ.
-    if (clean === this._lastQueued && !opts.force) return;
-    this._lastQueued = clean;
-    this.speechQueue.push(clean);
-    if (opts.uncounted) this._uncounted.push(clean);   // V3: không tính vào số từ đã đọc
-    if (!this.isPlaying) this._pumpQueue();
-    else this._preloadNextQueued();   // đang đọc khúc cuối của đoạn trước thì tải ngay đoạn này
-  }
-
-  // Tải trước audio của đoạn KẾ trong hàng đợi khi đoạn hiện tại đang ở khúc cuối, để hết
-  // khúc là phát liền. Trước đây chỉ tải trước trong CÙNG một đoạn, còn giữa hai đoạn (hai câu
-  // stream về liên tiếp) là một lượt chờ Edge TTS trọn vẹn: nghe như cắt từng câu.
-  _preloadNextQueued() {
-    if (this._laIOS() || this._preloaded || !this.ttsBackend) return;
-    if (!this.ttsChunks || this._chunkIndex !== this.ttsChunks.length - 1) return;
-    const next = this.speechQueue && this.speechQueue[0];
-    if (!next) return;
-    const first = this._splitForLatency(next)[0];
-    if (first) this._preloadUrl(this._chunkUrl(first, this._englishFlag(next)));
-  }
-
-  _preloadUrl(url) {
-    const na = new Audio(url);
-    na.preload = "auto";
-    try { na.load(); } catch (e) {}
-    this._preloaded = { url: url, audio: na };
-  }
-
-  // Lấy đoạn kế trong hàng đợi để đọc; hết hàng đợi thì dừng.
-  _pumpQueue() {
-    if (!this.speechQueue || this.speechQueue.length === 0) {
-      const dangDoc = this.isPlaying;
-      this.isPlaying = false;
-      this._awaitingFirstAudio = false;
-      this._paused = false;
-      this._stopBargeMonitor();
-      this._resumeRecognitionIfNeeded();             // đọc xong hết → mở nghe lại nếu trước đó mic đang mở
-      if (dangDoc && this.onSpeakEnd) { try { this.onSpeakEnd(); } catch (e) {} }
-      return;
-    }
-    if (!this.isPlaying) {
-      this._spokenChunks = [];                       // lượt đọc mới: phần "đã đọc" tính lại từ đầu
-      // Nền vọng học được ở lượt trước giữ lại nhưng HẠ dần: cắm tai nghe hay vặn nhỏ loa
-      // xong mà nền còn treo ở mức cũ thì ngắt lời lại hoá điếc. Hạ 30% mỗi lượt, vài câu là
-      // về đúng môi trường mới, mà vẫn không phải học lại từ số không mỗi lần.
-      this._echoFloor = this._echoFloor * 0.7;
-      this._awaitingFirstAudio = !!(this.managedEndpoint && this.handsFree);
-      if (!this._awaitingFirstAudio && this.onSpeakStart) { try { this.onSpeakStart(); } catch (e) {} }
-    }
-    this.isPlaying = true;
-    if (!this._awaitingFirstAudio) {
-      this._muteRecognition();
-      this._giuTaiKhiDoc();
-      this._startBargeMonitor();
-    }
-    const text = this.speechQueue.shift();
-    const ui = this._uncounted.indexOf(text);        // V3: đoạn này có tính vào số từ đã đọc không
-    this._countThis = ui < 0;
-    if (ui >= 0) this._uncounted.splice(ui, 1);
-    if (this.ttsBackend) this._speakBackend(text);   // Edge TTS (giọng Việt chuẩn)
-    else this._speakBrowser(text);                   // fallback Web Speech
-  }
-
-  // Naota bắt đầu đọc mà mic đang nghe → tạm NGỪNG nhận dạng (abort, bỏ kết quả dở),
-  // vì SpeechRecognition sẽ chép chính giọng TTS thành tin nhắn của user. Ngắt lời bằng
-  // giọng vẫn hoạt động - barge-in đo mức âm qua luồng mic đã khử vọng, không cần nhận dạng.
-  _muteRecognition() {
-    if (!this.recognition || (!this.isListening && !this._starting)) return;
-    this._resumeAfterTTS = true;
-    this._discardRecognition = true;
-    this._stopPending = this._starting;
-    this.userStopped = true;             // chặn auto-restart trong onend
-    clearTimeout(this._silenceTimer);
-    this.accumulatedTranscript = "";     // bỏ những gì lỡ nghe - không gửi
-    this._committed = "";
-    this._batDauLuot = 0;                // bỏ luôn đồng hồ trần của lượt vừa vứt
-    this._duoiTam = "";                  // cả đuôi chữ tạm, kẻo onend ghép nó thành tin
-    this.onInterim("");                  // xoá chữ đang hiện dở trên màn hình
-    this._stopRecorder().catch(() => {}); // Voice V2: bỏ đoạn ghi âm dở, không gửi Groq
-    this._chuyenLuc = Date.now();
-    try { this.recognition.abort(); } catch (e) {}
-  }
-
-  // The recognizer has been opening or closing for longer than KET_MS without a single event from the browser.
-  _dangKet() {
-    return !!(this._starting || this._stopping) && !!this._chuyenLuc
-      && Date.now() - this._chuyenLuc > NaotaVoice.KET_MS;
-  }
-
-  // Drop a wedged recognizer and build a fresh one (same language, same settings), then release anyone waiting
-  // for the capture to end. Without this only a page reload recovered (see KET_MS).
-  _goKet() {
-    const cu = this.recognition;
-    if (cu) {
-      try { cu.onstart = cu.onresult = cu.onerror = cu.onend = null; } catch (e) {}
-      try { cu.abort(); } catch (e) {}
-    }
-    const silenceMs = this.silenceMs;
-    this.isListening = false;
-    this._stopping = false;
-    this._recognitionStarted = false;
-    this._chuyenLuc = 0;
-    this._initRecognition();          // resets _starting, _stopPending, userStopped and the handlers
-    this.silenceMs = silenceMs;
-    try { console.warn("[voice] the browser recognizer stopped answering; rebuilt it"); } catch (e) {}
-    for (const done of this._captureWaiters) done(true);
-  }
-
-  _audioActuallyStarted(epoch) {
-    if (epoch !== this._ttsEpoch) return false;
-    if (this._awaitingFirstAudio) {
-      this._awaitingFirstAudio = false;
-      this._muteRecognition();
-      this._giuTaiKhiDoc();
-      this._startBargeMonitor();
-      if (this.onSpeakStart) this.onSpeakStart();
-    }
-    return true;
-  }
-
-  // Đọc xong (hoặc bị dừng) → mở nghe lại nếu mic từng bị tạm ngừng vì TTS.
-  // Chờ một nhịp cho đuôi âm tắt hẳn; phiên nhận dạng MỚI nên không dính giọng TTS cũ.
-  _resumeRecognitionIfNeeded() {
-    if (!this._resumeAfterTTS) return;
-    this._resumeAfterTTS = false;
-    clearTimeout(this._resumeTimer);
-    this._resumeTimer = setTimeout(() => {
-      if (!this.isPlaying && !this.isListening) this.startListening(true);
-    }, 400);
-  }
-
-  // Đang nói chuyện bằng giọng thì phải GIỮ luồng mic sống trong lúc Naota đọc, kể cả khi
-  // nhận dạng đã đóng. Ngắt lời đo mức âm chứ không đọc chữ, nên không có luồng mic là không
-  // có gì để đo và ngắt lời chết câm. Luồng mic vốn không bao giờ bị tắt tracks, nên thường
-  // chỉ cần nối lại bộ đo; lần đầu thì mở (quyền đã cấp từ lúc bật rảnh tay, không hỏi lại).
-  _giuTaiKhiDoc() {
-    if (!this.handsFree || !this.bargeEnabled) return;
-    // AudioContext bị treo (tab ẩn lâu, máy ngủ dậy) thì analyser trả toàn số im lặng và ngắt
-    // lời điếc mà không có lỗi nào báo. Đánh thức trước khi đo.
-    try { this._ensureCtx(); } catch (e) {}
-    if (this.micStream && this.inAnalyser) return;
-    // _startMicMeter là async: nối xong mới mở được bộ rình, nên phải mở lại ở đây chứ không
-    // dựa vào lời gọi đồng bộ ngay sau (lúc ấy inAnalyser còn chưa có, bộ rình thoát ngay).
-    try { this._startMicMeter().then(() => this._startBargeMonitor()).catch(() => {}); } catch (e) {}
-  }
-
-  // ---- Ngắt lời (barge-in): đang đọc mà nghe user nói đủ to/đủ lâu → dừng đọc + mở nghe ngay ----
-  _startBargeMonitor() {
-    // Ngắt lời chỉ khi user THỰC SỰ dùng giọng (đã cấp mic). Đo BIÊN ĐỘ SÓNG (time-domain RMS) từ
-    // luồng mic ĐÃ khử vọng - đúng độ TO thật, đáng tin hơn trung bình phổ (bị pha loãng bởi dải tần
-    // cao im lặng nên giọng nói không bao giờ chạm ngưỡng). Tự HIỆU CHỈNH theo nền (echo + ồn) đo
-    // trong ~600ms đầu để hợp mọi máy/môi trường, hạn chế tự-ngắt do nghe lại chính giọng TTS.
-    // ĐIỀU KIỆN RÌNH: đang trong một cuộc nói chuyện bằng giọng (rảnh tay), hoặc mic vừa bị
-    // tạm ngừng vì TTS.
-    //
-    // Bản cũ chỉ nhận `_resumeAfterTTS`, và đó là lý do ngắt lời CHƯA TỪNG chạy một lần nào
-    // trong hội thoại rảnh tay: nói xong thì đồng hồ im lặng gọi stopListening() nên mic ĐÓNG
-    // hẳn trước khi câu trả lời kịp đọc; tới lượt đọc, _muteRecognition() thấy isListening đã
-    // false nên thoát ngay và không đặt cờ ấy; vòng giữ mic trong app.js thì bỏ qua vì đang
-    // đọc. Cả ba chốt cùng đúng riêng lẻ mà ghép lại thành điếc hoàn toàn (thử thật
-    // nói chen vào, Naota đọc tiếp như không nghe thấy gì).
-    //
-    // Nỗi lo cũ vẫn được giữ nguyên, chỉ đổi chốt cho đúng chỗ: không được để luồng mic sống
-    // suốt đời trang rồi lần nào Naota đọc cũng rình, vì một tiếng động to trong phòng (nhạc,
-    // TV, người khác nói) sẽ tự mở mic rồi chép thành tin nhắn. Chốt đúng là "người dùng CÓ
-    // đang nói chuyện bằng giọng không" (handsFree), chứ không phải "mic có tình cờ còn mở
-    // không". Rảnh tay tắt thì Naota đọc trong im lặng, không nghe gì hết.
-    if (!this._resumeAfterTTS && !this.handsFree) return;
-    if (!this.bargeEnabled) return;                  // người dùng tắt "ngắt lời bằng giọng" trong Cài đặt nhanh
-    if (this._dangNha) return;                       // đang nhá tiếng thăm dò, đừng mở bộ rình thứ hai
-    if (this._bargeTimer || !this.micStream || !this.inAnalyser) return;
-    let hits = 0, gan = [];
-    // NGƯỠNG TỰ HỌC, không còn đo một lần rồi thôi. Bản cũ lấy nền trong 600 ms ĐẦU, mà bộ
-    // rình khởi động TRƯỚC lúc tiếng thật sự ra loa (còn đang tải file TTS), nên nền đo được
-    // là phòng im và ngưỡng rơi về sàn 0.045: loa ngoài mở to là vượt ngay, Naota tự ngắt
-    // lời mình. Nay nền là trung bình trượt của chính những nhịp KHÔNG nghi ngờ, nên nó dâng
-    // dần tới đúng mức vọng của phòng; thêm nữa mỗi lần nhá tiếng kết luận "là vọng" thì nền
-    // được nâng thẳng lên trên mức vừa đo (xem _ketThucNha), nên chỉ sau một hai lần là hết
-    // nghi oan.
-    this._bargeTimer = setInterval(() => {
-      if (!this.isPlaying || this._paused) { this._stopBargeMonitor(); return; }
-      const rms = this._micRms();
-      if (rms == null) return;
-      // KHÔNG gieo nền bằng mẫu đầu tiên. Gieo là ngưỡng lập tức thành 1,8 lần mức đang đo,
-      // nên chính mức ấy không bao giờ vượt nổi ngưỡng của nó: bộ rình tê liệt, không nhá
-      // tiếng lần nào, ngắt lời chết câm. Đã đo thấy trên trang thật. Nền chỉ được đi
-      // lên từ trung bình trượt và từ các lần nhá tiếng kết luận "là vọng".
-      const thresh = Math.max(NaotaVoice.BARGE_SAN, this._echoFloor * 1.8 + 0.01);
-      if (rms > thresh) {
-        gan.push(rms);
-        if (gan.length > 3) gan.shift();
-        if (++hits >= this.bargeMinTicks) {
-          this._stopBargeMonitor();
-          const pre = gan.reduce((a, b) => a + b, 0) / gan.length;
-          this._nhaTiengThuXem(pre);
-        }
-      } else {
-        hits = 0; gan = [];
-        this._echoFloor = this._echoFloor * 0.9 + rms * 0.1;   // chỉ học lúc không nghi ngờ
-      }
-    }, 100);
-  }
-
-  // Biên độ sóng (time-domain RMS) của luồng mic ĐÃ khử vọng. Đúng độ TO thật, đáng tin hơn
-  // trung bình phổ (bị pha loãng bởi dải tần cao im lặng nên giọng nói không bao giờ chạm
-  // ngưỡng). Trả null khi chưa có luồng mic.
-  _micRms() {
-    if (!this.inAnalyser) return null;
-    const N = this.inAnalyser.fftSize || 128;
-    if (!this._timeData || this._timeData.length !== N) this._timeData = new Uint8Array(N);
-    this.inAnalyser.getByteTimeDomainData(this._timeData);
-    let s = 0;
-    for (let k = 0; k < N; k++) { const dv = this._timeData[k] - 128; s += dv * dv; }
-    return Math.sqrt(s / N) / 128;   // 0..1 (im lặng ~0.005, nói thường ~0.05-0.2)
-  }
-
-  // Âm lượng loa theo trạng thái: đang nhá thì nhỏ, không thì đầy. Gọi ở MỌI chỗ gắn audio
-  // mới, vì mỗi khúc TTS là một phần tử Audio khác: quên một chỗ là khúc kế tiếp bật lại âm
-  // lượng đầy ngay giữa lúc đang thăm dò, hỏng hết phép so.
-  // The speaker picked in Settings > Voice (audio-devices.js); the default when none is or it is gone.
-  static toSpeaker(target) {
-    try { if (window.NaotaAudioDevices) window.NaotaAudioDevices.applySpeaker(target); } catch (e) {}
-  }
-
-  _apAmLuong(audio) {
-    try { if (audio) audio.volume = this._dangNha ? NaotaVoice.NHA_GAIN : 1; } catch (e) {}
-  }
-
-  // ---- Nhá tiếng để thăm dò: hạ âm lượng một nhá rồi đo lại ----
-  // Vọng của loa tụt theo âm lượng, giọng người thì không. So mức sau khi nhá với mức trước
-  // khi nhá là phân biệt được, không cần chờ nhận dạng trả chữ.
-  _nhaTiengThuXem(preLevel) {
-    if (this._dangNha) return;
-    this._dangNha = true;
-    this._apAmLuong(this.currentAudio);
-    // Web Speech không hạ được âm lượng giữa câu đang đọc, nên đường đó tạm dừng hẳn trong
-    // lúc thăm dò (vẫn đúng phép so: vọng biến mất, giọng người thì còn).
-    const dungSynth = !this.currentAudio && this.synth && this.synth.speaking;
-    if (dungSynth) { try { this.synth.pause(); } catch (e) {} }
-    const mau = [];
-    this._nhaTimer = setInterval(() => {
-      if (!this.isPlaying) { this._ketThucNha(false, preLevel, dungSynth); return; }
-      const rms = this._micRms();
-      if (rms != null) mau.push(rms);
-      if (mau.length >= NaotaVoice.NHA_TICKS) {
-        this._ketThucNha(NaotaVoice.laNguoiThat(preLevel, mau), preLevel, dungSynth);
-      }
-    }, 100);
-  }
-
-  _ketThucNha(laNguoi, preLevel, dungSynth) {
-    if (this._nhaTimer) { clearInterval(this._nhaTimer); this._nhaTimer = null; }
-    if (!this._dangNha) return;
-    this._dangNha = false;
-    this._apAmLuong(this.currentAudio);
-    if (dungSynth) { try { this.synth.resume(); } catch (e) {} }
-    if (laNguoi) {
-      this._bargeIn();
-      // Lưới an toàn: nơi nhận (đạo diễn) có thể nuốt cú ngắt vì trạng thái lệch. Còn đang
-      // đọc sau một nhịp nghĩa là không ai dừng gì cả, phải mở lại bộ rình chứ không thì
-      // ngắt lời chết câm tới hết câu trả lời và người dùng không hiểu vì sao.
-      setTimeout(() => { if (this.isPlaying && !this._paused) this._startBargeMonitor(); }, 300);
-      return;
-    }
-    // Là vọng của chính mình: nâng nền cho đúng mức ấy thôi nghi ngờ lần nữa, rồi đọc tiếp.
-    // Người nghe chỉ thấy tiếng nhỏ đi một nhá, không giật, không câm.
-    //
-    // Nền leo TỪNG BẬC chứ không nhảy thẳng tới mức vừa đo: một tiếng ho to (0.2) mà nhảy
-    // thẳng là nền treo ở đó, ngưỡng vọt lên gần 0.4 và mấy lượt sau nói gì Naota cũng không
-    // nghe. Leo bậc thì vọng thật (lặp lại liên tục) vẫn tới nơi sau một hai nhá, còn tiếng
-    // ho một lần chỉ đẩy được một bậc nhỏ.
-    const tran = (preLevel || 0) * 1.05;
-    this._echoFloor = Math.max(this._echoFloor, Math.min(tran, this._echoFloor * 1.6 + 0.02));
-    this._nhoNenVong();
-    this._startBargeMonitor();
-  }
-
-  _stopBargeMonitor() {
-    if (this._bargeTimer) { clearInterval(this._bargeTimer); this._bargeTimer = null; }
-  }
-
-  // Nhớ nền vọng qua các lần mở trang: phòng của một người thì gần như không đổi, nhớ được
-  // thì câu trả lời ĐẦU TIÊN sau khi tải trang đã có ngưỡng đúng, khỏi phải nhá tiếng vài lần
-  // để học lại từ số không. Hỏng localStorage (chế độ riêng tư) thì thôi, học lại cũng được.
-  _nhoNenVong() {
-    try { localStorage.setItem("naota.nenVong", String(this._echoFloor.toFixed(4))); } catch (e) {}
-  }
-
-  // Huỷ cuộc thăm dò đang dở (dừng đọc, đổi lượt): trả âm lượng về đầy, không để phần tử
-  // Audio kế tiếp thừa hưởng mức nhá.
-  _huyNha() {
-    if (this._nhaTimer) { clearInterval(this._nhaTimer); this._nhaTimer = null; }
-    if (!this._dangNha) return;
-    this._dangNha = false;
-    this._apAmLuong(this.currentAudio);
-    try { if (this.synth && this.synth.paused) this.synth.resume(); } catch (e) {}
-  }
-
-  // Đã nhá tiếng và chắc là người thật: DỪNG HẲN, không chờ nhận dạng xác nhận nữa.
-  // Đường cũ (onBargeStart) tạm dừng rồi đòi có chữ trong 2 giây mới coi là ngắt thật. Nghe
-  // thì chặt chẽ, dùng thì hỏng: nhận dạng chỉ được mở SAU khi tạm dừng, mà Chrome mất 0,5
-  // đến 1,5 giây mới trả chữ đầu tiên, nên một tiếng "thôi" hay "dừng lại" đã nói xong trước
-  // khi tai kịp mở. Không có chữ nào tới, đạo diễn kết luận chen ngang giả rồi đọc tiếp:
-  // đúng cảnh nói kiểu gì cũng không dừng được. Nay bằng chứng là phép
-  // nhá tiếng, chắc hơn chữ và có trong 400 ms, nên không cần cửa sổ chờ ấy nữa.
-  _bargeIn() {
-    if (this.onBargeConfirm) {
-      try { this.onBargeConfirm(); return; } catch (e) {}
-    }
-    if (this.onBargeStart) { try { this.onBargeStart(); return; } catch (e) {} }
-    this.stopSpeaking();       // dừng đọc ngay (không để chồng tiếng)
-    this.startListening(true); // máy tự mở lại (do đo được mức âm), không phải cú bấm
-  }
-
-  // ---- Voice V1: tạm dừng / phát tiếp / phần đã đọc ----
-  // Tạm dừng audio tại chỗ (không xoá hàng đợi). Recognition được mở bởi app.js ngay sau đó
-  // (startListening(true, true)) để xem người dùng có thật sự nói không.
-  pauseSpeaking() {
-    if (!this.isPlaying || this._paused) return false;
-    this._paused = true;
-    this._stopBargeMonitor();
-    this._huyNha();
-    try { if (this.currentAudio) this.currentAudio.pause(); } catch (e) {}
-    try { if (this.synth && this.synth.speaking) this.synth.pause(); } catch (e) {}
-    return true;
-  }
-
-  // Chen ngang giả (2 giây không có chữ): phát tiếp từ chỗ dừng.
-  resumeSpeaking() {
-    if (!this._paused) return false;
-    this._paused = false;
-    try { if (this.currentAudio) this.currentAudio.play().catch(() => {}); } catch (e) {}
-    try { if (this.synth && this.synth.paused) this.synth.resume(); } catch (e) {}
-    this._startBargeMonitor();
-    return true;
-  }
-
-  // Phần Naota ĐÃ ĐỌC RA TIẾNG trong lượt này: các khúc đã phát xong cộng phần khúc dở theo
-  // tỉ lệ thời gian, cắt ở ranh giới từ. Dùng khi bị ngắt lời thật, để tin kế tiếp mang
-  // "ngắt_lời=" và model không đọc lại từ đầu (mượn synchronized_transcript của LiveKit).
-  static demTu(s) { const m = String(s || "").trim().match(/\S+/g); return m ? m.length : 0; }
-
-  // V3: số từ đã THẬT SỰ ra loa kể từ lần reset (app.js reset khi mở lượt chat mới): khúc đã
-  // phát xong cộng phần khúc dở theo tỉ lệ thời gian. Bong bóng chat hiện đúng chừng ấy từ.
-  resetSpokenWords() { this._wordsDone = 0; }
-  spokenWords() {
-    let n = this._wordsDone;
-    try {
-      const a = this.currentAudio, i = this._chunkIndex;
-      if (this._countThis && this.isPlaying && a && this.ttsChunks && i != null && i < this.ttsChunks.length && a.duration > 0) {
-        const ratio = Math.max(0, Math.min(1, a.currentTime / a.duration));
-        n += Math.floor(NaotaVoice.demTu(this.ttsChunks[i]) * ratio);
-      }
-    } catch (e) {}
-    return n;
-  }
-
-  // Hiện cả cụm đang phát để chữ luôn sẵn để đọc, kể cả duration=Infinity
-  // của audio stream. Giữ spokenWords riêng cho ngữ cảnh khi bị ngắt lời.
-  visibleWords() {
-    const a = this.currentAudio, i = this._chunkIndex;
-    if (this._countThis && this.isPlaying && a && a.currentTime > 0 &&
-        this.ttsChunks && i != null && i < this.ttsChunks.length) {
-      return this._wordsDone + NaotaVoice.demTu(this.ttsChunks[i]);
-    }
-    return this.spokenWords();
-  }
-
-  lastSpokenPrefix() {
-    const parts = (this._spokenChunks || []).slice();
-    try {
-      const a = this.currentAudio;
-      const i = this._chunkIndex;
-      if (a && this.ttsChunks && i != null && i < this.ttsChunks.length && a.duration > 0) {
-        const text = this.ttsChunks[i];
-        const ratio = Math.max(0, Math.min(1, a.currentTime / a.duration));
-        let cut = Math.floor(text.length * ratio);
-        const sp = text.lastIndexOf(" ", cut);
-        if (sp > 0) cut = sp;
-        if (cut > 0) parts.push(text.slice(0, cut));
-      }
-    } catch (e) {}
-    return parts.join(" ").replace(/\s+/g, " ").trim();
-  }
-
-  _cleanForTTS(text) {
-    return text
-      // Naota's hidden blocks (<!-- NAOTA_... -->, even half-streamed) and an assistant's marker lines
-      // (NAOTA_REACT, NAOTA_LESSON) are never read aloud; the server strips them only after the stream.
-      .replace(/<!--[\s\S]*?(?:-->|$)/g, " ")
-      .replace(/^[ \t]*`?NAOTA_[A-Z_]+:.*$/gm, "")
-      .replace(/```[\s\S]*?```/g, " ")        // bỏ code block
-      .replace(/\*\*(.+?)\*\*/g, "$1")
-      .replace(/\*(.+?)\*/g, "$1")
-      .replace(/`(.+?)`/g, "$1")
-      .replace(/!\[.*?\]\(.*?\)/g, "")          // ảnh
-      .replace(/\[(.+?)\]\(.+?\)/g, "$1")       // link → giữ chữ
-      .replace(/^#{1,6}\s+/gm, "")              // heading
-      .replace(/^\s*\d+[.)]\s+/gm, "")          // list số
-      .replace(/^\s*[-*•]\s+/gm, "")            // list dấu đầu dòng
-      .replace(/\s*[\u2014\u2013]\s*/g, ", ")   // gạch ngang em/en (U+2014/2013) -> phẩy (hết khựng khi đọc)
-      .replace(/\s*\|\s*/g, ", ")               // ô bảng markdown
-      .replace(/\n{2,}/g, ". ")                 // đoạn mới → chấm
-      .replace(/\n/g, ", ")                     // xuống dòng → phẩy (liền mạch, vẫn có nhịp thở)
-      .replace(/\s*([,.])\s*([,.])/g, "$1")     // dồn dấu trùng (.,  ,. → .)
-      .replace(/\s{2,}/g, " ")
-      .trim();
-  }
-
-  // `en` = whether the WHOLE message the chunk belongs to is English (owner): the server reads an English
-  // answer in English, even with Hoai My picked, and keeps the Vietnamese way of saying English words in a Vietnamese
-  // answer. Decided per message, so one chunk of an English answer that names "Hội thoại" stays English.
-  _chunkUrl(text, en = this._msgEnglish) {
-    const flag = en ? `&en=${encodeURIComponent(en)}` : "";
-    return `${this.ttsBackend}?text=${encodeURIComponent(text)}&voice=${encodeURIComponent(this._voiceFor(text))}&rate=${encodeURIComponent(this.ttsRate)}${flag}`;
-  }
-
-  _englishFlag(text) {
-    const L = typeof window !== "undefined" && window.NaotaVoiceLang;
-    return L && L.englishFlag ? L.englishFlag(text) : "";
-  }
-
-  // "auto": the Edge voice follows the language of the text being read (voice-lang.js).
-  _voiceFor(text) {
-    if (this.ttsVoice !== "auto") return this.ttsVoice;
-    const L = typeof window !== "undefined" && window.NaotaVoiceLang;
-    if (!L) return "en-US-EmmaMultilingualNeural";
-    if (!this._langTracker) this._langTracker = new L.Tracker(String(this.lang || "vi").split("-")[0]);
-    return this._langTracker.pick(text);
-  }
-
-  async _speakBackend(text) {
-    // KHÔNG stopSpeaking ở đây - hàng đợi (_pumpQueue) điều phối thứ tự đọc.
-    // Chunk ĐẦU nhỏ (1 câu) để audio đầu tiên tổng hợp + tải NHANH → bớt khựng; các chunk sau to (liền mạch).
-    this._msgEnglish = this._englishFlag(text);
-    this.ttsChunks = this._splitForLatency(text);
-    this._preloaded = null;
-    this.isPlaying = true;
-    this._playChunk(0);
-  }
-
-  // Cắt câu ĐẦU ra riêng cho ngắn (phát nhanh), phần còn lại gộp chunk lớn cho liền mạch.
-  _splitForLatency(text) {
-    const sentences = this._sentences(text);
-    let first = (sentences.shift() || "").trim();
-    // Câu đầu vẫn dài → cắt tại dấu phẩy đầu tiên cho audio đầu ra thật nhanh.
-    if (first.length > 160) {
-      const c = first.indexOf(",");
-      if (c > 20 && c < 160) { sentences.unshift(first.slice(c + 1)); first = first.slice(0, c + 1).trim(); }
-    }
-    const chunks = [];
-    if (first) chunks.push(first);
-    const rest = sentences.join("").trim();
-    if (rest) chunks.push(...this._splitIntoChunks(rest, 600));
-    return chunks.filter(c => c.length > 0);
-  }
-
-  _playChunk(i, retry) {
-    const epoch = this._ttsEpoch;
-    // Hết chunk của đoạn này → chuyển sang đoạn kế trong hàng đợi (không tự dừng).
-    if (!this.ttsChunks || i >= this.ttsChunks.length) { this._pumpQueue(); return; }
-    if (this._laIOS()) {
-      // Đường iOS: một phần tử Audio dùng lại, KHÔNG preload, KHÔNG nối qua AudioContext
-      // (createMediaElementSource trên WebKit hay làm câm tiếng khi context chưa chạy).
-      const a = this._iosAudio || (this._iosAudio = new Audio());
-      a.onended = null; a.onerror = null;
-      a.src = this._chunkUrl(this.ttsChunks[i]) + (retry ? "&retry=1" : "");
-      this.currentAudio = a;
-      this._apAmLuong(a);      // đang nhá tiếng thăm dò thì khúc mới cũng phải nhỏ theo
-      this._chunkIndex = i;
-      let done = false;
-      const onFail = () => { if (done || epoch !== this._ttsEpoch) return; done = true; a.onerror = null; this._chunkFailed(i, retry); };
-      a.onended = () => {
-        if (done || epoch !== this._ttsEpoch) return;
-        done = true;
-        this._huyCanhTreo();
-        if (this._countThis) this._wordsDone += NaotaVoice.demTu(this.ttsChunks[i]);
-        this._playChunk(i + 1);
-      };
-      a.onerror = onFail;
-      a.onplaying = () => this._audioActuallyStarted(epoch);
-      a.play().catch(onFail);
-      this._canhTreo(a, onFail);   // treo im cũng phải đi tiếp, xem chú thích ở _canhTreo
-      return;
-    }
-    // Dùng audio đã preload nếu trùng URL (cùng đoạn hay đoạn kế trong hàng đợi), không thì
-    // tạo mới (retry = tạo mới, tránh cache lỗi).
-    const url = this._chunkUrl(this.ttsChunks[i]);
-    let audio = (!retry && this._preloaded && this._preloaded.url === url) ? this._preloaded.audio
-              : new Audio(url + (retry ? "&retry=1" : ""));
-    this._preloaded = null;
-    this.currentAudio = audio;
-    this._apAmLuong(audio);    // đang nhá tiếng thăm dò thì khúc mới cũng phải nhỏ theo
-    // The speaker picked in Settings > Voice (no picker on iPhone); a pick changed mid-call applies from here on.
-    NaotaVoice.toSpeaker(audio);
-    if (this.audioCtx) NaotaVoice.toSpeaker(this.audioCtx);
-    this._chunkIndex = i;
-    // Đo mạng: từ lúc gọi play() tới lúc thật sự phát. Quá slowMs thì báo "mạng chậm" - đây là
-    // số đo thật, không phải trạng thái vẽ cho có (spec Voice V1 mục 4).
-    const _t0 = Date.now();
-    audio.onplaying = () => {
-      if (!this._audioActuallyStarted(epoch)) return;
-      const cham = (Date.now() - _t0) > 2500;
-      if (this.onSlow && cham !== !!this._slowFlag) { this._slowFlag = cham; try { this.onSlow(cham); } catch (e) {} }
-    };
-
-    // Route analyser (cho hiệu ứng glow) chỉ khi context chạy + chưa route
-    try {
-      const ctx = this._ensureCtx();
-      if (ctx && ctx.state === "running" && !audio.__routed) {
-        audio.crossOrigin = "anonymous";
-        const src = ctx.createMediaElementSource(audio);
-        const an = ctx.createAnalyser();
-        an.fftSize = 128;
-        src.connect(an);
-        an.connect(ctx.destination);
-        this.outAnalyser = an;
-        audio.__routed = true;
-      }
-    } catch (e) { /* phát thẳng vẫn ổn */ }
-
-    // PRELOAD khúc kế tiếp ngay khi khúc này bắt đầu → khi hết là phát liền, không trống;
-    // khúc cuối thì tải trước đoạn KẾ trong hàng đợi.
-    if (i + 1 < this.ttsChunks.length) this._preloadUrl(this._chunkUrl(this.ttsChunks[i + 1]));
-    else this._preloadNextQueued();
-
-    // Một audio lỗi thì Chrome bắn CẢ sự kiện 'error' LẪN play() reject → phải chống xử lý 2 lần
-    // (nếu không: 2 retry chồng nhau + audio mồ côi stopSpeaking không dừng được). Cờ handled = xử lý đúng 1 lần.
-    let handled = false;
-    const onFail = () => {
-      if (handled || epoch !== this._ttsEpoch) return;
-      handled = true;
-      audio.onerror = null;
-      this._chunkFailed(i, retry);   // thử lại cùng giọng, vẫn lỗi thì báo lên giao diện
-    };
-    audio.onended = () => {
-      if (handled || epoch !== this._ttsEpoch) return;
-      this._huyCanhTreo();
-      handled = true;
-      this._spokenChunks.push(this.ttsChunks[i]);   // khúc này đã ra tiếng trọn vẹn
-      if (this._countThis) this._wordsDone += NaotaVoice.demTu(this.ttsChunks[i]);
-      this._playChunk(i + 1);
-    };
-    audio.onerror = onFail;
-    audio.play().catch(onFail);
-    this._canhTreo(audio, onFail);
-  }
-
-  // ---- Canh khúc audio TREO IM (mạng chậm, stream đứt giữa chừng) ----
-  // Thẻ <audio> có thể tắc mà KHÔNG bắn 'error' lẫn 'ended': stream Edge TTS đứt nửa chừng thì
-  // nó nằm im vĩnh viễn. Cả chuỗi đọc dừng tại đó, mọi thứ trong hàng đợi phía sau không bao
-  // giờ được phát, và `isPlaying` kẹt true nên enqueueSpeak chỉ xếp hàng chứ không mở đọc lại.
-  // Người dùng thấy đúng cảnh "trả lời xong hết nhưng không phát voice luôn" mà không có lỗi
-  // nào hiện ra. Treo thì coi như khúc hỏng:
-  // đi tiếp đường _chunkFailed (thử lại một lần, rồi bỏ khúc) để cả câu không chết theo nó.
-  _canhTreo(audio, onFail) {
-    this._huyCanhTreo();
-    let truoc = -1, im = 0;
-    this._treoTimer = setInterval(() => {
-      if (this.currentAudio !== audio || audio.ended) { this._huyCanhTreo(); return; }
-      if (this._paused) { im = 0; return; }          // tạm dừng có chủ ý thì không phải treo
-      const t = audio.currentTime || 0;
-      if (t > truoc + 0.05) { truoc = t; im = 0; return; }
-      im++;
-      // Chưa ra tiếng lần nào thì chờ rộng tay (mạng chậm, Edge tổng hợp lâu); đã phát rồi mà
-      // đứng im thì đó là stream đứt, cắt sớm hơn.
-      if (im >= (t > 0 ? NaotaVoice.TREO_DANG_PHAT : NaotaVoice.TREO_CHUA_PHAT)) {
-        this._huyCanhTreo();
-        onFail();
-      }
-    }, 1000);
-  }
-
-  _huyCanhTreo() {
-    if (this._treoTimer) { clearInterval(this._treoTimer); this._treoTimer = null; }
-  }
-
-  // Retry the selected voice once. A different voice requires an explicit selection.
-  _chunkFailed(i, retry) {
-    if (!this.ttsChunks || i >= this.ttsChunks.length) { this._pumpQueue(); return; }
-    if (!retry) { this._playChunk(i, true); return; }
-    this.stopSpeaking();
-    this.onPlaybackError("tts-unavailable");
-  }
-
-  // onDone: gọi khi đọc xong đoạn (mặc định: lấy đoạn kế trong hàng đợi).
-  _speakBrowser(text, onDone) {
-    const epoch = this._ttsEpoch;
-    const done = onDone || (() => this._pumpQueue());
-    const chunks = this._splitIntoChunks(text, 200);
-    const english = this._englishFlag(text) === "1";   // an English answer: no Vietnamese browser voice
-    let idx = 0;
-    const playNext = () => {
-      if (epoch !== this._ttsEpoch) return;
-      if (idx >= chunks.length) { done(); return; }
-      const piece = chunks[idx++];
-      const utter = new SpeechSynthesisUtterance(piece);
-      utter.lang = english ? "en-US" : this.lang;
-      if (this.vietnameseVoice && !english) utter.voice = this.vietnameseVoice;
-      utter.rate = 1.05;
-      utter.onstart = () => this._audioActuallyStarted(epoch);
-      utter.onend = () => { if (epoch !== this._ttsEpoch) return; if (this._countThis) this._wordsDone += NaotaVoice.demTu(piece); playNext(); };
-      utter.onerror = playNext;
-      this.synth.speak(utter);
-    };
-    playNext();
-  }
-
-  stopSpeaking() {
-    this._ttsEpoch++;
-    this._awaitingFirstAudio = false;
-    const dangDoc = this.isPlaying;
-    this._stopBargeMonitor();
-    this._huyCanhTreo();
-    this._huyNha();            // đang thăm dò dở thì bỏ, và trả âm lượng về đầy
-    this._paused = false;
-    this.synth.cancel();
-    if (this.currentAudio) {
-      this.currentAudio.pause();
-      this.currentAudio = null;
-    }
-    if (dangDoc && this.onSpeakEnd) { try { this.onSpeakEnd(); } catch (e) {} }
-    if (this._preloaded && this._preloaded.audio) {
-      try { this._preloaded.audio.pause(); } catch (e) {}
-    }
-    this._preloaded = null;
-    this.ttsChunks = null;
-    this.ttsQueue = [];
-    this.speechQueue = [];
-    this._lastQueued = "";
-    this.isPlaying = false;
-    this._resumeRecognitionIfNeeded();   // mic từng bị tạm ngừng vì TTS → mở nghe lại
-  }
-
-  setVoice(voiceName) {
-    this.ttsVoice = voiceName;
-  }
-
-  setRate(rate) {
-    this.ttsRate = rate;
-  }
-
-  setRecognitionLang(lang) {
-    // "auto" cho Groq Whisper tự dò tiếng (xem /stt). Web Speech chỉ nghe được một tiếng,
-    // nên nó dùng mã cụ thể gần nhất làm bản dự phòng. Giữ
-    // this.lang là mã cụ thể gần nhất để phần ĐỌC (utter.lang, chọn giọng Việt) không hỏng.
-    this.langAuto = lang === "auto";
-    if (!this.langAuto) this.lang = lang;
-    if (this.recognition) this.recognition.lang = this.lang;
-  }
-
-  // Sentences for TTS. Shares the chunker's rule: "2.10.3" and "1.5" are not sentence ends, and
-  // Japanese/Chinese stops (。！？) are, though no space follows them.
-  _sentences(text) {
-    const C = typeof window !== "undefined" && window.NaotaVoiceChunker;
-    if (C && C.splitSentences) { const out = C.splitSentences(text); return out.length ? out : [text]; }
-    return text.match(/[^.!?]+[.!?]+|\s*[^.!?]+$/g) || [text];
-  }
-
-  _splitIntoChunks(text, maxLen) {
-    const sentences = this._sentences(text);
-    const chunks = [];
-    let current = "";
-    for (const s of sentences) {
-      if ((current + s).length > maxLen && current) {
-        chunks.push(current.trim());
-        current = s;
-      } else {
-        current += s;
-      }
-    }
-    if (current.trim()) chunks.push(current.trim());
-    return chunks.filter(c => c.length > 0);
-  }
-
-  // Đang TẠM DỪNG (nghi chen ngang) thì KHÔNG tính là đang nói: onresult phải nhận chữ lúc
-  // này, vì đó chính là bằng chứng phân biệt chen ngang thật với tiếng ho.
-  isSpeaking() {
-    if (this._paused) return false;
-    return this.isPlaying || (this.synth && this.synth.speaking);
-  }
-
-  isPaused() { return !!this._paused; }
-
-  isSupported() {
-    return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
-  }
+	// Mic errors that a retry can never fix. Retrying only reproduces them, and when the caller
+	// reports through alert() that turns into a loop that locks the whole page:
+	//   not-allowed          permission refused, or the page is not a secure context
+	//   service-not-allowed  the browser blocks its speech service
+	//   audio-capture        no microphone at all (common on remote-desktop sessions)
+	static FATAL_MIC_ERRORS = ['not-allowed', 'service-not-allowed', 'audio-capture'];
+	// Ceiling for ONE utterance: after this many ms of talk with no pause, commit anyway instead
+	// of waiting for silence (see onresult). People giving an order pause well before it, so it
+	// only cuts what deserves cutting: an unbroken stream of TV or of someone else in the room.
+	static TRAN_LUOT_MS = 30000;
+	// How long start()/stop() may go without onstart, onend or onerror before the recognizer is
+	// treated as wedged. Chrome sometimes stops answering after many open/close cycles, which is
+	// exactly what the wait-for-name loop of a long live call does (after ~5 minutes it hears
+	// nothing, and calling again does not help). The flags then stayed set for good: no more
+	// listening, and every new call said "mic not closed yet" until a reload. See
+	// _rebuildWedgedRecognizer.
+	static WEDGE_MS = 5000;
+
+	// ---- Voice barge-in: the volume DIP trick ----
+	// A mic level meter cannot tell a human voice from the LOUDSPEAKER echoing back, so a fixed
+	// threshold was always wrong one way or the other: low and Naota heard itself and fell
+	// silent, high and nothing the user said would stop it. Instead of guessing, TEST: when
+	// someone might be talking, drop the speaker volume for a moment and measure again. Echo
+	// follows the volume down by an order of magnitude; a person does not. Comparing the level
+	// during the dip with the level before it settles it, with no manual calibration and no
+	// wait for recognized words (Web Speech needs 0.5 to 1.5 s for its first word, longer than a
+	// short "stop", which is why the old version could never be interrupted).
+	static BARGE_SAN = 0.045; // absolute floor of the suspicion threshold (0..1)
+	static NHA_GAIN = 0.12; // the dip: 12% volume
+	static NHA_TICKS = 4; // probe for 4 ticks of 100 ms
+	static NHA_MIN_HIT = 2; // 2 loud ticks during the dip = a real person
+	static DIP_KEEP_RATIO = 0.45; // keeping over 45% of the pre-dip level is not echo
+	static DIP_QUIET_FLOOR = 0.02; // below this the room is quiet, nothing to catch
+
+	// How many seconds a chunk may stand still before it counts as STALLED (see _canhTreo).
+	static TREO_CHUA_PHAT = 12; // no sound yet: be generous with slow networks
+	static TREO_DANG_PHAT = 6; // was playing and froze: the stream broke, cut sooner
+
+	// Were the samples taken during a dip a HUMAN voice? Pure, no DOM, so node can test it:
+	// speaker echo shrinks with the volume, a voice keeps its level.
+	static laNguoiThat(preLevel, samples) {
+		const bar = Math.max((preLevel || 0) * NaotaVoice.DIP_KEEP_RATIO, NaotaVoice.DIP_QUIET_FLOOR);
+		const loud = (samples || []).filter((level) => level > bar).length;
+		return loud >= NaotaVoice.NHA_MIN_HIT;
+	}
+
+	constructor(opts = {}) {
+		const noop = () => {};
+		this.lang = opts.lang || 'vi-VN';
+		this.inputOnly = !!opts.inputOnly;
+		// Multilingual listening ("auto"): nothing is pinned. this.lang still holds the latest
+		// concrete code for SPEAKING; only listening drops the pin (see setRecognitionLang).
+		this.langAuto = false;
+		this.onTranscript = opts.onTranscript || noop;
+		this.onInterim = opts.onInterim || noop;
+		this.onStart = opts.onStart || noop;
+		this.onEnd = opts.onEnd || noop;
+		this.onError = opts.onError || noop;
+		this.onTranscribing = opts.onTranscribing || noop;
+		this.preserveTranscript = !!opts.preserveTranscript;
+		this.onTranscriptSuggestion = opts.onTranscriptSuggestion || noop;
+		this.onPlaybackError = opts.onPlaybackError || noop;
+		this._transcriptEpoch = 0;
+		this._pendingTranscripts = 0;
+		this._pendingEarCommits = 0; // commitWithEar calls still waiting for the ear
+		this._uploadAborts = new Set();
+		this._sttDelivery = Promise.resolve();
+		this._micGeneration = 0;
+		this._speechGeneration = 0;
+		this._frozenText = '';
+		this._captureEndWaiters = new Set();
+
+		this.recognition = null;
+		this.synth = window.speechSynthesis;
+		this.isListening = false;
+		// Every page load starts with reading aloud OFF and does not remember the last choice: a
+		// page that starts talking on its own is a surprise nobody wants. Only switching the MIC
+		// on turns reading on, and only for this page session (quick-settings.js calls
+		// window.NaotaTts.set along with the mic).
+		this.ttsEnabled = false;
+		this.vietnameseVoice = null;
+
+		// Edge TTS on the server; null means use the browser voice.
+		this.ttsBackend = opts.ttsBackend || '/tts';
+		// UI labels: Hoai My (female) | Nam Minh (male) | 5 multilingual voices (Ava, Emma, Andrew,
+		// Brian, William).
+		this.ttsVoice = opts.ttsVoice || 'en-US-EmmaMultilingualNeural';
+		this.ttsRate = opts.ttsRate || '+5%';
+		this.currentAudio = null;
+		this.ttsQueue = [];
+		this.speechQueue = []; // texts read back to back (progress lines + the answer)
+		this.isPlaying = false;
+		this._resumeAfterTTS = false; // mic was open when speech began: reopen it afterwards
+		this._reopenTimer = null;
+
+		// ---- Voice V1 (voice-call-spec appendix A1): hooks for the voice-turn.js director ----
+		// This file only owns the EAR and the MOUTH. The rules ("how long to wait before sending,
+		// may the user interrupt") live in the director, which app.js wires in here. Unwired, the
+		// old behaviour stays: fixed silenceMs, and a barge-in stops speech at once.
+		this.endpointDelay = opts.endpointDelay || null; // (text) -> ms of silence before sending
+		this.managedEndpoint = false; // adaptive controller owns commit; capture end is only rollover
+		this.onBargeStart = opts.onBargeStart || null; // SUSPECTED interruption (old path: pause, wait for words)
+		this.onBargeConfirm = opts.onBargeConfirm || null; // CONFIRMED a real person (after the dip): stop
+		this.onSpeakStart = opts.onSpeakStart || null; // sound starts
+		this.onSpeakEnd = opts.onSpeakEnd || null; // queue drained or stopped
+		this.onSlow = opts.onSlow || null; // (bool) a TTS chunk takes too long to arrive
+		this.bargeEnabled = true; // the "interrupt by voice" switch
+		this.handsFree = false; // app.js sets it during a voice conversation
+		// Two 100 ms ticks are enough to SUSPECT, because suspicion only leads to a 400 ms dip and
+		// no longer to a full stop. A cough or a cup set down dies during the dip and cannot cut
+		// a sentence, while a short "stop" still lands inside the probe window. The old version
+		// needed 5 ticks because crossing the line meant going silent right away.
+		this.bargeMinTicks = 2;
+		// The room's echo level, LEARNED sentence by sentence and remembered across page loads.
+		// Capped at 0.3 so a junk value in localStorage cannot kill barge-in for good.
+		this._echoFloor = Math.min(0.3, parseFloat(localStorage.getItem('naota.nenVong')) || 0);
+		this._dangNha = false; // a probing dip is running
+		this._dipTimer = null;
+		this._paused = false; // PAUSED because an interruption is suspected
+		this._finishedChunks = []; // chunks fully played in this reading
+		// ---- Voice V3: count the WORDS already spoken so the bubble reveals text with the voice ----
+		// Unlike _finishedChunks (reset per reading) this only resets when app.js opens a new chat
+		// turn, so a model slower than the speaker (queue empties, then refills) keeps counting.
+		// Progress lines and background notices read with opts.uncounted do not count, since they
+		// are not part of the answer.
+		this._wordsDone = 0;
+		this._countThis = true;
+		this._uncounted = [];
+
+		// ---- Voice V2: transcription on the server (voice-call-spec appendix A4) ----
+		// Web Speech still gives the live words and the end of the sentence; meanwhile a
+		// MediaRecorder captures the audio, and at the end of the sentence the file goes to /stt
+		// and the server's text REPLACES Chrome's. If the server fails, Chrome's text stays.
+		// onTranscript is wrapped here so the recognizer's onend needs to know nothing about it.
+		this.sttUpload = false; // app.js sets it when stt_provider = groq
+		this.sttUrl = '/stt';
+		this.sttSession = null; // app.js: () => id of the open chat, so its model's ear hears
+		this._rec = null;
+		this._recordingParts = [];
+		const deliver = this.onTranscript;
+		this.onTranscript = (text) => {
+			// Decide on the raw utterance before any optional upload, send or persistence.
+			if (!opts.acceptTranscript || opts.acceptTranscript(text)) {
+				this._quaStt(text, deliver);
+				return;
+			}
+			// Web Speech often mishears the wake name, so the attention gate can block by mistake.
+			// With an ear available, let it listen again and judge the committed text instead, but
+			// only for openings that LOOK like the name, so room TV is still dropped before upload.
+			if (this.sttUpload && opts.wakeCandidate && opts.wakeCandidate(text)) {
+				this._quaStt(text, (heard) => {
+					if (opts.acceptTranscript(heard)) deliver(heard);
+				});
+				return;
+			}
+			this._stopRecorder().catch(() => {});
+		};
+
+		// Audio analysis for the glow that follows the sound.
+		this.audioCtx = null;
+		this.outAnalyser = null; // what Naota says (TTS)
+		this.inAnalyser = null; // the mic (while listening)
+		this.micStream = null;
+		this._spectrum = new Uint8Array(64);
+
+		this._buildRecognizer();
+		if (!opts.inputOnly) this._pickBrowserVoice();
+	}
+
+	_ensureCtx() {
+		if (!this.audioCtx) {
+			const Ctx = window.AudioContext || window.webkitAudioContext;
+			this.audioCtx = new Ctx();
+			NaotaVoice.toSpeaker(this.audioCtx); // read-aloud is routed through this context when it runs
+		}
+		if (this.audioCtx.state === 'suspended') this.audioCtx.resume();
+		return this.audioCtx;
+	}
+
+	async _startMicMeter() {
+		if (this.inputOnly) return; // wake-only recognition needs no second capture or TTS graph
+		const generation = this._micGeneration;
+		try {
+			const ctx = this._ensureCtx();
+			if (!this.micStream) {
+				// Echo cancelling and noise suppression keep the mic from hearing the TTS voice (no
+				// self-trigger, no doubled speech). The mic comes from Settings > Voice
+				// (audio-devices.js), or the default one when that is gone.
+				const constraints = {
+					echoCancellation: true,
+					noiseSuppression: true,
+					autoGainControl: true,
+				};
+				const devices = window.NaotaAudioDevices;
+				const stream = await (devices
+					? devices.getMic(constraints)
+					: navigator.mediaDevices.getUserMedia({ audio: constraints }));
+				// The await can be long (the permission prompt waits for a click). Meanwhile a PHONE
+				// may already be LISTENING again; taking this stream would make both capture paths
+				// fight over the mic and mute recognition, the exact bug _nhaMicStream prevents.
+				// Give it back at once; the next reading asks again.
+				const stale = generation !== this._micGeneration;
+				if (stale || (this._laDiDong() && (this.isListening || this._starting))) {
+					NaotaVoice._stopTracks(stream);
+					return;
+				}
+				this.micStream = stream;
+			}
+			if (this.inAnalyser) {
+				this._startRecorder();
+				return;
+			}
+			const source = ctx.createMediaStreamSource(this.micStream);
+			const meter = ctx.createAnalyser();
+			meter.fftSize = 128;
+			source.connect(meter);
+			this._micNode = source;
+			this.inAnalyser = meter;
+		} catch (e) {
+			// the meter is optional
+		}
+		this._startRecorder(); // Voice V2: with a mic stream, record for the server ear (if on)
+	}
+
+	static _stopTracks(stream) {
+		try {
+			for (const track of stream.getTracks ? stream.getTracks() : []) {
+				try {
+					track.stop();
+				} catch (e) {}
+			}
+		} catch (e) {}
+	}
+
+	// ---- Voice V2: record next to Web Speech, send to the server at the end of a sentence ----
+	_startRecorder() {
+		const capturing = this.isListening || this._starting;
+		if (!this.sttUpload || !this.micStream || !capturing) return;
+		if (this._rec && this._rec.state === 'recording') return;
+		if (typeof MediaRecorder === 'undefined') return;
+		try {
+			const opus = 'audio/webm;codecs=opus';
+			const canOpus = MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(opus);
+			const recorder = new MediaRecorder(this.micStream, canOpus ? { mimeType: opus } : {});
+			const parts = [];
+			this._recordingParts = parts;
+			// stop() hands over the LAST part before onstop; it still belongs to this recorder even
+			// when a new turn has started.
+			recorder.ondataavailable = (e) => {
+				if (e.data && e.data.size) parts.push(e.data);
+			};
+			this._recComplete = !this._recognizerOpened;
+			recorder.start(250);
+			this._rec = recorder;
+		} catch (e) {
+			this._rec = null;
+		}
+	}
+
+	// Stop recording and resolve with a Blob (null when nothing was captured).
+	_stopRecorder() {
+		const recorder = this._rec;
+		this._rec = null;
+		if (!recorder || recorder.state === 'inactive') return Promise.resolve(null);
+		const parts = this._recordingParts;
+		this._recordingParts = [];
+		return new Promise((resolve) => {
+			recorder.onstop = () => {
+				const type = recorder.mimeType || 'audio/webm';
+				resolve(parts.length ? new Blob(parts, { type }) : null);
+			};
+			try {
+				recorder.stop();
+			} catch (e) {
+				resolve(null);
+			}
+		});
+	}
+
+	_quaStt(text, cb) {
+		// Freeze the settings at commit time; a later turn's settings must not leak in after an await.
+		const epoch = this._transcriptEpoch;
+		const upload = this.sttUpload;
+		const whole = this._recComplete;
+		const lang = this.langAuto ? 'auto' : this.lang;
+		const url = this.sttUrl;
+		this._pendingTranscripts++;
+		this.onTranscribing(true);
+		const heard = this._stopRecorder().then((blob) =>
+			// Whether the recording covers the whole sentence is proven by when it started, not by
+			// counting words.
+			epoch === this._transcriptEpoch && upload && whole
+				? this._askEar(blob, text, lang, url)
+				: text,
+		);
+		const handOver = async () => {
+			const finalText = await heard;
+			if (epoch !== this._transcriptEpoch) return;
+			// The dashboard already shows this utterance. A second recognizer may suggest another
+			// reading, but it cannot silently change the words the user committed.
+			if (this.preserveTranscript && finalText !== text) this.onTranscriptSuggestion(finalText);
+			cb(this.preserveTranscript ? text : finalText);
+		};
+		const delivery = this._sttDelivery
+			.catch(() => {})
+			.then(handOver)
+			.finally(() => {
+				if (epoch !== this._transcriptEpoch) return;
+				this._pendingTranscripts--;
+				this.onTranscribing(this.isTranscribing);
+			});
+		this._sttDelivery = delivery;
+		return delivery;
+	}
+
+	// Send one sentence's recording to the ear (POST /stt) and resolve with the committed text.
+	// Errors, more than 8 seconds or a too-short recording fall back to the draft. Shared by the
+	// normal commit (_quaStt) and commitWithEar.
+	async _askEar(blob, text, lang, url) {
+		if (!blob || blob.size < 2000) return text;
+		const abort = new AbortController();
+		this._uploadAborts.add(abort);
+		const timer = setTimeout(() => abort.abort(), 8000);
+		try {
+			const form = new FormData();
+			const type = blob.type;
+			const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
+			form.append('file', blob, 'voice.' + ext);
+			form.append('lang', lang);
+			// The Web Speech draft goes along: the server compares, and when the ear INVENTS a
+			// closing line (audio missing words) it answers ok=false and the draft is kept
+			// (stt.khop_ban_nhap).
+			form.append('draft', text);
+			let session = '';
+			try {
+				if (typeof this.sttSession === 'function') session = String(this.sttSession() || '');
+			} catch (e) {
+				session = '';
+			}
+			if (session) form.append('session', session);
+			const reply = await fetch(url || this.sttUrl, {
+				method: 'POST',
+				body: form,
+				signal: abort.signal,
+			});
+			const data = await reply.json();
+			const said = data ? String(data.text || '').trim() : '';
+			return reply.ok && data && data.ok && said ? String(data.text).trim() : text;
+		} catch (e) {
+			return text;
+		} finally {
+			clearTimeout(timer);
+			this._uploadAborts.delete(abort);
+		}
+	}
+
+	// Natural mode (voice-adaptive-ui.js) decides the end of a sentence itself and then CANCELS
+	// recognition. That used to cancel the recording too, so the sentence never reached the ear.
+	// Here the recording is taken out BEFORE cancelling and handed to the ear; the result is a
+	// Promise of the committed text, or of the draft when there is no ear.
+	commitWithEar(text) {
+		const upload = this.sttUpload;
+		const whole = this._recComplete;
+		const lang = this.langAuto ? 'auto' : this.lang;
+		const url = this.sttUrl;
+		const recording = this._stopRecorder();
+		this.cancelListening();
+		const draft = () => text;
+		if (!upload || !whole) return recording.then(draft, draft);
+		this._pendingEarCommits++;
+		this.onTranscribing(true);
+		return recording
+			.then((blob) => this._askEar(blob, text, lang, url), draft)
+			.finally(() => {
+				this._pendingEarCommits--;
+				this.onTranscribing(this.isTranscribing);
+			});
+	}
+
+	get isTranscribing() {
+		return this._pendingTranscripts > 0 || this._pendingEarCommits > 0;
+	}
+
+	_meanLevel(analyser, scale) {
+		analyser.getByteFrequencyData(this._spectrum);
+		const total = this._spectrum.reduce((sum, bin) => sum + bin, 0);
+		return Math.min(1, total / this._spectrum.length / scale);
+	}
+
+	getInputLevel() {
+		return this.inAnalyser && this.isListening ? this._meanLevel(this.inAnalyser, 200) : 0;
+	}
+
+	getOutputLevel() {
+		return this.outAnalyser ? this._meanLevel(this.outAnalyser, 180) : 0;
+	}
+
+	getLevel() {
+		return Math.max(this.getInputLevel(), this.getOutputLevel());
+	}
+
+	_buildRecognizer() {
+		const Recognizer = window.SpeechRecognition || window.webkitSpeechRecognition;
+		if (!Recognizer) {
+			console.warn('This browser does not support SpeechRecognition. Use Chrome or Edge.');
+			return;
+		}
+		const rec = new Recognizer();
+		this.recognition = rec;
+		// Web Speech takes one language per session. When the server ear detects the language,
+		// Vietnamese is the browser's fallback; an empty lang could silently pick another locale.
+		rec.lang = this.lang;
+		rec.continuous = true; // keep listening, do not stop mid-sentence
+		// iPhone/iPad: WebKit cannot listen continuously. With continuous=true it enters a
+		// "recording" session that never ends a sentence, and onend restarting it only stretches
+		// it, so switching the mic on turned into a voice recorder. On iOS each utterance is one
+		// session: speak -> send -> the hands-free loop in app.js reopens after Naota reads.
+		if (this._laIOS()) rec.continuous = false;
+		rec.interimResults = true;
+		rec.maxAlternatives = 1;
+
+		this.accumulatedTranscript = '';
+		this._committed = ''; // words heard in earlier sessions of the SAME utterance
+		this._duoiTam = ''; // the interim (not final) tail of the last onresult
+		this._batDauLuot = 0; // ms of this utterance's first word (TRAN_LUOT_MS ceiling)
+		this.userStopped = false; // did the user stop on purpose?
+		this.silenceMs = 1500; // silence before sending on its own
+		this._silenceTimer = null;
+		this._starting = false; // start() called, onstart not yet
+		this._stopPending = false; // a stop arrived while the session was opening
+		this._deadMicError = ''; // a mic error that retrying cannot fix (FATAL_MIC_ERRORS)
+
+		rec.onstart = () => this._onRecognizerStart();
+		rec.onresult = (event) => this._onRecognizerResult(event);
+		rec.onerror = (event) => this._onRecognizerError(event);
+		rec.onend = () => this._onRecognizerEnd();
+	}
+
+	_onRecognizerStart() {
+		this._starting = false;
+		this.isListening = true;
+		this.userStopped = false;
+		this.accumulatedTranscript = '';
+		this._duoiTam = '';
+		// A stop that arrived BEFORE the session opened (Space pressed and released very fast,
+		// mic button hit twice): isListening was still false, so stopListening() could stop
+		// nothing, the mic stayed OPEN for good and onend kept restarting it. The user thought it
+		// was off while Naota still listened, and room music or TV was transcribed and SENT as
+		// their message. The debt is paid here: close the session the moment it opens, keep no
+		// words, send nothing.
+		if (this._stopPending) {
+			this._stopPending = false;
+			this.userStopped = true; // no auto-restart in onend
+			try {
+				this.recognition.abort();
+			} catch (e) {}
+			return;
+		}
+		this.onStart();
+	}
+
+	_onRecognizerResult(event) {
+		// While TTS plays, DROP every result: it is the mic hearing Naota's own voice
+		// (SpeechRecognition captures on its own, WITHOUT the echo cancelling of the level meter
+		// stream), not the user. Unblocked, Naota's voice was typed into the chat and sent.
+		const hearingSelf = this.isSpeaking() && !this._awaitingFirstAudio;
+		if (hearingSelf || this._discardRecognition || (this._stopping && this._frozenText)) return;
+		// REBUILD from ALL of event.results each time, never accumulate across events. The old
+		// `accumulated += final` from resultIndex on was fine on desktop Chrome, which delivers one
+		// piece at a time, but on Android resultIndex often stays at 0 and every "final" holds the
+		// WHOLE sentence so far, so accumulating copied it again on every event ("Ok" + "Ok co" +
+		// "Ok co ve" ...): a page-long message. results is a full snapshot of the session, so
+		// reading it from 0 is always right; what earlier sessions heard (Chrome closed, we
+		// reopened) is kept in _committed.
+		// Pieces are joined with ghepManh, not `+=`: Android delivers several pieces in one event
+		// and a later piece is usually a LONGER version of the previous one (same sentence, more
+		// words), not the next part. Plain concatenation repeated the sentence for every piece.
+		// ghepManh REPLACES when the new piece covers what is there and appends only real new text.
+		let finalPart = '';
+		let livePart = '';
+		for (const result of Array.from(event.results)) {
+			const words = (result[0] || {}).transcript || '';
+			if (result.isFinal) finalPart = NaotaVoice.ghepManh(finalPart, words);
+			else livePart = NaotaVoice.ghepManh(livePart, words);
+		}
+		this.accumulatedTranscript = this._ghepChuyenBien(finalPart.trim());
+		// Remember the INTERIM tail of the last event. WebKit on iOS often delivers only interim
+		// words and ends the session without ever marking a final (especially after many
+		// open/close cycles), so an onend that looked only at accumulatedTranscript lost a
+		// sentence that was already on screen: pale orange words that vanished instead of reaching
+		// the chat. Desktop Chrome marks final before onend, so this tail is empty there.
+		this._duoiTam = livePart.trim();
+		// Show the user everything so far plus what is being heard right now.
+		const display = NaotaVoice.ghepDuoiTam(this.accumulatedTranscript, livePart);
+		if (!display) return;
+		this.onInterim(display);
+		clearTimeout(this._silenceTimer);
+		if (!this._batDauLuot) this._batDauLuot = Date.now();
+		if (this.managedEndpoint) {
+			const overdue = Date.now() - this._batDauLuot >= NaotaVoice.TRAN_LUOT_MS;
+			if (overdue && !this.userStopped) {
+				this._batDauLuot = Date.now();
+				try {
+					this.recognition.stop();
+				} catch (e) {
+					this.onError('rollover-failed');
+				}
+			}
+			return;
+		}
+		// CEILING FOR ONE UTTERANCE. The silence timer is re-armed on EVERY interim piece, so TV
+		// or two people chatting in the room keep it from ever firing: words pile into one giant
+		// turn and Naota looks deaf the whole time (a page-long turn mixed with TV, the real
+		// question only at the end). Past the ceiling, commit NOW instead of re-arming: each
+		// 30-second piece then goes through the noise gate of the voice brain and is dropped
+		// unless it speaks to Naota, and a real question is answered within half a minute.
+		if (Date.now() - this._batDauLuot >= NaotaVoice.TRAN_LUOT_MS) return this.stopListening();
+		// Re-arm the silence timer: more talk postpones, enough silence sends. With a director
+		// the delay depends on the sentence (ending on a conjunction waits longer).
+		let wait = this.silenceMs;
+		try {
+			if (this.endpointDelay) wait = this.endpointDelay(display) || wait;
+		} catch (e) {}
+		this._silenceTimer = setTimeout(() => this.stopListening(), wait);
+	}
+
+	_onRecognizerError(event) {
+		this._starting = false;
+		// 'no-speech' and 'aborted' are not real errors: the session restarts on its own.
+		if (event.error === 'no-speech' || event.error === 'aborted') return;
+		this.isListening = false;
+		// These three NEVER fix themselves on retry: permission refused, speech service blocked,
+		// or no mic. Without settling it here the loop could not be escaped, and it happened for
+		// real: onend saw userStopped still false and reopened; the new session failed with
+		// 'not-allowed'; app.js alerted again. alert() BLOCKS, so after OK the next round fired
+		// at once and the page could not be clicked any more. Setting userStopped closes the
+		// restart branch in onend instead of merely remembering the error.
+		if (NaotaVoice.FATAL_MIC_ERRORS.includes(event.error)) {
+			this._deadMicError = event.error;
+			this.userStopped = true;
+		}
+		this.onError(event.error);
+	}
+
+	_onRecognizerEnd() {
+		this._starting = false;
+		this._stopping = false;
+		// Not stopped by the user: restart to keep the session alive while they pause to think.
+		// Not on iOS, where the end of a session is the end of one sentence: send it (see
+		// continuous above).
+		const keepAlive = !this.userStopped && !this._deadMicError;
+		if (keepAlive && (!this._laIOS() || this.managedEndpoint)) {
+			try {
+				// A new session starts event.results from empty. Fold what was heard into _committed
+				// first (the uncommitted tail too), or onstart wipes it and the first half of the
+				// sentence disappears.
+				const heard = this.accumulatedTranscript || this._committed;
+				this._committed = NaotaVoice.ghepDuoiTam(heard, this._duoiTam);
+				this._duoiTam = '';
+				this._chuyenLuc = Date.now();
+				this._starting = true;
+				this.recognition.start();
+				return;
+			} catch (e) {
+				this._starting = false;
+				if (this.managedEndpoint) {
+					this.isListening = false;
+					this.onError('restart-failed');
+					this.onEnd();
+					return;
+				}
+			}
+		}
+		this.isListening = false;
+		this._recognizerOpened = false;
+		this._releaseCaptureWaiters();
+		clearTimeout(this._silenceTimer);
+		// Send everything gathered now that the user stopped. An interim tail never marked final
+		// is added (iOS never marks it; Chrome rarely misses one) with the same de-duplicating
+		// join as _committed, so a final that already covers the tail is not added twice.
+		const finalText = NaotaVoice.ghepDuoiTam(
+			this.accumulatedTranscript || this._committed,
+			this._duoiTam,
+		);
+		this._frozenText = '';
+		this._committed = '';
+		this._duoiTam = '';
+		this._batDauLuot = 0; // this utterance is closed: the ceiling restarts with the next one
+		if (finalText) this.onTranscript(finalText);
+		else this._stopRecorder().catch(() => {});
+		this.onEnd();
+	}
+
+	_releaseCaptureWaiters() {
+		for (const finish of this._captureEndWaiters) finish(true);
+	}
+
+	// Join what earlier sessions committed with this session's final text. Android sometimes
+	// delivers a final that is a LONGER version of the previous final (same sentence, more
+	// words), so a new sentence that starts with the old one replaces it instead of being
+	// appended: that is how "Ok co ve" does not become "Ok Ok co ve".
+	_ghepChuyenBien(finalNay) {
+		const before = (this._committed || '').trim();
+		const now = (finalNay || '').trim();
+		if (!now || before.endsWith(now)) return before;
+		if (!before || now.startsWith(before)) return now;
+		// the new session may deliver a CORRECTED version of what was committed
+		const corrected = NaotaVoice.ghepSua(before, now);
+		return corrected !== null ? corrected : `${before} ${now}`.trim();
+	}
+
+	// Compare without case and without trailing punctuation.
+	static _plain(text) {
+		return text
+			.toLowerCase()
+			.replace(/[.,!?;:…]+$/, '')
+			.trim();
+	}
+
+	// Add ONE piece of event.results to the text being built within ONE onresult event. Pure so
+	// node can test it. Three moves, ignoring case and trailing punctuation:
+	//   - the piece starts with all of the current text: it is a longer version, REPLACE (an
+	//     exact match included);
+	//   - a multi-word piece already sits at the end of the text: already copied, SKIP;
+	//   - anything else is genuinely new: append.
+	// A one-word piece that repeats the end is still appended, since people do repeat words.
+	static ghepManh(daCo, manh) {
+		const have = String(daCo || '').trim();
+		const piece = String(manh || '').trim();
+		if (!piece) return have;
+		if (!have) return piece;
+		const haveKey = NaotaVoice._plain(have);
+		const pieceKey = NaotaVoice._plain(piece);
+		if (pieceKey.startsWith(haveKey)) return piece;
+		if (haveKey.endsWith(pieceKey) && /\s/.test(pieceKey)) return have;
+		const corrected = NaotaVoice.ghepSua(have, piece);
+		return corrected !== null ? corrected : have + ' ' + piece;
+	}
+
+	// Share of words two lists have in common (longest common subsequence), 0..1.
+	static _overlap(left, right) {
+		let previous = new Array(right.length + 1).fill(0);
+		for (let row = 1; row <= left.length; row++) {
+			const current = [0];
+			for (let col = 1; col <= right.length; col++) {
+				current[col] =
+					left[row - 1] === right[col - 1]
+						? previous[col - 1] + 1
+						: Math.max(previous[col], current[col - 1]);
+			}
+			previous = current;
+		}
+		return (2 * previous[right.length]) / (left.length + right.length);
+	}
+
+	// Is the piece a CORRECTED version of the end of the current text? If so return the text
+	// with that end replaced by the piece, otherwise null. Pure so node can test it.
+	// Why: Android Chrome does not only EXTEND a sentence between pieces, it REVISES it:
+	// "tim hieu cho anh Ford plat for" -> "tim hieu cho anh ford plat" (shorter, other case)
+	// -> "... ford plat form". The prefix rule of ghepManh misses that, so the user got five
+	// copies of one sentence in a row (Android tablet).
+	// It is a revision when the piece (3+ words) starts with the SAME word that opens some
+	// tail of the text, and the two differ only in their LAST word, or share at least 80% of
+	// their words. Two genuinely different sentences ("xem bao cao doanh thu" then "xem bao cao
+	// chi phi": two words differ, 71% alike) are still appended.
+	static ghepSua(daCo, manh) {
+		const text = String(daCo || '').trim();
+		const piece = String(manh || '').trim();
+		const textWords = text.match(/\S+/g) || [];
+		const pieceWords = piece.match(/\S+/g) || [];
+		if (pieceWords.length < 3 || !textWords.length) return null;
+		const bare = (word) => word.toLowerCase().replace(/^[("'“‘]+|[.,!?;:…)"'”’]+$/g, '');
+		const a = textWords.map(bare);
+		const b = pieceWords.map(bare);
+		const firstTry = Math.max(0, a.length - b.length - 3);
+		for (let start = firstTry; start < a.length; start++) {
+			if (a[start] !== b[0]) continue;
+			const tail = a.slice(start);
+			let same = 0;
+			while (same < tail.length && same < b.length && tail[same] === b[same]) same++;
+			const lastWordOnly = same >= 3 && same >= tail.length - 1;
+			if (!lastWordOnly && NaotaVoice._overlap(tail, b) < 0.8) continue;
+			// character offset where word number `start` begins in the original text
+			const wordRe = /\S+/g;
+			let offset = 0;
+			for (let k = 0; k <= start; k++) offset = wordRe.exec(text).index;
+			const head = text.slice(0, offset).trim();
+			return head ? head + ' ' + piece : piece;
+		}
+		return null;
+	}
+
+	// Add the INTERIM (not final) tail to the committed text when a session ends. Pure so node
+	// can test it. Case and trailing punctuation are ignored, because Chrome often turns
+	// "xem doanh thu" into "Xem doanh thu." when it marks the final: same sentence, must not be
+	// joined twice.
+	static ghepDuoiTam(daChot, duoi) {
+		const done = String(daChot || '').trim();
+		const tail = String(duoi || '').trim();
+		if (!tail) return done;
+		if (!done) return tail;
+		const doneKey = NaotaVoice._plain(done);
+		const tailKey = NaotaVoice._plain(tail);
+		const grows = tailKey.startsWith(doneKey);
+		if (grows || doneKey.endsWith(tailKey)) {
+			return grows && tailKey.length > doneKey.length ? tail : done;
+		}
+		const corrected = NaotaVoice.ghepSua(done, tail);
+		return corrected !== null ? corrected : `${done} ${tail}`.trim();
+	}
+
+	// Is the mic broken for good? Callers use it to turn hands-free OFF instead of retrying.
+	micHong() {
+		return this._deadMicError;
+	}
+
+	_laIOS() {
+		if (this._iosCache === undefined) {
+			const agent = navigator.userAgent || '';
+			const iPadAsMac = navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1;
+			this._iosCache = /iP(hone|ad|od)/.test(agent) || iPadAsMac;
+		}
+		return this._iosCache;
+	}
+
+	// A PHONE (Android or iOS). It matters because a phone lets only ONE thing capture the mic
+	// at a time, see _nhaMicStream.
+	_laDiDong() {
+		if (this._mobileCache === undefined) {
+			this._mobileCache = this._laIOS() || /Android/i.test(navigator.userAgent || '');
+		}
+		return this._mobileCache;
+	}
+
+	// GIVE the mic back: stop the tracks, drop the meter and the recorder.
+	//
+	// WHY. This page captures the mic in TWO independent ways: the getUserMedia stream (level
+	// meter for the glow, barge-in, server recording) and SpeechRecognition, which captures on
+	// its OWN stream (that one has no echo cancelling, which is why recognition is paused
+	// while TTS reads). A desktop runs both side by side. A PHONE DOES NOT: whichever grabs the
+	// mic first wins and the other goes deaf.
+	//
+	// The old code opened the getUserMedia stream and KEPT IT FOR THE LIFE OF THE PAGE, never
+	// stopping its tracks, and opened it right before recognition.start(). The result:
+	//   - First visit, permission NOT yet granted: getUserMedia waits for the click, so
+	//     recognition grabs the mic first -> exactly ONE turn is heard.
+	//   - After that turn the stream sits there, the next turn's recognition has no mic -> deaf.
+	//   - Reload: permission is granted, getUserMedia returns almost at once, beats recognition
+	//     -> deaf from the first turn. "After a refresh it hears nothing."
+	//   - Reset permission: the prompt is back, so is the delay, one more turn is heard. "I
+	//     have to reset permission to make it listen again."
+	// Three symptoms, one cause: a race between two capture paths.
+	//
+	// Fix: on a phone, only SpeechRecognition holds the mic while LISTENING. The getUserMedia
+	// stream lives only while Naota READS, when recognition is already aborted (see
+	// _muteRecognition), so barge-in still works. What a phone loses is the glow that follows
+	// the user's voice and the server recording: decoration and an option, traded for a
+	// working mic.
+	_nhaMicStream() {
+		this._micGeneration++;
+		this._stopRecorder().catch(() => {});
+		try {
+			if (this._micNode) this._micNode.disconnect();
+		} catch (e) {}
+		this._micNode = null;
+		const stream = this.micStream;
+		this.micStream = null;
+		this.inAnalyser = null;
+		if (stream) NaotaVoice._stopTracks(stream);
+	}
+
+	// iOS only plays sound started by a user GESTURE, and every `new Audio()` is a fresh element
+	// that is not "unlocked" yet. The old code made a new Audio per chunk plus one for preload,
+	// so on iPhone the first chunk played and the rest were blocked or late: halting speech
+	// cut mid-sentence. Fix: ONE reused Audio element, unlocked inside the mic-button gesture
+	// with a silent WAV, and afterwards only its src changes.
+	_moKhoaAudioIOS() {
+		if (!this._laIOS() || this._iosUnlocked || this._iosUnlockBusy) return;
+		const player = this._iosAudio || new Audio();
+		player.setAttribute('playsinline', '');
+		// PCM WAV with 80 silent samples (10 ms), not a file with an empty data chunk.
+		const silentWav =
+			'data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0Ya' +
+			'A'.repeat(218);
+		player.src = silentWav;
+		this._iosAudio = player;
+		this._iosUnlockBusy = true;
+		player
+			.play()
+			.then(
+				() => {
+					this._iosUnlocked = true;
+				},
+				() => {
+					this._iosUnlocked = false;
+				},
+			)
+			.finally(() => {
+				this._iosUnlockBusy = false;
+			});
+	}
+
+	_pickBrowserVoice() {
+		// best Vietnamese browser voice, in order of preference
+		const choose = () => {
+			const voices = this.synth.getVoices();
+			const wanted = [
+				(v) => v.lang === 'vi-VN' && v.name.includes('Google'),
+				(v) => v.lang === 'vi-VN',
+				(v) => v.lang.startsWith('vi'),
+			];
+			this.vietnameseVoice = null;
+			for (const test of wanted) {
+				const found = voices.find(test);
+				if (found) {
+					this.vietnameseVoice = found;
+					break;
+				}
+			}
+		};
+		choose();
+		if (this.synth.onvoiceschanged !== undefined) this.synth.onvoiceschanged = choose;
+	}
+
+	// `tuDong` = true: the machine calls (the hands-free keep-mic loop, reopening after TTS).
+	// That path must NOT retry once the mic is dead for good: that is exactly where the loop
+	// came from. A user pressing the mic button ALWAYS retries: they may just have granted
+	// permission in the browser settings, and a button that does nothing is undiagnosable.
+	// `giuTieng` = true: listen while audio is PAUSED on a suspected interruption (Voice V1).
+	// Speech must not be killed here, since a false alarm has to resume playing.
+	startListening(tuDong, giuTieng) {
+		// Mic muted during a call (call bar): never listen until it is unmuted.
+		if (this.muted) return;
+		if (!this.recognition) {
+			this.onError('not-supported');
+			return;
+		}
+		if (this._recognizerWedged()) this._rebuildWedgedRecognizer();
+		const busy = this.isListening || this._starting || this._stopping;
+		if (busy || (tuDong && this.isTranscribing)) return;
+		if (this._deadMicError) {
+			if (tuDong) return;
+			this._deadMicError = '';
+		}
+		// Listening on purpose cancels any pending reopen.
+		if (!giuTieng) this._resumeAfterTTS = false;
+		clearTimeout(this._reopenTimer);
+		this._frozenText = '';
+		this._committed = ''; // a NEW utterance: nothing carries over from the last one
+		this._batDauLuot = 0; // the ceiling restarts from the first word of this one
+		// the user wants to talk: stop the voice that is reading
+		if (!giuTieng) {
+			this.synth.cancel();
+			this.stopSpeaking();
+		}
+		if (!tuDong) this._moKhoaAudioIOS(); // iOS: unlock only inside the mic gesture
+		this._starting = true;
+		this._recognizerOpened = false;
+		this._discardRecognition = false;
+		// Clear the previous session's stop debt here, not in _openRecognizer: a stop that arrives
+		// while the first turn waits for the mic stream must survive for onstart to pay.
+		this._stopPending = false;
+		if (this._laDiDong()) {
+			// Phone: GIVE the mic back before opening recognition, or the two capture paths fight
+			// and recognition goes deaf (see _nhaMicStream). A desktop runs both, glow included.
+			this._nhaMicStream();
+		} else if (this.sttUpload && !this.micStream && !this.inputOnly) {
+			// FIRST turn after load with an uploading ear: wait for the mic stream before opening
+			// recognition. Otherwise the recorder starts AFTER Web Speech, _recComplete is false and
+			// the first sentence never reaches the ear. Only once: later turns find the stream
+			// ready. A stop or cancel during the wait is paid by onstart (_stopPending) as usual.
+			this._startMicMeter().then(() => this._openRecognizer());
+			return;
+		} else {
+			this._startMicMeter(); // mic level for the glow (plus server recording when on)
+		}
+		this._openRecognizer();
+	}
+
+	_openRecognizer() {
+		try {
+			this._startRecorder(); // with a stream ready, record BEFORE SpeechRecognition starts
+			this._recognizerOpened = true;
+			this._chuyenLuc = Date.now();
+			this.recognition.start();
+		} catch (e) {
+			// "InvalidStateError": the previous session is open or opening (the hands-free keep-mic
+			// loop called again before the first onstart). That session is about to open, so
+			// _starting must NOT drop: without it a later stop has nowhere to be recorded and the
+			// mic sticks open again.
+			if (!e || e.name !== 'InvalidStateError') this._starting = false;
+			this.onError('start-failed: ' + e.message);
+		}
+	}
+
+	stopListening() {
+		clearTimeout(this._silenceTimer);
+		// The user closed the mic: do not reopen it after TTS.
+		this._resumeAfterTTS = false;
+		clearTimeout(this._reopenTimer);
+		if (this._stopping) return;
+		// Freeze only text already shown. If no result has arrived, stop() may deliver
+		// the very first final, which still needs to reach the conversation.
+		const shown = this.accumulatedTranscript || this._committed;
+		this._frozenText = NaotaVoice.ghepDuoiTam(shown, this._duoiTam);
+		if (this.recognition && this.isListening) {
+			this.userStopped = true; // stopped on purpose: no auto-restart
+			this._stopping = true;
+			this._chuyenLuc = Date.now();
+			try {
+				this.recognition.stop();
+			} catch (e) {
+				this._stopping = false;
+			}
+			return;
+		}
+		// Still opening (start() called, no onstart yet): nothing to stop. Record the debt and
+		// onstart closes the session right away. Without this branch the mic sticks open, see
+		// _onRecognizerStart.
+		if (this._starting) this._stopPending = true;
+	}
+
+	// Leaving the session / switching mode / Escape: a pending result must not land in the new
+	// conversation.
+	waitForCaptureEnd() {
+		if (!this.isListening && !this._starting && !this._stopping) return Promise.resolve(true);
+		return new Promise((resolve) => {
+			// Two silent seconds used to resolve false, and the caller then hung up with "mic not
+			// closed yet". A recognizer that will not close when told is wedged: rebuild it, which
+			// releases the capture.
+			const timer = setTimeout(() => this._rebuildWedgedRecognizer(), 2000);
+			const finish = (ok) => {
+				clearTimeout(timer);
+				this._captureEndWaiters.delete(finish);
+				resolve(ok);
+			};
+			this._captureEndWaiters.add(finish);
+		});
+	}
+
+	// stopListening still COMMITS the sentence (Space released); cancelListening DROPS it and
+	// releases the resources.
+	cancelListening() {
+		this._transcriptEpoch++;
+		for (const abort of this._uploadAborts) abort.abort();
+		this._uploadAborts.clear();
+		this._sttDelivery = Promise.resolve();
+		this._pendingTranscripts = 0;
+		this._muteRecognition();
+		this.userStopped = true;
+		this._discardRecognition = true;
+		this._frozenText = '';
+		this.accumulatedTranscript = '';
+		this._committed = '';
+		this._duoiTam = '';
+		this._resumeAfterTTS = false;
+		clearTimeout(this._reopenTimer);
+		clearTimeout(this._silenceTimer);
+		this._nhaMicStream();
+		this.onInterim('');
+		this.onTranscribing(false);
+	}
+
+	toggleListening() {
+		return this.isListening ? this.stopListening() : this.startListening();
+	}
+
+	// Read NOW: cut what is being read, clear the queue, read this.
+	// opts.force = read even when reading aloud is off (the "try this voice" button).
+	speak(text, opts = {}) {
+		this.stopSpeaking();
+		this.enqueueSpeak(text, opts);
+	}
+
+	// Read NEXT: append to the queue WITHOUT cutting what is being read. Used for streamed
+	// progress updates.
+	enqueueSpeak(text, opts = {}) {
+		if (!this.ttsEnabled && !opts.force) return;
+		const clean = this._cleanForTTS(text);
+		// The same text twice in a row (a reconnecting socket replays an event, or the final
+		// turn repeats the chunk just streamed) is read once.
+		if (!clean || (clean === this._lastQueued && !opts.force)) return;
+		this._lastQueued = clean;
+		this.speechQueue.push(clean);
+		if (opts.uncounted) this._uncounted.push(clean); // V3: not counted as spoken words
+		// while the last chunk of the previous text plays, fetch this one already
+		if (this.isPlaying) this._preloadNextQueued();
+		else this._pumpQueue();
+	}
+
+	// Strip what should never be read aloud: markup, links, lists, tables, hidden blocks.
+	_cleanForTTS(text) {
+		// Naota's hidden blocks (<!-- NAOTA_... -->, even half-streamed) and an assistant's marker
+		// lines (NAOTA_REACT, NAOTA_LESSON) are never read; the server strips them only after the
+		// stream.
+		return text
+			.replace(/<!--[\s\S]*?(?:-->|$)/g, ' ')
+			.replace(/^[ \t]*`?NAOTA_[A-Z_]+:.*$/gm, '')
+			.replace(/```[\s\S]*?```/g, ' ') // code blocks
+			.replace(/\*\*(.+?)\*\*/g, '$1')
+			.replace(/\*(.+?)\*/g, '$1')
+			.replace(/`(.+?)`/g, '$1')
+			.replace(/!\[.*?\]\(.*?\)/g, '') // images
+			.replace(/\[(.+?)\]\(.+?\)/g, '$1') // links keep their words
+			.replace(/^#{1,6}\s+/gm, '') // headings
+			.replace(/^\s*\d+[.)]\s+/gm, '') // numbered lists
+			.replace(/^\s*[-*•]\s+/gm, '') // bullet lists
+			.replace(/\s*[\u2014\u2013]\s*/g, ', ') // em/en dashes become commas (no stumbling)
+			.replace(/\s*\|\s*/g, ', ') // markdown table cells
+			.replace(/\n{2,}/g, '. ') // a new paragraph is a full stop
+			.replace(/\n/g, ', ') // a line break is a comma: smooth, still a breath
+			.replace(/\s*([,.])\s*([,.])/g, '$1') // collapse doubled marks (., ,. -> .)
+			.replace(/\s{2,}/g, ' ')
+			.trim();
+	}
+
+	// Fetch the audio of the NEXT queued text while the current one plays its last chunk, so it
+	// starts right away. Preloading used to happen only inside one text, and between two texts
+	// (two sentences streamed in a row) there was a full Edge TTS wait: it sounded chopped.
+	_preloadNextQueued() {
+		if (this._laIOS() || this._preloaded || !this.ttsBackend) return;
+		const chunks = this.ttsChunks;
+		if (!chunks || this._chunkIndex !== chunks.length - 1) return;
+		const next = this.speechQueue && this.speechQueue[0];
+		if (!next) return;
+		const first = this._chunksFastFirst(next)[0];
+		if (first) this._warmUp(this._chunkUrl(first, this._englishFlag(next)));
+	}
+
+	_warmUp(url) {
+		const audio = new Audio(url);
+		audio.preload = 'auto';
+		try {
+			audio.load();
+		} catch (e) {}
+		this._preloaded = { url, audio };
+	}
+
+	// Take the next queued text and read it; an empty queue ends the reading.
+	_pumpQueue() {
+		if (!this.speechQueue || !this.speechQueue.length) {
+			this._finishReading();
+			return;
+		}
+		if (!this.isPlaying) this._beginReading();
+		this.isPlaying = true;
+		if (!this._awaitingFirstAudio) this._enterSpeakingState();
+		const text = this.speechQueue.shift();
+		const skipAt = this._uncounted.indexOf(text); // V3: does this text count as spoken words?
+		this._countThis = skipAt < 0;
+		if (skipAt >= 0) this._uncounted.splice(skipAt, 1);
+		if (this.ttsBackend) {
+			this._speakWithServer(text); // Edge TTS (proper Vietnamese voice)
+		} else {
+			this._speakBrowser(text); // Web Speech fallback
+		}
+	}
+
+	_finishReading() {
+		const wasReading = this.isPlaying;
+		this.isPlaying = false;
+		this._awaitingFirstAudio = false;
+		this._paused = false;
+		this._stopBargeMonitor();
+		this._reopenEarAfterSpeech(); // all read: reopen the mic if it was open before
+		if (wasReading && this.onSpeakEnd) {
+			try {
+				this.onSpeakEnd();
+			} catch (e) {}
+		}
+	}
+
+	_beginReading() {
+		this._finishedChunks = []; // a new reading: "already read" starts from zero
+		// The echo floor learned last time is kept but LOWERED: after plugging in headphones or
+		// turning the speaker down, a floor stuck at the old level would make barge-in deaf
+		// again. 30% less per reading settles into the new room within a few sentences without
+		// relearning from zero every time.
+		this._echoFloor *= 0.7;
+		this._awaitingFirstAudio = !!(this.managedEndpoint && this.handsFree);
+		if (this._awaitingFirstAudio || !this.onSpeakStart) return;
+		try {
+			this.onSpeakStart();
+		} catch (e) {}
+	}
+
+	_enterSpeakingState() {
+		this._muteRecognition();
+		this._giuTaiKhiDoc();
+		this._startBargeMonitor();
+	}
+
+	// Naota starts reading while the mic listens: PAUSE recognition (abort, drop the partial
+	// result), since SpeechRecognition would type Naota's own voice in as the user's message.
+	// Voice barge-in keeps working: it measures the level on the echo-cancelled mic stream and
+	// needs no recognition.
+	_muteRecognition() {
+		if (!this.recognition || (!this.isListening && !this._starting)) return;
+		this._resumeAfterTTS = true;
+		this._discardRecognition = true;
+		this._stopPending = this._starting;
+		this.userStopped = true; // no auto-restart in onend
+		clearTimeout(this._silenceTimer);
+		this.accumulatedTranscript = ''; // whatever was overheard is dropped, never sent
+		this._committed = '';
+		this._batDauLuot = 0; // and the ceiling clock of that discarded turn
+		this._duoiTam = ''; // the interim tail too, or onend would join it into a message
+		this.onInterim(''); // clear the half-shown words on screen
+		this._stopRecorder().catch(() => {}); // Voice V2: drop the partial recording
+		this._chuyenLuc = Date.now();
+		try {
+			this.recognition.abort();
+		} catch (e) {}
+	}
+
+	// The recognizer has been opening or closing for longer than WEDGE_MS without one event.
+	_recognizerWedged() {
+		if (!(this._starting || this._stopping) || !this._chuyenLuc) return false;
+		return Date.now() - this._chuyenLuc > NaotaVoice.WEDGE_MS;
+	}
+
+	// Drop a wedged recognizer, build a fresh one (same language and settings), then release
+	// whoever waits for the capture to end. Before this only a reload recovered (see WEDGE_MS).
+	_rebuildWedgedRecognizer() {
+		const old = this.recognition;
+		if (old) {
+			try {
+				old.onstart = null;
+				old.onresult = null;
+				old.onerror = null;
+				old.onend = null;
+			} catch (e) {}
+			try {
+				old.abort();
+			} catch (e) {}
+		}
+		const keepSilence = this.silenceMs;
+		this.isListening = false;
+		this._stopping = false;
+		this._recognizerOpened = false;
+		this._chuyenLuc = 0;
+		this._buildRecognizer(); // resets _starting, _stopPending, userStopped and the handlers
+		this.silenceMs = keepSilence;
+		try {
+			console.warn('[voice] the browser recognizer stopped answering; rebuilt it');
+		} catch (e) {}
+		this._releaseCaptureWaiters();
+	}
+
+	_soundBegan(generation) {
+		if (generation !== this._speechGeneration) return false;
+		if (this._awaitingFirstAudio) {
+			this._awaitingFirstAudio = false;
+			this._enterSpeakingState();
+			if (this.onSpeakStart) this.onSpeakStart();
+		}
+		return true;
+	}
+
+	// Done reading (or stopped): reopen the mic if TTS paused it. Wait a beat for the sound to
+	// die out; the NEW recognition session does not pick up the old TTS voice.
+	_reopenEarAfterSpeech() {
+		if (!this._resumeAfterTTS) return;
+		this._resumeAfterTTS = false;
+		clearTimeout(this._reopenTimer);
+		this._reopenTimer = setTimeout(() => {
+			if (!this.isPlaying && !this.isListening) this.startListening(true);
+		}, 400);
+	}
+
+	// In a voice conversation the mic stream must STAY alive while Naota reads, even with
+	// recognition closed. Barge-in measures levels, not words: no stream, nothing to measure,
+	// and barge-in goes silently deaf. The stream normally keeps its tracks, so reconnecting
+	// the meter is enough; the first time it is opened (permission was granted when hands-free
+	// was switched on, no new prompt).
+	_giuTaiKhiDoc() {
+		if (!this.handsFree || !this.bargeEnabled) return;
+		// A suspended AudioContext (tab hidden for long, machine woke up) makes the analyser
+		// return pure silence and barge-in goes deaf with no error. Wake it before measuring.
+		try {
+			this._ensureCtx();
+		} catch (e) {}
+		if (this.micStream && this.inAnalyser) return;
+		// _startMicMeter is async: the watcher can only start once it is wired, so start it again
+		// here rather than relying on the synchronous call right after (inAnalyser is not there
+		// yet and the watcher would quit at once).
+		try {
+			this._startMicMeter()
+				.then(() => this._startBargeMonitor())
+				.catch(() => {});
+		} catch (e) {}
+	}
+
+	// ---- Barge-in: the user talks loud/long enough while Naota reads -> stop and listen ----
+	_startBargeMonitor() {
+		// Only when the user REALLY uses their voice (mic granted). It measures the WAVE AMPLITUDE
+		// (time-domain RMS) of the echo-cancelled mic stream, the true loudness, more reliable
+		// than the spectrum mean (diluted by the silent high bands, so speech never reached the
+		// line).
+		// WHEN TO WATCH: during a voice conversation (hands-free), or when TTS just paused the mic.
+		//
+		// The old guard looked only at `_resumeAfterTTS`, which is why barge-in NEVER fired once in
+		// a hands-free conversation: after the user spoke, the silence timer called
+		// stopListening() and the mic CLOSED before the answer was read; when reading started,
+		// _muteRecognition() saw isListening false and returned without setting that flag; the
+		// keep-mic loop in app.js skipped because Naota was reading. Three guards, each right on
+		// its own, together made it completely deaf (tested for real: talk over it and Naota just
+		// read on).
+		//
+		// The old worry still holds, only the guard moved: the mic stream must not live for the
+		// whole page with every reading watched, because a loud noise (music, TV, someone else)
+		// would open the mic and type it into a message. The right guard is "is the user IN a
+		// voice conversation" (handsFree), not "did the mic happen to stay open". With
+		// hands-free off, Naota reads and hears nothing.
+		if (!this._resumeAfterTTS && !this.handsFree) return;
+		if (!this.bargeEnabled) return; // "interrupt by voice" switched off in quick settings
+		if (this._dangNha) return; // a probing dip runs; no second watcher
+		if (this._bargeTimer || !this.micStream || !this.inAnalyser) return;
+		let streak = 0;
+		let recent = [];
+		// A SELF-LEARNING threshold instead of one early measurement. The old version took the
+		// floor from the FIRST 600 ms, but the watcher starts BEFORE sound really comes out (the
+		// TTS file is still loading), so it measured a quiet room and the threshold fell to the
+		// 0.045 floor: a loud external speaker crossed it at once and Naota interrupted itself.
+		// Now the floor is a running mean of the ticks that raised NO suspicion, so it climbs to
+		// the room's real echo; and every dip that concludes "echo" lifts the floor right above
+		// the measured level (see _finishDip), so false alarms stop after one or two dips.
+		this._bargeTimer = setInterval(() => {
+			if (!this.isPlaying || this._paused) {
+				this._stopBargeMonitor();
+				return;
+			}
+			const level = this._micLoudness();
+			if (level == null) return;
+			// Do NOT seed the floor with the first sample. Seeding puts the threshold at 1.8x the
+			// current level, which that level can then never cross: the watcher freezes, no dip
+			// ever happens and barge-in is dead (seen on the live page). The floor rises only from
+			// the running mean and from dips that conclude "echo".
+			const threshold = Math.max(NaotaVoice.BARGE_SAN, this._echoFloor * 1.8 + 0.01);
+			if (level <= threshold) {
+				streak = 0;
+				recent = [];
+				this._echoFloor = this._echoFloor * 0.9 + level * 0.1; // learn only when calm
+				return;
+			}
+			recent.push(level);
+			if (recent.length > 3) recent.shift();
+			streak++;
+			if (streak < this.bargeMinTicks) return;
+			this._stopBargeMonitor();
+			const before = recent.reduce((sum, value) => sum + value, 0) / recent.length;
+			this._nhaTiengThuXem(before);
+		}, 100);
+	}
+
+	// Wave amplitude (time-domain RMS) of the echo-cancelled mic stream: the true loudness.
+	// null while there is no mic stream.
+	_micLoudness() {
+		const meter = this.inAnalyser;
+		if (!meter) return null;
+		const size = meter.fftSize || 128;
+		if (!this._waveform || this._waveform.length !== size) this._waveform = new Uint8Array(size);
+		meter.getByteTimeDomainData(this._waveform);
+		let energy = 0;
+		for (const sample of this._waveform) energy += (sample - 128) * (sample - 128);
+		return Math.sqrt(energy / size) / 128; // 0..1 (silence ~0.005, normal speech ~0.05-0.2)
+	}
+
+	// The speaker picked in Settings > Voice (audio-devices.js); the default when none is or it
+	// is gone.
+	static toSpeaker(target) {
+		try {
+			if (window.NaotaAudioDevices) window.NaotaAudioDevices.applySpeaker(target);
+		} catch (e) {}
+	}
+
+	// Speaker volume for the current state: low during a dip, full otherwise. Called at EVERY
+	// place a new audio element is attached, because each TTS chunk is a different Audio:
+	// forget one and the next chunk jumps back to full volume mid-probe, ruining the comparison.
+	_apAmLuong(audio) {
+		try {
+			if (audio) audio.volume = this._dangNha ? NaotaVoice.NHA_GAIN : 1;
+		} catch (e) {}
+	}
+
+	// ---- The probing dip: lower the volume for a moment and measure again ----
+	// Speaker echo follows the volume down, a voice does not. Comparing the level during the
+	// dip with the level before tells them apart without waiting for recognized words.
+	_nhaTiengThuXem(preLevel) {
+		if (this._dangNha) return;
+		this._dangNha = true;
+		this._apAmLuong(this.currentAudio);
+		// Web Speech cannot lower the volume mid-utterance, so that path pauses outright during
+		// the probe (the comparison still holds: echo disappears, a voice remains).
+		const pausedSynth = !this.currentAudio && this.synth && this.synth.speaking;
+		if (pausedSynth) {
+			try {
+				this.synth.pause();
+			} catch (e) {}
+		}
+		const samples = [];
+		this._dipTimer = setInterval(() => {
+			if (!this.isPlaying) {
+				this._finishDip(false, preLevel, pausedSynth);
+				return;
+			}
+			const level = this._micLoudness();
+			if (level != null) samples.push(level);
+			if (samples.length < NaotaVoice.NHA_TICKS) return;
+			this._finishDip(NaotaVoice.laNguoiThat(preLevel, samples), preLevel, pausedSynth);
+		}, 100);
+	}
+
+	_clearDipTimer() {
+		if (!this._dipTimer) return;
+		clearInterval(this._dipTimer);
+		this._dipTimer = null;
+	}
+
+	_finishDip(isPerson, preLevel, pausedSynth) {
+		this._clearDipTimer();
+		if (!this._dangNha) return;
+		this._dangNha = false;
+		this._apAmLuong(this.currentAudio);
+		if (pausedSynth) {
+			try {
+				this.synth.resume();
+			} catch (e) {}
+		}
+		if (isPerson) {
+			this._bargeIn();
+			// Safety net: the receiver (director) may swallow the interruption because of a state
+			// mismatch. Still reading a beat later means nobody stopped anything, so watch again,
+			// or barge-in stays dead until the end of the answer and the user cannot tell why.
+			setTimeout(() => {
+				if (this.isPlaying && !this._paused) this._startBargeMonitor();
+			}, 300);
+			return;
+		}
+		// Our own echo: raise the floor to that level so it is not suspected again, and read on.
+		// The listener only hears a short dip, no jolt, no silence.
+		//
+		// The floor climbs in STEPS rather than jumping to the measured level: a loud cough (0.2)
+		// would park the floor there, the threshold would shoot near 0.4 and Naota would hear
+		// nothing for several turns. Stepping lets real (repeating) echo arrive within one or
+		// two dips, while a single cough only pushes one small step.
+		const ceiling = (preLevel || 0) * 1.05;
+		const step = this._echoFloor * 1.6 + 0.02;
+		this._echoFloor = Math.max(this._echoFloor, Math.min(ceiling, step));
+		this._nhoNenVong();
+		this._startBargeMonitor();
+	}
+
+	_stopBargeMonitor() {
+		if (!this._bargeTimer) return;
+		clearInterval(this._bargeTimer);
+		this._bargeTimer = null;
+	}
+
+	// Remember the echo floor across page loads: one person's room hardly changes, so the
+	// FIRST answer after a load already has the right threshold instead of relearning from
+	// zero over a few dips. Broken localStorage (private mode) just means relearning.
+	_nhoNenVong() {
+		try {
+			localStorage.setItem('naota.nenVong', String(this._echoFloor.toFixed(4)));
+		} catch (e) {}
+	}
+
+	// Cancel a probe in progress (speech stopped, turn changed): full volume again, so the next
+	// Audio element does not inherit the dip.
+	_huyNha() {
+		this._clearDipTimer();
+		if (!this._dangNha) return;
+		this._dangNha = false;
+		this._apAmLuong(this.currentAudio);
+		try {
+			if (this.synth && this.synth.paused) this.synth.resume();
+		} catch (e) {}
+	}
+
+	// The dip says a real person: STOP for good, no waiting for recognized words.
+	// The old path (onBargeStart) paused and demanded words within 2 seconds before treating
+	// it as real. Strict on paper, broken in use: recognition only opened AFTER the pause, and
+	// Chrome needs 0.5 to 1.5 s for the first word, so a "stop" was over before the ear was
+	// open. No words came, the director called it a false alarm and read on: talk however you
+	// like, it would not stop. The dip is better evidence than words and takes 400 ms, so the
+	// waiting window is gone.
+	_bargeIn() {
+		if (this.onBargeConfirm) {
+			try {
+				this.onBargeConfirm();
+				return;
+			} catch (e) {}
+		}
+		if (this.onBargeStart) {
+			try {
+				this.onBargeStart();
+				return;
+			} catch (e) {}
+		}
+		this.stopSpeaking(); // stop reading right away (no overlapping voices)
+		this.startListening(true); // reopened by the machine (a level was measured), not a press
+	}
+
+	// ---- Voice V1: pause / resume / what was already read ----
+	// Pause the audio where it is (queue kept). app.js opens recognition right after
+	// (startListening(true, true)) to see whether the user really speaks.
+	pauseSpeaking() {
+		if (!this.isPlaying || this._paused) return false;
+		this._paused = true;
+		this._stopBargeMonitor();
+		this._huyNha();
+		try {
+			if (this.currentAudio) this.currentAudio.pause();
+		} catch (e) {}
+		try {
+			if (this.synth && this.synth.speaking) this.synth.pause();
+		} catch (e) {}
+		return true;
+	}
+
+	// False alarm (2 seconds without words): play on from where it stopped.
+	resumeSpeaking() {
+		if (!this._paused) return false;
+		this._paused = false;
+		try {
+			if (this.currentAudio) this.currentAudio.play().catch(() => {});
+		} catch (e) {}
+		try {
+			if (this.synth && this.synth.paused) this.synth.resume();
+		} catch (e) {}
+		this._startBargeMonitor();
+		return true;
+	}
+
+	// Number of words in a string.
+	static demTu(s) {
+		return (String(s || '').match(/\S+/g) || []).length;
+	}
+
+	// Share 0..1 of the current chunk already played, or null when it cannot be told.
+	_playedShare() {
+		const audio = this.currentAudio;
+		const index = this._chunkIndex;
+		const chunks = this.ttsChunks;
+		if (!audio || !chunks || index == null || index >= chunks.length || !(audio.duration > 0)) {
+			return null;
+		}
+		return Math.max(0, Math.min(1, audio.currentTime / audio.duration));
+	}
+
+	// V3: words that REALLY came out of the speaker since the last reset (app.js resets when a
+	// new chat turn opens): finished chunks plus the played share of the current one. The chat
+	// bubble shows exactly that many words.
+	resetSpokenWords() {
+		this._wordsDone = 0;
+	}
+
+	spokenWords() {
+		let words = this._wordsDone;
+		try {
+			const share = this._countThis && this.isPlaying ? this._playedShare() : null;
+			if (share !== null) {
+				words += Math.floor(NaotaVoice.demTu(this.ttsChunks[this._chunkIndex]) * share);
+			}
+		} catch (e) {}
+		return words;
+	}
+
+	// Show the whole chunk being played so the words are always there to read, even with the
+	// duration=Infinity of a streamed audio. spokenWords stays separate for the barge-in context.
+	visibleWords() {
+		const audio = this.currentAudio;
+		const index = this._chunkIndex;
+		const chunks = this.ttsChunks;
+		const playing = this._countThis && this.isPlaying && audio && audio.currentTime > 0;
+		if (playing && chunks && index != null && index < chunks.length) {
+			return this._wordsDone + NaotaVoice.demTu(chunks[index]);
+		}
+		return this.spokenWords();
+	}
+
+	// What Naota HAS SAID ALOUD in this reading: finished chunks plus the played share of the
+	// current one, cut at a word boundary. Used on a real interruption so the next message
+	// carries "ngat_loi=" and the model does not start over (borrowed from LiveKit's
+	// synchronized_transcript).
+	lastSpokenPrefix() {
+		const said = (this._finishedChunks || []).slice();
+		try {
+			const share = this._playedShare();
+			if (share !== null) {
+				const chunk = this.ttsChunks[this._chunkIndex];
+				let cut = Math.floor(chunk.length * share);
+				const space = chunk.lastIndexOf(' ', cut);
+				if (space > 0) cut = space;
+				if (cut > 0) said.push(chunk.slice(0, cut));
+			}
+		} catch (e) {}
+		return said.join(' ').replace(/\s+/g, ' ').trim();
+	}
+
+	// `en` = whether the WHOLE message this chunk belongs to is English: the server reads an
+	// English answer in English even with Hoai My picked, and keeps the Vietnamese way of saying
+	// English words in a Vietnamese answer. Decided per message, so one chunk of an English
+	// answer that names "Hoi thoai" stays English.
+	_chunkUrl(text, en = this._msgEnglish) {
+		const params = [
+			`text=${encodeURIComponent(text)}`,
+			`voice=${encodeURIComponent(this._voiceFor(text))}`,
+			`rate=${encodeURIComponent(this.ttsRate)}`,
+		].join('&');
+		const flag = en ? `&en=${encodeURIComponent(en)}` : '';
+		return `${this.ttsBackend}?${params}${flag}`;
+	}
+
+	_englishFlag(text) {
+		const langs = typeof window !== 'undefined' && window.NaotaVoiceLang;
+		return langs && langs.englishFlag ? langs.englishFlag(text) : '';
+	}
+
+	// "auto": the Edge voice follows the language of the text being read (voice-lang.js).
+	_voiceFor(text) {
+		if (this.ttsVoice !== 'auto') return this.ttsVoice;
+		const langs = typeof window !== 'undefined' && window.NaotaVoiceLang;
+		if (!langs) return 'en-US-EmmaMultilingualNeural';
+		if (!this._voiceTracker) {
+			this._voiceTracker = new langs.Tracker(String(this.lang || 'vi').split('-')[0]);
+		}
+		return this._voiceTracker.pick(text);
+	}
+
+	async _speakWithServer(text) {
+		// NO stopSpeaking here: the queue (_pumpQueue) decides the reading order. The FIRST chunk
+		// is small (one sentence) so the first audio is synthesized and fetched FAST (less
+		// stalling); later chunks are big (smooth).
+		this._msgEnglish = this._englishFlag(text);
+		this.ttsChunks = this._chunksFastFirst(text);
+		this._preloaded = null;
+		this.isPlaying = true;
+		this._playChunk(0);
+	}
+
+	// The FIRST sentence alone and short (plays fast), the rest packed into big chunks (smooth).
+	_chunksFastFirst(text) {
+		const sentences = this._sentenceList(text);
+		let lead = (sentences.shift() || '').trim();
+		// A long first sentence is cut at its first comma so the first audio comes out quickly.
+		if (lead.length > 160) {
+			const comma = lead.indexOf(',');
+			if (comma > 20 && comma < 160) {
+				sentences.unshift(lead.slice(comma + 1));
+				lead = lead.slice(0, comma + 1).trim();
+			}
+		}
+		const rest = sentences.join('').trim();
+		const chunks = lead ? [lead] : [];
+		if (rest) chunks.push(...this._packSentences(rest, 600));
+		return chunks.filter((chunk) => chunk.length > 0);
+	}
+
+	_playChunk(i, retry) {
+		const generation = this._speechGeneration;
+		// This text has no more chunks: move to the next queued text (no stopping on its own).
+		if (!this.ttsChunks || i >= this.ttsChunks.length) {
+			this._pumpQueue();
+			return;
+		}
+		const retryTag = retry ? '&retry=1' : '';
+		const stale = () => generation !== this._speechGeneration;
+		if (this._laIOS()) {
+			// iOS: one reused Audio element, NO preload, NOT routed through the AudioContext
+			// (createMediaElementSource on WebKit tends to mute sound while the context is not
+			// running).
+			const player = this._iosAudio || (this._iosAudio = new Audio());
+			player.onended = null;
+			player.onerror = null;
+			player.src = this._chunkUrl(this.ttsChunks[i]) + retryTag;
+			this.currentAudio = player;
+			this._apAmLuong(player); // a dip in progress applies to the new chunk too
+			this._chunkIndex = i;
+			let settled = false;
+			const failed = () => {
+				if (settled || stale()) return;
+				settled = true;
+				player.onerror = null;
+				this._chunkFailed(i, retry);
+			};
+			player.onended = () => {
+				if (settled || stale()) return;
+				settled = true;
+				this._huyCanhTreo();
+				if (this._countThis) this._wordsDone += NaotaVoice.demTu(this.ttsChunks[i]);
+				this._playChunk(i + 1);
+			};
+			player.onerror = failed;
+			player.onplaying = () => this._soundBegan(generation);
+			player.play().catch(failed);
+			this._canhTreo(player, failed); // a silent stall must move on too, see _canhTreo
+			return;
+		}
+		// Reuse the preloaded audio when the URL matches (same text or the next queued one),
+		// otherwise make a new one (a retry is always new, so a cached failure is not reused).
+		const url = this._chunkUrl(this.ttsChunks[i]);
+		const warm = this._preloaded;
+		const audio = !retry && warm && warm.url === url ? warm.audio : new Audio(url + retryTag);
+		this._preloaded = null;
+		this.currentAudio = audio;
+		this._apAmLuong(audio); // a dip in progress applies to the new chunk too
+		// The speaker picked in Settings > Voice (no picker on iPhone); a change mid-call applies
+		// from here on.
+		NaotaVoice.toSpeaker(audio);
+		if (this.audioCtx) NaotaVoice.toSpeaker(this.audioCtx);
+		this._chunkIndex = i;
+		// Network timing: from play() to actual sound. Over 2.5 s reports "slow network"; a real
+		// measurement, not a decorative state (Voice V1 spec section 4).
+		const requestedAt = Date.now();
+		audio.onplaying = () => {
+			if (!this._soundBegan(generation)) return;
+			const slow = Date.now() - requestedAt > 2500;
+			if (!this.onSlow || slow === !!this._slowNetwork) return;
+			this._slowNetwork = slow;
+			try {
+				this.onSlow(slow);
+			} catch (e) {}
+		};
+		this._routeForGlow(audio);
+
+		// PRELOAD the next chunk as soon as this one starts, so it plays without a gap; on the
+		// last chunk preload the NEXT queued text instead.
+		if (i + 1 < this.ttsChunks.length) this._warmUp(this._chunkUrl(this.ttsChunks[i + 1]));
+		else this._preloadNextQueued();
+
+		// A broken audio makes Chrome fire BOTH 'error' AND a rejected play(), so handle it once
+		// (otherwise two retries overlap and an orphan audio escapes stopSpeaking).
+		let handled = false;
+		const failed = () => {
+			if (handled || stale()) return;
+			handled = true;
+			audio.onerror = null;
+			this._chunkFailed(i, retry); // retry the same voice; still failing, report to the UI
+		};
+		audio.onended = () => {
+			if (handled || stale()) return;
+			this._huyCanhTreo();
+			handled = true;
+			this._finishedChunks.push(this.ttsChunks[i]); // this chunk was fully spoken
+			if (this._countThis) this._wordsDone += NaotaVoice.demTu(this.ttsChunks[i]);
+			this._playChunk(i + 1);
+		};
+		audio.onerror = failed;
+		audio.play().catch(failed);
+		this._canhTreo(audio, failed);
+	}
+
+	// Route the audio through an analyser (for the glow), only with a running context and once.
+	_routeForGlow(audio) {
+		try {
+			const ctx = this._ensureCtx();
+			if (!ctx || ctx.state !== 'running' || audio.__routed) return;
+			audio.crossOrigin = 'anonymous';
+			const source = ctx.createMediaElementSource(audio);
+			const meter = ctx.createAnalyser();
+			meter.fftSize = 128;
+			source.connect(meter);
+			meter.connect(ctx.destination);
+			this.outAnalyser = meter;
+			audio.__routed = true;
+		} catch (e) {
+			// playing directly is fine
+		}
+	}
+
+	// ---- Watch for a chunk that STALLS silently (slow network, stream broken mid-way) ----
+	// An <audio> element can jam WITHOUT firing 'error' or 'ended': an Edge TTS stream that
+	// breaks half-way just sits there forever. The whole reading stops at that point, nothing
+	// queued behind it is ever played, and `isPlaying` sticks at true so enqueueSpeak only
+	// queues and never starts reading again. The user saw "the answer is complete but no voice
+	// at all" with no error anywhere. A stall is treated as a broken chunk: take the
+	// _chunkFailed path (retry once, then skip) so the sentence does not die with it.
+	_canhTreo(audio, onFail) {
+		this._huyCanhTreo();
+		let lastTime = -1;
+		let stillTicks = 0;
+		this._stallTimer = setInterval(() => {
+			if (this.currentAudio !== audio || audio.ended) {
+				this._huyCanhTreo();
+				return;
+			}
+			if (this._paused) {
+				stillTicks = 0; // a deliberate pause is not a stall
+				return;
+			}
+			const position = audio.currentTime || 0;
+			if (position > lastTime + 0.05) {
+				lastTime = position;
+				stillTicks = 0;
+				return;
+			}
+			stillTicks++;
+			// No sound yet: be generous (slow network, Edge synthesizing); stuck after playing:
+			// the stream broke, cut sooner.
+			const limit = position > 0 ? NaotaVoice.TREO_DANG_PHAT : NaotaVoice.TREO_CHUA_PHAT;
+			if (stillTicks < limit) return;
+			this._huyCanhTreo();
+			onFail();
+		}, 1000);
+	}
+
+	_huyCanhTreo() {
+		if (!this._stallTimer) return;
+		clearInterval(this._stallTimer);
+		this._stallTimer = null;
+	}
+
+	// Retry the selected voice once. A different voice requires an explicit selection.
+	_chunkFailed(i, retry) {
+		if (!this.ttsChunks || i >= this.ttsChunks.length) {
+			this._pumpQueue();
+		} else if (!retry) {
+			this._playChunk(i, true);
+		} else {
+			this.stopSpeaking();
+			this.onPlaybackError('tts-unavailable');
+		}
+	}
+
+	// onDone: called when the text is read (default: take the next queued text).
+	_speakBrowser(text, onDone) {
+		const generation = this._speechGeneration;
+		const finished = onDone || (() => this._pumpQueue());
+		const pieces = this._packSentences(text, 200);
+		const english = this._englishFlag(text) === '1'; // an English answer: no Vietnamese browser voice
+		let next = 0;
+		const sayNext = () => {
+			if (generation !== this._speechGeneration) return;
+			if (next >= pieces.length) {
+				finished();
+				return;
+			}
+			const piece = pieces[next++];
+			const utter = new SpeechSynthesisUtterance(piece);
+			utter.lang = english ? 'en-US' : this.lang;
+			if (this.vietnameseVoice && !english) utter.voice = this.vietnameseVoice;
+			utter.rate = 1.05;
+			utter.onstart = () => this._soundBegan(generation);
+			utter.onend = () => {
+				if (generation !== this._speechGeneration) return;
+				if (this._countThis) this._wordsDone += NaotaVoice.demTu(piece);
+				sayNext();
+			};
+			utter.onerror = sayNext;
+			this.synth.speak(utter);
+		};
+		sayNext();
+	}
+
+	stopSpeaking() {
+		this._speechGeneration++;
+		this._awaitingFirstAudio = false;
+		const wasReading = this.isPlaying;
+		this._stopBargeMonitor();
+		this._huyCanhTreo();
+		this._huyNha(); // drop a probe in progress and restore full volume
+		this._paused = false;
+		this.synth.cancel();
+		if (this.currentAudio) {
+			this.currentAudio.pause();
+			this.currentAudio = null;
+		}
+		if (wasReading && this.onSpeakEnd) {
+			try {
+				this.onSpeakEnd();
+			} catch (e) {}
+		}
+		const warm = this._preloaded;
+		if (warm && warm.audio) {
+			try {
+				warm.audio.pause();
+			} catch (e) {}
+		}
+		this._preloaded = null;
+		this.ttsChunks = null;
+		this.ttsQueue = [];
+		this.speechQueue = [];
+		this._lastQueued = '';
+		this.isPlaying = false;
+		this._reopenEarAfterSpeech(); // TTS paused the mic: listen again
+	}
+
+	setVoice(voiceName) {
+		this.ttsVoice = voiceName;
+	}
+
+	setRate(rate) {
+		this.ttsRate = rate;
+	}
+
+	setRecognitionLang(lang) {
+		// "auto" lets the server ear detect the language (see /stt). Web Speech hears one
+		// language only, so it uses the latest concrete code as its fallback, and this.lang keeps
+		// that code so SPEAKING (utter.lang, the Vietnamese voice) still works.
+		this.langAuto = lang === 'auto';
+		if (!this.langAuto) this.lang = lang;
+		if (this.recognition) this.recognition.lang = this.lang;
+	}
+
+	// Sentences for TTS. Same rule as the chunker: "2.10.3" and "1.5" do not end a sentence,
+	// and Japanese/Chinese stops do, though no space follows them.
+	_sentenceList(text) {
+		const chunker = typeof window !== 'undefined' && window.NaotaVoiceChunker;
+		if (chunker && chunker.splitSentences) {
+			const found = chunker.splitSentences(text);
+			return found.length ? found : [text];
+		}
+		return text.match(/[^.!?]+[.!?]+|\s*[^.!?]+$/g) || [text];
+	}
+
+	_packSentences(text, maxLen) {
+		const packed = [];
+		let buffer = '';
+		for (const sentence of this._sentenceList(text)) {
+			if (buffer && (buffer + sentence).length > maxLen) {
+				packed.push(buffer.trim());
+				buffer = sentence;
+			} else {
+				buffer += sentence;
+			}
+		}
+		if (buffer.trim()) packed.push(buffer.trim());
+		return packed.filter((chunk) => chunk.length > 0);
+	}
+
+	// While PAUSED (suspected interruption) Naota does NOT count as speaking: onresult must take
+	// words now, because they are what tells a real interruption from a cough.
+	isSpeaking() {
+		if (this._paused) return false;
+		return this.isPlaying || (this.synth && this.synth.speaking);
+	}
+
+	isPaused() {
+		return !!this._paused;
+	}
+
+	isSupported() {
+		return !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+	}
 }
 
 window.NaotaVoice = NaotaVoice;

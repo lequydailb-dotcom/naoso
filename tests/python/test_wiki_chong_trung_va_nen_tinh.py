@@ -196,7 +196,7 @@ check(
     'cổng chặn theo ĐƯỜNG DẪN /static/, không theo content-type',
     'scope.get("path", "").startswith("/static/")' in _src_main,
 )
-check('chú thích ghi lại số đo SSE để người sau không gỡ nhầm', 'CẢ NĂM chunk cùng về' in _src_main)
+check('chú thích ghi lại số đo SSE để người sau không gỡ nhầm', 'all five chunks arrive together' in _src_main)
 
 # Kiểm THẬT hành vi định tuyến của middleware, không chỉ đọc chữ.
 import asyncio  # noqa: E402
@@ -244,7 +244,7 @@ check('websocket đi thẳng, không đụng nén', dau['thang'])
 # Bump VERSION mà đổi khoá cả 42 file là bắt tải lại 1,6 MB cho một sửa đổi một dòng.
 check(
     'root() đóng dấu ?v= bằng vân tay từng file, không bằng số phiên bản chung',
-    'fps.get(m.group(2)) or ver' in _src_main,
+    'fps.get(hit.group(2)) or ver' in _src_main,
     '',
 )
 check('vẫn rơi về số phiên bản khi không băm được file', 'or ver' in _src_main)

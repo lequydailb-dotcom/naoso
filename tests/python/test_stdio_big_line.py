@@ -1,17 +1,18 @@
-"""MCP stdio phải đọc được response tools/list LỚN (một dòng NDJSON > 64KB).
+"""A stdio MCP server may answer tools/list with one very long NDJSON line (over 64 KB).
 
     python tests/run.py stdio_big_line
 
-Không cần pytest, không chạm mạng (tiến trình con là python -c ngay tại chỗ).
+Needs no pytest and no network: the child process is an inline `python -c` script.
 
-Bối cảnh: asyncio.create_subprocess_exec mặc định giới hạn StreamReader 64KB MỖI DÒNG.
-tools/list của workspace-mcp (connector Google Workspace) là MỘT dòng JSON ~vài trăm KB
-(hàng chục tool, docstring dài) nên readline() nổ "Separator is found, but chunk is longer
-than limit" (LimitOverrunError đội lốt ValueError). Nút Kết nối chỉ hiện "Không kết nối
-được (ValueError)" - không lần ra manh mối. Test này giữ cho trần dòng luôn đủ rộng.
+Why: asyncio.create_subprocess_exec caps each line of its StreamReader at 64 KB by default. The
+Google Workspace connector (workspace-mcp) sends tools/list as a single JSON line of a few hundred
+KB (dozens of tools with long docstrings), so readline() blew up with "Separator is found, but
+chunk is longer than limit", a LimitOverrunError that surfaces as ValueError. The Connect button
+then only said "Không kết nối được (ValueError)", leaving nothing to go on. This test keeps the
+line limit wide enough.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import asyncio
 import json
 import os
@@ -19,90 +20,86 @@ import sys
 
 import mcp_client
 
-_fails = []
+failed_names = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(name, passed):
+    print(('ok   ' if passed else 'FAIL ') + name)
+    if not passed:
+        failed_names.append(name)
 
 
-# Server MCP giả: trả lời initialize bình thường, tools/list là MỘT dòng ~200KB.
-BIG = 200_000
-CHILD = (
+DESCRIPTION_SIZE = 200_000
+
+# A stand-in MCP server: a normal initialize reply, and a tools/list reply on one ~200 KB line.
+FAKE_SERVER = (
     r"""
-import sys, json
-for line in sys.stdin:
-    line = line.strip()
-    if not line:
+import json
+import sys
+
+def answer(method):
+    if method == "initialize":
+        return {"capabilities": {}, "protocolVersion": "2025-06-18",
+                "serverInfo": {"name": "fake", "version": "1"}}
+    if method == "tools/list":
+        tool = {"name": "big_tool", "description": "x" * %d, "inputSchema": {"type": "object"}}
+        return {"tools": [tool]}
+    return {}
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
         continue
-    msg = json.loads(line)
-    m = msg.get("method")
-    if msg.get("id") is None:
+    request = json.loads(raw)
+    if request.get("id") is None:
         continue
-    if m == "initialize":
-        res = {"capabilities": {}, "protocolVersion": "2025-06-18",
-               "serverInfo": {"name": "fake", "version": "1"}}
-    elif m == "tools/list":
-        res = {"tools": [{"name": "big_tool", "description": "x" * %d,
-                          "inputSchema": {"type": "object"}}]}
-    else:
-        res = {}
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}) + "\n")
+    reply = {"jsonrpc": "2.0", "id": request["id"], "result": answer(request.get("method"))}
+    sys.stdout.write(json.dumps(reply) + "\n")
     sys.stdout.flush()
 """
-    % BIG
+    % DESCRIPTION_SIZE
 )
 
 spec = {
     'key': 'test-big-line',
     'transport': 'stdio',
     'command': sys.executable,
-    'args': ['-c', CHILD],
+    'args': ['-c', FAKE_SERVER],
     'env': {},
     'label': 'fake-big',
 }
 
 
-async def main():
+async def list_tools_once():
     try:
-        tools = await mcp_client.pool.list_tools(spec)
+        return await mcp_client.pool.list_tools(spec)
     finally:
         await mcp_client.pool.close_all()
-    return tools
 
 
-# CANARY: kịch bản phải THẬT SỰ vượt trần 64KB mặc định của asyncio.
-line_len = len(
-    json.dumps(
-        {
-            'jsonrpc': '2.0',
-            'id': 2,
-            'result': {
-                'tools': [
-                    {
-                        'name': 'big_tool',
-                        'description': 'x' * BIG,
-                        'inputSchema': {'type': 'object'},
-                    }
-                ]
-            },
-        }
-    )
-    + '\n'
-)
+# Canary: the reply line really has to be longer than asyncio's 64 KB default, or the test proves nothing.
+big_tool = {
+    'name': 'big_tool',
+    'description': 'x' * DESCRIPTION_SIZE,
+    'inputSchema': {'type': 'object'},
+}
+reply_line = json.dumps({'jsonrpc': '2.0', 'id': 2, 'result': {'tools': [big_tool]}}) + '\n'
+line_len = len(reply_line)
 check(f'CANARY: dòng tools/list giả ({line_len} byte) vượt trần 64KB mặc định', line_len > 65536)
 
 try:
-    tools = asyncio.run(main())
+    tools = asyncio.run(list_tools_once())
     check('đọc được tools/list một dòng lớn (không nổ LimitOverrun/ValueError)', True)
     check('bóc đúng 1 tool', len(tools) == 1 and tools[0].get('name') == 'big_tool')
-    check('mô tả tool về đủ, không mất đuôi', len(tools[0].get('description') or '') == BIG)
-except Exception as e:
-    check(f'đọc được tools/list một dòng lớn (không nổ {type(e).__name__}: {str(e)[:80]})', False)
+    check(
+        'mô tả tool về đủ, không mất đuôi',
+        len(tools[0].get('description') or '') == DESCRIPTION_SIZE,
+    )
+except Exception as error:
+    reason = f'{type(error).__name__}: {str(error)[:80]}'
+    check(f'đọc được tools/list một dòng lớn (không nổ {reason})', False)
 
-if _fails:
-    print(f'\nFAIL - test_stdio_big_line: {len(_fails)} lỗi: {_fails}')
+if failed_names:
+    print(f'\nFAIL - test_stdio_big_line: {len(failed_names)} lỗi: {failed_names}')
     sys.exit(1)
 print('\nOK - test_stdio_big_line: tất cả pass')

@@ -1,95 +1,106 @@
-"""Nhật ký tự học phải đọc SÂU đủ để phân trang có cái mà lật.
+"""The self-learning log reads deep enough for paging to have something to page through.
 
     python tests/run.py nhat_ky_hoc_sau
 
-Vì sao có file này. Dashboard nay phân trang khung "Nhật ký học", nhưng phân trang chỉ có
-nghĩa khi nguồn trả về nhiều hơn một trang. Endpoint cũ cắt cứng ở 3 FILE gần nhất, mà nhật
-ký ghi mỗi ngày một file - tức là dù người dùng bấm "Sau" bao nhiêu lần cũng chỉ lật quanh
-3 ngày. Sửa dashboard mà quên chỗ này thì tính năng trông như đã làm nhưng thực tế không.
+The dashboard now pages the "Nhật ký học" panel, but paging only matters if the endpoint
+returns more than one page. The old endpoint stopped at the 3 newest FILES, and the log is
+written one file per day, so however often the user pressed "Sau" they only ever saw three
+days. Fixing the dashboard without fixing this would look done while doing nothing.
 
-Vẫn phải có TRẦN: một brain chạy vài năm có vài trăm file nhật ký, không thể vì ai đó gõ
-limit to mà đọc hết cả năm lên rồi nhét vào một response.
+There still has to be a CAP: a brain running for years holds hundreds of log files, and a
+large `limit` from a caller must not pull a whole year into one response.
 
-KHÔNG mạng. Vault nằm trong thư mục tạm.
+Offline; the vault lives in a temp folder.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-hoclog-'))
 
-fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def expect(label, passed, note=''):
+    detail = ('  [' + str(note) + ']') if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        failures.append(label)
 
 
 import main  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
-# 30 ngày nhật ký, mỗi ngày 2 mục -> 60 mục. Bản cũ (3 file) chỉ thấy được 6.
-from pathlib import Path  # noqa: E402
+DAYS = 30
+ENTRIES_PER_DAY = 2  # 60 entries in total; the old 3-file limit could only show 6
 
-VAULT = Path(tempfile.mkdtemp(prefix='naota-hocvault-')) / 'brain'
-log_dir = VAULT / 'Naota' / 'learn-log'
-log_dir.mkdir(parents=True)
-for ngay in range(1, 31):
-    (log_dir / f'2026-07-{ngay:02d}.md').write_text(
-        f'## [2026-07-{ngay:02d} 08:00] học buổi sáng\nnội dung\n\n'
-        f'## [2026-07-{ngay:02d} 20:00] học buổi tối\nnội dung\n',
-        encoding='utf-8',
-    )
 
-main.cfgmod.gate_active = lambda: False  # test không đụng auth thật
-# Endpoint đọc vault qua deps.brain_root chứ không gọi main._brain_root trực tiếp (deps được
-# gắn một lần lúc register). Vá đúng chỗ nó thật sự hỏi, không vá chỗ trông giống.
-main.learn_feature.deps.brain_root = lambda brain='brain': str(VAULT)
-# base_url phải là IP: chưa bật cổng đăng nhập thì web_security siết Host để chống
-# DNS-rebinding, mà "testserver" mặc định của TestClient không nằm trong allowlist.
+def write_learn_log(vault):
+    log_dir = vault / 'Naota' / 'learn-log'
+    log_dir.mkdir(parents=True)
+    for day in range(1, DAYS + 1):
+        stamp = f'2026-07-{day:02d}'
+        (log_dir / f'{stamp}.md').write_text(
+            f'## [{stamp} 08:00] học buổi sáng\nnội dung\n\n'
+            f'## [{stamp} 20:00] học buổi tối\nnội dung\n',
+            encoding='utf-8',
+        )
+
+
+def use_vault(path):
+    # The endpoint reads the vault through deps.brain_root (bound once at register time),
+    # not main._brain_root, so patch the place it really asks.
+    main.learn_feature.deps.brain_root = lambda brain='brain': str(path)
+
+
+vault = Path(tempfile.mkdtemp(prefix='naota-hocvault-')) / 'brain'
+write_learn_log(vault)
+
+main.cfgmod.gate_active = lambda: False  # keep real auth out of the test
+use_vault(vault)
+# base_url must be an IP: with the login gate off, web_security restricts Host against DNS
+# rebinding, and TestClient's default "testserver" is not on the allowlist.
 client = TestClient(main.app, base_url='http://127.0.0.1')
 
 
-def lay(limit):
-    r = client.get(f'/learn/log?brain=brain&limit={limit}')
-    return r.status_code, (r.json() or {}).get('entries', [])
+def fetch_log(limit):
+    response = client.get(f'/learn/log?brain=brain&limit={limit}')
+    return response.status_code, (response.json() or {}).get('entries', [])
 
 
-ma, e10 = lay(10)
-check('endpoint trả 200', ma == 200, ma)
-check('limit nhỏ vẫn tôn trọng đúng limit', len(e10) == 10, len(e10))
-check('mới nhất đứng trước', e10 and '2026-07-30' in e10[0], e10[0][:30] if e10 else '')
+status, ten = fetch_log(10)
+expect('endpoint trả 200', status == 200, status)
+expect('limit nhỏ vẫn tôn trọng đúng limit', len(ten) == 10, len(ten))
+expect('mới nhất đứng trước', ten and '2026-07-30' in ten[0], ten[0][:30] if ten else '')
 
-ma, e200 = lay(200)
-# Đây là điểm chính: bản cũ cắt ở 3 file nên tối đa 6 mục, phân trang thành vô nghĩa.
-check(
+status, many = fetch_log(200)
+# The key point: stopping at 3 files would cap this at 6 entries and make paging pointless.
+expect(
     'CANARY: limit lớn đọc quá 3 file cũ (nếu không thì không có gì để lật trang)',
-    len(e200) > 6,
-    len(e200),
+    len(many) > 6,
+    len(many),
 )
-check('đọc được tới hết 30 ngày đã ghi', len(e200) == 60, len(e200))
+expect('đọc được tới hết 30 ngày đã ghi', len(many) == DAYS * ENTRIES_PER_DAY, len(many))
 
-ma, e_khung = lay(5000)
-check('có TRẦN, không đọc vô hạn theo limit người gọi', len(e_khung) <= 500, len(e_khung))
+status, huge = fetch_log(5000)
+expect('có TRẦN, không đọc vô hạn theo limit người gọi', len(huge) <= 500, len(huge))
 
-ma, e0 = lay(0)
-check('limit 0 hay âm thì kẹp về mức tối thiểu, không trả rỗng khó hiểu', len(e0) >= 1, len(e0))
+status, clamped = fetch_log(0)
+expect(
+    'limit 0 hay âm thì kẹp về mức tối thiểu, không trả rỗng khó hiểu',
+    len(clamped) >= 1,
+    len(clamped),
+)
 
-# Brain chưa từng học thì không được nổ.
-trong = Path(tempfile.mkdtemp(prefix='naota-hocrong-'))
-main.learn_feature.deps.brain_root = lambda brain='brain': str(trong)
-ma, e = lay(50)
-check('brain chưa có nhật ký thì trả rỗng êm', ma == 200 and e == [], (ma, e))
+# A brain that has never learned anything must not crash the endpoint.
+use_vault(Path(tempfile.mkdtemp(prefix='naota-hocrong-')))
+status, entries = fetch_log(50)
+expect('brain chưa có nhật ký thì trả rỗng êm', status == 200 and entries == [], (status, entries))
 
-if fails:
-    print('\nFAIL - test_nhat_ky_hoc_sau: ' + str(len(fails)) + ' lỗi: ' + ', '.join(fails))
+if failures:
+    print('\nFAIL - test_nhat_ky_hoc_sau: ' + str(len(failures)) + ' lỗi: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_nhat_ky_hoc_sau: tất cả pass')

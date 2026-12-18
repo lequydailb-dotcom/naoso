@@ -1,28 +1,29 @@
-"""What a chat turn changed in the brain's capabilities, shown under the answer with Undo.
+"""Tell the owner which capabilities a chat turn added, edited or removed, with an Undo per new item.
 
-Idea borrowed from OpenMausBot ("changes a bot makes to itself"): a bot can schedule, edit skills and
-create agents on its own, and each change shows as one plain line with Undo. Naota already does this
-for memory (memory_receipt.py); this covers the rest of what a turn can create from chat:
+From chat a turn can schedule work, write loops, and create agents, workflows and skills. Memory
+already gets its own receipt (memory_receipt.py); this module covers the rest:
 
-    reminders and cron jobs   Naota/reminders.json (pending ones)
-    loops                     Naota/loops/<slug>.md
-    agents                    agents/<slug>.md
-    workflows                 workflows/<slug>.md
-    skills                    skills/<slug>/SKILL.md
+    kind       where it lives
+    reminder   Naota/reminders.json (only the pending ones)
+    loop       Naota/loops/<slug>.md
+    agent      agents/<slug>.md
+    workflow   workflows/<slug>.md
+    skill      skills/<slug>/SKILL.md
 
-The truth comes from the files, not from what the model says: a snapshot before the turn and a diff
-after. The line is a hidden block (`<!-- NAOTA_DOI: {...} -->`) in a message stored through
-`push_to_chat`, so a refresh draws it again (dashboard/chat-doi.js). Undo calls the existing route for
-that kind (cancel a reminder, delete a loop, agent, workflow or skill); only NEW items get an Undo,
-because putting an edited file back needs its old text, which this snapshot does not keep.
+We trust the disk, not the model's account: take a snapshot before the turn, compare after it. The
+result travels as a hidden `<!-- NAOTA_DOI: {...} -->` block inside a message saved with
+`push_to_chat`, so dashboard/chat-doi.js can draw it again after a refresh. Undo reuses the normal
+route of each kind (cancel a reminder, delete a loop, agent, workflow or skill). Only NEW items get
+Undo: restoring an edited file would need its earlier text, which the snapshot does not hold.
 
-The snapshot covers the whole brain, and loops, reminders and Kanban jobs keep running while a chat turn
-does. A background flow for an order once created a payment reminder during
-an unrelated chat, and the chat got "Đã tạo lịch" lines for it. So an item counts for the turn only when
-it is not someone else's: a schedule or loop that names another dashboard chat is that chat's, and one
-that appeared while background work ran in the brain (memory_control.background_writer) is that work's.
-A schedule that fired or was paused is not one the turn removed.
+Loops, reminders and Kanban jobs keep running during a chat turn, and the snapshot spans the whole
+brain. Once a background order flow made a payment reminder in the middle of an unrelated chat, and
+that chat showed "Đã tạo lịch" for it. So a change is credited to the turn only if nobody else owns
+it: a schedule or loop tied to a different dashboard chat belongs to that chat, and anything that
+appeared while the brain had background work running (memory_control.background_writer) belongs to
+that work. A schedule that fired or was paused was not removed by the turn either.
 """
+
 from __future__ import annotations
 
 import json
@@ -33,177 +34,256 @@ from typing import Dict, List, Optional
 import localefmt
 
 MAX_ITEMS = 6
-KINDS = ("reminder", "loop", "agent", "workflow", "skill")
-_NAME_RE = re.compile(r"^name:\s*(.+?)\s*$", re.M)
+KINDS = ('reminder', 'loop', 'agent', 'workflow', 'skill')
+ACTS = ('new', 'updated', 'removed')
+TITLE_LIMIT = 120
+_FRONT_NAME = re.compile(r'^name:\s*(.+?)\s*$', re.M)
+_FRONT_OWNER_CHAT = re.compile(r'^owner_chat:\s*(.*?)\s*$', re.M)
+_QUOTE_CHARS = '"\''
+
+# kind -> (folder parts under the brain root, glob for the snapshot)
+_FILE_KINDS = {
+    'loop': (('Naota', 'loops'), '*.md'),
+    'agent': (('agents',), '*.md'),
+    'workflow': (('workflows',), '*.md'),
+    'skill': (('skills',), '*/SKILL.md'),
+}
+
+_KIND_WORDS = {
+    'reminder': ('lịch', 'schedule'),
+    'loop': ('việc lặp', 'loop'),
+    'agent': ('cộng sự', 'partner'),
+    'workflow': ('quy trình', 'workflow'),
+    'skill': ('kỹ năng', 'skill'),
+}
+_ACT_WORDS = {
+    'new': ('Đã tạo', 'Created'),
+    'removed': ('Đã gỡ', 'Removed'),
+    'updated': ('Đã sửa', 'Edited'),
+}
 
 
-def _mtimes(folder: Path, pattern: str) -> Dict[str, int]:
-    out = {}
+def _kind_path(root: Path, kind: str, slug: str) -> Optional[Path]:
+    """The file that holds one capability, or None for a kind that is not file based."""
+    if kind == 'skill':
+        return root / 'skills' / slug / 'SKILL.md'
+    spec = _FILE_KINDS.get(kind)
+    if spec is None:
+        return None
+    return root.joinpath(*spec[0]) / f'{slug}.md'
+
+
+def _slug_stamps(folder: Path, pattern: str) -> Dict[str, int]:
+    """slug -> modification time in ns, for every capability file in `folder`."""
+    stamps: Dict[str, int] = {}
     if not folder.is_dir():
-        return out
-    for p in folder.glob(pattern):
-        if not p.is_file():
-            continue
-        slug = p.parent.name if p.name == "SKILL.md" else p.stem
-        if slug.startswith("."):
-            continue
-        try:
-            out[slug] = p.stat().st_mtime_ns
-        except OSError:
-            continue
-    return out
+        return stamps
+    for found in folder.glob(pattern):
+        slug = found.parent.name if found.name == 'SKILL.md' else found.stem
+        if found.is_file() and not slug.startswith('.'):
+            try:
+                stamps[slug] = found.stat().st_mtime_ns
+            except OSError:
+                pass
+    return stamps
 
 
-def _pending_reminders(root: Path) -> Dict[str, str]:
+def _reminder_list(root: Path) -> Optional[list]:
     try:
-        d = json.loads((root / "Naota" / "reminders.json").read_text(encoding="utf-8"))
+        raw = (root / 'Naota' / 'reminders.json').read_text(encoding='utf-8')
+        parsed = json.loads(raw)
     except (OSError, ValueError):
+        return None
+    return (parsed or {}).get('reminders', [])
+
+
+def _pending_labels(root: Path) -> Dict[str, str]:
+    """id -> short label of each reminder still waiting to fire."""
+    entries = _reminder_list(root)
+    if entries is None:
         return {}
-    return {str(r.get("id")): str(r.get("label") or r.get("text") or "")[:120]
-            for r in (d or {}).get("reminders", []) if r.get("status") == "pending" and r.get("id")}
+    return {
+        str(entry.get('id')): str(entry.get('label') or entry.get('text') or '')[:TITLE_LIMIT]
+        for entry in entries
+        if entry.get('status') == 'pending' and entry.get('id')
+    }
 
 
-def _reminder_rows(root: Path) -> Dict[str, dict]:
-    try:
-        d = json.loads((root / "Naota" / "reminders.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+def _reminders_by_id(root: Path) -> Dict[str, dict]:
+    entries = _reminder_list(root)
+    if entries is None:
         return {}
-    return {str(r.get("id")): r for r in (d or {}).get("reminders", []) if isinstance(r, dict) and r.get("id")}
+    return {
+        str(entry.get('id')): entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get('id')
+    }
 
 
-_OWNER_RE = re.compile(r"^owner_chat:\s*(.*?)\s*$", re.M)
+def _unquote(value: str) -> str:
+    return value.strip().strip(_QUOTE_CHARS)
 
 
-def _loop_owner(root: Path, slug: str) -> str:
+def _read_head(path: Path, size: int) -> Optional[str]:
     try:
-        head = (root / "Naota" / "loops" / f"{slug}.md").read_text(encoding="utf-8")[:3000]
+        return path.read_text(encoding='utf-8')[:size]
     except OSError:
-        return ""
-    m = _OWNER_RE.search(head)
-    return m.group(1).strip().strip("\"'") if m else ""
+        return None
 
 
-def _file_mtime(root: Path, kind: str, slug: str) -> float:
-    path = {"loop": root / "Naota" / "loops" / f"{slug}.md", "agent": root / "agents" / f"{slug}.md",
-            "workflow": root / "workflows" / f"{slug}.md", "skill": root / "skills" / slug / "SKILL.md"}.get(kind)
+def _owner_chat(root: Path, kind: str, slug: str) -> str:
+    """The chat a loop reports to (its `owner_chat`); other kinds have no owner chat."""
+    if kind != 'loop':
+        return ''
+    head = _read_head(root / 'Naota' / 'loops' / f'{slug}.md', 3000)
+    found = _FRONT_OWNER_CHAT.search(head) if head is not None else None
+    return _unquote(found.group(1)) if found else ''
+
+
+def _modified_at(root: Path, kind: str, slug: str) -> float:
+    path = _kind_path(root, kind, slug)
+    if path is None:
+        return 0.0
     try:
-        return path.stat().st_mtime if path is not None else 0.0
+        return path.stat().st_mtime
     except OSError:
         return 0.0
 
 
-def _background_at(root: Path, ts: float) -> bool:
+def _during_background_work(root: Path, ts: float) -> bool:
     if not ts:
         return False
     try:
         import memory_control
+
         return memory_control.background_at(root, ts)
-    except Exception:  # noqa: BLE001 - unknown means "not background": the old behaviour
+    except Exception:  # noqa: BLE001 - when unsure, treat it as not background (as before)
         return False
 
 
-def _someone_elses(root: Path, chat: str, item_chat: str, ts: float) -> bool:
-    """True when this change belongs to another chat or to background work, not to the turn of `chat`."""
-    item_chat = str(item_chat or "").strip()
-    if chat and item_chat == chat:
-        return False
-    if chat and item_chat.startswith("web:"):
-        return True
-    return _background_at(root, ts)
+def _owned_elsewhere(root: Path, chat: str, item_chat, ts: float) -> bool:
+    """True when the change is another chat's or a background job's, not this turn's."""
+    item_chat = str(item_chat or '').strip()
+    if chat:
+        if item_chat == chat:
+            return False
+        if item_chat.startswith('web:'):
+            return True
+    return _during_background_work(root, ts)
+
+
+def _file_change_is_foreign(root: Path, chat: str, kind: str, slug: str) -> bool:
+    owner = _owner_chat(root, kind, slug)
+    return _owned_elsewhere(root, chat, owner, _modified_at(root, kind, slug))
 
 
 def snapshot(brain_root) -> dict:
-    """Cheap: one stat per capability file plus one small JSON read."""
+    """Cheap picture of the brain: one stat per capability file and one small JSON read."""
     root = Path(brain_root)
-    return {
-        "reminder": _pending_reminders(root),
-        "loop": _mtimes(root / "Naota" / "loops", "*.md"),
-        "agent": _mtimes(root / "agents", "*.md"),
-        "workflow": _mtimes(root / "workflows", "*.md"),
-        "skill": _mtimes(root / "skills", "*/SKILL.md"),
-    }
+    picture = {'reminder': _pending_labels(root)}
+    for kind, (parts, pattern) in _FILE_KINDS.items():
+        picture[kind] = _slug_stamps(root.joinpath(*parts), pattern)
+    return picture
 
 
-def _title(root: Path, kind: str, slug: str) -> str:
-    path = {"loop": root / "Naota" / "loops" / f"{slug}.md", "agent": root / "agents" / f"{slug}.md",
-            "workflow": root / "workflows" / f"{slug}.md", "skill": root / "skills" / slug / "SKILL.md"}.get(kind)
-    if path is None:
+def _display_name(root: Path, kind: str, slug: str) -> str:
+    """The `name:` of the capability file, or its slug."""
+    path = _kind_path(root, kind, slug)
+    head = _read_head(path, 2000) if path is not None else None
+    if head is None:
         return slug
-    try:
-        head = path.read_text(encoding="utf-8")[:2000]
-    except OSError:
-        return slug
-    m = _NAME_RE.search(head)
-    return (m.group(1).strip().strip("\"'") if m else slug)[:120]
+    found = _FRONT_NAME.search(head)
+    return (_unquote(found.group(1)) if found else slug)[:TITLE_LIMIT]
 
 
-def diff(before: Optional[dict], brain_root, chat: str = "") -> List[dict]:
-    """[{kind, id, title, act: new|updated|removed}] for the turn, at most MAX_ITEMS.
+def _added_or_edited(
+    root: Path, chat: str, kind: str, key: str, old: dict, new: dict, reminders: dict
+):
+    """The receipt item for a key present after the turn, or None when it is unchanged or not ours."""
+    is_new = key not in old
+    if not is_new and (kind == 'reminder' or new[key] == old[key]):
+        return None
+    if kind == 'reminder':
+        entry = reminders.get(key) or {}
+        created = float(entry.get('created_at') or 0)
+        if _owned_elsewhere(root, chat, entry.get('chat_id'), created):
+            return None
+        return {'kind': kind, 'id': key, 'title': new[key] or key, 'act': 'new'}
+    if _file_change_is_foreign(root, chat, kind, key):
+        return None
+    title = _display_name(root, kind, key)
+    if is_new:
+        return {'kind': kind, 'id': key, 'title': title or key, 'act': 'new'}
+    return {'kind': kind, 'id': key, 'title': title, 'act': 'updated'}
 
-    `chat` is the turn's own chat (`web:<session id>`): changes that name another chat, or that appeared while
-    background work ran in this brain, are left out (see the module note)."""
+
+def _removed(root: Path, chat: str, kind: str, key: str, reminders: dict, old_title: str):
+    """The receipt item for a key gone after the turn, or None when it did not really go away."""
+    if kind != 'reminder':
+        return {'kind': kind, 'id': key, 'title': key, 'act': 'removed'}
+    entry = reminders.get(key)
+    # A reminder that fired (done, failed) or was paused left the pending list without being
+    # removed; only a cancel or a delete counts, and only when it was not another chat's.
+    if entry is not None and (
+        entry.get('status') != 'cancelled'
+        or _owned_elsewhere(root, chat, entry.get('chat_id'), 0.0)
+    ):
+        return None
+    return {'kind': kind, 'id': key, 'title': old_title or key, 'act': 'removed'}
+
+
+def diff(before: Optional[dict], brain_root, chat: str = '') -> List[dict]:
+    """[{kind, id, title, act: new|updated|removed}] for this turn, capped at MAX_ITEMS.
+
+    `chat` is the turn's own chat (`web:<session id>`). Changes tied to another chat, or made while
+    background work ran in this brain, are skipped (see the module note)."""
     if not before:
         return []
     root = Path(brain_root)
     after = snapshot(root)
-    chat = str(chat or "").strip()
-    rows = _reminder_rows(root)
-    items: List[dict] = []
+    chat = str(chat or '').strip()
+    reminders = _reminders_by_id(root)
+    changes: List[dict] = []
     for kind in KINDS:
-        old, new = before.get(kind) or {}, after.get(kind) or {}
+        old = before.get(kind) or {}
+        new = after.get(kind) or {}
         for key in new:
-            if key not in old:
-                if kind == "reminder":
-                    r = rows.get(key) or {}
-                    if _someone_elses(root, chat, r.get("chat_id"), float(r.get("created_at") or 0)):
-                        continue
-                    title = new[key]
-                else:
-                    owner = _loop_owner(root, key) if kind == "loop" else ""
-                    if _someone_elses(root, chat, owner, _file_mtime(root, kind, key)):
-                        continue
-                    title = _title(root, kind, key)
-                items.append({"kind": kind, "id": key, "title": title or key, "act": "new"})
-            elif kind != "reminder" and new[key] != old[key]:
-                owner = _loop_owner(root, key) if kind == "loop" else ""
-                if _someone_elses(root, chat, owner, _file_mtime(root, kind, key)):
-                    continue
-                items.append({"kind": kind, "id": key, "title": _title(root, kind, key), "act": "updated"})
-        for key in old:
-            if key not in new:
-                if kind == "reminder":
-                    r = rows.get(key)
-                    # Fired (done/failed) or paused is not a removal; only a cancel or a delete is.
-                    if r is not None and r.get("status") != "cancelled":
-                        continue
-                    if r is not None and _someone_elses(root, chat, r.get("chat_id"), 0.0):
-                        continue
-                items.append({"kind": kind, "id": key, "title": (old[key] if kind == "reminder" else key) or key,
-                              "act": "removed"})
-    return items[:MAX_ITEMS]
+            item = _added_or_edited(root, chat, kind, key, old, new, reminders)
+            if item is not None:
+                changes.append(item)
+        for key in [k for k in old if k not in new]:
+            item = _removed(root, chat, kind, key, reminders, old[key])
+            if item is not None:
+                changes.append(item)
+    return changes[:MAX_ITEMS]
 
 
 def receipt_block(items: List[dict], brain_key: str) -> str:
-    gon = [{"kind": i["kind"], "id": str(i["id"])[:120], "title": str(i.get("title") or "")[:120],
-            "act": i["act"] if i.get("act") in ("new", "updated", "removed") else "updated"} for i in items]
-    data = {"brain": str(brain_key or ""), "items": gon}
-    return "<!-- NAOTA_DOI: " + json.dumps(data, ensure_ascii=False).replace("-->", "- ->") + " -->"
-
-
-_KIND_VI = {"reminder": "lịch", "loop": "việc lặp", "agent": "cộng sự", "workflow": "quy trình", "skill": "kỹ năng"}
-_KIND_EN = {"reminder": "schedule", "loop": "loop", "agent": "partner", "workflow": "workflow", "skill": "skill"}
+    """The hidden block the dashboard turns into receipt lines with Undo buttons."""
+    compact = []
+    for item in items:
+        act = item['act'] if item.get('act') in ACTS else 'updated'
+        compact.append(
+            {
+                'kind': item['kind'],
+                'id': str(item['id'])[:TITLE_LIMIT],
+                'title': str(item.get('title') or '')[:TITLE_LIMIT],
+                'act': act,
+            }
+        )
+    payload = json.dumps({'brain': str(brain_key or ''), 'items': compact}, ensure_ascii=False)
+    # A literal "-->" inside the JSON would close the HTML comment early.
+    return f'<!-- NAOTA_DOI: {payload.replace("-->", "- ->")} -->'
 
 
 def receipt_text(items: List[dict]) -> str:
-    """Plain line under the hidden block, for channels without the block (Telegram) and screen readers."""
-    parts = []
-    for i in items:
-        kv, ke = _KIND_VI.get(i["kind"], i["kind"]), _KIND_EN.get(i["kind"], i["kind"])
-        t = str(i.get("title") or i.get("id") or "")
-        if i["act"] == "new":
-            parts.append(localefmt.chu(f"Đã tạo {kv}: {t}", f"Created {ke}: {t}"))
-        elif i["act"] == "removed":
-            parts.append(localefmt.chu(f"Đã gỡ {kv}: {t}", f"Removed {ke}: {t}"))
-        else:
-            parts.append(localefmt.chu(f"Đã sửa {kv}: {t}", f"Edited {ke}: {t}"))
-    return " · ".join(parts)
+    """Readable line under the hidden block, for channels that cannot show it (Telegram) and for
+    screen readers."""
+    lines = []
+    for item in items:
+        kind = item['kind']
+        word_vi, word_en = _KIND_WORDS.get(kind, (kind, kind))
+        verb_vi, verb_en = _ACT_WORDS.get(item['act'], _ACT_WORDS['updated'])
+        name = str(item.get('title') or item.get('id') or '')
+        lines.append(localefmt.chu(f'{verb_vi} {word_vi}: {name}', f'{verb_en} {word_en}: {name}'))
+    return ' · '.join(lines)

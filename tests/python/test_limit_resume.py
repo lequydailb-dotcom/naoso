@@ -1,11 +1,14 @@
-"""Tự chạy lại lượt chat khi gói thuê bao mở lại hạn mức (limit_resume.py).
+"""Re-run a chat turn automatically once the subscription's usage window reopens
+(limit_resume.py).
 
     python tests/run.py limit_resume
 
-Điều test ép: mục chờ chỉ tự chạy khi BIẾT mốc reset, chạy đúng MỘT lần sau mốc, tắt ô
-"tự tiếp tục" là không chạy nữa nhưng "Chạy lại ngay" vẫn dùng được, tin mới của cùng phiên
-huỷ lịch, và có trần số lần tự chạy lại. Kèm `pop_last_message` của kho phiên: chỉ rút đúng
-câu "hết lượt" ở cuối, không rút nhầm câu trả lời thật.
+What the test enforces: an entry only resumes on its own when the reset time
+is KNOWN, it runs exactly ONCE after that time, switching off "continue
+automatically" stops it while "Run again now" keeps working, a new message in
+the same session cancels the plan, and there is a cap on automatic retries.
+Also covered: the session store's `pop_last_message` removes only the trailing
+"out of usage" line and never a real answer.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -13,155 +16,193 @@ import asyncio
 import os
 import tempfile
 import time
+from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-resume-'))
 
 import limit_resume as lr  # noqa: E402
+import sessions  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+failed_labels = []
 
 
-def _runner(log):
+def verify(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
+
+
+def recording_runner(attempts_seen):
+    """A resume callback that only notes which attempt number it was called with."""
+
     async def run(attempt):
-        log.append(attempt)
+        attempts_seen.append(attempt)
 
     return run
 
 
-# ---- 1. Biết mốc reset -> hẹn, ngủ tới mốc + trừ hao, chạy đúng một lần với attempt=1 ----
-async def kich_ban_hen():
-    reg = lr.LimitResumeRegistry(grace=0.05)
-    log = []
+# 1. Known reset: schedule, sleep until reset + grace, run once with attempt=1 --
+async def scenario_scheduled():
+    registry = lr.LimitResumeRegistry(grace=0.05)
+    attempts = []
     now = time.time()
-    item = reg.schedule('s1', now + 0.1, _runner(log), engine='claude-code', notice='Hết lượt')
-    check('hẹn: auto bật', item.auto and item.reason == '')
-    check('hẹn: có trong snapshot', [x['session_id'] for x in reg.snapshot()] == ['s1'])
-    p = item.payload(now)
-    check(
-        'hẹn: payload đủ trường cho thẻ',
-        p['resume_at'] > now
-        and p['wait_seconds'] >= 0
-        and p['engine'] == 'claude-code'
-        and p['notice'] == 'Hết lượt'
-        and p['max_attempts'] == lr.MAX_ATTEMPTS,
+    entry = registry.schedule(
+        's1', now + 0.1, recording_runner(attempts), engine='claude-code', notice='Hết lượt'
+    )
+    verify('scheduled: auto is on', entry.auto and entry.reason == '')
+    session_ids = [item['session_id'] for item in registry.snapshot()]
+    verify('scheduled: listed in the snapshot', session_ids == ['s1'])
+    card = entry.payload(now)
+    verify(
+        'scheduled: payload has every field the card needs',
+        card['resume_at'] > now
+        and card['wait_seconds'] >= 0
+        and card['engine'] == 'claude-code'
+        and card['notice'] == 'Hết lượt'
+        and card['max_attempts'] == lr.MAX_ATTEMPTS,
     )
     await asyncio.sleep(0.05)
-    check('hẹn: chưa tới giờ thì chưa chạy', log == [])
+    verify('scheduled: nothing runs before the time', attempts == [])
     await asyncio.sleep(0.3)
-    check('hẹn: tới giờ chạy đúng một lần, attempt=1', log == [1])
-    check('hẹn: chạy xong thì rút khỏi sổ', reg.get('s1') is None and reg.snapshot() == [])
+    verify('scheduled: runs exactly once when due, attempt=1', attempts == [1])
+    verify(
+        'scheduled: removed from the registry after running',
+        registry.get('s1') is None and registry.snapshot() == [],
+    )
 
 
-# ---- 2. Không biết mốc reset -> KHÔNG hẹn, còn nút chạy ngay ----
-async def kich_ban_khong_moc():
-    reg = lr.LimitResumeRegistry(grace=0.01)
-    log = []
-    item = reg.schedule('s2', 0, _runner(log), notice='x')
-    check('không mốc: auto tắt, lý do no_reset', (not item.auto) and item.reason == 'no_reset')
-    check('không mốc: bật tay cũng không được', reg.set_auto('s2', True).auto is False)
+# 2. Unknown reset: nothing scheduled, but "run now" remains ------------------
+async def scenario_no_reset_time():
+    registry = lr.LimitResumeRegistry(grace=0.01)
+    attempts = []
+    entry = registry.schedule('s2', 0, recording_runner(attempts), notice='x')
+    verify(
+        'no reset time: auto off, reason no_reset', (not entry.auto) and entry.reason == 'no_reset'
+    )
+    verify(
+        'no reset time: switching auto on by hand is refused',
+        registry.set_auto('s2', True).auto is False,
+    )
     await asyncio.sleep(0.05)
-    check('không mốc: không tự chạy', log == [])
-    got = await reg.run_now('s2')
-    check('không mốc: chạy ngay vẫn được, attempt=1', got is not None and log == [1])
-    check('không mốc: chạy ngay xong thì rút khỏi sổ', reg.get('s2') is None)
+    verify('no reset time: never runs on its own', attempts == [])
+    ran = await registry.run_now('s2')
+    verify('no reset time: run now still works, attempt=1', ran is not None and attempts == [1])
+    verify('no reset time: removed after run now', registry.get('s2') is None)
 
 
-# ---- 3. Tắt ô tự tiếp tục -> không chạy khi tới giờ; bật lại -> chạy ----
-async def kich_ban_tat_bat():
-    reg = lr.LimitResumeRegistry(grace=0.01)
-    log = []
-    now = time.time()
-    reg.schedule('s3', now + 0.05, _runner(log), notice='x')
-    item = reg.set_auto('s3', False)
-    check(
-        'tắt: auto=false, reason=off, mục vẫn còn',
-        item and not item.auto and item.reason == 'off' and reg.get('s3') is item,
+# 3. Auto switched off: no run when due; switched back on: runs ----------------
+async def scenario_toggle_auto():
+    registry = lr.LimitResumeRegistry(grace=0.01)
+    attempts = []
+    registry.schedule('s3', time.time() + 0.05, recording_runner(attempts), notice='x')
+    entry = registry.set_auto('s3', False)
+    verify(
+        'off: auto=false, reason=off, entry kept',
+        entry and not entry.auto and entry.reason == 'off' and registry.get('s3') is entry,
     )
     await asyncio.sleep(0.15)
-    check('tắt: tới giờ KHÔNG chạy', log == [])
-    check('tắt: snapshot vẫn kê mục để thẻ còn nút chạy ngay', len(reg.snapshot()) == 1)
-    reg.set_auto('s3', True)
+    verify('off: does NOT run when due', attempts == [])
+    verify(
+        'off: snapshot still lists it so the card keeps its run-now button',
+        len(registry.snapshot()) == 1,
+    )
+    registry.set_auto('s3', True)
     await asyncio.sleep(0.1)
-    check('bật lại sau mốc: chạy luôn', log == [1])
+    verify('on again after the reset: runs straight away', attempts == [1])
 
 
-# ---- 4. Tin mới cùng phiên huỷ lịch; hẹn lại thay mục cũ ----
-async def kich_ban_huy():
-    reg = lr.LimitResumeRegistry(grace=0.01)
-    log = []
+# 4. A new message cancels; rescheduling replaces the old entry ----------------
+async def scenario_cancel_and_replace():
+    registry = lr.LimitResumeRegistry(grace=0.01)
+    first_attempts = []
     now = time.time()
-    reg.schedule('s4', now + 0.05, _runner(log), notice='x')
-    got = reg.cancel('s4')
-    check('huỷ: trả mục vừa huỷ', got is not None and reg.get('s4') is None)
+    registry.schedule('s4', now + 0.05, recording_runner(first_attempts), notice='x')
+    cancelled = registry.cancel('s4')
+    verify(
+        'cancel: returns the cancelled entry', cancelled is not None and registry.get('s4') is None
+    )
     await asyncio.sleep(0.15)
-    check('huỷ: không chạy', log == [])
-    log2 = []
-    reg.schedule('s5', now + 10, _runner(log), notice='cũ')
-    item = reg.schedule('s5', now + 0.05, _runner(log2), notice='mới', attempt=1)
-    check('hẹn lại: mục mới thay mục cũ', reg.get('s5') is item and item.notice == 'mới')
+    verify('cancel: nothing runs', first_attempts == [])
+
+    second_attempts = []
+    registry.schedule('s5', now + 10, recording_runner(first_attempts), notice='cũ')
+    entry = registry.schedule(
+        's5', now + 0.05, recording_runner(second_attempts), notice='mới', attempt=1
+    )
+    verify(
+        'reschedule: the new entry replaces the old one',
+        registry.get('s5') is entry and entry.notice == 'mới',
+    )
     await asyncio.sleep(0.15)
-    check('hẹn lại: chỉ runner mới chạy, attempt nối tiếp (2)', log == [] and log2 == [2])
+    verify(
+        'reschedule: only the new runner fires, attempt continues (2)',
+        first_attempts == [] and second_attempts == [2],
+    )
 
 
-# ---- 5. Trần số lần và mốc quá xa ----
-async def kich_ban_tran():
-    reg = lr.LimitResumeRegistry(grace=0.01, max_wait=60, max_attempts=3)
-    log = []
+# 5. Attempt cap and a reset too far away --------------------------------------
+async def scenario_limits():
+    registry = lr.LimitResumeRegistry(grace=0.01, max_wait=60, max_attempts=3)
+    attempts = []
     now = time.time()
-    item = reg.schedule('s6', now + 0.05, _runner(log), attempt=3)
-    check('trần lần: attempt=3 thì không hẹn nữa', not item.auto and item.reason == 'max_attempts')
-    item = reg.schedule('s7', now + 3600, _runner(log))
-    check('quá xa: không hẹn, lý do too_far', not item.auto and item.reason == 'too_far')
+    entry = registry.schedule('s6', now + 0.05, recording_runner(attempts), attempt=3)
+    verify(
+        'attempt cap: attempt=3 is not scheduled again',
+        not entry.auto and entry.reason == 'max_attempts',
+    )
+    entry = registry.schedule('s7', now + 3600, recording_runner(attempts))
+    verify('too far: not scheduled, reason too_far', not entry.auto and entry.reason == 'too_far')
     await asyncio.sleep(0.1)
-    check('trần/quá xa: không chạy gì', log == [])
+    verify('cap / too far: nothing runs', attempts == [])
 
 
-# ---- 6. run_now khi không có mục -> None ----
-async def kich_ban_rong():
-    reg = lr.LimitResumeRegistry()
-    check('run_now phiên lạ: None', await reg.run_now('khong-co') is None)
-    check('set_auto phiên lạ: None', reg.set_auto('khong-co', True) is None)
+# 6. Unknown sessions -----------------------------------------------------------
+async def scenario_unknown_session():
+    registry = lr.LimitResumeRegistry()
+    verify('run_now on an unknown session: None', await registry.run_now('khong-co') is None)
+    verify('set_auto on an unknown session: None', registry.set_auto('khong-co', True) is None)
 
 
-for kb in (
-    kich_ban_hen,
-    kich_ban_khong_moc,
-    kich_ban_tat_bat,
-    kich_ban_huy,
-    kich_ban_tran,
-    kich_ban_rong,
+for scenario in (
+    scenario_scheduled,
+    scenario_no_reset_time,
+    scenario_toggle_auto,
+    scenario_cancel_and_replace,
+    scenario_limits,
+    scenario_unknown_session,
 ):
-    asyncio.run(kb())
+    asyncio.run(scenario())
 
 
-# ---- 7. Kho phiên: rút đúng câu "hết lượt" ở cuối ----
-import sessions  # noqa: E402
+# 7. Session store: remove only the trailing "out of usage" line ----------------
+LIMIT_LINE = 'Hết lượt Claude Code.'
+db_file = Path(tempfile.mkdtemp(prefix='naota-resume-db-')) / 's.db'
+store = sessions.SessionStore(db_file)
+session_id = store.create_session(brain='brain')
+store.append_message(session_id, 'user', 'Doanh thu tháng này?')
+store.append_message(session_id, 'assistant', LIMIT_LINE)
 
-_db = os.path.join(tempfile.mkdtemp(prefix='naota-resume-db-'), 's.db')
-from pathlib import Path  # noqa: E402
-
-store = sessions.SessionStore(Path(_db))
-sid = store.create_session(brain='brain')
-store.append_message(sid, 'user', 'Doanh thu tháng này?')
-store.append_message(sid, 'assistant', 'Hết lượt Claude Code.')
-check('pop: sai nội dung thì không rút', store.pop_last_message(sid, 'assistant', 'khác') is False)
-check('pop: sai vai thì không rút', store.pop_last_message(sid, 'user') is False)
-check(
-    'pop: đúng vai + nội dung thì rút',
-    store.pop_last_message(sid, 'assistant', 'Hết lượt Claude Code.') is True,
+verify(
+    'pop: wrong content is not removed',
+    store.pop_last_message(session_id, 'assistant', 'khác') is False,
 )
-msgs = store.get_messages(sid)
-check('pop: còn đúng tin người dùng', [m['role'] for m in msgs] == ['user'])
-check('pop: msg_count giảm theo', (store.get_session(sid) or {}).get('msg_count') == 1)
-check('pop: phiên trống không nổ', store.pop_last_message('khong-co', 'assistant') is False)
+verify('pop: wrong role is not removed', store.pop_last_message(session_id, 'user') is False)
+verify(
+    'pop: matching role and content is removed',
+    store.pop_last_message(session_id, 'assistant', LIMIT_LINE) is True,
+)
+remaining_roles = [message['role'] for message in store.get_messages(session_id)]
+verify('pop: only the user message is left', remaining_roles == ['user'])
+verify(
+    'pop: msg_count drops with it',
+    (store.get_session(session_id) or {}).get('msg_count') == 1,
+)
+verify(
+    'pop: an unknown session does not crash',
+    store.pop_last_message('khong-co', 'assistant') is False,
+)
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL: {_fails}')
+if failed_labels:
+    print(f'\n{len(failed_labels)} FAIL: {failed_labels}')
     raise SystemExit(1)
 print('\nOK tất cả')

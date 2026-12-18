@@ -1,11 +1,13 @@
-"""Regression : a loop round must see earlier rounds.
+"""Regression: each loop round must be able to see the rounds before it.
 
-A Suggest loop told "suggest exactly 1 new wiki page, do not repeat earlier rounds" suggested the
-same page on two runs one minute apart and wrote that it found no record of earlier rounds: each
-round runs in a fresh session and its prompt carried nothing from the loop's own log. Now the
-next round's prompt ends with a bounded tail of Naota/loop-log/ entries for that loop.
+A Suggest loop told to "suggest exactly 1 new wiki page, never repeat an
+earlier round" proposed the same page twice, one minute apart, and even wrote
+that it had found no trace of earlier rounds. Every round starts a fresh
+session, and its prompt held nothing from the loop's own log. The next round's
+prompt now ends with a size-limited tail of that loop's Naota/loop-log/ entries.
 
-No Claude CLI, SDK or network: the engine is a fake that records the prompt it receives.
+Runs without the Claude CLI, the SDK or any network: the engine is a stand-in
+that keeps the prompts it is given.
 
     python tests/python/test_loop_previous_rounds.py
 """
@@ -13,6 +15,7 @@ No Claude CLI, SDK or network: the engine is a fake that records the prompt it r
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -20,133 +23,133 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-prevroun
 
 import self_improve  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def verify(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-_BRAIN = tempfile.mkdtemp(prefix='naota-prevrounds-brain-')
+BRAIN_DIR = Path(tempfile.mkdtemp(prefix='naota-prevrounds-brain-'))
+WIKI_LOOP = 'goi-y-wiki'
+OTHER_LOOP = 'loop-khac'
+
+# What the fake engine saw, and what it will answer next (in order).
+seen_prompts = []
+queued_answers = []
 
 
-def _atomic_write(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def _write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-deps = self_improve.LoopDeps(
-    build_system_prompt=lambda brain: 'SYS',
-    brain_root=lambda brain: _BRAIN,
-    aux_model=lambda: None,
-    atomic_write_text=_atomic_write,
-    project_root=Path('.'),
-    state_dir=Path(os.environ['NAOTA_STATE_DIR']),
-    safe_tools=['Read', 'Write', 'Edit', 'Glob', 'Grep'],
-    readonly_tools=['Read', 'Glob', 'Grep', 'LS'],
-)
-feat = self_improve.LoopFeature(deps)
-
-prompts = []
-answers = []
-
-
-class FakeCli:
+class RecordingCli:
     max_wall_s = 0
 
     def is_available(self):
         return True
 
     async def query(self, prompt):
-        prompts.append(prompt)
-        yield {'type': 'final', 'content': answers.pop(0) if answers else ''}
+        seen_prompts.append(prompt)
+        yield {'type': 'final', 'content': queued_answers.pop(0) if queued_answers else ''}
 
 
-feat._make_cli = lambda *a, **k: FakeCli()
+def write_loop_file(slug, body):
+    loops_dir = BRAIN_DIR / 'Naota' / 'loops'
+    loops_dir.mkdir(parents=True, exist_ok=True)
+    frontmatter = f'---\nname: {slug}\ngoal: custom\nmode: suggest\nenabled: false\n---\n'
+    (loops_dir / f'{slug}.md').write_text(frontmatter + body + '\n', encoding='utf-8')
 
-SLUG = 'goi-y-wiki'
-OTHER = 'loop-khac'
+
+def run_round(slug, answer):
+    """Queue the engine's answer, run one manual cycle, return (result, prompt it saw)."""
+    queued_answers.append(answer)
+    result = asyncio.run(loops.run_cycle('brain', slug, 'manual'))
+    return result, seen_prompts[-1]
 
 
-def _write_loop(slug, body):
-    d = Path(_BRAIN) / 'Naota' / 'loops'
-    d.mkdir(parents=True, exist_ok=True)
-    (d / f'{slug}.md').write_text(
-        f'---\nname: {slug}\ngoal: custom\nmode: suggest\nenabled: false\n---\n{body}\n',
-        encoding='utf-8',
+loops = self_improve.LoopFeature(
+    self_improve.LoopDeps(
+        build_system_prompt=lambda brain: 'SYS',
+        brain_root=lambda brain: str(BRAIN_DIR),
+        aux_model=lambda: None,
+        atomic_write_text=_write_file,
+        project_root=Path('.'),
+        state_dir=Path(os.environ['NAOTA_STATE_DIR']),
+        safe_tools=['Read', 'Write', 'Edit', 'Glob', 'Grep'],
+        readonly_tools=['Read', 'Glob', 'Grep', 'LS'],
     )
+)
+loops._make_cli = lambda *a, **k: RecordingCli()
 
+write_loop_file(
+    WIKI_LOOP, 'Đề xuất đúng 1 trang wiki mới, không lặp lại đề xuất của các vòng trước.'
+)
+write_loop_file(OTHER_LOOP, 'Việc khác.')
 
-_write_loop(SLUG, 'Đề xuất đúng 1 trang wiki mới, không lặp lại đề xuất của các vòng trước.')
-_write_loop(OTHER, 'Việc khác.')
-
-# 1. First round: no earlier rounds, and the prompt says so plainly.
-answers.append("Đề xuất: trang 'Quy định Khối Thực thi'.")
-r1 = asyncio.run(feat.run_cycle('brain', SLUG, 'manual'))
-check('round 1 ran', r1.get('ok'))
-check(
+# Round 1: nothing came before it.
+first_result, first_prompt = run_round(WIKI_LOOP, "Đề xuất: trang 'Quy định Khối Thực thi'.")
+verify('round 1 ran', first_result.get('ok'))
+verify(
     'round 1 prompt says there is no earlier round',
-    'NHẬT KÝ CÁC VÒNG TRƯỚC' in prompts[0] and 'vòng đầu tiên' in prompts[0],
+    'NHẬT KÝ CÁC VÒNG TRƯỚC' in first_prompt and 'vòng đầu tiên' in first_prompt,
 )
 
-# A round of another loop must not leak into this loop's tail.
-answers.append("Đề xuất của loop khác: trang 'Bí mật'.")
-asyncio.run(feat.run_cycle('brain', OTHER, 'manual'))
+# A different loop runs in between; its output must never leak across.
+run_round(OTHER_LOOP, "Đề xuất của loop khác: trang 'Bí mật'.")
 
-# 2. Second round: the first round's suggestion is in the prompt.
-answers.append("Đề xuất: trang 'Quy trình duyệt chi'.")
-r2 = asyncio.run(feat.run_cycle('brain', SLUG, 'manual'))
-p2 = prompts[2]
-check('round 2 ran', r2.get('ok'))
-check("round 2 prompt carries round 1's suggestion", 'Quy định Khối Thực thi' in p2)
-check('round 2 prompt tells the model not to repeat it', 'KHÔNG đề xuất hay làm lại' in p2)
-check("round 2 prompt has no other loop's result", 'Bí mật' not in p2)
-check('round 2 prompt does not carry its own answer', 'Quy trình duyệt chi' not in p2)
+# Round 2 sees round 1 only.
+second_result, second_prompt = run_round(WIKI_LOOP, "Đề xuất: trang 'Quy trình duyệt chi'.")
+verify('round 2 ran', second_result.get('ok'))
+verify("round 2 prompt carries round 1's suggestion", 'Quy định Khối Thực thi' in second_prompt)
+verify(
+    'round 2 prompt tells the model not to repeat it', 'KHÔNG đề xuất hay làm lại' in second_prompt
+)
+verify("round 2 prompt has no other loop's result", 'Bí mật' not in second_prompt)
+verify('round 2 prompt does not carry its own answer', 'Quy trình duyệt chi' not in second_prompt)
 
-# 3. Third round: newest first, both earlier suggestions present.
-answers.append("Đề xuất: trang 'Mẫu biên bản'.")
-asyncio.run(feat.run_cycle('brain', SLUG, 'manual'))
-p3 = prompts[3]
-check(
+# Round 3 sees both, newest first.
+_, third_prompt = run_round(WIKI_LOOP, "Đề xuất: trang 'Mẫu biên bản'.")
+verify(
     'round 3 sees both earlier rounds',
-    'Quy định Khối Thực thi' in p3 and 'Quy trình duyệt chi' in p3,
+    'Quy định Khối Thực thi' in third_prompt and 'Quy trình duyệt chi' in third_prompt,
 )
-check(
+verify(
     'round 3 lists the newest round first',
-    p3.index('Quy trình duyệt chi') < p3.index('Quy định Khối Thực thi'),
+    third_prompt.index('Quy trình duyệt chi') < third_prompt.index('Quy định Khối Thực thi'),
 )
 
-# 4. Failed rounds are skipped; the tail stays bounded however long the log grows.
-answers.append('')  # empty answer = failed round, logged as "Lỗi: ..."
-asyncio.run(feat.run_cycle('brain', SLUG, 'manual'))
-for i in range(8):
-    answers.append(f'Đề xuất số {i}: ' + ('x' * 3000))
-    asyncio.run(feat.run_cycle('brain', SLUG, 'manual'))
-block = feat._previous_rounds_block('brain', SLUG)
-check('tail is bounded in size', len(block) <= self_improve.PREV_ROUNDS_TOTAL_CHARS + 400)
-check(
+# One failed round (an empty answer is logged as "Lỗi: ..."), then many long ones.
+run_round(WIKI_LOOP, '')
+for number in range(8):
+    run_round(WIKI_LOOP, f'Đề xuất số {number}: ' + ('x' * 3000))
+
+tail = loops._previous_rounds_block('brain', WIKI_LOOP)
+verify('tail is bounded in size', len(tail) <= self_improve.PREV_ROUNDS_TOTAL_CHARS + 400)
+verify(
     'tail keeps at most PREV_ROUNDS_MAX rounds',
-    block.count('### Vòng ') <= self_improve.PREV_ROUNDS_MAX,
+    tail.count('### Vòng ') <= self_improve.PREV_ROUNDS_MAX,
 )
-check('each round is cut short', '[...]' in block and 'x' * 700 not in block)
-check('failed rounds are left out', 'Lỗi:' not in block)
-check('newest round is in the tail', 'Đề xuất số 7' in block)
+verify('each round is cut short', '[...]' in tail and 'x' * 700 not in tail)
+verify('failed rounds are left out', 'Lỗi:' not in tail)
+verify('newest round is in the tail', 'Đề xuất số 7' in tail)
 
-# 5. No log on disk: fall back to the state's last summary.
-import shutil  # noqa: E402
+# With the log folder gone, the loop's saved state still supplies the last summary.
+shutil.rmtree(BRAIN_DIR / 'Naota' / 'loop-log')
+fallback_tail = loops._previous_rounds_block('brain', WIKI_LOOP)
+verify("without a log, the state's last summary is used", 'Đề xuất số 7' in fallback_tail)
 
-shutil.rmtree(Path(_BRAIN) / 'Naota' / 'loop-log')
-fb = feat._previous_rounds_block('brain', SLUG)
-check("without a log, the state's last summary is used", 'Đề xuất số 7' in fb)
-
-check(
+EM_DASH = '\u2014'
+EN_DASH = '\u2013'
+verify(
     'no em or en dash in the added prompt text',
-    '\u2014' not in p2 and '\u2013' not in p2 and '\u2014' not in fb,
+    EM_DASH not in second_prompt and EN_DASH not in second_prompt and EM_DASH not in fallback_tail,
 )
 
-if _fails:
-    raise SystemExit(f'{len(_fails)} check(s) failed')
+if failed_labels:
+    raise SystemExit(f'{len(failed_labels)} check(s) failed')
 print('all ok')

@@ -1,18 +1,18 @@
-"""Chốt chặn thoái lui: ngôn ngữ chỉ được biết ở SỔ ĐĂNG KÝ, không rải ra khắp mã.
+"""Regression guard: languages are known only to the REGISTRY, not scattered through the code.
 
     python tests/run.py lang_bat_bien
 
-Vì sao cần một test quét mã. Lời hứa của cả tầng đa ngôn ngữ là "thêm ngôn ngữ thứ N+1 là
-thêm DỮ LIỆU, không phải sửa mã". Lời hứa đó không tự giữ được: chỉ cần vài tháng và dăm lượt
-sửa tính năng vội là lại có người viết `if lang == "vi"` ở một chỗ tiện tay, rồi ngôn ngữ thứ
-ba lặng lẽ hỏng đúng ở đó.
+Why scan the source: the whole multilingual layer promises that language N+1 is new DATA, not
+new code. That promise does not keep itself. A few months and a handful of rushed feature fixes,
+and someone writes `if lang == "vi"` wherever it is handy, and the third language quietly breaks
+right there.
 
-Đây chính là cái bẫy tầng này sinh ra để thoát: trước khi có sổ đăng ký, "tiếng Việt" nằm rải
-dưới hàng chục hình dạng (`vi-VN` ở giọng đọc, `"vi"` ở Whisper, `_THU_VN` ở đồng hồ,
-`toLocaleString("vi-VN")` ở dashboard). Không ai cố ý làm thế; nó tích tụ từng dòng một.
+That is the very trap the layer was built to escape. Before the registry, "Vietnamese" lived in
+dozens of shapes (`vi-VN` in the voice, `"vi"` for Whisper, `_THU_VN` in the clock,
+`toLocaleString("vi-VN")` in the dashboard). Nobody meant it; it piled up one line at a time.
 
-Test này KHÔNG cấm chữ "vi" xuất hiện. Nó cấm đúng một thứ: **rẽ nhánh hành vi theo một mã
-ngôn ngữ viết cứng**. Cần biết gì về một ngôn ngữ thì hỏi `lang_registry`.
+The word "vi" itself is fine. One thing is banned: **branching behaviour on a hard coded language
+code**. Anything you need to know about a language, ask `lang_registry`.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,129 +20,119 @@ import pathlib
 import re
 import sys
 
-GOC = pathlib.Path(__file__).resolve().parents[2]
+REPO = pathlib.Path(__file__).resolve().parents[2]
 
-# Những file ĐƯỢC PHÉP biết mã ngôn ngữ, vì đó là việc của chúng.
-MIEN_TRU = {
-    'server/lang_registry.py',  # sổ đăng ký - nơi duy nhất khai mã ngôn ngữ
-    'server/lang.py',  # bộ dò/chốt - phải so mã để làm việc của nó
+ALLOWED_FILES = {
+    'server/lang_registry.py',  # the registry, the only place that declares language codes
+    'server/lang.py',  # the detector has to compare codes to do its job
     'server/lexicon/__init__.py',
     'server/lexicon/vi.py',
     'server/lexicon/en.py',
 }
 
-# Rẽ nhánh hành vi theo mã ngôn ngữ viết cứng. Cố ý bắt HẸP: so sánh và startswith, chứ không
-# bắt mọi chuỗi chứa "vi" (nếu không thì "service", "view", "vi phạm" đều dính).
-_XAU = re.compile(
+# Branching on a hard coded language code. Deliberately narrow, comparisons and startswith only:
+# matching any string containing "vi" would flag "service", "view" and "vi phạm".
+_BRANCH_ON_CODE = re.compile(
     r"""(?x)
     (?:lang|ngon_ngu|language|locale|ma_ngon_ngu)\s*(?:==|!=)\s*["'](?:vi|en)[-_a-zA-Z]*["']
     | ["'](?:vi|en)[-_a-zA-Z]*["']\s*(?:==|!=)\s*(?:lang|ngon_ngu|language|locale)
     | \.startswith\(\s*["'](?:vi|en)["']\s*\)
     """
 )
+COMMENT_STARTS = ('#', '//', '*')
+SKIPPED_FOLDERS = ('__pycache__', 'node_modules')
 
-_loi = []
-
-
-def check(ten, dieu_kien, chi_tiet=''):
-    print(
-        f"       {'ok  ' if dieu_kien else 'FAIL'} {ten}"
-        + (f'  {chi_tiet}' if not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _loi.append(ten)
+_failed = []
 
 
-def _quet(thu_muc: str, duoi: tuple) -> list:
-    ra = []
-    for p in sorted((GOC / thu_muc).rglob('*')):
-        if p.suffix not in duoi or '__pycache__' in p.parts or 'node_modules' in p.parts:
+def check(label, passed, detail=''):
+    print(f"       {'ok  ' if passed else 'FAIL'} {label}" + (f'  {detail}' if not passed else ''))
+    if not passed:
+        _failed.append(label)
+
+
+def code_lines(folder, suffixes):
+    """Yield (relative path, line number, line) for every source line worth scanning."""
+    for path in sorted((REPO / folder).rglob('*')):
+        if path.suffix not in suffixes or any(part in path.parts for part in SKIPPED_FOLDERS):
             continue
-        rel = p.relative_to(GOC).as_posix()
-        if rel in MIEN_TRU:
+        relative = path.relative_to(REPO).as_posix()
+        if relative in ALLOWED_FILES:
             continue
         try:
-            noi_dung = p.read_text(encoding='utf-8')
+            text = path.read_text(encoding='utf-8')
         except (OSError, UnicodeDecodeError):
             continue
-        for i, dong in enumerate(noi_dung.split('\n'), 1):
-            # Bỏ qua lời GIẢI THÍCH, chỉ soi mã CHẠY. Nói về một mã ngôn ngữ trong chú thích
-            # hay docstring là chuyện tốt và nên khuyến khích - chính vì có người ghi lại
-            # "trước đây chỗ này lọc cứng `startswith("vi")`" mà người sau hiểu được vì sao
-            # nó đổi.
-            s = dong.strip()
-            if s.startswith('#') or s.startswith('//') or s.startswith('*'):
-                continue
-            # Đoạn trong backtick là TRÍCH MÃ trong văn xuôi (quy ước của repo này, xem
-            # README). Gỡ nó ra trước khi soi, nếu không thì mọi docstring tử tế
-            # giải thích bẫy cũ đều bị báo là vi phạm.
-            sach = re.sub(r'`[^`]*`', '', dong)
-            if _XAU.search(sach):
-                ra.append(f'{rel}:{i}  {s[:76]}')
-    return ra
+        for number, line in enumerate(text.split('\n'), 1):
+            yield relative, number, line
 
 
-vi_pham_py = _quet('server', ('.py',))
-check(
-    'server/ không rẽ nhánh theo mã ngôn ngữ viết cứng',
-    not vi_pham_py,
-    '\n              '.join(vi_pham_py[:6]),
-)
+def branching_spots(folder, suffixes):
+    found = []
+    for relative, number, line in code_lines(folder, suffixes):
+        stripped = line.strip()
+        # Explanations are welcome: a comment saying "this used to filter `startswith("vi")`"
+        # is how the next person learns why it changed. Only running code is inspected.
+        if stripped.startswith(COMMENT_STARTS):
+            continue
+        # Backticks quote code inside prose (a convention of this repo, see README); remove them
+        # first, otherwise every good docstring about the old trap would be reported.
+        if _BRANCH_ON_CODE.search(re.sub(r'`[^`]*`', '', line)):
+            found.append(f'{relative}:{number}  {stripped[:76]}')
+    return found
 
-vi_pham_js = _quet('dashboard', ('.js', '.mjs'))
-check(
-    'dashboard/ không rẽ nhánh theo mã ngôn ngữ viết cứng',
-    not vi_pham_js,
-    '\n              '.join(vi_pham_js[:6]),
-)
+
+for folder, suffixes in (('server', ('.py',)), ('dashboard', ('.js', '.mjs'))):
+    spots = branching_spots(folder, suffixes)
+    check(
+        f'{folder}/ không rẽ nhánh theo mã ngôn ngữ viết cứng',
+        not spots,
+        '\n              '.join(spots[:6]),
+    )
 
 
-# --- Sổ đăng ký và bộ từ vựng phải khớp nhau ---
-sys.path.insert(0, str(GOC / 'server'))
+# == The registry and the lexicons must agree ==
+sys.path.insert(0, str(REPO / 'server'))
 import lang_registry  # noqa: E402
 import lexicon  # noqa: E402
+
+languages = [lang_registry.get(code) for code in lang_registry.ma_list()]
 
 check(
     'mọi ngôn ngữ trong sổ đăng ký đều có đủ trường để dựng prompt',
     all(
-        lang_registry.get(m).nudge
-        and lang_registry.get(m).weekdays
-        and lang_registry.get(m).clock_template
-        and lang_registry.get(m).lang_directive
-        for m in lang_registry.ma_list()
+        language.nudge and language.weekdays and language.clock_template and language.lang_directive
+        for language in languages
     ),
 )
-
 check(
     'mọi ngôn ngữ đều khai đủ 7 tên thứ trong tuần',
-    all(len(lang_registry.get(m).weekdays) == 7 for m in lang_registry.ma_list()),
+    all(len(language.weekdays) == 7 for language in languages),
 )
-
 check(
     'clock_template khai đủ 4 chỗ điền',
     all(
-        all(
-            k in lang_registry.get(m).clock_template
-            for k in ('{hm}', '{weekday}', '{date}', '{tz}')
-        )
-        for m in lang_registry.ma_list()
+        all(slot in language.clock_template for slot in ('{hm}', '{weekday}', '{date}', '{tz}'))
+        for language in languages
     ),
 )
 
-# Lexicon là TUỲ CHỌN theo thiết kế (thiếu thì cổng suy biến an toàn), nhưng đã có thì phải
-# đủ tập - thiếu một tập là cổng dùng tập đó hỏng trong im lặng.
+# A lexicon is OPTIONAL by design (gates degrade safely without one), but one that exists must be
+# complete: a missing set silently breaks every gate that uses it.
 check(
     'lexicon nào đã có thì phải khai đủ tập bắt buộc',
-    all(all(hasattr(lexicon.get(m), t) for t in lexicon.BAT_BUOC) for m in lexicon.ma_list()),
+    all(
+        all(hasattr(lexicon.get(code), field) for field in lexicon.BAT_BUOC)
+        for code in lexicon.ma_list()
+    ),
 )
-
 check(
     'mỗi lexicon phải khai được cho một ngôn ngữ CÓ trong sổ đăng ký',
-    all(lang_registry.duoc_ho_tro(m) for m in lexicon.ma_list()),
+    all(lang_registry.duoc_ho_tro(code) for code in lexicon.ma_list()),
 )
 
 print()
-if _loi:
-    print(f'ĐỎ {len(_loi)} mục: ' + '; '.join(_loi))
+if _failed:
+    print(f'ĐỎ {len(_failed)} mục: ' + '; '.join(_failed))
     sys.exit(1)
 print('Tất cả xanh.')

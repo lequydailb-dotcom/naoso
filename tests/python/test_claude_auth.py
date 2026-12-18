@@ -107,8 +107,8 @@ _main = (SERVER / 'main.py').read_text(encoding='utf-8')
 check('POST /settings nhận khoá claude_auth', '"claude_auth" in patch' in _main)
 check(
     '/providers trả chế độ + cảnh báo cho thẻ Claude Code',
-    'item["auth_mode"] = claude_auth.che_do(cfg)' in _main
-    and 'item["auth_warning"] = claude_auth.canh_bao_neu_can(cfg)' in _main,
+    '"auth_mode": claude_auth.che_do(cfg)' in _main
+    and '"auth_warning": claude_auth.canh_bao_neu_can(cfg)' in _main,
 )
 _js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(

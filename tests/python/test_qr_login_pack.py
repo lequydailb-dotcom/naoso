@@ -1,28 +1,29 @@
 """QR sign-in declared by a Store pack connector (`auth.login`, qr_login.py).
 
-    python tests/run.py qr_login_pack      (no network; runs a small Python stand-in for the sign-in helper)
+    python tests/run.py qr_login_pack      (no network; a tiny Python script plays the sign-in helper)
 
-Guarded here:
-1. packs: a QR connector from a pack loads only with auth.login.args, transport stdio, isolate_home and warnings.
-2. public_catalog: such a connector is marked `qr_login` and carries its warnings; the pack's own English text
-   replaces name, risk and warnings for an English UI; Zalo stays on its own path (`qr_login` false).
-3. qr_login: the helper's QR text becomes a PNG; a login creates ONE connection whose HOME is the helper's HOME and
-   remembers the account id; the same account again is refused (with how to sign in again) and its fresh session
-   folder removed; an error event and a cancel end the sign-in and remove the folder; cancel kills the helper's child
-   too (npx starts node under it); a data URL that is not a plain base64 image is dropped; a pack nobody consented to,
-   with or without Python, cannot start a sign-in.
-"""
+What is pinned down:
+1. packs: a QR connector shipped in a pack is only accepted with auth.login.args, stdio transport,
+   isolate_home and warnings.
+2. public_catalog: such a connector is flagged `qr_login` and carries its warnings; with an English UI the
+   pack's own English text replaces name, risk and warnings; Zalo keeps its separate path (`qr_login` false).
+3. qr_login: the QR text from the helper is turned into a PNG; a login makes ONE connection whose HOME is the
+   helper's HOME and that remembers the account id; signing the same account in again is refused (with how to
+   sign in again) and the new session folder is deleted; an error event or a cancel ends the sign-in and deletes
+   the folder; cancel also kills the helper's child (npx runs node under it); a data URL that is not a plain
+   base64 image is thrown away; a pack nobody consented to cannot start a sign-in, Python inside it or not."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
 
-STATE = tempfile.mkdtemp(prefix='naota-qr-login-')
-os.environ['NAOTA_STATE_DIR'] = STATE
+STATE_DIR = Path(tempfile.mkdtemp(prefix='naota-qr-login-'))
+os.environ['NAOTA_STATE_DIR'] = str(STATE_DIR)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
@@ -35,65 +36,81 @@ import packs  # noqa: E402
 import qr_login  # noqa: E402
 from plugins_host import _digest_thu_muc  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def expect(label, passed, note=''):
+    detail = ('  [' + str(note)[:400] + ']') if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        failures.append(label)
 
 
-# A stand-in for `naota-whatsapp login --json`: prints the protocol, writes a "session" file into its HOME.
-HELPER = Path(STATE) / 'fake_login.py'
-HELPER.write_text(
+CONNECTOR_ID = 'demo-qr'
+PACKS_DIR = STATE_DIR / 'packs'
+HOMES_DIR = STATE_DIR / 'connector-home'
+
+# Plays `naota-whatsapp login --json`: speaks the JSON-lines protocol and drops a
+# "session" file into its HOME. The first argument picks a scenario.
+FAKE_HELPER = STATE_DIR / 'fake_login.py'
+FAKE_HELPER.write_text(
     r"""
-import json, os, sys, time
-mode = sys.argv[1]
-def emit(o):
-    print(json.dumps(o), flush=True)
+import json
+import os
+import sys
+import time
+
+scenario = sys.argv[1]
+home = os.path.expanduser("~")
+
+
+def send(event):
+    print(json.dumps(event), flush=True)
+
+
 print("npm progress noise", flush=True)
-if mode == "error":
-    emit({"event": "error", "message": "phone refused"}); sys.exit(1)
-if mode == "badurl":
-    emit({"event": "qr", "dataUrl": 'data:image/png,"><img src=x onerror=alert(1)>'})
-    time.sleep(60); sys.exit(0)
-emit({"event": "qr", "text": "2@fake-qr-payload,abc,def"})
-if mode == "hang":
-    time.sleep(60); sys.exit(0)
-if mode == "launcher":
-    # like npx: the real helper is a CHILD process that keeps the pipe; this parent only waits for it
+if scenario == "error":
+    send({"event": "error", "message": "phone refused"})
+    sys.exit(1)
+if scenario == "badurl":
+    send({"event": "qr", "dataUrl": 'data:image/png,"><img src=x onerror=alert(1)>'})
+    time.sleep(60)
+    sys.exit(0)
+send({"event": "qr", "text": "2@fake-qr-payload,abc,def"})
+if scenario == "hang":
+    time.sleep(60)
+    sys.exit(0)
+if scenario == "launcher":
+    # Like npx: the real helper is a CHILD that holds the pipe while this parent just waits.
     import subprocess
-    child = subprocess.Popen([sys.executable, "-c", "import os,time,sys; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(60)",
-                              os.path.join(os.path.expanduser("~"), "child.pid")])
-    child.wait(); sys.exit(0)
+    child_code = "import os,time,sys; open(sys.argv[1],'w').write(str(os.getpid())); time.sleep(60)"
+    child = subprocess.Popen([sys.executable, "-c", child_code, os.path.join(home, "child.pid")])
+    child.wait()
+    sys.exit(0)
 time.sleep(0.8)
-emit({"event": "scanned"})
+send({"event": "scanned"})
 time.sleep(0.8)
-open(os.path.join(os.path.expanduser("~"), "session.json"), "w").write("{}")
-emit({"event": "login", "id": "84900000001", "name": "Thu Test"})
+open(os.path.join(home, "session.json"), "w").write("{}")
+send({"event": "login", "id": "84900000001", "name": "Thu Test"})
 """,
     encoding='utf-8',
 )
 
 
-def connector(mode='ok', **over):
-    con = {
-        'id': 'demo-qr',
+def qr_connector(scenario='ok', **overrides):
+    """The connector JSON a pack would ship; an override of None removes that key."""
+    connector = {
+        'id': CONNECTOR_ID,
         'name': 'Demo QR',
         'category': 'Nhắn tin',
         'description': 'Thử',
         'transport': 'stdio',
         'command': sys.executable,
-        'args': [str(HELPER), 'mcp'],
+        'args': [str(FAKE_HELPER), 'mcp'],
         'isolate_home': True,
         'auth': {
             'type': 'qr',
-            'login': {'args': [str(HELPER), mode], 'timeout_s': 60},
+            'login': {'args': [str(FAKE_HELPER), scenario], 'timeout_s': 60},
             'fields': [],
             'warnings': ['Không chính thức.', 'Có thể bị khoá số.'],
         },
@@ -106,251 +123,271 @@ def connector(mode='ok', **over):
             }
         },
     }
-    for k, v in over.items():
-        if v is None:
-            con.pop(k, None)
+    for key, value in overrides.items():
+        if value is None:
+            connector.pop(key, None)
         else:
-            con[k] = v
-    return con
+            connector[key] = value
+    return connector
 
 
-def write_pack(pid, con, consent=True, with_code=False):
-    d = Path(STATE) / 'packs' / pid
-    (d / 'connectors').mkdir(parents=True, exist_ok=True)
-    (d / 'naota-pack.yaml').write_text(
-        f'format: naota-pack\nspec: 1\nid: {pid}\nversion: 1.0.0\n'
-        f'name: {{vi: "{pid}", en: "{pid}"}}\ndescription: {{vi: "Thử"}}\n'
+def install_pack(pack_id, connector, consent=True, with_code=False):
+    """Write a pack holding one connector and record (or withhold) the owner's consent."""
+    pack_dir = PACKS_DIR / pack_id
+    (pack_dir / 'connectors').mkdir(parents=True, exist_ok=True)
+    (pack_dir / 'naota-pack.yaml').write_text(
+        f'format: naota-pack\nspec: 1\nid: {pack_id}\nversion: 1.0.0\n'
+        f'name: {{vi: "{pack_id}", en: "{pack_id}"}}\ndescription: {{vi: "Thử"}}\n'
         f'provides:\n  connectors: [connectors/c.json]\n',
         encoding='utf-8',
     )
-    (d / 'connectors' / 'c.json').write_text(json.dumps(con), encoding='utf-8')
+    (pack_dir / 'connectors' / 'c.json').write_text(json.dumps(connector), encoding='utf-8')
     if with_code:
-        (d / 'plugins' / 'x').mkdir(parents=True, exist_ok=True)
-        (d / 'plugins' / 'x' / 'plugin.py').write_text('X = 1\n', encoding='utf-8')
-    so = packs._so_cai_dat()
+        (pack_dir / 'plugins' / 'x').mkdir(parents=True, exist_ok=True)
+        (pack_dir / 'plugins' / 'x' / 'plugin.py').write_text('X = 1\n', encoding='utf-8')
+    ledger = packs._so_cai_dat()
     if consent:
-        so[pid] = {'enabled': True, 'code_digest': _digest_thu_muc(d)}
+        ledger[pack_id] = {'enabled': True, 'code_digest': _digest_thu_muc(pack_dir)}
     else:
-        so.pop(pid, None)
-    packs.LEDGER.write_text(json.dumps(so), encoding='utf-8')
+        ledger.pop(pack_id, None)
+    packs.LEDGER.write_text(json.dumps(ledger), encoding='utf-8')
     packs.invalidate()
     try:
         mcp_catalog.invalidate()
     except AttributeError:
         pass
-    return d
+    return pack_dir
 
 
-def pack_error(pid):
-    return next((p.get('error') or '' for p in packs._quet()[0] if p['id'] == pid), '')
+def remove_pack(pack_id):
+    shutil.rmtree(PACKS_DIR / pack_id)
 
 
-def wait(sid, states, seconds=15):
-    end = time.time() + seconds
-    st = qr_login.status(sid)
-    while time.time() < end and st['state'] not in states:
+def load_error(pack_id):
+    return next((p.get('error') or '' for p in packs._quet()[0] if p['id'] == pack_id), '')
+
+
+def wait_for_state(session_id, states, seconds=15):
+    deadline = time.time() + seconds
+    status = qr_login.status(session_id)
+    while time.time() < deadline and status['state'] not in states:
         time.sleep(0.1)
-        st = qr_login.status(sid)
-    return st
+        status = qr_login.status(session_id)
+    return status
 
 
-# ---- 1. pack rules ---------------------------------------------------------------------------------------------
-for label, over in (
+def qr_connections():
+    return [c for c in mcp_store.resolved(enabled_only=False) if c['connector_id'] == CONNECTOR_ID]
+
+
+def session_homes(name_part):
+    return [home for home in HOMES_DIR.iterdir() if name_part in home.name]
+
+
+# ---- 1. Pack rules for a QR connector ----
+for reason, overrides in (
     ('no auth.login', {'auth': {'type': 'qr', 'warnings': ['x']}}),
     ('no isolate_home', {'isolate_home': None}),
     ('http transport', {'transport': 'http'}),
     ('no warnings', {'auth': {'type': 'qr', 'login': {'args': ['a']}}}),
 ):
-    write_pack('bad-qr', connector(**over))
-    check(
-        f'pack QR connector refused: {label}',
-        mcp_catalog.get('demo-qr') is None and pack_error('bad-qr'),
-        pack_error('bad-qr'),
+    install_pack('bad-qr', qr_connector(**overrides))
+    expect(
+        f'pack QR connector refused: {reason}',
+        mcp_catalog.get(CONNECTOR_ID) is None and load_error('bad-qr'),
+        load_error('bad-qr'),
     )
-import shutil  # noqa: E402
+remove_pack('bad-qr')
 
-shutil.rmtree(Path(STATE) / 'packs' / 'bad-qr')
-
-write_pack('good-qr', connector())
-con = mcp_catalog.get('demo-qr')
-check(
+install_pack('good-qr', qr_connector())
+loaded = mcp_catalog.get(CONNECTOR_ID)
+expect(
     'pack QR connector with auth.login loads',
-    con is not None and con.get('_pack') == 'good-qr',
-    pack_error('good-qr'),
+    loaded is not None and loaded.get('_pack') == 'good-qr',
+    load_error('good-qr'),
 )
-check(
-    'it starts read-only like every pack connector', (con or {}).get('default_perm') == 'readonly'
+expect(
+    'it starts read-only like every pack connector',
+    (loaded or {}).get('default_perm') == 'readonly',
 )
 
-# ---- 2. what the dashboard gets ---------------------------------------------------------------------------------
-ui = {c['id']: c for c in mcp_catalog.public_catalog()}
-check(
+
+# ---- 2. What the dashboard receives ----
+def catalog_by_id():
+    return {card['id']: card for card in mcp_catalog.public_catalog()}
+
+
+cards = catalog_by_id()
+expect(
     'dashboard: qr_login true and warnings listed',
-    ui['demo-qr']['qr_login'] is True
-    and ui['demo-qr']['warnings'] == ['Không chính thức.', 'Có thể bị khoá số.'],
-    ui.get('demo-qr'),
+    cards[CONNECTOR_ID]['qr_login'] is True
+    and cards[CONNECTOR_ID]['warnings'] == ['Không chính thức.', 'Có thể bị khoá số.'],
+    cards.get(CONNECTOR_ID),
 )
-check('dashboard: Zalo keeps its own QR path', ui.get('zalo', {}).get('qr_login') is False)
-real_lang = localefmt.ngon_ngu_giao_dien
+expect('dashboard: Zalo keeps its own QR path', cards.get('zalo', {}).get('qr_login') is False)
+real_ui_language = localefmt.ngon_ngu_giao_dien
 localefmt.ngon_ngu_giao_dien = lambda: 'en'
 try:
-    ui_en = {c['id']: c for c in mcp_catalog.public_catalog()}
+    english_cards = catalog_by_id()
 finally:
-    localefmt.ngon_ngu_giao_dien = real_lang
-check(
+    localefmt.ngon_ngu_giao_dien = real_ui_language
+english = english_cards[CONNECTOR_ID]
+expect(
     "English UI: the pack's own translation replaces name, risk and warnings",
-    ui_en['demo-qr']['name'] == 'Demo QR EN'
-    and ui_en['demo-qr']['risk'] == 'Original risk EN'
-    and ui_en['demo-qr']['warnings'] == ['Unofficial.', 'May be banned.'],
-    ui_en.get('demo-qr'),
+    english['name'] == 'Demo QR EN'
+    and english['risk'] == 'Original risk EN'
+    and english['warnings'] == ['Unofficial.', 'May be banned.'],
+    english_cards.get(CONNECTOR_ID),
 )
-check('Vietnamese UI keeps the original text', ui['demo-qr']['name'] == 'Demo QR')
+expect('Vietnamese UI keeps the original text', cards[CONNECTOR_ID]['name'] == 'Demo QR')
 
-# ---- 3. the sign-in ------------------------------------------------------------------------------------------------
-png = qr_login.qr_png('2@hello')
-check(
+# ---- 3. The sign-in itself ----
+png_url = qr_login.qr_png('2@hello')
+expect(
     'a QR payload becomes a PNG data URL',
-    png.startswith('data:image/png;base64,') and len(png) > 200,
+    png_url.startswith('data:image/png;base64,') and len(png_url) > 200,
 )
 
-r = qr_login.start('demo-qr', '')
-check('sign-in starts', r.get('ok') is True, r)
-st = wait(r['sid'], ('qr', 'scanned', 'done', 'error'))
-check(
+# A clean first sign-in.
+first = qr_login.start(CONNECTOR_ID, '')
+expect('sign-in starts', first.get('ok') is True, first)
+status = wait_for_state(first['sid'], ('qr', 'scanned', 'done', 'error'))
+expect(
     "the helper's QR text is shown as a PNG",
-    st['state'] in ('qr', 'scanned', 'done')
-    and (st['state'] != 'qr' or st['qr'].startswith('data:image/png')),
-    st,
+    status['state'] in ('qr', 'scanned', 'done')
+    and (status['state'] != 'qr' or status['qr'].startswith('data:image/png')),
+    status,
 )
-st = wait(r['sid'], ('done', 'error'))
-check('login creates the connection', st['state'] == 'done' and st['conn_id'], st)
-conns = [c for c in mcp_store.resolved(enabled_only=False) if c['connector_id'] == 'demo-qr']
-check('exactly one connection', len(conns) == 1, conns)
-home = ((conns[0].get('config') or {}).get('home_dir') if conns else '') or ''
-check(
+status = wait_for_state(first['sid'], ('done', 'error'))
+expect('login creates the connection', status['state'] == 'done' and status['conn_id'], status)
+connections = qr_connections()
+expect('exactly one connection', len(connections) == 1, connections)
+helper_home = ((connections[0].get('config') or {}).get('home_dir') if connections else '') or ''
+expect(
     'connection remembers the account id',
-    conns and conns[0]['config'].get('account_id') == '84900000001',
+    connections and connections[0]['config'].get('account_id') == '84900000001',
 )
-check(
+expect(
     'the MCP runs in the HOME the helper signed in to',
-    conns and conns[0]['env'].get('HOME') == home and (Path(home) / 'session.json').is_file(),
-    conns and conns[0]['env'],
+    connections
+    and connections[0]['env'].get('HOME') == helper_home
+    and (Path(helper_home) / 'session.json').is_file(),
+    connections and connections[0]['env'],
 )
-check('label falls back to the name the helper reported', conns and conns[0]['label'] == 'Thu Test')
+expect(
+    'label falls back to the name the helper reported',
+    connections and connections[0]['label'] == 'Thu Test',
+)
 
-r2 = qr_login.start('demo-qr', 'again')
-st2 = wait(r2['sid'], ('done', 'error'))
+# The same phone number once more.
+again = qr_login.start(CONNECTOR_ID, 'again')
+status = wait_for_state(again['sid'], ('done', 'error'))
 time.sleep(0.5)
-check(
+expect(
     'the same account again is refused, saying how to sign in again',
-    st2['state'] == 'error'
-    and ('Kết nối' in st2['error'] or 'Connections' in st2['error'])
-    and len([c for c in mcp_store.resolved(enabled_only=False) if c['connector_id'] == 'demo-qr'])
-    == 1,
-    st2,
+    status['state'] == 'error'
+    and ('Kết nối' in status['error'] or 'Connections' in status['error'])
+    and len(qr_connections()) == 1,
+    status,
 )
-dup_homes = [p for p in (Path(STATE) / 'connector-home').iterdir() if 'again' in p.name]
-check("the duplicate's fresh session folder is removed", not dup_homes, dup_homes)
+leftover = session_homes('again')
+expect("the duplicate's fresh session folder is removed", not leftover, leftover)
 
-write_pack('good-qr', connector(mode='error'))
-r3 = qr_login.start('demo-qr', 'err')
-st3 = wait(r3['sid'], ('done', 'error'))
+# The helper reports an error.
+install_pack('good-qr', qr_connector(scenario='error'))
+failed = qr_login.start(CONNECTOR_ID, 'err')
+status = wait_for_state(failed['sid'], ('done', 'error'))
 time.sleep(0.3)
-check(
+expect(
     'an error event ends the sign-in with its message',
-    st3['state'] == 'error' and 'phone refused' in st3['error'],
-    st3,
+    status['state'] == 'error' and 'phone refused' in status['error'],
+    status,
 )
-check(
-    'and its session folder is removed',
-    not [p for p in (Path(STATE) / 'connector-home').iterdir() if '-err-' in p.name],
-)
+expect('and its session folder is removed', not session_homes('-err-'))
 
-write_pack('good-qr', connector(mode='hang'))
-r4 = qr_login.start('demo-qr', 'hang')
-wait(r4['sid'], ('qr',))
-qr_login.cancel(r4['sid'])
-st4 = wait(r4['sid'], ('error',), 5)
+# The owner cancels while the QR is on screen.
+install_pack('good-qr', qr_connector(scenario='hang'))
+hanging = qr_login.start(CONNECTOR_ID, 'hang')
+wait_for_state(hanging['sid'], ('qr',))
+qr_login.cancel(hanging['sid'])
+status = wait_for_state(hanging['sid'], ('error',), 5)
 time.sleep(1.0)
-check(
+expect(
     'cancel stops the helper',
-    st4['state'] == 'error' and qr_login._sessions[r4['sid']]['proc'].poll() is not None,
-    st4,
+    status['state'] == 'error' and qr_login._sessions[hanging['sid']]['proc'].poll() is not None,
+    status,
 )
-check(
-    'and removes its session folder',
-    not [p for p in (Path(STATE) / 'connector-home').iterdir() if '-hang-' in p.name],
-)
+expect('and removes its session folder', not session_homes('-hang-'))
+
+
+def process_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie still answers kill(0), so look at its state letter
+        return Path(f'/proc/{pid}/stat').read_text().split(')')[-1].split()[0] != 'Z'
+    except OSError:
+        return True
+
 
 if os.name != 'nt':
-    write_pack('good-qr', connector(mode='launcher'))
-    r6 = qr_login.start('demo-qr', 'launch')
-    pidfile = None
-    end = time.time() + 10
-    while time.time() < end and not pidfile:
-        found = [
-            p / 'child.pid'
-            for p in (Path(STATE) / 'connector-home').iterdir()
-            if '-launch-' in p.name and (p / 'child.pid').is_file()
-        ]
-        pidfile = found[0] if found else None
+    install_pack('good-qr', qr_connector(scenario='launcher'))
+    launched = qr_login.start(CONNECTOR_ID, 'launch')
+    pid_file = None
+    deadline = time.time() + 10
+    while time.time() < deadline and not pid_file:
+        found = [home / 'child.pid' for home in session_homes('-launch-')]
+        found = [path for path in found if path.is_file()]
+        pid_file = found[0] if found else None
         time.sleep(0.1)
-    child_pid = int(pidfile.read_text()) if pidfile else 0
-    qr_login.cancel(r6['sid'])
+    child_pid = int(pid_file.read_text()) if pid_file else 0
+    qr_login.cancel(launched['sid'])
     time.sleep(1.5)
-
-    def alive(pid):
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        try:  # a zombie still answers kill(0); read its state
-            return Path(f'/proc/{pid}/stat').read_text().split(')')[-1].split()[0] != 'Z'
-        except OSError:
-            return True
-
-    check(
+    expect(
         "cancel also stops the helper's CHILD (what npx starts), not only the launcher",
-        child_pid and not alive(child_pid),
+        child_pid and not process_alive(child_pid),
         child_pid,
     )
 
-write_pack('good-qr', connector(mode='badurl'))
-r7 = qr_login.start('demo-qr', 'bad')
+# A data URL crafted to break out of <img src>.
+install_pack('good-qr', qr_connector(scenario='badurl'))
+crafted = qr_login.start(CONNECTOR_ID, 'bad')
 time.sleep(1.5)
-check(
+expect(
     'a data URL that is not a plain base64 image is ignored (it would land in <img src>)',
-    qr_login.status(r7['sid'])['qr'] == '',
-    qr_login.status(r7['sid']),
+    qr_login.status(crafted['sid'])['qr'] == '',
+    qr_login.status(crafted['sid']),
 )
-qr_login.cancel(r7['sid'])
-check(
+qr_login.cancel(crafted['sid'])
+expect(
     'an endless timeout_s falls back to the default',
     qr_login._timeout({'timeout_s': float('inf')}) == qr_login.DEFAULT_TIMEOUT_S
     and qr_login._timeout({'timeout_s': 5}) == qr_login.MIN_TIMEOUT_S,
 )
 
-shutil.rmtree(Path(STATE) / 'packs' / 'good-qr')
-write_pack('nocode-qr', connector(), consent=False)
-r8 = qr_login.start('demo-qr', 'x')
-check(
+# Packs nobody agreed to may not start a sign-in.
+remove_pack('good-qr')
+install_pack('nocode-qr', qr_connector(), consent=False)
+refused = qr_login.start(CONNECTOR_ID, 'x')
+expect(
     'a pack dropped in by hand (no consent), even with no Python, cannot start a sign-in',
-    r8.get('ok') is False and 'nocode-qr' in r8.get('error', ''),
-    r8,
+    refused.get('ok') is False and 'nocode-qr' in refused.get('error', ''),
+    refused,
 )
-shutil.rmtree(Path(STATE) / 'packs' / 'nocode-qr')
-write_pack('code-qr', connector(), consent=False, with_code=True)
-r5 = qr_login.start('demo-qr', 'x')
-check(
+remove_pack('nocode-qr')
+install_pack('code-qr', qr_connector(), consent=False, with_code=True)
+refused = qr_login.start(CONNECTOR_ID, 'x')
+expect(
     'a pack with code nobody agreed to cannot start a sign-in',
-    r5.get('ok') is False and 'code-qr' in r5.get('error', ''),
-    r5,
+    refused.get('ok') is False and 'code-qr' in refused.get('error', ''),
+    refused,
 )
-check(
+expect(
     'a connector without auth.login is refused by qr_login',
     qr_login.start('zalo').get('ok') is False,
 )
 
 print()
-print(f'{len(fails)} failed' if fails else 'all passed')
-sys.exit(1 if fails else 0)
+print(f'{len(failures)} failed' if failures else 'all passed')
+sys.exit(1 if failures else 0)

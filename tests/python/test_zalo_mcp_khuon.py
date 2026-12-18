@@ -1,24 +1,27 @@
-"""Khuôn THAM SỐ THẬT của MCP zalo-agent-cli 1.6.2 mà Naota gọi.
+"""The REAL argument names of the zalo-agent-cli 1.6.2 MCP tools that Naota calls.
 
-    python tests/run.py zalo_mcp_khuon      (KHÔNG mạng, MCP giả)
+    python tests/run.py zalo_mcp_khuon      (offline, fake MCP)
 
-Lỗi đã gặp: bot trả lời trong nhóm Zalo, câu trả lời hiện trong Hộp thư nhưng KHÔNG
-tới nhóm; chat riêng thì vẫn tới. Đọc mã nguồn MCP ở tag v1.6.2 (src/mcp/mcp-tools.js,
-message-buffer.js) mới thấy tài liệu mcp-guide.md và mã Naota lệch với thứ MCP thật sự đọc:
+The bug: the bot answered in a Zalo group, the reply showed up in the Inbox, yet it never
+reached the group, while private chats were fine. Reading the MCP source at tag v1.6.2
+(src/mcp/mcp-tools.js, message-buffer.js) showed that both mcp-guide.md and Naota's code
+disagreed with what the MCP actually reads:
 
-  - `zalo_send_message` đọc `threadType` (0 = chat riêng, mặc định; 1 = nhóm), KHÔNG phải `type`.
-    MCP bỏ qua khoá lạ, nên mọi tin gửi vào nhóm đi như chat riêng và Zalo không giao được.
-  - `zalo_get_messages` đọc `since` (SỐ NGUYÊN, số thứ tự toàn cục của bộ đệm) và `limit` (1..100),
-    KHÔNG có `cursor`. Trả về tin CŨ NHẤT TRƯỚC, tối đa `limit` tin, kèm `cursor` (số, của tin cuối
-    lô) và `hasMore`. Naota truyền `cursor` nên mỗi lần đọc lại 100 tin cũ nhất; bộ đệm giữ tới 500
-    tin mỗi cuộc chat trong 2 giờ nên nick ở nhiều nhóm sôi nổi sẽ không bao giờ đọc tới tin mới.
-  - Số thứ tự đó đếm lại từ đầu mỗi lần tiến trình MCP khởi động, nên `since` cũ giữ qua một lần
-    khởi động lại là bỏ qua tin mới. Vì vậy `since` chỉ được giữ trong RAM và gắn với số hiệu
-    PHIÊN MCP (`mcp_client.pool.epoch`).
-  - `zalo_list_threads` trả `threadType` ("group" | "dm" | "unknown") và `name` (có thể null).
+  - `zalo_send_message` reads `threadType` (0 = private, the default; 1 = group), NOT `type`.
+    Unknown keys are silently ignored, so every group message went out as a private one and
+    Zalo could not deliver it.
+  - `zalo_get_messages` reads `since` (an INTEGER, the buffer's global sequence number) and
+    `limit` (1..100); there is no `cursor` argument. It returns the OLDEST messages first, at most
+    `limit`, plus `cursor` (a number, the batch's last message) and `hasMore`. Naota passed
+    `cursor`, so every read got the 100 oldest messages again; with the buffer holding up to 500
+    messages per chat for 2 hours, an account in several busy groups would never reach new ones.
+  - That sequence restarts from zero whenever the MCP process starts, so an old `since` kept
+    across a restart skips new messages. Hence `since` lives only in memory and is tied to the
+    MCP SESSION number (`mcp_client.pool.epoch`).
+  - `zalo_list_threads` returns `threadType` ("group" | "dm" | "unknown") and `name` (may be null).
 
-Bài học chung: một tham số MCP viết sai tên KHÔNG báo lỗi (bị lặng lẽ bỏ qua), nên đúng loại lỗi
-này chỉ bắt được bằng một test khẳng định TÊN khoá thật, không phải bằng việc "gọi mà không lỗi".
+The general lesson: a misspelled MCP argument raises no error, it is just dropped, so this kind
+of bug is only caught by a test asserting the real key NAMES, never by "the call did not fail".
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -40,332 +43,357 @@ import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
 import mcp_client  # noqa: E402
 import zalo_personal_channel as zc  # noqa: E402
-from channels import zalo_personal as kenh  # noqa: E402
+from channels import zalo_personal as channel  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail=''):
+    suffix = f'  [{detail}]' if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + suffix)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-CONN = {'id': 'zk-1', 'label': 'Naota An', 'connector_id': 'zalo'}
-CALLS = []  # (tool, args)
-DAP = {}  # tool -> hàm trả kết quả giả
+ACCOUNT = {'id': 'zk-1', 'label': 'Naota An', 'connector_id': 'zalo'}
+GROUP_ID = '5550001'
+calls = []  # (tool, args) in order
+tool_handlers = {}  # tool name -> function producing the fake result
 
 
-async def _goi_gia(conn, tool, args):
-    CALLS.append((tool, dict(args or {})))
-    fn = DAP.get(tool)
-    return fn(args or {}) if fn else {}
+async def fake_mcp(conn, tool, args):
+    calls.append((tool, dict(args or {})))
+    handler = tool_handlers.get(tool)
+    return handler(args or {}) if handler else {}
 
 
-zc._ket_noi = lambda: [dict(CONN)]
-zc._goi = _goi_gia
+zc._ket_noi = lambda: [dict(ACCOUNT)]
+zc._goi = fake_mcp
 zc.THU_LAI_TEN_GIAY = 0
 
-# ============================================================
-# 1. Gửi: khoá kiểu cuộc chat là `threadType`
-# ============================================================
-DAP['zalo_send_message'] = lambda a: {'success': True, 'messageId': 'm1'}
+
+def args_for(tool):
+    return [args for name, args in calls if name == tool]
 
 
-async def gui_thu():
-    ok1, e1 = await kenh.gui({'id': 'zk-1'}, '5550001', 'Chào cả nhóm', 'group')
-    ok2, e2 = await kenh.gui({'id': 'zk-1'}, '5550002', 'Chào bạn', 'private')
-    return ok1, ok2
+def read_once():
+    return asyncio.run(zc.doc_mot_lan(dict(ACCOUNT)))
 
 
-ok_n, ok_r = asyncio.run(gui_thu())
-gui_nhom = [a for t, a in CALLS if t == 'zalo_send_message'][0]
-gui_rieng = [a for t, a in CALLS if t == 'zalo_send_message'][1]
-check('gửi vào nhóm và chat riêng đều báo thành công', ok_n and ok_r)
+def fresh_read():
+    calls.clear()
+    return read_once()
+
+
+# ------------------------------------------------------------
+# 1. Sending: the chat-kind key is `threadType`
+# ------------------------------------------------------------
+tool_handlers['zalo_send_message'] = lambda a: {'success': True, 'messageId': 'm1'}
+
+
+async def send_to_group_and_person():
+    group_ok, _ = await channel.gui({'id': 'zk-1'}, GROUP_ID, 'Chào cả nhóm', 'group')
+    private_ok, _ = await channel.gui({'id': 'zk-1'}, '5550002', 'Chào bạn', 'private')
+    return group_ok, private_ok
+
+
+group_ok, private_ok = asyncio.run(send_to_group_and_person())
+group_send, private_send = args_for('zalo_send_message')[:2]
+check('sending to a group and to a person both report success', group_ok and private_ok)
 check(
-    'CANARY: gửi nhóm mang `threadType`=1 (khoá MCP thật đọc, không phải `type`)',
-    gui_nhom.get('threadType') == 1,
-    gui_nhom,
+    'CANARY: the group send carries `threadType`=1 (the key the MCP really reads, not `type`)',
+    group_send.get('threadType') == 1,
+    group_send,
 )
-check('gửi chat riêng mang `threadType`=0', gui_rieng.get('threadType') == 0, gui_rieng)
+check('the private send carries `threadType`=0', private_send.get('threadType') == 0, private_send)
 check(
-    'vẫn kèm `type` như tài liệu mcp-guide, cho bản MCP đọc khoá đó (MCP bỏ qua khoá lạ)',
-    gui_nhom.get('type') == 1 and gui_rieng.get('type') == 0,
+    'it still includes `type` as mcp-guide documents, for MCP builds reading that key (unknown keys are ignored)',
+    group_send.get('type') == 1 and private_send.get('type') == 0,
 )
 check(
-    'id cuộc chat và nội dung đi nguyên vẹn',
-    gui_nhom['threadId'] == '5550001' and gui_nhom['text'] == 'Chào cả nhóm',
+    'chat id and text are passed through untouched',
+    group_send['threadId'] == GROUP_ID and group_send['text'] == 'Chào cả nhóm',
 )
 
-# ============================================================
-# 2. Đọc: `since` là số nguyên gắn với phiên MCP, không phải `cursor`
-# ============================================================
-EP = {'v': 1}
-zc._epoch = lambda conn: EP['v']
-BUFFER = {'trang': [], 'da_tra': []}
+# ------------------------------------------------------------
+# 2. Reading: `since` is an integer tied to the MCP session, never `cursor`
+# ------------------------------------------------------------
+session_epoch = {'value': 1}
+zc._epoch = lambda conn: session_epoch['value']
+buffered = []  # (sequence number, message) held by the fake MCP
 
 
-def _msg(i, thread='5550001'):
+def buffered_message(n, thread=GROUP_ID):
     return {
-        'id': f'k{i}',
+        'id': f'k{n}',
         'threadId': thread,
-        'text': f'tin {i}',
+        'text': f'tin {n}',
         'from': '7770001',
         'ts': int(time.time()),
         'threadType': 'group',
     }
 
 
-def _get_messages(a):
-    # Giả đúng hành vi MCP: chỉ trả tin có số thứ tự > since, cũ nhất trước, tối đa limit.
-    since = int(a.get('since') or 0)
-    tat_ca = [(i, m) for i, m in BUFFER['tin'] if i > since]
-    lo = tat_ca[: int(a.get('limit') or 100)]
+def fill_buffer(entries):
+    buffered[:] = entries
+
+
+def mcp_get_messages(args):
+    """Behave like the real MCP: only sequence > since, oldest first, at most `limit`."""
+    since = int(args.get('since') or 0)
+    newer = [(seq, msg) for seq, msg in buffered if seq > since]
+    batch = newer[: int(args.get('limit') or 100)]
     return {
-        'messages': [m for _, m in lo],
-        'cursor': (lo[-1][0] if lo else since),
-        'hasMore': len(tat_ca) > len(lo),
+        'messages': [msg for _, msg in batch],
+        'cursor': batch[-1][0] if batch else since,
+        'hasMore': len(newer) > len(batch),
     }
 
 
-DAP['zalo_get_messages'] = _get_messages
-DAP['zalo_list_threads'] = lambda a: {
-    'threads': [{'threadId': '5550001', 'name': 'Lớp NAOTA', 'threadType': 'group'}]
+tool_handlers['zalo_get_messages'] = mcp_get_messages
+tool_handlers['zalo_list_threads'] = lambda a: {
+    'threads': [{'threadId': GROUP_ID, 'name': 'Lớp NAOTA', 'threadType': 'group'}]
 }
 
-BUFFER['tin'] = [(1, _msg(1)), (2, _msg(2)), (3, _msg(3))]
-
-
-def lay(tool):
-    return [a for t, a in CALLS if t == tool]
-
-
-CALLS.clear()
-asyncio.run(zc.doc_mot_lan(dict(CONN)))
-a0 = lay('zalo_get_messages')[0]
-check('lần đọc đầu KHÔNG gửi since (chưa biết mình đang ở đâu trong bộ đệm)', 'since' not in a0, a0)
+fill_buffer([(n, buffered_message(n)) for n in (1, 2, 3)])
+fresh_read()
+first_read = args_for('zalo_get_messages')[0]
 check(
-    'KHÔNG BAO GIỜ gửi khoá `cursor` (MCP không có khoá đó)',
-    all('cursor' not in a for a in lay('zalo_get_messages')),
+    'the first read sends NO since (we do not know our place in the buffer yet)',
+    'since' not in first_read,
+    first_read,
 )
 check(
-    'giới hạn lô nằm trong khoảng MCP cho phép (1..100)',
-    all(1 <= a.get('limit', 100) <= 100 for a in lay('zalo_get_messages')),
+    'the `cursor` key is NEVER sent (the MCP has no such key)',
+    all('cursor' not in a for a in args_for('zalo_get_messages')),
 )
-
-BUFFER['tin'].append((4, _msg(4)))
-CALLS.clear()
-kq = asyncio.run(zc.doc_mot_lan(dict(CONN)))
-a1 = lay('zalo_get_messages')[0]
 check(
-    'lần hai gửi `since` = số thứ tự tin cuối lần trước, là SỐ NGUYÊN',
-    a1.get('since') == 3 and isinstance(a1['since'], int),
-    a1,
+    'the batch limit stays within what the MCP accepts (1..100)',
+    all(1 <= a.get('limit', 100) <= 100 for a in args_for('zalo_get_messages')),
 )
-check('chỉ nhận đúng tin mới (không đọc lại 3 tin cũ)', kq['moi'] == 1 and kq['trung'] == 0, kq)
 
-# Phiên MCP khởi động lại: số thứ tự đếm lại từ 1, since cũ sẽ bỏ qua tin mới -> phải đọc từ đầu
-EP['v'] = 2
-BUFFER['tin'] = [(1, _msg(11)), (2, _msg(12))]  # tiến trình mới, bộ đệm mới
-CALLS.clear()
-kq = asyncio.run(zc.doc_mot_lan(dict(CONN)))
-a2 = lay('zalo_get_messages')[0]
+buffered.append((4, buffered_message(4)))
+result = fresh_read()
+second_read = args_for('zalo_get_messages')[0]
 check(
-    'CANARY: phiên MCP đổi thì KHÔNG dùng since cũ (không thì bỏ qua tin mới)',
-    'since' not in a2 and kq['moi'] == 2,
-    (a2, kq),
+    "the second read sends `since` = the previous batch's last sequence, as an INTEGER",
+    second_read.get('since') == 3 and isinstance(second_read['since'], int),
+    second_read,
 )
-
-# Phiên đổi NGAY TRONG lúc gọi (tiến trình chết và dựng lại giữa chừng): đọc lại từ đầu
-lan_goi = {'n': 0}
-goc = DAP['zalo_get_messages']
-
-
-def _doi_phien_giua_chung(a):
-    lan_goi['n'] += 1
-    if lan_goi['n'] == 1:
-        EP['v'] = 3  # phiên bị dựng lại trong lúc lượt này chạy
-        return {'messages': [], 'cursor': int(a.get('since') or 0), 'hasMore': False}
-    return goc(a)
-
-
-DAP['zalo_get_messages'] = _doi_phien_giua_chung
-BUFFER['tin'] = [(1, _msg(21)), (2, _msg(22))]
-CALLS.clear()
-kq = asyncio.run(zc.doc_mot_lan(dict(CONN)))
 check(
-    'phiên đổi giữa lúc gọi thì đọc lại từ đầu ngay trong lượt đó, không mất tin',
-    len(lay('zalo_get_messages')) == 2
-    and 'since' not in lay('zalo_get_messages')[1]
-    and kq['moi'] == 2,
-    (lay('zalo_get_messages'), kq),
+    'only the new message comes back (the 3 old ones are not reread)',
+    result['moi'] == 1 and result['trung'] == 0,
+    result,
 )
-DAP['zalo_get_messages'] = goc
 
-# hasMore: lô đầy thì đọc tiếp NGAY trong cùng lượt, không chờ nhịp 20 giây
-EP['v'] = 4
-BUFFER['tin'] = [(i, _msg(100 + i)) for i in range(1, 251)]
+# The MCP session restarted: numbering starts again at 1, so the old since would skip new messages.
+session_epoch['value'] = 2
+fill_buffer([(1, buffered_message(11)), (2, buffered_message(12))])  # new process, new buffer
+result = fresh_read()
+after_restart = args_for('zalo_get_messages')[0]
+check(
+    'CANARY: a changed MCP session drops the old since (otherwise new messages are skipped)',
+    'since' not in after_restart and result['moi'] == 2,
+    (after_restart, result),
+)
+
+# The session changes DURING the call (the process died and came back mid-read): start over.
+normal_get_messages = tool_handlers['zalo_get_messages']
+mid_call_attempts = 0
+
+
+def session_restarts_mid_call(args):
+    global mid_call_attempts
+    mid_call_attempts += 1
+    if mid_call_attempts == 1:
+        session_epoch['value'] = 3  # the session is rebuilt while this read is running
+        return {'messages': [], 'cursor': int(args.get('since') or 0), 'hasMore': False}
+    return normal_get_messages(args)
+
+
+tool_handlers['zalo_get_messages'] = session_restarts_mid_call
+fill_buffer([(1, buffered_message(21)), (2, buffered_message(22))])
+result = fresh_read()
+reads = args_for('zalo_get_messages')
+check(
+    'a session change mid-call rereads from the start in the same pass, losing nothing',
+    len(reads) == 2 and 'since' not in reads[1] and result['moi'] == 2,
+    (reads, result),
+)
+tool_handlers['zalo_get_messages'] = normal_get_messages
+
+# hasMore: a full batch is followed up IMMEDIATELY in the same pass, not on the next 20 s tick.
+session_epoch['value'] = 4
+fill_buffer([(n, buffered_message(100 + n)) for n in range(1, 251)])
 zc.LIMIT = 100
-CALLS.clear()
-kq = asyncio.run(zc.doc_mot_lan(dict(CONN)))
-gm = lay('zalo_get_messages')
+result = fresh_read()
+reads = args_for('zalo_get_messages')
 check(
-    'bộ đệm 250 tin: đọc liên tiếp 3 lô trong một lượt',
-    len(gm) == 3 and kq['moi'] == 250,
-    (len(gm), kq),
+    'a 250-message buffer: three batches read back to back in one pass',
+    len(reads) == 3 and result['moi'] == 250,
+    (len(reads), result),
 )
 check(
-    'mỗi lô sau dùng since = cursor của lô trước',
-    gm[1].get('since') == 100 and gm[2].get('since') == 200,
-    gm,
+    "each later batch uses since = the previous batch's cursor",
+    reads[1].get('since') == 100 and reads[2].get('since') == 200,
+    reads,
 )
 
-# cursor không phải số (khuôn trong tài liệu ghi chuỗi) thì KHÔNG dùng: an toàn hơn là đoán
-EP['v'] = 5
-DAP['zalo_get_messages'] = lambda a: {
-    'messages': [_msg(900)],
+# A non-numeric cursor (the documented shape is a string) is NOT used: safer than guessing.
+session_epoch['value'] = 5
+tool_handlers['zalo_get_messages'] = lambda a: {
+    'messages': [buffered_message(900)],
     'nextCursor': 'cursor_abc',
     'hasMore': False,
 }
-asyncio.run(zc.doc_mot_lan(dict(CONN)))
-CALLS.clear()
-asyncio.run(zc.doc_mot_lan(dict(CONN)))
-check('cursor dạng chữ thì lần sau vẫn không gửi since', 'since' not in lay('zalo_get_messages')[0])
-DAP['zalo_get_messages'] = _get_messages
+read_once()
+fresh_read()
+check(
+    'a text cursor means the next read still sends no since',
+    'since' not in args_for('zalo_get_messages')[0],
+)
+tool_handlers['zalo_get_messages'] = mcp_get_messages
 
-# ============================================================
-# 3. `SessionPool.epoch`: số hiệu phiên đổi khi phiên bị dựng lại
-# ============================================================
+# ------------------------------------------------------------
+# 3. `SessionPool.epoch`: the session number changes when a session is rebuilt
+# ------------------------------------------------------------
 pool = mcp_client.SessionPool()
-spec = {
+http_spec = {
     'key': 'epoch-test',
     'transport': 'http',
     'url': 'http://127.0.0.1:9/mcp',
-}  # dựng phiên không gọi mạng
-check('chưa có phiên thì epoch = 0', pool.epoch(spec) == 0)
-pool._get(spec)
-e1 = pool.epoch(spec)
-check('có phiên thì epoch > 0', e1 > 0)
-check('cùng phiên thì epoch giữ nguyên', pool.epoch(spec) == e1)
+}  # no network
+check('no session yet: epoch is 0', pool.epoch(http_spec) == 0)
+pool._get(http_spec)
+first_epoch = pool.epoch(http_spec)
+check('with a session: epoch > 0', first_epoch > 0)
+check('same session: epoch unchanged', pool.epoch(http_spec) == first_epoch)
 pool.invalidate('epoch-test')
-pool._get(spec)
-check('phiên dựng lại thì epoch KHÁC (số không bao giờ tái dùng)', pool.epoch(spec) not in (0, e1))
+pool._get(http_spec)
+check(
+    'a rebuilt session gets a DIFFERENT epoch (numbers are never reused)',
+    pool.epoch(http_spec) not in (0, first_epoch),
+)
 
-# ============================================================
-# 4. Tên nhóm: cuộc chat lạ (kể cả tin đã có threadType) làm mới bảng tên
-# ============================================================
-# Nhóm mới vào chưa có trong bảng tên (làm mới 5 phút một lần) thì cuộc chat không có tiêu đề, và
-# Hộp thư lấy tên NGƯỜI NHẮN ĐẦU TIÊN làm tên nhóm (ví dụ nhóm "Test Bot Zalo" hiện là tên người nhắn đầu tiên).
-EP['v'] = 6
+# ------------------------------------------------------------
+# 4. Group names: an unknown chat (even one whose messages carry threadType) refreshes the names
+# ------------------------------------------------------------
+# A freshly joined group is missing from the name table (refreshed every 5 minutes), so the chat
+# has no title and the Inbox borrows the FIRST SENDER's name for it (the "Test Bot Zalo" group
+# showed up under the name of whoever wrote first).
+NEW_GROUP_ID = '5559000'
+UNLISTED_GROUP_ID = '5559111'
+session_epoch['value'] = 6
 zc._TT.clear()
-DAP['zalo_list_threads'] = lambda a: {
-    'threads': [{'threadId': '5550001', 'name': 'Lớp NAOTA', 'threadType': 'group'}]
+tool_handlers['zalo_list_threads'] = lambda a: {
+    'threads': [{'threadId': GROUP_ID, 'name': 'Lớp NAOTA', 'threadType': 'group'}]
 }
-BUFFER['tin'] = [(1, _msg(31))]
-asyncio.run(zc.doc_mot_lan(dict(CONN)))  # nạp bảng lần đầu
-DAP['zalo_list_threads'] = lambda a: {
+fill_buffer([(1, buffered_message(31))])
+read_once()  # first load of the name table
+tool_handlers['zalo_list_threads'] = lambda a: {
     'threads': [
-        {'threadId': '5550001', 'name': 'Lớp NAOTA', 'threadType': 'group'},
-        {'threadId': '5559000', 'name': 'Test Bot Zalo', 'threadType': 'group'},
+        {'threadId': GROUP_ID, 'name': 'Lớp NAOTA', 'threadType': 'group'},
+        {'threadId': NEW_GROUP_ID, 'name': 'Test Bot Zalo', 'threadType': 'group'},
     ]
 }
-BUFFER['tin'] = [(1, _msg(32, '5559000'))]  # tin có threadType, thread chưa có trong bảng
-EP['v'] = 7
-CALLS.clear()
-asyncio.run(zc.doc_mot_lan(dict(CONN)))
+fill_buffer(
+    [(1, buffered_message(32, NEW_GROUP_ID))]
+)  # has threadType, but the chat is not in the table
+session_epoch['value'] = 7
+fresh_read()
 check(
-    'tin từ cuộc chat lạ: hỏi lại bảng tên NGAY dù tin đã có threadType',
-    len(lay('zalo_list_threads')) >= 1,
+    'a message from an unknown chat: the name table is asked again AT ONCE, threadType or not',
+    len(args_for('zalo_list_threads')) >= 1,
 )
-with conversations._conn() as cx:
-    tieu_de = [
-        r[0]
-        for r in cx.execute(
+with conversations._conn() as db:
+    titles = [
+        row[0]
+        for row in db.execute(
             "SELECT title FROM conversations WHERE external_chat_id='5559000'"
         ).fetchall()
     ]
 check(
-    'cuộc chat nhóm mới mang đúng TÊN NHÓM, không phải tên người nhắn',
-    tieu_de == ['Test Bot Zalo'],
-    tieu_de,
+    'the new group chat carries the GROUP NAME, not the sender name',
+    titles == ['Test Bot Zalo'],
+    titles,
 )
 
-# Thread không bao giờ có trong bảng: không hỏi lại mỗi nhịp 20 giây
-BUFFER['tin'] = [(1, _msg(33, '5559111'))]
-EP['v'] = 8
-CALLS.clear()
-asyncio.run(zc.doc_mot_lan(dict(CONN)))
-n1 = len(lay('zalo_list_threads'))
-BUFFER['tin'] = [(1, _msg(34, '5559111'))]
-EP['v'] = 9
-asyncio.run(zc.doc_mot_lan(dict(CONN)))
+# A chat that never shows up in the table: do not ask again on every 20 s tick.
+fill_buffer([(1, buffered_message(33, UNLISTED_GROUP_ID))])
+session_epoch['value'] = 8
+fresh_read()
+list_calls_before = len(args_for('zalo_list_threads'))
+fill_buffer([(1, buffered_message(34, UNLISTED_GROUP_ID))])
+session_epoch['value'] = 9
+read_once()
 check(
-    'cuộc chat vẫn không có trong bảng thì KHÔNG hỏi lại dồn dập (nhớ lần thử gần nhất)',
-    len(lay('zalo_list_threads')) == n1,
-    (n1, len(lay('zalo_list_threads'))),
+    'a chat still absent from the table is NOT asked about repeatedly (the last attempt is remembered)',
+    len(args_for('zalo_list_threads')) == list_calls_before,
+    (list_calls_before, len(args_for('zalo_list_threads'))),
 )
 
-# Bảng tên đọc `threadType` (khoá thật) chứ không chỉ `type` (khuôn trong tài liệu)
-ten = asyncio.run(zc._nap_ten(dict(CONN), {}, cuong_buc=True))
+# The name table reads `threadType` (the real key), not only `type` (the documented shape).
+name_table = asyncio.run(zc._nap_ten(dict(ACCOUNT), {}, cuong_buc=True))
 check(
-    'bảng tên nhận ra nhóm qua `threadType` của list_threads',
-    (ten.get('5559000') or {}).get('type') == 'group',
-    ten,
+    "the name table spots a group through list_threads' `threadType`",
+    (name_table.get(NEW_GROUP_ID) or {}).get('type') == 'group',
+    name_table,
 )
 
-# Hộp thư: nhóm chưa biết tên không được lấy tên người nhắn làm tên nhóm
-ds = conversations.danh_sach(channel='zalo_personal')
-nhom_la = [d for d in ds if d.get('external_chat_id') == '5559111']
+# Inbox: a group with no known name must not borrow the sender's name.
+inbox_list = conversations.danh_sach(channel='zalo_personal')
+unlisted = [c for c in inbox_list if c.get('external_chat_id') == UNLISTED_GROUP_ID]
 check(
-    "nhóm vẫn chưa biết tên hiện là 'Nhóm …<đuôi id>', không mượn tên người nhắn",
-    nhom_la and nhom_la[0]['title'].startswith('Nhóm') and nhom_la[0]['title'].endswith('9111'),
-    [d['title'] for d in ds],
+    "a group whose name is still unknown shows as 'Nhóm …<id tail>', never a sender's name",
+    unlisted and unlisted[0]['title'].startswith('Nhóm') and unlisted[0]['title'].endswith('9111'),
+    [c['title'] for c in inbox_list],
 )
 
-# ============================================================
-# 5. Gửi lỗi phải để lại dấu ở nhật ký bot (trước đây chỉ lướt qua vài giây)
-# ============================================================
-bid, loi = chatbot_store.create_bot(
+# ------------------------------------------------------------
+# 5. A failed send must leave a trace in the bot log (it used to flash by for a few seconds)
+# ------------------------------------------------------------
+bot_id, _create_error = chatbot_store.create_bot(
     {
         'name': 'Lan',
         'agent_slug': 'lan',
         'brain': 'b',
         'account_ids': ['zk-1'],
         'muc_quyen': 'suggest',
-        'groups': '5550001',
+        'groups': GROUP_ID,
         'reply_when': 'mention',
     }
 )
-DAP['zalo_send_message'] = lambda a: (_ for _ in ()).throw(
-    RuntimeError('Zalo từ chối gửi vào nhóm')
-)
 
 
-async def gui_loi():
-    tb = kenh.Transport('zk-1', '', None, cfg_fn=lambda: chatbot_store.get_bot(bid) or {})
-    await tb._gui('5550001', 'Dạ em đây ạ', 'group')
-    return tb
+def refuse_send(args):
+    raise RuntimeError('Zalo từ chối gửi vào nhóm')
 
 
-tb = asyncio.run(gui_loi())
-ds = chatbot_log.doc(bid, 10)
+tool_handlers['zalo_send_message'] = refuse_send
+
+
+async def send_through_transport():
+    transport = channel.Transport(
+        'zk-1', '', None, cfg_fn=lambda: chatbot_store.get_bot(bot_id) or {}
+    )
+    await transport._gui(GROUP_ID, 'Dạ em đây ạ', 'group')
+
+
+asyncio.run(send_through_transport())
+log_rows = chatbot_log.doc(bot_id, 10)
 check(
-    'gửi Zalo lỗi thì ghi vào nhật ký bot kèm lý do thật',
-    ds and 'Gửi Zalo lỗi' in ds[0]['loi'] and 'từ chối' in ds[0]['loi'],
-    ds[:1],
+    'a failed Zalo send is logged in the bot log with the real reason',
+    log_rows and 'Gửi Zalo lỗi' in log_rows[0]['loi'] and 'từ chối' in log_rows[0]['loi'],
+    log_rows[:1],
 )
 check(
-    'và ghi câu định gửi để chủ biết bot đã nói gì mà không tới nơi',
-    ds and ds[0]['dap'] == 'Dạ em đây ạ' and ds[0]['chat_id'] == '5550001',
-    ds[:1],
+    'together with the intended reply, so the owner knows what the bot said that never arrived',
+    log_rows and log_rows[0]['dap'] == 'Dạ em đây ạ' and log_rows[0]['chat_id'] == GROUP_ID,
+    log_rows[:1],
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('ALL PASS')

@@ -1,11 +1,12 @@
-"""Bản mới nhất lấy số LỚN HƠN giữa VERSION và CHANGELOG.md trên GitHub (main._latest_remote_version).
+"""The newest release is the HIGHER of VERSION and CHANGELOG.md on GitHub
+(main._latest_remote_version).
 
     python tests/run.py phien_ban_moi_nhat
 
-Vì sao file này tồn tại: raw.githubusercontent.com đệm MỖI FILE riêng 5 phút. Ngay
-sau khi phát hành một bản, trang Cập nhật trên VPS: khung trên (đọc VERSION, còn số cũ) báo
-"Đang dùng bản mới nhất" và KHÔNG có nút cập nhật, trong khi danh sách bên dưới (đọc
-CHANGELOG.md, đã mới) báo "Có bản mới". Không chạm mạng: httpx giả.
+Why: raw.githubusercontent.com caches each file separately for five minutes. Right after a
+release, the Updates page on a VPS showed a contradiction: the header (reading VERSION, still
+old) said "already on the latest version" with no update button, while the list below
+(reading CHANGELOG.md, already new) said a new version was out. Offline: httpx is faked.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -18,144 +19,142 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-banmoi-'
 import httpx  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
 
 
-GH = {'VERSION': '0.64.66\n', 'CHANGELOG': None, 'loi_version': False}
-DEM = {'changelog': 0}
+INSTALLED = '0.64.66'
+
+# What the fake GitHub serves. CHANGELOG None means a 404.
+github = {'VERSION': '0.64.66\n', 'CHANGELOG': None, 'version_unreachable': False}
+changelog_downloads = {'count': 0}
 
 
-def _changelog(*ver):
-    return '# Nhật ký\n\n' + ''.join(
-        f'## [{v}] - 2026-09-27\n### Sửa lỗi\n- Sửa {v}.\n\n' for v in ver
-    )
+def changelog_with(*versions):
+    entries = ''.join(f'## [{v}] - 2026-09-27\n### Sửa lỗi\n- Sửa {v}.\n\n' for v in versions)
+    return '# Nhật ký\n\n' + entries
 
 
-class _Resp:
-    def __init__(self, code, text):
-        self.status_code, self.text = code, text
+class FakeResponse:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
 
 
-class _FakeClient:
-    def __init__(self, *a, **k):
+class FakeGithubClient:
+    def __init__(self, *args, **kwargs):
         pass
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    async def __aexit__(self, *exc_info):
         return False
 
-    async def get(self, url, **k):
+    async def get(self, url, **kwargs):
         if url.endswith('/VERSION'):
-            if GH['loi_version']:
+            if github['version_unreachable']:
                 raise httpx.ConnectError('mất mạng')
-            return _Resp(200, GH['VERSION'])
+            return FakeResponse(200, github['VERSION'])
         if url.endswith('/CHANGELOG.md'):
-            DEM['changelog'] += 1
-            return _Resp(200, GH['CHANGELOG']) if GH['CHANGELOG'] else _Resp(404, '')
-        return _Resp(404, '')
+            changelog_downloads['count'] += 1
+            if github['CHANGELOG']:
+                return FakeResponse(200, github['CHANGELOG'])
+            return FakeResponse(404, '')
+        return FakeResponse(404, '')
 
 
-_goc_client, _goc_ver = httpx.AsyncClient, main._read_version
-
-
-def dat_lai():
+def fresh_version_info(**github_state):
+    """Drop the changelog cache, apply `github_state`, and ask for version info."""
     main._CL_REMOTE.update({'at': 0.0, 'releases': [], 'err': None})
-    DEM['changelog'] = 0
+    changelog_downloads['count'] = 0
+    github.update(github_state)
+    return asyncio.run(main.version_info())
 
+
+real_client = httpx.AsyncClient
+real_read_version = main._read_version
 
 try:
-    httpx.AsyncClient = _FakeClient
-    main._read_version = lambda: '0.64.66'
+    httpx.AsyncClient = FakeGithubClient
+    main._read_version = lambda: INSTALLED
 
-    # ---- 1. Đúng cảnh lỗi: VERSION còn cũ, CHANGELOG đã mới ----
-    dat_lai()
-    GH.update(
-        {
-            'VERSION': '0.64.66\n',
-            'CHANGELOG': _changelog('0.64.67', '0.64.66'),
-            'loi_version': False,
-        }
+    # 1. The reported case: VERSION still cached old, CHANGELOG already new.
+    info = fresh_version_info(
+        VERSION='0.64.66\n',
+        CHANGELOG=changelog_with('0.64.67', '0.64.66'),
+        version_unreachable=False,
     )
-    d = asyncio.run(main.version_info())
-    check(
-        'VERSION cũ + CHANGELOG mới: có bản mới', d['update_available'] and d['latest'] == '0.64.67'
+    expect(
+        'VERSION cũ + CHANGELOG mới: có bản mới',
+        info['update_available'] and info['latest'] == '0.64.67',
     )
-    check('không báo lỗi khi đã có số từ CHANGELOG', d['error'] is None)
+    expect('không báo lỗi khi đã có số từ CHANGELOG', info['error'] is None)
 
-    # ---- 2. Ngược lại: VERSION mới, CHANGELOG còn trong cache cũ ----
-    dat_lai()
-    GH.update({'VERSION': '0.64.67\n', 'CHANGELOG': _changelog('0.64.66')})
-    d = asyncio.run(main.version_info())
-    check(
+    # 2. The mirror image: VERSION is new, CHANGELOG still the cached old copy.
+    info = fresh_version_info(VERSION='0.64.67\n', CHANGELOG=changelog_with('0.64.66'))
+    expect(
         'VERSION mới + CHANGELOG cũ: vẫn có bản mới',
-        d['update_available'] and d['latest'] == '0.64.67',
+        info['update_available'] and info['latest'] == '0.64.67',
     )
 
-    # ---- 3. Hai nguồn cùng bằng bản đang cài: không có gì mới ----
-    dat_lai()
-    GH.update({'VERSION': '0.64.66\n', 'CHANGELOG': _changelog('0.64.66', '0.64.65')})
-    d = asyncio.run(main.version_info())
-    check(
+    # 3. Both sources equal the installed version: nothing new.
+    info = fresh_version_info(VERSION='0.64.66\n', CHANGELOG=changelog_with('0.64.66', '0.64.65'))
+    expect(
         'hai nguồn bằng bản đang cài: không báo bản mới',
-        not d['update_available'] and d['latest'] == '0.64.66',
+        not info['update_available'] and info['latest'] == '0.64.66',
     )
 
-    # ---- 4. VERSION hỏng mạng, CHANGELOG có: vẫn biết bản mới ----
-    dat_lai()
-    GH.update({'loi_version': True, 'CHANGELOG': _changelog('0.64.67')})
-    d = asyncio.run(main.version_info())
-    check(
+    # 4. VERSION unreachable but CHANGELOG available: still finds the new release.
+    info = fresh_version_info(version_unreachable=True, CHANGELOG=changelog_with('0.64.67'))
+    expect(
         'VERSION lỗi mạng: lấy từ CHANGELOG, bỏ lỗi',
-        d['latest'] == '0.64.67' and d['error'] is None,
+        info['latest'] == '0.64.67' and info['error'] is None,
     )
-    GH['loi_version'] = False
+    github['version_unreachable'] = False
 
-    # ---- 5. Cả hai đều hỏng: trả lỗi, không báo bản mới ----
-    dat_lai()
-    GH.update({'loi_version': True, 'CHANGELOG': None})
-    d = asyncio.run(main.version_info())
-    check(
+    # 5. Both broken: report the error and claim no update.
+    info = fresh_version_info(version_unreachable=True, CHANGELOG=None)
+    expect(
         'cả hai hỏng: không có bản mới, có lỗi',
-        not d['update_available'] and d['latest'] is None and d['error'],
+        not info['update_available'] and info['latest'] is None and info['error'],
     )
-    GH['loi_version'] = False
+    github['version_unreachable'] = False
 
-    # ---- 6. Cache nhật ký: tải lại khi cũ hơn 1 phút, không tải lại liên tục ----
-    dat_lai()
-    GH.update({'VERSION': '0.64.66\n', 'CHANGELOG': _changelog('0.64.66')})
+    # 6. The changelog cache: reused for a minute, refetched once it is older than that.
+    fresh_version_info(VERSION='0.64.66\n', CHANGELOG=changelog_with('0.64.66'))
+    after_first = changelog_downloads['count']
     asyncio.run(main.version_info())
-    n1 = DEM['changelog']
-    asyncio.run(main.version_info())
-    check(
+    expect(
         'bấm Kiểm tra lại liền tay: không tải lại CHANGELOG (cache còn mới)',
-        DEM['changelog'] == n1 == 1,
+        changelog_downloads['count'] == after_first == 1,
     )
-    main._CL_REMOTE['at'] -= 120  # cache đã cũ hơn một phút
-    GH['CHANGELOG'] = _changelog('0.64.67', '0.64.66')
-    d = asyncio.run(main.version_info())
-    check(
+    main._CL_REMOTE['at'] -= 120  # age the cache past one minute
+    github['CHANGELOG'] = changelog_with('0.64.67', '0.64.66')
+    info = asyncio.run(main.version_info())
+    expect(
         'cache cũ hơn 1 phút mà VERSION chưa thấy mới: tải lại CHANGELOG, ra bản mới',
-        DEM['changelog'] == 2 and d['latest'] == '0.64.67' and d['update_available'],
+        changelog_downloads['count'] == 2
+        and info['latest'] == '0.64.67'
+        and info['update_available'],
     )
 
-    # ---- 7. Nút cập nhật dùng CÙNG nguồn khi ghi phiên bản đích ----
-    src = (SERVER / 'main.py').read_text(encoding='utf-8')
-    check(
+    # 7. The update button must take its target version from the same single source.
+    main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+    expect(
         'main.py không còn tự đọc VERSION ở chỗ khác ngoài _latest_remote_version',
-        src.count('/main/VERSION') == 1,
+        main_source.count('/main/VERSION') == 1,
     )
 finally:
-    httpx.AsyncClient, main._read_version = _goc_client, _goc_ver
+    httpx.AsyncClient = real_client
+    main._read_version = real_read_version
 
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+if _failures:
+    print('\nFAIL:', len(_failures), _failures)
     raise SystemExit(1)
 print('\nOK - phien_ban_moi_nhat')

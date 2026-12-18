@@ -1,11 +1,13 @@
-"""Resonance A3: pilot làn M với engine thật, cổng tối đa 5 lượt model thật ở biên gọi engine.
+"""Resonance A3: pilot làn M với engine thật, cổng tối đa 5 lượt model thật ở
+biên gọi engine.
 
     NAOTA_RESONANCE_A3_PILOT=dry  python tests/python/test_resonance_a3_pilot.py      # KHÔNG gọi model, mọi nhánh
     NAOTA_RESONANCE_A3_PILOT=real NAOTA_RESONANCE_PILOT_SETTINGS=<settings.json thật> \\
         NAOTA_RESONANCE_A3_OUT=<thư mục báo cáo> python tests/python/test_resonance_a3_pilot.py   # cần người dùng duyệt
 
-Không đặt biến thì bỏ qua (CI và tests/run.py không gọi gì). Gói và review: exports/reviews/A3-pilot-approval-request.md,
-PR-598-A3-ui-224a109a-review.md (ngoài git).
+Không đặt biến thì bỏ qua (CI và tests/run.py không gọi gì). Gói và review:
+exports/reviews/A3-pilot-approval-request.md, PR-598-A3-ui-224a109a-review.md
+(ngoài git).
 
 Kịch bản (đóng băng, mục FROZEN dưới đây):
 - Brain và state tạm. Trợ lý tạm bật qua kho. Mục tiêu lập bằng đề xuất host dựng sẵn (không qua chat), một tiêu chí
@@ -23,11 +25,12 @@ Hai lớp trần, khác nhau và không thay nhau:
   từ chối trước khi tới engine (host thấy engine chưa sẵn sàng, không tính lượt). Tiến trình chết giữa lời gọi: dòng
   `reserved` còn trong sổ, vẫn tính là có thể đã gọi.
 
-Mỗi kịch bản chạy hai tiến trình: giai đoạn 1 (dựng, gieo, chạy tới khi xong hay cổng đóng), giai đoạn 2 (mở lại kho
-bằng tiến trình mới, cổng ĐÓNG hẳn, đối soát hai lượt). Dry chạy mọi nhánh: thắng, no_improvement, regression, unknown,
-lỗi engine ở lượt đầu, lượt cuối phép thử và lượt sản phẩm, hết giờ, token sắp hết hạn, tiến trình chết giữa lời gọi,
-lỗi lưu trữ, trần cổng giữa phép thử, trần kho thiếu. Real chạy đúng một kịch bản `real`.
-"""
+Mỗi kịch bản chạy hai tiến trình: giai đoạn 1 (dựng, gieo, chạy tới khi xong hay
+cổng đóng), giai đoạn 2 (mở lại kho bằng tiến trình mới, cổng ĐÓNG hẳn, đối soát
+hai lượt). Dry chạy mọi nhánh: thắng, no_improvement, regression, unknown, lỗi
+engine ở lượt đầu, lượt cuối phép thử và lượt sản phẩm, hết giờ, token sắp hết
+hạn, tiến trình chết giữa lời gọi, lỗi lưu trữ, trần cổng giữa phép thử, trần
+kho thiếu. Real chạy đúng một kịch bản `real`."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -104,13 +107,16 @@ def _sha(s) -> str:
 
 
 class RealCallGate:
-    """Sổ lời gọi engine thật, ghi xuống đĩa (os.replace + fsync) TRƯỚC khi gọi. Đọc lại từ file ở mỗi lần hỏi, nên
-    tiến trình mới (khởi động lại) thấy đúng các lời gọi cũ, kể cả dòng `reserved` của tiến trình đã chết.
+    """Sổ lời gọi engine thật, ghi xuống đĩa (os.replace + fsync) TRƯỚC khi gọi.
+    Đọc lại từ file ở mỗi lần hỏi, nên tiến trình mới (khởi động lại) thấy đúng
+    các lời gọi cũ, kể cả dòng `reserved` của tiến trình đã chết.
 
-    Sổ rỗng CHỈ được tạo bằng `create()` ở lúc bắt đầu một lần chạy mới (review `ffcbc940`, P2-2). Sau đó mọi lỗi đọc
-    hay sai cấu trúc đều ĐÓNG cổng: không coi là sổ mới, không ghi đè file hỏng, chỉ ghi lỗi vào file nhật ký bên
-    cạnh. File dấu `<sổ>.started` tạo cùng lúc với sổ là bằng chứng bền rằng lần chạy đã bắt đầu; `durable` (nếu có)
-    trả số lượt có thể đã gọi engine theo biên nhận trong kho, sổ ít hơn số đó thì cũng đóng cổng."""
+    Sổ rỗng CHỈ được tạo bằng `create()` ở lúc bắt đầu một lần chạy mới (review
+    `ffcbc940`, P2-2). Sau đó mọi lỗi đọc hay sai cấu trúc đều ĐÓNG cổng: không
+    coi là sổ mới, không ghi đè file hỏng, chỉ ghi lỗi vào file nhật ký bên
+    cạnh. File dấu `<sổ>.started` tạo cùng lúc với sổ là bằng chứng bền rằng lần
+    chạy đã bắt đầu; `durable` (nếu có) trả số lượt có thể đã gọi engine theo
+    biên nhận trong kho, sổ ít hơn số đó thì cũng đóng cổng."""
 
     STATUSES = (
         'reserved',
@@ -138,7 +144,8 @@ class RealCallGate:
 
     @classmethod
     def create(cls, path: Path, limit: int, run_id: str) -> 'RealCallGate':
-        """Bắt đầu một lần chạy mới có chủ đích. Sổ hay file dấu đã có thì từ chối (không bao giờ đặt lại về 0)."""
+        """Bắt đầu một lần chạy mới có chủ đích. Sổ hay file dấu đã có thì từ
+        chối (không bao giờ đặt lại về 0)."""
         g = cls(path, limit)
         if g.path.exists() or g.marker.exists():
             raise FileExistsError(f'sổ lượt thật đã có: {g.path}')
@@ -284,7 +291,8 @@ class RealCallGate:
 
 
 class GatedEngine:
-    """Bọc engine thật (hay engine dry mang vai engine thật). Hỏi cổng ở `is_available` VÀ ngay trước lời gọi."""
+    """Bọc engine thật (hay engine dry mang vai engine thật). Hỏi cổng ở
+    `is_available` VÀ ngay trước lời gọi."""
 
     def __init__(self, inner, gate: RealCallGate, save_dir: Path, label: str, max_chars: int):
         self.inner, self.gate, self.save_dir, self.label, self.max_chars = (
@@ -318,27 +326,30 @@ class GatedEngine:
         (self.save_dir / f'{n:02d}-prompt.txt').write_text(prompt, encoding='utf-8', newline='\n')
         status, text, usage, detail = 'incomplete', None, {}, ''
         try:
-            async for ev in self.inner.query(prompt):
-                ev = ev or {}
-                t = ev.get('type')
+            async for event in self.inner.query(prompt):
+                event = event or {}
+                t = event.get('type')
                 if t == 'error':
-                    status, detail = 'engine_error', str(ev.get('content') or '')[:300]
+                    status, detail = 'engine_error', str(event.get('content') or '')[:300]
                 elif t == 'tool_call':
                     status = 'tool_call'
                 elif t == 'final':
                     for k in ('tokens_in', 'tokens_out', 'cost_usd'):
-                        if ev.get(k) is not None:
-                            usage[k] = ev[k]
-                    if ev.get('is_error') or ev.get('dua_token'):
-                        status, detail = 'engine_result_error', str(ev.get('content') or '')[:300]
+                        if event.get(k) is not None:
+                            usage[k] = event[k]
+                    if event.get('is_error') or event.get('dua_token'):
+                        status, detail = (
+                            'engine_result_error',
+                            str(event.get('content') or '')[:300],
+                        )
                     else:
-                        text = ev.get('content') or ''
+                        text = event.get('content') or ''
                         status = (
                             _output_status(text, self.max_chars)
                             if status == 'incomplete'
                             else status
                         )
-                yield ev
+                yield event
         finally:
             # Cả khi host thôi đọc (GeneratorExit) hay hết giờ (CancelledError): lượt đã có thể chạy, vẫn tính.
             out = {}
@@ -383,7 +394,8 @@ def _is_candidate(prompt: str) -> bool:
 
 
 def scripted(name):
-    """Hàm (prompt, n) -> chữ, dict lỗi, hay ("sleep", giây) / ("exit", mã). n đếm từ 1 theo lời gọi qua cổng."""
+    """Hàm (prompt, n) -> chữ, dict lỗi, hay ("sleep", giây) / ("exit", mã). n
+    đếm từ 1 theo lời gọi qua cổng."""
 
     def win(prompt, n):
         return GOOD if _is_candidate(prompt) else HALF
@@ -476,8 +488,9 @@ def child(scenario: str, phase: int, base: Path, mode: str) -> dict:
     calls_dir = base / 'calls'
 
     def token_check():
-        """Trước MỖI lượt thật: đăng nhập gói thuê bao gốc (claude auth status, không gọi model) và hạn token (chỉ đọc
-        expiresAt). Không loại hết race làm mới token giữa chừng; chỉ giảm rủi ro."""
+        """Trước MỖI lượt thật: đăng nhập gói thuê bao gốc (claude auth status,
+        không gọi model) và hạn token (chỉ đọc expiresAt). Không loại hết race
+        làm mới token giữa chừng; chỉ giảm rủi ro."""
         if mode == 'real':
             import claude_token_gate
             from claude_cli import tim_binary
@@ -662,7 +675,7 @@ def child(scenario: str, phase: int, base: Path, mode: str) -> dict:
             eng, _ = gated_factory('probe', 'probe')
 
             async def _probe():
-                return [ev async for ev in eng.query('probe')]
+                return [event async for event in eng.query('probe')]
 
             evs = asyncio.run(_probe())
             out['sixth'] = {
@@ -695,8 +708,9 @@ def child(scenario: str, phase: int, base: Path, mode: str) -> dict:
 
 
 def store_gated_calls(store, P, gid) -> int:
-    """Bằng chứng bền trong kho: số lượt qua cổng có thể đã gọi engine (biên nhận có engine không phải fake-seed và
-    không phải lỗi dừng TRƯỚC lời gọi). Là cận dưới: lượt bị chết giữa chừng có thể chưa có biên nhận."""
+    """Bằng chứng bền trong kho: số lượt qua cổng có thể đã gọi engine (biên
+    nhận có engine không phải fake-seed và không phải lỗi dừng TRƯỚC lời gọi).
+    Là cận dưới: lượt bị chết giữa chừng có thể chưa có biên nhận."""
     if not gid:
         return 0
     before_call = ('engine_unavailable', 'engine_blocked', 'engine_build', 'interrupted', 'not_run')
@@ -785,7 +799,8 @@ def snapshot(store, P, gid, gate) -> dict:
 
 
 def branch(exps, halted, holds, lessons) -> str:
-    """Nhãn nhánh giữ nguyên nguyên nhân: lỗi kỹ thuật không bao giờ thành "cách làm thua"."""
+    """Nhãn nhánh giữ nguyên nguyên nhân: lỗi kỹ thuật không bao giờ thành "cách
+    làm thua"."""
     if halted:
         return f'technical_failed ({halted})'
     if not exps:
@@ -825,18 +840,19 @@ def run_child(scenario: str, phase: int, base: Path, mode: str, env_extra=None) 
         errors='replace',
         timeout=3600,
     )
-    res = None
+    result = None
     for ln in (cp.stdout or '').splitlines():
         if ln.startswith('CHILD_RESULT '):
-            res = json.loads(ln[len('CHILD_RESULT ') :])
+            result = json.loads(ln[len('CHILD_RESULT ') :])
     (base / f'phase{phase}.log').write_text(
         (cp.stdout or '') + '\n--- stderr ---\n' + (cp.stderr or ''), encoding='utf-8', newline='\n'
     )
-    return cp.returncode, res
+    return cp.returncode, result
 
 
 def prepare(base: Path, model: dict, limit=None) -> None:
-    """Dựng thư mục tạm. `limit` khác None: bắt đầu MỘT lần chạy mới, tạo sổ lượt thật rỗng (một lần duy nhất)."""
+    """Dựng thư mục tạm. `limit` khác None: bắt đầu MỘT lần chạy mới, tạo sổ
+    lượt thật rỗng (một lần duy nhất)."""
     (base / 'state').mkdir(parents=True, exist_ok=True)
     (base / 'brains' / 'Brain Default' / 'Inbox').mkdir(parents=True, exist_ok=True)
     (base / 'state' / 'settings.json').write_text(
@@ -846,16 +862,18 @@ def prepare(base: Path, model: dict, limit=None) -> None:
         RealCallGate.create(base / 'real-calls.json', limit, run_id=base.name)
 
 
-_fails = []
+_failures = []
 
 
-def check(name, cond, info=None):
+def check(label, passed, note=None):
     print(
-        ('ok   ' if cond else 'FAIL ') + name + ('' if cond or info is None else f'  ({info})'),
+        ('ok   ' if passed else 'FAIL ')
+        + label
+        + ('' if passed or note is None else f'  ({note})'),
         flush=True,
     )
-    if not cond:
-        _fails.append(name)
+    if not passed:
+        _failures.append(label)
 
 
 def frozen_hashes() -> dict:
@@ -1016,19 +1034,20 @@ CONTENT = ('win', 'no_improvement', 'regression')
 
 
 def selftests(root: Path, report: dict) -> dict:
-    """Ca âm của review `ffcbc940` chạy qua ĐÚNG mã thật: lớp RealCallGate và thân `main_real` + `finalize` với ảnh
-    chụp dry của chính lần chạy này. Không tiến trình con, không model."""
+    """Ca âm của review `ffcbc940` chạy qua ĐÚNG mã thật: lớp RealCallGate và
+    thân `main_real` + `finalize` với ảnh chụp dry của chính lần chạy này. Không
+    tiến trình con, không model."""
     out = {}
     sc = report['scenarios']
     # P2-1: mọi kịch bản qua finalize; ba nhánh nội dung tới duyệt nội dung, còn lại technical_failed.
-    for name, v in sc.items():
+    for name, value in sc.items():
         if name == 'store_ceiling':
             continue
         fin = finalize(
-            v['rc'][0],
-            v['phase1'],
-            v['rc'][1],
-            v['phase2'],
+            value['rc'][0],
+            value['phase1'],
+            value['rc'][1],
+            value['phase2'],
             limit=3 if name == 'gate_limit_mid' else REAL_LIMIT,
         )
         want = 'pending_content_review' if name in CONTENT else 'technical_failed'
@@ -1075,10 +1094,10 @@ def selftests(root: Path, report: dict) -> dict:
         for name, (data, auth_ok, want) in cases.items():
             os.environ['NAOTA_RESONANCE_PILOT_SETTINGS'] = str(settings)
             os.environ['NAOTA_RESONANCE_A3_OUT'] = str(root / 'selftest-real' / name)
-            n0 = len(_fails)
+            n0 = len(_failures)
             calls = []
 
-            def fake_run(scn, ph, base, mode, _d=data):
+            def stub_run(scn, ph, base, mode, _d=data):
                 calls.append(ph)
                 return _d['rc'][ph - 1], _d[f'phase{ph}']
 
@@ -1089,13 +1108,13 @@ def selftests(root: Path, report: dict) -> dict:
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rep = main_real(
-                    run=fake_run, auth=lambda *a, _ok=auth_ok: {'ok': _ok, 'why': 'giả lập'}
+                    run=stub_run, auth=lambda *a, _ok=auth_ok: {'ok': _ok, 'why': 'giả lập'}
                 )
             (root / 'selftest-real' / name / 'stdout.txt').write_text(
                 buf.getvalue(), encoding='utf-8', newline='\n'
             )
-            failed = _fails[n0:]
-            del _fails[n0:]
+            failed = _failures[n0:]
+            del _failures[n0:]
             disk = json.loads(
                 (root / 'selftest-real' / name / 'report.json').read_text(encoding='utf-8')
             )
@@ -1118,11 +1137,11 @@ def selftests(root: Path, report: dict) -> dict:
             )
     finally:
         subprocess.run = real_tree
-        for k, v in env_keep.items():
-            if v is None:
+        for k, value in env_keep.items():
+            if value is None:
                 os.environ.pop(k, None)
             else:
-                os.environ[k] = v
+                os.environ[k] = value
     # P2-2: sổ lượt thật.
     d = root / 'selftest-gate'
     d.mkdir(parents=True, exist_ok=True)
@@ -1279,8 +1298,10 @@ APPROVED = {'aux': {'provider': 'anthropic-cli', 'model': 'sonnet'}}
 
 
 def auth_gate(base: Path, env0: dict) -> dict:
-    """Cổng của pilot A1 (không gọi model): engine việc nền khớp cấu hình duyệt, đúng binary claude, đăng nhập gói thuê
-    bao gốc ở thư mục làm việc của việc nền, settings không có apiKeyHelper hay env chọn khoá, không có nguồn quản trị."""
+    """Cổng của pilot A1 (không gọi model): engine việc nền khớp cấu hình duyệt,
+    đúng binary claude, đăng nhập gói thuê bao gốc ở thư mục làm việc của việc
+    nền, settings không có apiKeyHelper hay env chọn khoá, không có nguồn quản
+    trị."""
     state, brain = base / 'state', base / 'brains' / 'Brain Default'
     bg = state / 'resonance_cwd'
     bg.mkdir(parents=True, exist_ok=True)
@@ -1343,7 +1364,8 @@ def auth_gate(base: Path, env0: dict) -> dict:
 
 
 def main_preflight() -> None:
-    """Chỉ cổng xác thực trên settings thật (bốn trường chọn engine), không dựng mục tiêu, không gọi model."""
+    """Chỉ cổng xác thực trên settings thật (bốn trường chọn engine), không dựng
+    mục tiêu, không gọi model."""
     src = os.environ.get('NAOTA_RESONANCE_PILOT_SETTINGS', '')
     if not src or not Path(src).is_file():
         print('FAIL preflight: cần NAOTA_RESONANCE_PILOT_SETTINGS')
@@ -1371,11 +1393,13 @@ SNAP_KEYS = (
 
 
 def finalize(rc1, p1, rc2, p2, limit: int = REAL_LIMIT) -> dict:
-    """Hợp đồng tổng kết DUY NHẤT của lần chạy thật (review `ffcbc940`, P2-1). `pending_content_review` chỉ khi:
-    tiền điều kiện có thật, hai tiến trình thoát 0 với báo cáo đủ cấu trúc, cổng không đóng vì lỗi, sổ hợp lệ, giai
-    đoạn 2 không gọi engine, không còn phép thử hay lượt giữ dở, và số lượt khớp đúng nhánh nội dung (eligible: 5
-    lượt, calls 8, lượt giữ used, bài học active; rejected: 4 lượt, calls 7, released, rejected). Mọi trường hợp
-    khác là `technical_failed`, nhánh gốc vẫn giữ nguyên trong báo cáo."""
+    """Hợp đồng tổng kết DUY NHẤT của lần chạy thật (review `ffcbc940`, P2-1).
+    `pending_content_review` chỉ khi: tiền điều kiện có thật, hai tiến trình
+    thoát 0 với báo cáo đủ cấu trúc, cổng không đóng vì lỗi, sổ hợp lệ, giai
+    đoạn 2 không gọi engine, không còn phép thử hay lượt giữ dở, và số lượt khớp
+    đúng nhánh nội dung (eligible: 5 lượt, calls 8, lượt giữ used, bài học
+    active; rejected: 4 lượt, calls 7, released, rejected). Mọi trường hợp khác
+    là `technical_failed`, nhánh gốc vẫn giữ nguyên trong báo cáo."""
     probs = []
     if rc1 != 0:
         probs.append(f'giai đoạn 1 thoát mã {rc1}')
@@ -1435,8 +1459,9 @@ def finalize(rc1, p1, rc2, p2, limit: int = REAL_LIMIT) -> dict:
 
 
 def main_real(run=None, auth=None) -> dict:
-    """Lần chạy thật. `run`, `auth` để mặc định (tra tên toàn cục lúc gọi); test truyền bản giả để chạy ĐÚNG thân hàm
-    này với ảnh chụp dry. Kết luận lấy từ `finalize`; lỗi kỹ thuật thì ghi FAIL nên tiến trình thoát khác 0."""
+    """Lần chạy thật. `run`, `auth` để mặc định (tra tên toàn cục lúc gọi); test
+    truyền bản giả để chạy ĐÚNG thân hàm này với ảnh chụp dry. Kết luận lấy từ
+    `finalize`; lỗi kỹ thuật thì ghi FAIL nên tiến trình thoát khác 0."""
     run = run or globals()['run_child']
     auth = auth or globals()['auth_gate']
     src = os.environ.get('NAOTA_RESONANCE_PILOT_SETTINGS', '')
@@ -1518,8 +1543,8 @@ def main_real(run=None, auth=None) -> dict:
 if CHILD:
     i = sys.argv.index('--child')
     sc, ph, bs, md = sys.argv[i + 1], int(sys.argv[i + 2]), Path(sys.argv[i + 3]), sys.argv[i + 4]
-    res = child(sc, ph, bs, md)
-    print('CHILD_RESULT ' + json.dumps(res, ensure_ascii=False, default=str), flush=True)
+    result = child(sc, ph, bs, md)
+    print('CHILD_RESULT ' + json.dumps(result, ensure_ascii=False, default=str), flush=True)
     sys.exit(0)
 
 if MODE == 'dry':
@@ -1528,7 +1553,7 @@ elif MODE == 'preflight':
     main_preflight()
 else:
     main_real()
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if _failures:
+    print(f'\n{len(_failures)} FAIL:', _failures)
     sys.exit(1)
 print('\nOK')

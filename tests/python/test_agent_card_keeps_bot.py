@@ -55,7 +55,7 @@ async def fake_channel_send(conv, text, **kw):
     return True, ''
 
 
-conversations_routes._gui_tin = fake_channel_send
+conversations_routes._send_text = fake_channel_send
 
 bot, err = chatbot_store.create_bot(
     {'name': 'Shop Demo', 'agent_slug': 'sale-demo', 'agent_brain': str(BRAIN), 'brain': str(BRAIN)}

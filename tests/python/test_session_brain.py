@@ -1,18 +1,20 @@
-"""Test: trang Token gọi ĐÚNG tên dự án, và bảng thẻ số liệu đã gỡ sạch. Chạy tay / CI:
+"""The Token page labels each session with the right project, and the metric cards are gone for good.
 
     python tests/run.py session_brain
 
-Bối cảnh:
-- Nhãn dự án: mọi engine Claude chạy với cwd = gốc project chứ không phải thư mục brain,
-  mà log thô của Claude Code chỉ ghi cwd - nên chat Telegram, việc nền và job dashboard bị
-  gộp hết vào một dự án ("naota" ở máy, "app" trong Docker). Nay engine ghi riêng phiên
-  nào thuộc brain nào (session_brain.py) để index lấy tên brain làm nhãn.
-- Gỡ bảng số liệu: bảng thẻ ở cột trái đã bỏ khỏi giao diện từ trước, nhưng máy móc phía sau
-  (/metrics + job spawn agent kèm MCP) vẫn chạy để nuôi một stub ẩn - đo trên log VPS là
-  402/502 phiên của dự án "app". Bản này gỡ hẳn; test dưới chốt để không ai vô tình dựng lại.
+Why this exists:
+- Project label: every Claude engine runs with cwd set to the project root rather than the brain
+  folder, and Claude Code's raw log records only cwd. Telegram chats, background work and
+  dashboard jobs therefore all collapsed into one project ("naota" on a PC, "app" in Docker).
+  The engine now records which brain each session belongs to (session_brain.py), and the usage
+  index takes the brain's name as the label.
+- Metric cards: the left-column card panel left the UI long ago, yet its machinery (/metrics plus
+  a job spawning an agent with MCP) kept feeding a hidden stub; the VPS log showed 402 of 502
+  sessions in project "app" came from it. It is removed entirely, and the checks below stop
+  anyone from rebuilding it by accident.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import os
 import sys
 import tempfile
@@ -23,100 +25,102 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-sbrain-')
 import session_brain  # noqa: E402
 import usage_parsers as up  # noqa: E402
 
-fails = []
+failed_names = []
 
 
-def check(name, cond):
-    print(('  OK   ' if cond else '  FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(name, passed):
+    print(('  OK   ' if passed else '  FAIL ') + name)
+    if not passed:
+        failed_names.append(name)
 
 
-# ---- 1. session_brain: ghi/đọc bản đồ phiên -> brain ----
-session_brain.record('sid-abc', r'D:\Project\naota\brains\My Second Brain')
+# Part 1: the session -> brain map that session_brain keeps on disk.
+FIRST_BRAIN = r'D:\Project\naota\brains\My Second Brain'
+SECOND_BRAIN = r'D:\Project\naota\brains\Brain Default'
+
+session_brain.record('sid-abc', FIRST_BRAIN)
 check('ghi/doc duoc', session_brain.mapping().get('sid-abc', '').endswith('My Second Brain'))
 
-session_brain.record('sid-abc', r'D:\Project\naota\brains\Brain Default')
+session_brain.record('sid-abc', SECOND_BRAIN)
 check('ghi de cung session_id (khong nhan doi)', len(session_brain.mapping()) == 1)
 check('ghi de lay gia tri moi', session_brain.mapping()['sid-abc'].endswith('Brain Default'))
 
-session_brain.record('', 'x')
-session_brain.record('sid-x', '')
+for empty_case in (('', 'x'), ('sid-x', '')):
+    session_brain.record(*empty_case)
 check('bo qua doi so rong', len(session_brain.mapping()) == 1)
 
 
-# ---- 2. Nhãn dự án trong index token ----
-def _line(sid, cwd):
+# Part 2: the label the token index puts on one assistant line.
+def assistant_log_line(session_id, cwd):
+    usage = {
+        'input_tokens': 10,
+        'output_tokens': 5,
+        'cache_read_input_tokens': 100,
+        'cache_creation_input_tokens': 0,
+    }
     return {
         'type': 'assistant',
-        'sessionId': sid,
+        'sessionId': session_id,
         'cwd': cwd,
         'entrypoint': 'sdk-py',
         'timestamp': '2026-07-25T10:00:00Z',
-        'message': {
-            'model': 'claude-sonnet-5',
-            'usage': {
-                'input_tokens': 10,
-                'output_tokens': 5,
-                'cache_read_input_tokens': 100,
-                'cache_creation_input_tokens': 0,
-            },
-        },
+        'message': {'model': 'claude-sonnet-5', 'usage': usage},
     }
 
 
-brains = {'sid-1': '/data/brains/My Second Brain'}
+known_brains = {'sid-1': '/data/brains/My Second Brain'}
 
-ev = up.parse_claude_line(_line('sid-1', '/app'), set(), brains)
-check('tra duoc brain -> nhan la ten brain', ev and ev['project'] == 'My Second Brain')
+mapped = up.parse_claude_line(assistant_log_line('sid-1', '/app'), set(), known_brains)
+check('tra duoc brain -> nhan la ten brain', mapped and mapped['project'] == 'My Second Brain')
 
-ev2 = up.parse_claude_line(_line('sid-2', '/app'), set(), brains)
-check('khong tra duoc brain -> giu nhan theo cwd', ev2 and ev2['project'] == 'app')
+unmapped = up.parse_claude_line(assistant_log_line('sid-2', '/app'), set(), known_brains)
+check('khong tra duoc brain -> giu nhan theo cwd', unmapped and unmapped['project'] == 'app')
 
-ev3 = up.parse_claude_line(_line('sid-1', '/app'), set())
-check('khong truyen map -> giu nhan theo cwd (tuong thich nguoc)', ev3 and ev3['project'] == 'app')
+no_map_given = up.parse_claude_line(assistant_log_line('sid-1', '/app'), set())
+check(
+    'khong truyen map -> giu nhan theo cwd (tuong thich nguoc)',
+    no_map_given and no_map_given['project'] == 'app',
+)
 
 check(
     'nhan brain khong lam hong so token',
-    ev and ev['input'] == 10 and ev['output'] == 5 and ev['cache_read'] == 100,
+    mapped and mapped['input'] == 10 and mapped['output'] == 5 and mapped['cache_read'] == 100,
 )
 
 
-# ---- 3. Bảng thẻ số liệu đã gỡ sạch (chốt chặn hồi quy) ----
-root = ROOT
-main_src = (root / 'server' / 'main.py').read_text(encoding='utf-8')
-app_src = (root / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-html_src = (root / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-css_src = (root / 'dashboard' / 'style.css').read_text(encoding='utf-8')
-claude_md = (root / 'CLAUDE.md').read_text(encoding='utf-8')
+# Part 3: regression guard, nothing of the metric cards may come back.
+def repo_text(*parts):
+    return ROOT.joinpath(*parts).read_text(encoding='utf-8')
 
-check('server: khong con endpoint /metrics', '@app.get("/metrics")' not in main_src)
-check('server: khong con cache metrics', '_METRICS_CACHE' not in main_src)
-check(
-    'dashboard: app.js sach',
-    not any(
-        k in app_src
-        for k in ('loadMetrics', 'renderMetrics', 'metricCards', 'savedMetrics', 'NAOTA_METRICS')
-    ),
-)
-check('dashboard: index.html khong con stub', 'metricsStub' not in html_src)
-check('dashboard: style.css khong con .metric-', '.metric-' not in css_src)
-check('system prompt: khong con bat nhung NAOTA_METRICS', 'NAOTA_METRICS' not in claude_md)
 
-# Khối điều khiển NAOTA_* vẫn phải bị bóc trước khi ra kênh chữ thuần: ký ức cũ trong brain
-# còn nhắc NAOTA_METRICS nên model vẫn có thể lỡ nhúng - không được lọt nguyên xi ra Telegram.
+main_py = repo_text('server', 'main.py')
+app_js = repo_text('dashboard', 'app.js')
+index_html = repo_text('dashboard', 'index.html')
+style_css = repo_text('dashboard', 'style.css')
+system_prompt = repo_text('CLAUDE.md')
+
+check('server: khong con endpoint /metrics', '@app.get("/metrics")' not in main_py)
+check('server: khong con cache metrics', '_METRICS_CACHE' not in main_py)
+removed_js_names = ('loadMetrics', 'renderMetrics', 'metricCards', 'savedMetrics', 'NAOTA_METRICS')
+check('dashboard: app.js sach', not any(name in app_js for name in removed_js_names))
+check('dashboard: index.html khong con stub', 'metricsStub' not in index_html)
+check('dashboard: style.css khong con .metric-', '.metric-' not in style_css)
+check('system prompt: khong con bat nhung NAOTA_METRICS', 'NAOTA_METRICS' not in system_prompt)
+
+# NAOTA_* control blocks still have to be stripped before plain-text channels: old memories in a
+# brain may still mention NAOTA_METRICS, so a model can embed one, and it must not reach Telegram.
 import channel_context  # noqa: E402
 
-out = channel_context.strip_control_blocks(
+stripped = channel_context.strip_control_blocks(
     'Báo cáo xong.\n\n<!-- NAOTA_METRICS: [{"label":"Doanh thu","value":"250k"}] -->'
 )
 check(
     'khoi la van bi boc khoi kenh chu thuan',
-    'NAOTA_METRICS' not in out and '<!--' not in out and 'Báo cáo xong.' in out,
+    'NAOTA_METRICS' not in stripped and '<!--' not in stripped and 'Báo cáo xong.' in stripped,
 )
 
 print()
-if fails:
-    print(f'FAILED {len(fails)}: ' + '; '.join(fails))
+if failed_names:
+    print(f'FAILED {len(failed_names)}: ' + '; '.join(failed_names))
     sys.exit(1)
 print('PASS - tat ca')

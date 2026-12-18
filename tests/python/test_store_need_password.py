@@ -1,11 +1,12 @@
-"""The Store says a sign-in password is missing, instead of only "Sign in" (owner report 2026-11-17).
+"""When no sign-in password exists, the Store says so instead of a bare "Sign in" (owner report 2026-11-17).
 
     python tests/run.py store_need_password      (no network)
 
-A local install with no password opens every page without a login, but the Store (installing a pack runs
-someone else's code in the server) needs a real session. With no password no session can exist, so the
-Store was shut for good with a bare "Sign in to Naota to manage packs." The refusal now carries
-`need_password` and says where to set one, while an install that has a password keeps the old message.
+Without a password a local install opens every page with no login. The Store is different: a pack
+install runs third-party code inside the server, so it insists on a real session, and with no
+password there can never be one. The old reply ("Sign in to Naota to manage packs.") therefore
+locked the Store forever with no hint why. The refusal now sets `need_password` and names the page
+where a password is set; an install that already has a password gets the old wording unchanged.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -17,46 +18,55 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-store-pw
 
 import routes.packs as packs_routes  # noqa: E402
 
-fails = []
+failed_names = []
 
 
-def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
-    if not cond:
-        fails.append(name)
+def check(name, passed, detail=None):
+    label = 'ok   ' if passed else 'FAIL '
+    suffix = f'  [{detail}]' if not passed and detail is not None else ''
+    print(label + name + suffix)
+    if not passed:
+        failed_names.append(name)
 
 
-def refusal(password_set):
-    orig = packs_routes.cfgmod.auth_enabled
-    packs_routes.cfgmod.auth_enabled = lambda: password_set
+def store_refusal(has_password):
+    """Ask the Store guard for its refusal while auth_enabled() is pinned to `has_password`."""
+    config = packs_routes.cfgmod
+    real_auth_enabled = config.auth_enabled
+    config.auth_enabled = lambda: has_password
     try:
-        r = packs_routes._tu_choi()
+        response = packs_routes._tu_choi()
     finally:
-        packs_routes.cfgmod.auth_enabled = orig
-    return r.status_code, json.loads(r.body)
+        config.auth_enabled = real_auth_enabled
+    return response.status_code, json.loads(response.body)
 
 
-code, body = refusal(False)
-check('no password: still refused with 401', code == 401 and body.get('ok') is False, (code, body))
-check('no password: says need_password', body.get('need_password') is True, body)
+status, payload = store_refusal(False)
+message = payload.get('error', '')
+check(
+    'no password: still refused with 401',
+    status == 401 and payload.get('ok') is False,
+    (status, payload),
+)
+check('no password: says need_password', payload.get('need_password') is True, payload)
 check(
     'no password: the message points at the Account page',
-    'Account' in body.get('error', '') or 'Tài khoản' in body.get('error', ''),
-    body.get('error'),
+    'Account' in message or 'Tài khoản' in message,
+    payload.get('error'),
 )
 
-code, body = refusal(True)
-check('password set: still refused with 401', code == 401, code)
+status, payload = store_refusal(True)
+check('password set: still refused with 401', status == 401, status)
 check(
     'password set: no need_password, so the page does not send people to set one again',
-    body.get('need_password') is False,
-    body,
+    payload.get('need_password') is False,
+    payload,
 )
 
 
 def test_store_need_password():
-    assert not fails, fails
+    assert not failed_names, failed_names
 
 
 if __name__ == '__main__':
-    raise SystemExit(1 if fails else 0)
+    raise SystemExit(1 if failed_names else 0)

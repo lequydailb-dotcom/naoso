@@ -206,7 +206,7 @@ for f, mode in (
     check(f'{f} da goi aux_engine.apply', 'aux_engine.apply(' in src)
 main_src = (root / 'main.py').read_text(encoding='utf-8')
 check('main tiem aux_swap cho moi tinh nang nen', main_src.count('aux_swap=_aux_swap,') == 4)
-check('main: ingest cung dung engine nen', '_aux_swap(cli, mode="auto", tag="ingest")' in main_src)
+check('main: ingest cung dung engine nen', 'mode="auto", tag="ingest")' in main_src)
 check('main: luu ca provider cho auxiliary', 'aux["provider"]' in main_src)
 
 console = (root.parent / 'dashboard' / 'console.js').read_text(encoding='utf-8')

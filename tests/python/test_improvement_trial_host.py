@@ -1,4 +1,4 @@
-"""Synthetic host callbacks bind real encrypted context/grant records, without engines."""
+"""Synthetic host callbacks tied to genuine encrypted context and grant records; no engines."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -70,13 +70,13 @@ class HostContextTests(unittest.TestCase):
             }
             for ref, raw in self.fixture_content.items()
         ]
-        self.case_sets = {}
-        self.observe_count = 0
+        self.sample_sets = {}
+        self.watch_tally = 0
         self.host = HOST.HostContextStore(
             self.f.assets,
             context_capture=self.context_capture,
             selected_engine=lambda: copy.deepcopy(self.engine),
-            target_observer=self.observe_targets,
+            target_observer=self.watch_goals,
             fixture_observer=lambda p, refs, **kw: copy.deepcopy(self.fixture_inventory),
         )
 
@@ -86,12 +86,12 @@ class HostContextTests(unittest.TestCase):
         self.assertEqual([item['id'] for item in targets], self.target_ids)
         return copy.deepcopy(self.capture)
 
-    def observe_targets(self, principal, identifiers):
-        self.observe_count += 1
-        with self.f.rs._conn() as connection:
+    def watch_goals(self, principal, identifiers):
+        self.watch_tally += 1
+        with self.f.rs._conn() as conn:
             return [
                 {key: row[key] for key in HOST.TARGET_FIELDS}
-                for row in connection.execute(
+                for row in conn.execute(
                     'SELECT * FROM improvement_targets WHERE brain_id=? ORDER BY id',
                     (principal.brain_id,),
                 )
@@ -110,11 +110,11 @@ class HostContextTests(unittest.TestCase):
         )
 
     def request(self, metadata):
-        request = copy.deepcopy(self.f.request)
-        if metadata['grant_hash'] not in self.case_sets:
-            items = []
-            for index, entry in enumerate(self.fixture_inventory, 1):
-                manifest = {
+        req = copy.deepcopy(self.f.request)
+        if metadata['grant_hash'] not in self.sample_sets:
+            elements = []
+            for position, entry in enumerate(self.fixture_inventory, 1):
+                listing = {
                     key: entry[key]
                     for key in (
                         'source_ref',
@@ -127,7 +127,7 @@ class HostContextTests(unittest.TestCase):
                         'sufficient_source',
                     )
                 }
-                manifest.update(
+                listing.update(
                     version=1,
                     grant_hash=metadata['grant_hash'],
                     captured_at='2026-10-22T10:00:00+07:00',
@@ -135,26 +135,26 @@ class HostContextTests(unittest.TestCase):
                 )
                 raw = self.fixture_content[entry['source_ref']]
                 snapshot = self.f.cases.put_snapshot(
-                    self.f.owner, manifest, raw, raw, event_key='host-snapshot-' + str(index)
+                    self.f.owner, listing, raw, raw, event_key='host-snapshot-' + str(position)
                 )
-                items.append(
+                elements.append(
                     {
-                        'id': 'host-case-' + str(index),
-                        'family_key': 'host-family-' + str(index),
-                        'split': ('tuning', 'qualification', 'regression')[index - 1],
+                        'id': 'host-case-' + str(position),
+                        'family_key': 'host-family-' + str(position),
+                        'split': ('tuning', 'qualification', 'regression')[position - 1],
                         'task': 'Report authorized fixture',
                         'snapshot_ids': [snapshot['snapshot_id']],
                         'answer': {'expected': 'private-host-answer'},
                         'evaluator_refs': [],
                     }
                 )
-            self.case_sets[metadata['grant_hash']] = self.f.cases.put_case_set(
-                self.f.owner, items, 47, event_key='host-bound-case-set'
+            self.sample_sets[metadata['grant_hash']] = self.f.cases.put_case_set(
+                self.f.owner, elements, 47, event_key='host-bound-case-set'
             )
-        case_set = self.case_sets[metadata['grant_hash']]
-        request.update(case_set_id=case_set['case_set_id'], case_id='host-case-1')
-        request['pins']['case_set_hash'] = case_set['manifest_hash']
-        request['pins'].update(
+        sample_set = self.sample_sets[metadata['grant_hash']]
+        req.update(case_set_id=sample_set['case_set_id'], case_id='host-case-1')
+        req['pins']['case_set_hash'] = sample_set['manifest_hash']
+        req['pins'].update(
             {
                 key: metadata[key]
                 for key in (
@@ -166,36 +166,34 @@ class HostContextTests(unittest.TestCase):
                 )
             }
         )
-        request.update(
+        req.update(
             baseline_context_hash=metadata['baseline_context_hash'],
             target_generations=metadata['target_generations'],
             engine_config=copy.deepcopy(self.engine),
         )
-        return request
+        return req
 
     def test_binding_is_encrypted_immutable_scoped_and_replay_does_not_recapture(self):
         meta = self.create()
-        before = self.observe_count
+        prior = self.watch_tally
         self.assertEqual(self.create(), meta)
-        self.assertEqual(self.observe_count, before)
-        request = self.request(meta)
+        self.assertEqual(self.watch_tally, prior)
+        req = self.request(meta)
         self.assertEqual(
-            self.host.context_loader(self.f.owner, request), self.capture['baseline_context']
+            self.host.context_loader(self.f.owner, req), self.capture['baseline_context']
         )
         self.assertNotIn('Complete synthetic', json.dumps(meta))
-        with self.f.rs._conn() as connection:
+        with self.f.rs._conn() as conn:
             with self.assertRaises(sqlite3.IntegrityError):
-                connection.execute('DELETE FROM improvement_trial_contexts')
-            self.assertEqual(
-                connection.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 0
-            )
+                conn.execute('DELETE FROM improvement_trial_contexts')
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 0)
         with self.assertRaises(PermissionError):
             self.host.get(self.f.other, 'experiment-host')
 
     def test_live_guard_binds_frozen_context_selection_grant_scope_and_generations(self):
         meta = self.create()
-        request = self.request(meta)
-        expected = {
+        req = self.request(meta)
+        wanted = {
             key: meta[key]
             for key in (
                 'baseline_context_hash',
@@ -205,35 +203,35 @@ class HostContextTests(unittest.TestCase):
                 'target_generations',
             )
         }
-        self.assertEqual(self.host.live_guard(self.f.owner, request), expected)
-        for change in (
+        self.assertEqual(self.host.live_guard(self.f.owner, req), wanted)
+        for edit in (
             {'baseline_context_hash': 'f' * 64},
             {'target_generations': {self.target_ids[0]: 999}},
-            {'pins': {**request['pins'], 'grant_hash': 'f' * 64}},
+            {'pins': {**req['pins'], 'grant_hash': 'f' * 64}},
         ):
-            with self.subTest(change=change), self.assertRaises(IM.ConflictError):
-                self.host.live_guard(self.f.owner, {**request, **change})
+            with self.subTest(change=edit), self.assertRaises(IM.ConflictError):
+                self.host.live_guard(self.f.owner, {**req, **edit})
         self.engine['reasoning'] = 'high'
         with self.assertRaises(IM.ConflictError):
-            self.host.live_guard(self.f.owner, request)
+            self.host.live_guard(self.f.owner, req)
 
     def test_source_change_or_replacement_invalidates_authority_without_mutating_frozen_context(
         self,
     ):
         meta = self.create()
-        request = self.request(meta)
-        original = self.host.context_loader(self.f.owner, request)
+        req = self.request(meta)
+        original = self.host.context_loader(self.f.owner, req)
         self.capture['sources'][0]['identity'] = 'f' * 64
         with self.assertRaises(IM.ConflictError):
-            self.host.live_guard(self.f.owner, request)
-        self.assertEqual(self.host.context_loader(self.f.owner, request), original)
+            self.host.live_guard(self.f.owner, req)
+        self.assertEqual(self.host.context_loader(self.f.owner, req), original)
 
     def test_revocation_is_cas_idempotent_and_cannot_be_reenabled_by_replay(self):
         meta = self.create()
-        options = {'expected_generation': 1, 'event_key': 'revoke-host-source-grant'}
-        revoked = self.host.revoke(self.f.owner, 'experiment-host', **options)
-        self.assertEqual(revoked['grant_status'], 'revoked')
-        self.assertEqual(self.host.revoke(self.f.owner, 'experiment-host', **options), revoked)
+        settings = {'expected_generation': 1, 'event_key': 'revoke-host-source-grant'}
+        withdrawn = self.host.revoke(self.f.owner, 'experiment-host', **settings)
+        self.assertEqual(withdrawn['grant_status'], 'revoked')
+        self.assertEqual(self.host.revoke(self.f.owner, 'experiment-host', **settings), withdrawn)
         self.create()
         self.assertEqual(self.host.get(self.f.owner, 'experiment-host')['grant_status'], 'revoked')
         with self.assertRaises(PermissionError):
@@ -253,60 +251,62 @@ class HostContextTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             self.create()
-        with self.f.rs._conn() as connection:
+        with self.f.rs._conn() as conn:
             self.assertEqual(
-                connection.execute('SELECT COUNT(*) FROM improvement_trial_contexts').fetchone()[0],
+                conn.execute('SELECT COUNT(*) FROM improvement_trial_contexts').fetchone()[0],
                 0,
             )
 
     def test_mutation_during_capture_cannot_commit_mixed_authority(self):
         original = self.host.context_capture
-        calls = []
+        invocations = []
 
         def changing(*args):
-            observed = original(*args)
-            calls.append(1)
-            if len(calls) > 1:
-                observed['sources'][0]['identity'] = 'f' * 64
-            return observed
+            seen = original(*args)
+            invocations.append(1)
+            if len(invocations) > 1:
+                seen['sources'][0]['identity'] = 'f' * 64
+            return seen
 
         self.host.context_capture = changing
         with self.assertRaises(IM.ConflictError):
             self.create()
-        with self.f.rs._conn() as connection:
+        with self.f.rs._conn() as conn:
             self.assertEqual(
-                connection.execute('SELECT COUNT(*) FROM improvement_trial_contexts').fetchone()[0],
+                conn.execute('SELECT COUNT(*) FROM improvement_trial_contexts').fetchone()[0],
                 0,
             )
 
     def test_policy_or_target_generation_drift_blocks_existing_binding(self):
         meta = self.create()
-        request = self.request(meta)
-        with self.f.rs._conn() as connection:
-            connection.execute(
+        req = self.request(meta)
+        with self.f.rs._conn() as conn:
+            conn.execute(
                 'UPDATE improvement_targets SET generation=generation+1 WHERE id=?',
                 (self.target_ids[0],),
             )
         with self.assertRaises(IM.ConflictError):
-            self.host.live_guard(self.f.owner, request)
+            self.host.live_guard(self.f.owner, req)
         self.f.assets.set_policy(
             self.f.owner, 'off', expected_version=0, event_key='host-policy-off'
         )
         with self.assertRaises(PermissionError):
-            self.host.context_loader(self.f.owner, request)
+            self.host.context_loader(self.f.owner, req)
         self.assertEqual(
             self.host.get(self.f.owner, 'experiment-host')['experiment_id'], 'experiment-host'
         )
 
     def test_concurrent_logical_creations_share_one_context_and_never_regrant(self):
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(
-                pool.map(self.create, ('create-context-parallel-a', 'create-context-parallel-b'))
+        with ThreadPoolExecutor(max_workers=2) as reservoir:
+            outcomes = list(
+                reservoir.map(
+                    self.create, ('create-context-parallel-a', 'create-context-parallel-b')
+                )
             )
-        self.assertEqual(results[0], results[1])
-        with self.f.rs._conn() as connection:
+        self.assertEqual(outcomes[0], outcomes[1])
+        with self.f.rs._conn() as conn:
             self.assertEqual(
-                connection.execute('SELECT COUNT(*) FROM improvement_trial_contexts').fetchone()[0],
+                conn.execute('SELECT COUNT(*) FROM improvement_trial_contexts').fetchone()[0],
                 1,
             )
         self.host.revoke(
@@ -319,23 +319,23 @@ class HostContextTests(unittest.TestCase):
 
     def test_target_change_during_context_read_cannot_escape_the_live_guard(self):
         meta = self.create()
-        original_capture, original_observer = self.host.context_capture, self.host.target_observer
-        changed = []
+        initial_capture, initial_observer = self.host.context_capture, self.host.target_observer
+        modified = []
 
-        def capture_then_change_target(*args):
-            result = original_capture(*args)
-            changed.append(1)
-            return result
+        def capture_then_edit_goal(*pos_args):
+            outcome = initial_capture(*pos_args)
+            modified.append(1)
+            return outcome
 
-        def live_target(*args):
-            result = original_observer(*args)
-            if changed:
-                result[0]['source_hash'] = 'f' * 64
-            return result
+        def running_goal(*pos_args):
+            outcome = initial_observer(*pos_args)
+            if modified:
+                outcome[0]['source_hash'] = 'f' * 64
+            return outcome
 
         self.host.context_capture, self.host.target_observer = (
-            capture_then_change_target,
-            live_target,
+            capture_then_edit_goal,
+            running_goal,
         )
         with self.assertRaises(IM.ConflictError):
             self.host.live_guard(self.f.owner, self.request(meta))
@@ -344,16 +344,16 @@ class HostContextTests(unittest.TestCase):
         meta = self.create()
         original = self.host.context_capture
 
-        def changed_generation(*args):
-            result = original(*args)
-            with self.f.rs._conn() as connection:
-                connection.execute(
+        def modified_epoch(*pos_args):
+            outcome = original(*pos_args)
+            with self.f.rs._conn() as conn:
+                conn.execute(
                     'UPDATE improvement_targets SET generation=generation+1 WHERE id=?',
                     (self.target_ids[0],),
                 )
-            return result
+            return outcome
 
-        self.host.context_capture = changed_generation
+        self.host.context_capture = modified_epoch
         with self.assertRaises(IM.ConflictError):
             self.host.live_guard(self.f.owner, self.request(meta))
 
@@ -362,53 +362,53 @@ class HostContextTests(unittest.TestCase):
 
         owner_file = self.f.root / 'owner.md'
         owner_file.write_bytes(b'Full owner rules\r\n')
-        sources = [
+        origins = [
             ContextSource('owner', self.f.root, 'owner.md'),
             ContextSource('optional-profile', self.f.root, 'profile.md', required=False),
         ]
         self.host.context_capture = lambda p, s, t: capture_context(
-            sources,
+            origins,
             surface=s,
             complete_plan=True,
             excluded_refs=[target['canonical_ref'] for target in t],
         )
         meta = self.create()
-        request = self.request(meta)
-        self.host.live_guard(self.f.owner, request)
-        frozen = self.host.context_loader(self.f.owner, request)
-        self.assertIn('Full owner rules\r\n', frozen['content'])
+        req = self.request(meta)
+        self.host.live_guard(self.f.owner, req)
+        locked = self.host.context_loader(self.f.owner, req)
+        self.assertIn('Full owner rules\r\n', locked['content'])
         (self.f.root / 'profile.md').write_bytes(b'New profile')
         with self.assertRaises(IM.ConflictError):
-            self.host.live_guard(self.f.owner, request)
+            self.host.live_guard(self.f.owner, req)
         (self.f.root / 'profile.md').unlink()
         owner_file.write_bytes(b'Updated owner rules\r\n')
         with self.assertRaises(IM.ConflictError):
-            self.host.live_guard(self.f.owner, request)
-        self.assertEqual(self.host.context_loader(self.f.owner, request), frozen)
+            self.host.live_guard(self.f.owner, req)
+        self.assertEqual(self.host.context_loader(self.f.owner, req), locked)
 
     def test_large_encoded_context_chunks_reassemble_and_missing_chunk_fails_closed(self):
         text = 'Full owner rules' + '\n' * 600_000
         self.capture['baseline_context'].update(content=text, hash=fixtures.fixtures.digest(text))
         self.capture['sources'][0]['hash'] = fixtures.fixtures.digest(text)
         meta = self.create()
-        with self.f.rs._conn() as connection:
-            chunks = json.loads(
-                connection.execute(
-                    'SELECT blob_hashes_json FROM improvement_trial_contexts'
-                ).fetchone()[0]
+        with self.f.rs._conn() as conn:
+            pieces = json.loads(
+                conn.execute('SELECT blob_hashes_json FROM improvement_trial_contexts').fetchone()[
+                    0
+                ]
             )
-        self.assertGreater(len(chunks), 1)
+        self.assertGreater(len(pieces), 1)
         self.assertEqual(
             self.host.context_loader(self.f.owner, self.request(meta))['content'], text
         )
-        self.f.assets.blobs._path(self.f.owner.brain_id, chunks[-1]).unlink()
+        self.f.assets.blobs._path(self.f.owner.brain_id, pieces[-1]).unlink()
         with self.assertRaises(IM.AssetUnavailable):
             self.host.context_loader(self.f.owner, self.request(meta))
 
     def test_revoke_event_failure_rolls_back_source_grant_status(self):
         self.create()
-        with self.f.rs._conn() as connection:
-            connection.execute(
+        with self.f.rs._conn() as conn:
+            conn.execute(
                 'CREATE TRIGGER revoke_event_failure BEFORE INSERT ON improvement_events '
                 "WHEN NEW.operation='trial_context_revoke' BEGIN SELECT RAISE(ABORT,'injected'); END"
             )
@@ -428,11 +428,11 @@ class HostContextTests(unittest.TestCase):
             self.create('new-context-surface')
 
     def test_retired_target_cannot_receive_a_new_source_grant(self):
-        target = self.f.assets.targets(self.f.owner)[0]
+        goal = self.f.assets.targets(self.f.owner)[0]
         self.f.assets.retire(
             self.f.owner,
-            target['id'],
-            expected_generation=target['generation'],
+            goal['id'],
+            expected_generation=goal['generation'],
             event_key='retire-before-context',
         )
         with self.assertRaises((PermissionError, IM.ConflictError)):
@@ -440,8 +440,8 @@ class HostContextTests(unittest.TestCase):
 
     def test_same_grant_hash_cannot_authorize_an_unlisted_case_snapshot(self):
         meta = self.create()
-        request = self.request(meta)
-        manifest = {
+        req = self.request(meta)
+        listing = {
             key: self.fixture_inventory[0][key]
             for key in (
                 'source_ref',
@@ -454,59 +454,59 @@ class HostContextTests(unittest.TestCase):
                 'sufficient_source',
             )
         }
-        manifest.update(
+        listing.update(
             version=1,
             source_ref='unlisted-host-source',
             grant_hash=meta['grant_hash'],
             captured_at='2026-10-22T10:00:00+07:00',
             freshness='current',
         )
-        forged = self.f.cases.put_snapshot(
+        faked = self.f.cases.put_snapshot(
             self.f.owner,
-            manifest,
+            listing,
             b'Not in the authorized inventory',
             b'Not in the authorized inventory',
             event_key='forged-known-grant-snapshot',
         )
-        with self.f.rs._conn() as connection:
-            cases = [
+        with self.f.rs._conn() as conn:
+            samples = [
                 json.loads(row[0])
-                for row in connection.execute(
+                for row in conn.execute(
                     'SELECT case_json FROM improvement_cases WHERE case_set_id=? ORDER BY id',
-                    (request['case_set_id'],),
+                    (req['case_set_id'],),
                 )
             ]
-        items = []
-        for case in cases:
+        elements = []
+        for sample in samples:
             item = {
-                key: case[key]
+                key: sample[key]
                 for key in ('id', 'family_key', 'split', 'task', 'snapshot_ids', 'evaluator_refs')
             }
             item['answer'] = {'expected': 'private-host-answer'}
-            if case['id'] == request['case_id']:
-                item['snapshot_ids'] = [forged['snapshot_id']]
-            items.append(item)
-        forged_set = self.f.cases.put_case_set(
-            self.f.owner, items, 47, event_key='forged-known-grant-case-set'
+            if sample['id'] == req['case_id']:
+                item['snapshot_ids'] = [faked['snapshot_id']]
+            elements.append(item)
+        faked_set = self.f.cases.put_case_set(
+            self.f.owner, elements, 47, event_key='forged-known-grant-case-set'
         )
-        request['case_set_id'] = forged_set['case_set_id']
-        request['pins']['case_set_hash'] = forged_set['manifest_hash']
+        req['case_set_id'] = faked_set['case_set_id']
+        req['pins']['case_set_hash'] = faked_set['manifest_hash']
         with self.assertRaisesRegex(PermissionError, 'trial_source_not_granted'):
-            self.host.live_guard(self.f.owner, request)
+            self.host.live_guard(self.f.owner, req)
 
     def test_fixture_permission_revocation_blocks_intact_snapshot_without_exposure(self):
         meta = self.create()
-        request = self.request(meta)
+        req = self.request(meta)
         self.fixture_inventory[0]['permission_version'] += 1
         with self.assertRaises(IM.ConflictError):
-            self.host.live_guard(self.f.owner, request)
-        with self.f.rs._conn() as connection:
+            self.host.live_guard(self.f.owner, req)
+        with self.f.rs._conn() as conn:
             self.assertEqual(
-                connection.execute('SELECT COUNT(*) FROM improvement_case_exposures').fetchone()[0],
+                conn.execute('SELECT COUNT(*) FROM improvement_case_exposures').fetchone()[0],
                 0,
             )
             self.assertEqual(
-                connection.execute('SELECT COUNT(*) FROM improvement_qualification').fetchone()[0],
+                conn.execute('SELECT COUNT(*) FROM improvement_qualification').fetchone()[0],
                 0,
             )
 
@@ -520,7 +520,7 @@ class HostContextTests(unittest.TestCase):
                 source_refs=[{}],
                 event_key='invalid-fixture-reference',
             )
-        self.assertEqual(self.observe_count, 0)
+        self.assertEqual(self.watch_tally, 0)
 
     def test_case_source_content_cannot_be_copied_into_the_common_context(self):
         self.fixture_inventory[0]['source_hash'] = self.capture['sources'][0]['hash']
@@ -528,12 +528,12 @@ class HostContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.create()
 
-    def typed_capture(self, *, discovery_target=False):
+    def annotated_capture(self, *, discovery_target=False):
         from improvement_trial_semantics import capture_semantics
 
         legacy = self.capture['sources'][0]
         text = self.capture['baseline_context']['content']
-        sources = [
+        origins = [
             {
                 'kind': 'file',
                 'ref': legacy['ref'],
@@ -548,18 +548,18 @@ class HostContextTests(unittest.TestCase):
             }
         ]
         if discovery_target:
-            target = self.observe_targets(self.f.owner, self.target_ids)[0]
+            goal = self.watch_goals(self.f.owner, self.target_ids)[0]
             projection = {'name': 'Pinned target discovery metadata'}
-            sources.append(
+            origins.append(
                 {
                     'kind': 'file',
                     'ref': 'target-discovery',
-                    'locator': {'root': str(self.f.root), 'relative': target['canonical_ref']},
+                    'locator': {'root': str(self.f.root), 'relative': goal['canonical_ref']},
                     'role': 'discovery',
                     'required': True,
                     'present': True,
-                    'identity': IM._hash(target['identity']),
-                    'hash': target['source_hash'],
+                    'identity': IM._hash(goal['identity']),
+                    'hash': goal['source_hash'],
                     'projection': projection,
                     'projection_hash': IM._hash(projection),
                 }
@@ -568,7 +568,7 @@ class HostContextTests(unittest.TestCase):
             'files': [],
             'project_instructions': 'Private semantic input already rendered separately',
         }
-        sources.append(
+        origins.append(
             {
                 'kind': 'sql',
                 'ref': 'session-membership',
@@ -586,32 +586,32 @@ class HostContextTests(unittest.TestCase):
             }
         )
         return capture_semantics(
-            surface=self.capture['surface'], sources=sources, content=text, complete_plan=True
+            surface=self.capture['surface'], sources=origins, content=text, complete_plan=True
         )
 
     def test_typed_file_and_sql_sources_stay_private_and_bind_real_history(self):
-        self.capture = self.typed_capture()
+        self.capture = self.annotated_capture()
         meta = self.create()
-        request = self.request(meta)
+        req = self.request(meta)
         self.assertEqual(
-            self.host.context_loader(self.f.owner, request), self.capture['baseline_context']
+            self.host.context_loader(self.f.owner, req), self.capture['baseline_context']
         )
         self.assertNotIn('Private semantic', json.dumps(meta))
-        self.host.live_guard(self.f.owner, request)
+        self.host.live_guard(self.f.owner, req)
         projection = self.capture['sources'][-1]['projection']
         projection['files'] = ['newly-added.md']
         self.capture['sources'][-1]['hash'] = self.capture['sources'][-1]['projection_hash'] = (
             IM._hash(projection)
         )
         with self.assertRaises(IM.ConflictError):
-            self.host.live_guard(self.f.owner, request)
+            self.host.live_guard(self.f.owner, req)
 
     def test_target_discovery_metadata_does_not_duplicate_target_body(self):
-        self.capture = self.typed_capture(discovery_target=True)
+        self.capture = self.annotated_capture(discovery_target=True)
         meta = self.create()
         self.host.live_guard(self.f.owner, self.request(meta))
-        target_source = self.capture['sources'][1]
-        target_source.update(
+        goal_origin = self.capture['sources'][1]
+        goal_origin.update(
             role='protected',
             projection=self.capture['baseline_context']['content'],
             projection_hash=IM._hash(self.capture['baseline_context']['content']),
@@ -636,26 +636,26 @@ class HostContextTests(unittest.TestCase):
             )
 
     def test_host_revalidation_receives_frozen_capture_without_refreshing_volatile_inputs(self):
-        frozen = self.typed_capture()
+        locked = self.annotated_capture()
         observations = []
         owner = self.f.owner
 
         class Capture:
             def __call__(capture_self, principal, surface, targets):
                 observations.append('initial')
-                return copy.deepcopy(frozen)
+                return copy.deepcopy(locked)
 
             def revalidate(capture_self, principal, surface, targets, *, frozen_capture):
                 self.assertEqual(principal, owner)
-                self.assertEqual(frozen_capture, frozen)
+                self.assertEqual(frozen_capture, locked)
                 observations.append('revalidated')
                 return copy.deepcopy(frozen_capture)
 
         self.host.context_capture = Capture()
         meta = self.create()
         self.host.live_guard(owner, self.request(meta))
-        # Frozen revalidation now brackets slow target-blob reads in both the
-        # writer and live observer; volatile initial capture is still used once.
+        # Frozen revalidation now wraps the slow target-blob reads in both the writer and the live
+        # observer; the volatile initial capture is still used exactly once.
         self.assertEqual(
             observations, ['initial', 'revalidated', 'revalidated', 'revalidated', 'revalidated']
         )
@@ -663,19 +663,19 @@ class HostContextTests(unittest.TestCase):
     def test_protected_sql_text_cannot_copy_an_authorized_fixture_into_baseline(self):
         from improvement_trial_semantics import capture_semantics
 
-        self.capture = self.typed_capture()
-        fixture = self.fixture_content[next(iter(self.fixture_content))].decode('utf-8')
+        self.capture = self.annotated_capture()
+        harness = self.fixture_content[next(iter(self.fixture_content))].decode('utf-8')
         sql = self.capture['sources'][-1]
         sql.update(
             role='protected',
-            projection=fixture,
-            hash=IM._hash(fixture),
-            projection_hash=IM._hash(fixture),
+            projection=harness,
+            hash=IM._hash(harness),
+            projection_hash=IM._hash(harness),
         )
         self.capture = capture_semantics(
             surface=self.capture['surface'],
             sources=self.capture['sources'],
-            content=self.capture['baseline_context']['content'] + fixture,
+            content=self.capture['baseline_context']['content'] + harness,
             complete_plan=True,
         )
         with self.assertRaisesRegex(ValueError, 'trial_case_context_overlap'):
@@ -684,9 +684,9 @@ class HostContextTests(unittest.TestCase):
     def test_discovery_metadata_does_not_authorize_full_target_source_in_baseline(self):
         from improvement_trial_semantics import capture_semantics
 
-        self.capture = self.typed_capture(discovery_target=True)
-        target = self.observe_targets(self.f.owner, self.target_ids)[0]
-        raw = self.f.assets.blobs.read(self.f.owner.brain_id, target['source_hash']).decode('utf-8')
+        self.capture = self.annotated_capture(discovery_target=True)
+        goal = self.watch_goals(self.f.owner, self.target_ids)[0]
+        raw = self.f.assets.blobs.read(self.f.owner.brain_id, goal['source_hash']).decode('utf-8')
         self.capture = capture_semantics(
             surface=self.capture['surface'],
             sources=self.capture['sources'],

@@ -219,12 +219,13 @@ if feat is not None and hasattr(feat, '_fire'):
 SI = (SERVER / 'self_improve.py').read_text(encoding='utf-8')
 check(
     'loop: thẻ kind=loop, tự tạm dừng là blocked',
-    '"status": "blocked" if paused_now else ("failed" if failed else "done")' in SI,
+    "'status': 'blocked' if paused_now else 'failed' if failed else 'done'" in SI,
 )
 check(
     'loop: gửi thẻ và bản web bỏ câu đầu emoji',
-    'viec=viec,' in SI
-    and 'channel_context.strip_control_blocks("\\n\\n".join(parts[1:]) or parts[0])' in SI,
+    'viec=card,' in SI
+    and "web_text = '\\n\\n'.join(lines[1:]) or lines[0]" in SI
+    and 'web=channel_context.strip_control_blocks(web_text)' in SI,
 )
 
 print(f'\n{len(fails)} FAIL' if fails else '\nTất cả xanh')

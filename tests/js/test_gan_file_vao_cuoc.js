@@ -172,26 +172,31 @@ const themFilePY = (PY.match(/def sessions_add_file\([\s\S]*?\n\n\n/) || [''])[0
 const targetPY = (PY.match(/def _asset_target\([\s\S]*?\n\n\n/) || [''])[0];
 check(
   'route thêm file kiểm đường dẫn TRƯỚC khi ghi kho',
-  themFilePY.indexOf('_asset_target(b, path)') > 0 &&
-    themFilePY.indexOf('_asset_target(b, path)') < themFilePY.indexOf('add_session_file') &&
+  themFilePY.indexOf('_asset_target(_session_brain_name(row), path)') > 0 &&
+    themFilePY.indexOf('_asset_target(_session_brain_name(row), path)') < themFilePY.indexOf('add_session_file') &&
     targetPY.indexOf('_safe_path(brain, path)') > 0,
 );
 // Đường dẫn rỗng giải ra chính thư mục trần, mà thư mục thì "có tồn tại": it stays refused (`if rel and ...`).
 check(
   'a file or a real folder is taken, the empty path (the ceiling itself) is not',
-  /if rel and target\.is_dir\(\):\n\s+return rel \+ "\/", target\.name, True\n\s+if target\.is_file\(\):/.test(
+  /if rel and target\.is_dir\(\):\n\s+return f"\{rel\}\/", target\.name, True\n\s+if not target\.is_file\(\):/.test(
     targetPY,
   ),
 );
 check(
   'brain lấy từ phiên, không nhận từ client',
-  /sessions_add_file[\s\S]{0,300}sess\.get\("brain"\)/.test(PY),
+  /sessions_add_file[\s\S]{0,300}_session_brain_name\(row\)/.test(PY) &&
+    /def _session_brain_name\(row: dict\) -> str:[\s\S]{0,150}row\.get\("brain"\)/.test(PY),
 );
-check('link chỉ nhận http/https', /sessions_add_link[\s\S]{0,500}\^https\?:\/\//.test(PY));
+check(
+  'link chỉ nhận http/https',
+  /sessions_add_link[\s\S]{0,500}_http_url_refusal\(clean\)/.test(PY) &&
+    /def _http_url_refusal\([\s\S]{0,300}\^https\?:\/\//.test(PY),
+);
 check(
   'danh sách trộn hai nguồn, bản gắn tay thắng khi trùng',
-  /ra_file = tay_file \+ \[f for f in ra_file/.test(PY) &&
-    /ra_link = tay_link \+ \[l for l in ra_link/.test(PY),
+  /files = hand_files \+ \[entry for entry in found_files/.test(PY) &&
+    /links = hand_links \+ \[entry for entry in found_links/.test(PY),
 );
 // Dọn mất tài liệu người dùng gắn vào là để lại một hàng trỏ vào hư không.
 check(
@@ -205,7 +210,7 @@ check(
 check(
   'có khối tài liệu của cuộc ghép vào system prompt',
   /def _session_block\(session_id: str\) -> str:/.test(PY) &&
-    /base \+= _session_block\(session_id\)/.test(PY),
+    /prompt = _append_optional\(prompt, _session_block, session_id\)/.test(PY),
 );
 // Hai khối chép đôi thì trần token trôi lệch, mà trần trôi lệch là kiểu hỏng không ai thấy
 // cho tới lúc hoá đơn hoặc lỗi quá hạn mức xuất hiện.

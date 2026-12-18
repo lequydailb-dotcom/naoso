@@ -1,12 +1,15 @@
-"""Signing in to Claude in the browser, with no code to paste, finishes the Models card on its own.
+"""A browser sign-in to Claude, where no code is ever shown, completes the Models card
+without a reload.
 
-    python tests/run.py claude_login_browser      (no network: a fake `claude` stands in for the CLI)
+    python tests/run.py claude_login_browser      (offline: a stand-in `claude` script plays the CLI)
 
-Why this file exists: on a machine with a browser, `claude auth login` opens the sign-in page itself and gets the
-answer back over localhost. The page then only says "You're all set up for Claude Code" and shows NO code. The CLI
-saves the login and exits, but the card kept waiting for a code and asked `/claude/status`, whose 90 s cache still
-said "signed out", so the owner had to reload the page (seen on Windows). The card now asks
-`/claude/login-poll`, which reads the sign-in process itself.
+Background: when the machine has a browser, `claude auth login` opens the sign-in
+page by itself and receives the result on localhost. The page only tells the user
+they are set up and never shows a code to paste. The CLI stores the login and
+quits, yet the card went on waiting for a code and kept asking `/claude/status`,
+which serves a 90 s cache that still read "signed out". On Windows the owner had
+to reload to see the change. The card now polls `/claude/login-poll`, which looks
+at the running sign-in process instead of the cache.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,29 +22,33 @@ from pathlib import Path
 
 import claude_cli  # noqa: E402
 
-_fails = []
+_failed_names = []
 
 
-def check(name, cond):
+def check(name, cond) -> None:
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        _failed_names.append(name)
 
 
 if os.name == 'nt':
     print('skip: the fake CLI is a POSIX script')
     sys.exit(0)
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-claude-browser-'))
-_STATE = _TMP / 'state'
-_GO = _TMP / 'browser-done'
-_FAKE = _TMP / 'claude'
-# auth login: prints the link like the real CLI, then waits for the "browser" (a trigger file). FAKE_MODE=ok saves
-# and succeeds, FAKE_MODE=fail exits 1 without saving. auth status: signed in when the state file exists.
-_FAKE.write_text(
+_WORK_DIR = Path(tempfile.mkdtemp(prefix='naota-claude-browser-'))
+_LOGIN_SAVED = _WORK_DIR / 'state'
+_BROWSER_ANSWERED = _WORK_DIR / 'browser-done'
+_STAND_IN_CLI = _WORK_DIR / 'claude'
+
+# Behaviour of the stand-in:
+# - `auth status` reports signed in exactly when the saved-login file exists;
+# - `auth login` prints the sign-in link the way the real CLI does, then blocks
+#   until the "browser" answers (the trigger file appears). With FAKE_MODE=ok it
+#   saves the login and exits 0; with FAKE_MODE=fail it exits 1 and saves nothing.
+_STAND_IN_CLI.write_text(
     f"""#!{sys.executable}
 import json, os, sys, time
-state, go = {str(_STATE)!r}, {str(_GO)!r}
+state, go = {str(_LOGIN_SAVED)!r}, {str(_BROWSER_ANSWERED)!r}
 if sys.argv[1:3] == ["auth", "status"]:
     print(json.dumps({{"loggedIn": os.path.exists(state), "email": "a@b.c", "subscriptionType": "max"}}))
     sys.exit(0)
@@ -59,37 +66,44 @@ sys.exit(2)
 """,
     encoding='utf-8',
 )
-_FAKE.chmod(_FAKE.stat().st_mode | stat.S_IEXEC)
-claude_cli.find_claude_cli = lambda: str(_FAKE)
+_STAND_IN_CLI.chmod(_STAND_IN_CLI.stat().st_mode | stat.S_IEXEC)
+claude_cli.find_claude_cli = lambda: str(_STAND_IN_CLI)
 
 
-def wait_poll(cond, secs=10.0):
-    end = time.time() + secs
-    d = claude_cli.auth_login_ui_poll()
-    while not cond(d) and time.time() < end:
+def fresh_start():
+    """Forget any earlier login and any cached status before a scenario."""
+    _LOGIN_SAVED.unlink(missing_ok=True)
+    _BROWSER_ANSWERED.unlink(missing_ok=True)
+    claude_cli.auth_quen_cache()
+
+
+def poll_until_settled(timeout=10.0):
+    """Keep polling until the sign-in either connects or ends, or time runs out."""
+    deadline = time.time() + timeout
+    reply = claude_cli.auth_login_ui_poll()
+    while not (reply.get('connected') or reply.get('ended')) and time.time() < deadline:
         time.sleep(0.1)
-        d = claude_cli.auth_login_ui_poll()
-    return d
+        reply = claude_cli.auth_login_ui_poll()
+    return reply
 
 
-# ---- 1. Signed in in the browser: the poll says connected, and the status cache no longer says signed out ----
-_STATE.unlink(missing_ok=True)
-_GO.unlink(missing_ok=True)
-claude_cli.auth_quen_cache()
+# Scenario 1: the browser completes the sign-in. The poll reports connected and
+# the cached status is refreshed so it stops saying signed out.
+fresh_start()
 check('before: status says signed out', claude_cli.auth_status().get('connected') is False)
-d = claude_cli.auth_login_ui_start({'FAKE_MODE': 'ok'})
+reply = claude_cli.auth_login_ui_start({'FAKE_MODE': 'ok'})
 check(
     'the sign-in link comes back',
-    d.get('ok') and d.get('url', '').startswith('https://claude.com/'),
+    reply.get('ok') and reply.get('url', '').startswith('https://claude.com/'),
 )
-d = claude_cli.auth_login_ui_poll()
+reply = claude_cli.auth_login_ui_poll()
 check(
     'while the browser has not answered: waiting',
-    d.get('waiting') is True and not d.get('connected'),
+    reply.get('waiting') is True and not reply.get('connected'),
 )
-_GO.touch()
-d = wait_poll(lambda x: x.get('connected') or x.get('ended'))
-check('browser finished: poll says connected', d.get('connected') is True)
+_BROWSER_ANSWERED.touch()
+reply = poll_until_settled()
+check('browser finished: poll says connected', reply.get('connected') is True)
 check(
     'the cached status now says signed in (no reload needed)',
     claude_cli.auth_status().get('connected') is True,
@@ -98,44 +112,52 @@ check(
     'asking again keeps saying connected', claude_cli.auth_login_ui_poll().get('connected') is True
 )
 
-# ---- 2. The CLI exits without signing in: the poll says it ended, with the reason ----
-_STATE.unlink(missing_ok=True)
-_GO.unlink(missing_ok=True)
-claude_cli.auth_quen_cache()
+# Scenario 2: the CLI gives up without saving a login. The poll reports that the
+# process ended and hands back the CLI's own reason.
+fresh_start()
 claude_cli.auth_login_ui_start({'FAKE_MODE': 'fail'})
-_GO.touch()
-d = wait_poll(lambda x: x.get('connected') or x.get('ended'))
-check('failed sign-in: poll says ended', d.get('ended') is True and not d.get('connected'))
-check("failed sign-in: the CLI's reason is passed on", 'access denied' in (d.get('error') or ''))
-check('the error has no em dash', '—' not in (d.get('error') or ''))
+_BROWSER_ANSWERED.touch()
+reply = poll_until_settled()
+error_text = reply.get('error') or ''
+check('failed sign-in: poll says ended', reply.get('ended') is True and not reply.get('connected'))
+check("failed sign-in: the CLI's reason is passed on", 'access denied' in error_text)
+check('the error has no em dash', '\u2014' not in error_text)
 
-# ---- 3. No sign-in started: nothing to wait for ----
+# Scenario 3: no sign-in process at all, so there is nothing to wait on.
 claude_cli._LOGIN['proc'] = None
-d = claude_cli.auth_login_ui_poll()
-check('no sign-in: not waiting, not connected', not d.get('waiting') and not d.get('connected'))
+reply = claude_cli.auth_login_ui_poll()
+check(
+    'no sign-in: not waiting, not connected',
+    not reply.get('waiting') and not reply.get('connected'),
+)
 
-# ---- 4. The card asks the sign-in process, not the cached status, and asks again when the user comes back ----
-js = (Path(ROOT) / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-# The card's one way in is a long-lived token (`claude setup-token`); a browser on the same machine
-# finishes it without a code too, so it keeps the same rule: ask the command itself, and again on coming back.
-# The same card also runs `claude auth login` (claude.ai connectors next to the token); both flows' addresses
-# sit in CLAUDE_FLOWS right above the function, so the table counts as part of it.
-i = js.index('const CLAUDE_FLOWS')
+# Scenario 4: the dashboard card. Its only entry point is a long-lived token
+# (`claude setup-token`), and a local browser can finish that one without a code
+# as well, so the same rule holds: poll the running command, and poll again when
+# the user returns to the tab. The card can also run `claude auth login` for the
+# claude.ai connectors. The endpoints of both flows live in CLAUDE_FLOWS just above
+# the function, so that table is read as part of the card's code.
+console_js = (Path(ROOT) / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+flows_at = console_js.index('const CLAUDE_FLOWS')
 # console.js is indented with tabs: the function closes on a line holding one tab and a brace.
-body = js[i : js.index('\n\t}\n', js.index('async function startClaudeToken', i))]
-check('the card polls the command itself (/claude/token/poll)', '/claude/token/poll' in body)
+card_end = console_js.index(
+    '\n\t}\n', console_js.index('async function startClaudeToken', flows_at)
+)
+card_code = console_js[flows_at:card_end]
+check('the card polls the command itself (/claude/token/poll)', '/claude/token/poll' in card_code)
 check(
     'the connectors sign-in polls its own command too (/claude/login-poll)',
-    "'/claude/login-poll'" in body,
+    "'/claude/login-poll'" in card_code,
 )
-check('the card does not poll the cached /claude/status', '/claude/status' not in body)
+check('the card does not poll the cached /claude/status', '/claude/status' not in card_code)
 check(
-    'the card asks again when the tab gets focus', "'focus'" in body and 'visibilitychange' in body
+    'the card asks again when the tab gets focus',
+    "'focus'" in card_code and 'visibilitychange' in card_code,
 )
-main = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-check('the server has /claude/login-poll', '@app.get("/claude/login-poll")' in main)
+main_py = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+check('the server has /claude/login-poll', '@app.get("/claude/login-poll")' in main_py)
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if _failed_names:
+    print(f'\n{len(_failed_names)} FAIL')
     sys.exit(1)
 print('\nall ok')

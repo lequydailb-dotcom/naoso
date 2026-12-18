@@ -182,9 +182,9 @@ check(
 tp = (SERVER / 'channels' / 'zalo_personal.py').read_text(encoding='utf-8')
 check(
     "Transport nhận cả 'text' lẫn 'image', ảnh lấy chú thích, và đánh dấu co_anh vào meta",
-    'kieu not in ("text", "image", "file", "reaction", "video", "audio",' in tp
-    and 'conversations.chu_thich_anh(ev.get("text"))' in tp
-    and 'meta["co_anh"] = True' in tp,
+    "_TURN_KINDS = ('text', 'image', 'file', 'reaction', 'video', 'audio', 'sticker')" in tp
+    and "conversations.chu_thich_anh(ev.get('text'))" in tp
+    and "meta['co_anh'] = True" in tp,
 )
 
 check(

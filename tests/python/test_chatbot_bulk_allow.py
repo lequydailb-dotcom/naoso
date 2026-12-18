@@ -150,14 +150,19 @@ body = _SRC[
 check(
     'the shared body parses the ids, writes once and answers 400 on a bad list',
     'chatbot_store.parse_chat_ids(chat_id, chat_ids)' in body
-    and 'chatbot_store.set_listed(bot_id, key, ids, bat)' in body
-    and 'status_code=400' in body,
+    and 'chatbot_store.set_listed(bot_id, key, ids, _form_switch_on(on))' in body
+    and 'return _setup_error(problem)' in body
+    and 'def _setup_error(message, status: int = 400):' in _SRC,
 )
 check(
     'every id of the batch leaves the approval queue',
-    'for cid in ids:\n        chatbot_runtime.bo_nhom_cho(bot_id, cid)' in body,
+    'for chat in ids:\n        chatbot_runtime.bo_nhom_cho(bot_id, chat)' in body,
 )
-check('an unknown bot is still a 404', 'status_code=404' in body)
+check(
+    'an unknown bot is still a 404',
+    'return _no_such_bot()' in body
+    and '"No bot with that id"), 404)' in _SRC,
+)
 
 if _fails:
     print(f'\nFAIL {len(_fails)}: ' + ', '.join(_fails))

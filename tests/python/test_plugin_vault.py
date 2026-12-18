@@ -1,19 +1,21 @@
-"""Test: plugin phải thấy ĐÚNG brain, không âm thầm rơi về Brain Default. Chạy tay / CI:
+"""Plugins must see the RIGHT brain instead of quietly falling back to Brain Default.
 
     python tests/run.py plugin_vault
 
-Bối cảnh bug: claude_sdk_engine._plugins_server gọi plugin_tools(mode, None) nên
-PluginContext.vault_root (plugins_host.py:218) = None với MỌI plugin gọi từ Claude Code.
-image-chatgpt truyền cctx.vault_root xuống image_gen._resolve_vault (image_gen.py:95-98),
-hàm này thấy rỗng thì rơi về brains/Brain Default -> ảnh lưu SAI brain, im lặng.
+The bug: claude_sdk_engine._plugins_server called plugin_tools(mode, None), so every plugin
+reached from Claude Code got PluginContext.vault_root = None. image-chatgpt hands
+cctx.vault_root to image_gen._resolve_vault, which treats an empty value as "use
+brains/Brain Default", so generated images were silently saved into the WRONG brain.
 
-Phủ:
-- PluginContext giữ đúng vault_root được truyền.
-- plugin_tools(mode, vault) dựng ctx có vault đó (không None).
-- _resolve_vault: có vault hợp lệ thì KHÔNG rơi về Brain Default (khẳng định tiền đề của bug).
+Covered:
+- PluginContext keeps the vault_root it is given.
+- plugin_tools(mode, vault) builds contexts carrying that vault (not None).
+- _resolve_vault honours a real vault and only falls back when given nothing (the premise
+  of the bug).
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see _paths.py)
+import inspect
 import os
 import sys
 import tempfile
@@ -24,127 +26,120 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-pvault-'
 import plugins_host  # noqa: E402
 import image_gen  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
-    print(('ok  ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok  ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
 
 
-_BRAIN = tempfile.mkdtemp(prefix='naota-brain-that-')
+BRAIN_DIR = tempfile.mkdtemp(prefix='naota-brain-that-')
 
-# ---- 1. Tiền đề của bug: _resolve_vault rơi về Brain Default khi vault rỗng ----
-# Nếu assert này đỏ thì bug đã được sửa ở nơi khác và test cần viết lại.
+# ---- 1. The premise: _resolve_vault falls back to Brain Default on an empty vault.
+# If this ever goes red the fallback was fixed elsewhere and this test needs a rethink.
 fallback = str(image_gen._resolve_vault(None))
-check('tiền đề: _resolve_vault(None) rơi về Brain Default', fallback.endswith('Brain Default'))
-check(
+expect('tiền đề: _resolve_vault(None) rơi về Brain Default', fallback.endswith('Brain Default'))
+expect(
     'tiền đề: _resolve_vault(<vault thật>) tôn trọng vault',
-    str(image_gen._resolve_vault(_BRAIN)) == _BRAIN,
+    str(image_gen._resolve_vault(BRAIN_DIR)) == BRAIN_DIR,
 )
 
-# ---- 2. PluginContext giữ vault_root ----
-# Chữ ký THẬT (plugins_host.py:214): __init__(self, slug, source, plugin_dir, vault_root)
-ctx = plugins_host.PluginContext(
-    slug='thu-nghiem', source='bundled', plugin_dir=Path(_BRAIN), vault_root=_BRAIN
+# ---- 2. PluginContext keeps vault_root.
+# Real signature: __init__(self, slug, source, plugin_dir, vault_root).
+context = plugins_host.PluginContext(
+    slug='thu-nghiem', source='bundled', plugin_dir=Path(BRAIN_DIR), vault_root=BRAIN_DIR
 )
-check('ctx: giữ đúng vault_root được truyền', ctx.vault_root == _BRAIN)
-check('ctx: data_dir là property, không phải field gán tay', isinstance(ctx.data_dir, Path))
+expect('ctx: giữ đúng vault_root được truyền', context.vault_root == BRAIN_DIR)
+expect('ctx: data_dir là property, không phải field gán tay', isinstance(context.data_dir, Path))
 
-# ---- 3. _load_all dựng ctx THẤY vault (đây là chỗ bug sống) ----
-# Assert vào ctx THẬT của plugin đã nạp, không assert kiểu trả về. LoadedPlugin giữ ctx
-# (plugins_host.py:257 __slots__ có "ctx"), nên đọc thẳng được. Assert kiểu
-# `isinstance(tools, list)` là TAUTOLOGY: luôn đúng kể cả khi ctx mù vault.
-ent = plugins_host._load_all(_BRAIN)
-loaded = ent['plugins']
-check('nạp: có ít nhất 1 plugin bundled để soi ctx', len(loaded) > 0)
-check(
+# ---- 3. _load_all builds contexts that SEE the vault (where the bug lived).
+# Check the real ctx of each loaded plugin (LoadedPlugin keeps it in __slots__), not the
+# return type: `isinstance(tools, list)` would pass even with a vault-blind ctx.
+loaded = plugins_host._load_all(BRAIN_DIR)['plugins']
+expect('nạp: có ít nhất 1 plugin bundled để soi ctx', len(loaded) > 0)
+expect(
     'ctx: MỌI plugin đã nạp thấy đúng brain (không None, không Brain Default)',
-    all(lp.ctx.vault_root == _BRAIN for lp in loaded),
+    all(plugin.ctx.vault_root == BRAIN_DIR for plugin in loaded),
 )
 
-# Chứng minh bug: truyền None thì ctx mù -> đây chính là thứ đường SDK đang làm.
-ent_none = plugins_host._load_all(None)
-check(
+# The bug reproduced: passing None leaves every ctx blind, exactly what the SDK path did.
+loaded_blind = plugins_host._load_all(None)['plugins']
+expect(
     'bug: _load_all(None) -> ctx.vault_root là None (tiền đề của lỗi lưu nhầm brain)',
-    all(lp.ctx.vault_root is None for lp in ent_none['plugins']),
+    all(plugin.ctx.vault_root is None for plugin in loaded_blind),
 )
 
-
-# ---- 4. scope_vault=False: ctx VẪN thấy vault nhưng KHÔNG nạp plugin riêng-của-vault ----
-import inspect  # noqa: E402
-
-sig = inspect.signature(plugins_host.plugin_tools)
-check('plugin_tools: có tham số scope_vault', 'scope_vault' in sig.parameters)
-check(
+# ---- 4. scope_vault=False: the ctx still sees the vault but vault-only plugins stay out.
+plugin_tools_params = inspect.signature(plugins_host.plugin_tools).parameters
+expect('plugin_tools: có tham số scope_vault', 'scope_vault' in plugin_tools_params)
+expect(
     'plugin_tools: scope_vault mặc định True (giữ hành vi cũ cho hub)',
-    sig.parameters['scope_vault'].default is True,
+    plugin_tools_params['scope_vault'].default is True,
 )
 
-# ---- 5. HÀNH VI thật: engine SDK phải đưa ĐÚNG brain xuống plugin_tools, không suy từ cwd ----
-# Bug gốc: _plugins_server cũ suy vault_root từ self.cwd, mà chat chạy với cwd = gốc project
-# (CLAUDE_CWD, main.py:318) - không phải thư mục brain - nên vault_root luôn None ở đường chat.
-# Test này monkeypatch plugin_tools để BẮT tham số vault_root nó thực sự nhận, thay vì đọc
-# chuỗi trong source (giòn, không chứng minh hành vi).
+# ---- 5. Real behaviour: the SDK engine passes the brain it was GIVEN, never one guessed
+# from cwd. The old _plugins_server derived vault_root from self.cwd, but chat runs with
+# cwd = the project root (CLAUDE_CWD), not a brain folder, so vault_root was always None on
+# the chat path. Spy on plugin_tools to capture what it really receives, rather than
+# grepping the source (brittle, and it proves nothing about behaviour).
 import claude_sdk_engine  # noqa: E402
 
-_seen = {}
-_orig_plugin_tools = plugins_host.plugin_tools
+captured = {}
+real_plugin_tools = plugins_host.plugin_tools
 
 
-def _spy_plugin_tools(mode, vault_root=None, *, scope_vault=True):
-    _seen['mode'] = mode
-    _seen['vault_root'] = vault_root
-    _seen['scope_vault'] = scope_vault
-    return [], {}  # danh sách tool rỗng -> _plugins_server dừng sớm, đủ để soi tham số
+def spy_plugin_tools(mode, vault_root=None, *, scope_vault=True):
+    captured['mode'] = mode
+    captured['vault_root'] = vault_root
+    captured['scope_vault'] = scope_vault
+    return [], {}  # no tools, so _plugins_server returns early; enough to read the arguments
 
 
-plugins_host.plugin_tools = _spy_plugin_tools
+plugins_host.plugin_tools = spy_plugin_tools
 try:
-    # Engine dựng với cwd = một thư mục KHÔNG phải brain (mô phỏng đúng CLAUDE_CWD của chat:
-    # gốc project, không có Naota/ ở gốc) - đây chính là hiện trường của Critical.
-    _cwd_khong_phai_brain = str(ROOT)  # gốc project, không có Naota/
-    check(
+    # Build the engine with a cwd that is NOT a brain, the same as chat's CLAUDE_CWD
+    # (project root, no Naota/ at its top): the exact scene of the original bug.
+    project_root = str(ROOT)
+    expect(
         'tiền đề: cwd mô phỏng KHÔNG phải một brain (không có Naota/ ở gốc)',
-        not (Path(_cwd_khong_phai_brain) / 'Naota').is_dir(),
+        not (Path(project_root) / 'Naota').is_dir(),
     )
 
-    eng = claude_sdk_engine.ClaudeSDK(cwd=_cwd_khong_phai_brain)
-    eng.naota_vault = _BRAIN  # _apply_mcp (main.py) đặt tường minh - KHÔNG suy từ cwd
-    eng._plugins_server()
-    check(
+    engine = claude_sdk_engine.ClaudeSDK(cwd=project_root)
+    engine.naota_vault = BRAIN_DIR  # _apply_mcp (main.py) sets this explicitly
+    engine._plugins_server()
+    expect(
         'hành vi: plugin_tools nhận đúng brain đã đặt qua naota_vault (không None)',
-        _seen.get('vault_root') == _BRAIN,
+        captured.get('vault_root') == BRAIN_DIR,
     )
 
-    # ---- Hồi quy CHÍNH cho Critical: cwd không phải brain + chưa đặt naota_vault ----
-    # (vd engine mới dựng, _apply_mcp chưa chạy) -> vault_root PHẢI là None, không được suy
-    # ngầm từ cwd ra bất kỳ giá trị nào khác - đúng hành vi "chưa biết brain" thay vì "đoán sai".
-    eng2 = claude_sdk_engine.ClaudeSDK(cwd=_cwd_khong_phai_brain)
-    _seen.clear()
-    eng2._plugins_server()
-    check(
+    # The main regression: non-brain cwd and no naota_vault yet (a fresh engine before
+    # _apply_mcp ran) must give vault_root None. "Brain unknown" beats a wrong guess.
+    fresh_engine = claude_sdk_engine.ClaudeSDK(cwd=project_root)
+    captured.clear()
+    fresh_engine._plugins_server()
+    expect(
         'hồi quy: chưa đặt naota_vault -> vault_root None (không suy mù từ cwd)',
-        _seen.get('vault_root') is None,
+        captured.get('vault_root') is None,
     )
-
-    check(
+    expect(
         'hành vi: scope_vault vẫn False (không nạp plugin riêng-của-vault)',
-        _seen.get('scope_vault') is False,
+        captured.get('scope_vault') is False,
     )
 finally:
-    plugins_host.plugin_tools = _orig_plugin_tools
+    plugins_host.plugin_tools = real_plugin_tools
 
-# _brain_root suy-từ-cwd đã bị xoá khỏi engine (main._brain_root module-level mới là nguồn
-# thật, main.py:1649) - đừng còn method trùng tên gây nhầm lẫn khi đọc code.
-check(
+# The cwd-guessing _brain_root was removed from the engine (main._brain_root at module level
+# is the real source); a same-named method would only mislead readers.
+expect(
     'SDK: đã xoá helper _brain_root suy-từ-cwd (trùng tên, vô dụng)',
     not hasattr(claude_sdk_engine.ClaudeSDK, '_brain_root'),
 )
 
 
-if _fails:
-    print(f'\nFAIL - test_plugin_vault: {len(_fails)} lỗi: {_fails}')
+if _failures:
+    print(f'\nFAIL - test_plugin_vault: {len(_failures)} lỗi: {_failures}')
     sys.exit(1)
 print('\nOK - test_plugin_vault: tất cả pass')

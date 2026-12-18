@@ -149,12 +149,13 @@ def _stack(tmp_path, settings=None, route_call=None, crypto=None):
     registry.refresh_tools(brain, tools, routes)
     runtime = ObserveRuntime(tmp_path / 'runtime', settings_reader=lambda: settings)
     trace = runtime.start_turn('phase7-session', str(brain), 'dashboard')
-    # `start_turn` ghim revision từ registry TOÀN CỤC (`get_registry()`), không phải registry
-    # dựng riêng cho test ở `tmp_path`. Phải ghim đè cả HAI, không chỉ registry_revision:
-    # `resume` đối chiếu `model_profile_revision` với registry của chính nó, nên trên máy đã
-    # chạy app thật (bảng model_profiles có dữ liệu) thì hai bên lệch và test đỏ, còn trên CI
-    # (state dir sạch, bảng rỗng) thì tình cờ bằng nhau và test xanh. Đúng kiểu "đỏ trên máy
-    # tôi" khó lần nhất: sai ở dữ liệu ngoài repo chứ không ở mã.
+    # `start_turn` ghim revision từ registry TOÀN CỤC (`get_registry()`), không
+    # phải registry dựng riêng cho test ở `tmp_path`. Phải ghim đè cả HAI, không
+    # chỉ registry_revision: `resume` đối chiếu `model_profile_revision` với
+    # registry của chính nó, nên trên máy đã chạy app thật (bảng model_profiles
+    # có dữ liệu) thì hai bên lệch và test đỏ, còn trên CI (state dir sạch, bảng
+    # rỗng) thì tình cờ bằng nhau và test xanh. Đúng kiểu "đỏ trên máy tôi" khó
+    # lần nhất: sai ở dữ liệu ngoài repo chứ không ở mã.
     trace.registry_revision = registry.revision(brain)
     trace.model_profile_revision = registry.model_revision()
     encrypt, decrypt = crypto or _crypto()
@@ -427,7 +428,8 @@ def test_resume_reconciles_successful_read_without_repeating_tool(tmp_path, monk
 
 
 def test_resume_refuses_a_silently_changed_quota_rule(tmp_path):
-    """Đổi giá/TPM mà giữ nguyên `id` phải làm resume dừng, không âm thầm dùng giá mới."""
+    """Đổi giá/TPM mà giữ nguyên `id` phải làm resume dừng, không âm thầm dùng
+    giá mới."""
     crypto = _crypto()
     stack = _stack(tmp_path, crypto=crypto)
     plan = asyncio.run(_prepare(stack, actor='resume-actor'))
@@ -593,8 +595,8 @@ def test_main_phase7_adapter_buffers_final_and_exposes_task_id(tmp_path, monkeyp
 
 
 def test_resume_after_a_long_outage_extends_the_deadline(tmp_path, monkeypatch):
-    """Deadline đo từ lúc TẠO task. Chết lâu hơn deadline mà không gia hạn thì resume
-    thành vô nghĩa - đúng thứ Phase 7 sinh ra để tránh."""
+    """Deadline đo từ lúc TẠO task. Chết lâu hơn deadline mà không gia hạn thì
+    resume thành vô nghĩa - đúng thứ Phase 7 sinh ra để tránh."""
     crypto = _crypto()
     stack = _stack(tmp_path, crypto=crypto)
     plan = asyncio.run(_prepare(stack, actor='resume-actor'))
@@ -667,9 +669,9 @@ def test_deadline_extensions_are_bounded(tmp_path, monkeypatch):
 
 
 if __name__ == '__main__':
-    # CI chạy TỪNG FILE như script (`python tests/python/test_x.py`), không gọi pytest.
-    # Thiếu block này thì file chỉ định nghĩa hàm rồi thoát 0 - test "xanh" mà chưa
-    # từng chạy một assertion nào.
+    # CI chạy TỪNG FILE như script (`python tests/python/test_x.py`), không gọi
+    # pytest. Thiếu block này thì file chỉ định nghĩa hàm rồi thoát 0 - test
+    # "xanh" mà chưa từng chạy một assertion nào.
     import sys
 
     try:

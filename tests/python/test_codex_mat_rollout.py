@@ -1,26 +1,29 @@
-"""Chat Codex cũ mất rollout cục bộ thì dựng lại ngữ cảnh từ lịch sử, không báo lỗi mãi.
+"""An old Codex chat whose local rollout is gone must be rebuilt from history, not fail forever.
 
-    python tests/run.py codex_mat_rollout      (KHÔNG mạng, Codex giả)
+    python tests/run.py codex_mat_rollout      (offline, fake Codex)
 
-Lỗi đã gặp: chuyển máy/VPS xong, chat Codex cũ lỗi mãi với
+Seen after moving to another machine or VPS: an existing Codex chat kept failing with
 
     thread/resume failed: no rollout found for thread id <id> (code -32600)
 
-trong khi chat mới cùng model chạy tốt. Hai chỗ hở, cả hai đều đúng như issue chỉ ra:
-  1. `_looks_like_codex_resume_error` trả False cho câu này (nó tìm "not found", "failed to
-     resume", mà câu là "no rollout found", "resume failed").
-  2. Lỗi chỉ có trên stderr (Codex thoát trước khi phát sự kiện JSON nào) đi thẳng thành `error`
-     không có cờ `resume_failed`, nên caller không kích hoạt dựng lại từ lịch sử SQLite.
+while a fresh chat on the same model worked. Two gaps, both as the issue described:
+  1. `_looks_like_codex_resume_error` returned False for that wording (it looked for
+     "not found" and "failed to resume", the message says "no rollout found" and
+     "resume failed").
+  2. An error that only appears on stderr (Codex exits before printing any JSON event)
+     became a plain `error` without `resume_failed`, so the caller never rebuilt the
+     context from the SQLite history.
 
-Điều được ghim (đúng các ca issue đề nghị):
-  - câu lỗi của issue, cả qua stderr lẫn sự kiện JSON, được gắn `resume_failed`;
-  - chỉ khi lượt này THẬT SỰ resume (có thread cũ), chat mới thì không;
-  - lỗi đăng nhập, hạn mức, mạng, model không bị coi là mất rollout (tránh chạy lại vô ích).
-  Việc dựng lại đúng một lần nằm ở caller (`_consume_codex`, `_nuot_codex`): lượt dựng lại không
-  còn thread cũ nên không thể lặp.
+Pinned, following the cases the issue proposed:
+  - the issue's message, whether on stderr or in a JSON event, gets `resume_failed`;
+  - only when this turn really resumes an existing thread, never on a new chat;
+  - login, quota, network and model errors are not treated as a lost rollout, which
+    would only cause a pointless retry.
+  Rebuilding exactly once is the caller's job (`_consume_codex`, `_nuot_codex`): the
+  rebuilt turn has no old thread, so it cannot loop.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import asyncio
 import json
 import sys
@@ -35,73 +38,88 @@ except Exception:
 
 _fails = []
 
-
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
-
-
 ISSUE = 'thread/resume failed: no rollout found for thread id 0199-abc (code -32600)'
-
-# ---- 1. Bộ nhận diện ----
-check('câu lỗi của issue là mất rollout', _looks_like_codex_resume_error(ISSUE))
-check('mẫu cũ vẫn nhận', _looks_like_codex_resume_error('Failed to resume: thread not found'))
-for khac in (
+OLD_THREAD = '0199-abc'
+# Failures that only look similar; none of them means the rollout is missing.
+NOT_A_LOST_ROLLOUT = (
     'Authentication token expired',
     '401 Unauthorized: please log in again before resuming the thread',
     "You've hit your usage limit. Try again later (session 3)",
     'stream error: network connection lost while loading thread',
     'model gpt-9 not found',
     "Codex lỗi (exit 1):\nerror: unexpected argument '--foo' found",
-):
-    check(f'không coi là mất rollout: {khac[:50]!r}', not _looks_like_codex_resume_error(khac))
+)
 
 
-# ---- 2. Qua CodexCLI với tiến trình giả ----
-def chay(stderr_text, session_id, stdout_events=()):
-    lines = ['import json, sys']
-    lines += [f'print(json.dumps({json.dumps(ev)}), flush=True)' for ev in stdout_events]
-    lines += [f'sys.stderr.write({json.dumps(stderr_text + chr(10))})', 'sys.exit(1)']
+def check(name, cond, detail='') -> None:
+    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
+    if not cond:
+        _fails.append(name)
+
+
+def fake_codex_source(stderr_text, stdout_events):
+    """Python source for a Codex stand-in: print some JSON events, write stderr, exit 1."""
+    body = ['import json, sys']
+    for event in stdout_events:
+        body.append(f'print(json.dumps({json.dumps(event)}), flush=True)')
+    body.append(f'sys.stderr.write({json.dumps(stderr_text + chr(10))})')
+    body.append('sys.exit(1)')
+    return '\n'.join(body)
+
+
+def error_frames(stderr_text, session_id, stdout_events=()):
+    source = fake_codex_source(stderr_text, stdout_events)
     cli = CodexCLI(cwd=tempfile.gettempdir())
     cli.session_id = session_id
     cli.cli_path = sys.executable
-    cli._build_args = lambda: [sys.executable, '-c', '\n'.join(lines)]
+    cli._build_args = lambda: [sys.executable, '-c', source]
 
-    async def gom():
-        return [e async for e in cli.query('tiếp tục')]
+    async def collect():
+        return [frame async for frame in cli.query('tiếp tục')]
 
-    return [e for e in asyncio.run(gom()) if e.get('type') == 'error']
+    return [frame for frame in asyncio.run(collect()) if frame.get('type') == 'error']
 
 
-loi = chay(ISSUE, '0199-abc')
+# Part 1: the message classifier on its own.
+check('câu lỗi của issue là mất rollout', _looks_like_codex_resume_error(ISSUE))
+check('mẫu cũ vẫn nhận', _looks_like_codex_resume_error('Failed to resume: thread not found'))
+for other_error in NOT_A_LOST_ROLLOUT:
+    check(
+        f'không coi là mất rollout: {other_error[:50]!r}',
+        not _looks_like_codex_resume_error(other_error),
+    )
+
+# Part 2: through CodexCLI with a fake process.
+frames = error_frames(ISSUE, OLD_THREAD)
 check(
     'stderr-only: lỗi mất rollout gắn resume_failed',
-    len(loi) == 1 and loi[0].get('resume_failed') is True,
-    loi,
+    len(frames) == 1 and frames[0].get('resume_failed') is True,
+    frames,
 )
 check(
     'stderr-only: vẫn giữ câu lỗi gốc để chẩn đoán',
-    bool(loi) and 'no rollout found' in loi[0]['content'],
+    bool(frames) and 'no rollout found' in frames[0]['content'],
 )
 
-loi = chay(ISSUE, None)
+frames = error_frames(ISSUE, None)
 check(
     'chat mới (không resume) thì không gắn cờ',
-    len(loi) == 1 and not loi[0].get('resume_failed'),
-    loi,
+    len(frames) == 1 and not frames[0].get('resume_failed'),
+    frames,
 )
 
-loi = chay('Error: 401 Unauthorized. Please log in.', '0199-abc')
+frames = error_frames('Error: 401 Unauthorized. Please log in.', OLD_THREAD)
 check(
     'stderr-only: lỗi đăng nhập không gắn cờ',
-    len(loi) >= 1 and not any(e.get('resume_failed') for e in loi),
-    loi,
+    len(frames) >= 1 and not any(frame.get('resume_failed') for frame in frames),
+    frames,
 )
 
-loi = chay('', '0199-abc', stdout_events=[{'type': 'error', 'message': ISSUE}])
+frames = error_frames('', OLD_THREAD, stdout_events=[{'type': 'error', 'message': ISSUE}])
 check(
-    'sự kiện JSON: lỗi mất rollout gắn resume_failed', any(e.get('resume_failed') for e in loi), loi
+    'sự kiện JSON: lỗi mất rollout gắn resume_failed',
+    any(frame.get('resume_failed') for frame in frames),
+    frames,
 )
 
 print()

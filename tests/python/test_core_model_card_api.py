@@ -156,7 +156,7 @@ cfgmod.update_settings({'model': {'core_provider': '', 'core_model': ''}})
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'one writer of the Core pin',
-    src.count('{"model": {"core_provider": prov, "core_model": mdl}}') == 1
+    src.count('{"model": {"core_provider": chosen_provider, "core_model": chosen_model}}') == 1
     and src.count('await _set_core_pin(') == 3,
 )
 

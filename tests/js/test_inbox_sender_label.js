@@ -125,7 +125,7 @@ check(
 );
 check(
   "server: the chat detail carries the bot's icon for older messages",
-  /d\["bot_icon"\] = /.test(ROUTES),
+  /detail\['bot_icon'\] = /.test(ROUTES),
 );
 
 if (fails.length) {

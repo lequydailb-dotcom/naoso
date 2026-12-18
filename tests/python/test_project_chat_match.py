@@ -229,7 +229,7 @@ check(
 )
 check(
     'the switch is saved from the menu and read by the sidebar',
-    'if "auto_project" in patch:' in src and '"auto_project": project_match.auto_on()' in src,
+    'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):' in src and '"auto_project": project_match.auto_on()' in src,
 )
 
 # 4. Dashboard.

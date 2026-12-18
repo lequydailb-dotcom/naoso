@@ -1,9 +1,10 @@
-"""Helper chung cho test Resonance từ A1: bật Cộng hưởng theo AGENT thay cho công tắc brain cũ.
+"""Shared helper for the Resonance tests from A1 on: it turns Resonance on PER AGENT instead of with
+the brain-wide switch.
 
-Test M1 đến M5 trước A1 bật bằng `<brain>/Naota/resonance.json`. Từ A1 công tắc đó không cấp quyền gì; mục tiêu phải
-thuộc một agent đang bật. Các helper dưới đây làm đúng việc người dùng làm qua host (tạo file agent, bật, gán mục
-tiêu, tắt) để nội dung kiểm của test cũ giữ nguyên.
-"""
+The M1 to M5 tests used to enable it through `<brain>/Naota/resonance.json`. Since A1 that switch
+does nothing; Resonance runs only for a brain that has an enabled agent. The helpers below do what
+a user does through the host (create the agent, enable it, hand over a goal, switch it off), so the
+old tests keep checking exactly what they checked before."""
 
 from __future__ import annotations
 
@@ -11,23 +12,25 @@ import contextlib
 from pathlib import Path
 
 import luot_dang_chay
-import resonance_store as RS
+import resonance_store as store_mod
 import turn_context
 
 SLUG = 'tro-ly-thu'
 
 
-def owner(brain) -> RS.Principal:
-    return RS.Principal('owner', 'owner', str(Path(brain).resolve()))
+def owner(brain) -> store_mod.Principal:
+    return store_mod.Principal('owner', 'owner', str(Path(brain).resolve()))
 
 
+# Creates the agent file if missing and switches Resonance on for it the way a user would.
 def enable(store, brain, slug: str = SLUG) -> dict:
-    """Tạo file agent (nếu chưa có) rồi bật Cộng hưởng cho nó như người dùng bật. Trả dòng sổ đăng ký."""
-    d = Path(brain) / 'agents'
-    d.mkdir(parents=True, exist_ok=True)
-    f = d / f'{slug}.md'
-    if not f.exists():
-        f.write_text(f'---\nname: {slug}\n---\nTrợ lý thử {slug}\n', encoding='utf-8', newline='\n')
+    agents_dir = Path(brain) / 'agents'
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    agent_file = agents_dir / f'{slug}.md'
+    if not agent_file.exists():
+        agent_file.write_text(
+            f'---\nname: {slug}\n---\nTrợ lý thử {slug}\n', encoding='utf-8', newline='\n'
+        )
     return store.agent_set_enabled(owner(brain), slug, True)
 
 
@@ -35,17 +38,19 @@ def disable(store, brain, slug: str = SLUG):
     return store.agent_set_enabled(owner(brain), slug, False)
 
 
+# Assigns an unassigned goal to an agent, the user's path (compare-and-set on the current revision).
 def assign(store, brain, goal_id: str, agent_key: str):
-    """Gán một mục tiêu chưa gán cho agent (đường của người dùng, CAS theo revision hiện tại)."""
     g = store.get(owner(brain), goal_id)
     return store.assign_goal(owner(brain), goal_id, agent_key, g.revision)
 
 
+# Context that lets form_goal/revise_goal attach a goal to the agent.
 def ctx(agent: dict) -> dict:
-    """Phần context cho `form_goal`/`revise_goal` gắn mục tiêu vào agent."""
     return {'agent_key': agent['agent_key'], 'agent_version': agent['config_version']}
 
 
+# One chat turn of an agent as run_turn builds it: the turn context carries the agent and the turn
+# ledger holds the user's words.
 @contextlib.contextmanager
 def turn(
     agent: dict,
@@ -57,11 +62,10 @@ def turn(
     store=None,
     seq=None,
 ):
-    """Một lượt chat của agent như run_turn dựng: ngữ cảnh lượt có agent và sổ lượt có lời người dùng."""
-    # A4: như main.run_turn, lượt có trợ lý chụp thứ tự quyền của kho TRƯỚC khi engine chạy.
+    # A4: like main.run_turn, an assistant turn snapshots the store's permission order BEFORE the engine runs.
     if seq is None:
-        seq = (store or RS.GoalStore()).authority_seq()
-    tok = turn_context.bind(
+        seq = (store or store_mod.GoalStore()).authority_seq()
+    ctx_token = turn_context.bind(
         turn_context.make(
             'dashboard',
             chat_id=session_id,
@@ -81,57 +85,60 @@ def turn(
         yield
     finally:
         luot_dang_chay.ket_thuc(k)
-        turn_context.reset(tok)
+        turn_context.reset(ctx_token)
 
 
+# Current code and version of the assistant, as the host pins them to an action intent or an
+# experiment. Every begin_action/begin_experiment of an assistant's goal must carry them.
 def pin(store, brain, slug: str = SLUG) -> dict:
-    """Mã và version HIỆN TẠI của trợ lý, như host ghim vào ý định hành động hay phép thử (A1, review tích hợp P1-3).
-    Mục tiêu thuộc trợ lý thì mọi begin_action/begin_experiment phải mang nó."""
-    a = store.agent(str(Path(brain).resolve()), slug) or store.agent(str(brain), slug)
-    return {'agent_key': a['agent_key'], 'agent_config_version': a['config_version']}
+    agent_row = store.agent(str(Path(brain).resolve()), slug) or store.agent(str(brain), slug)
+    return {
+        'agent_key': agent_row['agent_key'],
+        'agent_config_version': agent_row['config_version'],
+    }
 
 
-# ───────────── A4: phạm vi do người dùng cho phép (D1, không cấp từ lời chat) ─────────────
-
-
+# The user presses Allow on the card for the goal's pending scope request (with the newest draft if
+# any), through the same host command. Nothing happens when no request is pending.
 def approve(store, brain, goal_id: str) -> dict:
-    """Người dùng bấm Cho phép trên thẻ cho yêu cầu phạm vi đang chờ của mục tiêu (kèm đúng bản nháp mới nhất nếu có),
-    qua đúng lệnh host dùng. Không có yêu cầu đang chờ thì không làm gì."""
-    import resonance as R
+    import resonance as resonance_mod
 
-    o = owner(brain)
-    sc = store.scope_state(o, goal_id)
-    req = sc.get('request') or {}
-    if sc.get('state') != 'pending' or not req:
+    principal = owner(brain)
+    scope = store.scope_state(principal, goal_id)
+    request = scope.get('request') or {}
+    if scope.get('state') != 'pending' or not request:
         return {}
-    g = store.get(o, goal_id)
-    drafts = store.submissions(
-        o, goal_id, limit=1, statuses=('awaiting_scope',), revision=g.revision
+    g = store.get(principal, goal_id)
+    drafted = store.submissions(
+        principal, goal_id, limit=1, statuses=('awaiting_scope',), revision=g.revision
     )
-    body = {'request_id': req['id'], 'path': R._deliverable_rel(g)}
-    if drafts:
-        body.update(submission_id=drafts[0]['id'], sha256=drafts[0]['sha256'])
-    return R.apply_command(store, o, goal_id, 'approve_scope', body, str(Path(brain).resolve()))
+    body = {'request_id': request['id'], 'path': resonance_mod._deliverable_rel(g)}
+    if drafted:
+        body.update(submission_id=drafted[0]['id'], sha256=drafted[0]['sha256'])
+    return resonance_mod.apply_command(
+        store, principal, goal_id, 'approve_scope', body, str(Path(brain).resolve())
+    )
 
 
+# Tests written before A4 assume a goal's deliverable path is workable immediately. Since A4 a new
+# path waits for the user to allow it (D1), so this helper plays the user pressing Allow right after
+# every create, revise or assign, in every store of the test process, including reopened ones. The
+# chat turn that creates a goal still gets no new permission (its root appears after the turn's
+# snapshot), which keeps the permission-order rule honest.
 def preapprove():
-    """Test viết trước A4 giả định mục tiêu có đường sản phẩm được làm ngay. Từ A4 đích mới chờ người dùng cho phép
-    (D1); helper này đóng vai người dùng bấm Cho phép NGAY sau mỗi lần lập, sửa hay gán mục tiêu (mọi kho trong tiến
-    trình test, kể cả kho mở lại để mô phỏng khởi động lại), để nội dung kiểm của test cũ giữ nguyên. Lượt chat lập
-    mục tiêu vẫn KHÔNG nhận quyền mới (gốc có sau ảnh chụp đầu lượt): đúng luật thứ tự quyền."""
-    if getattr(RS.GoalStore, '_preapproved', False):
+    if getattr(store_mod.GoalStore, '_preapproved', False):
         return
     for name in ('create', 'revise', 'assign_goal', 'drop_directive'):
-        orig = getattr(RS.GoalStore, name)
+        original = getattr(store_mod.GoalStore, name)
 
-        def wrapped(self, p, *a, _orig=orig, _name=name, **kw):
-            out = _orig(self, p, *a, **kw)
-            g = out[0] if _name == 'create' else out
+        def wrapped(self, p, *agent_row, _orig=original, _name=name, **kw):
+            result = _orig(self, p, *agent_row, **kw)
+            g = result[0] if _name == 'create' else result
             try:
                 approve(self, p.brain_id, g.id)
-            except Exception:  # noqa: BLE001 - yêu cầu đã cũ hay trợ lý tắt: để test tự thấy trạng thái thật
+            except Exception:  # noqa: BLE001
                 pass
-            return out
+            return result
 
-        setattr(RS.GoalStore, name, wrapped)
-    RS.GoalStore._preapproved = True
+        setattr(store_mod.GoalStore, name, wrapped)
+    store_mod.GoalStore._preapproved = True

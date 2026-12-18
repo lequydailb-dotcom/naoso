@@ -1,21 +1,22 @@
-"""Ảnh Codex tự vẽ phải về brain và hiện ngay trong khung chat.
+"""Images that Codex draws by itself must come back into the brain and show up in the chat at once.
 
-    python tests/run.py anh_codex_ve_brain      (KHÔNG mạng)
+    python tests/run.py anh_codex_ve_brain      (no network)
 
-Bug: nhờ Naota (engine ChatGPT qua Codex) làm 3 ảnh công thức 9:16. Codex vẽ bằng
-skill `imagegen` riêng của nó, lưu ở `~/.codex/generated_images/<thread>/exec-*.png`, NGOÀI
-brain. Câu trả lời dẫn `[Thành phẩm](/home/naota/.codex/generated_images/...png)`: bấm vào
-ra 404, ảnh không hiện trong khung chat, lại thêm dòng "không tìm thấy trong brain", người dùng
-phải tự đi lưu ảnh về.
+The bug: Naota (ChatGPT engine over Codex) was asked for three 9:16 recipe images. Codex draws with
+its own `imagegen` skill and saves to `~/.codex/generated_images/<thread>/exec-*.png`, OUTSIDE the
+brain. The answer linked `[Result](/home/naota/.codex/generated_images/...png)`: clicking gave a 404,
+the image did not show in the chat, a "not found in the brain" line was added, and the user had to
+save the images by hand.
 
-File này dựng đúng cảnh đó (CODEX_HOME tạm + một Codex CLI giả in JSONL) và soi:
-  1. Link trong câu trả lời thành ảnh nhúng `![..](attachments/..)`, file có thật trong brain.
-  2. Ảnh vẽ trong lượt mà câu trả lời quên nhắc vẫn được nhúng ở cuối.
-  3. Ảnh cũ của lượt trước, ảnh của thread khác: KHÔNG kéo vào.
-  4. Đường dẫn ngoài generated_images (vd file hệ thống) không bị chép vào brain.
-  5. Chạy lại không đẻ bản sao; phiên Coding (cwd là repo) vẫn đổ ảnh về brain.
-  6. Lớp soát link của main không còn báo "không tìm thấy" cho câu đã viết lại.
-"""
+This file rebuilds that scene (a temporary CODEX_HOME plus a fake Codex CLI that prints JSONL) and
+checks:
+  1. The link in the answer becomes an embedded image `![..](attachments/..)`, and the file really
+     exists in the brain.
+  2. An image drawn in the turn but forgotten in the answer is still embedded at the end.
+  3. Old images from an earlier turn and images of another thread are NOT pulled in.
+  4. A path outside generated_images (a system file, say) is never copied into the brain.
+  5. Running again creates no duplicate; a Coding session (cwd is a repo) still sends images to the
+     brain."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -26,27 +27,27 @@ import tempfile
 import time
 from pathlib import Path
 
-TMP = Path(tempfile.mkdtemp(prefix='naota-anhcodex-'))
-os.environ['CODEX_HOME'] = str(TMP / 'codexhome')
-os.environ.setdefault('NAOTA_STATE_DIR', str(TMP / 'state'))
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-anhcodex-'))
+os.environ['CODEX_HOME'] = str(SCRATCH / 'codexhome')
+os.environ.setdefault('NAOTA_STATE_DIR', str(SCRATCH / 'state'))
 
 import anh_codex  # noqa: E402
 from claude_cli import CodexCLI  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(ten, dieu_kien, them=''):
+def record(label, passed, extra=''):
     print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
+        ('ok   ' if passed else 'FAIL ')
+        + label
+        + (('  [' + str(extra) + ']') if extra and not passed else '')
     )
-    if not dieu_kien:
-        _fails.append(ten)
+    if not passed:
+        _failures.append(label)
 
 
-PNG = (
+PNG_BYTES = (
     b'\x89PNG\r\n\x1a\n'
     + (13).to_bytes(4, 'big')
     + b'IHDR'
@@ -57,157 +58,168 @@ PNG = (
     + b'\xaeB`\x82'
 )
 
-THREAD = '01a0e847-be5a-7670-a937-686c13489694'
-gen = Path(os.environ['CODEX_HOME']) / 'generated_images'
-tdir = gen / THREAD
-tdir.mkdir(parents=True)
-vault = TMP / 'brain'
-vault.mkdir()
+THREAD_ID = '01a0e847-be5a-7670-a937-686c13489694'
+gen_dir = Path(os.environ['CODEX_HOME']) / 'generated_images'
+thread_dir = gen_dir / THREAD_ID
+thread_dir.mkdir(parents=True)
+brain_dir = SCRATCH / 'brain'
+brain_dir.mkdir()
 
-# Ảnh của lượt TRƯỚC (cũ) trong cùng thread, và ảnh của thread khác.
-cu = tdir / 'exec-cu.png'
-cu.write_bytes(PNG)
-os.utime(cu, (time.time() - 3600, time.time() - 3600))
-khac = gen / 'thread-khac'
-khac.mkdir()
-(khac / 'exec-khac.png').write_bytes(PNG)
-os.utime(khac / 'exec-khac.png', (time.time() - 3600, time.time() - 3600))
 
-t0 = time.time()
-a1, a2, a3, a4 = (tdir / f'exec-{n}.png' for n in ('aaa', 'bbb', 'ccc', 'ddd'))
-for p in (a1, a2, a3, a4):
-    p.write_bytes(PNG)
+# An image from an EARLIER turn in the same thread, and one from another thread; neither may be picked up.
+earlier_png = thread_dir / 'exec-earlier_png.png'
+earlier_png.write_bytes(PNG_BYTES)
+os.utime(earlier_png, (time.time() - 3600, time.time() - 3600))
+other_thread = gen_dir / 'thread-khac'
+other_thread.mkdir()
+(other_thread / 'exec-khac.png').write_bytes(PNG_BYTES)
+os.utime(other_thread / 'exec-khac.png', (time.time() - 3600, time.time() - 3600))
 
-bi_mat = TMP / 'bi-mat.png'
-bi_mat.write_bytes(PNG)
+started = time.time()
+a1, a2, a3, a4 = (thread_dir / f'exec-{suffix}.png' for suffix in ('aaa', 'bbb', 'ccc', 'ddd'))
+for png in (a1, a2, a3, a4):
+    png.write_bytes(PNG_BYTES)
+
+secret_png = SCRATCH / 'bi-mat.png'
+secret_png.write_bytes(PNG_BYTES)
 
 cau = (
     'Em đã làm 3 ảnh mẫu dọc 9:16:\n\n'
     f'1. [Thành phẩm]({a1.as_posix()})\n'
     f'2. [Cận cảnh phần nhân](<{a2.as_posix()}>)\n'
     f'3. Ảnh thưởng thức ở `{a3.as_posix()}`.\n\n'
-    f'Thêm: [file lạ]({bi_mat.as_posix()})'
+    f'Thêm: [file lạ]({secret_png.as_posix()})'
 )
-moi, ds = anh_codex.dua_anh_ve_brain(cau, THREAD, t0, str(vault))
-attach = vault / 'attachments'
-ten = sorted(p.name for p in attach.iterdir()) if attach.is_dir() else []
+fresh, found = anh_codex.dua_anh_ve_brain(cau, THREAD_ID, started, str(brain_dir))
+attach_dir = brain_dir / 'attachments'
+label = sorted(png.name for png in attach_dir.iterdir()) if attach_dir.is_dir() else []
 
-check('ảnh được chép vào attachments/ của brain', len(ten) == 4, ten)
-check(
+record('ảnh được chép vào attachments/ của brain', len(label) == 4, label)
+record(
     'link markdown thành ảnh nhúng',
-    '1. ![Thành phẩm](attachments/codex-01a0e847-exec-aaa.png)' in moi,
-    moi,
+    '1. ![Thành phẩm](attachments/codex-01a0e847-exec-aaa.png)' in fresh,
+    fresh,
 )
-check(
+record(
     'link dạng <...> cũng thành ảnh nhúng',
-    '![Cận cảnh phần nhân](attachments/codex-01a0e847-exec-bbb.png)' in moi,
-    moi,
+    '![Cận cảnh phần nhân](attachments/codex-01a0e847-exec-bbb.png)' in fresh,
+    fresh,
 )
-check(
+record(
     'đường trong backtick đổi sang đường trong brain',
-    '`attachments/codex-01a0e847-exec-ccc.png`' in moi,
-    moi,
+    '`attachments/codex-01a0e847-exec-ccc.png`' in fresh,
+    fresh,
 )
-check(
+record(
     'ảnh chỉ nhắc trong backtick vẫn được nhúng ở cuối',
-    '![](attachments/codex-01a0e847-exec-ccc.png)' in moi,
-    moi,
+    '![](attachments/codex-01a0e847-exec-ccc.png)' in fresh,
+    fresh,
 )
-check(
+record(
     'ảnh vẽ trong lượt mà không nhắc tới vẫn được nhúng',
-    '![](attachments/codex-01a0e847-exec-ddd.png)' in moi,
-    moi,
+    '![](attachments/codex-01a0e847-exec-ddd.png)' in fresh,
+    fresh,
 )
-check('không còn đường generated_images nào trong câu trả lời', 'generated_images' not in moi, moi)
-check(
+record(
+    'không còn đường generated_images nào trong câu trả lời', 'generated_images' not in fresh, fresh
+)
+record(
     'ảnh cũ của lượt trước không bị kéo vào',
-    'exec-cu' not in moi and not any('exec-cu' in n for n in ten),
+    'exec-cu' not in fresh and not any('exec-cu' in suffix for suffix in label),
 )
-check('ảnh của thread khác không bị kéo vào', not any('khac' in n for n in ten))
-check(
+record('ảnh của thread khác không bị kéo vào', not any('khac' in suffix for suffix in label))
+record(
     'file ngoài generated_images giữ nguyên, không chép',
-    f'[file lạ]({bi_mat.as_posix()})' in moi and not any('bi-mat' in n for n in ten),
+    f'[file lạ]({secret_png.as_posix()})' in fresh
+    and not any('bi-mat' in suffix for suffix in label),
 )
-check(
+record(
     'trả đúng danh sách đường tuyệt đối trong brain',
-    len(ds) == 4 and all(Path(x).is_file() and Path(x).parent == attach for x in ds),
-    ds,
+    len(found) == 4 and all(Path(x).is_file() and Path(x).parent == attach_dir for x in found),
+    found,
 )
-check(
+record(
     'PNG được gắn nhãn Naota như ảnh tự tạo',
-    b'naota' in (attach / 'codex-01a0e847-exec-aaa.png').read_bytes().lower(),
+    b'naota' in (attach_dir / 'codex-01a0e847-exec-aaa.png').read_bytes().lower(),
 )
 
-# Chạy lại (resume, gọi hai lần) → không đẻ bản sao.
-moi2, _ = anh_codex.dua_anh_ve_brain(cau, THREAD, t0, str(vault))
-check('chạy lại không đẻ bản sao', len(list(attach.iterdir())) == 4)
-check('chạy lại ra đúng câu như lần đầu', moi2 == moi)
 
-# Không có ảnh gì → nguyên văn.
-van = 'Chào chị, em chưa vẽ gì.'
-check(
-    'không có ảnh thì trả nguyên văn', anh_codex.dua_anh_ve_brain(van, '', t0, str(vault))[0] == van
+# Re-running (resume, called twice) must not create duplicate copies.
+moi2, _ = anh_codex.dua_anh_ve_brain(cau, THREAD_ID, started, str(brain_dir))
+record('chạy lại không đẻ bản sao', len(list(attach_dir.iterdir())) == 4)
+record('chạy lại ra đúng câu như lần đầu', moi2 == fresh)
+
+
+# With no image at all the text comes back unchanged.
+plain_text = 'Chào chị, em chưa vẽ gì.'
+record(
+    'không có ảnh thì trả nguyên văn',
+    anh_codex.dua_anh_ve_brain(plain_text, '', started, str(brain_dir))[0] == plain_text,
 )
-check('thread id lạ (trèo thư mục) bị bỏ qua', anh_codex.anh_moi_cua_thread('../x', 0) == [])
+record('thread id lạ (trèo thư mục) bị bỏ qua', anh_codex.anh_moi_cua_thread('../x', 0) == [])
 
-# Lớp soát link của main không còn báo thiếu.
+
 import main  # noqa: E402
 
-# The odd file stays outside the brain, but it exists, so it is not reported either: only a link to no file is.
-_bao = main._missing_file_links(str(vault), moi)
-check("main không còn báo 'không tìm thấy trong brain' cho ảnh Codex", _bao == [], _bao)
-check(
+
+# The link checker in main no longer reports a missing file. The odd file stays outside the brain but
+# it exists, so it is not reported either: only a link to no file at all is.
+_bao = main._missing_file_links(str(brain_dir), fresh)
+record("main không còn báo 'không tìm thấy trong brain' cho ảnh Codex", _bao == [], _bao)
+record(
     'a link to a file that does not exist is still reported',
-    main._missing_file_links(str(vault), f"[x]({(TMP / 'khong-co.png').as_posix()})")
-    == [(TMP / 'khong-co.png').as_posix()],
+    main._missing_file_links(str(brain_dir), f"[x]({(SCRATCH / 'khong-co.png').as_posix()})")
+    == [(SCRATCH / 'khong-co.png').as_posix()],
 )
 
-# Đi trọn qua CodexCLI.query với một Codex CLI giả, cwd là repo (phiên trang Coding).
-repo = TMP / 'repo'
-repo.mkdir()
-vault2 = TMP / 'brain2'
-vault2.mkdir()
-THREAD2 = '019fa10e-5df0-73f1-8ec8-5ae78f0bc71f'
-out_png = gen / THREAD2 / 'call_xyz.png'
+
+# Full pass through CodexCLI.query with a fake Codex CLI; the cwd is a repo (a Coding page session).
+repo_dir = SCRATCH / 'repo'
+repo_dir.mkdir()
+brain_dir2 = SCRATCH / 'brain2'
+brain_dir2.mkdir()
+THREAD_ID2 = '019fa10e-5df0-73f1-8ec8-5ae78f0bc71f'
+out_png = gen_dir / THREAD_ID2 / 'call_xyz.png'
 script = (
     'import json, pathlib\n'
-    f"print(json.dumps({{'type': 'thread.started', 'thread_id': {THREAD2!r}}}), flush=True)\n"
+    f"print(json.dumps({{'type': 'thread.started', 'thread_id': {THREAD_ID2!r}}}), flush=True)\n"
     f'p = pathlib.Path({str(out_png)!r}); p.parent.mkdir(parents=True, exist_ok=True)\n'
-    f'p.write_bytes({PNG!r})\n'
+    f'p.write_bytes({PNG_BYTES!r})\n'
     f"print(json.dumps({{'type': 'item.completed', 'item': {{'type': 'agent_message', "
     f"'text': 'Xong: [ảnh](' + p.as_posix() + ')'}}}}), flush=True)\n"
     "print(json.dumps({'type': 'turn.completed', 'usage': {}}), flush=True)\n"
 )
-cli = CodexCLI(cwd=str(repo))
-cli.cli_path = sys.executable
-cli.vault_root = str(vault2)
-cli._build_args = lambda: [sys.executable, '-c', script]
+codex = CodexCLI(cwd=str(repo_dir))
+codex.cli_path = sys.executable
+codex.vault_root = str(brain_dir2)
+codex._build_args = lambda: [sys.executable, '-c', script]
 
 
 async def _gom():
-    return [e async for e in cli.query('vẽ giúp')]
+    return [evt async for evt in codex.query('vẽ giúp')]
 
 
 evs = asyncio.run(_gom())
-final = next((e for e in evs if e.get('type') == 'final'), {})
-check(
+final = next((evt for evt in evs if evt.get('type') == 'final'), {})
+record(
     'CodexCLI: câu cuối nhúng ảnh trong brain',
     final.get('content') == 'Xong: ![ảnh](attachments/codex-019fa10e-call_xyz.png)',
     final.get('content'),
 )
-check(
+record(
     'CodexCLI: ảnh vào brain chứ không vào repo',
-    (vault2 / 'attachments' / 'codex-019fa10e-call_xyz.png').is_file()
-    and not (repo / 'attachments').exists(),
+    (brain_dir2 / 'attachments' / 'codex-019fa10e-call_xyz.png').is_file()
+    and not (repo_dir / 'attachments').exists(),
 )
 
-# _apply_codex_hub gắn brain vào CodexCLI (đường chat dashboard + Telegram + workflow).
-cc = CodexCLI(cwd=str(repo))
-main._apply_codex_hub(cc, str(vault2))
-check('_apply_codex_hub đặt vault_root', cc.vault_root == str(vault2))
+
+# _apply_codex_hub attaches the brain to CodexCLI (dashboard chat, Telegram and workflow paths).
+cc = CodexCLI(cwd=str(repo_dir))
+main._apply_codex_hub(cc, str(brain_dir2))
+record('_apply_codex_hub đặt vault_root', cc.vault_root == str(brain_dir2))
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if _failures:
+    print(f'{len(_failures)} FAIL')
     sys.exit(1)
 print('TẤT CẢ OK')

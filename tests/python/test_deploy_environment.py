@@ -1,9 +1,9 @@
-"""Hợp đồng deploy: form Environment chỉ hiện biến người cài cần dùng.
+"""Deploy contract: the Environment form only asks the installer for what they must decide.
 
-Chạy: python tests/run.py deploy_environment
+Run: python tests/run.py deploy_environment
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 from pathlib import Path
 import re
 import sys
@@ -13,22 +13,56 @@ import yaml
 
 FAIL = []
 
+HOSTINGER_FILE = 'docker-compose.hostinger.yml'
+VPS_FILE = 'docker-compose.yml'
 
-def check(label, ok):
-    print(('PASS' if ok else 'FAIL') + ': ' + label)
-    if not ok:
+# Variables the image sets for itself; a compose file must never surface them again.
+IMAGE_INTERNALS = {
+    'BRAIN_PATH',
+    'BRAINS_DIR',
+    'CLAUDE_CWD',
+    'NAOTA_DEPLOY_TARGET',
+    'NAOTA_HOST',
+    'NAOTA_PORT',
+    'NAOTA_REQUIRE_LOGIN',
+    'NAOTA_STATE_DIR',
+    'OBSIDIAN_VAULT_PATH',
+}
+IMAGE_DEFAULTS = (
+    'NAOTA_HOST=0.0.0.0',
+    'NAOTA_PORT=7777',
+    'NAOTA_STATE_DIR=/data/state',
+    'BRAINS_DIR=/brains',
+    'OBSIDIAN_VAULT_PATH=/data/vault',
+    'CLAUDE_CWD=/app',
+)
+
+
+def check(label, cond) -> None:
+    print(('PASS' if cond else 'FAIL') + ': ' + label)
+    if not cond:
         FAIL.append(label)
 
 
-def compose(name):
-    return yaml.safe_load((ROOT / name).read_text(encoding='utf-8'))
+def repo_text(name):
+    return (ROOT / name).read_text(encoding='utf-8')
 
 
-hostinger = compose('docker-compose.hostinger.yml')['services']['naota']
-hostinger_env = set((hostinger.get('environment') or {}).keys())
-# WATCHTOWER_TOKEN nằm trong khối này (app cần đọc để gọi Watchtower) nhưng ĐÓNG CỨNG chứ
-# không lấy từ `${...}`, nên nó KHÔNG đẻ thêm ô nhập trong Docker Manager. Đó là chỗ phân biệt
-# quan trọng của cả file test này: cái tốn chỗ của người cài là `${...}`, không phải khoá env.
+def naota_service(name):
+    return yaml.safe_load(repo_text(name))['services']['naota']
+
+
+def env_keys(service):
+    return set((service.get('environment') or {}).keys())
+
+
+# --- Hostinger template --------------------------------------------------------------
+# The thing that costs the installer a form field is a `${...}` reference, not an env key.
+# WATCHTOWER_TOKEN sits in the app's environment (the app reads it to call Watchtower) but
+# its value is hard-coded, so Docker Manager shows no input box for it.
+hostinger = naota_service(HOSTINGER_FILE)
+hostinger_env = env_keys(hostinger)
+hostinger_src = repo_text(HOSTINGER_FILE)
 check(
     'Hostinger chỉ hiện ba trường nhập có ý nghĩa',
     hostinger_env
@@ -36,101 +70,78 @@ check(
 )
 check(
     'CANARY: token Watchtower đóng cứng, không thành một ô nhập nữa',
-    '${WATCHTOWER_TOKEN' not in (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8'),
+    '${WATCHTOWER_TOKEN' not in hostinger_src,
 )
 check(
     'biến target Hostinger được giấu khỏi form Environment',
     'NAOTA_DEPLOY_TARGET=hostinger' in ' '.join(hostinger.get('command') or []),
 )
-
-internal = {
-    'NAOTA_HOST',
-    'NAOTA_PORT',
-    'NAOTA_REQUIRE_LOGIN',
-    'NAOTA_STATE_DIR',
-    'BRAIN_PATH',
-    'BRAINS_DIR',
-    'OBSIDIAN_VAULT_PATH',
-    'CLAUDE_CWD',
-    'NAOTA_DEPLOY_TARGET',
-}
-check('Hostinger không lộ biến kỹ thuật', not (hostinger_env & internal))
+check('Hostinger không lộ biến kỹ thuật', not (hostinger_env & IMAGE_INTERNALS))
 check(
     'Hostinger không tạo thêm trường COMPOSE_PROJECT_NAME',
-    '${COMPOSE_PROJECT_NAME'
-    not in (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8'),
+    '${COMPOSE_PROJECT_NAME' not in hostinger_src,
 )
-hostinger_src = (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8')
-hostinger_vars = set(re.findall(r'\$\{([A-Z0-9_]+)', hostinger_src))
-# Có thêm HAI núm deploy để cài được nhiều bản Naota trên cùng một VPS: NAOTA_NAME
-# (tên container + tên router/service Traefik) và NAOTA_HOST_PORT (cổng máy chủ). Chúng KHÔNG
-# phải biến của app - app không đọc chúng - nên không nằm trong khối `environment`, nhưng Docker
-# Manager vẫn hiện thành ô nhập vì có `${...}` trong file.
-#
-# Đây là đánh đổi có chủ ý và là mức tối thiểu: cả hai thứ này Traefik/Docker định danh theo
-# phạm vi TOÀN MÁY, nên không có cách nào suy chúng ra từ ba trường cũ. Bù lại cả hai đều có
-# mặc định, nên người cài bản ĐẦU TIÊN vẫn bỏ trống cả hai và mọi thứ y như trước.
-deploy_knobs = {'NAOTA_NAME', 'NAOTA_HOST_PORT'}
-# Núm thứ ba, thêm cùng lúc với service watchtower: NAOTA_AUTO_UPDATE. Nó nằm trong
-# khối environment của WATCHTOWER chứ không phải của app, nên không có trong `hostinger_env`.
-#
-# Vì sao nó xứng đáng một ô nhập, trong khi token thì không: đây là một LỰA CHỌN thật của người
-# cài (để Naota tự khởi động lại khi có bản mới, hay tự bấm nút), đúng loại với ba trường kia.
-# Token thì không ai cần đổi nên đã đóng cứng. Giữ nguyên tinh thần cũ: mỗi ô phải kiếm được
-# chỗ của nó, không phải cứ tiện tay là thêm.
-update_knobs = {'NAOTA_AUTO_UPDATE'}
+
+# Two knobs make it possible to run several Naota copies on one VPS: NAOTA_NAME (container
+# plus Traefik router/service name) and NAOTA_HOST_PORT (host port). The app never reads
+# them, so they are absent from `environment`, yet their `${...}` makes Docker Manager show
+# a box. That cost is accepted on purpose and kept minimal: Traefik and Docker name these
+# machine-wide, so they cannot be derived from the other fields. Both have defaults, so the
+# first install can leave them empty and behaves exactly as before.
+multi_install_knobs = {'NAOTA_NAME', 'NAOTA_HOST_PORT'}
+# A third knob arrived with the watchtower service: NAOTA_AUTO_UPDATE, which lives in the
+# watchtower environment rather than the app's. Unlike the token it is a real choice for
+# the installer (restart automatically on a new release or press the button), the same
+# kind of decision as the three main fields. Every box has to earn its place.
+auto_update_knobs = {'NAOTA_AUTO_UPDATE'}
+referenced_vars = set(re.findall(r'\$\{([A-Z0-9_]+)', hostinger_src))
 check(
     'Hostinger chỉ tham chiếu ba biến nhập liệu + hai núm cài nhiều bản + núm tự cập nhật',
-    hostinger_vars == (hostinger_env - {'WATCHTOWER_TOKEN'}) | deploy_knobs | update_knobs,
+    referenced_vars
+    == (hostinger_env - {'WATCHTOWER_TOKEN'}) | multi_install_knobs | auto_update_knobs,
 )
 check(
     'NAOTA_AUTO_UPDATE có mặc định TẮT → bỏ trống là hành vi cũ, không ai bị tự restart bất ngờ',
     '${NAOTA_AUTO_UPDATE:-false}' in hostinger_src,
 )
-for knob, mac_dinh in (('NAOTA_NAME', 'naota'), ('NAOTA_HOST_PORT', '7777')):
+for knob, default in (('NAOTA_NAME', 'naota'), ('NAOTA_HOST_PORT', '7777')):
     check(
-        f'{knob} có mặc định ({mac_dinh}) → cài bản đầu bỏ trống vẫn chạy y như trước',
-        f'${{{knob}:-{mac_dinh}}}' in hostinger_src,
+        f'{knob} có mặc định ({default}) → cài bản đầu bỏ trống vẫn chạy y như trước',
+        f'${{{knob}:-{default}}}' in hostinger_src,
     )
 
-vps = compose('docker-compose.yml')['services']['naota']
-vps_env = set((vps.get('environment') or {}).keys())
-# Trước đây khối này CHỈ có WATCHTOWER_TOKEN, và hệ quả là người deploy bằng compose thường
-# không có đường nào đặt sẵn admin: họ luôn phải `docker compose logs naota` đọc MÃ THIẾT LẬP
-# rồi dán vào trình duyệt. Hai biến admin là ĐẦU VÀO CỦA NGƯỜI DÙNG, cùng loại với ba trường
-# của Hostinger, không phải mặc định kỹ thuật của image - nên chúng thuộc về đây.
+# --- Plain VPS compose -----------------------------------------------------------------
+# This block once held only WATCHTOWER_TOKEN, which left compose users no way to preset the
+# admin: they always had to read the setup code from `docker compose logs naota`. The admin
+# pair is user input of the same kind as the Hostinger fields, so it belongs here.
+vps_env = env_keys(naota_service(VPS_FILE))
+vps_src = repo_text(VPS_FILE)
 check(
     'VPS production giữ token Watchtower + hai trường tài khoản quản trị',
     vps_env == {'WATCHTOWER_TOKEN', 'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'},
 )
-check('VPS production vẫn không lặp lại biến kỹ thuật của image', not (vps_env & internal))
+check('VPS production vẫn không lặp lại biến kỹ thuật của image', not (vps_env & IMAGE_INTERNALS))
 check(
     'và hai trường admin đọc từ .env cạnh compose, có mặc định rỗng',
-    '${NAOTA_ADMIN_USER:-}' in (ROOT / 'docker-compose.yml').read_text(encoding='utf-8')
-    and '${NAOTA_ADMIN_PASSWORD:-}' in (ROOT / 'docker-compose.yml').read_text(encoding='utf-8'),
+    '${NAOTA_ADMIN_USER:-}' in vps_src and '${NAOTA_ADMIN_PASSWORD:-}' in vps_src,
 )
 
-build = compose('docker-compose.build.yml')['services']['naota']
-check('compose build không lặp mặc định Docker image', not build.get('environment'))
+# --- Build compose and image -------------------------------------------------------------
+check(
+    'compose build không lặp mặc định Docker image',
+    not naota_service('docker-compose.build.yml').get('environment'),
+)
+dockerfile = repo_text('Dockerfile')
+for default_line in IMAGE_DEFAULTS:
+    check('Docker image vẫn có mặc định ' + default_line, default_line in dockerfile)
 
-dockerfile = (ROOT / 'Dockerfile').read_text(encoding='utf-8')
-for key in (
-    'NAOTA_HOST=0.0.0.0',
-    'NAOTA_PORT=7777',
-    'NAOTA_STATE_DIR=/data/state',
-    'BRAINS_DIR=/brains',
-    'OBSIDIAN_VAULT_PATH=/data/vault',
-    'CLAUDE_CWD=/app',
-):
-    check('Docker image vẫn có mặc định ' + key, key in dockerfile)
-
+# --- Documentation -------------------------------------------------------------------------
 docs = '\n'.join(
-    (ROOT / name).read_text(encoding='utf-8')
-    for name in ('docs/i18n/vi/README.md', 'DEPLOY.md', 'docs/16-cau-hinh-env.md')
+    repo_text(name) for name in ('docs/i18n/vi/README.md', 'DEPLOY.md', 'docs/16-cau-hinh-env.md')
 )
 check(
     'tài liệu nói rõ ba trường Hostinger',
-    all(k in docs for k in ('DOMAIN_NAME', 'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'))
+    all(name in docs for name in ('DOMAIN_NAME', 'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'))
     and 'chỉ còn 3 trường' in docs,
 )
 

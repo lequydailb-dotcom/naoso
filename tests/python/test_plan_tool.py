@@ -211,7 +211,7 @@ finally:
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'settings route saves the switch',
-    'cfg.setdefault("chat", {})["plan_tool"] = bool(patch["plan_tool"])' in src,
+    'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):' in src,
 )
 check('GET /chat/plan reports it', '@app.get("/chat/plan")' in src)
 js = (ROOT / 'dashboard' / 'chat-steps.js').read_text(encoding='utf-8')

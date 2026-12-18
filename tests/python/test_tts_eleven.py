@@ -194,7 +194,7 @@ main.cfgmod.read_settings = _read
 src = open(os.path.join(SERVER, 'main.py'), encoding='utf-8').read()
 check(
     'settings save accepts only a known ElevenLabs model',
-    'if str(patch.get("elevenlabs_model") or "").strip() in tts_eleven.MODELS:' in src,
+    'if eleven_model in tts_eleven.MODELS:' in src,
 )
 check(
     '/voice/options carries the saved model and the model list',

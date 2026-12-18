@@ -1,26 +1,27 @@
-"""Kênh Zalo của CHỦ: ghép nối, định tuyến thông báo, và cửa "đủ điều kiện mới tạo lịch".
+"""The OWNER's Zalo channel: pairing, routing notices home, and the scheduling readiness check.
 
     python tests/python/test_zalo_kenh_chu.py
 
-Không cần pytest, KHÔNG chạm mạng.
+Runs without pytest and never touches the network.
 
-Hai chỗ đáng canh nhất, cả hai đều là chỗ chép nguyên nết Telegram sang sẽ SAI:
+The two spots most worth guarding are both places where copying Telegram's habits would be WRONG:
 
-  1. **Danh sách rỗng = CHƯA AI được phép**, không phải "ai cũng được". Bên Telegram ô trống
-     nghĩa là mở cho tất cả, và tài liệu đi kèm một câu dặn đừng để trống - vì bên đó user tự
-     tra được id của mình bằng @userinfobot rồi điền TRƯỚC khi bật. Zalo không có công cụ đó,
-     nên luồng đúng là bật bot với ô TRỐNG rồi tự nhắn cho nó. Nếu ô trống lại mở cho tất cả
-     thì chính cái luồng giao diện đang hướng dẫn sẽ tạo ra một con bot ai nhắn cũng chạm được
-     vào brain của chủ.
-  2. **Việc giao TỪ Zalo phải báo VỀ Zalo.** Không có tiền tố `zalo:` thì kết quả rơi sang
-     Telegram của chủ: người giao việc không bao giờ thấy nó, và máy chưa đấu Telegram thì
-     mất hút hoàn toàn.
+  1. **An empty allow list means NOBODY is allowed yet**, not "everyone". On Telegram an empty
+     box means open to all, with a warning not to leave it empty, because a Telegram user can
+     look up their own id with @userinfobot and fill it in BEFORE switching on. Zalo has no such
+     tool, so the intended flow is to switch the bot on with the box EMPTY and then message it.
+     If empty meant open, the very flow the UI teaches would produce a bot that any stranger
+     could use to reach the owner's brain.
+  2. **Work handed out FROM Zalo must report back TO Zalo.** Without the `zalo:` prefix the
+     result lands in the owner's Telegram: the person who asked never sees it, and on a machine
+     with no Telegram it simply vanishes.
 
-Xem zalo-bot-spec.
+See zalo-bot-spec.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import asyncio
+import contextlib
 import sys
 import time
 from pathlib import Path
@@ -28,215 +29,234 @@ from pathlib import Path
 import config as cfgmod
 import main
 
-loi = []
+failures = []
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + repr(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        loi.append(ten)
+def check(name, condition, detail=''):
+    suffix = f'  [{detail!r}]' if detail and not condition else ''
+    print(('ok   ' if condition else 'FAIL ') + name + suffix)
+    if not condition:
+        failures.append(name)
 
 
-def dat_cau_hinh(**zalo):
-    """Thay read_settings bằng bản giả - KHÔNG đụng settings.json thật của máy đang chạy."""
-    z = {'enabled': False, 'token': '', 'chat_id': ''}
-    z.update(zalo)
-    main.cfgmod.read_settings = lambda: {'zalo_bot': z, 'telegram': {}}
-    return z
+real_read_settings = cfgmod.read_settings
 
 
-_read_that = cfgmod.read_settings
-main._ZALO_CHO.clear()
+def fake_zalo_settings(**zalo_fields):
+    """Point read_settings at a stub so the machine's real settings.json is never touched."""
+    zalo_block = {'enabled': False, 'token': '', 'chat_id': ''}
+    zalo_block.update(zalo_fields)
+    main.cfgmod.read_settings = lambda: {'zalo_bot': zalo_block, 'telegram': {}}
+    return zalo_block
 
 
-# ---- 1. Cổng ghép nối: fail-closed ----
+@contextlib.contextmanager
+def replaced(name, stand_in):
+    """Temporarily swap one attribute of `main`."""
+    original = getattr(main, name)
+    setattr(main, name, stand_in)
+    try:
+        yield
+    finally:
+        setattr(main, name, original)
 
-dat_cau_hinh(enabled=True, token='t', chat_id='')
-me = {'chat_id': '6ede9afa66b88fe6d6a9', 'user_name': 'Ted'}
-r1 = main._zalo_precheck('chào', me)
-check('danh sách RỖNG thì người lạ vẫn bị chặn (fail-closed, khác Telegram)', r1 is not None)
+
+pending = main._ZALO_CHO
+pending.clear()
+OWNER_ID = '6ede9afa66b88fe6d6a9'
+owner = {'chat_id': OWNER_ID, 'user_name': 'Ted'}
+
+# ---- 1. The pairing gate fails closed ----
+
+fake_zalo_settings(enabled=True, token='t', chat_id='')
+first = main._zalo_precheck('chào', owner)
+check('an EMPTY list still blocks a stranger (fail-closed, unlike Telegram)', first is not None)
 check(
-    'và được cấp một mã ghép nối để chủ đối chiếu', 'Mã ghép nối' in (r1 or {}).get('reply', ''), r1
+    'and hands out a pairing code the owner can match',
+    'Mã ghép nối' in (first or {}).get('reply', ''),
+    first,
 )
 check(
-    'người đó vào hàng chờ kèm TÊN THẬT',
-    any(v.get('ten') == 'Ted' for v in main._ZALO_CHO.values()),
-    main._ZALO_CHO,
+    'the person is queued with their REAL name',
+    any(entry.get('ten') == 'Ted' for entry in pending.values()),
+    pending,
 )
 
-r2 = main._zalo_precheck('alo', me)
-check('nhắn tiếp thì vẫn CHẶN', r2 is not None)
+second = main._zalo_precheck('alo', owner)
+check('messaging again is still BLOCKED', second is not None)
 check(
-    'nhưng IM, không lặp lại câu từ chối (chống người lạ bơm tin)',
-    (r2 or {}).get('reply', '') == '',
-    r2,
+    'but SILENTLY, without repeating the refusal (no flooding by strangers)',
+    (second or {}).get('reply', '') == '',
+    second,
 )
 check(
-    'số lần nhắn được đếm lên cho chủ nhìn',
-    any(v.get('lan', 0) >= 2 for v in main._ZALO_CHO.values()),
+    'the message count goes up so the owner can see it',
+    any(entry.get('lan', 0) >= 2 for entry in pending.values()),
 )
 
-dat_cau_hinh(enabled=True, token='t', chat_id='6ede9afa66b88fe6d6a9')
+fake_zalo_settings(enabled=True, token='t', chat_id=OWNER_ID)
+check('an allowed id goes straight through, no queue', main._zalo_precheck('chào', owner) is None)
 check(
-    'id đã được cho phép thì đi thẳng, không qua hàng chờ', main._zalo_precheck('chào', me) is None
-)
-check(
-    'người KHÁC vẫn bị chặn',
+    'SOMEONE ELSE is still blocked',
     main._zalo_precheck('hi', {'chat_id': 'khac', 'user_name': 'Lạ'}) is not None,
 )
 
+# ---- 2. The queue is capped and entries expire: the inbox is open to strangers ----
 
-# ---- 2. Hàng chờ có TRẦN và có hạn: hộp thư mở cho người lạ ----
-
-main._ZALO_CHO.clear()
-dat_cau_hinh(enabled=True, token='t', chat_id='')
+pending.clear()
+fake_zalo_settings(enabled=True, token='t', chat_id='')
 for i in range(main._ZALO_CHO_MAX + 15):
     main._zalo_precheck('x', {'chat_id': f'id{i}', 'user_name': f'N{i}'})
-check(
-    'hàng chờ không phình quá trần', len(main._ZALO_CHO) <= main._ZALO_CHO_MAX, len(main._ZALO_CHO)
-)
+check('the queue never grows past its cap', len(pending) <= main._ZALO_CHO_MAX, len(pending))
 
-main._ZALO_CHO.clear()
+pending.clear()
 main._zalo_precheck('x', {'chat_id': 'cu', 'user_name': 'Cũ'})
-main._ZALO_CHO['cu']['ts'] = time.time() - main._ZALO_CHO_TTL - 10
+pending['cu']['ts'] = time.time() - main._ZALO_CHO_TTL - 10
 main._zalo_don_cho()
-check('mục quá hạn tự rụng', 'cu' not in main._ZALO_CHO)
+check('an expired entry drops out by itself', 'cu' not in pending)
+
+# ---- 3. The turn wrapper adds the prefix WITHOUT altering the transport's meta ----
+
+answer_call = {}
 
 
-# ---- 3. Vỏ lượt: gắn tiền tố nhưng KHÔNG phá meta của lớp vận chuyển ----
-
-goi = {}
-
-
-async def _gia_answer(text, meta=None, progress=None, channel='telegram', bot=None):
-    goi.update({'meta': meta, 'channel': channel})
+async def recording_answer(text, meta=None, progress=None, channel='telegram', bot=None):
+    answer_call.update({'meta': meta, 'channel': channel})
     return {'text': 'ok'}
 
 
-_that = main._tg_answer
-main._tg_answer = _gia_answer
-try:
-    meta_goc = {'chat_id': 'abc123', 'user_name': 'Ted'}
-    asyncio.run(main._zalo_answer('hỏi', meta_goc))
+with replaced('_tg_answer', recording_answer):
+    transport_meta = {'chat_id': 'abc123', 'user_name': 'Ted'}
+    asyncio.run(main._zalo_answer('hỏi', transport_meta))
     check(
-        'lõi nhận chat_id ĐÃ gắn tiền tố (khoá phiên + owner_chat)',
-        goi['meta']['chat_id'] == 'zalo:abc123',
-        goi['meta'],
+        'the core receives the PREFIXED chat_id (session key + owner_chat)',
+        answer_call['meta']['chat_id'] == 'zalo:abc123',
+        answer_call['meta'],
     )
-    check('nhãn kênh là zalo', goi['channel'] == 'zalo', goi['channel'])
-    # Lớp vận chuyển dùng chính dict này để biết gửi tin về đâu. Sửa tại chỗ là bot gửi tới
-    # một chat_id không tồn tại, và lỗi đó chỉ lộ ra ở đầu bên kia.
+    check('the channel label is zalo', answer_call['channel'] == 'zalo', answer_call['channel'])
+    # The transport uses this very dict to know where to reply. Editing it in place would make
+    # the bot post to a chat_id that does not exist, and only the other end would notice.
     check(
-        'KHÔNG sửa dict meta mà lớp vận chuyển đang cầm', meta_goc['chat_id'] == 'abc123', meta_goc
+        "the transport's meta dict is NOT modified",
+        transport_meta['chat_id'] == 'abc123',
+        transport_meta,
     )
-finally:
-    main._tg_answer = _that
+
+# ---- 4. Notices are routed by prefix ----
+
+zalo_outbox = []
 
 
-# ---- 4. Định tuyến thông báo theo tiền tố ----
-
-da_gui = []
-
-
-async def _gia_zalo_send(chat_id, text):
-    da_gui.append((chat_id, text))
+async def recording_zalo_send(chat_id, text):
+    zalo_outbox.append((chat_id, text))
     return True, ''
 
 
-_that_send = main._zalo_send_to
-main._zalo_send_to = _gia_zalo_send
-try:
+def last_recipient_is(chat_id):
+    return zalo_outbox and zalo_outbox[-1][0] == chat_id
+
+
+with replaced('_zalo_send_to', recording_zalo_send):
     ok, err = asyncio.run(main._notify_owner('zalo:abc123', 'kết quả'))
-    check('_notify_owner: tiền tố zalo -> gửi qua bot Zalo', ok and da_gui, (ok, err))
     check(
-        "và BÓC tiền tố trước khi gửi (id thật, không kèm 'zalo:')",
-        da_gui and da_gui[-1][0] == 'abc123',
-        da_gui[-1:],
+        '_notify_owner: a zalo prefix goes out through the Zalo bot', ok and zalo_outbox, (ok, err)
     )
-    da_gui.clear()
+    check(
+        "and the prefix is STRIPPED first (the real id, no 'zalo:')",
+        last_recipient_is('abc123'),
+        zalo_outbox[-1:],
+    )
+    zalo_outbox.clear()
     asyncio.run(main._tg_send_to('zalo:abc123', 'nhắc hẹn'))
     check(
-        '_tg_send_to: nhắc hẹn đặt từ Zalo cũng về Zalo',
-        da_gui and da_gui[-1][0] == 'abc123',
-        da_gui[-1:],
+        '_tg_send_to: a reminder set from Zalo also comes back to Zalo',
+        last_recipient_is('abc123'),
+        zalo_outbox[-1:],
     )
-finally:
-    main._zalo_send_to = _that_send
 
-
-# ---- 5. Soát kênh ngoài: Zalo phải được tính ngang Telegram ----
+# ---- 5. The outside-channel check counts Zalo the same as Telegram ----
 #
-# Tới 0.48.x đây là một CÁI CỬA: chưa đấu kênh nào thì `_notify_ready` chặn không cho tạo
-# nhắc hẹn, vì tới giờ chạy xong kết quả sẽ rơi vào hư không. Hòm thư luôn nhận
-# nên cửa đó mở hẳn, và phần soi Telegram/Zalo chuyển sang `_kenh_con_thieu` - dùng để HIỂN
-# THỊ ("chưa có đường tới điện thoại") chứ không chặn nữa.
+# Up to 0.48.x this was a GATE: with no channel wired, `_notify_ready` refused to create a
+# reminder because its result would have nowhere to go. The inbox now always receives, so the
+# gate is fully open and the Telegram/Zalo inspection moved to `_kenh_con_thieu`, which only
+# DISPLAYS "no route to the phone yet" and blocks nothing.
 #
-# Ý ĐỊNH GỐC của mục này vẫn nguyên: người chỉ đấu Zalo không được coi là "chưa có kênh".
+# The original intent still holds: someone who wired only Zalo must not count as "no channel".
 
 main.cfgmod.read_settings = lambda: {'telegram': {}, 'zalo_bot': {}}
-co_ngoai, ly_do = main._kenh_con_thieu()
-check('chưa đấu kênh nào -> báo là còn thiếu', not co_ngoai and ly_do, (co_ngoai, ly_do))
-check('lý do nêu CẢ HAI kênh, không chỉ Telegram', 'Telegram' in ly_do and 'Zalo' in ly_do, ly_do)
-san, _ = main._notify_ready()
-check('nhưng KHÔNG còn chặn tạo nhắc hẹn nữa (hòm thư luôn nhận)', san is True, san)
+has_outside, reason = main._kenh_con_thieu()
+check('no channel wired -> reported as missing', not has_outside and reason, (has_outside, reason))
+check(
+    'the reason names BOTH channels, not just Telegram',
+    'Telegram' in reason and 'Zalo' in reason,
+    reason,
+)
+ready, _ = main._notify_ready()
+check(
+    'yet creating a reminder is NO longer blocked (the inbox always receives)', ready is True, ready
+)
 
 main.cfgmod.read_settings = lambda: {
     'telegram': {},
     'zalo_bot': {'enabled': True, 'token': 't', 'chat_id': 'abc'},
 }
-co_ngoai, ly_do = main._kenh_con_thieu()
-check('chỉ đấu Zalo (không có Telegram) là ĐỦ, không kêu thiếu', co_ngoai, (co_ngoai, ly_do))
-
-main.cfgmod.read_settings = _read_that
-
-
-# ---- 6. Cấu hình: có khối riêng và token được mã hoá ----
-
-check('settings có khối zalo_bot', 'zalo_bot' in cfgmod._DEFAULT, list(cfgmod._DEFAULT)[:6])
-check('mặc định TẮT', cfgmod._DEFAULT['zalo_bot']['enabled'] is False)
+has_outside, reason = main._kenh_con_thieu()
 check(
-    'token zalo nằm trong danh sách trường mã hoá at rest',
+    'Zalo alone (no Telegram) is ENOUGH, nothing reported missing',
+    has_outside,
+    (has_outside, reason),
+)
+
+main.cfgmod.read_settings = real_read_settings
+
+# ---- 6. Settings: a block of its own, with the token encrypted ----
+
+defaults = cfgmod._DEFAULT
+check('settings have a zalo_bot block', 'zalo_bot' in defaults, list(defaults)[:6])
+check('OFF by default', defaults['zalo_bot']['enabled'] is False)
+check(
+    'the zalo token is in the encrypted-at-rest field list',
     'zalo_bot.token' in cfgmod._SECRET_PATHS,
     cfgmod._SECRET_PATHS,
 )
 
-
-# ---- 7. Khối ngữ cảnh kênh nói THẬT về giới hạn của Zalo ----
+# ---- 7. The channel context block is HONEST about Zalo's limits ----
 
 import channel_context
 
-khoi = channel_context.build_channel_block(
+context_block = channel_context.build_channel_block(
     'zalo',
     {'chat_id': 'zalo:abc', 'user_name': 'Ted', 'chat_type': 'private'},
     port=7777,
     brain_root='/b',
 )
-check('nhận diện đúng nguồn', 'Source of this message: Zalo' in khoi)
-check(
-    'nói rõ CHƯA gửi được tài liệu, thay vì để Naota hứa hão',
-    'NO API for sending documents yet' in khoi,
-    khoi[:0],
-)
-check("cấm nói 'em đã gửi file'", 'NEVER say "I\'ve sent the file"' in khoi)
-check('nhắc trần 2000 ký tự', '2000 CHARACTERS' in khoi)
-check('dặn giữ nguyên tiền tố zalo: khi giao việc nền', 'zalo:' in khoi)
-check('không dạy dùng bảng markdown', 'do not use tables' in khoi)
+CONTEXT_EXPECTATIONS = [
+    ('identifies the source correctly', 'Source of this message: Zalo'),
+    (
+        'states documents CANNOT be sent yet, so Naota makes no empty promise',
+        'NO API for sending documents yet',
+    ),
+    ("forbids saying 'I've sent the file'", 'NEVER say "I\'ve sent the file"'),
+    ('mentions the 2000-character limit', '2000 CHARACTERS'),
+    ('says to keep the zalo: prefix when queuing background work', 'zalo:'),
+    ('does not teach markdown tables', 'do not use tables'),
+]
+for label, phrase in CONTEXT_EXPECTATIONS:
+    check(label, phrase in context_block)
 
-# Quét ĐÚNG khối Zalo trong main.py chứ không quét cả file: main.py có một regex
-# `[-–—]` để NHẬN DIỆN em dash người khác viết trong chỉ mục bộ nhớ, và đó là thứ đúng phải
-# có. Luật của CLAUDE.md cấm VIẾT ra em dash, không cấm nhận ra nó.
-_MAIN = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-_khoi_zalo = _MAIN[_MAIN.index('# Kênh Zalo Bot của CHỦ') : _MAIN.index('def restart_telegram():')]
-check('khối Zalo không có em dash (luật CLAUDE.md)', '—' not in _khoi_zalo)
-check('khối Zalo thật sự là phần mới, không rỗng', len(_khoi_zalo) > 3000, len(_khoi_zalo))
+# Scan ONLY the Zalo section of main.py, not the whole file: main.py rightly carries a regex
+# that RECOGNISES dashes others typed into the memory index. CLAUDE.md bans WRITING an em dash,
+# not detecting one.
+main_source = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+zalo_section = main_source[
+    main_source.index('# Kênh Zalo Bot của CHỦ') : main_source.index('def restart_telegram():')
+]
+check('the Zalo section has no em dash (CLAUDE.md rule)', '\u2014' not in zalo_section)
+check('the Zalo section really is new code, not empty', len(zalo_section) > 3000, len(zalo_section))
 
 
 print()
-if loi:
-    print(f'{len(loi)} test ĐỎ: ' + ', '.join(loi))
+if failures:
+    print(f'{len(failures)} test ĐỎ: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test xanh.')

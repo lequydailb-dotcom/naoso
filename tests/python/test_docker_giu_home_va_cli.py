@@ -260,9 +260,9 @@ for _d in ('.local', '.antigravity', '.config', '.gemini', '.grok', '.npm', '.ca
 src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'CANARY: thẻ Codex lộ cli_found (OAuth xanh không còn che được máy thiếu binary)',
-    'item["cli_found"] = bool(find_codex_cli())' in src,
+    '"cli_found": bool(binary_found)' in src and 'item.update(_install_hint(find_codex_cli(), ' in src,
 )
-check('thẻ Claude Code cũng kiểm binary', 'item["cli_found"] = bool(find_claude_cli())' in src)
+check('thẻ Claude Code cũng kiểm binary', 'item.update(_install_hint(find_claude_cli(), ' in src)
 
 cjs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 check(

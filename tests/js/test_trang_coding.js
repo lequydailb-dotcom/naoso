@@ -71,8 +71,8 @@ check(
   (() => {
     const MAIN = fs.readFileSync(path.join(ROOT, 'server', 'main.py'), 'utf8');
     return (
-      /loai == "coding"[\s\S]{0,700}create_session/.test(MAIN) &&
-      !/loai == "coding"[\s\S]{0,400}status_code=404/.test(MAIN)
+      /kind == "coding"[\s\S]{0,700}create_session/.test(MAIN) &&
+      !/kind == "coding"[\s\S]{0,400}status_code=404/.test(MAIN)
     );
   })(),
 );

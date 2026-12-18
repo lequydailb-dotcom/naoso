@@ -1,20 +1,21 @@
-"""Hai người dùng chung một tài khoản Claude không còn đá nhau văng đăng nhập.
+"""Two people sharing one Claude account no longer knock each other out of the login.
 
     python tests/run.py dua_token_claude
 
-Bệnh thật (hai người dùng chung một máy chủ Naota): Naota chạy
-nhiều tiến trình `claude` song song trên ĐÚNG MỘT file ~/.claude/.credentials.json. Refresh
-token OAuth là loại dùng một lần, nên khi token hết hạn đúng lúc hai người cùng chat thì lượt
-chạy sau ăn "refresh token was already used" - còn file thì vẫn lành, nên người kia không
-thấy gì. Đúng cái hình "vợ bị văng, chồng dùng bình thường".
+The real problem (two people on one Naota server): Naota runs several `claude` processes in
+parallel on the SAME ~/.claude/.credentials.json. An OAuth refresh token can only be used once,
+so when the token expires while both are chatting, the later run gets "refresh token was already
+used", while the file itself stays healthy and the other person notices nothing. Exactly the
+"wife gets logged out, husband carries on" picture.
 
-Hai thứ phải đúng, và chúng NGƯỢC CHIỀU nhau nên phải canh cả hai:
-  1. Cuộc đua bị nhận ra là cuộc đua -> KHÔNG thắp đèn đỏ "mất đăng nhập", không đuổi người
-     dùng đi kết nối lại (bấm Ngắt còn xoá bản sao lưu của vệ sĩ credentials, tức đẩy họ từ
-     một lượt hỏng sang mất đăng nhập THẬT).
-  2. Mất đăng nhập THẬT vẫn phải bị bắt như cũ. Nới tay ở (1) mà nuốt luôn ca này là giấu
-     mất một lỗi người dùng buộc phải xử lý.
+Two things must hold, and they pull in OPPOSITE directions, so both are guarded:
+  1. A race recognised as a race does NOT light the red "lost login" lamp and does not send the
+     user off to reconnect (pressing Disconnect also deletes the credentials guard's backup,
+     turning one failed turn into a REAL lost login).
+  2. A REAL lost login is still caught as before. Loosening (1) so far that it swallows this case
+     would hide an error the user has to act on.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
@@ -24,137 +25,155 @@ import time
 
 import claude_token_gate as gate  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, them=""):
-    print(("ok   " if cond else "FAIL ") + name + (("  [" + str(them) + "]") if not cond and them else ""))
+def expect(name, cond, detail=''):
+    note = '  [' + str(detail) + ']' if not cond and detail else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def _dat_cred(han_giay, co_token=True):
-    """Dựng ~/.claude/.credentials.json giả trong HOME tạm. han_giay = còn bao lâu nữa hết hạn."""
-    d = tempfile.mkdtemp(prefix="naota-cred-")
-    os.environ["HOME"] = d
-    p = gate.duong_cred()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    oa = {"expiresAt": int((time.time() + han_giay) * 1000)}
-    if co_token:
-        oa["accessToken"] = "sk-fake"
-        oa["refreshToken"] = "rt-fake"
-    p.write_text(json.dumps({"claudeAiOauth": oa}), encoding="utf-8")
-    return p
+def write_credentials(seconds_left, with_tokens=True):
+    """Write a fake ~/.claude/.credentials.json in a temp HOME, expiring in `seconds_left`."""
+    os.environ['HOME'] = tempfile.mkdtemp(prefix='naota-cred-')
+    path = gate.duong_cred()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    oauth = {'expiresAt': int((time.time() + seconds_left) * 1000)}
+    if with_tokens:
+        oauth['accessToken'] = 'sk-fake'
+        oauth['refreshToken'] = 'rt-fake'
+    path.write_text(json.dumps({'claudeAiOauth': oauth}), encoding='utf-8')
+    return path
 
 
-# ---- 1. Phân biệt CUỘC ĐUA với MẤT ĐĂNG NHẬP THẬT ----------------------------
-DUA = ("Your access token could not be refreshed because your refresh token was "
-       "already used. Please log out and sign in again.")
-THAT = "Failed to authenticate: OAuth session expired and could not be refreshed"
-
-check("nhận ra câu của cuộc đua", gate.la_loi_tranh_lam_moi(DUA))
-# Mốc nhận dạng phải là "already used". Bắt theo "could not be refreshed" trơn là nuốt luôn
-# ca hết phiên THẬT (vụ Claude) - lúc đó người dùng bắt buộc phải đăng nhập lại mà màn
-# hình lại bảo "gửi lại tin là được", tức treo họ ở đó mãi.
-check("CANARY: KHÔNG bắt nhầm mất đăng nhập thật thành cuộc đua",
-      not gate.la_loi_tranh_lam_moi(THAT))
-check("chuỗi rỗng không phải cuộc đua", not gate.la_loi_tranh_lam_moi(""))
-
-# ---- 2. Đọc hạn token, và chịu được mọi kiểu file hỏng ------------------------
-_dat_cred(3600)
-check("đọc được hạn token từ file", abs(gate.han_token() - (time.time() + 3600)) < 5)
-check("còn token thì biết là còn đăng nhập", gate.con_dang_nhap())
-
-_dat_cred(3600, co_token=False)
-check("file lành nhưng hết token thì biết là đã đăng xuất", not gate.con_dang_nhap())
-
-gate.duong_cred().write_text("{ hỏng", encoding="utf-8")
-check("file hỏng không làm nổ, trả 0", gate.han_token() == 0.0)
-check("file hỏng thì coi như chưa đăng nhập", not gate.con_dang_nhap())
-
-os.environ["HOME"] = tempfile.mkdtemp(prefix="naota-nohome-")
-# macOS cất token trong Keychain nên KHÔNG có file. Không đọc được hạn thì tuyệt đối không
-# được xếp hàng - làm vậy là bắt mọi lượt chat trên Mac chờ vô cớ.
-check("CANARY: không có file (macOS) thì trả 0, không xếp hàng", gate.han_token() == 0.0)
-check("và xếp hàng trả rỗng ngay", asyncio.run(gate.xep_hang()) == "")
+def queue():
+    """Run the token gate once, return what it decided and how long it took."""
+    started = time.time()
+    decision = asyncio.run(gate.xep_hang())
+    return decision, time.time() - started
 
 
-# ---- 3. Cổng xếp hàng: chỉ chặn trong cửa sổ hẹp -----------------------------
-_dat_cred(3600)
-# Token còn tốt là ĐƯỜNG NHANH: đây là 99.9% số lượt chat, thêm một mili giây ở đây cũng là
-# thuế đánh lên mọi người để chữa một ca hiếm.
-# Đo theo NỀN chứ không theo mili giây tuyệt đối. Bản cũ chốt 50ms, mà chỉ riêng
-# `asyncio.run` dựng rồi dẹp một event loop đã tốn vài chục ms trên máy chạy CI đang tải
-# nặng - tức là ngưỡng đó đo tốc độ máy chứ không đo "có xếp hàng hay không". Đường chậm
-# thật thì chờ tới lượt làm mới token, tính bằng GIÂY, nên chỉ cần cách nền vài lần là đủ
-# tách bạch. Sàn 0.5s để máy nhanh (nền ~0) không biến phép so thành vô nghĩa.
-async def _rong():
-    return ""
+# -- 1. Tell a RACE apart from a REAL lost login --
+RACE_MESSAGE = (
+    'Your access token could not be refreshed because your refresh token was '
+    'already used. Please log out and sign in again.'
+)
+EXPIRED_MESSAGE = 'Failed to authenticate: OAuth session expired and could not be refreshed'
+
+expect('nhận ra câu của cuộc đua', gate.la_loi_tranh_lam_moi(RACE_MESSAGE))
+# The marker must be "already used". Matching a bare "could not be refreshed" would also swallow
+# a REAL expired session (the Claude incident): the user must sign in again, yet the screen would
+# say "just send the message again" and leave them stuck there forever.
+expect(
+    'CANARY: KHÔNG bắt nhầm mất đăng nhập thật thành cuộc đua',
+    not gate.la_loi_tranh_lam_moi(EXPIRED_MESSAGE),
+)
+expect('chuỗi rỗng không phải cuộc đua', not gate.la_loi_tranh_lam_moi(''))
+
+# -- 2. Reading the token expiry, surviving every kind of broken file --
+write_credentials(3600)
+expect('đọc được hạn token từ file', abs(gate.han_token() - (time.time() + 3600)) < 5)
+expect('còn token thì biết là còn đăng nhập', gate.con_dang_nhap())
+
+write_credentials(3600, with_tokens=False)
+expect('file lành nhưng hết token thì biết là đã đăng xuất', not gate.con_dang_nhap())
+
+gate.duong_cred().write_text('{ hỏng', encoding='utf-8')
+expect('file hỏng không làm nổ, trả 0', gate.han_token() == 0.0)
+expect('file hỏng thì coi như chưa đăng nhập', not gate.con_dang_nhap())
+
+os.environ['HOME'] = tempfile.mkdtemp(prefix='naota-nohome-')
+# macOS keeps the token in the Keychain, so there is NO file. With no expiry to read the gate must
+# never queue, or every chat turn on a Mac would wait for nothing.
+expect('CANARY: không có file (macOS) thì trả 0, không xếp hàng', gate.han_token() == 0.0)
+expect('và xếp hàng trả rỗng ngay', asyncio.run(gate.xep_hang()) == '')
+
+# -- 3. The queue gate only holds turns inside a narrow window --
+write_credentials(3600)
 
 
-_t = time.time()
-asyncio.run(_rong())
-_nen = time.time() - _t          # chi phí dựng/dẹp event loop trên chính máy này
+async def do_nothing():
+    return ''
 
-t0 = time.time()
-nhan = asyncio.run(gate.xep_hang())
-_mat = time.time() - t0
-check("token còn hạn thì không xếp hàng", nhan == "", nhan)
-check(f"và đường nhanh phải THẬT nhanh ({_mat*1000:.0f}ms, nền {_nen*1000:.0f}ms)",
-      _mat < max(_nen * 5, 0.5), f"{_mat:.3f}s")
 
-_dat_cred(10)   # trong cửa sổ CHUAN_BI_S
+# A valid token is the FAST PATH: 99.9% of chat turns, so even one extra millisecond here is a tax
+# on everyone to fix a rare case. Measure against a BASELINE, not absolute milliseconds. The old
+# version fixed 50ms, but `asyncio.run` alone spends tens of ms building and tearing down a loop on
+# a busy CI box, so that limit measured the machine, not "did it queue". The real slow path waits
+# for a token refresh, in SECONDS, so a few times the baseline separates them cleanly. The 0.5s
+# floor keeps the comparison meaningful on a fast machine (baseline close to 0).
+loop_started = time.time()
+asyncio.run(do_nothing())
+loop_baseline = time.time() - loop_started  # cost of one event loop on this machine
+
+decision, spent = queue()
+expect('token còn hạn thì không xếp hàng', decision == '', decision)
+expect(
+    f'và đường nhanh phải THẬT nhanh ({spent*1000:.0f}ms, nền {loop_baseline*1000:.0f}ms)',
+    spent < max(loop_baseline * 5, 0.5),
+    f'{spent:.3f}s',
+)
+
+write_credentials(10)  # inside the CHUAN_BI_S window
 gate._MOC_DI_TRUOC = 0.0
-check("token sắp hết hạn: người đầu tiên được đi luôn",
-      asyncio.run(gate.xep_hang()) == "di-truoc")
+expect('token sắp hết hạn: người đầu tiên được đi luôn', asyncio.run(gate.xep_hang()) == 'di-truoc')
 
 
-async def _nguoi_toi_sau():
-    """Người thứ hai tới lúc người đầu đang làm mới. Giả lập lượt kia ghi cặp token mới."""
-    async def _lam_moi_xong():
+async def second_arrival():
+    """A second user arrives while the first is refreshing; fake that turn writing new tokens."""
+
+    async def refresh_finishes():
         await asyncio.sleep(0.6)
-        _dat_cred(3600)          # người đi trước ghi hạn mới -> người sau phải nhận ra
-    asyncio.ensure_future(_lam_moi_xong())
+        write_credentials(3600)  # the first turn writes a new expiry, the second must notice
+
+    asyncio.ensure_future(refresh_finishes())
     return await gate.xep_hang()
 
 
-t0 = time.time()
-nhan = asyncio.run(_nguoi_toi_sau())
-cho = time.time() - t0
-check("người tới sau CHỜ tới khi có token mới rồi mới chạy", nhan == "cho", nhan)
-check("và chờ đúng lúc cần, không chờ hết trần", 0.4 < cho < gate.CHO_TOI_DA_S)
+waited_from = time.time()
+decision = asyncio.run(second_arrival())
+waited = time.time() - waited_from
+expect('người tới sau CHỜ tới khi có token mới rồi mới chạy', decision == 'cho', decision)
+expect('và chờ đúng lúc cần, không chờ hết trần', 0.4 < waited < gate.CHO_TOI_DA_S)
 
-# Lượt đi trước chết giữa chừng (bị Dừng, bị watchdog giết) thì mốc giữ phải TỰ HẾT HẠN.
-# Thiếu điều này là một lượt chết khoá mọi lượt sau vĩnh viễn - đổi một lỗi hiếm lấy một lỗi
-# chết người.
-_dat_cred(10)
+# If the leading turn dies midway (Stop, or killed by the watchdog) its hold must EXPIRE by itself.
+# Without that one dead turn locks every later turn forever: a rare bug traded for a fatal one.
+write_credentials(10)
 gate._MOC_DI_TRUOC = time.time() - gate.GIU_TOI_DA_S - 1
-check("CANARY: lượt đi trước chết thì lượt sau vẫn được đi",
-      asyncio.run(gate.xep_hang()) == "di-truoc")
+expect(
+    'CANARY: lượt đi trước chết thì lượt sau vẫn được đi',
+    asyncio.run(gate.xep_hang()) == 'di-truoc',
+)
 
+# -- 4. The engine names the right problem, and background work moves to the next brain --
+engine_source = (ROOT / 'server' / 'claude_sdk_engine.py').read_text(encoding='utf-8')
+expect(
+    'engine gọi cổng xếp hàng trước khi chạy claude',
+    'claude_token_gate' in engine_source and 'xep_hang()' in engine_source,
+)
+# The condition must be RACE **AND** STILL SIGNED IN. Without the second half a machine that is
+# really signed out, but happens to print "already used", is let off and the brain lamp goes quiet.
+expect(
+    'CANARY: chỉ tha khi file credentials VẪN còn token',
+    'la_loi_tranh_lam_moi' in engine_source and 'con_dang_nhap()' in engine_source,
+)
+expect(
+    'cuộc đua KHÔNG thắp đèn đỏ mất đăng nhập',
+    'if dua_token:\n                connect_health.engine_run_ok' in engine_source,
+)
+expect('và câu trả về nói rõ phiên không mất', 'Phiên KHÔNG mất' in engine_source)
 
-# ---- 4. Engine phải nói đúng bệnh, và việc nền phải nhảy mắt -----------------
-_ma = (ROOT / "server" / "claude_sdk_engine.py").read_text(encoding="utf-8")
-check("engine gọi cổng xếp hàng trước khi chạy claude",
-      "claude_token_gate" in _ma and "xep_hang()" in _ma)
-# Điều kiện phải là ĐUA **VÀ** CÒN ĐĂNG NHẬP. Thiếu vế sau thì một máy đã đăng xuất thật mà
-# lỡ có chữ "already used" trong output cũng được tha, và đèn báo não im luôn.
-check("CANARY: chỉ tha khi file credentials VẪN còn token",
-      "la_loi_tranh_lam_moi" in _ma and "con_dang_nhap()" in _ma)
-check("cuộc đua KHÔNG thắp đèn đỏ mất đăng nhập",
-      "if dua_token:\n                connect_health.engine_run_ok" in _ma)
-check("và câu trả về nói rõ phiên không mất", "Phiên KHÔNG mất" in _ma)
-
-_aux = (ROOT / "server" / "aux_engine.py").read_text(encoding="utf-8")
-# Việc nền KHÔNG gửi lại được, nên nó vẫn phải coi lượt này là hỏng và nhảy sang bộ não kế
-# tiếp. Đọc CỜ chứ không khớp chữ: câu người đọc đã viết lại thành tiếng Việt dễ hiểu, khớp
-# chữ là gãy ngay lần sửa câu tiếp theo.
-check("việc nền nhảy mắt kế tiếp khi gặp cuộc đua", 'ev.get("dua_token")' in _aux)
-check("CANARY: đọc cờ, không khớp chữ tiếng Việt",
-      "Phiên KHÔNG mất" not in _aux)
+aux_source = (ROOT / 'server' / 'aux_engine.py').read_text(encoding='utf-8')
+# Background work CANNOT resend, so it must still treat the turn as failed and move to the next
+# brain. It reads the FLAG rather than matching text: the user-facing sentence was rewritten in
+# plain Vietnamese, and a text match would break on the next rewording.
+expect('việc nền nhảy mắt kế tiếp khi gặp cuộc đua', 'ev.get("dua_token")' in aux_source)
+expect('CANARY: đọc cờ, không khớp chữ tiếng Việt', 'Phiên KHÔNG mất' not in aux_source)
 
 print()
-if fails:
-    print(f"ĐỎ {len(fails)} mục")
+if failures:
+    print(f'ĐỎ {len(failures)} mục')
     raise SystemExit(1)
-print("Tất cả xanh.")
+print('Tất cả xanh.')

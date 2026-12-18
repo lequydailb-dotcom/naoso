@@ -151,14 +151,14 @@ try:
     import re
 
     src = (SERVER / 'channels' / 'zalo_personal.py').read_text(encoding='utf-8')
-    used = set(re.findall(r'_set_delivery\([^)]*reason="([a-z_]+)"', src))
+    used = set(re.findall(r'_set_delivery\([^)]*reason=[\'"]([a-z_]+)[\'"]', src))
     check(
         'the transport uses reason codes (%s)' % ', '.join(sorted(used)),
         used and used <= set(conversations.ZALO_DELIVERY_REASONS),
     )
     check(
         'the transport no longer writes English sentences into a receipt',
-        not re.search(r'_set_delivery\(receipt_row, "[a-z]+", "[A-Z]', src),
+        not re.search(r'_set_delivery\((?:receipt_row|row), [\'"][a-z]+[\'"], [\'"][A-Z]', src),
     )
     js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
     import json

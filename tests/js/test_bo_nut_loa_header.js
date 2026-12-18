@@ -63,7 +63,7 @@ check(
 );
 check(
   'mobile-chat.js không còn nhắc tới #ttsToggleBar như một nút thật',
-  !/getElementById\("ttsToggleBar"\)/.test(mob),
+  !/getElementById\(\s*["']ttsToggleBar["']\s*\)/.test(mob),
 );
 check(
   'quick-settings phơi window.NaotaTts.set cho mic gọi',

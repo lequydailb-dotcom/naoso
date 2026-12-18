@@ -1,27 +1,27 @@
-"""Test: skill HỆ THỐNG phải ship CẢ CÂY CON, không chỉ mỗi SKILL.md. Chạy tay / CI:
+"""A SYSTEM skill ships its whole folder, not just SKILL.md. Run by hand or in CI:
 
     python tests/python/test_skill_subtree_ship.py
 
-Không cần pytest, không chạm mạng.
+No pytest, no network.
 
-VÌ SAO CÓ FILE NÀY (lỗi thật đã dẫm phải, mất hẳn một skill): `html-to-webcake` ship kèm
-`tools/*.js` và thân skill bảo agent chạy chúng, nhưng `_system_items()` chỉ đọc đúng
-`SKILL.md` của mỗi skill - nên cây con CHƯA BAO GIỜ tới brain nào. Skill đó hỏng ở MỌI
-brain từ ngày ship, và sau đó bị gỡ hẳn khỏi bộ skill hệ
-thống thay vì được vá. Test này khoá lại hành vi đúng để chuyện đó không tái diễn.
+Why this exists (a real bug that cost a whole skill): `html-to-webcake` came with `tools/*.js`
+and its body told the agent to run them, but `_system_items()` only read each skill's
+`SKILL.md`, so the extra files never reached any brain. The skill was broken in every brain
+from the day it shipped and was later dropped from the system set instead of fixed. This test
+pins the correct behaviour so that cannot happen again.
 
-Phủ 5 điểm:
-  1. `_system_items()` liệt kê file con của skill hệ thống (không chỉ SKILL.md).
-  2. `sync_brain()` GHI THẬT các file con đó xuống brain, đúng cây thư mục.
-  3. Khoá manifest của SKILL.md GIỮ NGUYÊN dạng cũ `skills/<slug>` - đổi khoá là mọi brain
-     đang chạy tưởng "chưa có mục này" rồi đóng dấu user-modified cho file người dùng chưa
-     hề đụng, và skill hệ thống ngừng cập nhật trong im lặng.
-  4. Skill đang TẮT (.disabled) thì file con cũng nằm trong .disabled, không rơi ra ngoài
-     làm skill tự bật lại.
-  5. File con user ĐÃ SỬA thì được giữ, không bị bản của app ghi đè.
+Five points:
+  1. `_system_items()` lists a system skill's extra files, not only SKILL.md.
+  2. `sync_brain()` really writes those files into the brain, keeping the folder layout.
+  3. The manifest key for SKILL.md keeps its old shape `skills/<slug>`. Changing it would make
+     every running brain think the entry is new, stamp untouched files as user-modified, and
+     silently stop updating the system skill.
+  4. For a DISABLED skill (.disabled) the extra files land inside .disabled too, instead of
+     appearing outside it and switching the skill back on.
+  5. An extra file the user EDITED is kept, not overwritten by the app's copy.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import json
 import os
 import shutil
@@ -34,6 +34,15 @@ import system_sync  # noqa: E402
 
 _fails = []
 
+SLUG = 'demo-skill'
+SKILL_TEXT = '---\nname: Demo\ndescription: demo\n---\nThan skill\n'
+# Files of the fake system skill, relative to its folder.
+EXTRA_FILES = {
+    'tools/run.js': "console.log('v1');\n",
+    'tools/lib.js': 'module.exports = 1;\n',
+    'examples/in.html': '<p>hi</p>\n',
+}
+
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
@@ -41,122 +50,122 @@ def check(name, cond):
         _fails.append(name)
 
 
-def _fake_source(tmp):
-    """Dựng một cây skill hệ thống giả (không phụ thuộc skill thật của repo)."""
-    src = tmp / 'sysskills'
-    (src / 'demo-skill' / 'tools').mkdir(parents=True)
-    (src / 'demo-skill' / 'SKILL.md').write_text(
-        '---\nname: Demo\ndescription: demo\n---\nThan skill\n', encoding='utf-8'
-    )
-    (src / 'demo-skill' / 'tools' / 'run.js').write_text("console.log('v1');\n", encoding='utf-8')
-    (src / 'demo-skill' / 'tools' / 'lib.js').write_text('module.exports = 1;\n', encoding='utf-8')
-    (src / 'demo-skill' / 'examples').mkdir()
-    (src / 'demo-skill' / 'examples' / 'in.html').write_text('<p>hi</p>\n', encoding='utf-8')
-    return src
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
+
+
+def read(path):
+    return path.read_text(encoding='utf-8')
+
+
+def build_system_source(workdir):
+    """A fake system skill tree, independent of the skills this repo really ships."""
+    source = workdir / 'sysskills'
+    skill_dir = source / SLUG
+    write(skill_dir / 'SKILL.md', SKILL_TEXT)
+    for relative, text in EXTRA_FILES.items():
+        write(skill_dir / relative, text)
+    return source
+
+
+def point_system_sync_at(source, workdir):
+    system_sync.SYSTEM_SKILLS_DIR = source
+    system_sync.SYSTEM_LOOPS_DIR = workdir / 'noloops'
+    system_sync._SKILL_SLUGS_CACHE = None
 
 
 def main():
     from pathlib import Path
 
-    tmp = Path(tempfile.mkdtemp(prefix='naota-subtree-run-'))
+    workdir = Path(tempfile.mkdtemp(prefix='naota-subtree-run-'))
     try:
-        src = _fake_source(tmp)
-        system_sync.SYSTEM_SKILLS_DIR = src
-        system_sync.SYSTEM_LOOPS_DIR = tmp / 'noloops'
-        system_sync._SKILL_SLUGS_CACHE = None
+        source = build_system_source(workdir)
+        source_skill = source / SLUG
+        point_system_sync_at(source, workdir)
 
-        # ── 1. liệt kê ────────────────────────────────────────────────────────────
+        # 1. Listing
         items = system_sync._system_items()
-        keys = {it[0] for it in items}
-        check(
-            '1. liet ke ca SKILL.md lan file con',
-            keys
-            == {
-                'skills/demo-skill',
-                'skills/demo-skill/tools/run.js',
-                'skills/demo-skill/tools/lib.js',
-                'skills/demo-skill/examples/in.html',
-            },
-        )
+        listed_keys = {item[0] for item in items}
+        expected_keys = {f'skills/{SLUG}'} | {f'skills/{SLUG}/{rel}' for rel in EXTRA_FILES}
+        check('1. liet ke ca SKILL.md lan file con', listed_keys == expected_keys)
         check(
             '1b. moi item co du 5 truong (key, kind, slug, noi dung, duong dan con)',
-            all(len(it) == 5 for it in items),
+            all(len(item) == 5 for item in items),
         )
 
-        # ── 2 + 3. cài vào brain trống ────────────────────────────────────────────
-        brain = tmp / 'brain1'
+        # 2 and 3. Install into an empty brain
+        brain = workdir / 'brain1'
         brain.mkdir()
         system_sync._SYNCED_ROOTS.clear()
-        res = system_sync.sync_brain(brain)
-        sk = brain / 'skills' / 'demo-skill'
-        check('2. SKILL.md duoc cai', (sk / 'SKILL.md').is_file())
-        check('2b. tools/run.js duoc cai', (sk / 'tools' / 'run.js').is_file())
-        check('2c. tools/lib.js duoc cai', (sk / 'tools' / 'lib.js').is_file())
-        check('2d. examples/in.html duoc cai', (sk / 'examples' / 'in.html').is_file())
+        first_sync = system_sync.sync_brain(brain)
+        installed = brain / 'skills' / SLUG
+        check('2. SKILL.md duoc cai', (installed / 'SKILL.md').is_file())
+        check('2b. tools/run.js duoc cai', (installed / 'tools' / 'run.js').is_file())
+        check('2c. tools/lib.js duoc cai', (installed / 'tools' / 'lib.js').is_file())
+        check('2d. examples/in.html duoc cai', (installed / 'examples' / 'in.html').is_file())
         check(
             '2e. noi dung file con dung',
-            (sk / 'tools' / 'run.js').read_text(encoding='utf-8').strip() == "console.log('v1');",
+            read(installed / 'tools' / 'run.js').strip() == "console.log('v1');",
         )
-        check('2f. bao cao installed du 4 muc', len(res['installed']) == 4)
+        check('2f. bao cao installed du 4 muc', len(first_sync['installed']) == 4)
 
-        man = json.loads((brain / '.naota' / 'system-manifest.json').read_text(encoding='utf-8'))
+        manifest = json.loads(read(brain / '.naota' / 'system-manifest.json'))
+        manifest_keys = manifest['files']
         check(
             "3. khoa manifest cua SKILL.md GIU nguyen dang cu 'skills/<slug>'",
-            'skills/demo-skill' in man['files']
-            and 'skills/demo-skill/SKILL.md' not in man['files'],
+            f'skills/{SLUG}' in manifest_keys and f'skills/{SLUG}/SKILL.md' not in manifest_keys,
         )
-        check('3b. file con co khoa rieng', 'skills/demo-skill/tools/run.js' in man['files'])
+        check('3b. file con co khoa rieng', f'skills/{SLUG}/tools/run.js' in manifest_keys)
 
-        # chạy lại: idempotent, không cài lại gì
-        res2 = system_sync.sync_brain(brain)
-        check('3c. chay lai khong cai lai gi', not res2['installed'] and not res2['updated'])
-
-        # ── cập nhật theo phiên bản app ───────────────────────────────────────────
-        (src / 'demo-skill' / 'tools' / 'run.js').write_text(
-            "console.log('v2');\n", encoding='utf-8'
+        # A repeat sync is idempotent and installs nothing.
+        repeat_sync = system_sync.sync_brain(brain)
+        check(
+            '3c. chay lai khong cai lai gi',
+            not repeat_sync['installed'] and not repeat_sync['updated'],
         )
-        res3 = system_sync.sync_brain(brain)
+
+        # A new app version updates an untouched extra file.
+        write(source_skill / 'tools' / 'run.js', "console.log('v2');\n")
+        upgrade_sync = system_sync.sync_brain(brain)
         check(
             '3d. file con chua bi sua thi duoc cap nhat theo app',
-            'skills/demo-skill/tools/run.js' in res3['updated']
-            and 'v2' in (sk / 'tools' / 'run.js').read_text(encoding='utf-8'),
+            f'skills/{SLUG}/tools/run.js' in upgrade_sync['updated']
+            and 'v2' in read(installed / 'tools' / 'run.js'),
         )
 
-        # ── 5. user sửa file con → giữ nguyên ─────────────────────────────────────
-        (sk / 'tools' / 'lib.js').write_text("module.exports = 'CUA USER';\n", encoding='utf-8')
-        (src / 'demo-skill' / 'tools' / 'lib.js').write_text(
-            'module.exports = 2;\n', encoding='utf-8'
-        )
-        res4 = system_sync.sync_brain(brain)
+        # 5. A user-edited extra file is kept.
+        write(installed / 'tools' / 'lib.js', "module.exports = 'CUA USER';\n")
+        write(source_skill / 'tools' / 'lib.js', 'module.exports = 2;\n')
+        edited_sync = system_sync.sync_brain(brain)
         check(
             '5. file con user da sua thi KHONG bi ghi de',
-            'CUA USER' in (sk / 'tools' / 'lib.js').read_text(encoding='utf-8')
-            and 'skills/demo-skill/tools/lib.js' in res4['kept_user'],
+            'CUA USER' in read(installed / 'tools' / 'lib.js')
+            and f'skills/{SLUG}/tools/lib.js' in edited_sync['kept_user'],
         )
 
-        # ── 4. skill đang TẮT: file con nằm trong .disabled ───────────────────────
-        brain2 = tmp / 'brain2'
-        (brain2 / 'skills' / '.disabled' / 'demo-skill').mkdir(parents=True)
-        (brain2 / 'skills' / '.disabled' / 'demo-skill' / 'SKILL.md').write_text(
-            '---\nname: Demo\ndescription: demo\n---\nThan skill\n', encoding='utf-8'
+        # 4. A disabled skill keeps its extra files inside .disabled.
+        disabled_brain = workdir / 'brain2'
+        disabled_skill = disabled_brain / 'skills' / '.disabled' / SLUG
+        write(disabled_skill / 'SKILL.md', SKILL_TEXT)
+        system_sync.sync_brain(disabled_brain)
+        check(
+            '4. skill TAT: file con vao .disabled', (disabled_skill / 'tools' / 'run.js').is_file()
         )
-        system_sync.sync_brain(brain2)
-        off = brain2 / 'skills' / '.disabled' / 'demo-skill'
-        check('4. skill TAT: file con vao .disabled', (off / 'tools' / 'run.js').is_file())
         check(
             '4b. skill TAT: KHONG tao cay bat song song',
-            not (brain2 / 'skills' / 'demo-skill').exists(),
+            not (disabled_brain / 'skills' / SLUG).exists(),
         )
 
-        # ── mirror sang .claude/skills mang theo cây con ──────────────────────────
+        # The .claude/skills mirror carries the extra files along.
         system_sync.mirror_skills(brain)
-        mir = brain / '.claude' / 'skills' / 'demo-skill'
+        mirrored = brain / '.claude' / 'skills' / SLUG
         check(
             '6. mirror sang .claude/skills mang ca cay con',
-            (mir / 'SKILL.md').is_file() and (mir / 'tools' / 'run.js').is_file(),
+            (mirrored / 'SKILL.md').is_file() and (mirrored / 'tools' / 'run.js').is_file(),
         )
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(workdir, ignore_errors=True)
 
     print()
     if _fails:

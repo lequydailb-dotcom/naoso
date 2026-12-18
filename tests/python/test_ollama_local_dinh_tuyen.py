@@ -1,24 +1,28 @@
-"""Chat bằng model Ollama MÁY NHÀ phải chạy đúng engine Ollama, không rơi xuống `claude`.
+"""Chatting with a HOME-MACHINE Ollama model must run on the Ollama engine and
+never drop to `claude`.
 
-    python tests/run.py ollama_local_dinh_tuyen     (KHÔNG mạng)
+    python tests/run.py ollama_local_dinh_tuyen     (NO network)
 
-Lỗi đã gặp: chọn model local `qwen3:4b-instruct`, gõ "hello", Naota trả
-về "There's an issue with the selected model (qwen3:4b-instruct). It may not exist or you
-may not have access to it." Câu đó KHÔNG có trong mã nguồn Naota - nó do chính binary
-`claude` in ra. Badge dưới câu trả lời ghi `cli · qwen3:4b-instruct`, tức lượt chat đã bị
-đưa cho Claude Code kèm tên model của Ollama.
+The bug: pick the local model `qwen3:4b-instruct`, type "hello", and Naota replied
+"There's an issue with the selected model (qwen3:4b-instruct). It may not exist
+or you may not have access to it." That sentence is NOT in Naota's source; the
+`claude` binary prints it. The badge under the reply read `cli ·
+qwen3:4b-instruct`, so the turn had been handed to Claude Code along with an
+Ollama model name.
 
-Gốc của lỗi: `ollama-local` có `key_field = None`, vì thứ xác thực nó là một ĐỊA CHỈ chứ
-không phải một khoá. Nhưng mọi cổng định tuyến trong main.py hỏi `kind == "api" and
-api_key` để biết một nhà API có chạy được không - khoá rỗng vĩnh viễn nghĩa là trượt hết
-các nhánh API rồi rơi xuống nhánh CLI cuối cùng. `aux_engine` đã miễn kiểm khoá rỗng cho
-nhà này từ lâu (agent chạy được), chỉ đường chat bị bỏ quên.
+Root cause: `ollama-local` has `key_field = None`, because what authenticates it
+is an ADDRESS, not a key. Yet every routing gate in main.py asks `kind == "api"
+and api_key` to decide whether an API provider can run, and a key that is always
+empty fails every API branch and falls through to the last one, the CLI.
+`aux_engine` had long exempted this provider from the empty-key check (agents
+worked); only the chat path was forgotten.
 
-Hai lớp chắn, mỗi lớp một canary - bỏ lớp nào lỗi cũng quay lại ở hình dạng hơi khác:
-  1. `_provider_key` dịch ĐỊA CHỈ thành khoá dùng được, nên các cổng kia tự đúng.
-  2. Nhánh CLI không cầm tên model của nhà khác nữa: rơi về bộ não mặc định là có chủ ý,
-     nhưng phải rơi CẢ MODEL theo nó, không thì `claude --model qwen3:4b-instruct`.
-"""
+Two guards, one canary each; drop either and the bug returns in a slightly
+different shape:
+  1. `_provider_key` turns the ADDRESS into a usable key, so the gates come out right on their own.
+  2. The CLI branch no longer carries another provider's model name: falling back to the default
+     brain is intended, but the MODEL must fall back with it, or it becomes
+     `claude --model qwen3:4b-instruct`."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import sys
@@ -28,106 +32,110 @@ try:
 except Exception:
     pass
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
 import main  # noqa: E402
 
-# Lấy qua getattr: thiếu hàm thì test phải báo hỏng GỌN rồi chạy tiếp mấy khẳng định định
-# tuyến bên dưới - đó mới là chỗ nói lên bệnh thật. Chết bằng traceback ngay đây thì người
-# đọc log chỉ thấy "thiếu hàm", không thấy "lượt chat đi nhầm engine".
-_pkey = getattr(main, '_provider_key', None)
-DEF_OL = main._provider_def('ollama-local')
-CO_DIA_CHI = {
-    'main': {'provider': 'ollama-local', 'model': 'qwen3:4b-instruct'},
+# Fetched with getattr: if the helper is missing, the test should report it briefly and carry
+# on to the routing checks below, which are what reveal the real illness. A traceback right
+# here would show "helper missing" in the log, not "the chat went to the wrong engine".
+provider_key = getattr(main, '_provider_key', None)
+OLLAMA_LOCAL = main._provider_def('ollama-local')
+LOCAL_MODEL = 'qwen3:4b-instruct'
+WITH_ADDRESS = {
+    'main': {'provider': 'ollama-local', 'model': LOCAL_MODEL},
     'ollama_local_endpoint': 'http://127.0.0.1:11434',
 }
+PIN_TO_LOCAL = {'pinned_provider': 'ollama-local', 'pinned_model': LOCAL_MODEL}
 
-# ---- 1. Địa chỉ là thứ xác thực, không phải khoá ----
-check(
+# ---- 1. The address authenticates, not a key ----
+expect(
     'card Ollama máy nhà vẫn KHÔNG đòi khoá (key_field None)',
-    DEF_OL['key_field'] is None and DEF_OL['kind'] == 'api',
+    OLLAMA_LOCAL['key_field'] is None and OLLAMA_LOCAL['kind'] == 'api',
 )
-check('có hàm dịch địa chỉ thành khoá dùng được', callable(_pkey))
-_pkey = _pkey or (lambda *a, **k: '')
-check(
-    'có địa chỉ, không đặt khoá → vẫn ra một khoá dùng được', _pkey(CO_DIA_CHI, DEF_OL) == 'local'
+expect('có hàm dịch địa chỉ thành khoá dùng được', callable(provider_key))
+provider_key = provider_key or (lambda *a, **k: '')
+expect(
+    'có địa chỉ, không đặt khoá → vẫn ra một khoá dùng được',
+    provider_key(WITH_ADDRESS, OLLAMA_LOCAL) == 'local',
 )
-check(
+expect(
     'người dùng có đặt khoá (Ollama sau reverse proxy) → dùng đúng khoá đó',
-    _pkey({**CO_DIA_CHI, 'ollama_local_key': 'bi-mat'}, DEF_OL) == 'bi-mat',
+    provider_key({**WITH_ADDRESS, 'ollama_local_key': 'bi-mat'}, OLLAMA_LOCAL) == 'bi-mat',
 )
-check(
+expect(
     'CANARY: chưa đặt địa chỉ thì khoá RỖNG THẬT (ghim rơi về mặc định chung)',
-    _pkey({'ollama_local_endpoint': ''}, DEF_OL) == '',
+    provider_key({'ollama_local_endpoint': ''}, OLLAMA_LOCAL) == '',
 )
-check(
+expect(
     'nhà khác không bị hàm này đụng tới',
-    _pkey({'groq_api_key': 'gsk_x'}, main._provider_def('groq')) == 'gsk_x',
+    provider_key({'groq_api_key': 'gsk_x'}, main._provider_def('groq')) == 'gsk_x',
 )
 
-# ---- 2. Model chính là Ollama máy nhà ----
-prov, kind, key, model = main._chat_provider(CO_DIA_CHI)
-check(
+# ---- 2. Home-machine Ollama as the main model ----
+provider, kind, key, model = main._chat_provider(WITH_ADDRESS)
+expect(
     'model chính Ollama máy nhà → định tuyến đúng nhà, đúng tên model',
-    prov == 'ollama-local' and kind == 'api' and model == 'qwen3:4b-instruct',
+    provider == 'ollama-local' and kind == 'api' and model == LOCAL_MODEL,
 )
-# Đây là bất biến THẬT sự bị vỡ trong lỗi đó: 8 cổng trong main.py đều hỏi đúng
-# biểu thức này, nên chỉ cần nó đúng là cả 8 cổng cùng đúng.
-check(
+# This is the invariant that actually broke: all 8 routing gates in main.py ask exactly this
+# expression, so when it holds, all 8 hold.
+expect(
     "CANARY: cổng `kind == 'api' and api_key` cho qua (8 cổng định tuyến đều hỏi câu này)",
     bool(kind == 'api' and key),
 )
 
-# ---- 3. Ghim theo phiên ----
-prov, kind, key, model = main._chat_provider_for_session(
-    CO_DIA_CHI, {'pinned_provider': 'ollama-local', 'pinned_model': 'qwen3:4b-instruct'}
-)
-check(
+# ---- 3. Session pins ----
+provider, kind, key, model = main._chat_provider_for_session(WITH_ADDRESS, PIN_TO_LOCAL)
+expect(
     'CANARY: ghim phiên vào Ollama máy nhà KHÔNG bị coi là ghim hỏng',
-    prov == 'ollama-local' and model == 'qwen3:4b-instruct' and bool(key),
+    provider == 'ollama-local' and model == LOCAL_MODEL and bool(key),
 )
 
-# Gỡ địa chỉ sau khi ghim = ghim hỏng thật, phải rơi về mặc định chung chứ không chết lượt.
-prov, kind, key, model = main._chat_provider_for_session(
+# Removing the address after pinning really breaks the pin; it must fall back to the shared
+# default instead of killing the turn.
+provider, kind, key, model = main._chat_provider_for_session(
     {'main': {'provider': 'anthropic-cli', 'model': 'opus'}, 'ollama_local_endpoint': ''},
-    {'pinned_provider': 'ollama-local', 'pinned_model': 'qwen3:4b-instruct'},
+    PIN_TO_LOCAL,
 )
-check(
+expect(
     'gỡ địa chỉ sau khi ghim → rơi về mặc định chung như mọi ghim hỏng khác',
-    prov == 'anthropic-cli' and model == 'opus',
+    provider == 'anthropic-cli' and model == 'opus',
 )
 
-SRC = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
 
-# ---- 4. Thanh model phải nói đúng sự thật ----
-# Đây chính là chữ "ghim hỏng" trong ảnh: /sessions/{id}/meta tính pin_ok bằng khoá, nên
-# Ollama máy nhà chạy ngon mà nhãn vẫn kêu hỏng. Hai nơi phải giải nghĩa khoá GIỐNG NHAU.
-check(
+# ---- 4. The model bar has to tell the truth ----
+# This is the "broken pin" label from the screenshot: /sessions/{id}/meta computed pin_ok from
+# the key, so a working home Ollama was still labelled broken. Both places must read the key
+# THE SAME WAY.
+expect(
     'CANARY: pin_ok dùng chung cách giải nghĩa khoá với đường định tuyến',
     # The check moved into `_pin_health`, shared by /sessions/{id}/meta and the Naota Core card.
-    'ok = bool(d) and (d.get("kind") != "api" or bool(_provider_key(mcfg, d)))' in SRC
-    and 'sess["pin_ok"], lim_until = _pin_health(' in SRC
-    and 'key = mcfg.get(d["key_field"], "") if d and d.get("key_field") else ""' not in SRC,
+    'if spec.get("kind") == "api" and not _provider_key(mcfg, spec):' in main_src
+    and 'healthy, limited_until = _pin_health(model_cfg, pinned)' in main_src
+    and 'row["pin_ok"] = healthy' in main_src
+    and 'key = mcfg.get(d["key_field"], "") if d and d.get("key_field") else ""' not in main_src,
 )
 
-# ---- 5. Nhánh CLI không được cầm tên model của nhà khác ----
-check(
+# ---- 5. The CLI branch must not carry another provider's model name ----
+expect(
     'CANARY: nhánh Claude Code chỉ nhận model khi provider ĐÚNG là anthropic-cli',
-    SRC.count('cli.model = ((api_model if prov == "anthropic-cli" else "")') == 2,
+    main_src.count('cli.model = ((api_model if prov == "anthropic-cli" else "")') == 2,
 )
-check(
+expect(
     'CANARY: không còn chỗ nào ném thẳng api_model cho binary `claude`',
-    'cli.model = api_model or mcfg.get' not in SRC,
+    'cli.model = api_model or mcfg.get' not in main_src,
 )
 
-if _fails:
-    print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))
+if failed_labels:
+    print(f'\nFAIL {len(failed_labels)} muc: ' + ', '.join(failed_labels))
     sys.exit(1)
 print('\nOK - test_ollama_local_dinh_tuyen: tat ca pass')

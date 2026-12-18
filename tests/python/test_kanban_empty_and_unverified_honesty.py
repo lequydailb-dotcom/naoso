@@ -1,4 +1,5 @@
-"""Kanban honesty: reject empty worker outputs and warn on unverified acceptance."""
+"""Kanban honesty: reject empty worker outputs and warn on unverified
+acceptance."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -34,10 +35,10 @@ def _exec(text):
 def _feature(tmp_path):
     brain = tmp_path / 'brain'
     brain.mkdir(exist_ok=True)
-    reports = []
+    posted_reports = []
 
     async def report(*a, **k):
-        reports.append((a, k))
+        posted_reports.append((a, k))
         return True
 
     deps = TasksDeps(
@@ -51,22 +52,25 @@ def _feature(tmp_path):
         state_dir=tmp_path / 'state',
         report=report,
     )
-    feature = TasksFeature(deps)
-    feature._base_cli = lambda *a, **k: object()
-    # One event loop for the whole life of this feature. TasksFeature keeps a per-brain asyncio.Lock (_asnapshot); one
-    # first used on a loop cannot be awaited from another, and a fresh asyncio.run() per step made this file fail at
-    # random on a loaded CI runner ("Lock ... is bound to a different event loop"). Production runs on one loop.
-    feature._test_loop = asyncio.new_event_loop()
-    return feature, str(brain), reports
+    board = TasksFeature(deps)
+    board._base_cli = lambda *a, **k: object()
+    # One event loop for the whole life of this feature.
+    # TasksFeature keeps a per-brain asyncio.Lock (_asnapshot);
+    # one first used on a loop cannot be awaited from another,
+    # and a fresh asyncio.run() per step made this file fail at
+    # random on a loaded CI runner ("Lock ... is bound to a
+    # different event loop"). Production runs on one loop.
+    board._test_loop = asyncio.new_event_loop()
+    return board, str(brain), posted_reports
 
 
-def _run(feature, coro):
-    return feature._test_loop.run_until_complete(coro)
+def _run(board, coro):
+    return board._test_loop.run_until_complete(coro)
 
 
-def _enqueue(feature, brain, meta=None, needs_approval=False):
-    tid = feature.store.enqueue(
-        feature._ensure(brain),
+def _enqueue(board, brain, meta=None, needs_approval=False):
+    task_id = board.store.enqueue(
+        board._ensure(brain),
         'Job',
         'produce report.md',
         capability='files',
@@ -76,25 +80,25 @@ def _enqueue(feature, brain, meta=None, needs_approval=False):
         dedupe_title=False,
     )
     if meta:
-        with feature.store._lock:
-            feature.store._db.execute(
-                'UPDATE tasks SET metadata_json=? WHERE id=?', (json.dumps(meta), tid)
+        with board.store._lock:
+            board.store._db.execute(
+                'UPDATE tasks SET metadata_json=? WHERE id=?', (json.dumps(meta), task_id)
             )
-            feature.store._db.commit()
-    return tid
+            board.store._db.commit()
+    return task_id
 
 
-def _run_once(feature, tid, execute):
-    feature._execute = execute
+def _run_once(board, task_id, execute):
+    board._execute = execute
 
     async def go():
-        assert await feature._claim_and_spawn(tid)
-        worker = feature._workers.get(tid)
+        assert await board._claim_and_spawn(task_id)
+        worker = board._workers.get(task_id)
         if worker is not None:  # a fast worker may already have finished and removed itself
             await worker
-        return feature.store.get_task(tid)
+        return board.store.get_task(task_id)
 
-    return _run(feature, go())
+    return _run(board, go())
 
 
 @pytest.fixture(autouse=True)
@@ -107,121 +111,133 @@ def _english_ui():
 
 
 def test_verified_ai_pass_reports_green_check(tmp_path):
-    feature, brain, reports = _feature(tmp_path)
-    tid = _enqueue(feature, brain, {'acceptance': ['report.md exists']})
-    feature._query = lambda _cli, _p: asyncio.sleep(
+    board, brain, posted_reports = _feature(tmp_path)
+    task_id = _enqueue(board, brain, {'acceptance': ['report.md exists']})
+    board._query = lambda _cli, _p: asyncio.sleep(
         0, result=('{"pass": true, "missing": ""}', '', [])
     )
-    t = _run_once(feature, tid, _exec('Wrote report.md.'))
-    msg, kw = reports[0][0][1], reports[0][1]
-    assert t['status'] == 'done' and t['metadata']['acceptance_check'] == 'ai'
-    assert msg.startswith('✅') and kw['quiet'] is True and kw['viec']['acceptance_check'] == 'ai'
-    assert TasksFeature._calm(t) == ''
-    feature.store.close()
+    task = _run_once(board, task_id, _exec('Wrote report.md.'))
+    report_text, report_opts = posted_reports[0][0][1], posted_reports[0][1]
+    assert task['status'] == 'done' and task['metadata']['acceptance_check'] == 'ai'
+    assert (
+        report_text.startswith('✅')
+        and report_opts['quiet'] is True
+        and report_opts['viec']['acceptance_check'] == 'ai'
+    )
+    assert TasksFeature._calm(task) == ''
+    board.store.close()
 
 
 def test_empty_output_retries_once_then_blocks_while_silent_stays_quiet(tmp_path):
-    feature, brain, reports = _feature(tmp_path)
-    tid = _enqueue(feature, brain, {'acceptance': ['report.md exists']})
-    passed, why, how = _run(
-        feature, feature._check_acceptance(feature.store.get_task(tid), '  \n ')
+    board, brain, posted_reports = _feature(tmp_path)
+    task_id = _enqueue(board, brain, {'acceptance': ['report.md exists']})
+    accepted, reason, detail = _run(
+        board, board._check_acceptance(board.store.get_task(task_id), '  \n ')
     )
-    assert not passed and how == 'empty' and 'empty' in why.lower()
+    assert not accepted and detail == 'empty' and 'empty' in reason.lower()
 
-    first = _run_once(feature, tid, _exec('  \t '))
-    assert first['status'] == 'ready' and first['metadata']['acceptance_fixes'] == 1 and not reports
-    second = _run_once(feature, tid, _exec(''))
+    first_run = _run_once(board, task_id, _exec('  \t '))
     assert (
-        second['status'] == 'blocked'
-        and second['block_kind'] == ACCEPTANCE_FAILED
-        and len(reports) == 1
+        first_run['status'] == 'ready'
+        and first_run['metadata']['acceptance_fixes'] == 1
+        and not posted_reports
+    )
+    second_run = _run_once(board, task_id, _exec(''))
+    assert (
+        second_run['status'] == 'blocked'
+        and second_run['block_kind'] == ACCEPTANCE_FAILED
+        and len(posted_reports) == 1
     )
 
-    silent_tid = _enqueue(feature, brain, {'acceptance': ['report.md exists']})
-    silent_task = _run_once(feature, silent_tid, _exec('[SILENT]'))
+    silent_task_id = _enqueue(board, brain, {'acceptance': ['report.md exists']})
+    silent_task = _run_once(board, silent_task_id, _exec('[SILENT]'))
     assert silent_task['status'] == 'done' and silent_task['metadata']['silent'] is True
-    assert silent_task['metadata']['acceptance_check'] == 'silent' and len(reports) == 1
-    feature.store.close()
+    assert silent_task['metadata']['acceptance_check'] == 'silent' and len(posted_reports) == 1
+    board.store.close()
 
 
 @pytest.mark.parametrize('reply', [('', 'checker down'), ('not json', '')])
 def test_checker_error_or_bad_json_warns_unverified(tmp_path, reply):
-    feature, brain, reports = _feature(tmp_path)
-    tid = _enqueue(feature, brain, {'acceptance': ['report.md exists']})
-    feature._query = lambda _cli, _p: asyncio.sleep(0, result=(reply[0], reply[1], []))
-    t = _run_once(feature, tid, _exec('Finished draft.'))
-    msg, kw = reports[0][0][1], reports[0][1]
-    assert t['status'] == 'done' and t['metadata']['acceptance_check'] == 'unverified'
-    assert msg.startswith('⚠') and not msg.startswith('✅') and 'unverified' in msg.lower()
-    assert kw['quiet'] is True and kw['viec']['acceptance_check'] == 'unverified'
-    assert 'checker failed' in TasksFeature._calm(t).lower()
-    feature.store.close()
+    board, brain, posted_reports = _feature(tmp_path)
+    task_id = _enqueue(board, brain, {'acceptance': ['report.md exists']})
+    board._query = lambda _cli, _p: asyncio.sleep(0, result=(reply[0], reply[1], []))
+    task = _run_once(board, task_id, _exec('Finished draft.'))
+    report_text, report_opts = posted_reports[0][0][1], posted_reports[0][1]
+    assert task['status'] == 'done' and task['metadata']['acceptance_check'] == 'unverified'
+    assert (
+        report_text.startswith('⚠')
+        and not report_text.startswith('✅')
+        and 'unverified' in report_text.lower()
+    )
+    assert report_opts['quiet'] is True and report_opts['viec']['acceptance_check'] == 'unverified'
+    assert 'checker failed' in TasksFeature._calm(task).lower()
+    board.store.close()
 
 
 def test_review_task_with_unverified_checker_warns_honestly(tmp_path):
-    feature, brain, reports = _feature(tmp_path)
-    tid = _enqueue(feature, brain, {'acceptance': ['report.md exists']}, needs_approval=True)
-    feature._query = lambda _cli, _p: asyncio.sleep(0, result=('', 'checker down', []))
-    t = _run_once(feature, tid, _exec('Draft ready for approval.'))
-    msg, kw = reports[0][0][1], reports[0][1]
-    assert t['status'] == 'review' and t['metadata']['acceptance_check'] == 'unverified'
-    assert msg.startswith('⚠') and not msg.startswith('✅')
-    assert 'review' in msg.lower() and 'unverified' in msg.lower()
-    assert kw['quiet'] is False and kw['viec']['status'] == 'review'
-    assert kw['viec']['acceptance_check'] == 'unverified'
-    calm_review = TasksFeature._calm(t)
-    calm_done = TasksFeature._calm({**t, 'status': 'done'})
+    board, brain, posted_reports = _feature(tmp_path)
+    task_id = _enqueue(board, brain, {'acceptance': ['report.md exists']}, needs_approval=True)
+    board._query = lambda _cli, _p: asyncio.sleep(0, result=('', 'checker down', []))
+    task = _run_once(board, task_id, _exec('Draft ready for approval.'))
+    report_text, report_opts = posted_reports[0][0][1], posted_reports[0][1]
+    assert task['status'] == 'review' and task['metadata']['acceptance_check'] == 'unverified'
+    assert report_text.startswith('⚠') and not report_text.startswith('✅')
+    assert 'review' in report_text.lower() and 'unverified' in report_text.lower()
+    assert report_opts['quiet'] is False and report_opts['viec']['status'] == 'review'
+    assert report_opts['viec']['acceptance_check'] == 'unverified'
+    calm_review = TasksFeature._calm(task)
+    calm_done = TasksFeature._calm({**task, 'status': 'done'})
     assert 'review' in calm_review.lower() and 'unverified' in calm_review.lower()
     assert 'checker failed' in calm_review.lower() and calm_review != calm_done
-    feature.store.close()
+    board.store.close()
 
 
 def test_fixed_acceptance_fallback_checked_without_specifier(tmp_path):
-    feature, brain, _ = _feature(tmp_path)
-    tid = _enqueue(feature, brain, {FIXED_ACCEPTANCE: ['report.md exists']})
-    prompts = []
+    board, brain, _ = _feature(tmp_path)
+    task_id = _enqueue(board, brain, {FIXED_ACCEPTANCE: ['report.md exists']})
+    seen_prompts = []
 
     async def query(_cli, prompt):
-        prompts.append(prompt)
+        seen_prompts.append(prompt)
         return '{"pass": false, "missing": "report.md missing"}', '', []
 
-    feature._query = query
-    _run(feature, feature._execute(feature.store.get_task(tid)))
-    assert prompts and 'report.md exists' in prompts[0]
-    prompts.clear()
+    board._query = query
+    _run(board, board._execute(board.store.get_task(task_id)))
+    assert seen_prompts and 'report.md exists' in seen_prompts[0]
+    seen_prompts.clear()
 
-    t = _run_once(feature, tid, _exec('Done.'))
-    assert prompts and 'report.md exists' in prompts[0]
-    assert t['status'] == 'ready' and t['metadata']['acceptance_fixes'] == 1
+    task = _run_once(board, task_id, _exec('Done.'))
+    assert seen_prompts and 'report.md exists' in seen_prompts[0]
+    assert task['status'] == 'ready' and task['metadata']['acceptance_fixes'] == 1
 
-    tid_v = _enqueue(feature, brain, needs_approval=True)
-    assert feature.store.claim(tid_v, 'w')
-    feature.store.complete(
-        tid_v,
+    verify_task_id = _enqueue(board, brain, needs_approval=True)
+    assert board.store.claim(verify_task_id, 'w')
+    board.store.complete(
+        verify_task_id,
         'w',
         'Wrote report.md.',
         needs_approval=True,
         metadata={FIXED_ACCEPTANCE: ['report.md exists'], 'acceptance_check': 'unverified'},
     )
-    prompts.clear()
+    seen_prompts.clear()
 
     async def verify_pass(_cli, prompt):
-        prompts.append(prompt)
+        seen_prompts.append(prompt)
         return '{"pass": true, "missing": ""}', '', []
 
     async def run_verify():
-        res = await feature.verify(tid_v, brain=brain)
-        if feature._verify_jobs:
-            await asyncio.gather(*list(feature._verify_jobs))
-        return res
+        verdict = await board.verify(verify_task_id, brain=brain)
+        if board._verify_jobs:
+            await asyncio.gather(*list(board._verify_jobs))
+        return verdict
 
-    feature._query = verify_pass
-    res = _run(feature, run_verify())
-    assert res['ok'] and res['started']
-    assert prompts and 'report.md exists' in prompts[0]
-    verified = feature.store.get_task(tid_v)
+    board._query = verify_pass
+    verdict = _run(board, run_verify())
+    assert verdict['ok'] and verdict['started']
+    assert seen_prompts and 'report.md exists' in seen_prompts[0]
+    verified = board.store.get_task(verify_task_id)
     assert verified['status'] == 'review' and verified['metadata']['acceptance_check'] == 'ai'
-    feature.store.close()
+    board.store.close()
 
 
 if __name__ == '__main__':

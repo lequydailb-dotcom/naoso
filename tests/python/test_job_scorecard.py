@@ -375,7 +375,7 @@ check(
 src = inspect.getsource(self_improve)
 check(
     'a loop is scored by its own verify run',
-    'job_scorecard.run(f"loop:{slug}@{brain}", "loop"' in src
+    "job_scorecard.run(f'loop:{slug}@{brain}', 'loop'" in src
     and 'if verify_failed:' in src
     and '_score.fail(job_scorecard.CAUSE_MODEL, verify_line' in src,
 )

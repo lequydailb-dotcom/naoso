@@ -133,21 +133,21 @@ api.guiTinCho();
 check('gọi lần hai (lưới thời gian nổ muộn) KHÔNG gửi lặp', daGui.length === 1);
 
 // ---- 3. Khúc audio treo im thì đi tiếp, không làm câm cả câu ----
-check('có bộ canh treo cho khúc audio', /_canhTreo\(audio, onFail\);/.test(voiceSrc));
-check('đường iOS cũng được canh', /this\._canhTreo\(a, onFail\);/.test(voiceSrc));
+check('có bộ canh treo cho khúc audio', /_canhTreo\(audio, failed\);/.test(voiceSrc));
+check('đường iOS cũng được canh', /this\._canhTreo\(player, failed\);/.test(voiceSrc));
 check(
   'hai ngưỡng: chưa phát chờ rộng tay, đang phát cắt sớm',
   /TREO_CHUA_PHAT = 12/.test(voiceSrc) &&
     /TREO_DANG_PHAT = 6/.test(voiceSrc) &&
-    /im >= \(t > 0 \? NaotaVoice\.TREO_DANG_PHAT : NaotaVoice\.TREO_CHUA_PHAT\)/.test(voiceSrc),
+    /position > 0 \? NaotaVoice\.TREO_DANG_PHAT : NaotaVoice\.TREO_CHUA_PHAT/.test(voiceSrc),
 );
 check(
   'tạm dừng có chủ ý KHÔNG bị tính là treo',
-  /if \(this\._paused\) \{ im = 0; return; \}/.test(voiceSrc),
+  /if \(this\._paused\) \{\s*stillTicks = 0;[^\n]*\n\s*return;\s*\}/.test(voiceSrc),
 );
 check(
   'audio đã đổi hoặc đã hết thì thôi canh',
-  /if \(this\.currentAudio !== audio \|\| audio\.ended\) \{ this\._huyCanhTreo\(\); return; \}/.test(
+  /if \(this\.currentAudio !== audio \|\| audio\.ended\) \{\s*this\._huyCanhTreo\(\);\s*return;\s*\}/.test(
     voiceSrc,
   ),
 );
@@ -157,7 +157,7 @@ check(
 );
 check(
   'giọng lỗi phải báo lên giao diện',
-  /this\.onPlaybackError\("tts-unavailable"\)/.test(voiceSrc),
+  /this\.onPlaybackError\('tts-unavailable'\)/.test(voiceSrc),
 );
 
 // Chạy thật vòng canh treo bằng đồng hồ giả: audio đứng im -> phải gọi onFail.

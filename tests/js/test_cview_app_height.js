@@ -35,7 +35,7 @@ check(
   'the keyboard rule still sets the page layer to the visible part',
   /body\.kb-open \.cview \{[^}]*height:\s*calc\(var\(--vv-h/.test(css),
 );
-check('mobile-chat.js still measures --app-h', mc.includes('rootStyle.setProperty("--app-h"'));
+check('mobile-chat.js still measures --app-h', mc.includes("rootStyle.setProperty('--app-h'"));
 
 if (fails) {
   console.log(fails + ' FAIL');

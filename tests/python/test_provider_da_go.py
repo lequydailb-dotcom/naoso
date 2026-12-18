@@ -1,26 +1,29 @@
-"""Gỡ một provider thì cấu hình CŨ của người dùng phải được nắn lại, không được hỏng câm.
+"""When a provider is removed, a user's OLD config pointing at it gets steered
+back, instead of breaking silently.
 
-    python tests/run.py provider_da_go       (KHÔNG mạng)
+    python tests/run.py provider_da_go       (NO network)
 
-Vì sao có file này. Một bản cũ đã gỡ hẳn engine Gemini CLI. Ai đang ĐẶT NÓ làm model chính thì
-sau khi cập nhật, `settings.json` của họ vẫn ghi `model.main.provider = "gemini-cli"` - một
-provider không còn tồn tại. Đo trên máy trước khi vá, chuỗi hỏng đúng như sau:
+Background: an earlier release dropped the Gemini CLI engine for good. Anyone who
+had it as their MAIN model updated and still had
+`model.main.provider = "gemini-cli"` in `settings.json`, a provider that no longer
+exists. Measured on a machine before the fix, the failure went like this:
 
-  1. `_provider_def("gemini-cli")` trả None.
-  2. Trang Models KHÔNG thẻ nào mang nhãn MAIN - người dùng mở ra không hiểu mình đang dùng gì.
-  3. `_chat_provider` rơi về `kind="cli"` mặc định, tức lượt chat chạy bằng CLAUDE CODE, nhưng
-     mang theo `model="gemini-2.5-pro"` - tên model của nhà khác.
+  1. `_provider_def("gemini-cli")` returns None.
+  2. NO card on the Models page carries the MAIN label, so the user cannot tell what is in use.
+  3. `_chat_provider` falls back to the default `kind="cli"`, so chat turns run on CLAUDE CODE
+     while passing along `model="gemini-2.5-pro"`, another vendor's model name.
 
-Không có câu lỗi nào ở cả ba bước. Đây đúng là hạng hỏng câm mà repo này canh khắp nơi, chỉ
-khác là nó nằm ở đường DI TRÚ chứ không ở đường chạy - nên không test nào cũ bắt được.
+None of the three steps prints an error. It is exactly the silent kind of breakage
+this repo guards against everywhere, only this time on the MIGRATION path rather
+than the run path, so no older test noticed.
 
-Hai lớp đỡ, và test này canh cả hai vì chúng đỡ hai ca khác nhau:
+Two safety nets, both checked here because each one catches a different case:
 
-  - `config._nan_provider_da_go` nắn lúc ĐỌC settings. Phủ được `aux_engine`, thứ đọc thẳng
-    settings chứ không đi qua `main`.
-  - `main._effective_main` tự kiểm provider còn trong `PROVIDER_DEFS` không. Phủ được cfg do
-    nơi khác DỰNG TAY (bot chuyên trách, test, người sửa file), không đi qua `read_settings`.
-"""
+  - `config._nan_provider_da_go` fixes things while READING settings. It covers
+    `aux_engine`, which reads settings directly instead of going through `main`.
+  - `main._effective_main` checks the provider is still in `PROVIDER_DEFS`. It covers
+    configs BUILT BY HAND elsewhere (dedicated bots, tests, a hand-edited file) that
+    never pass through `read_settings`."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -33,136 +36,140 @@ import config as cfgmod  # noqa: E402
 import main  # noqa: E402
 import aux_engine  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, note=''):
+    detail = ('  [' + str(note) + ']') if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        failed_labels.append(label)
 
 
-_GO = 'gemini-cli'  # provider đã gỡ
+REMOVED = 'gemini-cli'
+APP_DEFAULT = 'anthropic-cli'
 
-check('bảng provider đã gỡ có khai nó', _GO in cfgmod._PROVIDER_DA_GO)
-check(
+
+def provider_of(slot):
+    return (slot or {}).get('provider')
+
+
+def save_model_settings(**model_fields):
+    """Write the given keys into settings.model through the normal write path, then
+    read the settings back the way the app would."""
+    settings = cfgmod.read_settings()
+    settings['model'].update(model_fields)
+    cfgmod.write_settings(settings)
+    return cfgmod.read_settings()
+
+
+expect('bảng provider đã gỡ có khai nó', REMOVED in cfgmod._PROVIDER_DA_GO)
+expect(
     'CANARY: và nó THẬT SỰ không còn trong PROVIDER_DEFS '
     '(bảng kia mà kể tên một provider vẫn sống là nắn nhầm)',
-    main._provider_def(_GO) is None,
+    main._provider_def(REMOVED) is None,
 )
 
-
-# ============================================================
-# 1. Lớp một: nắn lúc đọc settings
-# ============================================================
-_cfg = cfgmod.read_settings()
-_cfg['model']['main'] = {'provider': _GO, 'model': 'gemini-2.5-pro'}
-_cfg['model']['engine'] = _GO
-_cfg['model']['auxiliary'] = {'provider': _GO, 'model': 'gemini-2.5-flash'}
-cfgmod.write_settings(_cfg)
-
-_lai = cfgmod.read_settings()
-check(
+# ---- 1. First net: fixed while reading settings ----
+reread = save_model_settings(
+    main={'provider': REMOVED, 'model': 'gemini-2.5-pro'},
+    engine=REMOVED,
+    auxiliary={'provider': REMOVED, 'model': 'gemini-2.5-flash'},
+)
+model_cfg = reread['model']
+expect(
     'model chính trỏ vào provider đã gỡ -> nắn về rỗng',
-    (_lai['model']['main'] or {}).get('provider') in ('', None),
-    _lai['model']['main'],
+    provider_of(model_cfg['main']) in ('', None),
+    model_cfg['main'],
 )
-check(
+expect(
     'CANARY: trường legacy `engine` cũng phải nắn - bỏ sót nó là `_effective_main` '
     'suy ngược ra đúng provider vừa gỡ',
-    _lai['model'].get('engine') != _GO,
-    _lai['model'].get('engine'),
+    model_cfg.get('engine') != REMOVED,
+    model_cfg.get('engine'),
 )
-check(
+expect(
     'model việc nền cũng nắn',
-    (_lai['model']['auxiliary'] or {}).get('provider') in ('', None),
-    _lai['model']['auxiliary'],
+    provider_of(model_cfg['auxiliary']) in ('', None),
+    model_cfg['auxiliary'],
 )
 
-_em = main._effective_main(_lai)
-check(
+effective = main._effective_main(reread)
+expect(
     'model chính hiệu lực về mặc định của app, không phải provider đã gỡ',
-    _em['provider'] == 'anthropic-cli',
-    _em,
+    effective['provider'] == APP_DEFAULT,
+    effective,
 )
-_prov, _kind, _key, _model = main._chat_provider(_lai['model'])
-check('lượt chat chạy bằng đúng engine mặc định', _prov == 'anthropic-cli', _prov)
-check(
+chat_provider, _kind, _key, chat_model = main._chat_provider(model_cfg)
+expect('lượt chat chạy bằng đúng engine mặc định', chat_provider == APP_DEFAULT, chat_provider)
+expect(
     'CANARY: và KHÔNG mang theo model của nhà đã gỡ '
     "(đưa 'gemini-2.5-pro' cho Claude Code là hỏng câm)",
-    _model != 'gemini-2.5-pro',
-    _model,
+    chat_model != 'gemini-2.5-pro',
+    chat_model,
 )
 
-_view = main._providers_view(_lai)
-_main_ids = [p['id'] for p in _view if p['is_main']]
-check(
+main_cards = [card['id'] for card in main._providers_view(reread) if card['is_main']]
+expect(
     'CANARY: trang Models có ĐÚNG MỘT thẻ mang nhãn MAIN '
     '(trước khi vá là KHÔNG thẻ nào, người dùng mở ra không biết đang dùng gì)',
-    len(_main_ids) == 1,
-    _main_ids,
+    len(main_cards) == 1,
+    main_cards,
 )
 
-check(
+aux_spec = aux_engine.read_spec(reread)
+expect(
     'model việc nền cũng về mặc định, không giữ provider đã gỡ',
-    aux_engine.read_spec(_lai).get('provider') != _GO,
-    aux_engine.read_spec(_lai),
+    aux_spec.get('provider') != REMOVED,
+    aux_spec,
 )
 
-
-# ============================================================
-# 2. Lớp hai: cfg dựng TAY, không đi qua read_settings
-# ============================================================
-_tay = {'model': {'main': {'provider': _GO, 'model': 'gemini-2.5-pro'}, 'engine': 'cli'}}
-check(
+# ---- 2. Second net: a config built by hand, never read from disk ----
+hand_built = {'model': {'main': {'provider': REMOVED, 'model': 'gemini-2.5-pro'}, 'engine': 'cli'}}
+expect(
     'cfg dựng tay vẫn được `_effective_main` đỡ',
-    main._effective_main(_tay)['provider'] == 'anthropic-cli',
-    main._effective_main(_tay),
+    main._effective_main(hand_built)['provider'] == APP_DEFAULT,
+    main._effective_main(hand_built),
 )
-check('và `_chat_provider` theo đó', main._chat_provider(_tay['model'])[0] == 'anthropic-cli')
+expect(
+    'và `_chat_provider` theo đó',
+    main._chat_provider(hand_built['model'])[0] == APP_DEFAULT,
+)
 
-
-# ============================================================
-# 3. KHÔNG được đụng vào cấu hình hợp lệ
-# ============================================================
-# Hàng rào nào cũng phải chứng minh nó không bắt oan. Nắn nhầm một provider đang sống là đá
-# người dùng ra khỏi bộ não họ đã chọn, im lặng - còn tệ hơn cái nó định chữa.
-for _ok in ('anthropic-cli', 'grok-cli', 'openrouter', 'groq'):
-    _c = {'model': {'main': {'provider': _ok, 'model': 'm'}}}
-    check(
-        f"provider còn sống '{_ok}' KHÔNG bị nắn",
-        main._effective_main(_c)['provider'] == _ok,
-        main._effective_main(_c),
+# ---- 3. Valid configs are left alone ----
+# Every safety net has to prove it does not catch the innocent. Steering away from a
+# provider that still exists would silently throw the user off the brain they chose,
+# which is worse than the bug being fixed.
+for alive in ('anthropic-cli', 'grok-cli', 'openrouter', 'groq'):
+    alive_cfg = {'model': {'main': {'provider': alive, 'model': 'm'}}}
+    expect(
+        f"provider còn sống '{alive}' KHÔNG bị nắn",
+        main._effective_main(alive_cfg)['provider'] == alive,
+        main._effective_main(alive_cfg),
     )
 
-_c2 = cfgmod.read_settings()
-_c2['model']['main'] = {'provider': 'grok-cli', 'model': 'grok-4.6'}
-_c2['model']['auxiliary'] = {'provider': 'groq', 'model': 'llama-3.3-70b-versatile'}
-cfgmod.write_settings(_c2)
-_lai2 = cfgmod.read_settings()
-check(
+reread = save_model_settings(
+    main={'provider': 'grok-cli', 'model': 'grok-4.6'},
+    auxiliary={'provider': 'groq', 'model': 'llama-3.3-70b-versatile'},
+)
+expect(
     'đọc lại: cấu hình hợp lệ còn nguyên vẹn',
-    (_lai2['model']['main'] or {}).get('provider') == 'grok-cli'
-    and (_lai2['model']['auxiliary'] or {}).get('provider') == 'groq',
-    (_lai2['model']['main'], _lai2['model']['auxiliary']),
+    provider_of(reread['model']['main']) == 'grok-cli'
+    and provider_of(reread['model']['auxiliary']) == 'groq',
+    (reread['model']['main'], reread['model']['auxiliary']),
 )
 
-
-# ============================================================
-# 4. Cảnh báo chỉ in MỘT lần mỗi tiến trình
-# ============================================================
-# `read_settings` được gọi liên tục (mỗi lượt chat, mỗi request). In mỗi lần là ngập nhật ký
-# máy chủ tới mức che mất lỗi thật.
-check('có cơ chế chống in lặp', isinstance(cfgmod._DA_BAO_GO, set) and len(cfgmod._DA_BAO_GO) > 0)
-
+# ---- 4. The warning is printed once per process ----
+# `read_settings` runs constantly (every chat turn, every request); logging each time
+# would bury real errors in the server log.
+expect(
+    'có cơ chế chống in lặp',
+    isinstance(cfgmod._DA_BAO_GO, set) and len(cfgmod._DA_BAO_GO) > 0,
+)
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + '; '.join(_fails))
+if failed_labels:
+    print(f'ĐỎ {len(failed_labels)} mục: ' + '; '.join(failed_labels))
 else:
     print('XANH: tất cả đều đạt')
-sys.exit(1 if _fails else 0)
+sys.exit(1 if failed_labels else 0)

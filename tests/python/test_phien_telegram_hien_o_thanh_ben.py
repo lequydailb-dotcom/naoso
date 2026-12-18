@@ -1,151 +1,173 @@
-"""Hội thoại Telegram phải HIỆN ở thanh bên dashboard, không chỉ nằm im trong DB.
+"""Telegram conversations SHOW in the dashboard sidebar instead of sitting unseen in the DB.
 
-    python tests/run.py phien_telegram_hien        (KHÔNG mạng)
+    python tests/run.py phien_telegram_hien        (offline)
 
-Lỗi đã gặp: chat mới từ Telegram như không được lưu. Lưu thì
-vẫn lưu đủ - `_tg_answer` gọi `append_message` mỗi lượt - nhưng danh sách không thấy đâu.
+The symptom: new Telegram chats seemed not to be saved. They were saved (`_tg_answer` calls
+`append_message` every turn), but the sidebar never listed them.
 
-Nguyên nhân: cột `sessions.brain` giữ NGUYÊN VĂN chuỗi mà chỗ tạo phiên truyền vào, và mỗi
-kênh viết một kiểu cho CÙNG một brain:
+The cause: `sessions.brain` stores the brain string exactly as the creating code passed it,
+and each channel spelled the SAME brain differently:
 
-  - dashboard gửi tên gọi tắt "brain" cho brain mặc định (app.js::currentBrainPath),
-  - Telegram `/brain` lưu ĐƯỜNG DẪN TUYỆT ĐỐI (`_tg_set_brain` nhận `hit["path"]` từ
-    /brains, mà endpoint đó trả path tuyệt đối cho MỌI brain, kể cả brain mặc định),
-  - loop config lưu kiểu thứ ba tuỳ người dùng đặt.
+  - the dashboard sends the short name "brain" for the default brain
+    (app.js::currentBrainPath);
+  - Telegram's `/brain` stores an ABSOLUTE PATH (`_tg_set_brain` takes `hit["path"]` from
+    /brains, which returns absolute paths for EVERY brain, the default one included);
+  - loop configs store a third spelling, whatever the user typed.
 
-`/sessions` lọc `WHERE s.brain = ?` bằng đúng một chuỗi, nên hai bên không bao giờ gặp nhau.
+`/sessions` filtered with `WHERE s.brain = ?` on one string, so the two never met.
 
-Bản vá có hai nửa và test này khoá cả hai:
-  1. GHI khoá chuẩn (`main._brain_key`) → phiên MỚI của mọi kênh nằm chung một khoá.
-  2. ĐỌC theo bí danh (`main._brain_keys` + `sessions.loc_brain`) → phiên CŨ đã lệch vẫn
-     hiện lên, không cần migration nào.
+The fix has two halves, and this file pins both:
+  1. WRITE the canonical key (`main._brain_key`), so NEW sessions from every channel share it.
+  2. READ by alias (`main._brain_keys` + `sessions.loc_brain`), so OLD mismatched sessions
+     still show, with no migration needed.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import os
 import sys
 import tempfile
 
-_TMP = tempfile.mkdtemp(prefix='naota-tgside-')
-os.environ.setdefault('NAOTA_STATE_DIR', _TMP)
-os.environ.setdefault('BRAINS_DIR', os.path.join(_TMP, 'brains'))
+TMP_DIR = tempfile.mkdtemp(prefix='naota-tgside-')
+os.environ.setdefault('NAOTA_STATE_DIR', TMP_DIR)
+os.environ.setdefault('BRAINS_DIR', os.path.join(TMP_DIR, 'brains'))
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
-from sessions import SessionStore, loc_brain  # noqa: E402
+from sessions import SessionStore  # noqa: E402
+from sessions import loc_brain  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
 
 
 # ============================================================
-# 1) loc_brain: một chuỗi hay danh sách bí danh, và "không lọc"
+# 1) loc_brain: one string, a list of aliases, or "no filter"
 # ============================================================
-check('không truyền brain thì KHÔNG lọc', loc_brain(None) == ('', []))
-check('chuỗi rỗng cũng KHÔNG lọc', loc_brain('') == ('', []))
-check('một chuỗi → so bằng', loc_brain('brain') == ('s.brain = ?', ['brain']))
+LOC_BRAIN_CASES = [
+    ('không truyền brain thì KHÔNG lọc', loc_brain(None), ('', [])),
+    ('chuỗi rỗng cũng KHÔNG lọc', loc_brain(''), ('', [])),
+    ('một chuỗi → so bằng', loc_brain('brain'), ('s.brain = ?', ['brain'])),
+]
+for label, actual, wanted in LOC_BRAIN_CASES:
+    expect(label, actual == wanted)
 
-cond, params = loc_brain(['brain', '/brains/Brain Default'])
-check('danh sách → IN (...)', cond == 's.brain IN (?,?)')
-check('danh sách giữ đủ tham số', params == ['brain', '/brains/Brain Default'])
-check(
+condition, params = loc_brain(['brain', '/brains/Brain Default'])
+expect('danh sách → IN (...)', condition == 's.brain IN (?,?)')
+expect('danh sách giữ đủ tham số', params == ['brain', '/brains/Brain Default'])
+expect(
     'danh sách bỏ trùng và bỏ rỗng',
     loc_brain(['brain', 'brain', '', None]) == ('s.brain = ?', ['brain']),
 )
-check('đổi được tên cột', loc_brain('brain', cot='x.brain')[0] == 'x.brain = ?')
+expect('đổi được tên cột', loc_brain('brain', cot='x.brain')[0] == 'x.brain = ?')
 
 
 # ============================================================
 # 2) _brain_key / _brain_keys
 # ============================================================
-mac_dinh = main._brain_key('brain')
-check('khoá chuẩn của brain mặc định là đường dẫn tuyệt đối', os.path.isabs(mac_dinh))
-check('tên gọi tắt và đường dẫn cho ra CÙNG một khoá', main._brain_key(mac_dinh) == mac_dinh)
+default_key = main._brain_key('brain')
+expect('khoá chuẩn của brain mặc định là đường dẫn tuyệt đối', os.path.isabs(default_key))
+expect('tên gọi tắt và đường dẫn cho ra CÙNG một khoá', main._brain_key(default_key) == default_key)
 
-keys = main._brain_keys('brain')
-check("bí danh của 'brain' có cả tên gọi tắt", 'brain' in keys)
-check("bí danh của 'brain' có cả đường dẫn tuyệt đối", mac_dinh in keys)
+aliases_from_name = main._brain_keys('brain')
+expect("bí danh của 'brain' có cả tên gọi tắt", 'brain' in aliases_from_name)
+expect("bí danh của 'brain' có cả đường dẫn tuyệt đối", default_key in aliases_from_name)
 
-keys_path = main._brain_keys(mac_dinh)
-check(
+aliases_from_path = main._brain_keys(default_key)
+expect(
     'đi từ ĐƯỜNG DẪN cũng ra đủ bí danh (chiều ngược lại)',
-    'brain' in keys_path and mac_dinh in keys_path,
+    'brain' in aliases_from_path and default_key in aliases_from_path,
 )
-check('không truyền gì thì không lọc', main._brain_keys('') == [])
+expect('không truyền gì thì không lọc', main._brain_keys('') == [])
 
-# Brain KHÁC brain mặc định không được kéo theo bí danh "brain" - lọc brain A mà ra hội
-# thoại của brain B là trộn hai bộ não, tệ hơn hẳn lỗi đang chữa.
-khac = os.path.join(_TMP, 'brains', 'Brain Khac')
-os.makedirs(khac, exist_ok=True)
-check("brain khác KHÔNG mang bí danh 'brain'", 'brain' not in main._brain_keys(khac))
+# Another brain must NOT pick up the "brain" alias: filtering brain A and getting brain B's
+# chats would mix two brains, which is far worse than the bug being fixed.
+other_brain = os.path.join(TMP_DIR, 'brains', 'Brain Khac')
+os.makedirs(other_brain, exist_ok=True)
+expect("brain khác KHÔNG mang bí danh 'brain'", 'brain' not in main._brain_keys(other_brain))
 
 
 # ============================================================
-# 3) Ca thật: Telegram lưu đường dẫn, dashboard hỏi "brain"
+# 3) The real case: Telegram stored a path, the dashboard asks for "brain"
 # ============================================================
-st = SessionStore(os.path.join(_TMP, 'side.db'))
+store = SessionStore(os.path.join(TMP_DIR, 'side.db'))
 
-# Phiên CŨ (trước bản vá): Telegram đã ghi đường dẫn tuyệt đối.
-cu = st.create_session(brain=mac_dinh, engine='cli', model='opus', channel='telegram')
-st.append_message(cu, 'user', 'doanh thu hom nay the nao')
 
-# Phiên MỚI: đi qua đúng đường Telegram thật.
-sess = {'cli': None, 'codex': None, 'or': None, 'last': None, 'sent': set(), 'brain': None}
-moi = main._tg_conv_sid(st, sess, mac_dinh, 'cli', 'opus')
-st.append_message(moi, 'user', 'chot don gium anh')
+def sidebar_ids(brain_filter):
+    return {session['id'] for session in store.list_sessions(brain=brain_filter)}
 
-# Và một phiên web bình thường.
-web = st.get_or_create(None, brain=main._brain_key('brain'), engine='cli', model='opus')
-st.append_message(web, 'user', 'chao Naota')
 
-thay = {s['id'] for s in st.list_sessions(brain=main._brain_keys('brain'))}
-check("thanh bên (brain='brain') thấy phiên Telegram CŨ", cu in thay)
-check("thanh bên (brain='brain') thấy phiên Telegram MỚI", moi in thay)
-check('thanh bên vẫn thấy phiên web', web in thay)
+# A session from before the fix: Telegram wrote the absolute path.
+old_telegram = store.create_session(
+    brain=default_key, engine='cli', model='opus', channel='telegram'
+)
+store.append_message(old_telegram, 'user', 'doanh thu hom nay the nao')
 
-check('phiên Telegram mới ghi khoá chuẩn', st.get_session(moi)['brain'] == mac_dinh)
-check(
+# A new session, created through the real Telegram path.
+telegram_state = {
+    'cli': None,
+    'codex': None,
+    'or': None,
+    'last': None,
+    'sent': set(),
+    'brain': None,
+}
+new_telegram = main._tg_conv_sid(store, telegram_state, default_key, 'cli', 'opus')
+store.append_message(new_telegram, 'user', 'chot don gium anh')
+
+# And an ordinary web session.
+web_session = store.get_or_create(None, brain=main._brain_key('brain'), engine='cli', model='opus')
+store.append_message(web_session, 'user', 'chao Naota')
+
+visible = sidebar_ids(main._brain_keys('brain'))
+expect("thanh bên (brain='brain') thấy phiên Telegram CŨ", old_telegram in visible)
+expect("thanh bên (brain='brain') thấy phiên Telegram MỚI", new_telegram in visible)
+expect('thanh bên vẫn thấy phiên web', web_session in visible)
+
+expect('phiên Telegram mới ghi khoá chuẩn', store.get_session(new_telegram)['brain'] == default_key)
+expect(
     'phiên web ghi CÙNG khoá với phiên Telegram',
-    st.get_session(web)['brain'] == st.get_session(moi)['brain'],
+    store.get_session(web_session)['brain'] == store.get_session(new_telegram)['brain'],
 )
 
-# Bộ lọc một chuỗi (hành vi cũ) vẫn phải bỏ sót - đó chính là bằng chứng lỗi có thật.
-sot = {s['id'] for s in st.list_sessions(brain='brain')}
-check(
+# Filtering by one exact string (the old behaviour) still misses them: proof the bug was real.
+single_string = sidebar_ids('brain')
+expect(
     'bằng chứng lỗi cũ: lọc bằng ĐÚNG một chuỗi thì mất sạch phiên Telegram',
-    cu not in sot and moi not in sot,
+    old_telegram not in single_string and new_telegram not in single_string,
 )
 
-# Tìm kiếm đi cùng một luật, không thì "không thấy ở thanh bên nhưng tìm ra" lại là một
-# kiểu lệch khác cũng khó hiểu như nhau.
-hit = {r['session_id'] for r in st.search('doanh thu', brain=main._brain_keys('brain'))}
-check('ô tìm kiếm cũng thấy phiên Telegram cũ', cu in hit)
+# Search follows the same rule; otherwise "not in the sidebar but found by search" would be
+# another equally confusing mismatch.
+search_hits = {
+    row['session_id'] for row in store.search('doanh thu', brain=main._brain_keys('brain'))
+}
+expect('ô tìm kiếm cũng thấy phiên Telegram cũ', old_telegram in search_hits)
 
-# Brain khác vẫn phải sạch.
-rieng = st.create_session(
-    brain=main._brain_key(khac), engine='cli', model='opus', channel='telegram'
+# The other brain stays separate in both directions.
+other_session = store.create_session(
+    brain=main._brain_key(other_brain), engine='cli', model='opus', channel='telegram'
 )
-st.append_message(rieng, 'user', 'viec cua brain khac')
-check(
+store.append_message(other_session, 'user', 'viec cua brain khac')
+expect(
     'lọc brain mặc định KHÔNG kéo theo hội thoại của brain khác',
-    rieng not in {s['id'] for s in st.list_sessions(brain=main._brain_keys('brain'))},
+    other_session not in sidebar_ids(main._brain_keys('brain')),
 )
-check(
+expect(
     'lọc brain khác thì thấy đúng hội thoại của nó',
-    {s['id'] for s in st.list_sessions(brain=main._brain_keys(khac))} == {rieng},
+    sidebar_ids(main._brain_keys(other_brain)) == {other_session},
 )
 
 print()
-if _fails:
-    print('FAILED (%d): %s' % (len(_fails), ', '.join(_fails)))
+if _failures:
+    print('FAILED (%d): %s' % (len(_failures), ', '.join(_failures)))
     sys.exit(1)
 print('ALL PASS')

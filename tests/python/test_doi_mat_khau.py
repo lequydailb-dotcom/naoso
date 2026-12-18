@@ -158,9 +158,7 @@ check(
 
 _src = (SERVER / 'main.py').read_text(encoding='utf-8')
 _khoi_settings = _src[
-    _src.index('elif section == "password":') : _src.index(
-        '    else:\n        return JSONResponse({"ok": False, "error": localefmt.chu("section không hợp lệ"'
-    )
+    _src.index('def _refuse_password_settings(') : _src.index('_SETTINGS_WRITERS = {')
 ]
 check('CANARY: nhánh đó không còn băm mật khẩu nào cả', 'hash_password' not in _khoi_settings)
 

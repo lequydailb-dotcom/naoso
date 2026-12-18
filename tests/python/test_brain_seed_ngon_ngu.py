@@ -111,7 +111,7 @@ for hs in ('MEMORY_SEED', 'NAOTA_README', 'DASHBOARD_SEED'):
 check(
     'lưu ui_lang thì đổi ngôn ngữ file hạt giống của mọi brain',
     re.search(
-        r'lc\["ui_lang"\] = [^\n]*\n(?:[^\n]*\n){0,6}?\s*_doi_ngon_ngu_hat_giong\(lc\["ui_lang"\]\)',
+        r'locale\["ui_lang"\] = [^\n]*\n(?:[^\n]*\n){0,6}?\s*_doi_ngon_ngu_hat_giong\(locale\["ui_lang"\]\)',
         _main_src,
     ),
 )

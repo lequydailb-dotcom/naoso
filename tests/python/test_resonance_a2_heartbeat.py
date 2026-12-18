@@ -2,13 +2,14 @@
 
     python tests/run.py resonance_a2 -v
 
-Đi qua kho SQLite thật (`GoalStore`), `advance`, `tick`, cổng quyền thật của A1 và engine GIẢ (đếm số lần dựng
-engine = số lượt model). Đồng hồ giả, không gọi model thật. Ma trận nghiệm thu: thiết kế
-resonance-a2-heartbeat mục 13; các phản ví dụ của bốn vòng review
-thiết kế (7504bf6a, e95a3260, fe92e753, cb11fc23) được chuyển thành ca ở đây.
+Đi qua kho SQLite thật (`GoalStore`), `advance`, `tick`, cổng quyền thật của A1
+và engine GIẢ (đếm số lần dựng engine = số lượt model). Đồng hồ giả, không gọi
+model thật. Ma trận nghiệm thu: thiết kế resonance-a2-heartbeat mục 13; các phản
+ví dụ của bốn vòng review thiết kế (7504bf6a, e95a3260, fe92e753, cb11fc23) được
+chuyển thành ca ở đây.
 
-Mỗi kịch bản dùng một kho riêng để lịch của kịch bản này không lẫn vào nhịp của kịch bản khác.
-"""
+Mỗi kịch bản dùng một kho riêng để lịch của kịch bản này không lẫn vào nhịp của
+kịch bản khác."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -31,13 +32,13 @@ import _resonance_agent as RA  # noqa: E402
 
 RA.preapprove()  # A4: chủ dự án cho phép phạm vi ngay sau khi lập (D1); xem _resonance_agent.preapprove
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
 
 
 BRAIN = str(Path(tempfile.mkdtemp(prefix='brain-a2-')).resolve())
@@ -66,7 +67,8 @@ class Clock:
 
 
 class Engine:
-    """Engine giả. `texts`: danh sách trả lần lượt (hết thì lặp cái cuối); `events`: thay cho văn bản."""
+    """Engine giả. `texts`: danh sách trả lần lượt (hết thì lặp cái cuối);
+    `events`: thay cho văn bản."""
 
     def __init__(self, texts=(GOOD,), events=None, on_query=None):
         self.texts, self.events, self.on_query = list(texts), events, on_query
@@ -146,7 +148,8 @@ class World:
         )
 
     def reopen(self):
-        """Khởi động lại thật: kho mở lại từ file, deps mới; trạng thái chỉ còn những gì đã lưu."""
+        """Khởi động lại thật: kho mở lại từ file, deps mới; trạng thái chỉ còn
+        những gì đã lưu."""
         self.store = RS.GoalStore(self.path)
         self.deps = self.make_deps()
 
@@ -210,7 +213,8 @@ class World:
         return next((w['due_at'] for w in self.store.wakes(P, gid) if w['kind'] == kind), None)
 
     def run_until(self, gid, end, max_wakes=500):
-        """Chạy nhịp tới `end`: mỗi lần nhảy đồng hồ tới lịch vật lý sớm nhất của mục tiêu. Trả số lần thức."""
+        """Chạy nhịp tới `end`: mỗi lần nhảy đồng hồ tới lịch vật lý sớm nhất
+        của mục tiêu. Trả số lần thức."""
         n = 0
         while n < max_wakes:
             dues = [w['due_at'] for w in self.store.wakes(P, gid)]
@@ -254,34 +258,34 @@ def iso(t):
 
 # ═══════════════════ Chính sách thuần ═══════════════════
 
-check(
+expect(
     'chuỗi: tụt rồi hồi về mốc cũ không phải tiến bộ',
     HB.chain_from([{'met_count': 1}, {'met_count': 0}, {'met_count': 1}]).stall == 2,
 )
-check(
+expect(
     'chuỗi: vượt mốc tốt nhất là tiến bộ',
     HB.chain_from([{'met_count': 0}, {'met_count': 1}]).stall == 0,
 )
-check(
+expect(
     'chuỗi: đầu ra giữ lại (held) không phải lỗi, không phải tiến bộ',
     HB.chain_from([{'met_count': 1}, {'met_count': None, 'error': 'held'}])
     == HB.Chain(1, 0, 0, ''),
 )
-check(
+expect(
     'trần chung: còn đúng lượt dự phòng thì không thử lại tự động, cả hai nhánh',
     not HB.auto_allowed('retry_not_met', HB.Chain(), 1)[0]
     and not HB.auto_allowed('error_retry', HB.Chain(), 1)[0],
 )
-check(
+expect(
     'ba lượt lỗi tổng cộng thì dừng',
     HB.auto_allowed('error_retry', HB.Chain(fails=2), 5)[0]
     and not HB.auto_allowed('error_retry', HB.Chain(fails=3), 5)[0],
 )
-check(
+expect(
     'lỗi cố định không thử lại',
     not HB.auto_allowed('error_retry', HB.Chain(fails=1, last_error='engine_build'), 5)[0],
 )
-check(
+expect(
     'mã lạ và các mã kiểm không mở lượt model kể cả revision chưa có đầu ra',
     HB.decide(
         [{'code': 'review'}, {'code': 'deadline'}, {'code': 'mystery'}],
@@ -292,11 +296,11 @@ check(
     ).action
     == 'evaluate',
 )
-check(
+expect(
     'gần hạn: còn 20 phút thì kiểm đúng hạn',
     HB.check_due(T0, 6 * 3600, {'kind': 'deadline', 'at': T0 + 1200}) == (T0 + 1200, 'deadline'),
 )
-check(
+expect(
     'gần hạn: còn 2 giờ thì kiểm ở nửa thời gian còn lại',
     HB.check_due(T0, 6 * 3600, {'kind': 'deadline', 'at': T0 + 7200}) == (T0 + 3600, 'deadline'),
 )
@@ -314,14 +318,14 @@ gaps = [
     for r in w.log(g.id)
     if r.get('next_code') == 'review' and r.get('next_due_at')
 ]
-check('duy trì đạt 30 ngày: chỉ một lượt model (lượt đầu)', first == 1 and w.built == 1)
-check(
+expect('duy trì đạt 30 ngày: chỉ một lượt model (lượt đầu)', first == 1 and w.built == 1)
+expect(
     f'duy trì đạt 30 ngày: xem lại giãn dần 6, 12, 24... tới 7 ngày ({gaps[:6]})',
     gaps[:4] == [6, 12, 24, 48] and max(gaps) == 168 and n <= 12,
 )
-check('mọi lần thức có dòng sổ', len(w.log(g.id)) >= n)
+expect('mọi lần thức có dòng sổ', len(w.log(g.id)) >= n)
 revs = [r for r in w.reasons(g.id, state=None) if r['code'] == 'review']
-check(
+expect(
     'hai lần xem lại định kỳ liên tiếp là hai lý do khác nhau, đều được phục vụ',
     len(revs) >= 2
     and len({r['source_ref'] for r in revs}) == len(revs)
@@ -343,7 +347,7 @@ g = w.goal(
 w.tick()
 b0 = w.built
 w.run_until(g.id, T0 + 30 * 86400)
-check(
+expect(
     'chờ người dùng xác nhận 30 ngày: không lượt model nào thêm, không lịch work',
     b0 == 1
     and w.built == 1
@@ -359,10 +363,11 @@ w.store.add_timer(P, g.id, 'review', T0, T0)
 w.store.add_timer(P, g.id, 'mystery_code', T0, T0)
 w.store.recompute_wake(P, g.id)
 w.tick()
-check('chỉ review và mã lạ, chưa có đầu ra: không gọi model', w.built == 0 and w.log(g.id))
+expect('chỉ review và mã lạ, chưa có đầu ra: không gọi model', w.built == 0 and w.log(g.id))
 
-# Mọi lối ra không gác phục vụ hết lý do đã tới hạn: bước đầu khi revision đã có lượt (ví dụ `assigned` của mục tiêu
-# cũ đã làm) không nằm chờ rồi kéo lịch về quá khứ mỗi nhịp.
+# Mọi lối ra không gác phục vụ hết lý do đã tới hạn: bước đầu khi revision đã có
+# lượt (ví dụ `assigned` của mục tiêu cũ đã làm) không nằm chờ rồi kéo lịch về
+# quá khứ mỗi nhịp.
 w = World('start-attempted', Engine([HALF]))
 g = w.goal(budget=8)
 w.tick()
@@ -375,7 +380,7 @@ with sqlite3.connect(str(w.path)) as _c:
     )
 w.store.recompute_wake(P, g.id)
 claimed = sum(w.tick() for _ in range(5))
-check(
+expect(
     'bước đầu khi đã có lượt: phục vụ một lần, không thức lại mỗi nhịp, không gọi model',
     claimed == 1 and w.built == 1 and not any(r['code'] == 'assigned' for r in w.reasons(g.id)),
 )
@@ -384,20 +389,20 @@ check(
 w = World('stall', Engine([HALF, HALF, HALF, HALF]))
 g = w.goal(budget=8)
 w.run_until(g.id, T0 + 6 * 3600)
-check('bế tắc: lượt đầu + 2 lần thử không tiến bộ = 3 lượt, rồi dừng', w.built == 3)
-check(
+expect('bế tắc: lượt đầu + 2 lần thử không tiến bộ = 3 lượt, rồi dừng', w.built == 3)
+expect(
     'bế tắc: chờ (stalled), mục tiêu vẫn active, báo một lần',
     w.state(g.id).get('block_reason') == 'stalled'
     and w.store.get(P, g.id).status == 'active'
     and w.outbox(g.id, 'goal.stalled') == 1,
 )
 w.run_until(g.id, T0 + 10 * 86400)
-check('bế tắc: không gọi thêm về sau', w.built == 3)
+expect('bế tắc: không gọi thêm về sau', w.built == 3)
 w.feedback(g.id, 'goal_fit_confirmed', key='fb-stall')
 w.engine.texts = [GOOD]
 w.engine.queries = 0
 w.tick()
-check(
+expect(
     'góp ý sau bế tắc: đúng một lượt, đạt',
     w.built == 4 and w.store.get(P, g.id).status == 'succeeded',
 )
@@ -406,7 +411,7 @@ check(
 w = World('progress', Engine([NONE, HALF, GOOD]))
 g = w.goal(budget=8)
 w.run_until(g.id, T0 + 3 * 3600)
-check(
+expect(
     'lượt sau vượt mốc tốt nhất thì được thử tiếp tới khi đạt',
     w.built == 3 and w.store.get(P, g.id).status == 'succeeded',
 )
@@ -415,13 +420,13 @@ check(
 w = World('reserve', Engine([HALF, GOOD]))
 g = w.goal(budget=2)
 w.run_until(g.id, T0 + 86400)
-check(
+expect(
     'còn một lượt: không tự thử lại, chờ',
     w.built == 1 and w.state(g.id).get('block_reason') == 'stalled',
 )
 w.feedback(g.id, 'goal_fit_confirmed', key='fb-res')
 w.tick()
-check(
+expect(
     'còn một lượt: góp ý dùng được lượt cuối',
     w.built == 2 and w.store.get(P, g.id).status == 'succeeded',
 )
@@ -431,8 +436,8 @@ ERR = [{'type': 'final', 'content': 'upstream overloaded', 'is_error': True, 'su
 w = World('transient', Engine(events=ERR))
 g = w.goal(budget=8)
 w.run_until(g.id, T0 + 3 * 86400)
-check('lỗi tạm thời: tối đa 3 lượt lỗi tổng cộng', w.built == 3)
-check(
+expect('lỗi tạm thời: tối đa 3 lượt lỗi tổng cộng', w.built == 3)
+expect(
     'lỗi tạm thời: hết trần thì gác, không hẹn work',
     w.state(g.id).get('run_state') == 'blocked' and w.due(g.id) is None,
 )
@@ -443,7 +448,7 @@ with sqlite3.connect(str(w.path)) as _c:
             "SELECT payload_json FROM outbox WHERE goal_id=? AND kind='goal.blocked'", (g.id,)
         ).fetchall()
     ]
-check('lỗi tạm thời: báo một lần (cùng khoá revision)', len(finals) == 1)
+expect('lỗi tạm thời: báo một lần (cùng khoá revision)', len(finals) == 1)
 
 # Lỗi cố định: không thử lại.
 w = World('fixed')
@@ -453,7 +458,7 @@ w.deps = R.GoalDeps(
 g = w.goal(budget=8)
 w.run_until(g.id, T0 + 3 * 86400)
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work']
-check(
+expect(
     'lỗi cố định: không tự thử lại',
     len(acts) == 1 and w.due(g.id) is None and w.state(g.id).get('run_state') == 'blocked',
 )
@@ -474,7 +479,7 @@ act = w.store.begin_action(
 )
 # A5 R1: host thật ghi mốc engine ngay trước lời gọi engine; lượt chết GIỮA lời gọi đã qua mốc này.
 w.store.mark_engine(P, act['id'], T0)
-check(
+expect(
     'chết giữa lượt: lý do đã phục vụ cùng ý định',
     set(act['served']) == set(snap)
     and not w.reasons(g.id, 'pending')
@@ -484,7 +489,7 @@ w.reopen()
 w.clock.t = T0 + 11
 w.tick()
 log_rows = [r for r in w.log(g.id) if r['error_code'] == 'interrupted']
-check(
+expect(
     'chết giữa lượt: đối soát ghi một lượt lỗi interrupted, rồi thử lại trong trần đúng một lượt',
     len(log_rows) == 1 and w.built == 1 and w.store.get(P, g.id).status == 'succeeded',
 )
@@ -500,7 +505,7 @@ dl = {
 g = w.goal(budget=8, horizon=dl)
 w.tick()
 pend = {r['code']: r['due_at'] for r in w.reasons(g.id)}
-check(
+expect(
     'thử lại phút 15 và kiểm hạn phút 20 cùng chờ',
     pend.get('retry_not_met') == T0 + 900 and pend.get('deadline') == T0 + 1200,
 )
@@ -509,21 +514,21 @@ w.store.add_timer(P, g.id, 'deadline', T0 + 300, T0)  # một lần kiểm hạn
 w.store.recompute_wake(P, g.id)
 w.tick()
 pend = {r['code']: r['due_at'] for r in w.reasons(g.id)}
-check(
+expect(
     'kiểm hạn ở phút 5 không gọi model, không xoá hay chạy sớm thử lại',
     w.built == 1 and pend.get('retry_not_met') == T0 + 900 and w.due(g.id) <= T0 + 900,
 )
 w.reopen()
 pend2 = {r['code']: r['due_at'] for r in w.reasons(g.id)}
-check(
+expect(
     'khởi động lại khi có hai nghĩa vụ: cả hai còn, đúng mốc',
     pend2.get('retry_not_met') == T0 + 900,
 )
 w.clock.t = T0 + 900
 w.tick()
-check('phút 15: thử lại đúng một lượt', w.built == 2)
+expect('phút 15: thử lại đúng một lượt', w.built == 2)
 w.run_until(g.id, T0 + 1300)
-check(
+expect(
     'qua hạn chưa đạt: báo một lần, không gia hạn, không kết luận',
     w.outbox(g.id, 'goal.deadline_passed') == 1
     and w.store.get(P, g.id).status == 'active'
@@ -544,12 +549,12 @@ g = w.goal(
 w.tick()
 pend = {r['code']: r['due_at'] for r in w.reasons(g.id)}
 w.run_until(g.id, T0 + 3000)
-check(
+expect(
     'backoff 1 giờ, hạn chót phút 20: kiểm hạn không gọi model',
     pend.get('error_retry') == T0 + 3600 and w.built == 1,
 )
 w.run_until(g.id, T0 + 3700)
-check('tới mốc backoff mới thử lại', w.built == 2)
+expect('tới mốc backoff mới thử lại', w.built == 2)
 
 # Cùng thời điểm: thử lại và kiểm hạn cùng tới hạn.
 w = World('sametime', Engine([HALF, GOOD]))
@@ -559,7 +564,7 @@ w.store.add_timer(P, g.id, 'deadline', T0 + 900, T0)
 w.clock.t = T0 + 900
 w.tick()
 row = w.log(g.id)[-1]
-check(
+expect(
     'thử lại và kiểm hạn cùng lúc: một lần thức, một quyết định, cả hai được phục vụ',
     w.built == 2
     and row['decision'] == 'work'
@@ -572,7 +577,7 @@ g = w.goal(budget=1)
 w.tick()
 w.feedback(g.id, 'goal_fit_confirmed', key='fb-b')
 w.tick()
-check(
+expect(
     'hết hạn mức: gác budget, góp ý vẫn chờ, không gọi thêm',
     w.built == 1
     and w.state(g.id).get('block_reason') == 'budget'
@@ -590,14 +595,14 @@ w.store.supersede_timers(P, g.id, ('retry',))
 w.feedback(g.id, key='fb-p')
 w.store.set_paused(OWNER, g.id, True)
 w.tick()
-check(
+expect(
     'tạm dừng: không gọi model, góp ý vẫn chờ',
     w.built == 1 and any(r['code'] == 'feedback' for r in w.reasons(g.id)),
 )
 w.store.set_paused(OWNER, g.id, False)
 w.tick()
 w.tick()
-check(
+expect(
     'tiếp tục: góp ý xử lý đúng một lần',
     w.built == 2 and not any(r['code'] == 'feedback' for r in w.reasons(g.id)),
 )
@@ -610,7 +615,7 @@ w.store.supersede_timers(P, g.id, ('retry',))
 w.feedback(g.id, key='fb-o')
 RA.disable(w.store, BRAIN)
 w.tick()
-check(
+expect(
     'trợ lý tắt: không gọi model, góp ý vẫn chờ',
     w.built == 1 and any(r['code'] == 'feedback' for r in w.reasons(g.id)),
 )
@@ -618,7 +623,7 @@ w.agent = RA.enable(w.store, BRAIN)
 w.store.wake_agent_goals(BRAIN, w.agent['agent_key'])
 w.tick()
 w.tick()
-check('bật lại: góp ý xử lý đúng một lần', w.built == 2)
+expect('bật lại: góp ý xử lý đúng một lần', w.built == 2)
 
 # Góp ý trong lúc guard chưa đọc được, rồi đọc lại được.
 _real_obs = R.observe_guards
@@ -654,20 +659,20 @@ try:
     w.feedback(g.id, key='fb-g')
     _flag['v'] = 'unknown'
     w.tick()
-    check(
+    expect(
         'guard chưa đọc được: 0 lượt, góp ý vẫn chờ',
         w.built == 1
         and w.state(g.id).get('block_reason') == 'guard_unknown'
         and any(r['code'] == 'feedback' for r in w.reasons(g.id)),
     )
-    check(
+    expect(
         'guard chưa đọc được: lịch là mốc guard_recheck',
         abs(w.due(g.id) - (w.clock() + POL['REVIEW_MIN_S'])) < 1,
     )
     _flag['v'] = 'clear'
     w.clock.t = w.due(g.id)
     w.tick()
-    check('guard đọc lại được: góp ý xử lý đúng một lần', w.built == 2)
+    expect('guard đọc lại được: góp ý xử lý đúng một lần', w.built == 2)
 
     # Quan sát trong lúc tạm dừng không đụng góp ý.
     w = World('obs-pause', Engine([HALF]))
@@ -677,7 +682,7 @@ try:
     w.store.set_paused(OWNER, g.id, True)
     w.clock.t = w.due(g.id, 'observe')
     w.tick()
-    check(
+    expect(
         'quan sát khi tạm dừng: có chạy, góp ý vẫn chờ',
         w.log(g.id)[-1]['wake_kind'] == 'observe'
         and any(r['code'] == 'feedback' for r in w.reasons(g.id)),
@@ -685,7 +690,7 @@ try:
     _flag['v'] = 'triggered'
     w.clock.t = w.due(g.id, 'observe')
     w.tick()
-    check(
+    expect(
         'tạm dừng mà guard chạm: vẫn phát hiện, chốt guard, báo',
         w.state(g.id).get('block_reason') == 'guard' and w.outbox(g.id, 'goal.guard') == 1,
     )
@@ -716,7 +721,7 @@ try:
         _flag['v'] = 'triggered'
         w.clock.t = w.due(g.id, 'observe')
         w.tick()
-        check(f'{label}, guard chạm: vẫn phát hiện', w.state(g.id).get('block_reason') == 'guard')
+        expect(f'{label}, guard chạm: vẫn phát hiện', w.state(g.id).get('block_reason') == 'guard')
         _flag['v'] = 'clear'
 
     # Tắt trợ lý có guard: báo mất theo dõi một lần mỗi đợt; thẻ hiện đã ngừng; bật lại quan sát ngay.
@@ -727,7 +732,7 @@ try:
     w.clock.t = w.due(g.id, 'observe')
     w.tick()
     v = R.goal_view(w.store, P, g.id, BRAIN)
-    check(
+    expect(
         'tắt trợ lý: báo monitoring_lost một lần, thẻ hiện không còn theo dõi, 0 lượt thêm',
         w.outbox(g.id, 'goal.monitoring_lost') == 1
         and v['observe']['state'] == 'lost'
@@ -736,12 +741,12 @@ try:
     )
     w.agent = RA.enable(w.store, BRAIN)
     w.store.wake_agent_goals(BRAIN, w.agent['agent_key'])
-    check(
+    expect(
         'bật lại: hẹn quan sát ngay',
         w.due(g.id, 'observe') is not None and w.due(g.id, 'observe') <= time.time() + 1,
     )
     w.tick()
-    check(
+    expect(
         'bật lại: thẻ hiện đang theo dõi',
         R.goal_view(w.store, P, g.id, BRAIN)['observe']['state'] == 'on',
     )
@@ -749,7 +754,7 @@ try:
     w.clock.t = max(w.clock.t, w.due(g.id, 'observe') or w.clock.t)
     w.store.set_wake(P, g.id, 'observe', w.clock.t, 'test')
     w.tick()
-    check(
+    expect(
         'tắt lần hai sau khi bật lại: báo thêm một lần', w.outbox(g.id, 'goal.monitoring_lost') == 2
     )
     w.agent = RA.enable(w.store, BRAIN)
@@ -767,11 +772,11 @@ try:
         w.clock.t = retry_at
         w.tick()
         due = w.due(g.id)
-        check(
+        expect(
             f'thử lại tới hạn khi {gate}: 0 lượt model, thử lại còn chờ',
             w.built == 1 and any(r['code'] == 'retry_not_met' for r in w.reasons(g.id)),
         )
-        check(
+        expect(
             f'thử lại tới hạn khi {gate}: lịch là mốc {recheck}',
             due is not None and abs(due - (retry_at + POL['REVIEW_MIN_S'])) < 1,
         )
@@ -779,14 +784,14 @@ try:
         for k in range(1, 50):
             w.clock.t = retry_at + 30 * k
             claimed += w.tick()
-        check(f'thử lại tới hạn khi {gate}: các nhịp ở giữa không nhận mục tiêu', claimed == 0)
+        expect(f'thử lại tới hạn khi {gate}: các nhịp ở giữa không nhận mục tiêu', claimed == 0)
         w.reopen()
-        check(f'khởi động lại khi bị gác ({gate}): lịch giữ mốc gỡ gác', w.due(g.id) == due)
+        expect(f'khởi động lại khi bị gác ({gate}): lịch giữ mốc gỡ gác', w.due(g.id) == due)
         claimed = 0
         for k in range(50, 80):
             w.clock.t = retry_at + 30 * k
             claimed += w.tick()
-        check(f'khởi động lại khi bị gác ({gate}): không thức dày', claimed == 0)
+        expect(f'khởi động lại khi bị gác ({gate}): không thức dày', claimed == 0)
         if gate == 'guard_unknown':
             _flag['v'] = 'clear'
             w.clock.t = due
@@ -795,9 +800,9 @@ try:
             w.agent = RA.enable(w.store, BRAIN)
             w.store.wake_agent_goals(BRAIN, w.agent['agent_key'])
             w.tick()
-        check(f'gỡ gác ({gate}): thử lại quá giờ chạy đúng một lần', w.built == 2)
+        expect(f'gỡ gác ({gate}): thử lại quá giờ chạy đúng một lần', w.built == 2)
         w.tick()
-        check(f'gỡ gác ({gate}): không chạy lần hai', w.built == 2)
+        expect(f'gỡ gác ({gate}): không chạy lần hai', w.built == 2)
         RA.enable(w.store, BRAIN)
 
     # Gỡ gác trước mốc backoff: không chạy sớm, không đặt lại chuỗi lỗi.
@@ -812,24 +817,24 @@ try:
     w.agent = RA.enable(w.store, BRAIN)
     w.store.wake_agent_goals(BRAIN, w.agent['agent_key'])
     w.tick()
-    check(
+    expect(
         'gỡ gác trước mốc backoff: không chạy sớm, lịch về mốc backoff',
         w.built == 1 and w.due(g.id) == T0 + 3600,
     )
-    check('gỡ gác không đặt lại chuỗi lỗi', R._chain(w.store, P, w.store.get(P, g.id)).fails == 1)
+    expect('gỡ gác không đặt lại chuỗi lỗi', R._chain(w.store, P, w.store.get(P, g.id)).fails == 1)
 
     # Tạm dừng có thử lại tới hạn: không có lịch work.
     w = World('park-pause', Engine([HALF]))
     g = w.goal(budget=8)
     w.tick()
     w.store.set_paused(OWNER, g.id, True)
-    check(
+    expect(
         'tạm dừng: không có lịch work; thử lại còn chờ, giữ giờ',
         w.due(g.id) is None
         and any(r['code'] == 'retry_not_met' and r['due_at'] == T0 + 900 for r in w.reasons(g.id)),
     )
     w.clock.t = T0 + 900
-    check('tạm dừng: nhịp không nhận mục tiêu', w.tick() == 0)
+    expect('tạm dừng: nhịp không nhận mục tiêu', w.tick() == 0)
 
     # Chờ bàn giao và source_drift: thử lại cũ không thắng hẹn chờ.
     w = World('park-drift', Engine([HALF, GOOD]))
@@ -841,7 +846,7 @@ try:
     w.clock.t = T0 + 60
     w.tick()
     due = w.due(g.id)
-    check(
+    expect(
         'source_drift: lịch là hẹn drift_recheck, thử lại cũ không thắng',
         w.state(g.id).get('block_reason') == 'source_drift'
         and due == T0 + 60 + POL['DRIFT_RECHECK_MIN_S']
@@ -866,7 +871,7 @@ try:
     q0 = w.built
     w.clock.t = T0 + 930
     n = w.tick(limit=3)
-    check(
+    expect(
         'hàng đợi: nhịp kế tiếp nhận cả 3 mục tiêu sẵn sàng, mục tiêu bị gác không chiếm suất',
         n == 3
         and w.built == q0 + 3
@@ -880,13 +885,13 @@ w = World('during', Engine([HALF, GOOD]))
 g = w.goal(budget=8)
 w.engine.on_query = lambda: w.feedback(g.id, key='fb-during') if w.engine.queries == 1 else None
 w.tick()
-check(
+expect(
     'góp ý giữa lượt: còn chờ, lịch về now sau lượt',
     any(r['code'] == 'feedback' for r in w.reasons(g.id)) and w.due(g.id) <= time.time() + 1,
 )
 w.engine.on_query = None
 w.tick()
-check('góp ý giữa lượt: xử lý ở lần sau, đúng một lượt', w.built == 2)
+expect('góp ý giữa lượt: xử lý ở lần sau, đúng một lượt', w.built == 2)
 
 # Giao lại cùng góp ý trước và sau khi phục vụ.
 w = World('redeliver', Engine([HALF, HALF, GOOD]))
@@ -895,14 +900,14 @@ w.tick()
 w.store.supersede_timers(P, g.id, ('retry',))
 w.feedback(g.id, key='same')
 w.feedback(g.id, key='same')
-check(
+expect(
     'giao lại khi còn chờ: một dòng',
     sum(1 for r in w.reasons(g.id, None) if r['code'] == 'feedback') == 1,
 )
 w.tick()
 w.feedback(g.id, key='same')
 w.tick()
-check(
+expect(
     'giao lại sau khi phục vụ: không xử lý lần hai',
     w.built == 2 and sum(1 for r in w.reasons(g.id, None) if r['code'] == 'feedback') == 1,
 )
@@ -913,14 +918,14 @@ g = w.goal()
 row = w.store.due_wakeups(w.clock(), 5)[0]
 w.store.claim_wake(P, row['goal_id'], row['kind'], row['due_at'], w.clock() + 900)
 w.reopen()
-check(
+expect(
     'chết sau khi nhận lịch: lý do created còn chờ',
     any(r['code'] == 'created' for r in w.reasons(g.id)),
 )
 w.clock.t += 901
 w.tick()
 w.tick()
-check('chết sau khi nhận lịch: xử lý đúng một lần', w.built == 1)
+expect('chết sau khi nhận lịch: xử lý đúng một lần', w.built == 1)
 
 # Quay về 0.87 làm việc (lượt không gắn lý do), rồi nâng lại: đối soát theo lúc lượt BẮT ĐẦU.
 w = World('reconcile', Engine([GOOD]))
@@ -938,12 +943,12 @@ time.sleep(0.01)
 fb_after = w.feedback(g.id, key='fb-after')
 w.reopen()
 st = {r['source_ref']: r for r in w.reasons(g.id, None)}
-check(
+expect(
     'nâng lại: sự kiện trước lúc lượt cũ bắt đầu được chốt theo lượt đó',
     st[f"fb:{fb_before['event_id']}"]['state'] == 'served'
     and st[f"fb:{fb_before['event_id']}"]['settled_by'] == 'reconciled:act_old087',
 )
-check(
+expect(
     'nâng lại: sự kiện đến sau lúc lượt cũ bắt đầu vẫn chờ',
     st[f"fb:{fb_after['event_id']}"]['state'] == 'pending',
 )
@@ -954,7 +959,7 @@ g = w.goal()
 w.tick()
 before = len(w.reasons(g.id, None))
 asyncio.run(R.drain_outbox(w.store, w.notes))
-check(
+expect(
     'tin báo của trợ lý: không sinh lý do, không lần thức',
     len(w.reasons(g.id, None)) == before and w.notes.sent,
 )
@@ -972,7 +977,7 @@ async def _two():
 
 
 asyncio.run(_two())
-check('hai tick song song: tối đa một lượt model', w.built == 1)
+expect('hai tick song song: tối đa một lượt model', w.built == 1)
 
 # Lý do của revision cũ.
 w = World('stale', Engine([HALF, HALF]))
@@ -998,7 +1003,7 @@ g2, _, _ = R.revise_goal(
 )
 w.tick()
 stale = [r for r in w.reasons(g.id, None) if r['settled_by'] == 'stale_revision']
-check(
+expect(
     'lý do revision cũ: chốt stale_revision, không đặt lại trần của revision mới',
     {r['code'] for r in stale} >= {'feedback'}
     and w.built == 2
@@ -1015,20 +1020,20 @@ write(DELIV, '# Sample\n\nAnh sửa tay, bỏ hết.\n')
 w.feedback(g.id, 'goal_fit_confirmed', key='fb-drift')
 w.run_until(g.id, T0 + 30 * 86400)
 rows = [r for r in w.log(g.id)]
-check('sửa tay làm hỏng tiêu chí, 30 ngày: 0 lượt model', w.built == 1)
-check(
+expect('sửa tay làm hỏng tiêu chí, 30 ngày: 0 lượt model', w.built == 1)
+expect(
     'sửa tay: một dòng quan sát, báo một lần, source_drift',
     len(w.store.source_observations(P, g.id)) == 1
     and w.state(g.id).get('block_reason') == 'source_drift'
     and w.outbox(g.id, 'goal.publish_conflict') == 1,
 )
-check('sửa tay: lần thức chỉ theo drift_recheck, không thức mỗi 30 giây', len(rows) < 45)
-check('sửa tay: góp ý vẫn chờ', any(r['code'] == 'feedback' for r in w.reasons(g.id)))
-check('mốc được phép thay file không đổi do quan sát', w.store.published(P, g.id, DELIV) == pub0)
+expect('sửa tay: lần thức chỉ theo drift_recheck, không thức mỗi 30 giây', len(rows) < 45)
+expect('sửa tay: góp ý vẫn chờ', any(r['code'] == 'feedback' for r in w.reasons(g.id)))
+expect('mốc được phép thay file không đổi do quan sát', w.store.published(P, g.id, DELIV) == pub0)
 write(DELIV, '# Sample\n\nAnh sửa lần hai.\n')
 w.clock.t = w.due(g.id)
 w.tick()
-check(
+expect(
     'sửa tiếp thành H2: thêm một dòng quan sát, báo thêm một lần',
     len(w.store.source_observations(P, g.id)) == 2 and w.outbox(g.id, 'goal.publish_conflict') == 2,
 )
@@ -1036,7 +1041,7 @@ write(DELIV, GOOD)
 w.clock.t = w.due(g.id)
 w.tick()
 w.tick()
-check(
+expect(
     'đưa file về mốc đã đăng: hết source_drift, góp ý xử lý đúng một lần, 0 lượt (đã đạt)',
     w.state(g.id).get('block_reason') != 'source_drift'
     and not any(r['code'] == 'feedback' for r in w.reasons(g.id))
@@ -1050,7 +1055,7 @@ w.tick()
 write(DELIV, GOOD + '\nThêm một dòng anh tự viết.\n')
 w.clock.t = w.due(g.id)
 w.tick()
-check(
+expect(
     'sửa tay vẫn đạt: ghi nhận, healthy, 0 lượt',
     w.state(g.id).get('block_reason') == 'healthy'
     and w.built == 1
@@ -1064,7 +1069,7 @@ w.tick()
 (Path(BRAIN) / DELIV).unlink()
 w.clock.t = w.due(g.id)
 w.tick()
-check(
+expect(
     'xoá file, bản việc nền: đăng lại đầu ra đã lưu, 0 lượt',
     (Path(BRAIN) / DELIV).read_text(encoding='utf-8') == GOOD and w.built == 1,
 )
@@ -1080,18 +1085,18 @@ i = data.index('máy lạnh'.encode('utf-8'))
 data[i : i + 3] = b'XYZ'
 f.write_bytes(bytes(data))
 os.utime(f, ns=(st0.st_atime_ns, st0.st_mtime_ns))
-check(
+expect(
     'tiền đề: size và mtime giữ nguyên',
     (f.stat().st_size, f.stat().st_mtime_ns) == (st0.st_size, st0.st_mtime_ns),
 )
 w.clock.t = w.due(g.id)
 w.tick()
-check(
+expect(
     'cùng metadata mà bytes khác: nhận ra sửa ngoài luồng, không gọi model',
     w.state(g.id).get('block_reason') == 'source_drift' and w.built == 1,
 )
 ref_now = R._artifact_ref_of(w.store, P, w.store.get(P, g.id), BRAIN)
-check(
+expect(
     'nhận diện sản phẩm dùng hash bytes hiện tại',
     ref_now and ref_now != w.store.published(P, g.id, DELIV)['sha256'],
 )
@@ -1108,7 +1113,7 @@ w.feedback(g.id, 'goal_fit_confirmed', key='fb-dr')
 first = w.due(g.id)
 n_before = len(w.log(g.id))
 w.tick()
-check(
+expect(
     'góp ý khi đang chờ file: thức đúng một lần để kiểm, rồi lịch về drift_recheck, 0 lượt',
     first <= time.time() + 1
     and len(w.log(g.id)) == n_before + 1
@@ -1116,7 +1121,7 @@ check(
     and w.built == 1,
 )
 w.reopen()
-check(
+expect(
     'khởi động lại khi chờ file: góp ý không mất',
     any(r['code'] == 'feedback' for r in w.reasons(g.id)),
 )
@@ -1129,7 +1134,7 @@ w.tick()
 w.store.supersede_timers(P, g.id, ('retry',))
 asyncio.run(R.advance(g.id, {'kind': 'user_schedule', 'at': T0 + 3600, 'ref': 'us-1'}, w.deps))
 asyncio.run(R.advance(g.id, {'kind': 'user_schedule', 'at': T0 + 3600, 'ref': 'us-1'}, w.deps))
-check(
+expect(
     'gửi lại cùng lịch hẹn: không nhân đôi',
     sum(1 for r in w.reasons(g.id) if r['code'] == 'user_schedule') == 1,
 )
@@ -1137,18 +1142,18 @@ w.store.add_timer(P, g.id, 'review', T0 + 30, T0)
 w.store.recompute_wake(P, g.id)
 w.clock.t = T0 + 30
 w.tick()
-check(
+expect(
     'hẹn sau 1 giờ, lần thức chỉ kiểm ở giây 30: không gọi model, không phục vụ lịch hẹn',
     w.built == 1
     and any(r['code'] == 'user_schedule' and r['state'] == 'pending' for r in w.reasons(g.id))
     and 'user_schedule' not in w.log(g.id)[-1]['codes'],
 )
-check('lịch vật lý vẫn ở mốc hẹn, không kéo về sớm', w.due(g.id) == T0 + 3600)
+expect('lịch vật lý vẫn ở mốc hẹn, không kéo về sớm', w.due(g.id) == T0 + 3600)
 w.reopen()
-check('khởi động lại: giờ hẹn giữ nguyên', w.due(g.id) == T0 + 3600)
+expect('khởi động lại: giờ hẹn giữ nguyên', w.due(g.id) == T0 + 3600)
 w.clock.t = T0 + 3600
 w.tick()
-check('tới giờ hẹn: mở lượt (còn hạn mức, trạng thái cho phép)', w.built == 2)
+expect('tới giờ hẹn: mở lượt (còn hạn mức, trạng thái cho phép)', w.built == 2)
 
 # Chờ bàn giao có thử lại cũ đã quá giờ: lịch là hẹn chờ bàn giao, thử lại không thắng.
 w = World('handoff', Engine([HALF]))
@@ -1160,7 +1165,7 @@ try:
     w.clock.t = T0 + 900
     w.tick()
     due = w.due(g.id)
-    check(
+    expect(
         'chờ bàn giao: lịch là hẹn handoff_wait 30 giây, thử lại cũ không thắng',
         due == T0 + 900 + POL['HANDOFF_POLL_S']
         and any(r['code'] == 'retry_not_met' for r in w.reasons(g.id))
@@ -1170,7 +1175,7 @@ finally:
     R._handoff_gate = _real_hg
 w.clock.t = due
 w.tick()
-check('bàn giao xong: thử lại quá giờ được xét đúng một lần', w.built == 2)
+expect('bàn giao xong: thử lại quá giờ được xét đúng một lần', w.built == 2)
 
 # ═══════════════════ Hiệu năng ═══════════════════
 
@@ -1204,7 +1209,7 @@ try:
 finally:
     Path.read_bytes, Path.read_text = _orig_rb, _orig_rt
 others = [r for r in reads if any(f'perf-{i}.md' in r for i in range(3, 40))]
-check(
+expect(
     '200 lịch chưa tới hạn (40 ở đây): một nhịp không đọc file nào của mục tiêu chưa tới hạn',
     n == 3 and not others,
 )
@@ -1219,8 +1224,10 @@ w.clock.t = T0 + 20
 counts = [w.tick(limit=3)]
 first3 = [gx.id for gx in q if w.log(gx.id)]
 counts += [w.tick(limit=3) for _ in range(3)]
-check(f'10 lịch cùng tới hạn: mỗi nhịp đúng 3, hết trong 4 nhịp ({counts})', counts == [3, 3, 3, 1])
-check(
+expect(
+    f'10 lịch cùng tới hạn: mỗi nhịp đúng 3, hết trong 4 nhịp ({counts})', counts == [3, 3, 3, 1]
+)
+expect(
     'nhận theo thứ tự due_at (cũ nhất trước), không bỏ đói',
     first3 == [gx.id for gx in q[:3]] and all(w.log(gx.id) for gx in q),
 )
@@ -1257,7 +1264,7 @@ async def _lag():
 
 
 lag = asyncio.run(_lag())
-check(
+expect(
     f'trễ event loop khi nhịp đọc 3 file 1 MB: {lag * 1000:.1f} ms < 50 ms (đo trong môi trường test)',
     lag < 0.05,
 )
@@ -1288,10 +1295,11 @@ def _sql_count(n_goals):
 
 
 c5, c30 = _sql_count(5), _sql_count(30)
-check(f'số câu SQLite mỗi lần thức không tăng theo số mục tiêu ({c5} so với {c30})', c30 <= c5 + 2)
+expect(f'số câu SQLite mỗi lần thức không tăng theo số mục tiêu ({c5} so với {c30})', c30 <= c5 + 2)
 
-# ═══════════════════ Review mã vòng 1 (50c355f1) ═══════════════════
-# Ca tái hiện của reviewer (`PR-593-A2-code-50c355f1-checks.py`) chuyển thành kỳ vọng đúng.
+# ═══════════════════ Review mã vòng 1 (50c355f1) ═══════════════════ Ca tái
+# hiện của reviewer (`PR-593-A2-code-50c355f1-checks.py`) chuyển thành kỳ vọng
+# đúng.
 
 # P1-1: trần thử lại không phụ thuộc sổ thức.
 w = World('rv-logfail', Engine(events=ERR))
@@ -1308,7 +1316,7 @@ def _fail_once(*a, **k):
 
 w.store.log_wake = _fail_once
 w.run_until(g.id, T0 + 3 * 86400)
-check(
+expect(
     'ghi sổ thức lỗi một lần: vẫn đúng 3 lượt lỗi',
     _inj['n'] == 1
     and w.built == 3
@@ -1326,14 +1334,14 @@ a2 = w.store.begin_action(
     P, g.id, 1, 'work', lease_until=T0 + 5, now=T0, intent={'prompt_kind': 'work', **held}
 )
 w.store.finish_action(P, a2['id'], 'failed', {'error_code': 'upstream', 'status': 'failed'})
-check(
+expect(
     'chết giữa receipt và kết sổ: lượt lỗi vẫn được tính (gấp bảo thủ)',
     R._chain(w.store, P, w.store.get(P, g.id)).fails == 2,
 )
 w.reopen()
 w.clock.t = T0 + 10
 w.run_until(g.id, T0 + 3 * 86400)
-check(
+expect(
     'chết giữa receipt và kết sổ, khởi động lại: tổng không quá 3 lượt lỗi',
     len([x for x in w.store.actions(P, g.id) if x['kind'] == 'work' and x['status'] == 'failed'])
     == 3,
@@ -1348,7 +1356,7 @@ for i in range(250):
         P, g.id, {'revision': 1, 'wake_kind': 'observe', 'decision': 'observe', 'at': T0 + i + 1}
     )
 w.reopen()
-check(
+expect(
     'hơn 200 lần quan sát và mở lại kho: số lỗi giữ nguyên',
     f0 == 1 and R._chain(w.store, P, w.store.get(P, g.id)).fails == 1 and len(w.log(g.id)) == 200,
 )
@@ -1365,7 +1373,7 @@ w.store.wake_agent_goals(BRAIN, w.agent['agent_key'])
 w.tick()
 w.reopen()
 c2 = R._chain(w.store, P, w.store.get(P, g.id))
-check(
+expect(
     'bật lại trợ lý và mở lại kho: mốc tiến bộ và chuỗi bế tắc không đặt lại',
     c1.best == 1 and c1.stall == 1 and (c2.best, c2.stall) == (c1.best, c1.stall),
 )
@@ -1400,7 +1408,7 @@ for restart in (False, True):
         w.reopen()
     write('Inbox/protect.md', 'BROKEN')
     w.run_until(g.id, w.clock.t + 2 * 86400)
-    check(
+    expect(
         f"tạm dừng rồi tắt, bật lại{' (có khởi động lại)' if restart else ''}: dựng lại quan sát, báo guard, "
         "không gọi model, vẫn tạm dừng",
         lost_ok
@@ -1428,7 +1436,7 @@ w.tick()
 RA.disable(w.store, BRAIN)
 w.agent = RA.enable(w.store, BRAIN)
 w.store.wake_agent_goals(BRAIN, w.agent['agent_key'])
-check(
+expect(
     'đối chứng: guard đã chốt không tự mở khi bật lại trợ lý',
     w.state(g.id).get('block_reason') == 'guard'
     and w.due(g.id, 'observe') is None
@@ -1439,7 +1447,7 @@ w2 = World('rv-view-sched')
 g2 = w2.goal(mode='maintain', horizon={'kind': 'maintain'}, guards=gd)
 w2.store.supersede_timers(P, g2.id, ('observe',))
 w2.store.recompute_wake(P, g2.id)
-check(
+expect(
     'thẻ: bật mà không có lịch quan sát thì không hiện như đang theo dõi',
     R.goal_view(w2.store, P, g2.id, BRAIN)['observe']
     == {'state': 'lost', 'next_at': None, 'lost_reason': 'not_scheduled'},
@@ -1476,7 +1484,7 @@ for label, events, at_query in (('lỗi cuối của trần', ERR, 3), ('lỗi �
     w.run_until(g.id, T0 + 600 if at_query == 1 else T0 + 3 * 86400, max_wakes=at_query + 2)
     cur = w.store.get(P, g.id)
     acts2 = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work' and x['revision'] == 2]
-    check(
+    expect(
         f'đổi revision trong {label}: revision mới vẫn được làm, không bị chặn bởi lỗi cũ',
         cur.revision == 2
         and len(acts2) >= 1
@@ -1519,7 +1527,7 @@ w.deps = R.GoalDeps(**{**w.deps.__dict__, 'engine_factory': _fixed_factory})
 w.tick()
 st_fx = w.state(g.id)
 w.tick()
-check(
+expect(
     'đổi revision trong lượt lỗi cố định: revision mới không bị gác bởi lỗi cũ, được làm và đạt',
     st_fx.get('run_state') != 'blocked'
     and w.built == 1
@@ -1559,7 +1567,7 @@ def _rev_cleanup():
 w.engine.on_query = _rev_cleanup
 w.clock.t = T0 + 900
 w.tick()
-check(
+expect(
     'dọn hẹn thử lại của lượt cũ không đụng nghĩa vụ của revision mới; không đăng đầu ra cũ',
     any(r['code'] == 'retry_not_met' and r['revision'] == 2 for r in w.reasons(g.id))
     and any(r['code'] == 'revised' for r in w.reasons(g.id))
@@ -1611,7 +1619,7 @@ for slow in ('finish_action', 'evidence'):
         return max(gaps)
 
     gap = asyncio.run(_gap())
-    check(
+    expect(
         f'ghi {slow} chậm 160 ms: không chạy trên luồng chính, timer giãn dưới 60 ms ({gap * 1000:.0f} ms)',
         threads
         and 'MainThread' not in threads
@@ -1659,7 +1667,7 @@ async def _cancel_mid():
 
 asyncio.run(_cancel_mid())
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work']
-check(
+expect(
     'huỷ giữa pha sau: nhả khoá sau khi pha sau ghi xong, không ghi trùng, không mất lượt',
     _events.index('post_end') < _events.index('release')
     and len(acts) == 1
@@ -1667,15 +1675,17 @@ check(
     and w.built == 1,
 )
 
-# ═══════════════════ Review mã vòng 2 (d1f64b46): huỷ lần thức ═══════════════════
-# Ca tái hiện của reviewer (`PR-593-A2-d1f64b46-checks.py`) chuyển thành kỳ vọng đúng. Đồng bộ giữa event loop và
-# luồng phụ bằng threading.Event, không dựa vào thời gian may rủi.
+# ═══════════════════ Review mã vòng 2 (d1f64b46): huỷ lần thức
+# ═══════════════════ Ca tái hiện của reviewer (`PR-593-A2-d1f64b46-checks.py`)
+# chuyển thành kỳ vọng đúng. Đồng bộ giữa event loop và luồng phụ bằng
+# threading.Event, không dựa vào thời gian may rủi.
 from unittest.mock import patch  # noqa: E402
 
 
 async def _settles_early(task, order, window=0.5):
-    """Trong lúc luồng phụ còn bị giữ, tác vụ có kết thúc hay nhả khoá không. Mã đúng thì KHÔNG (cả cửa sổ trôi qua);
-    mã sai thì xảy ra ngay khi lời huỷ tới, nên cửa sổ có giới hạn đủ bắt."""
+    """Trong lúc luồng phụ còn bị giữ, tác vụ có kết thúc hay nhả khoá không. Mã
+    đúng thì KHÔNG (cả cửa sổ trôi qua); mã sai thì xảy ra ngay khi lời huỷ tới,
+    nên cửa sổ có giới hạn đủ bắt."""
     until = time.monotonic() + window
     while time.monotonic() < until:
         if task.done() or 'lease_released' in order:
@@ -1732,22 +1742,22 @@ async def _run_cancel_write():
     allow.set()
     try:
         await task
-        got = 'returned'
+        actual = 'returned'
     except asyncio.CancelledError:
-        got = 'cancelled'
-    return early, got
+        actual = 'cancelled'
+    return early, actual
 
 
 with patch.object(R.os, 'replace', _slow_replace):
-    early, got = asyncio.run(_run_cancel_write())
+    early, actual = asyncio.run(_run_cancel_write())
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work']
-check(
+expect(
     'huỷ khi đang ghi đầu ra: chưa nhả khoá trước khi ghi xong; báo huỷ cho người gọi',
     not early
-    and got == 'cancelled'
+    and actual == 'cancelled'
     and order.index('write_finished') < order.index('lease_released'),
 )
-check(
+expect(
     'huỷ khi đang ghi đầu ra: receipt đã lưu (action succeeded, không còn running), một lượt model, không trả lượt',
     len(acts) == 1
     and acts[0]['status'] == 'succeeded'
@@ -1785,26 +1795,26 @@ async def _run_cancel_prepare():
     allow.set()
     try:
         await task
-        got = 'returned'
+        actual = 'returned'
     except asyncio.CancelledError:
-        got = 'cancelled'
-    return got
+        actual = 'cancelled'
+    return actual
 
 
 with patch.object(R, '_wake_work', _slow_wake):
-    got = asyncio.run(_run_cancel_prepare())
+    actual = asyncio.run(_run_cancel_prepare())
 can_claim = w.store.claim_lease(P, g.id, 'lan-sau', w.clock() + 30, w.clock())
-check(
+expect(
     'huỷ khi đang chuẩn bị (kể cả huỷ lặp): nhả khoá đúng một lần, lần sau nhận được, không gọi model',
-    got == 'cancelled' and order.count('lease_released') == 1 and can_claim and w.built == 0,
+    actual == 'cancelled' and order.count('lease_released') == 1 and can_claim and w.built == 0,
 )
 w.store.release_lease(P, g.id, 'lan-sau')
-check(
+expect(
     'huỷ khi đang chuẩn bị: lý do created vẫn chờ, không mất việc',
     any(r['code'] == 'created' for r in w.reasons(g.id)) and w.store.get(P, g.id).calls_used == 0,
 )
 w.tick()
-check(
+expect(
     'huỷ khi đang chuẩn bị: lần thức sau làm đúng một lượt',
     w.built == 1 and w.store.get(P, g.id).status == 'succeeded',
 )
@@ -1836,11 +1846,11 @@ async def _run_cancel_pre():
 
 
 with patch.object(R, '_work_pre', _slow_pre):
-    got = asyncio.run(_run_cancel_pre())
+    actual = asyncio.run(_run_cancel_pre())
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work']
-check(
+expect(
     'huỷ sau pha trước, trước lời gọi engine: action not_run, trả lượt, lý do về chờ, không gọi model',
-    got == 'cancelled'
+    actual == 'cancelled'
     and w.built == 0
     and len(acts) == 1
     and acts[0]['status'] == 'cancelled'
@@ -1850,7 +1860,7 @@ check(
     and R._chain(w.store, P, w.store.get(P, g.id)).fails == 0,
 )
 w.tick()
-check(
+expect(
     'huỷ sau pha trước: lần thức sau làm đúng một lượt',
     w.built == 1 and w.store.get(P, g.id).status == 'succeeded',
 )
@@ -1885,11 +1895,11 @@ async def _run_cancel_engine():
     return 'returned'
 
 
-got = asyncio.run(_run_cancel_engine())
+actual = asyncio.run(_run_cancel_engine())
 acts = [x for x in w.store.actions(P, g.id) if x['kind'] == 'work']
-check(
+expect(
     'huỷ trong lúc gọi engine: receipt lỗi `cancelled`, không trả lượt, tính một lượt lỗi, có hẹn thử lại, nhả khoá',
-    got == 'cancelled'
+    actual == 'cancelled'
     and len(acts) == 1
     and acts[0]['status'] == 'failed'
     and acts[0]['receipt'].get('error_code') == 'cancelled'
@@ -1934,10 +1944,10 @@ async def _run_cancel_cleanup():
 
 
 with patch.object(R, '_finish_wake', _slow_finish):
-    got, early = asyncio.run(_run_cancel_cleanup())
-check(
+    actual, early = asyncio.run(_run_cancel_cleanup())
+expect(
     'huỷ lặp trong lúc dọn: không kết thúc trước khi dọn xong, khoá nhả đúng một lần, kết quả lượt giữ nguyên',
-    got == 'cancelled'
+    actual == 'cancelled'
     and not early
     and order == ['lease_released', 'cleanup_done']
     and w.store.get(P, g.id).status == 'succeeded'
@@ -1971,22 +1981,22 @@ async def _helper_case(fail: bool, cancels: int):
         return early, ('cancelled_with', c.value, type(c.error).__name__ if c.error else None)
     except asyncio.CancelledError:
         return early, ('cancelled',)
-    except OSError as e:
-        return early, ('error', str(e))
+    except OSError as caught:
+        return early, ('error', str(caught))
 
 
 for fail in (False, True):
     for cancels in (0, 1, 3):
-        early, got = asyncio.run(_helper_case(fail, cancels))
+        early, actual = asyncio.run(_helper_case(fail, cancels))
         want = (
             (('error', 'ghi hỏng') if fail else ('ok', ('xong', False)))
             if cancels == 0
             else (('cancelled_with', None, 'OSError') if fail else ('ok', ('xong', True)))
         )
-        check(
+        expect(
             f"bộ chạy luồng phụ: {'lỗi' if fail else 'thành công'}, huỷ {cancels} lần: chờ pha xong, "
             f"{'giữ cả lời huỷ lẫn lỗi' if fail and cancels else 'đúng kết quả'}",
-            not early and got == want,
+            not early and actual == want,
         )
 
 # Tái hiện: huỷ tick khi mục tiêu đầu đang ghi đầu ra, và việc ghi đó lỗi.
@@ -2019,18 +2029,18 @@ for cancel in (True, False):
             return ('cancelled',)
 
     with patch.object(R.os, 'replace', _broken_replace):
-        got = asyncio.run(_run_tick())
+        actual = asyncio.run(_run_tick())
     a1 = [x for x in w.store.actions(P, g1.id) if x['kind'] == 'work']
     a2x = [x for x in w.store.actions(P, g2.id) if x['kind'] == 'work']
     if cancel:
-        check(
+        expect(
             'huỷ tick khi ghi đầu ra lỗi: tick báo huỷ, không xử lý mục tiêu thứ hai, một lượt engine tổng cộng',
-            got == ('cancelled',)
+            actual == ('cancelled',)
             and w.built == 1
             and not a2x
             and any(r['code'] == 'created' for r in w.reasons(g2.id)),
         )
-        check(
+        expect(
             'huỷ tick khi ghi đầu ra lỗi: lỗi write_failed được lưu, lượt đã dùng vẫn là 1, khoá mục tiêu đầu đã nhả',
             len(a1) == 1
             and a1[0]['status'] == 'failed'
@@ -2040,10 +2050,10 @@ for cancel in (True, False):
             and w.store.claim_lease(P, g1.id, 'sau', w.clock() + 5, w.clock()),
         )
     else:
-        check(
+        expect(
             'đối chứng, cùng lỗi ghi mà không huỷ: lỗi ghi thông thường, tick làm tiếp mục tiêu thứ hai',
-            got[0] == 'returned'
-            and got[1] == 2
+            actual[0] == 'returned'
+            and actual[1] == 2
             and w.built == 2
             and len(a1) == 1
             and a1[0]['receipt'].get('error_code') == 'write_failed'
@@ -2052,13 +2062,15 @@ for cancel in (True, False):
             and a2x[0]['status'] == 'succeeded',
         )
 
-# ═══════════════════ Kiểm tích hợp (sau review đạt ở b5975b7e) ═══════════════════
-# Soi dữ liệu thẻ trên sandbox thấy hẹn `recovery` của hành động ĐĂNG còn chờ ở nghĩa vụ thử lại. Hẹn phục hồi của hành
-# động không phải lượt việc chỉ được đối soát bằng code, không bao giờ là một lần thử lại tự động.
+# ═══════════════════ Kiểm tích hợp (sau review đạt ở b5975b7e)
+# ═══════════════════ Soi dữ liệu thẻ trên sandbox thấy hẹn `recovery` của hành
+# động ĐĂNG còn chờ ở nghĩa vụ thử lại. Hẹn phục hồi của hành động không phải
+# lượt việc chỉ được đối soát bằng code, không bao giờ là một lần thử lại tự
+# động.
 w = World('int-publish-recovery', Engine([GOOD]))
 g = w.goal(mode='maintain', horizon={'kind': 'maintain'})
 w.tick()
-check(
+expect(
     'sau khi đăng: không còn lý do thử lại tự động nào đang chờ (hẹn phục hồi của hành động đăng là chỉ kiểm)',
     not any(HB.classify(r['code']) == HB.AUTO for r in w.reasons(g.id))
     and any(
@@ -2080,7 +2092,7 @@ q1 = w.built
 for k in range(1, 25):
     w.clock.t = T0 + 30 * k
     w.tick()
-check(
+expect(
     'bản mới làm guard sai (không đăng): không gọi model lại trước mốc thử lại 15 phút',
     q1 == 1 and w.built == 1,
 )
@@ -2103,15 +2115,15 @@ with sqlite3.connect(str(old)) as c:
         "'feedback.outcome_rejected','owner','{}','owner:o',2)"
     )
 RS.GoalStore(old)
-check('nâng lên A2: chép bản sao pre-a2 một lần', (Path(str(old) + '.pre-a2.bak')).is_file())
+expect('nâng lên A2: chép bản sao pre-a2 một lần', (Path(str(old) + '.pre-a2.bak')).is_file())
 with sqlite3.connect(str(old)) as c:
     codes = sorted(r[0] for r in c.execute("SELECT code FROM wake_reasons WHERE goal_id='g_old'"))
-check(
+expect(
     'nâng lên A2: dựng lại lý do created và feedback từ goal_events',
     codes == ['created', 'feedback'],
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if _failures:
+    print(f'\n{len(_failures)} FAIL:', _failures)
     sys.exit(1)
 print('\nOK')

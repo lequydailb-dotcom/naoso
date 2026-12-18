@@ -258,11 +258,11 @@ check(
 src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
 check(
     'the settings page never receives gateway keys',
-    'safe["model"].pop(adv_keys.field(_gp), None)' in src
-    and 'safe["model"].pop("account_keys", None)' in src,
+    'shown_model.pop(adv_keys.field(gateway_kind), None)' in src
+    and 'shown_model.pop("account_keys", None)' in src,
 )
 check(
-    'Disconnect forgets every gateway of the card', 'adv_keys.forget(m, patch["clear_key"])' in src
+    'Disconnect forgets every gateway of the card', 'adv_keys.forget(mcfg, target)' in src
 )
 
 

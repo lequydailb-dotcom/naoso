@@ -147,7 +147,7 @@ check(
 )
 check('no language picker on the bot form', 'cbNgonNgu' not in BOTS and 'ngon_ngu:' not in BOTS)
 check('the server sends no reply-language list', 'reply_lang_list' not in SRC)
-check('a cached page that still sends a pin cannot store it', 'lc["reply_lang"] = "auto"' in SRC)
+check('a cached page that still sends a pin cannot store it', 'locale["reply_lang"] = "auto"' in SRC)
 check(
     'no turn reads a reply language from Settings',
     'reply_pref=_lc.get("reply_lang")' not in SRC and '_lc_kenh.get("reply_lang")' not in SRC,

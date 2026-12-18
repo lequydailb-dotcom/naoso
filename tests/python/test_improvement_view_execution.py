@@ -1,4 +1,4 @@
-"""Real Runner/ledger/products/cleanup with a clearly simulated engine adapter."""
+"""Real Runner, ledger, products and cleanup driven by an openly simulated engine adapter."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -32,47 +32,47 @@ class ViewExecutionTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
                 test.executed += 1
                 identity = {key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')}
 
-                def packet(sequence, kind, **fields):
+                def parcel(sequence, kind, **fields):
                     return {'version': 1, 'sequence': sequence, 'type': kind, **identity, **fields}
 
                 try:
                     test.workspaces[native_request['trial_id']] = workspace
-                    manifest = test.trials.workspace.validate(workspace)
-                    current = test.trials.get(test.owner, native_request['trial_id'])
-                    test.assertEqual(manifest['effective_view'], current['request']['view'])
+                    listing = test.trials.workspace.validate(workspace)
+                    active = test.trials.get(test.owner, native_request['trial_id'])
+                    test.assertEqual(listing['effective_view'], active['request']['view'])
                     profile = native.TrialProfile(
                         {
                             key: pin[key]
                             for key in ('provider', 'model', 'reasoning', 'cli_path', 'sdk_version')
                         },
-                        SB.FixtureBroker(manifest['case']['fixtures'], manifest['grant_hash']),
-                        SB.trial_system_prompt(manifest),
+                        SB.FixtureBroker(listing['case']['fixtures'], listing['grant_hash']),
+                        SB.trial_system_prompt(listing),
                     )
-                    profile.bind_installation(manifest, workspace, 'd' * 64)
-                    receipt = profile.installation_receipt('simulated-view-' + str(test.executed))
-                    yield packet(1, 'worker_ready', capability_hash='d' * 64)
+                    profile.bind_installation(listing, workspace, 'd' * 64)
+                    voucher = profile.installation_receipt('simulated-view-' + str(test.executed))
+                    yield parcel(1, 'worker_ready', capability_hash='d' * 64)
                     await before_engine_start()
-                    current = await asyncio.to_thread(
+                    active = await asyncio.to_thread(
                         test.trials.get, test.owner, native_request['trial_id']
                     )
                     test.assertIsNotNone(
-                        CallLedger(test.assets.store).get(current['attempts'][0]['call_id'])[
+                        CallLedger(test.assets.store).get(active['attempts'][0]['call_id'])[
                             'engine_at'
                         ]
                     )
-                    yield packet(2, 'engine_start_requested')
-                    artifact = '{"value":"simulated view result"}\r\n'
-                    events = [
+                    yield parcel(2, 'engine_start_requested')
+                    deliverable = '{"value":"simulated view result"}\r\n'
+                    occurrences = [
                         {
                             'type': 'native_system',
                             'subtype': 'init',
-                            'data': {'session_id': receipt['session_id']},
+                            'data': {'session_id': voucher['session_id']},
                         },
                         {
                             'type': 'observation',
                             'model': pin['model'],
                             'message_id': 'simulated-view-' + native_request['trial_id'],
-                            'session_id': receipt['session_id'],
+                            'session_id': voucher['session_id'],
                             'usage': {
                                 'input_tokens': 3,
                                 'output_tokens': 2,
@@ -82,13 +82,13 @@ class ViewExecutionTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
                         },
                         {
                             'type': 'artifact',
-                            'content': artifact,
-                            'hash': hashlib.sha256(artifact.encode()).hexdigest(),
+                            'content': deliverable,
+                            'hash': hashlib.sha256(deliverable.encode()).hexdigest(),
                         },
                         {
                             'type': 'installation_receipt',
-                            'receipt': receipt,
-                            'hash': IM._hash(receipt),
+                            'receipt': voucher,
+                            'hash': IM._hash(voucher),
                         },
                         {
                             'type': 'terminal',
@@ -97,9 +97,9 @@ class ViewExecutionTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
                             'artifact_status': 'observed',
                         },
                     ]
-                    for sequence, event in enumerate(events, 3):
-                        yield packet(sequence, 'engine_event', event=event)
-                    yield packet(8, 'worker_complete', fixture_events=[], tool_denials=[])
+                    for series, occurrence in enumerate(occurrences, 3):
+                        yield parcel(series, 'engine_event', event=occurrence)
+                    yield parcel(8, 'worker_complete', fixture_events=[], tool_denials=[])
                 finally:
                     test.closed += 1
 
@@ -108,42 +108,42 @@ class ViewExecutionTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
     async def test_owned_pair_runs_real_pipeline_and_pins_v4_results_without_promoting_simulated_evidence(
         self,
     ):
-        service, metadata = self.owned_service()
-        self.trials, self.executed, self.closed, self.workspaces = service.trials, 0, 0, {}
-        original, reports = self.f.f.f.skill.read_bytes(), []
-        before = self.counts()[-1]
-        for position in (0, 1):
+        svc, meta_info = self.owned_service()
+        self.trials, self.executed, self.closed, self.workspaces = svc.trials, 0, 0, {}
+        initial, summaries = self.f.f.f.skill.read_bytes(), []
+        prior = self.counts()[-1]
+        for slot in (0, 1):
             with patch.object(
                 native.ClaudeTrialAdapter,
                 'verify',
                 return_value={'supported': True, 'capability_hash': 'd' * 64},
             ):
-                admitted = self.admit(service, key='simulated-view-owned-next-' + str(position))
+                accepted = self.admit(svc, key='simulated-view-owned-next-' + str(slot))
             runner = TrialRunner(
                 self.trials,
                 context_loader=self.host.context_loader,
                 live_guard=self.host.live_guard,
                 adapter_factory=self.view_adapter_factory,
             )
-            result = await runner.run(self.owner, admitted.trial_id)
-            self.assertEqual(result['status'], 'completed', result)
-            report = result['result']
+            outcome = await runner.run(self.owner, accepted.trial_id)
+            self.assertEqual(outcome['status'], 'completed', outcome)
+            report = outcome['result']
             self.assertEqual(report['version'], 4)
-            self.assertEqual(report['request_hash'], IM._hash(admitted.request))
-            self.assertEqual(report['experiment_lineage'], admitted.request['lineage'])
-            self.assertEqual(report['effective_view'], admitted.request['view'])
+            self.assertEqual(report['request_hash'], IM._hash(accepted.request))
+            self.assertEqual(report['experiment_lineage'], accepted.request['lineage'])
+            self.assertEqual(report['effective_view'], accepted.request['view'])
             self.assertEqual({row['id'] for row in report['mandatory']}, set(_NATIVE_CHECKS))
             self.assertNotEqual(report['verdict'], 'pass')
-            for identifier in ('actual_reasoning', 'asset_observed_use'):
+            for ident in ('actual_reasoning', 'asset_observed_use'):
                 self.assertEqual(
-                    next(row for row in report['mandatory'] if row['id'] == identifier)['verdict'],
+                    next(row for row in report['mandatory'] if row['id'] == ident)['verdict'],
                     'unknown',
                 )
             self.assertEqual((report['usage']['tokens_in'], report['usage']['tokens_out']), (3, 2))
             self.assertIsNone(report['usage']['requests'])
             self.assertTrue(
                 self.trials.workspace.cleanup_proven(
-                    admitted.trial_id, 1, self.workspaces[admitted.trial_id]
+                    accepted.trial_id, 1, self.workspaces[accepted.trial_id]
                 )
             )
             with patch.object(
@@ -151,23 +151,23 @@ class ViewExecutionTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
                 '_snapshot_observe',
                 side_effect=AssertionError('History cannot warm sources'),
             ):
-                self.assertEqual(self.trials.read_result(self.owner, admitted.trial_id, 1), report)
-            reports.append(report)
+                self.assertEqual(self.trials.read_result(self.owner, accepted.trial_id, 1), report)
+            summaries.append(report)
         self.assertEqual((self.executed, self.closed), (2, 2))
-        self.assertEqual(self.counts()[-1], before + 2)
-        self.assertEqual(self.f.f.f.skill.read_bytes(), original)
+        self.assertEqual(self.counts()[-1], prior + 2)
+        self.assertEqual(self.f.f.f.skill.read_bytes(), initial)
         self.assertNotEqual(
-            reports[0]['effective_view']['view_hash'], reports[1]['effective_view']['view_hash']
+            summaries[0]['effective_view']['view_hash'], summaries[1]['effective_view']['view_hash']
         )
-        comparison = ComparisonResults(self.f.plans)
-        saved = comparison.create(
+        contrast = ComparisonResults(self.f.plans)
+        stored = contrast.create(
             self.owner,
             self.comparison['id'],
             expected_generation=self.generation(),
             event_key='simulated-view-comparison-report',
         )
-        combined = comparison.read(self.owner, saved['report_id'])
-        self.assertFalse(combined['summary']['selection_supported'])
+        merged = contrast.read(self.owner, stored['report_id'])
+        self.assertFalse(merged['summary']['selection_supported'])
         self.host.revoke(
             self.owner,
             self.comparison['experiment_id'],
@@ -182,9 +182,9 @@ class ViewExecutionTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase
             '_snapshot_observe',
             side_effect=AssertionError('Revoked history cannot warm sources'),
         ):
-            for report in reports:
+            for report in summaries:
                 self.assertEqual(self.trials.read_result(self.owner, report['trial_id'], 1), report)
-            self.assertEqual(comparison.read(self.owner, saved['report_id']), combined)
+            self.assertEqual(contrast.read(self.owner, stored['report_id']), merged)
 
 
 if __name__ == '__main__':

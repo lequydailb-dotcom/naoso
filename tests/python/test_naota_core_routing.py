@@ -314,7 +314,8 @@ check(
 si = (ROOT / 'server' / 'self_improve.py').read_text(encoding='utf-8')
 check(
     'loops pass their vault and a per-run key',
-    '"brain": vault_root, "dedup": f"loop:{vault_root}:{slug}:' in si,
+    "extras['brain'] = vault_root" in si
+    and "extras['dedup'] = f'loop:{vault_root}:{slug}:" in si,
 )
 rem = (ROOT / 'server' / 'reminders.py').read_text(encoding='utf-8')
 check(

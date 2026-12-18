@@ -1,181 +1,207 @@
-"""Người gác cổng bản cũ: trang phải biết mình đang chạy code KHÔNG khớp với máy chủ.
+"""Stale-code watchdog: the page must notice when the code it runs does NOT match
+the server.
 
-    python tests/run.py phat_hien_ban_cu      (KHÔNG mạng)
+    python tests/run.py phat_hien_ban_cu      (NO network)
 
-Lỗi thật: tải file lên vẫn không chọn được nhiều file - sau khi bản
-vá ĐÃ lên main và máy chủ ĐÃ cập nhật. Hoá ra trình duyệt chạy `sessions-ui.js` CŨ, trong
-khi dòng chữ ngay cạnh chính cái ô đó lại là chữ MỚI. Hai thứ đi hai đường khác nhau:
+The real incident: uploading still would not take several files, even though the
+fix WAS on main and the server HAD been updated. The browser was running an OLD
+`sessions-ui.js` while the label right next to that very box showed the NEW
+text. The two travel by different roads:
 
-    từ điển i18n   -> fetch kèm `cache: no-cache`          -> LUÔN hỏi lại máy chủ, luôn mới
-    file .js/.css  -> `?v=<phiên bản>` + cache 1 năm immutable -> đứng yên nếu có tầng cache
-                                                                 nào bỏ qua phần `?v=`
+    i18n dictionary -> fetched with `cache: no-cache`         -> always asks the server, always fresh
+    .js/.css files  -> `?v=<version>` + one-year immutable    -> frozen whenever some cache layer
+                                                                  ignores the `?v=` part
 
-Đây là kiểu hỏng tệ nhất vì nó CÂM: người dùng thấy bản vá "không ăn" rồi kết luận code
-sai, còn người sửa thì không tài nào tái hiện. Repo đã vấp đúng chuyện này một lần trước
-đó - chú thích trong `root()` kể lại vụ console.js đứng yên suốt hàng chục bản.
+That is the worst way to break because it is SILENT: the user decides the fix
+"did nothing" and the code must be wrong, and whoever debugs it can never
+reproduce it. The repo had hit this once already: the comment in `root()` tells
+how console.js stayed frozen across dozens of releases.
 
-Hai điều then chốt mà test này ghim:
+Two ideas this test pins:
 
-1. **So SỐ PHIÊN BẢN là không đủ.** Ở đúng ca trên, số phiên bản KHỚP mà nội dung thì cũ.
-   Nên phải so chính NỘI DUNG: server nhúng crc32 từng file vào trang, `freshness.js` tải
-   lại đúng URL ấy (lấy từ cache, không tốn mạng) rồi băm và đối chiếu.
+1. **Comparing VERSION NUMBERS is not enough.** In the case above the numbers matched
+   and the content was old. So the CONTENT is compared: the server embeds a crc32 of
+   every file into the page, and `freshness.js` fetches those same URLs again (from
+   cache, no network cost), hashes them and compares.
 
-2. **Điểm tựa phải luôn mới.** `index.html` trả kèm `no-store` nên nó luôn mới kể cả khi
-   mọi file quanh nó đã cũ - khối `<script id="naota-fresh">` vì vậy luôn nói thật. Và
-   `freshness.js` nạp KHÔNG kèm `?v=`, được đóng dấu `no-cache`: người gác cổng mà cũ theo
-   thì nó gác cái gì.
+2. **The reference point is always fresh.** `index.html` is served `no-store`, so it is
+   current even when every file around it is stale, which keeps the
+   `<script id="naota-fresh">` block truthful. `freshness.js` itself loads WITHOUT `?v=`
+   and is stamped `no-cache`: a watchdog that goes stale too guards nothing.
 
-Bốn nhánh của lớp này đã được chạy thử bằng Chromium thật trước khi commit: mọi file mới ->
-im lặng; một file bị giữ bản cũ -> gọi đúng tên file; tải lại rồi vẫn cũ -> đổi sang câu chỉ
-thẳng cách làm; máy chủ đổi phiên bản -> mời tải lại.
-"""
+All four outcomes were tried in a real Chromium before committing: every file fresh
+-> silence; one file held back -> it is named; still stale after a reload -> the
+message switches to plain instructions; server version changed -> offer to reload."""
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import re
 import zlib
 
-MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
-FRESH = (DASHBOARD / 'freshness.js').read_text(encoding='utf-8')
-INDEX = (DASHBOARD / 'index.html').read_text(encoding='utf-8')
+MAIN_SRC = (SERVER / 'main.py').read_text(encoding='utf-8')
+FRESHNESS_JS = (DASHBOARD / 'freshness.js').read_text(encoding='utf-8')
+INDEX_HTML = (DASHBOARD / 'index.html').read_text(encoding='utf-8')
 
-_fails = []
-
-
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+failed_labels = []
 
 
-# ============================================================
-# 1. Máy chủ: vân tay nội dung + cổng hỏi lại rẻ tiền
-# ============================================================
-check('có hàm băm vân tay từng file tĩnh', 'def _asset_fp_one' in MAIN)
-check('dùng zlib.crc32 (tốc độ C, khớp được với JS)', 'zlib.crc32' in MAIN)
-check('nhớ theo (mtime, size) nên gọi lại vẫn rẻ', 'st.st_mtime_ns, st.st_size' in MAIN)
-check('có cổng /app-version cho trang hỏi lại', '@app.get("/app-version")' in MAIN)
+def expect(label, passed, note=''):
+    detail = ('  [' + str(note) + ']') if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + detail)
+    if not passed:
+        failed_labels.append(label)
 
-_av = MAIN.split('async def app_version', 1)[1].split('\n@app.', 1)[0]
-# Soi phần MÃ CHẠY, không soi chú thích: docstring của nó có nhắc "/version đi hỏi GitHub"
-# để giải thích vì sao hai cổng phải tách nhau, mà bắt cả chữ trong chú thích là bắt oan.
-_av_ma = '\n'.join(d for d in _av.split('\n') if not d.strip().startswith('#') and '"""' not in d)
-check(
+
+def route_body(header):
+    """Source of one FastAPI handler in main.py, up to the next `@app.` decorator."""
+    return MAIN_SRC.split(header, 1)[1].split('\n@app.', 1)[0]
+
+
+# ---- 1. Server side: content fingerprints and a cheap endpoint to ask again ----
+for label, needle in (
+    ('có hàm băm vân tay từng file tĩnh', 'def _asset_fp_one'),
+    ('dùng zlib.crc32 (tốc độ C, khớp được với JS)', 'zlib.crc32'),
+    ('nhớ theo (mtime, size) nên gọi lại vẫn rẻ', 'st.st_mtime_ns, st.st_size'),
+    ('có cổng /app-version cho trang hỏi lại', '@app.get("/app-version")'),
+):
+    expect(label, needle in MAIN_SRC)
+
+app_version_src = route_body('async def app_version')
+# Look at the code only, not the comments: the docstring mentions "/version goes to
+# GitHub" to explain why the two endpoints are separate, and matching that would be
+# a false alarm.
+app_version_code = '\n'.join(
+    line
+    for line in app_version_src.split('\n')
+    if not line.strip().startswith('#') and '"""' not in line
+)
+expect(
     'CANARY: /app-version KHÔNG chạm mạng (khác /version đi hỏi GitHub, timeout 8 giây)',
-    'httpx' not in _av_ma and 'AsyncClient' not in _av_ma,
-    _av_ma[:120],
+    'httpx' not in app_version_code and 'AsyncClient' not in app_version_code,
+    app_version_code[:120],
 )
-check('và trả cả phiên bản lẫn vân tay', '"version"' in _av and '"assets"' in _av)
+expect(
+    'và trả cả phiên bản lẫn vân tay',
+    '"version"' in app_version_src and '"assets"' in app_version_src,
+)
 
-_root = MAIN.split('async def root()', 1)[1].split('\n@app.', 1)[0]
-check('trang nhúng khối naota-fresh', 'id="naota-fresh"' in _root)
-# Regex tìm vân tay bám vào `?v=`, nên tính SAU khi đã đổi `?v=` là ra rỗng sạch.
-# Lời gọi đi qua asyncio.to_thread(_asset_fps, html) (lần đầu nó nén gọn mọi file), nên nhận cả hai dạng.
-_fp_goi = re.search(r'_asset_fps(?:\(|, )html', _root)
-check(
+root_src = route_body('async def root()')
+expect('trang nhúng khối naota-fresh', 'id="naota-fresh"' in root_src)
+# The fingerprint regex keys off `?v=`, so running it after `?v=` has been rewritten finds
+# nothing at all. The call goes through asyncio.to_thread(_asset_fps, html) (the first call
+# hashes every file), so both spellings are accepted.
+fingerprint_call = re.search(r'_asset_fps(?:\(|, )html', root_src)
+expect(
     'CANARY: vân tay tính TRƯỚC khi viết lại ?v= (tính sau là ra rỗng)',
-    bool(_fp_goi) and _fp_goi.start() < _root.index('re.sub('),
-    _root[:200],
+    bool(fingerprint_call) and fingerprint_call.start() < root_src.index('re.sub('),
+    root_src[:200],
 )
-check(
+expect(
     'index.html vẫn trả no-store (điểm tựa phải luôn mới)',
-    'no-cache, no-store, must-revalidate' in _root,
+    'no-cache, no-store, must-revalidate' in root_src,
 )
 
-# ============================================================
-# 2. Người gác cổng không được phép cũ theo
-# ============================================================
-# Canary bám vào PHÉP SO với tên file, không bám vào cách lấy đường dẫn: một bản trước đã đổi
-# `request.url.path` thành duong_dan_router() (scope["path"]) ở cả ba middleware vì header
-# Host bẻ được url.path - xem test_host_header_khong_lach_dang_nhap.py. Hành vi đóng dấu
-# no-cache không đổi, nên canary phải ghim cái Ý, đừng ghim tên biến.
-_MOC_FRESH = '== "/static/freshness.js"'
-check(
+# ---- 2. The watchdog must never go stale itself ----
+# The canary holds on to the COMPARISON with the file name, not on how the path is read:
+# an earlier release moved all three middlewares from `request.url.path` to
+# duong_dan_router() (scope["path"]) because a Host header can bend url.path (see
+# test_host_header_khong_lach_dang_nhap.py). The no-cache stamp did not change, so pin the
+# intent, not a variable name.
+FRESHNESS_ROUTE_MATCH = '== "/static/freshness.js"'
+expect(
     'CANARY: freshness.js được đóng dấu no-cache',
-    _MOC_FRESH in MAIN and MAIN.split(_MOC_FRESH, 1)[1][:200].count('no-cache') >= 1,
+    FRESHNESS_ROUTE_MATCH in MAIN_SRC
+    and MAIN_SRC.split(FRESHNESS_ROUTE_MATCH, 1)[1][:200].count('no-cache') >= 1,
 )
-check(
+expect(
     'CANARY: index.html nạp freshness.js KHÔNG kèm ?v=',
-    '<script src="/static/freshness.js"></script>' in INDEX,
+    '<script src="/static/freshness.js"></script>' in INDEX_HTML,
 )
-# Nạp sau các file khác thì một file phía trên hỏng vì chạy bản cũ là nó chết theo, đúng
-# lúc cần nó nhất.
-check(
+# Loaded after the others, a stale script higher up that crashes would take the watchdog
+# down with it, at the very moment it is needed.
+expect(
     'và nạp SỚM, trước cả i18n',
-    INDEX.index('/static/freshness.js') < INDEX.index('/static/i18n/index.js'),
+    INDEX_HTML.index('/static/freshness.js') < INDEX_HTML.index('/static/i18n/index.js'),
 )
 
-# ============================================================
-# 3. crc32 hai bên phải khớp TỪNG BIT, không thì gác cổng báo oan cả ngày
-# ============================================================
-check(
+# ---- 3. Both crc32 implementations must agree bit for bit, or the watchdog cries wolf ----
+expect(
     'freshness.js tự cài crc32, không GỌI crypto.subtle',
-    '0xEDB88320' in FRESH and 'crypto.subtle.digest' not in FRESH,
+    '0xEDB88320' in FRESHNESS_JS and 'crypto.subtle.digest' not in FRESHNESS_JS,
 )
-# Vì sao không dùng crypto.subtle: nó chỉ tồn tại trong ngữ cảnh bảo mật, mà Naota rất hay
-# chạy trên http:// theo IP của VPS - dùng nó là người gác cổng chết lặng đúng lúc cần nhất.
-check(
+# Why no crypto.subtle: it only exists in a secure context, and Naota is very often
+# opened over plain http:// on the VPS IP; relying on it would mute the watchdog exactly
+# when it matters.
+expect(
     'CANARY: có ghi lý do không dùng crypto.subtle (http:// theo IP là ca thật)',
-    'ngữ cảnh bảo mật' in FRESH,
+    'ngữ cảnh bảo mật' in FRESHNESS_JS,
 )
 
-
-# Đối chiếu thuật toán: bảng CRC-32 chuẩn (đa thức 0xEDB88320) phải cho ra ĐÚNG zlib.crc32.
-def _crc32_kieu_js(data: bytes) -> str:
-    bang = []
-    for i in range(256):
-        c = i
-        for _ in range(8):
-            c = (0xEDB88320 ^ (c >> 1)) if (c & 1) else (c >> 1)
-        bang.append(c & 0xFFFFFFFF)
-    c = 0xFFFFFFFF
-    for b in data:
-        c = bang[(c ^ b) & 0xFF] ^ (c >> 8)
-    return format((c ^ 0xFFFFFFFF) & 0xFFFFFFFF, '08x')
+CRC32_POLY = 0xEDB88320
 
 
-for _ten in ('freshness.js', 'sessions-ui.js', 'style.css'):
-    _b = (DASHBOARD / _ten).read_bytes()
-    check(
-        f'crc32 kiểu JS khớp zlib.crc32 trên {_ten}',
-        _crc32_kieu_js(_b) == format(zlib.crc32(_b) & 0xFFFFFFFF, '08x'),
+def build_crc_table():
+    table = []
+    for byte in range(256):
+        value = byte
+        for _bit in range(8):
+            value = (CRC32_POLY ^ (value >> 1)) if (value & 1) else (value >> 1)
+        table.append(value & 0xFFFFFFFF)
+    return table
+
+
+CRC_TABLE = build_crc_table()
+
+
+def crc32_like_freshness_js(data):
+    """Table-driven CRC-32, the same steps freshness.js runs in the browser."""
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = CRC_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return format((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF, '08x')
+
+
+def crc32_like_server(data):
+    return format(zlib.crc32(data) & 0xFFFFFFFF, '08x')
+
+
+for asset in ('freshness.js', 'sessions-ui.js', 'style.css'):
+    content = (DASHBOARD / asset).read_bytes()
+    expect(
+        f'crc32 kiểu JS khớp zlib.crc32 trên {asset}',
+        crc32_like_freshness_js(content) == crc32_like_server(content),
     )
-# Chuỗi có dấu tiếng Việt: hai bên phải cùng băm trên BYTE UTF-8, không phải trên ký tự.
-_vn = 'Bấm để chọn file từ máy (chọn được nhiều)'.encode('utf-8')
-check(
+# Accented Vietnamese text: both sides must hash the UTF-8 BYTES, not the characters.
+accented = 'Bấm để chọn file từ máy (chọn được nhiều)'.encode('utf-8')
+expect(
     'và khớp cả trên chuỗi UTF-8 có dấu (băm theo byte, không theo ký tự)',
-    _crc32_kieu_js(_vn) == format(zlib.crc32(_vn) & 0xFFFFFFFF, '08x'),
+    crc32_like_freshness_js(accented) == crc32_like_server(accented),
 )
 
-# ============================================================
-# 4. Hành vi: đo đúng thứ cần đo, và không tự ý cướp trang của người dùng
-# ============================================================
-# Ép làm mới là đo file trên MÁY CHỦ, tức đo nhầm đầu: cần đo đúng bản trình duyệt đang
-# chạy, nghĩa là để nguyên chế độ cache mặc định.
-check(
+# ---- 4. Behaviour: measure the right thing, and never hijack the user's page ----
+# Forcing a refresh would measure the file on the SERVER, the wrong end. What matters is
+# the copy the browser is running, so the default cache mode has to stay.
+expect(
     'CANARY: tải file KHÔNG ép làm mới (phải đo đúng bản đang chạy)',
-    'cache: "reload"' not in FRESH and 'cache: "no-cache"' not in FRESH,
+    'cache: "reload"' not in FRESHNESS_JS and 'cache: "no-cache"' not in FRESHNESS_JS,
 )
-check('nhưng /app-version thì hỏi thẳng máy chủ', 'cache: "no-store"' in FRESH)
-# Tự tải lại là cướp mất câu người dùng đang gõ dở - tệ hơn hẳn cái nó chữa.
-check(
+expect('nhưng /app-version thì hỏi thẳng máy chủ', 'cache: "no-store"' in FRESHNESS_JS)
+# An automatic reload would throw away whatever the user is typing, worse than the bug.
+expect(
     'CANARY: KHÔNG tự động tải lại trang, chỉ mời',
-    'location.reload()' in FRESH and 'KHÔNG tự tải lại trang' in FRESH,
+    'location.reload()' in FRESHNESS_JS and 'KHÔNG tự tải lại trang' in FRESHNESS_JS,
 )
-check('có chống vòng lặp tải lại vô tận', 'naota-fresh-reloaded' in FRESH)
-check('tải lại rồi vẫn cũ thì đổi sang câu chỉ thẳng cách làm', 'Ctrl+Shift+R' in FRESH)
-check(
-    'gọi ĐÚNG TÊN file đang cũ (để còn lần ra tầng cache nào giữ)', 'ds.slice(0, 3).join' in FRESH
-)
-check('đo SAU khi trang dựng xong, không làm chậm lúc mở app', 'addEventListener("load"' in FRESH)
-check('server chưa nhúng khối (bản cũ) thì im lặng, không phá gì', 'if (!m) return;' in FRESH)
-check('không dùng em dash trong mã nguồn (luật CLAUDE.md)', '—' not in FRESH)
+for label, needle in (
+    ('có chống vòng lặp tải lại vô tận', 'naota-fresh-reloaded'),
+    ('tải lại rồi vẫn cũ thì đổi sang câu chỉ thẳng cách làm', 'Ctrl+Shift+R'),
+    ('gọi ĐÚNG TÊN file đang cũ (để còn lần ra tầng cache nào giữ)', 'ds.slice(0, 3).join'),
+    ('đo SAU khi trang dựng xong, không làm chậm lúc mở app', 'addEventListener("load"'),
+    ('server chưa nhúng khối (bản cũ) thì im lặng, không phá gì', 'if (!m) return;'),
+):
+    expect(label, needle in FRESHNESS_JS)
+expect('không dùng em dash trong mã nguồn (luật CLAUDE.md)', chr(0x2014) not in FRESHNESS_JS)
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + '; '.join(_fails[:4]))
+if failed_labels:
+    print(f'ĐỎ {len(failed_labels)} mục: ' + '; '.join(failed_labels[:4]))
     raise SystemExit(1)
 print('Tất cả xanh.')

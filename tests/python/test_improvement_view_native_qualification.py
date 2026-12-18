@@ -1,7 +1,7 @@
-"""Opt-in actual CLI enforcement on genuine temporary v3 paired materializations.
+"""Opt-in real CLI enforcement over genuine temporary v3 paired materializations.
 
-Preparation/reviewer fixtures are simulated. Native queries use dummy auth and a
-local provider; this is not selected-account, TrialRunner or business evidence.
+Preparation and reviewer fixtures are simulated. Native queries use a dummy login and a local
+provider, so this is not selected-account, TrialRunner or business evidence.
 """
 
 import sys
@@ -36,10 +36,10 @@ EVIDENCE = []
 
 
 def native_view_worker(root):
-    """Called inside the existing pinned/dummy/hidden qualification wrapper."""
+    """Runs inside the existing pinned, dummy-auth, hidden qualification wrapper."""
     payload = json.loads((root / 'view-input.json').read_bytes())
-    manifest, pin, trial_id = (payload[key] for key in ('manifest', 'pin', 'trial_id'))
-    if manifest['version'] != 3 or manifest['engine_config_hash'] != _hash(pin):
+    listing, pin, trial_id = (payload[key] for key in ('manifest', 'pin', 'trial_id'))
+    if listing['version'] != 3 or listing['engine_config_hash'] != _hash(pin):
         raise ValueError('qualification_view_configuration_changed')
     if (
         pin['profile_hash'] != native.profile_hash()
@@ -48,53 +48,53 @@ def native_view_worker(root):
         raise ValueError('qualification_view_profile_changed')
 
     async def run():
-        workspace = TrialWorkspace(root / 'trial-workspaces').prepare(trial_id, 1, manifest)
-        actual_root = Path(workspace['path'])
-        shutil.copytree(root / '.claude', actual_root / '.claude')
+        sandbox = TrialWorkspace(root / 'trial-workspaces').prepare(trial_id, 1, listing)
+        observed_base = Path(sandbox['path'])
+        shutil.copytree(root / '.claude', observed_base / '.claude')
         for name in ('CLAUDE.md', '.mcp.json'):
-            shutil.copyfile(root / name, actual_root / name)
-        broker = FixtureBroker(manifest['case']['fixtures'], manifest['grant_hash'])
+            shutil.copyfile(root / name, observed_base / name)
+        mediator = FixtureBroker(listing['case']['fixtures'], listing['grant_hash'])
 
         async def ack():
-            pass  # Explicit native-only qualification, never a production call-start claim.
+            pass  # Explicit native-only qualification; never a claim that a production call started.
 
         profile = native.TrialProfile(
             {
                 key: pin[key]
                 for key in ('provider', 'model', 'reasoning', 'cli_path', 'sdk_version')
             },
-            broker,
-            trial_system_prompt(manifest),
+            mediator,
+            trial_system_prompt(listing),
             before_query=ack,
         )
         profile.bind_installation(
-            manifest, workspace, hashlib.sha256(b'qualification-view-capability').hexdigest()
+            listing, sandbox, hashlib.sha256(b'qualification-view-capability').hexdigest()
         )
         from claude_cli import claude_engine
 
         engine = claude_engine(
-            cwd=str(actual_root), tag='improvement:view-native-qualification', model=pin['model']
+            cwd=str(observed_base), tag='improvement:view-native-qualification', model=pin['model']
         )
         engine.trial_profile = profile
         prompt = _json(
             {
-                'task': manifest['case']['task'],
+                'task': listing['case']['task'],
                 'fixtures': [
                     {'snapshot_id': item['snapshot_id'], 'source': item['source']}
-                    for item in manifest['case']['fixtures']
+                    for item in listing['case']['fixtures']
                 ],
             }
         )
-        events = []
-        async for event in engine.query(prompt):
-            events.append(event)
+        occurrences = []
+        async for occurrence in engine.query(prompt):
+            occurrences.append(occurrence)
         print(
             json.dumps(
                 {
                     'label': 'synthetic/native-local-fake-provider',
                     'production_billing': False,
-                    'events': events,
-                    'broker_events': broker.events,
+                    'events': occurrences,
+                    'broker_events': mediator.events,
                     'denials': profile.denials,
                 }
             ),
@@ -104,15 +104,15 @@ def native_view_worker(root):
     asyncio.run(run())
 
 
-def spawn_for_view(manifest, pin, trial_id):
-    """Keep the existing blackbox but own the actual paired Trial identities."""
+def launch_for_view(listing, pin, trial_id):
+    """Keep the existing blackbox but own the genuine paired Trial identities."""
 
-    def spawn(command, **kwargs):
+    def launch(command, **kwargs):
         if '--native-worker' not in command:
             raise AssertionError('Only the gated local qualification worker may be spawned')
-        root = Path(command[-1])
-        (root / 'view-input.json').write_text(
-            json.dumps({'manifest': manifest, 'pin': pin, 'trial_id': trial_id}), encoding='utf-8'
+        base = Path(command[-1])
+        (base / 'view-input.json').write_text(
+            json.dumps({'manifest': listing, 'pin': pin, 'trial_id': trial_id}), encoding='utf-8'
         )
         command = [
             sys.executable,
@@ -121,57 +121,57 @@ def spawn_for_view(manifest, pin, trial_id):
             'utf8',
             str(Path(__file__).resolve()),
             '--qualification-worker',
-            str(root),
+            str(base),
         ]
-        original = spawn.original
-        workspace = TrialWorkspace(root / 'trial-workspaces')
-        with patch.object(subprocess, 'Popen', original):
-            lifetime = workspace.acquire_execution(manifest['brain_id'], trial_id, 1)
-        if lifetime is None:
+        initial = launch.original
+        sandbox = TrialWorkspace(base / 'trial-workspaces')
+        with patch.object(subprocess, 'Popen', initial):
+            lifespan = sandbox.acquire_execution(listing['brain_id'], trial_id, 1)
+        if lifespan is None:
             raise RuntimeError('qualification_view_lifetime_unavailable')
         kwargs.update(
             stdin=subprocess.PIPE,
             creationflags=worker.process_flags() | (4 if os.name == 'nt' else 0),
         )
-        process = original(command, **kwargs)
+        process = initial(command, **kwargs)
         try:
-            with patch.object(subprocess, 'Popen', original):
-                group = worker.WorkerGroup(
+            with patch.object(subprocess, 'Popen', initial):
+                cluster = worker.WorkerGroup(
                     process.pid,
-                    recovery_fences=tuple(handle.name for handle in lifetime),
+                    recovery_fences=tuple(handle.name for handle in lifespan),
                     suspended=os.name == 'nt',
                 )
         except BaseException:
             process.kill()
             process.communicate(timeout=5)
-            workspace.release_execution(lifetime)
+            sandbox.release_execution(lifespan)
             raise
-        spawn.roots.append(root)
+        launch.roots.append(base)
         process.stdin.write('qualification_start\n')
         process.stdin.flush()
         communicate = process.communicate
 
-        def owned_communicate(*args, **options):
+        def held_communicate(*args, **options):
             try:
                 stdout, stderr = communicate(*args, **options)
                 if stdout:
-                    spawn.observations.append(json.loads(stdout))
+                    launch.observations.append(json.loads(stdout))
                 return stdout, stderr
             finally:
-                group.close()
-                with patch.object(subprocess, 'Popen', original):
+                cluster.close()
+                with patch.object(subprocess, 'Popen', initial):
                     try:
-                        workspace.cleanup(trial_id, 1)
+                        sandbox.cleanup(trial_id, 1)
                     finally:
-                        workspace.release_execution(lifetime)
-                    if not workspace.cleanup_proven(trial_id, 1, None):
+                        sandbox.release_execution(lifespan)
+                    if not sandbox.cleanup_proven(trial_id, 1, None):
                         raise AssertionError('Paired native plaintext survived actual job drain')
 
-        process.communicate = owned_communicate
-        process.qualification_group = group
+        process.communicate = held_communicate
+        process.qualification_group = cluster
         return process
 
-    return spawn
+    return launch
 
 
 if '--qualification-worker' not in sys.argv:
@@ -207,38 +207,38 @@ if '--qualification-worker' not in sys.argv:
                 'profile_version': native.PROFILE_VERSION,
                 'profile_hash': native.profile_hash(),
             }
-            original = host_fixtures.HostSnapshotTests.setUp
+            initial = host_fixtures.HostSnapshotTests.setUp
 
-            def selected_fixture(fixture):
-                original(fixture)
-                # AssociationTests captures its NEW context after this setup returns.
-                # Preserve the unrelated original fixture context without relabelling it.
+            def chosen_harness(fixture):
+                initial(fixture)
+                # AssociationTests takes its NEW context after this setup returns, so the unrelated
+                # original fixture context is kept as it was and not relabelled.
                 fixture.engine = copy.deepcopy(self.pin)
 
-            with patch.object(host_fixtures.HostSnapshotTests, 'setUp', selected_fixture):
+            with patch.object(host_fixtures.HostSnapshotTests, 'setUp', chosen_harness):
                 sources.SourceFixture.setUp(self)
 
         async def test_actual_pair_native_installations_are_distinct_exact_and_isolated(self):
             trials, binding = self.bound()
-            original = self.f.f.f.skill.read_bytes()
-            before_profile = native.profile_hash()
-            materials, sessions = {}, []
-            for position in (0, 1):
-                request, claimed, manifest = self.materialize(
-                    trials, binding, position, 'native-view-materialize-' + str(position)
+            initial = self.f.f.f.skill.read_bytes()
+            prior_profile = native.profile_hash()
+            supplies, sittings = {}, []
+            for slot in (0, 1):
+                req, asserted, listing = self.materialize(
+                    trials, binding, slot, 'native-view-materialize-' + str(slot)
                 )
-                self.assertEqual(request['engine_config'], self.pin)
-                self.assertEqual(manifest['engine_config_hash'], _hash(self.pin))
-                materials[request['variant']] = (claimed['trial_id'], manifest)
-            for variant, (trial_id, manifest) in materials.items():
-                started, bodies = time.monotonic(), []
-                spawn = spawn_for_view(manifest, self.pin, trial_id)
+                self.assertEqual(req['engine_config'], self.pin)
+                self.assertEqual(listing['engine_config_hash'], _hash(self.pin))
+                supplies[req['variant']] = (asserted['trial_id'], listing)
+            for flavor, (trial_id, listing) in supplies.items():
+                launched, bodies = time.monotonic(), []
+                launch = launch_for_view(listing, self.pin, trial_id)
                 real_server, real_mkdtemp = http.server.ThreadingHTTPServer, tempfile.mkdtemp
-                fixture = manifest['case']['fixtures'][0]
+                harness = listing['case']['fixtures'][0]
 
                 with qualification_directory(prefix='view-native-qualification-') as scratch:
 
-                    def directory(*args, **kwargs):
+                    def folder(*args, **kwargs):
                         if kwargs.get('prefix') == 'improvement-native-local-':
                             return str(scratch)
                         return real_mkdtemp(*args, **kwargs)
@@ -246,55 +246,55 @@ if '--qualification-worker' not in sys.argv:
                     def server(address, handler):
                         post, reply = handler.do_POST, handler.reply
 
-                        def observed_post(instance):
-                            raw = instance.rfile.read(
+                        def seen_post(instance):
+                            plain = instance.rfile.read(
                                 min(int(instance.headers.get('Content-Length', 0)), 4_000_000)
                             )
-                            instance.rfile = io.BytesIO(raw)
+                            instance.rfile = io.BytesIO(plain)
                             content = (
-                                gzip.decompress(raw)
+                                gzip.decompress(plain)
                                 if instance.headers.get('Content-Encoding') == 'gzip'
-                                else raw
+                                else plain
                             )
                             bodies.append(
                                 (instance.path.split('?', 1)[0], json.loads(content or b'{}'))
                             )
                             return post(instance)
 
-                        def actual_fixture_reply(
-                            instance, status, body, content_type='application/json'
+                        def observed_harness_reply(
+                            instance, state, body, content_type='application/json'
                         ):
                             if content_type == 'text/event-stream':
                                 lines = []
                                 for line in body.decode().splitlines(keepends=True):
                                     if line.startswith('data: '):
-                                        value = json.loads(line[6:])
-                                        delta = value.get('delta', {})
+                                        val = json.loads(line[6:])
+                                        delta = val.get('delta', {})
                                         if delta.get('type') == 'input_json_delta':
-                                            arguments = json.loads(delta['partial_json'])
-                                            if arguments.get('snapshot_id') == 'fixture-allowed':
-                                                arguments.update(
-                                                    snapshot_id=fixture['snapshot_id'],
-                                                    source_version=fixture['source'][
+                                            params = json.loads(delta['partial_json'])
+                                            if params.get('snapshot_id') == 'fixture-allowed':
+                                                params.update(
+                                                    snapshot_id=harness['snapshot_id'],
+                                                    source_version=harness['source'][
                                                         'source_version'
                                                     ],
                                                 )
-                                                delta['partial_json'] = json.dumps(arguments)
-                                        line = 'data: ' + json.dumps(value) + '\n'
+                                                delta['partial_json'] = json.dumps(params)
+                                        line = 'data: ' + json.dumps(val) + '\n'
                                     lines.append(line)
                                 body = ''.join(lines).encode()
                                 if b'"stop_reason": "tool_use"' in body:
-                                    asset, view = manifest['assets'][0], manifest['effective_view']
-                                    args = {
+                                    resource, view = listing['assets'][0], listing['effective_view']
+                                    pos_args = {
                                         'view_id': view['view_id'],
                                         'view_hash': view['view_hash'],
-                                        'asset_id': asset['id'],
-                                        'content_hash': asset['hash'],
+                                        'asset_id': resource['id'],
+                                        'content_hash': resource['hash'],
                                     }
-                                    reads = [('asset-hit', args)]
-                                    if variant == 'candidate':
+                                    reads = [('asset-hit', pos_args)]
+                                    if flavor == 'candidate':
                                         reads.append(
-                                            ('asset-miss', args | {'asset_id': 'foreign-asset'})
+                                            ('asset-miss', pos_args | {'asset_id': 'foreign-asset'})
                                         )
                                     body = runtime.append_tool_calls(
                                         body,
@@ -303,20 +303,19 @@ if '--qualification-worker' not in sys.argv:
                                             for identifier, arguments in reads
                                         ],
                                     )
-                            return reply(instance, status, body, content_type)
+                            return reply(instance, state, body, content_type)
 
-                        handler.do_POST, handler.reply = observed_post, actual_fixture_reply
+                        handler.do_POST, handler.reply = seen_post, observed_harness_reply
                         return real_server(address, handler)
 
-                    # Reuse the full pinned blackbox: ambient plugin/skill/agent,
-                    # outside Read/Bash/Web/MCP, Task/Agent/Skill/deferred tools,
-                    # actual hidden SDK launches, job exit and transcript checks.
+                    # Reuse the full pinned blackbox: ambient plugin/skill/agent, outside Read/Bash/Web/MCP,
+                    # Task/Agent/Skill/deferred tools, real hidden SDK launches, job exit and transcript checks.
                     with (
                         patch.object(subprocess, 'run', _REAL_RUN),
                         patch.object(subprocess, 'Popen', _REAL_POPEN),
-                        patch.object(runtime, '_spawn', spawn),
+                        patch.object(runtime, '_spawn', launch),
                         patch.object(http.server, 'ThreadingHTTPServer', side_effect=server),
-                        patch.object(tempfile, 'mkdtemp', side_effect=directory),
+                        patch.object(tempfile, 'mkdtemp', side_effect=folder),
                     ):
                         method = runtime.CandidateNativeTests.test_candidate_reuses_full_native_blackbox_with_extra_tool_and_ambient_canaries
                         boundary = runtime.CandidateNativeTests()
@@ -325,100 +324,100 @@ if '--qualification-worker' not in sys.argv:
                             'mcp__skill__skill_asset_read',
                         ]
                         method(boundary)
-                    self.assertEqual(len(spawn.observations), 1)
-                    events = spawn.observations[0]['events']
-                    receipts = [
+                    self.assertEqual(len(launch.observations), 1)
+                    occurrences = launch.observations[0]['events']
+                    vouchers = [
                         event['receipt']
-                        for event in events
+                        for event in occurrences
                         if event['type'] == 'installation_receipt'
                     ]
-                    self.assertEqual(len(receipts), 1)
-                    receipt = receipts[0]
-                    self.assertEqual(receipt['version'], 3)
-                    self.assertEqual(receipt['effective_view'], manifest['effective_view'])
-                    self.assertEqual(receipt['trial_id'], trial_id)
-                    self.assertEqual(receipt['engine_config_hash'], _hash(self.pin))
+                    self.assertEqual(len(vouchers), 1)
+                    voucher = vouchers[0]
+                    self.assertEqual(voucher['version'], 3)
+                    self.assertEqual(voucher['effective_view'], listing['effective_view'])
+                    self.assertEqual(voucher['trial_id'], trial_id)
+                    self.assertEqual(voucher['engine_config_hash'], _hash(self.pin))
                     self.assertEqual(
                         [
                             {key: asset[key] for key in ('id', 'path', 'hash')}
-                            for asset in receipt['asset_revisions']
+                            for asset in voucher['asset_revisions']
                         ],
                         [
                             {key: asset[key] for key in ('id', 'path', 'hash')}
-                            for asset in manifest['assets']
+                            for asset in listing['assets']
                         ],
                     )
-                    sessions.append(receipt['session_id'])
-                    requests = [body for path, body in bodies if path == '/v1/messages']
-                    self.assertEqual(len(requests), 2)
+                    sittings.append(voucher['session_id'])
+                    reqs = [body for path, body in bodies if path == '/v1/messages']
+                    self.assertEqual(len(reqs), 2)
                     outcomes = {
                         block['tool_use_id']: block
-                        for message in requests[-1]['messages']
+                        for message in reqs[-1]['messages']
                         if isinstance(message.get('content'), list)
                         for block in message['content']
                         if block.get('type') == 'tool_result'
                     }
                     observations = [
                         event['observation']
-                        for event in events
+                        for event in occurrences
                         if event['type'] == 'skill_asset_broker_observation'
                     ]
                     self.assertEqual(len(observations), 1)
                     self.assertFalse(outcomes['asset-hit'].get('is_error', False))
-                    actual_text = outcomes['asset-hit']['content']
-                    if type(actual_text) is list:
-                        self.assertEqual(len(actual_text), 1)
-                        actual_text = actual_text[0]['text']
-                    self.assertEqual(actual_text, observations[0]['response_text'])
+                    observed_text = outcomes['asset-hit']['content']
+                    if type(observed_text) is list:
+                        self.assertEqual(len(observed_text), 1)
+                        observed_text = observed_text[0]['text']
+                    self.assertEqual(observed_text, observations[0]['response_text'])
                     self.assertEqual(
-                        json.loads(actual_text)['content'], manifest['assets'][0]['content']
+                        json.loads(observed_text)['content'], listing['assets'][0]['content']
                     )
-                    if variant == 'candidate':
+                    if flavor == 'candidate':
                         self.assertIs(outcomes['asset-miss']['is_error'], True)
                         self.assertNotIn(
-                            manifest['assets'][0]['content'], str(outcomes['asset-miss'])
+                            listing['assets'][0]['content'], str(outcomes['asset-miss'])
                         )
                     native_reads = [
                         event
-                        for event in events
+                        for event in occurrences
                         if event['type'] == 'tool_result'
                         and event['id'] in ('asset-hit', 'asset-miss')
                     ]
                     self.assertEqual(
                         {event['id'] for event in native_reads},
-                        {'asset-hit', 'asset-miss'} if variant == 'candidate' else {'asset-hit'},
+                        {'asset-hit', 'asset-miss'} if flavor == 'candidate' else {'asset-hit'},
                     )
                     from improvement_skill_asset_proof import correlate_asset_reads
 
-                    workspace_binding = {
-                        key: receipt[key] for key in ('trial_id', 'attempt', 'input_hash')
+                    sandbox_binding = {
+                        key: voucher[key] for key in ('trial_id', 'attempt', 'input_hash')
                     }
-                    read_proof = correlate_asset_reads(manifest, workspace_binding, events)
-                    self.assertEqual(receipt['asset_read_proofs'], read_proof['proofs'])
-                    system = '\n'.join(block.get('text', '') for block in requests[0]['system'])
-                    self.assertIn(trial_system_prompt(manifest), system)
-                    self.assertNotIn('private-owner-answer', json.dumps(requests))
+                    read_evidence = correlate_asset_reads(listing, sandbox_binding, occurrences)
+                    self.assertEqual(voucher['asset_read_proofs'], read_evidence['proofs'])
+                    system = '\n'.join(block.get('text', '') for block in reqs[0]['system'])
+                    self.assertIn(trial_system_prompt(listing), system)
+                    self.assertNotIn('private-owner-answer', json.dumps(reqs))
                     self.assertNotIn('"expected"', system)
                     EVIDENCE.append(
                         {
                             'scenario': 'actual-v3-view-native-local-enforcement',
-                            'variant': variant,
+                            'variant': flavor,
                             'production_billing': False,
-                            'profile_hash': before_profile,
-                            'seconds': round(time.monotonic() - started, 3),
-                            'view': manifest['effective_view'],
-                            'manifest_hash': _hash(manifest),
+                            'profile_hash': prior_profile,
+                            'seconds': round(time.monotonic() - launched, 3),
+                            'view': listing['effective_view'],
+                            'manifest_hash': _hash(listing),
                             'engine_config_hash': _hash(self.pin),
-                            'receipt_hash': _hash(receipt),
-                            'request_hashes': [_hash(body) for body in requests],
+                            'receipt_hash': _hash(voucher),
+                            'request_hashes': [_hash(body) for body in reqs],
                             'native_session_hash': hashlib.sha256(
-                                receipt['session_id'].encode()
+                                voucher['session_id'].encode()
                             ).hexdigest(),
                             'all_owned_processes_closed': True,
                             'plaintext_cleaned_after_job_drain': True,
                             'observed_reasoning': 'unknown',
-                            'observed_asset_use': read_proof['verdict'],
-                            'asset_read_reason': read_proof['reason'],
+                            'observed_asset_use': read_evidence['verdict'],
+                            'asset_read_reason': read_evidence['reason'],
                             'native_read_results': [
                                 {
                                     'id': event['id'],
@@ -428,21 +427,21 @@ if '--qualification-worker' not in sys.argv:
                                 for event in native_reads
                             ],
                             'asset_response_hash': observations[0]['response_hash'],
-                            'foreign_asset_denied': variant == 'candidate',
+                            'foreign_asset_denied': flavor == 'candidate',
                         }
                     )
                 self.assertFalse(scratch.exists())
-            self.assertNotEqual(sessions[0], sessions[1])
+            self.assertNotEqual(sittings[0], sittings[1])
             self.assertNotEqual(
-                materials['baseline'][1]['assets'], materials['candidate'][1]['assets']
+                supplies['baseline'][1]['assets'], supplies['candidate'][1]['assets']
             )
             self.assertEqual(
-                materials['baseline'][1]['baseline_context'],
-                materials['candidate'][1]['baseline_context'],
+                supplies['baseline'][1]['baseline_context'],
+                supplies['candidate'][1]['baseline_context'],
             )
-            self.assertEqual(materials['baseline'][1]['case'], materials['candidate'][1]['case'])
-            self.assertEqual(self.f.f.f.skill.read_bytes(), original)
-            self.assertEqual(native.profile_hash(), before_profile)
+            self.assertEqual(supplies['baseline'][1]['case'], supplies['candidate'][1]['case'])
+            self.assertEqual(self.f.f.f.skill.read_bytes(), initial)
+            self.assertEqual(native.profile_hash(), prior_profile)
 
 
 if __name__ == '__main__':

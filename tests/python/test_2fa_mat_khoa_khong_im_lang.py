@@ -1,20 +1,20 @@
-"""Mất .secret_key thì 2FA phải HỎNG CÓ TIẾNG, không được âm thầm thành fail-open.
+"""Losing `.secret_key` must make 2FA fail LOUDLY, never silently open the door.
 
-    python tests/run.py 2fa_mat_khoa_khong_im_lang     (KHÔNG mạng)
+    python tests/run.py 2fa_mat_khoa_khong_im_lang     (no network)
 
-Vụ thật: chủ bật 2FA, cập nhật Naota xong UI báo "Chưa bật" - tưởng bản cập
-nhật đè mất. Truy ra: secret 2FA mã hoá Fernet bằng STATE_DIR/.secret_key; file key
-mất/đổi thì decrypt trả "", mà totp_enabled = enabled AND secret nên thành False.
-Hậu quả kép, cả hai đều tệ hơn triệu chứng:
-  1. FAIL-OPEN: cổng đăng nhập thôi hỏi mã luôn - ai có mật khẩu là vào thẳng, đúng
-     thứ 2FA phải chặn, và chủ không hề hay biết vì UI chỉ nói "Chưa bật".
-  2. PHÁ DỮ LIỆU: lần write_settings kế tiếp ghi secret "" xuống file - blob mã hoá
-     bay màu vĩnh viễn, khôi phục lại đúng key cũ cũng không cứu được nữa.
+The real incident: an owner had 2FA on, updated Naota, and the UI said "not enabled", which looked
+like the update had wiped it. The cause: the 2FA secret is Fernet-encrypted with
+STATE_DIR/.secret_key. When that file is lost or replaced, decrypting returns "", and
+`totp_enabled = enabled AND secret` turns False. Two consequences, both worse than the symptom:
+  1. FAIL-OPEN: the sign-in gate stops asking for a code, so anyone with the password walks in,
+     exactly what 2FA is meant to stop, and the owner never learns it because the UI only says
+     "not enabled".
+  2. DATA LOSS: the next write_settings stores an empty secret, so the encrypted blob is gone for
+     good and restoring the old key no longer helps.
 
-Test ghim 4 tầng vá: totp_hong phát hiện đúng trạng thái; write_settings không phá
-blob; cổng đăng nhập fail-closed (mã khôi phục - vốn BĂM chứ không mã hoá - vẫn vào
-được); UI + /auth/status nói thật.
-"""
+The test pins the four layers of the fix: totp_hong detects the state correctly; write_settings
+does not destroy the blob; the sign-in gate fails closed (recovery codes, which are hashed and not
+encrypted, still work); and the UI plus /auth/status tell the truth."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import json
@@ -27,116 +27,126 @@ try:
 except Exception:
     pass
 
-_fails = []
+_failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def record(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        _failures.append(label)
 
 
-_td = tempfile.TemporaryDirectory()
-os.environ['NAOTA_STATE_DIR'] = _td.name
+_scratch = tempfile.TemporaryDirectory()
+os.environ['NAOTA_STATE_DIR'] = _scratch.name
 
-import config as cfgmod  # noqa: E402  - đọc NAOTA_STATE_DIR lúc import
+import config as settings_cfg  # noqa: E402
 import secrets_store  # noqa: E402
 
-assert str(cfgmod.STATE_DIR) == _td.name, 'STATE_DIR phải trỏ vào thư mục tạm của test'
+assert str(settings_cfg.STATE_DIR) == _scratch.name, 'STATE_DIR phải trỏ vào thư mục tạm của test'
 
 
+# Reproduces the incident: the .secret_key file disappears and the server restarts.
 def _mat_key():
-    """Giả lập đúng sự cố: file .secret_key biến mất, server khởi động lại."""
     try:
-        os.remove(cfgmod.STATE_DIR / '.secret_key')
+        os.remove(settings_cfg.STATE_DIR / '.secret_key')
     except FileNotFoundError:
         pass
     secrets_store._fernet = None
-    cfgmod._SETTINGS_CACHE['sig'] = None
+    settings_cfg._SETTINGS_CACHE['sig'] = None
 
 
-# ---- 0. Dựng hiện trường: có mật khẩu + 2FA bật hẳn hoi ----
-_cfg0 = cfgmod.read_settings()
-_h, _s = cfgmod.hash_password('mat-khau-manh')
-_cfg0['auth'].update({'username': 'chu-nha', 'password_hash': _h, 'salt': _s})
-cfgmod.write_settings(_cfg0)
-cfgmod.totp_set(
+# Scene setup: a password plus a fully enabled 2FA, with the secret stored encrypted.
+_start_settings = settings_cfg.read_settings()
+_pw_hash, _pw_salt = settings_cfg.hash_password('mat-khau-manh')
+_start_settings['auth'].update({'username': 'chu-nha', 'password_hash': _pw_hash, 'salt': _pw_salt})
+settings_cfg.write_settings(_start_settings)
+settings_cfg.totp_set(
     secret='JBSWY3DPEHPK3PXP', enabled=True, recovery=['ABCD-EFGH', 'JKMN-PQRS'], last_step=7
 )
-check('tiền đề: 2FA đang bật, chưa hỏng', cfgmod.totp_enabled() and not cfgmod.totp_hong())
-raw = json.loads(cfgmod.SETTINGS_PATH.read_text(encoding='utf-8'))
-check(
+record(
+    'tiền đề: 2FA đang bật, chưa hỏng', settings_cfg.totp_enabled() and not settings_cfg.totp_hong()
+)
+saved = json.loads(settings_cfg.SETTINGS_PATH.read_text(encoding='utf-8'))
+record(
     'tiền đề: secret nằm dạng enc: trong file',
-    str(raw['auth']['totp']['secret']).startswith('enc:'),
+    str(saved['auth']['totp']['secret']).startswith('enc:'),
 )
 
-# ---- 1. Mất key → phải HỎNG CÓ TIẾNG ----
+
+# Lost key: 2FA must fail LOUDLY (reported as broken, never silently switched off).
 _mat_key()
-check('CANARY: totp_hong bắt được trạng thái khoá hỏng', cfgmod.totp_hong())
-check('totp_enabled vẫn False (không giả vờ chạy được)', not cfgmod.totp_enabled())
-check(
+record('CANARY: totp_hong bắt được trạng thái khoá hỏng', settings_cfg.totp_hong())
+record('totp_enabled vẫn False (không giả vờ chạy được)', not settings_cfg.totp_enabled())
+record(
     'secret_paths_hong liệt kê đúng auth.totp.secret',
-    'auth.totp.secret' in cfgmod.secret_paths_hong(),
+    'auth.totp.secret' in settings_cfg.secret_paths_hong(),
 )
 
-# ---- 2. Vòng ghi không được PHÁ blob ----
-blob_truoc = raw['auth']['totp']['secret']
-cfgmod.write_settings(cfgmod.read_settings())  # một lần lưu settings bất kỳ
-raw2 = json.loads(cfgmod.SETTINGS_PATH.read_text(encoding='utf-8'))
-check(
+
+# A settings write round trip must not destroy the encrypted blob while the key is unreadable.
+# Keeping the blob is what lets 2FA come back untouched once the old key can be found again.
+# The old key is random, so that restore cannot be simulated here; instead we check the other side:
+# with the blob still present, totp_hong keeps reporting "broken", not "not enabled".
+blob_before = saved['auth']['totp']['secret']
+settings_cfg.write_settings(settings_cfg.read_settings())
+saved_after_write = json.loads(settings_cfg.SETTINGS_PATH.read_text(encoding='utf-8'))
+record(
     'CANARY: blob mã hoá SỐNG SÓT qua write_settings khi khoá đang lỗi',
-    raw2['auth']['totp']['secret'] == blob_truoc,
+    saved_after_write['auth']['totp']['secret'] == blob_before,
 )
 
-# Khôi phục lại là đường quan trọng nhất của việc giữ blob: tìm lại được key cũ thì
-# 2FA sống lại nguyên vẹn, không cần bật lại.
-# (mô phỏng: không kiểm được vì key cũ đã sinh ngẫu nhiên - kiểm chiều ngược: blob còn
-# thì totp_hong vẫn báo hỏng chứ không báo "chưa bật")
-check("trạng thái sau ghi vẫn là HỎNG, không tụt về 'chưa bật'", cfgmod.totp_hong())
 
-# ---- 3. Mã khôi phục (băm, không mã hoá) vẫn tiêu được - đường vào fail-closed ----
-check('mã khôi phục vẫn dùng được khi khoá hỏng', cfgmod.totp_dung_ma_khoi_phuc('abcd efgh'))
-check('mã khôi phục tiêu xong là hết (còn 1)', cfgmod.totp_recovery_left() == 1)
+record("trạng thái sau ghi vẫn là HỎNG, không tụt về 'chưa bật'", settings_cfg.totp_hong())
 
-# ---- 4. Tắt 2FA thật vẫn xoá được (nhánh giữ-blob không cản đường tắt) ----
-cfgmod.totp_tat()
-raw3 = json.loads(cfgmod.SETTINGS_PATH.read_text(encoding='utf-8'))
-check(
+
+# Recovery codes are hashed (not encrypted), so they still work: this is the fail-closed way in.
+record('mã khôi phục vẫn dùng được khi khoá hỏng', settings_cfg.totp_dung_ma_khoi_phuc('abcd efgh'))
+record('mã khôi phục tiêu xong là hết (còn 1)', settings_cfg.totp_recovery_left() == 1)
+
+
+# Really turning 2FA off must still wipe it; the keep-the-blob branch must not block that.
+settings_cfg.totp_tat()
+saved_after_login = json.loads(settings_cfg.SETTINGS_PATH.read_text(encoding='utf-8'))
+record(
     'totp_tat vẫn xoá sạch được secret',
-    raw3['auth']['totp']['secret'] == '' and not raw3['auth']['totp']['enabled'],
+    saved_after_login['auth']['totp']['secret'] == ''
+    and not saved_after_login['auth']['totp']['enabled'],
 )
-check("tắt xong thì hết hỏng, về 'chưa bật' thật", not cfgmod.totp_hong())
+record("tắt xong thì hết hỏng, về 'chưa bật' thật", not settings_cfg.totp_hong())
 
-# ---- 5. Đối chiếu dây nối: cổng đăng nhập + status + UI ----
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-check(
+
+# Wiring check: login gate, /auth/status and the UI must all react to the broken state.
+main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+record(
     'CANARY: cổng đăng nhập fail-closed (hỏi mã cả khi khoá hỏng)',
-    'cfgmod.totp_enabled(cfg) or _tfa_hong' in src,
+    'two_factor = key_broken or cfgmod.totp_enabled(settings)' in main_src,
 )
-check('/auth/status lộ totp_broken cho UI', '"totp_broken"' in src)
-check('khởi động hô to danh sách secret hỏng', 'secret_paths_hong()' in src)
+record('/auth/status lộ totp_broken cho UI', '"totp_broken"' in main_src)
+record('khởi động hô to danh sách secret hỏng', 'secret_paths_hong()' in main_src)
 
-cjs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-# Chữ đã dời vào từ điển i18n nên không còn nằm thẳng trong console.js. Bằng chứng
-# bây giờ phải đi HAI VẾ: console.js gọi đúng khoá, VÀ khoá đó mang đúng câu tiếng Việt. Chỉ
-# kiểm một vế là hở: kiểm mỗi khoá thì đổi nội dung khoá thành "Chưa bật" vẫn xanh, còn kiểm
-# mỗi từ điển thì gỡ hẳn lời cảnh báo khỏi giao diện cũng vẫn xanh.
-_VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
-check(
+console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+
+
+# The wording moved into the i18n dictionary, so the proof has to go both ways: console.js uses the
+# key AND the key carries the Vietnamese sentence. Checking only one side leaves a hole: a key check
+# stays green if the text becomes "Chưa bật", a dictionary check stays green if the warning is
+# removed from the UI.
+_VI_TEXT = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+record(
     "thẻ Tài khoản có nhánh khoá hỏng (không hiện 'Chưa bật' nữa)",
-    'a.totp_broken' in cjs
-    and 'cs.tfa_broken_a' in cjs
-    and 'khoá bị lỗi' in _VI.get('cs.tfa_broken_a', '')
-    and 'cs.tfa_row_broken' in cjs
-    and 'khoá bị lỗi' in _VI.get('cs.tfa_row_broken', ''),
+    'a.totp_broken' in console_js
+    and 'cs.tfa_broken_a' in console_js
+    and 'khoá bị lỗi' in _VI_TEXT.get('cs.tfa_broken_a', '')
+    and 'cs.tfa_row_broken' in console_js
+    and 'khoá bị lỗi' in _VI_TEXT.get('cs.tfa_row_broken', ''),
 )
-check(
+record(
     "có đường 'bật lại với khoá mới' ngay trên UI",
-    'cs.tfa_reenable' in cjs and _VI.get('cs.tfa_reenable') == 'Bật lại xác thực 2 lớp',
+    'cs.tfa_reenable' in console_js and _VI_TEXT.get('cs.tfa_reenable') == 'Bật lại xác thực 2 lớp',
 )
 
-_td.cleanup()
-if _fails:
-    print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))
+_scratch.cleanup()
+if _failures:
+    print(f'\nFAIL {len(_failures)} muc: ' + ', '.join(_failures))
     sys.exit(1)
 print('\nOK - test_2fa_mat_khoa_khong_im_lang: tat ca pass')

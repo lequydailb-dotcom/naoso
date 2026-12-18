@@ -1,7 +1,8 @@
-"""The test temp folder carries no linked component, so link checks see the same path on every OS.
+"""Link checks must judge the test temp folder identically on every operating system.
 
-macOS keeps its temp folder behind the system /var -> /private/var link. The self-improvement link checks refuse
-any linked path component, so `_paths` hands tests the resolved folder there. A planted link is still refused.
+The self-improvement asset code rejects any path whose ancestry contains a symlink. macOS parks its
+temp folder under /var, which is itself a link to /private/var, so `_paths` resolves that folder up
+front. These tests confirm the resolved folder is accepted while a link we create on purpose is not.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -18,17 +19,17 @@ class TestTempFolderLinks(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix='syslink-'))
 
-    def test_the_test_temp_folder_passes_the_link_check(self):
+    def test_resolved_temp_folder_is_accepted(self):
         check_ancestry(self.root / 'brain' / 'file.md')
 
     @unittest.skipIf(os.name == 'nt', 'symlinks need extra rights on Windows')
-    def test_a_planted_link_is_still_refused(self):
-        real = self.root / 'real'
-        real.mkdir()
-        link = self.root / 'link'
-        link.symlink_to(real, target_is_directory=True)
+    def test_planted_symlink_is_rejected(self):
+        target_dir = self.root / 'real'
+        target_dir.mkdir()
+        symlinked_dir = self.root / 'link'
+        symlinked_dir.symlink_to(target_dir, target_is_directory=True)
         with self.assertRaises(AssetUnavailable):
-            check_ancestry(link / 'file.md')
+            check_ancestry(symlinked_dir / 'file.md')
 
 
 if __name__ == '__main__':

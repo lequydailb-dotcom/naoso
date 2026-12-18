@@ -1,13 +1,15 @@
-"""One OS file watcher per folder, shared by every graph socket.
+"""Every graph socket on a folder shares a single OS file watcher.
 
     python tests/run.py graph_shared_watch      (no network)
 
-A /health/loop report still showed graph.py _fs_watcher 4 times, up to 2.74 s: watchfiles builds its
-RustNotify while holding the GIL, so building it on its own thread still froze the event loop, and every graph tab and
-every reconnect built a new one. Now the first socket builds the watcher, later ones join it, and it lingers after the
-last one leaves. Checks: two sockets share one build and both get the event, a socket that comes back after everyone
-left joins the lingering watcher without a rebuild, the watcher stops once the linger time runs out, and nested roots
-are watched once.
+Why: /health/loop kept listing graph.py _fs_watcher, four times and up to 2.74 s. watchfiles
+creates its RustNotify while it holds the GIL, so even creating it on a side thread froze the
+event loop, and each graph tab and each reconnect created another. The first socket now creates
+the watcher, later sockets join it, and it stays alive for a while after the last one leaves.
+
+Covered here: two sockets share one watcher and both see the change; a socket returning after
+everyone left reuses the lingering watcher; the watcher stops when the linger time is over and
+the next socket creates a new one; a folder nested in another is watched only once.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -25,17 +27,14 @@ try:
 except Exception:
     pass
 
-_fails = []
+_failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+def expect(name, cond, extra=''):
+    detail = '  [' + str(extra) + ']' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        _fails.append(name)
+        _failures.append(name)
 
 
 import main  # noqa: E402
@@ -43,126 +42,171 @@ from routes import graph as graph_routes  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 import watchfiles  # noqa: E402
 
-# ---- nested roots are watched once ----
-base = tempfile.mkdtemp(prefix='naota-sharedwatch-roots-')
-inner = os.path.join(base, 'inner')
-sibling = base + ' b'
-os.makedirs(inner)
-os.makedirs(sibling)
-got = graph_routes._watch_roots(
-    [inner, base, sibling, os.path.join(base, 'missing'), '', None, base + os.sep]
-)
-check(
-    'a root inside another root is dropped, a sibling with the same prefix is kept, missing ones are skipped',
-    got == [os.path.normpath(base), os.path.normpath(sibling)],
-    got,
-)
-
-# ---- sockets share one watcher ----
-root = tempfile.mkdtemp(prefix='naota-sharedwatch-vault-')
-builds = []
-events = queue.Queue()
-stopped = threading.Event()
+SETTLE_S = 0.3
+LOCAL_HOST = {'host': '127.0.0.1'}
 
 
-def fake_watch(*paths, stop_event=None, watch_filter=None, **kw):
-    """Stands in for watchfiles.watch: counts builds, reports each note put on `events`, ends on stop_event."""
-    builds.append(paths)
-    try:
-        while not stop_event.is_set():
-            try:
-                note = events.get(timeout=0.05)
-            except queue.Empty:
-                continue
-            yield {(watchfiles.Change.added, note)}
-    finally:
-        stopped.set()
-
-
-watchfiles.watch = fake_watch
-main.cfgmod.gate_active = lambda: False
-client = TestClient(main.app)
-
-
-def recv(ws, timeout=10):
-    out = queue.Queue(maxsize=1)
-    threading.Thread(target=lambda: out.put(ws.receive_text()), daemon=True).start()
-    return json.loads(out.get(timeout=timeout))
-
-
-def write(name):
-    p = os.path.join(root, name)
-    with open(p, 'w', encoding='utf-8') as f:
-        f.write('note ' + name)
-    return p
-
-
-url = f'/ws/graph?path={root}'
-hdr = {'host': '127.0.0.1'}
-with client.websocket_connect(url, headers=hdr) as ws1:
-    with client.websocket_connect(url, headers=hdr) as ws2:
-        time.sleep(0.3)
-        check('two graph sockets on one folder build ONE watcher', len(builds) == 1, len(builds))
-        events.put(write('first.md'))
-        a, b = recv(ws1), recv(ws2)
-        check(
-            'both sockets get the change',
-            a.get('node', {}).get('id') == 'first' and b.get('node', {}).get('id') == 'first',
-            (a, b),
-        )
-time.sleep(0.3)
-check(
-    'the watcher keeps running after the last socket leaves (lingers)',
-    not stopped.is_set() and os.path.normpath(root) in graph_routes._shared_watches,
-)
-
-with client.websocket_connect(url, headers=hdr) as ws3:
-    time.sleep(0.3)
-    check(
-        'a socket that comes back joins the lingering watcher, no rebuild',
-        len(builds) == 1,
-        len(builds),
+def check_nested_roots():
+    outer = tempfile.mkdtemp(prefix='naota-sharedwatch-roots-')
+    nested = os.path.join(outer, 'inner')
+    # Same text prefix as `outer` but a different folder: it must not be folded into it.
+    look_alike = outer + ' b'
+    os.makedirs(nested)
+    os.makedirs(look_alike)
+    candidates = [
+        nested,
+        outer,
+        look_alike,
+        os.path.join(outer, 'missing'),
+        '',
+        None,
+        outer + os.sep,
+    ]
+    roots = graph_routes._watch_roots(candidates)
+    expect(
+        'a root inside another root is dropped, a sibling with the same prefix is kept, missing ones are skipped',
+        roots == [os.path.normpath(outer), os.path.normpath(look_alike)],
+        roots,
     )
-    events.put(write('second.md'))
-    c = recv(ws3)
-    check('the socket that came back gets changes', c.get('node', {}).get('id') == 'second', c)
-    graph_routes._WATCH_LINGER_S = 0
-for _ in range(60):
-    if stopped.is_set():
-        break
-    time.sleep(0.05)
-check('once the linger time runs out the watcher stops', stopped.is_set())
-time.sleep(0.2)
-check(
-    'a stopped watcher leaves the shared table',
-    os.path.normpath(root) not in graph_routes._shared_watches,
-    list(graph_routes._shared_watches),
-)
 
-graph_routes._WATCH_LINGER_S = 900
-with client.websocket_connect(url, headers=hdr) as ws4:
-    time.sleep(0.3)
-    check('after it stopped, the next socket builds a fresh watcher', len(builds) == 2, len(builds))
-    events.put(write('third.md'))
-    d = recv(ws4)
-    check('the fresh watcher delivers changes', d.get('node', {}).get('id') == 'third', d)
 
-src = (ROOT / 'server' / 'routes' / 'graph.py').read_text(encoding='utf-8')
-check(
-    'ws_graph no longer builds a watcher per socket',
-    '_watch_join(roots, loop, queue)' in src
-    and 'watch(*live' not in src
-    and 'async def _fs_watcher' not in src,
-)
+class FakeWatcher:
+    """Replaces watchfiles.watch: records each creation, emits queued paths, stops on request."""
 
+    def __init__(self):
+        self.creations = []
+        self.pending = queue.Queue()
+        self.stopped = threading.Event()
+
+    def __call__(self, *paths, stop_event=None, watch_filter=None, **kw):
+        self.creations.append(paths)
+        try:
+            while not stop_event.is_set():
+                try:
+                    path = self.pending.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                yield {(watchfiles.Change.added, path)}
+        finally:
+            self.stopped.set()
+
+
+def receive_json(socket, timeout=10):
+    """receive_text blocks forever on silence, so read it on a thread with a deadline."""
+    inbox = queue.Queue(maxsize=1)
+    threading.Thread(target=lambda: inbox.put(socket.receive_text()), daemon=True).start()
+    return json.loads(inbox.get(timeout=timeout))
+
+
+def node_id(message):
+    return message.get('node', {}).get('id')
+
+
+def main_checks():
+    check_nested_roots()
+
+    vault = tempfile.mkdtemp(prefix='naota-sharedwatch-vault-')
+    vault_key = os.path.normpath(vault)
+    watcher = FakeWatcher()
+    watchfiles.watch = watcher
+    main.cfgmod.gate_active = lambda: False
+    client = TestClient(main.app)
+    graph_url = f'/ws/graph?path={vault}'
+
+    def connect():
+        return client.websocket_connect(graph_url, headers=LOCAL_HOST)
+
+    def add_note(name):
+        """Write a note into the vault and let the fake watcher report it."""
+        path = os.path.join(vault, name)
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.write('note ' + name)
+        watcher.pending.put(path)
+
+    # Two sockets at once.
+    with connect() as first_socket:
+        with connect() as second_socket:
+            time.sleep(SETTLE_S)
+            expect(
+                'two graph sockets on one folder build ONE watcher',
+                len(watcher.creations) == 1,
+                len(watcher.creations),
+            )
+            add_note('first.md')
+            first_message = receive_json(first_socket)
+            second_message = receive_json(second_socket)
+            expect(
+                'both sockets get the change',
+                node_id(first_message) == 'first' and node_id(second_message) == 'first',
+                (first_message, second_message),
+            )
+    time.sleep(SETTLE_S)
+    expect(
+        'the watcher keeps running after the last socket leaves (lingers)',
+        not watcher.stopped.is_set() and vault_key in graph_routes._shared_watches,
+    )
+
+    # A socket coming back while the watcher lingers.
+    with connect() as returning_socket:
+        time.sleep(SETTLE_S)
+        expect(
+            'a socket that comes back joins the lingering watcher, no rebuild',
+            len(watcher.creations) == 1,
+            len(watcher.creations),
+        )
+        add_note('second.md')
+        returned_message = receive_json(returning_socket)
+        expect(
+            'the socket that came back gets changes',
+            node_id(returned_message) == 'second',
+            returned_message,
+        )
+        graph_routes._WATCH_LINGER_S = 0
+    for _ in range(60):
+        if watcher.stopped.is_set():
+            break
+        time.sleep(0.05)
+    expect('once the linger time runs out the watcher stops', watcher.stopped.is_set())
+    time.sleep(0.2)
+    expect(
+        'a stopped watcher leaves the shared table',
+        vault_key not in graph_routes._shared_watches,
+        list(graph_routes._shared_watches),
+    )
+
+    # After the stop, a new socket needs a new watcher.
+    graph_routes._WATCH_LINGER_S = 900
+    with connect() as fresh_socket:
+        time.sleep(SETTLE_S)
+        expect(
+            'after it stopped, the next socket builds a fresh watcher',
+            len(watcher.creations) == 2,
+            len(watcher.creations),
+        )
+        add_note('third.md')
+        fresh_message = receive_json(fresh_socket)
+        expect(
+            'the fresh watcher delivers changes', node_id(fresh_message) == 'third', fresh_message
+        )
+
+    graph_source = (ROOT / 'server' / 'routes' / 'graph.py').read_text(encoding='utf-8')
+    expect(
+        'ws_graph no longer builds a watcher per socket',
+        '_watch_join(roots, loop, queue)' in graph_source
+        and 'watch(*live' not in graph_source
+        and 'async def _fs_watcher' not in graph_source,
+    )
+
+
+main_checks()
 print()
-if _fails:
-    print(f'FAIL {len(_fails)}: ' + ', '.join(_fails))
+if _failures:
+    print(f'FAIL {len(_failures)}: ' + ', '.join(_failures))
 else:
     print('OK - test_graph_shared_watch: all pass')
 sys.stdout.flush()
 sys.stderr.flush()
-import _paths  # noqa: E402  - os._exit skips atexit, so clean the temp folders first
+import _paths  # noqa: E402  - os._exit skips atexit handlers, so remove the temp folders here
 
 _paths.don_thu_muc_tam()
-os._exit(1 if _fails else 0)
+os._exit(1 if _failures else 0)
