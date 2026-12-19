@@ -1,73 +1,95 @@
-"""Plan-limit notice "You've hit your 5-hour limit · resets 5:20pm (UTC)".
+"""Claude's notice "You've hit your 5-hour limit · resets 5:20pm (UTC)" and the owner's clock.
 
-    python tests/run.py plan_limit_local_time      (no network)
+Run with: python tests/run.py plan_limit_local_time   (offline)
 
-Before this fix the wording matched no pattern, so the chat showed the raw UTC clock with no
-reset card and no auto re-run. The reset card already converts reset_epoch to the viewer's local
-time, so recognising the sentence is enough there. The server hint now formats the time in the
-owner's configured time zone (localefmt.tz) instead of the OS clock (a VPS usually runs UTC), and
-adds the date when the reset falls on another day.
+Before the fix no pattern matched this sentence, so chat showed the bare UTC time with no reset
+card and nothing re-ran by itself. The card already turns reset_epoch into the viewer's local
+time, so recognising the sentence is enough on that side. On the server, the hint now writes the
+time in the zone the owner configured (localefmt.tz) instead of the machine clock, which is UTC on
+most VPSes, and it adds the date whenever the reset falls on a different day.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
+
+from _paths import ROOT, SERVER  # noqa: E402,F401  - makes server/ importable
 import os
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-limit-tz-"))
-os.environ["TZ"] = "UTC"   # the VPS case: OS clock on UTC, owner in Vietnam
-if hasattr(__import__("time"), "tzset"):
-    __import__("time").tzset()
-
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-plan-limit-clock-'))
+# A typical VPS: the machine clock is UTC, the owner lives in Vietnam.
+os.environ['TZ'] = 'UTC'
+if hasattr(time, 'tzset'):
+    time.tzset()
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
 import limit_learner  # noqa: E402
-import localefmt      # noqa: E402
-import model_limits   # noqa: E402
+import localefmt  # noqa: E402
+import model_limits  # noqa: E402
 
-fails = []
-
-
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  [{extra}]" if extra and not cond else ""))
-    if not cond:
-        fails.append(name)
+failed = []
 
 
-def utc(*a) -> float:
-    return datetime(*a, tzinfo=timezone.utc).timestamp()
+def check(label, passed, note=''):
+    suffix = f'  [{note}]' if note and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed.append(label)
 
 
-NOW = utc(2026, 11, 1, 15, 0)   # 22:00 in Vietnam
-MSG = "You've hit your 5-hour limit · resets 5:20pm (UTC)"
+def at_utc(*fields) -> float:
+    return datetime(*fields, tzinfo=timezone.utc).timestamp()
 
-lim = limit_learner.parse_subscription_limit(MSG, engine_hint="claude-code", now=NOW)
-check("5-hour 'hit your' notice is recognised", lim is not None)
-check("engine comes from the caller's hint", lim is not None and lim.engine == "claude-code", repr(lim))
-check("scope is the 5-hour window", lim is not None and lim.scope == "5 giờ", repr(lim))
-check("reset epoch is 17:20 UTC the same day",
-      lim is not None and abs(lim.reset_epoch - utc(2026, 11, 1, 17, 20)) < 1, repr(lim))
 
-check("ordinary prose about limits is not a plan limit",
-      limit_learner.parse_subscription_limit("The 5-hour window is a soft limit for most users.",
-                                             engine_hint="codex", now=NOW) is None)
+def hint_for_zone(zone, limit, now):
+    localefmt._cau_hinh = lambda: {'tz': zone}
+    return model_limits.subscription_blocked_hint(limit, now=now)
 
-# Owner in Vietnam (default tz), server clock on UTC: 17:20 UTC is 00:20 the next day.
-localefmt._cau_hinh = lambda: {"tz": "Asia/Ho_Chi_Minh"}
-hint = model_limits.subscription_blocked_hint(lim, now=NOW)
-check("hint uses the configured time zone and the next-day date", "00:20 ngày 02/11" in hint, hint)
-check("hint keeps the provider's own words", "5:20pm (UTC)" in hint, hint)
 
-# Same day in the configured zone: no date.
-localefmt._cau_hinh = lambda: {"tz": "UTC"}
-hint = model_limits.subscription_blocked_hint(lim, now=NOW)
-check("same-day reset shows the clock only", "tầm 17:20," in hint or "tầm 17:20)" in hint, hint)
+NOW = at_utc(2026, 11, 1, 15, 0)  # 22:00 for an owner in Vietnam
+CLAUDE_NOTICE = "You've hit your 5-hour limit · resets 5:20pm (UTC)"
+SMALL_TALK = 'The 5-hour window is a soft limit for most users.'
+
+parsed = limit_learner.parse_subscription_limit(CLAUDE_NOTICE, engine_hint='claude-code', now=NOW)
+check("the 5-hour 'hit your' notice is recognised", parsed is not None)
+expectations = (
+    ("the engine is taken from the caller's hint", lambda lim: lim.engine == 'claude-code'),
+    ('the scope is the 5-hour window', lambda lim: lim.scope == '5 giờ'),
+    (
+        'the reset lands at 17:20 UTC on the same day',
+        lambda lim: abs(lim.reset_epoch - at_utc(2026, 11, 1, 17, 20)) < 1,
+    ),
+)
+for label, holds in expectations:
+    check(label, parsed is not None and holds(parsed), repr(parsed))
+
+check(
+    'plain talk about limits is not taken for a plan limit',
+    limit_learner.parse_subscription_limit(SMALL_TALK, engine_hint='codex', now=NOW) is None,
+)
+
+# For the owner in Vietnam 17:20 UTC is already 00:20 of the next day.
+vietnam_hint = hint_for_zone('Asia/Ho_Chi_Minh', parsed, NOW)
+check(
+    "the hint follows the owner's zone and names the next day",
+    '00:20 ngày 02/11' in vietnam_hint,
+    vietnam_hint,
+)
+check("the provider's own wording stays in the hint", '5:20pm (UTC)' in vietnam_hint, vietnam_hint)
+
+# For an owner on UTC the reset is today, so the clock alone is shown.
+utc_hint = hint_for_zone('UTC', parsed, NOW)
+check(
+    'a reset later today shows only the clock',
+    'tầm 17:20,' in utc_hint or 'tầm 17:20)' in utc_hint,
+    utc_hint,
+)
 
 print()
-if fails:
-    print(f"FAIL: {len(fails)} check(s)")
+if failed:
+    print(f'FAIL: {len(failed)} check(s)')
     sys.exit(1)
-print("All checks passed.")
+print('All checks passed.')

@@ -1,30 +1,36 @@
-"""Improve on the owner's request: an assistant changes itself, the brain, and Naota's own code (2026-11-15).
+"""Self-improvement when the owner asks for it: an assistant may change itself, the brain, and the
+code of NAOSO itself (2026-11-15).
 
-Owner, 14/11/2026: "khi anh yêu cầu nó cải tiến thì nó cũng có thể thay đổi được chính nó và cải tiến toàn bộ hệ
-thống được", then chose the widest scope: everything in the brain AND Naota's source code.
+The owner said on 14/11/2026: "khi anh yêu cầu nó cải tiến thì nó cũng có thể thay đổi được chính
+nó và cải tiến toàn bộ hệ thống được", and chose the broadest reach: the whole brain AND NAOSO's
+source.
 
-Before this module an assistant at Full access could already write its own file, any skill or workflow, by hand. Three
-things were missing, and this is what the tool `naota_improve` (system/plugins/naota-improve) adds on top:
+With Full access an assistant could already edit its own definition, a skill or a workflow by hand.
+What the `naota_improve` tool (system/plugins/naota-improve) contributes is the three missing parts:
 
-1. A boundary. Only a turn the owner started (`la_chu`, or a Kanban job or reminder the owner set up) may change
-   anything here. Auto's own wake-ups and customer bots may not: they can only suggest. The paths are limited to the
-   brain's own definitions (agents, skills, workflows, loops, memory, the brain's CLAUDE.md), never plugins, settings or
-   anything outside the brain.
-2. Backup and undo. Every save keeps the previous bytes, gets an id, and `undo` puts them back (an undo is itself a
-   change, so it can be undone). Chat edits had no undo before: the change receipt under an answer only removes NEW
-   items.
-3. A path for Naota's own code. `attach_source` attaches the official repo to the chat through GitHub in chat
-   (github_repos.attach): the server checks, pushes, opens the PR, follows CI and merges on green as for any repo, then
-   the Release workflow numbers the version. Only on an install whose GitHub account can push to it (its
-   maintainers); every other install gets a prefilled issue link instead (`report_url`, 2026-11-20). `schedule_update` starts the same update as the Update button once that
-   release is out, after the current turn has ended, so the answer is saved before the restart. The updater rolls
-   back by itself when the new version does not come up healthy.
+1. Limits. Only a turn the owner started (`la_chu`, or a Kanban job or reminder they created) may
+   change anything; Auto's own wake-ups and customer bots may only propose. What can be written is
+   the brain's own definitions (agents, skills, workflows, loops, memory, the brain's CLAUDE.md),
+   never plugins, settings, or anything outside the brain.
+2. A safety copy and undo. Every save keeps the earlier bytes under a numbered change and `undo`
+   restores them; the undo is itself a change, so it can be reversed too. Edits made in chat could
+   not be undone before (the receipt under an answer only removes NEW items).
+3. A way into NAOSO's own code. `attach_source` adds the official repository to the chat with the
+   in-chat GitHub feature (github_repos.attach). The server then checks, pushes, opens the PR,
+   watches CI and merges when green, exactly as for any repository, and the Release workflow gives
+   the version number. That needs a GitHub account allowed to push there (the maintainers); every
+   other install gets a prefilled issue link instead (`report_url`, 2026-11-20).
+   `schedule_update` triggers the same update as the Update button once the release exists, and
+   only after the current turn is over, so the answer is stored before the restart. If the new
+   version does not come up healthy the updater rolls back by itself.
 
-Plain functions with explicit arguments; main.py wires the update entry point (`wire`). Nothing here calls a model.
-"""
+Everything here is a plain function with explicit inputs; main.py plugs in the update hooks
+(`wire`). No model is called from this module."""
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import hashlib
 import json
@@ -33,487 +39,711 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Optional
+from typing import Any, Awaitable, Callable, Iterable
 
 from config import STATE_DIR
+import release_repo  # kho phát hành của NAOSO
 
-import release_repo
-SOURCE_REPO = release_repo.REPO           # the repo every install updates from (updater.release_source)
-STORE_DIR = STATE_DIR / "self_upgrade"
-OWNER_SCHEDULED = ("kanban", "reminder")     # background work the owner set up runs with the owner's word
+SOURCE_REPO = release_repo.REPO  # where every install pulls its updates from (updater.release_source)
+STORE_DIR = STATE_DIR / 'self_upgrade'
+# Background work that the owner created speaks for the owner.
+OWNER_SCHEDULED = ('kanban', 'reminder')
 MAX_CHARS = 200_000
 DIFF_LINES = 60
 HISTORY_KEEP = 300
-SKILL_DESC_MAX = 1024                        # skill_router.SKILL_DESC_MAX: the Agent Skills standard
-UPDATE_WAIT_S = 180.0                        # wait at most this long for the current turn to end before updating
+SKILL_DESC_MAX = 1024  # matches skill_router.SKILL_DESC_MAX (the Agent Skills standard)
+UPDATE_WAIT_S = 180.0  # how long the update may wait for the running turn to end
 
-# Areas of the brain an owner-requested improvement may change, by the first path parts.
-_AREAS = (("agents",), ("skills",), ("workflows",), ("Naota", "loops"), ("memory",))
-# Never, even on request: switches and lists the owner sets on pages, and anything hidden.
-_DENY_NAMES = {"learning.json", "forgotten.json"}
+# Brain folders an improvement may write to, by their leading path parts, and the file kind of each.
+_AREA_KINDS = {
+    ('agents',): 'agent',
+    ('skills',): 'skill',
+    ('workflows',): 'workflow',
+    ('Naota', 'loops'): 'loop',
+    ('memory',): 'memory',
+}
+# Never writable, even when asked: settings and lists the owner manages on pages (and any dotted path).
+_DENY_NAMES = {'learning.json', 'forgotten.json'}
+_DEFINITION_KINDS = ('agent', 'workflow', 'loop')
 
-_LOCK = threading.RLock()
-_UPDATE: dict = {"start": None, "versions": None, "turn_busy": None, "task": None}
+_LEDGER_LOCK = threading.RLock()
+_UPDATE: dict = {'start': None, 'versions': None, 'turn_busy': None, 'task': None}
 
 
 class ImproveError(ValueError):
-    pass
+    """A request this module refuses; the message is ready to show to the person."""
 
 
-def _c(vi: str, en: str) -> str:
+def _say(vi: str, en: str) -> str:
+    """Pick the text for the reader's language; plain Vietnamese when localefmt cannot be used."""
     try:
         import localefmt
-        return localefmt.chu(vi, en)
-    except Exception:  # noqa: BLE001
-        return vi
+
+        chosen = localefmt.chu(vi, en)
+    except Exception:  # noqa: BLE001 - tools and tests run without the locale module
+        chosen = vi
+    return chosen
 
 
-# ── who may ─────────────────────────────────────────────────────────────────────────────────────────────────────────
-
-def owner_turn(turn: Optional[dict]) -> bool:
-    """A turn the owner started: the owner's own surface, or background work the owner set up. No turn at all (loops,
-    Auto's wake-ups, engines that cannot carry the key) is nobody, never the owner."""
-    t = turn or {}
-    if not t:
-        return False
-    if t.get("la_chu"):
-        return True
-    return str(t.get("kenh") or "") in OWNER_SCHEDULED
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-# ── where ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _stamp(now) -> float:
+    return float(time.time() if now is None else now)
+
+
+def _ensure_parent(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+
+# Whose turn may change things ---------------------------------------------------------------
+
+
+def owner_turn(turn: dict | None) -> bool:
+    """True for a turn the owner started, from their own screen or from background work they
+    created. A missing turn (loops, Auto's wake-ups, engines that cannot pass the key) is nobody,
+    and never the owner."""
+    return bool(turn) and (
+        bool(turn.get('la_chu')) or str(turn.get('kenh') or '') in OWNER_SCHEDULED
+    )
+
+
+# Which files may be changed ------------------------------------------------------------------
+
+
+def _area_kind(parts: tuple) -> str:
+    """The file kind when `parts` points inside a writable area (not the folder itself), else ""."""
+    for prefix, kind in _AREA_KINDS.items():
+        if len(parts) > len(prefix) and parts[: len(prefix)] == prefix:
+            return kind
+    return ''
+
 
 def resolve(brain_root: str, path: str) -> tuple:
-    """(absolute Path, relative posix path, area) of a file an improvement may write. Raises ImproveError otherwise."""
-    root = Path(str(brain_root or "")).resolve()
-    if not str(brain_root or "").strip() or not root.is_dir():
-        raise ImproveError(_c("Không rõ brain đang làm việc.", "Unknown working brain."))
-    raw = str(path or "").strip().replace("\\", "/")
-    if not raw:
-        raise ImproveError(_c("Thiếu path.", "Missing path."))
-    p = Path(raw)
-    full = (p if p.is_absolute() else root / p).resolve()
-    try:
-        rel = full.relative_to(root).as_posix()
-    except ValueError:
-        raise ImproveError(_c("Chỉ sửa được file trong brain. Mã nguồn NAOSO sửa qua op=source.",
-                              "Only files inside the brain. Naota's own code goes through op=source."))
-    parts = tuple(rel.split("/"))
-    if any(x.startswith(".") for x in parts) or parts[-1] in _DENY_NAMES:
-        raise ImproveError(_c(f"Không được sửa {rel}.", f"{rel} cannot be changed here."))
-    if rel == "CLAUDE.md":
-        return full, rel, "brain_rules"
-    for area in _AREAS:
-        if parts[:len(area)] == area and len(parts) > len(area):
-            kind = {"agents": "agent", "skills": "skill", "workflows": "workflow", "Naota": "loop",
-                    "memory": "memory"}[area[0]]
-            return full, rel, kind
-    raise ImproveError(_c(
-        f"{rel} không thuộc vùng tự cải tiến (agents/, skills/, workflows/, Naota/loops/, memory/, CLAUDE.md của brain). "
-        "Plugin dùng naota_plugin, cài đặt dùng công cụ riêng của nó.",
-        f"{rel} is outside what an improvement may change (agents/, skills/, workflows/, Naota/loops/, memory/, the "
-        "brain's CLAUDE.md). Plugins go through naota_plugin, settings through their own tools."))
+    """(absolute Path, posix path relative to the brain, kind) of a file an improvement is allowed
+    to write. Anything else raises ImproveError."""
+    root_text = str(brain_root or '')
+    root = Path(root_text).resolve()
+    if not (root_text.strip() and root.is_dir()):
+        raise ImproveError(_say('Không rõ brain đang làm việc.', 'Unknown working brain.'))
+    requested = str(path or '').strip().replace('\\', '/')
+    if not requested:
+        raise ImproveError(_say('Thiếu path.', 'Missing path.'))
+    candidate = Path(requested)
+    absolute = (candidate if candidate.is_absolute() else root / candidate).resolve()
+    if not absolute.is_relative_to(root):
+        raise ImproveError(
+            _say(
+                'Chỉ sửa được file trong brain. Mã nguồn NAOSO sửa qua op=source.',
+                "Only files inside the brain. NAOSO's own code goes through op=source.",
+            )
+        )
+    rel_path = absolute.relative_to(root).as_posix()
+    segments = tuple(rel_path.split('/'))
+    if segments[-1] in _DENY_NAMES or any(seg.startswith('.') for seg in segments):
+        raise ImproveError(
+            _say(f'Không được sửa {rel_path}.', f'{rel_path} cannot be changed here.')
+        )
+    kind = 'brain_rules' if rel_path == 'CLAUDE.md' else _area_kind(segments)
+    if not kind:
+        raise ImproveError(
+            _say(
+                f'{rel_path} không thuộc vùng tự cải tiến (agents/, skills/, workflows/, '
+                'Naota/loops/, memory/, CLAUDE.md của brain). Plugin dùng naota_plugin, cài đặt '
+                'dùng công cụ riêng của nó.',
+                f'{rel_path} is outside what an improvement may change (agents/, skills/, '
+                "workflows/, Naota/loops/, memory/, the brain's CLAUDE.md). Plugins go through "
+                'naota_plugin, settings through their own tools.',
+            )
+        )
+    return absolute, rel_path, kind
 
 
-def _frontmatter(text: str) -> Optional[dict]:
-    if not text.startswith("---"):
-        return None
-    end = text.find("\n---", 3)
+def _frontmatter(text: str) -> dict | None:
+    """The leading --- block as a dict; None when absent, never closed, unparsable or not a map."""
+    end = text.find('\n---', 3) if text.startswith('---') else -1
     if end < 0:
         return None
-    try:
+    meta = None
+    with contextlib.suppress(Exception):
         import fastyaml
-        d = fastyaml.safe_load(text[3:end])
-    except Exception:  # noqa: BLE001
-        return None
-    return d if isinstance(d, dict) else None
+
+        meta = fastyaml.safe_load(text[3:end])
+    return meta if isinstance(meta, dict) else None
+
+
+def _is_definition(kind: str, rel: str) -> bool:
+    is_skill_file = kind == 'skill' and rel.endswith('/SKILL.md')
+    return rel.endswith('.md') and (kind in _DEFINITION_KINDS or is_skill_file)
 
 
 def validate(kind: str, rel: str, text: str) -> str:
-    """"" when the new text keeps the file usable, else why not. Only checks what breaks loading."""
-    if not text.strip():
-        return _c("Nội dung rỗng. Muốn bỏ một thay đổi thì dùng op=undo.", "Empty content. Use op=undo to drop a change.")
-    if len(text) > MAX_CHARS:
-        return _c(f"File quá dài (hơn {MAX_CHARS} ký tự).", f"File too long (over {MAX_CHARS} characters).")
-    md_def = rel.endswith(".md") and (
-        kind in ("agent", "workflow", "loop") or (kind == "skill" and rel.endswith("/SKILL.md")))
-    if md_def:
-        fm = _frontmatter(text)
-        if fm is None:
-            return _c("File định nghĩa phải mở đầu bằng khối frontmatter --- hợp lệ.",
-                      "A definition file must start with a valid --- frontmatter block.")
-        if kind == "skill":
-            desc = str(fm.get("description") or "")
-            if not desc.strip():
-                return _c("Skill cần description.", "A skill needs a description.")
-            if len(desc) > SKILL_DESC_MAX:
-                return _c(f"description của skill dài {len(desc)} ký tự, tối đa {SKILL_DESC_MAX} (NAOSO chỉ đọc "
-                          f"{SKILL_DESC_MAX} ký tự đầu để tìm skill).", f"The skill description is {len(desc)} characters, "
-                          f"at most {SKILL_DESC_MAX} (NAOSO reads only that much to find a skill).")
-    return ""
+    """ "" when the new text still loads, or the reason it would not. Only checks what would stop
+    the file from loading."""
+    blank = not text.strip()
+    if blank:
+        return _say(
+            'Nội dung rỗng. Muốn bỏ một thay đổi thì dùng op=undo.',
+            'Empty content. Use op=undo to drop a change.',
+        )
+    oversized = len(text) > MAX_CHARS
+    if oversized:
+        return _say(
+            f'File quá dài (hơn {MAX_CHARS} ký tự).',
+            f'File too long (over {MAX_CHARS} characters).',
+        )
+    if not _is_definition(kind, rel):
+        return ''
+    meta = _frontmatter(text)
+    if meta is None:
+        return _say(
+            'File định nghĩa phải mở đầu bằng khối frontmatter --- hợp lệ.',
+            'A definition file must start with a valid --- frontmatter block.',
+        )
+    return _skill_description_problem(meta) if kind == 'skill' else ''
 
 
-# ── the change ledger ───────────────────────────────────────────────────────────────────────────────────────────────
-
-def _brain_dir(brain_root: str) -> Path:
-    key = hashlib.sha1(str(Path(str(brain_root)).resolve()).encode("utf-8")).hexdigest()[:12]
-    return STORE_DIR / key
-
-
-def _ledger_path(brain_root: str) -> Path:
-    return _brain_dir(brain_root) / "changes.json"
-
-
-def _load(brain_root: str) -> dict:
-    p = _ledger_path(brain_root)
-    try:
-        d = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(d, dict) and isinstance(d.get("changes"), list):
-            return d
-    except Exception:  # noqa: BLE001 - a missing or broken ledger starts over; files themselves are untouched
-        pass
-    return {"next": 1, "changes": []}
+def _skill_description_problem(meta: dict) -> str:
+    """Why a skill's description would keep it from being found, or ""."""
+    description = str(meta.get('description') or '')
+    if not description.strip():
+        return _say('Skill cần description.', 'A skill needs a description.')
+    length = len(description)
+    if length <= SKILL_DESC_MAX:
+        return ''
+    return _say(
+        f'description của skill dài {length} ký tự, tối đa {SKILL_DESC_MAX} (NAOSO chỉ đọc '
+        f'{SKILL_DESC_MAX} ký tự đầu để tìm skill).',
+        f'The skill description is {length} characters, at most {SKILL_DESC_MAX} (NAOSO reads '
+        'only that much to find a skill).',
+    )
 
 
-def _save_ledger(brain_root: str, d: dict) -> None:
-    p = _ledger_path(brain_root)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    d["changes"] = d["changes"][-HISTORY_KEEP:]
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+# The numbered list of changes, and the stored copies ----------------------------------------
 
 
-def _put_blob(brain_root: str, text: str) -> str:
-    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    p = _brain_dir(brain_root) / "blobs" / f"{sha}.txt"
-    if not p.exists():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8", newline="")
-    return sha
+def _store_for(brain_root: str) -> Path:
+    canonical = str(Path(str(brain_root)).resolve())
+    return STORE_DIR / hashlib.sha1(canonical.encode('utf-8')).hexdigest()[:12]
 
 
-def _get_blob(brain_root: str, sha: str) -> Optional[str]:
-    p = _brain_dir(brain_root) / "blobs" / f"{sha}.txt"
-    try:
-        return p.read_text(encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        return None
+def _changes_file(brain_root: str) -> Path:
+    return _store_for(brain_root) / 'changes.json'
 
 
-def _write(full: Path, text: str) -> None:
-    full.parent.mkdir(parents=True, exist_ok=True)
-    tmp = full.with_name(full.name + ".naota-tmp")
-    tmp.write_text(text, encoding="utf-8", newline="")
-    os.replace(tmp, full)
+def _copy_file(brain_root: str, digest: str) -> Path:
+    return _store_for(brain_root) / 'blobs' / f'{digest}.txt'
 
 
-def _diff(rel: str, old: str, new: str) -> tuple:
-    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{rel}", f"b/{rel}", lineterm="", n=1))
-    added = sum(1 for x in lines if x.startswith("+") and not x.startswith("+++"))
-    removed = sum(1 for x in lines if x.startswith("-") and not x.startswith("---"))
-    shown = lines[:DIFF_LINES]
-    if len(lines) > DIFF_LINES:
-        shown.append(f"... ({len(lines) - DIFF_LINES} dòng diff nữa)")
-    return added, removed, "\n".join(shown)
+def _read_ledger(brain_root: str) -> dict:
+    """One brain's change list. If it is missing or damaged a fresh one starts; the brain's files
+    are left alone either way."""
+    stored = None
+    with contextlib.suppress(Exception):
+        stored = json.loads(_changes_file(brain_root).read_text(encoding='utf-8'))
+    usable = isinstance(stored, dict) and isinstance(stored.get('changes'), list)
+    return stored if usable else {'next': 1, 'changes': []}
+
+
+def _write_ledger(brain_root: str, ledger: dict) -> None:
+    destination = _changes_file(brain_root)
+    _ensure_parent(destination)
+    ledger['changes'] = ledger['changes'][-HISTORY_KEEP:]
+    scratch = destination.with_suffix('.tmp')
+    scratch.write_text(json.dumps(ledger, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(scratch, destination)
+
+
+def _stash(brain_root: str, text: str) -> str:
+    """Keep one copy of `text`, named by its sha256, and return that digest."""
+    digest = _sha256(text)
+    copy_path = _copy_file(brain_root, digest)
+    if not copy_path.exists():
+        _ensure_parent(copy_path)
+        copy_path.write_text(text, encoding='utf-8', newline='')
+    return digest
+
+
+def _unstash(brain_root: str, digest: str) -> str | None:
+    with contextlib.suppress(Exception):
+        return _copy_file(brain_root, digest).read_text(encoding='utf-8')
+    return None
+
+
+def _replace_file(destination: Path, text: str) -> None:
+    """Write `text` to a temporary sibling first, then swap it in, so readers never see half."""
+    _ensure_parent(destination)
+    scratch = destination.with_name(destination.name + '.naota-tmp')
+    scratch.write_text(text, encoding='utf-8', newline='')
+    os.replace(scratch, destination)
+
+
+def _summarize_diff(rel: str, before: str, after: str) -> tuple:
+    """(added lines, removed lines, unified diff shortened to DIFF_LINES lines)."""
+    diff_lines = list(
+        difflib.unified_diff(
+            before.splitlines(), after.splitlines(), f'a/{rel}', f'b/{rel}', lineterm='', n=1
+        )
+    )
+    added = removed = 0
+    for row in diff_lines:
+        if row.startswith('+') and not row.startswith('+++'):
+            added += 1
+        elif row.startswith('-') and not row.startswith('---'):
+            removed += 1
+    shown = diff_lines[:DIFF_LINES]
+    overflow = len(diff_lines) - DIFF_LINES
+    if overflow > 0:
+        shown.append(f'... ({overflow} dòng diff nữa)')
+    return added, removed, '\n'.join(shown)
 
 
 def apply_edits(text: str, edits: Iterable[Any]) -> str:
-    """Replace each `old` (must occur exactly once) with `new`, in order."""
-    out = text
-    for i, e in enumerate(list(edits or []), 1):
-        if not isinstance(e, dict):
-            raise ImproveError(_c(f"Sửa thứ {i} sai dạng.", f"Edit {i} is malformed."))
-        old, new = str(e.get("old") or ""), str(e.get("new") if e.get("new") is not None else "")
-        if not old:
-            raise ImproveError(_c(f"Sửa thứ {i} thiếu old.", f"Edit {i} has no old text."))
-        n = out.count(old)
-        if n != 1:
-            raise ImproveError(_c(f"Sửa thứ {i}: đoạn old xuất hiện {n} lần, phải đúng 1 lần.",
-                                  f"Edit {i}: the old text occurs {n} times, it must occur exactly once."))
-        out = out.replace(old, new, 1)
-    return out
+    """Apply each {old, new} pair in turn; each `old` has to appear exactly once at that moment."""
+    working = text
+    for position, edit in enumerate(list(edits or []), 1):
+        if not isinstance(edit, dict):
+            raise ImproveError(
+                _say(f'Sửa thứ {position} sai dạng.', f'Edit {position} is malformed.')
+            )
+        needle = str(edit.get('old') or '')
+        replacement = '' if edit.get('new') is None else str(edit.get('new'))
+        if not needle:
+            raise ImproveError(
+                _say(f'Sửa thứ {position} thiếu old.', f'Edit {position} has no old text.')
+            )
+        occurrences = working.count(needle)
+        if occurrences != 1:
+            raise ImproveError(
+                _say(
+                    f'Sửa thứ {position}: đoạn old xuất hiện {occurrences} lần, phải đúng 1 lần.',
+                    f'Edit {position}: the old text occurs {occurrences} times, it must occur '
+                    'exactly once.',
+                )
+            )
+        working = working.replace(needle, replacement, 1)
+    return working
 
 
-def _record(brain_root: str, entry: dict) -> dict:
-    with _LOCK:
-        d = _load(brain_root)
-        entry["id"] = int(d.get("next") or 1)
-        d["next"] = entry["id"] + 1
-        d["changes"].append(entry)
-        _save_ledger(brain_root, d)
-    return entry
+def _number(ledger: dict, entry: dict) -> None:
+    """Assign the ledger's next id to `entry` and add it to the list."""
+    entry['id'] = int(ledger.get('next') or 1)
+    ledger['next'] = entry['id'] + 1
+    ledger['changes'].append(entry)
 
 
-def save(brain_root: str, path: str, *, content: Optional[str] = None, edits: Optional[list] = None,
-         reason: str = "", actor: str = "", now: Optional[float] = None) -> dict:
-    """Write one file of the brain with a backup. `content` (the whole new file) or `edits` ([{old, new}])."""
-    full, rel, kind = resolve(brain_root, path)
-    if (content is None) == (not edits):
-        raise ImproveError(_c("Truyền content (cả file mới) HOẶC edits ([{old, new}]), không cả hai.",
-                              "Pass content (the whole new file) OR edits ([{old, new}]), not both."))
-    with _LOCK:
-        existed = full.is_file()
-        old = full.read_text(encoding="utf-8") if existed else ""
-        if edits:
-            if not existed:
-                raise ImproveError(_c(f"{rel} chưa có, tạo mới thì truyền content.",
-                                      f"{rel} does not exist; pass content to create it."))
-            new = apply_edits(old, edits)
-        else:
-            new = str(content)
-        why = validate(kind, rel, new)
-        if why:
-            raise ImproveError(why)
-        if existed and new == old:
-            return {"unchanged": True, "path": rel}
-        before = _put_blob(brain_root, old) if existed else ""
-        _write(full, new)
-        added, removed, diff = _diff(rel, old, new)
-        entry = _record(brain_root, {
-            "at": float(now if now is not None else time.time()), "path": rel, "kind": kind, "created": not existed,
-            "before": before, "after": hashlib.sha256(new.encode("utf-8")).hexdigest(),
-            "reason": " ".join(str(reason or "").split())[:300], "actor": str(actor or "")[:120],
-            "added": added, "removed": removed, "undo_of": None, "undone_by": None})
-    out = dict(entry, diff=diff)
-    if kind == "skill":
-        slug = rel.split("/")[1]
-        try:
-            import system_sync
-            if system_sync.is_system_skill(slug):
-                out["note"] = _c(f"{slug} là skill hệ thống: bản trong brain này đã khác bản gốc nên sẽ không tự cập nhật "
-                                 "theo app nữa (hoàn tác để nhận lại cập nhật).",
-                                 f"{slug} is a system skill: this brain's copy now differs from the shipped one, so app "
-                                 "updates no longer replace it (undo to get updates again).")
-        except Exception:  # noqa: BLE001
-            pass
-    return out
+def _append_change(brain_root: str, entry: dict) -> None:
+    with _LEDGER_LOCK:
+        ledger = _read_ledger(brain_root)
+        _number(ledger, entry)
+        _write_ledger(brain_root, ledger)
 
 
-def undo(brain_root: str, change_id: Any, *, actor: str = "", now: Optional[float] = None) -> dict:
-    """Put back the bytes from before change `change_id` (a file it created is removed). The undo is a change too."""
+def _system_skill_note(rel: str) -> str:
+    """A warning when the saved skill is one the app ships; "" otherwise, or when unknown."""
+    slug = rel.split('/')[1]
+    shipped = False
+    with contextlib.suppress(Exception):
+        import system_sync
+
+        shipped = bool(system_sync.is_system_skill(slug))
+    if not shipped:
+        return ''
+    return _say(
+        f'{slug} là skill hệ thống: bản trong brain này đã khác bản gốc nên sẽ không tự cập nhật '
+        'theo app nữa (hoàn tác để nhận lại cập nhật).',
+        f"{slug} is a system skill: this brain's copy now differs from the shipped one, so app "
+        'updates no longer replace it (undo to get updates again).',
+    )
+
+
+def _change_entry(now, rel: str, kind: str, before: str, after_text: str, actor, counts) -> dict:
+    """The fields every change record shares; callers fill in the reason and the extras. A change
+    with no stored copy of the earlier text is one that created the file."""
+    return {
+        'at': _stamp(now),
+        'path': rel,
+        'kind': kind,
+        'created': not before,
+        'before': before,
+        'after': _sha256(after_text),
+        'reason': '',
+        'actor': str(actor or '')[:120],
+        'added': counts[0],
+        'removed': counts[1],
+        'undo_of': None,
+        'undone_by': None,
+    }
+
+
+def save(
+    brain_root: str,
+    path: str,
+    *,
+    content: str | None = None,
+    edits: list | None = None,
+    reason: str = '',
+    actor: str = '',
+    now: float | None = None,
+) -> dict:
+    """Write one file of the brain, keeping a copy of what it held. Give either `content` (the
+    complete new file) or `edits` ([{old, new}]), never both and never neither."""
+    file_path, rel_path, kind = resolve(brain_root, path)
+    if (content is not None) == bool(edits):
+        raise ImproveError(
+            _say(
+                'Truyền content (cả file mới) HOẶC edits ([{old, new}]), không cả hai.',
+                'Pass content (the whole new file) OR edits ([{old, new}]), not both.',
+            )
+        )
+    with _LEDGER_LOCK:
+        had_file = file_path.is_file()
+        old_text = file_path.read_text(encoding='utf-8') if had_file else ''
+        if edits and not had_file:
+            raise ImproveError(
+                _say(
+                    f'{rel_path} chưa có, tạo mới thì truyền content.',
+                    f'{rel_path} does not exist; pass content to create it.',
+                )
+            )
+        new_text = apply_edits(old_text, edits) if edits else str(content)
+        problem = validate(kind, rel_path, new_text)
+        if problem:
+            raise ImproveError(problem)
+        if had_file and new_text == old_text:
+            return {'unchanged': True, 'path': rel_path}
+        saved_copy = _stash(brain_root, old_text) if had_file else ''
+        _replace_file(file_path, new_text)
+        added, removed, diff = _summarize_diff(rel_path, old_text, new_text)
+        entry = _change_entry(now, rel_path, kind, saved_copy, new_text, actor, (added, removed))
+        entry['reason'] = ' '.join(str(reason or '').split())[:300]
+        _append_change(brain_root, entry)
+    outcome = dict(entry, diff=diff)
+    warning = _system_skill_note(rel_path) if kind == 'skill' else ''
+    if warning:
+        outcome['note'] = warning
+    return outcome
+
+
+def undo(brain_root: str, change_id: Any, *, actor: str = '', now: float | None = None) -> dict:
+    """Put back the bytes from before change `change_id`; a file that change created is removed.
+    The undo itself goes into the list as a new change."""
     try:
-        cid = int(str(change_id).lstrip("#"))
+        number = int(str(change_id).lstrip('#'))
     except (TypeError, ValueError):
-        raise ImproveError(_c("id phải là số (xem op=history).", "id must be a number (see op=history)."))
-    with _LOCK:
-        d = _load(brain_root)
-        ch = next((c for c in d["changes"] if c.get("id") == cid), None)
-        if ch is None:
-            raise ImproveError(_c(f"Không có thay đổi #{cid}.", f"No change #{cid}."))
-        if ch.get("undone_by"):
-            raise ImproveError(_c(f"Thay đổi #{cid} đã được hoàn tác bởi #{ch['undone_by']}.",
-                                  f"Change #{cid} was already undone by #{ch['undone_by']}."))
-        full, rel, kind = resolve(brain_root, ch["path"])
-        cur = full.read_text(encoding="utf-8") if full.is_file() else ""
-        cur_blob = _put_blob(brain_root, cur) if full.is_file() else ""
-        drifted = bool(cur) and hashlib.sha256(cur.encode("utf-8")).hexdigest() != ch.get("after")
-        if ch.get("created"):
-            if full.is_file():
-                full.unlink()
-            restored = ""
-        else:
-            restored = _get_blob(brain_root, ch.get("before") or "")
-            if restored is None:
-                raise ImproveError(_c(f"Mất bản sao lưu của thay đổi #{cid}.", f"The backup of change #{cid} is gone."))
-            _write(full, restored)
-        added, removed, diff = _diff(rel, cur, restored)
-        entry = {"at": float(now if now is not None else time.time()), "path": rel, "kind": kind,
-                 "created": not bool(cur_blob), "before": cur_blob,
-                 "after": hashlib.sha256(restored.encode("utf-8")).hexdigest(), "reason": f"undo #{cid}",
-                 "actor": str(actor or "")[:120], "added": added, "removed": removed, "undo_of": cid,
-                 "undone_by": None, "removed_file": bool(ch.get("created"))}
-        entry["id"] = int(d.get("next") or 1)
-        d["next"] = entry["id"] + 1
-        ch["undone_by"] = entry["id"]
-        d["changes"].append(entry)
-        _save_ledger(brain_root, d)
-    out = dict(entry, diff=diff)
-    if drifted:
-        out["note"] = _c("File đã bị sửa thêm sau thay đổi đó; bản hiện tại được giữ trong lần hoàn tác này (hoàn tác "
-                         f"#{entry['id']} để lấy lại).", "The file changed again after that change; the current text is "
-                         f"kept in this undo (undo #{entry['id']} to get it back).")
-    return out
+        raise ImproveError(
+            _say('id phải là số (xem op=history).', 'id must be a number (see op=history).')
+        )
+    with _LEDGER_LOCK:
+        ledger = _read_ledger(brain_root)
+        change = next((item for item in ledger['changes'] if item.get('id') == number), None)
+        if change is None:
+            raise ImproveError(_say(f'Không có thay đổi #{number}.', f'No change #{number}.'))
+        reverted_by = change.get('undone_by')
+        if reverted_by:
+            raise ImproveError(
+                _say(
+                    f'Thay đổi #{number} đã được hoàn tác bởi #{reverted_by}.',
+                    f'Change #{number} was already undone by #{reverted_by}.',
+                )
+            )
+        file_path, rel_path, kind = resolve(brain_root, change['path'])
+        present = file_path.read_text(encoding='utf-8') if file_path.is_file() else ''
+        safety_copy = _stash(brain_root, present) if file_path.is_file() else ''
+        edited_since = bool(present) and _sha256(present) != change.get('after')
+        was_created = bool(change.get('created'))
+        restored = '' if was_created else _unstash(brain_root, change.get('before') or '')
+        if restored is None:
+            raise ImproveError(
+                _say(
+                    f'Mất bản sao lưu của thay đổi #{number}.',
+                    f'The backup of change #{number} is gone.',
+                )
+            )
+        if not was_created:
+            _replace_file(file_path, restored)
+        elif file_path.is_file():
+            file_path.unlink()
+        added, removed, diff = _summarize_diff(rel_path, present, restored)
+        entry = _change_entry(now, rel_path, kind, safety_copy, restored, actor, (added, removed))
+        entry.update(reason=f'undo #{number}', undo_of=number, removed_file=was_created)
+        _number(ledger, entry)
+        change['undone_by'] = entry['id']
+        _write_ledger(brain_root, ledger)
+    outcome = dict(entry, diff=diff)
+    if edited_since:
+        outcome['note'] = _say(
+            'File đã bị sửa thêm sau thay đổi đó; bản hiện tại được giữ trong lần hoàn tác này '
+            f'(hoàn tác #{entry["id"]} để lấy lại).',
+            'The file changed again after that change; the current text is kept in this undo '
+            f'(undo #{entry["id"]} to get it back).',
+        )
+    return outcome
 
 
 def history(brain_root: str, limit: int = 10) -> list:
-    with _LOCK:
-        d = _load(brain_root)
-    return list(reversed(d["changes"]))[:max(1, int(limit))]
+    with _LEDGER_LOCK:
+        newest_first = _read_ledger(brain_root)['changes'][::-1]
+    return newest_first[: max(1, int(limit))]
 
 
-# ── Naota's own code ───────────────────────────────────────────────────────────────────────────────────────────────
+# Changing NAOSO's own source ----------------------------------------------------------------
+
+
+def _is_source(full_name) -> bool:
+    return str(full_name or '').lower() == SOURCE_REPO.lower()
+
 
 def source_status(sid: str, brain_root: str) -> dict:
-    """Is GitHub connected, and is the official repo attached to this chat (with its worktree)?"""
+    """Is GitHub connected, and is the official repository attached to this chat (with its
+    worktree)?"""
     import github_repos
-    st = github_repos.status()
-    attached = None
-    if sid:
-        for r in github_repos.session_repos(sid, brain_root):
-            if str(r.get("full_name") or "").lower() == SOURCE_REPO.lower():
-                attached = r
-    return {"repo": SOURCE_REPO, "connected": bool(st.get("connected")), "has_git": bool(st.get("has_git")),
-            "attached": attached, "can_write": bool(attached) or can_write_source()}
+
+    github = github_repos.status()
+    linked = github_repos.session_repos(sid, brain_root) if sid else []
+    ours = [row for row in linked if _is_source(row.get('full_name'))]
+    attached = ours[-1] if ours else None
+    return {
+        'repo': SOURCE_REPO,
+        'connected': bool(github.get('connected')),
+        'has_git': bool(github.get('has_git')),
+        'attached': attached,
+        'can_write': bool(attached) or can_write_source(),
+    }
 
 
 def can_write_source() -> bool:
-    """True only when GitHub says the connected account may push to the official repo, i.e. a maintainer's install.
+    """True only when GitHub confirms the connected account can push to the official repository,
+    which in practice means a maintainer's install.
 
-    Every install ships `op=source`, so before 2026-11-20 a user's NAOSO cloned the public repo, edited it for a whole
-    turn and then failed the push with "account X cannot write to vuongtex/naota". Owner, 20/11/2026: keep the
-    value (users sending fixes) without that dead end, the smallest way: no write access means no clone and no edit,
-    the model writes a bug report instead (`report_url`). Not connected, or GitHub not answering who may push
-    (`permissions` missing, 401/403/404), counts as no. Any other failure (network) raises, so a maintainer whose
-    GitHub hiccups is told to retry rather than handed a report link."""
+    `op=source` exists on every install, so until 2026-11-20 a user's NAOSO would clone the public
+    repository, spend a whole turn editing, and then fail to push with "account X cannot write to
+    vuongtex/naota". The owner asked on 20/11/2026 to keep the benefit (users contributing fixes)
+    and lose the dead end, as simply as possible: without push rights nothing is cloned or edited,
+    and the model writes a bug report (`report_url`) instead. Not connected, or GitHub not telling
+    who may push (no `permissions`, or 401/403/404), means no. Any other failure (network) raises,
+    so a maintainer hit by a GitHub hiccup is told to retry instead of getting a report link."""
     import github_repos
     from github_api import GitHubError
-    if not github_repos.status().get("connected"):
-        return False
-    try:
-        meta = github_repos.client().repo(SOURCE_REPO)
-    except GitHubError as e:
-        if e.status in (401, 403, 404):
-            return False
-        raise ImproveError(_c(f"Không hỏi được GitHub về {SOURCE_REPO}: {e}. Thử lại sau ít phút.",
-                              f"Could not ask GitHub about {SOURCE_REPO}: {e}. Try again in a few minutes."))
-    except github_repos.RepoError:
-        return False
-    except Exception as e:  # noqa: BLE001 - network and the like
-        raise ImproveError(_c(f"Không hỏi được GitHub về {SOURCE_REPO} ({type(e).__name__}). Thử lại sau ít phút.",
-                              f"Could not ask GitHub about {SOURCE_REPO} ({type(e).__name__}). Try again in a few "
-                              "minutes."))
-    return (meta.get("permissions") or {}).get("push") is True
+
+    repo_info: dict = {}
+    if github_repos.status().get('connected'):
+        try:
+            repo_info = github_repos.client().repo(SOURCE_REPO)
+        except GitHubError as error:
+            if error.status not in (401, 403, 404):
+                raise ImproveError(
+                    _say(
+                        f'Không hỏi được GitHub về {SOURCE_REPO}: {error}. Thử lại sau ít phút.',
+                        f'Could not ask GitHub about {SOURCE_REPO}: {error}. Try again in a few '
+                        'minutes.',
+                    )
+                )
+            repo_info = {}
+        except github_repos.RepoError:
+            repo_info = {}
+        except Exception as error:  # noqa: BLE001 - network trouble and similar
+            name = type(error).__name__
+            raise ImproveError(
+                _say(
+                    f'Không hỏi được GitHub về {SOURCE_REPO} ({name}). Thử lại sau ít phút.',
+                    f'Could not ask GitHub about {SOURCE_REPO} ({name}). Try again in a few '
+                    'minutes.',
+                )
+            )
+    return (repo_info.get('permissions') or {}).get('push') is True
 
 
-REPORT_URL_MAX = 7500      # GitHub answers 414 a little above 8 KB of URL; keep room for the browser
-_REPORT_CUT = "\n\n_(... cut to fit the link, details on request)_"
+REPORT_URL_MAX = 7500  # GitHub returns 414 a little above 8 KB of URL; keep some browser headroom
+_REPORT_CUT = '\n\n_(... cut to fit the link, details on request)_'
 
 
-def report_url(title: str, body: str, version: str = "") -> str:
-    """A link that opens a new issue on the official repo, title and body filled in. Nothing is sent: the person reads
-    it and presses Submit themselves (owner, 20/11/2026: the fix proposal of an install that cannot push)."""
+def _longest_fitting_prefix(body: str, room: int, encode) -> int:
+    """The largest n such that body[:n] plus the cut note, once encoded, still fits in `room`."""
+    lowest, highest = 0, len(body)
+    while lowest < highest:
+        probe = (lowest + highest + 1) // 2
+        fits = len(encode(body[:probe] + _REPORT_CUT)) <= room
+        lowest, highest = (probe, highest) if fits else (lowest, probe - 1)
+    return lowest
+
+
+def report_url(title: str, body: str, version: str = '') -> str:
+    """Link to a new issue on the official repository with the title and body already filled in.
+    Nothing is sent from here: the person reads it and clicks Submit (the owner's choice on
+    20/11/2026 for how an install without push rights suggests a fix)."""
     from urllib.parse import quote
-    title = " ".join(str(title or "").split())[:200]
-    if not title:
-        raise ImproveError(_c("Thiếu title: một dòng nói lỗi hay đề xuất là gì.",
-                              "Missing title: one line saying what the bug or proposal is."))
-    body = str(body or "").strip()
-    if version:
-        body += f"\n\n---\nNaota v{version}"
-    base = f"https://github.com/{SOURCE_REPO}/issues/new?title={quote(title, safe='')}&body="
-    room = REPORT_URL_MAX - len(base)
-    if len(quote(body, safe="")) <= room:
-        return base + quote(body, safe="")
-    lo, hi = 0, len(body)
-    while lo < hi:                                # longest prefix whose encoded form fits next to the cut note
-        mid = (lo + hi + 1) // 2
-        if len(quote(body[:mid] + _REPORT_CUT, safe="")) <= room:
-            lo = mid
-        else:
-            hi = mid - 1
-    return base + quote(body[:lo].rstrip() + _REPORT_CUT, safe="")
+
+    def encode(text: str) -> str:
+        return quote(text, safe='')
+
+    headline = ' '.join(str(title or '').split())[:200]
+    if not headline:
+        raise ImproveError(
+            _say(
+                'Thiếu title: một dòng nói lỗi hay đề xuất là gì.',
+                'Missing title: one line saying what the bug or proposal is.',
+            )
+        )
+    footer = f'\n\n---\nNaota v{version}' if version else ''
+    text = str(body or '').strip() + footer
+    prefix = f'https://github.com/{SOURCE_REPO}/issues/new?title={encode(headline)}&body='
+    space = REPORT_URL_MAX - len(prefix)
+    encoded = encode(text)
+    if len(encoded) <= space:
+        return prefix + encoded
+    cut_at = _longest_fitting_prefix(text, space, encode)
+    return prefix + encode(text[:cut_at].rstrip() + _REPORT_CUT)
 
 
 def attach_source(sid: str, brain_root: str) -> dict:
-    """Attach the official repo to this chat next to whatever it already has. Returns its row (worktree, branch).
+    """Add the official repository to this chat next to the ones it already has, and return its
+    row (worktree, branch).
 
-    Only on an install that can push to it (`can_write_source`). Anywhere else nothing is cloned and the answer is
-    `{"report": True}`: the model writes a bug report with `report_url` instead of editing code it can never send."""
+    That happens only on an install allowed to push there (`can_write_source`). Everywhere else
+    nothing is cloned and the reply is `{"report": True}`, so the model drafts a bug report with
+    `report_url` instead of editing code it could never deliver."""
     import github_repos
+
     if not sid:
-        raise ImproveError(_c("Chỉ gắn được trong một khung chat web (chưa rõ mã phiên).",
-                              "Only inside a web chat (no session id)."))
+        raise ImproveError(
+            _say(
+                'Chỉ gắn được trong một khung chat web (chưa rõ mã phiên).',
+                'Only inside a web chat (no session id).',
+            )
+        )
     if not can_write_source():
-        return {"repo": SOURCE_REPO, "report": True, "attached": None}
-    have = [r["full_name"] for r in github_repos.session_repos(sid, brain_root) if r.get("full_name")]
-    if SOURCE_REPO.lower() not in {h.lower() for h in have}:
+        return {'repo': SOURCE_REPO, 'report': True, 'attached': None}
+    linked = [
+        row['full_name']
+        for row in github_repos.session_repos(sid, brain_root)
+        if row.get('full_name')
+    ]
+    if not any(map(_is_source, linked)):
         try:
-            github_repos.attach(sid, brain_root, brain_root, have + [SOURCE_REPO])
-        except github_repos.RepoError as e:
-            raise ImproveError(str(e))
-    got = source_status(sid, brain_root)
-    if not got["attached"]:
-        raise ImproveError(_c("Gắn repository không thành công.", "Attaching the repository did not work."))
-    return got
+            github_repos.attach(sid, brain_root, brain_root, [*linked, SOURCE_REPO])
+        except github_repos.RepoError as error:
+            raise ImproveError(str(error))
+    state = source_status(sid, brain_root)
+    if state['attached']:
+        return state
+    raise ImproveError(
+        _say('Gắn repository không thành công.', 'Attaching the repository did not work.')
+    )
 
 
-# ── updating this install ─────────────────────────────────────────────────────────────────────────────────────────
+# Updating this install ----------------------------------------------------------------------
 
-def wire(start: Optional[Callable[[], Awaitable[dict]]] = None,
-         versions: Optional[Callable[[], Awaitable[tuple]]] = None,
-         turn_busy: Optional[Callable[[str], bool]] = None) -> None:
-    """main.py: `start()` = the Update button (returns its JSON), `versions()` = (current, latest),
-    `turn_busy(chat_id)` = a turn is still running in that chat."""
-    if start is not None:
-        _UPDATE["start"] = start
-    if versions is not None:
-        _UPDATE["versions"] = versions
-    if turn_busy is not None:
-        _UPDATE["turn_busy"] = turn_busy
+
+def wire(
+    start: Callable[[], Awaitable[dict]] | None = None,
+    versions: Callable[[], Awaitable[tuple]] | None = None,
+    turn_busy: Callable[[str], bool] | None = None,
+) -> None:
+    """main.py calls this. `start()` is what the Update button runs (it returns that JSON),
+    `versions()` returns (current, latest), and `turn_busy(chat_id)` tells whether that chat still
+    has a turn running. Passing None for one keeps whatever was wired before."""
+    for name, hook in (('start', start), ('versions', versions), ('turn_busy', turn_busy)):
+        if hook is not None:
+            _UPDATE[name] = hook
+
+
+def _version_key(version) -> tuple:
+    numbers = re.findall(r'\d+', str(version or ''))[:3]
+    return tuple(map(int, numbers)) or (0,)
 
 
 def _newer(a: str, b: str) -> bool:
-    def key(v):
-        return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:3]) or (0,)
-    return key(a) > key(b)
+    return _version_key(a) > _version_key(b)
 
 
 async def versions() -> tuple:
-    fn = _UPDATE.get("versions")
-    if fn is None:
-        return "", ""
+    lookup = _UPDATE.get('versions')
+    if lookup is None:
+        return '', ''
     try:
-        cur, latest = await fn()
-        return str(cur or ""), str(latest or "")
+        current, latest = await lookup()
     except Exception:  # noqa: BLE001
-        return "", ""
+        return '', ''
+    return str(current or ''), str(latest or '')
 
 
-async def schedule_update(chat_id: str = "", *, wait_s: float = UPDATE_WAIT_S, poll_s: float = 2.0,
-                          sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep) -> dict:
-    """Start the update once a newer release exists, after the turn in `chat_id` has ended (so the answer is saved
-    before the server restarts). Returns at once with what will happen; the update runs in the background."""
-    if _UPDATE.get("start") is None:
-        return {"ok": False, "error": _c("Máy chủ chưa nối đường cập nhật.", "The update path is not wired.")}
-    cur, latest = await versions()
-    if not latest:
-        return {"ok": False, "error": _c("Chưa đọc được bản mới nhất trên GitHub, thử lại sau ít phút.",
-                                         "Could not read the latest release from GitHub, try again in a few minutes.")}
-    if not _newer(latest, cur):
-        return {"ok": False, "current": cur, "latest": latest, "error": _c(
-            f"Máy đang ở bản mới nhất v{cur}. Thay đổi vừa merge chưa thành bản phát hành: workflow Release thường ra số "
-            "mới vài phút sau merge, rồi image Docker đóng gói thêm 2 đến 5 phút. Thử lại sau.",
-            f"This install is on the latest release v{cur}. The merged change is not released yet: the Release workflow "
-            "numbers it a few minutes after the merge, and the Docker image takes 2 to 5 more minutes. Try again later.")}
-    task = _UPDATE.get("task")
-    if task is not None and not task.done():
-        return {"ok": True, "current": cur, "latest": latest, "already": True}
-
-    async def run():
-        busy = _UPDATE.get("turn_busy")
-        waited = 0.0
-        await sleep(poll_s)
-        while busy is not None and chat_id and waited < wait_s:
-            try:
-                if not busy(chat_id):
-                    break
-            except Exception:  # noqa: BLE001
-                break
-            await sleep(poll_s)
-            waited += poll_s
+async def _wait_for_turn(chat_id, wait_s, poll_s, sleep) -> None:
+    """Sleep one interval, then poll until the chat's turn is over or `wait_s` runs out. A busy
+    check that raises is taken as "finished"."""
+    busy = _UPDATE.get('turn_busy')
+    elapsed = 0.0
+    await sleep(poll_s)
+    while busy is not None and chat_id and elapsed < wait_s:
         try:
-            res = await _UPDATE["start"]()
-        except Exception as ex:  # noqa: BLE001
-            res = {"ok": False, "error": f"{type(ex).__name__}: {ex}"}
-        _UPDATE["last"] = res
-        if not (res or {}).get("ok"):
-            print(f"[self_upgrade] update did not start: {(res or {}).get('error')}", flush=True)
-        return res
-
-    _UPDATE["task"] = asyncio.ensure_future(run())
-    return {"ok": True, "current": cur, "latest": latest}
+            running = busy(chat_id)
+        except Exception:  # noqa: BLE001
+            running = False
+        if not running:
+            return
+        await sleep(poll_s)
+        elapsed += poll_s
 
 
-def last_update() -> Optional[dict]:
-    return _UPDATE.get("last")
+async def schedule_update(
+    chat_id: str = '',
+    *,
+    wait_s: float = UPDATE_WAIT_S,
+    poll_s: float = 2.0,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+) -> dict:
+    """Run the update once a newer release is out and the turn in `chat_id` has ended (so its
+    answer is saved before the server restarts). Answers at once with what is going to happen; the
+    update runs in the background."""
+    if _UPDATE.get('start') is None:
+        return {
+            'ok': False,
+            'error': _say('Máy chủ chưa nối đường cập nhật.', 'The update path is not wired.'),
+        }
+    current, latest = await versions()
+    if not latest:
+        return {
+            'ok': False,
+            'error': _say(
+                'Chưa đọc được bản mới nhất trên GitHub, thử lại sau ít phút.',
+                'Could not read the latest release from GitHub, try again in a few minutes.',
+            ),
+        }
+    if not _newer(latest, current):
+        return {
+            'ok': False,
+            'current': current,
+            'latest': latest,
+            'error': _say(
+                f'Máy đang ở bản mới nhất v{current}. Thay đổi vừa merge chưa thành bản phát hành: '
+                'workflow Release thường ra số mới vài phút sau merge, rồi image Docker đóng gói '
+                'thêm 2 đến 5 phút. Thử lại sau.',
+                f'This install is on the latest release v{current}. The merged change is not '
+                'released yet: the Release workflow numbers it a few minutes after the merge, and '
+                'the Docker image takes 2 to 5 more minutes. Try again later.',
+            ),
+        }
+    reply = {'ok': True, 'current': current, 'latest': latest}
+    pending = _UPDATE.get('task')
+    if pending is not None and not pending.done():
+        return {**reply, 'already': True}
+
+    async def launch():
+        await _wait_for_turn(chat_id, wait_s, poll_s, sleep)
+        try:
+            result = await _UPDATE['start']()
+        except Exception as error:  # noqa: BLE001
+            result = {'ok': False, 'error': f'{type(error).__name__}: {error}'}
+        _UPDATE['last'] = result
+        if not (result or {}).get('ok'):
+            problem = (result or {}).get('error')
+            print(f'[self_upgrade] update did not start: {problem}', flush=True)
+        return result
+
+    _UPDATE['task'] = asyncio.ensure_future(launch())
+    return reply
+
+
+def last_update() -> dict | None:
+    return _UPDATE.get('last')

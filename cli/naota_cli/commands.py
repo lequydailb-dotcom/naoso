@@ -131,7 +131,7 @@ def login(args) -> int:
 def status(args) -> int:
     c = _client(args)
     v = c.get("/version")
-    r.tieu_de(f"Naota v{v.get('current', '?')} · {v.get('mode', '?')}")
+    r.tieu_de(f"NAOSO v{v.get('current', '?')} · {v.get('mode', '?')}")
     if v.get("update_available"):
         r.nhac(f"Có bản mới: v{v.get('latest')}")
     try:

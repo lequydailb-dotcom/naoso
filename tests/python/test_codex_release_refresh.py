@@ -1,45 +1,73 @@
-"""Release must refresh Codex even when the Docker install layer was cached."""
-from _paths import ROOT
+"""Each release installs a current Codex CLI, even when Docker would reuse a cached layer."""
+
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
-docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-workflow = (ROOT / ".github/workflows/docker-publish.yml").read_text(encoding="utf-8")
-assert "ARG CODEX_CLI_VERSION=" in docker
-assert "@openai/codex@${CODEX_CLI_VERSION}" in docker
-assert "npm view @openai/codex@latest version" in workflow
-assert "CODEX_CLI_VERSION=${{ env.CODEX_CLI_VERSION }}" in workflow
+from _paths import ROOT
 
-# Execute the actual installer function with an already installed codex.
-# The old early return would skip npm entirely in this scenario.
-bash = shutil.which("bash")
-if not bash and os.name == "nt":
-    candidate = Path("C:/Program Files/Git/bin/bash.exe")
-    if candidate.exists():
-        bash = str(candidate)
-assert bash, "bash required for installer regression"
-source = (ROOT / "install.sh").read_text(encoding="utf-8")
-function = source[source.index("cai_them_cli() {"):]
-function = function[:function.index("\n}") + 2]
-script = '''
-set -e
-log() { :; }
-ok() { :; }
-warn() { :; }
-codex() { echo old-cli; }
-npm() { echo "NPM:$*" >&2; }
-SUDO=""
-''' + function + '\ncai_them_cli @openai/codex@latest codex "Codex CLI"\n'
-# npm's output is redirected by the installer; record calls in a shell variable
-# through a file descriptor that isn't redirected.
-script = script.replace('echo "NPM:$*" >&2', 'echo "NPM:$*" >&3')
-result = subprocess.run([bash, "-c", "exec 3>&1\n" + script],
-                        capture_output=True, text=True, timeout=15)
+GIT_BASH_ON_WINDOWS = Path('C:/Program Files/Git/bin/bash.exe')
+# The installer prints its progress through these helpers; the stubs keep them silent.
+QUIET_HELPERS = ('log', 'ok', 'warn')
+
+
+def repo_text(relative_path):
+    return (ROOT / relative_path).read_text(encoding='utf-8')
+
+
+def bash_path():
+    path = shutil.which('bash')
+    if path is None and os.name == 'nt' and GIT_BASH_ON_WINDOWS.exists():
+        path = str(GIT_BASH_ON_WINDOWS)
+    return path
+
+
+def extract_function(script, function_name):
+    """Return the `function_name() { ... }` block of a shell script, closing brace included."""
+    start = script.index(f'{function_name}() {{')
+    end = script.index('\n}', start) + 2
+    return script[start:end]
+
+
+def installer_harness(installer):
+    """Shell source that runs `installer` with a `codex` already on PATH and npm faked.
+
+    The installer hides npm's output, so the fake npm reports on fd 3, which the caller
+    points at stdout before running this.
+    """
+    stubs = ['set -e']
+    stubs += [f'{helper}() {{ :; }}' for helper in QUIET_HELPERS]
+    stubs += [
+        'codex() { echo old-cli; }',
+        'npm() { echo "NPM:$*" >&3; }',
+        'SUDO=""',
+    ]
+    call = 'cai_them_cli @openai/codex@latest codex "Codex CLI"'
+    return '\n'.join(['', *stubs, '']) + installer + '\n' + call + '\n'
+
+
+# The CLI version is passed as a build argument, so a new release changes the cache key.
+dockerfile = repo_text('Dockerfile')
+publish = repo_text('.github/workflows/docker-publish.yml')
+assert 'ARG CODEX_CLI_VERSION=' in dockerfile
+assert '@openai/codex@${CODEX_CLI_VERSION}' in dockerfile
+assert 'npm view @openai/codex@latest version' in publish
+assert 'CODEX_CLI_VERSION=${{ env.CODEX_CLI_VERSION }}' in publish
+
+# Run the real installer function while some `codex` already answers. The old version gave
+# up right here and never reached npm.
+bash = bash_path()
+assert bash, 'bash required for installer regression'
+harness = installer_harness(extract_function(repo_text('install.sh'), 'cai_them_cli'))
+result = subprocess.run(
+    [bash, '-c', 'exec 3>&1\n' + harness], capture_output=True, text=True, timeout=15
+)
 assert result.returncode == 0, result.stderr
-assert "NPM:install -g @openai/codex@latest" in result.stdout, result.stdout
-for filename in ("install.sh", "update.sh"):
-    result = subprocess.run([bash, "-n", str(ROOT / filename)], capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-print("ok: release cache key, installed CLI upgrade, shell syntax")
+assert 'NPM:install -g @openai/codex@latest' in result.stdout, result.stdout
+
+# Both shell entry points must at least parse.
+for script in ('install.sh', 'update.sh'):
+    parsed = subprocess.run([bash, '-n', str(ROOT / script)], capture_output=True, text=True)
+    assert parsed.returncode == 0, parsed.stderr
+print('ok: release cache key, installed CLI upgrade, shell syntax')

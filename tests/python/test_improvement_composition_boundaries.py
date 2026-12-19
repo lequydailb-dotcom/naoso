@@ -1,8 +1,9 @@
-"""Independent cold-lineage and owner lifetime controls; no native readiness.
+"""Edges of composition: cold lineage reads and the owner's lifetime, never native readiness.
 
-The borrowed positive stream is explicitly the unexecuted storage control from
-CompositionTests. No account/model/CLI invocation or registry is introduced.
+The successful compose stream borrowed here is the unexecuted storage control of
+CompositionTests. No account, model, CLI or registry is ever called.
 """
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -13,122 +14,174 @@ from contextlib import closing
 from unittest.mock import patch
 
 from improvement_operation_adapter import ClaudeOperationAdapter
-import test_improvement_compositions as source
+import test_improvement_compositions as compositions_fixture
 import test_improvement_compose_admission as admission
 import turn_context
 
+REFUSED = admission.DENIED
+SUPPORTED = {'supported': True, 'capability_hash': 'c' * 64}
+
+USAGE = dict(
+    experiment_id='compose-experiment',
+    operation_id='compose-operation',
+    attempt=1,
+    execution_id='improvement_operation:compose-operation',
+    role='composer',
+    purpose='improve_compose',
+    learning_origin='compose',
+)
+NOT_COMPOSER = [
+    {'purpose': 'improve_propose'},
+    {'purpose': 'improve_evaluate'},
+    {'role': 'improver'},
+    {'trial_id': 'foreign-trial'},
+    {'native_ready': True},
+]
+DECISION_QUERY = (
+    "SELECT result_json FROM improvement_events WHERE operation='native_image_decision' LIMIT 1"
+)
+OBSERVATION_QUERY = (
+    'SELECT blob_hashes_json FROM improvement_operation_observations '
+    'WHERE operation_id=? ORDER BY sequence LIMIT 1'
+)
+FOREIGN_CALL = [('mirror_ref', 'foreign-compose-call'), ('model', 'foreign-compose-model')]
+# Fixture pieces taken one by one, so the borrowed suite's own tests do not run twice.
+BORROWED = (
+    'setUp',
+    'close_services',
+    'new_fixture',
+    'output',
+    'adapter',
+    'service',
+    'compose',
+    'rows',
+    'assert_no_composition',
+)
+
+
+class Undo(Exception):
+    """Raised inside a transaction so its temporary edit is thrown away."""
+
 
 class ComposeMetadataTests(unittest.TestCase):
-    def test_actual_usage_identity_accepts_only_the_closed_composer_purpose_pair(self):
-        value = {'experiment_id': 'compose-experiment', 'operation_id': 'compose-operation', 'attempt': 1,
-            'execution_id': 'improvement_operation:compose-operation', 'role': 'composer',
-            'purpose': 'improve_compose', 'learning_origin': 'compose'}
-        self.assertEqual(turn_context.execution_metadata(value), value)
-        for change in ({'purpose': 'improve_propose'}, {'purpose': 'improve_evaluate'}, {'role': 'improver'},
-                       {'trial_id': 'foreign-trial'}, {'native_ready': True}):
-            with self.subTest(change=change):
-                self.assertIsNone(turn_context.execution_metadata({**value, **change}))
+    def test_only_the_closed_composer_role_and_purpose_count_as_composer_usage(self):
+        self.assertEqual(turn_context.execution_metadata(USAGE), USAGE)
+        # A different role or purpose, or an added trial or readiness field, is something else.
+        for tweak in NOT_COMPOSER:
+            with self.subTest(change=tweak):
+                self.assertIsNone(turn_context.execution_metadata(dict(USAGE, **tweak)))
 
 
 class CompositionBoundaryTests(unittest.IsolatedAsyncioTestCase):
-    setUp = source.CompositionTests.setUp
-    close_services = source.CompositionTests.close_services
-    new_fixture = source.CompositionTests.new_fixture
-    output = source.CompositionTests.output
-    adapter = source.CompositionTests.adapter
-    service = source.CompositionTests.service
-    compose = source.CompositionTests.compose
-    rows = source.CompositionTests.rows
-    assert_no_composition = source.CompositionTests.assert_no_composition
+    def read_staged(self, draft, connection=None):
+        """Load the staged draft through the authoring reader, which checks lineage again."""
+        if connection is None:
+            with closing(self.store._conn()) as conn:
+                return self.read_staged(draft, conn)
+        reader = self.execution.plans.authoring
+        keys = ('experiment_id', 'target_id', 'base_revision_id', 'base_hash')
+        state = reader._state(connection, self.owner, *(draft[k] for k in keys))
+        seen, raw = reader.observe(self.owner, state['target'])
+        return reader.read_proposal(connection, self.owner, draft, state, seen, raw)
 
-    def read_draft(self, candidate):
-        with closing(self.store._conn()) as connection:
-            return self.read_draft_in(connection, candidate)
+    def lineage_hashes(self, operation_id):
+        with closing(self.store._conn()) as conn:
+            decision = conn.execute(DECISION_QUERY).fetchone()
+            observation = conn.execute(OBSERVATION_QUERY, (operation_id,)).fetchone()
+        return {
+            'decision': json.loads(decision[0])['blob_hashes'][0],
+            'observation': json.loads(observation[0])[0],
+        }
 
-    def read_draft_in(self, connection, candidate):
-        authoring = self.execution.plans.authoring
-        state = authoring._state(connection, self.owner, candidate['experiment_id'], candidate['target_id'],
-            candidate['base_revision_id'], candidate['base_hash'])
-        observed, raw = authoring.observe(self.owner, state['target'])
-        return authoring.read_proposal(connection, self.owner, candidate, state, observed, raw)
+    async def test_missing_decision_or_observation_blob_blocks_the_composed_proposal(self):
+        runtime = self.service()
+        reply = self.output()
+        self.raw = json.dumps(reply, ensure_ascii=False)
+        staged = await self.compose(runtime)
+        self.assertEqual(staged['status'], 'candidate_staged', staged)
+        run = staged['operation_id']
+        draft = self.rows('improvement_skill_candidates')[-1]
+        self.read_staged(draft)
 
-    async def test_missing_durable_decision_or_observation_refuses_the_composed_proposal_reader(self):
-        service = self.service()
-        self.raw = json.dumps(self.output(), ensure_ascii=False)
-        result = await self.compose(service)
-        self.assertEqual(result['status'], 'candidate_staged', result)
-        candidate = self.rows('improvement_skill_candidates')[-1]
-        self.read_draft(candidate)
-        with closing(self.store._conn()) as connection:
-            event = connection.execute("SELECT result_json FROM improvement_events WHERE operation='native_image_decision' LIMIT 1").fetchone()
-            decision = json.loads(event[0])['blob_hashes'][0]
-            observation = connection.execute('SELECT blob_hashes_json FROM improvement_operation_observations '
-                'WHERE operation_id=? ORDER BY sequence LIMIT 1', (result['operation_id'],)).fetchone()
-            observation = json.loads(observation[0])[0]
-        for kind, digest in (('decision', decision), ('observation', observation)):
-            path = self.assets.blobs._path(self.owner.brain_id, digest)
-            ciphertext = path.read_bytes()
+        # Take away each encrypted lineage record in turn; both readers have to refuse.
+        for label, blob_key in self.lineage_hashes(run).items():
+            blob_path = self.assets.blobs._path(self.owner.brain_id, blob_key)
+            kept = blob_path.read_bytes()
+            blob_path.unlink()
             try:
-                path.unlink()
-                with self.subTest(kind=kind):
-                    # Control proves that the original native result reader
-                    # actually detects this removed original encrypted record.
-                    with self.assertRaises(admission.DENIED):
-                        service.products.read(self.owner, result['operation_id'], 1)
-                    with self.assertRaises(admission.DENIED):
-                        self.read_draft(candidate)
+                with self.subTest(kind=label):
+                    # The native product reader is the control and must see the gap as well.
+                    with self.assertRaises(REFUSED):
+                        runtime.products.read(self.owner, run, 1)
+                    with self.assertRaises(REFUSED):
+                        self.read_staged(draft)
             finally:
-                path.write_bytes(ciphertext)
-        self.read_draft(candidate)
-        class RollbackControl(Exception): pass
-        for column, value in (('mirror_ref', 'foreign-compose-call'), ('model', 'foreign-compose-model')):
-            with self.subTest(column=column), self.assertRaises(RollbackControl), self.store._Tx(self.store) as connection:
-                connection.execute('UPDATE agent_calls SET ' + column + '=? WHERE purpose=?', (value, 'improve_compose'))
-                with self.assertRaises(admission.DENIED):
-                    self.read_draft_in(connection, candidate)
-                raise RollbackControl()
-        self.read_draft(candidate)
+                blob_path.write_bytes(kept)
+        self.read_staged(draft)
+
+        # A foreign call reference or model on the compose call row breaks lineage too.
+        for column, stranger in FOREIGN_CALL:
+            with self.subTest(column=column):
+                with self.assertRaises(Undo), self.store._Tx(self.store) as conn:
+                    conn.execute(
+                        f'UPDATE agent_calls SET {column}=? WHERE purpose=?',
+                        (stranger, 'improve_compose'),
+                    )
+                    with self.assertRaises(REFUSED):
+                        self.read_staged(draft, conn)
+                    raise Undo()
+        self.read_staged(draft)
         self.assertEqual(self.queries, 1)
 
-    async def test_same_event_concurrent_callers_share_one_actual_owned_compose(self):
-        service = self.service()
-        left, right = await asyncio.gather(self.compose(service), self.compose(service))
-        self.assertEqual(left, right)
-        self.assertEqual(left['status'], 'keep_base', left)
+    async def test_two_callers_with_one_signal_share_a_single_owned_compose(self):
+        runtime = self.service()
+        one, other = await asyncio.gather(self.compose(runtime), self.compose(runtime))
+        self.assertEqual(one, other)
+        self.assertEqual(one['status'], 'keep_base', one)
         self.assertEqual((self.queries, self.adapter_closes), (1, 1))
-        self.assertEqual(len(self.rows('improvement_operations')), 1)
-        self.assertEqual(len(self.rows('improvement_compositions')), 1)
+        for table in ['improvement_operations', 'improvement_compositions']:
+            self.assertEqual(len(self.rows(table)), 1)
 
-    async def test_close_drains_cancelled_slow_verifier_and_refuses_post_close_creation(self):
-        service = self.service()
-        entered, release, exited = threading.Event(), threading.Event(), threading.Event()
-        def slow_verifier(adapter):
-            entered.set()
+    async def test_close_waits_for_a_cancelled_slow_verifier_and_creates_nothing_after(self):
+        runtime = self.service()
+        arrived, unblock, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def slow_verify(_adapter):
+            arrived.set()
             try:
-                if not release.wait(10):
-                    raise AssertionError('Synthetic verifier was not released')
-                return {'supported': True, 'capability_hash': 'c' * 64}
+                if unblock.wait(10):
+                    return dict(SUPPORTED)
+                raise AssertionError('The test never released the synthetic verifier')
             finally:
-                exited.set()
-        with patch.object(ClaudeOperationAdapter, 'verify', slow_verifier):
-            task = asyncio.create_task(self.compose(service))
+                finished.set()
+
+        with patch.object(ClaudeOperationAdapter, 'verify', slow_verify):
+            job = asyncio.create_task(self.compose(runtime))
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 5), 'Actual admission must reach verifier seam')
-                task.cancel()
-                closing_task = asyncio.create_task(service.close())
+                reached = await asyncio.to_thread(arrived.wait, 5)
+                self.assertTrue(reached, 'Actual admission must reach verifier seam')
+                job.cancel()
+                shutting = asyncio.create_task(runtime.close())
                 await asyncio.sleep(0.05)
-                self.assertFalse(closing_task.done(), 'Close must retain the actual blocked verifier owner')
-                self.assertFalse(exited.is_set())
+                # close() must wait for the verifier thread it still owns.
+                self.assertFalse(
+                    shutting.done(), 'Close must retain the actual blocked verifier owner'
+                )
+                self.assertFalse(finished.is_set())
             finally:
-                release.set()
-            result = await asyncio.gather(task, closing_task, return_exceptions=True)
-        self.assertIsInstance(result[0], asyncio.CancelledError)
-        self.assertIs(result[1], True)
-        self.assertTrue(exited.is_set(), 'Verifier thread must settle before close returns')
+                unblock.set()
+            job_result, close_result = await asyncio.gather(job, shutting, return_exceptions=True)
+        self.assertIsInstance(job_result, asyncio.CancelledError)
+        self.assertIs(close_result, True)
+        self.assertTrue(finished.is_set(), 'Verifier thread must settle before close returns')
         self.assertEqual(self.rows('improvement_operations'), [])
         self.assertEqual(self.queries, 0)
         self.f.assert_no_new_call()
         self.assert_no_composition()
 
 
-if __name__ == '__main__': unittest.main()
+for _name in BORROWED:
+    setattr(CompositionBoundaryTests, _name, getattr(compositions_fixture.CompositionTests, _name))
+
+if __name__ == '__main__':
+    unittest.main()

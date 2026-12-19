@@ -1,247 +1,305 @@
-"""Cancel a Kanban job from chat, the same way the Tasks page does.
+"""The chat tool can cancel a Kanban job, using the same path as the Tasks page.
 
     python tests/run.py kanban_cancel_from_chat
 
-Before this the chat tool `naota_task` could queue, answer, accept and fix work but not cancel it, so the owner had to
-open the Tasks page. Pinned here: op=cancel goes through the same `TasksFeature.cancel` as the page's button (a running
-job has its worker stopped, any other job moves to cancelled), the owner's reason lands in the job's log, an unknown
-id, a job of another brain and a job that already ended are refused, and the tool is gated exactly like op=fix.
+`naota_task` used to queue, answer, accept and fix jobs, yet cancelling still
+meant a trip to the Tasks page. These tests hold the new op=cancel to the
+page's behaviour: both call `TasksFeature.cancel`, so a running job loses its
+worker and anything else simply becomes cancelled. The reason the owner gives
+is written to the job's log. Unknown ids, jobs owned by another brain and jobs
+that have already ended are all refused, and the permission gate for cancel is
+identical to the one for op=fix.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import importlib.util
 import os
+import sys
 import tempfile
 from pathlib import Path
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-cancel-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-cancel-'))
 
 import plugins_host  # noqa: E402
-import tasks as tasks_mod  # noqa: E402
+import tasks  # noqa: E402
 import turn_context  # noqa: E402
-from tasks import TasksDeps, TasksFeature  # noqa: E402
+
+TASK_PLUGIN_FILE = ROOT / 'system' / 'plugins' / 'naota-task' / 'plugin.py'
 
 
-async def _no_workflow(*_a, **_k):
-    if False:
-        yield {}
+async def no_workflow_events(*_args, **_kwargs):
+    # No workflow ever runs here, so this async generator ends without yielding.
+    return
+    yield {}
 
 
-async def _report(*_a, **_k):
+async def report_delivered(*_args, **_kwargs):
     return True
 
 
-def _feature(tmp_path):
-    brain = tmp_path / "brain"
-    other = tmp_path / "other"
-    brain.mkdir(exist_ok=True)
-    other.mkdir(exist_ok=True)
-    deps = TasksDeps(
-        # A real folder is its own brain; anything else ("brain", "") is the default one, like main._brain_root.
-        brain_root=lambda b: b if b and Path(b).is_dir() else str(brain),
-        atomic_write_text=lambda p, t: None,
-        execute_workflow=_no_workflow,
-        workflows_dir=lambda b: Path(b) / "workflows",
-        build_system_prompt=lambda b: "",
-        aux_model=lambda: None,
-        safe_tools=["Read", "Write"],
-        state_dir=tmp_path / "state",
-        report=_report,
+def build_feature(tmp_path):
+    """Return the feature plus two brain folders: ours and a stranger's."""
+    own_brain = tmp_path / 'brain'
+    foreign_brain = tmp_path / 'other'
+    for folder in (own_brain, foreign_brain):
+        folder.mkdir(exist_ok=True)
+
+    def resolve_brain(name):
+        # A real directory names itself; any other value falls back to ours.
+        return name if name and Path(name).is_dir() else str(own_brain)
+
+    feature = tasks.TasksFeature(
+        tasks.TasksDeps(
+            brain_root=resolve_brain,
+            atomic_write_text=lambda path, text: None,
+            execute_workflow=no_workflow_events,
+            workflows_dir=lambda brain: Path(brain) / 'workflows',
+            build_system_prompt=lambda brain: '',
+            aux_model=lambda: None,
+            safe_tools=['Read', 'Write'],
+            state_dir=tmp_path / 'state',
+            report=report_delivered,
+        )
     )
-    return TasksFeature(deps), str(brain), str(other)
+    return feature, str(own_brain), str(foreign_brain)
 
 
-def _queued(feature, brain, title="Report"):
-    return feature.store.enqueue(feature._ensure(brain), title, "write report.md", capability="files",
-                                 status="ready", dedupe_title=False)
+def queue_ready_job(feature, brain, title='Report'):
+    return feature.store.enqueue(
+        feature._ensure(brain),
+        title,
+        'write report.md',
+        capability='files',
+        status='ready',
+        dedupe_title=False,
+    )
 
 
-def _log(feature, tid):
-    return [(e["event_type"], e["message"]) for e in feature.store.list_events(tid, 50)]
+def status_of(feature, task_id):
+    return feature.store.get_task(task_id)['status']
 
 
-def _plugin():
-    spec = importlib.util.spec_from_file_location(
-        "naota_task_plugin_cancel", ROOT / "system" / "plugins" / "naota-task" / "plugin.py")
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
+def event_log(feature, task_id):
+    """The job's events as (type, message) pairs."""
+    return [(ev['event_type'], ev['message']) for ev in feature.store.list_events(task_id, 50)]
 
 
-def _ctx(vault):
-    class Ctx:
-        vault_root = vault
-    return Ctx()
+def load_task_plugin():
+    spec = importlib.util.spec_from_file_location('naota_task_plugin_cancel', TASK_PLUGIN_FILE)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-# ---------------------------------------------------------------- the shared service
-
-def test_cancel_moves_a_queued_job_and_logs_the_reason(tmp_path):
-    feature, brain, _ = _feature(tmp_path)
-    tid = _queued(feature, brain)
-    r = asyncio.run(feature.cancel(tid, brain=brain, reason="plans changed", by="chat"))
-    assert r == {"ok": True, "cancelled": True, "stopped": False}, r
-    assert feature.store.get_task(tid)["status"] == "cancelled"
-    assert ("operator_move", "ready -> cancelled: operator cancel (chat): plans changed") in _log(feature, tid)
+def tool_context(vault):
+    """The smallest plugin context: only the brain folder the tool runs in."""
+    return type('ToolContext', (), {'vault_root': vault})()
 
 
-def test_the_page_button_keeps_its_exact_log_line(tmp_path):
-    feature, brain, _ = _feature(tmp_path)
-    tid = _queued(feature, brain)
-    assert asyncio.run(feature.cancel(tid, brain="brain"))["ok"]
-    assert ("operator_move", "ready -> cancelled: operator cancel") in _log(feature, tid)
+# Shared cancel service ------------------------------------------------------
 
 
-def test_cancel_refuses_unknown_other_brain_and_finished_jobs(tmp_path):
-    feature, brain, other = _feature(tmp_path)
-    r = asyncio.run(feature.cancel("nope", brain=brain))
-    assert not r["ok"] and r["code"] == "not_found"
+def test_queued_job_is_cancelled_with_the_reason_in_its_log(tmp_path):
+    feature, brain, _ = build_feature(tmp_path)
+    task_id = queue_ready_job(feature, brain)
 
-    theirs = _queued(feature, other)
-    r = asyncio.run(feature.cancel(theirs, brain=brain))
-    assert not r["ok"] and r["code"] == "not_found"
-    assert feature.store.get_task(theirs)["status"] == "ready"
+    result = asyncio.run(feature.cancel(task_id, brain=brain, reason='plans changed', by='chat'))
 
-    for final in ("done", "cancelled", "archived"):
-        tid = _queued(feature, brain, f"Finished {final}")
-        assert feature.store.move(tid, final)
-        r = asyncio.run(feature.cancel(tid, brain=brain))
-        assert not r["ok"] and r["code"] == "finished" and r["status"] == final, r
-        # A finished result is never turned into "cancelled" (an archived job would come back on the board).
-        assert feature.store.get_task(tid)["status"] == final
+    assert result == {'ok': True, 'cancelled': True, 'stopped': False}, result
+    assert status_of(feature, task_id) == 'cancelled'
+    expected_event = ('operator_move', 'ready -> cancelled: operator cancel (chat): plans changed')
+    assert expected_event in event_log(feature, task_id)
 
 
-def test_page_route_goes_through_the_shared_cancel(tmp_path):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+def test_tasks_page_button_writes_the_same_log_line_as_before(tmp_path):
+    # With no reason and no caller given, the log line must stay as the page wrote it.
+    feature, brain, _ = build_feature(tmp_path)
+    task_id = queue_ready_job(feature, brain)
+    assert asyncio.run(feature.cancel(task_id, brain='brain'))['ok']
+    assert ('operator_move', 'ready -> cancelled: operator cancel') in event_log(feature, task_id)
 
-    feature, brain, _ = _feature(tmp_path)
-    app = FastAPI()
+
+def test_unknown_foreign_and_finished_jobs_are_not_cancelled(tmp_path):
+    feature, brain, foreign = build_feature(tmp_path)
+
+    missing = asyncio.run(feature.cancel('nope', brain=brain))
+    assert not missing['ok'] and missing['code'] == 'not_found'
+
+    # Another brain's job looks absent from here and must stay untouched.
+    foreign_id = queue_ready_job(feature, foreign)
+    refused = asyncio.run(feature.cancel(foreign_id, brain=brain))
+    assert not refused['ok'] and refused['code'] == 'not_found'
+    assert status_of(feature, foreign_id) == 'ready'
+
+    for end_state in ('done', 'cancelled', 'archived'):
+        task_id = queue_ready_job(feature, brain, f'Finished {end_state}')
+        assert feature.store.move(task_id, end_state)
+        result = asyncio.run(feature.cancel(task_id, brain=brain))
+        assert (
+            not result['ok'] and result['code'] == 'finished' and result['status'] == end_state
+        ), result
+        assert status_of(feature, task_id) == end_state
+
+
+def page_client(feature):
+    """A test client for an app that mounts only the Tasks routes."""
+    import fastapi
+    import fastapi.testclient
+
+    app = fastapi.FastAPI()
     app.include_router(feature.router)
-    client = TestClient(app)
-    tid = _queued(feature, brain)
-    assert client.post("/kanban/task/cancel", data={"id": tid, "brain": "brain"}).json()["ok"]
-    assert feature.store.get_task(tid)["status"] == "cancelled"
-    done = client.post("/kanban/task/cancel", data={"id": tid, "brain": "brain"}).json()
-    assert done["ok"] is False and done["error"]
-
-    calls = []
-
-    async def spy(task_id, brain="", reason="", by="owner"):
-        calls.append((task_id, brain, reason, by))
-        return {"ok": True, "cancelled": True, "stopped": False}
-
-    feature.cancel = spy
-    client.post("/kanban/task/cancel", data={"id": "k1", "brain": ""})
-    assert calls == [("k1", "brain", "", "owner")], calls
+    return fastapi.testclient.TestClient(app)
 
 
-# ---------------------------------------------------------------- the chat tool
+def test_tasks_page_route_uses_the_shared_cancel(tmp_path):
+    feature, brain, _ = build_feature(tmp_path)
+    client = page_client(feature)
 
-def test_chat_tool_cancels_a_queued_job(tmp_path, monkeypatch):
-    feature, brain, other = _feature(tmp_path)
-    monkeypatch.setattr(tasks_mod, "current", lambda: feature)
-    m = _plugin()
-    tid = _queued(feature, brain)
+    def post_cancel(task_id, brain_name):
+        return client.post('/kanban/task/cancel', data={'id': task_id, 'brain': brain_name}).json()
 
-    out = asyncio.run(m._chay({"op": "cancel"}, _ctx(brain)))
-    assert out.startswith("ERROR") and "op=list" in out, out
-    assert feature.store.get_task(tid)["status"] == "ready"
+    task_id = queue_ready_job(feature, brain)
+    assert post_cancel(task_id, 'brain')['ok']
+    assert status_of(feature, task_id) == 'cancelled'
+    second_try = post_cancel(task_id, 'brain')
+    assert second_try['ok'] is False and second_try['error']
 
-    out = asyncio.run(m._chay({"op": "cancel", "id": tid, "reason": "khách đổi ý"}, _ctx(brain)))
-    assert out.startswith("Đã huỷ việc " + tid), out
-    assert feature.store.get_task(tid)["status"] == "cancelled"
-    assert any("operator cancel (chat): khách đổi ý" in msg for _ev, msg in _log(feature, tid))
+    # Swap in a recorder to see exactly what the route hands the service.
+    recorded_calls = []
 
-    out = asyncio.run(m._chay({"op": "cancel", "id": tid}, _ctx(brain)))
-    assert out.startswith("ERROR") and "đã kết thúc" in out, out
+    async def recording_cancel(task_id, brain='', reason='', by='owner'):
+        recorded_calls.append((task_id, brain, reason, by))
+        return {'ok': True, 'cancelled': True, 'stopped': False}
 
-    out = asyncio.run(m._chay({"op": "cancel", "id": "khong-co"}, _ctx(brain)))
-    assert out.startswith("ERROR") and "không có việc khong-co" in out, out
-
-    theirs = _queued(feature, other)
-    out = asyncio.run(m._chay({"op": "cancel", "id": theirs}, _ctx(brain)))
-    assert out.startswith("ERROR") and feature.store.get_task(theirs)["status"] == "ready", out
-
-    out = asyncio.run(m._chay({"op": "cancel", "id": tid}, _ctx("")))
-    assert out.startswith("ERROR") and "brain" in out
+    feature.cancel = recording_cancel
+    post_cancel('k1', '')
+    assert recorded_calls == [('k1', 'brain', '', 'owner')], recorded_calls
 
 
-def test_chat_tool_stops_a_running_job_with_the_reason(tmp_path, monkeypatch):
-    feature, brain, _ = _feature(tmp_path)
-    monkeypatch.setattr(tasks_mod, "current", lambda: feature)
-    m = _plugin()
-    tid = _queued(feature, brain)
+# The naota_task chat tool ---------------------------------------------------
 
-    async def go():
-        started = asyncio.Event()
 
-        async def execute(task):
-            started.set()
+def test_naota_task_tool_cancels_a_queued_job(tmp_path, monkeypatch):
+    feature, brain, foreign = build_feature(tmp_path)
+    monkeypatch.setattr(tasks, 'current', lambda: feature)
+    plugin = load_task_plugin()
+    task_id = queue_ready_job(feature, brain)
+
+    def call_tool(args, vault=brain):
+        return asyncio.run(plugin._chay(args, tool_context(vault)))
+
+    # Without an id the tool points the model at op=list and changes nothing.
+    reply = call_tool({'op': 'cancel'})
+    assert reply.startswith('ERROR') and 'op=list' in reply, reply
+    assert status_of(feature, task_id) == 'ready'
+
+    reply = call_tool({'op': 'cancel', 'id': task_id, 'reason': 'khách đổi ý'})
+    assert reply.startswith('Đã huỷ việc ' + task_id), reply
+    assert status_of(feature, task_id) == 'cancelled'
+    logged = [message for _kind, message in event_log(feature, task_id)]
+    assert any('operator cancel (chat): khách đổi ý' in message for message in logged)
+
+    reply = call_tool({'op': 'cancel', 'id': task_id})
+    assert reply.startswith('ERROR') and 'đã kết thúc' in reply, reply
+
+    reply = call_tool({'op': 'cancel', 'id': 'khong-co'})
+    assert reply.startswith('ERROR') and 'không có việc khong-co' in reply, reply
+
+    foreign_id = queue_ready_job(feature, foreign)
+    reply = call_tool({'op': 'cancel', 'id': foreign_id})
+    assert reply.startswith('ERROR') and status_of(feature, foreign_id) == 'ready', reply
+
+    reply = call_tool({'op': 'cancel', 'id': task_id}, vault='')
+    assert reply.startswith('ERROR') and 'brain' in reply
+
+
+def test_naota_task_tool_stops_a_running_worker_and_keeps_the_reason(tmp_path, monkeypatch):
+    feature, brain, _ = build_feature(tmp_path)
+    monkeypatch.setattr(tasks, 'current', lambda: feature)
+    plugin = load_task_plugin()
+    task_id = queue_ready_job(feature, brain)
+
+    async def cancel_while_running():
+        worker_started = asyncio.Event()
+
+        async def never_finishes(task):
+            worker_started.set()
             await asyncio.sleep(60)
-            return "never", "", False, {}
+            return 'never', '', False, {}
 
-        feature._execute = execute
-        assert await feature._claim_and_spawn(tid)
-        worker = feature._workers[tid]
-        await asyncio.wait_for(started.wait(), 5)
-        out = await m._chay({"op": "cancel", "id": tid, "reason": "too slow"}, _ctx(brain))
+        feature._execute = never_finishes
+        assert await feature._claim_and_spawn(task_id)
+        worker = feature._workers[task_id]
+        await asyncio.wait_for(worker_started.wait(), 5)
+        args = {'op': 'cancel', 'id': task_id, 'reason': 'too slow'}
+        reply = await plugin._chay(args, tool_context(brain))
+        # The worker ends by being cancelled; collect it without raising.
         await asyncio.gather(worker, return_exceptions=True)
-        return out
+        return reply
 
-    out = asyncio.run(go())
-    assert out.startswith("Đã dừng và huỷ việc " + tid), out
-    t = feature.store.get_task(tid)
-    assert t["status"] == "cancelled" and t["block_reason"] == "worker cancelled (chat): too slow", t["block_reason"]
-    assert ("cancelled", "worker cancelled (chat): too slow") in _log(feature, tid)
+    reply = asyncio.run(cancel_while_running())
+    assert reply.startswith('Đã dừng và huỷ việc ' + task_id), reply
+    task = feature.store.get_task(task_id)
+    reason = 'worker cancelled (chat): too slow'
+    assert task['status'] == 'cancelled' and task['block_reason'] == reason, task['block_reason']
+    assert ('cancelled', reason) in event_log(feature, task_id)
+    # Once the worker is gone its pending reason has been used up.
     assert not feature._cancel_reasons
 
 
-# ---------------------------------------------------------------- permission levels
+# Permission levels ----------------------------------------------------------
 
-def test_cancel_is_gated_exactly_like_fix():
-    ran = []
 
-    def handler(args, ctx):
-        ran.append(args.get("op"))
-        return "ran"
+def test_cancel_has_the_same_permission_gate_as_fix():
+    handler_ops = []
 
-    tool = {"handler": handler, "min_mode": "safe", "name": "naota_task"}
+    def remember_op(args, ctx):
+        handler_ops.append(args.get('op'))
+        return 'ran'
 
-    def outcome(op, mode, bot=False):
-        tok = None
-        if bot:
-            turn = turn_context.make("telegram", sender_id="u1", chat_id="c1", la_chu=False)
-            turn["bot_id"] = "bot_abc"
-            tok = turn_context.bind(turn)
+    tool = {'handler': remember_op, 'min_mode': 'safe', 'name': 'naota_task'}
+
+    def blocked_and_ran(op, mode, as_bot=False):
+        """Return (was the call refused, did the handler actually run)."""
+        token = None
+        if as_bot:
+            turn = turn_context.make('telegram', sender_id='u1', chat_id='c1', la_chu=False)
+            turn['bot_id'] = 'bot_abc'
+            token = turn_context.bind(turn)
+        handler_ops.clear()
+        call = plugins_host._make_call(tool, None, mode)
         try:
-            del ran[:]
-            res = asyncio.run(plugins_host._make_call(tool, None, mode)({"op": op, "id": "k1"}))
-            return res.startswith("ERROR") or res != "ran", bool(ran)
+            reply = asyncio.run(call({'op': op, 'id': 'k1'}))
         finally:
-            if tok is not None:
-                turn_context.reset(tok)
+            if token is not None:
+                turn_context.reset(token)
+        return reply.startswith('ERROR') or reply != 'ran', bool(handler_ops)
 
-    for mode in ("full", "auto", "suggest", "gated"):
-        for bot in (False, True):
-            assert outcome("cancel", mode, bot) == outcome("fix", mode, bot), (mode, bot)
-    # The levels themselves: the owner at full or auto may cancel; read-only, an ungated Team step and a customer bot
-    # below full may not.
-    assert outcome("cancel", "full") == (False, True)
-    assert outcome("cancel", "auto") == (False, True)
-    assert outcome("cancel", "suggest") == (True, False) and outcome("cancel", "gated") == (True, False)
-    assert outcome("cancel", "auto", bot=True) == (True, False)
-    assert outcome("cancel", "full", bot=True) == (False, True)
-    # Nothing to cap: cancel passes no level on to later work.
-    assert plugins_host._cap_job_level("naota_task", {"op": "cancel", "id": "k1"}, "auto") == (
-        {"op": "cancel", "id": "k1"}, "")
+    for mode in ('full', 'auto', 'suggest', 'gated'):
+        for as_bot in (False, True):
+            same_as_fix = blocked_and_ran('fix', mode, as_bot)
+            assert blocked_and_ran('cancel', mode, as_bot) == same_as_fix, (mode, as_bot)
+
+    # Spelled out: the owner may cancel at full or auto. A read-only turn, a
+    # Team step without a gate, and a customer-facing bot below full may not.
+    refused = (True, False)
+    allowed = (False, True)
+    assert blocked_and_ran('cancel', 'full') == allowed
+    assert blocked_and_ran('cancel', 'auto') == allowed
+    assert blocked_and_ran('cancel', 'suggest') == refused and (
+        blocked_and_ran('cancel', 'gated') == refused
+    )
+    assert blocked_and_ran('cancel', 'auto', as_bot=True) == refused
+    assert blocked_and_ran('cancel', 'full', as_bot=True) == allowed
+    cancel_args = {'op': 'cancel', 'id': 'k1'}
+    assert plugins_host._cap_job_level('naota_task', dict(cancel_args), 'auto') == (cancel_args, '')
 
 
-if __name__ == "__main__":
-    import sys
-    try:
-        import pytest
-    except ImportError:
-        print("skipped: pytest is not installed")
+if __name__ == '__main__':
+    if importlib.util.find_spec('pytest') is None:
+        print('skipped: pytest is not installed')
         sys.exit(0)
-    sys.exit(pytest.main([__file__, "-q"]))
+    import pytest
+
+    sys.exit(pytest.main([__file__, '-q']))

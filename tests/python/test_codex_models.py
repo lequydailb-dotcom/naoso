@@ -1,116 +1,129 @@
-"""Regression: model ChatGPT của Naota phải đến từ Codex app-server, không từ list ghim cứng.
+"""NAOSO reads the ChatGPT model list from the Codex app-server while running, not from a table.
 
     python tests/run.py codex_models
 
-Không chạy Codex thật và không chạm mạng.
+The app-server is a stand-in object: no Codex process starts and nothing goes on the network.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401
+
+import _paths  # noqa: F401
+import io
 import json
 import sys
 
 import codex_models as cm  # noqa: E402
 
+failures = []
 
-_fails = []
-
-
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
-
-
-class _Input:
-    def __init__(self):
-        self.lines = []
-
-    def write(self, value):
-        self.lines.append(value)
-
-    def flush(self):
-        pass
-
-    def close(self):
-        pass
-
-
-class _Output:
-    def __init__(self, messages):
-        self.lines = iter(json.dumps(x) + "\n" for x in messages)
-
-    def readline(self):
-        return next(self.lines, "")
+NEW_MODEL = {
+    'id': 'gpt-new',
+    'displayName': 'New',
+    'hidden': False,
+    'isDefault': True,
+    'defaultReasoningEffort': 'low',
+    'supportedReasoningEfforts': [{'reasoningEffort': effort} for effort in ('low', 'max')],
+}
+# What Codex answers to model/list here: an old model, a hidden one, the default one, and the
+# default again as a duplicate.
+MODEL_PAGE = {
+    'data': [
+        {'id': 'gpt-old', 'displayName': 'Old', 'hidden': False, 'isDefault': False},
+        {'id': 'gpt-hidden', 'hidden': True, 'isDefault': False},
+        NEW_MODEL,
+        {'id': 'gpt-new', 'hidden': False},
+    ],
+    'nextCursor': None,
+}
+GOOD_SESSION = (
+    {'id': 0, 'result': {'userAgent': 'Codex/test'}},
+    {'method': 'notice', 'params': {}},
+    {'id': 1, 'result': MODEL_PAGE},
+)
 
 
-class _Proc:
-    def __init__(self, messages):
-        self.stdin = _Input()
-        self.stdout = _Output(messages)
+def check(label, passed) -> None:
+    print(f'{"ok   " if passed else "FAIL "}{label}')
+    if not passed:
+        failures.append(label)
+
+
+class KeptStdin(io.StringIO):
+    """A stdin pipe that still lets the test read what was written after the code closes it."""
+
+    def close(self) -> None:
+        return None
+
+
+class StandInAppServer:
+    """The parts of subprocess.Popen that codex_models touches: two pipes and the exit status."""
+
+    def __init__(self, replies) -> None:
+        self.stdin = KeptStdin()
+        self.stdout = io.StringIO(''.join(json.dumps(reply) + '\n' for reply in replies))
         self.returncode = None
+
+    def sent_requests(self):
+        return [json.loads(line) for line in self.stdin.getvalue().splitlines()]
 
     def poll(self):
         return self.returncode
 
-    def terminate(self):
-        self.returncode = 0
-
     def wait(self, timeout=None):
         return self.returncode
 
-    def kill(self):
+    def terminate(self) -> None:
+        self.returncode = 0
+
+    def kill(self) -> None:
         self.returncode = -9
 
 
-spawned = {}
+class Launcher:
+    """popen_factory that remembers how it was called and hands back one stand-in server."""
+
+    def __init__(self, server) -> None:
+        self.server = server
+        self.argv = None
+
+    def __call__(self, argv, **kwargs):
+        self.argv = argv
+        return self.server
 
 
-def _fake_popen(argv, **kwargs):
-    spawned["argv"] = argv
-    spawned["kwargs"] = kwargs
-    proc = _Proc([
-        {"id": 0, "result": {"userAgent": "Codex/test"}},
-        {"method": "notice", "params": {}},
-        {"id": 1, "result": {
-            "data": [
-                {"id": "gpt-old", "displayName": "Old", "hidden": False, "isDefault": False},
-                {"id": "gpt-hidden", "hidden": True, "isDefault": False},
-                {"id": "gpt-new", "displayName": "New", "hidden": False, "isDefault": True,
-                 "defaultReasoningEffort": "low",
-                 "supportedReasoningEfforts": [{"reasoningEffort": "low"},
-                                                {"reasoningEffort": "max"}]},
-                {"id": "gpt-new", "hidden": False},
-            ],
-            "nextCursor": None,
-        }},
-    ])
-    spawned["proc"] = proc
-    return proc
-
-
-result = cm.list_models(timeout=2, cli_path="codex-test", popen_factory=_fake_popen)
-check("spawn đúng app-server", spawned["argv"] == ["codex-test", "app-server"])
-check("default live được đưa lên đầu", result["models"] == ["gpt-new", "gpt-old"])
-check("không lộ model hidden hoặc trùng", "gpt-hidden" not in result["models"])
-check("giữ metadata effort từ Codex", result["items"][0]["supported_reasoning_efforts"] == ["low", "max"])
-check("trả nguồn và default rõ ràng",
-      result["source"] == "codex-app-server" and result["default_model"] == "gpt-new")
-
-sent = [json.loads(x) for x in spawned["proc"].stdin.lines]
-check("handshake initialize trước model/list",
-      [x.get("method") for x in sent] == ["initialize", "initialized", "model/list"])
-check("picker chỉ hỏi model đang hiển thị",
-      sent[-1]["params"]["includeHidden"] is False and sent[-1]["params"]["limit"] == 100)
-check("subprocess luôn được dừng", spawned["proc"].returncode == 0)
-
-bad = cm.list_models(
-    timeout=2,
-    cli_path="codex-test",
-    popen_factory=lambda *a, **k: _Proc([{"id": 0, "error": {"message": "old CLI"}}]),
+launcher = Launcher(StandInAppServer(GOOD_SESSION))
+result = cm.list_models(timeout=2, cli_path='codex-test', popen_factory=launcher)
+check('the app-server subcommand is the one started', launcher.argv == ['codex-test', 'app-server'])
+check('the live default model comes first', result['models'] == ['gpt-new', 'gpt-old'])
+check('hidden and repeated models are left out', 'gpt-hidden' not in result['models'])
+check(
+    'reasoning effort details from Codex are kept',
+    result['items'][0]['supported_reasoning_efforts'] == ['low', 'max'],
 )
-check("CLI cũ/lỗi trả None để caller fallback", bad is None)
+check(
+    'source and default model are reported',
+    result['source'] == 'codex-app-server' and result['default_model'] == 'gpt-new',
+)
+
+requests = launcher.server.sent_requests()
+check(
+    'initialize happens before model/list',
+    [request.get('method') for request in requests] == ['initialize', 'initialized', 'model/list'],
+)
+query = requests[-1]['params']
+check(
+    'the picker asks only for visible models',
+    query['includeHidden'] is False and query['limit'] == 100,
+)
+check('the process is always stopped afterwards', launcher.server.returncode == 0)
+
+# An outdated or broken CLI turns initialize down; then the caller uses its own list instead.
+refusal = StandInAppServer([{'id': 0, 'error': {'message': 'old CLI'}}])
+check(
+    'an old or broken CLI gives None so the caller can fall back',
+    cm.list_models(timeout=2, cli_path='codex-test', popen_factory=Launcher(refusal)) is None,
+)
 
 print()
-if _fails:
-    print(f"{len(_fails)} test HỎNG: " + ", ".join(_fails))
+if failures:
+    print(f'{len(failures)} test HỎNG: ' + ', '.join(failures))
     sys.exit(1)
-print("Tất cả test codex_models đã qua.")
+print('Tất cả test codex_models đã qua.')

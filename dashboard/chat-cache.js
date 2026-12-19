@@ -1,115 +1,148 @@
-/* chat-cache.js - the last part of recently opened chats, kept in this browser.
+/* chat-cache.js: the tail of recently opened chats, stored in this browser (window.NaotaChatCache).
 
-   "load lịch sử chuyển từ hội thoại này sang hội thoại khác bị delay mấy giây". app.js already keeps
-   the tail of a few chats in memory so going back to one draws at once, but that memory is empty after every reload and
-   on every phone that has just woken the tab, so the first switch to each chat waited for the server again (one trip
-   through Cloudflare, more while the server was busy).
+   The complaint: "load lịch sử chuyển từ hội thoại này sang hội thoại khác bị delay mấy giây". app.js already
+   keeps the tail of a few chats in memory so going back to one paints at once, but that memory is empty after
+   each reload and on any phone that just woke the tab, so the first switch to every chat waited on the server
+   again (a round trip through Cloudflare, longer when the server was busy).
 
-   This file is the durable copy: IndexedDB, one record per chat ({id, sess, at}), at most MAX chats (the ones opened
-   least recently go first), none older than MAX_AGE. app.js reads them all into its memory map at start and writes
-   every fresh copy it gets. It is only ever a first paint: app.js always asks the server again and redraws when the
-   answer differs.
+   This is the copy that survives: IndexedDB, one record per chat ({id, sess, at}), at most MAX chats (the least
+   recently opened leave first), nothing older than MAX_AGE. At start app.js loads all of them into its memory
+   map, and it stores every fresh copy it receives. The cache is only ever a first paint: app.js still asks the
+   server and redraws when the answer differs.
 
-   It holds chat text on this device, so signing out clears it (console.js), and every failure (private mode, storage
-   blocked, quota) degrades to the old behaviour: nothing kept, nothing thrown. */
-(function () {
-  "use strict";
+   Since this keeps chat text on the device, signing out wipes it (console.js). Any failure (private mode,
+   blocked storage, full quota) falls back to the old behaviour: nothing stored, nothing thrown. */
+(() => {
+	'use strict';
 
-  var DB = "naota-chat-cache";
-  var STORE = "chats";
-  var MAX = 50;
-  var MAX_AGE = 7 * 24 * 3600 * 1000;
+	const DB_NAME = 'naota-chat-cache';
+	const STORE_NAME = 'chats';
+	const LIMIT = 50;
+	const DAY_MS = 24 * 3600 * 1000;
+	const MAX_AGE_MS = 7 * DAY_MS;
+	const PRUNE_DELAY_MS = 2000;
 
-  var dbp = null;
+	let dbPromise = null;
+	let pruneHandle = 0;
 
-  function open() {
-    if (dbp) return dbp;
-    dbp = new Promise(function (ok) {
-      try {
-        if (typeof indexedDB === "undefined" || !indexedDB) { ok(null); return; }
-        var r = indexedDB.open(DB, 1);
-        r.onupgradeneeded = function () {
-          var d = r.result;
-          if (!d.objectStoreNames.contains(STORE)) d.createObjectStore(STORE, { keyPath: "id" });
-        };
-        r.onsuccess = function () { ok(r.result); };
-        r.onerror = function () { ok(null); };
-        r.onblocked = function () { ok(null); };
-      } catch (e) { ok(null); }
-    });
-    return dbp;
-  }
+	const stamp = (record) => record.at || 0;
+	const newestFirst = (a, b) => stamp(b) - stamp(a);
 
-  // One transaction; resolves with fn's result (or null on any failure).
-  function tx(mode, fn) {
-    return open().then(function (db) {
-      if (!db) return null;
-      return new Promise(function (ok) {
-        try {
-          var t = db.transaction(STORE, mode);
-          var out = { v: null };
-          fn(t.objectStore(STORE), out);
-          t.oncomplete = function () { ok(out.v); };
-          t.onerror = function () { ok(null); };
-          t.onabort = function () { ok(null); };
-        } catch (e) { ok(null); }
-      });
-    }, function () { return null; });
-  }
+	const connect = () => {
+		dbPromise =
+			dbPromise ||
+			new Promise((resolve) => {
+				const fail = () => resolve(null);
+				try {
+					if (typeof indexedDB === 'undefined' || !indexedDB) return fail();
+					const request = indexedDB.open(DB_NAME, 1);
+					request.onupgradeneeded = () => {
+						const db = request.result;
+						if (!db.objectStoreNames.contains(STORE_NAME)) {
+							db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+						}
+					};
+					request.onsuccess = () => resolve(request.result);
+					request.onerror = fail;
+					request.onblocked = fail;
+				} catch (err) {
+					fail();
+				}
+			});
+		return dbPromise;
+	};
 
-  // Which records to drop so that at most `max` remain, none older than `maxAge`. Pure, for the node test.
-  function toDrop(records, now, max, maxAge) {
-    var live = [], drop = [];
-    (records || []).forEach(function (r) {
-      if (!r || !r.id || !(now - (r.at || 0) <= maxAge)) drop.push(r && r.id); else live.push(r);
-    });
-    live.sort(function (a, b) { return (b.at || 0) - (a.at || 0); });
-    live.slice(max).forEach(function (r) { drop.push(r.id); });
-    return drop.filter(Boolean);
-  }
+	// Run `work(store, result)` in one transaction; resolves with result.v once it completes, null on any failure.
+	const transact = (mode, work) =>
+		connect().then(
+			(db) =>
+				db &&
+				new Promise((resolve) => {
+					const fail = () => resolve(null);
+					try {
+						const transaction = db.transaction(STORE_NAME, mode);
+						const result = { v: null };
+						work(transaction.objectStore(STORE_NAME), result);
+						transaction.oncomplete = () => resolve(result.v);
+						transaction.onerror = fail;
+						transaction.onabort = fail;
+					} catch (err) {
+						fail();
+					}
+				}),
+			() => null,
+		);
 
-  // Every kept chat, newest first: [{id, sess, at}].
-  function all() {
-    return tx("readonly", function (st, out) {
-      var r = st.getAll();
-      r.onsuccess = function () { out.v = r.result || []; };
-    }).then(function (rows) {
-      var now = Date.now();
-      return (rows || []).filter(function (x) { return x && x.id && x.sess && now - (x.at || 0) <= MAX_AGE; })
-        .sort(function (a, b) { return (b.at || 0) - (a.at || 0); });
-    });
-  }
+	// Ids to delete so that no more than `max` records stay and none is older than `maxAge`. Pure, for the node test.
+	const toDrop = (records, now, max, maxAge) => {
+		const kept = [];
+		const doomed = [];
+		for (const record of records || []) {
+			const fresh = !!record && !!record.id && now - stamp(record) <= maxAge;
+			if (fresh) kept.push(record);
+			else doomed.push(record && record.id);
+		}
+		kept.sort(newestFirst);
+		for (const extra of kept.slice(max)) doomed.push(extra.id);
+		return doomed.filter(Boolean);
+	};
 
-  var pruneTimer = 0;
-  function pruneSoon() {
-    if (pruneTimer) return;
-    pruneTimer = setTimeout(function () {
-      pruneTimer = 0;
-      tx("readwrite", function (st) {
-        var r = st.getAll();
-        r.onsuccess = function () {
-          toDrop(r.result, Date.now(), MAX, MAX_AGE).forEach(function (id) { try { st.delete(id); } catch (e) {} });
-        };
-      });
-    }, 2000);
-  }
+	const readAll = (store, result) => {
+		const request = store.getAll();
+		request.onsuccess = () => {
+			result.v = request.result || [];
+		};
+	};
 
-  function put(id, sess, at) {
-    if (!id || !sess || sess.error) return Promise.resolve(null);
-    return tx("readwrite", function (st) { st.put({ id: String(id), sess: sess, at: at || Date.now() }); })
-      .then(function (v) { pruneSoon(); return v; });
-  }
+	// Every stored chat, newest first: [{id, sess, at}].
+	const all = () =>
+		transact('readonly', readAll).then((rows) => {
+			const now = Date.now();
+			const usable = (rows || []).filter(
+				(row) => row && row.id && row.sess && now - stamp(row) <= MAX_AGE_MS,
+			);
+			return usable.sort(newestFirst);
+		});
 
-  function del(id) {
-    if (!id) return Promise.resolve(null);
-    return tx("readwrite", function (st) { st.delete(String(id)); });
-  }
+	const prune = () =>
+		transact('readwrite', (store) => {
+			const request = store.getAll();
+			request.onsuccess = () => {
+				for (const id of toDrop(request.result, Date.now(), LIMIT, MAX_AGE_MS)) {
+					try {
+						store.delete(id);
+					} catch (err) {
+						// A record that cannot be deleted now goes on the next prune.
+					}
+				}
+			};
+		});
 
-  function clear() {
-    return tx("readwrite", function (st) { st.clear(); });
-  }
+	const pruneSoon = () => {
+		if (pruneHandle) return;
+		pruneHandle = setTimeout(() => {
+			pruneHandle = 0;
+			prune();
+		}, PRUNE_DELAY_MS);
+	};
 
-  var api = { all: all, put: put, del: del, clear: clear, toDrop: toDrop, MAX: MAX, MAX_AGE: MAX_AGE };
-  if (typeof window !== "undefined") window.NaotaChatCache = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	const put = (id, sess, at) => {
+		// An error answer from the server is never worth a first paint.
+		const storable = id && sess && !sess.error;
+		if (!storable) return Promise.resolve(null);
+		const record = { id: String(id), sess, at: at || Date.now() };
+		return transact('readwrite', (store) => store.put(record)).then((value) => {
+			pruneSoon();
+			return value;
+		});
+	};
+
+	const del = (id) =>
+		id ? transact('readwrite', (store) => store.delete(String(id))) : Promise.resolve(null);
+
+	const clear = () => transact('readwrite', (store) => store.clear());
+
+	const api = { all, put, del, clear, toDrop, MAX: LIMIT, MAX_AGE: MAX_AGE_MS };
+	if (typeof window !== 'undefined') window.NaotaChatCache = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

@@ -63,7 +63,7 @@ ln -s /Applications "${STAGE}/Applications"
 # image: build read-write, flag it, then compress. Missing SetFile only loses the icon.
 cp "${ROOT}/packaging/assets/naota.icns" "${STAGE}/.VolumeIcon.icns"
 rm -f "${DIST}/Naota-macOS.dmg" "${DIST}/rw.dmg"
-hdiutil create -volname "NAOTA" -srcfolder "${STAGE}" -ov -format UDRW "${DIST}/rw.dmg"
+hdiutil create -volname "NAOSO" -srcfolder "${STAGE}" -ov -format UDRW "${DIST}/rw.dmg"
 MNT="$(hdiutil attach -nobrowse -readwrite "${DIST}/rw.dmg" | awk -F'\t' '/\/Volumes\//{print $NF}')"
 if SETFILE="$(xcrun --find SetFile 2>/dev/null)" && [ -n "${MNT}" ]; then
   "${SETFILE}" -a C "${MNT}" && echo "Volume icon set"

@@ -1,23 +1,21 @@
-"""Đường dẫn dùng chung cho mọi test Python, và nạp server/ vào sys.path.
+"""Common bootstrap that every Python test imports before anything else.
 
-Vì sao có file này: trước đây các test nằm CHUNG thư mục với mã nguồn, nên chúng lấy
-đường dẫn bằng `Path(__file__).parent` (ra server/) và `Path(__file__).parent.parent` (ra
-gốc repo). Khi test dọn sang tests/python/ thì cả hai lệch một tầng, và 37 chỗ như vậy nằm
-rải trong 30 file. Gom về một chỗ thì sửa một lần, và lần sau có dời nữa cũng chỉ sửa ở đây.
+The import has side effects, so it has to happen ahead of any `import <server module>` and ahead
+of the first use of `tempfile`. It:
 
-Import nó cũng đồng thời NẠP server/ vào sys.path, nên test gọi `import main` được từ bất kỳ
-thư mục làm việc nào. Trước đây test phải chạy đúng từ server/ mới import được; nay không còn
-ràng buộc đó, kể cả với các test mở file nguồn bằng đường dẫn.
+1. publishes the repo folders (`ROOT`, `SERVER`, `DASHBOARD`, `SYSTEM`), so no test computes them
+   from its own `__file__`. When the tests moved one folder deeper, every such hand-made path
+   broke at the same moment;
+2. adds `server/` to `sys.path` and turns on the switches that stop a test from launching real
+   engines, browsers or model-list lookups;
+3. sends the process temp folder to a private directory that is removed when the process exits.
 
-    from _paths import ROOT, SERVER     # đặt TRƯỚC mọi `import <module server>` VÀ mọi tempfile.*
-
-Import nó còn trỏ thư mục tạm của cả tiến trình vào một thư mục riêng, tự xoá khi thoát -
-xem khối "Thư mục tạm" bên dưới. Vì vậy phải import TRƯỚC lần gọi tempfile đầu tiên.
-
-Ngoài đường dẫn, file này giữ `moi_duong_dan(app)`: cách DUY NHẤT đúng để liệt kê đường dẫn
-của app. Xem chú thích của hàm - đọc thẳng `app.routes` là sai từ fastapi 0.141.
+It also provides `moi_route(app)` and `moi_duong_dan(app)`. Since fastapi 0.141 `app.routes` alone
+no longer lists every route; the docstring of `moi_route` explains why.
 """
+
 import atexit
+import contextlib
 import os
 import shutil
 import stat
@@ -26,195 +24,222 @@ import tempfile
 import time
 from pathlib import Path
 
-# tests/python/_paths.py -> parents[0]=python, [1]=tests, [2]=gốc repo
-ROOT = Path(__file__).resolve().parents[2]
-SERVER = ROOT / "server"
-DASHBOARD = ROOT / "dashboard"
-SYSTEM = ROOT / "system"
+HERE = Path(__file__).resolve().parent  # tests/python
+ROOT = HERE.parent.parent
+SERVER = ROOT / 'server'
+DASHBOARD = ROOT / 'dashboard'
+SYSTEM = ROOT / 'system'
 
-if str(SERVER) not in sys.path:
-    sys.path.insert(0, str(SERVER))
 
-# Chốt chung cho MỌI test Python (T3 phần J): máy chủ không bao giờ dựng engine phán xử thật trong lúc test.
-# Mỗi tin nhóm có thể mở một lô phán xử chạy model việc nền; harness đi qua main.py chỉ thay engine của lượt
-# nhóm, nên thiếu chốt này thì lô phán xử sẽ dựng model thật. Test cần phán xử tự tiêm engine giả.
+def _front_of_path(folder: Path) -> None:
+    text = str(folder)
+    if text not in sys.path:
+        sys.path.insert(0, text)
+
+
+_front_of_path(SERVER)
+
+# Environment every test process runs with. Under test the server may never construct a real
+# judge, review or team engine: one group message can fan out into several background model calls,
+# and a harness that replaced only the group-turn engine would still end up at a real model. A
+# test that wants a judge plugs in its own fake.
 import os as _os  # noqa: E402
-_os.environ["NAOTA_NO_REAL_JUDGE_ENGINE"] = "1"
-_os.environ["NAOTA_NO_REAL_REVIEW_ENGINE"] = "1"
-# Lượt nhóm, lượt quét, lượt học (`main._team_engine_for`): test quên thay `team_engine.build` thì dừng, không dựng CLI thật.
-_os.environ["NAOTA_NO_REAL_TEAM_ENGINE"] = "1"
-# A test that boots the real server must not download a real browser on startup.
-_os.environ["NAOTA_SKIP_BROWSER"] = "1"
-# No test asks Groq, OpenAI or Google for their model lists (server/stt_models.py).
-_os.environ["NAOTA_NO_STT_MODEL_DISCOVERY"] = "1"
-# A live bot waits a random few seconds before it sends (chatbot_runtime._reply_sleep, 2026-12-04). Tests drive the live
-# transports and look for the reply a moment later, so they skip that wait; test_bot_reply_delay checks the wait itself.
-_os.environ["NAOTA_NO_REPLY_DELAY"] = "1"
 
-# A test started inside a live NAOSO container must not see its state folder, brains or admin password (owner incident
-# 2026-11-22, see _live_env.py). Before the temp folder below moves, so a folder a test made earlier in the system temp
-# folder still counts as a temp one.
-sys.path.insert(0, str(Path(__file__).resolve().parent)) if str(Path(__file__).resolve().parent) not in sys.path else None
+_NO_REAL_SERVICES = {
+    'NAOTA_NO_REAL_JUDGE_ENGINE': '1',
+    'NAOTA_NO_REAL_REVIEW_ENGINE': '1',
+    # Group, sweep and learning turns go through `main._team_engine_for`. A test that did not swap
+    # `team_engine.build` is stopped here rather than starting a real CLI.
+    'NAOTA_NO_REAL_TEAM_ENGINE': '1',
+    # Starting the real server must not fetch a browser.
+    'NAOTA_SKIP_BROWSER': '1',
+    # server/stt_models.py must not ask Groq, OpenAI or Google for their model lists.
+    'NAOTA_NO_STT_MODEL_DISCOVERY': '1',
+    # Live bots wait a few random seconds before answering (chatbot_runtime._reply_sleep). Tests
+    # look for the answer immediately; test_bot_reply_delay is the one that checks the wait.
+    'NAOTA_NO_REPLY_DELAY': '1',
+}
+_os.environ.update(_NO_REAL_SERVICES)
+
+# Inside a live NAOSO container the test must not inherit the state folder, the brains or the admin
+# password (2026-11-22, see _live_env.py). Scrubbing happens before the temp folder is moved, so a
+# folder that an outer process made under the system temp dir is still recognised as temporary.
+_front_of_path(HERE)
 import _live_env  # noqa: E402
+
 _live_env.scrub()
 
 
-# ─────────── Thư mục tạm: một thư mục riêng cho mỗi tiến trình test, tự xoá khi thoát ───────────
+# Private temp folder
+# -------------------
+# Hundreds of tests call `tempfile.mkdtemp(...)` and never clean up. A single run used to leave
+# about 1200 folders in %TEMP%; over time that reached 50k folders (~30 GB) and filled drive C.
+# Fixing every caller is not realistic, so the whole process is pointed at one parent folder that
+# is deleted on exit. That only works because every test imports this module before tempfile.
 #
-# VÌ SAO: ~460 file test gọi `tempfile.mkdtemp(...)` (nhiều chỗ ngay ở mức module) mà
-# không xoá. Mỗi lượt chạy để lại ~1200 thư mục trong %TEMP%, dồn lại tới 50.277 thư mục (~30 GB)
-# làm đầy ổ C nhiều lần. Sửa từng chỗ là ~850 chỗ trong ~460 file và test mới lại quên,
-# nên sửa MỘT chỗ ở đây: mọi file test đều import `_paths` trước khi đụng tới tempfile, nên chỉ
-# cần trỏ thư mục tạm của cả tiến trình vào một thư mục cha riêng rồi xoá nguyên cây lúc thoát.
-#
-# - Đặt cả `tempfile.tempdir` lẫn env TMP/TEMP/TMPDIR: tiến trình con (server dựng thật, git,
-#   node, CLI giả) thừa hưởng env nên file tạm của chúng cũng rơi vào đây.
-# - Đã có NAOTA_TEST_TMP (tiến trình con của một test, hoặc tests/run.py tạo sẵn cho từng file)
-#   thì DÙNG LẠI, không lồng thêm tầng và không xoá - bên nào tạo ra thì bên đó xoá.
-# - atexit chạy cả khi test gọi `sys.exit()` ở mức module. File thoát bằng `os._exit` phải gọi
-#   `don_thu_muc_tam()` ngay trước đó.
-# - Sót lại (Windows không cho xoá sqlite còn mở lúc atexit, hoặc tiến trình bị giết ngang):
-#   lần import sau xoá `nk-<pid>-*` của tiến trình đã chết. tests/run.py thì xoá thư mục của
-#   từng file test ngay sau khi tiến trình đó thoát, lúc file đã được nhả.
-# - conftest.py trỏ basetemp của pytest vào `<thư mục này>/p` để tmp_path vừa nằm trong đây vừa
-#   NGẮN hơn mặc định (bỏ được `pytest-of-<user>/pytest-N/`).
-# Tên NGẮN có chủ ý: Windows chưa bật long path thì cả đường dẫn giới hạn 260 ký tự, và
-# evidence_store đặt file sâu ~180 ký tự dưới tmp_path của pytest. Thêm một tầng tên dài là
-# test phase6/7/9 đỏ vì không ghi được file.
-_TAM_TIEN_TO = "nk-"
-_TAM_CU_GIAY = 12 * 3600
+# How it behaves:
+# - both `tempfile.tempdir` and TMP/TEMP/TMPDIR are set, so child processes (a real server, git,
+#   node, fake CLIs) write to the same place;
+# - an existing NAOTA_TEST_TMP (from tests/run.py or a parent test) is used as is and never
+#   deleted here: the process that made it owns it;
+# - atexit still fires after a module-level `sys.exit()`, but a file that leaves through
+#   `os._exit` must call `don_thu_muc_tam()` on its own first;
+# - what survives (Windows holds sqlite files open during atexit, or the process was killed) is
+#   removed by a later import: `nk-<pid>-*` folders of processes that are gone get deleted;
+# - conftest.py puts pytest's basetemp at `<this folder>/p`.
+# The folder prefix is kept tiny because Windows without long-path support stops at 260
+# characters, and evidence_store already goes about 180 characters deep under pytest's tmp_path.
+_PREFIX = 'nk-'
+_STALE_AFTER_SECONDS = 12 * 3600
+_EXTENDED_PATH = '\\\\?\\'
 
 
-def xoa_cay(p) -> None:
-    """rmtree chịu được file chỉ-đọc (object của git trên Windows). Không xoá được thì bỏ qua:
-    file còn bị tiến trình khác giữ sẽ được lần quét sau dọn."""
-    def go_chi_doc(ham, duong, _loi):
-        try:
-            os.chmod(duong, stat.S_IWRITE)
-            ham(duong)
-        except OSError:
-            pass
-
-    # Tiền tố \\?\ cho Windows: có test cố ý dựng đường dẫn quá 260 ký tự (a5 pilot), thiếu nó
-    # thì rmtree không xoá được cây đó.
-    p = os.path.abspath(p)
-    if os.name == "nt" and not p.startswith("\\\\?\\"):
-        p = "\\\\?\\" + p
-    try:
-        if sys.version_info >= (3, 12):
-            shutil.rmtree(p, onexc=go_chi_doc)
-        else:
-            shutil.rmtree(p, onerror=go_chi_doc)
-    except OSError:
-        pass
+def _retry_writable(remove, target, _error):
+    """rmtree error hook: clear the read-only bit and try the removal once more."""
+    with contextlib.suppress(OSError):
+        os.chmod(target, stat.S_IWRITE)
+        remove(target)
 
 
-def _con_song(pid: int) -> bool:
-    """Tiến trình `pid` còn chạy không. Không chắc thì coi là CÒN (để yên, quy tắc 12 giờ lo)."""
-    if pid == os.getpid():
-        return True
-    if os.name == "nt":
-        import ctypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-        if not h:
-            return ctypes.get_last_error() == 5  # bị từ chối = tiến trình có thật
-        try:
-            ma = ctypes.c_ulong()
-            if not k32.GetExitCodeProcess(h, ctypes.byref(ma)):
-                return True
-            return ma.value == 259  # STILL_ACTIVE
-        finally:
-            k32.CloseHandle(h)
+def _rmtree_quietly(path) -> None:
+    """Remove a folder tree, read-only files included (git objects on Windows).
+
+    If something still holds a file open the call just gives up; the next sweep gets it.
+    """
+    target = os.path.abspath(path)
+    # With the \\?\ prefix Windows can delete the trees deeper than 260 characters that the a5
+    # pilot test creates.
+    if os.name == 'nt' and not target.startswith(_EXTENDED_PATH):
+        target = _EXTENDED_PATH + target
+    hook_name = 'onexc' if sys.version_info >= (3, 12) else 'onerror'
+    with contextlib.suppress(OSError):
+        shutil.rmtree(target, **{hook_name: _retry_writable})
+
+
+def _posix_pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except OSError:
-        return True
+        # Typically EPERM: the process is there but belongs to another user.
+        pass
     return True
 
 
-def _quet_rac_cu(goc: str) -> None:
-    """Dọn `naota-test-<pid>-*` mà atexit của tiến trình đó không xoá hết: trên Windows, sqlite
-    còn mở ở biến module lúc atexit chạy nên không xoá được, nhưng tiến trình chết là file nhả.
-    Tiến trình đã chết thì xoá ngay; không đọc được pid thì chỉ xoá khi cũ hơn 12 giờ."""
-    han = time.time() - _TAM_CU_GIAY
+def _windows_pid_alive(pid: int) -> bool:
+    import ctypes
+
+    query_limited_information = 0x1000
+    access_denied = 5
+    still_active = 259
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    handle = kernel32.OpenProcess(query_limited_information, False, pid)
+    if not handle:
+        # Access denied still proves the process exists; any other failure means it is gone.
+        return ctypes.get_last_error() == access_denied
     try:
-        ds = list(os.scandir(goc))
+        status = ctypes.c_ulong()
+        got_status = kernel32.GetExitCodeProcess(handle, ctypes.byref(status))
+        return not got_status or status.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _is_running(pid: int) -> bool:
+    """Whether process `pid` still exists. Doubtful cases say yes; the 12-hour rule takes over."""
+    probe = _windows_pid_alive if os.name == 'nt' else _posix_pid_alive
+    return pid == os.getpid() or probe(pid)
+
+
+def _is_abandoned(entry, cutoff: float) -> bool:
+    """A test temp folder whose owner is dead, or (pid unreadable) one older than the cutoff."""
+    owner = entry.name[len(_PREFIX) :].split('-', 1)[0]
+    if owner.isdigit():
+        return not _is_running(int(owner))
+    return entry.stat(follow_symlinks=False).st_mtime < cutoff
+
+
+def _sweep_dead_folders(parent: str) -> None:
+    """Delete `nk-<pid>-*` folders left behind by processes that died before cleaning up."""
+    cutoff = time.time() - _STALE_AFTER_SECONDS
+    for entry in _test_folders_in(parent):
+        with contextlib.suppress(OSError, ValueError):
+            if entry.is_dir(follow_symlinks=False) and _is_abandoned(entry, cutoff):
+                _rmtree_quietly(entry.path)
+
+
+def _test_folders_in(parent: str) -> list:
+    """Entries of `parent` whose name carries the test prefix; nothing if it cannot be read."""
+    try:
+        return [item for item in os.scandir(parent) if item.name.startswith(_PREFIX)]
     except OSError:
-        return
-    for e in ds:
-        try:
-            if not (e.name.startswith(_TAM_TIEN_TO) and e.is_dir(follow_symlinks=False)):
-                continue
-            pid = e.name[len(_TAM_TIEN_TO):].split("-", 1)[0]
-            if pid.isdigit():
-                rac = not _con_song(int(pid))
-            else:
-                rac = e.stat(follow_symlinks=False).st_mtime < han
-            if rac:
-                xoa_cay(e.path)
-        except (OSError, ValueError):
-            pass
+        return []
 
 
-def _dat_thu_muc_tam():
-    p = os.environ.get("NAOTA_TEST_TMP", "")
-    cua_minh = not (p and os.path.isdir(p))
-    if cua_minh:
-        goc = tempfile.gettempdir()
-        _quet_rac_cu(goc)
-        p = tempfile.mkdtemp(prefix=f"{_TAM_TIEN_TO}{os.getpid()}-", dir=goc)
-    if sys.platform == "darwin":
-        # macOS keeps the temp folder behind the system /var -> /private/var link, and the self-improvement
-        # link checks refuse any linked path component, so hand every test the resolved folder instead.
-        p = os.path.realpath(p)
-    for k in ("TMP", "TEMP", "TMPDIR", "NAOTA_TEST_TMP"):
-        os.environ[k] = p
-    tempfile.tempdir = p
-    return p, cua_minh
+def _claim_temp_folder():
+    """Pick this process's temp folder and return (folder, created_here).
+
+    A NAOTA_TEST_TMP that names an existing directory is reused; otherwise a fresh folder is made
+    under the system temp dir, after sweeping the leftovers of dead runs.
+    """
+    folder = os.environ.get('NAOTA_TEST_TMP', '')
+    created_here = not folder or not os.path.isdir(folder)
+    if created_here:
+        system_temp = tempfile.gettempdir()
+        _sweep_dead_folders(system_temp)
+        folder = tempfile.mkdtemp(prefix=f'{_PREFIX}{os.getpid()}-', dir=system_temp)
+    if sys.platform == 'darwin':
+        # On macOS /var links to /private/var, and the self-improvement code rejects any path
+        # with a link in it, so hand out the resolved location.
+        folder = os.path.realpath(folder)
+    os.environ.update(dict.fromkeys(('TMP', 'TEMP', 'TMPDIR', 'NAOTA_TEST_TMP'), folder))
+    tempfile.tempdir = folder
+    return folder, created_here
 
 
-TEST_TMP, _TAM_CUA_MINH = _dat_thu_muc_tam()
+TEST_TMP, _OWNS_TEMP = _claim_temp_folder()
 
 
 def don_thu_muc_tam() -> None:
-    """Xoá thư mục tạm của tiến trình này (nếu chính nó tạo ra). atexit tự gọi."""
-    if _TAM_CUA_MINH:
-        xoa_cay(TEST_TMP)
+    """Remove the temp folder, but only when this process made it. Registered with atexit."""
+    if _OWNS_TEMP:
+        _rmtree_quietly(TEST_TMP)
 
 
 atexit.register(don_thu_muc_tam)
 
 
 def moi_route(app):
-    """Mọi route của app, ĐI ĐỆ QUY qua các router con. Trả danh sách đối tượng route.
+    """All route objects of `app`, including those of nested routers.
 
-    VÌ SAO KHÔNG ĐỌC THẲNG `app.routes`: fastapi 0.115 gộp route của
-    `include_router` thẳng vào `app.routes`, nhưng fastapi 0.141 BỌC mỗi lần include thành
-    một đối tượng `_IncludedRouter` và giữ route con trong `.original_router.routes`. Đối
-    tượng bọc đó KHÔNG có `.path`, nên code cũ hoặc nổ AttributeError (test_cli_kenh) hoặc
-    im lặng không thấy 67 endpoint (test_jobs, test_route_table) - kiểu thứ hai tệ hơn, vì
-    một phép thử "endpoint này phải còn" sẽ đỏ oan, còn phép thử "endpoint này phải mất" thì
-    xanh oan.
+    Reading `app.routes` is not enough. Under fastapi 0.115 `include_router` copied the routes
+    into `app.routes`, but fastapi 0.141 leaves an `_IncludedRouter` there instead: it has no
+    `.path` and keeps the real routes in `.original_router.routes`. Older code either crashed with
+    AttributeError or silently skipped 67 endpoints. Skipping is the dangerous case: a check that
+    an endpoint exists fails for nothing, and a check that an endpoint was removed passes for
+    nothing.
     """
-    ra, da_di = [], set()
-
-    def di(routes):
-        for r in routes:
-            ra.append(r)
-            con = getattr(r, "routes", None)
-            if not con:
-                con = getattr(getattr(r, "original_router", None), "routes", None)
-            if con and id(r) not in da_di:
-                da_di.add(id(r))
-                di(con)
-
-    di(getattr(app, "routes", []) or [])
-    return ra
+    collected = []
+    expanded = set()
+    pending = [list(getattr(app, 'routes', []) or [])]
+    # Depth-first walk that keeps the same order as a recursive visit would.
+    while pending:
+        level = pending[-1]
+        if level:
+            route = level.pop(0)
+            collected.append(route)
+            nested = getattr(route, 'routes', None) or getattr(
+                getattr(route, 'original_router', None), 'routes', None
+            )
+            if nested and id(route) not in expanded:
+                expanded.add(id(route))
+                pending.append(list(nested))
+        else:
+            pending.pop()
+    return collected
 
 
 def moi_duong_dan(app):
-    """Tập hợp đường dẫn của mọi route, đi đệ quy. Xem moi_route()."""
-    return {getattr(r, "path", "") for r in moi_route(app)}
+    """The `path` of every route that moi_route() finds, as a set."""
+    return {getattr(route, 'path', '') for route in moi_route(app)}

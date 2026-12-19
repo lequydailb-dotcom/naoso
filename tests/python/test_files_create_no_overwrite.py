@@ -1,14 +1,16 @@
-"""Creating or renaming a file never replaces another file. Run by hand or in CI:
+"""Creating or renaming a file must never wipe out another file. Run by hand or in CI:
 
     python tests/run.py files_create_no_overwrite
 
-No network. "New file" in the dashboard used to send an empty save to /files/write, so a name that was
-already taken lost its whole content, and /files/rename onto a taken name destroyed that other file
-(Path.rename replaces silently on Linux and macOS). Covers: create=1 refuses a taken name with 409 and
-code "exists", the old content stays, two creates at the same moment have exactly one winner, a plain
-save (the editor) still replaces, a rename onto another file is refused and both files stay.
+Offline. The dashboard's "New file" used to post an empty save to /files/write, so picking a name
+already in use erased that file's content. /files/rename onto a used name destroyed the other
+file too (on Linux and macOS Path.rename replaces without a word). Checked here: create=1 turns a
+used name away with 409 and code "exists" while the old content survives; eight simultaneous
+creates of one name yield exactly one winner; a plain editor save still overwrites; and a rename
+onto another file is refused with both files left in place.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (tests/python/_paths.py)
+
+from _paths import ROOT, SERVER  # noqa: E402,F401  (puts server/ on sys.path, see tests/python/_paths.py)
 import asyncio
 import json
 import os
@@ -17,104 +19,147 @@ import tempfile
 import threading
 from pathlib import Path
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-createtest-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-createtest-'))
 
 import main  # noqa: E402
 
-_fails = []
+failed_checks = []
 
 
-def check(name, cond):
-    print(("ok  " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok  ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
 
 
-BRAIN = Path(tempfile.mkdtemp(prefix="naota-createbrain-")).resolve()
-(BRAIN / "note.md").write_text("old content that must survive", encoding="utf-8")
-(BRAIN / "other.md").write_text("the other file", encoding="utf-8")
-(BRAIN / "Projects").mkdir()
+SURVIVOR = 'old content that must survive'
+brain_dir = Path(tempfile.mkdtemp(prefix='naota-createbrain-')).resolve()
+(brain_dir / 'note.md').write_text(SURVIVOR, encoding='utf-8')
+(brain_dir / 'other.md').write_text('the other file', encoding='utf-8')
+(brain_dir / 'Projects').mkdir()
 
-_orig_brain_root = main._brain_root
-main._brain_root = lambda brain: str(BRAIN)
-os.environ["NAOTA_FILES_ROOT"] = "brain"   # paths below are relative to the brain
-
-
-def call(coro):
-    """Run a route function; returns (status, body) whether it answered a dict or a JSONResponse."""
-    r = asyncio.run(coro)
-    if isinstance(r, dict):
-        return 200, r
-    return r.status_code, json.loads(bytes(r.body).decode("utf-8"))
+real_brain_root = main._brain_root
+main._brain_root = lambda brain: str(brain_dir)
+os.environ['NAOTA_FILES_ROOT'] = 'brain'  # every path below is relative to the brain
 
 
-def text(name):
-    return (BRAIN / name).read_text(encoding="utf-8")
+def answer(coroutine):
+    """Await a route handler and return (status, body) for both dict and JSONResponse replies."""
+    reply = asyncio.run(coroutine)
+    if isinstance(reply, dict):
+        return 200, reply
+    return reply.status_code, json.loads(bytes(reply.body).decode('utf-8'))
 
+
+def write(path, content, create):
+    return answer(main.files_write(brain='brain', path=path, content=content, create=create))
+
+
+def rename(path, new_name):
+    return answer(main.files_rename(brain='brain', path=path, newname=new_name))
+
+
+def read(name):
+    return (brain_dir / name).read_text(encoding='utf-8')
+
+
+RACERS = 8
 
 try:
-    # ---- 1. create=1 makes a new file ----
-    st, body = call(main.files_write(brain="brain", path="new.md", content="", create="1"))
-    check("create: a free name is created", st == 200 and body.get("ok") is True and (BRAIN / "new.md").is_file())
-    st, body = call(main.files_write(brain="brain", path="Projects/plan.md", content="# Plan", create="1"))
-    check("create: the content given is written", st == 200 and text("Projects/plan.md") == "# Plan")
+    # Part 1: create=1 makes a brand new file.
+    status, body = write('new.md', '', '1')
+    check(
+        'create: an unused name is created',
+        status == 200 and body.get('ok') is True and (brain_dir / 'new.md').is_file(),
+    )
+    status, body = write('Projects/plan.md', '# Plan', '1')
+    check(
+        'create: the supplied content is written',
+        status == 200 and read('Projects/plan.md') == '# Plan',
+    )
 
-    # ---- 2. create=1 on a taken name: refused, old content intact ----
-    st, body = call(main.files_write(brain="brain", path="note.md", content="", create="1"))
-    check("create: a taken name answers 409", st == 409)
-    check("create: the answer carries code 'exists' and a sentence", body.get("code") == "exists" and bool(body.get("error")))
-    check("CANARY: the existing file keeps its content", text("note.md") == "old content that must survive")
-    st, body = call(main.files_write(brain="brain", path="Projects", content="", create="1"))
-    check("create: a folder of that name is also 'exists'", st == 409 and body.get("code") == "exists"
-          and (BRAIN / "Projects").is_dir())
+    # Part 2: create=1 on a used name is refused and the old content is untouched.
+    status, body = write('note.md', '', '1')
+    check('create: a used name gets 409', status == 409)
+    check(
+        "create: the reply has code 'exists' plus a message",
+        body.get('code') == 'exists' and bool(body.get('error')),
+    )
+    check('CANARY: the existing file still has its content', read('note.md') == SURVIVOR)
+    status, body = write('Projects', '', '1')
+    check(
+        "create: a folder with that name also counts as 'exists'",
+        status == 409 and body.get('code') == 'exists' and (brain_dir / 'Projects').is_dir(),
+    )
 
-    # ---- 3. two creates of one name at the same moment: exactly one winner ----
-    results = []
-    gate = threading.Barrier(8)
+    # Part 3: several creates of one name at the very same moment, exactly one winner.
+    outcomes = []
+    start_line = threading.Barrier(RACERS)
 
-    def racer(i):
-        gate.wait()
-        results.append((i,) + call(main.files_write(brain="brain", path="race.md", content=f"writer {i}", create="1")))
+    def racer(number):
+        start_line.wait()
+        outcomes.append((number, *write('race.md', f'writer {number}', '1')))
 
-    threads = [threading.Thread(target=racer, args=(i,)) for i in range(8)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    winners = [r for r in results if r[1] == 200]
-    check("race: exactly one of eight creates wins", len(winners) == 1)
-    check("race: the others are told the name is taken",
-          sorted(r[1] for r in results) == [200] + [409] * 7)
-    check("race: the file holds the winner's content", winners and text("race.md") == f"writer {winners[0][0]}")
+    workers = [threading.Thread(target=racer, args=(n,)) for n in range(RACERS)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
+    winners = [outcome for outcome in outcomes if outcome[1] == 200]
+    check('race: exactly one of eight creates wins', len(winners) == 1)
+    check(
+        'race: every other caller hears the name is taken',
+        sorted(outcome[1] for outcome in outcomes) == [200] + [409] * 7,
+    )
+    check(
+        "race: the file holds the winner's content",
+        winners and read('race.md') == f'writer {winners[0][0]}',
+    )
 
-    # ---- 4. a plain save (the editor) still replaces, as before ----
-    # (called directly, a missing form field is not filled in by FastAPI, so the editor's "no create" is create="")
-    st, body = call(main.files_write(brain="brain", path="new.md", content="saved by the editor", create=""))
-    check("save without create: still writes over the open file", st == 200 and text("new.md") == "saved by the editor")
-    st, body = call(main.files_write(brain="brain", path="new.md", content="again", create="0"))
-    check("save with create=0: same as a plain save", st == 200 and text("new.md") == "again")
+    # Part 4: a plain editor save still overwrites, as before. Called directly, FastAPI does not
+    # fill in a missing form field, so the editor's "no create" arrives as create="".
+    status, body = write('new.md', 'saved by the editor', '')
+    check(
+        'save without create still overwrites the open file',
+        status == 200 and read('new.md') == 'saved by the editor',
+    )
+    status, body = write('new.md', 'again', '0')
+    check(
+        'save with create=0 behaves like a plain save', status == 200 and read('new.md') == 'again'
+    )
 
-    # ---- 5. rename onto another file: refused, both stay ----
-    st, body = call(main.files_rename(brain="brain", path="note.md", newname="other.md"))
-    check("rename: a name owned by another file answers 409 with code 'exists'",
-          st == 409 and body.get("code") == "exists")
-    check("CANARY: rename destroyed neither file",
-          text("note.md") == "old content that must survive" and text("other.md") == "the other file")
-    st, body = call(main.files_rename(brain="brain", path="note.md", newname="Projects"))
-    check("rename: a folder of that name is refused too", st == 409 and (BRAIN / "note.md").is_file())
-    st, body = call(main.files_rename(brain="brain", path="note.md", newname="renamed.md"))
-    check("rename: a free name still works", st == 200 and text("renamed.md") == "old content that must survive"
-          and not (BRAIN / "note.md").exists())
-    st, body = call(main.files_rename(brain="brain", path="renamed.md", newname="Renamed.md"))
-    check("rename: the same file under another letter case is allowed",
-          st == 200 and text("Renamed.md") == "old content that must survive")
-    st, body = call(main.files_rename(brain="brain", path="missing.md", newname="x.md"))
-    check("rename: a missing file is still 404", st == 404)
+    # Part 5: renaming onto another file is refused and both files remain.
+    status, body = rename('note.md', 'other.md')
+    check(
+        "rename: a name held by another file gets 409 with code 'exists'",
+        status == 409 and body.get('code') == 'exists',
+    )
+    check(
+        'CANARY: the rename destroyed neither file',
+        read('note.md') == SURVIVOR and read('other.md') == 'the other file',
+    )
+    status, body = rename('note.md', 'Projects')
+    check(
+        'rename: a folder with that name is refused as well',
+        status == 409 and (brain_dir / 'note.md').is_file(),
+    )
+    status, body = rename('note.md', 'renamed.md')
+    check(
+        'rename: an unused name still works',
+        status == 200 and read('renamed.md') == SURVIVOR and not (brain_dir / 'note.md').exists(),
+    )
+    status, body = rename('renamed.md', 'Renamed.md')
+    check(
+        'rename: the same file with different letter case is allowed',
+        status == 200 and read('Renamed.md') == SURVIVOR,
+    )
+    status, body = rename('missing.md', 'x.md')
+    check('rename: a file that does not exist is still 404', status == 404)
 finally:
-    main._brain_root = _orig_brain_root
-    os.environ.pop("NAOTA_FILES_ROOT", None)
+    main._brain_root = real_brain_root
+    os.environ.pop('NAOTA_FILES_ROOT', None)
 
-if _fails:
-    print(f"\n{len(_fails)} FAILED: " + "; ".join(_fails))
+if failed_checks:
+    print(f'\n{len(failed_checks)} FAILED: ' + '; '.join(failed_checks))
     sys.exit(1)
-print("\nall ok")
+print('\nall ok')

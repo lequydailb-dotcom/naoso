@@ -1,423 +1,500 @@
-"""Hàm dùng chung của bộ chạy pilot A5: sổ lượt theo vai, đối chiếu kết cục với host, kết luận, bảo toàn bằng chứng, kiểm
-nguồn trước khi chạy. Dùng ở `_a5_pilot_server.py`, `test_resonance_a5_pilot.py`, `test_resonance_a5_pilot_gate.py`.
+"""Building blocks of the A5 pilot runner.
 
-Sổ là một file JSON {"run_id", "caps": {"maker", "reviewer", "total"}, "calls": [...], "events": [...]}, ghi bằng fsync
-rồi os.replace. Mỗi lượt engine của việc nền (một lần dựng engine cho một lượt làm hay review) được GIỮ CHỖ trong sổ
-TRƯỚC khi dựng engine. Kết cục của lượt theo ĐÚNG luật lỗi của host (`GoalDeps._ask`): khung `error`, `final` có
-`is_error` hay `dua_token`, gọi công cụ trong lượt chỉ chữ, đầu ra rỗng hay quá dài, lời báo lỗi đăng nhập, ngoại lệ,
-huỷ, thiếu khung kết thúc, cộng với kết luận cuối của chính `_ask`. `ok` chỉ là TẠM: lỗi đến sau hạ nó xuống, không bao giờ
-nâng lỗi thành `ok`. Mọi kết cục khác `ok` và mọi lượt giữ chỗ chưa có kết cục đều ĐÓNG sổ (vẫn tính lượt). Sổ đọc lỗi hay
-sai cấu trúc thì không cấp lượt và KHÔNG ghi đè. Lần thử bị chặn ghi một sự kiện `refused`, không phải một lượt.
+Shared by `_a5_pilot_server.py`, `test_resonance_a5_pilot.py` and `test_resonance_a5_pilot_gate.py`:
+the per-role call ledger, the mapping of a call's frames onto the host's own error rules, the
+acceptance verdict, evidence preservation and the source check that runs before anything else.
+
+The ledger is a single JSON document {"run_id", "caps": {"maker", "reviewer", "total"},
+"calls": [...], "events": [...]} that is rewritten through fsync plus os.replace. Each engine use
+by a background job (one engine build for one make or review turn) books its row BEFORE the engine
+exists. The row's outcome follows the rules of `GoalDeps._ask`: an `error` frame; a `final` that
+carries `is_error` or `dua_token`; a tool call during a text-only turn; empty or oversized text; a
+sign-in failure notice; an exception; a cancel; a stream with no end frame; and `_ask`'s own final
+verdict. An `ok` is provisional: a later error replaces it, while nothing turns an error back into
+`ok`. Any outcome but `ok`, or a booked row that never got an outcome, CLOSES the ledger (the row
+still counts). A ledger that is unreadable or malformed grants nothing and is left untouched. A
+refused booking goes into `events` as `refused`; it is not a call.
 """
+
 import asyncio
+import contextlib
 import contextvars
 import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import time
 from pathlib import Path
 
-ROLES = ("maker", "reviewer")
-_STATUS_RE = re.compile(r"^[a-z][a-z_]{0,39}$")
-# Lượt đang chạy trong tác vụ hiện tại (hàm dựng đặt, `wrap_ask` đọc): đối chiếu kết luận của host với đúng dòng sổ.
-CURRENT_CALL = contextvars.ContextVar("a5_pilot_call", default=0)
+ROLES = ('maker', 'reviewer')
+_STATUS_RE = re.compile(r'^[a-z][a-z_]{0,39}$')
+
+CURRENT_CALL = contextvars.ContextVar('a5_pilot_call', default=0)
+
+_CAP_KEYS = ('maker', 'reviewer', 'total')
+
+
+def _failure_text(error: BaseException) -> str:
+    return f'{type(error).__name__}: {str(error)[:200]}'
+
+
+def _valid_status(status) -> bool:
+    return bool(_STATUS_RE.match(str(status)))
+
+
+def _caps_ok(caps) -> bool:
+    return isinstance(caps, dict) and all(
+        type(caps.get(key)) is int and caps[key] >= 0 for key in _CAP_KEYS
+    )
+
+
+def _call_ok(position: int, row) -> bool:
+    return (
+        isinstance(row, dict)
+        and row.get('n') == position
+        and row.get('role') in ROLES
+        and isinstance(row.get('status'), str)
+        and _valid_status(row['status'])
+    )
 
 
 class RoleLedger:
+    """On-disk record of every model call per role, so the pilot can show afterwards exactly how
+    many calls each role made and how each of them ended."""
+
     def __init__(self, path, phase_caps: dict):
         self.path = Path(path)
         self.phase_caps = dict(phase_caps or {})
 
-    # ───── đọc ghi ─────
-    def write(self, st: dict) -> None:
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(json.dumps(st, ensure_ascii=False, indent=1))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
+    def write(self, ledger_doc: dict) -> None:
+        staging = self.path.with_suffix(self.path.suffix + '.tmp')
+        with open(staging, 'w', encoding='utf-8', newline='\n') as out:
+            out.write(json.dumps(ledger_doc, ensure_ascii=False, indent=1))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(staging, self.path)
 
     def load(self) -> tuple:
+        """(document, '') when the ledger is sound, otherwise (None, reason)."""
         try:
-            st = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            return None, f"ledger_unreadable: {type(e).__name__}"
-        calls = st.get("calls") if isinstance(st, dict) else None
-        caps = st.get("caps") if isinstance(st, dict) else None
-        if not isinstance(calls, list) or not isinstance(caps, dict) or not isinstance(st.get("events"), list) \
-                or not all(type(caps.get(k)) is int and caps[k] >= 0 for k in ("maker", "reviewer", "total")):
-            return None, "ledger_bad_shape"
-        for i, c in enumerate(calls, 1):
-            if not isinstance(c, dict) or c.get("n") != i or c.get("role") not in ROLES \
-                    or not isinstance(c.get("status"), str) or not _STATUS_RE.match(c["status"]):
-                return None, f"ledger_bad_call_{i}"
-        return st, ""
+            doc = json.loads(self.path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            return None, f'ledger_unreadable: {type(error).__name__}'
+        if not isinstance(doc, dict):
+            return None, 'ledger_bad_shape'
+        rows = doc.get('calls')
+        if not isinstance(rows, list) or not _caps_ok(doc.get('caps')):
+            return None, 'ledger_bad_shape'
+        if not isinstance(doc.get('events'), list):
+            return None, 'ledger_bad_shape'
+        for position, row in enumerate(rows, 1):
+            if not _call_ok(position, row):
+                return None, f'ledger_bad_call_{position}'
+        return doc, ''
 
-    def event(self, st: dict, kind: str, **kw) -> None:
-        st["events"].append({"kind": kind, "at": time.time(), "pid": os.getpid(), **kw})
+    def event(self, ledger_doc: dict, kind: str, **kw) -> None:
+        entry = {'kind': kind, 'at': time.time(), 'pid': os.getpid()}
+        entry.update(kw)
+        ledger_doc['events'].append(entry)
 
-    # ───── giữ chỗ và chốt ─────
-    def reserve(self, role: str) -> tuple:
-        """(số thứ tự, "") khi được gọi; (0, lý do) khi bị chặn. Ghi xuống đĩa TRƯỚC khi trả."""
-        st, err = self.load()
-        if err:
-            return 0, err
-        why = ""
+    def _refusal(self, doc: dict, role: str) -> str:
+        """Why `role` may not book another call right now; '' means it may."""
+        rows = doc['calls']
         if role not in ROLES:
-            why = "role_other"
-        elif any(c["status"] == "reserved" for c in st["calls"]):
-            why = "reserved_without_outcome"
-        elif any(c["status"] != "ok" for c in st["calls"]):
-            why = "halted_after_" + next(c["status"] for c in st["calls"] if c["status"] != "ok")
-        else:
-            used = sum(1 for c in st["calls"] if c["role"] == role)
-            if used >= int(self.phase_caps.get(role, 0)) or used >= int(st["caps"].get(role, 0)):
-                why = f"cap_{role}"
-            elif len(st["calls"]) >= int(st["caps"]["total"]):
-                why = "cap_total"
-        if why:
-            self.event(st, "refused", role=role, why=why, phase_caps=self.phase_caps)
-            self.write(st)
-            return 0, why
-        n = len(st["calls"]) + 1
-        st["calls"].append({"n": n, "role": role, "status": "reserved", "at": time.time(), "pid": os.getpid()})
-        self.write(st)
-        return n, ""
+            return 'role_other'
+        if any(row['status'] == 'reserved' for row in rows):
+            return 'reserved_without_outcome'
+        first_bad = next((row['status'] for row in rows if row['status'] != 'ok'), None)
+        if first_bad is not None:
+            return 'halted_after_' + first_bad
+        used = sum(1 for row in rows if row['role'] == role)
+        limits = (int(self.phase_caps.get(role, 0)), int(doc['caps'].get(role, 0)))
+        if any(used >= limit for limit in limits):
+            return f'cap_{role}'
+        if len(rows) >= int(doc['caps']['total']):
+            return 'cap_total'
+        return ''
 
-    def settle(self, n: int, status: str, **kw) -> None:
-        """Chốt kết cục của lượt `n` nếu nó còn `reserved` (chốt lần hai không đổi gì)."""
-        st, err = self.load()
-        if err or not _STATUS_RE.match(str(status)) or status == "reserved":
-            return
-        changed = False
-        for c in st["calls"]:
-            if c["n"] == n and c["status"] == "reserved":
-                c.update(status=status, settled_at=time.time(), **kw)
-                changed = True
-        if changed:
-            self.write(st)
+    def reserve(self, role: str) -> tuple:
+        """Book a row on disk before any engine is built. A refused role gets (0, reason) and
+        must not go anywhere near the real model."""
+        doc, problem = self.load()
+        if problem:
+            return 0, problem
+        refusal = self._refusal(doc, role)
+        if refusal:
+            self.event(doc, 'refused', role=role, why=refusal, phase_caps=self.phase_caps)
+            self.write(doc)
+            return 0, refusal
+        number = len(doc['calls']) + 1
+        row = {'n': number, 'role': role, 'status': 'reserved'}
+        row.update(at=time.time(), pid=os.getpid())
+        doc['calls'].append(row)
+        self.write(doc)
+        return number, ''
 
-    def mark_bad(self, n: int, status: str, **kw) -> None:
-        """Lỗi đã thấy THẮNG thành công tạm: `reserved` hay `ok` thành `status` (lỗi đầu tiên được giữ, `ok` trước đó ghi
-        lại ở `downgraded_from`). Không bao giờ nâng một lỗi thành `ok`, không đổi lỗi này sang lỗi khác."""
-        if status in ("ok", "reserved") or not _STATUS_RE.match(str(status)):
+    def _update_rows(self, call_no: int, accepts, status: str, kw: dict) -> None:
+        doc, problem = self.load()
+        if problem:
             return
-        st, err = self.load()
-        if err:
-            return
-        changed = False
-        for c in st["calls"]:
-            if c["n"] == n and c["status"] in ("reserved", "ok"):
-                if c["status"] == "ok":
-                    kw = {**kw, "downgraded_from": "ok"}
-                c.update(status=status, settled_at=time.time(), **kw)
-                changed = True
-        if changed:
-            self.write(st)
+        touched = False
+        for row in doc['calls']:
+            if row['n'] != call_no or not accepts(row['status']):
+                continue
+            if row['status'] == 'ok':
+                kw = {**kw, 'downgraded_from': 'ok'}
+            row.update(status=status, settled_at=time.time(), **kw)
+            touched = True
+        if touched:
+            self.write(doc)
 
-    def note(self, n: int, **kw) -> None:
-        st, err = self.load()
-        if err:
+    def settle(self, call_no: int, status: str, **kw) -> None:
+        """Give a booked row its outcome. Settling twice is a no-op, so a late cleanup can never
+        overwrite the first outcome."""
+        if status == 'reserved' or not _valid_status(status):
             return
-        for c in st["calls"]:
-            if c["n"] == n:
-                c.update(**kw)
-        self.write(st)
+        self._update_rows(call_no, lambda current: current == 'reserved', status, kw)
+
+    def mark_bad(self, call_no: int, status: str, **kw) -> None:
+        """Record a failure. It replaces a booked or provisional `ok` row; a row that already
+        failed keeps its first error and is never turned back into ok."""
+        if status in ('ok', 'reserved') or not _valid_status(status):
+            return
+        self._update_rows(call_no, lambda current: current in ('reserved', 'ok'), status, kw)
+
+    def note(self, call_no: int, **kw) -> None:
+        doc, problem = self.load()
+        if problem:
+            return
+        for row in doc['calls']:
+            if row['n'] == call_no:
+                row.update(**kw)
+        self.write(doc)
 
     def tripwire(self, role: str) -> None:
-        st, err = self.load()
-        if not err:
-            self.event(st, "tripwire", role=role)
-            self.write(st)
+        doc, problem = self.load()
+        if problem:
+            return
+        self.event(doc, 'tripwire', role=role)
+        self.write(doc)
 
 
 def host_text_verdict(text: str) -> str:
-    """Luật của `_ask` cho chữ của khung `final` hợp lệ: rỗng, quá dài, lời báo lỗi đăng nhập là lỗi. Đọc hằng và hàm
-    của host khi import được (launcher, test), không thì chỉ kiểm rỗng."""
-    t = str(text or "")
-    if not t.strip():
-        return "empty_output"
-    try:
-        import resonance as _R
-        if len(t) > int(_R.OUTPUT_MAX_CHARS):
-            return "output_too_large"
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        import aux_engine as _A
-        if _A.final_loi_dang_nhap(t):
-            return "engine_auth"
-    except Exception:  # noqa: BLE001
-        pass
-    return "ok"
+    """Judge a final text the way the host does: empty, oversized or a sign-in failure notice is
+    an error, so the pilot and production agree on what failed."""
+    body = str(text or '')
+    if not body.strip():
+        return 'empty_output'
+    with contextlib.suppress(Exception):
+        import resonance
+
+        if len(body) > int(resonance.OUTPUT_MAX_CHARS):
+            return 'output_too_large'
+    with contextlib.suppress(Exception):
+        import aux_engine
+
+        if aux_engine.final_loi_dang_nhap(body):
+            return 'engine_auth'
+    return 'ok'
+
+
+def _token_counts(frame: dict) -> dict:
+    return {
+        key: frame.get(key) for key in ('tokens_in', 'tokens_out') if frame.get(key) is not None
+    }
 
 
 class Counted:
-    """Bọc engine của MỘT lượt, áp đúng luật lỗi của host trên từng khung:
-    - `tool_call` (trước hay sau `final`): `tool_call_in_text_only`;
-    - `error`: `engine_error`;
-    - `final` có `dua_token`: `engine_session_race`; có `is_error`: `engine_result_error`; chữ rỗng, quá dài, báo lỗi đăng
-      nhập: theo `host_text_verdict`; còn lại `ok` TẠM, chốt ngay (host có thể ngừng đọc sau khung đó);
-    - lỗi, công cụ, ngoại lệ, huỷ đến SAU `ok` tạm: hạ xuống lỗi (mark_bad);
-    - hết luồng mà không có kết cục: `no_final`.
-    Mọi kết cục đều tính lượt; kết cục khác `ok` đóng sổ."""
+    """Engine wrapper for one booked call that applies the host's failure rules to each frame.
 
-    def __init__(self, inner, ledger: RoleLedger, n: int, text_verdict=host_text_verdict):
-        object.__setattr__(self, "inner", inner)
-        object.__setattr__(self, "ledger", ledger)
-        object.__setattr__(self, "n", n)
-        object.__setattr__(self, "text_verdict", text_verdict)
+    Every outcome uses up budget, and any outcome other than ok closes the ledger.
+    """
+
+    def __init__(self, inner, ledger: RoleLedger, call_no: int, text_verdict=host_text_verdict):
+        # Our own attributes bypass __setattr__, which forwards everything else to the engine.
+        for name, value in (
+            ('inner', inner),
+            ('ledger', ledger),
+            ('n', call_no),
+            ('text_verdict', text_verdict),
+        ):
+            object.__setattr__(self, name, value)
 
     def __getattr__(self, k):
         return getattr(self.inner, k)
 
-    def __setattr__(self, k, v):
-        # Host đặt `max_wall_s` lên engine: chuyển xuống engine thật để trần thời gian của nó vẫn áp dụng.
-        setattr(self.inner, k, v)
+    def __setattr__(self, k, new_value):
+        setattr(self.inner, k, new_value)
+
+    def _judge_final(self, frame: dict, tool_calls: int):
+        """Failure status for a `final` frame, or None when it settles the call as ok."""
+        if frame.get('dua_token'):
+            return ('engine_session_race', {})
+        if frame.get('is_error'):
+            return ('engine_result_error', {'subtype': str(frame.get('subtype') or '')[:60]})
+        if tool_calls:
+            return ('tool_call_in_text_only', {})
+        verdict = self.text_verdict(frame.get('content') or '')
+        return None if verdict == 'ok' else (verdict, {})
 
     async def query(self, prompt):
-        # `at_yield`: generator đang dừng ở điểm trả khung cho host. Huỷ hay đóng đến ĐÚNG ở đó nghĩa là host đã ngừng đọc
-        # (hay vòng lặp đóng generator bị bỏ dở): kết cục đã chốt giữ nguyên. Huỷ đến trong lúc CHỜ engine (host còn đọc:
-        # hết giờ, huỷ lượt) là lỗi, kể cả sau `final`.
-        state = {"seen": False, "tools": 0, "ok": False, "at_yield": False}
+        tool_calls = 0
+        concluded = False  # an outcome (good or bad) is already on the ledger
+        suspended = False  # we are paused at our own `yield`, handing a frame to the caller
 
-        def bad(status, **kw):
-            self.ledger.mark_bad(self.n, status, **kw)
-            state["seen"] = True
+        def fail(status, **details):
+            nonlocal concluded
+            self.ledger.mark_bad(self.n, status, **details)
+            concluded = True
 
         try:
-            async for ev in self.inner.query(prompt):
-                t = ev.get("type") if isinstance(ev, dict) else None
-                if t == "tool_call":
-                    state["tools"] += 1
-                    bad("tool_call_in_text_only")
-                elif t == "error":
-                    bad("engine_error", error=str(ev.get("content") or "")[:300])
-                elif t == "final":
-                    if ev.get("dua_token"):
-                        bad("engine_session_race")
-                    elif ev.get("is_error"):
-                        bad("engine_result_error", subtype=str(ev.get("subtype") or "")[:60])
-                    elif state["tools"]:
-                        bad("tool_call_in_text_only")
+            async for frame in self.inner.query(prompt):
+                kind = frame.get('type') if isinstance(frame, dict) else None
+                if kind == 'tool_call':
+                    tool_calls += 1
+                    fail('tool_call_in_text_only')
+                elif kind == 'error':
+                    fail('engine_error', error=str(frame.get('content') or '')[:300])
+                elif kind == 'final':
+                    problem = self._judge_final(frame, tool_calls)
+                    if problem is None:
+                        self.ledger.settle(self.n, 'ok', **_token_counts(frame))
+                        concluded = True
                     else:
-                        v = self.text_verdict(ev.get("content") or "")
-                        if v == "ok":
-                            self.ledger.settle(self.n, "ok", **{k: ev.get(k) for k in ("tokens_in", "tokens_out")
-                                                                if ev.get(k) is not None})
-                            state["seen"] = state["ok"] = True
-                        else:
-                            bad(v)
-                state["at_yield"] = True
-                yield ev
-                state["at_yield"] = False
-        except (asyncio.CancelledError, GeneratorExit) as e:
-            if state["at_yield"] and state["seen"]:
-                # Host ngừng đọc sau khi kết cục đã chốt: giữ nguyên (ok hay lỗi).
-                raise
-            if state["at_yield"]:
-                bad("no_final")
-            else:
-                bad("cancelled" if isinstance(e, asyncio.CancelledError) else "no_final")
+                        fail(problem[0], **problem[1])
+                suspended = True
+                yield frame
+                suspended = False
+        except (asyncio.CancelledError, GeneratorExit) as stop:
+            # Closed while the caller held a frame after an outcome was known: nothing to add.
+            if not (suspended and concluded):
+                cancelled = isinstance(stop, asyncio.CancelledError) and not suspended
+                fail('cancelled' if cancelled else 'no_final')
             raise
-        except Exception as e:  # noqa: BLE001
-            bad("exception", error=f"{type(e).__name__}: {str(e)[:200]}")
+        except Exception as error:  # noqa: BLE001
+            fail('exception', error=_failure_text(error))
             raise
-        if not state["seen"]:
-            bad("no_final")
+        if not concluded:
+            fail('no_final')
 
 
 def wrap_factory(real_factory, ledger: RoleLedger, role_of, text_verdict=host_text_verdict):
-    """Hàm dựng engine bọc sổ: giữ chỗ TRƯỚC khi dựng; bị chặn thì trả (None, lý do) và KHÔNG gọi `real_factory`. Ghi số
-    lượt vào CURRENT_CALL để `wrap_ask` đối chiếu kết luận cuối của host."""
-    def factory(system_prompt, tag="resonance"):
-        role = role_of(system_prompt)
-        n, why = ledger.reserve(role)
-        if not n:
-            return None, {"blocked": f"pilot_ledger:{why}"}
-        CURRENT_CALL.set(n)
+    """Engine factory that books the ledger first and builds second, so a refused role never
+    reaches `real_factory`."""
+
+    def factory(system_prompt, tag='resonance'):
+        call_no, refusal = ledger.reserve(role_of(system_prompt))
+        if not call_no:
+            return None, {'blocked': f'pilot_ledger:{refusal}'}
+        CURRENT_CALL.set(call_no)
         try:
-            eng, info = real_factory(system_prompt, tag)
-        except Exception as e:  # noqa: BLE001
-            ledger.mark_bad(n, "not_built", error=f"{type(e).__name__}: {str(e)[:200]}")
+            engine, info = real_factory(system_prompt, tag)
+        except Exception as error:  # noqa: BLE001
+            ledger.mark_bad(call_no, 'not_built', error=_failure_text(error))
             raise
-        if eng is None:
-            ledger.mark_bad(n, "not_built", info={k: str(v)[:200] for k, v in (info or {}).items()})
+        details = info or {}
+        if engine is None:
+            trimmed = {key: str(value)[:200] for key, value in details.items()}
+            ledger.mark_bad(call_no, 'not_built', info=trimmed)
             return None, info
-        ledger.note(n, engine={k: (info or {}).get(k) for k in ("provider", "model") if (info or {}).get(k)})
-        return Counted(eng, ledger, n, text_verdict), info
+        identity = {key: details.get(key) for key in ('provider', 'model') if details.get(key)}
+        ledger.note(call_no, engine=identity)
+        return Counted(engine, ledger, call_no, text_verdict), info
+
     return factory
 
 
+def _host_status(code: str) -> str:
+    return 'host_' + re.sub(r'[^a-z_]', '_', code.lower())[:34]
+
+
 def wrap_ask(orig_ask, ledger: RoleLedger):
-    """Lớp thứ hai: đối chiếu kết luận CUỐI của `GoalDeps._ask` (host) với dòng sổ của lượt vừa dựng. Host báo lỗi sau khi
-    đã gọi engine (`called`) thì dòng sổ thành `host_<mã>` dù khung có vẻ thành công; ngoại lệ hay huỷ thoát khỏi `_ask`
-    cũng hạ dòng sổ. Không có lượt (bị chặn trước khi dựng) thì không làm gì."""
+    """Second layer on `GoalDeps._ask`: the host may still call a turn failed after the engine
+    looked fine, and then the row of the call that was just built must go down too."""
+
+    def lower(status, **details):
+        call_no = CURRENT_CALL.get()
+        if call_no:
+            ledger.mark_bad(call_no, status, **details)
+
     async def ask(self, system_prompt, prompt):
-        tok = CURRENT_CALL.set(0)
+        scope = CURRENT_CALL.set(0)
         try:
             try:
-                turn = await orig_ask(self, system_prompt, prompt)
+                reply = await orig_ask(self, system_prompt, prompt)
             except asyncio.CancelledError:
-                n = CURRENT_CALL.get()
-                if n:
-                    ledger.mark_bad(n, "cancelled")
+                lower('cancelled')
                 raise
-            except Exception as e:  # noqa: BLE001
-                n = CURRENT_CALL.get()
-                if n:
-                    ledger.mark_bad(n, "exception", error=f"{type(e).__name__}: {str(e)[:200]}")
+            except Exception as error:  # noqa: BLE001
+                lower('exception', error=_failure_text(error))
                 raise
-            n = CURRENT_CALL.get()
-            code = str(getattr(turn, "error_code", "") or "")
-            if n and getattr(turn, "called", False) and code:
-                ledger.mark_bad(n, "host_" + re.sub(r"[^a-z_]", "_", code.lower())[:34], host_error=code)
-            return turn
+            code = str(getattr(reply, 'error_code', '') or '')
+            if code and getattr(reply, 'called', False):
+                lower(_host_status(code), host_error=code)
+            return reply
         finally:
-            CURRENT_CALL.reset(tok)
+            CURRENT_CALL.reset(scope)
+
     return ask
 
 
-# ───── hàm thuần của bộ chạy ─────
+def ledger_counts(ledger_doc: dict) -> dict:
+    rows = ledger_doc['calls']
+    events = ledger_doc['events']
+    failed = [row for row in rows if row['status'] != 'ok']
+    return {
+        'maker': sum(row['role'] == 'maker' for row in rows),
+        'reviewer': sum(row['role'] == 'reviewer' for row in rows),
+        'total': len(rows),
+        'not_ok': [row['status'] for row in failed],
+        'not_ok_roles': [row['role'] for row in failed],
+        'refused': [item.get('why') for item in events if item.get('kind') == 'refused'],
+        'tripwire': sum(item.get('kind') == 'tripwire' for item in events),
+    }
 
-def ledger_counts(st: dict) -> dict:
-    """Số lượt đã giữ chỗ theo vai (mọi kết cục đều tính), kết cục khác ok, lần bị chặn, sự kiện bẫy."""
-    calls = st["calls"]
-    return {"maker": sum(1 for c in calls if c["role"] == "maker"),
-            "reviewer": sum(1 for c in calls if c["role"] == "reviewer"),
-            "total": len(calls), "not_ok": [c["status"] for c in calls if c["status"] != "ok"],
-            "not_ok_roles": [c["role"] for c in calls if c["status"] != "ok"],
-            "refused": [e.get("why") for e in st["events"] if e.get("kind") == "refused"],
-            "tripwire": sum(1 for e in st["events"] if e.get("kind") == "tripwire")}
 
-
-def classify(status: str, verdicts: list, work: list, refused: list, block_reason: str = "",
-             reviewer_failed: bool = False) -> str:
-    """Nhánh đã xảy ra, đọc từ kho và sổ (không ép). `verdicts`: kết luận hợp lệ theo thứ tự; `work`: trạng thái các lượt
-    làm; `refused`: lý do các lần sổ chặn; `block_reason`: lý do chặn hiện tại; `reviewer_failed`: có lượt review mà sổ
-    ghi kết cục khác `ok` (lỗi engine của vai review, không phải review không đọc được).
-
-    Lượt sửa thứ hai có thể bị chặn ở trần kho của pilot (chặn lúc giữ chỗ, `blocked/budget`) hay ở sổ pilot (`refused
-    cap_*`, host hoàn lượt, `blocked/engine_blocked`): cùng một nhánh."""
-    if any(w != "succeeded" for w in work[:1]):
-        return "maker_error"
+def classify(
+    status: str,
+    verdicts: list,
+    work: list,
+    refused: list,
+    block_reason: str = '',
+    reviewer_failed: bool = False,
+) -> str:
+    """Name the branch that really happened, from what the store and the ledger show (the runner
+    does not force it). Equivalent signals, like the host refunding a call or the engine being
+    blocked, land on the same branch."""
+    first_work = work[0] if work else None
+    if first_work is not None and first_work != 'succeeded':
+        return 'maker_error'
     if reviewer_failed:
-        return "reviewer_error"
-    if status == "succeeded" and verdicts == ["pass"]:
-        return "pass_first"
-    if status == "succeeded" and verdicts == ["needs_changes", "pass"]:
-        return "one_fix_then_pass"
-    if verdicts[:2] == ["needs_changes", "needs_changes"] and (
-            any(str(r).startswith("cap_") for r in refused) or block_reason in ("budget", "engine_blocked")):
-        return "pilot_cap_after_two_reviews"
-    if verdicts and verdicts[-1] == "unknown":
-        return "review_unknown"
-    if not verdicts and work and work[0] == "succeeded":
-        return "maker_not_met"
-    if not verdicts:
-        return "no_review"
-    return "other"
+        return 'reviewer_error'
+    if status == 'succeeded':
+        if verdicts == ['pass']:
+            return 'pass_first'
+        if verdicts == ['needs_changes', 'pass']:
+            return 'one_fix_then_pass'
+    if verdicts[:2] == ['needs_changes', 'needs_changes'] and _stopped_by_cap(
+        refused, block_reason
+    ):
+        return 'pilot_cap_after_two_reviews'
+    if verdicts:
+        return 'review_unknown' if verdicts[-1] == 'unknown' else 'other'
+    return 'maker_not_met' if first_work == 'succeeded' else 'no_review'
 
 
-# Nhánh có thể dẫn tới duyệt nội dung (mục tiêu chốt đạt) và nhánh nghiệp vụ chưa đạt nhưng chạy đúng; kèm số lượt
-# (làm, review) đúng của nhánh và trạng thái mục tiêu phải thấy.
+def _stopped_by_cap(refused: list, block_reason: str) -> bool:
+    if any(str(reason).startswith('cap_') for reason in refused):
+        return True
+    return block_reason in ('budget', 'engine_blocked')
+
+
+_OPEN = {'goal': 'active', 'result': 'business_incomplete'}
+_DONE = {'goal': 'succeeded', 'result': 'pending_content_review'}
 BRANCH_RULES = {
-    "pass_first": {"calls": (1, 1), "goal": "succeeded", "result": "pending_content_review"},
-    "one_fix_then_pass": {"calls": (2, 2), "goal": "succeeded", "result": "pending_content_review"},
-    "pilot_cap_after_two_reviews": {"calls": (2, 2), "goal": "active", "result": "business_incomplete"},
-    "review_unknown": {"calls": (1, 1), "goal": "active", "result": "business_incomplete"},
-    "maker_not_met": {"calls": (1, 0), "goal": "active", "result": "business_incomplete"},
+    'pass_first': {'calls': (1, 1), **_DONE},
+    'one_fix_then_pass': {'calls': (2, 2), **_DONE},
+    'pilot_cap_after_two_reviews': {'calls': (2, 2), **_OPEN},
+    'review_unknown': {'calls': (1, 1), **_OPEN},
+    'maker_not_met': {'calls': (1, 0), **_OPEN},
 }
-EXIT_CODES = {"pending_content_review": 0, "business_incomplete": 2}
+EXIT_CODES = {'pending_content_review': 0, 'business_incomplete': 2}
 
 
-def decide_acceptance(rep: dict, fails: list, mode: str) -> tuple:
-    """Kết luận của MỘT lần chạy, chỉ từ bằng chứng cuối (cùng luật cho real và dry). Trả (kết luận, lý do).
+def _saved_ok(saved: list, role: str) -> int:
+    return sum(1 for item in saved if item.get('role') == role and item.get('ok') is True)
 
-    - `stopped`: dừng ở một cổng TRƯỚC giai đoạn việc nền (không server nào có thể gọi model).
-    - `technical_failed`: bất kỳ điều nào sau: kiểm hỏng; dừng sau khi giai đoạn việc nền đã bắt đầu; giai đoạn việc nền
-      không kết thúc bình thường (hết giờ, sổ hỏng, bẫy); sổ ở lần đọc CUỐI không xác minh được; có lượt kết cục khác
-      `ok`; sổ lượt engine của server không xác minh được; dựng lại chưa kiểm hay có lượt mới; nhánh không thuộc
-      BRANCH_RULES; số lượt (sổ và sổ vai của kho) khác số của nhánh; trạng thái mục tiêu khác của nhánh; thiếu đầu ra đã
-      lưu của mỗi lượt làm, mỗi lượt review, hay file đích khi mục tiêu chốt; ảnh chụp review không băm lại đúng; bảo toàn
-      bằng chứng lỗi.
-    - `pending_content_review`: kỹ thuật đạt trọn và mục tiêu chốt đạt (pass_first, one_fix_then_pass): chờ người đọc nội
-      dung. Không có "đạt" tự động.
-    - `business_incomplete`: kỹ thuật đạt trọn, nhánh nghiệp vụ chưa đạt nhưng đã định nghĩa (chạm trần pilot, review không
-      đọc được, bản làm chưa đạt kiểm khách quan). Giữ nguyên `branch`.
-    Thiếu trường nào thì coi như không đạt (đóng khi lỗi), không bao giờ suy ra đạt."""
-    why = []
-    started = bool(rep.get("phase_B_started"))
-    if rep.get("stopped") and not started:
-        return "stopped", [str(rep["stopped"])]
+
+def _branch_problems(run_report: dict, rule: dict, final_counts: dict) -> list:
+    """Ways the end evidence disagrees with what the claimed branch requires."""
+    problems = []
+    makers, reviewers = rule['calls']
+    ledger_pair = (final_counts.get('maker'), final_counts.get('reviewer'))
+    if ledger_pair != (makers, reviewers):
+        problems.append(
+            f'sổ ({ledger_pair[0]}, {ledger_pair[1]}) khác số của nhánh ({makers}, {reviewers})'
+        )
+    store = run_report.get('store_B') or {}
+    team = store.get('team_calls') or {}
+    store_pair = ((team.get('maker') or {}).get('used'), (team.get('reviewer') or {}).get('used'))
+    if store_pair != (makers, reviewers):
+        problems.append('sổ vai của kho khác số của nhánh')
+    if (store.get('goal') or {}).get('status') != rule['goal']:
+        problems.append(f'trạng thái mục tiêu khác của nhánh ({rule["goal"]})')
+    saved = run_report.get('saved') or []
+    if _saved_ok(saved, 'maker') != makers:
+        problems.append('thiếu đầu ra đã lưu của lượt làm')
+    if _saved_ok(saved, 'reviewer') != reviewers:
+        problems.append('thiếu đầu ra đã lưu của lượt review')
+    if any(item.get('ok') is not True for item in saved):
+        problems.append('có bằng chứng lưu lỗi')
+    if rule['goal'] == 'succeeded' and not _saved_ok(saved, 'deliverable'):
+        problems.append('thiếu file đích đã lưu')
+    hashes = run_report.get('snapshot_hash_ok')
+    hashes_good = (
+        isinstance(hashes, list)
+        and len(hashes) == reviewers
+        and all(flag is True for flag in hashes)
+    )
+    if reviewers and not hashes_good:
+        problems.append('ảnh chụp review chưa băm lại đúng cho mọi lượt review')
+    return problems
+
+
+def decide_acceptance(run_report: dict, fails: list, mode: str) -> tuple:
+    """Verdict from the end evidence only, identical for real and dry runs. Any missing field
+    counts as "not accepted": the check fails closed and never guesses a pass."""
+    stopped = run_report.get('stopped')
+    if stopped and not run_report.get('phase_B_started'):
+        return 'stopped', [str(run_report['stopped'])]
+    reasons = []
     if fails:
-        why.append(f"{len(fails)} kiểm hỏng")
-    if rep.get("stopped"):
-        why.append("dừng sau khi việc nền đã bắt đầu: " + str(rep["stopped"]))
-    stop = (rep.get("phase_B") or {}).get("stop")
-    if stop not in ("goal_succeeded", "quiet", "goal_paused"):
-        why.append(f"giai đoạn việc nền dừng bất thường ({stop})")
-    if rep.get("ledger_status") != "verified":
-        why.append(f"sổ ở lần đọc cuối không xác minh được ({rep.get('ledger_status')})")
-    lc = rep.get("ledger_final_counts") or {}
-    if not lc:
-        why.append("không có số lượt cuối của sổ")
-    if lc.get("not_ok"):
-        why.append(f"lượt kết cục khác ok: {lc['not_ok']}")
-    if lc.get("tripwire"):
-        why.append("chạm bẫy engine")
-    if rep.get("engine_turns_status") != "verified":
-        why.append(f"sổ lượt engine của server không xác minh được ({rep.get('engine_turns_status')})")
-    rs = rep.get("restart") or {}
-    if rs.get("ok") is not True:
-        why.append("dựng lại chưa kiểm hay có lượt mới")
-    if (rep.get("preserve") or {}).get("ok") is not True:
-        why.append("bảo toàn bằng chứng lỗi")
-    branch = rep.get("branch")
+        reasons.append(f'{len(fails)} kiểm hỏng')
+    if stopped:
+        reasons.append('dừng sau khi việc nền đã bắt đầu: ' + str(stopped))
+    phase_stop = (run_report.get('phase_B') or {}).get('stop')
+    if phase_stop not in ('goal_succeeded', 'quiet', 'goal_paused'):
+        reasons.append(f'giai đoạn việc nền dừng bất thường ({phase_stop})')
+    ledger_status = run_report.get('ledger_status')
+    if ledger_status != 'verified':
+        reasons.append(f'sổ ở lần đọc cuối không xác minh được ({ledger_status})')
+    final_counts = run_report.get('ledger_final_counts') or {}
+    if not final_counts:
+        reasons.append('không có số lượt cuối của sổ')
+    if final_counts.get('not_ok'):
+        reasons.append(f'lượt kết cục khác ok: {final_counts["not_ok"]}')
+    if final_counts.get('tripwire'):
+        reasons.append('chạm bẫy engine')
+    turns_status = run_report.get('engine_turns_status')
+    if turns_status != 'verified':
+        reasons.append(f'sổ lượt engine của server không xác minh được ({turns_status})')
+    if (run_report.get('restart') or {}).get('ok') is not True:
+        reasons.append('dựng lại chưa kiểm hay có lượt mới')
+    if (run_report.get('preserve') or {}).get('ok') is not True:
+        reasons.append('bảo toàn bằng chứng lỗi')
+    branch = run_report.get('branch')
     rule = BRANCH_RULES.get(branch)
     if rule is None:
-        why.append(f"nhánh {branch} không phải kết cục hợp lệ")
+        reasons.append(f'nhánh {branch} không phải kết cục hợp lệ')
     else:
-        mk, rv = rule["calls"]
-        if (lc.get("maker"), lc.get("reviewer")) != (mk, rv):
-            why.append(f"sổ ({lc.get('maker')}, {lc.get('reviewer')}) khác số của nhánh ({mk}, {rv})")
-        tc = (rep.get("store_B") or {}).get("team_calls") or {}
-        if ((tc.get("maker") or {}).get("used"), (tc.get("reviewer") or {}).get("used")) != (mk, rv):
-            why.append("sổ vai của kho khác số của nhánh")
-        if ((rep.get("store_B") or {}).get("goal") or {}).get("status") != rule["goal"]:
-            why.append(f"trạng thái mục tiêu khác của nhánh ({rule['goal']})")
-        saved = rep.get("saved") or []
-        if sum(1 for s in saved if s.get("role") == "maker" and s.get("ok") is True) != mk:
-            why.append("thiếu đầu ra đã lưu của lượt làm")
-        if sum(1 for s in saved if s.get("role") == "reviewer" and s.get("ok") is True) != rv:
-            why.append("thiếu đầu ra đã lưu của lượt review")
-        if any(s.get("ok") is not True for s in saved):
-            why.append("có bằng chứng lưu lỗi")
-        if rule["goal"] == "succeeded" and not any(s.get("role") == "deliverable" and s.get("ok") is True
-                                                   for s in saved):
-            why.append("thiếu file đích đã lưu")
-        snap = rep.get("snapshot_hash_ok")
-        if rv and not (isinstance(snap, list) and len(snap) == rv and all(x is True for x in snap)):
-            why.append("ảnh chụp review chưa băm lại đúng cho mọi lượt review")
-    if why:
-        return "technical_failed", why
-    return rule["result"], []
+        reasons.extend(_branch_problems(run_report, rule, final_counts))
+    if reasons:
+        return 'technical_failed', reasons
+    return rule['result'], []
 
 
-# ───── bảo toàn bằng chứng ─────
-
-_SECRET_RE = re.compile(r"(?i)(sk-ant-[A-Za-z0-9_\-]+|bearer\s+[A-Za-z0-9._\-]+|"
-                        r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|oauth[_-]?token)"
-                        r"[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+)")
+_SECRET_RE = re.compile(
+    r'(?i)(sk-ant-[A-Za-z0-9_\-]+|bearer\s+[A-Za-z0-9._\-]+|'
+    r'(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|oauth[_-]?token)'
+    r"[\"']?\s*[:=]\s*[\"']?[^\s\"',}]+)"
+)
 
 
 def redact(text: str) -> str:
-    """Che khoá và token trong log trước khi chép ra hồ sơ."""
-    return _SECRET_RE.sub("<redacted>", str(text or ""))
+    """Blank out keys and tokens so sandbox logs can be copied into the evidence folder."""
+    return _SECRET_RE.sub('<redacted>', str(text or ''))
 
 
 def _sha_bytes(b: bytes) -> str:
@@ -425,227 +502,291 @@ def _sha_bytes(b: bytes) -> str:
 
 
 def _xp(p) -> str:
-    """Đường dẫn tuyệt đối; trên Windows dùng dạng `\\\\?\\` để không vướng giới hạn 260 ký tự khi hồ sơ nằm sâu."""
-    s = os.path.abspath(str(p))
-    if os.name == "nt" and not s.startswith("\\\\?\\"):
-        return "\\\\?\\" + s
-    return s
+    """Absolute path, in the \\\\?\\ long form on Windows so deep evidence trees stay usable."""
+    absolute = os.path.abspath(str(p))
+    long_prefix = '\\\\?\\'
+    if os.name == 'nt' and not absolute.startswith(long_prefix):
+        absolute = long_prefix + absolute
+    return absolute
 
 
-def preserve_sandbox(base: Path, dest_root: Path, required=(), fault=None) -> dict:
-    """Chép bằng chứng cần hậu kiểm từ sandbox `base` sang một thư mục MỚI trong `dest_root` (không ghi đè gì có sẵn),
-    SAU khi mọi server đã dừng. Danh sách cho phép, không chép khoá hay kho bí mật:
-    - `state/resonance.sqlite3`, `state/conversations.db`: bản sao bằng SQLite backup (nhất quán, gồm WAL);
-    - `state/usage.json`, `state/usage-events.jsonl`, `state/settings.json` (settings chỉ có tên provider/model);
-    - `server-*.log`: che khoá và token (`redact`);
-    - toàn bộ brain tạm (`brains/`: trợ lý, file đích, đầu ra các lượt làm), kịch bản dry.
-    File nguồn KHÔNG bị sửa hay xoá; file hỏng chép nguyên bytes. `required`: tên mục bắt buộc phải có (thiếu là lỗi).
-    `fault` (chỉ test): hàm(tên) -> True để giả lập lỗi khi chép mục đó. Trả {"ok", "dest", "items"}."""
+def _fresh_folder(parent: Path) -> Path:
+    """`parent/sandbox`, or the first `sandbox-N` (N from 2) that does not exist yet."""
+    candidate = parent / 'sandbox'
+    suffix = 2
+    while os.path.exists(_xp(candidate)):
+        candidate = parent / f'sandbox-{suffix}'
+        suffix += 1
+    return candidate
+
+
+def _create_exclusive(target, data: bytes) -> None:
+    os.makedirs(_xp(Path(target).parent), exist_ok=True)
+    with open(_xp(target), 'xb') as out:
+        out.write(data)
+
+
+def _digest(data: bytes) -> dict:
+    return {'sha256': _sha_bytes(data), 'bytes': len(data)}
+
+
+def _sqlite_snapshot(source: Path) -> bytes:
+    """Bytes of a consistent read-only backup of `source`. The backup goes through a short temp
+    file because SQLite does not accept the long-path form."""
     import tempfile
-    base, dest_root = Path(base), Path(dest_root)
-    dest = dest_root / "sandbox"
-    i = 2
-    while os.path.exists(_xp(dest)):
-        dest = dest_root / f"sandbox-{i}"
-        i += 1
-    items = []
 
-    def rec(name, src, fn):
-        it = {"name": name, "ok": False}
+    handle, scratch = tempfile.mkstemp(prefix='a5bk-', suffix='.sqlite3')
+    os.close(handle)
+    try:
+        reader = sqlite3.connect(Path(source).resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            writer = sqlite3.connect(scratch)
+            try:
+                reader.backup(writer)
+            finally:
+                writer.close()
+        finally:
+            reader.close()
+        return Path(scratch).read_bytes()
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(scratch)
+
+
+def preserve_sandbox(src_root: Path, dest_root: Path, required=(), fault=None) -> dict:
+    """Copy the evidence a reviewer needs into a NEW folder; nothing is ever overwritten.
+
+    `fault(name)` returning true makes the copy of that item fail, for the tests.
+    """
+    src_root = Path(src_root)
+    dest = _fresh_folder(Path(dest_root))
+    records = []
+
+    def attempt(name, source, copy):
+        entry = {'name': name, 'ok': False}
         try:
             if fault and fault(name):
-                raise OSError(f"lỗi giả lập khi chép {name}")
-            if not os.path.exists(_xp(src)):
-                it.update(missing=True, ok=name not in required, error="" if name not in required else "thiếu")
+                raise OSError(f'lỗi giả lập khi chép {name}')
+            if os.path.exists(_xp(source)):
+                entry.update(ok=True, **(copy() or {}))
             else:
-                out = fn()
-                it.update(ok=True, **(out or {}))
-        except Exception as e:  # noqa: BLE001
-            it["error"] = f"{type(e).__name__}: {str(e)[:200]}"
-        items.append(it)
+                needed = name in required
+                entry.update(missing=True, ok=not needed, error='thiếu' if needed else '')
+        except Exception as error:  # noqa: BLE001
+            entry['error'] = _failure_text(error)
+        records.append(entry)
 
-    def write_new(d, data: bytes):
-        os.makedirs(_xp(Path(d).parent), exist_ok=True)
-        with open(_xp(d), "xb") as f:
-            f.write(data)
+    def copy_database(name):
+        source = src_root / 'state' / name
 
-    def sqlite_copy(name):
-        src = base / "state" / name
+        def run():
+            data = _sqlite_snapshot(source)
+            _create_exclusive(dest / 'state' / name, data)
+            return _digest(data)
 
-        def fn():
-            # Backup vào một file tạm đường ngắn (SQLite không dùng đường `\\?\`), rồi chép bytes sang hồ sơ.
-            fd, tmp = tempfile.mkstemp(prefix="a5bk-", suffix=".sqlite3")
-            os.close(fd)
-            try:
-                s = sqlite3.connect(Path(src).resolve().as_uri() + "?mode=ro", uri=True)
-                try:
-                    t = sqlite3.connect(tmp)
-                    try:
-                        s.backup(t)
-                    finally:
-                        t.close()
-                finally:
-                    s.close()
-                data = Path(tmp).read_bytes()
-            finally:
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-            write_new(dest / "state" / name, data)
-            return {"sha256": _sha_bytes(data), "bytes": len(data)}
-        rec(name, src, fn)
+        attempt(name, source, run)
 
-    def file_copy(name, src, d, transform=None):
-        def fn():
-            with open(_xp(src), "rb") as f:
-                data = f.read()
+    def copy_file(name, source, target, transform=None):
+        def run():
+            with open(_xp(source), 'rb') as stream:
+                data = stream.read()
             if transform:
-                data = transform(data.decode("utf-8", errors="replace")).encode("utf-8")
-            write_new(d, data)
-            return {"sha256": _sha_bytes(data), "bytes": len(data)}
-        rec(name, src, fn)
+                data = transform(data.decode('utf-8', errors='replace')).encode('utf-8')
+            _create_exclusive(target, data)
+            return _digest(data)
+
+        attempt(name, source, run)
 
     os.makedirs(_xp(dest), exist_ok=False)
-    for name in ("resonance.sqlite3", "conversations.db"):
-        sqlite_copy(name)
-    for name in ("usage.json", "usage-events.jsonl", "settings.json"):
-        file_copy(name, base / "state" / name, dest / "state" / name)
-    for log in sorted(base.glob("server-*.log")):
-        file_copy(log.name, log, dest / "logs" / log.name, transform=redact)
-    if (base / "dry-script.json").exists():
-        file_copy("dry-script.json", base / "dry-script.json", dest / "dry-script.json")
-    brains = base / "brains"
+    state = src_root / 'state'
+    for name in ('resonance.sqlite3', 'conversations.db'):
+        copy_database(name)
+    for name in ('usage.json', 'usage-events.jsonl', 'settings.json'):
+        copy_file(name, state / name, dest / 'state' / name)
+    for log in sorted(src_root.glob('server-*.log')):
+        copy_file(log.name, log, dest / 'logs' / log.name, transform=redact)
+    script = src_root / 'dry-script.json'
+    if script.exists():
+        copy_file('dry-script.json', script, dest / 'dry-script.json')
+    brains = src_root / 'brains'
     if brains.exists():
-        for p in sorted(brains.rglob("*")):
-            if p.is_file():
-                rel = p.relative_to(base).as_posix()
-                file_copy(rel, p, dest / rel)
+        for found in sorted(brains.rglob('*')):
+            if found.is_file():
+                relative = found.relative_to(src_root).as_posix()
+                copy_file(relative, found, dest / relative)
+    seen = {entry['name'] for entry in records}
     for name in required:
-        if not any(it["name"] == name for it in items):
-            items.append({"name": name, "ok": False, "missing": True, "error": "thiếu"})
-    return {"ok": all(it["ok"] for it in items), "dest": str(dest), "items": items}
+        if name not in seen:
+            seen.add(name)
+            records.append({'name': name, 'ok': False, 'missing': True, 'error': 'thiếu'})
+    return {'ok': all(entry['ok'] for entry in records), 'dest': str(dest), 'items': records}
 
 
-def may_delete_sandbox(mode: str, acceptance: str, preserve: dict, base: Path, out_dir: Path) -> bool:
-    """Chỉ dọn sandbox tạm khi: không phải real (real luôn giữ), kết luận là kỹ thuật đạt trọn, bằng chứng đã bảo toàn
-    đủ, và thư mục hồ sơ nằm NGOÀI sandbox. Mọi trường hợp khác giữ nguyên để hậu kiểm."""
+def may_delete_sandbox(
+    mode: str, acceptance: str, preserve: dict, src_root: Path, out_dir: Path
+) -> bool:
+    """A sandbox may go only after a non-real, technically clean pass whose evidence was saved and
+    whose report folder lives outside it. Anything else is kept for a post-mortem."""
     try:
-        inside = Path(out_dir).resolve().is_relative_to(Path(base).resolve())
+        report_inside = Path(out_dir).resolve().is_relative_to(Path(src_root).resolve())
     except Exception:  # noqa: BLE001
-        inside = True
-    return (mode != "real" and acceptance == "pending_content_review" and (preserve or {}).get("ok") is True
-            and not inside)
+        report_inside = True
+    if report_inside or mode == 'real':
+        return False
+    return acceptance == 'pending_content_review' and (preserve or {}).get('ok') is True
 
 
-# ───── ghi hồ sơ cuối ─────
-
-# Ca dry chèn lỗi ghi ở pha kết thúc (chỉ dry): tên ca -> file bị chặn.
-DRY_FAULTS = {"report_fault": "report", "report_fault_technical": "report", "recovery_fault": "recovery"}
+DRY_FAULTS = {
+    'report_fault': 'report',
+    'report_fault_technical': 'report',
+    'recovery_fault': 'recovery',
+}
 
 
 def dry_fault(mode: str, scen: str):
-    """Loại file bị chèn lỗi ghi ở pha kết thúc cho ca dry tương ứng; None ở real và mọi ca khác."""
-    return DRY_FAULTS.get(scen) if mode == "dry" else None
+    """Which finishing write to break for scenario `scen`; dry runs only."""
+    if mode != 'dry':
+        return None
+    return DRY_FAULTS.get(scen)
 
 
-def finalize_record(rep: dict, mode: str, scen: str, base, out_dir, pres: dict, delete: bool, lc, fault=None) -> bool:
-    """Ghi hồ sơ cuối và CHỐT kết luận theo kết quả ghi (review cổng pilot vòng 2). Trả True khi được dọn sandbox.
+_SUMMARY_KEYS = (
+    'mode',
+    'scenario',
+    'acceptance',
+    'branch',
+    'model_turns',
+    'ledger_status',
+    'engine_turns_logged',
+    'engine_turns_status',
+    'sandbox_kept',
+    'report_saved',
+)
 
-    Thứ tự: khi giữ sandbox thì ghi `a5-pilot-recovery.txt` TRƯỚC, rồi ghi báo cáo JSON SAU CÙNG. Báo cáo là bản ghi
-    cuối nên không bao giờ có một báo cáo còn nói đạt mà file bắt buộc ghi sau nó lại hỏng.
 
-    Lần ghi bắt buộc nào lỗi (khôi phục hay báo cáo): kết luận thành `technical_failed`, `acceptance_why` thêm nguyên nhân
-    cụ thể, nhánh giữ nguyên, sandbox GIỮ (`sandbox_kept = true`), không dọn. Báo cáo lỗi thì ghi lại đường khôi phục với
-    kết luận mới và thử ghi báo cáo đúng một lần nữa; vẫn lỗi thì báo thất bại và đường sandbox ra stdout và stderr.
-    Không gọi engine, không đổi số lượt. Dòng `A5_PILOT` in SAU khi chốt, cùng kết luận và trạng thái giữ sandbox với
-    báo cáo (nếu đã ghi được) và mã thoát. `fault` (chỉ dry): "report" hay "recovery", chặn lần ghi tương ứng."""
-    import sys as _sys
-    base, out_dir = Path(base), Path(out_dir)
-    report = out_dir / f"a5-pilot-{mode}-{scen or 'main'}.json"
-    recovery = out_dir / "a5-pilot-recovery.txt"
-    keep = not delete
-    errors = []
+def _recovery_note(run_report: dict, src_root: Path, pres: dict) -> str:
+    reasons = '; '.join(run_report.get('acceptance_why') or []) or '-'
+    return (
+        f'sandbox: {src_root}\n'
+        f'bản sao bằng chứng: {pres.get("dest") or "(không có)"}\n'
+        f'kết luận: {run_report.get("acceptance")}\n'
+        f'lý do: {reasons}\n'
+    )
 
-    def write(path, text, kind):
+
+def finalize_record(
+    run_report: dict,
+    mode: str,
+    scen: str,
+    src_root,
+    out_dir,
+    pres: dict,
+    delete: bool,
+    lc,
+    fault=None,
+) -> bool:
+    """Write the final record. The verdict depends on that write: a report that could not be
+    report_written can never come out as a pass. Returns True when the sandbox may be deleted."""
+    import sys
+
+    src_root = Path(src_root)
+    out_dir = Path(out_dir)
+    report_path = out_dir / f'a5-pilot-{mode}-{scen or "main"}.json'
+    recovery_path = out_dir / 'a5-pilot-recovery.txt'
+    retain_sandbox = not delete
+    write_errors = []
+
+    def put(path, text, kind):
         if fault == kind:
-            raise PermissionError(f"lỗi giả lập khi ghi {path.name}")
-        path.write_text(text, encoding="utf-8", newline="\n")
+            raise PermissionError(f'lỗi giả lập khi ghi {path.name}')
+        path.write_text(text, encoding='utf-8', newline='\n')
 
-    def downgrade(step, e):
-        msg = f"không ghi được {step}: {type(e).__name__}: {str(e)[:200]}"
-        if msg not in errors:
-            errors.append(msg)
-        rep["acceptance"] = "technical_failed"
-        rep["acceptance_why"] = [w for w in (rep.get("acceptance_why") or []) if w != msg] + [msg]
-        rep["record_errors"] = list(errors)
+    def record_failure(step, error):
+        message = f'không ghi được {step}: {_failure_text(error)}'
+        if message not in write_errors:
+            write_errors.append(message)
+        earlier = [why for why in (run_report.get('acceptance_why') or []) if why != message]
+        run_report['acceptance'] = 'technical_failed'
+        run_report['acceptance_why'] = earlier + [message]
+        run_report['record_errors'] = list(write_errors)
 
-    def report_text():
-        txt = json.dumps(rep, ensure_ascii=True, indent=2) + "\n"
-        for secret in (str(base), str(Path.home())):
-            txt = txt.replace(json.dumps(secret)[1:-1], "<path>")
-        return txt
+    def report_body():
+        body = json.dumps(run_report, ensure_ascii=True, indent=2) + '\n'
+        for private in (str(src_root), str(Path.home())):
+            body = body.replace(json.dumps(private)[1:-1], '<path>')
+        return body
 
-    saved = False
-    for _attempt in range(2):
-        rep["sandbox_kept"] = keep
-        if keep:
+    report_written = False
+    for _round in range(2):
+        run_report['sandbox_kept'] = retain_sandbox
+        if retain_sandbox:
             try:
-                write(recovery, f"sandbox: {base}\nbản sao bằng chứng: {pres.get('dest') or '(không có)'}\n"
-                                f"kết luận: {rep.get('acceptance')}\nlý do: "
-                                f"{'; '.join(rep.get('acceptance_why') or []) or '-'}\n", "recovery")
-            except Exception as e:  # noqa: BLE001
-                downgrade("file đường khôi phục", e)
-        rep["report_saved"] = True
+                put(recovery_path, _recovery_note(run_report, src_root, pres), 'recovery')
+            except Exception as error:  # noqa: BLE001
+                record_failure('file đường khôi phục', error)
+        run_report['report_saved'] = True
         try:
-            write(report, report_text(), "report")
-            saved = True
+            put(report_path, report_body(), 'report')
+        except Exception as error:  # noqa: BLE001
+            run_report['report_saved'] = False
+            record_failure('báo cáo cuối', error)
+            retain_sandbox = True
+        else:
+            report_written = True
             break
-        except Exception as e:  # noqa: BLE001
-            rep["report_saved"] = False
-            downgrade("báo cáo cuối", e)
-            keep = True
-    rep["sandbox_kept"] = keep
-    rep["report_saved"] = saved
-    if errors:
-        line = ("KHÔNG GHI ĐƯỢC HỒ SƠ CUỐI: " + "; ".join(errors) + f" | kết luận: {rep['acceptance']} | "
-                f"sandbox giữ tại: {base}")
-        print(line)
-        print(line, file=_sys.stderr)
-    if keep:
-        print("A5_PILOT_KEPT " + str(base))
-    print("A5_PILOT " + json.dumps({k: rep.get(k) for k in ("mode", "scenario", "acceptance", "branch", "model_turns",
-                                                             "ledger_status", "engine_turns_logged",
-                                                             "engine_turns_status", "sandbox_kept", "report_saved")},
-                                   ensure_ascii=False) + " PRESERVE " + json.dumps((pres or {}).get("ok"))
-          + " LEDGER " + json.dumps(lc, ensure_ascii=False))
-    return not keep
+    run_report['sandbox_kept'] = retain_sandbox
+    run_report['report_saved'] = report_written
+    if write_errors:
+        alarm = (
+            f'KHÔNG GHI ĐƯỢC HỒ SƠ CUỐI: {"; ".join(write_errors)}'
+            f' | kết luận: {run_report["acceptance"]} | sandbox giữ tại: {src_root}'
+        )
+        print(alarm)
+        print(alarm, file=sys.stderr)
+    if retain_sandbox:
+        print('A5_PILOT_KEPT ' + str(src_root))
+    summary = {key: run_report.get(key) for key in _SUMMARY_KEYS}
+    print(
+        ' '.join(
+            (
+                'A5_PILOT',
+                json.dumps(summary, ensure_ascii=False),
+                'PRESERVE',
+                json.dumps((pres or {}).get('ok')),
+                'LEDGER',
+                json.dumps(lc, ensure_ascii=False),
+            )
+        )
+    )
+    return not retain_sandbox
 
 
-# ───── kiểm nguồn trước khi có thể gọi model ─────
+def _git(root: Path, args: list, timeout: int):
+    return subprocess.run(
+        ['git', *args], cwd=str(root), capture_output=True, text=True, timeout=timeout
+    )
+
 
 def preflight_source(root: Path, approved_sha: str) -> dict:
-    """HEAD của checkout phải đúng SHA đã duyệt và cây phải SẠCH hoàn toàn (mọi file đã track, kể cả mã sản phẩm và chính
-    bộ chạy; không file lạ chưa track). Không đọc được git hay thiếu SHA đã duyệt thì không đạt."""
-    out = {"ok": False, "approved": approved_sha or "", "head": "", "dirty": None, "why": ""}
+    """Run before any model call is possible. HEAD has to be the approved commit and the tree has
+    to be clean, or the evidence would not describe the code that was signed off."""
+    out = {'ok': False, 'approved': approved_sha or '', 'head': '', 'dirty': None, 'why': ''}
     try:
-        out["head"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root), capture_output=True, text=True,
-                                     timeout=20).stdout.strip()
-        por = subprocess.run(["git", "status", "--porcelain"], cwd=str(root), capture_output=True, text=True,
-                             timeout=60)
-        if por.returncode != 0:
-            raise RuntimeError("git status lỗi")
-        lines = [ln for ln in por.stdout.splitlines() if ln.strip()]
-        out["dirty"] = lines[:50]
-    except Exception as e:  # noqa: BLE001
-        out["why"] = f"không đọc được git: {type(e).__name__}"
+        out['head'] = _git(root, ['rev-parse', 'HEAD'], 20).stdout.strip()
+        status = _git(root, ['status', '--porcelain'], 60)
+        if status.returncode != 0:
+            raise RuntimeError('git status lỗi')
+        out['dirty'] = [line for line in status.stdout.splitlines() if line.strip()][:50]
+    except Exception as error:  # noqa: BLE001
+        out['why'] = f'không đọc được git: {type(error).__name__}'
         return out
+    head = out['head']
     if not approved_sha:
-        out["why"] = "thiếu SHA đã duyệt"
-    elif out["head"] != approved_sha:
-        out["why"] = f"HEAD {out['head'][:12]} khác SHA đã duyệt {approved_sha[:12]}"
-    elif out["dirty"]:
-        out["why"] = f"cây không sạch ({len(out['dirty'])} mục)"
+        out['why'] = 'thiếu SHA đã duyệt'
+    elif head != approved_sha:
+        out['why'] = f'HEAD {head[:12]} khác SHA đã duyệt {approved_sha[:12]}'
+    elif out['dirty']:
+        out['why'] = f'cây không sạch ({len(out["dirty"])} mục)'
     else:
-        out["ok"] = True
+        out['ok'] = True
     return out

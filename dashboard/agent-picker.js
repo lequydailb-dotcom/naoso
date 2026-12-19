@@ -1,314 +1,499 @@
-/* Searchable agent picker.
- *
- * The agent choice had no search. A native <select> whose options read
- * "name - long description" opens as a wall of truncated lines with no way to search. This module progressively
- * enhances such a <select>:
- *
- * - the <select> stays in the DOM (hidden) and remains the source of truth, so code that reads `.value` or listens
- *   to `change` keeps working untouched;
- * - a button shows the chosen agent's name and a muted one-line description;
- * - opening it shows a popover (desktop) or a bottom sheet (phone) with a search box that matches name, slug and
- *   description, ignoring case and Vietnamese diacritics;
- * - keyboard: arrows move, Enter picks, Escape closes; a click outside closes.
- *
- * Each <option> may carry `data-name` (full name) and `data-desc` (full description). Without them the option text
- * is used as the name. Usage:
- *
- *     NaotaAgentPicker.enhance(selectEl, { title: t("ap.title"), placeholder: t("ap.search_ph") });
- *
- * The pure helpers (fold, itemsFrom, filterItems, rowsHtml, choose) need no DOM and are tested in a vm by
- * tests/js/test_agent_picker.js.
- */
+/* agent-picker.js: a searchable replacement for the agent <select>.
+
+   The agent choice used to be a plain <select> whose options read "name - long description". It opened as a wall
+   of cut-off lines and offered no search. This module upgrades such a <select> in place:
+
+   - the <select> stays in the page (hidden) and keeps being the source of truth, so anything reading `.value` or
+     listening for `change` works unchanged;
+   - a button shows the chosen agent's name plus a muted one-line description;
+   - the button opens a popover (desktop) or a bottom sheet (phone) with a search box over name, slug and
+     description, ignoring case and Vietnamese diacritics;
+   - keyboard: arrows move, Enter picks, Escape closes; clicking outside closes too.
+
+   An <option> may carry `data-name` (the full name) and `data-desc` (the full description); without them the option
+   text serves as the name. Usage:
+
+       NaotaAgentPicker.enhance(selectEl, { title: t("ap.title"), placeholder: t("ap.search_ph") });
+
+   fold, itemsFrom, filterItems, rowsHtml and choose touch no DOM of their own, and tests/js/test_agent_picker.js
+   runs them inside a vm. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var W = typeof window !== "undefined" ? window : {};
+	var host = typeof window !== 'undefined' ? window : {};
+	var PHONE_QUERY = '(max-width: 640px)';
+	var PAGE_STEP = 6;
+	var HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-  function tr(key, vars) {
-    var s = W.t ? W.t(key, vars) : key;
-    if (vars) {
-      s = String(s).replace(/\{(\w+)\}/g, function (m, k) {
-        return Object.prototype.hasOwnProperty.call(vars, k) ? String(vars[k]) : m;
-      });
-    }
-    return s;
-  }
+	function asText(value) {
+		return String(value == null ? '' : value);
+	}
 
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
+	// A translated string, with {name} slots filled from `vars`; unknown slots stay as written.
+	function translate(key, vars) {
+		var text = host.t ? host.t(key, vars) : key;
+		if (!vars) return text;
+		return String(text).replace(/\{(\w+)\}/g, function (slot, name) {
+			return Object.prototype.hasOwnProperty.call(vars, name) ? String(vars[name]) : slot;
+		});
+	}
 
-  function ic(name) { return W.ic ? W.ic(name) : ""; }
+	function esc(value) {
+		return asText(value).replace(/[&<>"']/g, function (ch) {
+			return HTML_ESCAPES[ch];
+		});
+	}
 
-  // Lowercase, strip combining marks after NFD, and map the Vietnamese d-with-stroke (not a combining mark) to d,
-  // so "dao dien" finds the same words written with Vietnamese marks.
-  function fold(s) {
-    s = String(s == null ? "" : s);
-    if (s.normalize) s = s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    return s.replace(/\u0111/g, "d").replace(/\u0110/g, "D").toLowerCase().replace(/\s+/g, " ").trim();
-  }
+	function icon(name) {
+		return host.ic ? host.ic(name) : '';
+	}
 
-  // One item per <option>: { value, name, desc, disabled }.
-  function itemsFrom(select) {
-    var out = [];
-    var opts = (select && select.options) || [];
-    for (var i = 0; i < opts.length; i++) {
-      var o = opts[i];
-      var ds = o.dataset || {};
-      out.push({
-        value: String(o.value == null ? "" : o.value),
-        name: String(ds.name || o.textContent || o.text || o.value || "").trim(),
-        desc: String(ds.desc || "").trim(),
-        disabled: !!o.disabled,
-      });
-    }
-    return out;
-  }
+	// Lowercased, accents removed via NFD, whitespace collapsed. The Vietnamese d with stroke is a letter of its
+	// own rather than a combining mark, so it is mapped to d by hand; that way "dao dien" finds the accented words.
+	function fold(value) {
+		var text = asText(value);
+		if (text.normalize) text = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+		text = text.replace(/\u0111/g, 'd').replace(/\u0110/g, 'D');
+		return text.toLowerCase().replace(/\s+/g, ' ').trim();
+	}
 
-  // Every word of the query must appear in name, slug (value) or description. Items whose NAME holds every word
-  // come first, the rest keep their original order.
-  function filterItems(items, query) {
-    var words = fold(query).split(" ").filter(Boolean);
-    if (!words.length) return items.slice();
-    var inName = [], inRest = [];
-    items.forEach(function (it) {
-      var name = fold(it.name);
-      var hay = name + " " + fold(it.value) + " " + fold(it.value.replace(/[-_]+/g, " ")) + " " + fold(it.desc);
-      if (!words.every(function (w) { return hay.indexOf(w) >= 0; })) return;
-      (words.every(function (w) { return name.indexOf(w) >= 0; }) ? inName : inRest).push(it);
-    });
-    return inName.concat(inRest);
-  }
+	// One entry per <option>: { value, name, desc, disabled }.
+	function itemsFrom(selectEl) {
+		var options = (selectEl && selectEl.options) || [];
+		var items = [];
+		for (var n = 0; n < options.length; n++) {
+			var option = options[n];
+			var data = option.dataset || {};
+			var shownName = data.name || option.textContent || option.text || option.value || '';
+			items.push({
+				value: asText(option.value),
+				name: String(shownName).trim(),
+				desc: String(data.desc || '').trim(),
+				disabled: !!option.disabled,
+			});
+		}
+		return items;
+	}
 
-  function rowsHtml(items, selected, active, idPrefix) {
-    return items.map(function (it, i) {
-      var on = it.value === selected;
-      return '<div class="ap-row' + (on ? " is-sel" : "") + (i === active ? " is-active" : "") +
-        (it.disabled ? " is-off" : "") + '" role="option" id="' + esc(idPrefix + "-" + i) + '" data-idx="' + i +
-        '" aria-selected="' + (on ? "true" : "false") + '"' + (it.disabled ? ' aria-disabled="true"' : "") + ">" +
-        '<span class="ap-row-txt"><span class="ap-row-name">' + esc(it.name) + "</span>" +
-        (it.desc ? '<span class="ap-row-desc">' + esc(it.desc) + "</span>" : "") + "</span>" +
-        '<span class="ap-row-check">' + (on ? ic("check") : "") + "</span></div>";
-    }).join("");
-  }
+	function containsAll(haystack, words) {
+		for (var n = 0; n < words.length; n++) {
+			if (haystack.indexOf(words[n]) === -1) return false;
+		}
+		return true;
+	}
 
-  // Sets the hidden select's value and fires `change` (and `input`) the way a real pick would. Returns true when
-  // the value actually changed.
-  function choose(select, value) {
-    if (!select || String(select.value) === String(value)) return false;
-    select.value = value;
-    ["input", "change"].forEach(function (type) {
-      var ev;
-      if (typeof Event === "function") ev = new Event(type, { bubbles: true });
-      else if (typeof document !== "undefined") { ev = document.createEvent("Event"); ev.initEvent(type, true, false); }
-      if (ev && select.dispatchEvent) select.dispatchEvent(ev);
-    });
-    return true;
-  }
+	// Each word of the query has to occur in the name, the slug (value) or the description. Entries whose NAME holds
+	// all the words are listed first; everything else keeps its original order.
+	function filterItems(entries, text) {
+		var words = fold(text)
+			.split(' ')
+			.filter(function (word) {
+				return word !== '';
+			});
+		if (words.length === 0) return entries.slice();
+		var byName = [];
+		var byOther = [];
+		entries.forEach(function (item) {
+			var folded = fold(item.name);
+			var searchable = [
+				folded,
+				fold(item.value),
+				fold(item.value.replace(/[-_]+/g, ' ')),
+				fold(item.desc),
+			].join(' ');
+			if (!containsAll(searchable, words)) return;
+			if (containsAll(folded, words)) byName.push(item);
+			else byOther.push(item);
+		});
+		return byName.concat(byOther);
+	}
 
-  // ---------------------------------------------------------------- browser part
+	function rowHtml(item, index, selected, active, idPrefix) {
+		var isChosen = item.value === selected;
+		var classes = 'ap-row';
+		if (isChosen) classes += ' is-sel';
+		if (index === active) classes += ' is-active';
+		if (item.disabled) classes += ' is-off';
+		var open = [
+			'<div class="' + classes + '"',
+			' role="option" id="' + esc(idPrefix + '-' + index) + '"',
+			' data-idx="' + index + '"',
+			' aria-selected="' + String(isChosen) + '"',
+			item.disabled ? ' aria-disabled="true"' : '',
+			'>',
+		].join('');
+		var description = item.desc ? '<span class="ap-row-desc">' + esc(item.desc) + '</span>' : '';
+		var text =
+			'<span class="ap-row-txt"><span class="ap-row-name">' +
+			esc(item.name) +
+			'</span>' +
+			description +
+			'</span>';
+		var tick = '<span class="ap-row-check">' + (isChosen ? icon('check') : '') + '</span>';
+		return open + text + tick + '</div>';
+	}
 
-  var seq = 0;
-  var openState = null;   // the one popover open at a time
+	function rowsHtml(entries, chosenValue, activeIndex, prefix) {
+		var parts = [];
+		for (var n = 0; n < entries.length; n++)
+			parts.push(rowHtml(entries[n], n, chosenValue, activeIndex, prefix));
+		return parts.join('');
+	}
 
-  function isPhone() {
-    try { return W.matchMedia("(max-width: 640px)").matches; } catch (e) { return false; }
-  }
+	function makeEvent(type) {
+		if (typeof Event === 'function') return new Event(type, { bubbles: true });
+		if (typeof document === 'undefined') return null;
+		var legacy = document.createEvent('Event');
+		legacy.initEvent(type, true, false);
+		return legacy;
+	}
 
-  function close(refocus) {
-    var s = openState;
-    if (!s) return;
-    openState = null;
-    W.removeEventListener("resize", s.onResize);
-    if (s.layer.parentNode) s.layer.parentNode.removeChild(s.layer);
-    s.btn.setAttribute("aria-expanded", "false");
-    if (refocus) { try { s.btn.focus(); } catch (e) {} }
-  }
+	// Puts `value` into the hidden select and fires `input` then `change`, just like a real pick. True when the
+	// value really changed.
+	function choose(selectEl, wanted) {
+		if (!selectEl) return false;
+		if (String(selectEl.value) === String(wanted)) return false;
+		selectEl.value = wanted;
+		['input', 'change'].forEach(function (type) {
+			var event = makeEvent(type);
+			if (event && selectEl.dispatchEvent) selectEl.dispatchEvent(event);
+		});
+		return true;
+	}
 
-  function place(s) {
-    var pop = s.pop;
-    if (s.phone) { pop.style.cssText = ""; return; }
-    var r = s.btn.getBoundingClientRect();
-    var vw = W.innerWidth, vh = W.innerHeight, gap = 6, edge = 8;
-    var w = Math.min(Math.max(r.width, 340), vw - edge * 2);
-    var left = Math.min(Math.max(r.left, edge), vw - w - edge);
-    var below = vh - r.bottom - gap - edge, above = r.top - gap - edge;
-    var down = below >= 300 || below >= above;
-    var h = Math.min(440, down ? below : above);
-    pop.style.left = left + "px";
-    pop.style.width = w + "px";
-    pop.style.maxHeight = h + "px";
-    pop.style.top = down ? (r.bottom + gap) + "px" : "";
-    pop.style.bottom = down ? "" : (vh - r.top + gap) + "px";
-  }
+	/* ---- the part that needs a browser ---- */
 
-  function open(p, initial) {
-    if (openState) close(false);
-    var phone = isPhone();
-    var id = "ap" + (++seq);
-    var layer = document.createElement("div");
-    layer.className = "ap-layer" + (phone ? " is-phone" : "");
-    layer.innerHTML =
-      '<div class="ap-pop" role="dialog" aria-modal="true" aria-label="' + esc(p.opts.title || tr("ap.title")) + '">' +
-        '<div class="ap-head"><span class="ap-title">' + esc(p.opts.title || tr("ap.title")) + "</span>" +
-          '<button type="button" class="ap-x" aria-label="' + esc(tr("ap.close")) + '">' + ic("x") + "</button></div>" +
-        '<div class="ap-search">' + ic("search") +
-          '<input type="search" class="ap-q" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true"' +
-          ' aria-autocomplete="list" aria-controls="' + id + '-list" placeholder="' +
-          esc(p.opts.placeholder || tr("ap.search_ph")) + '"></div>' +
-        '<div class="ap-list" role="listbox" id="' + id + '-list"></div>' +
-        '<div class="ap-empty" hidden></div>' +
-      "</div>";
-    document.body.appendChild(layer);
-    var s = {
-      p: p, btn: p.btn, layer: layer, pop: layer.querySelector(".ap-pop"), q: layer.querySelector(".ap-q"),
-      list: layer.querySelector(".ap-list"), empty: layer.querySelector(".ap-empty"), id: id, phone: phone,
-      items: itemsFrom(p.select), shown: [], active: -1,
-    };
-    s.onResize = function () { if (!s.phone) place(s); };
-    openState = s;
-    p.btn.setAttribute("aria-expanded", "true");
-    W.addEventListener("resize", s.onResize);
+	var popupCount = 0;
+	var current = null; // the single popover that may be open
 
-    function render(keepActive) {
-      s.shown = filterItems(s.items, s.q.value);
-      var sel = String(p.select.value);
-      if (!keepActive) {
-        s.active = -1;
-        if (!s.q.value.trim()) s.shown.forEach(function (it, i) { if (it.value === sel) s.active = i; });
-        if (s.active < 0 && s.shown.length) s.active = 0;
-      }
-      s.list.innerHTML = rowsHtml(s.shown, sel, s.active, id);
-      s.empty.hidden = s.shown.length > 0;
-      s.empty.textContent = s.shown.length ? "" : tr("ap.empty", { q: s.q.value.trim() });
-      s.q.setAttribute("aria-activedescendant", s.active >= 0 ? id + "-" + s.active : "");
-      scrollToActive(!keepActive && !s.q.value.trim());
-    }
-    // On first open the chosen row sits mid-list so the agents around it show too; arrow keys scroll just enough.
-    function scrollToActive(center) {
-      var row = s.list.querySelector(".ap-row.is-active");
-      if (!row) return;
-      if (center) s.list.scrollTop = Math.max(0, row.offsetTop - (s.list.clientHeight - row.offsetHeight) / 2);
-      else if (row.scrollIntoView) row.scrollIntoView({ block: "nearest" });
-    }
-    function setActive(i) {
-      if (!s.shown.length) return;
-      s.active = Math.max(0, Math.min(s.shown.length - 1, i));
-      var rows = s.list.querySelectorAll(".ap-row");
-      for (var k = 0; k < rows.length; k++) rows[k].classList.toggle("is-active", k === s.active);
-      s.q.setAttribute("aria-activedescendant", id + "-" + s.active);
-      scrollToActive();
-    }
-    function pick(i) {
-      var it = s.shown[i];
-      if (!it || it.disabled) return;
-      choose(p.select, it.value);
-      p.refresh();
-      close(true);
-    }
+	function onPhone() {
+		try {
+			return host.matchMedia(PHONE_QUERY).matches;
+		} catch (err) {
+			return false;
+		}
+	}
 
-    s.q.addEventListener("input", function () { render(false); });
-    s.q.addEventListener("keydown", function (e) {
-      var k = e.key;
-      if (k === "ArrowDown") { e.preventDefault(); setActive(s.active + 1); }
-      else if (k === "ArrowUp") { e.preventDefault(); setActive(s.active - 1); }
-      else if (k === "PageDown") { e.preventDefault(); setActive(s.active + 6); }
-      else if (k === "PageUp") { e.preventDefault(); setActive(s.active - 6); }
-      else if (k === "Enter") { e.preventDefault(); if (s.active >= 0) pick(s.active); }
-      else if (k === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); }
-      else if (k === "Tab") { close(false); }
-    });
-    s.list.addEventListener("mousemove", function (e) {
-      var row = e.target.closest && e.target.closest(".ap-row");
-      if (row && +row.dataset.idx !== s.active) setActive(+row.dataset.idx);
-    });
-    s.list.addEventListener("click", function (e) {
-      var row = e.target.closest && e.target.closest(".ap-row");
-      if (row) pick(+row.dataset.idx);
-    });
-    layer.querySelector(".ap-x").addEventListener("click", function () { close(true); });
-    // A press on the layer itself (outside the panel) closes; mousedown so a drag that ends outside does not.
-    layer.addEventListener("mousedown", function (e) { if (e.target === layer) { e.preventDefault(); close(true); } });
-    layer.addEventListener("keydown", function (e) {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); }
-    });
+	function quietFocus(node) {
+		try {
+			node.focus();
+		} catch (err) {
+			/* focus is best effort */
+		}
+	}
 
-    if (initial) s.q.value = initial;
-    place(s);
-    render(false);
-    // Autofocus only on desktop: on a phone it would pop the keyboard over half the list before the owner has
-    // even seen it. The sheet still traps Escape and the close button.
-    if (!phone || initial) { try { s.q.focus(); } catch (e) {} }
-    else { try { s.pop.setAttribute("tabindex", "-1"); s.pop.focus(); } catch (e) {} }
-  }
+	function closePopup(giveFocusBack) {
+		var state = current;
+		if (!state) return;
+		current = null;
+		host.removeEventListener('resize', state.onResize);
+		var parent = state.layer.parentNode;
+		if (parent) parent.removeChild(state.layer);
+		state.btn.setAttribute('aria-expanded', 'false');
+		if (giveFocusBack) quietFocus(state.btn);
+	}
 
-  function enhance(select, opts) {
-    if (!select || typeof document === "undefined") return null;
-    if (select._agentPicker) { select._agentPicker.refresh(); return select._agentPicker; }
-    opts = opts || {};
-    var wrap = document.createElement("div");
-    wrap.className = "agent-picker" + (opts.className ? " " + opts.className : "");
-    var btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "ap-btn";
-    btn.setAttribute("aria-haspopup", "dialog");
-    btn.setAttribute("aria-expanded", "false");
-    if (select.id) btn.id = select.id + "Btn";
-    var aria = select.getAttribute("aria-label");
-    select.parentNode.insertBefore(wrap, select);
-    wrap.appendChild(btn);
-    wrap.appendChild(select);     // still in the DOM, still found by #id or .class
-    select.hidden = true;
-    select.classList.add("ap-native");
-    select.setAttribute("tabindex", "-1");
-    select.setAttribute("aria-hidden", "true");
-    // A <label for="select"> now points at a hidden control: move it onto the button.
-    if (select.id) {
-      var lab = document.querySelector('label[for="' + select.id + '"]');
-      if (lab) lab.setAttribute("for", btn.id);
-    }
+	// Desktop only: puts the popover under the button, or above it when there is clearly more room up there.
+	function position(state) {
+		var style = state.pop.style;
+		if (state.phone) {
+			style.cssText = '';
+			return;
+		}
+		var box = state.btn.getBoundingClientRect();
+		var viewW = host.innerWidth;
+		var viewH = host.innerHeight;
+		var GAP = 6;
+		var MARGIN = 8;
+		var width = Math.min(Math.max(box.width, 340), viewW - MARGIN * 2);
+		var spaceBelow = viewH - box.bottom - GAP - MARGIN;
+		var spaceAbove = box.top - GAP - MARGIN;
+		var downwards = spaceBelow >= 300 || spaceBelow >= spaceAbove;
+		style.left = Math.min(Math.max(box.left, MARGIN), viewW - width - MARGIN) + 'px';
+		style.width = width + 'px';
+		style.maxHeight = Math.min(440, downwards ? spaceBelow : spaceAbove) + 'px';
+		style.top = downwards ? box.bottom + GAP + 'px' : '';
+		style.bottom = downwards ? '' : viewH - box.top + GAP + 'px';
+	}
 
-    var p = { select: select, btn: btn, wrap: wrap, opts: opts };
-    p.refresh = function () {
-      var items = itemsFrom(select);
-      var cur = null;
-      for (var i = 0; i < items.length; i++) if (items[i].value === String(select.value)) { cur = items[i]; break; }
-      var name = cur ? cur.name : tr("ap.none");
-      btn.innerHTML = '<span class="ap-btn-txt"><span class="ap-btn-name">' + esc(name) + "</span>" +
-        (cur && cur.desc && opts.showDesc !== false ? '<span class="ap-btn-desc">' + esc(cur.desc) + "</span>" : "") +
-        "</span>" + '<span class="ap-btn-chev">' + ic("chevron-down") + "</span>";
-      btn.title = cur && cur.desc ? cur.name + ": " + cur.desc : name;
-      if (aria) btn.setAttribute("aria-label", aria + ": " + name);
-      btn.disabled = !!select.disabled;
-    };
-    p.open = function (q) { open(p, q); };
-    p.close = function () { close(false); };
+	function popupHtml(picker, id) {
+		var title = esc(picker.opts.title || translate('ap.title'));
+		var hint = esc(picker.opts.placeholder || translate('ap.search_ph'));
+		var listId = id + '-list';
+		return [
+			'<div class="ap-pop" role="dialog" aria-modal="true" aria-label="' + title + '">',
+			'<div class="ap-head"><span class="ap-title">' + title + '</span>',
+			'<button type="button" class="ap-x" aria-label="' + esc(translate('ap.close')) + '">',
+			icon('x') + '</button></div>',
+			'<div class="ap-search">' + icon('search'),
+			'<input type="search" class="ap-q" autocomplete="off" spellcheck="false" role="combobox"',
+			' aria-expanded="true" aria-autocomplete="list" aria-controls="' + listId + '"',
+			' placeholder="' + hint + '"></div>',
+			'<div class="ap-list" role="listbox" id="' + listId + '"></div>',
+			'<div class="ap-empty" hidden></div>',
+			'</div>',
+		].join('');
+	}
 
-    btn.addEventListener("click", function () {
-      if (openState && openState.p === p) close(true); else open(p, "");
-    });
-    btn.addEventListener("keydown", function (e) {
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); open(p, ""); }
-      // Typing a letter on the closed button starts a search with it.
-      else if (e.key && e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault(); open(p, e.key);
-      }
-    });
-    select.addEventListener("change", p.refresh);
-    // Code that rebuilds the options (or flips `selected`) keeps the button in sync without knowing about it.
-    if (typeof MutationObserver === "function") {
-      new MutationObserver(p.refresh).observe(select, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ["selected", "disabled", "data-name", "data-desc"] });
-    }
-    select._agentPicker = p;
-    p.refresh();
-    return p;
-  }
+	function rowIndex(event) {
+		var row = event.target.closest && event.target.closest('.ap-row');
+		return row ? +row.dataset.idx : null;
+	}
 
-  var api = { enhance: enhance, close: close, fold: fold, itemsFrom: itemsFrom, filterItems: filterItems,
-    rowsHtml: rowsHtml, choose: choose };
-  W.NaotaAgentPicker = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	function open(picker, initial) {
+		if (current) closePopup(false);
+		var phone = onPhone();
+		popupCount += 1;
+		var id = 'ap' + popupCount;
+		var layer = document.createElement('div');
+		layer.className = phone ? 'ap-layer is-phone' : 'ap-layer';
+		layer.innerHTML = popupHtml(picker, id);
+		document.body.appendChild(layer);
+		var state = {
+			p: picker,
+			btn: picker.btn,
+			layer: layer,
+			pop: layer.querySelector('.ap-pop'),
+			q: layer.querySelector('.ap-q'),
+			list: layer.querySelector('.ap-list'),
+			empty: layer.querySelector('.ap-empty'),
+			id: id,
+			phone: phone,
+			items: itemsFrom(picker.select),
+			shown: [],
+			active: -1,
+		};
+		var box = state.q;
+		var list = state.list;
+		state.onResize = function () {
+			if (!state.phone) position(state);
+		};
+		current = state;
+		picker.btn.setAttribute('aria-expanded', 'true');
+		host.addEventListener('resize', state.onResize);
+
+		// When the list first opens the chosen row is centred, so its neighbours show as well; arrow keys only
+		// scroll as far as needed.
+		function revealActive(centre) {
+			var row = list.querySelector('.ap-row.is-active');
+			if (!row) return;
+			if (centre) {
+				list.scrollTop = Math.max(0, row.offsetTop - (list.clientHeight - row.offsetHeight) / 2);
+			} else if (row.scrollIntoView) {
+				row.scrollIntoView({ block: 'nearest' });
+			}
+		}
+
+		function defaultActive(chosen) {
+			var found = -1;
+			if (!box.value.trim()) {
+				state.shown.forEach(function (item, n) {
+					if (item.value === chosen) found = n;
+				});
+			}
+			return found < 0 && state.shown.length ? 0 : found;
+		}
+
+		function redraw(keepActive) {
+			state.shown = filterItems(state.items, box.value);
+			var chosen = String(picker.select.value);
+			if (!keepActive) state.active = defaultActive(chosen);
+			var query = box.value.trim();
+			var count = state.shown.length;
+			list.innerHTML = rowsHtml(state.shown, chosen, state.active, id);
+			state.empty.hidden = count > 0;
+			state.empty.textContent = count ? '' : translate('ap.empty', { q: query });
+			box.setAttribute('aria-activedescendant', state.active >= 0 ? id + '-' + state.active : '');
+			revealActive(!keepActive && !query);
+		}
+
+		function moveTo(target) {
+			var count = state.shown.length;
+			if (!count) return;
+			state.active = Math.min(count - 1, Math.max(0, target));
+			var rows = list.querySelectorAll('.ap-row');
+			for (var n = 0; n < rows.length; n++)
+				rows[n].classList.toggle('is-active', n === state.active);
+			box.setAttribute('aria-activedescendant', id + '-' + state.active);
+			revealActive();
+		}
+
+		function pick(index) {
+			var item = state.shown[index];
+			if (!item || item.disabled) return;
+			choose(picker.select, item.value);
+			picker.refresh();
+			closePopup(true);
+		}
+
+		var STEPS = { ArrowDown: 1, ArrowUp: -1, PageDown: PAGE_STEP, PageUp: -PAGE_STEP };
+
+		box.addEventListener('input', function () {
+			redraw(false);
+		});
+		box.addEventListener('keydown', function (event) {
+			var key = event.key;
+			if (Object.prototype.hasOwnProperty.call(STEPS, key)) {
+				event.preventDefault();
+				moveTo(state.active + STEPS[key]);
+			} else if (key === 'Enter') {
+				event.preventDefault();
+				if (state.active >= 0) pick(state.active);
+			} else if (key === 'Escape') {
+				event.preventDefault();
+				event.stopPropagation();
+				closePopup(true);
+			} else if (key === 'Tab') {
+				closePopup(false);
+			}
+		});
+		list.addEventListener('mousemove', function (event) {
+			var index = rowIndex(event);
+			if (index !== null && index !== state.active) moveTo(index);
+		});
+		list.addEventListener('click', function (event) {
+			var index = rowIndex(event);
+			if (index !== null) pick(index);
+		});
+		layer.querySelector('.ap-x').addEventListener('click', function () {
+			closePopup(true);
+		});
+		// Pressing the layer itself (outside the panel) closes. It listens to mousedown, so a drag that merely ends
+		// outside does not count.
+		layer.addEventListener('mousedown', function (event) {
+			if (event.target !== layer) return;
+			event.preventDefault();
+			closePopup(true);
+		});
+		layer.addEventListener('keydown', function (event) {
+			if (event.key !== 'Escape') return;
+			event.preventDefault();
+			event.stopPropagation();
+			closePopup(true);
+		});
+
+		if (initial) box.value = initial;
+		position(state);
+		redraw(false);
+		// Focus the search box on desktop only. On a phone it would raise the keyboard over half the list before
+		// the owner had even looked at it; the sheet still handles Escape and the close button.
+		if (phone && !initial) {
+			try {
+				state.pop.setAttribute('tabindex', '-1');
+				state.pop.focus();
+			} catch (err) {
+				/* focus is best effort */
+			}
+		} else {
+			quietFocus(box);
+		}
+	}
+
+	function buttonHtml(entry, name, showDesc) {
+		var withDesc = entry && entry.desc && showDesc !== false;
+		var desc = withDesc ? '<span class="ap-btn-desc">' + esc(entry.desc) + '</span>' : '';
+		var label =
+			'<span class="ap-btn-txt"><span class="ap-btn-name">' +
+			esc(name) +
+			'</span>' +
+			desc +
+			'</span>';
+		return label + '<span class="ap-btn-chev">' + icon('chevron-down') + '</span>';
+	}
+
+	// Typing a printable letter on the closed button starts a search with that letter.
+	function startsSearch(event) {
+		var key = event.key;
+		var modified = event.ctrlKey || event.metaKey || event.altKey;
+		return !!key && key.length === 1 && key !== ' ' && !modified;
+	}
+
+	function enhance(selectEl, options) {
+		if (!selectEl || typeof document === 'undefined') return null;
+		var existing = selectEl._agentPicker;
+		if (existing) {
+			existing.refresh();
+			return existing;
+		}
+		var settings = options || {};
+		var wrap = document.createElement('div');
+		wrap.className = settings.className ? 'agent-picker ' + settings.className : 'agent-picker';
+		var btn = document.createElement('button');
+		btn.type = 'button';
+		btn.className = 'ap-btn';
+		btn.setAttribute('aria-haspopup', 'dialog');
+		btn.setAttribute('aria-expanded', 'false');
+		if (selectEl.id) btn.id = selectEl.id + 'Btn';
+		var ariaLabel = selectEl.getAttribute('aria-label');
+		selectEl.parentNode.insertBefore(wrap, selectEl);
+		wrap.appendChild(btn);
+		// Still in the page, so lookups by #id or .class keep finding it.
+		wrap.appendChild(selectEl);
+		selectEl.hidden = true;
+		selectEl.classList.add('ap-native');
+		selectEl.setAttribute('tabindex', '-1');
+		selectEl.setAttribute('aria-hidden', 'true');
+		// A <label for="select"> would now point at a hidden control, so it is moved onto the button.
+		var forLabel = selectEl.id ? document.querySelector('label[for="' + selectEl.id + '"]') : null;
+		if (forLabel) forLabel.setAttribute('for', btn.id);
+
+		var picker = { select: selectEl, btn: btn, wrap: wrap, opts: settings };
+		picker.refresh = function () {
+			var wanted = String(selectEl.value);
+			var entry = null;
+			itemsFrom(selectEl).some(function (item) {
+				if (item.value !== wanted) return false;
+				entry = item;
+				return true;
+			});
+			var name = entry ? entry.name : translate('ap.none');
+			btn.innerHTML = buttonHtml(entry, name, settings.showDesc);
+			btn.title = entry && entry.desc ? entry.name + ': ' + entry.desc : name;
+			if (ariaLabel) btn.setAttribute('aria-label', ariaLabel + ': ' + name);
+			btn.disabled = !!selectEl.disabled;
+		};
+		picker.open = function (query) {
+			open(picker, query);
+		};
+		picker.close = function () {
+			closePopup(false);
+		};
+
+		btn.addEventListener('click', function () {
+			if (current && current.p === picker) closePopup(true);
+			else open(picker, '');
+		});
+		btn.addEventListener('keydown', function (event) {
+			var arrow = event.key === 'ArrowDown' || event.key === 'ArrowUp';
+			if (!arrow && !startsSearch(event)) return;
+			event.preventDefault();
+			open(picker, arrow ? '' : event.key);
+		});
+		selectEl.addEventListener('change', picker.refresh);
+		// Code that rebuilds the options, or flips `selected`, keeps the button in step without knowing about it.
+		if (typeof MutationObserver === 'function') {
+			var watcher = new MutationObserver(picker.refresh);
+			watcher.observe(selectEl, {
+				childList: true,
+				subtree: true,
+				attributes: true,
+				attributeFilter: ['selected', 'disabled', 'data-name', 'data-desc'],
+			});
+		}
+		selectEl._agentPicker = picker;
+		picker.refresh();
+		return picker;
+	}
+
+	var exported = {
+		enhance: enhance,
+		close: closePopup,
+		fold: fold,
+		itemsFrom: itemsFrom,
+		filterItems: filterItems,
+		rowsHtml: rowsHtml,
+		choose: choose,
+	};
+	host.NaotaAgentPicker = exported;
+	if (typeof module !== 'undefined' && module.exports) module.exports = exported;
 })();

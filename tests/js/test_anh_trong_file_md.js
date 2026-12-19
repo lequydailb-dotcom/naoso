@@ -1,162 +1,244 @@
-/* Ảnh trong file .md phải HIỆN, kể cả khi note nằm trong thư mục con.
+/* Images inside a .md note must SHOW, including when the note sits in a subfolder.
 
        node tests/js/test_anh_trong_file_md.js
 
-   Ghi nhận: "ở file .md hiện tại đang không hiển thị ảnh, nếu có chèn link ảnh hoặc là
-   tham chiếu đến ảnh trong folder cũng nên hiển thị ảnh trong file .md nhé."
+   Report: the open .md file showed no images; a pasted image link, or a reference to an image in
+   a folder, should render inside the .md file too.
 
-   Nguyên nhân: mdToHtml phân giải MỌI đường dẫn tương đối theo GỐC BRAIN. Note nằm ở
-   "06 - Sources/Ghi chu/note.md" mà viết ![](anh.jpg) thì Naota đi tìm <brain>/anh.jpg - không
-   bao giờ có - nên ảnh thành một ô xám. Obsidian, VS Code và GitHub đều hiểu đường dẫn đó là
-   "cạnh chính file này".
+   Cause: mdToHtml resolved EVERY relative path from the BRAIN ROOT. A note at
+   "06 - Sources/Ghi chu/note.md" containing ![](anh.jpg) made NAOSO look for <brain>/anh.jpg,
+   which never exists, so the image became a grey box. Obsidian, VS Code and GitHub all read that
+   path as "next to this file".
 
-   Test CHẠY THẬT mdToHtml (require thẳng chat-render.js) rồi soi URL nó sinh ra, và chạy thật
-   ntImgGone trên một thẻ <img> giả để chắc chuỗi dự phòng có hoạt động. */
-const assert = require("assert");
-const path = require("path");
+   mdToHtml really runs here (chat-render.js is required directly) and the URLs it produces are
+   inspected; imgGone also runs on a fake <img> so the fallback chain is proven to work. */
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.resolve(__dirname, "..", "..");
-const CR = require(path.join(ROOT, "dashboard", "chat-render.js"));
+const REPO = path.resolve(__dirname, '..', '..');
+const chatRender = require(path.join(REPO, 'dashboard', 'chat-render.js'));
+const readDashboard = (name) => fs.readFileSync(path.join(REPO, 'dashboard', name), 'utf8');
 
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
 
-const THU_MUC = "06 - Sources/Ghi chu";
-function ve(md, thuMuc) {
-  return CR.mdToHtml(md, "brain", { trinhSua: true, thuMuc: thuMuc === undefined ? THU_MUC : thuMuc });
-}
-// path= trong URL đầu tiên của chuỗi html (đã giải mã).
-function duongDan(html) {
-  const m = /src="([^"]*)"/.exec(html);
-  if (!m) return null;
-  const q = /[?&]path=([^&"]*)/.exec(m[1].replace(/&amp;/g, "&"));
-  return q ? decodeURIComponent(q[1]) : m[1];
-}
-// Danh sách chỗ dự phòng (data-nt-thu), đã giải mã thành đường dẫn.
-function duPhong(html) {
-  const m = /data-nt-thu="([^"]*)"/.exec(html);
-  if (!m) return [];
-  return m[1].replace(/&amp;/g, "&").split("|").map((u) => {
-    const q = /[?&]path=([^&]*)/.exec(u);
-    return q ? decodeURIComponent(q[1]) : u;
-  });
+const NOTE_FOLDER = '06 - Sources/Ghi chu';
+
+// Renders markdown the way the .md editor does, for a note in `folder` (NOTE_FOLDER by default).
+function renderNote(markdown, folder = NOTE_FOLDER) {
+  return chatRender.mdToHtml(markdown, 'brain', { trinhSua: true, thuMuc: folder });
 }
 
-// ---- 1. Ảnh cạnh chính file note (cái lỗi đã gặp) ----
-{
-  const h = ve("![ảnh](anh.jpg)");
-  check("ảnh cạnh note tìm theo THƯ MỤC CỦA NOTE trước",
-    duongDan(h) === THU_MUC + "/anh.jpg", duongDan(h));
-  check("vẫn còn đường lui về gốc brain (note cũ đang trỏ kiểu đó)",
-    duPhong(h).indexOf("anh.jpg") >= 0, duPhong(h).join(", "));
-  check("và đường lui vào attachments (nơi Naota cất ảnh nó sinh ra)",
-    duPhong(h).indexOf("attachments/anh.jpg") >= 0, duPhong(h).join(", "));
-  check("có dựng ra thẻ <img> thật, không phải chữ trơ", /<img[^>]*class="chat-img"/.test(h));
+// Turns a /files/raw?path=... URL back into the vault path it asks for.
+function vaultPathOf(url, stopChars) {
+  const found = new RegExp('[?&]path=([^' + stopChars + ']*)').exec(url);
+  return found ? decodeURIComponent(found[1]) : url;
 }
 
-// ---- 2. Ảnh trong thư mục con cạnh note ----
-{
-  const h = ve("![x](./hinh/a2.png)");
-  check("./hinh/a2.png tính theo thư mục note", duongDan(h) === THU_MUC + "/hinh/a2.png", duongDan(h));
+// The vault path behind the first src="..." in the html, or null when there is no src.
+function primaryPath(html) {
+  const src = /src="([^"]*)"/.exec(html);
+  if (!src) return null;
+  return vaultPathOf(src[1].replace(/&amp;/g, '&'), '&"');
 }
 
-// ---- 3. ".." phải được THU GỌN tại chỗ, không gửi thẳng cho server ----
-{
-  const h = ve("![x](../attachments/a3.png)");
-  check("..  thu gọn thành đường dẫn thật", duongDan(h) === "06 - Sources/attachments/a3.png",
-    duongDan(h));
-  check('không còn chuỗi ".." nào trong URL (server sẽ từ chối nó)',
-    (duongDan(h) || "").indexOf("..") < 0 && duPhong(h).every((p) => p.indexOf("..") < 0),
-    duongDan(h) + " | " + duPhong(h).join(", "));
+// The fallback locations listed in data-nt-thu, as vault paths.
+function fallbackPaths(html) {
+  const attr = /data-nt-thu="([^"]*)"/.exec(html);
+  if (!attr) return [];
+  return attr[1]
+    .replace(/&amp;/g, '&')
+    .split('|')
+    .map((url) => vaultPathOf(url, '&'));
 }
 
-// ---- 4. Ảnh nhúng kiểu Obsidian ![[...]] ----
-{
-  const h = ve("![[anh4.png]]");
-  check("![[anh4.png]] cũng tìm cạnh note trước", duongDan(h) === THU_MUC + "/anh4.png", duongDan(h));
-  check("và cũng có đủ chỗ dự phòng", duPhong(h).length >= 2, duPhong(h).join(", "));
+function checkImageBesideNote() {
+  // The case from the report.
+  const html = renderNote('![ảnh](anh.jpg)');
+  const fallbacks = fallbackPaths(html);
+  check(
+    'ảnh cạnh note tìm theo THƯ MỤC CỦA NOTE trước',
+    primaryPath(html) === NOTE_FOLDER + '/anh.jpg',
+    primaryPath(html),
+  );
+  check(
+    'vẫn còn đường lui về gốc brain (note cũ đang trỏ kiểu đó)',
+    fallbacks.indexOf('anh.jpg') >= 0,
+    fallbacks.join(', '),
+  );
+  check(
+    'và đường lui vào attachments (nơi NAOSO cất ảnh nó sinh ra)',
+    fallbacks.indexOf('attachments/anh.jpg') >= 0,
+    fallbacks.join(', '),
+  );
+  check('có dựng ra thẻ <img> thật, không phải chữ trơ', /<img[^>]*class="chat-img"/.test(html));
 }
 
-// ---- 5. Không được đụng vào ảnh ngoài ----
-{
-  const h = ve("![web](https://vi.du/a.png)");
-  check("ảnh URL ngoài giữ nguyên", /src="https:\/\/vi\.du\/a\.png"/.test(h), h.slice(0, 120));
-  check("ảnh ngoài KHÔNG bị gắn chỗ dự phòng", !/data-nt-thu/.test(h));
-  const h2 = ve("![d](data:image/png;base64,iVBOR)");
-  check("ảnh data: giữ nguyên", /src="data:image\/png/.test(h2));
+function checkRelativeForms() {
+  const subfolder = primaryPath(renderNote('![x](./hinh/a2.png)'));
+  check(
+    './hinh/a2.png tính theo thư mục note',
+    subfolder === NOTE_FOLDER + '/hinh/a2.png',
+    subfolder,
+  );
+
+  // ".." has to be collapsed here; the server refuses a path that still contains it.
+  const parentHtml = renderNote('![x](../attachments/a3.png)');
+  const parentPath = primaryPath(parentHtml);
+  const parentFallbacks = fallbackPaths(parentHtml);
+  check(
+    '..  thu gọn thành đường dẫn thật',
+    parentPath === '06 - Sources/attachments/a3.png',
+    parentPath,
+  );
+  check(
+    'không còn chuỗi ".." nào trong URL (server sẽ từ chối nó)',
+    (parentPath || '').indexOf('..') < 0 && parentFallbacks.every((p) => p.indexOf('..') < 0),
+    parentPath + ' | ' + parentFallbacks.join(', '),
+  );
+
+  // Obsidian-style embeds follow the same rule.
+  const embedHtml = renderNote('![[anh4.png]]');
+  check(
+    '![[anh4.png]] cũng tìm cạnh note trước',
+    primaryPath(embedHtml) === NOTE_FOLDER + '/anh4.png',
+    primaryPath(embedHtml),
+  );
+  const embedFallbacks = fallbackPaths(embedHtml);
+  check('và cũng có đủ chỗ dự phòng', embedFallbacks.length >= 2, embedFallbacks.join(', '));
 }
 
-// ---- 6. Không truyền thư mục thì giữ ĐÚNG hành vi cũ (gốc brain) ----
-{
-  const h = ve("![x](anh.jpg)", "");
-  check("không có thư mục thì vẫn phân giải theo gốc brain như trước",
-    duongDan(h) === "anh.jpg", duongDan(h));
-  const h2 = CR.mdToHtml("![x](anh.jpg)", "brain");
-  check("gọi mdToHtml kiểu cũ (2 tham số) không đổi hành vi", duongDan(h2) === "anh.jpg",
-    duongDan(h2));
+function checkOutsideImagesUntouched() {
+  const webHtml = renderNote('![web](https://vi.du/a.png)');
+  check(
+    'ảnh URL ngoài giữ nguyên',
+    /src="https:\/\/vi\.du\/a\.png"/.test(webHtml),
+    webHtml.slice(0, 120),
+  );
+  check('ảnh ngoài KHÔNG bị gắn chỗ dự phòng', !/data-nt-thu/.test(webHtml));
+  const dataHtml = renderNote('![d](data:image/png;base64,iVBOR)');
+  check('ảnh data: giữ nguyên', /src="data:image\/png/.test(dataHtml));
 }
 
-// ---- 7. Thư mục KHÔNG được rò sang lần render sau ----
-{
-  ve("![x](anh.jpg)");
-  const h = CR.mdToHtml("![x](anh.jpg)", "brain");
-  check("render xong thì trả thư mục về như cũ, không dính sang tin nhắn chat",
-    duongDan(h) === "anh.jpg", duongDan(h));
+function checkOldCallersUnchanged() {
+  const noFolder = primaryPath(renderNote('![x](anh.jpg)', ''));
+  check(
+    'không có thư mục thì vẫn phân giải theo gốc brain như trước',
+    noFolder === 'anh.jpg',
+    noFolder,
+  );
+  const twoArgs = primaryPath(chatRender.mdToHtml('![x](anh.jpg)', 'brain'));
+  check('gọi mdToHtml kiểu cũ (2 tham số) không đổi hành vi', twoArgs === 'anh.jpg', twoArgs);
+
+  // The folder of one render must not leak into the next one (a chat message, say).
+  renderNote('![x](anh.jpg)');
+  const nextRender = primaryPath(chatRender.mdToHtml('![x](anh.jpg)', 'brain'));
+  check(
+    'render xong thì trả thư mục về như cũ, không dính sang tin nhắn chat',
+    nextRender === 'anh.jpg',
+    nextRender,
+  );
 }
 
-// ---- 8. ntImgGone: phải THỬ chỗ kế tiếp trước khi bỏ cuộc ----
-{
-  // Thẻ <img> giả, đủ những gì imgGone đụng tới.
-  function imgGia(src, thu) {
-    const attrs = { src: src, "data-nt-thu": thu };
-    return {
-      attrs: attrs,
-      parentNode: { tagName: "A", className: "nt-img-link", href: src,
-        setAttribute(k, v) { if (k === "href") this.href = v; } },
-      getAttribute: (k) => (k in attrs ? attrs[k] : null),
-      setAttribute(k, v) { attrs[k] = v; },
-      removeAttribute(k) { delete attrs[k]; },
-      replaceWith() { attrs._dathay = true; },
-    };
-  }
-  const el = imgGia("/files/raw?path=A", "/files/raw?path=B|/files/raw?path=C");
-  CR.imgGone(el);
-  check("hỏng lần 1 thì đổi sang chỗ thứ hai, KHÔNG hiện ô xám",
-    el.attrs.src === "/files/raw?path=B" && !el.attrs._dathay, el.attrs.src);
-  check("thẻ <a> bọc ngoài đi theo, bấm vào không mở URL vừa hỏng",
-    el.parentNode.href === "/files/raw?path=B", el.parentNode.href);
-  check("danh sách còn lại ngắn đi một", el.attrs["data-nt-thu"] === "/files/raw?path=C",
-    el.attrs["data-nt-thu"]);
-  CR.imgGone(el);
-  check("hỏng lần 2 thì sang chỗ cuối", el.attrs.src === "/files/raw?path=C" && !el.attrs._dathay,
-    el.attrs.src);
-  check("hết chỗ thử thì bỏ thuộc tính đi", el.attrs["data-nt-thu"] === undefined);
+// A fake <img> with just what imgGone touches, wrapped in its .nt-img-link anchor.
+function fakeImage(src, fallbackList) {
+  const attrs = { src, 'data-nt-thu': fallbackList };
+  return {
+    attrs,
+    parentNode: {
+      tagName: 'A',
+      className: 'nt-img-link',
+      href: src,
+      setAttribute(name, value) {
+        if (name === 'href') this.href = value;
+      },
+    },
+    getAttribute: (name) => (name in attrs ? attrs[name] : null),
+    setAttribute(name, value) {
+      attrs[name] = value;
+    },
+    removeAttribute(name) {
+      delete attrs[name];
+    },
+    replaceWith() {
+      attrs._dathay = true;
+    },
+  };
 }
 
-// ---- 9. HAI trình sửa .md đều phải TRUYỀN thư mục vào, không thì bản vá trên vô nghĩa ----
-// Naota có hai khung mở file .md khác hẳn nhau (xem test_nut_chia_se_trinh_sua_dinh.js). Quên
-// một cái là ảnh vẫn không hiện ở khung đó, mà mọi phép thử trên vẫn xanh.
-{
-  const fs = require("fs");
-  const csrc = fs.readFileSync(path.join(ROOT, "dashboard", "console.js"), "utf8");
-  const fsrc = fs.readFileSync(path.join(ROOT, "dashboard", "file-editor.js"), "utf8");
-  const goiCon = csrc.match(/mdToHtml\(ta\.value[^)]*\)/g) || [];
-  check("trình sửa định (console.js) gọi mdToHtml ở cả 2 chỗ và chỗ nào cũng truyền thuMuc",
-    goiCon.length >= 2 && goiCon.every((g) => g.indexOf("thuMuc") >= 0),
-    goiCon.join("  ||  "));
-  const goiFe = fsrc.match(/mdToHtml\(ta\.value[^)]*\)/g) || [];
-  check("trình sửa modal (file-editor.js) cũng vậy",
-    goiFe.length >= 2 && goiFe.every((g) => g.indexOf("thuMuc") >= 0),
-    goiFe.join("  ||  "));
-  check("console.js lấy thư mục từ đường dẫn file đang mở",
-    /neThuMuc\s*=\s*rel\.includes\("\/"\)/.test(csrc));
-  check("file-editor.js lấy thư mục từ đường dẫn file đang mở",
-    /thuMuc\s*=\s*ceil\.indexOf\("\/"\)/.test(fsrc));
+function checkFallbackChain() {
+  // imgGone must move on to the next location before giving up.
+  const image = fakeImage('/files/raw?path=A', '/files/raw?path=B|/files/raw?path=C');
+  chatRender.imgGone(image);
+  check(
+    'hỏng lần 1 thì đổi sang chỗ thứ hai, KHÔNG hiện ô xám',
+    image.attrs.src === '/files/raw?path=B' && !image.attrs._dathay,
+    image.attrs.src,
+  );
+  check(
+    'thẻ <a> bọc ngoài đi theo, bấm vào không mở URL vừa hỏng',
+    image.parentNode.href === '/files/raw?path=B',
+    image.parentNode.href,
+  );
+  check(
+    'danh sách còn lại ngắn đi một',
+    image.attrs['data-nt-thu'] === '/files/raw?path=C',
+    image.attrs['data-nt-thu'],
+  );
+  chatRender.imgGone(image);
+  check(
+    'hỏng lần 2 thì sang chỗ cuối',
+    image.attrs.src === '/files/raw?path=C' && !image.attrs._dathay,
+    image.attrs.src,
+  );
+  check('hết chỗ thử thì bỏ thuộc tính đi', image.attrs['data-nt-thu'] === undefined);
 }
 
-console.log("");
-if (fails.length) { console.log("FAILED: " + fails.length); process.exit(1); }
-console.log("Tất cả đều xanh.");
+// NAOSO has two quite different .md editors (see test_nut_chia_se_trinh_sua_dinh.js). If one of
+// them forgets to pass the folder, images stay broken there while every check above is green.
+function checkBothEditorsPassFolder() {
+  const consoleSource = readDashboard('console.js');
+  const editorSource = readDashboard('file-editor.js');
+  const previewCalls = (source) => source.match(/mdToHtml\(ta\.value[^)]*\)/g) || [];
+  const passFolder = (calls) => calls.length >= 2 && calls.every((c) => c.indexOf('thuMuc') >= 0);
+
+  const consoleCalls = previewCalls(consoleSource);
+  check(
+    'trình sửa định (console.js) gọi mdToHtml ở cả 2 chỗ và chỗ nào cũng truyền thuMuc',
+    passFolder(consoleCalls),
+    consoleCalls.join('  ||  '),
+  );
+  const editorCalls = previewCalls(editorSource);
+  check(
+    'trình sửa modal (file-editor.js) cũng vậy',
+    passFolder(editorCalls),
+    editorCalls.join('  ||  '),
+  );
+  check(
+    'console.js lấy thư mục từ đường dẫn file đang mở',
+    /neThuMuc\s*=\s*rel\.includes\(['"]\/['"]\)/.test(consoleSource),
+  );
+  check(
+    'file-editor.js lấy thư mục từ đường dẫn file đang mở',
+    /folder\s*=\s*filePath\.indexOf\(['"]\/['"]\)/.test(editorSource) &&
+      /thuMuc: folder/.test(editorSource),
+  );
+}
+
+checkImageBesideNote();
+checkRelativeForms();
+checkOutsideImagesUntouched();
+checkOldCallersUnchanged();
+checkFallbackChain();
+checkBothEditorsPassFolder();
+
+console.log('');
+if (failed.length) {
+  console.log('FAILED: ' + failed.length);
+  process.exit(1);
+}
+console.log('Tất cả đều xanh.');

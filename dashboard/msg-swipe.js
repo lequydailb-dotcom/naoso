@@ -1,113 +1,159 @@
-/* msg-swipe.js - swipe a chat message to the left to quote it, on a touch screen.
+/* msg-swipe.js: on a touch screen, swipe a chat message to the left to quote it (window.NaotaMsgSwipe).
 
-   On a phone, swiping a chat bubble to the left quotes that message,
-   so quoting a message does not need the long-press menu or the small Quote button. Like Zalo and
-   Messenger: the bubble follows the finger to the left, a quote mark appears on the right once the swipe is far enough
-   (SWIPE_AT), and lifting the finger there quotes the message. Lifting earlier, or moving mostly up or down (scrolling the
-   chat), springs the bubble back and does nothing.
+   On a phone this saves reaching for the long-press menu or the small Quote button. As in Zalo and Messenger the
+   bubble follows the finger leftwards, a quote mark shows on the right once the pull is long enough (SWIPE_AT), and
+   letting go there quotes the message. Letting go sooner, or moving mostly up or down (scrolling the chat), springs
+   the bubble back and nothing happens.
 
-   bind(root, opts) is generic: opts.selector (the messages), opts.bubble (the part that moves), opts.can(msg) (may this
-   message be swiped), opts.run(msg) (what a full swipe does). The mouse is left alone: on a computer dragging selects
-   text. A touch that starts in a box that scrolls sideways (a wide code block or table) scrolls that box instead.
-   decide() is pure so node tests can run it: tests/js/test_msg_swipe.js. */
-(function () {
-  "use strict";
+   bind(root, opts) is generic: opts.selector picks the messages, opts.bubble the part that moves, opts.can(msg) says
+   whether a message may be swiped and opts.run(msg) is what a full swipe does. The mouse is ignored, since dragging on
+   a computer selects text. A touch that begins in a sideways-scrolling box (a wide code block or table) scrolls that
+   box instead. decide() is pure so node tests can call it: tests/js/test_msg_swipe.js. */
+(() => {
+	'use strict';
 
-  var SWIPE_AT = 60;      // px to the left that counts as "quote this"
-  var MAX_PULL = 90;      // the bubble never travels further than this
-  var START = 12;         // px of movement before a swipe or a scroll is told apart
+	const SWIPE_AT = 60; // leftward px that mean "quote this"
+	const MAX_PULL = 90; // the bubble never travels further
+	const DEAD_ZONE = 12; // px of motion before a swipe can be told from a scroll
+	const SPRING_MS = 200;
+	const INTERACTIVE = 'button, a, input, textarea, select, summary, [contenteditable]';
 
-  // One move of the finger, `dx`/`dy` from where it went down. `on` = the swipe already started.
-  // Returns "wait" (too small to tell), "scroll" (vertical: give up), "swipe" (follow the finger) or "ignore" (to the right).
-  function decide(dx, dy, on) {
-    if (on) return "swipe";
-    var ax = Math.abs(dx), ay = Math.abs(dy);
-    if (ay > START && ay > ax) return "scroll";
-    if (ax <= START || ax <= ay) return "wait";
-    return dx < 0 ? "swipe" : "ignore";
-  }
-  function pull(dx) { return Math.max(-MAX_PULL, Math.min(0, dx)); }
-  function armed(dx) { return dx <= -SWIPE_AT; }
+	// Classify one finger move, `dx`/`dy` measured from the touch-down point; `on` = a swipe is under way.
+	// "wait" (too small to tell), "scroll" (vertical, give up), "swipe" (follow the finger) or "ignore" (rightwards).
+	function decide(dx, dy, on) {
+		if (on) return 'swipe';
+		const across = Math.abs(dx);
+		const along = Math.abs(dy);
+		if (along > DEAD_ZONE && along > across) return 'scroll';
+		if (across > DEAD_ZONE && across > along) return dx < 0 ? 'swipe' : 'ignore';
+		return 'wait';
+	}
 
-  // The touch started inside something that scrolls sideways (a wide code block or table): that box gets the gesture.
-  function inSideScroller(t, stop) {
-    for (var el = t; el && el !== stop && el.nodeType === 1; el = el.parentElement) {
-      if (el.scrollWidth > el.clientWidth + 1) {
-        var ox = "";
-        try { ox = getComputedStyle(el).overflowX; } catch (e) {}
-        if (ox === "auto" || ox === "scroll") return true;
-      }
-    }
-    return false;
-  }
+	const pull = (dx) => Math.min(0, Math.max(-MAX_PULL, dx));
+	const armed = (dx) => dx <= -SWIPE_AT;
 
-  function bind(root, opts) {
-    if (!root || !opts) return function () {};
-    var s = null;
-    var ic = function (n) { return (typeof window !== "undefined" && window.ic) ? window.ic(n) : ""; };
-    function end(fire) {
-      if (!s) return;
-      var sw = s;
-      s = null;
-      if (sw.bubble) {
-        sw.bubble.style.transition = "transform .15s ease";
-        sw.bubble.style.transform = "";
-        setTimeout(function () { if (sw.bubble) sw.bubble.style.transition = ""; }, 200);
-      }
-      if (sw.mark && sw.mark.parentNode) sw.mark.parentNode.removeChild(sw.mark);
-      sw.el.classList.remove("is-swiping", "is-armed");
-      if (fire && sw.on && armed(sw.dx)) { try { opts.run(sw.el); } catch (e) {} }
-    }
-    function down(e) {
-      if (e.pointerType === "mouse") return;
-      var msg = e.target.closest && e.target.closest(opts.selector);
-      if (!msg || !root.contains(msg)) return;
-      if (e.target.closest("button, a, input, textarea, select, summary, [contenteditable]")) return;
-      if (opts.can && !opts.can(msg)) return;
-      if (inSideScroller(e.target, msg)) return;
-      s = { el: msg, bubble: msg.querySelector(opts.bubble) || msg, x: e.clientX, y: e.clientY, dx: 0, on: false, mark: null };
-    }
-    function move(e) {
-      if (!s) return;
-      // The long-press menu (msg-press.js) opened: the finger is choosing there, not swiping.
-      if (document.querySelector(".mp-layer")) { end(false); return; }
-      var dx = e.clientX - s.x, dy = e.clientY - s.y;
-      var d = decide(dx, dy, s.on);
-      if (d === "scroll" || d === "ignore") { end(false); return; }
-      if (d === "wait") return;
-      if (!s.on) {
-        s.on = true;
-        s.el.classList.add("is-swiping");
-        var m = document.createElement("span");
-        m.className = "msg-swipe-mark";
-        m.setAttribute("aria-hidden", "true");
-        m.innerHTML = ic("quote");
-        s.el.appendChild(m);
-        s.mark = m;
-      }
-      s.dx = pull(dx);
-      s.bubble.style.transform = "translateX(" + s.dx + "px)";
-      var was = s.el.classList.contains("is-armed");
-      s.el.classList.toggle("is-armed", armed(s.dx));
-      if (!was && armed(s.dx) && navigator.vibrate) { try { navigator.vibrate(8); } catch (err) {} }
-      if (s.mark) s.mark.style.opacity = String(Math.min(1, -s.dx / SWIPE_AT));
-    }
-    function up() { end(true); }
-    function cancel() { end(false); }
-    root.addEventListener("pointerdown", down);
-    root.addEventListener("pointermove", move);
-    root.addEventListener("pointerup", up);
-    root.addEventListener("pointercancel", cancel);
-    return function unbind() {
-      end(false);
-      root.removeEventListener("pointerdown", down);
-      root.removeEventListener("pointermove", move);
-      root.removeEventListener("pointerup", up);
-      root.removeEventListener("pointercancel", cancel);
-    };
-  }
+	// Did the touch begin inside something that scrolls sideways? Then that box owns the gesture.
+	function inSideScroller(start, stop) {
+		for (
+			let node = start;
+			node && node !== stop && node.nodeType === 1;
+			node = node.parentElement
+		) {
+			if (node.scrollWidth <= node.clientWidth + 1) continue;
+			let overflow = '';
+			try {
+				overflow = getComputedStyle(node).overflowX;
+			} catch (err) {
+				// No computed style (detached node): treat it as not scrolling.
+			}
+			if (overflow === 'auto' || overflow === 'scroll') return true;
+		}
+		return false;
+	}
 
-  var api = { bind: bind, decide: decide, pull: pull, armed: armed, SWIPE_AT: SWIPE_AT, MAX_PULL: MAX_PULL };
-  if (typeof window !== "undefined") window.NaotaMsgSwipe = api;
-  if (typeof module !== "undefined" && module.exports) module.exports = api;
+	const iconHtml = (name) => (typeof window !== 'undefined' && window.ic ? window.ic(name) : '');
+
+	function bind(root, opts) {
+		if (!root || !opts) return () => {};
+		let gesture = null;
+
+		function finish(commit) {
+			const done = gesture;
+			if (!done) return;
+			gesture = null;
+			const bubble = done.bubble;
+			if (bubble) {
+				bubble.style.transition = 'transform .15s ease';
+				bubble.style.transform = '';
+				setTimeout(() => {
+					if (bubble) bubble.style.transition = '';
+				}, SPRING_MS);
+			}
+			const mark = done.mark;
+			if (mark && mark.parentNode) mark.parentNode.removeChild(mark);
+			done.el.classList.remove('is-swiping', 'is-armed');
+			if (!commit || !done.on || !armed(done.dx)) return;
+			try {
+				opts.run(done.el);
+			} catch (err) {
+				// A failing action must not break the next swipe.
+			}
+		}
+
+		function begin(event) {
+			const msg = gestureTarget(event);
+			if (!msg) return;
+			gesture = {
+				el: msg,
+				bubble: msg.querySelector(opts.bubble) || msg,
+				x: event.clientX,
+				y: event.clientY,
+				dx: 0,
+				on: false,
+				mark: null,
+			};
+		}
+
+		function gestureTarget(event) {
+			if (event.pointerType === 'mouse') return null;
+			const target = event.target;
+			const msg = target.closest && target.closest(opts.selector);
+			if (!msg || !root.contains(msg) || target.closest(INTERACTIVE)) return null;
+			if (opts.can && !opts.can(msg)) return null;
+			return inSideScroller(target, msg) ? null : msg;
+		}
+
+		function showMark(state) {
+			state.on = true;
+			state.el.classList.add('is-swiping');
+			const mark = document.createElement('span');
+			mark.className = 'msg-swipe-mark';
+			mark.setAttribute('aria-hidden', 'true');
+			mark.innerHTML = iconHtml('quote');
+			state.el.appendChild(mark);
+			state.mark = mark;
+		}
+
+		function follow(event) {
+			const state = gesture;
+			if (!state) return;
+			// msg-press.js opened its long-press menu: the finger is picking there, not swiping.
+			if (document.querySelector('.mp-layer')) return finish(false);
+			const offset = event.clientX - state.x;
+			const verdict = decide(offset, event.clientY - state.y, state.on);
+			if (verdict === 'scroll' || verdict === 'ignore') return finish(false);
+			if (verdict === 'wait') return;
+			if (!state.on) showMark(state);
+			state.dx = pull(offset);
+			state.bubble.style.transform = 'translateX(' + state.dx + 'px)';
+			const classes = state.el.classList;
+			const wasArmed = classes.contains('is-armed');
+			const nowArmed = armed(state.dx);
+			classes.toggle('is-armed', nowArmed);
+			if (nowArmed && !wasArmed && navigator.vibrate) {
+				try {
+					navigator.vibrate(8);
+				} catch (err) {
+					// Some browsers refuse vibration; the visual cue is enough.
+				}
+			}
+			if (state.mark) state.mark.style.opacity = String(Math.min(1, -state.dx / SWIPE_AT));
+		}
+
+		const handlers = {
+			pointerdown: begin,
+			pointermove: follow,
+			pointerup: () => finish(true),
+			pointercancel: () => finish(false),
+		};
+		for (const type of Object.keys(handlers)) root.addEventListener(type, handlers[type]);
+		return function unbind() {
+			finish(false);
+			for (const type of Object.keys(handlers)) root.removeEventListener(type, handlers[type]);
+		};
+	}
+
+	const api = { bind, decide, pull, armed, SWIPE_AT, MAX_PULL };
+	if (typeof window !== 'undefined') window.NaotaMsgSwipe = api;
+	if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })();

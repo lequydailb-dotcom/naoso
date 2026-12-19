@@ -1,91 +1,147 @@
-/* Trang Code phải DÙNG ĐƯỢC trên điện thoại.
+/* The Code page has to work on a phone.
 
        node tests/js/test_trang_code_dien_thoai.js
 
-   Ba việc đã được báo, hai cái đầu đã dựng lại THẬT trong Chromium ở 390px trước khi
-   sửa - con số đo được chép lại đây vì nó là thứ phân biệt "đoán" với "biết":
+   Three problems were reported. The first two were reproduced in a real Chromium window at
+   390px wide before anything was fixed, and the measured numbers are kept below because they
+   are what turns a guess into a known fact:
 
-   1. **Nút lịch sử bấm không ra menu.** coding.js tự viết phần bật/tắt cột trái và viết sai:
-      nó `toggle("side-thu")` - lớp THU GỌN của máy tính - trong khi màn hẹp (<=860px) chỉ
-      hiểu lớp `side-open`. Đo được: sau cú bấm, cột trái vẫn nằm ở x = -315, tức ngoài màn
-      hình. Sau khi sửa: x = 0.
+   1. The history button did not open the side menu. coding.js had its own copy of the
+      left-column toggle and toggled the desktop collapse class `side-thu`, but under 860px
+      only `side-open` means anything. Measured: after the tap the column still sat at
+      x = -315, off screen. After the fix it sits at x = 0.
+      It was the third bug of the same shape on this page (a second copy of something that
+      already exists), so the fix moved the logic into one shared function,
+      `window.NaotaNeoCotTrai`, used by both the Chat page and the Code page.
 
-      Đây là lần thứ ba cùng một kiểu lỗi trong cùng một trang ("dựng bản thứ hai của thứ đã
-      có"), nên bản sửa KHÔNG vá tại chỗ mà gom về một hàm dùng chung
-      (`window.NaotaNeoCotTrai`) cho cả trang Trò chuyện lẫn trang Code.
+   2. The add-folder and mode chips were missing. They lived inside `#modelBar`, which the
+      narrow layout hides completely (`.model-bar{display:none}`) while JS lifts only the model
+      chip into the header. Measured: parent = modelBar, display = none, chips invisible.
+      After the fix: parent = cdChipsHep, visible.
 
-   2. **Không thấy chỗ thêm thư mục và các chế độ.** Dải chip nhét vào `#modelBar`, mà màn hẹp
-      ẩn hẳn node đó (`.model-bar{display:none}`) rồi dời riêng chip model lên header bằng JS.
-      Đo được: parent = modelBar, display = none, chip không nhìn thấy. Sau khi sửa: parent =
-      cdChipsHep, nhìn thấy được.
+   3. The ChatGPT card carried too much text. The "ChatGPT Web" block was trimmed first and
+      later removed along with that model. */
+const fs = require('fs');
+const path = require('path');
 
-   3. **Thẻ ChatGPT quá nhiều chữ.** Khối "ChatGPT Web" đã được thu gọn, rồi gỡ hẳn
-      cùng model đó. */
-const fs = require("fs");
-const path = require("path");
+const repoRoot = path.join(__dirname, '..', '..');
+const readRepoFile = (...parts) => fs.readFileSync(path.join(repoRoot, ...parts), 'utf8');
 
-const ROOT = path.join(__dirname, "..", "..");
-const D = (f) => fs.readFileSync(path.join(ROOT, "dashboard", f), "utf8");
+const codingJs = readRepoFile('dashboard', 'coding.js');
+const consoleJs = readRepoFile('dashboard', 'console.js');
+const consoleCss = readRepoFile('dashboard', 'console.css');
+const mainPy = readRepoFile('server', 'main.py');
 
-const fails = [];
-const check = (name, cond) => { console.log((cond ? "ok   " : "FAIL ") + name); if (!cond) fails.push(name); };
+// Comments in coding.js mention `side-thu` while explaining the old bug. Strip them before
+// counting so the explanation of the fix is not mistaken for the bug itself.
+function withoutComments(source) {
+  return source.replace(/^\s*\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
+}
 
-const CD = D("coding.js");
-const CON = D("console.js");
-const CSS = D("console.css");
-const MAIN = fs.readFileSync(path.join(ROOT, "server", "main.py"), "utf8");
+// Body of the shared helper in console.js, from its declaration up to where it is exported.
+function sharedToggleBody() {
+  const start = consoleJs.indexOf('function _neoCotTrai(');
+  return consoleJs.slice(start, consoleJs.indexOf('window.NaotaNeoCotTrai', start));
+}
 
-// ---- 1. Cột trái: MỘT bản luật, dùng chung ----
-check("console.js phát ra hàm dùng chung cho cột trái",
-  /window\.NaotaNeoCotTrai\s*=\s*_neoCotTrai/.test(CON) && /function _neoCotTrai\(/.test(CON));
-check("hàm đó biết màn hẹp dùng lớp side-open, máy tính dùng side-thu", (() => {
-  const i = CON.indexOf("function _neoCotTrai(");
-  const than = CON.slice(i, CON.indexOf("window.NaotaNeoCotTrai", i));
-  return /max-width: 860px/.test(than)
-    && /hep\(\)\)\s*\{\s*page\.classList\.toggle\("side-open"\)/.test(than)
-    && /toggle\("side-thu", thu\)/.test(than);
-})());
-check("trang Code gọi hàm dùng chung chứ không tự viết",
-  /W\.NaotaNeoCotTrai\(/.test(CD));
-check("trang Code KHÔNG còn tự toggle side-thu như đường chính", (() => {
-  // Bỏ CHÚ THÍCH ra trước khi đếm: chú thích giải thích lỗi cũ có nhắc "side-thu", mà đếm
-  // cả nó thì phép thử này bắt nhầm chính lời giải thích của bản sửa.
-  const ma = CD.replace(/^\s*\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
-  const dung = ma.match(/side-thu/g) || [];
-  // Còn đúng MỘT chỗ: nhánh dự phòng khi console.js chưa nạp, và nó phải nằm sau dấu `:`
-  // của toán tử ba ngôi hỏi `W.NaotaNeoCotTrai` - tức chỉ chạy khi hàm chung vắng mặt.
-  return dung.length === 1
-    && /W\.NaotaNeoCotTrai\s*\?[\s\S]{0,260}:\s*function \(\) \{[^}]*side-thu/.test(ma);
-})());
-check("trang Trò chuyện cũng đi qua hàm đó (không để hai bản trôi lệch)",
-  /_neoCotTrai\(page,/.test(CON));
-check("có ghi lại con số đo được, để lần sau biết đây là lỗi THẬT",
-  /x = -315/.test(CON) || /x = -315/.test(CD));
+const leftColumnChecks = [
+  [
+    'console.js xuất ra một hàm chung cho cột trái',
+    () =>
+      /window\.NaotaNeoCotTrai\s*=\s*_neoCotTrai/.test(consoleJs) &&
+      /function _neoCotTrai\(/.test(consoleJs),
+  ],
+  [
+    'hàm chung dùng side-open cho màn hẹp và side-thu cho máy tính',
+    () => {
+      const body = sharedToggleBody();
+      return (
+        /max-width: 860px/.test(body) &&
+        /hep\(\)\)\s*\{\s*page\.classList\.toggle\(['"]side-open['"]\)/.test(body) &&
+        /const (\w+) = !page\.classList\.contains\(['"]side-thu['"]\);\s*page\.classList\.toggle\(['"]side-thu['"], \1\)/.test(body)
+      );
+    },
+  ],
+  ['trang Code gọi hàm chung thay vì tự viết lại', () => /W\.NaotaNeoCotTrai\(/.test(codingJs)],
+  [
+    'trang Code không còn tự bật side-thu theo đường chính',
+    () => {
+      const code = withoutComments(codingJs);
+      const hits = code.match(/side-thu/g) || [];
+      // Exactly one use may remain: the fallback for when console.js has not loaded. It must
+      // sit after the `:` of the ternary that tests `W.NaotaNeoCotTrai`, so it only runs
+      // when the shared helper is absent.
+      return (
+        hits.length === 1 &&
+        /W\.NaotaNeoCotTrai\s*\?[\s\S]{0,260}:\s*function \(\) \{[^}]*side-thu/.test(code)
+      );
+    },
+  ],
+  [
+    'trang Trò chuyện cũng đi qua hàm chung, hai trang không lệch nhau',
+    () => /_neoCotTrai\(page,/.test(consoleJs),
+  ],
+  [
+    'con số đo thật vẫn còn ghi trong mã, chứng tỏ lỗi có thật',
+    () => /x = -315/.test(consoleJs) || /x = -315/.test(codingJs),
+  ],
+];
 
-// ---- 2. Dải chip phải NHÌN THẤY ĐƯỢC trên điện thoại ----
-check("khung trang có chỗ đứng riêng cho chip ở màn hẹp",
-  /id="cdChipsHep"/.test(CD));
-check("chọn chỗ đứng THEO BỀ NGANG, không gắn cứng vào modelBar",
-  /function hocChip\(\)/.test(CD) && /max-width: 860px/.test(CD)
-  && /return document\.getElementById\("modelBar"\)/.test(CD));
-check("đổi bề ngang (xoay máy) thì vẽ lại chip ở đúng bên",
-  /_mqChip\.addEventListener\("change"/.test(CD));
-check("và gỡ người nghe khi rời trang, không chồng chất",
-  /_mqChip\.removeEventListener\("change"/.test(CD));
-check("chip đổi chỗ thì gỡ khỏi chỗ cũ trước, không nhân đôi",
-  /row\.parentElement !== bar\) row\.remove\(\)/.test(CD));
-check("có kiểu dáng cho hàng chip màn hẹp, và nó tự ẩn khi rỗng",
-  /\.cd-chips-hep:empty\s*\{\s*display:\s*none/.test(CSS));
-// CANARY: lý do gốc phải còn ghi lại, kẻo ai đó thấy `hocChip` thừa rồi gắn cứng lại.
-check("CANARY: còn ghi vì sao modelBar không dùng được ở màn hẹp",
-  /model-bar\{display:none\}|\.model-bar.*display:\s*none/.test(CD) || /modelBar/.test(CD) && /display:none/.test(CD));
+const chipChecks = [
+  ['khung trang có chỗ riêng cho chip ở màn hẹp', () => /id="cdChipsHep"/.test(codingJs)],
+  [
+    'nơi đặt chip tuỳ bề ngang màn hình, không gắn chết vào modelBar',
+    () =>
+      /function hocChip\(\)/.test(codingJs) &&
+      /max-width: 860px/.test(codingJs) &&
+      /return document\.getElementById\(['"]modelBar['"]\)/.test(codingJs),
+  ],
+  [
+    'xoay máy làm đổi bề ngang thì chip được vẽ lại đúng chỗ',
+    () => /_mqChip\.addEventListener\(['"]change['"]/.test(codingJs),
+  ],
+  [
+    'rời trang thì bỏ người nghe, không chồng thêm mỗi lần vào',
+    () => /_mqChip\.removeEventListener\(['"]change['"]/.test(codingJs),
+  ],
+  [
+    'chip chuyển chỗ thì rời chỗ cũ trước, không bị hai bản',
+    () => /row\.parentElement !== bar\) row\.remove\(\)/.test(codingJs),
+  ],
+  [
+    'hàng chip màn hẹp có kiểu riêng và tự ẩn khi không có gì',
+    () => /\.cd-chips-hep:empty\s*\{\s*display:\s*none/.test(consoleCss),
+  ],
+  // CANARY: the original reason must stay written down, or someone will see `hocChip` as
+  // needless and wire the chips straight back into modelBar.
+  [
+    'CANARY: mã vẫn ghi lý do modelBar vô dụng ở màn hẹp',
+    () =>
+      /model-bar\{display:none\}|\.model-bar.*display:\s*none/.test(codingJs) ||
+      (/modelBar/.test(codingJs) && /display:none/.test(codingJs)),
+  ],
+];
 
-// ---- 3. Thẻ ChatGPT ----
-// Mục này từng khoá khối "ChatGPT Web" gọn gàng trên thẻ ChatGPT. Model đó gỡ hẳn,
-// nên nay chỉ còn khoá một điều: không để lại mảnh nào của khối cũ trỏ vào đường đã chết.
-check("không còn khối ChatGPT Web trên thẻ", !/veThreChatGPTWeb|webChatBox/.test(CON));
-check("không còn gọi tới /web-chat", !/\/web-chat/.test(CON) && !/\/web-chat/.test(MAIN));
+// This section once guarded a compact "ChatGPT Web" block. The model is gone, so all that is
+// left to guard is that no piece of the old block still points at the dead route.
+const chatgptCardChecks = [
+  ['thẻ không còn khối ChatGPT Web', () => !/veThreChatGPTWeb|webChatBox/.test(consoleJs)],
+  [
+    'không còn chỗ nào gọi /web-chat',
+    () => !/\/web-chat/.test(consoleJs) && !/\/web-chat/.test(mainPy),
+  ],
+];
+
+const failedNames = [];
+for (const [label, predicate] of [...leftColumnChecks, ...chipChecks, ...chatgptCardChecks]) {
+  const passed = Boolean(predicate());
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failedNames.push(label);
+}
 
 console.log();
-if (fails.length) { console.log(`THẤT BẠI ${fails.length}: ${JSON.stringify(fails)}`); process.exit(1); }
-console.log("OK - test_trang_code_dien_thoai: tất cả pass");
+if (failedNames.length) {
+  console.log(`THẤT BẠI ${failedNames.length}: ${JSON.stringify(failedNames)}`);
+  process.exit(1);
+}
+console.log('OK - test_trang_code_dien_thoai: mọi mục đều qua');

@@ -188,6 +188,8 @@ Danh sách model **hỏi thẳng `agy models`** chứ NAOSO không giữ bảng 
 
 **Rủi ro tài khoản, đọc trước khi dùng.** FAQ của Google cho gói cá nhân ghi rằng bọc `agy` trong ứng dụng khác và tự động xoay vòng tài khoản là không được hỗ trợ. Naota chạy đúng binary `agy` chính chủ và không đụng vào token, nhưng vẫn gọi nó ngầm (loop, việc Kanban, nhóm, chatbot khách), nên cách dùng này nằm ở vùng chưa rõ ràng. Tài khoản bị gắn cờ mất quyền dùng Antigravity cùng Gemini CLI và Gemini Code Assist, kháng nghị qua form trong email Google gửi; vi phạm lần hai thì bị khoá hẳn. Muốn chắc ăn: để việc nền và chatbot khách chạy bằng API key (**Google Gemini (API)** hoặc **OpenRouter**), và nếu thêm tài khoản Google phụ (mục D1) thì đừng dùng tài khoản chính.
 
+**Rủi ro tài khoản, đọc trước khi dùng.** FAQ của Google cho gói cá nhân ghi rằng bọc `agy` trong ứng dụng khác và tự động xoay vòng tài khoản là không được hỗ trợ. Naota chạy đúng binary `agy` chính chủ và không đụng vào token, nhưng vẫn gọi nó ngầm (loop, việc Kanban, nhóm, chatbot khách), nên cách dùng này nằm ở vùng chưa rõ ràng. Tài khoản bị gắn cờ mất quyền dùng Antigravity cùng Gemini CLI và Gemini Code Assist, kháng nghị qua form trong email Google gửi; vi phạm lần hai thì bị khoá hẳn. Muốn chắc ăn: để việc nền và chatbot khách chạy bằng API key (**Google Gemini (API)** hoặc **OpenRouter**), và nếu thêm tài khoản Google phụ (mục D1) thì đừng dùng tài khoản chính.
+
 Vài chỗ đáng biết, nói trước cho khỏi hiểu nhầm:
 
 - **Đăng nhập làm trong terminal, dashboard không có nút**. Bản cũ từng dựng một luồng đăng nhập ngay trên trang: NAOSO mở `agy` trong một terminal giả rồi làm người đưa thư giữa nó và trình duyệt của bạn. Nó chạy được trên Linux, nhưng cái hiện ra trên trang là một ô terminal bấm vào không ăn nên rốt cuộc vẫn phải mở terminal thật, còn Windows thì không có pseudo-terminal nên chưa bao giờ dùng được. Người dùng `agy` đều là dân code sẵn terminal trong tay, nên gõ một lệnh gọn hơn hẳn một luồng UI nửa vời. Đổi lại, NAOSO không cầm token của ai - nó nằm trong keyring hệ điều hành.
@@ -351,6 +353,13 @@ Thẻ của ba nhà chạy bằng gói **ChatGPT (Codex)**, **Grok Build** và *
 - Antigravity chỉ nhận thêm tài khoản trên Linux: macOS và Windows giữ một đăng nhập Google duy nhất trong keyring của máy.
 - Máy nào trước đây đã đặt thẻ Claude Code chạy bằng API key Anthropic thì thẻ đó không có danh sách tài khoản. Muốn dùng nhiều key Anthropic thì thêm vào thẻ **Anthropic (API)** (mục C).
 - Trên macOS, một tài khoản Claude được tính là đã đăng nhập khi NAOSO thấy bước đăng nhập hoàn tất (token nằm trong Keychain).
+
+**Riêng Antigravity (rủi ro cao hơn).** Tài khoản Google phụ được thêm bằng một lệnh đăng nhập riêng, chạy trong trang Terminal của Naota, và giữ token trong file ở thư mục riêng (`accounts/<id>/agy`). Trước khi thêm, nên biết:
+
+- FAQ của Google cho gói cá nhân ghi rằng tự động xoay vòng tài khoản không được hỗ trợ. Naota vẫn cho xoay vòng, nhưng đó là rủi ro bạn tự chọn.
+- Các tài khoản cùng chạy từ một máy, nên một tài khoản bị khoá thì các tài khoản còn lại dễ bị khoá theo. Vi phạm lần hai thì bị khoá hẳn.
+- Chỉ thêm tài khoản Google bạn chấp nhận mất quyền dùng Antigravity. Đừng thêm tài khoản chính đang giữ Gmail, Drive, ảnh.
+- Một tài khoản bị khoá thì Naota tự ngắt cả thẻ Antigravity (cầu dao ở trên), không chạy tiếp bằng tài khoản Google kế. Việc của bạn: gửi kháng nghị theo email của Google, rồi **Tắt** hoặc **Gỡ** tài khoản bị khoá. Muốn chắc ăn hơn, tắt luôn các tài khoản Google còn lại và chuyển việc nền sang thẻ API key trước khi mở lại thẻ.
 
 **Riêng Antigravity (rủi ro cao hơn).** Tài khoản Google phụ được thêm bằng một lệnh đăng nhập riêng, chạy trong trang Terminal của Naota, và giữ token trong file ở thư mục riêng (`accounts/<id>/agy`). Trước khi thêm, nên biết:
 

@@ -1,108 +1,148 @@
-"""Test đồ thị realtime chạy bằng SỰ KIỆN file (watchfiles) thay cho poll 4s.
-Chạy:  python tests/run.py graph_watch    (KHÔNG mạng).
+"""The live graph is driven by file EVENTS (watchfiles) instead of a 4 s poll.
 
-Kiểm tra: node mọc NGAY khi file .md được ghi (không đợi nhịp quét), phân biệt note mới /
-note đổi, file trong thư mục ẩn không lọt ra, và disconnect dọn task nền sạch sẽ.
+Run with: python tests/run.py graph_watch    (no network)
+
+Covered: a node appears AS SOON AS a .md file is written (no waiting for a scan tick), a new note
+is told apart from an edited one, files inside hidden folders stay out, and disconnecting cleans
+up the background task.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import os, sys, tempfile, json, time, queue, threading
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-graphwatch-test-")
 
-_fails = []
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
+from _paths import ROOT, SERVER  # noqa: E402,F401  (puts server/ on sys.path, see tests/python/_paths.py)
+import json
+import os
+import queue
+import sys
+import tempfile
+import threading
+import time
+
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-graphwatch-test-')
+
+failed_checks = []
+
+
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_checks.append(label)
+
 
 import main  # noqa: E402
-from routes import graph as graph_routes  # noqa: E402  - _hidden_in_roots bóc sang đây
+from routes import graph as graph_routes  # noqa: E402  (_hidden_in_roots was moved here)
 from starlette.testclient import TestClient  # noqa: E402
 
-# --- _hidden_in_roots (thuần) ---
-root = tempfile.mkdtemp(prefix="naota-graphwatch-vault-")
-check("_hidden_in_roots: file thường - False",
-      graph_routes._hidden_in_roots(os.path.join(root, "a.md"), [root]) is False)
-check("_hidden_in_roots: trong .trash - True",
-      graph_routes._hidden_in_roots(os.path.join(root, ".trash", "a.md"), [root]) is True)
-check("_hidden_in_roots: ngoài root - False (không đoán bừa)",
-      graph_routes._hidden_in_roots(os.path.join(tempfile.gettempdir(), "x.md"), [root]) is False)
+vault = tempfile.mkdtemp(prefix='naota-graphwatch-vault-')
 
-# --- endpoint /ws/graph với sự kiện file thật ---
-main.cfgmod.gate_active = lambda: False   # test không đụng auth thật
+
+def hidden(path):
+    return graph_routes._hidden_in_roots(path, [vault])
+
+
+# _hidden_in_roots is a pure function.
+check(
+    '_hidden_in_roots: an ordinary file is not hidden', hidden(os.path.join(vault, 'a.md')) is False
+)
+check(
+    '_hidden_in_roots: a file inside .trash is hidden',
+    hidden(os.path.join(vault, '.trash', 'a.md')) is True,
+)
+check(
+    '_hidden_in_roots: a path outside the root is False (no guessing)',
+    hidden(os.path.join(tempfile.gettempdir(), 'x.md')) is False,
+)
+
+# The /ws/graph endpoint, fed by real file events.
+main.cfgmod.gate_active = lambda: False  # keep real auth out of this test
 client = TestClient(main.app)
 
-def _write(relpath, content):
-    p = os.path.join(root, relpath)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        f.write(content)
-    return p
 
-def _recv_json(ws, timeout=10):
-    """receive_text có canh giờ - treo quá timeout coi như không có sự kiện."""
-    result = queue.Queue(maxsize=1)
+def write_note(relative_path, text):
+    full_path = os.path.join(vault, relative_path)
+    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+    with open(full_path, 'w', encoding='utf-8') as handle:
+        handle.write(text)
+    return full_path
 
-    def _receive():
+
+def next_event(socket, timeout=10):
+    """Wait for one JSON message, giving up after `timeout` seconds as "no event came".
+
+    The read runs on a daemon thread fed into a queue. A ThreadPoolExecutor would not do: its
+    __exit__ joins the reader even after Future.result() timed out, so CI hung forever whenever
+    the watcher stayed silent.
+    """
+    outcome = queue.Queue(maxsize=1)
+
+    def read_one():
         try:
-            result.put((True, ws.receive_text()))
-        except BaseException as exc:
-            result.put((False, exc))
+            outcome.put((True, socket.receive_text()))
+        except BaseException as error:
+            outcome.put((False, error))
 
-    # ThreadPoolExecutor.__exit__ chờ luồng đọc WebSocket kết thúc ngay cả khi
-    # Future.result() đã timeout, khiến CI treo vô hạn lúc watcher không gửi gì.
-    threading.Thread(target=_receive, daemon=True).start()
+    threading.Thread(target=read_one, daemon=True).start()
     try:
-        ok, value = result.get(timeout=timeout)
-    except queue.Empty as exc:
-        raise TimeoutError("Không nhận được sự kiện graph WebSocket") from exc
-    if not ok:
-        raise value
-    return json.loads(value)
+        succeeded, payload = outcome.get(timeout=timeout)
+    except queue.Empty as error:
+        raise TimeoutError('Không nhận được sự kiện graph WebSocket') from error
+    if not succeeded:
+        raise payload
+    return json.loads(payload)
 
-# File có TRƯỚC khi kết nối → nằm trong baseline, sửa nó phải ra isNew=False
-_write("cu.md", "note cũ, chưa có link")
+
+def node_id(event):
+    return event.get('node', {}).get('id')
+
+
+# A file that exists BEFORE connecting is part of the baseline, so editing it must give isNew=False.
+write_note('cu.md', 'note cũ, chưa có link')
 time.sleep(0.2)
 
-# Loopback Host: with no password a foreign Host is refused as DNS rebinding
-# (web_security.ws_decision), and TestClient always sends "testserver" on websockets.
-with client.websocket_connect(f"/ws/graph?path={root}", headers={"host": "127.0.0.1"}) as ws:
-    time.sleep(1.0)   # chờ watcher gắn xong vào thư mục (awatch khởi động nền)
+# Send a loopback Host. TestClient puts "testserver" on websocket requests, and without a password
+# web_security.ws_decision treats any non-local Host as DNS rebinding and refuses it.
+with client.websocket_connect(f'/ws/graph?path={vault}', headers={'host': '127.0.0.1'}) as socket:
+    time.sleep(1.0)  # give the background awatch time to attach to the folder
 
-    _write("moi.md", "note mới trỏ [[cu]]")
-    msg = _recv_json(ws)
-    check("tạo file mới → nhận graph_add ngay (không đợi nhịp quét)", msg.get("type") == "graph_add")
-    check("node mới đúng id", msg.get("node", {}).get("id") == "moi")
-    check("note mới có isNew=True", msg.get("isNew") is True)
-    check("wikilink được trích ra", msg.get("linkTargets") == ["cu"])
-
-    time.sleep(0.3)
-    _write("cu.md", "note cũ vừa được SỬA")
-    msg = _recv_json(ws)
-    check("sửa file có sẵn → isNew=False", msg.get("node", {}).get("id") == "cu" and msg.get("isNew") is False)
+    write_note('moi.md', 'note mới trỏ [[cu]]')
+    event = next_event(socket)
+    check('a new file yields graph_add right away (no scan tick)', event.get('type') == 'graph_add')
+    check('the new node has the right id', node_id(event) == 'moi')
+    check('a new note carries isNew=True', event.get('isNew') is True)
+    check('the wikilink is extracted', event.get('linkTargets') == ['cu'])
 
     time.sleep(0.3)
-    _write(os.path.join(".trash", "rac.md"), "file trong thư mục ẩn")
-    time.sleep(0.5)   # cho sự kiện ẩn (nếu lọt) kịp tới trước file mồi
-    _write("moi2.md", "file mồi sau file ẩn")
-    msg = _recv_json(ws)
-    check("file trong thư mục ẩn bị bỏ qua (tin kế tiếp là file mồi)",
-          msg.get("node", {}).get("id") == "moi2")
+    write_note('cu.md', 'note cũ vừa được SỬA')
+    event = next_event(socket)
+    check(
+        'editing an existing file gives isNew=False',
+        node_id(event) == 'cu' and event.get('isNew') is False,
+    )
 
-check("disconnect xong không nổ exception (dọn task nền sạch)", True)
+    time.sleep(0.3)
+    write_note(os.path.join('.trash', 'rac.md'), 'file trong thư mục ẩn')
+    time.sleep(0.5)  # let a hidden-file event (if it leaked) arrive before the bait file
+    write_note('moi2.md', 'file mồi sau file ẩn')
+    event = next_event(socket)
+    check(
+        'a file in a hidden folder is skipped (the next message is the bait)',
+        node_id(event) == 'moi2',
+    )
 
-# Cho luồng nền của watchfiles kịp thấy stop_event và tự tắt trước khi ta thoát.
+check('disconnecting raised nothing (background task cleaned up)', True)
+
+# Give the watchfiles background thread time to notice stop_event and shut down before we exit.
 time.sleep(0.5)
 
 print()
-if _fails:
-    print(f"FAIL {len(_fails)} test: " + ", ".join(_fails))
+if failed_checks:
+    print(f'FAIL {len(failed_checks)} test: ' + ', '.join(failed_checks))
 
-# os._exit thay vì sys.exit: awatch của watchfiles chạy trên một luồng Rust (notify).
-# Handler đã chờ watcher thoát có giới hạn, nhưng trong môi trường kiểm thử vẫn có thể còn
-# luồng native sống đúng lúc interpreter finalize. os._exit tránh cuộc đua này sau khi đã
-# flush kết quả; lỗi dọn WebSocket trong khối with ở trên vẫn bị test bắt bình thường.
+# os._exit instead of sys.exit: watchfiles' awatch runs on a native Rust (notify) thread. The
+# handler waits for the watcher with a time limit, but under test a native thread can still be
+# alive while the interpreter finalizes. Exiting this way after flushing the results sidesteps
+# that race; a WebSocket cleanup error inside the with block above is still caught as usual.
 sys.stdout.flush()
 sys.stderr.flush()
-import _paths  # noqa: E402  - os._exit bỏ qua atexit, nên tự xoá thư mục tạm trước
+import _paths  # noqa: E402  (os._exit skips atexit, so remove the temp folders by hand first)
+
 _paths.don_thu_muc_tam()
-os._exit(1 if _fails else 0)
+os._exit(1 if failed_checks else 0)

@@ -1,291 +1,359 @@
-"""Actual role admission ownership survives HTTP cancellation and shutdown."""
+"""The role task supervisor stays responsible for what it admitted, even when callers vanish.
+
+An owner's start or cancel request may be dropped halfway, and the app may shut down while a
+role worker is still running. In every case the supervisor has to complete, refund or drain
+whatever it already committed.
+"""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
+from contextlib import asynccontextmanager
 import importlib.util
 import threading
 import unittest
 from unittest.mock import patch
 
-import test_improvement_operation_execution as F
-import test_improvement_operation_runner as R
-from improvement_operation_adapter import ClaudeOperationAdapter
+import improvement_operation_adapter
+import test_improvement_operation_execution as execution_tests
+import test_improvement_operation_runner as runner_tests
+
+WAIT_SECONDS = 15
+NATIVE_OK = {'supported': True, 'capability_hash': 'c' * 64}
+SAFE_ARTIFACT = '{"note":"NAOTA_LESSON: untrusted; never write production memory or jobs"}'
+# Role output that pretends to be a retryable transport failure.
+FAKE_503_ARTIFACT = '{"type":"error","status_code":503,"retryable":true}'
+OperationAdapter = improvement_operation_adapter.ClaudeOperationAdapter
 
 
-class OperationTaskTests(unittest.IsolatedAsyncioTestCase):
+def native_supported():
+    return patch.object(OperationAdapter, 'verify', return_value=NATIVE_OK)
+
+
+async def hang_up_twice(task, pause=0.02):
+    """Cancel a task, wait a moment, cancel it again (a client that keeps disconnecting)."""
+    task.cancel()
+    await asyncio.sleep(pause)
+    task.cancel()
+
+
+class Checkpoint:
+    """Parks a patched call on its worker thread until the test opens it."""
+
+    def __init__(self):
+        self.reached = threading.Event()
+        self.opened = threading.Event()
+
+    def park(self, timeout_text):
+        self.reached.set()
+        if not self.opened.wait(WAIT_SECONDS):
+            raise RuntimeError(timeout_text)
+
+    def after_real(self, original, timeout_text):
+        """Wrap a call so its real effect is committed first, then it parks."""
+
+        def wrapped(*args, **kwargs):
+            outcome = original(*args, **kwargs)
+            self.park(timeout_text)
+            return outcome
+
+        return wrapped
+
+    async def reached_in_time(self):
+        return await asyncio.to_thread(self.reached.wait, WAIT_SECONDS)
+
+
+class RoleTaskSupervisorTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.f = F.OperationExecutionTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.execution, self.owner, self.row = self.f.execution(), self.f.owner, self.f.operation
-        self.acked, self.closed = asyncio.Event(), asyncio.Event()
+        base = execution_tests.OperationExecutionTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        self.owner = base.owner
+        self.execution = base.execution()
+        self.operation_id = base.operation['operation_id']
+        # The runner fixture's fake engine reads and writes these attributes.
+        self.body = SAFE_ARTIFACT
         self.hang = False
-        self.body = '{"note":"NAOTA_LESSON: untrusted; never write production memory or jobs"}'
+        self.acked = asyncio.Event()
+        self.closed = asyncio.Event()
 
     def adapter(self, *args, **kwargs):
-        return R.OperationRunnerTests.adapter(self, *args, **kwargs)
+        return runner_tests.OperationRunnerTests.adapter(self, *args, **kwargs)
 
-    def controller(self):
-        self.assertIsNotNone(importlib.util.find_spec("improvement_operation_tasks"), "Owned role task supervisor is absent")
-        from improvement_operation_runner import OperationRunner
-        from improvement_operation_tasks import OperationTasks
-        return OperationTasks(self.execution, OperationRunner(self.execution, adapter_factory=self.adapter))
+    def make_supervisor(self):
+        present = importlib.util.find_spec('improvement_operation_tasks')
+        self.assertIsNotNone(present, 'Owned role task supervisor is absent')
+        import improvement_operation_runner as runner_module
+        import improvement_operation_tasks as tasks_module
 
-    async def start(self, tasks):
-        with patch.object(ClaudeOperationAdapter, "verify", return_value={"supported": True, "capability_hash": "c" * 64}):
-            return await tasks.start(self.owner, self.row["operation_id"], expected_generation=1, event_key="owner-start-role")
+        runner = runner_module.OperationRunner(self.execution, adapter_factory=self.adapter)
+        return tasks_module.OperationTasks(self.execution, runner)
 
-    async def test_committed_role_task_runs_to_actual_result_then_shutdown_is_quiescent(self):
-        tasks = self.controller()
+    @asynccontextmanager
+    async def supervised(self):
+        supervisor = self.make_supervisor()
         try:
-            started = await self.start(tasks)
-            self.assertEqual(started["status"], "reserved")
-            result = await tasks.join(self.owner, self.row["operation_id"])
-            self.assertEqual(result["status"], "completed")
-            self.assertIsNotNone(result["result"])
+            yield supervisor
         finally:
-            await tasks.close()
+            await supervisor.close()
+
+    async def owner_start(self, supervisor):
+        return await supervisor.start(
+            self.owner, self.operation_id, expected_generation=1, event_key='owner-start-role'
+        )
+
+    async def start_with_native(self, supervisor):
+        with native_supported():
+            return await self.owner_start(supervisor)
+
+    async def start_and_join(self, supervisor):
+        with native_supported():
+            await self.start_with_native(supervisor)
+            return await supervisor.join(self.owner, self.operation_id)
+
+    def snapshot(self):
+        return self.execution.get(self.owner, self.operation_id)
+
+    def ledger_status(self, attempt):
+        return self.execution.ledger.get(attempt['call_id'])['status']
+
+    def first_attempt_dir_present(self):
+        folder, _ = self.execution.workspace._paths(self.operation_id, 1)
+        return folder.exists()
+
+    async def worker_acknowledged(self):
+        await asyncio.wait_for(self.acked.wait(), WAIT_SECONDS)
+
+    async def test_admitted_task_completes_and_close_leaves_nothing_running(self):
+        async with self.supervised() as supervisor:
+            started = await self.start_with_native(supervisor)
+            self.assertEqual(started['status'], 'reserved')
+            done = await supervisor.join(self.owner, self.operation_id)
+            self.assertEqual(done['status'], 'completed')
+            self.assertIsNotNone(done['result'])
         self.assertTrue(self.closed.is_set())
 
-    async def test_shutdown_owns_a_committing_preflight_after_repeated_http_cancel(self):
-        tasks = self.controller()
-        entered, release = threading.Event(), threading.Event()
-        reserve = self.execution.reserve
+    async def test_close_takes_over_a_reservation_whose_request_was_dropped_twice(self):
+        supervisor = self.make_supervisor()
+        checkpoint = Checkpoint()
+        parked_reserve = checkpoint.after_real(
+            self.execution.reserve, 'synthetic admission timeout'
+        )
 
-        def blocked(*args, **kwargs):
-            result = reserve(*args, **kwargs)
-            entered.set()
-            if not release.wait(15):
-                raise RuntimeError("synthetic admission timeout")
-            return result
-
-        with patch.object(self.execution, "reserve", side_effect=blocked):
-            caller = asyncio.create_task(self.start(tasks))
-            closer = None
+        with patch.object(self.execution, 'reserve', side_effect=parked_reserve):
+            request = asyncio.create_task(self.start_with_native(supervisor))
+            closing_task = None
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 15))
-                caller.cancel()
-                await asyncio.sleep(.02)
-                caller.cancel()
-                self.assertFalse(caller.done())
-                closer = asyncio.create_task(tasks.close())
-                await asyncio.sleep(.02)
-                self.assertFalse(closer.done())
+                self.assertTrue(await checkpoint.reached_in_time())
+                # The client goes away twice; the committed reservation must still be owned.
+                await hang_up_twice(request)
+                self.assertFalse(request.done())
+                closing_task = asyncio.create_task(supervisor.close())
+                await asyncio.sleep(0.02)
+                self.assertFalse(closing_task.done())
             finally:
-                release.set()
-                await asyncio.gather(caller, return_exceptions=True)
-                if closer is not None:
-                    await closer
-                else:
-                    await tasks.close()
-        result = self.execution.get(self.owner, self.row["operation_id"])
-        self.assertEqual(result["status"], "not_run")
-        self.assertEqual(self.execution.ledger.get(result["attempts"][-1]["call_id"])["status"], "refunded")
+                checkpoint.opened.set()
+                await asyncio.gather(request, return_exceptions=True)
+                await (supervisor.close() if closing_task is None else closing_task)
+        state = self.snapshot()
+        self.assertEqual(state['status'], 'not_run')
+        self.assertEqual(self.ledger_status(state['attempts'][-1]), 'refunded')
         self.assertFalse(self.acked.is_set())
 
-    async def test_terminal_db_cancel_replay_still_drains_actual_live_role_worker(self):
-        tasks = self.controller()
+    async def test_cancel_through_supervisor_after_database_cancel_drains_live_worker(self):
         self.hang = True
-        try:
-            await self.start(tasks)
-            await asyncio.wait_for(self.acked.wait(), 15)
-            current = self.execution.get(self.owner, self.row["operation_id"])
-            payload = {"expected_generation": current["generation"], "event_key": "owner-cancel-live-role"}
-            stopped = self.execution.cancel(self.owner, self.row["operation_id"], **payload)
-            self.assertEqual(stopped["status"], "cancelled")
+        async with self.supervised() as supervisor:
+            await self.start_with_native(supervisor)
+            await self.worker_acknowledged()
+            cancel_kwargs = dict(
+                expected_generation=self.snapshot()['generation'],
+                event_key='owner-cancel-live-role',
+            )
+            # A cancel written straight to the database leaves the worker running...
+            cancelled = self.execution.cancel(self.owner, self.operation_id, **cancel_kwargs)
+            self.assertEqual(cancelled['status'], 'cancelled')
             self.assertFalse(self.closed.is_set())
-            await tasks.cancel(self.owner, self.row["operation_id"], **payload)
+            # ...the same cancel sent to the supervisor stops it and tidies up.
+            await supervisor.cancel(self.owner, self.operation_id, **cancel_kwargs)
             self.assertTrue(self.closed.is_set())
-            path, _ = self.execution.workspace._paths(self.row["operation_id"], 1)
-            self.assertFalse(path.exists())
-            self.assertEqual(self.execution.ledger.get(stopped["attempts"][-1]["call_id"])["status"], "interrupted")
-        finally:
-            await tasks.close()
+            self.assertFalse(self.first_attempt_dir_present())
+            self.assertEqual(self.ledger_status(cancelled['attempts'][-1]), 'interrupted')
 
-    async def test_shutdown_owns_inflight_cancel_after_http_response_is_cancelled(self):
-        tasks = self.controller()
+    async def test_close_takes_over_a_cancel_whose_request_was_dropped(self):
+        supervisor = self.make_supervisor()
         self.hang = True
-        await self.start(tasks)
-        await asyncio.wait_for(self.acked.wait(), 15)
-        row = self.execution.get(self.owner, self.row["operation_id"])
-        entered, release = threading.Event(), threading.Event()
-        cancel = self.execution.cancel
+        await self.start_with_native(supervisor)
+        await self.worker_acknowledged()
+        generation = self.snapshot()['generation']
+        checkpoint = Checkpoint()
+        parked_cancel = checkpoint.after_real(
+            self.execution.cancel, 'synthetic cancel publication timeout'
+        )
 
-        def blocked(*args, **kwargs):
-            result = cancel(*args, **kwargs)
-            entered.set()
-            if not release.wait(15):
-                raise RuntimeError("synthetic cancel publication timeout")
-            return result
-
-        with patch.object(self.execution, "cancel", side_effect=blocked):
-            caller = asyncio.create_task(tasks.cancel(self.owner, self.row["operation_id"],
-                expected_generation=row["generation"], event_key="owner-cancel-blocked-role"))
-            closer = None
+        with patch.object(self.execution, 'cancel', side_effect=parked_cancel):
+            cancel_call = supervisor.cancel(
+                self.owner,
+                self.operation_id,
+                expected_generation=generation,
+                event_key='owner-cancel-blocked-role',
+            )
+            request = asyncio.create_task(cancel_call)
+            closing_task = None
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 15))
-                caller.cancel()
-                await asyncio.sleep(.02)
-                caller.cancel()
-                closer = asyncio.create_task(tasks.close())
-                await asyncio.sleep(.02)
-                self.assertFalse(closer.done())
+                self.assertTrue(await checkpoint.reached_in_time())
+                await hang_up_twice(request)
+                closing_task = asyncio.create_task(supervisor.close())
+                await asyncio.sleep(0.02)
+                self.assertFalse(closing_task.done())
             finally:
-                release.set()
-                await asyncio.gather(caller, return_exceptions=True)
-                if closer is not None:
-                    await closer
-                else:
-                    await tasks.close()
+                checkpoint.opened.set()
+                await asyncio.gather(request, return_exceptions=True)
+                await (supervisor.close() if closing_task is None else closing_task)
         self.assertTrue(self.closed.is_set())
-        self.assertFalse(self.execution.workspace._paths(self.row["operation_id"], 1)[0].exists())
+        self.assertFalse(self.first_attempt_dir_present())
 
-    async def test_committed_reservation_read_failure_cannot_leave_an_unclaimed_call(self):
-        tasks = self.controller()
-        get, reads = self.execution.get, []
+    async def test_read_failure_after_committed_reservation_still_refunds_the_call(self):
+        supervisor = self.make_supervisor()
+        genuine_get = self.execution.get
+        failures = []
 
-        def fail_once(*args, **kwargs):
-            if not reads:
-                reads.append(True)
-                raise OSError("synthetic read after committed reservation")
-            return get(*args, **kwargs)
+        def get_that_fails_first_time(*args, **kwargs):
+            if failures:
+                return genuine_get(*args, **kwargs)
+            failures.append(True)
+            raise OSError('synthetic read after committed reservation')
 
-        with patch.object(self.execution, "get", side_effect=fail_once):
+        with patch.object(self.execution, 'get', side_effect=get_that_fails_first_time):
             with self.assertRaises(OSError):
-                await self.start(tasks)
-        await tasks.close()
-        result = get(self.owner, self.row["operation_id"])
-        self.assertEqual(result["status"], "not_run")
-        self.assertEqual(self.execution.ledger.get(result["attempts"][-1]["call_id"])["status"], "refunded")
+                await self.start_with_native(supervisor)
+        await supervisor.close()
+        state = genuine_get(self.owner, self.operation_id)
+        self.assertEqual(state['status'], 'not_run')
+        self.assertEqual(self.ledger_status(state['attempts'][-1]), 'refunded')
 
-    async def test_failed_preflight_during_shutdown_is_not_a_committed_cleanup_failure(self):
-        tasks = self.controller()
-        entered, release = threading.Event(), threading.Event()
+    async def test_precheck_that_fails_during_close_counts_as_a_clean_shutdown(self):
+        supervisor = self.make_supervisor()
+        checkpoint = Checkpoint()
 
-        def unsupported(*args, **kwargs):
-            entered.set()
-            if not release.wait(15):
-                raise RuntimeError("synthetic unsupported preflight timeout")
-            raise ValueError("operation_native_unavailable")
+        def reserve_reporting_unsupported(*args, **kwargs):
+            checkpoint.park('synthetic unsupported preflight timeout')
+            raise ValueError('operation_native_unavailable')
 
-        with patch.object(self.execution, "reserve", side_effect=unsupported):
-            caller = asyncio.create_task(self.start(tasks))
-            closer = None
+        with patch.object(self.execution, 'reserve', side_effect=reserve_reporting_unsupported):
+            request = asyncio.create_task(self.start_with_native(supervisor))
+            closing_task = None
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 15))
-                closer = asyncio.create_task(tasks.close())
-                await asyncio.sleep(.02)
-                self.assertFalse(closer.done())
+                self.assertTrue(await checkpoint.reached_in_time())
+                closing_task = asyncio.create_task(supervisor.close())
+                await asyncio.sleep(0.02)
+                self.assertFalse(closing_task.done())
             finally:
-                release.set()
-                values = await asyncio.gather(caller, return_exceptions=True)
-                if closer is not None:
-                    self.assertTrue(await closer)
+                checkpoint.opened.set()
+                outcomes = await asyncio.gather(request, return_exceptions=True)
+                if closing_task is None:
+                    await supervisor.close()
                 else:
-                    await tasks.close()
-        self.assertIsInstance(values[0], ValueError)
-        self.assertEqual(self.execution.get(self.owner, self.row["operation_id"])["attempts"], [])
+                    # Nothing was committed, so close() reports a clean result.
+                    self.assertTrue(await closing_task)
+        self.assertIsInstance(outcomes[0], ValueError)
+        self.assertEqual(self.snapshot()['attempts'], [])
 
-    async def test_one_actual_native_transient_retry_preserves_both_calls_and_usage(self):
-        tasks = self.controller()
+    async def test_single_transient_error_retries_once_and_keeps_both_calls_and_usage(self):
         self.native_statuses = [503, None]
-        try:
-            with patch.object(ClaudeOperationAdapter, "verify", return_value={"supported": True, "capability_hash": "c" * 64}):
-                await self.start(tasks)
-                result = await tasks.join(self.owner, self.row["operation_id"])
-            self.assertEqual((result["status"], result["attempt"]), ("completed", 2))
+        async with self.supervised() as supervisor:
+            done = await self.start_and_join(supervisor)
+            self.assertEqual((done['status'], done['attempt']), ('completed', 2))
             self.assertEqual(self.native_queries, 2)
-            first, second = [self.execution.ledger.get(item["call_id"]) for item in result["attempts"]]
-            self.assertEqual((first["status"], second["status"]), ("interrupted", "ok"))
-            self.assertTrue(all(call["engine_at"] is not None and call["counted"] == 1 for call in (first, second)))
-            self.assertEqual(result["result"]["usage"]["attempts"], 2)
-            self.assertEqual((result["result"]["usage"]["tokens_in"], result["result"]["usage"]["tokens_out"]), (14, 6))
-        finally:
-            await tasks.close()
+            calls = [self.execution.ledger.get(attempt['call_id']) for attempt in done['attempts']]
+            first_call, second_call = calls
+            self.assertEqual((first_call['status'], second_call['status']), ('interrupted', 'ok'))
+            # Each attempt reached the engine for real, so each one is counted in usage.
+            reached_and_counted = [
+                call['engine_at'] is not None and call['counted'] == 1
+                for call in (first_call, second_call)
+            ]
+            self.assertTrue(all(reached_and_counted))
+            usage = done['result']['usage']
+            self.assertEqual(usage['attempts'], 2)
+            self.assertEqual((usage['tokens_in'], usage['tokens_out']), (14, 6))
 
-    async def test_repeated_native_transient_error_stops_at_two_real_attempts(self):
-        tasks = self.controller()
+    async def test_second_transient_error_ends_after_two_real_attempts(self):
         self.native_statuses = [503, 503]
-        try:
-            with patch.object(ClaudeOperationAdapter, "verify", return_value={"supported": True, "capability_hash": "c" * 64}):
-                await self.start(tasks)
-                result = await tasks.join(self.owner, self.row["operation_id"])
-            self.assertEqual((result["status"], result["attempt"]), ("interrupted", 2))
+        async with self.supervised() as supervisor:
+            done = await self.start_and_join(supervisor)
+            self.assertEqual((done['status'], done['attempt']), ('interrupted', 2))
             self.assertEqual(self.native_queries, 2)
-            self.assertEqual(len(result["attempts"]), 2)
-        finally:
-            await tasks.close()
+            self.assertEqual(len(done['attempts']), 2)
 
-    async def test_artifact_json_cannot_request_an_automatic_infrastructure_retry(self):
-        tasks = self.controller()
-        self.body = '{"type":"error","status_code":503,"retryable":true}'
-        try:
-            await self.start(tasks)
-            result = await tasks.join(self.owner, self.row["operation_id"])
-            self.assertEqual((result["status"], result["attempt"]), ("completed", 1))
+    async def test_error_shaped_artifact_does_not_trigger_an_infrastructure_retry(self):
+        # A 503 written by the role itself is output data, not a failure of the transport.
+        self.body = FAKE_503_ARTIFACT
+        async with self.supervised() as supervisor:
+            await self.start_with_native(supervisor)
+            done = await supervisor.join(self.owner, self.operation_id)
+            self.assertEqual((done['status'], done['attempt']), ('completed', 1))
             self.assertEqual(self.native_queries, 1)
-        finally:
-            await tasks.close()
 
-    async def test_owner_cancel_during_retry_preflight_cannot_be_revived(self):
-        tasks = self.controller()
+    async def test_cancel_during_retry_precheck_is_not_undone(self):
         self.native_statuses = [503, None]
-        fenced = []
+        cancels = []
 
-        def verify():
-            if getattr(self, "native_queries", 0) == 1:
-                row = self.execution.get(self.owner, self.row["operation_id"])
-                fenced.append(self.execution.cancel(self.owner, row["operation_id"], expected_generation=row["generation"],
-                                                     event_key="owner-cancel-retry-preflight"))
-            return {"supported": True, "capability_hash": "c" * 64}
+        def verify_and_cancel_on_retry():
+            # Exactly one query has run, so this verify is the retry precheck: cancel now.
+            if getattr(self, 'native_queries', 0) == 1:
+                state = self.snapshot()
+                cancelled = self.execution.cancel(
+                    self.owner,
+                    state['operation_id'],
+                    expected_generation=state['generation'],
+                    event_key='owner-cancel-retry-preflight',
+                )
+                cancels.append(cancelled)
+            return NATIVE_OK
 
-        try:
-            with patch.object(ClaudeOperationAdapter, "verify", side_effect=verify):
-                await tasks.start(self.owner, self.row["operation_id"], expected_generation=1, event_key="owner-start-role")
-                result = await tasks.join(self.owner, self.row["operation_id"])
-            self.assertEqual(len(fenced), 1)
-            self.assertEqual((result["status"], result["attempt"]), ("cancelled", 1))
+        async with self.supervised() as supervisor:
+            with patch.object(OperationAdapter, 'verify', side_effect=verify_and_cancel_on_retry):
+                await self.owner_start(supervisor)
+                done = await supervisor.join(self.owner, self.operation_id)
+            self.assertEqual(len(cancels), 1)
+            self.assertEqual((done['status'], done['attempt']), ('cancelled', 1))
             self.assertEqual(self.native_queries, 1)
-        finally:
-            await tasks.close()
 
-    async def test_shutdown_owns_committed_retry_reservation_before_second_claim(self):
-        tasks = self.controller()
+    async def test_close_takes_over_a_committed_retry_before_its_second_claim(self):
+        supervisor = self.make_supervisor()
         self.native_statuses = [503, None]
-        entered, release = threading.Event(), threading.Event()
-        retry = self.execution.retry
+        checkpoint = Checkpoint()
+        parked_retry = checkpoint.after_real(
+            self.execution.retry, 'synthetic retry handoff timeout'
+        )
 
-        def blocked(*args, **kwargs):
-            result = retry(*args, **kwargs)
-            entered.set()
-            if not release.wait(15):
-                raise RuntimeError("synthetic retry handoff timeout")
-            return result
-
-        with patch.object(self.execution, "retry", side_effect=blocked), \
-                patch.object(ClaudeOperationAdapter, "verify", return_value={"supported": True, "capability_hash": "c" * 64}):
-            await tasks.start(self.owner, self.row["operation_id"], expected_generation=1, event_key="owner-start-role")
-            closer = None
+        with (
+            patch.object(self.execution, 'retry', side_effect=parked_retry),
+            native_supported(),
+        ):
+            await self.owner_start(supervisor)
+            closing_task = None
             try:
-                self.assertTrue(await asyncio.to_thread(entered.wait, 15))
-                closer = asyncio.create_task(tasks.close())
-                await asyncio.sleep(.05)
-                closer.cancel()
-                await asyncio.sleep(.02)
-                closer.cancel()
-                self.assertFalse(closer.done())
+                self.assertTrue(await checkpoint.reached_in_time())
+                closing_task = asyncio.create_task(supervisor.close())
+                await asyncio.sleep(0.05)
+                # Even cancelling close() itself, twice, must not abandon the retry.
+                await hang_up_twice(closing_task)
+                self.assertFalse(closing_task.done())
             finally:
-                release.set()
-                if closer is not None:
-                    await asyncio.gather(closer, return_exceptions=True)
+                checkpoint.opened.set()
+                if closing_task is None:
+                    await supervisor.close()
                 else:
-                    await tasks.close()
-        row = self.execution.get(self.owner, self.row["operation_id"])
-        self.assertEqual((row["status"], row["attempt"]), ("not_run", 2))
+                    await asyncio.gather(closing_task, return_exceptions=True)
+        state = self.snapshot()
+        self.assertEqual((state['status'], state['attempt']), ('not_run', 2))
         self.assertEqual(self.native_queries, 1)
-        calls = [self.execution.ledger.get(item["call_id"]) for item in row["attempts"]]
-        self.assertEqual([call["status"] for call in calls], ["interrupted", "refunded"])
+        self.assertEqual(
+            [self.ledger_status(attempt) for attempt in state['attempts']],
+            ['interrupted', 'refunded'],
+        )
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

@@ -1,136 +1,195 @@
-"""the hub serves a complete tool list past its 60 s while it refreshes in the background (mcp_hub).
+"""mcp_hub serves a complete tool list after its 60 s window and refreshes it in the background.
 
-A chat turn that opens an engine after a pause used to wait for every MCP source to be dialled again. Now a complete
-list up to _CACHE_STALE_MAX old comes back at once and one background refresh replaces it; a partial list, a changed
-connection store or invalidate_cache() keep the old synchronous rule.
+A chat turn that opened an engine after a quiet spell used to wait while every MCP source was
+dialled again. Now a complete list no older than _CACHE_STALE_MAX is returned straight away and a
+single background refresh replaces it. A partial list, a changed connection store or a call to
+invalidate_cache() still follow the old synchronous rule.
 
-Run:
+Run with:
     python tests/run.py hub_swr
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
 import tempfile
 from pathlib import Path
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-hub-swr-")
-BRAIN = Path(tempfile.mkdtemp(prefix="naota-hub-swr-brain-"))
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-hub-swr-')
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-hub-swr-brain-'))
 
 import mcp_client  # noqa: E402
 import mcp_hub  # noqa: E402
 import mcp_store  # noqa: E402
 
-fails = []
+failed_checks = []
 
 
-def check(name, cond, detail=None):
-    print(("ok   " if cond else "FAIL ") + name + ("" if cond or detail is None else f"  -> {detail!r}"))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=None):
+    note = '' if passed or detail is None else f'  -> {detail!r}'
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failed_checks.append(label)
 
 
-calls = []
-partial = {"on": False}
+dials = []  # one entry per real dial of the sources
+simulate_dead_source = {'on': False}
 
 
-async def fake_discover(conns, bo_qua=None):
-    calls.append(1)
-    if partial["on"] and bo_qua is not None:
-        bo_qua.add("dead-source")
+async def counting_discover(conns, bo_qua=None):
+    dials.append(1)
+    if simulate_dead_source['on'] and bo_qua is not None:
+        bo_qua.add('dead-source')
     return [], {}
 
-mcp_client.discover_resolved = fake_discover
+
+mcp_client.discover_resolved = counting_discover
 mcp_store.resolved = lambda enabled_only=True: []
 
 
-def age_all(seconds):
-    for ent in mcp_hub._cache.values():
-        ent["ts"] -= seconds
+def make_older(seconds):
+    for entry in mcp_hub._cache.values():
+        entry['ts'] -= seconds
 
 
-async def main():
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("first call dials the sources", len(calls) == 1)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("inside 60 s: cached, no dial", len(calls) == 1)
-    age_all(120)
-    tools, route = await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("past 60 s: the stored list comes back at once, before any dial", len(calls) == 1 and isinstance(tools, list))
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
+async def discover(**extra):
+    return await mcp_hub.discover_all('suggest', vault_root=str(BRAIN), **extra)
+
+
+async def let_background_run():
     for _ in range(50):
         await asyncio.sleep(0.01)
-    check("one background refresh, even when asked twice meanwhile", len(calls) == 2 and not mcp_hub._refreshing)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("the refreshed list is fresh again", len(calls) == 2)
-    age_all(mcp_hub._CACHE_STALE_MAX + 5)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("too old to serve: dials synchronously, as before", len(calls) == 3)
-    mcp_hub.invalidate_cache()
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("invalidate_cache: dials at once", len(calls) == 4)
-    partial["on"] = True
-    mcp_hub.invalidate_cache()
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    age_all(30)
-    before = len(calls)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("a partial list keeps the short synchronous rule", len(calls) == before + 1)
-    # 2026-11-10: the same source missing on two dials in a row is a source that stays down. From then on the partial
-    # list is answered at once and the dial moves to the background, instead of every turn waiting out its timeout.
-    age_all(30)
-    before = len(calls)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("same source missing twice in a row: the partial list comes back at once", len(calls) == before)
-    for _ in range(50):
-        await asyncio.sleep(0.01)
-    check("and one dial runs in the background", len(calls) == before + 1 and not mcp_hub._refreshing)
-    age_all(mcp_hub._CACHE_STALE_THIEU_MAX + 5)
-    before = len(calls)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("a partial list too old to serve dials synchronously", len(calls) == before + 1)
-    # the source recovers: the background dial stores a complete list, and the streak is gone
-    age_all(30)
-    partial["on"] = False
-    before = len(calls)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    for _ in range(50):
-        await asyncio.sleep(0.01)
-    check("recovery is picked up by the background dial", len(calls) == before + 1
-          and all(not e.get("missing") and e.get("missing_streak") == 0 for e in mcp_hub._cache.values()),
-          [(e.get("missing"), e.get("missing_streak")) for e in mcp_hub._cache.values()])
-    partial["on"] = True
-    mcp_hub.invalidate_cache()
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    age_all(30)
-    before = len(calls)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN))
-    check("after a recovery the first new miss gets its synchronous second chance again", len(calls) == before + 1)
-    partial["on"] = False
-    age_all(120)
-    before = len(calls)
-    await mcp_hub.discover_all("suggest", vault_root=str(BRAIN), force_refresh=True)
-    check("force_refresh always dials", len(calls) == before + 1)
 
-asyncio.run(main())
 
-# 2026-11-10: the module cache is capped. Keys that end in a session id never repeat, and one entry is a whole tool table.
+def dial_count():
+    return len(dials)
+
+
+async def scenario():
+    await discover()
+    check('the first call dials the sources', dial_count() == 1)
+    await discover()
+    check('within 60 s the cache answers, no dial', dial_count() == 1)
+
+    make_older(120)
+    tools, _route = await discover()
+    check(
+        'after 60 s the stored list is returned at once, ahead of any dial',
+        dial_count() == 1 and isinstance(tools, list),
+    )
+    await discover()
+    await let_background_run()
+    check(
+        'a single background refresh, even if asked twice in the meantime',
+        dial_count() == 2 and not mcp_hub._refreshing,
+    )
+    await discover()
+    check('the refreshed list counts as fresh again', dial_count() == 2)
+
+    make_older(mcp_hub._CACHE_STALE_MAX + 5)
+    await discover()
+    check('too old to be served: a synchronous dial, as before', dial_count() == 3)
+    mcp_hub.invalidate_cache()
+    await discover()
+    check('invalidate_cache: an immediate dial', dial_count() == 4)
+
+    simulate_dead_source['on'] = True
+    mcp_hub.invalidate_cache()
+    await discover()
+    make_older(30)
+    before = dial_count()
+    await discover()
+    check('a partial list keeps the short synchronous rule', dial_count() == before + 1)
+
+    # 2026-11-10: when the same source is missing on two dials in a row it is staying down. From
+    # then on the partial list is answered at once and the dial moves to the background, rather
+    # than every turn sitting through the timeout.
+    make_older(30)
+    before = dial_count()
+    await discover()
+    check(
+        'the same source missing twice running: the partial list is returned at once',
+        dial_count() == before,
+    )
+    await let_background_run()
+    check(
+        'and one dial runs in the background',
+        dial_count() == before + 1 and not mcp_hub._refreshing,
+    )
+    make_older(mcp_hub._CACHE_STALE_THIEU_MAX + 5)
+    before = dial_count()
+    await discover()
+    check('a partial list too old to serve gets a synchronous dial', dial_count() == before + 1)
+
+    # The source comes back: the background dial stores a complete list and the streak resets.
+    make_older(30)
+    simulate_dead_source['on'] = False
+    before = dial_count()
+    await discover()
+    await let_background_run()
+    entries = list(mcp_hub._cache.values())
+    check(
+        'the background dial notices the recovery',
+        dial_count() == before + 1
+        and all(not e.get('missing') and e.get('missing_streak') == 0 for e in entries),
+        [(e.get('missing'), e.get('missing_streak')) for e in entries],
+    )
+
+    simulate_dead_source['on'] = True
+    mcp_hub.invalidate_cache()
+    await discover()
+    make_older(30)
+    before = dial_count()
+    await discover()
+    check(
+        'after a recovery the next miss gets its synchronous second chance again',
+        dial_count() == before + 1,
+    )
+
+    simulate_dead_source['on'] = False
+    make_older(120)
+    before = dial_count()
+    await discover(force_refresh=True)
+    check('force_refresh always dials', dial_count() == before + 1)
+
+
+asyncio.run(scenario())
+
+# 2026-11-10: the module cache has a cap. Keys ending in a session id never come back, and each
+# entry holds an entire tool table.
+BASE_TS = 1_000_000
 mcp_hub._cache.clear()
-for i in range(mcp_hub._CACHE_MAX + 40):
-    mcp_hub._cache[("full", "v", True, False, False, "", False, "", "", False, f"s{i}")] = {
-        "tools": [], "route": {}, "ts": 1_000_000 + i, "mtime": 0, "epoch": 0}
-import time as _time  # noqa: E402
-_real_time = mcp_hub.time.time
-mcp_hub.time.time = lambda: 1_000_000 + 500
+for index in range(mcp_hub._CACHE_MAX + 40):
+    key = ('full', 'v', True, False, False, '', False, '', '', False, f's{index}')
+    mcp_hub._cache[key] = {
+        'tools': [],
+        'route': {},
+        'ts': BASE_TS + index,
+        'mtime': 0,
+        'epoch': 0,
+    }
+
+real_clock = mcp_hub.time.time
+mcp_hub.time.time = lambda: BASE_TS + 500
 try:
-    dropped = mcp_hub._prune_cache()
+    removed = mcp_hub._prune_cache()
 finally:
-    mcp_hub.time.time = _real_time
-check("the cache is cut back to its cap", len(mcp_hub._cache) == mcp_hub._CACHE_MAX and dropped == 40, len(mcp_hub._cache))
-check("the oldest entries are the ones dropped",
-      min(e["ts"] for e in mcp_hub._cache.values()) == 1_000_000 + 40)
+    mcp_hub.time.time = real_clock
+check(
+    'the cache is trimmed down to its cap',
+    len(mcp_hub._cache) == mcp_hub._CACHE_MAX and removed == 40,
+    len(mcp_hub._cache),
+)
+check(
+    'the oldest entries are the ones removed',
+    min(entry['ts'] for entry in mcp_hub._cache.values()) == BASE_TS + 40,
+)
 mcp_hub._cache.clear()
-check("no long dashes in mcp_hub.py", not any(c in (SERVER / "mcp_hub.py").read_text(encoding="utf-8") for c in "–—"))
+
+LONG_DASHES = '\u2013\u2014'
+hub_source = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
+check('mcp_hub.py has no long dashes', not any(dash in hub_source for dash in LONG_DASHES))
 
 print()
-print("FAIL" if fails else "PASS", f"({len(fails)} failed)")
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failed_checks else 'PASS', f'({len(failed_checks)} failed)')
+raise SystemExit(1 if failed_checks else 0)

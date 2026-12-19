@@ -1,56 +1,103 @@
-// The brain picker drawn by Naota, in the owner's order (dashboard/brain-picker.js).
-"use strict";
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
-const BP = require("../../dashboard/brain-picker.js");
-const read = (f) => fs.readFileSync(path.resolve(__dirname, "../../dashboard", f), "utf8");
+// NAOSO draws its own brain picker and keeps the owner's order (dashboard/brain-picker.js).
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const picker = require('../../dashboard/brain-picker.js');
 
-function check(name, fn) {
-  try { fn(); console.log("ok   " + name); }
-  catch (e) { console.error("FAIL " + name + ": " + e.message); process.exitCode = 1; }
+const DASHBOARD = path.resolve(__dirname, '../../dashboard');
+const dashboardFile = (name) => fs.readFileSync(path.join(DASHBOARD, name), 'utf8');
+
+// Every case runs on its own, so one failure still lets the rest report.
+function runCase(label, body) {
+  try {
+    body();
+    console.log(`ok   ${label}`);
+  } catch (err) {
+    console.error(`FAIL ${label}: ${err.message}`);
+    process.exitCode = 1;
+  }
 }
-check("moving a brain up or down keeps every other brain", () => {
-  assert.deepEqual(BP.moveItem(["a", "b", "c", "d"], 3, 1), ["a", "d", "b", "c"]);
-  assert.deepEqual(BP.moveItem(["a", "b", "c"], 0, 2), ["b", "c", "a"]);
-  assert.deepEqual(BP.moveItem(["a", "b", "c"], 1, -5), ["b", "a", "c"]);   // clamped to the top
-  assert.deepEqual(BP.moveItem(["a", "b"], 5, 0), ["a", "b"]);              // bad index: unchanged
+
+// One assertion that a source file carries a given snippet.
+function assertHas(source, snippet, why) {
+  assert.ok(source.includes(snippet), why);
+}
+
+runCase('moving a brain up or down keeps every other brain', () => {
+  assert.deepEqual(picker.moveItem(['a', 'b', 'c', 'd'], 3, 1), ['a', 'd', 'b', 'c']);
+  assert.deepEqual(picker.moveItem(['a', 'b', 'c'], 0, 2), ['b', 'c', 'a']);
+  // A target past the top is clamped to the first slot.
+  assert.deepEqual(picker.moveItem(['a', 'b', 'c'], 1, -5), ['b', 'a', 'c']);
+  // An index that does not exist leaves the list alone.
+  assert.deepEqual(picker.moveItem(['a', 'b'], 5, 0), ['a', 'b']);
 });
-check("the saved order is the list of folder names, no duplicates", () => {
-  const order = BP.orderFromOptions([{ brainName: "OPC" }, { brainName: "Brain Default" }, { brainName: "" }, { brainName: "OPC" }]);
-  assert.deepEqual(order, ["OPC", "Brain Default"]);
+
+runCase('the stored order lists folder names once each', () => {
+  const options = ['OPC', 'Brain Default', '', 'OPC'].map((brainName) => ({ brainName }));
+  assert.deepEqual(picker.orderFromOptions(options), ['OPC', 'Brain Default']);
 });
-check("the native select stays the source of truth", () => {
-  const src = read("brain-picker.js");
-  assert.ok(src.includes('document.getElementById("graphSource")'));
-  assert.ok(src.includes('sel.dispatchEvent(new Event("change", { bubbles: true }))'), "picking fires the select's change");
-  assert.ok(src.includes('fetch("/brains/order"'), "the order is saved on the server, for every device");
+
+runCase('the hidden native select still decides the value', () => {
+  const pickerSource = dashboardFile('brain-picker.js');
+  assertHas(pickerSource, "document.getElementById('graphSource')");
+  assertHas(
+    pickerSource,
+    "select.dispatchEvent(new Event('change', { bubbles: true }))",
+    'choosing a brain fires change on the select',
+  );
+  assertHas(
+    pickerSource,
+    "fetch('/brains/order'",
+    'the order lives on the server, shared by devices',
+  );
 });
-check("brains-ui keeps the server's order, Brain Default included", () => {
-  const src = read("brains-ui.js");
-  assert.ok(src.includes("const opt = b.is_default && defOpt ? defOpt : document.createElement(\"option\");"));
-  assert.ok(src.includes("opt.dataset.notes"));
+
+runCase('brains-ui follows the server order, Brain Default included', () => {
+  const brainsUi = dashboardFile('brains-ui.js');
+  assertHas(brainsUi, 'const reuse = brain.is_default && defaultOption;');
+  assertHas(brainsUi, "const opt = reuse ? defaultOption : document.createElement('option');");
+  assertHas(brainsUi, 'opt.dataset.notes');
 });
-check("brain-picker.js loads after brains-ui.js", () => {
-  const html = read("index.html");
-  const at = html.indexOf("/static/brain-picker.js?v=");
-  assert.ok(at > html.indexOf("/static/brains-ui.js?v=") && at > html.indexOf("/static/app.js?v="));
+
+runCase('brain-picker.js is loaded after brains-ui.js and app.js', () => {
+  const page = dashboardFile('index.html');
+  const pickerTag = page.indexOf('/static/brain-picker.js?v=');
+  assert.ok(
+    pickerTag > page.indexOf('/static/brains-ui.js?v=') &&
+      pickerTag > page.indexOf('/static/app.js?v='),
+  );
 });
-check("every other brain has a star that makes it the default; the default shows a filled star", () => {
-  const src = read("brain-picker.js");
-  assert.ok(src.includes('actBtn("default", "star", t("bpick.make_default"'), "a star button on non-default rows");
-  assert.ok(src.includes('icon("star", { cls: "ic-fill" })'), "a filled star mark on the default row");
-  assert.ok(src.includes("root.NaotaBrains.setDefault(edit.value)"), "the form calls brains-ui's setDefault");
-  assert.ok(src.includes(': t("bpick.delete", null, "Delete"), isDefault);'), "the default row's delete stays disabled");
+
+runCase('a star turns any other brain into the default; the default row shows it filled', () => {
+  const pickerSource = dashboardFile('brain-picker.js');
+  assert.ok(
+    /actBtn\(\s*'default',\s*'star',\s*t\('bpick\.make_default'/.test(pickerSource),
+    'rows that are not the default get a star button',
+  );
+  assertHas(pickerSource, "icon('star', { cls: 'ic-fill' })", 'the default row has a filled star');
+  assertHas(
+    pickerSource,
+    'api.setDefault(form.value)',
+    'the edit form goes through brains-ui setDefault',
+  );
+  assert.ok(
+    pickerSource.includes("actBtn('delete', 'trash-2', deleteLabel, isDefault)") &&
+      /const deleteLabel = isDefault[\s\S]{0,200}: t\('bpick\.delete', null, 'Delete'\);/.test(pickerSource),
+    'delete is disabled on the default row',
+  );
 });
-check("the delete form says what a delete would stop", () => {
-  const src = read("brain-picker.js");
-  assert.ok(src.includes('fetch("/brains/ties?brain=" + encodeURIComponent(mine.value))'));
-  assert.ok(src.includes("tiesHtml(edit.ties)"));
+
+runCase('the delete form lists what deleting would break', () => {
+  const pickerSource = dashboardFile('brain-picker.js');
+  assertHas(pickerSource, "fetch('/brains/ties?brain=' + encodeURIComponent(form.value))");
+  assertHas(pickerSource, 'tiesHtml(form.ties)');
 });
-check("brains-ui exposes setDefault and posts it to the server", () => {
-  const src = read("brains-ui.js");
-  assert.ok(src.includes('post("/brains/default", { brain: value })'));
-  assert.ok(/window\.NaotaBrains = \{[^}]*setDefault/.test(src));
+
+runCase('brains-ui publishes setDefault and sends it to the server', () => {
+  const brainsUi = dashboardFile('brains-ui.js');
+  assertHas(brainsUi, "post('/brains/default', { brain: value })");
+  assert.ok(/window\.NaotaBrains = \{[^}]*setDefault/.test(brainsUi));
 });
+
 if (process.exitCode) process.exit(process.exitCode);

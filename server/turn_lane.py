@@ -1,99 +1,97 @@
-"""A hub turn key that outlives one turn, for an engine process kept warm across turns (warm_pool.py).
+"""Khoá lượt của hub sống lâu hơn một lượt, cho engine được giữ ấm giữa các lượt (warm_pool.py).
 
-A warm `claude` or `codex app-server` connects to the hub ONCE, so the `X-Naota-Turn` header it sends is fixed for its
-whole life. A lane gives it one fixed key, and `attach` points that key at the turn running now: the key goes into
-turn_context's key table with that turn and onto the turn's own key list, so the turn's `reset` removes it like any
-key the turn issued. Between two turns the key resolves to None, which keeps turn_context's rule that a key dies with
-its turn: a command left running by the last turn cannot act as anyone.
+Một tiến trình `claude` hay `codex app-server` giữ ấm chỉ nối vào hub MỘT lần, nên header
+`X-Naota-Turn` nó gửi cố định suốt đời tiến trình. Làn (lane) cho nó một khoá cố định, và `attach`
+trỏ khoá đó vào lượt đang chạy: khoá được ghi vào bảng khoá của turn_context kèm lượt đó, đồng thời
+thêm vào danh sách khoá riêng của lượt, nên `reset` của lượt gỡ nó như mọi khoá lượt tự phát. Giữa
+hai lượt khoá trỏ về None, giữ đúng luật của turn_context là khoá chết cùng lượt của nó: lệnh còn
+chạy dở từ lượt trước không thể nhân danh ai.
 
-`context()` is a context whose current turn follows the lane, for the Claude SDK's background task (hooks and
-in-process plugin tools run there; the SDK creates it once at connect time, so it would otherwise see the first turn
-forever).
+`context()` là một context có lượt hiện tại đi theo làn, dành cho tác vụ nền của Claude SDK (hook và
+công cụ plugin trong tiến trình chạy ở đó; SDK chỉ tạo nó một lần lúc nối, nếu không nó sẽ thấy mãi
+lượt đầu tiên).
 
-Kept out of turn_context.py on purpose: that file is pinned by the native qualification evidence
-(improvement_claude.PROFILE_SOURCES), so this module works through its table instead of editing it.
-"""
+Cố ý để ngoài turn_context.py: file đó bị khoá theo bằng chứng kiểm định gốc
+(improvement_claude.PROFILE_SOURCES), nên module này làm việc qua bảng của nó thay vì sửa nó."""
+
 from __future__ import annotations
 
 import contextvars
 import secrets
 import time
-from typing import Optional
 
-import turn_context as tc
+import turn_context
+
+# Độ dài khoá làn, tính theo byte ngẫu nhiên trước khi mã hoá base64 an toàn cho URL.
+_KEY_BYTES = 24
 
 
-class _LaneBinding(tc._Binding):
-    """A binding that mirrors the turn it is attached to: alive, turn and key list are the owner turn's own, so the
-    turn's reset() ends everything done in the lane's context (current() reads None, minted keys are dropped)."""
+def _mirrored(field: str, unbound):
+    """Thuộc tính đọc thẳng từ lượt chủ; chưa gắn lượt thì trả `unbound()`. Ghi vào thì bỏ qua."""
 
-    def __init__(self):   # no super().__init__: every slot is a view on the owner
-        self.owner = None
+    def read(self):
+        owner = self.owner
+        return unbound() if owner is None else getattr(owner, field)
 
-    @property
-    def alive(self):
-        o = self.owner
-        return o is not None and o.alive
+    def ignore_write(self, _value):
+        # Giá trị thật nằm ở lượt chủ, nơi đó mới được đổi.
+        return None
 
-    @alive.setter
-    def alive(self, value):
-        pass
+    return property(read, ignore_write)
 
-    @property
-    def turn(self):
-        o = self.owner
-        return o.turn if o is not None else {}
 
-    @turn.setter
-    def turn(self, value):
-        pass
+class _MirrorBinding(turn_context._Binding):
+    """Binding soi gương lượt nó đang gắn: alive, turn và danh sách khoá đều là của lượt chủ.
 
-    @property
-    def keys(self):
-        o = self.owner
-        return o.keys if o is not None else []
+    Vì vậy reset() của lượt kết thúc mọi thứ làm trong context của làn (current() đọc ra None,
+    các khoá đã phát bị bỏ). Không gọi super().__init__: mọi ô đều là cửa sổ nhìn sang lượt chủ."""
 
-    @keys.setter
-    def keys(self, value):
-        pass
+    alive = _mirrored('alive', bool)
+    turn = _mirrored('turn', dict)
+    keys = _mirrored('keys', list)
+
+    def __init__(self, owner=None):
+        self.owner = owner
 
 
 class Lane:
     def __init__(self):
-        self.key = secrets.token_urlsafe(24)
-        self._binding = _LaneBinding()
+        self.key = secrets.token_urlsafe(_KEY_BYTES)
+        self._mirror = _MirrorBinding()
 
     def attach(self) -> bool:
-        """Point the lane at the current turn until that turn resets. False (and nobody) outside a live turn."""
-        b = tc._CURRENT.get()
-        if b is None or not b.alive or isinstance(b, _LaneBinding):
+        """Trỏ làn vào lượt hiện tại cho tới khi lượt đó reset. Ngoài một lượt còn sống thì False."""
+        current = turn_context._CURRENT.get()
+        usable = current is not None and current.alive and not isinstance(current, _MirrorBinding)
+        if usable:
+            expires = time.time() + turn_context._KEY_TTL_S
+            with turn_context._LOCK:
+                turn_context._KEYS[self.key] = (turn_context._copy(current.turn), expires)
+                self._mirror.owner = current
+            # Để reset() của lượt xoá khoá này khỏi bảng.
+            if self.key not in current.keys:
+                current.keys.append(self.key)
+        else:
             self.detach()
-            return False
-        with tc._LOCK:
-            tc._KEYS[self.key] = (tc._copy(b.turn), time.time() + tc._KEY_TTL_S)
-            self._binding.owner = b
-        if self.key not in b.keys:
-            b.keys.append(self.key)   # the turn's reset() drops it from the table
-        return True
+        return usable
 
     def detach(self) -> None:
-        """Back to nobody now (the end of the query; the turn's reset() does the same if this never runs)."""
-        with tc._LOCK:
-            tc._KEYS.pop(self.key, None)
-            owner, self._binding.owner = self._binding.owner, None
-        if owner is not None:
-            try:
-                owner.keys.remove(self.key)
-            except ValueError:
-                pass
+        """Về trạng thái không trỏ ai ngay (cuối truy vấn; reset() của lượt cũng làm vậy nếu quên gọi)."""
+        with turn_context._LOCK:
+            turn_context._KEYS.pop(self.key, None)
+            previous = self._mirror.owner
+            self._mirror.owner = None
+        if previous is not None and self.key in previous.keys:
+            previous.keys.remove(self.key)
 
-    def close(self) -> None:
-        self.detach()
+    # Đóng làn chỉ là thả nó ra; tiến trình giữ ấm gọi tên này khi dừng.
+    close = detach
 
-    def turn(self) -> Optional[dict]:
-        return tc.resolve_key(self.key)
+    def turn(self) -> dict | None:
+        """Lượt mà khoá của làn đang trỏ tới, hoặc None giữa hai lượt."""
+        return turn_context.resolve_key(self.key)
 
     def context(self) -> contextvars.Context:
-        ctx = contextvars.copy_context()
-        ctx.run(tc._CURRENT.set, self._binding)
-        return ctx
+        following = contextvars.copy_context()
+        following.run(turn_context._CURRENT.set, self._mirror)
+        return following

@@ -1,57 +1,82 @@
-/* quick-settings.js - trạng thái đọc trả lời bằng giọng trong phiên trang hiện tại.
-   Loa ĐI THEO MIC: app.js gọi window.NaotaTts.set() khi bật/tắt mic, và mic là công
-   tắc duy nhất bật được loa. Nút loa trên thanh nhập (#ttsToggleBar) đã bỏ
-   nút loa header (#ttsToggle) cũng bỏ. Công tắc trong Cài đặt nhanh (#qsTts)
-   bỏ vì trùng nút mic (bấm mic là gọi, cúp máy là tắt tiếng); code dưới vẫn chịu
-   được khi thiếu nó.
+/* quick-settings.js: whether replies are read aloud during this page session.
 
-   Lựa chọn này KHÔNG được nhớ qua reload: mỗi lần nạp trang bắt đầu im lặng, vì trang tự đọc
-   thành tiếng ngay khi mở là điều không ai chờ đợi. Vì thế ở đây không còn ghi localStorage. */
-(function () {
-  "use strict";
-  function $(id) { return document.getElementById(id); }
-  function getVoice() { try { return (typeof voice !== "undefined") ? voice : null; } catch (e) { return null; } }
-  function tr(k) { try { return window.t ? window.t(k) : k; } catch (e) { return k; } }
-  function micDangBat() { try { return typeof handsFreeActive === "function" && !!handsFreeActive(); } catch (e) { return false; } }
-  // Luôn khởi động tắt, kể cả lần trước đã bật mic; chỉ thao tác bật mic mới bật lại.
-  var enabled = false;
-  function isOff() { return !enabled; }
+   Speech FOLLOWS THE MIC. app.js calls window.NaotaTts.set() whenever the mic goes on or off,
+   and the mic is the only control that can turn speech on. The speaker buttons on the input
+   bar (#ttsToggleBar) and in the header (#ttsToggle) are gone, and the Quick settings switch
+   (#qsTts) was removed as a duplicate of the mic (tap the mic to call, hang up to mute). The
+   code below still copes when that switch is missing.
 
-  // Cập nhật chỗ hiển thị trạng thái đọc-giọng (Cài đặt nhanh).
-  //
-  // Mic tắt thì công tắc này KHOÁ luôn: bật nó lên trong lúc mic tắt chỉ dẫn tới applyState(false),
-  // tức là nó tự nảy về vị trí cũ mà không ai giải thích gì - người dùng tưởng nút hỏng. Khoá
-  // lại rồi nói lý do bằng title thì màn hình nói đúng sự thật.
-  function reflect(on) {
-    var qs = $("qsTts"); if (!qs) return;
-    qs.checked = on;
-    var khoa = !on && !micDangBat();
-    qs.disabled = khoa;
-    var hang = (qs.closest && qs.closest(".qs-row")) || qs;
-    if (khoa) hang.title = tr("qs.tts_can_mic");
-    else if (hang.removeAttribute) hang.removeAttribute("title");
-  }
-  function applyState(on) {
-    enabled = !!on;
-    var v = getVoice();
-    if (v) { v.ttsEnabled = on; if (!on && v.stopSpeaking) { try { v.stopSpeaking(); } catch (e) {} } }
-    reflect(enabled);
-  }
+   The state is deliberately NOT remembered across reloads: every page load starts silent,
+   because nobody expects a page to start talking the moment it opens. So nothing is written
+   to localStorage here. */
+(() => {
+	'use strict';
 
-  function bind() {
-    var on = enabled;
-    reflect(on);
-    var v = getVoice(); if (v) v.ttsEnabled = on;
+	const byId = (id) => document.getElementById(id);
 
-    var qs = $("qsTts"); if (qs) qs.addEventListener("change", function () { applyState(qs.checked && micDangBat()); });
-    // Từ điển về muộn (i18n nạp bằng fetch) thì vẽ lại câu giải thích, không để trơ tên key.
-    if (window.addEventListener) window.addEventListener("naota:i18n", function () { reflect(enabled); });
-  }
+	function safely(read, fallback) {
+		try {
+			return read();
+		} catch (e) {
+			return fallback;
+		}
+	}
 
-  // Cho app.js gọi khi bật/tắt mic: loa đi theo mic. Đi qua applyState để lớp giọng và
-  // công tắc Cài đặt nhanh cùng đổi - không có đường "đổi lén" nào.
-  window.NaotaTts = { set: applyState, isOn: function () { return !isOff(); } };
+	const voiceLayer = () => safely(() => (typeof voice !== 'undefined' ? voice : null), null);
+	const label = (key) => safely(() => (window.t ? window.t(key) : key), key);
+	const micIsOn = () =>
+		safely(() => typeof handsFreeActive === 'function' && !!handsFreeActive(), false);
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bind);
-  else bind();
+	// Every load starts muted, even if the mic was on last time; only turning the mic on
+	// enables speech again.
+	let speaking = false;
+
+	// Show the speech state on the Quick settings switch.
+	// While the mic is off the switch is locked: flipping it would only mute again and snap it
+	// back with no explanation, which looks broken. Locking it and saying why in the title
+	// tells the truth.
+	function showState(on) {
+		const toggle = byId('qsTts');
+		if (!toggle) return;
+		const locked = !on && !micIsOn();
+		toggle.checked = on;
+		toggle.disabled = locked;
+		const row = (toggle.closest && toggle.closest('.qs-row')) || toggle;
+		if (locked) row.title = label('qs.tts_can_mic');
+		else if (row.removeAttribute) row.removeAttribute('title');
+	}
+
+	function silence(layer) {
+		if (!layer.stopSpeaking) return;
+		try {
+			layer.stopSpeaking();
+		} catch (e) {}
+	}
+
+	function setSpeech(on) {
+		speaking = Boolean(on);
+		const layer = voiceLayer();
+		if (layer) {
+			layer.ttsEnabled = on;
+			if (!on) silence(layer);
+		}
+		showState(speaking);
+	}
+
+	function wireUp() {
+		showState(speaking);
+		const layer = voiceLayer();
+		if (layer) layer.ttsEnabled = speaking;
+		const toggle = byId('qsTts');
+		if (toggle) toggle.addEventListener('change', () => setSpeech(toggle.checked && micIsOn()));
+		// The dictionary arrives later (i18n is fetched); redraw the hint so no bare key shows.
+		if (window.addEventListener) window.addEventListener('naota:i18n', () => showState(speaking));
+	}
+
+	// app.js calls this when the mic toggles. It goes through setSpeech so the voice layer and
+	// the Quick settings switch always change together; there is no side door.
+	window.NaotaTts = { set: setSpeech, isOn: () => speaking };
+
+	if (document.readyState !== 'loading') wireUp();
+	else document.addEventListener('DOMContentLoaded', wireUp);
 })();

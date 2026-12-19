@@ -1,4 +1,10 @@
-"""Ordinary hub/lazy reads authenticate one stable source without edit authority."""
+"""Reading a skill through the hub or the lazy source pins one stable file, without an edit right.
+
+Both readers share skill_router.read_skill_asset. The cases below swap, link, grow or disable
+the file in the middle of a read, and the reader has to refuse instead of returning bytes it
+can no longer vouch for.
+"""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -11,305 +17,405 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-_STATE = tempfile.TemporaryDirectory(prefix='skill-read-import-')
-os.environ['NAOTA_STATE_DIR'] = _STATE.name
-os.environ['BRAIN_PATH'] = str(Path(_STATE.name) / 'brain')
-os.environ['BRAINS_DIR'] = str(Path(_STATE.name) / 'brains')
+# These modules read the environment when imported, so aim it at a scratch folder first.
+_IMPORT_STATE = tempfile.TemporaryDirectory(prefix='skill-read-import-')
+_scratch = Path(_IMPORT_STATE.name)
+os.environ.update(
+    NAOTA_STATE_DIR=str(_scratch),
+    BRAIN_PATH=str(_scratch / 'brain'),
+    BRAINS_DIR=str(_scratch / 'brains'),
+)
 
-import skill_router
-import skill_usage
-import mcp_hub
-from capability_registry import CapabilityRegistry
-from lazy_skill_runtime import LazySkillSource
+import skill_router  # noqa: E402
+import skill_usage  # noqa: E402
+import mcp_hub  # noqa: E402
+from capability_registry import CapabilityRegistry  # noqa: E402
+from lazy_skill_runtime import LazySkillSource  # noqa: E402
+
+SLUG = 'reconcile'
+BODY = b'COUNT_ALL_ROWS'
+HEAD = b'---\r\nname: reconcile\r\ndescription: Reconcile authorized amount rows.\r\n'
+SIZE_CAP = 1 << 20
+OUTSIDE_MARK = b'PRIVATE_OUTSIDE_MARKER'
+MIRROR = '.claude/skills'
+ON_WINDOWS = os.name == 'nt'
+
+
+def junction(link, target):
+    """Make a real NTFS directory junction and hand back the completed cmd run."""
+    cmd = ['cmd', '/c', 'mklink', '/J', str(link), str(target)]
+    return subprocess.run(cmd, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class _AfterRead:
+    """Proxy for a binary handle that fires a callback once its bytes have been read."""
+
+    def __init__(self, inner, hook):
+        self._inner, self._hook = inner, hook
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *info):
+        return self._inner.__exit__(*info)
+
+    def fileno(self):
+        return self._inner.fileno()
+
+    def read(self, *size):
+        chunk = self._inner.read(*size)
+        self._hook()
+        return chunk
+
+
+def mutate_after_read(hook):
+    """Patch os.fdopen so `hook` runs between reading the bytes and the closing stat."""
+    original = os.fdopen
+
+    def fdopen(fd, *args, **kwargs):
+        opened = original(fd, *args, **kwargs)
+        wanted = args[0] if args else kwargs.get('mode', 'r')
+        return _AfterRead(opened, hook) if wanted == 'rb' else opened
+
+    return patch.object(os, 'fdopen', fdopen)
+
+
+def outside_folder(case, prefix, marker):
+    """A temp folder outside the brain holding a SKILL.md with `marker`; removed on cleanup."""
+    holder = tempfile.TemporaryDirectory(prefix=prefix)
+    case.addCleanup(holder.cleanup)
+    where = Path(holder.name)
+    (where / 'SKILL.md').write_bytes(marker)
+    return where
 
 
 class SkillAssetReadTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix='skill-asset-read-')
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.slug = 'reconcile'
+        tmp = tempfile.TemporaryDirectory(prefix='skill-asset-read-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.slug = SLUG
 
-    def write(self, base='skills', body=b'COUNT_ALL_ROWS', extra=b''):
-        path = self.root / base / self.slug / 'SKILL.md'
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b'---\r\nname: reconcile\r\ndescription: Reconcile authorized amount rows.\r\n'
-                         + extra + b'---\r\n' + body)
-        return path
+    # -- helpers --
+
+    def write(self, base='skills', body=BODY, extra=b''):
+        """Put a SKILL.md with CRLF frontmatter under `base` and return its path."""
+        target = self.root / base / self.slug / 'SKILL.md'
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b''.join((HEAD, extra, b'---\r\n', body)))
+        return target
+
+    def read_asset(self, slug=None):
+        return skill_router.read_skill_asset(self.root, slug or self.slug)
 
     def lazy(self):
-        registry = CapabilityRegistry(self.root / 'state')
-        self.addCleanup(registry.close)
-        return LazySkillSource(registry)
+        reg = CapabilityRegistry(self.root / 'state')
+        self.addCleanup(reg.close)
+        return LazySkillSource(reg)
 
-    def handler(self):
-        _, routes = mcp_hub._builtin_tools('auto', str(self.root))
+    def hub_call(self):
+        routes = mcp_hub._builtin_tools('auto', str(self.root))[1]
         return routes['naota_use_skill']['call']
 
-    def read_mutation(self, source, mutation):
-        """Change the real source after bytes arrive but before its final stat."""
-        original = os.fdopen
+    def use_skill(self, call):
+        return asyncio.run(call({'name': self.slug}))
 
-        class ObservedRead:
-            def __init__(self, inner): self.inner = inner
-            def __enter__(self): return self
-            def __exit__(self, *args): return self.inner.__exit__(*args)
-            def fileno(self): return self.inner.fileno()
-            def read(self, *args):
-                raw = self.inner.read(*args)
-                mutation()
-                return raw
+    def disable_skill(self):
+        self.write('skills/.disabled', b'OWNER_DISABLED')
 
-        def opening(descriptor, *args, **kwargs):
-            handle = original(descriptor, *args, **kwargs)
-            mode = args[0] if args else kwargs.get('mode', 'r')
-            return ObservedRead(handle) if mode == 'rb' else handle
+    def junction_skill_dir(self, target):
+        """Replace skills/<slug> with a junction aimed at `target`."""
+        (self.root / 'skills').mkdir()
+        link = self.root / 'skills' / self.slug
+        run = junction(link, target)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.addCleanup(link.rmdir)
 
-        return patch.object(os, 'fdopen', opening)
+    # -- which copy wins, and what the receipt records --
 
-    def test_precedence_and_raw_byte_receipt_preserve_crlf(self):
-        for base, body in (('.agents', b'LEGACY'), ('.claude/skills', b'MIRROR'), ('skills', b'CANONICAL')):
+    def test_layers_rank_in_order_and_receipt_keeps_raw_crlf_bytes(self):
+        # Every later folder outranks the ones before it, so each write becomes what is read.
+        for base, body in (('.agents', b'LEGACY'), (MIRROR, b'MIRROR'), ('skills', b'CANONICAL')):
             path = self.write(base, body)
             raw = path.read_bytes()
-            asset = skill_router.read_skill_asset(self.root, self.slug)
-            self.assertEqual(asset.content, raw)
-            self.assertEqual(asset.content_hash, hashlib.sha256(raw).hexdigest())
-            self.assertEqual(asset.relative_path, path.relative_to(self.root).as_posix())
-            self.assertEqual(asset.frontmatter_hash, skill_router.read_frontmatter_only(path)[1])
-            self.assertNotIn('\r', asset.text)
+            got = self.read_asset()
+            self.assertEqual(got.content, raw)
+            self.assertEqual(got.content_hash, sha(raw))
+            self.assertEqual(got.relative_path, path.relative_to(self.root).as_posix())
+            self.assertEqual(got.frontmatter_hash, skill_router.read_frontmatter_only(path)[1])
+            self.assertNotIn('\r', got.text)
+            # A receipt is a snapshot: editing the file afterwards does not reach it.
             path.write_bytes(b'OWNER_EDIT_AFTER_RETURN')
-            self.assertEqual(asset.content, raw)
+            self.assertEqual(got.content, raw)
 
-    def test_skill_with_its_own_files_names_its_folder(self):
-        # SKILL.md alone gets no extra line; once the folder holds scripts/ or rules/, the hub says
-        # where the folder is, as Claude Code's own loader does, so `scripts/setup.sh` can be found.
+    def test_folder_with_extra_files_gets_its_base_directory_line(self):
+        # A lone SKILL.md comes back untouched. When the folder also holds scripts/ or rules/,
+        # the hub prepends the folder path (as Claude Code's loader does) so relative script
+        # paths still resolve.
         path = self.write()
-        call = self.handler()
-        alone = asyncio.run(call({'name': self.slug}))
-        self.assertTrue(alone.startswith('---'), alone[:80])
-        (path.parent / 'scripts').mkdir()
-        (path.parent / 'scripts' / 'setup.sh').write_text('echo 1\n')
-        out = asyncio.run(call({'name': self.slug}))
-        self.assertTrue(out.startswith(f'Base directory for this skill: {path.parent.resolve()}\n\n'), out[:200])
-        self.assertTrue(out.endswith('COUNT_ALL_ROWS'))
+        call = self.hub_call()
+        plain = self.use_skill(call)
+        self.assertTrue(plain.startswith('---'), plain[:80])
+        tools_dir = path.parent / 'scripts'
+        tools_dir.mkdir()
+        (tools_dir / 'setup.sh').write_text('echo 1\n')
+        framed = self.use_skill(call)
+        prefix = f'Base directory for this skill: {path.parent.resolve()}\n\n'
+        self.assertTrue(framed.startswith(prefix), framed[:200])
+        self.assertTrue(framed.endswith('COUNT_ALL_ROWS'))
 
-    def test_ordinary_learning_locked_source_is_readable_without_edit_permission(self):
+    def test_learn_locked_skill_reads_without_edit_right(self):
         self.write(extra=b'learn_lock: true\r\nmanaged_by: system\r\n')
-        self.assertIn('COUNT_ALL_ROWS', skill_router.read_skill_asset(self.root, self.slug).text)
+        self.assertIn('COUNT_ALL_ROWS', self.read_asset().text)
 
-    def test_disabled_during_read_refuses_bytes_and_stale_mirror(self):
-        source = self.write()
-        self.write('.claude/skills', b'STALE_MIRROR')
-        def disable(): self.write('skills/.disabled', b'OWNER_DISABLED')
-        with self.read_mutation(source, disable):
-            self.assertIsNone(skill_router.read_skill_asset(self.root, self.slug))
+    # -- the file changes while it is open --
 
-    def test_same_size_rewrite_during_read_is_refused(self):
-        source = self.write(body=b'ORIGINAL_BODY')
-        raw = source.read_bytes()
-        before = source.stat()
-        def rewrite():
-            source.write_bytes(raw.replace(b'ORIGINAL_BODY', b'MODIFIED_BODY'))
-            os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns + 10_000_000))
-        with self.read_mutation(source, rewrite):
-            self.assertIsNone(skill_router.read_skill_asset(self.root, self.slug))
+    def test_disabling_mid_read_returns_nothing_not_the_stale_mirror(self):
+        self.write()
+        self.write(MIRROR, b'STALE_MIRROR')
+        with mutate_after_read(self.disable_skill):
+            self.assertIsNone(self.read_asset())
 
-    def test_exact_bound_and_oversized_source_never_promotes_mirror(self):
+    def test_rewrite_of_equal_length_mid_read_is_refused(self):
+        path = self.write(body=b'ORIGINAL_BODY')
+        before = path.stat()
+        swapped = path.read_bytes().replace(b'ORIGINAL_BODY', b'MODIFIED_BODY')
+
+        def same_size_edit():
+            path.write_bytes(swapped)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 10_000_000))
+
+        with mutate_after_read(same_size_edit):
+            self.assertIsNone(self.read_asset())
+
+    def test_size_cap_is_inclusive_and_an_oversized_file_never_promotes_the_mirror(self):
         path = self.write()
-        maximum = 1024 * 1024
-        raw = path.read_bytes()
-        path.write_bytes(raw + b'x' * (maximum - len(raw)))
-        self.assertEqual(len(skill_router.read_skill_asset(self.root, self.slug).content), maximum)
-        path.write_bytes(path.read_bytes() + b'x')
-        self.write('.claude/skills', b'STALE_MIRROR')
-        self.assertIsNone(skill_router.read_skill_asset(self.root, self.slug))
-        self.assertIsNone(skill_router.read_skill_asset(self.root, '../reconcile'))
+        start = path.read_bytes()
+        path.write_bytes(start + b'x' * (SIZE_CAP - len(start)))
+        self.assertEqual(len(self.read_asset().content), SIZE_CAP)
+        # One byte past the cap: the canonical copy is refused and the mirror may not fill in.
+        with path.open('ab') as fh:
+            fh.write(b'x')
+        self.write(MIRROR, b'STALE_MIRROR')
+        self.assertIsNone(self.read_asset())
+        self.assertIsNone(self.read_asset('../reconcile'))
 
-    def test_linked_source_stays_inside_brain(self):
+    # -- links pointing in or out of the brain --
+
+    def test_symlinked_skill_must_resolve_inside_the_brain(self):
         path = self.write()
-        inside = self.root / 'shared.md'
-        inside.write_bytes(path.read_bytes())
-        outside = self.root.parent / (self.root.name + '-outside.md')
-        self.addCleanup(lambda: outside.unlink(missing_ok=True))
-        outside.write_bytes(b'PRIVATE_OUTSIDE_MARKER')
+        inner = self.root / 'shared.md'
+        inner.write_bytes(path.read_bytes())
+        outer = self.root.parent / f'{self.root.name}-outside.md'
+        self.addCleanup(outer.unlink, missing_ok=True)
+        outer.write_bytes(OUTSIDE_MARK)
         path.unlink()
         try:
-            path.symlink_to(inside)
-        except OSError as error:
-            self.skipTest('OS cannot create this symlink fixture: ' + str(error))
-        self.assertIn('COUNT_ALL_ROWS', skill_router.read_skill_asset(self.root, self.slug).text)
+            path.symlink_to(inner)
+        except OSError as exc:
+            self.skipTest(f'OS cannot create this symlink fixture: {exc}')
+        self.assertIn('COUNT_ALL_ROWS', self.read_asset().text)
         path.unlink()
-        path.symlink_to(outside)
-        self.assertIsNone(skill_router.read_skill_asset(self.root, self.slug))
+        path.symlink_to(outer)
+        self.assertIsNone(self.read_asset())
 
-    def test_warm_lazy_refuses_frontmatter_changed_after_scoring(self):
+    def test_warm_lazy_source_falls_back_when_frontmatter_moves_after_ranking(self):
         path = self.write()
-        source = self.lazy()
-        self.assertEqual(source.resolve(self.root, self.slug).action, 'load')
-        # Ranking is skill_finder's; the file changes between it and the body read.
+        lazy = self.lazy()
+        self.assertEqual(lazy.resolve(self.root, self.slug).action, 'load')
+        # skill_finder scores the skill, then its description is edited before the body is read.
         import lazy_skill_runtime
-        suggest = lazy_skill_runtime.skill_finder.suggest
-        def changed(*args, **kwargs):
-            rows = suggest(*args, **kwargs)
-            path.write_bytes(path.read_bytes().replace(b'Reconcile authorized amount rows.', b'Create a document from a brief.'))
-            return rows
-        with patch.object(lazy_skill_runtime.skill_finder, 'suggest', changed):
-            result = source.resolve(self.root, self.slug)
-        self.assertEqual(result.action, 'fallback')
-        self.assertEqual(result.reason, 'source_manifest_changed')
-        self.assertIsNone(result.context_item)
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows directory junction fixture')
-    def test_windows_directory_junction_cannot_read_outside_brain(self):
-        outside = tempfile.TemporaryDirectory(prefix='skill-outside-junction-')
-        self.addCleanup(outside.cleanup)
-        target = Path(outside.name)
-        (target/'SKILL.md').write_bytes(b'PRIVATE_OUTSIDE_MARKER')
-        (self.root/'skills').mkdir()
-        linked = self.root/'skills'/self.slug
-        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(linked), str(target)],
-                                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(linked.rmdir)
-        self.assertIsNone(skill_router.read_skill_asset(self.root, self.slug))
+        finder = lazy_skill_runtime.skill_finder
+        scored = finder.suggest
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows directory junction fixture')
-    def test_windows_inside_directory_junction_remains_readable(self):
-        target = self.root/'shared'
-        target.mkdir()
-        (target/'SKILL.md').write_bytes(b'AUTHORIZED_INSIDE_LINK')
-        (self.root/'skills').mkdir()
-        linked = self.root/'skills'/self.slug
-        result = subprocess.run(['cmd', '/c', 'mklink', '/J', str(linked), str(target)],
-                                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.addCleanup(linked.rmdir)
-        asset = skill_router.read_skill_asset(self.root, self.slug)
-        self.assertEqual(asset.content, b'AUTHORIZED_INSIDE_LINK')
-        self.assertEqual(asset.relative_path, 'shared/SKILL.md')
+        def rank_then_edit(*args, **kwargs):
+            ranking = scored(*args, **kwargs)
+            text = path.read_bytes()
+            path.write_bytes(
+                text.replace(
+                    b'Reconcile authorized amount rows.', b'Create a document from a brief.'
+                )
+            )
+            return ranking
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows handle verification')
-    def test_failed_descriptor_verification_closes_before_buffered_read(self):
+        with patch.object(finder, 'suggest', rank_then_edit):
+            outcome = lazy.resolve(self.root, self.slug)
+        self.assertEqual(
+            (outcome.action, outcome.reason, outcome.context_item),
+            ('fallback', 'source_manifest_changed', None),
+        )
+
+    @unittest.skipUnless(ON_WINDOWS, 'Windows directory junction fixture')
+    def test_junction_to_an_outside_folder_is_not_read(self):
+        self.junction_skill_dir(outside_folder(self, 'skill-outside-junction-', OUTSIDE_MARK))
+        self.assertIsNone(self.read_asset())
+
+    @unittest.skipUnless(ON_WINDOWS, 'Windows directory junction fixture')
+    def test_junction_to_a_folder_inside_the_brain_still_reads(self):
+        inside = self.root / 'shared'
+        inside.mkdir()
+        (inside / 'SKILL.md').write_bytes(b'AUTHORIZED_INSIDE_LINK')
+        self.junction_skill_dir(inside)
+        got = self.read_asset()
+        self.assertEqual(
+            (got.content, got.relative_path), (b'AUTHORIZED_INSIDE_LINK', 'shared/SKILL.md')
+        )
+
+    @unittest.skipUnless(ON_WINDOWS, 'Windows handle verification')
+    def test_descriptor_failing_verification_is_closed_before_any_buffered_read(self):
         import skill_asset_io
+
         self.write()
-        descriptors = []
-        def unavailable(descriptor):
-            descriptors.append(descriptor)
+        fds = []
+
+        def query_breaks(fd):
+            fds.append(fd)
             raise OSError('Synthetic handle path query unavailable')
-        with patch.object(skill_asset_io, '_windows_descriptor_path', unavailable), \
-                patch.object(os, 'fdopen', side_effect=AssertionError('Unverified descriptor cannot read')):
-            self.assertIsNone(skill_router.read_skill_asset(self.root, self.slug))
-        self.assertEqual(len(descriptors), 1)
-        with self.assertRaises(OSError):
-            os.fstat(descriptors[0])
+
+        blocked = AssertionError('Unverified descriptor cannot read')
+        with patch.object(skill_asset_io, '_windows_descriptor_path', query_breaks):
+            with patch.object(os, 'fdopen', side_effect=blocked):
+                self.assertIsNone(self.read_asset())
+        self.assertEqual(len(fds), 1)
+        # By now the descriptor has to be closed already.
+        self.assertRaises(OSError, os.fstat, fds[0])
 
     @unittest.skipUnless(os.name == 'posix', 'POSIX nonblocking FIFO fixture')
-    def test_swapped_fifo_is_refused_before_read_without_hanging(self):
-        completed = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--fifo-probe'],
-                                   capture_output=True, text=True, timeout=8)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn('FIFO_REFUSED_BEFORE_READ', completed.stdout)
+    def test_fifo_swapped_in_is_refused_without_blocking(self):
+        # A child process with a timeout, so a blocking open can never hang the run.
+        child = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), '--fifo-probe'],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn('FIFO_REFUSED_BEFORE_READ', child.stdout)
 
-    def test_transient_parent_link_refuses_external_opened_descriptor(self):
+    def test_parent_relinked_for_a_moment_cannot_yield_an_outside_descriptor(self):
         path = self.write()
-        outside = tempfile.TemporaryDirectory(prefix='transient-skill-outside-')
-        self.addCleanup(outside.cleanup)
-        target = Path(outside.name)
-        (target/'SKILL.md').write_bytes(b'PRIVATE_TRANSIENT_OUTSIDE_MARKER')
-        held = self.root/'held'
-        parent = path.parent
-        original_resolve, original_stat = Path.resolve, Path.stat
+        elsewhere = outside_folder(
+            self, 'transient-skill-outside-', b'PRIVATE_TRANSIENT_OUTSIDE_MARKER'
+        )
+        parked = self.root / 'held'
+        folder = path.parent
+        orig_resolve, orig_stat = Path.resolve, Path.stat
         state = {'active': False, 'swapped': False, 'stats': 0}
 
-        def restore():
-            if state['active']:
-                os.rmdir(parent) if os.name == 'nt' else parent.unlink()
-                held.rename(parent)
-                state['active'] = False
+        def restore_folder():
+            if not state['active']:
+                return
+            os.rmdir(folder) if ON_WINDOWS else folder.unlink()
+            parked.rename(folder)
+            state['active'] = False
 
-        self.addCleanup(restore)
+        self.addCleanup(restore_folder)
 
-        def resolved(candidate, *args, **kwargs):
-            result = original_resolve(candidate, *args, **kwargs)
+        def link_away():
+            folder.rename(parked)
+            if not ON_WINDOWS:
+                folder.symlink_to(elsewhere, target_is_directory=True)
+                return
+            if junction(folder, elsewhere).returncode:
+                parked.rename(folder)
+                self.fail('Could not create real transient junction fixture')
+
+        def resolve_hook(candidate, *args, **kwargs):
+            # As soon as the path resolves, the real folder is parked and a link to the outside
+            # folder takes over its name.
+            out = orig_resolve(candidate, *args, **kwargs)
             if candidate == path and not state['swapped']:
-                parent.rename(held)
-                if os.name == 'nt':
-                    result_link = subprocess.run(['cmd', '/c', 'mklink', '/J', str(parent), str(target)],
-                                                 capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
-                    if result_link.returncode:
-                        held.rename(parent)
-                        self.fail('Could not create real transient junction fixture')
-                else:
-                    parent.symlink_to(target, target_is_directory=True)
+                link_away()
                 state.update(active=True, swapped=True)
-            return result
+            return out
 
-        def observed_stat(candidate, *args, **kwargs):
-            result = original_stat(candidate, *args, **kwargs)
+        def stat_hook(candidate, *args, **kwargs):
+            # The second stat puts the folder back, so the path on its own looks clean again.
+            out = orig_stat(candidate, *args, **kwargs)
             if candidate == path and state['active']:
                 state['stats'] += 1
                 if state['stats'] == 2:
-                    restore()
-            return result
+                    restore_folder()
+            return out
 
-        with patch.object(Path, 'resolve', resolved), patch.object(Path, 'stat', observed_stat):
-            result = skill_router.read_skill_asset(self.root, self.slug)
+        with patch.object(Path, 'resolve', resolve_hook), patch.object(Path, 'stat', stat_hook):
+            got = self.read_asset()
         self.assertTrue(state['swapped'], 'The actual parent must change after initial resolve')
-        self.assertIsNone(result, 'An opened external descriptor cannot become an inside skill receipt')
+        self.assertIsNone(
+            got, 'An opened external descriptor cannot become an inside skill receipt'
+        )
 
-    def test_hub_read_disabled_mid_load_does_not_count_a_use(self):
-        path = self.write()
-        handler = self.handler()
-        with self.read_mutation(path, lambda: self.write('skills/.disabled', b'OWNER_DISABLED')):
-            result = asyncio.run(handler({'name': self.slug}))
-        self.assertTrue((self.root/'skills/.disabled/reconcile/SKILL.md').is_file())
-        self.assertTrue(result.startswith('ERROR'), result)
-        self.assertNotIn('COUNT_ALL_ROWS', result)
+    # -- the hub and the lazy source side by side --
+
+    def test_hub_skips_the_use_count_when_disabled_mid_load(self):
+        self.write()
+        call = self.hub_call()
+        with mutate_after_read(self.disable_skill):
+            answer = self.use_skill(call)
+        self.assertTrue((self.root / 'skills/.disabled/reconcile/SKILL.md').is_file())
+        self.assertTrue(answer.startswith('ERROR'), answer)
+        self.assertNotIn('COUNT_ALL_ROWS', answer)
         self.assertEqual(skill_usage.read_usage(self.root), {})
 
-    def test_real_hub_and_lazy_share_reader_and_exact_receipt(self):
-        path = self.write(body='Đối soát mọi dòng.'.encode())
-        source = self.lazy()
-        handler = self.handler()
-        actual = skill_router.read_skill_asset
-        with patch.object(skill_router, 'read_skill_asset', wraps=actual) as reads:
-            result = source.resolve(self.root, self.slug)
-            hub = asyncio.run(handler({'name': self.slug}))
-        self.assertEqual(reads.call_count, 2)
-        self.assertIn('Đối soát mọi dòng.', hub)
-        self.assertIn('Đối soát mọi dòng.', result.context_item.content)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.assertEqual(result.context_item.source_ref, 'file:skills/reconcile/SKILL.md:' + digest)
-        self.assertEqual(result.context_item.metadata['policy_version'], 'lazy-skill-source-v2')
+    def test_hub_and_lazy_source_use_one_reader_and_the_same_receipt(self):
+        line = 'Đối soát mọi dòng.'
+        path = self.write(body=line.encode())
+        lazy = self.lazy()
+        call = self.hub_call()
+        with patch.object(
+            skill_router, 'read_skill_asset', wraps=skill_router.read_skill_asset
+        ) as spy:
+            lazy_out = lazy.resolve(self.root, self.slug)
+            hub_out = self.use_skill(call)
+        self.assertEqual(spy.call_count, 2)
+        item = lazy_out.context_item
+        self.assertIn(line, hub_out)
+        self.assertIn(line, item.content)
+        self.assertEqual(
+            item.source_ref, f'file:skills/reconcile/SKILL.md:{sha(path.read_bytes())}'
+        )
+        self.assertEqual(item.metadata['policy_version'], 'lazy-skill-source-v2')
         self.assertEqual(skill_usage.read_usage(self.root)[self.slug]['use_count'], 1)
 
 
 def fifo_probe():
-    with tempfile.TemporaryDirectory(prefix='skill-fifo-probe-') as name:
-        root = Path(name).resolve()
-        source = root/'skills/reconcile/SKILL.md'
-        source.parent.mkdir(parents=True)
-        source.write_bytes(b'AUTHORIZED_BEFORE_FIFO_SWAP')
-        stat_original, resolve_original = Path.stat, Path.resolve
-        state = {'resolved': False, 'swapped': False}
-        def resolved(path, *args, **kwargs):
-            result = resolve_original(path, *args, **kwargs)
-            if path == source:
-                state['resolved'] = True
-            return result
-        def observed_stat(path, *args, **kwargs):
-            info = stat_original(path, *args, **kwargs)
-            if path == source and state['resolved'] and not state['swapped']:
-                source.unlink()
-                os.mkfifo(source)
-                state['swapped'] = True
-            return info
-        with patch.object(Path, 'resolve', resolved), patch.object(Path, 'stat', observed_stat), \
-                patch.object(os, 'fdopen', side_effect=AssertionError('FIFO cannot reach a buffered read')):
-            result = skill_router.read_skill_asset(root, 'reconcile')
-        assert state['swapped'] and result is None
+    """Runs in a child: a FIFO dropped in after resolve must be refused before any read."""
+    with tempfile.TemporaryDirectory(prefix='skill-fifo-probe-') as tmp:
+        root = Path(tmp).resolve()
+        target = root / 'skills/reconcile/SKILL.md'
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'AUTHORIZED_BEFORE_FIFO_SWAP')
+        orig_stat, orig_resolve = Path.stat, Path.resolve
+        seen = {'resolved': False, 'swapped': False}
+
+        def resolve_hook(p, *args, **kwargs):
+            out = orig_resolve(p, *args, **kwargs)
+            seen['resolved'] = seen['resolved'] or p == target
+            return out
+
+        def stat_hook(p, *args, **kwargs):
+            out = orig_stat(p, *args, **kwargs)
+            if p == target and seen['resolved'] and not seen['swapped']:
+                target.unlink()
+                os.mkfifo(target)
+                seen['swapped'] = True
+            return out
+
+        blocked = AssertionError('FIFO cannot reach a buffered read')
+        with patch.object(Path, 'resolve', resolve_hook), patch.object(Path, 'stat', stat_hook):
+            with patch.object(os, 'fdopen', side_effect=blocked):
+                got = skill_router.read_skill_asset(root, 'reconcile')
+        assert seen['swapped'] and got is None
         print('FIFO_REFUSED_BEFORE_READ')
 
 
 if __name__ == '__main__':
-    fifo_probe() if sys.argv[1:] == ['--fifo-probe'] else unittest.main()
+    if sys.argv[1:] == ['--fifo-probe']:
+        fifo_probe()
+    else:
+        unittest.main()

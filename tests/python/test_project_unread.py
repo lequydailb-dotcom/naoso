@@ -1,94 +1,124 @@
-"""Project badges count unread chats across the whole history, not just its first page."""
+"""The unread badge of a project counts all its unread chats, not just those on the first page.
+
+The same file covers the dot on the "Chưa xếp nhóm" (ungrouped) row, older projects saved under a
+brain alias, and the rule that a chat which is still running or open on screen never counts as
+unread anywhere.
+"""
+
 from _paths import ROOT, SERVER  # noqa: F401
 import tempfile
 from pathlib import Path
 
 from sessions import SessionStore
 
+# Chats on these channels are kept out of project history, so they must never light a badge.
+HIDDEN_CHANNELS = (
+    'telegram',
+    'zalo',
+    'bot:shop',
+    'team:group',
+    'teammate:member',
+    'agent:writer',
+    'workflow:write',
+    'coding:repo',
+)
 
-with tempfile.TemporaryDirectory() as tmp:
-    store = SessionStore(Path(tmp) / "sessions.db")
-    first = store.create_project("First", brain="/b")
-    second = store.create_project("Second", brain="/b")
-    other = store.create_project("Other brain", brain="/other")
 
-    def chat(project, channel="web", reply=True, brain="/b"):
-        sid = store.create_session(brain=brain, channel=channel)
-        store.set_project(sid, project)
-        store.append_message(sid, "user", "Question")
+with tempfile.TemporaryDirectory() as scratch:
+    store = SessionStore(Path(scratch) / 'sessions.db')
+    alpha = store.create_project('First', brain='/b')
+    beta = store.create_project('Second', brain='/b')
+    foreign = store.create_project('Other brain', brain='/other')
+
+    def add_chat(project, channel='web', reply=True, brain='/b'):
+        """File a chat under `project`; with `reply` the last message is an unseen answer."""
+        chat_id = store.create_session(brain=brain, channel=channel)
+        store.set_project(chat_id, project)
+        store.append_message(chat_id, 'user', 'Question')
         if reply:
-            store.append_message(sid, "assistant", "Answer")
-        return sid
+            store.append_message(chat_id, 'assistant', 'Answer')
+        return chat_id
 
-    def counts():
-        return {p["id"]: p.get("unread_count") for p in store.list_projects(brain="/b")}
+    def badges(**options):
+        return {
+            row['id']: row.get('unread_count') for row in store.list_projects(brain='/b', **options)
+        }
 
-    assert counts() == {first: 0, second: 0}, "Empty projects have no unread replies"
-    unread = chat(first)
-    store.append_message(unread, "assistant", "Another answer")
-    read = chat(first)
-    store.mark_read(read)
-    chat(first, reply=False)
-    archived = chat(first)
-    store.archive(archived)
-    for channel in ("telegram", "zalo", "bot:shop", "team:group", "teammate:member",
-                    "agent:writer", "workflow:write", "coding:repo"):
-        chat(first, channel=channel)
-    chat(other, brain="/other")
-    assert counts() == {first: 1, second: 0}, "Only unread chats visible in project history count"
+    def loose_unread(**options):
+        return store.count_unread(brain=['/b'], project='none', **options)
 
-    # The unread chat is older than a full page of already-read chats.
+    assert badges() == {alpha: 0, beta: 0}, 'projects without chats start at zero'
+
+    # A single chat that really is unread, hidden among chats that must be ignored.
+    target = add_chat(alpha)
+    store.append_message(target, 'assistant', 'Another answer')
+    store.mark_read(add_chat(alpha))
+    add_chat(alpha, reply=False)
+    store.archive(add_chat(alpha))
+    for channel in HIDDEN_CHANNELS:
+        add_chat(alpha, channel=channel)
+    add_chat(foreign, brain='/other')
+    assert badges() == {alpha: 1, beta: 0}, 'only unread chats that history shows are counted'
+
+    # Bury the unread chat under 25 newer chats that are already read.
     for _ in range(25):
-        sid = chat(first)
-        store.mark_read(sid)
-    assert not any(s["unread"] for s in store.list_sessions(brain="/b", project=first, limit=20))
-    assert counts()[first] == 1, "Pagination never hides a project's unread badge"
-    assert len(store.list_projects(brain="/other")) == 1, "Project counts stay scoped to the brain"
+        store.mark_read(add_chat(alpha))
+    page_one = store.list_sessions(brain='/b', project=alpha, limit=20)
+    assert not any(row['unread'] for row in page_one)
+    assert badges()[alpha] == 1, 'the badge survives the unread chat falling off page one'
+    assert len(store.list_projects(brain='/other')) == 1, 'counting stays inside one brain'
 
-    store.mark_read(unread)
-    assert counts()[first] == 0, "Reading the last unread chat clears its project"
-    store.mark_unread(unread)
-    assert counts()[first] == 1, "Mark as unread restores its project badge"
-    store.set_project(unread, second)
-    assert counts() == {first: 0, second: 1}, "Moving a chat transfers the unread count"
-    store.archive(unread)
-    assert counts()[second] == 0, "Archiving clears the project badge"
-    store.archive(unread, False)
-    assert counts()[second] == 1, "Restoring an unread chat restores its project badge"
-    store.delete(unread)
-    assert counts()[second] == 0, "Deleting the last unread chat clears its project"
-    alias_project = store.create_project("Default brain alias", brain="brain")
-    chat(alias_project, brain="/canonical/default")
-    assert store.list_projects(brain="brain")[0]["unread_count"] == 1, \
-        "Brain aliases on older projects do not hide replies in their canonical sessions"
+    # Each thing that can happen to the chat moves the badge with it.
+    store.mark_read(target)
+    assert badges()[alpha] == 0, 'reading the only unread chat clears the project'
+    store.mark_unread(target)
+    assert badges()[alpha] == 1, 'marking it unread lights the project again'
+    store.set_project(target, beta)
+    assert badges() == {alpha: 0, beta: 1}, 'moving the chat moves the count'
+    store.archive(target)
+    assert badges()[beta] == 0, 'archiving takes the badge away'
+    store.archive(target, False)
+    assert badges()[beta] == 1, 'unarchiving an unread chat brings the badge back'
+    store.delete(target)
+    assert badges()[beta] == 0, 'deleting the only unread chat clears the project'
 
-    # 2026-11-20 (owner): chats in no project light "Chưa xếp nhóm" the same way a project lights its folder.
-    def ungrouped():
-        return store.count_unread(brain=["/b"], project="none")
-    base = ungrouped()
-    loose = chat(None)
-    chat(None, channel="agent:writer")
-    chat(None, brain="/other")
-    assert ungrouped() == base + 1, "Only unread history chats of this brain with no project count"
-    store.set_project(loose, first)
-    assert ungrouped() == base, "Moving a chat into a project clears the ungrouped dot"
-    store.set_project(loose, None)
-    assert ungrouped() == base + 1, "Taking it out of its project brings the dot back"
-    store.mark_read(loose)
-    assert ungrouped() == base, "Reading the chat clears the ungrouped dot"
+    aliased = store.create_project('Default brain alias', brain='brain')
+    add_chat(aliased, brain='/canonical/default')
+    alias_count = store.list_projects(brain='brain')[0]['unread_count']
+    assert alias_count == 1, 'an alias brain on an old project still sees its canonical chats'
 
-    # 2026-11-20 (owner): a chat still running (or open on screen) is not unread yet; the dashboard skips it.
-    working = chat(second)
-    assert counts()[second] == 1
-    assert {p["id"]: p["unread_count"] for p in store.list_projects(brain="/b", skip=[working])}[second] == 0, \
-        "A running chat does not light its project folder"
-    store.set_project(working, None)
-    assert store.count_unread(brain=["/b"], project="none", skip=[working]) == ungrouped() - 1, \
-        "A running chat does not light the ungrouped row"
-    summary, skipped = store.unread_summary(["/b"]), store.unread_summary(["/b"], skip=[working, "", "x' OR 1"])
-    assert skipped["chat"] == summary["chat"] - 1, "A running chat does not light the rail"
-    assert store.count_unread(brain=["/b"], project="none", skip=["s%d" % i for i in range(500)]) == ungrouped(), \
-        "A long skip list is capped, never a huge query"
+    # Owner request of 2026-11-20: chats in no project light the "Chưa xếp nhóm" row, the same
+    # way a project lights its own folder.
+    start = loose_unread()
+    stray = add_chat(None)
+    add_chat(None, channel='agent:writer')
+    add_chat(None, brain='/other')
+    assert (
+        loose_unread() == start + 1
+    ), 'only unread history chats of this brain without a project count'
+    store.set_project(stray, alpha)
+    assert loose_unread() == start, 'filing the chat into a project turns the dot off'
+    store.set_project(stray, None)
+    assert loose_unread() == start + 1, 'taking it back out turns the dot on again'
+    store.mark_read(stray)
+    assert loose_unread() == start, 'reading the chat turns the dot off'
+
+    # Owner request of 2026-11-20: a chat still running (or open on screen) is not unread yet,
+    # and the dashboard sends it in `skip`.
+    busy = add_chat(beta)
+    assert badges()[beta] == 1
+    assert badges(skip=[busy])[beta] == 0, 'a running chat leaves its project folder dark'
+    store.set_project(busy, None)
+    assert (
+        loose_unread(skip=[busy]) == loose_unread() - 1
+    ), 'a running chat leaves the ungrouped row dark'
+    rail_full = store.unread_summary(['/b'])
+    rail_skipped = store.unread_summary(['/b'], skip=[busy, '', "x' OR 1"])
+    assert rail_skipped['chat'] == rail_full['chat'] - 1, 'a running chat leaves the rail dark'
+    huge_skip = ['s%d' % n for n in range(500)]
+    assert (
+        loose_unread(skip=huge_skip) == loose_unread()
+    ), 'a very long skip list is capped, not sent whole'
     store._conn.close()
 
-print("OK - project unread counts")
+print('OK - project unread counts')

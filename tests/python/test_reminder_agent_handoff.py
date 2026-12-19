@@ -1,88 +1,125 @@
-"""The reminder store hands a pending job to another assistant (or back to Naota) on update.
+"""A pending reminder can be handed to another assistant through an update, or back to NAOSO
 
-Expected:
-  - update(agent=<slug>) stores the slug, the view shows it, other fields stay;
-  - update(agent=AGENT_CLEAR) takes the assistant off, so the job runs as Naota;
-  - a slug that is a path is refused and nothing changes;
-  - update without agent keeps the assistant it had;
-  - the /reminders/update route takes an `agent` form field and passes it on.
+What this file pins down:
+  - update(agent=<slug>) saves the slug, the live view reports it, the other fields stay put;
+  - update(agent=AGENT_CLEAR) drops the assistant, so the job runs as NAOSO once more;
+  - a slug shaped like a path is rejected and the job is left as it was;
+  - an update without `agent` keeps whichever assistant is set;
+  - the /reminders/update route reads an `agent` form field and forwards it.
 
-Run:
-    python tests/python/test_reminder_agent_handoff.py
+    python tests/run.py reminder_agent_handoff
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see _paths.py)
 import inspect
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-reminder-agent-state-")
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-reminder-agent-state-')
 
 import once_ledger  # noqa: E402
 import reminders  # noqa: E402
 
-once_ledger.configure(Path(tempfile.mkdtemp(prefix="naota-reminder-agent-ledger-")) / "ledger.sqlite3")
+ledger_dir = Path(tempfile.mkdtemp(prefix='naota-reminder-agent-ledger-'))
+once_ledger.configure(ledger_dir / 'ledger.sqlite3')
 
-fails = []
-brain = Path(tempfile.mkdtemp(prefix="naota-reminder-agent-brain-"))
-
-
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        fails.append(name)
+failures = []
+BRAIN_DIR = str(Path(tempfile.mkdtemp(prefix='naota-reminder-agent-brain-')))
+HELPER = 'sales-helper'
 
 
-def atomic_write(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding="utf-8")
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-async def fake_send(chat_id, text, viec=None, web="", brain="", dedup=""):
-    return True, ""
+def write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-deps = reminders.RemindersDeps(
-    brain_root=lambda _brain: str(brain),
-    atomic_write_text=atomic_write,
-    send_telegram=fake_send,
-    build_system_prompt=lambda _brain: "",
-    aux_model=lambda: None,
-    safe_tools=[],
-    readonly_tools=[],
-    scheduler_brains=lambda: [],
+def no_model():
+    return None
+
+
+def no_brains():
+    return []
+
+
+no_tools = []
+
+
+async def silent_send(chat_id, text, viec=None, web='', brain='', dedup=''):
+    return True, ''
+
+
+feature = reminders.RemindersFeature(
+    reminders.RemindersDeps(
+        brain_root=lambda _brain: BRAIN_DIR,
+        atomic_write_text=write_file,
+        send_telegram=silent_send,
+        build_system_prompt=lambda _brain: '',
+        aux_model=no_model,
+        safe_tools=no_tools,
+        readonly_tools=no_tools,
+        scheduler_brains=no_brains,
+    )
 )
-feature = reminders.RemindersFeature(deps)
 
-rem = feature._create("b", "Remind the customer list", cron="0 9 * * *", chat_id="web:s1", mode="task",
-                      label="Care", allow_no_channel=True)
-rid = rem["id"]
-check("a new job runs as Naota", not rem.get("agent"))
+created = feature._create(
+    'b',
+    'Remind the customer list',
+    cron='0 9 * * *',
+    chat_id='web:s1',
+    mode='task',
+    label='Care',
+    allow_no_channel=True,
+)
+reminder_id = created['id']
+expect('a new job runs as NAOSO', not created.get('agent'))
 
-out = feature.update("b", rid, agent="sales-helper")
-check("agent is stored and shown", out["ok"] and out["reminder"]["agent"] == "sales-helper")
-check("other fields stay", out["reminder"]["chat_id"] == "web:s1" and out["reminder"]["cron"] == "0 9 * * *")
 
-out = feature.update("b", rid, label="Care 2")
-check("an update without agent keeps the assistant", out["ok"] and out["reminder"]["agent"] == "sales-helper")
+def update(**fields):
+    return feature.update('b', reminder_id, **fields)
 
-out = feature.update("b", rid, agent="../etc/passwd")
-check("a path is refused", not out["ok"] and out["error"])
-check("and nothing changed", feature.live_views("b")[0]["agent"] == "sales-helper")
 
-check("AGENT_CLEAR can never be a real slug", reminders.agent_slug(reminders.AGENT_CLEAR) == "")
-out = feature.update("b", rid, agent="none")
-check("an assistant named 'none' is assigned, not read as clear", out["ok"] and out["reminder"]["agent"] == "none")
+def assigned(result, slug):
+    return result['ok'] and result['reminder']['agent'] == slug
 
-out = feature.update("b", rid, agent=reminders.AGENT_CLEAR)
-check("AGENT_CLEAR gives the job back to Naota", out["ok"] and out["reminder"]["agent"] == "")
 
-src = inspect.getsource(reminders.RemindersFeature)
-check("the route takes an agent form field", "agent: str = Form(None)" in src and "agent=agent)" in src)
+result = update(agent=HELPER)
+expect('agent is stored and shown', assigned(result, HELPER))
+expect(
+    'other fields stay',
+    result['reminder']['chat_id'] == 'web:s1' and result['reminder']['cron'] == '0 9 * * *',
+)
 
-if fails:
-    print(f"\nFAIL - {len(fails)}: {fails}")
+expect('an update without agent keeps the assistant', assigned(update(label='Care 2'), HELPER))
+
+result = update(agent='../etc/passwd')
+expect('a path is refused', not result['ok'] and result['error'])
+expect('and nothing changed', feature.live_views('b')[0]['agent'] == HELPER)
+
+# The sentinel must never collide with a real slug, while a slug spelled "none" is legitimate.
+expect('AGENT_CLEAR can never be a real slug', reminders.agent_slug(reminders.AGENT_CLEAR) == '')
+expect(
+    "an assistant named 'none' is assigned, not read as clear",
+    assigned(update(agent='none'), 'none'),
+)
+expect('AGENT_CLEAR gives the job back to NAOSO', assigned(update(agent=reminders.AGENT_CLEAR), ''))
+
+feature_source = inspect.getsource(reminders.RemindersFeature)
+expect(
+    'the route takes an agent form field',
+    'agent: str = Form(None)' in feature_source
+    and 'call=call,\n                agent=agent,\n            )' in feature_source,
+)
+
+if failures:
+    print(f'\nFAIL - {len(failures)}: {failures}')
     sys.exit(1)
-print("\nOK - test_reminder_agent_handoff")
+print('\nOK - test_reminder_agent_handoff')

@@ -1,32 +1,34 @@
-"""Lark / Feishu gateway for the owner's control channel.
+"""Talk to the owner (or a shop's customers) through a Lark or Feishu custom app.
 
-Why the long connection (长连接) instead of the event webhook: NAOSO opens the WebSocket OUT to
-Lark, so it works on a laptop or behind NAT with no public URL and no encrypt key to configure,
-the same way Telegram long-polling and Slack Socket Mode do. In the Lark developer console the owner
-picks "Receive events through persistent connection" and subscribes `im.message.receive_v1`.
+How messages arrive: over Lark's "persistent connection", not its event webhook. NAOSO opens the WebSocket itself,
+so the machine needs no public address and no encrypt key, much like Telegram long polling or Slack Socket Mode.
+In the developer console the owner turns on "Receive events through persistent connection" and subscribes to
+`im.message.receive_v1`.
 
-Two credentials from the same custom app: App ID (`cli_...`) and App Secret. One setting picks the
-cloud: Feishu (open.feishu.cn, mainland China) or Lark (open.larksuite.com, international). They are
-separate platforms; an app made on one does not exist on the other.
+What the owner provides: the App ID (`cli_...`) and App Secret of one custom app, and which cloud it lives on.
+Feishu (open.feishu.cn) and Lark (open.larksuite.com) are separate platforms; an app made on one does not exist
+on the other.
 
-The wire format is Lark's own: binary protobuf frames (`pbbp2.Frame`) over the socket. The official
-SDK hides it, but pulling in `lark-oapi` (and its own event loop in a thread) for six fields is not
-worth it, so `encode_frame` / `decode_frame` below implement exactly the message Lark sends:
+The socket speaks protobuf `pbbp2.Frame`. Pulling in the whole `lark-oapi` SDK (which also runs its own event
+loop in a thread) for a few fields is not worth it, so `encode_frame` / `decode_frame` below handle this one
+message type directly:
 
-    Frame  { 1 SeqID uint64, 2 LogID uint64, 3 service int32, 4 method int32,
-             5 headers repeated Header, 6 payload_encoding string, 7 payload_type string,
-             8 payload bytes, 9 LogIDNew string }
-    Header { 1 key string, 2 value string }
+    Frame:  1 SeqID (uint64), 2 LogID (uint64), 3 service (int32), 4 method (int32),
+            5 headers (repeated Header), 6 payload_encoding (string), 7 payload_type (string),
+            8 payload (bytes), 9 LogIDNew (string)
+    Header: 1 key (string), 2 value (string)
 
-method 0 = control (ping/pong), 1 = data. A data frame carries headers `type` (event/card),
-`message_id`, `sum`/`seq` (a large event is split across frames) and must be answered with the same
-frame whose payload is `{"code": 200}`, or Lark redelivers it.
+method 0 is control (ping / pong) and method 1 is data. A data frame carries the headers `type` (event or card),
+`message_id`, and `sum` / `seq` when a large event is split. Lark keeps resending a data frame until it is echoed
+back with the payload `{"code": 200}`.
 
-The class keeps the transport contract of `TelegramBot` / `SlackBot` (see `bot_gateway`).
+LarkBot keeps the transport contract shared with TelegramBot and SlackBot (see `bot_gateway`).
 """
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import sys
@@ -41,712 +43,924 @@ import localefmt
 import stt
 from bot_gateway import HangLuot, dong_vet, parse_chat_ids, ten_tool, trace_wanted
 
-DOMAINS = {"feishu": "https://open.feishu.cn", "lark": "https://open.larksuite.com"}
+DOMAINS = {'feishu': 'https://open.feishu.cn', 'lark': 'https://open.larksuite.com'}
 
-MAX_MSG = 3800
-MAX_DEDUPE = 2000
+MAX_MSG = 3800  # characters per outgoing message
+MAX_DEDUPE = 2000  # message ids remembered against redelivery
 MAX_DOWNLOAD_MB = 20
-RECONNECT_MAX = 120
-PING_DEFAULT = 120.0
+RECONNECT_MAX = 120  # seconds, ceiling of the reconnect backoff
+PING_DEFAULT = 120.0  # seconds between pings until Lark names its own interval
 
 METHOD_CONTROL = 0
 METHOD_DATA = 1
 
-
-# ============================================================
-# pbbp2.Frame, by hand
-# ============================================================
-def _varint(n: int) -> bytes:
-    n &= (1 << 64) - 1
-    out = bytearray()
-    while True:
-        b = n & 0x7F
-        n >>= 7
-        if n:
-            out.append(b | 0x80)
-        else:
-            out.append(b)
-            return bytes(out)
+_MAX_FRAME = 16 * 1024 * 1024  # largest socket message accepted, bytes
+_MESSAGES_PATH = '/open-apis/im/v1/messages'
+_IMAGE_SUFFIXES = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp')
+_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
-def _read_varint(buf: bytes, i: int):
-    shift = n = 0
-    while True:
-        if i >= len(buf):
-            raise ValueError("truncated varint")
-        b = buf[i]
-        i += 1
-        n |= (b & 0x7F) << shift
-        if not b & 0x80:
-            return n, i
-        shift += 7
-        if shift > 70:
-            raise ValueError("varint too long")
+def _log(line: str) -> None:
+    print(line, file=sys.stderr)
 
 
-def _field(num: int, wire: int) -> bytes:
-    return _varint((num << 3) | wire)
+# ---- pbbp2.Frame on the wire ----
+
+_VARINT, _I64, _LEN, _I32 = 0, 1, 2, 5
+_SKIP_BYTES = {_I64: 8, _I32: 4}
+
+# (frame key, field number). The numbers go out first, always, in this order, as the SDK writes them.
+_NUMBERS = (('seq_id', 1), ('log_id', 2), ('service', 3), ('method', 4))
+_HEADERS_NO = 5
+# Optional strings that follow the headers, then the payload, then the new-style log id.
+_STRINGS = (('payload_encoding', 6), ('payload_type', 7))
+_PAYLOAD_NO = 8
+_LOG_ID_NEW_NO = 9
 
 
-def _bytes_field(num: int, data: bytes) -> bytes:
-    return _field(num, 2) + _varint(len(data)) + data
+def _varint(number: int) -> bytes:
+    rest = number & 0xFFFFFFFFFFFFFFFF  # a negative value wraps the way uint64 does
+    groups = []
+    while rest > 0x7F:
+        groups.append(0x80 | (rest & 0x7F))
+        rest >>= 7
+    groups.append(rest)
+    return bytes(groups)
+
+
+def _read_varint(buf: bytes, at: int):
+    """(value, next offset) for the varint that starts at `at`."""
+    total = 0
+    for step in range(11):
+        if at >= len(buf):
+            raise ValueError('truncated varint')
+        octet = buf[at]
+        at += 1
+        total |= (octet & 0x7F) << (7 * step)
+        if not octet & 0x80:
+            return total, at
+    raise ValueError('varint too long')
+
+
+def _field(number: int, wire: int) -> bytes:
+    return _varint(number << 3 | wire)
+
+
+def _bytes_field(number: int, data: bytes) -> bytes:
+    return _field(number, _LEN) + _varint(len(data)) + data
+
+
+def _str_field(number: int, value) -> bytes:
+    return _bytes_field(number, str(value).encode())
 
 
 def encode_frame(f: dict) -> bytes:
-    out = bytearray()
-    out += _field(1, 0) + _varint(int(f.get("seq_id") or 0))
-    out += _field(2, 0) + _varint(int(f.get("log_id") or 0))
-    out += _field(3, 0) + _varint(int(f.get("service") or 0))
-    out += _field(4, 0) + _varint(int(f.get("method") or 0))
-    for k, v in (f.get("headers") or {}).items():
-        h = _bytes_field(1, str(k).encode()) + _bytes_field(2, str(v).encode())
-        out += _bytes_field(5, h)
-    if f.get("payload_encoding"):
-        out += _bytes_field(6, str(f["payload_encoding"]).encode())
-    if f.get("payload_type"):
-        out += _bytes_field(7, str(f["payload_type"]).encode())
-    if f.get("payload") is not None:
-        out += _bytes_field(8, bytes(f["payload"]))
-    if f.get("log_id_new"):
-        out += _bytes_field(9, str(f["log_id_new"]).encode())
-    return bytes(out)
+    chunks = [_field(number, _VARINT) + _varint(int(f.get(key) or 0)) for key, number in _NUMBERS]
+    for name, value in (f.get('headers') or {}).items():
+        chunks.append(_bytes_field(_HEADERS_NO, _str_field(1, name) + _str_field(2, value)))
+    chunks.extend(_str_field(number, f[key]) for key, number in _STRINGS if f.get(key))
+    if f.get('payload') is not None:
+        chunks.append(_bytes_field(_PAYLOAD_NO, bytes(f['payload'])))
+    if f.get('log_id_new'):
+        chunks.append(_str_field(_LOG_ID_NEW_NO, f['log_id_new']))
+    return b''.join(chunks)
 
 
-def _parse_fields(buf: bytes):
-    i = 0
-    while i < len(buf):
-        key, i = _read_varint(buf, i)
-        num, wire = key >> 3, key & 7
-        if wire == 0:
-            val, i = _read_varint(buf, i)
-        elif wire == 2:
-            ln, i = _read_varint(buf, i)
-            val, i = buf[i:i + ln], i + ln
-        elif wire == 1:
-            val, i = buf[i:i + 8], i + 8
-        elif wire == 5:
-            val, i = buf[i:i + 4], i + 4
+def _fields(buf: bytes):
+    """Walk a protobuf message, yielding (field number, value) with the value still raw."""
+    at = 0
+    while at < len(buf):
+        tag, at = _read_varint(buf, at)
+        number, wire = tag >> 3, tag & 0x07
+        if wire == _VARINT:
+            value, at = _read_varint(buf, at)
+        elif wire == _LEN:
+            length, at = _read_varint(buf, at)
+            value, at = buf[at : at + length], at + length
+        elif wire in _SKIP_BYTES:
+            width = _SKIP_BYTES[wire]
+            value, at = buf[at : at + width], at + width
         else:
-            raise ValueError(f"unsupported wire type {wire}")
-        yield num, val
+            raise ValueError(f'unsupported wire type {wire}')
+        yield number, value
+
+
+def _text(raw) -> str:
+    return bytes(raw).decode('utf-8', 'replace')
+
+
+_NUMBER_KEYS = {number: key for key, number in _NUMBERS}
+_STRING_KEYS = {**{number: key for key, number in _STRINGS}, _LOG_ID_NEW_NO: 'log_id_new'}
 
 
 def decode_frame(buf: bytes) -> dict:
-    f = {"seq_id": 0, "log_id": 0, "service": 0, "method": 0, "headers": {}, "payload": b"",
-         "payload_encoding": "", "payload_type": "", "log_id_new": ""}
-    names = {1: "seq_id", 2: "log_id", 3: "service", 4: "method"}
-    for num, val in _parse_fields(bytes(buf)):
-        if num in names:
-            f[names[num]] = val
-        elif num == 5:
-            h = dict(_parse_fields(val))
-            f["headers"][bytes(h.get(1, b"")).decode("utf-8", "replace")] = \
-                bytes(h.get(2, b"")).decode("utf-8", "replace")
-        elif num == 6:
-            f["payload_encoding"] = bytes(val).decode("utf-8", "replace")
-        elif num == 7:
-            f["payload_type"] = bytes(val).decode("utf-8", "replace")
-        elif num == 8:
-            f["payload"] = bytes(val)
-        elif num == 9:
-            f["log_id_new"] = bytes(val).decode("utf-8", "replace")
-    return f
+    frame = dict.fromkeys(_NUMBER_KEYS.values(), 0)
+    frame.update(headers={}, payload=b'', payload_encoding='', payload_type='', log_id_new='')
+    for number, value in _fields(bytes(buf)):
+        if number in _NUMBER_KEYS:
+            frame[_NUMBER_KEYS[number]] = value
+        elif number == _HEADERS_NO:
+            pair = dict(_fields(value))
+            frame['headers'][_text(pair.get(1, b''))] = _text(pair.get(2, b''))
+        elif number in _STRING_KEYS:
+            frame[_STRING_KEYS[number]] = _text(value)
+        elif number == _PAYLOAD_NO:
+            frame['payload'] = bytes(value)
+    return frame
 
 
-# ============================================================
-# Text helpers
-# ============================================================
-def _chunks(text: str, size: int = MAX_MSG) -> list:
-    text = str(text or "")
-    if len(text) <= size:
-        return [text]
-    out = []
-    while len(text) > size:
-        cut = text.rfind("\n\n", 0, size)
-        if cut < size // 2:
-            cut = text.rfind("\n", 0, size)
-        if cut < size // 2:
-            cut = size
-        out.append(text[:cut].rstrip())
-        text = text[cut:].lstrip("\n")
-    if text.strip():
-        out.append(text)
-    return out
+# ---- outgoing text ----
+
+
+def _cut_point(text: str, size: int) -> int:
+    """Where to break `text` at most `size` characters in: a blank line, else a newline, else hard."""
+    floor = size // 2
+    for separator in ('\n\n', '\n'):
+        at = text.rfind(separator, 0, size)
+        if at >= floor:
+            return at
+    return size
+
+
+def _split_text(text: str, size: int = MAX_MSG) -> list:
+    """Break a long reply into messages Lark will take, on paragraph breaks where possible."""
+    left = str(text or '')
+    if len(left) <= size:
+        return [left]
+    chunks = []
+    while len(left) > size:
+        at = _cut_point(left, size)
+        chunks.append(left[:at].rstrip())
+        left = left[at:].lstrip('\n')
+    if left.strip():
+        chunks.append(left)
+    return chunks
 
 
 def card_content(md: str) -> str:
-    """A message card with one markdown element: the one Lark message type that renders the
-    Markdown engines write (bold, italics, links, lists, code). Plain `text` would show the stars."""
-    return json.dumps({"config": {"wide_screen_mode": True},
-                       "elements": [{"tag": "markdown", "content": md}]}, ensure_ascii=False)
+    """Markdown packed into a single-element message card. Only a card renders the Markdown engines write
+    (bold, links, lists, code); a plain `text` message shows the raw asterisks."""
+    element = {'tag': 'markdown', 'content': md}
+    return json.dumps(
+        {'config': {'wide_screen_mode': True}, 'elements': [element]}, ensure_ascii=False
+    )
+
+
+def _plain_content(text: str) -> str:
+    return json.dumps({'text': text}, ensure_ascii=False)
+
+
+# A Lark id names its kind in its first three characters: oc_ chat, ou_ open_id, on_ union_id.
+_ID_KIND_BY_PREFIX = {'ou_': 'open_id', 'on_': 'union_id'}
 
 
 def receive_id_type(target: str) -> str:
-    """Lark ids carry their kind in the prefix: oc_ chat, ou_ open_id, on_ union_id."""
-    t = str(target or "")
-    if t.startswith("ou_"):
-        return "open_id"
-    if t.startswith("on_"):
-        return "union_id"
-    return "chat_id"
+    prefix = str(target or '')[:3]
+    return _ID_KIND_BY_PREFIX.get(prefix, 'chat_id')
+
+
+_UNREADABLE = object()
+
+
+def _loads(text, fallback):
+    """json.loads, or `fallback` when the text is not valid JSON."""
+    try:
+        return json.loads(text)
+    except Exception:
+        return fallback
+
+
+def _http(timeout_s: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=httpx.Timeout(timeout_s))
+
+
+def _response_dict(reply) -> dict:
+    """The JSON body of an Open API reply as a dict; a failure is described with a non-zero code."""
+    try:
+        parsed = reply.json()
+    except Exception:
+        code = reply.status_code
+        return {'code': code or -1, 'msg': f'HTTP {code}', 'raw': reply.content}
+    return parsed if isinstance(parsed, dict) else {'code': -1, 'msg': 'bad response'}
+
+
+def _attachment(item):
+    """(path, caption) of one file an engine attached to its answer."""
+    if isinstance(item, dict):
+        return item.get('path'), item.get('caption', '')
+    return item, ''
 
 
 class LarkBot(HangLuot):
-    """Same contract as `TelegramBot`: start(), stop(), status, last_error, _task, send_text,
-    send_file, plus the attributes `bot_gateway.HangLuot` needs."""
+    """The TelegramBot contract (start, stop, status, last_error, _task, send_text, send_file) on Lark, plus
+    the hooks `bot_gateway.HangLuot` relies on."""
 
-    def __init__(self, token, chat_id, answer_fn, command_fn=None, callback_fn=None,
-                 download_dir=None, commands=None, precheck_fn=None, event_fn=None,
-                 giau_trang_thai=False, stt_fn=None, **_ignored):
-        cred = token if isinstance(token, dict) else {}
-        self.app_id = str(cred.get("app_id") or "").strip()
-        self.app_secret = str(cred.get("app_secret") or "").strip()
-        self.domain = cred.get("domain") if cred.get("domain") in DOMAINS else "lark"
+    # Scalar state starts from these class values; each instance overwrites its own copy as it runs.
+    status = 'off'  # off | starting | polling | error | stopped, read by the host
+    last_error = ''
+    _stop = False
+    _task = None
+    # Who the bot is, filled in by _whoami.
+    bot_id = ''  # the bot's open_id; mentions point at it
+    bot_username = ''
+    # Tenant token and socket settings.
+    _token = ''
+    _token_until = 0.0
+    _ping_every = PING_DEFAULT
+    _service_id = 0
+
+    def __init__(
+        self,
+        token,
+        chat_id,
+        answer_fn,
+        command_fn=None,
+        callback_fn=None,
+        download_dir=None,
+        commands=None,
+        precheck_fn=None,
+        event_fn=None,
+        giau_trang_thai=False,
+        stt_fn=None,
+        **_ignored,
+    ):
+        app = token if isinstance(token, dict) else {}
+        self.app_id = str(app.get('app_id') or '').strip()
+        self.app_secret = str(app.get('app_secret') or '').strip()
+        self.domain = app.get('domain') if app.get('domain') in DOMAINS else 'lark'
         self.base = DOMAINS[self.domain]
+        # Customer mode: no status chatter, answer every group message, show names in the inbox.
         self.giau_trang_thai = bool(giau_trang_thai)
         self.chat_ids = parse_chat_ids(chat_id)
         self.commands = list(commands or [])
+
+        # Callbacks supplied by the host.
         self.answer_fn = answer_fn
         self.command_fn = command_fn
-        self.callback_fn = None
+        self.callback_fn = None  # nothing to call back: Lark messages carry no inline buttons
         self.precheck_fn = precheck_fn
         self.event_fn = event_fn
-        self.download_dir = download_dir
         self.stt_fn = stt_fn
-        self._task = None
+        self.download_dir = download_dir
+
+        # Turns in flight and messages waiting, per chat (bot_gateway.HangLuot works on these).
         self._current = {}
         self._cho = {}
-        self._stop = False
-        self.status = "off"           # off | starting | polling | error | stopped
-        self.last_error = ""
-        self.bot_id = ""              # the bot's open_id, what mentions point at
-        self.bot_username = ""
-        self.loi_danh_tinh = ""
-        self.doc_moi_tin_nhom = False
-        self._seen = set()
-        self._seen_order = deque()
-        self._reply_to = {}           # chat -> message id to reply to (groups)
-        self._token = ""
-        self._token_exp = 0.0
-        self._parts = {}              # message_id -> {seq: bytes} for split events
-        self._names = {}              # "u:<open_id>" / "c:<chat_id>" -> display name (customer bots)
-        self._ping_every = PING_DEFAULT
-        self._service_id = 0
 
-    # ---- Auth and HTTP ----------------------------------------------------------------
+        # Why the identity check failed (shown by the host), and the group read-all flag.
+        self.loi_danh_tinh = ''
+        self.doc_moi_tin_nhom = False
+
+        # Per-message bookkeeping.
+        self._seen_ids = set()
+        self._seen_queue = deque()
+        self._reply_to = {}  # chat -> message id the answer is threaded under (groups only)
+        self._parts = {}  # message_id -> {seq: bytes} while a split event comes in
+        self._names = {}  # "u:<open_id>" or "c:<chat_id>" -> display name (customer bots)
+
+    @property
+    def _has_credentials(self) -> bool:
+        return bool(self.app_id and self.app_secret)
+
+    # ---- Open API ----
+
     async def _tenant_token(self, client) -> str:
-        if self._token and time.time() < self._token_exp - 60:
+        still_valid = self._token and time.time() < self._token_until - 60
+        if still_valid:
             return self._token
         try:
-            r = await client.post(self.base + "/open-apis/auth/v3/tenant_access_token/internal",
-                                  json={"app_id": self.app_id, "app_secret": self.app_secret})
-            d = r.json() or {}
-        except Exception as e:
-            raise RuntimeError(f"{type(e).__name__}: {e}")
-        if d.get("code") != 0 or not d.get("tenant_access_token"):
-            raise RuntimeError(_explain(d))
-        self._token = str(d["tenant_access_token"])
-        self._token_exp = time.time() + float(d.get("expire") or 3600)
+            granted = await client.post(
+                f'{self.base}/open-apis/auth/v3/tenant_access_token/internal',
+                json={'app_id': self.app_id, 'app_secret': self.app_secret},
+            )
+            body = granted.json() or {}
+        except Exception as exc:
+            raise RuntimeError(f'{type(exc).__name__}: {exc}')
+        token = body.get('tenant_access_token')
+        if not token or body.get('code') != 0:
+            raise RuntimeError(_explain(body))
+        self._token = str(token)
+        self._token_until = time.time() + float(body.get('expire') or 3600)
         return self._token
 
-    async def _api(self, client, method, path, **kw):
-        """One Open API call. Always returns a dict; failures carry `code` != 0."""
-        try:
-            tok = await self._tenant_token(client)
-        except Exception as e:
-            return {"code": -1, "msg": str(e)}
-        headers = {"Authorization": f"Bearer {tok}"}
-        try:
-            r = await client.request(method, self.base + path, headers=headers, **kw)
-        except Exception as e:
-            return {"code": -1, "msg": f"{type(e).__name__}: {e}"}
-        try:
-            d = r.json()
-        except Exception:
-            return {"code": r.status_code or -1, "msg": f"HTTP {r.status_code}", "raw": r.content}
-        return d if isinstance(d, dict) else {"code": -1, "msg": "bad response"}
+    async def _auth_header(self, client) -> dict:
+        token = await self._tenant_token(client)
+        return {'Authorization': f'Bearer {token}'}
 
-    async def _post(self, client, chat, text, reply_to=None):
-        """Send one chunk as a markdown card; if the card is refused, as plain text."""
-        for msg_type, content in (("interactive", card_content(text)),
-                                  ("text", json.dumps({"text": text}, ensure_ascii=False))):
-            if reply_to:
-                d = await self._api(client, "POST", f"/open-apis/im/v1/messages/{reply_to}/reply",
-                                    json={"msg_type": msg_type, "content": content})
-            else:
-                d = await self._api(client, "POST", "/open-apis/im/v1/messages",
-                                    params={"receive_id_type": receive_id_type(chat)},
-                                    json={"receive_id": chat, "msg_type": msg_type, "content": content})
-            if d.get("code") == 0:
-                return d
-        return d
+    async def _api(self, client, method, path, **kw):
+        """One Open API call. Always returns a dict, whose `code` is non-zero on any failure."""
+        try:
+            auth = await self._auth_header(client)
+        except Exception as exc:
+            return {'code': -1, 'msg': str(exc)}
+        try:
+            reply = await client.request(method, self.base + path, headers=auth, **kw)
+        except Exception as exc:
+            return {'code': -1, 'msg': f'{type(exc).__name__}: {exc}'}
+        return _response_dict(reply)
+
+    async def _create_message(self, client, chat, msg_type, content):
+        """Post a fresh message to `chat` (not threaded under anything)."""
+        query = {'receive_id_type': receive_id_type(chat)}
+        body = {'receive_id': chat, 'msg_type': msg_type, 'content': content}
+        return await self._api(client, 'POST', _MESSAGES_PATH, params=query, json=body)
+
+    async def _post_one(self, client, chat, msg_type, content, reply_to):
+        if not reply_to:
+            return await self._create_message(client, chat, msg_type, content)
+        return await self._api(
+            client,
+            'POST',
+            f'{_MESSAGES_PATH}/{reply_to}/reply',
+            json={'msg_type': msg_type, 'content': content},
+        )
+
+    async def _deliver_chunk(self, client, chat, text, reply_to=None):
+        """Send one piece as a Markdown card, or as plain text if the card is rejected. Returns the API
+        answer of the last attempt."""
+        answer = await self._post_one(client, chat, 'interactive', card_content(text), reply_to)
+        if answer.get('code') != 0:
+            answer = await self._post_one(client, chat, 'text', _plain_content(text), reply_to)
+        return answer
 
     async def _send(self, client, chat, text, reply_markup=None):
-        if not str(text or "").strip() and self.giau_trang_thai:
+        blank = not str(text or '').strip()
+        if blank and self.giau_trang_thai:
             return
-        text = text or localefmt.chu("(không có nội dung)", "(no content)")
-        reply_to = self._reply_to.get(chat)
-        for i, chunk in enumerate(_chunks(text)):
-            d = await self._post(client, chat, chunk, reply_to if i == 0 else None)
-            if d.get("code") != 0:
-                print(f"[lark send] {_explain(d)}", file=sys.stderr)
+        message = text or localefmt.chu('(không có nội dung)', '(no content)')
+        thread_root = self._reply_to.get(chat)
+        for n, chunk in enumerate(_split_text(message)):
+            sent = await self._deliver_chunk(client, chat, chunk, None if n else thread_root)
+            if sent.get('code') != 0:
+                _log(f'[lark send] {_explain(sent)}')
 
     async def send_text(self, chat, text):
-        """Send ONE message outside a turn. `chat` is a chat id (oc_) from a turn or an open_id
-        (ou_) from the allow-list. Returns (ok, error)."""
-        text = str(text or "").strip()
-        if not text:
-            return False, "empty message"
-        if not (self.app_id and self.app_secret):
-            return False, localefmt.chu("thiếu App ID hoặc App Secret của Lark",
-                                        "missing Lark App ID or App Secret")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
-            for chunk in _chunks(text):
-                d = await self._post(client, chat, chunk)
-                if d.get("code") != 0:
-                    return False, _explain(d)
-        return True, ""
+        """A message outside any turn, to a chat id (oc_) met during a turn or an open_id (ou_) from the
+        allow-list. Returns (ok, error)."""
+        body = str(text or '').strip()
+        if not body:
+            return False, 'empty message'
+        if not self._has_credentials:
+            return False, localefmt.chu(
+                'thiếu App ID hoặc App Secret của Lark', 'missing Lark App ID or App Secret'
+            )
+        async with _http(30.0) as client:
+            for chunk in _split_text(body):
+                sent = await self._deliver_chunk(client, chat, chunk)
+                if sent.get('code') != 0:
+                    return False, _explain(sent)
+        return True, ''
 
-    async def send_file(self, path, caption="", chat=None):
-        """Upload then send: images as `image`, everything else as `file`. Returns (ok, error)."""
-        chat = chat or (self.chat_ids[0] if self.chat_ids else "")
-        if not chat:
-            return False, "no chat to send to"
-        p = Path(str(path))
+    async def _upload(self, client, name, data, as_image):
+        """Upload a file. Returns (API answer, key, message type, content dict)."""
+        if as_image:
+            kind, path, form = 'image', '/open-apis/im/v1/images', {'image_type': 'message'}
+        else:
+            kind, path, form = (
+                'file',
+                '/open-apis/im/v1/files',
+                {'file_type': 'stream', 'file_name': name},
+            )
+        answer = await self._api(client, 'POST', path, data=form, files={kind: (name, data)})
+        key_name = f'{kind}_key'
+        key = (answer.get('data') or {}).get(key_name) or ''
+        return answer, key, kind, {key_name: key}
+
+    async def send_file(self, path, caption='', chat=None):
+        """Upload, then post: pictures as `image`, anything else as `file`. Returns (ok, error)."""
+        target = chat or (self.chat_ids[0] if self.chat_ids else '')
+        if not target:
+            return False, 'no chat to send to'
+        local = Path(str(path))
         try:
-            if not p.is_file():
-                return False, f"file not found: {path}"
-            data = p.read_bytes()
-        except Exception as e:
-            return False, f"{type(e).__name__}: {e}"
-        is_img = p.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
-        async with httpx.AsyncClient(timeout=httpx.Timeout(300.0)) as c:
-            if is_img:
-                d = await self._api(c, "POST", "/open-apis/im/v1/images",
-                                    data={"image_type": "message"}, files={"image": (p.name, data)})
-                key = ((d.get("data") or {}).get("image_key") or "")
-                msg_type, content = "image", {"image_key": key}
-            else:
-                d = await self._api(c, "POST", "/open-apis/im/v1/files",
-                                    data={"file_type": "stream", "file_name": p.name},
-                                    files={"file": (p.name, data)})
-                key = ((d.get("data") or {}).get("file_key") or "")
-                msg_type, content = "file", {"file_key": key}
-            if d.get("code") != 0 or not key:
-                return False, _explain(d)
-            d = await self._api(c, "POST", "/open-apis/im/v1/messages",
-                                params={"receive_id_type": receive_id_type(chat)},
-                                json={"receive_id": chat, "msg_type": msg_type,
-                                      "content": json.dumps(content)})
-            if d.get("code") != 0:
-                return False, _explain(d)
+            if not local.is_file():
+                return False, f'file not found: {path}'
+            data = local.read_bytes()
+        except Exception as exc:
+            return False, f'{type(exc).__name__}: {exc}'
+        picture = local.suffix.lower() in _IMAGE_SUFFIXES
+        async with _http(300.0) as client:
+            uploaded, key, msg_type, content = await self._upload(client, local.name, data, picture)
+            if not key or uploaded.get('code') != 0:
+                return False, _explain(uploaded)
+            posted = await self._create_message(client, target, msg_type, json.dumps(content))
+            if posted.get('code') != 0:
+                return False, _explain(posted)
             if caption:
-                await self._post(c, chat, str(caption))
-        return True, ""
+                await self._deliver_chunk(client, target, str(caption))
+        return True, ''
 
-    # ---- Inbound ----------------------------------------------------------------------
-    def _seen_before(self, key) -> bool:
-        if not key:
+    # ---- incoming messages ----
+
+    def _is_duplicate(self, key) -> bool:
+        """True for an id among the last MAX_DEDUPE seen, so a redelivered message gets one answer."""
+        if not key or key in self._seen_ids:
+            return bool(key)
+        self._seen_ids.add(key)
+        self._seen_queue.append(key)
+        while len(self._seen_queue) > MAX_DEDUPE:
+            self._seen_ids.discard(self._seen_queue.popleft())
+        return False
+
+    def _addresses_bot(self, msg) -> bool:
+        if not self.bot_id:
             return False
-        if key in self._seen:
-            return True
-        self._seen.add(key)
-        self._seen_order.append(key)
-        while len(self._seen_order) > MAX_DEDUPE:
-            self._seen.discard(self._seen_order.popleft())
-        return False
-
-    def _mentioned(self, msg) -> bool:
-        for m in msg.get("mentions") or []:
-            if self.bot_id and str(((m or {}).get("id") or {}).get("open_id") or "") == self.bot_id:
-                return True
-        return False
+        mentioned = (
+            str(((m or {}).get('id') or {}).get('open_id') or '') for m in msg.get('mentions') or []
+        )
+        return self.bot_id in mentioned
 
     @staticmethod
-    def _strip_mentions(text, msg) -> str:
-        for m in msg.get("mentions") or []:
-            k = str((m or {}).get("key") or "")
-            if k:
-                text = text.replace(k, "")
-        return re.sub(r"\s{2,}", " ", text).strip()
+    def _drop_mention_keys(text, msg) -> str:
+        """Strip the `@_user_N` placeholders Lark leaves where people were mentioned."""
+        for mention in msg.get('mentions') or []:
+            marker = str((mention or {}).get('key') or '')
+            if marker:
+                text = text.replace(marker, '')
+        return re.sub(r'\s{2,}', ' ', text).strip()
 
     def build_meta(self, ev) -> dict:
-        sender = ev.get("sender") or {}
-        sid = sender.get("sender_id") or {}
-        msg = ev.get("message") or {}
-        private = str(msg.get("chat_type") or "") == "p2p"
-        return {
-            "platform": "lark",
-            "chat_id": str(msg.get("chat_id") or ""),
-            "chat_type": "private" if private else "group",
-            "chat_title": "",
-            "user_name": "",
-            "username": "",
-            "user_id": str(sid.get("open_id") or ""),
-            "message_id": str(msg.get("message_id") or ""),
-            "bot_username": self.bot_username,
-            "mentioned": self._mentioned(msg),
-            "reply_to_bot": False,
-        }
+        msg = ev.get('message') or {}
+        sender = (ev.get('sender') or {}).get('sender_id') or {}
+        private = str(msg.get('chat_type') or '') == 'p2p'
+        # Names start empty; customer bots fill them in later (_resolve_names).
+        return dict(
+            platform='lark',
+            chat_id=str(msg.get('chat_id') or ''),
+            chat_type='private' if private else 'group',
+            chat_title='',
+            user_name='',
+            username='',
+            user_id=str(sender.get('open_id') or ''),
+            message_id=str(msg.get('message_id') or ''),
+            bot_username=self.bot_username,
+            mentioned=self._addresses_bot(msg),
+            reply_to_bot=False,
+        )
 
-    async def _fill_names(self, client, meta) -> None:
-        """Customer bots only: the sender's name and the group's name, so the customer inbox
-        shows people instead of `ou_...` ids. Needs the contact and chat read permissions; without
-        them the lookup fails quietly and the id stays. Cached, failures included, so a missing
-        permission costs one call per person, not one per message."""
-        names = self._names
+    async def _cached_name(self, client, cache_key, path, pick):
+        """Look a display name up a single time. Misses (a missing permission, say) are cached as well,
+        so they cost one call per person, not one per message."""
+        known = self._names
+        if cache_key in known:
+            return known[cache_key]
+        if len(known) > 500:
+            known.clear()
+        answer = await self._api(client, 'GET', path)
+        name = pick(answer.get('data') or {}) if answer.get('code') == 0 else ''
+        known[cache_key] = str(name or '')
+        return known[cache_key]
 
-        async def lookup(key, path, pick):
-            if key not in names:
-                if len(names) > 500:
-                    names.clear()
-                d = await self._api(client, "GET", path)
-                names[key] = str(pick((d.get("data") or {})) or "") if d.get("code") == 0 else ""
-            return names[key]
+    async def _resolve_names(self, client, meta) -> None:
+        """Customer bots: fill in the writer's and the group's names so the inbox shows names, not `ou_...`
+        ids. Without the contact/chat read permissions the lookups fail silently and the ids remain."""
+        writer = meta.get('user_id') or ''
+        if writer and not meta.get('user_name'):
+            name = await self._cached_name(
+                client,
+                f'u:{writer}',
+                f'/open-apis/contact/v3/users/{writer}?user_id_type=open_id',
+                lambda data: (data.get('user') or {}).get('name'),
+            )
+            meta['user_name'] = name
+            meta['username'] = name
+        group = meta.get('chat_id') or ''
+        wants_title = meta.get('chat_type') == 'group' and not meta.get('chat_title')
+        if group and wants_title:
+            meta['chat_title'] = await self._cached_name(
+                client,
+                f'c:{group}',
+                f'/open-apis/im/v1/chats/{group}',
+                lambda data: data.get('name'),
+            )
 
-        uid = meta.get("user_id") or ""
-        if uid and not meta.get("user_name"):
-            name = await lookup("u:" + uid, f"/open-apis/contact/v3/users/{uid}?user_id_type=open_id",
-                                lambda data: (data.get("user") or {}).get("name"))
-            meta["user_name"] = meta["username"] = name
-        chat = meta.get("chat_id") or ""
-        if chat and meta.get("chat_type") == "group" and not meta.get("chat_title"):
-            meta["chat_title"] = await lookup("c:" + chat, f"/open-apis/im/v1/chats/{chat}",
-                                              lambda data: data.get("name"))
+    async def _fetch_resource(self, client, message_id, key, kind) -> bytes:
+        got = await client.get(
+            f'{self.base}{_MESSAGES_PATH}/{message_id}/resources/{key}',
+            params={'type': kind},
+            headers=await self._auth_header(client),
+            timeout=httpx.Timeout(180.0),
+        )
+        got.raise_for_status()
+        if len(got.content) > MAX_DOWNLOAD_MB * 1024 * 1024:
+            raise ValueError(f'> {MAX_DOWNLOAD_MB}MB')
+        return got.content
 
-    async def _download(self, client, message_id, key, kind) -> bytes:
-        tok = await self._tenant_token(client)
-        r = await client.get(self.base + f"/open-apis/im/v1/messages/{message_id}/resources/{key}",
-                             params={"type": kind}, headers={"Authorization": f"Bearer {tok}"},
-                             timeout=httpx.Timeout(180.0))
-        r.raise_for_status()
-        if len(r.content) > MAX_DOWNLOAD_MB * 1024 * 1024:
-            raise ValueError(f"> {MAX_DOWNLOAD_MB}MB")
-        return r.content
+    @staticmethod
+    def _rich_text(content) -> str:
+        """A `post` message as plain lines: its title, then each row's text and link runs. The rows sit
+        under "content", or under a locale key when that is missing."""
+        if 'content' in content:
+            rows = content.get('content')
+        else:
+            rows = next(iter(content.values()), {}).get('content', [])
+        out = [str(content.get('title') or '')]
+        for row in rows or []:
+            runs = [r for r in row or [] if isinstance(r, dict)]
+            out.append(''.join(str(r.get('text') or r.get('href') or '') for r in runs))
+        return '\n'.join(filter(None, out))
+
+    async def _transcribe(self, data, name) -> str:
+        if not self.stt_fn:
+            return stt.loi_thanh_dong('thieu_key')
+        try:
+            outcome = await self.stt_fn(data, name) or {}
+        except Exception as exc:
+            spoken = stt.loi_thanh_dong('loi', f'{type(exc).__name__}: {exc}')
+            outcome = {'ok': False, 'noi_voi_naota': spoken}
+        if not outcome.get('ok'):
+            return outcome.get('noi_voi_naota') or stt.loi_thanh_dong('loi')
+        return stt.khoi_thoai(outcome.get('text'), 'Lark')
+
+    def _inbox_folder(self, chat) -> Path:
+        """Folder for attachments from `chat` (download_dir may be a function of the chat)."""
+        where = self.download_dir
+        if callable(where):
+            where = where(chat)
+        return Path(where) if where else Path('lark-inbox')
 
     async def message_text(self, client, msg, meta) -> str:
-        """The text of a message, with files downloaded and voice transcribed."""
-        mtype = str(msg.get("message_type") or "")
+        """What the person said: text as it is, attachments saved to disk, voice turned into text."""
+        kind = str(msg.get('message_type') or '')
+        content = _loads(msg.get('content') or '{}', {})
+        if kind in ('text', 'post'):
+            said = str(content.get('text') or '') if kind == 'text' else self._rich_text(content)
+            return self._drop_mention_keys(said, msg)
+        if kind not in ('image', 'file', 'audio', 'media'):
+            return ''
+        picture = kind == 'image'
+        key = content.get('image_key' if picture else 'file_key')
+        name = str(content.get('file_name') or f'{kind}_{int(time.time())}')
+        suffix = {'image': '.jpg', 'audio': '.opus'}.get(kind)
+        if suffix and '.' not in name:
+            name += suffix
+        message_id = str(msg.get('message_id') or '')
         try:
-            content = json.loads(msg.get("content") or "{}")
-        except Exception:
-            content = {}
-        if mtype == "text":
-            return self._strip_mentions(str(content.get("text") or ""), msg)
-        if mtype == "post":
-            # Rich text: {"title", "content": [[{"tag":"text","text":...}, ...], ...]}
-            body = content.get("content") if "content" in content else next(iter(content.values()), {}).get("content", [])
-            parts = [str(content.get("title") or "")]
-            for line in body or []:
-                parts.append("".join(str(el.get("text") or el.get("href") or "") for el in line or []
-                                     if isinstance(el, dict)))
-            return self._strip_mentions("\n".join(p for p in parts if p), msg)
-        mid = str(msg.get("message_id") or "")
-        if mtype in ("image", "file", "audio", "media"):
-            key = content.get("image_key") if mtype == "image" else content.get("file_key")
-            name = str(content.get("file_name") or f"{mtype}_{int(time.time())}")
-            if mtype == "image" and "." not in name:
-                name += ".jpg"
-            if mtype == "audio" and "." not in name:
-                name += ".opus"
-            try:
-                data = await self._download(client, mid, key, "image" if mtype == "image" else "file")
-            except Exception as e:
-                return f"[{name}: download failed, {type(e).__name__}]"
-            if mtype == "audio":
-                if not self.stt_fn:
-                    return stt.loi_thanh_dong("thieu_key")
-                try:
-                    kq = await self.stt_fn(data, name)
-                except Exception as e:
-                    kq = {"ok": False, "noi_voi_naota": stt.loi_thanh_dong("loi", f"{type(e).__name__}: {e}")}
-                return (stt.khoi_thoai(kq.get("text"), "Lark") if (kq or {}).get("ok")
-                        else ((kq or {}).get("noi_voi_naota") or stt.loi_thanh_dong("loi")))
-            chat = meta.get("chat_id", "")
-            ddir = self.download_dir(chat) if callable(self.download_dir) else self.download_dir
-            d = Path(ddir) if ddir else Path("lark-inbox")
-            d.mkdir(parents=True, exist_ok=True)
-            dest = d / re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", f"lark_{int(time.time())}_{name}")
-            dest.write_bytes(data)
-            return localefmt.chu(f"[Người dùng gửi file qua Lark, đã tải về: {dest}]",
-                                 f"[The user sent a file on Lark, downloaded to: {dest}]")
-        return ""
+            data = await self._fetch_resource(
+                client, message_id, key, 'image' if picture else 'file'
+            )
+        except Exception as exc:
+            return f'[{name}: download failed, {type(exc).__name__}]'
+        if kind == 'audio':
+            return await self._transcribe(data, name)
+        folder = self._inbox_folder(meta.get('chat_id', ''))
+        folder.mkdir(parents=True, exist_ok=True)
+        saved = folder / _UNSAFE_FILENAME_CHARS.sub('_', f'lark_{int(time.time())}_{name}')
+        saved.write_bytes(data)
+        return localefmt.chu(
+            f'[Người dùng gửi file qua Lark, đã tải về: {saved}]',
+            f'[The user sent a file on Lark, downloaded to: {saved}]',
+        )
+
+    def _wanted_event(self, envelope):
+        """The message event if it is a person's new message we should look at, otherwise None."""
+        head = envelope.get('header') or {}
+        if head.get('event_type') != 'im.message.receive_v1':
+            return None
+        event = envelope.get('event') or {}
+        author_kind = str((event.get('sender') or {}).get('sender_type') or '')
+        # Anything not from a user is ours or another app's.
+        return event if author_kind in ('', 'user') else None
 
     async def _on_event(self, client, envelope):
-        header = envelope.get("header") or {}
-        if header.get("event_type") != "im.message.receive_v1":
+        event = self._wanted_event(envelope)
+        if event is None:
             return
-        ev = envelope.get("event") or {}
-        if str((ev.get("sender") or {}).get("sender_type") or "") not in ("", "user"):
-            return            # the bot's own messages and other apps
-        meta = self.build_meta(ev)
-        msg = ev.get("message") or {}
-        chat = meta["chat_id"]
-        if not chat or self._seen_before(meta["message_id"] or header.get("event_id")):
+        meta = self.build_meta(event)
+        chat = meta['chat_id']
+        event_key = meta['message_id'] or (envelope.get('header') or {}).get('event_id')
+        if not chat or self._is_duplicate(event_key):
             return
-        if meta["chat_type"] != "private" and not meta["mentioned"] and not self.giau_trang_thai:
-            return            # a group: only when @mentioned
-        if self.chat_ids and meta["user_id"] not in self.chat_ids and chat not in self.chat_ids:
-            await self._send(client, chat, localefmt.chu(
-                "Bạn không có quyền dùng bot NAOSO này.", "You are not allowed to use this NAOSO bot."))
+        group = meta['chat_type'] != 'private'
+        # As the owner's channel, a group message counts only when it @mentions the bot.
+        if group and not (meta['mentioned'] or self.giau_trang_thai):
+            return
+        allow = self.chat_ids
+        if allow and chat not in allow and meta['user_id'] not in allow:
+            await self._send(
+                client,
+                chat,
+                localefmt.chu(
+                    'Bạn không có quyền dùng bot NAOSO này.',
+                    'You are not allowed to use this NAOSO bot.',
+                ),
+            )
             return
         if self.giau_trang_thai:
-            await self._fill_names(client, meta)
-        text = await self.message_text(client, msg, meta)
-        if text.startswith("!") and len(text) > 1 and text[1].isalpha():
-            text = "/" + text[1:]
-        if not text:
-            return
-        self._reply_to[chat] = meta["message_id"] if meta["chat_type"] != "private" else None
-        await self._dispatch(client, chat, text, meta)
+            await self._resolve_names(client, meta)
+        said = await self.message_text(client, event.get('message') or {}, meta)
+        # Lark clients swallow a leading slash, so "!cmd" stands in for "/cmd".
+        if len(said) > 1 and said[0] == '!' and said[1].isalpha():
+            said = '/' + said[1:]
+        if said:
+            self._reply_to[chat] = meta['message_id'] if group else None
+            await self._dispatch(client, chat, said, meta)
 
-    # ---- One turn ---------------------------------------------------------------------
+    # ---- one turn ----
+
+    async def _react_working(self, client, message_id):
+        """Lark shows no typing indicator for bots, so a reaction on the question marks the turn as under
+        way. Returns the reaction id, to remove it afterwards."""
+        answer = await self._api(
+            client,
+            'POST',
+            f'{_MESSAGES_PATH}/{message_id}/reactions',
+            json={'reaction_type': {'emoji_type': 'OnIt'}},
+        )
+        if answer.get('code') == 0:
+            return (answer.get('data') or {}).get('reaction_id')
+        return None
+
+    def _failure_reply(self, exc) -> str:
+        _log(f'[lark turn failed] {type(exc).__name__}: {exc}')
+        from telegram_bot import CAU_LOI_NGUOI_THAT
+
+        return CAU_LOI_NGUOI_THAT if self.giau_trang_thai else f'⚠ {type(exc).__name__}: {exc}'
+
+    async def _send_attachments(self, client, chat, attachments) -> None:
+        for item in attachments:
+            file_path, caption = _attachment(item)
+            ok, err = await self.send_file(file_path, caption, chat=chat)
+            if not ok:
+                _log(f'[lark send file] {file_path}: {err}')
+                if not self.giau_trang_thai:
+                    await self._send(client, chat, f'⚠ {Path(str(file_path)).name}: {err}')
+
     async def _handle_turn(self, client, chat, text, meta=None):
-        files = []
-        tools = []
-        t0 = time.monotonic()
-        reaction = None
-        mid = (meta or {}).get("message_id")
-        if mid and not self.giau_trang_thai:
-            # Lark has no typing indicator for bots; a reaction on the question says "on it".
-            d = await self._api(client, "POST", f"/open-apis/im/v1/messages/{mid}/reactions",
-                                json={"reaction_type": {"emoji_type": "OnIt"}})
-            reaction = ((d.get("data") or {}).get("reaction_id")) if d.get("code") == 0 else None
+        used_tools = []
+        turn_began = time.monotonic()
+        message_id = (meta or {}).get('message_id')
+        working = None
+        if message_id and not self.giau_trang_thai:
+            working = await self._react_working(client, message_id)
 
-        async def progress(txt):
-            name = ten_tool(txt)
-            if name and name not in tools:
-                tools.append(name)
+        async def progress(update):
+            name = ten_tool(update)
+            if name and name not in used_tools:
+                used_tools.append(name)
 
         try:
-            reply = await self.answer_fn(text, meta, progress)
+            answer = await self.answer_fn(text, meta, progress)
         except asyncio.CancelledError:
             return
-        except Exception as e:
-            print(f"[lark turn failed] {type(e).__name__}: {e}", file=sys.stderr)
-            from telegram_bot import CAU_LOI_NGUOI_THAT
-            reply = (CAU_LOI_NGUOI_THAT if self.giau_trang_thai else f"⚠ {type(e).__name__}: {e}")
+        except Exception as exc:
+            answer = self._failure_reply(exc)
         finally:
-            if reaction:
-                await self._api(client, "DELETE", f"/open-apis/im/v1/messages/{mid}/reactions/{reaction}")
-        silent = False
-        if isinstance(reply, dict):
-            files = reply.get("files") or []
-            silent = bool(reply.get("im_lang"))
-            reply = reply.get("text") or ""
-        if silent and not str(reply or "").strip() and not files:
-            return
-        if tools and not self.giau_trang_thai and trace_wanted():
-            reply = f"{reply}\n\n<font color='grey'>{dong_vet(tools, time.monotonic() - t0)}</font>"
-        if str(reply or "").strip() or not files:
-            await self._send(client, chat, reply)
-        for f in files:
-            fpath, fcap = (f.get("path"), f.get("caption", "")) if isinstance(f, dict) else (f, "")
-            ok, err = await self.send_file(fpath, fcap, chat=chat)
-            if not ok:
-                print(f"[lark send file] {fpath}: {err}", file=sys.stderr)
-                if not self.giau_trang_thai:
-                    await self._send(client, chat, f"⚠ {Path(str(fpath)).name}: {err}")
+            if working:
+                await self._api(
+                    client, 'DELETE', f'{_MESSAGES_PATH}/{message_id}/reactions/{working}'
+                )
 
-    # ---- Long connection --------------------------------------------------------------
+        files, silent = [], False
+        if isinstance(answer, dict):
+            files = answer.get('files') or []
+            silent = bool(answer.get('im_lang'))
+            answer = answer.get('text') or ''
+        has_text = bool(str(answer or '').strip())
+        if silent and not (has_text or files):
+            return
+        if used_tools and not self.giau_trang_thai and trace_wanted():
+            trail = dong_vet(used_tools, time.monotonic() - turn_began)
+            answer = f"{answer}\n\n<font color='grey'>{trail}</font>"
+            has_text = True
+        if has_text or not files:
+            await self._send(client, chat, answer)
+        await self._send_attachments(client, chat, files)
+
+    # ---- the persistent connection ----
+
     async def _whoami(self, client) -> bool:
-        d = await self._api(client, "GET", "/open-apis/bot/v3/info")
-        bot = d.get("bot") or {}
-        if d.get("code") == 0 and bot.get("open_id"):
-            self.bot_id = str(bot["open_id"])
-            self.bot_username = str(bot.get("app_name") or "")
-            self.loi_danh_tinh = ""
+        answer = await self._api(client, 'GET', '/open-apis/bot/v3/info')
+        me = answer.get('bot') or {}
+        if answer.get('code') == 0 and me.get('open_id'):
+            self.bot_id = str(me['open_id'])
+            self.bot_username = str(me.get('app_name') or '')
+            self.loi_danh_tinh = ''
             return True
-        self.loi_danh_tinh = localefmt.chu(f"Lark từ chối App ID / App Secret ({_explain(d)}).",
-                                           f"Lark refused the App ID / App Secret ({_explain(d)}).")
+        why = _explain(answer)
+        self.loi_danh_tinh = localefmt.chu(
+            f'Lark từ chối App ID / App Secret ({why}).',
+            f'Lark refused the App ID / App Secret ({why}).',
+        )
         return False
 
+    def _adopt_ping_interval(self, client_config) -> None:
+        every = client_config.get('PingInterval')
+        if every:
+            self._ping_every = float(every)
+
     async def _endpoint(self, client) -> str:
-        r = await client.post(self.base + "/callback/ws/endpoint",
-                              json={"AppID": self.app_id, "AppSecret": self.app_secret},
-                              headers={"locale": "zh"})
+        reply = await client.post(
+            f'{self.base}/callback/ws/endpoint',
+            json={'AppID': self.app_id, 'AppSecret': self.app_secret},
+            headers={'locale': 'zh'},
+        )
         try:
-            d = r.json() or {}
+            body = reply.json() or {}
         except Exception:
-            d = {"code": r.status_code, "msg": f"HTTP {r.status_code}"}
-        data = d.get("data") or {}
-        if d.get("code") != 0 or not data.get("URL"):
-            raise RuntimeError(_explain(d))
-        cc = data.get("ClientConfig") or {}
-        if cc.get("PingInterval"):
-            self._ping_every = float(cc["PingInterval"])
-        url = str(data["URL"])
+            body = {'code': reply.status_code, 'msg': f'HTTP {reply.status_code}'}
+        data = body.get('data') or {}
+        if not data.get('URL') or body.get('code') != 0:
+            raise RuntimeError(_explain(body))
+        self._adopt_ping_interval(data.get('ClientConfig') or {})
+        url = str(data['URL'])
         try:
-            self._service_id = int((parse_qs(urlparse(url).query).get("service_id") or ["0"])[0])
+            ids = parse_qs(urlparse(url).query).get('service_id') or ['0']
+            self._service_id = int(ids[0])
         except ValueError:
             self._service_id = 0
         return url
 
     def _ping_frame(self) -> bytes:
-        return encode_frame({"service": self._service_id, "method": METHOD_CONTROL,
-                             "headers": {"type": "ping"}})
+        ping = {'service': self._service_id, 'method': METHOD_CONTROL, 'headers': {'type': 'ping'}}
+        return encode_frame(ping)
 
-    async def _pinger(self, ws):
-        try:
+    async def _keepalive(self, ws):
+        """Send pings at Lark's interval until cancelled or the socket breaks."""
+        with contextlib.suppress(asyncio.CancelledError, Exception):
             while True:
                 await ws.send(self._ping_frame())
                 await asyncio.sleep(self._ping_every)
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
 
     def ack_frame(self, frame: dict, started: float) -> bytes:
-        """The answer Lark waits for: the same frame, payload {"code": 200}."""
-        h = dict(frame.get("headers") or {})
-        h["biz_rt"] = str(int((time.monotonic() - started) * 1000))
-        return encode_frame(dict(frame, headers=h, payload=json.dumps({"code": 200}).encode()))
+        """The frame sent back with payload {"code": 200}: the reply Lark waits for."""
+        took_ms = int((time.monotonic() - started) * 1000)
+        echoed = dict(frame)
+        echoed['headers'] = {**(frame.get('headers') or {}), 'biz_rt': str(took_ms)}
+        echoed['payload'] = json.dumps({'code': 200}).encode()
+        return encode_frame(echoed)
 
     def assemble(self, frame: dict):
-        """Join a split event (`sum` > 1). Returns the full payload, or None while parts are missing."""
-        h = frame.get("headers") or {}
+        """Rebuild a split event (`sum` > 1). Returns the full payload, or None while parts are missing."""
+        headers = frame.get('headers') or {}
         try:
-            total = int(h.get("sum") or 1)
-            seq = int(h.get("seq") or 0)
+            count = int(headers.get('sum') or 1)
+            index = int(headers.get('seq') or 0)
         except ValueError:
-            total, seq = 1, 0
-        if total <= 1:
-            return frame.get("payload") or b""
-        mid = h.get("message_id") or ""
-        parts = self._parts.setdefault(mid, {})
-        parts[seq] = frame.get("payload") or b""
-        if len(parts) < total:
-            if len(self._parts) > 100:
+            count, index = 1, 0
+        chunk = frame.get('payload') or b''
+        if count < 2:
+            return chunk
+        msg_id = headers.get('message_id') or ''
+        got = self._parts.setdefault(msg_id, {})
+        got[index] = chunk
+        if len(got) < count:
+            if len(self._parts) > 100:  # forget the oldest event still incomplete
                 self._parts.pop(next(iter(self._parts)), None)
             return None
-        self._parts.pop(mid, None)
-        return b"".join(parts[i] for i in sorted(parts))
+        del self._parts[msg_id]
+        return b''.join(got[i] for i in sorted(got))
 
-    async def _session(self, client, url: str):
+    def _on_control(self, frame) -> None:
+        """Only a pong matters here, since it may bring a new ping interval."""
+        if frame['headers'].get('type') == 'pong' and frame['payload']:
+            with contextlib.suppress(Exception):
+                self._adopt_ping_interval(json.loads(frame['payload']))
+
+    async def _on_socket_message(self, ws, client, raw) -> None:
+        """One message off the socket: control frames, event pieces, complete events."""
+        if not isinstance(raw, (bytes, bytearray)):
+            return
+        try:
+            frame = decode_frame(raw)
+        except Exception as exc:
+            _log(f'[lark frame] {type(exc).__name__}: {exc}')
+            return
+        if frame['method'] == METHOD_CONTROL:
+            self._on_control(frame)
+            return
+        arrived = time.monotonic()
+        whole = self.assemble(frame)
+        # As in the official SDK only events are acked; card callbacks are someone else's business.
+        if whole is None or frame['headers'].get('type') != 'event':
+            return
+        # Ack at once: an engine turn runs far longer than Lark is willing to wait.
+        await ws.send(self.ack_frame(frame, arrived))
+        envelope = _loads(whole, _UNREADABLE)
+        if envelope is _UNREADABLE:
+            return
+        asyncio.create_task(self._guarded_event(client, envelope))
+
+    async def _run_socket(self, client, url: str):
         import websockets
-        async with websockets.connect(url, max_size=16 * 1024 * 1024, ping_interval=None) as ws:
-            self.status = "polling"
-            self.last_error = ""
-            print(f"[lark] connected as {self.bot_username} ({self.domain})", file=sys.stderr)
-            pinger = asyncio.create_task(self._pinger(ws))
+
+        async with websockets.connect(url, max_size=_MAX_FRAME, ping_interval=None) as ws:
+            self.status = 'polling'
+            self.last_error = ''
+            _log(f'[lark] connected as {self.bot_username} ({self.domain})')
+            ping_task = asyncio.create_task(self._keepalive(ws))
             try:
                 async for raw in _frames(ws):
                     if self._stop:
                         break
-                    if not isinstance(raw, (bytes, bytearray)):
-                        continue
-                    try:
-                        frame = decode_frame(raw)
-                    except Exception as e:
-                        print(f"[lark frame] {type(e).__name__}: {e}", file=sys.stderr)
-                        continue
-                    h = frame["headers"]
-                    if frame["method"] == METHOD_CONTROL:
-                        if h.get("type") == "pong" and frame["payload"]:
-                            try:
-                                cc = json.loads(frame["payload"])
-                                if cc.get("PingInterval"):
-                                    self._ping_every = float(cc["PingInterval"])
-                            except Exception:
-                                pass
-                        continue
-                    started = time.monotonic()
-                    payload = self.assemble(frame)
-                    # Only events are answered, like the official SDK (card callbacks are not
-                    # ours to acknowledge).
-                    if payload is None or h.get("type") != "event":
-                        continue
-                    # Ack first: an engine turn takes far longer than Lark waits.
-                    await ws.send(self.ack_frame(frame, started))
-                    try:
-                        envelope = json.loads(payload)
-                    except Exception:
-                        continue
-                    asyncio.create_task(self._safe_event(client, envelope))
+                    await self._on_socket_message(ws, client, raw)
             finally:
-                pinger.cancel()
+                ping_task.cancel()
 
-    async def _loop(self):
-        backoff = 2
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0)) as client:
-            if not (self.app_id and self.app_secret):
-                self.status = "error"
-                self.last_error = localefmt.chu("Cần đủ App ID và App Secret.", "Both App ID and App Secret are needed.")
-                return
-            try:
-                ok = await self._whoami(client)
-            except Exception as e:
-                ok, self.loi_danh_tinh = False, f"{type(e).__name__}: {e}"
-            if not ok:
-                self.status = "error"
-                self.last_error = self.loi_danh_tinh
+    async def _sign_in(self, client) -> bool:
+        """Verify the credentials and the bot identity before any socket is opened."""
+        if not self._has_credentials:
+            self.status = 'error'
+            self.last_error = localefmt.chu(
+                'Cần đủ App ID và App Secret.', 'Both App ID and App Secret are needed.'
+            )
+            return False
+        try:
+            identified = await self._whoami(client)
+        except Exception as exc:
+            identified = False
+            self.loi_danh_tinh = f'{type(exc).__name__}: {exc}'
+        if not identified:
+            self.status = 'error'
+            self.last_error = self.loi_danh_tinh
+        return identified
+
+    async def _connect_once(self, client) -> bool:
+        """One socket session: True when it ended cleanly, None after a failure (retry with backoff),
+        False when the failure came because the bot is stopping."""
+        try:
+            await self._run_socket(client, await self._endpoint(client))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if self._stop:
+                return False
+            self.status = 'error'
+            self.last_error = (handshake_error(exc) or f'{type(exc).__name__}: {exc}')[:300]
+            _log(f'[lark socket] {self.last_error}')
+            return None
+        return True
+
+    async def _supervise(self):
+        """Hold a socket open, reconnecting with exponential backoff from 2 s up to RECONNECT_MAX."""
+        pause = 2
+        async with _http(60.0) as client:
+            if not await self._sign_in(client):
                 return
             while not self._stop:
-                try:
-                    url = await self._endpoint(client)
-                    await self._session(client, url)
-                    backoff = 2
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    if self._stop:
-                        break
-                    self.status = "error"
-                    self.last_error = (handshake_error(e) or f"{type(e).__name__}: {e}")[:300]
-                    print(f"[lark socket] {self.last_error}", file=sys.stderr)
-                if self._stop:
+                outcome = await self._connect_once(client)
+                if outcome is False or self._stop:
                     break
-                await asyncio.sleep(backoff)
-                backoff = min(RECONNECT_MAX, backoff * 2)
-        print("[lark] stopped", file=sys.stderr)
+                if outcome:
+                    pause = 2
+                await asyncio.sleep(pause)
+                pause = min(RECONNECT_MAX, pause * 2)
+        _log('[lark] stopped')
 
-    async def _safe_event(self, client, envelope):
+    async def _guarded_event(self, client, envelope):
         try:
             await self._on_event(client, envelope)
-        except Exception as e:
-            print(f"[lark event] {type(e).__name__}: {e}", file=sys.stderr)
+        except Exception as exc:
+            _log(f'[lark event] {type(exc).__name__}: {exc}')
 
     def start(self):
         self._stop = False
-        self.status = "starting"
-        if not self._task or self._task.done():
-            self._task = asyncio.create_task(self._loop())
+        self.status = 'starting'
+        running = self._task is not None and not self._task.done()
+        if not running:
+            self._task = asyncio.create_task(self._supervise())
 
     def stop(self):
         self._stop = True
-        self.status = "stopped"
-        for t in list(self._current.values()):
-            if t and not t.done():
-                t.cancel()
+        self.status = 'stopped'
+        for turn in list(self._current.values()):
+            if turn and not turn.done():
+                turn.cancel()
         self._current.clear()
         self._cho.clear()
-        if self._task:
-            self._task.cancel()
-            self._task = None
+        supervisor, self._task = self._task, None
+        if supervisor:
+            supervisor.cancel()
 
 
 def handshake_error(e) -> str:
-    """Lark refuses a socket with headers `handshake-status` / `handshake-msg` (for example too many
-    connections for one app: each app allows a few, and a second NAOSO with the same app counts).
-    Returns that message for the owner, or "" when the error is something else."""
-    headers = getattr(e, "headers", None)
-    if headers is None:
-        headers = getattr(getattr(e, "response", None), "headers", None)
-    if headers is None:
-        return ""
+    """Lark refuses a socket with `handshake-status` / `handshake-msg` headers, for instance when the app
+    already holds all the connections it may have (a second NAOSO on the same app counts). Returns that
+    reason for the owner, or "" for any other error."""
+    for holder in (e, getattr(e, 'response', None)):
+        headers = getattr(holder, 'headers', None)
+        if headers is not None:
+            break
+    else:
+        return ''
     try:
-        status, msg = headers.get("handshake-status"), headers.get("handshake-msg")
+        code = headers.get('handshake-status')
+        detail = headers.get('handshake-msg') or ''
     except Exception:
-        return ""
-    if not status:
-        return ""
-    return localefmt.chu(f"Lark từ chối kết nối ({status}): {msg or ''}",
-                         f"Lark refused the connection ({status}): {msg or ''}").strip()
+        return ''
+    if not code:
+        return ''
+    refused = localefmt.chu(
+        f'Lark từ chối kết nối ({code}): {detail}',
+        f'Lark refused the connection ({code}): {detail}',
+    )
+    return refused.strip()
 
 
 async def _frames(ws):
-    """Iterate a socket's messages and end quietly on any close (see discord_bot._frames)."""
+    """Socket messages until the socket closes, however it closes (as in discord_bot._frames)."""
     import websockets
+
     try:
         async for raw in ws:
             yield raw
@@ -754,24 +968,30 @@ async def _frames(ws):
         return
 
 
-# Lark error codes the owner can act on, in words.
+# Lark error codes, put in words the owner can act on: (Vietnamese, English).
 _ERRORS = {
-    10003: ("App ID hoặc App Secret sai", "wrong App ID or App Secret"),
-    10014: ("App Secret sai", "wrong App Secret"),
-    99991663: ("token hết hạn hoặc sai", "expired or invalid token"),
-    99991672: ("app thiếu quyền, thêm quyền im:message trong console rồi phát hành phiên bản mới",
-               "the app lacks a permission: add im:message in the console and publish a new version"),
-    230002: ("bot không ở trong nhóm này", "the bot is not in this chat"),
-    230013: ("người này chưa thấy được bot (app chưa phát hành tới họ)",
-             "this user cannot see the bot (the app is not available to them)"),
+    10003: ('App ID hoặc App Secret sai', 'wrong App ID or App Secret'),
+    10014: ('App Secret sai', 'wrong App Secret'),
+    99991663: ('token hết hạn hoặc sai', 'expired or invalid token'),
+    99991672: (
+        'app thiếu quyền, thêm quyền im:message trong console rồi phát hành phiên bản mới',
+        'the app lacks a permission: add im:message in the console and publish a new version',
+    ),
+    230002: ('bot không ở trong nhóm này', 'the bot is not in this chat'),
+    230013: (
+        'người này chưa thấy được bot (app chưa phát hành tới họ)',
+        'this user cannot see the bot (the app is not available to them)',
+    ),
 }
 
 
 def _explain(d) -> str:
-    d = d if isinstance(d, dict) else {}
-    code = d.get("code")
-    if code in _ERRORS:
-        vi, en = _ERRORS[code]
-        return localefmt.chu(f"{vi} ({code})", f"{en} ({code})")
-    msg = str(d.get("msg") or d.get("message") or "")[:200]
-    return f"{code}: {msg}" if code not in (None, 0) else (msg or "unknown error")
+    body = d if isinstance(d, dict) else {}
+    code = body.get('code')
+    known = _ERRORS.get(code)
+    if known:
+        return localefmt.chu(f'{known[0]} ({code})', f'{known[1]} ({code})')
+    detail = str(body.get('msg') or body.get('message') or '')[:200]
+    if code is None or code == 0:
+        return detail or 'unknown error'
+    return f'{code}: {detail}'

@@ -1,18 +1,19 @@
-"""Endpoint /browse không được làm nghẽn event loop.
+"""Guards for /browse: listing folders must never freeze the event loop.
 
-SỰ CỐ THẬT: bản VPS trả 404 cả trang. Container `naota` vẫn "Up" nhưng Docker
-gắn nhãn unhealthy nên Traefik gỡ route. Log cho thấy healthcheck 200 đều mỗi 30 giây rồi
-CÂM HẲN ngay sau dòng `GET /browse?path=/home` - app không chết, app TREO.
+What happened in production: the whole site on the VPS answered 404. The `naota` container still
+read "Up", but Docker had marked it unhealthy and Traefik had dropped its route. In the log the
+healthcheck got 200 every 30 seconds, then nothing at all after `GET /browse?path=/home`. The app
+was alive but HUNG.
 
-Nguyên nhân: `browse` khai `async def` nhưng bên trong quét đĩa đồng bộ. Đoạn
-`glob.glob(f"{full}/**/*.md", recursive=True)[:500]` trông như có trần 500 nhưng lát cắt
-chỉ áp lên KẾT QUẢ - glob đã đi hết cây thư mục trước đó rồi. Trên VPS, /home ôm cả brains
-lẫn dữ liệu dự án khác nên một request duyệt thư mục khoá cứng event loop, healthcheck
-không được phục vụ, và cả server biến mất khỏi Traefik.
+Why: `browse` is an `async def` that walked the disk synchronously. The call
+`glob.glob(f"{full}/**/*.md", recursive=True)[:500]` reads like a 500 cap, yet the slice only trims
+the RESULT after glob has walked the entire tree. /home on the VPS holds the brains plus other
+projects, so browsing one folder pinned the event loop and the healthcheck starved.
 
-Hai điều kiện phải giữ: đếm có TRẦN THẬT (dừng giữa chừng), và quét chạy ngoài event loop.
-"""
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+So two things are checked: the count has a REAL cap (it quits partway), and the scanning happens
+off the event loop."""
+
+from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import inspect
 import time
@@ -20,217 +21,220 @@ import time
 import main
 
 
-def _cay_sau(root, nhanh: int, moi_nhanh: int):
-    """Dựng cây đủ lớn để cách quét cũ phải đi hết mới trả lời được."""
-    for i in range(nhanh):
-        d = root / f"nhanh{i}"
-        for j in range(6):          # lồng sâu
-            d = d / f"muc{j}"
-        d.mkdir(parents=True)
-        for k in range(moi_nhanh):
-            (d / f"note{k}.md").write_text("x", encoding="utf-8")
+def make_tree(base, branches: int, per_branch: int):
+    """Deep enough that the old glob-then-slice approach had to walk every file before answering."""
+    for b in range(branches):
+        leaf = base.joinpath(f'nhanh{b}', *[f'muc{level}' for level in range(6)])
+        leaf.mkdir(parents=True)
+        for n in range(per_branch):
+            (leaf / f'note{n}.md').write_text('x', encoding='utf-8')
 
 
-def test_dem_md_co_tran_that_dung_giua_chung(tmp_path):
-    """Chạm trần là DỪNG, không đi nốt phần còn lại của cây."""
-    _cay_sau(tmp_path, nhanh=4, moi_nhanh=200)      # 800 file .md
-    n = main._count_md(str(tmp_path), cap=50)
-    assert n == 50, f"phải dừng đúng ở trần, nhận {n}"
+def touch(path):
+    path.write_text('x', encoding='utf-8')
 
 
-def test_dem_md_dung_khi_duoi_tran(tmp_path):
-    (tmp_path / "a.md").write_text("x", encoding="utf-8")
-    (tmp_path / "con").mkdir()
-    (tmp_path / "con" / "b.md").write_text("x", encoding="utf-8")
-    (tmp_path / "con" / "bo-qua.txt").write_text("x", encoding="utf-8")
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_md_count_cap_really_stops_midway(tmp_path):
+    # Hitting the cap has to END the walk, not keep going through the remaining branches.
+    make_tree(tmp_path, branches=4, per_branch=200)
+    got = main._count_md(str(tmp_path), cap=50)
+    assert got == 50, f'phải dừng đúng ở trần, nhận {got}'
+
+
+def test_md_count_exact_under_cap(tmp_path):
+    sub = tmp_path / 'con'
+    sub.mkdir()
+    for f in (tmp_path / 'a.md', sub / 'b.md', sub / 'bo-qua.txt'):
+        touch(f)
     assert main._count_md(str(tmp_path), cap=500) == 2
 
 
-def test_dem_md_khong_di_theo_symlink_vong(tmp_path):
-    """Symlink trỏ ngược lên cha làm glob recursive lặp vô tận. Phải bỏ qua symlink."""
-    con = tmp_path / "con"
-    con.mkdir()
-    (con / "a.md").write_text("x", encoding="utf-8")
+def test_md_count_ignores_symlink_loops(tmp_path):
+    # A link back up to an ancestor sends a recursive glob round forever, so links are not followed.
+    sub = tmp_path / 'con'
+    sub.mkdir()
+    touch(sub / 'a.md')
     try:
-        (con / "vong").symlink_to(tmp_path, target_is_directory=True)
+        (sub / 'vong').symlink_to(tmp_path, target_is_directory=True)
     except (OSError, NotImplementedError):
-        return          # Windows không có quyền tạo symlink thì bỏ qua ca này
-    xong = time.time()
-    n = main._count_md(str(tmp_path), cap=500)
-    assert n == 1
-    assert time.time() - xong < 5, "đi theo symlink vòng nên treo"
+        return
+    t0 = time.time()
+    assert main._count_md(str(tmp_path), cap=500) == 1
+    assert time.time() - t0 < 5, 'đi theo symlink vòng nên treo'
 
 
-def test_dem_md_bo_qua_thu_muc_khong_doc_duoc(tmp_path):
-    """Thư mục cấm quyền không được làm hỏng cả lần đếm."""
-    (tmp_path / "a.md").write_text("x", encoding="utf-8")
-    assert main._count_md(str(tmp_path / "khong-ton-tai"), cap=500) == 0
+def test_md_count_skips_unreadable_dirs(tmp_path):
+    # A folder that cannot be opened must not break the count.
+    touch(tmp_path / 'a.md')
+    missing = tmp_path / 'khong-ton-tai'
+    assert main._count_md(str(missing), cap=500) == 0
 
 
-def test_browse_khong_quet_dia_tren_event_loop(monkeypatch):
-    """Chốt chặn của sự cố: phần chạm đĩa phải chạy NGOÀI event loop.
-
-    Đo tất định bằng cách thay phần quét bằng một hàm chặn 0.3 giây rồi xem nhịp tim
-    song song có còn đập không. Chặn thật trên event loop thì nhịp tim đứng hình - đúng
-    như healthcheck 30 giây bị bỏ đói trên VPS. Không đo bằng cây thư mục thật vì bản đã
-    sửa quét xong quá nhanh, phép đo sẽ hoá may rủi."""
-    def cham_nhung_khong_duoc_khoa(path, dem_md=True):
+def test_browse_never_scans_disk_on_event_loop(monkeypatch):
+    # The incident guard: whatever touches the disk runs OFF the event loop. A ticker counts while
+    # a slow scan is in progress; a truly blocked loop ticks 0 times. More than 2 is already a clear
+    # split. Asking for more than 5 would only test machine speed (a 0.01s tick on a loaded CI
+    # stretches to tens of ms) and turn red for nothing.
+    def slow_but_must_not_block(path, dem_md=True):
         time.sleep(0.3)
-        return {"path": path, "parent": None, "dirs": []}
+        return {'path': path, 'parent': None, 'dirs': []}
 
-    monkeypatch.setattr(main, "_browse_sync", cham_nhung_khong_duoc_khoa)
+    monkeypatch.setattr(main, '_browse_sync', slow_but_must_not_block)
 
-    async def scenario():
-        nhip = 0
+    async def ticks_during_browse():
+        ticks = [0]
 
-        async def tim():
-            nonlocal nhip
+        async def ticker():
             while True:
-                nhip += 1
+                ticks[0] += 1
                 await asyncio.sleep(0.01)
 
-        h = asyncio.create_task(tim())
+        task = asyncio.create_task(ticker())
         await asyncio.sleep(0.02)
-        truoc = nhip
-        await main.browse(path="/bat-ky")
-        sau = nhip
-        h.cancel()
-        return sau - truoc
+        start = ticks[0]
+        await main.browse(path='/bat-ky')
+        end = ticks[0]
+        task.cancel()
+        return end - start
 
-    # Bị khoá thật thì nhịp đếm được là 0. Đòi hơn 2 nhịp đã tách bạch hoàn toàn hai
-    # trường hợp; đòi hơn 5 chỉ thêm điều kiện về TỐC ĐỘ máy (nhịp 0.01s trên máy chạy CI
-    # đang tải nặng trôi thành vài chục ms), tức một chỗ đỏ oan không đổi lại được gì.
-    assert asyncio.run(scenario()) > 2, "event loop bị khoá suốt lúc quét thư mục"
+    assert run(ticks_during_browse()) > 2, 'event loop bị khoá suốt lúc quét thư mục'
 
 
-def test_browse_cay_khong_lo_van_tra_nhanh(tmp_path):
-    """Trần đếm phải là trần THẬT: cây to cỡ nào cũng trả lời trong tích tắc.
-    Bản cũ (glob rồi mới cắt) phải đi hết cây nên thời gian tăng theo số file."""
-    _cay_sau(tmp_path, nhanh=6, moi_nhanh=400)      # 2400 file .md
-    bat_dau = time.time()
-    res = asyncio.run(main.browse(path=str(tmp_path)))
-    mat = time.time() - bat_dau
-    assert len(res["dirs"]) == 6
-    assert all(d["md"] <= main._BROWSE_MD_CAP for d in res["dirs"])
-    # 2400 file: bản có trần trả lời trong tích tắc, bản cũ (glob hết cây rồi mới cắt) đi
-    # hết cây nên chậm hẳn một bậc. 8s vẫn tách bạch hai bản mà không phụ thuộc đĩa nhanh chậm.
-    assert mat < 8, f"quét mất {mat:.1f}s - trần không có tác dụng"
+def test_browse_huge_tree_still_returns_fast(tmp_path):
+    make_tree(tmp_path, branches=6, per_branch=400)
+    t0 = time.time()
+    listing = run(main.browse(path=str(tmp_path)))
+    took = time.time() - t0
+    dirs = listing['dirs']
+    assert len(dirs) == 6
+    assert max(d['md'] for d in dirs) <= main._BROWSE_MD_CAP
+    # 2400 files: with the cap the answer is near instant, the old glob-everything-then-slice was an
+    # order of magnitude slower. 8 seconds tells them apart whatever the disk speed.
+    assert took < 8, f'quét mất {took:.1f}s - trần không có tác dụng'
 
 
-def test_dem_md_dung_khi_het_gio(tmp_path):
-    """Trần số file chưa đủ: cây khổng lồ gần như không có .md (C:\\Windows) không bao giờ
-    chạm trần đó. Quá mốc deadline là phải dừng, kể cả khi chưa đếm được gì."""
-    _cay_sau(tmp_path, nhanh=4, moi_nhanh=50)
-    assert main._count_md(str(tmp_path), cap=500, deadline=time.monotonic() - 1) == 0
-    assert main._count_md(str(tmp_path), cap=500, deadline=time.monotonic() + 60) == 200
+def test_md_count_stops_on_deadline(tmp_path):
+    # A file cap alone is not enough: a vast tree with hardly any .md (think C:\Windows) never
+    # reaches it. Once the deadline passes the count stops, even at zero.
+    make_tree(tmp_path, branches=4, per_branch=50)
+    root = str(tmp_path)
+    assert main._count_md(root, cap=500, deadline=time.monotonic() - 1) == 0
+    assert main._count_md(root, cap=500, deadline=time.monotonic() + 60) == 200
 
 
-def test_browse_o_dia_cham_van_tra_trong_tran_tong(tmp_path, monkeypatch):
-    """Ca thật: chọn ổ C là hộp treo ở "Đang tải..." vì đếm .md trong từng thư mục
-    con (Windows, Program Files...) không bao giờ xong. Giả lập mỗi lần đếm chạy tới tận
-    deadline: cả lần duyệt vẫn phải trả về trong trần tổng, danh sách thư mục vẫn ĐỦ, chỉ
-    những thư mục quá giờ là mất nhãn số."""
-    for i in range(20):
-        (tmp_path / f"thu-muc-{i:02d}").mkdir()
+def test_browse_slow_disk_returns_within_total_cap(tmp_path, monkeypatch):
+    # Seen for real: picking drive C froze the picker on "Loading..." because every folder had its
+    # .md counted. Folders past the time budget just come back without a number.
+    for n in range(20):
+        (tmp_path / f'thu-muc-{n:02d}').mkdir()
 
-    def dem_toi_het_gio(root, cap, deadline=None):
-        assert deadline is not None, "_browse_sync gọi đếm mà không truyền deadline"
+    def count_until_deadline(root, cap, deadline=None):
+        assert deadline is not None, '_browse_sync gọi đếm mà không truyền deadline'
         time.sleep(max(0.0, deadline - time.monotonic()))
         return 1
 
-    monkeypatch.setattr(main, "_count_md", dem_toi_het_gio)
-    monkeypatch.setattr(main, "_BROWSE_DIR_BUDGET_S", 0.05)
-    monkeypatch.setattr(main, "_BROWSE_HERE_BUDGET_S", 0.05)
-    monkeypatch.setattr(main, "_BROWSE_TOTAL_BUDGET_S", 0.3)
-    bat_dau = time.monotonic()
-    res = main._browse_sync(str(tmp_path), True)
-    mat = time.monotonic() - bat_dau
-    assert len(res["dirs"]) == 20, "hết giờ đếm không được làm mất thư mục nào"
-    co_so = [d for d in res["dirs"] if d["md"] is not None]
-    assert 0 < len(co_so) < 20, "phải đếm vài thư mục đầu rồi bỏ nhãn phần còn lại"
-    assert mat < 1.5, f"duyệt mất {mat:.2f}s, trần tổng không có tác dụng"
+    monkeypatch.setattr(main, '_count_md', count_until_deadline)
+    budgets = {
+        '_BROWSE_DIR_BUDGET_S': 0.05,
+        '_BROWSE_HERE_BUDGET_S': 0.05,
+        '_BROWSE_TOTAL_BUDGET_S': 0.3,
+    }
+    for name, seconds in budgets.items():
+        monkeypatch.setattr(main, name, seconds)
+    t0 = time.monotonic()
+    dirs = main._browse_sync(str(tmp_path), True)['dirs']
+    took = time.monotonic() - t0
+    assert len(dirs) == 20, 'hết giờ đếm không được làm mất thư mục nào'
+    counted = sum(1 for d in dirs if d['md'] is not None)
+    assert 0 < counted < 20, 'phải đếm vài thư mục đầu rồi bỏ nhãn phần còn lại'
+    assert took < 1.5, f'duyệt mất {took:.2f}s, trần tổng không có tác dụng'
 
 
-def test_browse_van_tra_dung_du_lieu(tmp_path):
-    (tmp_path / "brain-a").mkdir()
-    (tmp_path / "brain-a" / "note.md").write_text("x", encoding="utf-8")
-    (tmp_path / ".an").mkdir()
-    res = asyncio.run(main.browse(path=str(tmp_path)))
-    ten = [d["name"] for d in res["dirs"]]
-    assert ten == ["brain-a"], "thư mục ẩn phải bị lọc"
-    assert res["dirs"][0]["md"] == 1
-    assert res["path"] == str(tmp_path)
+def test_browse_still_returns_right_data(tmp_path):
+    brain = tmp_path / 'brain-a'
+    brain.mkdir()
+    touch(brain / 'note.md')
+    (tmp_path / '.an').mkdir()
+    listing = run(main.browse(path=str(tmp_path)))
+    names = [d['name'] for d in listing['dirs']]
+    assert names == ['brain-a'], 'thư mục ẩn phải bị lọc'
+    assert listing['dirs'][0]['md'] == 1
+    assert listing['path'] == str(tmp_path)
 
 
-def test_browse_md_0_khong_dem_va_bao_dung_repo_git(tmp_path):
-    """Đường dành cho trang Coding: md=0 thì BỎ HẲN phần đếm .md và báo cờ git.
+def test_browse_md0_skips_count_and_flags_git_repo(tmp_path):
+    # The Coding page asks with md=0: no .md counting, but a git flag per folder. Counting inside
+    # every sub-folder is precisely the kind of scan that once hung the server.
+    project = tmp_path / 'du-an'
+    (project / '.git').mkdir(parents=True)
+    touch(project / 'ghi-chu.md')
+    (tmp_path / 'thu-muc-thuong').mkdir()
 
-    Người chọn thư mục CODE không cần con số .md, mà đếm nó là quét cả node_modules và .venv
-    cho mỗi thư mục con - đúng kiểu quét đã treo server hồi."""
-    (tmp_path / "du-an").mkdir()
-    (tmp_path / "du-an" / ".git").mkdir()
-    (tmp_path / "du-an" / "ghi-chu.md").write_text("x", encoding="utf-8")
-    (tmp_path / "thu-muc-thuong").mkdir()
-
-    res = asyncio.run(main.browse(path=str(tmp_path), md=0))
-    theo_ten = {d["name"]: d for d in res["dirs"]}
-    assert set(theo_ten) == {"du-an", "thu-muc-thuong"}
-    assert theo_ten["du-an"]["md"] is None, "md=0 mà vẫn đếm"
-    assert res["here_md"] is None
-    assert theo_ten["du-an"]["git"] is True
-    assert theo_ten["thu-muc-thuong"]["git"] is False
+    listing = run(main.browse(path=str(tmp_path), md=0))
+    found = {d['name']: d for d in listing['dirs']}
+    assert sorted(found) == ['du-an', 'thu-muc-thuong']
+    assert found['du-an']['md'] is None, 'md=0 mà vẫn đếm'
+    assert listing['here_md'] is None
+    assert found['du-an']['git'] is True
+    assert found['thu-muc-thuong']['git'] is False
 
 
-def test_browse_md_0_khong_goi_ham_dem(tmp_path, monkeypatch):
-    """Chốt cứng: không phải "đếm rồi vứt đi", mà là KHÔNG ĐẾM."""
-    (tmp_path / "con").mkdir()
+def test_browse_md0_never_calls_counter(tmp_path, monkeypatch):
+    # The strict form: not "count and discard" but no counting whatsoever.
+    (tmp_path / 'con').mkdir()
 
-    def khong_duoc_goi(*a, **k):
-        raise AssertionError("md=0 mà vẫn gọi _count_md")
+    def forbidden(*args, **kwargs):
+        raise AssertionError('md=0 mà vẫn gọi _count_md')
 
-    monkeypatch.setattr(main, "_count_md", khong_duoc_goi)
-    res = asyncio.run(main.browse(path=str(tmp_path), md=0))
-    assert [d["name"] for d in res["dirs"]] == ["con"]
-
-
-def test_browse_mac_dinh_van_dem_md(tmp_path):
-    """Hộp chọn brain vẫn phải thấy con số .md: thêm đường mới không được đổi đường cũ."""
-    (tmp_path / "brain-a").mkdir()
-    (tmp_path / "brain-a" / "note.md").write_text("x", encoding="utf-8")
-    res = asyncio.run(main.browse(path=str(tmp_path)))
-    assert res["dirs"][0]["md"] == 1
-    assert res["here_md"] == 1        # here_md đếm cả cây con, không chỉ file ngay tại chỗ
+    monkeypatch.setattr(main, '_count_md', forbidden)
+    listing = run(main.browse(path=str(tmp_path), md=0))
+    assert [d['name'] for d in listing['dirs']] == ['con']
 
 
-def test_la_repo_nhan_ca_worktree_phu(tmp_path):
-    """Trong một worktree phụ, `.git` là FILE chứ không phải thư mục."""
-    phu = tmp_path / "wt"
-    phu.mkdir()
-    (phu / ".git").write_text("gitdir: /x/.git/worktrees/wt\n", encoding="utf-8")
-    assert main._la_repo(str(phu)) is True
-    tron = tmp_path / "tron"
-    tron.mkdir()
-    assert main._la_repo(str(tron)) is False
+def test_browse_default_still_counts_md(tmp_path):
+    # The brain picker still needs the .md number: the new md=0 path must leave the old one intact.
+    brain = tmp_path / 'brain-a'
+    brain.mkdir()
+    touch(brain / 'note.md')
+    listing = run(main.browse(path=str(tmp_path)))
+    assert listing['dirs'][0]['md'] == 1
+    assert listing['here_md'] == 1
 
 
-def test_browse_bao_loi_gon_khi_path_sai():
-    res = asyncio.run(main.browse(path="/duong-dan-khong-ton-tai-abc"))
-    assert "error" in res and res["dirs"] == []
+def test_is_repo_recognises_linked_worktree(tmp_path):
+    # Inside a linked worktree `.git` is a FILE pointing elsewhere, not a folder.
+    worktree = tmp_path / 'wt'
+    worktree.mkdir()
+    (worktree / '.git').write_text('gitdir: /x/.git/worktrees/wt\n', encoding='utf-8')
+    plain = tmp_path / 'tron'
+    plain.mkdir()
+    assert main._la_repo(str(worktree)) is True
+    assert main._la_repo(str(plain)) is False
 
 
-def test_browse_van_la_async():
+def test_browse_short_error_on_bad_path():
+    listing = run(main.browse(path='/duong-dan-khong-ton-tai-abc'))
+    assert 'error' in listing
+    assert listing['dirs'] == []
+
+
+def test_browse_is_still_async():
     assert inspect.iscoroutinefunction(main.browse)
 
 
-if __name__ == "__main__":
-    # CI chạy TỪNG FILE như script (`python tests/python/test_x.py`), không gọi pytest.
-    # Thiếu block này thì file chỉ định nghĩa hàm rồi thoát 0 - test "xanh" mà chưa từng
-    # chạy một assertion nào. Bảy file từng ở tình trạng đó, và bốn assertion trong số
-    # chúng đang ĐỎ mà không ai biết (xem CHANGELOG).
+# CI starts every file as a plain script, not via pytest. Without this block the module would only
+# define functions and exit 0 having asserted nothing; seven files once sat like that, hiding four
+# RED assertions (see CHANGELOG).
+if __name__ == '__main__':
     import sys
+
     try:
         import pytest
     except ImportError:
-        print("bỏ qua: chưa cài pytest")
+        print('bỏ qua: chưa cài pytest')
         sys.exit(0)
-    sys.exit(pytest.main([__file__, "-q"]))
+    sys.exit(pytest.main([__file__, '-q']))

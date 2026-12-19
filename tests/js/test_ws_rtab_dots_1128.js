@@ -1,72 +1,134 @@
-// Two fixes on the Partners page.
-//   1. The name card shown on hover over the avatar strip no longer shows the unread number under its corner (the card
-//      copied the avatar together with its unread pill).
-//   2. The History and Jobs tabs of the right column show the same red dot as the partner row: History when another chat
-//      of the chosen partner has unread replies, Jobs when one of its jobs waits for you or failed.
+// Partners page, two fixes pinned here:
+//   1. Hovering the avatar strip shows a name card. That card used to clone the avatar along
+//      with its unread pill, so a stray number peeked out under its corner. It must not.
+//   2. The right column's History and Jobs tabs get the same red dot the partner row has:
+//      History lights up when another chat with the selected partner has unread replies, Jobs
+//      when one of that partner's jobs is waiting on you or has failed.
 //
 //     node tests/js/test_ws_rtab_dots_1128.js
-const fs = require("fs");
-const path = require("path");
-const vm = require("vm");
-const R = path.join(__dirname, "../..");
-const read = (f) => fs.readFileSync(path.join(R, f), "utf8");
-const ws = read("dashboard/workspace.js");
-const css = read("dashboard/console.css");
-const vi = JSON.parse(read("dashboard/i18n/vi.json"));
-const en = JSON.parse(read("dashboard/i18n/en.json"));
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 
-let fails = 0;
-function check(name, ok) { console.log((ok ? "ok   " : "FAIL ") + name); if (!ok) fails++; }
+const repoRoot = path.join(__dirname, '../..');
+const readRepoFile = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
+const loadJson = (rel) => JSON.parse(readRepoFile(rel));
 
-// 1. The hover card hides any unread pill it copied.
-check("hover card hides the copied unread pill",
-  /\.ws-mini-tip \.notification-badge, \.ws-mini-tip \.ws-av-unread[^{]*\{ display: none !important; \}/.test(css));
+const workspaceJs = readRepoFile('dashboard/workspace.js');
+const consoleCss = readRepoFile('dashboard/console.css');
+const viStrings = loadJson('dashboard/i18n/vi.json');
+const enStrings = loadJson('dashboard/i18n/en.json');
 
-// 2. Both tabs carry a dot, drawn with the list and on a tab switch.
-check("history tab has a dot", /data-rtab="lichsu"[^\n]*\n[^\n]*rtabDotHtml\("lichsu"\)/.test(ws));
-check("jobs tab has a dot", /data-rtab="viec"[^\n]*\n[^\n]*rtabDotHtml\("viec"\)/.test(ws));
-const ve = ws.slice(ws.indexOf("function veDanhSach()"), ws.indexOf("function veDanhSach()") + 400);
-check("dots redrawn with the list (unread and job counts reload it)", ve.includes("drawRtabDots(el);"));
-const ct = ws.slice(ws.indexOf("function chonTabPhai(tab)"), ws.indexOf("function chonTabPhai(tab)") + 1200);
-check("dots redrawn on a tab switch", ct.includes("drawRtabDots(el);"));
-check("jobs dot label in both languages", !!vi["ws.rtab_jobs_need"] && !!en["ws.rtab_jobs_need"]);
+let failureCount = 0;
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failureCount++;
+}
 
-// Behaviour of the helpers, cut out of workspace.js and run against a tiny fake.
-const start = ws.indexOf("  function rtabDotHtml(tab)"), end = ws.indexOf("  function unreadHidden()");
-const doan = ws.slice(start, end);
-const dots = { lichsu: { hidden: true, getAttribute: () => "lichsu" }, viec: { hidden: true, getAttribute: () => "viec" } };
-const ctx = {
-  S: { loai: "agent", jc: {}, un: {} },
-  chon: { slug: "a" },
-  dangChon() { return this.chon; },
-  chuaDoc: (slug) => (ctx.S.un[slug] ? ctx.S.un[slug].n : 0),
-  esc: (s) => String(s), t: (k) => k,
-  window: { NaotaAgentJobs: { statusOf: (c) => (!c ? "" : c.needs_you || c.failed ? "need" : c.running ? "run" : "") } },
+// Source of one function, taken as a fixed-size window starting at its declaration.
+function windowFrom(marker, length) {
+  const at = workspaceJs.indexOf(marker);
+  return workspaceJs.slice(at, at + length);
+}
+
+// --- Fix 1: the hover card hides whatever unread pill it cloned ---
+check(
+  'name card on hover hides the cloned unread pill',
+  /\.ws-mini-tip \.notification-badge, \.ws-mini-tip \.ws-av-unread[^{]*\{ display: none !important; \}/.test(
+    consoleCss,
+  ),
+);
+
+// --- Fix 2, wiring: each tab has a dot, refreshed with the list and on tab change ---
+// The right column's tabs come from one tab(name, icon, label, withDot) helper.
+const tabHelperAddsDot = /withDot \? rightTabDotMarkup\(name\) : ''/.test(workspaceJs);
+check(
+  'History tab renders a dot',
+  tabHelperAddsDot && /tab\('lichsu', '[^']+', '[^']+', true\)/.test(workspaceJs),
+);
+check(
+  'Jobs tab renders a dot',
+  tabHelperAddsDot && /tab\('viec', '[^']+', '[^']+', true\)/.test(workspaceJs),
+);
+const listRenderer = windowFrom('function drawList()', 400);
+check(
+  'list redraw also redraws the dots (unread and job counts trigger it)',
+  listRenderer.includes('paintRightTabDots(root);'),
+);
+const tabSwitcher = windowFrom('function pickRightTab(tab)', 1200);
+check('switching tabs redraws the dots', tabSwitcher.includes('paintRightTabDots(root);'));
+check(
+  'Jobs dot has a label in vi and en',
+  !!viStrings['ws.rtab_jobs_need'] && !!enStrings['ws.rtab_jobs_need'],
+);
+
+// --- Fix 2, behaviour: run the two helpers from workspace.js inside a small sandbox ---
+const helpersFrom = workspaceJs.indexOf('\tfunction rightTabDotMarkup(tab)');
+const helpersTo = workspaceJs.indexOf('\tfunction unreadFilteredOut()');
+const helperSource = workspaceJs.slice(helpersFrom, helpersTo);
+
+const makeDot = (tab) => ({ hidden: true, getAttribute: () => tab });
+const historyDot = makeDot('lichsu');
+const jobsDot = makeDot('viec');
+const tabStrip = { querySelectorAll: () => [historyDot, jobsDot] };
+
+// The names below are the globals the helper code reads, so they keep workspace.js spelling.
+const sandbox = {
+  view: { loai: 'agent', jc: {}, un: {} },
+  chon: { slug: 'a' },
+  escapeHtml: (text) => String(text),
+  t: (key) => key,
+  unreadCount: (slug) => (sandbox.view.un[slug] ? sandbox.view.un[slug].n : 0),
+  window: {
+    NaotaAgentJobs: {
+      statusOf: (job) => {
+        if (!job) return '';
+        if (job.needs_you || job.failed) return 'need';
+        return job.running ? 'run' : '';
+      },
+    },
+  },
 };
-ctx.dangChon = ctx.dangChon.bind(ctx);
-vm.createContext(ctx);
-vm.runInContext(doan, ctx);
-const el = { querySelectorAll: () => [dots.lichsu, dots.viec] };
+sandbox.selectedItem = () => sandbox.chon;
+vm.createContext(sandbox);
+vm.runInContext(helperSource, sandbox);
 
-ctx.drawRtabDots(el);
-check("nothing waiting: both dots hidden", dots.lichsu.hidden && dots.viec.hidden);
-ctx.S.un.a = { n: 2 };
-ctx.drawRtabDots(el);
-check("unread in another chat: history dot shows", !dots.lichsu.hidden && dots.viec.hidden);
-ctx.S.jc.a = { needs_you: 1 };
-ctx.drawRtabDots(el);
-check("a job needs you: jobs dot shows", !dots.viec.hidden);
-ctx.S.jc.a = { running: 1 };
-ctx.drawRtabDots(el);
-check("a running job is not a red dot", dots.viec.hidden);
-ctx.S.jc.a = { failed: 1 };
-ctx.S.loai = "workflow";
-ctx.drawRtabDots(el);
-check("workflows have no jobs tab dot", dots.viec.hidden);
-ctx.S.loai = "agent"; ctx.chon = null;
-ctx.drawRtabDots(el);
-check("no partner chosen: both dots hidden", dots.lichsu.hidden && dots.viec.hidden);
-check("dot markup starts hidden and is labelled", /hidden><\/span>/.test(ctx.rtabDotHtml("viec")) && ctx.rtabDotHtml("viec").includes("ws.rtab_jobs_need"));
+const redraw = () => sandbox.paintRightTabDots(tabStrip);
+const state = sandbox.view;
 
-if (fails) { console.log("FAIL - " + fails + " check(s)"); process.exit(1); }
-console.log("OK - ws rtab dots");
+redraw();
+check('nothing pending: both dots stay hidden', historyDot.hidden && jobsDot.hidden);
+
+state.un.a = { n: 2 };
+redraw();
+check('unread replies elsewhere: History dot appears', !historyDot.hidden && jobsDot.hidden);
+
+state.jc.a = { needs_you: 1 };
+redraw();
+check('a job waits on you: Jobs dot appears', !jobsDot.hidden);
+
+state.jc.a = { running: 1 };
+redraw();
+check('a job that is just running gets no red dot', jobsDot.hidden);
+
+state.jc.a = { failed: 1 };
+state.loai = 'workflow';
+redraw();
+check('workflows never show a Jobs dot', jobsDot.hidden);
+
+state.loai = 'agent';
+sandbox.chon = null;
+redraw();
+check('no partner selected: both dots hidden', historyDot.hidden && jobsDot.hidden);
+
+const jobsDotMarkup = sandbox.rightTabDotMarkup('viec');
+check(
+  'dot markup is hidden at first and carries its label',
+  /hidden><\/span>/.test(jobsDotMarkup) && jobsDotMarkup.includes('ws.rtab_jobs_need'),
+);
+
+if (failureCount) {
+  console.log('FAIL - ' + failureCount + ' check(s)');
+  process.exit(1);
+}
+console.log('OK - ws rtab dots');

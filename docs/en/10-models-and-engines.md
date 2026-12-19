@@ -188,6 +188,8 @@ The model list **asks `agy models` directly** rather than using a hand-written t
 
 **Account risk, read before using it.** Google's consumer-plan FAQ says wrapping `agy` inside another app and rotating accounts automatically are not supported. Naota runs the genuine `agy` binary and never touches its token, but it still calls it in the background (loops, Kanban jobs, teams, customer chatbots), so this use sits in a grey area. A flagged account loses Antigravity together with Gemini CLI and Gemini Code Assist, with an appeal through the form in Google's email; a second violation locks it for good. To be safe, run background work and customer chatbots on an API key (**Google Gemini (API)** or **OpenRouter**), and if you add extra Google accounts (section D1), never use your main one.
 
+**Account risk, read before using it.** Google's consumer-plan FAQ says wrapping `agy` inside another app and rotating accounts automatically are not supported. Naota runs the genuine `agy` binary and never touches its token, but it still calls it in the background (loops, Kanban jobs, teams, customer chatbots), so this use sits in a grey area. A flagged account loses Antigravity together with Gemini CLI and Gemini Code Assist, with an appeal through the form in Google's email; a second violation locks it for good. To be safe, run background work and customer chatbots on an API key (**Google Gemini (API)** or **OpenRouter**), and if you add extra Google accounts (section D1), never use your main one.
+
 A few things worth knowing up front, to avoid confusion:
 
 - **Sign-in happens in the terminal; the dashboard has no button**. An earlier version once built an in-page sign-in flow: NAOSO opened `agy` in a pseudo-terminal and played postman between it and your browser. It worked on Linux, but what appeared on the page was a terminal box you could not click into, so you still ended up opening a real terminal; and Windows has no pseudo-terminal, so it never worked there at all. `agy` users are developers with a terminal already open, so one command beats a half-finished UI flow. In exchange, NAOSO holds nobody's token: it lives in the OS keyring.
@@ -350,6 +352,13 @@ The cards of three plan providers, **ChatGPT (Codex)**, **Grok Build** and **Cla
 - Antigravity accepts extra accounts only on Linux: macOS and Windows keep a single Google sign-in in the machine's keyring.
 - A machine that was already set to an Anthropic API key on the Claude Code card has no account list there. For several Anthropic keys, add them to the **Anthropic (API)** card (section C).
 - On macOS, a Claude account counts as signed in once NAOSO saw the sign-in finish (the token lives in the Keychain).
+
+**Antigravity in particular (higher risk).** An extra Google account is added with its own sign-in command, run on Naota's Terminal page, and keeps its token in a file in its own folder (`accounts/<id>/agy`). Before adding one, know that:
+
+- Google's consumer-plan FAQ says automatic account rotation is not supported. Naota still lets you rotate, but that risk is yours to take.
+- The accounts all run from one machine, so when one is locked the others can easily follow. A second violation locks for good.
+- Only add Google accounts you can afford to lose Antigravity on. Never add your main account with your Gmail, Drive and photos.
+- When an account is locked, Naota pauses the whole Antigravity card by itself (the breaker above) and does not carry on with the next Google account. Your part: appeal through Google's email, then **Turn off** or **Remove** the locked account. To be safer, also turn off the other Google accounts and move background work to an API key card before you reopen the card.
 
 **Antigravity in particular (higher risk).** An extra Google account is added with its own sign-in command, run on Naota's Terminal page, and keeps its token in a file in its own folder (`accounts/<id>/agy`). Before adding one, know that:
 

@@ -1,33 +1,34 @@
-"""Kho hội thoại KHÁCH HÀNG (Conversation DB) - xương sống của Chatbot V2 / Hộp thư hội thoại.
+"""Customer conversation store: the backbone of the chatbot inbox.
 
-Mọi tin nhắn khách gửi tới một bot chuyên trách (Telegram, Zalo Bot) hoặc tới tài khoản Zalo
-cá nhân đã nối đều được các adapter kênh chuẩn hoá về MỘT sự kiện chung rồi đổ vào đây:
+Every message a customer sends to a dedicated bot (Telegram, Zalo Bot, Messenger...) or to a
+linked personal Zalo account is turned by its channel adapter into ONE common event, and lands
+here as four linked records:
 
-    Channel Account  ->  Customer  ->  Conversation  ->  Message
+    channel account  ->  customer  ->  conversation  ->  message
 
-Vì sao là một kho RIÊNG chứ không đọc từ `sessions` (kho phiên chat):
+It is a store of its own rather than a view over `sessions`:
+  - sessions are organised around an engine's turns, where a customer is only part of a key
+    (`bot:<id>:<chat>`); the inbox needs a customer that spans channels and knows who wrote
+    each message (customer, bot or a real person), which that table has no columns for;
+  - personal Zalo never goes through an engine (messages are read from MCP and saved as is),
+    so there is no session to read in the first place;
+  - CRM, automation and reporting build on it later, which is why `tags`, `note` and
+    `metadata` exist from the start.
 
-  - Kho phiên xoay quanh PHIÊN của một engine; ở đó khách chỉ là một chuỗi nằm trong khoá
-    phiên (`bot:<id>:<chat>`). Hộp thư cần một thực thể KHÁCH HÀNG xuyên suốt các kênh, biết
-    kênh nào, ai gửi, tin nào là tin khách, tin nào là tin bot hay tin người thật - kho phiên
-    không có chỗ cho những cột đó, và thêm vào bảng dùng chung chỉ để phục vụ một tính năng là
-    cách làm bảng phình ra không kiểm soát.
-  - Zalo cá nhân KHÔNG đi qua engine (tin đọc từ MCP rồi lưu thẳng), nên không có phiên nào.
-  - Đây là nền cho CRM, tự động hoá và phân tích về sau: schema cố ý để sẵn `tags`, `note`,
-    `metadata` để gói nâng cao cắm vào mà không phải đập lại.
+Rules the store keeps:
+  1. Only messages from the moment a channel is linked are kept; old history is not synced.
+     Text is the payload; files, images and voice keep a description and a temporary path
+     (their files expire on their own schedule, see `media_gc`).
+  2. Writing never breaks a reply to a customer: errors are printed to stderr and swallowed.
+  3. A channel's own message id (`external_message_id`) is unique per conversation, so an
+     adapter that reads the same message twice (a repeated poll, a restart) stores one row.
 
-Ba luật của kho:
-
-  1. **Chỉ lưu từ lúc kênh được nối**, không đồng bộ lịch sử cũ. Text là dữ liệu chính; file,
-     ảnh, tiếng chỉ giữ mô tả và đường dẫn tạm (media dọn theo hạn riêng, xem `media_gc`).
-  2. **Ghi không bao giờ làm gãy lượt trả lời khách.** Mọi lỗi ở đây nuốt vào stderr.
-  3. **Chống trùng theo id tin của kênh** (`external_message_id`): adapter đọc lại cùng một
-     tin (poll trùng, khởi động lại) không sinh hai dòng.
-
-Tên file cố ý KHÔNG phải `conversations.db`: tên đó đã thuộc về kho phiên (`sessions.py`).
+The file is deliberately not called `conversations.db`: that name belongs to `sessions.py`.
 """
+
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import re
@@ -35,3400 +36,4008 @@ import sqlite3
 import sys
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime as _datetime, timedelta as _timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
-from config import STATE_DIR
 import sqlite_tune
+from config import STATE_DIR
 
-DB_PATH = STATE_DIR / "customer_conversations.sqlite3"
+# The channel registry (server/channels) decides which channels the store accepts: a new
+# channel is a new module there. Importing it is cheap (no httpx, no MCP at import time).
+import channels as _channels  # noqa: E402
 
-# Kênh mà kho hiểu. Adapter mới chỉ cần chuẩn hoá về sự kiện chung và dùng một giá trị ở đây.
-# Kênh kho hiểu = SỔ ĐĂNG KÝ KÊNH (server/channels). Trước đây danh sách này chép tay ở đây
-# (kèm vài kênh "chừa chỗ" chưa có adapter); nay thêm kênh là thêm một module ở sổ, kho tự nhận.
-import channels as _channels   # noqa: E402  (nhẹ: sổ không kéo httpx hay MCP lúc import)
+DB_PATH = STATE_DIR / 'customer_conversations.sqlite3'
 
-# Snapshots of the registry when this module loaded, kept for old callers. Never check a channel against them: a Store
-# pack can add a channel while NAOSO runs, and its messages must reach the inbox without a restart. Ask the
-# registry instead (`_channels.ids()`, `channel_label`), which follows pack changes.
+# Registry snapshots taken at import, kept only for older callers. A Store pack can add a
+# channel while NAOSO runs, so checks always ask the registry itself (`_channels.ids()`).
 KENH = _channels.ids()
 KENH_NHAN = _channels.nhan_theo_id()
 
 
-def channel_label(channel: str) -> str:
-    """The display name of a channel, read live from the registry (a pack channel added after start-up included)."""
-    c = str(channel or "")
-    return _channels.nhan_theo_id().get(c, c)
-NGUOI_GUI = ("customer", "ai", "human", "system")
-LOAI_TIN = ("text", "image", "file", "audio", "video", "sticker", "reaction", "other")
-# "draft": the bot writes its reply but does not send it; the reply waits in the conversation's
-# `metadata.draft` for the owner to send, rewrite or drop (see `save_draft`).
-CHE_DO = ("ai", "human", "waiting", "closed", "draft")
-CHE_DO_DEFAULT = "ai"
+def channel_label(channel: str):
+    """Display name of a channel, looked up live (channels added by a pack included)."""
+    key = str(channel or '')
+    return _channels.nhan_theo_id().get(key, key)
 
-MAX_CHU = 8_000          # trần độ dài một tin lưu lại
-GIU_TIN_NHOM = 1000      # mỗi NHÓM chỉ giữ chừng này tin gần nhất. Chat riêng với khách vẫn lưu hết.
-                         # raised from 100 to 1000.
-NGAY_GIU_SAO_LUU = 14    # bản sao lưu trước khi cắt nhóm cũ tự xoá sau chừng này ngày: giữ mãi thì lời của người lạ vẫn nằm đó, trái mục đích cắt
+
+NGUOI_GUI = ('customer', 'ai', 'human', 'system')
+LOAI_TIN = ('text', 'image', 'file', 'audio', 'video', 'sticker', 'reaction', 'other')
+# 'draft' means the bot writes its answer without sending it; the answer waits in the
+# conversation's `metadata.draft` until the owner sends, edits or drops it (`save_draft`).
+CHE_DO = ('ai', 'human', 'waiting', 'closed', 'draft')
+CHE_DO_DEFAULT = 'ai'
+
+MAX_CHU = 8_000  # longest message text kept
+GIU_TIN_NHOM = 1000  # a GROUP keeps only this many recent messages; private chats keep all
+NGAY_GIU_SAO_LUU = 14  # days a pre-trim backup lives (keeping it forever would undo the trim)
 MAX_TEN = 120
-MAX_DANH_SACH = 200      # trần một trang danh sách hội thoại
-MAX_TIN_MOT_LAN = 500    # trần một trang tin nhắn
-# Display order of a conversation's messages. A live message has no `seq`, so it sorts by its id (written order), as it
-# always did. A message imported from the Zalo history into a chat that already had messages gets a `seq` below the
-# chat's first one (`first_order`), so it shows above them even though its id is newer ("Nhập tin
-# cũ" skipped every chat that already had a message, so on an account the inbox already watched it imported nothing).
-# Only ever compared inside one conversation.
-ORDER_KEY = "COALESCE(seq, id)"
+MAX_DANH_SACH = 200  # one page of the conversation list
+MAX_TIN_MOT_LAN = 500  # one page of messages
+# How the messages of one conversation are ordered on screen. Live messages have no `seq` and
+# follow their row id, the order they were written. A message imported from the Zalo history
+# into a chat that already has messages gets a `seq` below the chat's first one (`first_order`)
+# so it shows above them although its row is newer. Only compared within one conversation.
+ORDER_KEY = 'COALESCE(seq, id)'
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS channel_accounts(
-    id TEXT PRIMARY KEY,
-    channel TEXT NOT NULL,
-    external_account_id TEXT NOT NULL,
-    display_name TEXT NOT NULL DEFAULT '',
-    bot_id TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'active',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL
-);
+  id TEXT PRIMARY KEY, channel TEXT NOT NULL, external_account_id TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '', bot_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL, updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS customers(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    channel_account_id TEXT NOT NULL,
-    external_user_id TEXT NOT NULL,
-    name TEXT NOT NULL DEFAULT '',
-    avatar_url TEXT NOT NULL DEFAULT '',
-    tags_json TEXT NOT NULL DEFAULT '[]',
-    note TEXT NOT NULL DEFAULT '',
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    UNIQUE(channel_account_id, external_user_id)
-);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, channel_account_id TEXT NOT NULL,
+  external_user_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+  avatar_url TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]',
+  note TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL, updated_at REAL NOT NULL,
+  UNIQUE(channel_account_id, external_user_id));
 CREATE TABLE IF NOT EXISTS conversations(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    channel_account_id TEXT NOT NULL,
-    customer_id INTEGER,
-    bot_id TEXT NOT NULL DEFAULT '',
-    external_chat_id TEXT NOT NULL,
-    chat_type TEXT NOT NULL DEFAULT 'private',
-    title TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'open',
-    mode TEXT NOT NULL DEFAULT 'ai',
-    last_message TEXT NOT NULL DEFAULT '',
-    last_message_at REAL,
-    last_sender_type TEXT NOT NULL DEFAULT '',
-    unread_count INTEGER NOT NULL DEFAULT 0,
-    message_count INTEGER NOT NULL DEFAULT 0,
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
-    UNIQUE(channel_account_id, external_chat_id)
-);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, channel_account_id TEXT NOT NULL, customer_id INTEGER,
+  bot_id TEXT NOT NULL DEFAULT '', external_chat_id TEXT NOT NULL,
+  chat_type TEXT NOT NULL DEFAULT 'private', title TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open', mode TEXT NOT NULL DEFAULT 'ai',
+  last_message TEXT NOT NULL DEFAULT '', last_message_at REAL,
+  last_sender_type TEXT NOT NULL DEFAULT '', unread_count INTEGER NOT NULL DEFAULT 0,
+  message_count INTEGER NOT NULL DEFAULT 0, metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL, updated_at REAL NOT NULL,
+  UNIQUE(channel_account_id, external_chat_id));
 CREATE INDEX IF NOT EXISTS ix_conv_last ON conversations(last_message_at);
 CREATE INDEX IF NOT EXISTS ix_conv_bot ON conversations(bot_id, last_message_at);
 CREATE TABLE IF NOT EXISTS messages(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    conversation_id INTEGER NOT NULL,
-    external_message_id TEXT NOT NULL DEFAULT '',
-    sender_type TEXT NOT NULL,
-    sender_id TEXT NOT NULL DEFAULT '',
-    sender_name TEXT NOT NULL DEFAULT '',
-    message_type TEXT NOT NULL DEFAULT 'text',
-    text TEXT NOT NULL DEFAULT '',
-    metadata_json TEXT NOT NULL DEFAULT '{}',
-    created_at REAL NOT NULL
-);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL,
+  external_message_id TEXT NOT NULL DEFAULT '', sender_type TEXT NOT NULL,
+  sender_id TEXT NOT NULL DEFAULT '', sender_name TEXT NOT NULL DEFAULT '',
+  message_type TEXT NOT NULL DEFAULT 'text', text TEXT NOT NULL DEFAULT '',
+  metadata_json TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_msg_conv ON messages(conversation_id, id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_msg_ext
-    ON messages(conversation_id, external_message_id) WHERE external_message_id != '';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_msg_ext ON messages(conversation_id, external_message_id)
+  WHERE external_message_id != '';
 CREATE TABLE IF NOT EXISTS sync_state(
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL DEFAULT '',
-    updated_at REAL NOT NULL
-);
+  key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox_tags(
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    color TEXT NOT NULL DEFAULT 'gray',
-    position INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL
-);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, color TEXT NOT NULL DEFAULT 'gray',
+  position INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS conversation_tags(
-    conversation_id INTEGER NOT NULL,
-    tag_id INTEGER NOT NULL,
-    created_at REAL NOT NULL,
-    PRIMARY KEY(conversation_id, tag_id)
-);
+  conversation_id INTEGER NOT NULL, tag_id INTEGER NOT NULL, created_at REAL NOT NULL,
+  PRIMARY KEY(conversation_id, tag_id));
 CREATE INDEX IF NOT EXISTS ix_conv_tag ON conversation_tags(tag_id, conversation_id);
 CREATE TABLE IF NOT EXISTS deleted_chats(
-    channel_account_id TEXT NOT NULL,
-    external_chat_id TEXT NOT NULL,
-    deleted_at REAL NOT NULL,
-    PRIMARY KEY(channel_account_id, external_chat_id)
-);
+  channel_account_id TEXT NOT NULL, external_chat_id TEXT NOT NULL, deleted_at REAL NOT NULL,
+  PRIMARY KEY(channel_account_id, external_chat_id));
 """
 
 _lock = threading.RLock()
-_db: Optional[sqlite3.Connection] = None
-_db_path: Optional[Path] = None
+_db: sqlite3.Connection | None = None
+_open_path: Path | None = None
 
 
-# ============================================================
-# Kết nối
-# ============================================================
-def _conn() -> sqlite3.Connection:
-    """Mở (một lần) kết nối tới kho. Đường dẫn tính lúc gọi để test đổi STATE_DIR được."""
-    global _db, _db_path
+# ---- connection ----
+def _conn():
+    """The shared connection, opened on first use. The path is read on every call so a test
+    can point STATE_DIR somewhere else."""
+    global _db, _open_path
     with _lock:
-        path = Path(DB_PATH)
-        if _db is not None and _db_path == path:
-            return _db
-        if _db is not None:
-            try:
-                _db.close()
-            except Exception:
-                pass
-        path.parent.mkdir(parents=True, exist_ok=True)
-        db = sqlite3.connect(str(path), timeout=10, check_same_thread=False)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        sqlite_tune.normal_if_wal(db)   # 2026-11-10: no fsync per commit, see sqlite_tune.py
-        db.execute("PRAGMA busy_timeout=5000")
-        db.executescript(_SCHEMA)
-        _nang_cap(db)
-        db.commit()
-        _db, _db_path = db, path
-        return db
+        target = Path(DB_PATH)
+        if _db is None or _open_path != target:
+            _forget_connection()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fresh = sqlite3.connect(str(target), timeout=10, check_same_thread=False)
+            fresh.row_factory = sqlite3.Row
+            for pragma in ('journal_mode=WAL',):
+                fresh.execute(f'PRAGMA {pragma}')
+            sqlite_tune.normal_if_wal(fresh)  # no fsync per commit, see sqlite_tune.py
+            fresh.execute('PRAGMA busy_timeout=5000')
+            fresh.executescript(_SCHEMA)
+            _nang_cap(fresh)
+            fresh.commit()
+            _db, _open_path = fresh, target
+        return _db
 
 
-def _nang_cap(db: sqlite3.Connection) -> None:
-    """Thêm cột cho kho cũ. `CREATE TABLE IF NOT EXISTS` không đụng bảng đã có, nên cột mới phải ALTER riêng."""
-    cot = {r[1] for r in db.execute("PRAGMA table_info(customers)").fetchall()}
-    if "phone" not in cot:
-        # số điện thoại của khách (dạng 0xxxxxxxxx), để ô tìm kiếm của hòm thư tìm theo số.
+@contextlib.contextmanager
+def _session():
+    """The shared connection, with the store lock held for the whole `with` block."""
+    with _lock:
+        yield _conn()
+
+
+def _forget_connection() -> None:
+    """Close the current connection if there is one; a failing close is ignored."""
+    global _db, _open_path
+    if _db is not None:
+        try:
+            _db.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _db, _open_path = None, None
+
+
+def _columns(db: sqlite3.Connection, table: str) -> set:
+    return {info[1] for info in db.execute(f'PRAGMA table_info({table})')}
+
+
+def _nang_cap(db: sqlite3.Connection):
+    """Bring an older store up to date. `CREATE TABLE IF NOT EXISTS` leaves existing tables
+    alone, so every column added later needs its own ALTER here."""
+    customer_cols = _columns(db, 'customers')
+    if 'phone' not in customer_cols:
+        # the customer's phone (0xxxxxxxxx form) so the inbox search finds people by number
         db.execute("ALTER TABLE customers ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
     db.execute("CREATE INDEX IF NOT EXISTS ix_khach_sdt ON customers(phone) WHERE phone != ''")
-    # every count by time ("messages today"
-    # on the inbox and on each bot card, refreshed every 5 seconds, and the Stats tab) read the WHOLE messages table,
-    # which grows by a thousand rows per busy Zalo group. One range index per access path; built once on an old store.
-    db.execute("CREATE INDEX IF NOT EXISTS ix_msg_time ON messages(created_at)")
-    db.execute("CREATE INDEX IF NOT EXISTS ix_msg_conv_time ON messages(conversation_id, created_at)")
-    if "seq" not in {r[1] for r in db.execute("PRAGMA table_info(messages)").fetchall()}:
-        # Display order of a message imported from the history into a chat that already had messages (see ORDER_KEY).
-        db.execute("ALTER TABLE messages ADD COLUMN seq REAL")
-    db.execute(f"CREATE INDEX IF NOT EXISTS ix_msg_conv_order ON messages(conversation_id, {ORDER_KEY})")
-    cot_hoi_thoai = {r[1] for r in db.execute("PRAGMA table_info(conversations)").fetchall()}
-    if "pinned" not in cot_hoi_thoai:
-        # chủ ghim một cuộc chat lên đầu hòm thư, như ghim hội thoại ở trang Trò chuyện.
-        db.execute("ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
-    if "contact" not in cot_hoi_thoai:
-        # Phone number or email the customer left in their own messages (inbox filter "has phone/email"). Filled on write
-        # by `ghi_su_kien`; an old store is scanned once here so conversations from before the column count too.
+    # Counts by time (messages today, on the inbox and every bot card every few seconds, and
+    # the Stats tab) used to scan the whole table, which a busy group grows by a thousand rows.
+    db.execute('CREATE INDEX IF NOT EXISTS ix_msg_time ON messages(created_at)')
+    db.execute(
+        'CREATE INDEX IF NOT EXISTS ix_msg_conv_time ON messages(conversation_id, created_at)'
+    )
+    if 'seq' not in _columns(db, 'messages'):
+        db.execute('ALTER TABLE messages ADD COLUMN seq REAL')  # see ORDER_KEY
+    db.execute(
+        'CREATE INDEX IF NOT EXISTS ix_msg_conv_order ON messages(conversation_id, '
+        + ORDER_KEY
+        + ')'
+    )
+    chat_cols = _columns(db, 'conversations')
+    if 'pinned' not in chat_cols:
+        # the owner pins a chat to the top of the inbox
+        db.execute('ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0')
+    if 'contact' not in chat_cols:
+        # Phone or email the customer wrote in their own messages ("has phone/email" filter).
+        # `ghi_su_kien` fills it on write; an old store is scanned once so older chats count.
         db.execute("ALTER TABLE conversations ADD COLUMN contact TEXT NOT NULL DEFAULT ''")
         _backfill_contact(db)
-    if "email" not in cot_hoi_thoai:
-        # The email kept apart from `contact` (which holds the phone when there is one), so the Info panel
-        # shows and edits a phone and an email side by side. Seeded from `contact` and the customers' own messages.
+    if 'email' not in chat_cols:
+        # The email apart from `contact` (which prefers the phone), so the Info panel can show
+        # and edit both. Seeded from `contact` and the customer's own messages.
         db.execute("ALTER TABLE conversations ADD COLUMN email TEXT NOT NULL DEFAULT ''")
         _backfill_email(db)
-    if "channel_title" not in cot_hoi_thoai:
-        # Two-way names: the name the CHANNEL last gave this chat, kept apart from `title`, the name
-        # NAOSO shows. A rename made in NAOSO then survives the channel repeating its old name, and a rename made on the
-        # channel (a new name the channel never gave before) still comes through. Seeded with the current title, so an
-        # old store does not take the next message as a rename.
+    if 'channel_title' not in chat_cols:
+        # Two-way names: the name the CHANNEL last gave the chat, kept beside `title` (the name
+        # NAOSO shows). A rename in NAOSO then survives the channel repeating the old name, and
+        # a rename on the channel still arrives. Seeded with the title so nothing looks renamed.
         db.execute("ALTER TABLE conversations ADD COLUMN channel_title TEXT NOT NULL DEFAULT ''")
-        db.execute("UPDATE conversations SET channel_title=title")
-    if "channel_name" not in cot:
-        # The same for a person: the name their own messages carry, apart from `name` (which the owner may change).
+        db.execute('UPDATE conversations SET channel_title=title')
+    if 'channel_name' not in customer_cols:
+        # the same for people: the name their messages carry, beside the editable `name`
         db.execute("ALTER TABLE customers ADD COLUMN channel_name TEXT NOT NULL DEFAULT ''")
-        db.execute("UPDATE customers SET channel_name=name")
-    if "hidden" not in cot_hoi_thoai:
-        # Row menu like Zalo's: "Hide conversation" takes a chat out of the normal inbox list; the
-        # "Hidden" filter shows it again. A NEW customer message clears it (`ghi_su_kien`), so a customer is never missed.
-        db.execute("ALTER TABLE conversations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
-    _live_schema(db)
+        db.execute('UPDATE customers SET channel_name=name')
+    if 'hidden' not in chat_cols:
+        # Row menu "Hide conversation": out of the normal list, back under the "Hidden"
+        # filter. A NEW customer message clears it (`ghi_su_kien`), so nobody is missed.
+        db.execute('ALTER TABLE conversations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0')
+    _install_change_log(db)
 
 
-# ============================================================
-# Live inbox: a change log the server watches to push "this chat changed" to open pages
-# ============================================================
-# The inbox page used to ask for the whole
-# list and the open chat every 5 seconds whether anything changed or not. Now every change to what the inbox shows
-# leaves one row here, written by SQLite TRIGGERS, so no writer can forget it: each channel adapter (Zalo, Messenger,
-# Telegram, Zalo OA, a Store pack channel), the bot's replies, the owner's actions, plugins and a process outside the
-# server all go through these tables. `inbox_live.py` reads the log about once a second and tells the open pages which
-# chats changed. One row per conversation (the newest change only), so the table never grows past the number of chats;
-# `conversation_id` 0 means "something every chat shows" (a tag renamed, an account renamed).
+# ---- live inbox: a change log the server watches to tell open pages what changed ----
+# Pages used to reload the list and the open chat every few seconds whether or not anything
+# happened. Now each change the inbox can show leaves one row in `inbox_changes`, written by
+# SQLite triggers so no writer can forget: channel adapters, bot replies, owner actions,
+# plugins and even another process all pass through these tables. `inbox_live.py` reads the log
+# about once a second. One row per conversation (only its newest change), so the table stays as
+# small as the number of chats; conversation 0 means "something every chat shows".
 #
-# A trigger skips an update that changes nothing the inbox shows: every message read again by a channel poll rewrites
-# `updated_at` (and the account's and customer's), and firing on that would push an event per poll for nothing.
+# Update triggers ignore writes that change nothing visible: every poll that rereads a message
+# touches `updated_at`, and reacting to that would push an event per poll.
 #
-# The body deletes and then inserts instead of using INSERT OR REPLACE: a trigger takes the conflict rule of the
-# statement that fired it, so an outer INSERT OR IGNORE would quietly turn the REPLACE into IGNORE and lose the change.
-_CONV_SEEN = ("channel_account_id", "customer_id", "bot_id", "external_chat_id", "chat_type", "title", "status", "mode",
-              "last_message", "last_message_at", "last_sender_type", "unread_count", "message_count", "metadata_json",
-              "pinned", "contact", "channel_title", "hidden", "email")
-_CUSTOMER_SEEN = ("name", "avatar_url", "tags_json", "note", "metadata_json", "phone", "channel_name")
-_MESSAGE_SEEN = ("conversation_id", "external_message_id", "sender_type", "sender_id", "sender_name", "message_type",
-                 "text", "metadata_json", "created_at", "seq")
-_ACCOUNT_SEEN = ("channel", "external_account_id", "display_name", "bot_id", "status")
-LIVE_ALL = 0          # conversation_id meaning "every chat"
+# Bodies delete then insert rather than INSERT OR REPLACE, because a trigger inherits the
+# conflict rule of the statement that fired it: an outer INSERT OR IGNORE would silently turn
+# the REPLACE into IGNORE and the change would be lost.
+_WATCHED = {
+    'conversations': (
+        'channel_account_id customer_id bot_id external_chat_id chat_type title status mode '
+        'last_message last_message_at last_sender_type unread_count message_count '
+        'metadata_json pinned contact channel_title hidden email'
+    ).split(),
+    'customers': 'name avatar_url tags_json note metadata_json phone channel_name'.split(),
+    'messages': (
+        'conversation_id external_message_id sender_type sender_id sender_name message_type '
+        'text metadata_json created_at seq'
+    ).split(),
+    'channel_accounts': 'channel external_account_id display_name bot_id status'.split(),
+}
+LIVE_ALL = 0  # conversation id that stands for "every chat"
 
 
-def _live_mark(expr: str) -> str:
-    """Trigger body lines marking the conversation(s) `expr` changed. `expr` is a value or a SELECT of ids."""
-    if expr.lstrip().upper().startswith("SELECT"):
-        return (f"DELETE FROM inbox_changes WHERE conversation_id IN ({expr}); "
-                f"INSERT INTO inbox_changes(conversation_id) {expr};")
-    return (f"DELETE FROM inbox_changes WHERE conversation_id=({expr}); "
-            f"INSERT INTO inbox_changes(conversation_id) VALUES(({expr}));")
+def _mark_sql(target: str) -> str:
+    """Trigger statements recording that conversation(s) `target` changed; `target` is either
+    one value or a SELECT returning ids."""
+    if target.lstrip().upper().startswith('SELECT'):
+        drop = f'DELETE FROM inbox_changes WHERE conversation_id IN ({target});'
+        add = f'INSERT INTO inbox_changes(conversation_id) {target};'
+    else:
+        drop = f'DELETE FROM inbox_changes WHERE conversation_id=({target});'
+        add = f'INSERT INTO inbox_changes(conversation_id) VALUES(({target}));'
+    return f'{drop} {add}'
 
 
-def _live_changed(cols) -> str:
-    return " OR ".join(f"NEW.{c} IS NOT OLD.{c}" for c in cols)
+def _any_changed(table: str) -> str:
+    return ' OR '.join(f'NEW.{col} IS NOT OLD.{col}' for col in _WATCHED[table])
 
 
-def _live_triggers() -> Dict[str, str]:
-    """name -> CREATE TRIGGER statement. Rebuilt on every start (see `_live_schema`), so a column added to the inbox
-    later only needs adding to the lists above."""
-    conv_of_customer = "SELECT id FROM conversations WHERE customer_id=NEW.id"
-    t = {
-        "inbox_live_conv_ins": f"AFTER INSERT ON conversations BEGIN {_live_mark('NEW.id')} END",
-        "inbox_live_conv_upd": f"AFTER UPDATE ON conversations WHEN {_live_changed(_CONV_SEEN)} BEGIN {_live_mark('NEW.id')} END",
-        "inbox_live_conv_del": f"AFTER DELETE ON conversations BEGIN {_live_mark('OLD.id')} END",
-        "inbox_live_msg_ins": f"AFTER INSERT ON messages BEGIN {_live_mark('NEW.conversation_id')} END",
-        "inbox_live_msg_upd": (f"AFTER UPDATE ON messages WHEN {_live_changed(_MESSAGE_SEEN)} BEGIN"
-                               f" {_live_mark('NEW.conversation_id')} END"),
-        "inbox_live_msg_del": f"AFTER DELETE ON messages BEGIN {_live_mark('OLD.conversation_id')} END",
-        "inbox_live_cus_upd": (f"AFTER UPDATE ON customers WHEN {_live_changed(_CUSTOMER_SEEN)} BEGIN"
-                               f" {_live_mark(conv_of_customer)} END"),
-        "inbox_live_ctag_ins": f"AFTER INSERT ON conversation_tags BEGIN {_live_mark('NEW.conversation_id')} END",
-        "inbox_live_ctag_del": f"AFTER DELETE ON conversation_tags BEGIN {_live_mark('OLD.conversation_id')} END",
-        "inbox_live_tag_ins": f"AFTER INSERT ON inbox_tags BEGIN {_live_mark(str(LIVE_ALL))} END",
-        "inbox_live_tag_upd": f"AFTER UPDATE ON inbox_tags BEGIN {_live_mark(str(LIVE_ALL))} END",
-        "inbox_live_tag_del": f"AFTER DELETE ON inbox_tags BEGIN {_live_mark(str(LIVE_ALL))} END",
-        "inbox_live_acc_upd": (f"AFTER UPDATE ON channel_accounts WHEN {_live_changed(_ACCOUNT_SEEN)} BEGIN"
-                               f" {_live_mark(str(LIVE_ALL))} END"),
-        "inbox_live_acc_del": f"AFTER DELETE ON channel_accounts BEGIN {_live_mark(str(LIVE_ALL))} END",
-    }
-    return {name: f"CREATE TRIGGER {name} {body}" for name, body in t.items()}
+def _trigger_statements() -> dict[str, str]:
+    """Trigger name -> CREATE TRIGGER. Rebuilt at every start (`_install_change_log`), so a
+    column the inbox starts showing only has to be added to `_WATCHED`."""
+    everyone = str(LIVE_ALL)
+    chats_of_customer = 'SELECT id FROM conversations WHERE customer_id=NEW.id'
+    plan = [
+        ('conv_ins', 'INSERT', 'conversations', None, 'NEW.id'),
+        ('conv_upd', 'UPDATE', 'conversations', 'conversations', 'NEW.id'),
+        ('conv_del', 'DELETE', 'conversations', None, 'OLD.id'),
+        ('msg_ins', 'INSERT', 'messages', None, 'NEW.conversation_id'),
+        ('msg_upd', 'UPDATE', 'messages', 'messages', 'NEW.conversation_id'),
+        ('msg_del', 'DELETE', 'messages', None, 'OLD.conversation_id'),
+        ('cus_upd', 'UPDATE', 'customers', 'customers', chats_of_customer),
+        ('ctag_ins', 'INSERT', 'conversation_tags', None, 'NEW.conversation_id'),
+        ('ctag_del', 'DELETE', 'conversation_tags', None, 'OLD.conversation_id'),
+        ('tag_ins', 'INSERT', 'inbox_tags', None, everyone),
+        ('tag_upd', 'UPDATE', 'inbox_tags', None, everyone),
+        ('tag_del', 'DELETE', 'inbox_tags', None, everyone),
+        ('acc_upd', 'UPDATE', 'channel_accounts', 'channel_accounts', everyone),
+        ('acc_del', 'DELETE', 'channel_accounts', None, everyone),
+    ]
+    statements = {}
+    for suffix, event, table, watched, target in plan:
+        name = 'inbox_live_' + suffix
+        when = f' WHEN {_any_changed(watched)}' if watched else ''
+        statements[name] = (
+            f'CREATE TRIGGER {name} AFTER {event} ON {table}{when} BEGIN {_mark_sql(target)} END'
+        )
+    return statements
 
 
-def _live_schema(db: sqlite3.Connection) -> None:
-    """The change log table and its triggers. Old `inbox_live_*` triggers are dropped first, so the set always matches
-    this file (a trigger an older version left behind would otherwise keep firing on columns no longer listed)."""
-    db.execute("CREATE TABLE IF NOT EXISTS inbox_changes("
-               "rev INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL)")
-    db.execute("CREATE INDEX IF NOT EXISTS ix_inbox_changes_conv ON inbox_changes(conversation_id)")
-    # Lookups the triggers and `touch_chat` make on every change.
-    db.execute("CREATE INDEX IF NOT EXISTS ix_conv_customer ON conversations(customer_id)")
-    db.execute("CREATE INDEX IF NOT EXISTS ix_conv_chat ON conversations(external_chat_id)")
-    for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'inbox_live_%'"
-                              ).fetchall():
-        db.execute(f'DROP TRIGGER IF EXISTS "{name}"')
-    for sql in _live_triggers().values():
-        db.execute(sql)
+def _install_change_log(db: sqlite3.Connection) -> None:
+    """Create the change log and (re)create its triggers. Every `inbox_live_*` trigger is
+    dropped first so the set always matches this file, even after columns leave the lists."""
+    db.execute(
+        'CREATE TABLE IF NOT EXISTS inbox_changes('
+        'rev INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL)'
+    )
+    for index_sql in (
+        'ix_inbox_changes_conv ON inbox_changes(conversation_id)',
+        # lookups the triggers and `touch_chat` make on every change
+        'ix_conv_customer ON conversations(customer_id)',
+        'ix_conv_chat ON conversations(external_chat_id)',
+    ):
+        db.execute('CREATE INDEX IF NOT EXISTS ' + index_sql)
+    old = db.execute(
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'inbox_live_%'"
+    ).fetchall()
+    for row in old:
+        db.execute(f'DROP TRIGGER IF EXISTS "{row[0]}"')
+    for statement in _trigger_statements().values():
+        db.execute(statement)
 
 
-def change_rev() -> int:
-    """The newest change number of the log (0 when nothing has changed yet)."""
-    with _lock:
-        r = _conn().execute("SELECT COALESCE(MAX(rev), 0) FROM inbox_changes").fetchone()
-    return int(r[0] or 0)
+def _top_rev(db) -> int:
+    return int(db.execute('SELECT COALESCE(MAX(rev), 0) FROM inbox_changes').fetchone()[0] or 0)
 
 
-def changes_since(rev: int, limit: int = 200) -> dict:
-    """What changed after change number `rev`: {"rev": newest, "ids": [conversation ids], "all": bool}.
-
-    `all` is True when the caller should reload everything: a change every chat shows (id 0), more changed chats than
-    `limit`, or a log older than `rev` (the store file was replaced), in which case `rev` starts again from the log."""
-    rev = int(rev or 0)
-    with _lock:
-        db = _conn()
-        top = int(db.execute("SELECT COALESCE(MAX(rev), 0) FROM inbox_changes").fetchone()[0] or 0)
-        if top < rev:
-            return {"rev": top, "ids": [], "all": True}
-        if top == rev:
-            return {"rev": rev, "ids": [], "all": False}
-        rows = db.execute("SELECT conversation_id FROM inbox_changes WHERE rev>? ORDER BY rev LIMIT ?",
-                          (rev, int(limit) + 1)).fetchall()
-    ids = [int(r[0]) for r in rows]
-    every = len(ids) > int(limit) or LIVE_ALL in ids
-    return {"rev": top, "ids": [] if every else ids, "all": every}
+def change_rev():
+    """Number of the newest logged change (0 before any change)."""
+    with _session() as db:
+        return _top_rev(db)
 
 
-def touch(conversation_id: int = LIVE_ALL) -> None:
-    """Mark a conversation changed for a reason the store does not hold (the bot's reply decision, its pending queue).
-    `LIVE_ALL` marks every chat. Never raises: a missed nudge only waits for the page's slow safety refresh."""
+def changes_since(rev: int, limit: int = 200) -> dict[str, Any]:
+    """Changes logged after `rev`: {'rev': newest, 'ids': [conversation ids], 'all': bool}.
+
+    `all` asks the caller to reload everything: a change every chat shows (id 0), more chats
+    than `limit`, or a log behind `rev` (the store file was swapped), where `rev` restarts."""
+    since = int(rev or 0)
+    cap = int(limit)
+    with _session() as db:
+        newest = _top_rev(db)
+        if newest <= since:
+            return {'rev': newest if newest < since else since, 'ids': [], 'all': newest < since}
+        found = db.execute(
+            'SELECT conversation_id FROM inbox_changes WHERE rev>? ORDER BY rev LIMIT ?',
+            (since, cap + 1),
+        ).fetchall()
+    changed = [int(row[0]) for row in found]
+    reload_all = LIVE_ALL in changed or len(changed) > cap
+    return {'rev': newest, 'ids': [] if reload_all else changed, 'all': reload_all}
+
+
+def _mark_changed(db, chat_ids) -> None:
+    for chat in chat_ids:
+        db.execute('DELETE FROM inbox_changes WHERE conversation_id=?', (chat,))
+        db.execute('INSERT INTO inbox_changes(conversation_id) VALUES(?)', (chat,))
+
+
+def touch(conversation_id: int = LIVE_ALL):
+    """Log a change the store itself does not hold (the bot's decision, its pending queue).
+    `LIVE_ALL` means every chat. Never raises: a lost nudge only waits for the slow refresh."""
     try:
-        cid = int(conversation_id or 0)
-        with _lock:
-            db = _conn()
-            db.execute("DELETE FROM inbox_changes WHERE conversation_id=?", (cid,))
-            db.execute("INSERT INTO inbox_changes(conversation_id) VALUES(?)", (cid,))
+        chat = int(conversation_id or 0)
+        with _session() as db:
+            _mark_changed(db, [chat])
             db.commit()
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] touch: {type(ex).__name__}: {ex}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f'[conversations] touch: {type(exc).__name__}: {exc}', file=sys.stderr)
 
 
-def touch_chat(bot_id: str, external_chat_id: str) -> None:
-    """`touch` for the chat a bot knows by its channel chat id. Never raises."""
+def touch_chat(bot_id: str, external_chat_id: str):
+    """`touch` for a chat known by the bot and the channel's chat id. Never raises."""
     try:
-        with _lock:
-            db = _conn()
-            ids = [int(r[0]) for r in db.execute(
-                "SELECT id FROM conversations WHERE external_chat_id=? AND bot_id=?",
-                (str(external_chat_id or ""), str(bot_id or ""))).fetchall()]
-            for cid in ids:
-                db.execute("DELETE FROM inbox_changes WHERE conversation_id=?", (cid,))
-                db.execute("INSERT INTO inbox_changes(conversation_id) VALUES(?)", (cid,))
-            if ids:
+        with _session() as db:
+            found = db.execute(
+                'SELECT id FROM conversations WHERE external_chat_id=? AND bot_id=?',
+                (str(external_chat_id or ''), str(bot_id or '')),
+            ).fetchall()
+            chat_ids = [int(row[0]) for row in found]
+            _mark_changed(db, chat_ids)
+            if chat_ids:
                 db.commit()
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] touch_chat: {type(ex).__name__}: {ex}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f'[conversations] touch_chat: {type(exc).__name__}: {exc}', file=sys.stderr)
 
 
-def close() -> None:
-    global _db, _db_path
+def close():
     with _lock:
-        if _db is not None:
-            try:
-                _db.close()
-            except Exception:
-                pass
-        _db, _db_path = None, None
+        _forget_connection()
 
 
-_ULTIMO_NOW = 0.0
+_last_stamp = 0.0
 
 
-def _now() -> float:
-    """Giờ hiện tại, nhưng TĂNG NGHIÊM NGẶT trong tiến trình. Đồng hồ Windows chỉ nhích khoảng 15 ms một lần, nên hai lần ghi liên tiếp
-    nhận cùng một `updated_at` và thứ tự "mới hoạt động trước" của danh sách khách/hội thoại phụ thuộc may rủi (test_hoi_thoai_crm đỏ
-    ngẫu nhiên trên máy Windows). Nhích thêm một phần triệu giây khi trùng là đủ để thứ tự luôn đúng thứ tự ghi."""
-    global _ULTIMO_NOW
+def _now():
+    """Current time, but strictly increasing within the process. The Windows clock moves in
+    steps of about 15 ms, so two quick writes could share one `updated_at` and the "most
+    recently active first" order became luck. Adding a microsecond on a tie keeps write order."""
+    global _last_stamp
     with _lock:
-        t = time.time()
-        _ULTIMO_NOW = t if t > _ULTIMO_NOW else _ULTIMO_NOW + 1e-6
-        return _ULTIMO_NOW
+        clock = time.time()
+        _last_stamp = clock if clock > _last_stamp else _last_stamp + 1e-6
+        return _last_stamp
 
 
-def _s(v: Any, tran: int = MAX_CHU) -> str:
-    return str(v if v is not None else "")[:tran]
+def _s(v: Any, tran: int = MAX_CHU):
+    """`v` as text (None becomes ''), cut to `tran` characters."""
+    return ('' if v is None else str(v))[:tran]
 
 
-def _json(v: Any) -> str:
+def _json(v: Any):
+    """JSON text of `v` ({} for None); '{}' when it cannot be encoded."""
     try:
-        return json.dumps(v if v is not None else {}, ensure_ascii=False)
-    except Exception:
-        return "{}"
+        encoded = json.dumps({} if v is None else v, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        encoded = '{}'
+    return encoded
 
 
 def _loads(s: Any, mac_dinh):
+    """Decode stored JSON; `mac_dinh` for empty or broken text."""
+    if not s:
+        return mac_dinh
     try:
-        return json.loads(s) if s else mac_dinh
-    except Exception:
+        return json.loads(s)
+    except Exception:  # noqa: BLE001
         return mac_dinh
 
 
-def _row(r) -> dict:
-    return dict(r) if r is not None else {}
+def _row(r) -> dict[str, Any]:
+    return {} if r is None else dict(r)
 
 
-# ============================================================
-# Sự kiện chuẩn (normalized event) - khế ước chung cho MỌI kênh
-# ============================================================
-AVATAR_URL_MAX = 2000
+# ---- the normalised event every channel adapter hands in ----
+AVATAR_URL_MAX = 2_000
 
 
-def avatar_url(v: Any) -> str:
-    """A profile picture link as the store keeps it: https only, no whitespace, at most AVATAR_URL_MAX characters, else
-    "". Facebook and Zalo give https CDN links; anything else is not fetched (`image_vision.url_allowed`) anyway."""
-    u = str(v or "").strip()
-    if not u.startswith("https://") or len(u) > AVATAR_URL_MAX or any(ch.isspace() for ch in u):
-        return ""
-    return u
+def avatar_url(v: Any):
+    """A profile picture link the store may keep: https, no whitespace, at most AVATAR_URL_MAX
+    characters, otherwise ''. Facebook and Zalo hand out https CDN links; nothing else would be
+    fetched anyway (`image_vision.url_allowed`)."""
+    link = str(v or '').strip()
+    acceptable = (
+        link.startswith('https://')
+        and len(link) <= AVATAR_URL_MAX
+        and not any(ch.isspace() for ch in link)
+    )
+    return link if acceptable else ''
 
 
-def chuan_hoa(ev: dict) -> dict:
-    """Ép một sự kiện adapter gửi vào về đúng khuôn, điền mặc định, cắt trần.
+def _clean_word(value, size: int, fallback: str) -> str:
+    return _s(value, size).strip().lower() or fallback
 
-    Khuôn:
-        channel              một trong KENH
-        account_id           id tài khoản kênh (bot_id với bot chuyên trách, id kết nối với
-                             Zalo cá nhân)
-        account_name         tên hiển thị tài khoản (tuỳ chọn)
-        bot_id               bot chuyên trách xử lý (rỗng nếu không có bot)
-        external_chat_id     id cuộc chat phía kênh (chat_id Telegram, threadId Zalo)
+
+def _dict_or_empty(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def chuan_hoa(ev: dict) -> dict[str, Any]:
+    """Bring an adapter's event into shape: fill defaults, clip lengths.
+
+    Fields:
+        channel              one of the registry's channels
+        account_id           the channel account (the bot id for a dedicated bot, the link id
+                             for personal Zalo)
+        account_name         display name of that account (optional)
+        bot_id               the bot on duty ('' when none)
+        external_chat_id     the chat on the channel side (Telegram chat_id, Zalo threadId)
         chat_type            private | group
-        chat_title           tên nhóm (tuỳ chọn)
+        chat_title           group name (optional)
         sender_type          customer | ai | human | system
-        sender_id            id người gửi phía kênh (khách) - rỗng với ai/human/system
-        sender_name          tên người gửi
-        sender_avatar        https link of the sender's profile picture, when the channel gave one (optional,
-                             see customer_avatar.py)
+        sender_id            the sender on the channel side (customers); '' for ai/human/system
+        sender_name          sender's name
+        sender_avatar        https link to the sender's picture when the channel gave one
+                             (optional, see customer_avatar.py)
         message_type         text | image | file | audio | video | sticker | reaction | other
-        text                 nội dung chữ (hoặc mô tả media)
-        external_message_id  id tin phía kênh, dùng chống trùng (tuỳ chọn)
-        created_at           epoch giây (mặc định: bây giờ)
-        metadata             dict tuỳ ý (đường dẫn file tạm, tên file, ...)
-        conversation_metadata  dict merged into the CONVERSATION's metadata (optional; the post a comment
-                             thread sits under)
+        text                 the words, or a description of the media
+        external_message_id  the channel's message id, used against duplicates (optional)
+        created_at           epoch seconds (default: now)
+        metadata             free dict (temporary file path, file name...)
+        conversation_metadata  dict merged into the CONVERSATION's metadata (optional; e.g. the
+                             post a comment thread belongs to)
 
-    Không ném lỗi với dữ liệu thiếu: sự kiện thiếu `channel`/`external_chat_id` mới bị từ chối
-    (trả về dict có `loi`), vì thiếu hai thứ đó thì không biết xếp tin vào đâu.
-    """
-    ev = dict(ev or {})
-    kenh = _s(ev.get("channel"), 32).strip().lower()
-    chat = _s(ev.get("external_chat_id"), 200).strip()
-    if kenh not in _channels.ids():
-        return {"loi": f"kênh '{kenh}' không nằm trong danh sách kho hiểu"}
+    Missing data is tolerated except `channel` and `external_chat_id`: without those there is
+    nowhere to file the message, so the result is a dict carrying `loi`."""
+    event = dict(ev or {})
+    channel = _s(event.get('channel'), 32).strip().lower()
+    chat = _s(event.get('external_chat_id'), 200).strip()
+    if channel not in _channels.ids():
+        return {'loi': f"kênh '{channel}' không nằm trong danh sách kho hiểu"}
     if not chat:
-        return {"loi": "thiếu external_chat_id"}
-    sender_type = _s(ev.get("sender_type"), 16).strip().lower() or "customer"
-    if sender_type not in NGUOI_GUI:
-        sender_type = "system"
-    loai = _s(ev.get("message_type"), 16).strip().lower() or "text"
-    if loai not in LOAI_TIN:
-        loai = "other"
-    chat_type = _s(ev.get("chat_type"), 16).strip().lower() or "private"
-    chat_type = "group" if chat_type.startswith("group") or chat_type == "supergroup" else "private"
+        return {'loi': 'thiếu external_chat_id'}
+    sender = _clean_word(event.get('sender_type'), 16, 'customer')
+    kind = _clean_word(event.get('message_type'), 16, 'text')
+    shape = _clean_word(event.get('chat_type'), 16, 'private')
     try:
-        ts = float(ev.get("created_at") or 0) or _now()
+        stamp = float(event.get('created_at') or 0) or _now()
     except (TypeError, ValueError):
-        ts = _now()
-    account_id = _s(ev.get("account_id"), 120).strip() or "default"
-    meta = ev.get("metadata")
-    if not isinstance(meta, dict):
-        meta = {}
-    conv_meta = ev.get("conversation_metadata")
-    if not isinstance(conv_meta, dict):
-        conv_meta = {}
+        stamp = _now()
+    account = _s(event.get('account_id'), 120).strip() or 'default'
     return {
-        "channel": kenh,
-        "account_id": account_id,
-        "account_name": _s(ev.get("account_name"), MAX_TEN).strip(),
-        # A chat logged by the channel itself (Zalo "record chats") comes without a bot; it still belongs to the bot on
-        # duty for that nick or Page, or the inbox would offer to "create an A.I." for a channel that has one.
-        "bot_id": _s(ev.get("bot_id"), 64).strip() or bot_of_account(account_id),
-        "external_chat_id": chat,
-        "chat_type": chat_type,
-        "chat_title": _s(ev.get("chat_title"), MAX_TEN).strip(),
-        "sender_type": sender_type,
-        "sender_id": _s(ev.get("sender_id"), 200).strip(),
-        "sender_name": _s(ev.get("sender_name"), MAX_TEN).strip(),
-        "sender_avatar": avatar_url(ev.get("sender_avatar")),
-        "message_type": loai,
-        "text": _s(ev.get("text")),
-        "external_message_id": _s(ev.get("external_message_id"), 200).strip(),
-        "created_at": ts,
-        "metadata": meta,
-        "conversation_metadata": conv_meta,
+        'channel': channel,
+        'account_id': account,
+        'account_name': _s(event.get('account_name'), MAX_TEN).strip(),
+        # A chat the channel logs by itself (Zalo "record chats") has no bot attached, yet it
+        # belongs to the bot serving that account, otherwise the inbox would offer to create one.
+        'bot_id': _s(event.get('bot_id'), 64).strip() or bot_of_account(account),
+        'external_chat_id': chat,
+        'chat_type': 'group' if shape.startswith('group') or shape == 'supergroup' else 'private',
+        'chat_title': _s(event.get('chat_title'), MAX_TEN).strip(),
+        'sender_type': sender if sender in NGUOI_GUI else 'system',
+        'sender_id': _s(event.get('sender_id'), 200).strip(),
+        'sender_name': _s(event.get('sender_name'), MAX_TEN).strip(),
+        'sender_avatar': avatar_url(event.get('sender_avatar')),
+        'message_type': kind if kind in LOAI_TIN else 'other',
+        'text': _s(event.get('text')),
+        'external_message_id': _s(event.get('external_message_id'), 200).strip(),
+        'created_at': stamp,
+        'metadata': _dict_or_empty(event.get('metadata')),
+        'conversation_metadata': _dict_or_empty(event.get('conversation_metadata')),
     }
 
 
-# When a name an event carries replaces the stored one (two-way names). Only a name that is neither the
-# one shown (`old`: it may be what NAOSO itself sent back, e.g. the owner's reply carries the group title it shows) nor
-# the one the channel gave last (`seen`: the channel repeating itself after the owner renamed the chat in NAOSO). So the
-# last rename wins, wherever it was made. SQL over an upsert's `excluded` row; `v` is the column.
-_NEW_NAME = "(excluded.{v} != '' AND excluded.{v} != {old} AND excluded.{v} != {seen})"
+def _renamed(column: str, shown: str, given: str) -> str:
+    """SQL (over an upsert's `excluded` row) telling whether the name an event carries replaces
+    the stored one. Two-way names: only a name that is neither the one shown (it may be NAOSO's
+    own echo) nor the one the channel gave last (the channel repeating itself after a rename in
+    NAOSO) counts, so the latest rename wins wherever it was made."""
+    new = f'excluded.{column}'
+    return f"({new} != '' AND {new} != {shown} AND {new} != {given})"
 
 
-def _tai_khoan_id(kenh: str, account_id: str) -> str:
-    return f"{kenh}:{account_id}"
+def _tai_khoan_id(kenh: str, account_id: str):
+    return f'{kenh}:{account_id}'
 
 
-def ghi_su_kien(ev: dict, dem_chua_doc: bool = True, late: bool = False, seq: Optional[float] = None) -> dict:
-    """Đổ MỘT sự kiện chuẩn vào kho: tìm/tạo tài khoản kênh, khách, hội thoại rồi thêm tin.
+_UPSERT_ACCOUNT = """
+INSERT INTO channel_accounts(id, channel, external_account_id, display_name, bot_id, status,
+                             created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, 'active', ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+  updated_at = excluded.updated_at,
+  display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name
+                      ELSE channel_accounts.display_name END,
+  bot_id = CASE WHEN excluded.bot_id != '' THEN excluded.bot_id ELSE channel_accounts.bot_id END
+"""
 
-    Trả về {"ok": True, "conversation_id", "message_id", "customer_id", "trung": bool}.
-    Tin trùng `external_message_id` trong cùng hội thoại thì `trung=True` và không ghi gì.
-    Lỗi trả {"ok": False, "loi": ...} và KHÔNG ném: người gọi là lượt trả lời khách.
+_PERSON_RENAMED = _renamed('name', 'customers.name', 'customers.channel_name')
+_UPSERT_CUSTOMER = f"""
+INSERT INTO customers(channel_account_id, external_user_id, name, channel_name, avatar_url,
+                      created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(channel_account_id, external_user_id) DO UPDATE SET
+  updated_at = excluded.updated_at,
+  avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url
+                    ELSE customers.avatar_url END,
+  name = CASE WHEN {_PERSON_RENAMED} THEN excluded.name ELSE customers.name END,
+  channel_name = CASE WHEN {_PERSON_RENAMED} THEN excluded.name ELSE customers.channel_name END
+"""
 
-    `dem_chua_doc=False`: tin NHẬP LẠI từ lịch sử (Zalo cá nhân, `nhap_lich_su`) không cộng vào số chưa đọc. Đó là tin
-    cũ đã đọc trên điện thoại; đếm vào là hàng trăm cuộc chat đỏ chót ngay sau một lần bấm.
+_CHAT_RENAMED = _renamed('title', 'conversations.title', 'conversations.channel_title')
+_UPSERT_CHAT = f"""
+INSERT INTO conversations(channel_account_id, customer_id, bot_id, external_chat_id, chat_type,
+                          title, channel_title, created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(channel_account_id, external_chat_id) DO UPDATE SET
+  updated_at = excluded.updated_at,
+  customer_id = COALESCE(conversations.customer_id, excluded.customer_id),
+  bot_id = CASE WHEN excluded.bot_id != '' THEN excluded.bot_id ELSE conversations.bot_id END,
+  title = CASE WHEN {_CHAT_RENAMED} THEN excluded.title ELSE conversations.title END,
+  channel_title = CASE WHEN {_CHAT_RENAMED} THEN excluded.title
+                       ELSE conversations.channel_title END
+"""
 
-    `late=True`: a message written after newer ones may already be stored (recovered from the Zalo history). It only
-    becomes the conversation's last message when it is not older than the current one.
+# A message written late (recovered from the Zalo history, `zalo_personal_channel.catch_up`)
+# may be older than the stored last message and must not replace it. Live writes (flag 0)
+# always become the last message, as before.
+_IS_NEWEST = '(? = 0 OR last_message_at IS NULL OR ? >= last_message_at)'
+_AFTER_MESSAGE = f"""
+UPDATE conversations SET
+  last_message = CASE WHEN {_IS_NEWEST} THEN ? ELSE last_message END,
+  last_sender_type = CASE WHEN {_IS_NEWEST} THEN ? ELSE last_sender_type END,
+  last_message_at = CASE WHEN {_IS_NEWEST} THEN ? ELSE last_message_at END,
+  unread_count = unread_count + ?,
+  message_count = message_count + 1,
+  updated_at = ?,
+  contact = CASE WHEN ? != '' THEN ?
+                 WHEN ? != '' AND (contact = '' OR contact LIKE '%@%') THEN ?
+                 ELSE contact END,
+  email = CASE WHEN ? != '' THEN ? ELSE email END,
+  hidden = CASE WHEN ? = 1 THEN 0 ELSE hidden END
+WHERE id = ?
+"""
 
-    `seq`: the message's place in the conversation when it is not its id (see ORDER_KEY); only the history import sets it,
-    together with `late=True`.
-    """
-    lt = 1 if late else 0
-    e = chuan_hoa(ev)
-    if e.get("loi"):
-        return {"ok": False, "loi": e["loi"]}
+
+def _store_event(db, e, account_key, count_unread, late_flag, seq) -> dict:
+    """Body of `ghi_su_kien`, run inside its open transaction. Returns the result dict; the
+    caller commits."""
     now = _now()
-    ts = e["created_at"]
-    tk_id = _tai_khoan_id(e["channel"], e["account_id"])
+    stamp = e['created_at']
+    chat_key = (account_key, e['external_chat_id'])
+    from_customer = e['sender_type'] == 'customer'
+    # A chat the owner deleted (or a group they left) must not be revived by its OLD messages,
+    # which a channel can replay (the Zalo reader rereads its buffer after a restart). A message
+    # sent after the delete is a new chat: the mark goes and the conversation opens again.
+    gone = db.execute(
+        'SELECT deleted_at FROM deleted_chats WHERE channel_account_id=? AND external_chat_id=?',
+        chat_key,
+    ).fetchone()
+    if gone and float(stamp or 0) <= float(gone['deleted_at']):
+        return {
+            'ok': True,
+            'trung': True,
+            'deleted': True,
+            'conversation_id': 0,
+            'message_id': 0,
+            'customer_id': None,
+        }
+    if gone:
+        db.execute(
+            'DELETE FROM deleted_chats WHERE channel_account_id=? AND external_chat_id=?',
+            chat_key,
+        )
+    db.execute(
+        _UPSERT_ACCOUNT,
+        (account_key, e['channel'], e['account_id'], e['account_name'], e['bot_id'], now, now),
+    )
+    # A customer record only for customer messages. A private chat without a sender id uses
+    # the chat id (on Telegram a private chat's id is the user's id).
+    customer_id = None
+    person = e['sender_id'] or (e['external_chat_id'] if e['chat_type'] == 'private' else '')
+    if from_customer and person:
+        name, picture = e['sender_name'], e['sender_avatar']
+        db.execute(_UPSERT_CUSTOMER, (account_key, person, name, name, picture, now, now))
+        customer_id = db.execute(
+            'SELECT id FROM customers WHERE channel_account_id=? AND external_user_id=?',
+            (account_key, person),
+        ).fetchone()[0]
+    title = e['chat_title']
+    if not title and e['chat_type'] == 'private' and from_customer:
+        title = e['sender_name']
+    db.execute(
+        _UPSERT_CHAT,
+        (account_key, customer_id, e['bot_id'], e['external_chat_id'], e['chat_type'], title,
+         title, now, now),
+    )  # fmt: skip
+    chat = db.execute(
+        'SELECT id, metadata_json FROM conversations'
+        ' WHERE channel_account_id=? AND external_chat_id=?',
+        chat_key,
+    ).fetchone()
+    chat_id = int(chat['id'])
+    # A chat the owner blocked still stores its messages, but they never count as unread and
+    # never bring the chat back into view.
+    chat_meta = _loads(chat['metadata_json'], {})
+    blocked = isinstance(chat_meta, dict) and bool(chat_meta.get('blocked'))
+    if e['conversation_metadata']:
+        merged = {**(chat_meta if isinstance(chat_meta, dict) else {})}
+        merged.update(e['conversation_metadata'])
+        if merged != chat_meta:
+            db.execute(
+                'UPDATE conversations SET metadata_json=? WHERE id=?', (_json(merged), chat_id)
+            )
+    if e['external_message_id']:
+        seen = db.execute(
+            'SELECT id FROM messages WHERE conversation_id=? AND external_message_id=?',
+            (chat_id, e['external_message_id']),
+        ).fetchone()
+        if seen:
+            return {
+                'ok': True,
+                'trung': True,
+                'conversation_id': chat_id,
+                'message_id': int(seen['id']),
+                'customer_id': customer_id,
+            }
+    inserted = db.execute(
+        'INSERT INTO messages(conversation_id, external_message_id, sender_type, sender_id,'
+        ' sender_name, message_type, text, metadata_json, created_at, seq)'
+        ' VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        (chat_id, e['external_message_id'], e['sender_type'], e['sender_id'], e['sender_name'],
+         e['message_type'], e['text'], _json(e['metadata']), stamp,
+         None if seq is None else float(seq)),
+    )  # fmt: skip
+    message_id = int(inserted.lastrowid)
+    preview = e['text'].strip().replace('\n', ' ')[:200] or f'[{e["message_type"]}]'
+    # Only a fresh customer message counts as unread and unhides the chat: history imports
+    # (count_unread False), bot and owner messages leave both alone.
+    fresh_customer = 1 if from_customer and count_unread and not blocked else 0
+    # A phone or email in the customer's own words marks the chat for the contact filter. The
+    # phone goes to `contact`; an email to `email`, and to `contact` only while no phone is there.
+    phone = find_phone(e['text']) if from_customer else ''
+    email = find_email(e['text']) if from_customer else ''
+    db.execute(
+        _AFTER_MESSAGE,
+        (late_flag, stamp, preview, late_flag, stamp, e['sender_type'], late_flag, stamp, stamp,
+         fresh_customer, now, phone, phone, email, email, email, email, fresh_customer, chat_id),
+    )  # fmt: skip
+    # Groups keep only GIU_TIN_NHOM recent messages, trimmed in the same transaction so the
+    # store never holds extra rows. `message_count` still counts every message ever received.
+    if e['chat_type'] == 'group':
+        _cat_nhom_mot_cuoc(db, chat_id)
+    return {
+        'ok': True,
+        'trung': False,
+        'conversation_id': chat_id,
+        'message_id': message_id,
+        'customer_id': customer_id,
+    }
+
+
+def ghi_su_kien(
+    ev: dict, dem_chua_doc: bool = True, late: bool = False, seq: float | None = None
+) -> dict:
+    """Store ONE normalised event: find or create the channel account, the customer and the
+    conversation, then add the message.
+
+    Returns {'ok': True, 'conversation_id', 'message_id', 'customer_id', 'trung': bool}; a
+    message whose `external_message_id` the conversation already holds gives `trung=True` and
+    writes nothing. Errors come back as {'ok': False, 'loi': ...}; this never raises, since the
+    caller is usually answering a customer.
+
+    `dem_chua_doc=False`: a message re-imported from history (personal Zalo) is not counted as
+    unread; it was read on the phone long ago, and counting it would light up hundreds of chats.
+
+    `late=True`: newer messages may already be stored (recovered from the Zalo history), so this
+    one becomes the chat's last message only if it is not older than the current one.
+
+    `seq`: the message's place in the chat when it is not its row id (see ORDER_KEY); only the
+    history import passes it, always with `late=True`."""
+    event = chuan_hoa(ev)
+    if event.get('loi'):
+        return {'ok': False, 'loi': event['loi']}
+    account_key = _tai_khoan_id(event['channel'], event['account_id'])
     try:
-        with _lock:
-            db = _conn()
-            db.execute("BEGIN IMMEDIATE")
+        with _session() as db:
+            db.execute('BEGIN IMMEDIATE')
             try:
-                # 0. A chat the owner deleted (or a group they left) is not brought back by its OLD messages. A channel
-                # can hand those over again: the Zalo read loop re-reads its whole buffer after a restart, and the only
-                # thing that told a replayed message from a new one was its row here, which the delete removed. A
-                # message sent AFTER the delete is a new chat: the mark goes and the conversation opens again.
-                gone = db.execute(
-                    "SELECT deleted_at FROM deleted_chats WHERE channel_account_id=? AND external_chat_id=?",
-                    (tk_id, e["external_chat_id"])).fetchone()
-                if gone:
-                    if float(ts or 0) <= float(gone["deleted_at"]):
-                        db.execute("COMMIT")
-                        return {"ok": True, "trung": True, "deleted": True, "conversation_id": 0, "message_id": 0,
-                                "customer_id": None}
-                    db.execute("DELETE FROM deleted_chats WHERE channel_account_id=? AND external_chat_id=?",
-                               (tk_id, e["external_chat_id"]))
-
-                # 1. Tài khoản kênh
-                db.execute(
-                    "INSERT INTO channel_accounts(id, channel, external_account_id, display_name,"
-                    " bot_id, status, created_at, updated_at) VALUES(?,?,?,?,?,'active',?,?)"
-                    " ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,"
-                    " display_name=CASE WHEN excluded.display_name != '' THEN excluded.display_name"
-                    " ELSE channel_accounts.display_name END,"
-                    " bot_id=CASE WHEN excluded.bot_id != '' THEN excluded.bot_id"
-                    " ELSE channel_accounts.bot_id END",
-                    (tk_id, e["channel"], e["account_id"], e["account_name"], e["bot_id"], now, now))
-
-                # 2. Khách: chỉ khi tin do KHÁCH gửi. Chat riêng không có sender_id thì lấy
-                # chính id cuộc chat làm id khách (Telegram: chat riêng có chat_id == user id).
-                customer_id = None
-                if e["sender_type"] == "customer":
-                    uid = e["sender_id"] or (e["external_chat_id"] if e["chat_type"] == "private" else "")
-                    if uid:
-                        db.execute(
-                            "INSERT INTO customers(channel_account_id, external_user_id, name, channel_name,"
-                            " avatar_url, created_at, updated_at) VALUES(?,?,?,?,?,?,?)"
-                            " ON CONFLICT(channel_account_id, external_user_id) DO UPDATE SET"
-                            " updated_at=excluded.updated_at,"
-                            # A picture link the channel gave replaces the stored one; a message without one keeps it.
-                            " avatar_url=CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url"
-                            " ELSE customers.avatar_url END,"
-                            f" name=CASE WHEN {_NEW_NAME.format(v='name', old='customers.name', seen='customers.channel_name')}"
-                            " THEN excluded.name ELSE customers.name END,"
-                            f" channel_name=CASE WHEN {_NEW_NAME.format(v='name', old='customers.name', seen='customers.channel_name')}"
-                            " THEN excluded.name ELSE customers.channel_name END",
-                            (tk_id, uid, e["sender_name"], e["sender_name"], e["sender_avatar"], now, now))
-                        customer_id = db.execute(
-                            "SELECT id FROM customers WHERE channel_account_id=? AND external_user_id=?",
-                            (tk_id, uid)).fetchone()[0]
-
-                # 3. Hội thoại
-                tieu_de = e["chat_title"] or (e["sender_name"] if e["chat_type"] == "private"
-                                                and e["sender_type"] == "customer" else "")
-                renamed = _NEW_NAME.format(v="title", old="conversations.title", seen="conversations.channel_title")
-                db.execute(
-                    "INSERT INTO conversations(channel_account_id, customer_id, bot_id,"
-                    " external_chat_id, chat_type, title, channel_title, created_at, updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?)"
-                    " ON CONFLICT(channel_account_id, external_chat_id) DO UPDATE SET"
-                    " updated_at=excluded.updated_at,"
-                    " customer_id=COALESCE(conversations.customer_id, excluded.customer_id),"
-                    " bot_id=CASE WHEN excluded.bot_id != '' THEN excluded.bot_id ELSE conversations.bot_id END,"
-                    f" title=CASE WHEN {renamed} THEN excluded.title ELSE conversations.title END,"
-                    f" channel_title=CASE WHEN {renamed} THEN excluded.title ELSE conversations.channel_title END",
-                    (tk_id, customer_id, e["bot_id"], e["external_chat_id"], e["chat_type"],
-                     tieu_de, tieu_de, now, now))
-                conv = db.execute(
-                    "SELECT id, unread_count, message_count, metadata_json FROM conversations"
-                    " WHERE channel_account_id=? AND external_chat_id=?",
-                    (tk_id, e["external_chat_id"])).fetchone()
-                conv_id = int(conv["id"])
-                # Blocked by the owner (row menu Block, on every channel since 2026-11-20): its messages are still
-                # stored, but never count as unread and never bring the chat back into the inbox.
-                cmeta = _loads(conv["metadata_json"], {})
-                blocked = isinstance(cmeta, dict) and bool(cmeta.get("blocked"))
-                if e["conversation_metadata"]:
-                    merged = dict(cmeta) if isinstance(cmeta, dict) else {}
-                    merged.update(e["conversation_metadata"])
-                    if merged != cmeta:
-                        db.execute("UPDATE conversations SET metadata_json=? WHERE id=?", (_json(merged), conv_id))
-
-                # 4. Tin - chống trùng theo id tin của kênh
-                if e["external_message_id"]:
-                    cu = db.execute(
-                        "SELECT id FROM messages WHERE conversation_id=? AND external_message_id=?",
-                        (conv_id, e["external_message_id"])).fetchone()
-                    if cu:
-                        db.execute("COMMIT")
-                        return {"ok": True, "trung": True, "conversation_id": conv_id,
-                                "message_id": int(cu["id"]), "customer_id": customer_id}
-                cur = db.execute(
-                    "INSERT INTO messages(conversation_id, external_message_id, sender_type,"
-                    " sender_id, sender_name, message_type, text, metadata_json, created_at, seq)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (conv_id, e["external_message_id"], e["sender_type"], e["sender_id"],
-                     e["sender_name"], e["message_type"], e["text"], _json(e["metadata"]), ts,
-                     None if seq is None else float(seq)))
-                msg_id = int(cur.lastrowid)
-
-                # 5. Cập nhật hội thoại: tin cuối, số tin, chưa đọc (chỉ đếm tin KHÁCH)
-                tom = e["text"].strip().replace("\n", " ")[:200] or f"[{e['message_type']}]"
-                them_chua_doc = 1 if e["sender_type"] == "customer" and dem_chua_doc and not blocked else 0
-                # A phone number or email in the CUSTOMER's own words marks the conversation for the "has phone/email" filter.
-                # The phone goes in `contact`; an email goes in `email`, and in `contact` only while no phone is there
-                # (a later email never pushes out a phone the customer left).
-                phone = find_phone(e["text"]) if e["sender_type"] == "customer" else ""
-                email = find_email(e["text"]) if e["sender_type"] == "customer" else ""
-                # A NEW customer message brings a hidden conversation back into the inbox (owner's rule for "Hide
-                # conversation": a customer is never missed). Old messages imported from history (dem_chua_doc=False)
-                # and messages from the bot or the owner leave it hidden.
-                unhide = 1 if e["sender_type"] == "customer" and dem_chua_doc and not blocked else 0
-                # A message written late (`late`: recovered from the Zalo history, see
-                # `zalo_personal_channel.catch_up`) may be older than the last one stored: it must not become the
-                # "last message" of the conversation. Live messages keep the old rule (the last written is the last).
-                newest = "(? = 0 OR last_message_at IS NULL OR ? >= last_message_at)"
-                db.execute(
-                    "UPDATE conversations SET"
-                    f" last_message=CASE WHEN {newest} THEN ? ELSE last_message END,"
-                    f" last_sender_type=CASE WHEN {newest} THEN ? ELSE last_sender_type END,"
-                    f" last_message_at=CASE WHEN {newest} THEN ? ELSE last_message_at END,"
-                    " unread_count=unread_count+?, message_count=message_count+1, updated_at=?,"
-                    " contact=CASE WHEN ?!='' THEN ? WHEN ?!='' AND (contact='' OR contact LIKE '%@%') THEN ?"
-                    " ELSE contact END,"
-                    " email=CASE WHEN ?!='' THEN ? ELSE email END,"
-                    " hidden=CASE WHEN ?=1 THEN 0 ELSE hidden END"
-                    " WHERE id=?",
-                    (lt, ts, tom, lt, ts, e["sender_type"], lt, ts, ts, them_chua_doc, now, phone, phone, email, email,
-                     email, email, unhide, conv_id))
-                # 6. NHÓM chỉ giữ GIU_TIN_NHOM tin gần nhất (cùng giao dịch: không có lúc nào kho chứa thừa). `message_count` vẫn là số tin
-                # từng nhận, không giảm theo.
-                if e["chat_type"] == "group":
-                    _cat_nhom_mot_cuoc(db, conv_id)
-                db.execute("COMMIT")
+                result = _store_event(db, event, account_key, dem_chua_doc, int(bool(late)), seq)
+                db.execute('COMMIT')
             except Exception:
-                db.execute("ROLLBACK")
+                db.execute('ROLLBACK')
                 raise
-        return {"ok": True, "trung": False, "conversation_id": conv_id, "message_id": msg_id,
-                "customer_id": customer_id}
-    except Exception as ex:
-        print(f"[conversations] ghi lỗi: {type(ex).__name__}: {ex}", file=sys.stderr)
-        return {"ok": False, "loi": f"{type(ex).__name__}: {ex}"}
+        return result
+    except Exception as exc:  # noqa: BLE001
+        print(f'[conversations] ghi lỗi: {type(exc).__name__}: {exc}', file=sys.stderr)
+        return {'ok': False, 'loi': f'{type(exc).__name__}: {exc}'}
 
 
-def co_tin(kenh: str, account_id: str, external_chat_id: str) -> bool:
-    """Cuộc chat này đã có ít nhất một tin trong kho chưa (cho `zalo_personal_channel.nhap_lich_su`)."""
-    with _lock:
-        r = _conn().execute(
-            "SELECT 1 FROM messages m JOIN conversations c ON c.id = m.conversation_id"
-            " WHERE c.channel_account_id=? AND c.external_chat_id=? LIMIT 1",
-            (_tai_khoan_id(kenh, account_id), str(external_chat_id))).fetchone()
-    return bool(r)
+_CHAT_JOIN = 'FROM messages m JOIN conversations c ON c.id=m.conversation_id'
+_IN_CHAT = 'c.channel_account_id=? AND c.external_chat_id=?'
 
 
-def first_order(kenh: str, account_id: str, external_chat_id: str) -> Optional[dict]:
-    """The first message of this chat in display order: `{"key": its ORDER_KEY, "at": the oldest created_at}`, None when
-    the chat has no message. For `zalo_personal_channel.nhap_lich_su`, which puts older messages above it."""
-    with _lock:
-        r = _conn().execute(
-            "SELECT MIN(COALESCE(m.seq, m.id)), MIN(m.created_at) FROM messages m"
-            " JOIN conversations c ON c.id = m.conversation_id WHERE c.channel_account_id=? AND c.external_chat_id=?",
-            (_tai_khoan_id(kenh, account_id), str(external_chat_id))).fetchone()
-    if not r or r[0] is None:
+def _chat_args(channel, account_id, external_chat_id) -> tuple:
+    return _tai_khoan_id(channel, account_id), str(external_chat_id)
+
+
+def co_tin(kenh: str, account_id: str, external_chat_id: str):
+    """Whether this chat already holds a message (for `zalo_personal_channel.nhap_lich_su`)."""
+    with _session() as db:
+        hit = db.execute(
+            f'SELECT 1 {_CHAT_JOIN} WHERE {_IN_CHAT} LIMIT 1',
+            _chat_args(kenh, account_id, external_chat_id),
+        ).fetchone()
+    return hit is not None
+
+
+def first_order(kenh: str, account_id: str, external_chat_id: str) -> dict | None:
+    """The chat's first message in display order as {'key': its ORDER_KEY, 'at': the oldest
+    created_at}, or None for an empty chat. `nhap_lich_su` places older messages above it."""
+    with _session() as db:
+        found = db.execute(
+            f'SELECT MIN(COALESCE(m.seq, m.id)), MIN(m.created_at) {_CHAT_JOIN}'
+            f' WHERE {_IN_CHAT}',
+            _chat_args(kenh, account_id, external_chat_id),
+        ).fetchone()
+    if found is None or found[0] is None:
         return None
-    return {"key": float(r[0]), "at": float(r[1])}
+    return {'key': float(found[0]), 'at': float(found[1])}
 
 
-def _cat_nhom_mot_cuoc(db, conv_id: int, giu: int = GIU_TIN_NHOM) -> int:
-    """Xoá các tin CŨ của một cuộc chat, chỉ giữ `giu` tin mới nhất. Trả số tin đã xoá. Phải gọi trong giao dịch đang mở.
+def _cat_nhom_mot_cuoc(db, conv_id: int, giu: int = GIU_TIN_NHOM):
+    """Delete the OLD messages of one chat so only the newest `giu` stay; returns how many went.
+    Must run inside an open transaction.
 
-    Mốc cắt là thứ tự (ORDER_KEY) của tin thứ `giu` tính từ mới nhất (theo chỉ mục `ix_msg_conv_order`, không quét cả bảng); chưa đủ
-    `giu` tin thì mốc là NULL, phép so sánh không đúng với tin nào và không xoá gì. Tin nhập từ lịch sử có thể mang thứ tự âm, nên không
-    lấy 0 làm mốc rỗng như trước."""
-    # A pinned message stays: the owner pinned it to find it again, so the trim must not take it away.
-    keep = _pinned_ids(db, conv_id)
-    skip = f" AND id NOT IN ({','.join('?' * len(keep))})" if keep else ""
-    cur = db.execute(
-        f"DELETE FROM messages WHERE conversation_id=? AND {ORDER_KEY} < "
-        f"(SELECT {ORDER_KEY} FROM messages WHERE conversation_id=? ORDER BY {ORDER_KEY} DESC LIMIT 1 OFFSET ?)" + skip,
-        (int(conv_id), int(conv_id), int(giu) - 1, *keep))
-    return int(cur.rowcount or 0)
+    The cut-off is the ORDER_KEY of the `giu`-th newest message (found through
+    `ix_msg_conv_order`, no table scan). With fewer messages it is NULL, which compares true
+    with nothing, so nothing is deleted. History imports can carry a negative order, so 0 is not
+    a usable "no cut-off" value. Pinned messages are always kept: the owner wants them found."""
+    pinned = _pinned_ids(db, conv_id)
+    keep_pins = ' AND id NOT IN (' + ','.join('?' * len(pinned)) + ')' if pinned else ''
+    threshold = (
+        f'SELECT {ORDER_KEY} FROM messages WHERE conversation_id=?'
+        f' ORDER BY {ORDER_KEY} DESC LIMIT 1 OFFSET ?'
+    )
+    deleted = db.execute(
+        f'DELETE FROM messages WHERE conversation_id=? AND {ORDER_KEY} < ({threshold}){keep_pins}',
+        (int(conv_id), int(conv_id), int(giu) - 1, *pinned),
+    )
+    return int(deleted.rowcount or 0)
 
 
-_DAU_CAT_NHOM = "cat_nhom_v1"
+_GROUP_TRIM_MARK = 'cat_nhom_v1'
 
 
-def _don_sao_luu_cat_nhom() -> int:
-    """Xoá bản sao lưu của lần cắt nhóm cũ đã quá `NGAY_GIU_SAO_LUU` ngày. Trả số file đã xoá. Không ném."""
-    n = 0
+def _prune_trim_backups() -> int:
+    """Delete backups from the old group trim older than NGAY_GIU_SAO_LUU days; returns how
+    many. Never raises."""
+    removed = 0
     try:
-        goc = Path(DB_PATH)
-        for f in goc.parent.glob(goc.name + ".bak-truoc-cat-nhom-*"):
+        store = Path(DB_PATH)
+        max_age = NGAY_GIU_SAO_LUU * 86400
+        for backup in store.parent.glob(store.name + '.bak-truoc-cat-nhom-*'):
             try:
-                if _now() - f.stat().st_mtime > NGAY_GIU_SAO_LUU * 86400:
-                    f.unlink()
-                    n += 1
+                if _now() - backup.stat().st_mtime > max_age:
+                    backup.unlink()
+                    removed += 1
             except OSError:
-                pass
-    except Exception:      # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
         pass
-    return n
+    return removed
 
 
-
-def customer_wrote(*needles: str) -> bool:
-    """Any customer message in the inbox, on any channel, holds one of `needles` (forms of one link), in its text or
-    in its metadata (a photo a customer sends keeps its link there: `image_url`, `mediaUrl`, a link card). A dedicated
-    bot never sends a web image a customer wrote or sent (bot_images.py): a history read hands those back as a tool
-    result. Scans the whole table on purpose, since a customer can write in one chat and the bot read it from
-    another; it runs only when a bot is about to send a web image."""
-    forms = [str(n) for n in dict.fromkeys(needles) if n]
-    if not forms:
+def customer_wrote(*needles: str):
+    """Whether any customer message, on any channel, holds one of `needles` (spellings of one
+    link) in its text or metadata (a photo keeps its link there: `image_url`, `mediaUrl`, a link
+    card). A dedicated bot never sends a web image a customer wrote or sent (bot_images.py),
+    because a history read can hand those back as a tool result. The whole table is scanned on
+    purpose, since the customer may have written in another chat; this runs only right before
+    a bot sends a web image."""
+    variants = [str(n) for n in dict.fromkeys(needles) if n]
+    if not variants:
         return False
-    cond = " OR ".join("instr(text, ?) > 0 OR instr(metadata_json, ?) > 0" for _ in forms)
-    args = [x for f in forms for x in (f, f)]
-    with _lock:
-        row = _conn().execute(f"SELECT 1 FROM messages WHERE sender_type='customer' AND ({cond}) LIMIT 1",
-                              args).fetchone()
-    return row is not None
+    test = 'instr(text, ?) > 0 OR instr(metadata_json, ?) > 0'
+    clause = ' OR '.join([test] * len(variants))
+    params = [part for variant in variants for part in (variant, variant)]
+    with _session() as db:
+        hit = db.execute(
+            f"SELECT 1 FROM messages WHERE sender_type='customer' AND ({clause}) LIMIT 1",
+            params,
+        ).fetchone()
+    return hit is not None
 
 
-_E2EE_MARK = "zalo_e2ee_relabel_v1"
+_E2EE_RELABEL_MARK = 'zalo_e2ee_relabel_v1'
 
 
-def relabel_e2ee() -> dict:
-    """ONE-TIME: personal Zalo messages stored before `zalo_e2ee` existed hold the raw
-    ciphertext of an end-to-end encrypted chat. Replace it with the same sentence new ones get, in the messages and in
-    the chat list's last line. Only the text changes, so it is safe to run again; the mark keeps it to one scan.
+def _done_before(db, mark: str) -> bool:
+    return db.execute('SELECT 1 FROM sync_state WHERE key=?', (mark,)).fetchone() is not None
 
-    Returns {"done_before", "messages", "chats"}. Never raises: called at start-up."""
-    out = {"done_before": False, "messages": 0, "chats": 0}
+
+def _set_mark(db, mark: str, value) -> None:
+    db.execute(
+        'INSERT OR REPLACE INTO sync_state(key, value, updated_at) VALUES(?, ?, ?)',
+        (mark, _json(value), _now()),
+    )
+
+
+def relabel_e2ee() -> dict[str, Any]:
+    """ONE-TIME: personal Zalo messages stored before `zalo_e2ee` existed keep the raw
+    ciphertext of end-to-end encrypted chats. Swap it for the sentence new messages get, in the
+    messages and in the list's last-message line. Only text changes, so a rerun is harmless; the
+    mark keeps it to one scan.
+
+    Returns {'done_before', 'messages', 'chats'}. Never raises: it runs at start-up."""
+    report = {'done_before': False, 'messages': 0, 'chats': 0}
     try:
-        with _lock:
-            db = _conn()
-            if db.execute("SELECT 1 FROM sync_state WHERE key=?", (_E2EE_MARK,)).fetchone():
-                out["done_before"] = True
-                return out
-            accounts = "SELECT id FROM channel_accounts WHERE channel='zalo_personal'"
-            db.execute("BEGIN IMMEDIATE")      # all or nothing: a half-run must not leave the shared connection mid-transaction
+        with _session() as db:
+            if _done_before(db, _E2EE_RELABEL_MARK):
+                report['done_before'] = True
+                return report
+            zalo_accounts = "SELECT id FROM channel_accounts WHERE channel='zalo_personal'"
+            # all or nothing: a half-done run must not leave the shared connection mid-transaction
+            db.execute('BEGIN IMMEDIATE')
             try:
-                _relabel_e2ee_rows(db, accounts, out)
-                db.execute("INSERT OR REPLACE INTO sync_state(key, value, updated_at) VALUES(?,?,?)",
-                           (_E2EE_MARK, _json({"messages": out["messages"], "chats": out["chats"]}), _now()))
-                db.execute("COMMIT")
+                _relabel_ciphertext(db, zalo_accounts, report)
+                counts = {'messages': report['messages'], 'chats': report['chats']}
+                _set_mark(db, _E2EE_RELABEL_MARK, counts)
+                db.execute('COMMIT')
             except Exception:
-                db.execute("ROLLBACK")
-                out["messages"] = out["chats"] = 0
+                db.execute('ROLLBACK')
+                report['messages'] = report['chats'] = 0
                 raise
-    except Exception as e:      # noqa: BLE001 - the inbox works without it; the next start tries again
-        print(f"[conversations] relabel_e2ee: {type(e).__name__}: {e}", file=sys.stderr)
-    return out
+    except Exception as exc:  # noqa: BLE001 - the inbox works without it; next start retries
+        print(f'[conversations] relabel_e2ee: {type(exc).__name__}: {exc}', file=sys.stderr)
+    return report
 
 
-def _relabel_e2ee_rows(db: sqlite3.Connection, accounts: str, out: dict) -> None:
-    """The work of `relabel_e2ee`, inside its transaction."""
+def _relabel_ciphertext(db: sqlite3.Connection, accounts: str, report: dict) -> None:
+    """What `relabel_e2ee` does inside its transaction."""
     import zalo_e2ee
-    text = zalo_e2ee.placeholder()
-    rows = db.execute(
-        "SELECT id, text, metadata_json FROM messages WHERE message_type='text' AND length(text) >= ?"
-        " AND instr(text, ' ') = 0 AND conversation_id IN"
-        f" (SELECT id FROM conversations WHERE channel_account_id IN ({accounts}))",
-        (zalo_e2ee.MIN_LEN,)).fetchall()
-    for r in rows:
-        if zalo_e2ee.is_ciphertext(r["text"]):
-            meta = dict(_loads(r["metadata_json"], {}) or {}, e2ee=True)
-            db.execute("UPDATE messages SET text=?, metadata_json=? WHERE id=?", (text, _json(meta), r["id"]))
-            out["messages"] += 1
-    chats = db.execute(f"SELECT id, last_message FROM conversations WHERE channel_account_id IN ({accounts})"
-                       " AND length(last_message) >= ? AND instr(last_message, ' ') = 0",
-                       (zalo_e2ee.MIN_LEN,)).fetchall()
-    for r in chats:
-        if zalo_e2ee.is_ciphertext(r["last_message"]):
-            db.execute("UPDATE conversations SET last_message=? WHERE id=?", (text, r["id"]))
-            out["chats"] += 1
+
+    sentence = zalo_e2ee.placeholder()
+    shortest = (zalo_e2ee.MIN_LEN,)
+    candidates = db.execute(
+        "SELECT id, text, metadata_json FROM messages WHERE message_type='text'"
+        " AND length(text) >= ? AND instr(text, ' ') = 0 AND conversation_id IN"
+        f' (SELECT id FROM conversations WHERE channel_account_id IN ({accounts}))',
+        shortest,
+    ).fetchall()
+    for message in candidates:
+        if not zalo_e2ee.is_ciphertext(message['text']):
+            continue
+        meta = dict(_loads(message['metadata_json'], {}) or {}, e2ee=True)
+        db.execute(
+            'UPDATE messages SET text=?, metadata_json=? WHERE id=?',
+            (sentence, _json(meta), message['id']),
+        )
+        report['messages'] += 1
+    chats = db.execute(
+        'SELECT id, last_message FROM conversations'
+        f' WHERE channel_account_id IN ({accounts})'
+        " AND length(last_message) >= ? AND instr(last_message, ' ') = 0",
+        shortest,
+    ).fetchall()
+    for chat in chats:
+        if zalo_e2ee.is_ciphertext(chat['last_message']):
+            db.execute('UPDATE conversations SET last_message=? WHERE id=?', (sentence, chat['id']))
+            report['chats'] += 1
 
 
-def cat_nhom_cu(giu: int = GIU_TIN_NHOM) -> dict:
-    """DI TRÚ MỘT LẦN: các nhóm đã có từ trước bản này được cắt xuống còn `giu` tin mới nhất.
-
-    Xoá là không hoàn tác, nên: (1) sao lưu NGUYÊN file kho một lần trước khi cắt (API sao lưu của SQLite, nhất quán cả khi đang ghi WAL),
-    (2) chỉ chạy khi thật sự có nhóm vượt mức, (3) ghi dấu vào `sync_state` để lần khởi động sau không chạy lại, và chỉ ghi dấu SAU khi cắt
-    xong (cắt dở thì lần sau chạy lại, cắt lại là vô hại). Sau đó gom chỗ trống (VACUUM) để file nhỏ lại thật; hỏng bước này (hết đĩa...) chỉ là
-    file chưa nhỏ, không phải lỗi dữ liệu.
-
-    Trả `{"da_chay", "nhom", "da_xoa", "sao_luu", "loi"}`. Không ném: gọi lúc khởi động."""
-    out = {"da_chay": False, "nhom": 0, "da_xoa": 0, "sao_luu": "", "loi": ""}
+def _backup_store(db) -> str:
+    """Copy the whole store file (SQLite backup API: consistent even while WAL is written)."""
+    stamp = _datetime.now().strftime('%Y%m%d-%H%M%S')
+    target = Path(f'{DB_PATH}.bak-truoc-cat-nhom-{stamp}')
+    copy_db = sqlite3.connect(str(target))
     try:
-        with _lock:
-            db = _conn()
-            if db.execute("SELECT 1 FROM sync_state WHERE key=?", (_DAU_CAT_NHOM,)).fetchone():
-                out["da_chay"] = True
-                _don_sao_luu_cat_nhom()
-                return out
-            ds = [int(r[0]) for r in db.execute(
-                "SELECT m.conversation_id FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.chat_type='group' GROUP BY m.conversation_id HAVING COUNT(*) > ?", (int(giu),)).fetchall()]
-            if ds:
-                ngay = datetime.now().strftime("%Y%m%d-%H%M%S")
-                bak = Path(str(DB_PATH) + f".bak-truoc-cat-nhom-{ngay}")
-                dst = sqlite3.connect(str(bak))
+        db.backup(copy_db)
+    finally:
+        copy_db.close()
+    return str(target)
+
+
+def cat_nhom_cu(giu: int = GIU_TIN_NHOM) -> dict[str, Any]:
+    """ONE-TIME migration: groups from before this version are cut to their newest `giu`
+    messages.
+
+    Deleting cannot be undone, so: (1) the whole store file is backed up once first, (2) it
+    runs only when some group is over the limit, (3) a mark in `sync_state` stops it running
+    again, written only AFTER the trim (an interrupted trim simply reruns, which is harmless).
+    Then VACUUM shrinks the file; a failure there (disk full...) only leaves it large.
+
+    Returns {'da_chay', 'nhom', 'da_xoa', 'sao_luu', 'loi'}. Never raises: runs at start-up."""
+    report = {'da_chay': False, 'nhom': 0, 'da_xoa': 0, 'sao_luu': '', 'loi': ''}
+    try:
+        with _session() as db:
+            if _done_before(db, _GROUP_TRIM_MARK):
+                report['da_chay'] = True
+                _prune_trim_backups()
+                return report
+            oversized = db.execute(
+                f'SELECT m.conversation_id {_CHAT_JOIN}'
+                " WHERE c.chat_type='group' GROUP BY m.conversation_id HAVING COUNT(*) > ?",
+                (int(giu),),
+            ).fetchall()
+            chat_ids = [int(row[0]) for row in oversized]
+            if chat_ids:
+                report['sao_luu'] = _backup_store(db)
+                db.execute('BEGIN IMMEDIATE')
                 try:
-                    db.backup(dst)
-                finally:
-                    dst.close()
-                out["sao_luu"] = str(bak)
-                db.execute("BEGIN IMMEDIATE")
-                try:
-                    for cid in ds:
-                        out["da_xoa"] += _cat_nhom_mot_cuoc(db, cid, giu)
-                    db.execute("COMMIT")
+                    for chat_id in chat_ids:
+                        report['da_xoa'] += _cat_nhom_mot_cuoc(db, chat_id, giu)
+                    db.execute('COMMIT')
                 except Exception:
-                    db.execute("ROLLBACK")
+                    db.execute('ROLLBACK')
                     raise
-                out["nhom"] = len(ds)
-            db.execute("INSERT OR REPLACE INTO sync_state(key, value, updated_at) VALUES(?,?,?)",
-                       (_DAU_CAT_NHOM, _json({"nhom": out["nhom"], "da_xoa": out["da_xoa"], "sao_luu": out["sao_luu"]}), _now()))
+                report['nhom'] = len(chat_ids)
+            summary = {k: report[k] for k in ('nhom', 'da_xoa', 'sao_luu')}
+            _set_mark(db, _GROUP_TRIM_MARK, summary)
             db.commit()
-            if out["da_xoa"]:
+            if report['da_xoa']:
                 try:
-                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    db.execute("VACUUM")
-                except Exception as ex:      # noqa: BLE001
-                    print(f"[conversations] gom chỗ trống sau khi cắt nhóm lỗi: {type(ex).__name__}: {ex}", file=sys.stderr)
-        out["da_chay"] = True
-    except Exception as ex:      # noqa: BLE001
-        out["loi"] = f"{type(ex).__name__}: {ex}"
-        print(f"[conversations] cắt nhóm cũ lỗi: {out['loi']}", file=sys.stderr)
-    return out
+                    db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                    db.execute('VACUUM')
+                except Exception as exc:  # noqa: BLE001
+                    print(
+                        f'[conversations] vacuum after group trim failed: {type(exc).__name__}: {exc}',
+                        file=sys.stderr,
+                    )
+        report['da_chay'] = True
+    except Exception as exc:  # noqa: BLE001
+        report['loi'] = f'{type(exc).__name__}: {exc}'
+        print(f"[conversations] group trim failed: {report['loi']}", file=sys.stderr)
+    return report
 
 
-def tin_gan_day(channel: str, account_id: str, external_chat_id: str, limit: int = 30) -> List[dict]:
-    """`limit` tin MỚI NHẤT của một cuộc chat theo khoá kênh, cũ trước mới sau. Chưa có hội thoại thì rỗng.
+def _page_size(limit, fallback: int) -> int:
+    return max(1, min(int(limit or fallback), MAX_TIN_MOT_LAN))
 
-    Dùng làm NGỮ CẢNH cho bot trả lời trong nhóm. Không ném: lỗi kho thì bot trả lời không có ngữ cảnh, không hỏng lượt."""
-    n = max(1, min(int(limit or 30), MAX_TIN_MOT_LAN))
+
+def _newest_rows(db, channel, account_id, external_chat_id, count) -> list:
+    """The `count` newest messages of a chat, oldest first, as plain dicts."""
+    found = db.execute(
+        f'SELECT m.* {_CHAT_JOIN} WHERE {_IN_CHAT} ORDER BY COALESCE(m.seq, m.id) DESC LIMIT ?',
+        (*_chat_args(channel, account_id, external_chat_id), count),
+    ).fetchall()
+    return [dict(row) for row in reversed(found)]
+
+
+def _quiet(label: str, exc: Exception) -> None:
+    print(f'[conversations] {label} failed: {type(exc).__name__}: {exc}', file=sys.stderr)
+
+
+def tin_gan_day(
+    channel: str, account_id: str, external_chat_id: str, limit: int = 30
+) -> list[dict]:
+    """The `limit` NEWEST messages of a chat by its channel key, oldest first; [] when the chat
+    is unknown. Context for a bot answering in a group. Never raises: a store error only means
+    an answer without context."""
+    count = _page_size(limit, 30)
     try:
-        with _lock:
-            rows = _conn().execute(
-                "SELECT m.* FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? ORDER BY COALESCE(m.seq, m.id) DESC LIMIT ?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id), n)).fetchall()
-        return [dict(r) for r in reversed(rows)]
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] đọc tin gần đây lỗi: {type(ex).__name__}: {ex}", file=sys.stderr)
+        with _session() as db:
+            return _newest_rows(db, channel, account_id, external_chat_id, count)
+    except Exception as exc:  # noqa: BLE001
+        _quiet('recent messages read', exc)
         return []
 
 
-def history_window(channel: str, account_id: str, external_chat_id: str, limit: int = 30) -> tuple:
-    """`(rows, newest_id)`: the `limit` newest messages of one chat, oldest first, as `tin_gan_day` reads them, and the
-    highest message row id the chat holds, read under one lock. A bot rebuilds its history of a private
-    chat from the rows and remembers `newest_id`, so its next turn asks only for what was written after it
-    (`messages_after`). `([], 0)` when the chat has no conversation or on a read error. Never raises."""
-    n = max(1, min(int(limit or 30), MAX_TIN_MOT_LAN))
+def history_window(channel: str, account_id: str, external_chat_id: str, limit: int = 30):
+    """`(rows, newest_id)` read under one lock: the `limit` newest messages oldest first (as
+    `tin_gan_day`) and the highest message row id of the chat. A bot rebuilds a private chat's
+    history from the rows and keeps `newest_id`, so next time it asks only for what came after
+    (`messages_after`). `([], 0)` for an unknown chat or a read error. Never raises."""
+    count = _page_size(limit, 30)
     try:
-        with _lock:
-            db = _conn()
-            key = _tai_khoan_id(channel, account_id)
-            rows = db.execute(
-                "SELECT m.* FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? ORDER BY COALESCE(m.seq, m.id) DESC LIMIT ?",
-                (key, str(external_chat_id), n)).fetchall()
+        with _session() as db:
+            rows = _newest_rows(db, channel, account_id, external_chat_id, count)
             top = db.execute(
-                "SELECT MAX(m.id) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=?",
-                (key, str(external_chat_id))).fetchone()
-        return [dict(r) for r in reversed(rows)], (int(top[0] or 0) if top else 0)
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] history window read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+                f'SELECT MAX(m.id) {_CHAT_JOIN} WHERE {_IN_CHAT}',
+                _chat_args(channel, account_id, external_chat_id),
+            ).fetchone()
+        return rows, int(top[0] or 0) if top else 0
+    except Exception as exc:  # noqa: BLE001
+        _quiet('history window read', exc)
         return [], 0
 
 
-def messages_after(channel: str, account_id: str, external_chat_id: str, after_id: int, limit: int = 100) -> List[dict]:
-    """Messages of one chat written after message row `after_id`, in the order they were written (row id), at most
-    `limit` (the oldest ones first). A message imported late from the history keeps its `seq` (see ORDER_KEY), so the
-    caller can tell it belongs further up. `[]` on a read error. Never raises."""
-    n = max(1, min(int(limit or 100), MAX_TIN_MOT_LAN))
+def messages_after(
+    channel: str, account_id: str, external_chat_id: str, after_id: int, limit: int = 100
+) -> list[dict]:
+    """Messages of a chat written after row `after_id`, in write order (row id), at most `limit`
+    (oldest first). A late history import keeps its `seq` (ORDER_KEY), so the caller can tell
+    it belongs higher up. [] on a read error. Never raises."""
+    count = _page_size(limit, 100)
     try:
-        with _lock:
-            rows = _conn().execute(
-                "SELECT m.* FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.id>? ORDER BY m.id ASC LIMIT ?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id), int(after_id or 0), n)).fetchall()
-        return [dict(r) for r in rows]
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] messages after read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        with _session() as db:
+            found = db.execute(
+                f'SELECT m.* {_CHAT_JOIN} WHERE {_IN_CHAT} AND m.id>? ORDER BY m.id ASC LIMIT ?',
+                (
+                    *_chat_args(channel, account_id, external_chat_id),
+                    int(after_id or 0),
+                    count,
+                ),
+            ).fetchall()
+        return [dict(row) for row in found]
+    except Exception as exc:  # noqa: BLE001
+        _quiet('messages after read', exc)
         return []
 
 
-def tin_theo_id(channel: str, account_id: str, external_chat_id: str, external_message_id: str) -> dict:
-    """ONE stored message of a chat by the channel's own message id, `metadata` already parsed; {} if absent.
-
-    Used to find the message a reply quotes (Zalo `replyTo.msgId`). Scoped to the same chat on purpose: a
-    quote never points across chats, and an id from another chat must not leak that chat's content. Never raises."""
-    mid = str(external_message_id or "").strip()
-    if not mid:
+def tin_theo_id(
+    channel: str, account_id: str, external_chat_id: str, external_message_id: str
+) -> dict:
+    """ONE stored message of a chat found by the channel's message id, with `metadata` parsed;
+    {} when absent. Used to find the message a reply quotes (Zalo `replyTo.msgId`). Limited to
+    the same chat on purpose: a quote never crosses chats, and an id from elsewhere must not
+    reveal another chat's words. Never raises."""
+    wanted = str(external_message_id or '').strip()
+    if not wanted:
         return {}
     try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT m.* FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.external_message_id=? LIMIT 1",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id), mid)).fetchone()
-        if r is None:
-            return {}
-        d = dict(r)
-        d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-        return d
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] đọc tin theo id lỗi: {type(ex).__name__}: {ex}", file=sys.stderr)
+        with _session() as db:
+            found = db.execute(
+                f'SELECT m.* {_CHAT_JOIN} WHERE {_IN_CHAT} AND m.external_message_id=? LIMIT 1',
+                (*_chat_args(channel, account_id, external_chat_id), wanted),
+            ).fetchone()
+    except Exception as exc:  # noqa: BLE001
+        _quiet('message by id read', exc)
         return {}
+    if found is None:
+        return {}
+    message = dict(found)
+    message['metadata'] = _loads(message.pop('metadata_json', '{}'), {})
+    return message
 
 
-def own_messages_without_id(channel: str, account_id: str, external_chat_id: str, since: float, n: int = 10) -> list:
-    """Messages this account sent in a chat (the bot, or the owner from the inbox) since `since` that still have no
-    channel message id, newest first: `[{id, text}]`. Never raises.
+_OWN = "m.sender_type IN ('ai', 'human')"
 
-    NAOSO writes those rows before Zalo gives the message an id; the id comes back with the message's echo in the read
-    loop (`zalo_personal_channel.attach_echo_id`). A customer's reaction names the message by that id, so without
-    it a heart on the bot's price quote could not be told apart from a heart on anything else."""
+
+def own_messages_without_id(
+    channel: str, account_id: str, external_chat_id: str, since: float, n: int = 10
+) -> list:
+    """Messages this account sent in a chat (bot, or owner from the inbox) since `since` that
+    still lack a channel message id, newest first: [{id, text}]. Never raises.
+
+    NAOSO stores them before Zalo assigns the id, which returns with the message's echo in the
+    read loop (`zalo_personal_channel.attach_echo_id`). A customer's reaction names its target by
+    that id; without it a heart on the bot's quote could not be told from any other heart."""
     try:
-        with _lock:
-            rows = _conn().execute(
-                "SELECT m.id, m.text FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.sender_type IN ('ai', 'human')"
-                " AND (m.external_message_id IS NULL OR m.external_message_id='') AND m.created_at>=?"
-                " ORDER BY m.id DESC LIMIT ?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id), float(since), int(n))).fetchall()
-        return [dict(r) for r in rows]
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] đọc tin chưa có mã lỗi: {type(ex).__name__}: {ex}", file=sys.stderr)
+        with _session() as db:
+            found = db.execute(
+                f'SELECT m.id, m.text {_CHAT_JOIN} WHERE {_IN_CHAT} AND {_OWN}'
+                " AND (m.external_message_id IS NULL OR m.external_message_id='')"
+                ' AND m.created_at>=? ORDER BY m.id DESC LIMIT ?',
+                (*_chat_args(channel, account_id, external_chat_id), float(since), int(n)),
+            ).fetchall()
+        return [dict(row) for row in found]
+    except Exception as exc:  # noqa: BLE001
+        _quiet('messages without id read', exc)
         return []
 
 
-def known_message_ids(channel: str, account_id: str, external_chat_id: str, ids) -> Optional[set]:
-    """The ids among `ids` already stored in this chat. None when the chat has no conversation yet. Never raises
-    (a read error answers "all known", so nothing is written twice on a bad read)."""
-    wanted = [str(i) for i in (ids or []) if str(i or "")]
+def known_message_ids(channel: str, account_id: str, external_chat_id: str, ids) -> set | None:
+    """Which of `ids` this chat already stores; None when the chat has no conversation yet.
+    Never raises: on a read error every id counts as known, so nothing gets written twice."""
+    wanted = [str(i) for i in (ids or []) if str(i or '')]
     try:
-        with _lock:
-            db = _conn()
-            conv = db.execute("SELECT id FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
-                              (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-            if not conv:
+        with _session() as db:
+            chat = db.execute(
+                'SELECT id FROM conversations WHERE channel_account_id=? AND external_chat_id=?',
+                _chat_args(channel, account_id, external_chat_id),
+            ).fetchone()
+            if chat is None:
                 return None
-            found: set = set()
-            for i in range(0, len(wanted), 500):
-                part = wanted[i:i + 500]
-                rows = db.execute(
-                    "SELECT external_message_id FROM messages WHERE conversation_id=? AND external_message_id IN ("
-                    + ",".join("?" * len(part)) + ")", [int(conv["id"])] + part).fetchall()
-                found.update(str(r[0]) for r in rows)
-            return found
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] known ids read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+            known: set = set()
+            for start in range(0, len(wanted), 500):
+                chunk = wanted[start : start + 500]
+                marks = ','.join('?' * len(chunk))
+                known.update(
+                    str(row[0])
+                    for row in db.execute(
+                        'SELECT external_message_id FROM messages'
+                        f' WHERE conversation_id=? AND external_message_id IN ({marks})',
+                        [int(chat['id']), *chunk],
+                    )
+                )
+            return known
+    except Exception as exc:  # noqa: BLE001
+        _quiet('known ids read', exc)
         return set(wanted)
 
 
-def first_message_at(channel: str, account_id: str, external_chat_id: str) -> Optional[float]:
-    """Time of the oldest message stored in this chat, None when there is none. Never raises (None on a read error)."""
+def _single_time(label: str, sql: str, params) -> float | None:
+    """One timestamp from `sql` (None when NULL or on a read error). Never raises."""
     try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT MIN(m.created_at) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        return float(r[0]) if r and r[0] is not None else None
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] first message read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        with _session() as db:
+            found = db.execute(sql, params).fetchone()
+        return None if found is None or found[0] is None else float(found[0])
+    except Exception as exc:  # noqa: BLE001
+        _quiet(label, exc)
         return None
 
 
-def last_customer_message_at(channel: str, account_id: str, external_chat_id: str) -> Optional[float]:
-    """Time of the newest CUSTOMER message stored in this chat, None when the customer never wrote. Never raises."""
+def first_message_at(channel: str, account_id: str, external_chat_id: str) -> float | None:
+    """Time of the chat's oldest stored message, None when there is none. Never raises."""
+    return _single_time(
+        'first message read',
+        f'SELECT MIN(m.created_at) {_CHAT_JOIN} WHERE {_IN_CHAT}',
+        _chat_args(channel, account_id, external_chat_id),
+    )
+
+
+def last_customer_message_at(channel: str, account_id: str, external_chat_id: str) -> float | None:
+    """Time of the chat's newest CUSTOMER message, None if the customer never wrote."""
+    return _single_time(
+        'last customer message read',
+        f"SELECT MAX(m.created_at) {_CHAT_JOIN} WHERE {_IN_CHAT} AND m.sender_type='customer'",
+        _chat_args(channel, account_id, external_chat_id),
+    )
+
+
+def inbound_mark_at(channel: str, account_id: str, external_chat_id: str) -> float | None:
+    """How far the inbox holds this customer's messages: the newest customer message, or the
+    moment the owner deleted the chat (earlier ones are gone on purpose), whichever is later.
+    None when neither exists or on a read error. Never raises."""
+    params = _chat_args(channel, account_id, external_chat_id)
     try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT MAX(m.created_at) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.sender_type='customer'",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        return float(r[0]) if r and r[0] is not None else None
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] last customer message read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        with _session() as db:
+            wrote = db.execute(
+                f'SELECT MAX(m.created_at) {_CHAT_JOIN}'
+                f" WHERE {_IN_CHAT} AND m.sender_type='customer'",
+                params,
+            ).fetchone()
+            deleted = db.execute(
+                'SELECT deleted_at FROM deleted_chats'
+                ' WHERE channel_account_id=? AND external_chat_id=?',
+                params,
+            ).fetchone()
+        stamps = [float(r[0]) for r in (wrote, deleted) if r is not None and r[0] is not None]
+        return max(stamps, default=None)
+    except Exception as exc:  # noqa: BLE001
+        _quiet('inbound mark read', exc)
         return None
 
 
-def inbound_mark_at(channel: str, account_id: str, external_chat_id: str) -> Optional[float]:
-    """Up to when the inbox holds this customer's messages: the newest customer message stored, or when the owner
-    deleted the chat (what came before is gone on purpose). None when neither. Never raises (None on a read error)."""
+def last_customer_message_on_account(channel: str, account_id: str) -> float | None:
+    """Time of the newest customer message on this channel account, any chat. Never raises."""
+    return _single_time(
+        'account last customer message read',
+        f'SELECT MAX(m.created_at) {_CHAT_JOIN}'
+        " WHERE c.channel_account_id=? AND m.sender_type='customer'",
+        (_tai_khoan_id(channel, account_id),),
+    )
+
+
+def own_messages_between(
+    channel: str, account_id: str, external_chat_id: str, start: float, end: float, n: int = 50
+) -> list:
+    """Messages this account sent in a chat (bot, owner from the inbox or the phone) with
+    `start <= created_at <= end`: [{id, text, external_message_id}], newest first. Never raises."""
     try:
-        key, chat = _tai_khoan_id(channel, account_id), str(external_chat_id)
-        with _lock:
-            db = _conn()
-            r = db.execute(
-                "SELECT MAX(m.created_at) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.sender_type='customer'", (key, chat)).fetchone()
-            d = db.execute("SELECT deleted_at FROM deleted_chats WHERE channel_account_id=? AND external_chat_id=?",
-                           (key, chat)).fetchone()
-        marks = [float(x) for x in ((r[0] if r else None), (d[0] if d else None)) if x is not None]
-        return max(marks) if marks else None
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] inbound mark read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
-        return None
-
-
-def last_customer_message_on_account(channel: str, account_id: str) -> Optional[float]:
-    """Time of the newest customer message stored for this channel account, in any chat. None when there is none.
-    Never raises."""
-    try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT MAX(m.created_at) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND m.sender_type='customer'",
-                (_tai_khoan_id(channel, account_id),)).fetchone()
-        return float(r[0]) if r and r[0] is not None else None
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] last customer message read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
-        return None
-
-
-def own_messages_between(channel: str, account_id: str, external_chat_id: str, start: float, end: float,
-                         n: int = 50) -> list:
-    """Messages this account sent in a chat (the bot, or the owner from the inbox or the phone) with `start <=
-    created_at <= end`: `[{id, text, external_message_id}]`, newest first. Never raises."""
-    try:
-        with _lock:
-            rows = _conn().execute(
-                "SELECT m.id, m.text, m.external_message_id FROM messages m"
-                " JOIN conversations c ON c.id=m.conversation_id"
-                " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.sender_type IN ('ai', 'human')"
-                " AND m.created_at BETWEEN ? AND ? ORDER BY m.id DESC LIMIT ?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id), float(start), float(end),
-                 int(n))).fetchall()
-        return [dict(r) for r in rows]
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] own messages read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        with _session() as db:
+            found = db.execute(
+                f'SELECT m.id, m.text, m.external_message_id {_CHAT_JOIN}'
+                f' WHERE {_IN_CHAT} AND {_OWN}'
+                ' AND m.created_at BETWEEN ? AND ? ORDER BY m.id DESC LIMIT ?',
+                (
+                    *_chat_args(channel, account_id, external_chat_id),
+                    float(start),
+                    float(end),
+                    int(n),
+                ),
+            ).fetchall()
+        return [dict(row) for row in found]
+    except Exception as exc:  # noqa: BLE001
+        _quiet('own messages read', exc)
         return []
 
 
-def set_message_id(row_id: int, external_message_id: str) -> bool:
-    """Give a stored message its channel id (see `own_messages_without_id`). False when the id is empty, already used in the
-    same conversation, or the row already has one. Never raises."""
-    mid = str(external_message_id or "").strip()
-    if not mid:
+def set_message_id(row_id: int, external_message_id: str):
+    """Attach the channel's id to a stored message (see `own_messages_without_id`). False when
+    the id is empty, already taken in the same chat, or the row already has one. Never raises."""
+    wanted = str(external_message_id or '').strip()
+    if not wanted:
         return False
     try:
-        with _lock:
-            db = _conn()
-            r = db.execute("SELECT conversation_id, external_message_id FROM messages WHERE id=?", (int(row_id),)).fetchone()
-            if r is None or str(r["external_message_id"] or ""):
+        with _session() as db:
+            row = db.execute(
+                'SELECT conversation_id, external_message_id FROM messages WHERE id=?',
+                (int(row_id),),
+            ).fetchone()
+            if row is None or str(row['external_message_id'] or ''):
                 return False
-            if db.execute("SELECT 1 FROM messages WHERE conversation_id=? AND external_message_id=?",
-                          (r["conversation_id"], mid)).fetchone():
+            taken = db.execute(
+                'SELECT 1 FROM messages WHERE conversation_id=? AND external_message_id=?',
+                (row['conversation_id'], wanted),
+            ).fetchone()
+            if taken:
                 return False
-            db.execute("UPDATE messages SET external_message_id=? WHERE id=?", (mid, int(row_id)))
+            db.execute(
+                'UPDATE messages SET external_message_id=? WHERE id=?', (wanted, int(row_id))
+            )
             db.commit()
-        return True
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] gắn mã tin lỗi: {type(ex).__name__}: {ex}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        _quiet('message id update', exc)
         return False
+    return True
 
 
+# Why a reply does not show as sent: short codes the inbox translates (no sentences, the
+# screen speaks two languages). 'stale' is never stored; `_delivery_for_display` derives it.
+ZALO_DELIVERY_REASONS = ('superseded', 'silent', 'image_unconfirmed', 'bot_stopped', 'interrupted')
+# Sending takes seconds; a reply still 'sending' after this long was never settled (server
+# stopped mid-send, transport never ran), so the inbox calls the outcome unknown.
+ZALO_SENDING_STALE = 300.0  # seconds
 
-# Why a reply is not shown as sent, as a short code the inbox translates (never a sentence: the screen has two
-# languages). `stale` is never stored: `_zalo_delivery_view` gives it to a reply left on "sending" for too long.
-ZALO_DELIVERY_REASONS = ("superseded", "silent", "image_unconfirmed", "bot_stopped", "interrupted")
-# A send takes seconds. A reply still "sending" after this long was never settled (the server stopped mid-send, or
-# the transport never ran): the inbox then says the outcome is unknown instead of "sending" for ever.
-ZALO_SENDING_STALE = 300.0
 
-
-def _zalo_delivery_view(md, created_at, now: float):
-    """The receipt as the inbox should show it: a "sending" older than ZALO_SENDING_STALE reads as unknown. The
-    stored row is left alone, so a transport that does settle late still wins on the next read."""
-    dl = md.get("zalo_delivery") if isinstance(md, dict) else None
-    if not isinstance(dl, dict) or dl.get("state") != "sending":
+def _delivery_for_display(md, created_at, now: float) -> None:
+    """Show a 'sending' receipt older than ZALO_SENDING_STALE as unknown. Only the copy being
+    displayed changes; a transport that settles late still wins on the next read."""
+    receipt = md.get('zalo_delivery') if isinstance(md, dict) else None
+    if not isinstance(receipt, dict) or receipt.get('state') != 'sending':
         return
     try:
-        old = float(now) - float(created_at or 0) > ZALO_SENDING_STALE
+        age = float(now) - float(created_at or 0)
     except (TypeError, ValueError):
-        old = False
-    if old:
-        md["zalo_delivery"] = {"state": "unknown", "error": "", "reason": "stale"}
+        return
+    if age > ZALO_SENDING_STALE:
+        md['zalo_delivery'] = {'state': 'unknown', 'error': '', 'reason': 'stale'}
 
 
-def set_zalo_delivery(message_id: int, state: str, error: str = "", reason: str = "") -> bool:
-    """Set the send outcome for exactly one pending Zalo AI reply.
+def set_zalo_delivery(message_id: int, state: str, error: str = '', reason: str = '') -> bool:
+    """Settle the send outcome of exactly one pending Zalo AI reply.
 
-    The inbox initially records a bot answer BEFORE transport runs. That is
-    *not* a delivered message. Only the transport may advance it from
-    'sending' to 'accepted', 'failed' or 'unknown' (e.g. CLI timeout).
-    'accepted' means the channel reported success, NOT that a recipient read it.
-    Idempotent: no later call can overwrite a settled receipt.
+    The inbox records a bot answer BEFORE it goes out, which is not a delivery. Only the
+    transport moves it from 'sending' to 'accepted', 'failed', 'unknown' (e.g. a CLI timeout)
+    or 'cancelled'. 'accepted' means the channel reported success, not that anyone read it. A
+    settled receipt is never overwritten.
 
-    `error` is what the gateway said, word for word. `reason` is one of ZALO_DELIVERY_REASONS, for an outcome NAOSO
-    itself decided; anything else is dropped.
-    """
-    if state not in ("accepted", "failed", "unknown", "cancelled"):
+    `error` is the gateway's own words; `reason` is one of ZALO_DELIVERY_REASONS for an outcome
+    NAOSO decided itself, anything else is dropped."""
+    if state not in ('accepted', 'failed', 'unknown', 'cancelled'):
         return False
+    accepted = state == 'accepted'
     try:
-        with _lock:
-            db = _conn()
+        with _session() as db:
             row = db.execute(
-                "SELECT m.metadata_json FROM messages m "
-                "JOIN conversations c ON c.id=m.conversation_id "
-                "WHERE m.id=? AND m.sender_type='ai' "
-                "AND c.channel_account_id LIKE 'zalo_personal:%'",
-                (int(message_id),)).fetchone()
-            if not row:
+                f"SELECT m.metadata_json {_CHAT_JOIN} WHERE m.id=? AND m.sender_type='ai'"
+                " AND c.channel_account_id LIKE 'zalo_personal:%'",
+                (int(message_id),),
+            ).fetchone()
+            if row is None:
                 return False
-            md = _loads(row["metadata_json"], {})
-            delivery = md.get("zalo_delivery") if isinstance(md, dict) else None
-            if not isinstance(delivery, dict) or delivery.get("state") != "sending":
+            meta = _loads(row['metadata_json'], {})
+            receipt = meta.get('zalo_delivery') if isinstance(meta, dict) else None
+            if not isinstance(receipt, dict) or receipt.get('state') != 'sending':
                 return False
-            md["zalo_delivery"] = {
-                "state": state,
-                "error": str(error or "")[:300] if state != "accepted" else "",
-                "reason": reason if state != "accepted" and reason in ZALO_DELIVERY_REASONS else "",
+            meta['zalo_delivery'] = {
+                'state': state,
+                'error': '' if accepted else str(error or '')[:300],
+                'reason': '' if accepted or reason not in ZALO_DELIVERY_REASONS else reason,
             }
-            db.execute("UPDATE messages SET metadata_json=? WHERE id=?",
-                       (_json(md), int(message_id)))
+            db.execute(
+                'UPDATE messages SET metadata_json=? WHERE id=?', (_json(meta), int(message_id))
+            )
             db.commit()
-        return True
-    except Exception as ex:  # noqa: BLE001 - failed receipt never interrupts sending
-        print(f"[conversations] set_zalo_delivery failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - a lost receipt never stops sending
+        _quiet('set_zalo_delivery', exc)
         return False
+    return True
 
 
-# ============================================================
-# Đọc
-# ============================================================
-def _conv_public(r: dict) -> dict:
-    d = dict(r)
-    d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-    # Pinned messages carry snapshots: the list and the 5-second poll get only their ids (`pins_of` reads the rest).
-    if isinstance(d["metadata"], dict) and "pins" in d["metadata"]:
-        d["pin_ids"] = [int(p["id"]) for p in _pin_list({"pins": d["metadata"].pop("pins")})]
-    d["channel_label"] = (_channels.nhan_giao_dien(d.get("channel") or "")
-                          if _channels.spec(d.get("channel") or "") else (d.get("channel") or ""))
-    # How a rename from the inbox reaches the platform: "title", "alias" or "" (NAOSO only). See `channels.rename_kind`.
-    d["rename_remote"] = _channels.rename_kind(d.get("channel") or "", d.get("chat_type") or "")
-    _comment_title(d)
-    if not d.get("title"):
-        if d.get("chat_type") == "group":
-            # KHÔNG mượn tên khách: khách gắn với cuộc chat là NGƯỜI NHẮN ĐẦU TIÊN, nên nhóm
-            # chưa biết tên hiện thành tên một người trong nhóm (chủ thấy nhóm "Test Bot Zalo"
-            # hiện là "Hoàng Ngọc Vương"). Đuôi id đủ để phân biệt các nhóm chưa rõ tên với nhau.
-            cid = str(d.get("external_chat_id") or "")
-            import localefmt
-            d["title"] = (localefmt.chu(f"Nhóm …{cid[-6:]}", f"Group …{cid[-6:]}") if cid
-                          else localefmt.chu("Nhóm chưa rõ tên", "Unnamed group"))
-        else:
-            d["title"] = d.get("customer_name") or d.get("external_chat_id") or ""
-    return d
+# ---- reading ----
+def _conv_public(r: dict) -> dict[str, Any]:
+    """A conversation row as the inbox shows it: parsed metadata, channel label, display title."""
+    chat = dict(r)
+    meta = _loads(chat.pop('metadata_json', '{}'), {})
+    chat['metadata'] = meta
+    # Pin snapshots stay out of the list and the poll; only their ids travel (`pins_of` has more).
+    if isinstance(meta, dict) and 'pins' in meta:
+        chat['pin_ids'] = [int(pin['id']) for pin in _pin_list({'pins': meta.pop('pins')})]
+    channel = chat.get('channel') or ''
+    chat['channel_label'] = (
+        _channels.nhan_giao_dien(channel) if _channels.spec(channel) else channel
+    )
+    # How an inbox rename reaches the platform: 'title', 'alias' or '' (NAOSO only).
+    chat['rename_remote'] = _channels.rename_kind(channel, chat.get('chat_type') or '')
+    _comment_title(chat)
+    if chat.get('title'):
+        return chat
+    if chat.get('chat_type') != 'group':
+        chat['title'] = chat.get('customer_name') or chat.get('external_chat_id') or ''
+        return chat
+    # A group never borrows the customer's name: that customer is just the first person who
+    # wrote, so an unnamed group would look like one member. The id tail tells groups apart.
+    import localefmt
+
+    tail = str(chat.get('external_chat_id') or '')[-6:]
+    if str(chat.get('external_chat_id') or ''):
+        chat['title'] = localefmt.chu(f'Nhóm …{tail}', f'Group …{tail}')
+    else:
+        chat['title'] = localefmt.chu('Nhóm chưa rõ tên', 'Unnamed group')
+    return chat
 
 
-# Tình trạng lọc ở hòm thư. "Đang tiếp quản" = người thật đã nhận cuộc chat, bot im.
-# "Cần trả lời" = khách nhắn cuối mà chưa ai đáp, chưa có người tiếp quản (bot trực hoặc chờ người), VÀ
-#   - là chat riêng, hoặc
-#   - là nhóm mà bot vừa cân nhắc nói rồi im (`hesitant`, từ kho bộ phán xử).
-# Nhóm thì phải có điều kiện thứ hai: bot chỉ nói khi được gọi thì khách nhắn cuối trong nhóm là chuyện bình thường,
-# đếm hết vào "cần trả lời" thì bộ lọc đầy rác và mất tác dụng.
-_LOC_TINH_TRANG = {
-    "unread": "c.unread_count>0",
-    "human": "c.mode='human'",
-}
-_KHACH_CHUA_DAP = "c.last_sender_type='customer' AND c.mode IN ('ai','waiting','draft')"
+# Inbox status filters. 'human': a person took the chat over and the bot is quiet.
+# 'need_reply': the customer wrote last, nobody answered, no person took over (bot on duty or
+# waiting), AND it is a private chat or a group where the bot considered speaking and kept
+# quiet (`hesitant`, from the reply judge). Groups need that second condition: a bot that only
+# answers when called leaves the customer as last writer all the time, which would flood the filter.
+_LOC_TINH_TRANG = {'unread': 'c.unread_count>0', 'human': "c.mode='human'"}
+_UNANSWERED = "c.last_sender_type='customer' AND c.mode IN ('ai','waiting','draft')"
 
 
-def _sql_can_tra_loi(hesitant) -> tuple:
-    """(điều kiện SQL, tham số) của "cần trả lời". `hesitant`: các cặp (bot_id, chat_id) nhóm bot đã cân nhắc rồi im."""
-    pairs = [(str(a), str(b)) for a, b in (hesitant or [])][:200]
+def _need_reply_sql(hesitant) -> tuple:
+    """(SQL condition, params) for 'need_reply'. `hesitant`: (bot_id, chat_id) pairs of groups
+    where the bot thought about answering and stayed quiet."""
+    pairs = [(str(bot), str(chat)) for bot, chat in (hesitant or [])][:200]
     if not pairs:
-        return f"({_KHACH_CHUA_DAP} AND c.chat_type='private')", []
-    vals = ",".join(["(?,?)"] * len(pairs))
-    return (f"({_KHACH_CHUA_DAP} AND (c.chat_type='private' OR (c.bot_id, c.external_chat_id) IN (VALUES {vals})))",
-            [x for p in pairs for x in p])
+        return f"({_UNANSWERED} AND c.chat_type='private')", []
+    rows = ','.join(['(?,?)'] * len(pairs))
+    sql = (
+        f"({_UNANSWERED} AND (c.chat_type='private'"
+        f' OR (c.bot_id, c.external_chat_id) IN (VALUES {rows})))'
+    )
+    return sql, [value for pair in pairs for value in pair]
 
 
-def can_tra_loi(item: dict, hesitant=None) -> bool:
-    """Bản Python của điều kiện SQL ở trên, cho từng hàng danh sách (thẻ "Cần trả lời")."""
-    if item.get("last_sender_type") != "customer" or str(item.get("mode") or "ai") not in ("ai", "waiting", "draft"):
+def can_tra_loi(item: dict, hesitant=None):
+    """The SQL rule above applied to one list row (the "Needs reply" badge)."""
+    waiting_mode = str(item.get('mode') or 'ai') in ('ai', 'waiting', 'draft')
+    if item.get('last_sender_type') != 'customer' or not waiting_mode:
         return False
-    if item.get("chat_type") != "group":
+    if item.get('chat_type') == 'group':
+        quiet = {(str(bot), str(chat)) for bot, chat in (hesitant or [])}
+        key = (str(item.get('bot_id') or ''), str(item.get('external_chat_id') or ''))
+        return key in quiet
+    return True
+
+
+# Zalo posts "X đã đồng ý kết bạn" / "Bạn vừa kết bạn với X" into the chat as though the other
+# side typed it. Nobody waits for an answer, so such a line never puts a chat under "Needs you".
+_FRIEND_NOTICE = re.compile(
+    '(đã đồng ý kết bạn|vừa kết bạn với|đã trở thành bạn'
+    '|accepted your friend request|are now friends)',
+    re.IGNORECASE,
+)
+
+
+def la_tin_ket_ban(text: Any):
+    """Whether the message only reports an accepted friend request (no question in it)."""
+    return _FRIEND_NOTICE.search(str(text or '')) is not None
+
+
+def khach_dang_cho(item: dict, hesitant=None):
+    """A customer is waiting for the OWNER right now ("Needs you"): the customer wrote last and
+    nobody answered (`can_tra_loi`), the owner has not opened the chat since (it is unread; a
+    visit or a reply removes it until the customer writes again), and it is more than a
+    friend-request notice."""
+    return (
+        can_tra_loi(item, hesitant)
+        and int(item.get('unread_count') or 0) > 0
+        and not la_tin_ket_ban(item.get('last_message'))
+    )
+
+
+BOT_KHONG_CO = '-'  # `bot_id` filter value selecting chats with no bot on duty
+
+# A Facebook post id typed into the search box (the ad card's "Comments" button).
+_POST_ID_RE = re.compile(r'\d{5,25}_\d{5,25}')
+
+
+def is_comment_chat(conv: dict):
+    """Whether a conversation row (`channel_account_id`, `external_chat_id`) is a public
+    comment thread."""
+    row = conv or {}
+    channel = str(row.get('channel_account_id') or '').partition(':')[0]
+    if channel == 'threads':
         return True
-    return (str(item.get("bot_id") or ""), str(item.get("external_chat_id") or "")) in {
-        (str(a), str(b)) for a, b in (hesitant or [])}
+    chat = str(row.get('external_chat_id') or '')
+    return channel == 'messenger' and chat.startswith(('cmt:', 'igc:'))
 
 
-# Zalo writes "X đã đồng ý kết bạn" / "Bạn vừa kết bạn với X" into the chat as if the other side had typed it. Nobody is
-# waiting for an answer to that, so it never puts a chat under "Needs you".
-_TIN_KET_BAN = re.compile(r"(đã đồng ý kết bạn|vừa kết bạn với|đã trở thành bạn|accepted your friend request|are now friends)",
-                          re.IGNORECASE)
-
-
-def la_tin_ket_ban(text: Any) -> bool:
-    """The message only says a friend request was accepted (no question in it)."""
-    return bool(_TIN_KET_BAN.search(str(text or "")))
-
-
-def khach_dang_cho(item: dict, hesitant=None) -> bool:
-    """A customer waits for the OWNER right now ("Needs you"): the last message is the customer's and nobody
-    answered it (`can_tra_loi`), the owner has not opened the chat since (it is still unread: opening it, or a reply, takes
-    it off the list until the customer writes again), and it is more than a friend-request notice."""
-    if not can_tra_loi(item, hesitant):
-        return False
-    if int(item.get("unread_count") or 0) <= 0:
-        return False
-    return not la_tin_ket_ban(item.get("last_message"))
-
-
-BOT_KHONG_CO = "-"      # giá trị `bot_id` của bộ lọc để chỉ lấy cuộc chat KHÔNG có bot trực
-
-
-# A Facebook post id as typed in the search box (the ad card's "Comments" button looks one up).
-_POST_ID_RE = re.compile(r"\d{5,25}_\d{5,25}")
-
-
-def is_comment_chat(conv: dict) -> bool:
-    """Whether a conversation row (`channel_account_id`, `external_chat_id`) is a public comment thread."""
-    c = conv or {}
-    channel = str(c.get("channel_account_id") or "").split(":", 1)[0]
-    if channel == "threads":
-        return True
-    return channel == "messenger" and str(c.get("external_chat_id") or "").startswith(("cmt:", "igc:"))
-
-
-def _comment_title(d: dict) -> None:
-    """A comment thread is named after the customer who wrote its top-level comment. The channel names a thread after
-    its post ("Bình luận: <post>"); that name moves to `thread_title` and the customer's name takes `title`. A name the owner
-    gave the thread (title differs from the channel's) stays. The customer of a thread is its first writer, which is
-    the top-level comment's author whenever the thread started there. No name known: the post name stays."""
+def _comment_title(d: dict):
+    """Name a comment thread after the customer of its top-level comment. The channel names it
+    after the post ("Bình luận: <post>"); that moves to `thread_title`. A name the owner chose
+    (differing from the channel's) is kept, and with no customer name the post name stays."""
     if not is_comment_chat(d):
         return
-    title = str(d.get("title") or "")
-    name = str(d.get("customer_name") or "").strip()
-    auto = not title or title == str(d.get("channel_title") or title)
-    if auto and name and name != title:
-        d["thread_title"] = title
-        d["title"] = name
+    shown = str(d.get('title') or '')
+    person = str(d.get('customer_name') or '').strip()
+    channel_named = not shown or shown == str(d.get('channel_title') or shown)
+    if channel_named and person and person != shown:
+        d['thread_title'], d['title'] = shown, person
 
 
-def set_message_meta(message_id: int, patch: dict) -> bool:
-    """Merge `patch` into one message's metadata (a key set to None is removed). False when there is no such message."""
+def _meta_dict(raw) -> dict:
+    value = _loads(raw, {})
+    return value if isinstance(value, dict) else {}
+
+
+def set_message_meta(message_id: int, patch: dict):
+    """Merge `patch` into one message's metadata (a None value removes the key). False when the
+    message does not exist."""
     if not isinstance(patch, dict) or not patch:
         return False
-    with _lock:
-        db = _conn()
-        r = db.execute("SELECT metadata_json FROM messages WHERE id=?", (int(message_id),)).fetchone()
-        if r is None:
+    with _session() as db:
+        row = db.execute(
+            'SELECT metadata_json FROM messages WHERE id=?', (int(message_id),)
+        ).fetchone()
+        if row is None:
             return False
-        meta = _loads(r["metadata_json"], {})
-        if not isinstance(meta, dict):
-            meta = {}
-        for k, v in patch.items():
-            if v is None:
-                meta.pop(k, None)
+        meta = _meta_dict(row['metadata_json'])
+        for key, value in patch.items():
+            if value is None:
+                meta.pop(key, None)
             else:
-                meta[k] = v
-        db.execute("UPDATE messages SET metadata_json=? WHERE id=?", (_json(meta), int(message_id)))
+                meta[key] = value
+        db.execute('UPDATE messages SET metadata_json=? WHERE id=?', (_json(meta), int(message_id)))
         db.commit()
     return True
 
 
-def private_chat_of_comment(account_key: str, comment_id: str) -> int:
-    """The private chat (Messenger or Instagram direct messages) that a private reply to comment `comment_id` opened,
-    or 0. Newer replies mark the comment itself (`metadata.private_dm`); older ones only left `from_comment` on the
-    first message of that private chat."""
-    cid = str(comment_id or "").strip()
-    if not cid:
+def private_chat_of_comment(account_key: str, comment_id: str):
+    """The private chat (Messenger or Instagram DM) a private reply to comment `comment_id`
+    opened, or 0. Newer replies mark the comment (`metadata.private_dm`); older ones only left
+    `from_comment` on the first message of the private chat."""
+    comment = str(comment_id or '').strip()
+    if not comment:
         return 0
-    with _lock:
-        db = _conn()
-        rows = db.execute(
-            "SELECT m.metadata_json FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-            " WHERE c.channel_account_id=? AND m.external_message_id=? AND m.sender_type='customer'",
-            (str(account_key), cid)).fetchall()
-        for r in rows:
-            meta = _loads(r["metadata_json"], {})
-            dm = int((meta or {}).get("private_dm") or 0) if isinstance(meta, dict) else 0
-            if dm and db.execute("SELECT 1 FROM conversations WHERE id=?", (dm,)).fetchone():
-                return dm
-        r = db.execute(
-            "SELECT m.conversation_id FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-            " WHERE c.channel_account_id=? AND m.metadata_json LIKE ? ORDER BY m.id DESC LIMIT 1",
-            (str(account_key), f'%"from_comment": {_json(cid)}%')).fetchone()
-    return int(r[0]) if r else 0
+    account = str(account_key)
+    with _session() as db:
+        marked = db.execute(
+            f'SELECT m.metadata_json {_CHAT_JOIN} WHERE c.channel_account_id=?'
+            " AND m.external_message_id=? AND m.sender_type='customer'",
+            (account, comment),
+        ).fetchall()
+        for row in marked:
+            meta = _loads(row['metadata_json'], {})
+            target = int((meta or {}).get('private_dm') or 0) if isinstance(meta, dict) else 0
+            exists = (
+                target
+                and db.execute('SELECT 1 FROM conversations WHERE id=?', (target,)).fetchone()
+            )
+            if exists:
+                return target
+        legacy = db.execute(
+            f'SELECT m.conversation_id {_CHAT_JOIN} WHERE c.channel_account_id=?'
+            ' AND m.metadata_json LIKE ? ORDER BY m.id DESC LIMIT 1',
+            (account, f'%"from_comment": {_json(comment)}%'),
+        ).fetchone()
+    return int(legacy[0]) if legacy else 0
 
 
-# Rules the owner taught for ONE chat (inbox "Bàn với Agent", "Chỉ khách này"). Kept apart from the customer
-# profile: the profile is model-written data the bot is told never to take orders from, and a group or a comment thread
-# has no profile the bot reads. These are the owner's own words, read on every bot turn of that chat.
-TAUGHT_RULES_MAX = 20
-TAUGHT_RULE_CHARS = 300
+# Rules the owner taught for ONE chat (inbox "Bàn với Agent", "Chỉ khách này"). Separate from the
+# customer profile, which the model writes and the bot must never take orders from (and which a
+# group or comment thread does not have). These are the owner's words, read on every bot turn.
+TAUGHT_RULES_MAX, TAUGHT_RULE_CHARS = 20, 300  # rules per chat, characters per rule
 
 
-def taught_rules(conv: dict) -> List[dict]:
+def taught_rules(conv: dict) -> list[dict]:
     """[{key, text, at}] of a conversation row (`metadata.taught_rules`), oldest first."""
-    v = ((conv or {}).get("metadata") or {}).get("taught_rules")
-    return [r for r in v if isinstance(r, dict) and str(r.get("text") or "").strip()] if isinstance(v, list) else []
+    stored = ((conv or {}).get('metadata') or {}).get('taught_rules')
+    if not isinstance(stored, list):
+        return []
+    return [
+        rule for rule in stored if isinstance(rule, dict) and str(rule.get('text') or '').strip()
+    ]
 
 
-def add_taught_rule(conversation_id: int, key: str, text: str) -> bool:
-    """Keep one owner rule on a chat (the same key once). False when there is no such conversation or the chat already
-    holds `TAUGHT_RULES_MAX` rules."""
-    c = chi_tiet(int(conversation_id))
-    if not c:
+def add_taught_rule(conversation_id: int, key: str, text: str):
+    """Keep one owner rule on a chat (one per key). False when the chat does not exist or
+    already holds TAUGHT_RULES_MAX rules."""
+    chat = chi_tiet(int(conversation_id))
+    if not chat:
         return False
-    rules = [r for r in taught_rules(c) if r.get("key") != key]
-    if len(rules) >= TAUGHT_RULES_MAX:
+    kept = [rule for rule in taught_rules(chat) if rule.get('key') != key]
+    if len(kept) >= TAUGHT_RULES_MAX:
         return False
-    rules.append({"key": str(key), "text": " ".join(str(text or "").split())[:TAUGHT_RULE_CHARS], "at": _now()})
-    return _set_meta_key(int(conversation_id), "taught_rules", rules)
+    words = ' '.join(str(text or '').split())[:TAUGHT_RULE_CHARS]
+    kept.append({'key': str(key), 'text': words, 'at': _now()})
+    return _set_meta_key(int(conversation_id), 'taught_rules', kept)
 
 
-def remove_taught_rule(conversation_id: int, key: str) -> bool:
-    """Drop one owner rule of a chat. True when it was there."""
-    c = chi_tiet(int(conversation_id))
-    rules = taught_rules(c or {})
-    left = [r for r in rules if r.get("key") != key]
-    if not c or len(left) == len(rules):
-        return False
-    return _set_meta_key(int(conversation_id), "taught_rules", left or None)
+def remove_taught_rule(conversation_id: int, key: str):
+    """Drop one owner rule from a chat. True when it was there."""
+    chat = chi_tiet(int(conversation_id))
+    before = taught_rules(chat or {})
+    after = [rule for rule in before if rule.get('key') != key]
+    if chat and len(after) != len(before):
+        return _set_meta_key(int(conversation_id), 'taught_rules', after or None)
+    return False
 
 
-def taught_rules_of_chat(channel: str, account_id: str, external_chat_id: str) -> List[str]:
-    """The owner's rules for one chat by its channel key, for the bot's prompt. [] on any miss; never raises."""
+def _chat_meta_by_key(channel, account_id, external_chat_id) -> dict:
+    """Metadata of a chat by its channel key ({} when the chat is unknown)."""
+    with _session() as db:
+        row = db.execute(
+            'SELECT metadata_json FROM conversations'
+            ' WHERE channel_account_id=? AND external_chat_id=?',
+            _chat_args(channel, account_id, external_chat_id),
+        ).fetchone()
+    return _loads(row['metadata_json'], {}) if row else {}
+
+
+def taught_rules_of_chat(channel: str, account_id: str, external_chat_id: str) -> list[str]:
+    """The owner's rules for one chat by channel key, for the bot's prompt; [] on any miss.
+    Never raises."""
     try:
-        with _lock:
-            r = _conn().execute("SELECT metadata_json FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
-                                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        meta = _loads(r["metadata_json"], {}) if r else {}
-        return [str(x["text"]) for x in taught_rules({"metadata": meta if isinstance(meta, dict) else {}})]
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] taught rules read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
+        meta = _chat_meta_by_key(channel, account_id, external_chat_id)
+        holder = {'metadata': meta if isinstance(meta, dict) else {}}
+        return [str(rule['text']) for rule in taught_rules(holder)]
+    except Exception as exc:  # noqa: BLE001
+        _quiet('taught rules read', exc)
         return []
 
 
+def _equals(column: str, value, where: list, params: list) -> None:
+    where.append(f'{column}=?')
+    params.append(value)
 
 
-def danh_sach(channel: str = "", bot_id: str = "", account_id: str = "", q: str = "",
-              mode: str = "", limit: int = 50, offset: int = 0, status: str = "", chat_type: str = "",
-              hesitant=None, tag: int = 0, has_contact: bool = False, sort: str = "",
-              hidden: str = "", account_ids=None, ids=None, tags_any=None, tags_none=None,
-              since: float = 0, until: float = 0, last_by: str = "", pinned: bool = False,
-              _light: bool = False, exclude_account_ids=None) -> List[dict]:
-    """Danh sách hội thoại, ĐÃ GHIM rồi tới MỚI NHẤT TRƯỚC, kèm tên khách và kênh.
+def danh_sach(
+    channel: str = '',
+    bot_id: str = '',
+    account_id: str = '',
+    q: str = '',
+    mode: str = '',
+    limit: int = 50,
+    offset: int = 0,
+    status: str = '',
+    chat_type: str = '',
+    hesitant=None,
+    tag: int = 0,
+    has_contact: bool = False,
+    sort: str = '',
+    hidden: str = '',
+    account_ids=None,
+    ids=None,
+    tags_any=None,
+    tags_none=None,
+    since: float = 0,
+    until: float = 0,
+    last_by: str = '',
+    pinned: bool = False,
+    _light: bool = False,
+    exclude_account_ids=None,
+) -> list[dict]:
+    """Conversations, PINNED first and then NEWEST first, with customer and channel names.
 
-    `q` tìm theo tên khách, tiêu đề, id chat, tin cuối (LIKE, không phân biệt hoa thường).
-    `status` (unread | need_reply | human) và `chat_type` (group | private): giá trị lạ thì BỎ QUA bộ lọc đó, vì
-    một giá trị cũ còn lưu ở trình duyệt không được làm hòm thư trống trơn. `bot_id="-"`: chỉ cuộc chat không có bot.
+    `q` searches customer name, title, chat id and last message (LIKE, case-insensitive).
+    Unknown `status` (unread | need_reply | human) or `chat_type` (group | private) values are
+    IGNORED, so a stale value saved in a browser never empties the inbox. `bot_id='-'`: only
+    chats without a bot.
 
-    `tag` (an inbox tag id): only conversations carrying it. `has_contact`: only conversations where the customer left a
-    phone number or email. `sort="waiting"`: conversations whose last message is an unanswered customer message come
-    first, the one waiting longest on top (the rest follow, newest first). Each row carries `tags`.
+    `tag` (an inbox tag id): only chats carrying it. `has_contact`: only chats where the
+    customer left a phone or email. `sort='waiting'`: unanswered customer messages first, the
+    longest waiting on top, then the rest newest first. Every row carries `tags`.
 
-    `hidden` (row menu "Hide conversation"): "exclude" leaves hidden conversations out (the inbox list),
-    "only" returns just them (the "Hidden" filter), "" ignores the flag (other callers, such as the bot form's chat
-    picker, still see every chat).
+    `hidden` (row menu "Hide conversation"): 'exclude' drops hidden chats (the inbox list),
+    'only' returns just them (the "Hidden" filter), '' ignores the flag (other callers such as
+    the bot form's chat picker see every chat).
 
-    `account_ids` (several account keys, "<channel>:<id>") keeps only those accounts, the
-    channel picker's ticks; `ids` keeps only these conversation ids, in the usual order (the inbox filters by who is
-    handling a chat in Python, then asks for one page of the ids it kept); `tags_any` / `tags_none` (tag ids) keep
-    conversations carrying at least one of, or none of, those tags.
-    """
-    n = max(1, min(int(limit or 50), MAX_STATE_ROWS if _light else MAX_DANH_SACH))
-    o = max(0, int(offset or 0))
-    where, args = _base_where(account_ids, ids, tags_any, tags_none, since, until, last_by, pinned,
-                              exclude_account_ids)
+    `account_ids` (account keys "<channel>:<id>") keeps those accounts, the channel picker's
+    ticks; `ids` keeps just these conversation ids in the usual order (the inbox filters by who
+    handles a chat in Python, then asks for one page of the ids it kept); `tags_any` /
+    `tags_none` keep chats with at least one, or none, of those tag ids."""
+    ceiling = MAX_STATE_ROWS if _light else MAX_DANH_SACH
+    page = max(1, min(int(limit or 50), ceiling))
+    skip = max(0, int(offset or 0))
+    where, params = _base_where(
+        account_ids, ids, tags_any, tags_none, since, until, last_by, pinned, exclude_account_ids
+    )
     if channel:
-        where.append("a.channel=?"); args.append(str(channel))
+        _equals('a.channel', str(channel), where, params)
     if bot_id == BOT_KHONG_CO:
         where.append("c.bot_id=''")
     elif bot_id:
-        where.append("c.bot_id=?"); args.append(str(bot_id))
-    if status == "need_reply":
-        sql_nr, args_nr = _sql_can_tra_loi(hesitant)
-        where.append(sql_nr); args += args_nr
+        _equals('c.bot_id', str(bot_id), where, params)
+    if status == 'need_reply':
+        clause, extra = _need_reply_sql(hesitant)
+        where.append(clause)
+        params.extend(extra)
     elif status in _LOC_TINH_TRANG:
-        where.append("(" + _LOC_TINH_TRANG[status] + ")")
-    if chat_type in ("group", "private"):
-        where.append("c.chat_type=?"); args.append(chat_type)
+        where.append(f'({_LOC_TINH_TRANG[status]})')
+    if chat_type in ('group', 'private'):
+        _equals('c.chat_type', chat_type, where, params)
     if account_id:
-        where.append("c.channel_account_id=?"); args.append(str(account_id))
+        _equals('c.channel_account_id', str(account_id), where, params)
     if mode:
-        where.append("c.mode=?"); args.append(str(mode))
+        _equals('c.mode', str(mode), where, params)
     if tag and int(tag) > 0:
-        where.append("c.id IN (SELECT conversation_id FROM conversation_tags WHERE tag_id=?)"); args.append(int(tag))
+        where.append('c.id IN (SELECT conversation_id FROM conversation_tags WHERE tag_id=?)')
+        params.append(int(tag))
     if has_contact:
         where.append("c.contact!=''")
-    if hidden == "exclude":
-        where.append("c.hidden=0")
-    elif hidden == "only":
-        where.append("c.hidden=1")
+    hidden_filter = {'exclude': 'c.hidden=0', 'only': 'c.hidden=1'}.get(hidden)
+    if hidden_filter:
+        where.append(hidden_filter)
     if q:
-        like = f"%{str(q).strip()}%"
-        dk = ["k.name LIKE ?", "c.title LIKE ?", "c.external_chat_id LIKE ?", "c.last_message LIKE ?"]
-        args += [like, like, like, like]
-        # Gõ số điện thoại: khớp số đã lưu của khách theo cả dạng 0912... lẫn 84912..., và id cuộc chat của những kênh lấy
-        # chính số làm id (WhatsApp giữ 84912...). Viết cách quãng "0912 345 678" cũng khớp.
-        for v in bien_the_sdt(q):
-            dk += ["k.phone LIKE ?", "c.external_chat_id LIKE ?"]
-            args += [f"%{v}%", f"%{v}%"]
-        if _POST_ID_RE.fullmatch(str(q).strip()):
-            # A Facebook post id (the ad card's "Comments" button): the comment threads under that post
-            # (`metadata.post.id`) and the chats opened from an ad on it (`metadata.ad.id`).
-            dk.append("c.metadata_json LIKE ?"); args.append(f'%"{str(q).strip()}"%')
-        where.append("(" + " OR ".join(dk) + ")")
-    cols = ("c.id, c.bot_id, c.chat_type, c.external_chat_id, c.channel_account_id, c.mode, c.last_sender_type,"
-            " c.unread_count, c.last_message, c.metadata_json, a.channel AS channel" if _light else
-            "c.*, a.channel AS channel, a.display_name AS account_name,"
-            " k.name AS customer_name, k.external_user_id AS customer_external_id, k.phone AS customer_phone")
-    sql = (
-        "SELECT " + cols +
-        " FROM conversations c"
-        " JOIN channel_accounts a ON a.id=c.channel_account_id"
-        " LEFT JOIN customers k ON k.id=c.customer_id"
-        + (" WHERE " + " AND ".join(where) if where else "")
-        + (" ORDER BY " + _SORT_WAITING if sort == "waiting" else
-           " ORDER BY c.pinned DESC, COALESCE(c.last_message_at, c.updated_at) DESC, c.id DESC")
-        + " LIMIT ? OFFSET ?"
-    )
-    args += [n, o]
-    with _lock:
-        rows = _conn().execute(sql, args).fetchall()
+        needle = str(q).strip()
+        pattern = f'%{needle}%'
+        tests = ['k.name', 'c.title', 'c.external_chat_id', 'c.last_message']
+        params.extend([pattern] * len(tests))
+        tests = [f'{column} LIKE ?' for column in tests]
+        # A typed phone number matches the stored customer number as 0912... or 84912..., and
+        # the chat id of channels that use the number itself (WhatsApp keeps 84912...). Spaced
+        # input ("0912 345 678") matches too.
+        for variant in bien_the_sdt(q):
+            tests += ['k.phone LIKE ?', 'c.external_chat_id LIKE ?']
+            params += [f'%{variant}%'] * 2
+        if _POST_ID_RE.fullmatch(needle):
+            # A Facebook post id (the ad card's "Comments" button): threads under that post
+            # (`metadata.post.id`) and chats opened from an ad on it (`metadata.ad.id`).
+            tests.append('c.metadata_json LIKE ?')
+            params.append(f'%"{needle}"%')
+        where.append('(' + ' OR '.join(tests) + ')')
     if _light:
-        out = []
-        for r in rows:
-            d = _row(r)
-            d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-            out.append(d)
-        return out
-    out = [_conv_public(_row(r)) for r in rows]
-    tags = conversation_tags([c["id"] for c in out])
-    for c in out:
-        c["tags"] = tags.get(int(c["id"]), [])
-    return out
+        columns = (
+            'c.id, c.bot_id, c.chat_type, c.external_chat_id, c.channel_account_id, c.mode,'
+            ' c.last_sender_type, c.unread_count, c.last_message, c.metadata_json,'
+            ' a.channel AS channel'
+        )
+    else:
+        columns = (
+            'c.*, a.channel AS channel, a.display_name AS account_name, k.name AS customer_name,'
+            ' k.external_user_id AS customer_external_id, k.phone AS customer_phone'
+        )
+    if sort == 'waiting':
+        order = _SORT_WAITING
+    else:
+        order = 'c.pinned DESC, COALESCE(c.last_message_at, c.updated_at) DESC, c.id DESC'
+    filters = f' WHERE {" AND ".join(where)}' if where else ''
+    query = (
+        f'SELECT {columns} FROM conversations c'
+        ' JOIN channel_accounts a ON a.id=c.channel_account_id'
+        ' LEFT JOIN customers k ON k.id=c.customer_id'
+        f'{filters} ORDER BY {order} LIMIT ? OFFSET ?'
+    )
+    params += [page, skip]
+    with _session() as db:
+        found = db.execute(query, params).fetchall()
+    if _light:
+        light_rows = []
+        for row in found:
+            item = _row(row)
+            item['metadata'] = _loads(item.pop('metadata_json', '{}'), {})
+            light_rows.append(item)
+        return light_rows
+    chats = [_conv_public(_row(row)) for row in found]
+    tag_map = conversation_tags([chat['id'] for chat in chats])
+    for chat in chats:
+        chat['tags'] = tag_map.get(int(chat['id']), [])
+    return chats
 
 
-# "Waiting longest" (Pancake's "đợi phản hồi lâu nhất"): an unanswered customer message first, oldest of those on top.
-_SORT_WAITING = (f"CASE WHEN {_KHACH_CHUA_DAP} THEN 0 ELSE 1 END,"
-                 f" CASE WHEN {_KHACH_CHUA_DAP} THEN COALESCE(c.last_message_at, c.updated_at) END ASC,"
-                 " COALESCE(c.last_message_at, c.updated_at) DESC, c.id DESC")
+# "Waiting longest" (Pancake's oldest-unanswered order): unanswered customer messages first,
+# the oldest of them on top, then everything else newest first.
+_SORT_WAITING = (
+    f'CASE WHEN {_UNANSWERED} THEN 0 ELSE 1 END,'
+    f' CASE WHEN {_UNANSWERED} THEN COALESCE(c.last_message_at, c.updated_at) END ASC,'
+    ' COALESCE(c.last_message_at, c.updated_at) DESC, c.id DESC'
+)
 
 
-def dem_bo_loc(hesitant=None, exclude_account_ids=None) -> dict:
-    """Số hội thoại cho từng lựa chọn của bộ lọc hòm thư, tính trên TOÀN hòm thư và không phụ thuộc bộ lọc đang
-    chọn: con số ở dropdown không nhảy mỗi lần lọc, và biết bot nào còn việc mà không phải mở ra xem.
+def dem_bo_loc(hesitant=None, exclude_account_ids=None) -> dict[str, Any]:
+    """How many conversations each inbox filter option holds, counted over the WHOLE inbox and
+    independent of the current filter, so the dropdown numbers stay put and show which bot has
+    work without opening it.
 
-    `{"tong", "bots": {bot_id: {tong, unread, need_reply, human}}, "status": {...}, "type": {group, private}}`.
-    Cuộc chat không có bot trực nằm ở khoá "" của `bots`.
+    {'tong', 'bots': {bot_id: {tong, unread, need_reply, human}}, 'status': {...},
+    'type': {group, private}, 'has_contact'}; chats with no bot sit under key ''.
 
-    Hidden conversations are left out of every count, the same as they are left out of the list, so
-    "All bots (N)" matches what the list shows and drops by one when a chat is hidden. They are counted once, in
-    `status.hidden`, for the "Hidden" filter option.
-    """
-    sql_nr, args_nr = _sql_can_tra_loi(hesitant)
-    where_x, args_x = _exclude_accounts_sql(exclude_account_ids)
-    and_x = "".join(" AND " + w for w in where_x)
-    with _lock:
-        rows = _conn().execute(
-            "SELECT c.bot_id AS bot_id, COUNT(*) AS tong,"
-            " SUM(CASE WHEN c.unread_count>0 THEN 1 ELSE 0 END) AS unread,"
-            f" SUM(CASE WHEN {sql_nr} THEN 1 ELSE 0 END) AS need_reply,"
-            " SUM(CASE WHEN c.mode='human' THEN 1 ELSE 0 END) AS human,"
-            " SUM(CASE WHEN c.chat_type='group' THEN 1 ELSE 0 END) AS grp,"
-            " SUM(CASE WHEN c.contact!='' THEN 1 ELSE 0 END) AS contact"
-            " FROM conversations c WHERE c.hidden=0" + and_x + " GROUP BY c.bot_id", args_nr + args_x).fetchall()
-        n_hidden = _conn().execute("SELECT COUNT(*) FROM conversations c WHERE c.hidden=1" + and_x, args_x).fetchone()[0]
-    out = {"tong": 0, "bots": {}, "status": {"unread": 0, "need_reply": 0, "human": 0, "hidden": int(n_hidden or 0)},
-           "type": {"group": 0, "private": 0}, "has_contact": 0}
-    for r in rows:
-        tong = int(r["tong"] or 0)
-        out["tong"] += tong
-        out["bots"][str(r["bot_id"] or "")] = {
-            "tong": tong, "unread": int(r["unread"] or 0), "need_reply": int(r["need_reply"] or 0),
-            "human": int(r["human"] or 0)}
-        for k in ("unread", "need_reply", "human"):
-            out["status"][k] += int(r[k] or 0)
-        out["type"]["group"] += int(r["grp"] or 0)
-        out["type"]["private"] += tong - int(r["grp"] or 0)
-        out["has_contact"] += int(r["contact"] or 0)
-    return out
-
-
-LAST_BY = ("customer", "ai", "human")
-
-
-def _exclude_accounts_sql(exclude_account_ids) -> tuple:
-    """WHERE part leaving out conversations of these account keys (the accounts of other brains)."""
-    keys = [str(a) for a in (exclude_account_ids or []) if str(a).strip()][:500]
-    if not keys:
-        return [], []
-    return ["c.channel_account_id NOT IN (" + ",".join("?" * len(keys)) + ")"], keys
+    Hidden chats are left out of every count, as they are left out of the list, so "All bots
+    (N)" matches the list. They are counted once, in `status.hidden`, for the "Hidden" option."""
+    need_sql, need_params = _need_reply_sql(hesitant)
+    skip_sql, skip_params = _exclude_accounts_sql(exclude_account_ids)
+    narrowing = ''.join(f' AND {part}' for part in skip_sql)
+    totals = (
+        'SELECT c.bot_id AS bot_id, COUNT(*) AS tong,'
+        ' SUM(CASE WHEN c.unread_count>0 THEN 1 ELSE 0 END) AS unread,'
+        f' SUM(CASE WHEN {need_sql} THEN 1 ELSE 0 END) AS need_reply,'
+        " SUM(CASE WHEN c.mode='human' THEN 1 ELSE 0 END) AS human,"
+        " SUM(CASE WHEN c.chat_type='group' THEN 1 ELSE 0 END) AS grp,"
+        " SUM(CASE WHEN c.contact!='' THEN 1 ELSE 0 END) AS contact"
+        f' FROM conversations c WHERE c.hidden=0{narrowing} GROUP BY c.bot_id'
+    )
+    with _session() as db:
+        per_bot = db.execute(totals, need_params + skip_params).fetchall()
+        hidden_count = db.execute(
+            f'SELECT COUNT(*) FROM conversations c WHERE c.hidden=1{narrowing}', skip_params
+        ).fetchone()[0]
+    status = {'unread': 0, 'need_reply': 0, 'human': 0, 'hidden': int(hidden_count or 0)}
+    counts = {
+        'tong': 0,
+        'bots': {},
+        'status': status,
+        'type': {'group': 0, 'private': 0},
+        'has_contact': 0,
+    }
+    for row in per_bot:
+        figures = {key: int(row[key] or 0) for key in ('tong', 'unread', 'need_reply', 'human')}
+        groups = int(row['grp'] or 0)
+        counts['tong'] += figures['tong']
+        counts['bots'][str(row['bot_id'] or '')] = figures
+        for key in ('unread', 'need_reply', 'human'):
+            status[key] += figures[key]
+        counts['type']['group'] += groups
+        counts['type']['private'] += figures['tong'] - groups
+        counts['has_contact'] += int(row['contact'] or 0)
+    return counts
 
 
-def _base_where(account_ids=None, ids=None, tags_any=None, tags_none=None, since: float = 0, until: float = 0,
-                last_by: str = "", pinned: bool = False, exclude_account_ids=None) -> tuple:
-    """WHERE parts shared by `danh_sach` and `state_rows` for the inbox filters: picked accounts, ids, tags
-    any/none, the last message between `since` and `until` (timestamps, 0 = open), who sent the last message
-    (customer | ai | human, anything else ignored) and pinned chats only."""
-    where, args = [], []
+LAST_BY = ('customer', 'ai', 'human')
+
+
+def _placeholders(values) -> str:
+    return ','.join('?' * len(values))
+
+
+def _exclude_accounts_sql(exclude_account_ids):
+    """WHERE part leaving out these account keys (accounts that belong to other brains)."""
+    keys = [str(key) for key in (exclude_account_ids or []) if str(key).strip()][:500]
+    if keys:
+        return [f'c.channel_account_id NOT IN ({_placeholders(keys)})'], keys
+    return [], []
+
+
+def _base_where(
+    account_ids=None,
+    ids=None,
+    tags_any=None,
+    tags_none=None,
+    since: float = 0,
+    until: float = 0,
+    last_by: str = '',
+    pinned: bool = False,
+    exclude_account_ids=None,
+) -> tuple:
+    """WHERE parts shared by `danh_sach` and `state_rows`: picked accounts, ids, tags any/none,
+    last message between `since` and `until` (0 = open), who wrote last (customer | ai | human,
+    anything else ignored) and pinned only."""
+    where: list = []
+    params: list = []
     if since:
-        where.append("c.last_message_at>=?"); args.append(float(since))
+        where.append('c.last_message_at>=?')
+        params.append(float(since))
     if until:
-        where.append("c.last_message_at<?"); args.append(float(until))
+        where.append('c.last_message_at<?')
+        params.append(float(until))
     if last_by in LAST_BY:
-        where.append("c.last_sender_type=?"); args.append(last_by)
+        _equals('c.last_sender_type', last_by, where, params)
     if pinned:
-        where.append("c.pinned=1")
-    accs = [str(a) for a in (account_ids or []) if str(a).strip()][:200]
-    if accs:
-        where.append("c.channel_account_id IN (" + ",".join("?" * len(accs)) + ")"); args += accs
-    where_x, args_x = _exclude_accounts_sql(exclude_account_ids)
-    where += where_x
-    args += args_x
+        where.append('c.pinned=1')
+    picked = [str(key) for key in (account_ids or []) if str(key).strip()][:200]
+    if picked:
+        where.append(f'c.channel_account_id IN ({_placeholders(picked)})')
+        params.extend(picked)
+    skip_sql, skip_params = _exclude_accounts_sql(exclude_account_ids)
+    where.extend(skip_sql)
+    params.extend(skip_params)
     if ids is not None:
-        keep = [int(i) for i in ids][:MAX_STATE_ROWS]
-        if not keep:
-            where.append("0")
-        else:
-            where.append("c.id IN (" + ",".join("?" * len(keep)) + ")"); args += keep
-    tany = [int(t) for t in (tags_any or []) if str(t).isdigit()][:50]
-    if tany:
-        where.append("c.id IN (SELECT conversation_id FROM conversation_tags WHERE tag_id IN ("
-                     + ",".join("?" * len(tany)) + "))"); args += tany
-    tnone = [int(t) for t in (tags_none or []) if str(t).isdigit()][:50]
-    if tnone:
-        where.append("c.id NOT IN (SELECT conversation_id FROM conversation_tags WHERE tag_id IN ("
-                     + ",".join("?" * len(tnone)) + "))"); args += tnone
-    return where, args
+        chosen = [int(i) for i in ids][:MAX_STATE_ROWS]
+        where.append(f'c.id IN ({_placeholders(chosen)})' if chosen else '0')
+        params.extend(chosen)
+    tagged = 'c.id {} (SELECT conversation_id FROM conversation_tags WHERE tag_id IN ({}))'
+    for operator, wanted in (('IN', tags_any), ('NOT IN', tags_none)):
+        tag_ids = [int(t) for t in (wanted or []) if str(t).isdigit()][:50]
+        if tag_ids:
+            where.append(tagged.format(operator, _placeholders(tag_ids)))
+            params.extend(tag_ids)
+    return where, params
 
 
-MAX_STATE_ROWS = 5000     # most conversations the "who is handling it" filter looks at in one request
+MAX_STATE_ROWS = 5000  # most conversations the "who is handling it" filter reads in one request
 
 
-def state_rows(channel: str = "", bot_id: str = "", q: str = "", status: str = "", chat_type: str = "",
-               hesitant=None, tag: int = 0, has_contact: bool = False, hidden: str = "", account_ids=None,
-               tags_any=None, tags_none=None, sort: str = "", since: float = 0, until: float = 0, last_by: str = "",
-               pinned: bool = False, exclude_account_ids=None) -> List[dict]:
-    """Every conversation matching the inbox filters (newest first, at most MAX_STATE_ROWS), with only the columns the
-    "who is handling it" state needs: id, bot_id, chat_type, external_chat_id, channel_account_id, channel, mode,
-    last_sender_type, unread_count, last_message, metadata. Same filters as `danh_sach`, no paging."""
-    rows = danh_sach(channel=channel, bot_id=bot_id, q=q, status=status, chat_type=chat_type, hesitant=hesitant,
-                     tag=tag, has_contact=has_contact, hidden=hidden, account_ids=account_ids, tags_any=tags_any,
-                     tags_none=tags_none, sort=sort, since=since, until=until, last_by=last_by, pinned=pinned,
-                     limit=MAX_STATE_ROWS, _light=True, exclude_account_ids=exclude_account_ids)
-    return rows
+def state_rows(
+    channel: str = '',
+    bot_id: str = '',
+    q: str = '',
+    status: str = '',
+    chat_type: str = '',
+    hesitant=None,
+    tag: int = 0,
+    has_contact: bool = False,
+    hidden: str = '',
+    account_ids=None,
+    tags_any=None,
+    tags_none=None,
+    sort: str = '',
+    since: float = 0,
+    until: float = 0,
+    last_by: str = '',
+    pinned: bool = False,
+    exclude_account_ids=None,
+) -> list[dict]:
+    """Every conversation matching the inbox filters (newest first, at most MAX_STATE_ROWS),
+    with only what the "who is handling it" state needs: id, bot_id, chat_type,
+    external_chat_id, channel_account_id, channel, mode, last_sender_type, unread_count,
+    last_message, metadata. Same filters as `danh_sach`, without paging."""
+    filters = dict(
+        channel=channel, bot_id=bot_id, q=q, status=status, chat_type=chat_type,
+        hesitant=hesitant, tag=tag, has_contact=has_contact, hidden=hidden,
+        account_ids=account_ids, tags_any=tags_any, tags_none=tags_none, sort=sort,
+        since=since, until=until, last_by=last_by, pinned=pinned,
+        exclude_account_ids=exclude_account_ids,
+    )  # fmt: skip
+    return danh_sach(limit=MAX_STATE_ROWS, _light=True, **filters)
 
 
-def cuoc_chat_cua_tai_khoan(channel: str, account_id: str, q: str = "", limit: int = 80, *,
-                           chat_type: str = "") -> List[dict]:
-    """List known chats for a channel account, filtering by chat type before applying the limit."""
-    return danh_sach(account_id=_tai_khoan_id(channel, account_id), q=q, limit=limit, chat_type=chat_type)
+def cuoc_chat_cua_tai_khoan(
+    channel: str, account_id: str, q: str = '', limit: int = 80, *, chat_type: str = ''
+) -> list[dict]:
+    """Known chats of one channel account; the chat type filter applies before the limit."""
+    key = _tai_khoan_id(channel, account_id)
+    return danh_sach(account_id=key, q=q, limit=limit, chat_type=chat_type)
 
 
-def ten_theo_chat_id(account_keys: List[str], chat_ids: List[str]) -> Dict[str, dict]:
-    """Display name of each given chat id, looked up directly, whatever the search box or the page size of
-    `cuoc_chat_cua_tai_khoan`: `{chat_id: {ten, loai, luc, tk}}` (`tk` is the account key). A chat the inbox never
-    saw is left out. The name follows `_conv_public`, so a group without a known name reads "Nhóm …<id tail>", never
-    a member's name. Owner, 18/11/2026: the bot form's picker showed ticked groups as bare ids whenever they fell
-    outside the search or the 80 latest chats."""
-    keys = [str(k) for k in (account_keys or []) if str(k or "").strip()]
-    ids = list(dict.fromkeys(str(c).strip() for c in (chat_ids or []) if str(c or "").strip()))[:500]
-    if not keys or not ids:
-        return {}
-    out: Dict[str, dict] = {}
-    with _lock:
-        db = _conn()
-        for i in range(0, len(ids), 200):
-            part = ids[i:i + 200]
-            rows = db.execute(
-                "SELECT c.external_chat_id, c.chat_type, c.title, c.channel_account_id, c.last_message_at,"
-                " c.updated_at, k.name AS customer_name FROM conversations c"
-                " LEFT JOIN customers k ON k.id=c.customer_id"
-                f" WHERE c.channel_account_id IN ({','.join('?' * len(keys))})"
-                f" AND c.external_chat_id IN ({','.join('?' * len(part))})"
-                " ORDER BY c.last_message_at DESC",
-                (*keys, *part)).fetchall()
-            for r in rows:
-                d = _row(r)
-                cid = str(d.get("external_chat_id") or "")
-                if cid in out:
-                    continue        # the same chat seen by two accounts: keep the newest
-                d["metadata_json"] = "{}"
-                pub = _conv_public(d)
-                out[cid] = {"ten": str(pub.get("title") or cid), "loai": "group" if d.get("chat_type") == "group"
-                            else "private", "luc": float(d.get("last_message_at") or d.get("updated_at") or 0),
-                            "tk": str(d.get("channel_account_id") or "")}
-    return out
+def ten_theo_chat_id(account_keys: list[str], chat_ids: list[str]) -> dict[str, dict]:
+    """Display name of each given chat id, looked up directly whatever the search box or page
+    size of `cuoc_chat_cua_tai_khoan`: {chat_id: {ten, loai, luc, tk}} (`tk` = account key).
+    Chats the inbox never saw are left out. Names follow `_conv_public`, so an unnamed group
+    reads "Nhóm …<id tail>", never a member's name (the bot form's picker used to show ticked
+    groups as bare ids when they fell outside the search or the 80 latest chats)."""
+    keys = [str(key) for key in (account_keys or []) if str(key or '').strip()]
+    wanted = [str(chat).strip() for chat in (chat_ids or []) if str(chat or '').strip()]
+    wanted = list(dict.fromkeys(wanted))[:500]
+    names: dict[str, dict] = {}
+    if not keys or not wanted:
+        return names
+    with _session() as db:
+        for start in range(0, len(wanted), 200):
+            chunk = wanted[start : start + 200]
+            found = db.execute(
+                'SELECT c.external_chat_id, c.chat_type, c.title, c.channel_account_id,'
+                ' c.last_message_at, c.updated_at, k.name AS customer_name'
+                ' FROM conversations c LEFT JOIN customers k ON k.id=c.customer_id'
+                f' WHERE c.channel_account_id IN ({_placeholders(keys)})'
+                f' AND c.external_chat_id IN ({_placeholders(chunk)})'
+                ' ORDER BY c.last_message_at DESC',
+                (*keys, *chunk),
+            ).fetchall()
+            for row in found:
+                item = _row(row)
+                chat = str(item.get('external_chat_id') or '')
+                if chat in names:
+                    continue  # one chat seen through two accounts: the newest wins
+                item['metadata_json'] = '{}'
+                shown = _conv_public(item)
+                names[chat] = {
+                    'ten': str(shown.get('title') or chat),
+                    'loai': 'group' if item.get('chat_type') == 'group' else 'private',
+                    'luc': float(item.get('last_message_at') or item.get('updated_at') or 0),
+                    'tk': str(item.get('channel_account_id') or ''),
+                }
+    return names
 
 
-def nameless_customers(channel: str, account_id: str, limit: int = 300, *, private_only: bool = False,
-                       exclude: tuple = ()) -> List[str]:
-    """User ids of this account's people the inbox shows as a bare id, latest first: customers stored without a name,
-    and private chats with no title and no named customer (a chat the Page or OA opened before the customer wrote).
-    Only all-digit ids (Messenger PSIDs, Zalo user ids), never a comment thread. The Zalo OA and Messenger bots name
-    them at start. `private_only` skips people without a nameless private chat. `exclude` skips
-    ids whose lookup is scheduled to retry later."""
-    tk = _tai_khoan_id(channel, account_id)
-    n = max(1, int(limit))
-    candidates = ("SELECT c.external_chat_id AS uid, c.updated_at AS ts FROM conversations c"
-                  " LEFT JOIN customers k ON k.id=c.customer_id"
-                  " WHERE c.channel_account_id=? AND c.chat_type='private' AND c.title=''"
-                  " AND COALESCE(k.name,'')=''")
-    accounts = (tk,)
+def nameless_customers(
+    channel: str,
+    account_id: str,
+    limit: int = 300,
+    *,
+    private_only: bool = False,
+    exclude: tuple = (),
+) -> list[str]:
+    """User ids of this account's people that the inbox shows as a bare id, latest first:
+    customers stored without a name, and private chats with no title and no named customer (a
+    chat the Page or OA opened before the customer wrote). Only all-digit ids (Messenger PSIDs,
+    Zalo user ids), never comment threads; the Zalo OA and Messenger bots name them at start.
+    `private_only` skips people without such a private chat; `exclude` skips ids whose lookup
+    is due to retry later."""
+    key = _tai_khoan_id(channel, account_id)
+    count = max(1, int(limit))
+    sources = (
+        'SELECT c.external_chat_id AS uid, c.updated_at AS ts FROM conversations c'
+        ' LEFT JOIN customers k ON k.id=c.customer_id'
+        " WHERE c.channel_account_id=? AND c.chat_type='private' AND c.title=''"
+        " AND COALESCE(k.name,'')=''"
+    )
+    params: tuple = (key,)
     if not private_only:
-        candidates += " UNION ALL SELECT external_user_id AS uid, updated_at AS ts FROM customers WHERE channel_account_id=? AND name=''"
-        accounts += (tk,)
-    excluded_ids = f" AND uid NOT IN ({','.join('?' for _ in exclude)})" if exclude else ""
-    with _lock:
-        rows = _conn().execute(
-            f"SELECT uid FROM ({candidates}) WHERE uid != '' AND uid NOT GLOB '*[^0-9]*'"
-            f"{excluded_ids} ORDER BY ts DESC LIMIT ?", (*accounts, *exclude, n * 2)).fetchall()
-    return list(dict.fromkeys(str(r[0]) for r in rows))[:n]
+        sources += (
+            ' UNION ALL SELECT external_user_id AS uid, updated_at AS ts FROM customers'
+            " WHERE channel_account_id=? AND name=''"
+        )
+        params += (key,)
+    skipped = f' AND uid NOT IN ({_placeholders(exclude)})' if exclude else ''
+    with _session() as db:
+        found = db.execute(
+            f"SELECT uid FROM ({sources}) WHERE uid != '' AND uid NOT GLOB '*[^0-9]*'"
+            f'{skipped} ORDER BY ts DESC LIMIT ?',
+            (*params, *exclude, count * 2),
+        ).fetchall()
+    return list(dict.fromkeys(str(row[0]) for row in found))[:count]
 
 
-def set_customer_name(channel: str, account_id: str, external_user_id: str, name: str) -> bool:
-    """Give a person the inbox holds as a bare id a name: their customer row, and their private chat's title where it
-    has none (found by its customer, or by the chat id, which is the person's id on Messenger and Zalo OA). A name
-    already stored is never replaced (the owner may have renamed them). True when a row changed."""
-    name = _s(name, 200).strip()
-    uid = str(external_user_id or "")
-    if not name or not uid:
+def set_customer_name(channel: str, account_id: str, external_user_id: str, name: str):
+    """Name a person the inbox holds as a bare id: their customer row, and the title of their
+    private chat when it has none (found by its customer, or by the chat id, which is the
+    person's id on Messenger and Zalo OA). An existing name is never replaced (the owner may
+    have renamed them). True when a row changed."""
+    clean = _s(name, 200).strip()
+    person = str(external_user_id or '')
+    if not clean or not person:
         return False
-    tk = _tai_khoan_id(channel, account_id)
-    with _lock:
-        db = _conn()
-        a = db.execute("UPDATE customers SET name=?, channel_name=? WHERE channel_account_id=?"
-                       " AND external_user_id=? AND name=''", (name, name, tk, uid)).rowcount
-        b = db.execute("UPDATE conversations SET title=?, channel_title=? WHERE channel_account_id=?"
-                       " AND chat_type='private' AND title='' AND (external_chat_id=? OR customer_id IN"
-                       " (SELECT id FROM customers WHERE channel_account_id=? AND external_user_id=?))",
-                       (name, name, tk, uid, tk, uid)).rowcount
+    key = _tai_khoan_id(channel, account_id)
+    with _session() as db:
+        changed = db.execute(
+            'UPDATE customers SET name=?, channel_name=?'
+            " WHERE channel_account_id=? AND external_user_id=? AND name=''",
+            (clean, clean, key, person),
+        ).rowcount
+        changed += db.execute(
+            'UPDATE conversations SET title=?, channel_title=?'
+            " WHERE channel_account_id=? AND chat_type='private' AND title=''"
+            ' AND (external_chat_id=? OR customer_id IN'
+            ' (SELECT id FROM customers WHERE channel_account_id=? AND external_user_id=?))',
+            (clean, clean, key, person, key, person),
+        ).rowcount
         db.commit()
-    return (a + b) > 0
+    return changed > 0
 
 
-def rename_conversation(conversation_id: int, name: str, *, channel_title: Optional[str] = None,
-                        alias: Optional[str] = None) -> bool:
-    """The owner renames a chat in NAOSO from the inbox.
+def rename_conversation(
+    conversation_id: int,
+    name: str,
+    *,
+    channel_title: str | None = None,
+    alias: str | None = None,
+) -> bool:
+    """The owner renames a chat from the inbox.
 
-    `title` becomes `name`; in a chat with one person (`is_profile_chat`) that person's customer name follows, so the
-    inbox, the Info panel and the bot all use the new name. What the platform was told decides what else is stored:
-      - `channel_title`: the platform now calls the chat this too (a group renamed on Zalo or Telegram), so the next
-        message carrying that name is not taken for a rename made over there;
-      - `alias`: the nickname set on the platform for this person (a Zalo friend alias), see `sync_aliases`.
-    Neither given (a channel with no rename in its API): NAOSO keeps the name until the platform reports a NEW one.
-    False when there is no such conversation or the name is empty."""
-    new = _s(str(name or "").strip(), MAX_TEN).strip()
-    if not new:
+    `title` becomes `name`; in a one-person chat (`is_profile_chat`) the customer's name follows
+    so the inbox, the Info panel and the bot agree. What the platform was told decides the rest:
+      - `channel_title`: the platform now uses this name too (a group renamed on Zalo or
+        Telegram), so the next message carrying it is not mistaken for a rename over there;
+      - `alias`: the nickname set on the platform for this person (Zalo friend alias), see
+        `sync_aliases`.
+    With neither (a channel whose API cannot rename), NAOSO keeps the name until the platform
+    reports a NEW one. False when the chat does not exist or the name is empty."""
+    new_name = _s(str(name or '').strip(), MAX_TEN).strip()
+    if not new_name:
         return False
-    with _lock:
-        db = _conn()
-        r = db.execute("SELECT customer_id, chat_type, channel_account_id, external_chat_id, metadata_json"
-                       " FROM conversations WHERE id=?", (int(conversation_id),)).fetchone()
-        if r is None:
+    chat_id = int(conversation_id)
+    with _session() as db:
+        row = db.execute(
+            'SELECT customer_id, chat_type, channel_account_id, external_chat_id, metadata_json'
+            ' FROM conversations WHERE id=?',
+            (chat_id,),
+        ).fetchone()
+        if row is None:
             return False
-        meta = _loads(r["metadata_json"], {})
-        if not isinstance(meta, dict):
-            meta = {}
+        meta = _meta_dict(row['metadata_json'])
         if alias is not None:
-            if str(alias).strip():
-                meta["channel_alias"] = _s(str(alias).strip(), MAX_TEN)
+            nickname = str(alias).strip()
+            if nickname:
+                meta['channel_alias'] = _s(nickname, MAX_TEN)
             else:
-                meta.pop("channel_alias", None)
-        seen = None if channel_title is None else _s(str(channel_title).strip(), MAX_TEN)
-        db.execute("UPDATE conversations SET title=?, channel_title=COALESCE(?, channel_title), metadata_json=?,"
-                   " updated_at=? WHERE id=?", (new, seen, _json(meta), _now(), int(conversation_id)))
-        if r["customer_id"] and is_profile_chat(dict(r)):
-            db.execute("UPDATE customers SET name=?, updated_at=? WHERE id=?", (new, _now(), int(r["customer_id"])))
+                meta.pop('channel_alias', None)
+        platform_name = None if channel_title is None else _s(str(channel_title).strip(), MAX_TEN)
+        db.execute(
+            'UPDATE conversations SET title=?, channel_title=COALESCE(?, channel_title),'
+            ' metadata_json=?, updated_at=? WHERE id=?',
+            (new_name, platform_name, _json(meta), _now(), chat_id),
+        )
+        if row['customer_id'] and is_profile_chat(dict(row)):
+            db.execute(
+                'UPDATE customers SET name=?, updated_at=? WHERE id=?',
+                (new_name, _now(), int(row['customer_id'])),
+            )
         db.commit()
     return True
 
 
-def sync_group_titles(channel: str, account_id: str, titles: Dict[str, str]) -> List[int]:
-    """Group names a channel reported in bulk (the Zalo thread list), for groups renamed on the platform while nobody
-    wrote in them. Same rule as a message (`_NEW_NAME`): only a name that is neither shown nor the one last reported
-    replaces the title. Returns the ids of the conversations renamed."""
-    tk = _tai_khoan_id(channel, account_id)
-    pairs = [(str(k), _s(str(v or "").strip(), MAX_TEN)) for k, v in (titles or {}).items()]
-    pairs = [(k, v) for k, v in pairs if k and v and v != "?"]
-    if not pairs:
-        return []
-    changed: List[int] = []
-    with _lock:
-        db = _conn()
-        for i in range(0, len(pairs), 200):
-            part = dict(pairs[i:i + 200])
-            rows = db.execute(
-                "SELECT id, external_chat_id, title, channel_title FROM conversations WHERE channel_account_id=?"
-                f" AND chat_type='group' AND external_chat_id IN ({','.join('?' * len(part))})",
-                (tk, *part.keys())).fetchall()
-            for row in rows:
-                name = part.get(str(row["external_chat_id"]))
-                if name and name != row["title"] and name != row["channel_title"]:
-                    db.execute("UPDATE conversations SET title=?, channel_title=?, updated_at=? WHERE id=?",
-                               (name, name, _now(), int(row["id"])))
-                    changed.append(int(row["id"]))
-        if changed:
+def sync_group_titles(channel: str, account_id: str, titles: dict[str, str]) -> list[int]:
+    """Group names a channel reported in bulk (the Zalo thread list), for groups renamed on the
+    platform while nobody wrote. Same rule as messages (`_renamed`): only a name that is neither
+    shown nor the last one reported replaces the title. Returns the renamed conversation ids."""
+    key = _tai_khoan_id(channel, account_id)
+    reported = []
+    for chat, title in (titles or {}).items():
+        clean = _s(str(title or '').strip(), MAX_TEN)
+        if str(chat) and clean and clean != '?':
+            reported.append((str(chat), clean))
+    renamed: list[int] = []
+    if not reported:
+        return renamed
+    with _session() as db:
+        for start in range(0, len(reported), 200):
+            batch = dict(reported[start : start + 200])
+            found = db.execute(
+                'SELECT id, external_chat_id, title, channel_title FROM conversations'
+                " WHERE channel_account_id=? AND chat_type='group'"
+                f' AND external_chat_id IN ({_placeholders(batch)})',
+                (key, *batch.keys()),
+            ).fetchall()
+            for row in found:
+                title = batch.get(str(row['external_chat_id']))
+                if not title or title in (row['title'], row['channel_title']):
+                    continue
+                db.execute(
+                    'UPDATE conversations SET title=?, channel_title=?, updated_at=? WHERE id=?',
+                    (title, title, _now(), int(row['id'])),
+                )
+                renamed.append(int(row['id']))
+        if renamed:
             db.commit()
-    return changed
+    return renamed
 
 
-def sync_aliases(channel: str, account_id: str, aliases: Dict[str, str]) -> List[int]:
-    """Nicknames the owner gave people ON THE PLATFORM (Zalo friend aliases), `{user id: alias}`, the WHOLE list.
+def sync_aliases(channel: str, account_id: str, aliases: dict[str, str]) -> list[int]:
+    """Nicknames the owner gave people ON THE PLATFORM (Zalo friend aliases), {user id: alias},
+    always the WHOLE list.
 
-    A person's messages keep carrying their own display name, so an alias never arrives with a message: it is read as
-    a list, and each private chat remembers the alias it last applied (`metadata.channel_alias`). A changed alias renames
-    the chat and its customer; a removed one gives back the name the person's messages carry (`channel_title`).
-    An alias equal to what is remembered changes nothing, so a rename made in NAOSO meanwhile stays. Returns the ids of
-    the conversations renamed."""
-    tk = _tai_khoan_id(channel, account_id)
-    al = {str(k): _s(str(v or "").strip(), MAX_TEN) for k, v in (aliases or {}).items() if str(k or "").strip()}
-    changed: List[int] = []
-    with _lock:
-        db = _conn()
-        rows = db.execute(
-            "SELECT c.id, c.external_chat_id, c.title, c.channel_title, c.metadata_json, c.customer_id,"
-            " k.external_user_id AS uid, k.channel_name AS k_channel FROM conversations c"
-            " LEFT JOIN customers k ON k.id=c.customer_id"
-            " WHERE c.channel_account_id=? AND c.chat_type='private'", (tk,)).fetchall()
-        for row in rows:
-            uid = str(row["uid"] or row["external_chat_id"] or "")
-            meta = _loads(row["metadata_json"], {})
-            if not isinstance(meta, dict):
-                meta = {}
-            old = str(meta.get("channel_alias") or "")
-            new = al.get(uid, "")
-            if new == old:
+    A person's messages carry their own display name, so an alias never arrives with a message:
+    it is read as a list, and each private chat remembers the alias it last applied
+    (`metadata.channel_alias`). A changed alias renames the chat and its customer; a removed one
+    restores the name the person's messages carry (`channel_title`). An alias equal to the
+    remembered one changes nothing, so a rename made in NAOSO meanwhile stays. Returns the
+    renamed conversation ids."""
+    key = _tai_khoan_id(channel, account_id)
+    nicknames = {
+        str(user): _s(str(alias or '').strip(), MAX_TEN)
+        for user, alias in (aliases or {}).items()
+        if str(user or '').strip()
+    }
+    renamed: list[int] = []
+    with _session() as db:
+        found = db.execute(
+            'SELECT c.id, c.external_chat_id, c.title, c.channel_title, c.metadata_json,'
+            ' c.customer_id, k.external_user_id AS uid, k.channel_name AS k_channel'
+            ' FROM conversations c LEFT JOIN customers k ON k.id=c.customer_id'
+            " WHERE c.channel_account_id=? AND c.chat_type='private'",
+            (key,),
+        ).fetchall()
+        for row in found:
+            person = str(row['uid'] or row['external_chat_id'] or '')
+            meta = _meta_dict(row['metadata_json'])
+            applied = str(meta.get('channel_alias') or '')
+            current = nicknames.get(person, '')
+            if current == applied:
                 continue
-            if new:
-                meta["channel_alias"] = new
+            if current:
+                meta['channel_alias'] = current
             else:
-                meta.pop("channel_alias", None)
-            name = new or str(row["channel_title"] or row["k_channel"] or row["title"] or "")
-            db.execute("UPDATE conversations SET title=?, metadata_json=?, updated_at=? WHERE id=?",
-                       (name, _json(meta), _now(), int(row["id"])))
-            if row["customer_id"] and name:
-                db.execute("UPDATE customers SET name=? WHERE id=?", (name, int(row["customer_id"])))
-            changed.append(int(row["id"]))
-        if changed:
+                meta.pop('channel_alias', None)
+            fallback = row['channel_title'] or row['k_channel'] or row['title'] or ''
+            shown = current or str(fallback)
+            db.execute(
+                'UPDATE conversations SET title=?, metadata_json=?, updated_at=? WHERE id=?',
+                (shown, _json(meta), _now(), int(row['id'])),
+            )
+            if row['customer_id'] and shown:
+                db.execute(
+                    'UPDATE customers SET name=? WHERE id=?', (shown, int(row['customer_id']))
+                )
+            renamed.append(int(row['id']))
+        if renamed:
             db.commit()
-    return changed
+    return renamed
 
 
-def group_speakers(account_key: str, chat_id: str, limit: int = 300) -> List[dict]:
-    """Người ĐÃ NHẮN trong một cuộc chat: `[{uid, name, ts}]`, mới nhất trước, tên là tên ở tin gần nhất của người đó.
+def group_speakers(account_key: str, chat_id: str, limit: int = 300) -> list[dict]:
+    """People who have WRITTEN in a chat: [{uid, name, ts}], newest first, each with the name
+    of their latest message.
 
-    Dùng để đổi "@vuong" thành ID Zalo thật khi tag người trong nhóm (plugin `zalo-group`): kho này có sẵn, tức thì, không
-    tốn một lượt gọi mạng. `account_key` là khoá tài khoản kho dùng (`"<kênh>:<id>"`, ví dụ `zalo_personal:zalo-1`). Người
-    chưa từng nhắn thì không có ở đây (đã có danh sách thành viên từ Zalo lo phần đó); tin của CHÍNH chủ không mang id nên
-    cũng không có."""
-    n = max(1, min(int(limit or 300), 1000))
-    with _lock:
-        rows = _conn().execute(
-            "SELECT m.sender_id AS uid, m.sender_name AS name, MAX(m.created_at) AS ts"
-            " FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-            " WHERE c.channel_account_id=? AND c.external_chat_id=? AND m.sender_type='customer'"
+    Turns "@vuong" into a real Zalo id when tagging someone in a group (plugin `zalo-group`):
+    instant and free, no network call. `account_key` is the store's account key
+    ("<channel>:<id>", e.g. `zalo_personal:zalo-1`). People who never wrote are not here (the
+    Zalo member list covers them), nor is the owner, whose own messages carry no id."""
+    count = max(1, min(int(limit or 300), 1000))
+    with _session() as db:
+        found = db.execute(
+            'SELECT m.sender_id AS uid, m.sender_name AS name, MAX(m.created_at) AS ts'
+            f" {_CHAT_JOIN} WHERE {_IN_CHAT} AND m.sender_type='customer'"
             " AND m.sender_id != '' AND m.sender_name != ''"
-            " GROUP BY m.sender_id ORDER BY ts DESC LIMIT ?",
-            (str(account_key), str(chat_id), n)).fetchall()
-    return [{"uid": str(r["uid"]), "name": str(r["name"]), "ts": float(r["ts"] or 0)} for r in rows]
+            ' GROUP BY m.sender_id ORDER BY ts DESC LIMIT ?',
+            (str(account_key), str(chat_id), count),
+        ).fetchall()
+    return [
+        {'uid': str(row['uid']), 'name': str(row['name']), 'ts': float(row['ts'] or 0)}
+        for row in found
+    ]
 
 
-def chi_tiet(conversation_id: int) -> Optional[dict]:
-    with _lock:
-        r = _conn().execute(
-            "SELECT c.*, a.channel AS channel, a.display_name AS account_name,"
-            " k.name AS customer_name, k.external_user_id AS customer_external_id,"
-            " k.tags_json AS customer_tags_json, k.note AS customer_note"
-            " FROM conversations c JOIN channel_accounts a ON a.id=c.channel_account_id"
-            " LEFT JOIN customers k ON k.id=c.customer_id WHERE c.id=?",
-            (int(conversation_id),)).fetchone()
-    if not r:
+def chi_tiet(conversation_id: int) -> dict | None:
+    """One conversation with everything the open chat and its Info panel show, or None."""
+    with _session() as db:
+        row = db.execute(
+            'SELECT c.*, a.channel AS channel, a.display_name AS account_name,'
+            ' k.name AS customer_name, k.external_user_id AS customer_external_id,'
+            ' k.tags_json AS customer_tags_json, k.note AS customer_note'
+            ' FROM conversations c JOIN channel_accounts a ON a.id=c.channel_account_id'
+            ' LEFT JOIN customers k ON k.id=c.customer_id WHERE c.id=?',
+            (int(conversation_id),),
+        ).fetchone()
+    if not row:
         return None
-    d = _conv_public(_row(r))
-    d["customer_tags"] = _loads(d.pop("customer_tags_json", "[]"), [])
-    d["tags"] = conversation_tags([d["id"]]).get(int(d["id"]), [])
-    meta = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
-    # The note is the customer's own (their profile) only in a chat with ONE customer. A group or a public comment
-    # thread is linked to whoever wrote first there: showing that person's profile as the note of the whole chat is
-    # wrong (owner, 2026-11-13), so those keep a note of their own on the conversation.
-    d["profile_chat"] = is_profile_chat(d)
-    d["note"] = (str(d.get("customer_note") or "") if d["profile_chat"] and d.get("customer_id")
-                 else str(meta.get("note") or ""))
-    # When the A.I. last rewrote the customer profile (the note), 0 when it never has: the Info panel says so.
-    d["profile_at"] = float(_profile_mark(meta).get("at") or 0) if d["profile_chat"] else 0.0
-    return d
-
-
-# The place (ORDER_KEY) of the message a cursor names; a message gone meanwhile (group trim) falls back to its id, the place
-# it had unless it was imported. Takes the id twice.
-_CHO_CUA = f"COALESCE((SELECT {ORDER_KEY} FROM messages WHERE id=?), ?)"
-
-
-def tin_nhan(conversation_id: int, limit: int = 100, before_id: int = 0, after_id: int = 0) -> List[dict]:
-    """Tin của một hội thoại, CŨ TRƯỚC MỚI SAU trong cửa sổ trả về (cửa sổ lấy từ cuối lên).
-
-    `before_id` > 0: lấy các tin CŨ HƠN id đó (cuộn ngược để xem thêm).
-    `after_id` > 0: lấy các tin MỚI HƠN id đó, cũ trước mới sau. Nhịp làm mới 5 giây của khung tin chỉ hỏi phần này, thay vì
-    tải lại cả trăm tin mỗi lần.
-
-    Thứ tự là ORDER_KEY, không phải id: tin nhập từ lịch sử vào cuộc chat đã có tin có id mới hơn nhưng đứng trên cùng. Hai con trỏ vẫn là
-    id tin (khung tin chỉ biết id): `before_id` lấy các tin đứng TRƯỚC tin đó, `after_id` lấy các tin ghi SAU nó (id lớn hơn) mà cũng đứng
-    sau nó, nên tin cũ vừa nhập không bị nối vào cuối khung đang mở.
-    """
-    n = max(1, min(int(limit or 100), MAX_TIN_MOT_LAN))
-    args: list = [int(conversation_id)]
-    sql = "SELECT * FROM messages WHERE conversation_id=?"
-    moi = bool(after_id and int(after_id) > 0)
-    if moi:
-        sql += f" AND id>? AND {ORDER_KEY} > {_CHO_CUA}"; args += [int(after_id)] * 3
-        sql += f" ORDER BY {ORDER_KEY} ASC LIMIT ?"; args.append(n)
+    chat = _conv_public(_row(row))
+    chat['customer_tags'] = _loads(chat.pop('customer_tags_json', '[]'), [])
+    chat['tags'] = conversation_tags([chat['id']]).get(int(chat['id']), [])
+    meta = chat['metadata'] if isinstance(chat.get('metadata'), dict) else {}
+    # The note is the customer's own (their profile) only in a one-customer chat. A group or a
+    # comment thread is linked to whoever wrote first, whose profile is not the whole chat's
+    # note, so those keep a note on the conversation itself.
+    one_person = is_profile_chat(chat)
+    chat['profile_chat'] = one_person
+    if one_person and chat.get('customer_id'):
+        chat['note'] = str(chat.get('customer_note') or '')
     else:
-        if before_id and int(before_id) > 0:
-            sql += f" AND {ORDER_KEY} < {_CHO_CUA}"; args += [int(before_id)] * 2
-        sql += f" ORDER BY {ORDER_KEY} DESC LIMIT ?"; args.append(n)
-    with _lock:
-        rows = _conn().execute(sql, args).fetchall()
-    out = []
-    now = time.time()
-    for r in (rows if moi else reversed(rows)):
-        d = _row(r)
-        d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-        _zalo_delivery_view(d["metadata"], d.get("created_at"), now)
-        out.append(d)
-    return out
+        chat['note'] = str(meta.get('note') or '')
+    # When the model last rewrote the customer profile (0 = never), shown in the Info panel.
+    chat['profile_at'] = float(_profile_mark(meta).get('at') or 0) if one_person else 0.0
+    return chat
 
 
-def co_tin_cu(conversation_id: int, tin_id: int) -> bool:
-    """Còn tin nào đứng TRƯỚC `tin_id` trong hội thoại này không (để khung tin biết có nên hiện nút/tự tải tin cũ)."""
-    with _lock:
-        r = _conn().execute(f"SELECT 1 FROM messages WHERE conversation_id=? AND {ORDER_KEY} < {_CHO_CUA} LIMIT 1",
-                            (int(conversation_id), int(tin_id), int(tin_id))).fetchone()
-    return r is not None
+# Display position (ORDER_KEY) of the message a cursor names. A message gone meanwhile (group
+# trim) falls back to its id, its position unless it was imported. Takes the id twice.
+_CURSOR_POSITION = f'COALESCE((SELECT {ORDER_KEY} FROM messages WHERE id=?), ?)'
 
 
-def danh_dau_da_doc(conversation_id: int) -> bool:
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE conversations SET unread_count=0, updated_at=? WHERE id=?",
-                         (_now(), int(conversation_id)))
+def tin_nhan(
+    conversation_id: int, limit: int = 100, before_id: int = 0, after_id: int = 0
+) -> list[dict]:
+    """Messages of a conversation, OLDEST FIRST within the returned window (the window is taken
+    from the end).
+
+    `before_id` > 0: messages OLDER than that one (scrolling back).
+    `after_id` > 0: messages NEWER than that one, oldest first; the open chat's refresh only
+    asks for these instead of reloading a hundred messages each time.
+
+    Order is ORDER_KEY, not id: a history import into a chat with messages has newer ids but
+    sits at the top. Cursors are still message ids (that is all the page knows): `before_id`
+    returns what stands BEFORE that message, `after_id` what was written after it (higher id)
+    AND stands after it, so a freshly imported old message is not appended to the open view."""
+    count = max(1, min(int(limit or 100), MAX_TIN_MOT_LAN))
+    chat = int(conversation_id)
+    newer = bool(after_id) and int(after_id) > 0
+    if newer:
+        cursor = int(after_id)
+        query = (
+            'SELECT * FROM messages WHERE conversation_id=?'
+            f' AND id>? AND {ORDER_KEY} > {_CURSOR_POSITION} ORDER BY {ORDER_KEY} ASC LIMIT ?'
+        )
+        params: list = [chat, cursor, cursor, cursor, count]
+    elif before_id and int(before_id) > 0:
+        cursor = int(before_id)
+        query = (
+            'SELECT * FROM messages WHERE conversation_id=?'
+            f' AND {ORDER_KEY} < {_CURSOR_POSITION} ORDER BY {ORDER_KEY} DESC LIMIT ?'
+        )
+        params = [chat, cursor, cursor, count]
+    else:
+        query = f'SELECT * FROM messages WHERE conversation_id=? ORDER BY {ORDER_KEY} DESC LIMIT ?'
+        params = [chat, count]
+    with _session() as db:
+        found = db.execute(query, params).fetchall()
+    clock = time.time()
+    ordered = found if newer else found[::-1]
+    window = []
+    for row in ordered:
+        message = _row(row)
+        message['metadata'] = _loads(message.pop('metadata_json', '{}'), {})
+        _delivery_for_display(message['metadata'], message.get('created_at'), clock)
+        window.append(message)
+    return window
+
+
+def co_tin_cu(conversation_id: int, tin_id: int):
+    """Whether anything stands BEFORE message `tin_id` in the conversation (so the chat view
+    knows whether to offer or load older messages)."""
+    with _session() as db:
+        hit = db.execute(
+            'SELECT 1 FROM messages WHERE conversation_id=?'
+            f' AND {ORDER_KEY} < {_CURSOR_POSITION} LIMIT 1',
+            (int(conversation_id), int(tin_id), int(tin_id)),
+        ).fetchone()
+    return hit is not None
+
+
+def _update_chat(sql: str, params) -> bool:
+    """Run one UPDATE/DELETE on the store, commit, and say whether it touched a row."""
+    with _session() as db:
+        changed = db.execute(sql, params).rowcount
         db.commit()
-    return cur.rowcount > 0
+    return changed > 0
 
 
-def mark_unread(conversation_id: int) -> bool:
-    """Mark a conversation unread again (row menu): the red badge and the "Unread" filter come back.
-    Keeps a real unread count; a read chat gets 1. Opening the chat marks it read as usual (`danh_dau_da_doc`).
-    Does not touch `updated_at`: nothing new arrived."""
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE conversations SET unread_count=MAX(unread_count, 1) WHERE id=?", (int(conversation_id),))
-        db.commit()
-    return cur.rowcount > 0
+def danh_dau_da_doc(conversation_id: int):
+    """Mark a conversation read."""
+    return _update_chat(
+        'UPDATE conversations SET unread_count=0, updated_at=? WHERE id=?',
+        (_now(), int(conversation_id)),
+    )
 
 
-def set_hidden(conversation_id: int, hidden: bool) -> bool:
-    """Hide a conversation from the inbox list, or bring it back (row menu). A new customer message
-    unhides it on its own (`ghi_su_kien`). Does not touch `updated_at`."""
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE conversations SET hidden=? WHERE id=?", (1 if hidden else 0, int(conversation_id)))
-        db.commit()
-    return cur.rowcount > 0
+def mark_unread(conversation_id: int):
+    """Mark a conversation unread again (row menu): the red badge and the "Unread" filter come
+    back. A real unread count is kept; a read chat gets 1. Opening the chat reads it as usual
+    (`danh_dau_da_doc`). `updated_at` stays: nothing new arrived."""
+    return _update_chat(
+        'UPDATE conversations SET unread_count=MAX(unread_count, 1) WHERE id=?',
+        (int(conversation_id),),
+    )
 
 
-def delete_conversation(conversation_id: int, quiet_s: float = 0.0) -> bool:
-    """Remove a conversation, its messages and its tags from the inbox for good (row menu "Delete"). The
-    customer record stays: it may have other conversations, and a new message simply opens a new conversation.
+def set_hidden(conversation_id: int, hidden: bool):
+    """Hide a conversation from the inbox list or bring it back (row menu). A new customer
+    message unhides it by itself (`ghi_su_kien`). `updated_at` stays."""
+    return _update_chat(
+        'UPDATE conversations SET hidden=? WHERE id=?', (int(bool(hidden)), int(conversation_id))
+    )
 
-    The chat is remembered in `deleted_chats` with the time of the delete, so a message from BEFORE it that the channel
-    hands over again (see `ghi_su_kien`, step 0) does not bring the chat back. `quiet_s` pushes that time into the
-    future: leaving a group makes its platform post "X left the group" a moment later, which must not reopen it."""
-    cid = int(conversation_id)
-    with _lock:
-        db = _conn()
-        db.execute("BEGIN IMMEDIATE")
+
+def delete_conversation(conversation_id: int, quiet_s: float = 0.0):
+    """Remove a conversation, its messages and its tags from the inbox for good (row menu
+    "Delete"). The customer stays: they may have other chats, and a new message opens a new one.
+
+    The chat is remembered in `deleted_chats` with the time of the delete, so a message from
+    BEFORE it that the channel replays (see `ghi_su_kien`) does not revive it. `quiet_s` moves
+    that time forward: leaving a group makes the platform post "X left the group" a moment
+    later, which must not reopen it."""
+    chat = int(conversation_id)
+    with _session() as db:
+        db.execute('BEGIN IMMEDIATE')
         try:
-            row = db.execute("SELECT channel_account_id, external_chat_id FROM conversations WHERE id=?", (cid,)).fetchone()
-            if row:
-                db.execute("INSERT OR REPLACE INTO deleted_chats(channel_account_id, external_chat_id, deleted_at)"
-                           " VALUES(?,?,?)", (row["channel_account_id"], row["external_chat_id"],
-                                              _now() + max(0.0, float(quiet_s or 0))))
-            db.execute("DELETE FROM messages WHERE conversation_id=?", (cid,))
-            db.execute("DELETE FROM conversation_tags WHERE conversation_id=?", (cid,))
-            cur = db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+            where = db.execute(
+                'SELECT channel_account_id, external_chat_id FROM conversations WHERE id=?',
+                (chat,),
+            ).fetchone()
+            if where:
+                until = _now() + max(0.0, float(quiet_s or 0))
+                db.execute(
+                    'INSERT OR REPLACE INTO deleted_chats'
+                    '(channel_account_id, external_chat_id, deleted_at) VALUES(?, ?, ?)',
+                    (where['channel_account_id'], where['external_chat_id'], until),
+                )
+            for table in ('messages', 'conversation_tags'):
+                db.execute(f'DELETE FROM {table} WHERE conversation_id=?', (chat,))
+            removed = db.execute('DELETE FROM conversations WHERE id=?', (chat,)).rowcount
             db.commit()
         except Exception:
             db.rollback()
             raise
-    _insights_cache.clear()      # the Stats tab must not keep counting a chat that is gone
-    return cur.rowcount > 0
+    _insights_cache.clear()  # the Stats tab must stop counting a chat that is gone
+    return removed > 0
 
 
-def dat_ghim(conversation_id: int, pinned: bool) -> bool:
-    """Ghim hoặc bỏ ghim một cuộc chat. Không chạm `updated_at`: ghim không phải là có tin mới."""
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE conversations SET pinned=? WHERE id=?", (1 if pinned else 0, int(conversation_id)))
-        db.commit()
-    return cur.rowcount > 0
+def dat_ghim(conversation_id: int, pinned: bool):
+    """Pin or unpin a chat. `updated_at` stays: a pin is not a new message."""
+    return _update_chat(
+        'UPDATE conversations SET pinned=? WHERE id=?', (int(bool(pinned)), int(conversation_id))
+    )
 
 
-# ============================================================
-# Pinned messages (like Zalo: pin messages to the top to find them again)
-#
-# The owner pins messages INSIDE a conversation; a bar above the messages shows the first one, "+N" opens the list, a
-# tap goes to the message, "..." moves a pin to the top or unpins it. Kept in `metadata.pins` of the conversation, first
-# = the one the bar shows, each with a snapshot of the message so a pin still reads right once the message is gone from
-# the store. A pinned message is also kept out of the group trim (`_cat_nhom_mot_cuoc`). NAOSO only: nothing is pinned
-# on the channel itself. Pinning is not a new message, so `updated_at` and the list order are left alone.
-# ============================================================
-MAX_PINS = 20
-_PIN_TEXT = 500
-_PIN_META = ("image_url", "attachment", "sent_file")
+# ---- pinned messages (as on Zalo: pin messages to the top to find them again) ----
+# The owner pins messages INSIDE a chat; a bar above the messages shows the first, "+N" opens
+# the list, a tap jumps to the message, "..." moves a pin to the top or removes it. Stored in the
+# conversation's `metadata.pins` (first = the bar's), each with a snapshot so it still reads
+# right after the message left the store. Pinned messages survive the group trim
+# (`_cat_nhom_mot_cuoc`). NAOSO only: nothing is pinned on the channel. A pin is not a new
+# message, so `updated_at` and the list order stay.
+MAX_PINS, _PIN_TEXT = 20, 500  # pins per chat, characters of text a pin remembers
+_PIN_META = ('image_url', 'attachment', 'sent_file')
 
 
-def _pin_list(meta) -> List[dict]:
-    raw = meta.get("pins") if isinstance(meta, dict) else None
-    out, seen = [], set()
-    for p in raw if isinstance(raw, list) else []:
+def _pin_list(meta) -> list[dict]:
+    """Valid pins of a metadata dict, first occurrence of each message id only."""
+    stored = meta.get('pins') if isinstance(meta, dict) else None
+    pins: list[dict] = []
+    taken: set = set()
+    for pin in stored if isinstance(stored, list) else ():
         try:
-            mid = int((p or {}).get("id") or 0)
+            message = int((pin or {}).get('id') or 0)
         except (TypeError, ValueError, AttributeError):
             continue
-        if mid > 0 and mid not in seen:
-            seen.add(mid)
-            out.append(p)
-    return out
+        if message > 0 and message not in taken:
+            taken.add(message)
+            pins.append(pin)
+    return pins
 
 
-def _pinned_ids(db, conversation_id: int) -> List[int]:
-    r = db.execute("SELECT metadata_json FROM conversations WHERE id=?", (int(conversation_id),)).fetchone()
-    return [int(p["id"]) for p in _pin_list(_loads(r["metadata_json"], {}) if r else {})]
+def _pinned_ids(db, conversation_id: int) -> list[int]:
+    row = db.execute(
+        'SELECT metadata_json FROM conversations WHERE id=?', (int(conversation_id),)
+    ).fetchone()
+    meta = _loads(row['metadata_json'], {}) if row else {}
+    return [int(pin['id']) for pin in _pin_list(meta)]
 
 
-def _pin_snap(m: dict) -> dict:
-    md = m.get("metadata") if isinstance(m.get("metadata"), dict) else {}
-    return {"sender_type": str(m.get("sender_type") or ""), "sender_name": str(m.get("sender_name") or ""),
-            "message_type": str(m.get("message_type") or "text"), "text": str(m.get("text") or "")[:_PIN_TEXT],
-            "created_at": m.get("created_at"), "metadata": {k: md[k] for k in _PIN_META if k in md}}
+def _pin_snap(m: dict) -> dict[str, Any]:
+    """What a pin remembers of its message."""
+    meta = m['metadata'] if isinstance(m.get('metadata'), dict) else {}
+    return {
+        'sender_type': str(m.get('sender_type') or ''),
+        'sender_name': str(m.get('sender_name') or ''),
+        'message_type': str(m.get('message_type') or 'text'),
+        'text': str(m.get('text') or '')[:_PIN_TEXT],
+        'created_at': m.get('created_at'),
+        'metadata': {key: meta[key] for key in _PIN_META if key in meta},
+    }
 
 
-def pins_of(conversation_id: int, meta: Optional[dict] = None) -> List[dict]:
-    """The pinned messages of a conversation, first = the one shown in the bar. Each: `message_id`, `pinned_at`, the
-    message's sender, type, text, time and media keys (read live, else the snapshot taken when it was pinned), and
-    `gone` when the message is no longer in the store. `meta`: the conversation's metadata when the caller has it."""
-    cid = int(conversation_id)
-    with _lock:
-        db = _conn()
+def _message_with_meta(row) -> dict:
+    message = _row(row)
+    message['metadata'] = _loads(message.pop('metadata_json', '{}'), {})
+    return message
+
+
+def pins_of(conversation_id: int, meta: dict | None = None) -> list[dict]:
+    """Pinned messages of a conversation, first = the one in the bar. Each carries `message_id`,
+    `pinned_at`, the sender, type, text, time and media keys (live when the message is still
+    stored, else the snapshot), and `gone` once the message left the store. `meta`: the
+    conversation's metadata when the caller already has it."""
+    chat = int(conversation_id)
+    with _session() as db:
         if meta is None:
-            r = db.execute("SELECT metadata_json FROM conversations WHERE id=?", (cid,)).fetchone()
-            meta = _loads(r["metadata_json"], {}) if r else {}
+            row = db.execute(
+                'SELECT metadata_json FROM conversations WHERE id=?', (chat,)
+            ).fetchone()
+            meta = _loads(row['metadata_json'], {}) if row else {}
         pins = _pin_list(meta)
-        ids = [int(p["id"]) for p in pins]
-        rows = db.execute(f"SELECT * FROM messages WHERE conversation_id=? AND id IN ({','.join('?' * len(ids))})",
-                          (cid, *ids)).fetchall() if ids else []
+        wanted = [int(pin['id']) for pin in pins]
+        found = []
+        if wanted:
+            found = db.execute(
+                'SELECT * FROM messages WHERE conversation_id=?'
+                f' AND id IN ({_placeholders(wanted)})',
+                (chat, *wanted),
+            ).fetchall()
     live = {}
-    for r in rows:
-        d = _row(r)
-        d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-        live[int(d["id"])] = _pin_snap(d)
-    out = []
-    for p in pins:
-        mid = int(p["id"])
-        snap = live.get(mid) or (p.get("snap") if isinstance(p.get("snap"), dict) else {})
-        out.append(dict(snap, message_id=mid, pinned_at=float(p.get("at") or 0), gone=mid not in live,
-                        metadata=dict(snap.get("metadata") or {})))
-    return out
+    for row in found:
+        message = _message_with_meta(row)
+        live[int(message['id'])] = _pin_snap(message)
+    shown = []
+    for pin in pins:
+        message_id = int(pin['id'])
+        saved = pin.get('snap') if isinstance(pin.get('snap'), dict) else {}
+        snap = live.get(message_id) or saved
+        entry = dict(snap)
+        entry.update(
+            message_id=message_id,
+            pinned_at=float(pin.get('at') or 0),
+            gone=message_id not in live,
+            metadata=dict(snap.get('metadata') or {}),
+        )
+        shown.append(entry)
+    return shown
 
 
-def set_message_pin(conversation_id: int, message_id: int, action: str) -> tuple:
-    """Pin (`pin`: goes to the top), unpin (`unpin`) or move to the top (`top`) one message of a conversation.
-    Returns (pins, error): pins is the new list (as `pins_of`); error is "" or one of "not_found" (no such conversation
-    or message), "too_many" (MAX_PINS already pinned)."""
-    cid, mid = int(conversation_id), int(message_id or 0)
-    with _lock:
-        db = _conn()
-        r = db.execute("SELECT metadata_json FROM conversations WHERE id=?", (cid,)).fetchone()
-        if r is None:
-            return [], "not_found"
-        meta = _loads(r["metadata_json"], {})
-        if not isinstance(meta, dict):
-            meta = {}
+def set_message_pin(conversation_id: int, message_id: int, action: str):
+    """Pin (`pin`, goes to the top), unpin (`unpin`) or raise to the top (`top`) one message.
+    Returns (pins, error): the new list as `pins_of` gives it, and '' or an error code:
+    'not_found' (no such chat or message) or 'too_many' (MAX_PINS already)."""
+    chat, target = int(conversation_id), int(message_id or 0)
+    with _session() as db:
+        row = db.execute('SELECT metadata_json FROM conversations WHERE id=?', (chat,)).fetchone()
+        if row is None:
+            return [], 'not_found'
+        meta = _meta_dict(row['metadata_json'])
         pins = _pin_list(meta)
-        mine = [p for p in pins if int(p["id"]) == mid]
-        rest = [p for p in pins if int(p["id"]) != mid]
-        if action == "unpin":
-            new = rest
-        elif action == "top":
-            if not mine:
-                return [], "not_found"
-            new = mine + rest
+        this = [pin for pin in pins if int(pin['id']) == target]
+        others = [pin for pin in pins if int(pin['id']) != target]
+        if action == 'unpin':
+            updated = others
+        elif action == 'top':
+            if not this:
+                return [], 'not_found'
+            updated = this + others
         else:
-            m = db.execute("SELECT * FROM messages WHERE id=? AND conversation_id=?", (mid, cid)).fetchone()
-            if m is None:
-                return [], "not_found"
-            if not mine and len(pins) >= MAX_PINS:
-                return [], "too_many"
-            d = _row(m)
-            d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-            new = [{"id": mid, "at": _now(), "snap": _pin_snap(d)}] + rest
-        if new:
-            meta["pins"] = new
+            message = db.execute(
+                'SELECT * FROM messages WHERE id=? AND conversation_id=?', (target, chat)
+            ).fetchone()
+            if message is None:
+                return [], 'not_found'
+            if not this and len(pins) >= MAX_PINS:
+                return [], 'too_many'
+            fresh = {'id': target, 'at': _now(), 'snap': _pin_snap(_message_with_meta(message))}
+            updated = [fresh, *others]
+        if updated:
+            meta['pins'] = updated
         else:
-            meta.pop("pins", None)
-        if new != pins:
-            db.execute("UPDATE conversations SET metadata_json=? WHERE id=?", (_json(meta), cid))
+            meta.pop('pins', None)
+        if updated != pins:
+            db.execute('UPDATE conversations SET metadata_json=? WHERE id=?', (_json(meta), chat))
             db.commit()
-    return pins_of(cid, meta), ""
+    return pins_of(chat, meta), ''
 
 
-# ============================================================
-# Inbox tags (customer tags, like Pancake's coloured chips)
-#
-# The owner keeps ONE list of tags (name + a colour from a small fixed palette) and puts them on CONVERSATIONS, so a
-# customer's private chat and a group they write in are tagged separately. Kept apart from `customers.tags_json`, the
-# free-text tags the CRM store pack (naota.crm) writes on a CUSTOMER: neither touches the other.
-# ============================================================
-TAG_COLORS = ("gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink")
-MAX_INBOX_TAGS = 60
-MAX_TAG_NAME = 40
+# ---- inbox tags (coloured chips, as in Pancake) ----
+# The owner keeps ONE list of tags (a name and a colour from a small palette) and puts them on
+# CONVERSATIONS, so someone's private chat and a group they write in are tagged separately. Kept
+# apart from `customers.tags_json`, the free-text CRM tags the Store pack naota.crm writes on a
+# CUSTOMER: neither touches the other.
+TAG_COLORS = ('gray', 'red', 'orange', 'yellow', 'green', 'teal', 'blue', 'purple', 'pink')
+MAX_INBOX_TAGS, MAX_TAG_NAME = 60, 40
 
 
-def _tag_name(name: Any) -> str:
-    return " ".join(str(name or "").split())[:MAX_TAG_NAME]
+def _tag_name(name: Any):
+    return ' '.join(str(name or '').split())[:MAX_TAG_NAME]
 
 
-def _tag_color(color: Any) -> str:
-    c = str(color or "").strip().lower()
-    return c if c in TAG_COLORS else TAG_COLORS[0]
+def _tag_color(color: Any):
+    wanted = str(color or '').strip().lower()
+    return wanted if wanted in TAG_COLORS else TAG_COLORS[0]
 
 
-def list_tags() -> List[dict]:
-    """Every inbox tag in the owner's order, with how many conversations carry it: `[{id, name, color, count}]`."""
-    with _lock:
-        rows = _conn().execute(
-            "SELECT t.id, t.name, t.color, (SELECT COUNT(*) FROM conversation_tags ct WHERE ct.tag_id=t.id) AS count"
-            " FROM inbox_tags t ORDER BY t.position, t.id").fetchall()
-    return [{"id": int(r["id"]), "name": r["name"], "color": _tag_color(r["color"]), "count": int(r["count"] or 0)}
-            for r in rows]
+def list_tags() -> list[dict]:
+    """Every inbox tag in the owner's order with how many conversations carry it:
+    [{id, name, color, count}]."""
+    with _session() as db:
+        found = db.execute(
+            'SELECT t.id, t.name, t.color,'
+            ' (SELECT COUNT(*) FROM conversation_tags ct WHERE ct.tag_id=t.id) AS count'
+            ' FROM inbox_tags t ORDER BY t.position, t.id'
+        ).fetchall()
+    return [
+        {
+            'id': int(row['id']),
+            'name': row['name'],
+            'color': _tag_color(row['color']),
+            'count': int(row['count'] or 0),
+        }
+        for row in found
+    ]
 
 
-def _tag_clash(db, name: str, skip_id: int = 0) -> bool:
-    """Another tag already has this name, ignoring case (Python casefold, so "Đã gửi" equals "đã gửi")."""
-    key = name.casefold()
-    return any(str(r[1]).casefold() == key and int(r[0]) != skip_id
-               for r in db.execute("SELECT id, name FROM inbox_tags").fetchall())
+def _tag_clash(db, name: str, skip_id: int = 0):
+    """Whether another tag has this name, ignoring case (casefold, so "Đã gửi" == "đã gửi")."""
+    folded = name.casefold()
+    for tag_id, existing in db.execute('SELECT id, name FROM inbox_tags').fetchall():
+        if int(tag_id) != skip_id and str(existing).casefold() == folded:
+            return True
+    return False
 
 
-def create_tag(name: Any, color: Any = "") -> tuple:
-    """Add a tag. Returns `(tag, "")` or `(None, code)` with code `empty`, `duplicate` or `limit`."""
-    n = _tag_name(name)
-    if not n:
-        return None, "empty"
-    with _lock:
-        db = _conn()
-        if _tag_clash(db, n):
-            return None, "duplicate"
-        if db.execute("SELECT COUNT(*) FROM inbox_tags").fetchone()[0] >= MAX_INBOX_TAGS:
-            return None, "limit"
-        pos = db.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM inbox_tags").fetchone()[0]
-        cur = db.execute("INSERT INTO inbox_tags(name, color, position, created_at) VALUES(?,?,?,?)",
-                         (n, _tag_color(color), int(pos), _now()))
+def create_tag(name: Any, color: Any = '') -> tuple:
+    """Add a tag: (tag, '') or (None, code) with code 'empty', 'duplicate' or 'limit'."""
+    label = _tag_name(name)
+    if not label:
+        return None, 'empty'
+    shade = _tag_color(color)
+    with _session() as db:
+        if _tag_clash(db, label):
+            return None, 'duplicate'
+        if db.execute('SELECT COUNT(*) FROM inbox_tags').fetchone()[0] >= MAX_INBOX_TAGS:
+            return None, 'limit'
+        position = db.execute('SELECT COALESCE(MAX(position), 0) + 1 FROM inbox_tags').fetchone()[0]
+        new_id = db.execute(
+            'INSERT INTO inbox_tags(name, color, position, created_at) VALUES(?, ?, ?, ?)',
+            (label, shade, int(position), _now()),
+        ).lastrowid
         db.commit()
-        tid = int(cur.lastrowid)
-    return {"id": tid, "name": n, "color": _tag_color(color), "count": 0}, ""
+    return {'id': int(new_id), 'name': label, 'color': shade, 'count': 0}, ''
 
 
-def update_tag(tag_id: int, name: Any = None, color: Any = None) -> tuple:
-    """Rename and/or recolour a tag. Returns `(True, "")` or `(False, code)`: `missing`, `empty`, `duplicate`."""
-    with _lock:
-        db = _conn()
-        if not db.execute("SELECT 1 FROM inbox_tags WHERE id=?", (int(tag_id),)).fetchone():
-            return False, "missing"
+def update_tag(tag_id: int, name: Any = None, color: Any = None):
+    """Rename and/or recolour a tag: (True, '') or (False, code) with 'missing', 'empty' or
+    'duplicate'."""
+    target = int(tag_id)
+    with _session() as db:
+        if db.execute('SELECT 1 FROM inbox_tags WHERE id=?', (target,)).fetchone() is None:
+            return False, 'missing'
         if name is not None:
-            n = _tag_name(name)
-            if not n:
-                return False, "empty"
-            if _tag_clash(db, n, int(tag_id)):
-                return False, "duplicate"
-            db.execute("UPDATE inbox_tags SET name=? WHERE id=?", (n, int(tag_id)))
+            label = _tag_name(name)
+            if not label:
+                return False, 'empty'
+            if _tag_clash(db, label, target):
+                return False, 'duplicate'
+            db.execute('UPDATE inbox_tags SET name=? WHERE id=?', (label, target))
         if color is not None:
-            db.execute("UPDATE inbox_tags SET color=? WHERE id=?", (_tag_color(color), int(tag_id)))
+            db.execute('UPDATE inbox_tags SET color=? WHERE id=?', (_tag_color(color), target))
         db.commit()
-    return True, ""
+    return True, ''
 
 
-def delete_tag(tag_id: int) -> bool:
+def delete_tag(tag_id: int):
     """Remove a tag and take it off every conversation."""
-    with _lock:
-        db = _conn()
-        cur = db.execute("DELETE FROM inbox_tags WHERE id=?", (int(tag_id),))
-        db.execute("DELETE FROM conversation_tags WHERE tag_id=?", (int(tag_id),))
+    target = int(tag_id)
+    with _session() as db:
+        removed = db.execute('DELETE FROM inbox_tags WHERE id=?', (target,)).rowcount
+        db.execute('DELETE FROM conversation_tags WHERE tag_id=?', (target,))
         db.commit()
-    return cur.rowcount > 0
+    return removed > 0
 
 
-def set_conversation_tag(conversation_id: int, tag_id: int, on: bool = True) -> Optional[List[dict]]:
-    """Put a tag on a conversation (`on`) or take it off. Returns the conversation's tags after the change, or None when
-    the conversation or the tag does not exist."""
-    cid, tid = int(conversation_id), int(tag_id)
-    with _lock:
-        db = _conn()
-        if not db.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone() or \
-                not db.execute("SELECT 1 FROM inbox_tags WHERE id=?", (tid,)).fetchone():
+def set_conversation_tag(conversation_id: int, tag_id: int, on: bool = True) -> list[dict] | None:
+    """Put a tag on a conversation (`on`) or take it off. Returns the conversation's tags
+    afterwards, or None when the conversation or the tag does not exist."""
+    chat, tag = int(conversation_id), int(tag_id)
+    with _session() as db:
+        chat_ok = db.execute('SELECT 1 FROM conversations WHERE id=?', (chat,)).fetchone()
+        tag_ok = chat_ok and db.execute('SELECT 1 FROM inbox_tags WHERE id=?', (tag,)).fetchone()
+        if not tag_ok:
             return None
         if on:
-            db.execute("INSERT OR IGNORE INTO conversation_tags(conversation_id, tag_id, created_at) VALUES(?,?,?)",
-                       (cid, tid, _now()))
+            db.execute(
+                'INSERT OR IGNORE INTO conversation_tags(conversation_id, tag_id, created_at)'
+                ' VALUES(?, ?, ?)',
+                (chat, tag, _now()),
+            )
         else:
-            db.execute("DELETE FROM conversation_tags WHERE conversation_id=? AND tag_id=?", (cid, tid))
+            db.execute(
+                'DELETE FROM conversation_tags WHERE conversation_id=? AND tag_id=?', (chat, tag)
+            )
         db.commit()
-    return conversation_tags([cid]).get(cid, [])
+    return conversation_tags([chat]).get(chat, [])
 
 
-def conversation_tags(conversation_ids) -> Dict[int, List[dict]]:
-    """`{conversation_id: [{id, name, color}]}` for the given conversations, tags in the owner's order."""
-    ids = [int(x) for x in (conversation_ids or [])][:MAX_DANH_SACH * 5]
-    if not ids:
-        return {}
-    with _lock:
-        rows = _conn().execute(
-            "SELECT ct.conversation_id AS cid, t.id, t.name, t.color FROM conversation_tags ct"
-            " JOIN inbox_tags t ON t.id=ct.tag_id WHERE ct.conversation_id IN (" + ",".join("?" * len(ids)) + ")"
-            " ORDER BY t.position, t.id", ids).fetchall()
-    out: Dict[int, List[dict]] = {}
-    for r in rows:
-        out.setdefault(int(r["cid"]), []).append({"id": int(r["id"]), "name": r["name"], "color": _tag_color(r["color"])})
-    return out
+def conversation_tags(conversation_ids) -> dict[int, list[dict]]:
+    """{conversation_id: [{id, name, color}]} for the given conversations, in tag order."""
+    wanted = [int(x) for x in (conversation_ids or [])][: MAX_DANH_SACH * 5]
+    grouped: dict[int, list[dict]] = {}
+    if not wanted:
+        return grouped
+    with _session() as db:
+        found = db.execute(
+            'SELECT ct.conversation_id AS cid, t.id, t.name, t.color'
+            ' FROM conversation_tags ct JOIN inbox_tags t ON t.id=ct.tag_id'
+            f' WHERE ct.conversation_id IN ({_placeholders(wanted)})'
+            ' ORDER BY t.position, t.id',
+            wanted,
+        ).fetchall()
+    for row in found:
+        chip = {'id': int(row['id']), 'name': row['name'], 'color': _tag_color(row['color'])}
+        grouped.setdefault(int(row['cid']), []).append(chip)
+    return grouped
 
 
-def dat_che_do(conversation_id: int, mode: str) -> tuple[bool, str]:
-    """ai | human | waiting | closed. Chuẩn bị cho bước tiếp quản (V1.1); V1 chỉ đọc."""
-    m = str(mode or "").strip().lower()
-    if m not in CHE_DO:
-        import localefmt
-        return False, localefmt.chu(f"chế độ '{m}' không hợp lệ (một trong {', '.join(CHE_DO)})",
-                                    f"invalid mode '{m}' (one of {', '.join(CHE_DO)})")
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE conversations SET mode=?, updated_at=? WHERE id=?",
-                         (m, _now(), int(conversation_id)))
-        db.commit()
-    if cur.rowcount > 0 and m == "human":
-        _bao_tiep_quan(conversation_id)
-    if cur.rowcount > 0:
-        return True, ""
+def dat_che_do(conversation_id: int, mode: str):
+    """Set who answers a chat: ai | human | waiting | closed | draft."""
     import localefmt
-    return False, localefmt.chu("không có hội thoại nào id đó", "no conversation with that id")
+
+    wanted = str(mode or '').strip().lower()
+    if wanted not in CHE_DO:
+        allowed = ', '.join(CHE_DO)
+        return False, localefmt.chu(
+            f"chế độ '{wanted}' không hợp lệ (một trong {allowed})",
+            f"invalid mode '{wanted}' (one of {allowed})",
+        )
+    done = _update_chat(
+        'UPDATE conversations SET mode=?, updated_at=? WHERE id=?',
+        (wanted, _now(), int(conversation_id)),
+    )
+    if not done:
+        return False, localefmt.chu('không có hội thoại nào id đó', 'no conversation with that id')
+    if wanted == 'human':
+        _report_takeover(conversation_id)
+    return True, ''
 
 
-def _bao_tiep_quan(conversation_id: int) -> None:
-    """Chủ vừa Tiếp quản một cuộc chat của bot: báo bộ phán xử hội thoại nhóm. Những lần bot TỰ nói
-    (không ai gọi) ngay trước đó bị coi là chen nhầm. Chỉ chạm kho khi nó đã tồn tại; lỗi gì cũng nuốt vì
-    việc Tiếp quản của chủ không được hỏng theo một tính năng học."""
+def _report_takeover(conversation_id: int) -> None:
+    """The owner just took a bot's chat over: tell the group reply judge, which then counts the
+    bot's own uncalled interjections just before as mistakes. Only touches that store when it
+    already exists, and swallows every error: a learning feature must never break a takeover."""
     try:
-        c = chi_tiet(conversation_id) or {}
-        bot_id, chat = str(c.get("bot_id") or ""), str(c.get("external_chat_id") or "")
-        if not (bot_id and chat):
+        chat = chi_tiet(conversation_id) or {}
+        bot_id = str(chat.get('bot_id') or '')
+        external = str(chat.get('external_chat_id') or '')
+        if not bot_id or not external:
             return
-        import chatbot_reply_policy as rp
-        import chatbot_reply_policy_store as rps
+        import chatbot_reply_policy as policy
+        import chatbot_reply_policy_store as policy_store
         import chatbot_store
-        cfg = chatbot_store.get_bot(bot_id)
-        if cfg and rps.db_path().exists():
-            rp.note_takeover(rps, rp.BotProfile.from_bot(cfg), chat)
-    except Exception:      # noqa: BLE001
+
+        config = chatbot_store.get_bot(bot_id)
+        if config and policy_store.db_path().exists():
+            policy.note_takeover(policy_store, policy.BotProfile.from_bot(config), external)
+    except Exception:  # noqa: BLE001
         pass
 
 
-def che_do(channel: str, account_id: str, external_chat_id: str) -> str:
-    """Chế độ hiện tại của một cuộc chat theo khoá kênh. Chưa có hội thoại thì là mặc định (ai).
-
-    Adapter hỏi hàm này TRƯỚC khi gọi AI: `human` nghĩa là người thật đang tiếp quản, bot im.
-    """
+def che_do(channel: str, account_id: str, external_chat_id: str):
+    """Current mode of a chat by channel key; the default ('ai') when the chat is unknown.
+    Adapters ask BEFORE calling the model: 'human' means a person took over and the bot waits."""
     try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT mode FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        return str(r["mode"]) if r else CHE_DO_DEFAULT
-    except Exception:
+        with _session() as db:
+            row = db.execute(
+                'SELECT mode FROM conversations'
+                ' WHERE channel_account_id=? AND external_chat_id=?',
+                _chat_args(channel, account_id, external_chat_id),
+            ).fetchone()
+        return CHE_DO_DEFAULT if row is None else str(row['mode'])
+    except Exception:  # noqa: BLE001
         return CHE_DO_DEFAULT
 
 
-# ============================================================
-# Drafts the bot wrote in "draft" mode
-# ============================================================
-MAX_DRAFT = 4000
+# ---- drafts the bot wrote in 'draft' mode, and other per-chat metadata ----
+MAX_DRAFT = 4_000
 
 
-def _set_meta_key(conversation_id: int, key: str, value) -> bool:
-    """Set (or remove, when `value` is None) one key of a conversation's metadata. False when there is no such
-    conversation."""
-    with _lock:
-        db = _conn()
-        r = db.execute("SELECT metadata_json FROM conversations WHERE id=?", (int(conversation_id),)).fetchone()
-        if r is None:
+def _set_meta_key(conversation_id: int, key: str, value):
+    """Set (or with None remove) one key of a conversation's metadata. False when the
+    conversation does not exist."""
+    chat = int(conversation_id)
+    with _session() as db:
+        row = db.execute('SELECT metadata_json FROM conversations WHERE id=?', (chat,)).fetchone()
+        if row is None:
             return False
-        meta = _loads(r["metadata_json"], {})
-        if not isinstance(meta, dict):
-            meta = {}
+        meta = _meta_dict(row['metadata_json'])
         if value is None:
             meta.pop(key, None)
         else:
             meta[key] = value
-        db.execute("UPDATE conversations SET metadata_json=?, updated_at=? WHERE id=?",
-                   (_json(meta), _now(), int(conversation_id)))
+        db.execute(
+            'UPDATE conversations SET metadata_json=?, updated_at=? WHERE id=?',
+            (_json(meta), _now(), chat),
+        )
         db.commit()
     return True
 
 
 def set_order_auto_mark(conversation_id: int, upto: int, at: float) -> bool:
-    """How far the automatic draft order has read this chat (`metadata.order_draft_auto`, see order_draft.py part C):
-    the last message row id it looked at, so the same messages never cost a second background model call."""
-    return _set_meta_key(conversation_id, "order_draft_auto", {"upto": int(upto or 0), "at": float(at or 0)})
+    """How far the automatic draft order has read this chat (`metadata.order_draft_auto`, see
+    order_draft.py part C): the last message row it looked at, so the same messages never cost a
+    second background model call."""
+    mark = {'upto': int(upto or 0), 'at': float(at or 0)}
+    return _set_meta_key(conversation_id, 'order_draft_auto', mark)
 
 
-def order_auto_candidates(since: float, bot_ids, limit: int = 500) -> List[dict]:
-    """Private chats (no group, no comment thread) of the bots in `bot_ids` with a message since `since`, where a bot
-    has answered: `[{conversation_id, bot_id, last_message_at, last_id, mark, draft}]`, least recently active first.
-    `mark` is the row id the automatic draft order has read up to, `draft` the draft kept on the chat (or None)."""
-    ids = [str(b) for b in (bot_ids or []) if str(b or "").strip()]
-    if not ids:
+def order_auto_candidates(since: float, bot_ids, limit: int = 500) -> list[dict]:
+    """Private chats (not groups, not comment threads) of the bots in `bot_ids` with a message
+    since `since` and an answer from the bot: [{conversation_id, bot_id, last_message_at,
+    last_id, mark, draft}], least recently active first. `mark` is the row the automatic draft
+    order has read up to, `draft` the draft kept on the chat (or None)."""
+    bots = [str(bot) for bot in (bot_ids or []) if str(bot or '').strip()]
+    if not bots:
         return []
-    n = max(1, min(int(limit or 500), 5000))
-    marks = ",".join("?" * len(ids))
-    with _lock:
-        rows = _conn().execute(
-            "SELECT c.id, c.bot_id, c.last_message_at, c.metadata_json,"
-            " (SELECT MAX(m.id) FROM messages m WHERE m.conversation_id=c.id) AS last_id"
-            f" FROM conversations c WHERE {_PROFILE_CHAT_SQL} AND c.bot_id IN ({marks})"
-            " AND c.last_message_at >= ?"
-            " AND EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=c.id AND a.sender_type='ai')"
-            " ORDER BY c.last_message_at ASC LIMIT ?", (*ids, float(since or 0), n)).fetchall()
-    out = []
-    for r in rows:
-        meta = _loads(r["metadata_json"], {})
-        meta = meta if isinstance(meta, dict) else {}
-        mark = meta.get("order_draft_auto") if isinstance(meta.get("order_draft_auto"), dict) else {}
-        draft = meta.get("order_draft") if isinstance(meta.get("order_draft"), dict) else None
-        out.append({"conversation_id": int(r["id"]), "bot_id": str(r["bot_id"] or ""),
-                    "last_message_at": float(r["last_message_at"] or 0), "last_id": int(r["last_id"] or 0),
-                    "mark": int(mark.get("upto") or 0), "draft": draft})
-    return out
+    count = max(1, min(int(limit or 500), 5000))
+    with _session() as db:
+        found = db.execute(
+            'SELECT c.id, c.bot_id, c.last_message_at, c.metadata_json,'
+            ' (SELECT MAX(m.id) FROM messages m WHERE m.conversation_id=c.id) AS last_id'
+            f' FROM conversations c WHERE {_PROFILE_CHAT_SQL}'
+            f' AND c.bot_id IN ({_placeholders(bots)}) AND c.last_message_at >= ?'
+            ' AND EXISTS(SELECT 1 FROM messages a'
+            " WHERE a.conversation_id=c.id AND a.sender_type='ai')"
+            ' ORDER BY c.last_message_at ASC LIMIT ?',
+            (*bots, float(since or 0), count),
+        ).fetchall()
+    picked = []
+    for row in found:
+        meta = _meta_dict(row['metadata_json'])
+        mark = meta.get('order_draft_auto')
+        draft = meta.get('order_draft')
+        picked.append(
+            {
+                'conversation_id': int(row['id']),
+                'bot_id': str(row['bot_id'] or ''),
+                'last_message_at': float(row['last_message_at'] or 0),
+                'last_id': int(row['last_id'] or 0),
+                'mark': int((mark if isinstance(mark, dict) else {}).get('upto') or 0),
+                'draft': draft if isinstance(draft, dict) else None,
+            }
+        )
+    return picked
 
 
-def set_post_card(conversation_id: int, card: dict) -> bool:
-    """Keep the post a comment thread sits under (`metadata.post`). An empty card leaves what is there."""
-    if not isinstance(card, dict) or not card:
-        return False
-    return _set_meta_key(conversation_id, "post", card)
-
-
-def set_ad_card(conversation_id: int, card: dict) -> bool:
-    """Keep the ad a customer tapped to open the chat (`metadata.ad`). An empty card leaves what is there."""
-    if not isinstance(card, dict) or not card:
-        return False
-    return _set_meta_key(conversation_id, "ad", card)
-
-
-def set_order_draft(conversation_id: int, draft: Optional[dict]) -> bool:
-    """Keep (or, with None, remove) the draft order filled from this chat (`metadata.order_draft`, see order_draft.py)."""
-    return _set_meta_key(conversation_id, "order_draft", draft if isinstance(draft, dict) and draft else None)
-
-
-def ad_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict:
-    """The ad card kept on a conversation (`metadata.ad`, see `messenger_bot.ad_card_of`), {} when there is none or the
-    store fails. Read on every bot turn, so it never raises."""
+def order_draft_counts() -> dict:
+    """Draft orders kept on chats (`metadata.order_draft`, order_draft.py) by stage, for the
+    morning report: {'draft': waiting for approval, 'approved': approved, not yet in the POS}.
+    Hidden chats are left out, as in the inbox list."""
+    tally = {'draft': 0, 'approved': 0}
     try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT metadata_json FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        card = _loads(r["metadata_json"], {}).get("ad") if r else None
-        return card if isinstance(card, dict) else {}
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] ad card read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
-        return {}
+        with _session() as db:
+            found = db.execute(
+                "SELECT json_extract(metadata_json, '$.order_draft.status') AS st,"
+                " json_extract(metadata_json, '$.order_draft.pos.order_id') AS oid"
+                ' FROM conversations WHERE hidden=0 AND metadata_json LIKE \'%"order_draft"%\''
+                ' AND json_valid(metadata_json)'
+            ).fetchall()
+    except Exception:  # noqa: BLE001 - a number in a report, never a reason to fail it
+        return tally
+    for row in found:
+        stage = str(row['st'] or '')
+        if stage == 'draft':
+            tally['draft'] += 1
+        elif stage == 'approved' and not row['oid']:
+            tally['approved'] += 1
+    return tally
 
 
-CHAT_PARTNER_KEY = "partner"
+def _keep_card(conversation_id: int, key: str, card: dict) -> bool:
+    return isinstance(card, dict) and bool(card) and _set_meta_key(conversation_id, key, card)
 
 
-def set_chat_partner(conversation_id: int, slug: str, bot_id: str) -> bool:
-    """Let one partner care for this chat instead of the bot's own (`metadata.partner`, 2026-12-04). The bot it was
-    picked under is kept with it: when the chat later moves to another bot, the pick no longer applies. An empty slug
-    hands the chat back to the bot's partner. False when there is no such conversation."""
-    slug = str(slug or "").strip()
-    if not slug:
+def set_post_card(conversation_id: int, card: dict):
+    """Keep the post a comment thread belongs to (`metadata.post`); an empty card changes nothing."""
+    return _keep_card(conversation_id, 'post', card)
+
+
+def set_ad_card(conversation_id: int, card: dict):
+    """Keep the ad a customer tapped to open the chat (`metadata.ad`); an empty card changes nothing."""
+    return _keep_card(conversation_id, 'ad', card)
+
+
+def set_order_draft(conversation_id: int, draft: dict | None) -> bool:
+    """Keep (or with None remove) the draft order filled from this chat (`metadata.order_draft`,
+    see order_draft.py)."""
+    keep = draft if isinstance(draft, dict) and draft else None
+    return _set_meta_key(conversation_id, 'order_draft', keep)
+
+
+def _meta_by_key_safe(label, channel, account_id, external_chat_id):
+    """Chat metadata by channel key for per-turn reads: None (and a log line) on a store error."""
+    try:
+        return _chat_meta_by_key(channel, account_id, external_chat_id)
+    except Exception as exc:  # noqa: BLE001
+        _quiet(label, exc)
+        return None
+
+
+def ad_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict[str, Any]:
+    """The ad card kept on a conversation (`metadata.ad`, see `messenger_bot.ad_card_of`); {}
+    when absent or on a store error. Read on every bot turn, so it never raises."""
+    meta = _meta_by_key_safe('ad card read', channel, account_id, external_chat_id)
+    card = meta.get('ad') if isinstance(meta, dict) else None
+    return card if isinstance(card, dict) else {}
+
+
+CHAT_PARTNER_KEY = 'partner'
+
+
+def _picked_partner(value) -> dict:
+    if isinstance(value, dict) and str(value.get('slug') or '').strip():
+        return dict(value)
+    return {}
+
+
+def set_chat_partner(conversation_id: int, slug: str, bot_id: str):
+    """Let one partner look after this chat instead of the bot's own (`metadata.partner`). The
+    bot it was chosen under is stored with it, so the choice lapses when the chat moves to
+    another bot. An empty slug hands the chat back to the bot's partner. False when the
+    conversation does not exist."""
+    chosen = str(slug or '').strip()
+    if not chosen:
         return _set_meta_key(conversation_id, CHAT_PARTNER_KEY, None)
-    return _set_meta_key(conversation_id, CHAT_PARTNER_KEY,
-                         {"slug": slug, "bot_id": str(bot_id or ""), "at": _now()})
+    value = {'slug': chosen, 'bot_id': str(bot_id or ''), 'at': _now()}
+    return _set_meta_key(conversation_id, CHAT_PARTNER_KEY, value)
 
 
-def chat_partner(conv: Optional[dict]) -> dict:
-    """The partner picked for conversation `conv` (a `chi_tiet` row): {"slug", "bot_id", "at"}, or {} when the chat
-    follows its bot's own partner."""
-    p = ((conv or {}).get("metadata") or {}).get(CHAT_PARTNER_KEY) if isinstance((conv or {}).get("metadata"), dict) else None
-    return dict(p) if isinstance(p, dict) and str(p.get("slug") or "").strip() else {}
+def chat_partner(conv: dict | None) -> dict:
+    """The partner chosen for conversation `conv` (a `chi_tiet` row): {'slug', 'bot_id', 'at'},
+    or {} when the chat follows its bot's own partner."""
+    meta = (conv or {}).get('metadata')
+    return _picked_partner(meta.get(CHAT_PARTNER_KEY) if isinstance(meta, dict) else None)
 
 
-def chat_partner_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict:
-    """`chat_partner` by channel key, {} when there is none or the store fails. Read on every bot turn: never raises."""
-    try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT metadata_json FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        p = _loads(r["metadata_json"], {}).get(CHAT_PARTNER_KEY) if r else None
-        return dict(p) if isinstance(p, dict) and str(p.get("slug") or "").strip() else {}
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] chat partner read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
-        return {}
+def chat_partner_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict[str, Any]:
+    """`chat_partner` by channel key; {} when absent or on a store error. Read on every bot
+    turn: never raises."""
+    meta = _meta_by_key_safe('chat partner read', channel, account_id, external_chat_id)
+    return _picked_partner(meta.get(CHAT_PARTNER_KEY) if isinstance(meta, dict) else None)
 
 
-# When the A.I. speaks in ONE group (inbox Info panel): "mention", "auto" or "always" for this group alone,
-# instead of the bot's own `reply_when` that every other group follows. Kept like the partner pick: with the bot it was
-# set under, so a group whose account later moves to another bot follows that bot's own setting.
-CHAT_REPLY_WHEN_KEY = "reply_when"
-CHAT_REPLY_WHEN_VALUES = ("mention", "auto", "always")
+# When the model speaks in ONE group (inbox Info panel): 'mention', 'auto' or 'always' for this
+# group only, instead of the bot's `reply_when` that its other groups follow. Stored like the
+# partner choice, with its bot, so a group whose account moves to another bot follows that bot.
+CHAT_REPLY_WHEN_KEY = 'reply_when'
+CHAT_REPLY_WHEN_VALUES = ('mention', 'auto', 'always')
 
 
-def set_chat_reply_when(conversation_id: int, value: str, bot_id: str) -> bool:
-    """Keep this group's own "speak when" (`metadata.reply_when`). An empty or unknown value hands the group back to the
-    bot's setting. False when there is no such conversation."""
-    value = str(value or "").strip().lower()
-    if value not in CHAT_REPLY_WHEN_VALUES:
+def set_chat_reply_when(conversation_id: int, value: str, bot_id: str):
+    """Keep this group's own "speak when" (`metadata.reply_when`). An empty or unknown value
+    hands the group back to the bot's setting. False when the conversation does not exist."""
+    choice = str(value or '').strip().lower()
+    if choice not in CHAT_REPLY_WHEN_VALUES:
         return _set_meta_key(conversation_id, CHAT_REPLY_WHEN_KEY, None)
-    return _set_meta_key(conversation_id, CHAT_REPLY_WHEN_KEY,
-                         {"value": value, "bot_id": str(bot_id or ""), "at": _now()})
+    stored = {'value': choice, 'bot_id': str(bot_id or ''), 'at': _now()}
+    return _set_meta_key(conversation_id, CHAT_REPLY_WHEN_KEY, stored)
 
 
-def _clean_reply_when(p) -> dict:
-    return dict(p) if isinstance(p, dict) and str(p.get("value") or "") in CHAT_REPLY_WHEN_VALUES else {}
+def _clean_reply_when(p) -> dict[str, Any]:
+    valid = isinstance(p, dict) and str(p.get('value') or '') in CHAT_REPLY_WHEN_VALUES
+    return dict(p) if valid else {}
 
 
-def chat_reply_when(conv: Optional[dict]) -> dict:
-    """This group's own "speak when" (a `chi_tiet` or list row): {"value", "bot_id", "at"}, or {} when it follows its
-    bot."""
-    meta = (conv or {}).get("metadata")
+def chat_reply_when(conv: dict | None) -> dict:
+    """This group's own "speak when" (a `chi_tiet` or list row): {'value', 'bot_id', 'at'}, or {}
+    when it follows its bot."""
+    meta = (conv or {}).get('metadata')
     return _clean_reply_when(meta.get(CHAT_REPLY_WHEN_KEY)) if isinstance(meta, dict) else {}
 
 
-def chat_reply_when_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict:
-    """`chat_reply_when` by channel key, {} when there is none or the store fails. Read on group turns: never raises."""
-    try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT metadata_json FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        meta = _loads(r["metadata_json"], {}) if r else {}
-        return _clean_reply_when(meta.get(CHAT_REPLY_WHEN_KEY)) if isinstance(meta, dict) else {}
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] chat reply_when read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
-        return {}
+def chat_reply_when_of_chat(channel: str, account_id: str, external_chat_id: str) -> dict[str, Any]:
+    """`chat_reply_when` by channel key; {} when absent or on a store error. Read on group
+    turns: never raises."""
+    meta = _meta_by_key_safe('chat reply_when read', channel, account_id, external_chat_id)
+    return _clean_reply_when(meta.get(CHAT_REPLY_WHEN_KEY)) if isinstance(meta, dict) else {}
 
 
-def conversation_id_of(channel: str, account_id: str, external_chat_id: str) -> int:
-    """Id of the conversation for a channel key, 0 when there is none yet."""
+def conversation_id_of(channel: str, account_id: str, external_chat_id: str):
+    """Id of the conversation for a channel key; 0 when there is none yet."""
     try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT id FROM conversations WHERE channel_account_id=? AND external_chat_id=?",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        return int(r["id"]) if r else 0
-    except Exception:      # noqa: BLE001
+        with _session() as db:
+            row = db.execute(
+                'SELECT id FROM conversations WHERE channel_account_id=? AND external_chat_id=?',
+                _chat_args(channel, account_id, external_chat_id),
+            ).fetchone()
+        return 0 if row is None else int(row['id'])
+    except Exception:  # noqa: BLE001
         return 0
 
 
-def save_draft(conversation_id: int, text: str, for_message_id: int = 0, instruction: str = "") -> bool:
-    """Keep the bot's unsent reply on the conversation. A newer draft replaces the older one: the owner only ever reviews
-    the reply to the latest customer message."""
-    t = str(text or "").strip()[:MAX_DRAFT]
-    if not t:
+def save_draft(
+    conversation_id: int, text: str, for_message_id: int = 0, instruction: str = ''
+) -> bool:
+    """Keep the bot's unsent answer on the conversation. A newer draft replaces the older one:
+    the owner only ever reviews the answer to the latest customer message."""
+    body = str(text or '').strip()[:MAX_DRAFT]
+    if not body:
         return False
-    return _set_meta_key(conversation_id, "draft", {"text": t, "ts": _now(), "for_message_id": int(for_message_id or 0),
-                                                    "instruction": str(instruction or "")[:500]})
+    draft = {
+        'text': body,
+        'ts': _now(),
+        'for_message_id': int(for_message_id or 0),
+        'instruction': str(instruction or '')[:500],
+    }
+    return _set_meta_key(conversation_id, 'draft', draft)
 
 
-def clear_draft(conversation_id: int) -> bool:
-    return _set_meta_key(conversation_id, "draft", None)
+def clear_draft(conversation_id: int):
+    return _set_meta_key(conversation_id, 'draft', None)
 
 
-def set_note(conversation_id: int, note: str) -> bool:
-    """The owner's note on a chat (Info panel). In a private chat it belongs to the customer (it is their
-    profile), else to the conversation itself: a group or a comment thread is many people, and its `customer_id` is
-    only whoever wrote first there. False when there is no such conversation."""
-    text = _s(str(note or "").strip(), MAX_GHI_CHU)
-    with _lock:
-        r = _conn().execute("SELECT customer_id, chat_type, channel_account_id, external_chat_id FROM conversations"
-                            " WHERE id=?", (int(conversation_id),)).fetchone()
-    if r is None:
+def set_note(conversation_id: int, note: str):
+    """The owner's note on a chat (Info panel). In a private chat it is the customer's (their
+    profile); otherwise it belongs to the conversation, since a group or a comment thread is many
+    people and its `customer_id` is just whoever wrote first. False when the chat does not exist."""
+    body = _s(str(note or '').strip(), MAX_GHI_CHU)
+    with _session() as db:
+        row = db.execute(
+            'SELECT customer_id, chat_type, channel_account_id, external_chat_id'
+            ' FROM conversations WHERE id=?',
+            (int(conversation_id),),
+        ).fetchone()
+    if row is None:
         return False
-    if r["customer_id"] and is_profile_chat(dict(r)):
-        return dat_ghi_chu_khach(int(r["customer_id"]), text)
-    return _set_meta_key(conversation_id, "note", text or None)
+    if row['customer_id'] and is_profile_chat(dict(row)):
+        return dat_ghi_chu_khach(int(row['customer_id']), body)
+    return _set_meta_key(conversation_id, 'note', body or None)
 
 
-def draft_of(conv: dict) -> Optional[dict]:
+def draft_of(conv: dict) -> dict | None:
     """The waiting draft of a conversation row (`metadata.draft`), or None."""
-    d = ((conv or {}).get("metadata") or {}).get("draft")
-    return d if isinstance(d, dict) and str(d.get("text") or "").strip() else None
+    draft = ((conv or {}).get('metadata') or {}).get('draft')
+    usable = isinstance(draft, dict) and str(draft.get('text') or '').strip()
+    return draft if usable else None
 
 
-def last_customer_message_id(conversation_id: int) -> int:
-    """Id of the customer's last message in display order (an old one imported from the history has a newer id)."""
-    with _lock:
-        r = _conn().execute(f"SELECT id FROM messages WHERE conversation_id=? AND sender_type='customer'"
-                            f" ORDER BY {ORDER_KEY} DESC LIMIT 1", (int(conversation_id),)).fetchone()
-    return int(r[0] or 0) if r else 0
+def last_customer_message_id(conversation_id: int):
+    """Id of the customer's last message in display order (an old message imported from the
+    history can have a newer id)."""
+    with _session() as db:
+        row = db.execute(
+            "SELECT id FROM messages WHERE conversation_id=? AND sender_type='customer'"
+            f' ORDER BY {ORDER_KEY} DESC LIMIT 1',
+            (int(conversation_id),),
+        ).fetchone()
+    return int(row[0] or 0) if row else 0
 
 
-# ============================================================
-# Thống kê và tài khoản kênh
-# ============================================================
-def _dau_ngay() -> float:
-    """Epoch của 0 giờ hôm nay theo múi giờ CẤU HÌNH (không phải UTC)."""
+# ---- numbers and channel accounts ----
+def _start_of_today() -> float:
+    """Epoch of midnight today in the CONFIGURED time zone (not UTC)."""
     try:
         import localefmt
-        now = localefmt.now()
-    except Exception:
-        now = datetime.now().astimezone()
-    return (now - timedelta(hours=now.hour, minutes=now.minute,
-                            seconds=now.second, microseconds=now.microsecond)).timestamp()
+
+        moment = localefmt.now()
+    except Exception:  # noqa: BLE001
+        moment = _datetime.now().astimezone()
+    elapsed = _timedelta(
+        hours=moment.hour,
+        minutes=moment.minute,
+        seconds=moment.second,
+        microseconds=moment.microsecond,
+    )
+    return (moment - elapsed).timestamp()
 
 
-def thong_ke(bot_id: str = "", channel: str = "", account_id: str = "", exclude_account_ids=None) -> dict:
-    """Vài con số cho thẻ bot và đầu trang Hộp thư: tổng, hôm nay, chưa đọc, cần người.
+def thong_ke(
+    bot_id: str = '', channel: str = '', account_id: str = '', exclude_account_ids=None
+) -> dict:
+    """A few numbers for the bot cards and the top of the inbox: total, today, unread, needs a
+    person.
 
-    `chua_doc` (the inbox tab badge) and `theo_kenh` (channel filter counts) leave hidden conversations out, like the
-    list does; `tong` still counts every conversation the bot has had."""
-    where, args = ["1=1"], []
-    if bot_id:
-        where.append("c.bot_id=?"); args.append(str(bot_id))
-    if channel:
-        where.append("a.channel=?"); args.append(str(channel))
-    if account_id:
-        where.append("c.channel_account_id=?"); args.append(str(account_id))
-    where_x, args_x = _exclude_accounts_sql(exclude_account_ids)
-    where += where_x
-    args += args_x
-    w = " AND ".join(where)
-    dau = _dau_ngay()
-    with _lock:
-        db = _conn()
-        r = db.execute(
-            f"SELECT COUNT(*) AS tong,"
-            f" SUM(CASE WHEN COALESCE(c.last_message_at,0)>=? THEN 1 ELSE 0 END) AS hom_nay,"
-            f" SUM(CASE WHEN c.unread_count>0 AND c.hidden=0 THEN 1 ELSE 0 END) AS chua_doc,"
-            f" SUM(CASE WHEN c.mode IN ('human','waiting') THEN 1 ELSE 0 END) AS can_nguoi,"
-            f" SUM(c.message_count) AS tin"
-            f" FROM conversations c JOIN channel_accounts a ON a.id=c.channel_account_id WHERE {w}",
-            [dau] + args).fetchone()
-        tin_hom_nay = db.execute(
-            f"SELECT COUNT(*) FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-            f" JOIN channel_accounts a ON a.id=c.channel_account_id"
-            f" WHERE m.created_at>=? AND m.sender_type='customer' AND {w}",
-            [dau] + args).fetchone()[0]
-        theo_kenh = db.execute(
-            f"SELECT a.channel AS channel, COUNT(*) AS n FROM conversations c"
-            f" JOIN channel_accounts a ON a.id=c.channel_account_id WHERE {w} AND c.hidden=0 GROUP BY a.channel",
-            args).fetchall()
-    return {
-        "tong": int(r["tong"] or 0), "hom_nay": int(r["hom_nay"] or 0),
-        "chua_doc": int(r["chua_doc"] or 0), "can_nguoi": int(r["can_nguoi"] or 0),
-        "tin": int(r["tin"] or 0), "tin_khach_hom_nay": int(tin_hom_nay or 0),
-        "theo_kenh": {str(x["channel"]): int(x["n"]) for x in theo_kenh},
+    `chua_doc` (the inbox tab badge) and `theo_kenh` (channel filter counts) leave hidden chats
+    out, as the list does; `tong` still counts every chat the bot ever had."""
+    where, params = ['1=1'], []
+    for column, value in (
+        ('c.bot_id', bot_id),
+        ('a.channel', channel),
+        ('c.channel_account_id', account_id),
+    ):
+        if value:
+            _equals(column, str(value), where, params)
+    skip_sql, skip_params = _exclude_accounts_sql(exclude_account_ids)
+    where += skip_sql
+    params += skip_params
+    condition = ' AND '.join(where)
+    joined = 'conversations c JOIN channel_accounts a ON a.id=c.channel_account_id'
+    midnight = _start_of_today()
+    with _session() as db:
+        summary = db.execute(
+            'SELECT COUNT(*) AS tong,'
+            ' SUM(CASE WHEN COALESCE(c.last_message_at,0)>=? THEN 1 ELSE 0 END) AS hom_nay,'
+            ' SUM(CASE WHEN c.unread_count>0 AND c.hidden=0 THEN 1 ELSE 0 END) AS chua_doc,'
+            " SUM(CASE WHEN c.mode IN ('human','waiting') THEN 1 ELSE 0 END) AS can_nguoi,"
+            f' SUM(c.message_count) AS tin FROM {joined} WHERE {condition}',
+            [midnight, *params],
+        ).fetchone()
+        customer_today = db.execute(
+            f'SELECT COUNT(*) {_CHAT_JOIN} JOIN channel_accounts a ON a.id=c.channel_account_id'
+            f" WHERE m.created_at>=? AND m.sender_type='customer' AND {condition}",
+            [midnight, *params],
+        ).fetchone()[0]
+        per_channel = db.execute(
+            f'SELECT a.channel AS channel, COUNT(*) AS n FROM {joined}'
+            f' WHERE {condition} AND c.hidden=0 GROUP BY a.channel',
+            params,
+        ).fetchall()
+    figures = {
+        key: int(summary[key] or 0) for key in ('tong', 'hom_nay', 'chua_doc', 'can_nguoi', 'tin')
     }
+    figures['tin_khach_hom_nay'] = int(customer_today or 0)
+    figures['theo_kenh'] = {str(row['channel']): int(row['n']) for row in per_channel}
+    return figures
 
 
-def tai_khoan() -> List[dict]:
-    """Các tài khoản kênh đã từng có tin, kèm số hội thoại và số chưa đọc."""
-    with _lock:
-        rows = _conn().execute(
-            "SELECT a.*, COUNT(c.id) AS so_hoi_thoai,"
-            " COALESCE(SUM(CASE WHEN c.unread_count>0 THEN 1 ELSE 0 END),0) AS chua_doc,"
-            " MAX(c.last_message_at) AS lan_cuoi"
-            " FROM channel_accounts a LEFT JOIN conversations c ON c.channel_account_id=a.id"
-            " GROUP BY a.id ORDER BY lan_cuoi DESC").fetchall()
-    out = []
-    for r in rows:
-        d = _row(r)
-        d["channel_label"] = channel_label(d.get("channel"))
-        out.append(d)
-    return out
+def tai_khoan() -> list[dict]:
+    """Channel accounts that ever had a message, with their chat and unread counts."""
+    with _session() as db:
+        found = db.execute(
+            'SELECT a.*, COUNT(c.id) AS so_hoi_thoai,'
+            ' COALESCE(SUM(CASE WHEN c.unread_count>0 THEN 1 ELSE 0 END),0) AS chua_doc,'
+            ' MAX(c.last_message_at) AS lan_cuoi'
+            ' FROM channel_accounts a LEFT JOIN conversations c ON c.channel_account_id=a.id'
+            ' GROUP BY a.id ORDER BY lan_cuoi DESC'
+        ).fetchall()
+    accounts = []
+    for row in found:
+        account = _row(row)
+        account['channel_label'] = channel_label(account.get('channel'))
+        accounts.append(account)
+    return accounts
 
 
-# ============================================================
-# Trạng thái đồng bộ của adapter (cursor Zalo...)
-# ============================================================
-def doc_trang_thai(key: str, mac_dinh: str = "") -> str:
+# ---- adapter sync state (Zalo cursors and the like) ----
+def doc_trang_thai(key: str, mac_dinh: str = '') -> str:
     try:
-        with _lock:
-            r = _conn().execute("SELECT value FROM sync_state WHERE key=?", (str(key),)).fetchone()
-        return str(r["value"]) if r else mac_dinh
-    except Exception:
+        with _session() as db:
+            row = db.execute('SELECT value FROM sync_state WHERE key=?', (str(key),)).fetchone()
+        return mac_dinh if row is None else str(row['value'])
+    except Exception:  # noqa: BLE001
         return mac_dinh
 
 
-def ghi_trang_thai(key: str, value: str) -> None:
+def ghi_trang_thai(key: str, value: str):
     try:
-        with _lock:
-            db = _conn()
-            db.execute("INSERT INTO sync_state(key, value, updated_at) VALUES(?,?,?)"
-                       " ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
-                       " updated_at=excluded.updated_at",
-                       (str(key), str(value if value is not None else ""), _now()))
+        with _session() as db:
+            db.execute(
+                'INSERT INTO sync_state(key, value, updated_at) VALUES(?, ?, ?)'
+                ' ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at',
+                (str(key), '' if value is None else str(value), _now()),
+            )
             db.commit()
-    except Exception as e:
-        print(f"[conversations] ghi trạng thái lỗi: {e}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f'[conversations] sync state write failed: {exc}', file=sys.stderr)
 
 
-# ---- "No bot needed" (Channels tab): the owner says a nick or Page is fine without an A.I., so its chats are
-# "logged only" and it stops counting as something to do. Kept per account key ("<channel>:<raw id>") in sync_state,
-# which holds every kind of account (a personal Zalo nick has no record in channel_accounts.json).
-_NO_BOT = "no_bot:"
+# "No bot needed" (Channels tab): the owner says a nick or Page is fine without a model, so its
+# chats are only logged and it stops counting as a to-do. Kept per account key
+# ("<channel>:<raw id>") in sync_state, which covers every kind of account (a personal Zalo nick
+# has no entry in channel_accounts.json).
+_NO_BOT_PREFIX = 'no_bot:'
 
 
-def set_no_bot(account_key: str, on: bool) -> None:
-    ghi_trang_thai(_NO_BOT + str(account_key), "1" if on else "")
-    touch(LIVE_ALL)       # kept outside the chat tables, so the triggers do not see it: the open inbox reloads
+def set_no_bot(account_key: str, on: bool):
+    ghi_trang_thai(_NO_BOT_PREFIX + str(account_key), '1' if on else '')
+    # stored outside the chat tables, so no trigger sees it: wake the open inbox by hand
+    touch(LIVE_ALL)
 
 
-def set_account_bot(account_key: str, bot_id: str) -> int:
-    """The bot on duty for a channel account changed (Channels tab): its chats follow, so the inbox, the "who is
-    handling it" state and the per-chat A.I. switch all see the new bot (or none). Returns how many chats moved."""
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE conversations SET bot_id=? WHERE channel_account_id=?", (str(bot_id or ""), str(account_key)))
+def set_account_bot(account_key: str, bot_id: str):
+    """The bot on duty for a channel account changed (Channels tab): its chats follow, so the
+    inbox, the "who is handling it" state and the per-chat switch see the new bot (or none).
+    Returns how many chats moved."""
+    with _session() as db:
+        moved = db.execute(
+            'UPDATE conversations SET bot_id=? WHERE channel_account_id=?',
+            (str(bot_id or ''), str(account_key)),
+        ).rowcount
         db.commit()
-    return cur.rowcount
+    return moved
 
 
-def bot_of_account(account_id: str) -> str:
-    """The bot on duty for a raw channel account id ("" when none). One bot per account (`chatbot_store.owner_of`)."""
+def bot_of_account(account_id: str):
+    """The bot on duty for a raw channel account id ('' when none); one bot per account
+    (`chatbot_store.owner_of`)."""
     if not account_id:
-        return ""
+        return ''
     try:
         import chatbot_store
-        bots = chatbot_store.bots_using_account(str(account_id))
-    except Exception:      # noqa: BLE001
-        return ""
-    return str(bots[0].get("id") or "") if bots else ""
+
+        serving = chatbot_store.bots_using_account(str(account_id))
+    except Exception:  # noqa: BLE001
+        return ''
+    return str(serving[0].get('id') or '') if serving else ''
 
 
-def fill_missing_bots() -> int:
-    """Chats logged before the fix above have no bot although their nick or Page has one: give them that bot.
-    Returns how many chats changed. Cheap and idempotent (only rows with an empty bot_id)."""
+def fill_missing_bots():
+    """Chats logged before the account's bot was attached to them have no bot although their
+    nick or Page has one: give them that bot. Returns how many changed. Cheap and repeatable
+    (only rows with an empty bot_id)."""
     try:
         import chatbot_store
-        pairs = [(aid, b["id"]) for b in chatbot_store.list_bots() for aid in chatbot_store.account_ids_of(b)]
-    except Exception:      # noqa: BLE001
+
+        links = [
+            (account, bot['id'])
+            for bot in chatbot_store.list_bots()
+            for account in chatbot_store.account_ids_of(bot)
+        ]
+    except Exception:  # noqa: BLE001
         return 0
-    n = 0
-    with _lock:
-        db = _conn()
-        for aid, bid in pairs:
-            cur = db.execute("UPDATE conversations SET bot_id=? WHERE bot_id=''"
-                             " AND substr(channel_account_id, instr(channel_account_id, ':') + 1)=?", (str(bid), str(aid)))
-            n += int(cur.rowcount or 0)
+    updated = 0
+    with _session() as db:
+        for account, bot in links:
+            updated += int(
+                db.execute(
+                    "UPDATE conversations SET bot_id=? WHERE bot_id=''"
+                    " AND substr(channel_account_id, instr(channel_account_id, ':') + 1)=?",
+                    (str(bot), str(account)),
+                ).rowcount
+                or 0
+            )
         db.commit()
-    return n
+    return updated
 
 
-def no_bot_accounts() -> set:
+def no_bot_accounts() -> set[str]:
     try:
-        with _lock:
-            rows = _conn().execute("SELECT key FROM sync_state WHERE key LIKE ? AND value='1'", (_NO_BOT + "%",)).fetchall()
-        return {str(r["key"])[len(_NO_BOT):] for r in rows}
-    except Exception:
+        with _session() as db:
+            found = db.execute(
+                "SELECT key FROM sync_state WHERE key LIKE ? AND value='1'",
+                (_NO_BOT_PREFIX + '%',),
+            ).fetchall()
+        return {str(row['key'])[len(_NO_BOT_PREFIX) :] for row in found}
+    except Exception:  # noqa: BLE001
         return set()
 
 
-# Hours a customer counts as writing "while you rest" for the Stats tab: 21:00 to 07:00 local time.
+# Hours a customer counts as writing "while you rest" on the Stats tab: 21:00 to 07:00 local.
 NGHI_TU, NGHI_DEN = 21, 7
 
 
-def _trung_vi(xs: list) -> Optional[float]:
-    if not xs:
+def _median(values: list) -> float | None:
+    if not values:
         return None
-    v = sorted(xs)
-    m = len(v) // 2
-    return round(v[m] if len(v) % 2 else (v[m - 1] + v[m]) / 2, 1)
+    ordered = sorted(values)
+    middle, odd = divmod(len(ordered), 2)
+    value = ordered[middle] if odd else (ordered[middle - 1] + ordered[middle]) / 2
+    return round(value, 1)
 
 
-# Bug (82 "manual replies" on a Zalo account nobody types on): a `human` row NAOSO itself sent is machine work.
-# Such a row carries `metadata.tu_naota` with a `via` naming the machine path: "tool" when an engine sent it with
-# `inbox_reply` (routes.conversations.owner_reply) or with a Zalo tool (zalo_sent_ledger.MARK). `tu_naota` WITHOUT a
-# `via` is the owner pressing Send in the inbox (perhaps on a bot draft): a person, so it stays a manual reply. A new
-# machine path that writes `human` rows adds its `via` here.
-NAOTA_SENT_VIA = ("tool",)
-# The sender as the Stats tab counts it: "naota" for such a row, else the stored sender. The LIKE test keeps the JSON
-# functions off every other row (the Stats query can see hundreds of thousands), and `json_valid` keeps an odd stored
-# value from failing the whole query.
+# A `human` row NAOSO itself sent is machine work (a Zalo account nobody types on once showed 82
+# "manual replies"). Such rows carry `metadata.tu_naota` plus a `via` naming the machine path:
+# 'tool' when an engine sent it with `inbox_reply` (routes.conversations.owner_reply) or a Zalo
+# tool (zalo_sent_ledger.MARK); 'agent_card' when the owner sent a message the inbox agent wrote
+# (inbox_agent_chat.SENT_VIA). `tu_naota` WITHOUT `via` is the owner pressing Send in the inbox
+# (maybe on a bot draft): a person, so still a manual reply. A new machine path adds its `via` here.
+NAOTA_SENT_VIA = ('tool', 'agent_card')
+# The sender as the Stats tab counts it: 'naota' for such a row, else the stored sender. The LIKE
+# test spares every other row the JSON functions (the query may see hundreds of thousands), and
+# `json_valid` stops one odd value from failing the whole query.
 _STATS_SENDER = (
     "CASE WHEN m.sender_type='human' AND m.metadata_json LIKE '%\"via\"%' THEN"
     " (CASE WHEN json_valid(m.metadata_json) AND json_extract(m.metadata_json, '$.tu_naota')=1"
-    " AND json_extract(m.metadata_json, '$.via') IN (" + ",".join("'%s'" % v for v in NAOTA_SENT_VIA) + ")"
-    " THEN 'naota' ELSE 'human' END)"
-    " ELSE m.sender_type END")
-
-
-def insights(since: float, until: float, account: str = "") -> dict:
-    """Numbers for the Stats tab between two timestamps: messages the A.I. sent, messages the owner sent,
-    customer messages, the average wait of a customer for the first answer (A.I. or owner), and the same counts per
-    channel and per bot. A waiting run starts at the first customer message after an answer; reactions do not count.
-
-    It also shows what the chatbot gives the owner, and adds:
-      - the typical (median) wait when the A.I. answered first and when the owner did, so the two can be compared;
-      - `ai_rest`: A.I. answers sent while the owner rests (21:00 to 07:00 in the brain's time zone);
-      - `chats` / `new_chats`: chats where a customer wrote, and private chats whose very first message is in the period;
-      - `hours`: customer messages per hour of the day (24 numbers, the brain's time zone).
-
-    Per account: the totals used to mix
-    every account, so one account's hand replies lowered another one's A.I. share. `account` (the inbox account key,
-    `"<channel>:<id>"`) keeps one account only, and `by_account` gives each account its own A.I., hand and customer counts.
-
-    A message NAOSO itself sent (a tool, a schedule, an admin chat turn) counts as A.I., not as a hand reply
-    (`_STATS_SENDER`); it is not counted for the chat's bot in `by_bot`."""
-    import localefmt
-    tz = localefmt.tz()
-    with _lock:
-        db = _conn()
-        cur_rows = db.cursor()
-        cur_rows.row_factory = None         # plain tuples: this loop can see hundreds of thousands of rows
-        rows = cur_rows.execute(
-            "SELECT m.conversation_id, " + _STATS_SENDER + ", m.created_at, a.channel, c.bot_id, a.id"
-            " FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-            " JOIN channel_accounts a ON a.id=c.channel_account_id"
-            " WHERE m.created_at>=? AND m.created_at<? AND m.sender_type IN ('customer','ai','human')"
-            " AND m.message_type!='reaction'" + (" AND c.channel_account_id=?" if account else "") +
-            " ORDER BY m.conversation_id, m.created_at, m.id",
-            (float(since), float(until)) + ((str(account),) if account else ())).fetchall()
-        # A new chat: a private chat whose very first message falls in the period, that is, it has a message in the period
-        # and none before it. Asked per chat through ix_msg_conv_time instead of grouping every message ever stored.
-        moi = db.execute(
-            "SELECT COUNT(*) FROM conversations c WHERE c.chat_type='private'" +
-            (" AND c.channel_account_id=?" if account else "") +
-            " AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.created_at>=? AND m.created_at<?)"
-            " AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.created_at<?)",
-            ((str(account),) if account else ()) + (float(since), float(until), float(since))).fetchone()[0]
-    out = {"ai": 0, "human": 0, "customer": 0, "wait_avg": None, "waits": 0, "by_channel": {}, "by_bot": {}, "by_account": {},
-           "wait_ai": None, "wait_human": None, "waits_ai": 0, "waits_human": 0, "ai_rest": 0,
-           "chats": 0, "new_chats": int(moi or 0), "hours": [0] * 24}
-    by_channel, by_account, by_bot, hours = out["by_channel"], out["by_account"], out["by_bot"], out["hours"]
-    totals = {"customer": 0, "ai": 0, "human": 0}
-    # Hour of the day per 15-minute slot: every time zone offset is a whole number of quarter hours, so one slot never
-    # spans two local hours, and the time zone is asked once per slot instead of once per message.
-    slot_hour: dict = {}
-    waits, w_ai, w_human, start, cur, khach = [], [], [], None, None, set()
-    ai_rest = 0
-    for cid, who, ts, channel, bot_id, acc_id in rows:
-        ts = float(ts or 0)
-        sent_by_naota = who == "naota"
-        if sent_by_naota:
-            who = "ai"          # machine work (see _STATS_SENDER), though not the answer of the chat's bot
-        if cid != cur:
-            cur, start = cid, None
-        ch = by_channel.get(channel or "")
-        if ch is None:
-            ch = by_channel[channel or ""] = {"customer": 0, "ai": 0, "human": 0}
-        ch[who] += 1
-        acc = by_account.get(acc_id or "")
-        if acc is None:
-            acc = by_account[acc_id or ""] = {"customer": 0, "ai": 0, "human": 0}
-        acc[who] += 1
-        totals[who] += 1
-        slot = int(ts // 900)
-        gio = slot_hour.get(slot)
-        if gio is None:
-            gio = slot_hour[slot] = datetime.fromtimestamp(slot * 900, tz).hour
-        if who == "customer":
-            khach.add(cid)
-            hours[gio] += 1
-            if start is None:
-                start = ts
-        else:
-            if who == "ai":
-                if bot_id and not sent_by_naota:
-                    by_bot[bot_id] = by_bot.get(bot_id, 0) + 1
-                if gio >= NGHI_TU or gio < NGHI_DEN:
-                    ai_rest += 1
-            if start is not None:
-                w = max(0.0, ts - start)
-                waits.append(w)
-                (w_ai if who == "ai" else w_human).append(w)
-                start = None
-    out.update(totals)
-    out["ai_rest"] = ai_rest
-    out["chats"] = len(khach)
-    if waits:
-        out["wait_avg"] = round(sum(waits) / len(waits), 1)
-        out["waits"] = len(waits)
-    out["wait_ai"], out["waits_ai"] = _trung_vi(w_ai), len(w_ai)
-    out["wait_human"], out["waits_human"] = _trung_vi(w_human), len(w_human)
-    return out
-
-
-# Stats tab cache (the tab loaded slowly). A period that has ended does not change any more (a deleted
-# chat clears this), so it is kept INSIGHTS_KEEP_CLOSED seconds; the running period, whose end is "now", is kept
-# INSIGHTS_KEEP_OPEN seconds, enough to switch tabs and come back without counting a month of messages again.
-INSIGHTS_KEEP_CLOSED = 600
-INSIGHTS_KEEP_OPEN = 20
-INSIGHTS_CACHE_MAX = 32
-_insights_cache: Dict[tuple, tuple] = {}
-
-
-def insights_cached(since: float, until: float, account: str = "", now: Optional[float] = None) -> dict:
-    """`insights` through a short-lived cache. A period ending at `now` (or later) is the running one: its key leaves
-    the end out, since the end moves on every call."""
-    now = time.time() if now is None else float(now)
-    closed = float(until) < now - 1
-    key = (str(_db_path or DB_PATH), round(float(since), 3), round(float(until), 3) if closed else "open", str(account or ""))
-    hit = _insights_cache.get(key)
-    if hit and hit[0] > now:
-        return copy.deepcopy(hit[1])
-    out = insights(since, until, account)
-    if len(_insights_cache) >= INSIGHTS_CACHE_MAX:
-        for k in [k for k, v in list(_insights_cache.items()) if v[0] <= now] or list(_insights_cache)[:1]:
-            _insights_cache.pop(k, None)
-    _insights_cache[key] = (now + (INSIGHTS_KEEP_CLOSED if closed else INSIGHTS_KEEP_OPEN), out)
-    return copy.deepcopy(out)
-
-
-def stats_accounts() -> List[dict]:
-    """Every channel account the inbox knows, for the Stats tab's account picker: `[{id, channel, name}]` by name."""
-    with _lock:
-        rows = _conn().execute("SELECT id, channel, display_name FROM channel_accounts ORDER BY display_name, id").fetchall()
-    return [{"id": r["id"], "channel": r["channel"], "name": r["display_name"] or r["id"]} for r in rows]
-
-
-def xoa_trang_thai(tien_to: str) -> None:
-    try:
-        with _lock:
-            db = _conn()
-            db.execute("DELETE FROM sync_state WHERE key LIKE ?", (str(tien_to) + "%",))
-            db.commit()
-    except Exception as e:
-        print(f"[conversations] xoá trạng thái lỗi: {e}", file=sys.stderr)
-
-
-# ============================================================
-# Tiện ích cho adapter bot chuyên trách
-# ============================================================
-# Câu gateway Telegram/Zalo Bot ghép vào đầu tin khi khách gửi file/ảnh/tin thoại. Đọc nó ra
-# để gắn đúng loại tin; nội dung vẫn giữ nguyên vì phần chữ sau đó là caption hoặc lời nói.
-_DAU_MEDIA = (
-    ("ảnh", "image"), ("hình", "image"), ("tin thoại", "audio"), ("voice", "audio"),
-    ("audio", "audio"), ("video", "video"), ("sticker", "sticker"),
-    # Zalo Bot's note for a photo it could not download is in English and names the "file server" in its reason
-    # ("[The user sent a photo on Zalo, but..."): "photo" goes before "file", after the other media words.
-    ("photo", "image"), ("file", "file"),
-    ("tài liệu", "file"), ("document", "file"),
+    " AND json_extract(m.metadata_json, '$.via') IN ("
+    + ','.join(f"'{via}'" for via in NAOTA_SENT_VIA)
+    + ") THEN 'naota' ELSE 'human' END) ELSE m.sender_type END"
 )
 
 
-_NEN_ANH = re.compile(r"^(?:https?://\S+|\[(?:chat\.)?(?:photo|image)[^\]]*\]|\[[^\]]*khách gửi [a-z]+\])$", re.IGNORECASE)
+def _bucket(table: dict, key) -> dict:
+    found = table.get(key)
+    if found is None:
+        found = table[key] = {'customer': 0, 'ai': 0, 'human': 0}
+    return found
 
 
-def chu_thich_anh(text: str) -> str:
-    """Chú thích thật của một tin ảnh, hoặc "" nếu tin ảnh trơn.
+def insights(since: float, until: float, account: str = '') -> dict:
+    """Stats tab numbers between two timestamps: messages the model sent, messages the owner
+    sent, customer messages, the average time a customer waited for the first answer (model or
+    owner), and the same counts per channel and per bot. A wait starts at the first customer
+    message after an answer; reactions do not count.
 
-    MCP của naota-zalo chuẩn hoá tin không phải chữ bằng `extractMessageText` (src/utils/extract-message-text.js; bản 1.6.2 cũ là
-    `content.title || content.href || "[<msgType>]"`). Với ảnh hai bản ra cùng kết quả vì ảnh có `description` rỗng: ảnh CÓ chú thích
-    thì `text` là chú thích; ảnh trơn thì `text` là đường dẫn ảnh, hoặc "[chat.photo]". NAOSO
-    cũng tự thay chữ trống bằng "[Zalo cá nhân: khách gửi image]". Cả ba loại "nền" đó không phải lời của người gửi nên trả rỗng."""
-    t = " ".join(str(text or "").split())
-    return "" if (not t or _NEN_ANH.match(t)) else t
+    It also shows what the chatbot gives the owner:
+      - the typical (median) wait when the model answered first and when the owner did;
+      - `ai_rest`: model answers sent while the owner rests (21:00 to 07:00, brain time zone);
+      - `chats` / `new_chats`: chats where a customer wrote, and private chats whose very first
+        message falls in the period;
+      - `hours`: customer messages per hour of the day (24 numbers, brain time zone).
+
+    `account` (an inbox account key "<channel>:<id>") keeps one account only, and `by_account`
+    gives each account its own counts, so one account's hand replies no longer lower another's
+    model share. A message NAOSO itself sent (a tool, a schedule, an admin chat turn) counts as
+    model work, not a hand reply (`_STATS_SENDER`), but not for the chat's bot in `by_bot`."""
+    import localefmt
+
+    zone = localefmt.tz()
+    one_account = (str(account),) if account else ()
+    account_sql = ' AND c.channel_account_id=?' if account else ''
+    start_s, end_s = float(since), float(until)
+    with _session() as db:
+        cursor = db.cursor()
+        cursor.row_factory = None  # plain tuples: this can be hundreds of thousands of rows
+        stream = cursor.execute(
+            f'SELECT m.conversation_id, {_STATS_SENDER}, m.created_at, a.channel, c.bot_id, a.id'
+            f' {_CHAT_JOIN} JOIN channel_accounts a ON a.id=c.channel_account_id'
+            " WHERE m.created_at>=? AND m.created_at<? AND m.sender_type IN ('customer','ai','human')"
+            f" AND m.message_type!='reaction'{account_sql}"
+            ' ORDER BY m.conversation_id, m.created_at, m.id',
+            (start_s, end_s, *one_account),
+        ).fetchall()
+        # New chat: a private chat with a message in the period and none before it, asked per
+        # chat through ix_msg_conv_time instead of grouping every stored message.
+        new_chats = db.execute(
+            "SELECT COUNT(*) FROM conversations c WHERE c.chat_type='private'"
+            f'{account_sql} AND EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id=c.id'
+            ' AND m.created_at>=? AND m.created_at<?) AND NOT EXISTS (SELECT 1 FROM messages m'
+            ' WHERE m.conversation_id=c.id AND m.created_at<?)',
+            (*one_account, start_s, end_s, start_s),
+        ).fetchone()[0]
+    report = {
+        'ai': 0, 'human': 0, 'customer': 0, 'wait_avg': None, 'waits': 0,
+        'by_channel': {}, 'by_bot': {}, 'by_account': {},
+        'wait_ai': None, 'wait_human': None, 'waits_ai': 0, 'waits_human': 0, 'ai_rest': 0,
+        'chats': 0, 'new_chats': int(new_chats or 0), 'hours': [0] * 24,
+    }  # fmt: skip
+    per_bot, per_hour = report['by_bot'], report['hours']
+    totals = {'customer': 0, 'ai': 0, 'human': 0}
+    # Local hour per 15-minute slot: every UTC offset is a whole number of quarter hours, so a
+    # slot never straddles two local hours, and the zone is consulted once per slot.
+    hour_of_slot: dict = {}
+    all_waits: list = []
+    model_waits: list = []
+    owner_waits: list = []
+    writers: set = set()
+    resting_answers = 0
+    chat_now = None
+    waiting_since = None
+    for chat, sender, stamp, channel, bot_id, account_id in stream:
+        stamp = float(stamp or 0)
+        by_naota = sender == 'naota'
+        if by_naota:
+            sender = 'ai'  # machine work (see _STATS_SENDER), but not the chat bot's answer
+        if chat != chat_now:
+            chat_now, waiting_since = chat, None
+        _bucket(report['by_channel'], channel or '')[sender] += 1
+        _bucket(report['by_account'], account_id or '')[sender] += 1
+        totals[sender] += 1
+        slot = int(stamp // 900)
+        hour = hour_of_slot.get(slot)
+        if hour is None:
+            hour = hour_of_slot[slot] = _datetime.fromtimestamp(slot * 900, zone).hour
+        if sender == 'customer':
+            writers.add(chat)
+            per_hour[hour] += 1
+            if waiting_since is None:
+                waiting_since = stamp
+            continue
+        if sender == 'ai':
+            if bot_id and not by_naota:
+                per_bot[bot_id] = per_bot.get(bot_id, 0) + 1
+            if hour >= NGHI_TU or hour < NGHI_DEN:
+                resting_answers += 1
+        if waiting_since is not None:
+            waited = max(0.0, stamp - waiting_since)
+            all_waits.append(waited)
+            (model_waits if sender == 'ai' else owner_waits).append(waited)
+            waiting_since = None
+    report.update(totals)
+    report['ai_rest'] = resting_answers
+    report['chats'] = len(writers)
+    if all_waits:
+        report['wait_avg'] = round(sum(all_waits) / len(all_waits), 1)
+        report['waits'] = len(all_waits)
+    report['wait_ai'], report['waits_ai'] = _median(model_waits), len(model_waits)
+    report['wait_human'], report['waits_human'] = _median(owner_waits), len(owner_waits)
+    return report
 
 
-def loai_tin_tu_chu(text: str) -> str:
-    """Đoán loại tin từ dòng đầu do gateway ghép ("[Người dùng gửi ảnh qua Telegram...]")."""
-    t = str(text or "").lstrip()
-    if not t.startswith("["):
-        return "text"
-    dau = t[:160].lower()
-    if "gửi" not in dau and "sent" not in dau:
-        return "text"
-    for tu, loai in _DAU_MEDIA:
-        if tu in dau:
-            return loai
-    return "other"
+# Stats tab cache (the tab was slow). A finished period no longer changes (deleting a chat
+# clears the cache), so it is kept INSIGHTS_KEEP_CLOSED seconds; the running period, whose end
+# is "now", INSIGHTS_KEEP_OPEN seconds, enough to switch tabs and come back without recounting.
+INSIGHTS_KEEP_CLOSED, INSIGHTS_KEEP_OPEN = 600, 20  # seconds
+INSIGHTS_CACHE_MAX = 32  # periods kept at once
+_insights_cache: dict[tuple, tuple] = {}
 
 
-# ============================================================
-# CRM: khách hàng xuyên kênh
-#
-# Tầng đọc/ghi mà gói "Quản lý khách hàng" ở Kho cài đặt (naota.crm) cắm vào. Gói
-# gọi ĐÚNG các hàm này chứ không tự viết SQL: schema là của kho, kho đổi thì hàm đổi theo, còn
-# SQL chép trong gói sẽ gãy im lặng ở bản sau. Hai hàm ghi (tag, ghi chú) chỉ chạm bảng
-# customers; không hàm nào gửi tin hay gọi ra ngoài.
-# ============================================================
-MAX_TAG = 30
-MAX_TAG_CHU = 40
-MAX_GHI_CHU = 4_000
+def insights_cached(
+    since: float, until: float, account: str = '', now: float | None = None
+) -> dict:
+    """`insights` behind a short-lived cache. A period ending at `now` or later is the running
+    one, whose key leaves the end out because it moves with every call."""
+    clock = time.time() if now is None else float(now)
+    finished = float(until) < clock - 1
+    end_key = round(float(until), 3) if finished else 'open'
+    key = (str(_open_path or DB_PATH), round(float(since), 3), end_key, str(account or ''))
+    cached = _insights_cache.get(key)
+    if cached and cached[0] > clock:
+        return copy.deepcopy(cached[1])
+    fresh = insights(since, until, account)
+    if len(_insights_cache) >= INSIGHTS_CACHE_MAX:
+        expired = [k for k, (until_ts, _) in list(_insights_cache.items()) if until_ts <= clock]
+        for k in expired or list(_insights_cache)[:1]:
+            _insights_cache.pop(k, None)
+    keep_for = INSIGHTS_KEEP_CLOSED if finished else INSIGHTS_KEEP_OPEN
+    _insights_cache[key] = (clock + keep_for, fresh)
+    return copy.deepcopy(fresh)
 
-# Đếm tin KHÁCH của một khách: tin có sender_id trùng id khách trên cùng tài khoản kênh, hoặc
-# tin riêng không ghi sender_id nhưng hội thoại đã gán khách đó (Telegram chat riêng).
-_SQL_SO_TIN_KHACH = (
-    "(SELECT COUNT(*) FROM messages m JOIN conversations c2 ON c2.id=m.conversation_id"
+
+def stats_accounts() -> list[dict]:
+    """Every channel account the inbox knows, for the Stats tab's picker: [{id, channel, name}]
+    ordered by name."""
+    with _session() as db:
+        found = db.execute(
+            'SELECT id, channel, display_name FROM channel_accounts ORDER BY display_name, id'
+        ).fetchall()
+    return [
+        {'id': row['id'], 'channel': row['channel'], 'name': row['display_name'] or row['id']}
+        for row in found
+    ]
+
+
+def xoa_trang_thai(tien_to: str):
+    try:
+        with _session() as db:
+            db.execute('DELETE FROM sync_state WHERE key LIKE ?', (f'{tien_to}%',))
+            db.commit()
+    except Exception as exc:  # noqa: BLE001
+        print(f'[conversations] sync state delete failed: {exc}', file=sys.stderr)
+
+
+# ---- helpers for dedicated bot adapters ----
+# The Telegram / Zalo Bot gateways put a sentence at the start of a message when a customer sends
+# a file, photo or voice note. It tells the message type; the text stays as is, since what follows
+# is a caption or the spoken words.
+_MEDIA_WORDS = (
+    ('ảnh', 'image'),
+    ('hình', 'image'),
+    ('tin thoại', 'audio'),
+    ('voice', 'audio'),
+    ('audio', 'audio'),
+    ('video', 'video'),
+    ('sticker', 'sticker'),
+    # Zalo Bot's note for a photo it could not download is English and mentions the "file
+    # server", so "photo" must come before "file" (and after the other media words).
+    ('photo', 'image'),
+    ('file', 'file'),
+    ('tài liệu', 'file'),
+    ('document', 'file'),
+)
+
+_PLAIN_IMAGE = re.compile(
+    r'^(?:https?://\S+|\[(?:chat\.)?(?:photo|image)[^\]]*\]|\[[^\]]*khách gửi [a-z]+\])$',
+    re.IGNORECASE,
+)
+
+
+def chu_thich_anh(text: str):
+    """The real caption of an image message, or '' for a bare image.
+
+    The naota-zalo MCP turns non-text messages into text with `extractMessageText`
+    (src/utils/extract-message-text.js; the old 1.6.2 used `content.title || content.href ||
+    "[<msgType>]"`). Both agree for images, whose `description` is empty: a captioned image
+    gives the caption; a bare one gives the image link or "[chat.photo]". NAOSO also fills empty
+    text with "[Zalo cá nhân: khách gửi image]". None of these fillers are the sender's words."""
+    flat = ' '.join(str(text or '').split())
+    return '' if not flat or _PLAIN_IMAGE.match(flat) else flat
+
+
+def loai_tin_tu_chu(text: str):
+    """Guess the message type from the gateway's opening line ("[Người dùng gửi ảnh qua
+    Telegram...]")."""
+    body = str(text or '').lstrip()
+    head = body[:160].lower()
+    if not body.startswith('[') or ('gửi' not in head and 'sent' not in head):
+        return 'text'
+    return next((kind for word, kind in _MEDIA_WORDS if word in head), 'other')
+
+
+# ---- CRM: customers across channels ----
+# The read/write layer the Store pack "Customer management" (naota.crm) plugs into. The pack calls
+# THESE functions instead of writing SQL: the schema belongs to the store, so when it changes the
+# functions change with it, while SQL copied into a pack would break quietly. The two writers (tags,
+# note) touch only the customers table; nothing here sends a message or calls out.
+MAX_TAG, MAX_TAG_CHU, MAX_GHI_CHU = 30, 40, 4_000  # tags, characters per tag, note length
+
+# A customer's message count: messages whose sender_id is the customer on the same channel
+# account, or private messages without a sender_id in a chat already linked to the customer
+# (Telegram private chats).
+_CUSTOMER_MESSAGE_COUNT = (
+    '(SELECT COUNT(*) FROM messages m JOIN conversations c2 ON c2.id=m.conversation_id'
     " WHERE m.sender_type='customer' AND c2.channel_account_id=k.channel_account_id"
     " AND (m.sender_id=k.external_user_id OR (m.sender_id='' AND c2.customer_id=k.id)))"
 )
-_SQL_KHACH = (
-    "SELECT k.*, a.channel AS channel, a.display_name AS account_name,"
-    " a.external_account_id AS account_external_id, " + _SQL_SO_TIN_KHACH + " AS so_tin"
-    " FROM customers k JOIN channel_accounts a ON a.id=k.channel_account_id"
+_CUSTOMER_SELECT = (
+    'SELECT k.*, a.channel AS channel, a.display_name AS account_name,'
+    f' a.external_account_id AS account_external_id, {_CUSTOMER_MESSAGE_COUNT} AS so_tin'
+    ' FROM customers k JOIN channel_accounts a ON a.id=k.channel_account_id'
 )
 
 
-def _khach_public(r: dict) -> dict:
-    d = dict(r)
-    d["tags"] = _loads(d.pop("tags_json", "[]"), [])
-    d["metadata"] = _loads(d.pop("metadata_json", "{}"), {})
-    d["channel_label"] = channel_label(d.get("channel"))
-    d["first_seen_at"] = d.get("created_at")
-    d["last_seen_at"] = d.get("updated_at")
-    return d
+def _customer_public(r: dict) -> dict:
+    person = dict(r)
+    person['tags'] = _loads(person.pop('tags_json', '[]'), [])
+    person['metadata'] = _loads(person.pop('metadata_json', '{}'), {})
+    person['channel_label'] = channel_label(person.get('channel'))
+    person['first_seen_at'], person['last_seen_at'] = (
+        person.get('created_at'),
+        person.get('updated_at'),
+    )
+    return person
 
 
-def danh_sach_khach(channel: str = "", tag: str = "", q: str = "", days: int = 0,
-                    limit: int = 100, offset: int = 0) -> List[dict]:
-    """Khách đã nhắn, MỚI HOẠT ĐỘNG TRƯỚC. Lọc theo kênh, tag (khớp nguyên từ), chữ (tên, id
-    trên kênh, ghi chú) và số ngày gần đây."""
-    n = max(1, min(int(limit or 100), 1000))
-    o = max(0, int(offset or 0))
-    where, args = [], []
+def danh_sach_khach(
+    channel: str = '', tag: str = '', q: str = '', days: int = 0, limit: int = 100, offset: int = 0
+) -> list[dict]:
+    """Customers who wrote, MOST RECENTLY ACTIVE first, filtered by channel, tag (whole word),
+    text (name, channel id, note) and recent days."""
+    page = max(1, min(int(limit or 100), 1000))
+    skip = max(0, int(offset or 0))
+    where: list = []
+    params: list = []
     if channel:
-        where.append("a.channel=?"); args.append(str(channel))
+        _equals('a.channel', str(channel), where, params)
     if tag:
-        # tags_json là mảng JSON: so cả dấu ngoặc kép để "vip" không khớp "vip2".
-        where.append("k.tags_json LIKE ?"); args.append('%"' + str(tag).replace('"', "") + '"%')
+        # tags_json is a JSON array: match the quotes too, so "vip" does not match "vip2"
+        where.append('k.tags_json LIKE ?')
+        params.append('%"' + str(tag).replace('"', '') + '"%')
     if q:
-        like = f"%{str(q).strip()}%"
-        dk = ["k.name LIKE ?", "k.external_user_id LIKE ?", "k.note LIKE ?"]
-        args += [like, like, like]
-        for v in bien_the_sdt(q):
-            dk.append("k.phone LIKE ?"); args.append(f"%{v}%")
-        where.append("(" + " OR ".join(dk) + ")")
+        pattern = f'%{str(q).strip()}%'
+        tests = ['k.name LIKE ?', 'k.external_user_id LIKE ?', 'k.note LIKE ?']
+        params += [pattern] * 3
+        for variant in bien_the_sdt(q):
+            tests.append('k.phone LIKE ?')
+            params.append(f'%{variant}%')
+        where.append('(' + ' OR '.join(tests) + ')')
     if days and int(days) > 0:
-        where.append("k.updated_at>=?"); args.append(_now() - int(days) * 86400)
-    sql = _SQL_KHACH + (" WHERE " + " AND ".join(where) if where else "") \
-        + " ORDER BY k.updated_at DESC, k.id DESC LIMIT ? OFFSET ?"
-    with _lock:
-        rows = _conn().execute(sql, args + [n, o]).fetchall()
-    return [_khach_public(_row(r)) for r in rows]
+        where.append('k.updated_at>=?')
+        params.append(_now() - int(days) * 86400)
+    filters = f' WHERE {" AND ".join(where)}' if where else ''
+    query = f'{_CUSTOMER_SELECT}{filters} ORDER BY k.updated_at DESC, k.id DESC LIMIT ? OFFSET ?'
+    with _session() as db:
+        found = db.execute(query, [*params, page, skip]).fetchall()
+    return [_customer_public(_row(row)) for row in found]
 
 
-def khach(customer_id: int) -> Optional[dict]:
-    with _lock:
-        r = _conn().execute(_SQL_KHACH + " WHERE k.id=?", (int(customer_id),)).fetchone()
-    return _khach_public(_row(r)) if r else None
+def khach(customer_id: int) -> dict | None:
+    with _session() as db:
+        row = db.execute(f'{_CUSTOMER_SELECT} WHERE k.id=?', (int(customer_id),)).fetchone()
+    return None if row is None else _customer_public(_row(row))
 
 
-def hoi_thoai_cua_khach(customer_id: int) -> List[dict]:
-    """Mọi hội thoại có mặt khách này: chat riêng của họ và các nhóm họ đã nhắn."""
-    cid = int(customer_id)
-    with _lock:
-        rows = _conn().execute(
-            "SELECT c.*, a.channel AS channel, a.display_name AS account_name,"
-            " k.name AS customer_name, k.external_user_id AS customer_external_id"
-            " FROM conversations c JOIN channel_accounts a ON a.id=c.channel_account_id"
-            " LEFT JOIN customers k ON k.id=c.customer_id"
-            " WHERE c.customer_id=? OR c.id IN ("
-            "   SELECT m.conversation_id FROM messages m JOIN conversations c2 ON c2.id=m.conversation_id"
-            "   JOIN customers k2 ON k2.id=? WHERE m.sender_type='customer'"
-            "   AND c2.channel_account_id=k2.channel_account_id AND m.sender_id=k2.external_user_id)"
-            " ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC", (cid, cid)).fetchall()
-    return [_conv_public(_row(r)) for r in rows]
+def hoi_thoai_cua_khach(customer_id: int) -> list[dict]:
+    """Every conversation this customer is in: their private chat and the groups they wrote in."""
+    person = int(customer_id)
+    with _session() as db:
+        found = db.execute(
+            'SELECT c.*, a.channel AS channel, a.display_name AS account_name,'
+            ' k.name AS customer_name, k.external_user_id AS customer_external_id'
+            ' FROM conversations c JOIN channel_accounts a ON a.id=c.channel_account_id'
+            ' LEFT JOIN customers k ON k.id=c.customer_id'
+            ' WHERE c.customer_id=? OR c.id IN (SELECT m.conversation_id FROM messages m'
+            ' JOIN conversations c2 ON c2.id=m.conversation_id JOIN customers k2 ON k2.id=?'
+            " WHERE m.sender_type='customer' AND c2.channel_account_id=k2.channel_account_id"
+            ' AND m.sender_id=k2.external_user_id)'
+            ' ORDER BY COALESCE(c.last_message_at, c.updated_at) DESC',
+            (person, person),
+        ).fetchall()
+    return [_conv_public(_row(row)) for row in found]
 
 
-def chuan_hoa_tag(tags) -> List[str]:
-    """Bỏ trùng, cắt khoảng trắng, giới hạn số lượng và độ dài. Giữ nguyên hoa thường."""
-    out: List[str] = []
-    for t in (tags or []):
-        t = " ".join(str(t or "").split())[:MAX_TAG_CHU]
-        if t and t not in out:
-            out.append(t)
-    return out[:MAX_TAG]
+def chuan_hoa_tag(tags) -> list[str]:
+    """Drop duplicates, squeeze whitespace, cap count and length. Case is kept."""
+    cleaned: list[str] = []
+    for raw in tags or []:
+        label = ' '.join(str(raw or '').split())[:MAX_TAG_CHU]
+        if label and label not in cleaned:
+            cleaned.append(label)
+    return cleaned[:MAX_TAG]
 
 
-def dat_tag_khach(customer_id: int, tags) -> Optional[List[str]]:
-    """Thay cả danh sách tag của khách. Trả danh sách đã chuẩn hoá, None nếu không có khách."""
-    sach = chuan_hoa_tag(tags)
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE customers SET tags_json=?, updated_at=updated_at WHERE id=?",
-                         (_json(sach), int(customer_id)))
-        db.commit()
-    return sach if cur.rowcount > 0 else None
+def dat_tag_khach(customer_id: int, tags) -> list[str] | None:
+    """Replace a customer's whole tag list. Returns the cleaned list, or None for no customer."""
+    cleaned = chuan_hoa_tag(tags)
+    changed = _update_chat(
+        'UPDATE customers SET tags_json=?, updated_at=updated_at WHERE id=?',
+        (_json(cleaned), int(customer_id)),
+    )
+    return cleaned if changed else None
 
 
-# ============================================================
-# Số điện thoại của khách
-# ============================================================
-_SDT_TACH = re.compile(r"[\s.\-()]")
+# ---- customer phone numbers ----
+_PHONE_SEPARATORS = re.compile(r'[\s.\-()]')
+_MOBILE_PREFIXES = '35789'
 
 
-def chuan_hoa_sdt(s: Any) -> str:
-    """Một số di động Việt Nam ĐẦY ĐỦ về dạng `0xxxxxxxxx`, hoặc "" nếu không phải.
+def chuan_hoa_sdt(s: Any):
+    """A COMPLETE Vietnamese mobile number as `0xxxxxxxxx`, or ''.
 
-    Nhận "0912345678", "84912345678", "+84 912 345 678", "0912.345.678". Chỉ nhận số có đầu 0 hoặc 84: gõ dở
-    "849123456" không được coi là số 084..., kẻo ô tìm kiếm đi hỏi Zalo một số người dùng chưa gõ xong."""
-    t = _SDT_TACH.sub("", str(s or "").strip())
-    if not re.fullmatch(r"\+?\d+", t or "x"):
-        return ""
-    d = t.lstrip("+")
-    if d.startswith("84") and len(d) == 11 and d[2] in "35789":
-        return "0" + d[2:]
-    if d.startswith("0") and len(d) == 10 and d[1] in "35789":
-        return d
-    return ""
-
-
-def sdt_84(phone: str) -> str:
-    """`0912345678` -> `84912345678`, dạng Zalo và WhatsApp dùng."""
-    p = chuan_hoa_sdt(phone)
-    return "84" + p[1:] if p else ""
+    Accepts "0912345678", "84912345678", "+84 912 345 678", "0912.345.678". Only numbers
+    starting 0 or 84: a half-typed "849123456" is not read as 084..., or the search box would ask
+    Zalo about a number the user has not finished typing."""
+    compact = _PHONE_SEPARATORS.sub('', str(s or '').strip())
+    if not re.fullmatch(r'\+?\d+', compact or 'x'):
+        return ''
+    digits = compact.lstrip('+')
+    if len(digits) == 11 and digits.startswith('84') and digits[2] in _MOBILE_PREFIXES:
+        return '0' + digits[2:]
+    if len(digits) == 10 and digits.startswith('0') and digits[1] in _MOBILE_PREFIXES:
+        return digits
+    return ''
 
 
-def bien_the_sdt(q: Any) -> List[str]:
-    """Các cách viết của một (phần) số điện thoại để tìm bằng LIKE: chính dãy số, và dạng 0 <-> 84 tương ứng.
+def sdt_84(phone: str):
+    """`0912345678` -> `84912345678`, the form Zalo and WhatsApp use."""
+    local = chuan_hoa_sdt(phone)
+    return f'84{local[1:]}' if local else ''
 
-    Chỉ khi `q` toàn số (cho phép dấu cách, chấm, gạch, ngoặc, dấu + đầu) và từ 4 chữ số trở lên; còn lại trả [] để chữ
-    thường không tìm nhầm vào cột số."""
-    t = _SDT_TACH.sub("", str(q or "").strip())
-    if not re.fullmatch(r"\+?\d{4,15}", t or "x"):
+
+def bien_the_sdt(q: Any) -> list[str]:
+    """Spellings of a (partial) phone number for a LIKE search: the digits themselves and the
+    matching 0 <-> 84 form.
+
+    Only when `q` is all digits (spaces, dots, dashes, brackets and a leading + allowed) with at
+    least 4 of them; otherwise [] so ordinary words never search the number columns."""
+    compact = _PHONE_SEPARATORS.sub('', str(q or '').strip())
+    if not re.fullmatch(r'\+?\d{4,15}', compact or 'x'):
         return []
-    d = t.lstrip("+")
-    out = [d]
-    if d.startswith("84") and len(d) > 4:
-        out.append("0" + d[2:])
-    elif d.startswith("0") and len(d) > 4:
-        out.append("84" + d[1:])
-    return out
+    digits = compact.lstrip('+')
+    variants = [digits]
+    if len(digits) > 4:
+        if digits.startswith('84'):
+            variants.append('0' + digits[2:])
+        elif digits.startswith('0'):
+            variants.append('84' + digits[1:])
+    return variants
 
 
-# Contact details a customer leaves in a message: a Vietnamese mobile number in any of the usual spellings (0912345678,
-# 0912 345 678, 0912.345.678, +84 912345678, 84912345678, (+84) 912...) or an email address. Digits glued to more digits
-# (order ids, timestamps, long Zalo ids) are not a phone number.
-_PHONE_IN_TEXT = re.compile(r"(?<![\d+])(?:\(?\+?84\)?|0)[ .\-]?[35789](?:[ .\-]?\d){8}(?!\d)")
-_EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+# Contact details a customer leaves in a message: a Vietnamese mobile in any common spelling
+# (0912345678, 0912 345 678, 0912.345.678, +84 912345678, 84912345678, (+84) 912...) or an email.
+# Digits glued to more digits (order ids, timestamps, long Zalo ids) are not a phone.
+_PHONE_IN_TEXT = re.compile(r'(?<![\d+])(?:\(?\+?84\)?|0)[ .\-]?[35789](?:[ .\-]?\d){8}(?!\d)')
+_EMAIL_IN_TEXT = re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}')
 
 
-def find_phone(text: Any) -> str:
-    """The first Vietnamese mobile number in `text`, as `0xxxxxxxxx`, else ""."""
-    for m in _PHONE_IN_TEXT.finditer(str(text or "")):
-        p = chuan_hoa_sdt(m.group(0).replace("(", "").replace(")", ""))
-        if p:
-            return p
-    return ""
+def _without_brackets(text: str) -> str:
+    return text.replace('(', '').replace(')', '')
 
 
-def find_email(text: Any) -> str:
-    """The first email address in `text`, lowercase, else ""."""
-    m = _EMAIL_IN_TEXT.search(str(text or ""))
-    return m.group(0).lower()[:MAX_TEN] if m else ""
+def find_phone(text: Any):
+    """The first Vietnamese mobile number in `text` as `0xxxxxxxxx`, else ''."""
+    for match in _PHONE_IN_TEXT.finditer(str(text or '')):
+        number = chuan_hoa_sdt(_without_brackets(match.group(0)))
+        if number:
+            return number
+    return ''
 
 
-def find_contact(text: Any) -> str:
-    """The first phone number (as `0xxxxxxxxx`) or, failing that, the first email (lowercase) in `text`, else ""."""
+def find_email(text: Any):
+    """The first email address in `text`, lowercased, else ''."""
+    match = _EMAIL_IN_TEXT.search(str(text or ''))
+    return '' if match is None else match.group(0).lower()[:MAX_TEN]
+
+
+def find_contact(text: Any):
+    """The first phone (as `0xxxxxxxxx`), failing that the first email (lowercase), else ''."""
     return find_phone(text) or find_email(text)
 
 
-def is_phone_contact(contact: Any) -> bool:
-    """Whether the contact a customer left (`conversations.contact`) is a phone number rather than an email."""
-    t = str(contact or "")
-    return bool(t) and "@" not in t
+def is_phone_contact(contact: Any):
+    """Whether a stored contact (`conversations.contact`) is a phone rather than an email."""
+    value = str(contact or '')
+    return value != '' and '@' not in value
 
 
-def phone_of(conv: dict) -> str:
+def phone_of(conv: dict):
     """The customer's phone on a conversation row: `contact` when it is a phone."""
-    c = str((conv or {}).get("contact") or "")
-    return c if is_phone_contact(c) else ""
+    value = str((conv or {}).get('contact') or '')
+    return value if is_phone_contact(value) else ''
 
 
-def email_of(conv: dict) -> str:
-    """The customer's email on a conversation row: `email`, or `contact` on a row from before that column was filled."""
-    e = str((conv or {}).get("email") or "")
-    c = str((conv or {}).get("contact") or "")
-    return e or (c if "@" in c else "")
+def email_of(conv: dict):
+    """The customer's email on a conversation row: `email`, or `contact` on rows from before
+    that column was filled."""
+    row = conv or {}
+    stored = str(row.get('email') or '')
+    if stored:
+        return stored
+    contact = str(row.get('contact') or '')
+    return contact if '@' in contact else ''
 
 
-_PHONE_ANY = re.compile(r"\+?\d{6,15}")
+_PHONE_ANY = re.compile(r'\+?\d{6,15}')
 
 
-def clean_phone(value: Any) -> Optional[str]:
-    """A phone the owner typed: a Vietnamese mobile as `0xxxxxxxxx`, another number kept as digits (with its leading +),
-    "" for an empty box, None when it is not a phone number."""
-    t = str(value or "").strip()
-    if not t:
-        return ""
-    vn = chuan_hoa_sdt(t.replace("(", "").replace(")", ""))
-    if vn:
-        return vn
-    d = _SDT_TACH.sub("", t).replace("(", "").replace(")", "")
-    return d if _PHONE_ANY.fullmatch(d) else None
+def clean_phone(value: Any) -> str | None:
+    """A phone the owner typed: a Vietnamese mobile as `0xxxxxxxxx`, another number as digits
+    (keeping a leading +), '' for an empty box, None when it is no phone number."""
+    typed = str(value or '').strip()
+    if not typed:
+        return ''
+    local = chuan_hoa_sdt(_without_brackets(typed))
+    if local:
+        return local
+    digits = _without_brackets(_PHONE_SEPARATORS.sub('', typed))
+    return digits if _PHONE_ANY.fullmatch(digits) else None
 
 
-def clean_email(value: Any) -> Optional[str]:
-    """An email the owner typed, lowercase; "" for an empty box, None when it is not an email address."""
-    t = str(value or "").strip()
-    if not t:
-        return ""
-    return t.lower() if len(t) <= MAX_TEN and _EMAIL_IN_TEXT.fullmatch(t) else None
+def clean_email(value: Any) -> str | None:
+    """An email the owner typed, lowercased; '' for an empty box, None when it is no email."""
+    typed = str(value or '').strip()
+    if not typed:
+        return ''
+    valid = len(typed) <= MAX_TEN and _EMAIL_IN_TEXT.fullmatch(typed)
+    return typed.lower() if valid else None
 
 
-def set_contact(conversation_id: int, field: str, value: Any) -> dict:
-    """The owner edits the phone or the email of a conversation (Info panel). `field`: "phone" | "email"; an empty value
-    clears it. `contact` keeps its meaning (the phone, else the email) so the "has phone" filter and the list follow.
-    Returns {"ok", "phone", "email"} or {"ok": False, "code", "error"}."""
-    if field not in ("phone", "email"):
-        return {"ok": False, "code": "bad_field", "error": "field: phone | email"}
-    clean = clean_phone(value) if field == "phone" else clean_email(value)
+def set_contact(conversation_id: int, field: str, value: Any) -> dict[str, Any]:
+    """The owner edits a chat's phone or email (Info panel). `field`: 'phone' | 'email'; an empty
+    value clears it. `contact` keeps meaning "the phone, else the email", so the "has phone"
+    filter and the list follow. Returns {'ok', 'phone', 'email'} or {'ok': False, 'code', 'error'}."""
+    if field not in ('phone', 'email'):
+        return {'ok': False, 'code': 'bad_field', 'error': 'field: phone | email'}
     import localefmt
-    if clean is None:
-        return {"ok": False, "code": "invalid", "error": localefmt.chu(
-            "Số điện thoại không hợp lệ" if field == "phone" else "Email không hợp lệ",
-            "Not a valid phone number" if field == "phone" else "Not a valid email address")}
-    conv = chi_tiet(int(conversation_id))
-    if not conv:
-        return {"ok": False, "code": "not_found", "error": localefmt.chu("Không có hội thoại này", "No such conversation")}
-    phone = clean if field == "phone" else phone_of(conv)
-    email = clean if field == "email" else email_of(conv)
-    with _lock:
-        db = _conn()
-        db.execute("UPDATE conversations SET contact=?, email=?, updated_at=? WHERE id=?",
-                   (phone or email, email, _now(), int(conversation_id)))
-        db.commit()
-    return {"ok": True, "phone": phone, "email": email}
+
+    is_phone = field == 'phone'
+    cleaned = clean_phone(value) if is_phone else clean_email(value)
+    if cleaned is None:
+        message = (
+            localefmt.chu('Số điện thoại không hợp lệ', 'Not a valid phone number')
+            if is_phone
+            else localefmt.chu('Email không hợp lệ', 'Not a valid email address')
+        )
+        return {'ok': False, 'code': 'invalid', 'error': message}
+    chat = chi_tiet(int(conversation_id))
+    if not chat:
+        missing = localefmt.chu('Không có hội thoại này', 'No such conversation')
+        return {'ok': False, 'code': 'not_found', 'error': missing}
+    phone = cleaned if is_phone else phone_of(chat)
+    email = email_of(chat) if is_phone else cleaned
+    _update_chat(
+        'UPDATE conversations SET contact=?, email=?, updated_at=? WHERE id=?',
+        (phone or email, email, _now(), int(conversation_id)),
+    )
+    return {'ok': True, 'phone': phone, 'email': email}
 
 
-def _backfill_email(db: sqlite3.Connection) -> int:
-    """Fill `conversations.email` once, when the column is added: the contact when it is an email, else the newest email
-    in the customer's own messages. Returns how many conversations got one."""
+def _fill_column(db, column: str, sql: str, finder) -> int:
+    """Set `column` of each conversation to what `finder` sees in the rows of `sql`
+    (conversation id, text), the newest row winning. Returns how many conversations got one."""
+    latest: dict[int, str] = {}
+    for chat, text in db.execute(sql).fetchall():
+        value = finder(text)
+        if value:
+            latest[int(chat)] = value
+    for chat, value in latest.items():
+        db.execute(f'UPDATE conversations SET {column}=? WHERE id=?', (value, chat))
+    return len(latest)
+
+
+def _backfill_email(db: sqlite3.Connection):
+    """Fill `conversations.email` once, when the column appears: the contact when it is an
+    email, else the newest email in the customer's own messages."""
     db.execute("UPDATE conversations SET email=contact WHERE contact LIKE '%@%'")
-    found: Dict[int, str] = {}
-    rows = db.execute("SELECT m.conversation_id, m.text FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-                      " WHERE m.sender_type='customer' AND c.email='' AND m.text LIKE '%@%' ORDER BY m.id").fetchall()
-    for r in rows:
-        e = find_email(r[1])
-        if e:
-            found[int(r[0])] = e
-    for cid, e in found.items():
-        db.execute("UPDATE conversations SET email=? WHERE id=?", (e, cid))
-    return len(found)
+    return _fill_column(
+        db,
+        'email',
+        f'SELECT m.conversation_id, m.text {_CHAT_JOIN}'
+        " WHERE m.sender_type='customer' AND c.email='' AND m.text LIKE '%@%' ORDER BY m.id",
+        find_email,
+    )
 
 
-def _backfill_contact(db: sqlite3.Connection) -> int:
-    """Fill `conversations.contact` from customer messages already stored (once, when the column is added). The newest
-    message with a contact wins, the same as on write. Returns how many conversations got one."""
-    found: Dict[int, str] = {}
-    rows = db.execute("SELECT conversation_id, text FROM messages WHERE sender_type='customer'"
-                      " AND (text LIKE '%@%' OR text GLOB '*[0-9][0-9][0-9]*') ORDER BY id").fetchall()
-    for r in rows:
-        c = find_contact(r[1])
-        if c:
-            found[int(r[0])] = c
-    for cid, c in found.items():
-        db.execute("UPDATE conversations SET contact=? WHERE id=?", (c, cid))
-    return len(found)
+def _backfill_contact(db: sqlite3.Connection):
+    """Fill `conversations.contact` from stored customer messages (once, when the column
+    appears). The newest message with a contact wins, as on write."""
+    return _fill_column(
+        db,
+        'contact',
+        "SELECT conversation_id, text FROM messages WHERE sender_type='customer'"
+        " AND (text LIKE '%@%' OR text GLOB '*[0-9][0-9][0-9]*') ORDER BY id",
+        find_contact,
+    )
 
 
-def gan_sdt_khach(channel: str, account_id: str, external_user_id: str, phone: str, name: str = "") -> Optional[int]:
-    """Gắn số điện thoại cho khách `external_user_id` của tài khoản kênh (`account_id` là id NGOÀI, như sự kiện mang).
+def gan_sdt_khach(
+    channel: str, account_id: str, external_user_id: str, phone: str, name: str = ''
+) -> int | None:
+    """Attach a phone number to customer `external_user_id` of a channel account (`account_id` is
+    the OUTSIDE id, as events carry it).
 
-    Có cuộc chat riêng với người đó mà chưa có khách (chỉ chủ nhắn đi, khách chưa nhắn lại) thì tạo khách và nối vào
-    cuộc chat, để lần tìm sau khớp ngay. Không có cả khách lẫn cuộc chat thì không tạo gì: hòm thư chỉ hiện cuộc chat.
-    Trả id khách, hoặc None."""
-    p = chuan_hoa_sdt(phone)
-    uid = str(external_user_id or "").strip()
-    if not p or not uid:
+    A private chat with that person but no customer yet (only the owner wrote, no reply) gets a
+    new customer linked to it, so the next search matches at once. Without customer or chat
+    nothing is created: the inbox only shows chats. Returns the customer id or None."""
+    number = chuan_hoa_sdt(phone)
+    person = str(external_user_id or '').strip()
+    if not number or not person:
         return None
-    tk = _tai_khoan_id(channel, account_id)
-    now = _now()
-    with _lock:
-        db = _conn()
-        r = db.execute("SELECT id FROM customers WHERE channel_account_id=? AND external_user_id=?",
-                       (tk, uid)).fetchone()
-        conv = db.execute("SELECT id, customer_id FROM conversations WHERE channel_account_id=? AND external_chat_id=?"
-                          " AND chat_type='private'", (tk, uid)).fetchone()
-        if r:
-            kid = int(r[0])
-            db.execute("UPDATE customers SET phone=? WHERE id=?", (p, kid))
-        elif conv:
-            cur = db.execute("INSERT INTO customers(channel_account_id, external_user_id, name, phone, created_at,"
-                             " updated_at) VALUES(?,?,?,?,?,?)", (tk, uid, _s(name, MAX_TEN), p, now, now))
-            kid = int(cur.lastrowid)
+    key = _tai_khoan_id(channel, account_id)
+    stamp = _now()
+    with _session() as db:
+        existing = db.execute(
+            'SELECT id FROM customers WHERE channel_account_id=? AND external_user_id=?',
+            (key, person),
+        ).fetchone()
+        chat = db.execute(
+            'SELECT id, customer_id FROM conversations'
+            " WHERE channel_account_id=? AND external_chat_id=? AND chat_type='private'",
+            (key, person),
+        ).fetchone()
+        if existing is not None:
+            customer = int(existing[0])
+            db.execute('UPDATE customers SET phone=? WHERE id=?', (number, customer))
+        elif chat is not None:
+            customer = int(
+                db.execute(
+                    'INSERT INTO customers(channel_account_id, external_user_id, name, phone,'
+                    ' created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?)',
+                    (key, person, _s(name, MAX_TEN), number, stamp, stamp),
+                ).lastrowid
+            )
         else:
             return None
-        if conv and not conv["customer_id"]:
-            db.execute("UPDATE conversations SET customer_id=? WHERE id=?", (kid, int(conv["id"])))
+        if chat is not None and not chat['customer_id']:
+            db.execute(
+                'UPDATE conversations SET customer_id=? WHERE id=?', (customer, int(chat['id']))
+            )
         db.commit()
-    return kid
+    return customer
 
 
-def dat_ghi_chu_khach(customer_id: int, note: str) -> bool:
-    with _lock:
-        db = _conn()
-        cur = db.execute("UPDATE customers SET note=?, updated_at=updated_at WHERE id=?",
-                         (_s(note, MAX_GHI_CHU), int(customer_id)))
-        db.commit()
-    return cur.rowcount > 0
+def dat_ghi_chu_khach(customer_id: int, note: str):
+    return _update_chat(
+        'UPDATE customers SET note=?, updated_at=updated_at WHERE id=?',
+        (_s(note, MAX_GHI_CHU), int(customer_id)),
+    )
 
 
-# ============================================================
-# Customer profile (2026-11-12): what a bot remembers about one person
-# ============================================================
-# The profile text IS the customer's note (`customers.note`): the owner asked for the note box of the Info panel to
-# become the profile, since nobody types notes by hand. `customer_profile.py` rewrites it in the background from the
-# messages it has not read yet; how far it has read is kept on the conversation (`metadata.profile.upto`, a message
-# row id), because messages belong to a conversation and a private chat has exactly one.
+# ---- customer profile: what a bot remembers about one person ----
+# The profile text IS the customer's note (`customers.note`): the owner wanted the Info panel's
+# note box to become the profile, as nobody types notes by hand. `customer_profile.py` rewrites
+# it in the background from messages it has not read yet; how far it read is kept on the
+# conversation (`metadata.profile.upto`, a message row id), since messages belong to a chat and a
+# private chat has exactly one.
 #
-# Only a private direct-message chat has ONE customer to keep a profile of. A group is many people, and so is a public
-# comment thread (Facebook `cmt:`, Instagram `igc:`, every Threads chat): nobody messages the shop there, and the
-# customer linked to such a chat is only whoever wrote FIRST. Those never get a profile written from them, never show
-# one as their note and never hand one to the bot (owner, 2026-11-13: a Zalo group showed one member's profile).
-_PROFILE_CHAT_SQL = ("c.chat_type='private' AND c.channel_account_id NOT LIKE 'threads:%'"
-                     " AND NOT (c.channel_account_id LIKE 'messenger:%'"
-                     " AND (c.external_chat_id LIKE 'cmt:%' OR c.external_chat_id LIKE 'igc:%'))")
+# Only a private direct-message chat has ONE customer to profile. A group is many people, and so
+# is a public comment thread (Facebook `cmt:`, Instagram `igc:`, all of Threads): nobody messages
+# the shop there and the linked customer is just whoever wrote FIRST. Those never feed, show or
+# hand a profile to the bot (a Zalo group once showed one member's profile).
+_PROFILE_CHAT_SQL = (
+    "c.chat_type='private' AND c.channel_account_id NOT LIKE 'threads:%'"
+    " AND NOT (c.channel_account_id LIKE 'messenger:%'"
+    " AND (c.external_chat_id LIKE 'cmt:%' OR c.external_chat_id LIKE 'igc:%'))"
+)
 
 
-def is_profile_chat(conv: dict) -> bool:
-    """Whether a conversation row (`chat_type`, `channel_account_id`, `external_chat_id`) is a private direct-message
-    chat, the only kind that has a customer profile. The same rule as `_PROFILE_CHAT_SQL`."""
-    c = conv or {}
-    if str(c.get("chat_type") or "private") != "private":
+def is_profile_chat(conv: dict):
+    """Whether a conversation row (`chat_type`, `channel_account_id`, `external_chat_id`) is a
+    private direct-message chat, the only kind with a customer profile (same rule as
+    `_PROFILE_CHAT_SQL`)."""
+    row = conv or {}
+    if str(row.get('chat_type') or 'private') != 'private':
         return False
-    channel = str(c.get("channel_account_id") or "").split(":", 1)[0]
-    if channel == "threads":
+    channel = str(row.get('channel_account_id') or '').partition(':')[0]
+    if channel == 'threads':
         return False
-    return not (channel == "messenger" and str(c.get("external_chat_id") or "").startswith(("cmt:", "igc:")))
+    thread = str(row.get('external_chat_id') or '').startswith(('cmt:', 'igc:'))
+    return not (channel == 'messenger' and thread)
 
 
-def _profile_mark(meta) -> dict:
-    m = (meta or {}).get("profile") if isinstance(meta, dict) else None
-    return m if isinstance(m, dict) else {}
+def _profile_mark(meta) -> dict[str, Any]:
+    mark = meta.get('profile') if isinstance(meta, dict) else None
+    return mark if isinstance(mark, dict) else {}
 
 
-def profile_of_chat(channel: str, account_id: str, external_chat_id: str) -> str:
-    """The customer profile of a PRIVATE chat by its channel key, "" when there is none (a group, a comment thread, an
-    unknown chat, a store error). Read on every bot turn of a private chat, so it never raises."""
+def _profile_row(columns: str, channel, account_id, external_chat_id):
+    """One row joining a PRIVATE chat (by channel key) with its customer, or None."""
+    with _session() as db:
+        return db.execute(
+            f'SELECT {columns} FROM conversations c JOIN customers k ON k.id=c.customer_id'
+            f' WHERE {_IN_CHAT} AND {_PROFILE_CHAT_SQL}',
+            _chat_args(channel, account_id, external_chat_id),
+        ).fetchone()
+
+
+def profile_of_chat(channel: str, account_id: str, external_chat_id: str):
+    """The customer profile of a PRIVATE chat by channel key; '' when there is none (a group, a
+    comment thread, an unknown chat, a store error). Read on every private bot turn, so it never
+    raises."""
     try:
-        with _lock:
-            r = _conn().execute(
-                "SELECT k.note FROM conversations c JOIN customers k ON k.id=c.customer_id"
-                f" WHERE c.channel_account_id=? AND c.external_chat_id=? AND {_PROFILE_CHAT_SQL}",
-                (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-        return str(r["note"] or "").strip() if r else ""
-    except Exception as ex:      # noqa: BLE001
-        print(f"[conversations] profile read failed: {type(ex).__name__}: {ex}", file=sys.stderr)
-        return ""
+        row = _profile_row('k.note', channel, account_id, external_chat_id)
+        return str(row['note'] or '').strip() if row else ''
+    except Exception as exc:  # noqa: BLE001
+        _quiet('profile read', exc)
+        return ''
 
 
-def customer_avatar(channel: str, account_id: str, external_chat_id: str) -> Optional[dict]:
-    """The customer of a PRIVATE chat with what is known of their profile picture (customer_avatar.py), None when the
-    chat is not a one-person chat (a group, a comment thread), is unknown, or has no customer yet:
-    `{customer_id, name, url, look, conversation_id, channel, channel_account_id, external_chat_id, chat_type}`, where
-    `url` is the stored picture link ("" when none) and `look` the stored result of looking at it (`{}` when none)."""
-    with _lock:
-        r = _conn().execute(
-            "SELECT c.id AS conversation_id, c.channel_account_id, c.external_chat_id, c.chat_type, k.id AS customer_id,"
-            " k.name, k.avatar_url, k.metadata_json FROM conversations c JOIN customers k ON k.id=c.customer_id"
-            f" WHERE c.channel_account_id=? AND c.external_chat_id=? AND {_PROFILE_CHAT_SQL}",
-            (_tai_khoan_id(channel, account_id), str(external_chat_id))).fetchone()
-    if r is None:
+def customer_avatar(channel: str, account_id: str, external_chat_id: str) -> dict | None:
+    """The customer of a PRIVATE chat with what is known of their picture (customer_avatar.py);
+    None for a group, a comment thread, an unknown chat or one without a customer yet:
+    {customer_id, name, url, look, conversation_id, channel, channel_account_id,
+    external_chat_id, chat_type, customer_name}, `url` being the stored link ('' when none) and
+    `look` the stored result of looking at it ({} when none)."""
+    row = _profile_row(
+        'c.id AS conversation_id, c.channel_account_id, c.external_chat_id, c.chat_type,'
+        ' k.id AS customer_id, k.name, k.avatar_url, k.metadata_json',
+        channel,
+        account_id,
+        external_chat_id,
+    )
+    if row is None:
         return None
-    look = _loads(r["metadata_json"], {}).get("avatar_look")
-    return {"customer_id": int(r["customer_id"]), "name": str(r["name"] or ""), "url": str(r["avatar_url"] or ""),
-            "look": look if isinstance(look, dict) else {}, "conversation_id": int(r["conversation_id"]),
-            "channel": channel, "channel_account_id": str(r["channel_account_id"]),
-            "external_chat_id": str(r["external_chat_id"]), "chat_type": str(r["chat_type"] or "private"),
-            "customer_name": str(r["name"] or "")}
+    look = _loads(row['metadata_json'], {}).get('avatar_look')
+    name = str(row['name'] or '')
+    return {
+        'customer_id': int(row['customer_id']),
+        'name': name,
+        'url': str(row['avatar_url'] or ''),
+        'look': look if isinstance(look, dict) else {},
+        'conversation_id': int(row['conversation_id']),
+        'channel': channel,
+        'channel_account_id': str(row['channel_account_id']),
+        'external_chat_id': str(row['external_chat_id']),
+        'chat_type': str(row['chat_type'] or 'private'),
+        'customer_name': name,
+    }
 
 
-def set_customer_avatar(customer_id: int, url: Optional[str] = None, look: Optional[dict] = None) -> bool:
-    """Store a picture link found on demand (`url`, ignored unless `avatar_url` accepts it) and/or the result of
-    looking at it (`look`, kept whole under the customer's `metadata.avatar_look`). True when the row exists."""
-    with _lock:
-        db = _conn()
-        r = db.execute("SELECT metadata_json FROM customers WHERE id=?", (int(customer_id),)).fetchone()
-        if r is None:
+def set_customer_avatar(customer_id: int, url: str | None = None, look: dict | None = None) -> bool:
+    """Store a picture link found on demand (`url`, ignored unless `avatar_url` accepts it)
+    and/or what looking at it found (`look`, kept whole as the customer's `metadata.avatar_look`).
+    True when the customer exists."""
+    person = int(customer_id)
+    with _session() as db:
+        row = db.execute('SELECT metadata_json FROM customers WHERE id=?', (person,)).fetchone()
+        if row is None:
             return False
-        if url is not None and avatar_url(url):
-            db.execute("UPDATE customers SET avatar_url=? WHERE id=?", (avatar_url(url), int(customer_id)))
+        link = avatar_url(url) if url is not None else ''
+        if link:
+            db.execute('UPDATE customers SET avatar_url=? WHERE id=?', (link, person))
         if look is not None:
-            meta = _loads(r["metadata_json"], {})
-            meta = meta if isinstance(meta, dict) else {}
-            meta["avatar_look"] = dict(look)
-            db.execute("UPDATE customers SET metadata_json=? WHERE id=?",
-                       (json.dumps(meta, ensure_ascii=False), int(customer_id)))
+            meta = _meta_dict(row['metadata_json'])
+            meta['avatar_look'] = dict(look)
+            db.execute(
+                'UPDATE customers SET metadata_json=? WHERE id=?',
+                (json.dumps(meta, ensure_ascii=False), person),
+            )
         db.commit()
     return True
 
 
-def profile_read(conversation_id: int) -> Optional[dict]:
-    """What the profile writer needs to know about one conversation, None when it is not a private chat with a known
-    customer (a group and a comment thread are not): `{conversation_id, customer_id, bot_id, name, note, upto, last_id, has_ai, phones}`. `upto` is the row id of the
-    last message already read into the profile (0 = never), `last_id` the newest message, `has_ai` whether a bot has
-    ever answered in this chat."""
-    with _lock:
-        db = _conn()
-        r = db.execute(
-            "SELECT c.id, c.customer_id, c.bot_id, c.metadata_json, c.contact, k.note, k.name, k.phone FROM conversations c"
-            f" JOIN customers k ON k.id=c.customer_id WHERE c.id=? AND {_PROFILE_CHAT_SQL}",
-            (int(conversation_id),)).fetchone()
-        if r is None:
+def profile_read(conversation_id: int) -> dict | None:
+    """What the profile writer needs about one conversation; None unless it is a private chat
+    with a known customer: {conversation_id, customer_id, bot_id, name, note, upto, last_id,
+    has_ai, phones}. `upto` is the last message row already read into the profile (0 = never),
+    `last_id` the newest message, `has_ai` whether a bot ever answered in this chat."""
+    chat = int(conversation_id)
+    with _session() as db:
+        row = db.execute(
+            'SELECT c.id, c.customer_id, c.bot_id, c.metadata_json, c.contact, k.note, k.name,'
+            ' k.phone FROM conversations c JOIN customers k ON k.id=c.customer_id'
+            f' WHERE c.id=? AND {_PROFILE_CHAT_SQL}',
+            (chat,),
+        ).fetchone()
+        if row is None:
             return None
-        last = db.execute("SELECT MAX(id) FROM messages WHERE conversation_id=?", (int(conversation_id),)).fetchone()[0]
-        ai = db.execute("SELECT 1 FROM messages WHERE conversation_id=? AND sender_type='ai' LIMIT 1",
-                        (int(conversation_id),)).fetchone()
-    mark = _profile_mark(_loads(r["metadata_json"], {}))
-    return {"conversation_id": int(r["id"]), "customer_id": int(r["customer_id"]), "bot_id": str(r["bot_id"] or ""),
-            "name": str(r["name"] or ""), "note": str(r["note"] or ""), "upto": int(mark.get("upto") or 0),
-            "last_id": int(last or 0), "has_ai": bool(ai),
-            "phones": [p for p in (phone_of({"contact": r["contact"]}), str(r["phone"] or "")) if p]}
+        newest = db.execute(
+            'SELECT MAX(id) FROM messages WHERE conversation_id=?', (chat,)
+        ).fetchone()[0]
+        answered = db.execute(
+            "SELECT 1 FROM messages WHERE conversation_id=? AND sender_type='ai' LIMIT 1", (chat,)
+        ).fetchone()
+    mark = _profile_mark(_loads(row['metadata_json'], {}))
+    phones = [phone_of({'contact': row['contact']}), str(row['phone'] or '')]
+    return {
+        'conversation_id': int(row['id']),
+        'customer_id': int(row['customer_id']),
+        'bot_id': str(row['bot_id'] or ''),
+        'name': str(row['name'] or ''),
+        'note': str(row['note'] or ''),
+        'upto': int(mark.get('upto') or 0),
+        'last_id': int(newest or 0),
+        'has_ai': answered is not None,
+        'phones': [phone for phone in phones if phone],
+    }
 
 
-def profile_candidates(since: float, limit: int = 5000) -> List[dict]:
-    """Private chats (no group, no comment thread) a bot has answered in, active since `since`, that hold messages the profile has not read yet,
-    least recently active first: `[{conversation_id, bot_id, last_message_at, upto, last_id}]`. A chat where no bot
-    ever spoke is left out here already: a watched personal account holds hundreds of them (family, friends)."""
-    n = max(1, min(int(limit or 5000), 20000))
-    with _lock:
-        rows = _conn().execute(
-            "SELECT c.id, c.bot_id, c.last_message_at, c.metadata_json,"
-            " (SELECT MAX(m.id) FROM messages m WHERE m.conversation_id=c.id) AS last_id"
-            f" FROM conversations c WHERE {_PROFILE_CHAT_SQL} AND c.bot_id != '' AND c.customer_id IS NOT NULL"
-            " AND c.last_message_at >= ?"
-            " AND EXISTS(SELECT 1 FROM messages a WHERE a.conversation_id=c.id AND a.sender_type='ai')"
-            " ORDER BY c.last_message_at ASC LIMIT ?", (float(since or 0), n)).fetchall()
-    out = []
-    for r in rows:
-        upto = int(_profile_mark(_loads(r["metadata_json"], {})).get("upto") or 0)
-        last = int(r["last_id"] or 0)
-        if last > upto:
-            out.append({"conversation_id": int(r["id"]), "bot_id": str(r["bot_id"] or ""),
-                        "last_message_at": float(r["last_message_at"] or 0), "upto": upto, "last_id": last})
-    return out
+def profile_candidates(since: float, limit: int = 5000) -> list[dict]:
+    """Private chats (not groups or comment threads) a bot answered in, active since `since`,
+    with messages the profile has not read yet, least recently active first:
+    [{conversation_id, bot_id, last_message_at, upto, last_id}]. Chats where no bot ever spoke
+    are skipped here already: a watched personal account has hundreds (family, friends)."""
+    count = max(1, min(int(limit or 5000), 20000))
+    with _session() as db:
+        found = db.execute(
+            'SELECT c.id, c.bot_id, c.last_message_at, c.metadata_json,'
+            ' (SELECT MAX(m.id) FROM messages m WHERE m.conversation_id=c.id) AS last_id'
+            f" FROM conversations c WHERE {_PROFILE_CHAT_SQL} AND c.bot_id != ''"
+            ' AND c.customer_id IS NOT NULL AND c.last_message_at >= ?'
+            ' AND EXISTS(SELECT 1 FROM messages a'
+            " WHERE a.conversation_id=c.id AND a.sender_type='ai')"
+            ' ORDER BY c.last_message_at ASC LIMIT ?',
+            (float(since or 0), count),
+        ).fetchall()
+    pending = []
+    for row in found:
+        read_up_to = int(_profile_mark(_loads(row['metadata_json'], {})).get('upto') or 0)
+        newest = int(row['last_id'] or 0)
+        if newest <= read_up_to:
+            continue
+        pending.append(
+            {
+                'conversation_id': int(row['id']),
+                'bot_id': str(row['bot_id'] or ''),
+                'last_message_at': float(row['last_message_at'] or 0),
+                'upto': read_up_to,
+                'last_id': newest,
+            }
+        )
+    return pending
 
 
-def profile_pending(conversation_id: int, after_id: int) -> int:
-    """How many messages of a conversation the profile has not read yet (row id above `after_id`)."""
-    with _lock:
-        return int(_conn().execute("SELECT COUNT(*) FROM messages WHERE conversation_id=? AND id>?",
-                                   (int(conversation_id), int(after_id or 0))).fetchone()[0])
+def profile_pending(conversation_id: int, after_id: int):
+    """How many messages of a conversation the profile has not read (row id above `after_id`)."""
+    with _session() as db:
+        found = db.execute(
+            'SELECT COUNT(*) FROM messages WHERE conversation_id=? AND id>?',
+            (int(conversation_id), int(after_id or 0)),
+        ).fetchone()
+    return int(found[0])
 
 
-def profile_messages(conversation_id: int, after_id: int = 0, limit: int = 80, newest: bool = False) -> List[dict]:
-    """Messages of a conversation with a row id above `after_id`, oldest first, at most `limit`:
-    `[{id, sender_type, message_type, text, created_at}]`. `newest=True` takes the LAST `limit` of them instead of the
-    first (the first profile of a long chat starts from its recent end, not from years ago)."""
-    n = max(1, min(int(limit or 80), MAX_TIN_MOT_LAN))
-    sql = ("SELECT id, sender_type, message_type, text, created_at FROM messages WHERE conversation_id=? AND id>?"
-           f" ORDER BY id {'DESC' if newest else 'ASC'} LIMIT ?")
-    with _lock:
-        rows = _conn().execute(sql, (int(conversation_id), int(after_id or 0), n)).fetchall()
-    out = [dict(r) for r in rows]
-    return list(reversed(out)) if newest else out
+def profile_messages(
+    conversation_id: int, after_id: int = 0, limit: int = 80, newest: bool = False
+) -> list[dict]:
+    """Messages of a conversation above row `after_id`, oldest first, at most `limit`:
+    [{id, sender_type, message_type, text, created_at}]. `newest=True` takes the LAST `limit`
+    instead of the first (a long chat's first profile starts from its recent end)."""
+    count = max(1, min(int(limit or 80), MAX_TIN_MOT_LAN))
+    direction = 'DESC' if newest else 'ASC'
+    with _session() as db:
+        found = db.execute(
+            'SELECT id, sender_type, message_type, text, created_at FROM messages'
+            f' WHERE conversation_id=? AND id>? ORDER BY id {direction} LIMIT ?',
+            (int(conversation_id), int(after_id or 0), count),
+        ).fetchall()
+    rows = [dict(row) for row in found]
+    return rows[::-1] if newest else rows
 
 
-def profile_save(conversation_id: int, upto: int, text: Optional[str] = None, expect_note: Optional[str] = None) -> bool:
-    """Record that the profile has read this conversation up to message `upto`, and with `text` replace the profile.
+def profile_save(
+    conversation_id: int, upto: int, text: str | None = None, expect_note: str | None = None
+) -> bool:
+    """Record that the profile read this conversation up to message `upto` and, with `text`,
+    replace the profile.
 
-    `expect_note`: the note the writer started from. When the note is no longer that (the owner edited it while the
-    model was writing), nothing is saved and False comes back: the owner's words win, the writer tries again later
-    from what they wrote. `text=None` only moves the mark (nothing in those messages was worth keeping). Neither
-    write touches `updated_at`: a profile refresh is not activity, and must not reorder the inbox or the customer list."""
-    with _lock:
-        db = _conn()
-        r = db.execute("SELECT c.customer_id, c.metadata_json, k.note FROM conversations c"
-                       f" JOIN customers k ON k.id=c.customer_id WHERE c.id=? AND {_PROFILE_CHAT_SQL}",
-                       (int(conversation_id),)).fetchone()
-        if r is None:
+    `expect_note`: the note the writer started from. If the note changed since (the owner edited
+    it while the model wrote), nothing is saved and False comes back: the owner's words win and
+    the writer retries later from them. `text=None` only moves the mark (nothing worth keeping).
+    Neither write touches `updated_at`: a profile refresh is not activity and must not reorder
+    the inbox or the customer list."""
+    chat = int(conversation_id)
+    with _session() as db:
+        row = db.execute(
+            'SELECT c.customer_id, c.metadata_json, k.note FROM conversations c'
+            f' JOIN customers k ON k.id=c.customer_id WHERE c.id=? AND {_PROFILE_CHAT_SQL}',
+            (chat,),
+        ).fetchone()
+        if row is None:
             return False
         if text is not None:
-            if expect_note is not None and str(r["note"] or "") != str(expect_note):
+            if expect_note is not None and str(row['note'] or '') != str(expect_note):
                 return False
-            db.execute("UPDATE customers SET note=? WHERE id=?", (_s(str(text).strip(), MAX_GHI_CHU), int(r["customer_id"])))
-        meta = _loads(r["metadata_json"], {})
-        if not isinstance(meta, dict):
-            meta = {}
+            db.execute(
+                'UPDATE customers SET note=? WHERE id=?',
+                (_s(str(text).strip(), MAX_GHI_CHU), int(row['customer_id'])),
+            )
+        meta = _meta_dict(row['metadata_json'])
         mark = dict(_profile_mark(meta))
-        mark["upto"] = max(int(mark.get("upto") or 0), int(upto or 0))
+        mark['upto'] = max(int(mark.get('upto') or 0), int(upto or 0))
         if text is not None:
-            mark["at"] = _now()
-        meta["profile"] = mark
-        db.execute("UPDATE conversations SET metadata_json=? WHERE id=?", (_json(meta), int(conversation_id)))
+            mark['at'] = _now()
+        meta['profile'] = mark
+        db.execute('UPDATE conversations SET metadata_json=? WHERE id=?', (_json(meta), chat))
         db.commit()
     return True
 
 
-def tim_tin(q: str, channel: str = "", limit: int = 50) -> List[dict]:
-    """Tìm chữ trong MỌI tin (khách lẫn bot), mới nhất trước, kèm hội thoại chứa tin."""
-    q = str(q or "").strip()
-    if not q:
+def tim_tin(q: str, channel: str = '', limit: int = 50) -> list[dict]:
+    """Search the text of EVERY message (customer and bot), newest first, with its conversation."""
+    needle = str(q or '').strip()
+    if not needle:
         return []
-    n = max(1, min(int(limit or 50), MAX_TIN_MOT_LAN))
-    args: list = [f"%{q}%"]
-    w = ""
+    count = max(1, min(int(limit or 50), MAX_TIN_MOT_LAN))
+    params: list = [f'%{needle}%']
+    channel_sql = ''
     if channel:
-        w = " AND a.channel=?"; args.append(str(channel))
-    with _lock:
-        rows = _conn().execute(
-            "SELECT m.id, m.conversation_id, m.sender_type, m.sender_name, m.message_type, m.text,"
-            " m.created_at, a.channel AS channel, c.title AS title, c.external_chat_id,"
-            " k.name AS customer_name, c.customer_id"
-            " FROM messages m JOIN conversations c ON c.id=m.conversation_id"
-            " JOIN channel_accounts a ON a.id=c.channel_account_id"
-            " LEFT JOIN customers k ON k.id=c.customer_id"
-            " WHERE m.text LIKE ?" + w + " ORDER BY m.created_at DESC, m.id DESC LIMIT ?",
-            args + [n]).fetchall()
-    return [_row(r) for r in rows]
+        channel_sql = ' AND a.channel=?'
+        params.append(str(channel))
+    with _session() as db:
+        found = db.execute(
+            'SELECT m.id, m.conversation_id, m.sender_type, m.sender_name, m.message_type,'
+            ' m.text, m.created_at, a.channel AS channel, c.title AS title,'
+            ' c.external_chat_id, k.name AS customer_name, c.customer_id'
+            f' {_CHAT_JOIN} JOIN channel_accounts a ON a.id=c.channel_account_id'
+            ' LEFT JOIN customers k ON k.id=c.customer_id'
+            f' WHERE m.text LIKE ?{channel_sql} ORDER BY m.created_at DESC, m.id DESC LIMIT ?',
+            [*params, count],
+        ).fetchall()
+    return [_row(row) for row in found]
 
 
-def cho_tra_loi(hours: float = 2.0, limit: int = 100) -> List[dict]:
-    """Hội thoại mà câu CUỐI là của khách và đã quá `hours` giờ chưa ai (bot hay người) trả
-    lời, cũ nhất trước. Bỏ hội thoại đã đóng."""
-    moc = _now() - max(0.0, float(hours or 0)) * 3600
-    n = max(1, min(int(limit or 100), MAX_DANH_SACH))
-    with _lock:
-        rows = _conn().execute(
-            "SELECT c.*, a.channel AS channel, a.display_name AS account_name,"
-            " k.name AS customer_name, k.external_user_id AS customer_external_id"
-            " FROM conversations c JOIN channel_accounts a ON a.id=c.channel_account_id"
-            " LEFT JOIN customers k ON k.id=c.customer_id"
-            " WHERE c.last_sender_type='customer' AND c.last_message_at<=? AND c.mode!='closed'"
-            " ORDER BY c.last_message_at ASC LIMIT ?", (moc, n)).fetchall()
-    return [_conv_public(_row(r)) for r in rows]
+def cho_tra_loi(hours: float = 2.0, limit: int = 100) -> list[dict]:
+    """Conversations whose LAST message is the customer's and has waited more than `hours` hours
+    without any answer (bot or person), oldest first. Closed conversations are skipped."""
+    cutoff = _now() - max(0.0, float(hours or 0)) * 3600
+    count = max(1, min(int(limit or 100), MAX_DANH_SACH))
+    with _session() as db:
+        found = db.execute(
+            'SELECT c.*, a.channel AS channel, a.display_name AS account_name,'
+            ' k.name AS customer_name, k.external_user_id AS customer_external_id'
+            ' FROM conversations c JOIN channel_accounts a ON a.id=c.channel_account_id'
+            ' LEFT JOIN customers k ON k.id=c.customer_id'
+            " WHERE c.last_sender_type='customer' AND c.last_message_at<=?"
+            " AND c.mode!='closed' ORDER BY c.last_message_at ASC LIMIT ?",
+            (cutoff, count),
+        ).fetchall()
+    return [_conv_public(_row(row)) for row in found]
 
 
-def thong_ke_khach(days: int = 7, channel: str = "") -> dict:
-    """Số khách, khách mới theo ngày trong N ngày (theo múi giờ cấu hình), số khách mỗi tag,
-    và số hội thoại đang chờ khách được trả lời."""
-    n = max(1, min(int(days or 7), 365))
-    args: list = []
-    w = ""
+def thong_ke_khach(days: int = 7, channel: str = '') -> dict:
+    """Customer count, new customers per day over N days (configured time zone), customers per
+    tag, and how many conversations are waiting for an answer."""
+    span = max(1, min(int(days or 7), 365))
+    params: list = []
+    channel_sql = ''
     if channel:
-        w = " WHERE a.channel=?"; args.append(str(channel))
-    with _lock:
-        db = _conn()
-        rows = db.execute("SELECT k.created_at, k.tags_json FROM customers k"
-                          " JOIN channel_accounts a ON a.id=k.channel_account_id" + w, args).fetchall()
+        channel_sql = ' WHERE a.channel=?'
+        params.append(str(channel))
+    with _session() as db:
+        found = db.execute(
+            'SELECT k.created_at, k.tags_json FROM customers k'
+            f' JOIN channel_accounts a ON a.id=k.channel_account_id{channel_sql}',
+            params,
+        ).fetchall()
     try:
         import localefmt
-        tz = localefmt.tz()
-    except Exception:
-        tz = None
-    moc = _now() - n * 86400
-    theo_ngay: Dict[str, int] = {}
-    theo_tag: Dict[str, int] = {}
-    for r in rows:
-        ts = float(r["created_at"] or 0)
-        if ts >= moc:
-            k = datetime.fromtimestamp(ts, tz).strftime("%Y-%m-%d")
-            theo_ngay[k] = theo_ngay.get(k, 0) + 1
-        for t in _loads(r["tags_json"], []):
-            theo_tag[str(t)] = theo_tag.get(str(t), 0) + 1
+
+        zone = localefmt.tz()
+    except Exception:  # noqa: BLE001
+        zone = None
+    cutoff = _now() - span * 86400
+    per_day: dict[str, int] = {}
+    per_tag: dict[str, int] = {}
+    for row in found:
+        created = float(row['created_at'] or 0)
+        if created >= cutoff:
+            day = _datetime.fromtimestamp(created, zone).strftime('%Y-%m-%d')
+            per_day[day] = per_day.get(day, 0) + 1
+        for label in _loads(row['tags_json'], []):
+            per_tag[str(label)] = per_tag.get(str(label), 0) + 1
     return {
-        "khach": len(rows), "so_ngay": n,
-        "khach_moi_theo_ngay": dict(sorted(theo_ngay.items())),
-        "theo_tag": dict(sorted(theo_tag.items(), key=lambda x: -x[1])),
-        "cho_tra_loi": len(cho_tra_loi(0, MAX_DANH_SACH)),
+        'khach': len(found),
+        'so_ngay': span,
+        'khach_moi_theo_ngay': dict(sorted(per_day.items())),
+        'theo_tag': dict(sorted(per_tag.items(), key=lambda item: -item[1])),
+        'cho_tra_loi': len(cho_tra_loi(0, MAX_DANH_SACH)),
     }

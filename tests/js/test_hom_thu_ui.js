@@ -1,212 +1,345 @@
-/* Hòm thư trên navbar + công tắc thông báo đẩy.
+/* The navbar inbox and the browser push switch.
 
        node tests/js/test_hom_thu_ui.js
 
-   Yêu cầu: làm hòm thư và thông báo đẩy trình duyệt, bấm vào thông báo
-   thì QUAY VỀ hội thoại của phần chat.
+   What the feature promises: an inbox plus browser push notifications, and tapping a
+   notification takes the owner BACK to the conversation it came from.
 
-   Mấy chỗ dễ làm sai mà file này khoá lại:
+   The traps this file guards against:
 
-   1. Bấm một mẩu thư phải mở ĐÚNG hội thoại cũ (`NaotaSessions.open`), không phải mở hội
-      thoại mới - toàn bộ ngữ cảnh nằm ở hội thoại cũ, hỏi tiếp ở chỗ khác là kể lại từ đầu.
-   2. Đã-đọc của thư riêng nằm ở SERVER (`/inbox/read`), không phải localStorage như tin
-      chung: điện thoại và máy tính phải đếm giống nhau.
-   3. Không bao giờ xin quyền thông báo lúc tải trang. Trình duyệt coi lời xin không do
-      người dùng bấm là spam và chặn vĩnh viễn miền đó.
-   4. Service worker phải phục vụ từ GỐC site. Đặt ở /static/sw.js thì phạm vi chỉ là
-      /static/*, tức là không nhận được push cho trang chủ.
+   1. Opening an inbox item must reopen the ORIGINAL conversation (`NaotaSessions.open`). A
+      fresh conversation would lose all the context, and the owner would have to explain again.
+   2. The read flag of personal items lives on the SERVER (`/inbox/read`), not in localStorage
+      like broadcast news, so a phone and a laptop always show the same count.
+   3. Never ask for notification permission while the page loads. Browsers treat a request the
+      user did not click for as spam and block the whole site for good.
+   4. The service worker must be served from the SITE ROOT. Under /static/sw.js its scope would
+      be /static/* only, and pushes for the home page would never arrive.
 */
-const fs = require("fs");
-const path = require("path");
+const fs = require('fs');
+const path = require('path');
+const vm = require('node:vm');
 
-const root = path.join(__dirname, "..", "..");
-const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
-const html = read("dashboard/index.html");
-const noti = read("dashboard/notifications.js");
-const push = read("dashboard/push.js");
-const sw = read("dashboard/sw.js");
-const app = read("dashboard/app.js");
-const css = read("dashboard/style.css");
-const main = read("server/main.py");
-// dời chữ tiếng Việt vào từ điển i18n, nên câu chữ phải tra ở đây chứ không
-// còn nằm literal trong .js nữa.
-const VI = JSON.parse(read("dashboard/i18n/vi.json"));
+const repoRoot = path.join(__dirname, '..', '..');
+const source = (rel) => fs.readFileSync(path.join(repoRoot, rel), 'utf8');
 
-let fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
-  if (!cond) fails.push(name);
+const indexHtml = source('dashboard/index.html');
+const notiJs = source('dashboard/notifications.js');
+const pushJs = source('dashboard/push.js');
+const swJs = source('dashboard/sw.js');
+const appJs = source('dashboard/app.js');
+const styleCss = source('dashboard/style.css');
+const workspaceJs = source('dashboard/workspace.js');
+const mainPy = source('server/main.py');
+const selfImprovePy = source('server/self_improve.py');
+// Vietnamese wording moved into the i18n dictionary, so sentences are looked up there
+// instead of in the .js files.
+const viStrings = JSON.parse(source('dashboard/i18n/vi.json'));
+const viText = (key) => viStrings[key] || '';
+
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
+const has = (text, needle) => text.indexOf(needle) !== -1;
+const lacks = (text, needle) => text.indexOf(needle) === -1;
+const matches = (text, pattern) => pattern.test(text);
+const countOf = (text, pattern) => (text.match(pattern) || []).length;
 
-// ---- 1. Một danh sách, một nút lọc (thay cho hai tab) ----
-check("panel có nút lọc và menu lọc", html.indexOf('id="notiFilterBtn"') !== -1 && html.indexOf('id="notiFilterMenu"') !== -1);
-check("tiêu đề panel có ô đếm chưa đọc", html.indexOf('id="notificationCount"') !== -1);
-check("thư riêng lấy từ /inbox", noti.indexOf('fetch("/inbox?limit=') !== -1);
-check("tin chung vẫn lấy từ /notifications như cũ", noti.indexOf('fetch("/notifications"') !== -1);
-check("chấm đỏ trên chuông đếm CẢ HAI tầng",
-  /var tong = unread\.length \+ state\.thuChuaDoc/.test(noti));
+// ---- 1. One list with a filter button instead of two tabs ----
+check(
+  'the panel has a filter button and a filter menu',
+  has(indexHtml, 'id="notiFilterBtn"') && has(indexHtml, 'id="notiFilterMenu"'),
+);
+check('the panel header shows an unread counter', has(indexHtml, 'id="notificationCount"'));
+check('personal items come from /inbox', has(notiJs, "fetch('/inbox?limit="));
+check('broadcast news still comes from /notifications', has(notiJs, "fetch('/notifications',"));
+check(
+  'the red dot on the bell adds BOTH layers together',
+  matches(notiJs, /var total = unreadNews\(\)\.length \+ state\.thuChuaDoc/),
+);
 
-// ---- 2. Bấm thư = quay về hội thoại cũ ----
-check("CANARY: mở thư gọi NaotaSessions.open (quay về hội thoại đã hỏi)",
-  /window\.NaotaSessions\.open\(item\.session_id\)/.test(noti));
-check("CANARY: KHÔNG mở hội thoại mới khi đọc thư",
-  noti.indexOf("NaotaSessions.new()") === -1);
-check("thư không gắn hội thoại thì mở trong Naota Core (chép sang đó một lần, kèm nguồn)",
-  /if \(!item\.session_id\) \{ closePanel\(\); hoiCore\("inbox", item\.id\); return; \}/.test(noti));
+// ---- 2. Opening an item goes back to its conversation ----
+check(
+  'CANARY: opening an item calls NaotaSessions.open on its own conversation',
+  matches(notiJs, /window\.NaotaSessions\.open\(item\.session_id\)/),
+);
+check(
+  'CANARY: reading an item never starts a new conversation',
+  lacks(notiJs, 'NaotaSessions.new()'),
+);
+check(
+  'an item without a conversation opens in NAOSO Core (copied there once, with its source)',
+  matches(
+    notiJs,
+    /hidePanel\(\);\s*if \(!item\.session_id\) \{\s*askCore\('inbox', item\.id\);\s*return;\s*\}/,
+  ),
+);
 
-// ---- 3. Đã-đọc nằm ở server ----
-check("đánh dấu đã đọc gọi /inbox/read", noti.indexOf('fetch("/inbox/read"') !== -1);
-check("CANARY: đọc tất cả ở tab thư riêng đi qua API, không chỉ tô lại màu",
-  /docThu\(\{ all: true \}\)/.test(noti));
-check("mở một hội thoại thì thư của nó tự đánh dấu đã đọc (chống đếm hai lần)",
-  /docThu\(\{ session_id: sid \}\)/.test(noti)
-  && /window\.NaotaInbox\.docPhien\(id\)/.test(app));
-check("server có đủ ba lối đánh dấu (một mẩu / cả hội thoại / tất cả)",
-  main.indexOf("inbox.doc_het()") !== -1 && main.indexOf("inbox.doc_theo_phien(") !== -1
-  && main.indexOf("inbox.danh_dau_doc(") !== -1);
+// ---- 3. The read flag is kept on the server ----
+check('marking as read calls /inbox/read', has(notiJs, "postJson('/inbox/read', body)"));
+check(
+  'CANARY: "read all" on the personal tab goes through the API, not just a repaint',
+  matches(notiJs, /sendInboxRead\(\{ all: true \}\)/),
+);
+check(
+  'opening a conversation marks its items read (so nothing is counted twice)',
+  matches(notiJs, /sendInboxRead\(\{ session_id: sid \}\)/) &&
+    matches(appJs, /window\.NaotaInbox\.docPhien\(sessId\)/),
+);
+check(
+  'the server offers all three ways to mark (one item, one conversation, everything)',
+  has(mainPy, 'inbox.doc_het()') &&
+    has(mainPy, 'inbox.doc_theo_phien(') &&
+    has(mainPy, 'inbox.danh_dau_doc('),
+);
 
-// ---- 4. Chấm đỏ cập nhật sống qua WebSocket ----
-check("app.js xử lý sự kiện 'inbox' từ WebSocket", /data\.type === "inbox"/.test(app));
-check("thư của hội thoại ĐANG mở thì đánh dấu đọc luôn, còn lại chỉ làm tươi chuông",
-  /sid === savedSessionId\) window\.NaotaInbox\.docPhien\(sid\)/.test(app));
+// ---- 4. The red dot follows the WebSocket live ----
+check("app.js handles the 'inbox' WebSocket event", matches(appJs, /pkt\.type === 'inbox'/));
+check(
+  'an item for the conversation on screen is read at once, others only refresh the bell',
+  matches(appJs, /chatId === activeSid\) window\.NaotaInbox\.docPhien\(chatId\)/),
+);
 
-// ---- 5. Thông báo đẩy: không tự ý xin quyền ----
-check("CANARY: chỉ xin quyền TRONG hàm bat() (do người dùng bấm), không gọi lúc tải trang",
-  (push.match(/Notification\.requestPermission\(\)/g) || []).length === 1);
-const iBat = push.indexOf("async function bat()");
-const iXin = push.indexOf("Notification.requestPermission()");
-check("CANARY: lời xin quyền nằm bên trong bat()", iXin > iBat && iBat !== -1);
-check("tự nối lại chỉ khi ĐÃ được cấp quyền từ trước",
-  /Notification\.permission !== "granted"( \|\| daTat\(\))?\) return;[\s\S]{0,120}setTimeout/.test(push));
-check("ẩn nút + nói lý do khi không phải secure context (http trần)",
-  /isSecureContext/.test(push) && /https/.test(push));
-check("nút hỏng thì GIỮ lý do trên màn hình, không vẽ đè bằng ghi chú mặc định",
-  /veNutPush\(r\.ok \? "" : \(r\.error/.test(noti) && /async function veNutPush\(loi\)/.test(noti));
+// ---- 5. Push: permission is never requested unprompted ----
+check(
+  'CANARY: permission is requested only INSIDE bat() (a user click), never on load',
+  countOf(pushJs, /Notification\.requestPermission\(\)/g) === 1,
+);
+const enableFnAt = pushJs.indexOf('async function bat()');
+const requestAt = pushJs.indexOf('Notification.requestPermission()');
+check(
+  'CANARY: the permission request sits inside bat()',
+  requestAt > enableFnAt && enableFnAt !== -1,
+);
+check(
+  'auto-resubscribe happens only when permission was granted earlier',
+  matches(
+    pushJs,
+    /Notification\.permission !== ["']granted["']( \|\| \w+\(\))?\) return;[\s\S]{0,120}setTimeout/,
+  ),
+);
+check(
+  'outside a secure context (plain http) the button hides and says why',
+  matches(pushJs, /isSecureContext/) && matches(pushJs, /https/),
+);
+check(
+  'a broken button KEEPS its reason on screen instead of the default note',
+  matches(notiJs, /drawPushBox\(result\.ok \? '' : result\.error/) &&
+    matches(notiJs, /async function drawPushBox\(errorText\)/),
+);
 
-// ---- 5b. Đẩy tới MỌI thiết bị, và nói rõ máy nào hỏng ----
-// Lỗi thật đã gặp: bấm Gửi thử trên điện thoại thì máy tính hiện thông báo còn
-// điện thoại không - mà màn hình vẫn báo "đã gửi" vì CÓ máy nhận được.
-check("CANARY: Gửi thử đọc kết quả theo TỪNG thiết bị, không chỉ cờ ok chung",
-  /d\.devices \|\| \[\]/.test(push) && /hong\[0\]|hong\.length/.test(push));
-// Hai vế, vì chữ đã vào từ điển i18n: giao diện phải TRUYỀN số máy vào khoá, và
-// khoá đó phải thật sự in số ra ({count}) chứ không phải một câu "đã gửi" chung chung.
-check("báo đủ mấy máy nhận được chứ không nói 'đã gửi' chung chung",
-  /window\.t\("noti\.push_test_ok", \{ count: r\.so/.test(noti)
-  && /\{count\}/.test(VI["noti.push_test_ok"] || "")
-  && /thiết bị/.test(VI["noti.push_test_ok"] || ""));
-// Hai vế, cùng lý do: tên dịch vụ phải được truyền vào khoá, và khoá phải in nó ra ({dv}).
-check("nêu ĐÍCH DANH dịch vụ đẩy đang hỏng",
-  /window\.t\("push\.err_dv_khong_nhan", \{ dv: mot\.dich_vu \}\)/.test(push)
-  && /\{dv\}/.test(VI["push.err_dv_khong_nhan"] || "")
-  && /không nhận được/.test(VI["push.err_dv_khong_nhan"] || ""));
-check("ô công tắc nói số thiết bị đang nhận", /NaotaPush\.thietBi\(\)/.test(noti));
-check("server trả danh sách thiết bị kèm lỗi lần gửi gần nhất",
-  main.indexOf('"loi_lan_cuoi"') !== -1 && main.indexOf('"devices": chi_tiet') !== -1);
+// ---- 5b. Push reaches EVERY device and names the one that failed ----
+// A real bug: "Send test" on the phone made the laptop ring but not the phone, and the screen
+// still said "sent" because SOME device had received it.
+check(
+  'CANARY: "Send test" reads the result PER DEVICE, not one shared ok flag',
+  matches(pushJs, /\.devices \|\| \[\]/) && matches(pushJs, /failed\[0\]|failed\.length/),
+);
+// Two halves now that the text lives in i18n: the UI must PASS the device count into the key,
+// and the key must really print it ({count}) rather than a vague "sent".
+const testOkText = viText('noti.push_test_ok');
+check(
+  'the result says how many devices got it, not a vague "sent"',
+  matches(notiJs, /window\.t\('noti\.push_test_ok', \{ count: result\.so/) &&
+    matches(testOkText, /\{count\}/) &&
+    matches(testOkText, /thiết bị/),
+);
+// Same idea: the failing service name is passed in, and the key prints it ({dv}).
+const serviceErrText = viText('push.err_dv_khong_nhan');
+check(
+  'the failing push service is NAMED',
+  matches(pushJs, /window\.t\(["']push\.err_dv_khong_nhan["'], \{ dv: first\.dich_vu \}\)/) &&
+    matches(serviceErrText, /\{dv\}/) &&
+    matches(serviceErrText, /không nhận được/),
+);
+check('the switch row shows how many devices receive', matches(notiJs, /NaotaPush\.thietBi\(\)/));
+check(
+  "the server returns the device list with each one's last send error",
+  has(mainPy, '"loi_lan_cuoi"') && has(mainPy, '"devices": per_device'),
+);
 
-// ---- 6. Service worker phục vụ từ GỐC site ----
-check("CANARY: server có route /sw.js riêng (không để ở /static/)",
-  /@app\.get\("\/sw\.js"\)/.test(main));
-check("trả kèm Service-Worker-Allowed: /", main.indexOf('"Service-Worker-Allowed": "/"') !== -1);
-check("client đăng ký đúng /sw.js với scope /", /register\("\/sw\.js", \{ scope: "\/" \}\)/.test(push));
-check("sw.js có handler push + notificationclick",
-  sw.indexOf('addEventListener("push"') !== -1 && sw.indexOf('addEventListener("notificationclick"') !== -1);
-check("CANARY: bấm thông báo thì FOCUS tab Naota đang mở, không đẻ tab thứ hai",
-  sw.indexOf("c.focus()") !== -1 && sw.indexOf("matchAll") !== -1);
-// một ngoại lệ HẸP (đã chốt, giai đoạn 3 hiệu năng): chỉ trang "/" và từ điển i18n, LUÔN hỏi
-// máy chủ trước, bản đã giữ chỉ dùng khi máy chủ không với tới được. Hành vi chạy thật ở test_hieu_nang_gd3.js.
-check("sw.js không cache gì ngoài đường lùi hẹp: chỉ \"/\" và i18n, luôn hỏi máy chủ trước (tránh phục vụ bản cũ sau khi cập nhật)",
-  sw.includes('if (req.mode === "navigate" && u.pathname === "/") return u.origin + "/";')
-  && sw.includes("/^\\/static\\/i18n\\/[a-z]{2,3}\\.json$/.test(u.pathname)")
-  && sw.indexOf("const r = await fetch(event.request);") > 0
-  && sw.indexOf("const r = await fetch(event.request);") < sw.indexOf("caches.match(khoa)")
-  && (sw.match(/event\.respondWith\(/g) || []).length === 1);
+// ---- 6. The service worker is served from the site root ----
+check(
+  'CANARY: the server has its own /sw.js route (not under /static/)',
+  matches(mainPy, /@app\.get\("\/sw\.js"\)/),
+);
+check('it is sent with Service-Worker-Allowed: /', has(mainPy, '"Service-Worker-Allowed": "/"'));
+check(
+  'the client registers /sw.js with scope /',
+  matches(pushJs, /register\(["']\/sw\.js["'], \{ scope: ["']\/["'] \}\)/),
+);
+check(
+  'sw.js handles push and notificationclick',
+  matches(swJs, /addEventListener\(["']push["']/) &&
+    matches(swJs, /addEventListener\(["']notificationclick["']/),
+);
+check(
+  'CANARY: tapping a notification FOCUSES the open NAOSO tab instead of a second one',
+  has(swJs, 'c.focus()') && has(swJs, 'matchAll'),
+);
+// One NARROW exception (settled in performance stage 3): only "/" and the i18n dictionaries,
+// always asking the server first and using the kept copy only when the server is unreachable.
+// The live behaviour is exercised in test_hieu_nang_gd3.js.
+const networkFetchAt = swJs.indexOf('fresh = await fetch(request);');
+check(
+  'sw.js caches nothing beyond the narrow fallback ("/" and i18n), network first, so an update never serves stale files',
+  swJs.includes("if (req.mode === 'navigate' && u.pathname === '/') return u.origin + '/';") &&
+    swJs.includes('/^\\/static\\/i18n\\/[a-z]{2,3}\\.json$/') &&
+    swJs.includes('if (DICTIONARY.test(u.pathname)) return u.origin + u.pathname;') &&
+    networkFetchAt > 0 &&
+    networkFetchAt < swJs.indexOf('caches.match(key)') &&
+    countOf(swJs, /event\.respondWith\(/g) === 1,
+);
 
-// ---- 7. Đường về từ thông báo hệ điều hành ----
-check("push mang tham số mo_thu để về đúng mẩu thư", main.indexOf("mo_thu=") !== -1);
-check("client đọc mo_thu rồi mở đúng thư đó", noti.indexOf('get("mo_thu")') !== -1);
-check("xoá tham số khỏi URL để F5 không mở lại", /history\.replaceState/.test(noti));
+// ---- 7. The way back from an OS notification ----
+check('the push carries mo_thu so it lands on the right item', has(mainPy, 'mo_thu='));
+check('the client reads mo_thu and opens that item', has(notiJs, "get('mo_thu')"));
+check(
+  'the parameter is removed from the URL so F5 does not reopen it',
+  matches(notiJs, /history\.replaceState/),
+);
 
-// ---- 7b. Thư của TRỢ LÝ / QUY TRÌNH mở ở trang Cộng sự ----
-// Đổ nó vào khung chat của bộ não chính thì hai chuyện xảy ra cùng lúc: người dùng nhìn một
-// đoạn chat với trợ lý trên màn Naota mà không hiểu vì sao, và phiên đang mở trở thành phiên
-// của trợ lý nên tin gõ tiếp bay thẳng vào đó - đúng lỗi đã chữa cho đường rời
-// trang, hòm thư mở lại nó bằng một cửa khác.
-const ws = read("dashboard/workspace.js");
-check("server ghi KÊNH của hội thoại vào mẩu thư",
-  /kenh = str\(\(get_store\(\)\.get_session\(sid\) or \{\}\)\.get\("channel"\)/.test(main)
-  && /channel=kenh/.test(main));
-check("client nhận ra thư của cộng sự qua kênh",
-  /\^\(agent\|workflow\):\(\.\+\)\$/.test(noti));
-check("thư của cộng sự mở bằng trang Cộng sự, kèm ĐÚNG mã hội thoại",
-  /NaotaWorkspace\.openCommand\(cs\.loai, cs\.slug, item\.session_id\)/.test(noti));
-check("CANARY: thư thường vẫn mở bằng NaotaSessions.open như cũ",
-  /NaotaSessions\.open\(item\.session_id\)/.test(noti));
-check("openCommand nhận mã hội thoại và chuyển tiếp xuống moPhien",
-  /function openCommand\(kind, slug, sid\)/.test(ws)
-  && /moPhien\(item, false, cmd\.sid\)/.test(ws));
-check("moPhien mở ĐÚNG hội thoại được chỉ định, không lấy cuộc gần nhất",
-  /async function moPhien\(item, moiHan, sidChiDinh\)/.test(ws)
-  && /id = sidChiDinh \|\| null;/.test(ws)
-  && /if \(!id && !moiHan\)/.test(ws));
+// ---- 7b. Items from an ASSISTANT or WORKFLOW open on the Collaborators page ----
+// Dropping them into the main brain's chat would do two bad things at once: the owner sees an
+// assistant conversation on the NAOSO screen for no clear reason, and that session becomes the
+// active one so the next message goes to the assistant. That is the bug already fixed on the
+// page-leave path, and the inbox would reopen it through another door.
+check(
+  'the server stamps the conversation CHANNEL onto the item',
+  matches(
+    mainPy,
+    /session = get_store\(\)\.get_session\(sid\) or \{\}\s*\n\s*session_channel = str\(session\.get\("channel"\)/,
+  ) && matches(mainPy, /channel=session_channel/),
+);
+check(
+  'the client recognises a collaborator item by its channel',
+  matches(notiJs, /\^\(agent\|workflow\):\(\.\+\)\$/),
+);
+check(
+  'a collaborator item opens the Collaborators page with the RIGHT conversation id',
+  matches(notiJs, /NaotaWorkspace\.openCommand\(partner\.kind, partner\.slug, item\.session_id\)/),
+);
+check(
+  'CANARY: an ordinary item still opens through NaotaSessions.open',
+  matches(notiJs, /NaotaSessions\.open\(item\.session_id\)/),
+);
+check(
+  'openCommand takes the conversation id and hands it down to openChat',
+  matches(workspaceJs, /openCommand: requestOpen,/) &&
+    matches(workspaceJs, /function requestOpen\(kind, slug, sessionId\)/) &&
+    matches(workspaceJs, /openChat\(entry, false, request\.sid\)/),
+);
+check(
+  'openChat opens the REQUESTED conversation, not the most recent one',
+  matches(workspaceJs, /async function openChat\(entry, forceNew, pickedSession\)/) &&
+    matches(workspaceJs, /pickedSession \|\| forceNew\s*\? \{ id: pickedSession \|\| null,/) &&
+    matches(workspaceJs, /: await findSession\(entry, isCurrent\)/),
+);
 
-// Chạy THẬT hàm moThu với DOM giả: regex chỉ nói mã có mặt, không nói nó rẽ đúng nhánh.
-{
-  const vm = require("node:vm");
-  const doan = noti.slice(noti.indexOf("  function congSuCuaThu(item)"),
-                          noti.indexOf("  async function guiPhanHoi(item, axis)"));
-  const goi = [];
-  const ctx = {
-    docThu: () => ({ then: () => {} }), render() {}, closePanel() {},
+// A regex only proves the code exists, not that it takes the right branch, so openInboxItem is run for
+// real inside a sandbox with stub windows.
+function loadOpenItem() {
+  const snippet = notiJs.slice(
+    notiJs.indexOf('\tfunction partnerOf(item)'),
+    notiJs.indexOf('\tasync function sendReaction(item, axis)'),
+  );
+  const calls = [];
+  const sandbox = {
+    sendInboxRead: () => ({ then: () => {} }),
+    redraw() {},
+    hidePanel() {},
     window: {
-      NaotaWorkspace: { openCommand: (loai, slug, sid) => goi.push(["ws", loai, slug, sid]) },
-      NaotaSessions: { open: (sid) => goi.push(["chat", sid]) },
+      NaotaWorkspace: {
+        openCommand: (kind, slug, sid) => calls.push(['ws', kind, slug, sid]),
+      },
+      NaotaSessions: { open: (sid) => calls.push(['chat', sid]) },
     },
   };
-  ctx.Alpine = { store: () => ({ active: "kanban", go: (p) => goi.push(["nav", p]) }) };
-  ctx.window.Alpine = ctx.Alpine;
-  vm.createContext(ctx); vm.runInContext(doan, ctx);
+  sandbox.Alpine = { store: () => ({ active: 'kanban', go: (page) => calls.push(['nav', page]) }) };
+  sandbox.window.Alpine = sandbox.Alpine;
+  vm.createContext(sandbox);
+  vm.runInContext(snippet, sandbox);
+  const open = (item) => {
+    calls.length = 0;
+    sandbox.openInboxItem(item);
+    return calls;
+  };
+  return { sandbox, open };
+}
+const openedInChat = (calls, sid) => calls.some((c) => c[0] === 'chat' && c[1] === sid);
 
-  ctx.moThu({ id: "1", session_id: "s-cs", channel: "workflow:gui-zalo" });
-  check("CHẠY THẬT: thư của quy trình đi thẳng sang trang Cộng sự",
-    JSON.stringify(goi) === JSON.stringify([["ws", "workflow", "gui-zalo", "s-cs"]]), goi);
+{
+  const { sandbox, open } = loadOpenItem();
 
-  goi.length = 0;
-  ctx.moThu({ id: "2", session_id: "s-thuong", channel: "web" });
-  check("CHẠY THẬT: thư thường vẫn về khung chat chính",
-    goi.some((x) => x[0] === "chat" && x[1] === "s-thuong"), goi);
+  let calls = open({ id: '1', session_id: 's-cs', channel: 'workflow:gui-zalo' });
+  check(
+    'LIVE: a workflow item goes straight to the Collaborators page',
+    JSON.stringify(calls) === JSON.stringify([['ws', 'workflow', 'gui-zalo', 's-cs']]),
+    calls,
+  );
 
-  goi.length = 0;
-  ctx.moThu({ id: "3", session_id: "s-cu" });
-  check("CANARY: thư CŨ (chưa có trường kênh) vẫn mở như trước, không rơi vào khoảng không",
-    goi.some((x) => x[0] === "chat" && x[1] === "s-cu"), goi);
+  calls = open({ id: '2', session_id: 's-thuong', channel: 'web' });
+  check(
+    'LIVE: an ordinary item still returns to the main chat',
+    openedInChat(calls, 's-thuong'),
+    calls,
+  );
 
-  goi.length = 0;
-  ctx.window.NaotaWorkspace = null;
-  ctx.moThu({ id: "4", session_id: "s-cs2", channel: "agent:ke-toan" });
-  check("CANARY: chưa nạp module Cộng sự thì lui về khung chat chứ không nuốt cú bấm",
-    goi.some((x) => x[0] === "chat" && x[1] === "s-cs2"), goi);
+  calls = open({ id: '3', session_id: 's-cu' });
+  check(
+    'CANARY: an OLD item (no channel field) still opens as before instead of going nowhere',
+    openedInChat(calls, 's-cu'),
+    calls,
+  );
+
+  sandbox.window.NaotaWorkspace = null;
+  calls = open({ id: '4', session_id: 's-cs2', channel: 'agent:ke-toan' });
+  check(
+    'CANARY: with the Collaborators module not loaded it falls back to chat, the click is not lost',
+    openedInChat(calls, 's-cs2'),
+    calls,
+  );
 }
 
-// ---- 7c. Loop chạy trót lọt thì KHÔNG rung chuông ----
-// Loop 15 phút một vòng mà vòng nào cũng đẩy một thông báo lên điện thoại thì người dùng tắt
-// hẳn thông báo, và cái đáng báo (loop hỏng, loop tự tạm dừng) mất theo.
-const si = read("server/self_improve.py");
-check("loop báo kèm cờ quiet cho vòng chạy sạch",
-  /quiet=not \(failed or paused_now\)/.test(si));
+// ---- 7c. A clean loop run does NOT ring the bell ----
+// A 15 minute loop that pushes to the phone every round makes the owner turn push off
+// entirely, and then the alerts that matter (a failing or self-paused loop) are lost too.
+check(
+  'the loop report carries a quiet flag for clean rounds',
+  matches(selfImprovePy, /quiet=not \(failed or paused_now\)/),
+);
 
-// ---- 8. CSS + cache-bust ----
-check("có style cho nút lọc và ô công tắc push",
-  css.indexOf(".noti-filter-btn") !== -1 && css.indexOf(".noti-push") !== -1);
-check("mỗi loại thư có màu riêng", [".c-need", ".c-done", ".c-remind", ".c-news"].every((c) => css.indexOf(c + " { --cat:") !== -1));
-const v = (f) => Number((html.match(new RegExp(f.replace(/[.\-]/g, "\\$&") + "\\?v=(\\d+)")) || [])[1] || 0);
-check("push.js được nạp", html.indexOf("/static/push.js?v=") !== -1);
-check("notifications.js đã bump ?v= (>= 3)", v("notifications.js") >= 3, v("notifications.js"));
-check("app.js đã bump ?v= (>= 95)", v("app.js") >= 95, v("app.js"));
-check("style.css đã bump ?v= (>= 71)", v("style.css") >= 71, v("style.css"));
+// ---- 8. CSS and cache busting ----
+check(
+  'the filter button and the push switch row are styled',
+  has(styleCss, '.noti-filter-btn') && has(styleCss, '.noti-push'),
+);
+check(
+  'each item category has its own colour',
+  ['.c-need', '.c-done', '.c-remind', '.c-news'].every((cls) => has(styleCss, cls + ' { --cat:')),
+);
+function assetVersion(file) {
+  const escaped = file.replace(/[.\-]/g, '\\$&');
+  const found = indexHtml.match(new RegExp(escaped + '\\?v=(\\d+)'));
+  return Number((found || [])[1] || 0);
+}
+check('push.js is loaded', has(indexHtml, '/static/push.js?v='));
+const minimumVersions = [
+  ['notifications.js', 3],
+  ['app.js', 95],
+  ['style.css', 71],
+];
+for (const [file, minimum] of minimumVersions) {
+  const version = assetVersion(file);
+  check(file + ' has a bumped ?v= (>= ' + minimum + ')', version >= minimum, version);
+}
 
 console.log();
-if (fails.length) {
-  console.log("THAT BAI " + fails.length + ": " + fails.join(", "));
+if (failed.length) {
+  console.log('THAT BAI ' + failed.length + ': ' + failed.join(', '));
   process.exit(1);
 }
-console.log("OK - test_hom_thu_ui: tat ca pass");
+console.log('OK - test_hom_thu_ui: tat ca pass');

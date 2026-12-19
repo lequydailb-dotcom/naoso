@@ -7,7 +7,7 @@
     "openai-oauth"
   ],
   "required_terms": [
-    "You are Naota",
+    "You are NAOSO",
     "Never invent capabilities",
     "Live data",
     "Memory is a sourced reference",
@@ -17,7 +17,7 @@
   "forbidden_terms": [
     "# === BỘ NHỚ DÀI HẠN",
     "# === SKILL KHẢ DỤNG",
-    "# === NĂNG LỰC NAOTA HIỆN CÓ",
+    "# === NĂNG LỰC NAOSO HIỆN CÓ",
     "output contract",
     "Output contract"
   ]

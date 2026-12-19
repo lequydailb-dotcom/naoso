@@ -1,118 +1,146 @@
-"""Không code nội bộ nào được gọi thẳng một route handler như hàm Python thường.
+"""Guard: server code never invokes a FastAPI route handler like a normal function.
 
-    python tests/run.py handler_khong_goi_truc_tiep     (KHÔNG mạng)
+    python tests/run.py handler_khong_goi_truc_tiep     (offline)
 
-Bối cảnh: khối Telegram gọi thẳng 5 handler (`await list_agents(brain)`,
-`await provider_models(provider=pid)`, `await list_brains()`, `await list_skills(brain)`,
-`await list_workflows(brain)` - 6 chỗ). Chạy được nên không ai thấy, nhưng đó là bom hẹn giờ:
-tham số mặc định của handler là ĐỐI TƯỢNG `fastapi.params.Query`, không phải chuỗi. Ngày nào
-có người gọi thiếu đối số thì `brain` thành một Query object, `_brain_root` nhận vào rồi
-`os.path.isdir(Query)` ném TypeError - và nó nổ ở Telegram chứ không ở chỗ vừa sửa.
+Why this exists: the Telegram code once awaited five handlers directly from six spots
+(`await list_agents(brain)`, `await provider_models(provider=pid)`, `await list_brains()`,
+`await list_skills(brain)`, `await list_workflows(brain)`). Nothing broke at first, but each
+handler's defaults are `fastapi.params.Query` instances rather than strings. Drop one argument and
+`brain` becomes a Query object, `_brain_root` hands it to `os.path.isdir(Query)`, and the
+resulting TypeError shows up in a Telegram reply, nowhere near the change that caused it.
 
-Cách chữa đã áp dụng: handler chỉ còn là lớp vỏ HTTP mỏng bọc quanh một hàm THUẦN
-(`agents_index`, `workflows_index`, `skills_index`, `provider_models_index`,
-`_list_brains_sync`), và nội bộ gọi hàm thuần đó.
+So every such handler now wraps a PLAIN function (`agents_index`, `workflows_index`,
+`skills_index`, `provider_models_index`, `_list_brains_sync`) and internal callers use that.
 
-Test này quét bằng AST nên bắt được cả các khối khác, không chỉ Telegram.
+The check reads the syntax tree of every server module, not only the Telegram one.
 """
+
 import ast
 import sys
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - adds server/ to sys.path (tests/python/_paths.py)
 
 try:
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        _fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-HTTP = {"get", "post", "put", "delete", "patch", "websocket"}
+ROUTE_METHODS = {'get', 'post', 'put', 'delete', 'patch', 'websocket'}
+PLAIN_CORES = ('agents_index', 'workflows_index', 'skills_index')
 
 
-def cay(path):
-    return ast.parse(path.read_text(encoding="utf-8", errors="replace"), filename=str(path))
+def load_server_modules():
+    """Syntax trees for every .py below server/. An older version only scanned main.py and
+    routes/, which is how `bench_hotpath.py` calling `main.list_brains()` went unseen."""
+    modules = {}
+    for source in sorted(SERVER.rglob('*.py')):
+        text = source.read_text(encoding='utf-8', errors='replace')
+        try:
+            modules[source] = ast.parse(text, filename=str(source))
+        except SyntaxError:
+            pass
+    return modules
 
 
-def handlers_cua(tree):
-    """{tên handler -> dòng khai báo} trong một file."""
-    out = {}
+def is_route_decorator(decorator):
+    """True for @app.get(...), @router.post(...) and the like."""
+    if isinstance(decorator, ast.Call):
+        decorator = decorator.func
+    return isinstance(decorator, ast.Attribute) and decorator.attr in ROUTE_METHODS
+
+
+def declared_handlers(tree):
+    """{handler name: line of its def} for one module."""
+    found = {}
     for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for dec in node.decorator_list:
-            f = dec.func if isinstance(dec, ast.Call) else dec
-            # bắt cả @app.get(...) lẫn @router.get(...)
-            if isinstance(f, ast.Attribute) and f.attr in HTTP:
-                out[node.name] = node.lineno
-    return out
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if any(is_route_decorator(d) for d in node.decorator_list):
+                found[node.name] = node.lineno
+    return found
 
 
-# Quét TOÀN BỘ server/, không riêng main.py + routes/: bản trước chỉ soi hai chỗ đó nên
-# `bench_hotpath.py` gọi `main.list_brains()` lọt lưới suốt.
-FILES = sorted(SERVER.rglob("*.py"))
-TREES = {}
-for f in FILES:
-    try:
-        TREES[f] = cay(f)
-    except SyntaxError:
-        pass
+def describe_bad_call(source, call, registry):
+    """A message when `call` hits a route handler, otherwise None."""
+    callee = call.func
+    if isinstance(callee, ast.Name):
+        # Plain name, so it must be a handler of this very module: list_brains()
+        local = registry.get(source.stem, {})
+        if callee.id in local:
+            return (
+                f'{source.name}:{call.lineno} gọi {callee.id}() (khai báo dòng {local[callee.id]})'
+            )
+        return None
+    if isinstance(callee, ast.Attribute) and isinstance(callee.value, ast.Name):
+        # module.name(): flagged only if that module really declares a route by that name, so a
+        # harmless function with the same name somewhere else does not count.
+        owner = callee.value.id
+        owner_handlers = registry.get(owner)
+        if owner_handlers and callee.attr in owner_handlers:
+            return (
+                f'{source.name}:{call.lineno} gọi {owner}.{callee.attr}() '
+                f'(handler khai báo ở {owner}.py dòng {owner_handlers[callee.attr]})'
+            )
+    return None
 
-# handler theo TỪNG MODULE (không gộp một rổ): cần biết `main.` hay `skill_router.` mới
-# phân biệt được `main.list_brains()` (vi phạm) với `skill_router.list_skills()` (hàm khác
-# trùng tên, hoàn toàn hợp lệ). Gộp một rổ là báo động giả hàng loạt.
-H_THEO_MODULE = {f.stem: handlers_cua(t) for f, t in TREES.items()}
-tong_h = sum(len(v) for v in H_THEO_MODULE.values())
 
-vi_pham = []
-for f, tree in TREES.items():
-    cua_minh = H_THEO_MODULE.get(f.stem, {})
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        fn = node.func
-        if isinstance(fn, ast.Name):                      # gọi trần: list_brains()
-            if fn.id in cua_minh:
-                vi_pham.append(f"{f.name}:{node.lineno} gọi {fn.id}() "
-                               f"(khai báo dòng {cua_minh[fn.id]})")
-        elif isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
-            # qua module khác: main.list_brains(). Chỉ tính khi module ĐÓ thật sự khai báo
-            # handler tên đó -> không dính hàm thường trùng tên ở module không có route nào.
-            khac = H_THEO_MODULE.get(fn.value.id)
-            if khac and fn.attr in khac:
-                vi_pham.append(f"{f.name}:{node.lineno} gọi {fn.value.id}.{fn.attr}() "
-                               f"(handler khai báo ở {fn.value.id}.py dòng {khac[fn.attr]})")
+def collect_bad_calls(modules, registry):
+    problems = []
+    for source, tree in modules.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                message = describe_bad_call(source, node, registry)
+                if message:
+                    problems.append(message)
+    return problems
 
-check(f"quét được {tong_h} route handler trong {len(TREES)} file", tong_h > 100)
-check("không chỗ nào gọi route handler như hàm thường"
-      + ("\n       " + "\n       ".join(vi_pham) if vi_pham else ""), not vi_pham)
 
-# ---- Các hàm lõi phải tồn tại và gọi được KHÔNG cần đối số kiểu FastAPI ----
+modules = load_server_modules()
+# One table per module on purpose: the `main.` / `skill_router.` prefix is what separates
+# `main.list_brains()` (bad) from `skill_router.list_skills()` (an unrelated function that happens
+# to share a name). A single merged table would flag the second one as well.
+registry = {source.stem: declared_handlers(tree) for source, tree in modules.items()}
+handler_count = sum(map(len, registry.values()))
+bad_calls = collect_bad_calls(modules, registry)
+
+expect(f'quét được {handler_count} route handler trong {len(modules)} file', handler_count > 100)
+detail = ''.join('\n       ' + line for line in bad_calls)
+expect('không chỗ nào gọi route handler như hàm thường' + detail, not bad_calls)
+
+# The plain functions have to exist and run with no FastAPI defaults involved.
 import main  # noqa: E402
 
-for ten in ("agents_index", "workflows_index", "skills_index", "_list_brains_sync"):
-    check(f"main.{ten} tồn tại (lõi thuần cho nội bộ dùng)", callable(getattr(main, ten, None)))
-check("main.provider_models_index tồn tại", callable(getattr(main, "provider_models_index", None)))
+for core_name in PLAIN_CORES + ('_list_brains_sync',):
+    expect(
+        f'main.{core_name} tồn tại (lõi thuần cho nội bộ dùng)',
+        callable(getattr(main, core_name, None)),
+    )
+expect('main.provider_models_index tồn tại', callable(getattr(main, 'provider_models_index', None)))
 
-# Gọi thật với chuỗi thường - đây chính là thứ trước đây sẽ nổ nếu ai đó gọi handler thiếu đối số.
-for ten in ("agents_index", "workflows_index", "skills_index"):
+
+def runs_with_plain_string(core_name):
+    """Call the core with a bare str: the case that used to crash through a handler."""
     try:
-        getattr(main, ten)("brain")
-        ok = True
-    except Exception as e:
-        ok = False
-        print(f"       {ten} lỗi: {type(e).__name__}: {e}")
-    check(f"{ten}('brain') chạy được với chuỗi thường", ok)
+        getattr(main, core_name)('brain')
+    except Exception as error:
+        print(f'       {core_name} lỗi: {type(error).__name__}: {error}')
+        return False
+    return True
+
+
+for core_name in PLAIN_CORES:
+    expect(f"{core_name}('brain') chạy được với chuỗi thường", runs_with_plain_string(core_name))
 
 print()
-if _fails:
-    print(f"FAIL {len(_fails)} test: " + ", ".join(_fails))
+if failed_labels:
+    print(f'FAIL {len(failed_labels)} test: ' + ', '.join(failed_labels))
     sys.exit(1)
-print("TẤT CẢ PASS")
+print('TẤT CẢ PASS')

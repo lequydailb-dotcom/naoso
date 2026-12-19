@@ -1,40 +1,54 @@
-"""Bộ dò lời hứa phải bắt được MỌI giọng xưng hô (mình / em / tôi).
+"""The empty-promise detector has to recognise a promise in EVERY voice (mình / em / tôi).
 
     python tests/run.py loi_hua_moi_giong
 
-Tách ra từ `test_xung_ho.py` (test đó đã gỡ: xưng hô là chuyện của từng
-người dùng, không phải luật hệ thống). Phần này vẫn đáng giữ vì không liên quan tới luật xưng
-hô: `background_status.detect_promise` dán một dòng đính chính khi Naota hứa suông, và mẫu chỉ
-bắt một giọng ("em ... báo lại") thì đổi giọng là cổng im lặng mất tác dụng, không có gì kêu lên.
+This came out of `test_xung_ho.py`. That file was dropped because how a user wants to be addressed
+is their own choice, not a system rule, but this part had nothing to do with that rule and stays:
+`background_status.detect_promise` adds a correction line whenever NAOSO promises something it is
+not going to do. A pattern that knew only one voice ("em ... báo lại") would stop firing as soon as
+the voice changed, and no test would notice.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401
+
+import _paths  # noqa: F401  (puts server/ on sys.path before the server imports below)
 import sys
 
 import background_status
 
-_loi = []
+failures = []
+
+# Each of these, in its own voice and wording, has to be flagged as a promise.
+PROMISES = (
+    'Ok, mình sẽ báo lại sau nhé',
+    'Mình đang dò lại code, có kết quả mình báo ngay',
+    'Bạn chờ mình chút nhé',
+    'Xong mình báo lại',
+    'Có kết quả em báo ngay',
+    'Anh chờ em chút, em kiểm tra rồi báo lại',
+    'Tôi sẽ báo lại sau khi xong',
+)
+PLAIN_REPORT = 'Doanh thu hôm nay 4,2 triệu, tăng 12% so hôm qua.'
 
 
-def check(ten, dieu_kien):
-    print(f"       {'ok  ' if dieu_kien else 'FAIL'} {ten}")
-    if not dieu_kien:
-        _loi.append(ten)
+def verify(label, passed):
+    mark = 'ok  ' if passed else 'FAIL'
+    print(f'       {mark} {label}')
+    if not passed:
+        failures.append(label)
 
 
-for cau in ("Ok, mình sẽ báo lại sau nhé",
-            "Mình đang dò lại code, có kết quả mình báo ngay",
-            "Bạn chờ mình chút nhé",
-            "Xong mình báo lại",
-            "Có kết quả em báo ngay",
-            "Anh chờ em chút, em kiểm tra rồi báo lại",
-            "Tôi sẽ báo lại sau khi xong"):
-    check(f"bắt được lời hứa: {cau[:40]!r}", bool(background_status.detect_promise(cau, "vi")))
+def flagged_as_promise(sentence):
+    return bool(background_status.detect_promise(sentence, 'vi'))
 
-check("câu KHÔNG hứa thì không bị dán đính chính oan",
-      not background_status.detect_promise("Doanh thu hôm nay 4,2 triệu, tăng 12% so hôm qua.", "vi"))
+
+for promise in PROMISES:
+    verify(f'promise detected: {promise[:40]!r}', flagged_as_promise(promise))
+verify(
+    'a sentence with no promise gets no wrongful correction',
+    not flagged_as_promise(PLAIN_REPORT),
+)
 
 print()
-if _loi:
-    print(f"ĐỎ {len(_loi)} mục: " + "; ".join(_loi[:4]))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + '; '.join(failures[:4]))
     sys.exit(1)
-print("Tất cả xanh.")
+print('Tất cả xanh.')

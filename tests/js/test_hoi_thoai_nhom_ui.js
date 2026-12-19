@@ -1,188 +1,282 @@
-/* Cột Lịch sử: ghim, Project, icon.
+/* History column: pinning, Projects and icons.
 
        node tests/js/test_hoi_thoai_nhom_ui.js
 
-   Ba thứ file này canh, đều là loại chỉ lộ ra khi bấm thật:
+   Three things are guarded here, all of the kind that only shows up when someone clicks:
 
-   1. NÚT MỚI KHÔNG ĐƯỢC LÀM MỞ NHẦM HỘI THOẠI. Cả hàng .cside-item có onclick mở hội thoại;
-      nút nằm bên trong nó. Đây chính xác là lỗi từng gặp (bấm Xoá lại mở hội thoại) mà
-      test_chat_side_actions.js đang canh - ba nút mới thêm phải chặn nổi bọt, nếu không thì
-      bấm Ghim là nhảy sang một hội thoại khác.
+   1. NEW BUTTONS MUST NOT OPEN THE WRONG CHAT. The whole .cside-item row has an onclick that
+      opens the conversation, and the buttons sit inside it. That is the bug seen before
+      (clicking Delete opened the chat) which test_chat_side_actions.js watches: the new buttons
+      have to stop the click from bubbling, or pressing Pin jumps to another conversation.
 
-   2. HANDLER CŨ PHẢI GIỮ NGUYÊN CHỮ KÝ. test_chat_side_actions.js bóc CHÍNH khối
-      item.onclick trong nguồn ra chạy với đúng năm tham số (e, s, delSession, renSession,
-      openSession). Nhét tên hàm mới vào khối đó là test kia nổ ReferenceError. Nên nút mới
-      phải gắn handler riêng, và file này canh đúng điều đó.
+   2. THE OLD HANDLER KEEPS ITS SIGNATURE. test_chat_side_actions.js cuts the onRowClick block
+      out of the source and runs it with exactly five names (e, s, delSession, renSession,
+      openSession). Any new function name inside that block makes that test throw a
+      ReferenceError, so new buttons get their own handlers and this file checks that.
 
-   3. "CHAT MỚI RƠI VÀO PROJECT ĐANG MỞ" phải móc vào ĐÚNG chỗ mint id trong app.js. Muộn hơn
-      một nhịp là tin nhắn đầu tiên đã gửi mà hội thoại vẫn chưa có nhãn. */
-const fs = require("fs");
-const path = require("path");
+   3. "A NEW CHAT LANDS IN THE OPEN PROJECT" has to hook in where app.js mints the id. One beat
+      later and the first message is already sent while the chat still has no project. */
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.join(__dirname, "..", "..");
-const D = (f) => fs.readFileSync(path.join(ROOT, "dashboard", f), "utf8");
-const SESS = D("sessions-ui.js");
-const APP = D("app.js");
-const CSS = D("style.css");
-const ICONS = D("icons.js");
-// dời chữ tiếng Việt vào từ điển i18n, nên câu chữ phải tra ở đây chứ không
-// còn nằm literal trong .js nữa.
-const VI = JSON.parse(D(path.join("i18n", "vi.json")));
+const DASHBOARD = path.join(__dirname, '..', '..', 'dashboard');
+const readDashboard = (name) => fs.readFileSync(path.join(DASHBOARD, name), 'utf8');
+const SESS = readDashboard('sessions-ui.js');
+const APP = readDashboard('app.js');
+const CSS = readDashboard('style.css');
+const ICONS = readDashboard('icons.js');
+// Interface wording now lives in the i18n dictionary rather than as literals in the .js files,
+// so sentences are looked up here.
+const VI = JSON.parse(readDashboard(path.join('i18n', 'vi.json')));
 
-const fails = [];
-const check = (name, cond) => { console.log((cond ? "ok   " : "FAIL ") + name); if (!cond) fails.push(name); };
+const has = (text, needle) => text.indexOf(needle) !== -1;
+const viText = (key) => VI[key] || '';
 
-// ============================================================
-// 1. Thanh Project và các nút
-// ============================================================
-check("cột trái có thanh Project", SESS.indexOf('class="cside-proj"') !== -1);
-check("gọi API danh sách project", /fetch\("\/projects\?brain=/.test(SESS));
-check("tạo project qua POST /projects", SESS.indexOf('post("/projects"') !== -1);
-check("xoá project qua endpoint riêng", SESS.indexOf('"/delete"') !== -1 || /projects\/.*\/delete/.test(SESS));
-check("lọc danh sách theo project", SESS.indexOf('"&project=" + encodeURIComponent(p)') !== -1);
-check("CSS có thanh project", /\.cside-proj \{/.test(CSS));
-check("CSS có popover menu", /\.cs-menu \{/.test(CSS));
-check("CSS có bộ chọn icon", /\.cs-ico-grid \{/.test(CSS));
-
-// Bộ chọn icon phải dùng CHÍNH bộ icon Lucide app đã vendor, không phải emoji: icon Lucide
-// tự đổi màu theo tông sáng/tối và vẽ giống hệt nhau trên mọi máy, emoji thì mỗi hệ điều
-// hành một kiểu và màu cứng. Cả dashboard đã bỏ emoji đúng vì lý do đó (test_icons.py canh),
-// nên để riêng chỗ này dùng emoji là lệch khỏi phần còn lại.
-check("CANARY: bộ chọn icon lấy tên từ tầng icon chung, không tự nuôi bảng riêng",
-  /window\.Icons && window\.Icons\.names && window\.Icons\.names\(\)/.test(SESS));
-check("tầng icon có phơi danh sách tên ra", /names: function \(\) \{ return Object\.keys\(RAW\)\.sort\(\); \}/.test(ICONS));
-check("vẽ icon đã chọn bằng ic(), không phải đổ chữ ra", /return ic\(n, \{ title: n \}\);/.test(SESS));
-// Tên lạ (bộ icon đổi giữa hai phiên bản, hay ai đó sửa tay DB) mà đưa thẳng vào ic() thì
-// mỗi lần render là một dấu hỏi kèm một dòng cảnh báo console.
-check("tên icon lạ thì bỏ qua chứ không vẽ dấu hỏi",
-  /if \(!\(window\.Icons && window\.Icons\.has\(n\)\)\) return "";/.test(SESS));
-check("lưới icon có ô lọc theo tên", SESS.indexOf('class="cs-ico-in"') !== -1);
-check("có nút gỡ icon", SESS.indexOf('class="cs-ico-clear"') !== -1);
-check("CANARY: không còn bảng emoji trong nguồn", SESS.indexOf("var EMOJI") === -1);
-// Nhãn project giờ là HTML (icon là thẻ <svg>) nên phần CHỮ phải tự escape - tên project do
-// người dùng gõ, bọc cả cụm bằng esc() như cũ là icon hiện ra nguyên mã <svg>.
-check("nhãn project trả HTML và tự escape phần chữ",
-  /function projLabelHtml\(\)/.test(SESS) && /return projIcon\(p\) \+ " " \+ esc\(p\.name\);/.test(SESS));
-
-// Project đang mở là chỗ đứng trên MỘT máy -> localStorage, không đẩy lên server.
-// Each history column (the Chat page, each assistant's) keeps its own pick; the Chat page keeps its old key.
-check("project đang mở nhớ ở localStorage theo brain",
-  SESS.indexOf("PROJ_KEY") !== -1
-  && /function projKeyFor\(channel\) \{ return PROJ_KEY \+ "\." \+ brain\(\) \+ \(channel \? "\|" \+ channel : ""\); \}/.test(SESS)
-  && /function projKey\(\) \{ return projKeyFor\(kenhLoc\); \}/.test(SESS));
-
-// ============================================================
-// 2. Xoá project phải NÓI RÕ hội thoại không mất
-// ============================================================
-// Đây là ràng buộc UX chứ không chỉ là chữ: người dùng sẽ không bấm nếu tưởng mất hội thoại,
-// và tệ hơn là bấm rồi tưởng mất thật.
-// Chữ đã vào từ điển i18n nên kiểm ĐỦ HAI VẾ: giao diện gọi đúng khoá, VÀ khoá đó
-// mang đúng câu trấn an. Thiếu vế nào cũng là test hở - chỉ kiểm khoá thì đổi nội dung khoá
-// thành câu ngược nghĩa vẫn xanh, chỉ kiểm từ điển thì gỡ hẳn dòng chữ khỏi giao diện vẫn xanh.
-check("CANARY: hộp xác nhận xoá project nói rõ hội thoại KHÔNG bị xoá",
-  SESS.indexOf('window.t("sess.proj_del_n"') !== -1
-  && /KHÔNG bị xoá/.test(VI["sess.proj_del_n"] || ""));
-
-// ============================================================
-// 3. Ghim và xếp vào nhóm nằm trong menu "..." của hàng
-// ============================================================
-// "Chuyển vào project" có ở mọi cột có project: trang Trò chuyện và lịch sử của một trợ lý (một trợ
-// lý làm nhiều project). Lịch sử của quy trình vẫn không có (projectsOn).
-check("menu của hàng có ghim / bỏ ghim",
-  SESS.indexOf('smItem("pin", s.pinned ? "pin-off" : "pin", s.pinned ? "proj.pin_off" : "sess.pin_top")') !== -1);
-check("CANARY: Chuyển vào project chỉ vắng ở cột không có project, chứ không bị gỡ hẳn",
-  SESS.indexOf('if (projectsOn()) h2 += smItem("proj", "folder", "sess.move_to", { more: true });') !== -1);
-check("chọn project trong menu đi đúng đường moveTo",
-  SESS.indexOf('if (act.indexOf("move:") === 0) { dongMenuDong(false); return moveTo(s, act.slice(5)); }') !== -1);
-
-// ============================================================
-// 4. KHÔNG được nhét nhánh mới vào item.onclick
-// ============================================================
-// test_chat_side_actions.js chạy CHÍNH khối này với đúng 5 tham số. Thêm tên lạ vào là nó nổ.
-const m = SESS.match(/item\.onclick = function \(e\) \{\n([\s\S]*?)\n      \};/);
-check("vẫn tìm được khối item.onclick (test kia dựa vào nó)", !!m);
-if (m) {
-  const than = m[1];
-  ["togglePin", "moveMenu", "post(", "openMenu"].forEach((ten) => {
-    check(`item.onclick KHÔNG gọi ${ten} (test_chat_side_actions bóc khối này ra chạy riêng)`,
-      than.indexOf(ten) === -1);
-  });
-  check("item.onclick chỉ dò nút ...", than.indexOf('closest(".ci-more")') !== -1);
+const failures = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
+}
+// Each row is one check: [label, predicate].
+function runRows(rows) {
+  for (const [label, predicate] of rows) check(label, predicate());
 }
 
-// ============================================================
-// 5. Ghim: nhóm riêng trên đầu, và server sắp trước
-// ============================================================
-// Hai vế, vì nhãn nhóm đã vào từ điển i18n.
-check("mục đã ghim gom thành nhóm riêng",
-  SESS.indexOf('window.t("sess.grp_pinned")') !== -1
-  && /ghim/i.test(VI["sess.grp_pinned"] || ""));
-// Icon để PHÂN LOẠI thuộc về Project, không phải từng hội thoại: hàng nào trong danh sách
-// cũng là một cuộc trò chuyện nên icon ở đó không phân loại được gì, chỉ thêm một nút phải
-// bấm vào hàng nút vốn đã chật. Đã chốt, sau khi bản đầu làm ngược lại.
-check("CANARY: KHÔNG có nút đổi icon trên từng hội thoại", SESS.indexOf('class="emo"') === -1);
-check("CANARY: hàng hội thoại không vẽ icon riêng", SESS.indexOf('class="ci-icon"') === -1);
-check("CANARY: không còn gọi endpoint icon của hội thoại",
-  SESS.indexOf('/icon"') === -1 && SESS.indexOf("/sessions/\" + encodeURIComponent(s.id) + \"/icon") === -1);
+// ---- 1. Project bar and its buttons --------------------------------------------------
+runRows([
+  ['cột trái có thanh Project', () => has(SESS, 'class="cside-proj"')],
+  ['gọi API danh sách project', () => /fetch\(\s*`\/projects\?brain=/.test(SESS)],
+  ['tạo project qua POST /projects', () => has(SESS, "postForm('/projects', { name, brain: activeBrain() })")],
+  [
+    'xoá project qua endpoint riêng',
+    () => has(SESS, '"/delete"') || /projects\/.*\/delete/.test(SESS),
+  ],
+  ['lọc danh sách theo project', () => has(SESS, 'if (projectId) params.push(`project=${encodeURIComponent(projectId)}`);')],
+  ['CSS có thanh project', () => /\.cside-proj \{/.test(CSS)],
+  ['CSS có popover menu', () => /\.cs-menu \{/.test(CSS)],
+  ['CSS có bộ chọn icon', () => /\.cs-ico-grid \{/.test(CSS)],
+]);
 
-// Hai tab chỉ khác nhau bằng chữ thì liếc qua phải ĐỌC mới biết đang ở đâu.
-check("tab Hội thoại có icon", /data-tab="chat"[^>]*>' \+ ic\("message-circle"\)/.test(SESS));
-check("tab Thư mục có icon", /data-tab="files"[^>]*>' \+ ic\("folder-tree"\)/.test(SESS));
-check("CSS xếp icon cạnh chữ trong tab", /\.cside-tab \{[^}]*display: inline-flex/.test(CSS));
+// The icon picker uses the vendored Lucide set, never emoji: Lucide icons follow the light or
+// dark theme and render identically everywhere, while emoji differ per operating system and
+// carry fixed colours. The rest of the dashboard dropped emoji for that reason (test_icons.py).
+// An unknown name (the icon set changed between versions, or the DB was edited by hand) passed
+// straight to ic() would draw a question mark and log a console warning on every render.
+// The project label is now HTML (the icon is an <svg>), so the TEXT part escapes itself: the
+// name is typed by the user, and wrapping the whole thing in esc() would print raw <svg> code.
+runRows([
+  [
+    'CANARY: bộ chọn icon lấy tên từ tầng icon chung, không tự nuôi bảng riêng',
+    () => /window\.Icons && window\.Icons\.names && window\.Icons\.names\(\)/.test(SESS),
+  ],
+  [
+    'tầng icon có phơi danh sách tên ra',
+    () => /names: function \(\) \{\s*return Object\.keys\(RAW\)\.sort\(\);\s*\}/.test(ICONS),
+  ],
+  [
+    'vẽ icon đã chọn bằng ic(), không phải đổ chữ ra',
+    () => /return ic\(iconName, \{ title: iconName \}\);/.test(SESS),
+  ],
+  [
+    'tên icon lạ thì bỏ qua chứ không vẽ dấu hỏi',
+    () =>
+      /if \(!iconName \|\| !attempt\(\(\) => window\.Icons && window\.Icons\.has\(iconName\), false\)\) return '';/.test(
+        SESS,
+      ),
+  ],
+  ['lưới icon có ô lọc theo tên', () => has(SESS, 'class="cs-ico-in"')],
+  ['có nút gỡ icon', () => has(SESS, 'class="cs-ico-clear"')],
+  ['CANARY: không còn bảng emoji trong nguồn', () => !has(SESS, 'var EMOJI')],
+  [
+    'nhãn project trả HTML và tự escape phần chữ',
+    () =>
+      /function pickerLabelHtml\(\)/.test(SESS) &&
+      /return `\$\{projectIcon\(proj\)\} \$\{escapeHtml\(proj\.name\)\}`;/.test(SESS),
+  ],
+]);
 
-// Project là nơi icon thật sự phân loại, nên hàng nào cũng phải có icon - chưa đặt thì mượn
-// icon thư mục, để mắt quét được theo cột icon và người dùng thấy chỗ này đổi icon được.
-check("project chưa đặt icon vẫn có icon mặc định",
-  /function projIcon\(p\) \{ return iconHtml\(\(p \|\| \{\}\)\.icon\) \|\| ic\("folder"\); \}/.test(SESS));
-check("hàng project trong menu dùng icon mặc định", /icon: p\.icon \|\| "folder"/.test(SESS));
-// dời bốn icon hover vào một hộp chức năng mở bằng nút ba chấm, nên chỗ này không
-// còn là `title:` một icon trần nữa mà là một hàng có NHÃN CHỮ. Khả năng thì vẫn nguyên -
-// đó mới là thứ mục này canh.
-// Nhãn hàng đã vào từ điển i18n, nên vế "hộp có hàng Đổi icon" kiểm bằng khoá +
-// nội dung khoá; vế "bấm vào thì mở được bộ chọn icon" vẫn là mã nên giữ nguyên.
-check("vẫn đổi được icon của project",
-  /label: window\.t\("sess\.proj_icon"\), icon: "palette"/.test(SESS)
-  && /Đổi icon/.test(VI["sess.proj_icon"] || "")
-  && /pickIcon\(anchor, p\.icon \|\| ""/.test(SESS));
-// Ghim đổi THỨ TỰ danh sách, mà cache lại giữ thứ tự cũ -> phải bỏ cache rồi tải lại,
-// không thì bấm ghim xong nhìn như không có gì xảy ra.
-check("CANARY: ghim xong thì bỏ cache danh sách (nếu không thứ tự cũ còn nguyên trên màn hình)",
-  /async function togglePin[\s\S]{0,320}cached = null;/.test(SESS));
-check("cache phân biệt theo cả bộ lọc project, không chỉ brain",
-  /cached\.project === listProject\(\)/.test(SESS) && /p = listProject\(\)/.test(SESS));
-// Cùng lý do, và là cái bẫy mới: hai chỗ gắn (cột lịch sử trang Trò chuyện và cột
-// lịch sử của một cộng sự) dùng CHUNG một biến cache, nên thiếu kênh trong khoá là mở trang
-// Cộng sự thấy nháy một nhịp danh sách hội thoại của cả brain rồi mới đúng.
-check("cache phân biệt theo cả KÊNH đang lọc", /cached\.kenh === kenhLoc/.test(SESS));
+// The open project is a per-device position, so it is kept in localStorage, not on the server.
+// Each history column (the Chat page and every assistant's) keeps its own pick; the Chat page
+// keeps its original key.
+const projectKeyByChannel =
+  /function pickKeyFor\(channel\) \{\s*return `\$\{PROJECT_PICK_KEY\}\.\$\{activeBrain\(\)\}\$\{channel \? `\|\$\{channel\}` : ''\}`;\s*\}/;
+check(
+  'project đang mở nhớ ở localStorage theo brain',
+  has(SESS, 'PROJECT_PICK_KEY') &&
+    projectKeyByChannel.test(SESS) &&
+    /const pickKey = \(\) => pickKeyFor\(channelFilter\);/.test(SESS) &&
+    /localStorage\.getItem\(key\)/.test(SESS),
+);
 
-// ============================================================
-// 6. Chat mới rơi vào project đang mở
-// ============================================================
-check("sessions-ui phơi cầu nối NaotaProjects", SESS.indexOf("window.NaotaProjects = {") !== -1);
-check("claim gửi kèm brain (để server tạo được hàng chưa tồn tại)",
-  /claim: function \(sid\)[\s\S]{0,320}brain: brain\(\)/.test(SESS));
-check("không claim khi đang xem 'Tất cả' hay 'Chưa xếp nhóm'",
-  /if \(!sid \|\| !p \|\| p === "none"\) return;/.test(SESS));
-// Phải gọi NGAY tại chỗ mint id: đó là nơi duy nhất biết "id này vừa sinh ra".
-check("CANARY: app.js gọi claim ngay khi mint id hội thoại mới",
-  /savedSessionId = newSid\(\);[\s\S]{0,400}NaotaProjects\.claim\(savedSessionId\)/.test(APP));
-check("claim bọc try/catch (thiếu module không được làm hỏng đường gửi tin)",
-  /try \{ if \(window\.NaotaProjects\) (_projClaim = )?window\.NaotaProjects\.claim/.test(APP));
-// 2026-11-15: the first message waits for the claim, so the project's GitHub repos (and instructions) reach the very
-// first turn: the server reads the chat's project when the turn starts (main._seed_chat_repos).
-check("claim trả về lời gọi để tin đầu tiên chờ nó",
-  /claim: function \(sid\)[\s\S]{0,200}return post\(/.test(SESS));
-check("tin đầu tiên chờ claim cùng lúc với ghim thư mục và repo",
-  /_pinWait = Promise\.all\(\[_before\.catch\(\(\) => \{\}\), _projClaim\.catch\(\(\) => \{\}\)\]\)/.test(APP));
+// ---- 2. Deleting a project must SAY the chats survive --------------------------------
+// This is a UX promise, not just wording: nobody clicks if they fear losing their chats, and
+// worse, someone who clicks may believe they did. Both halves are checked: the UI calls the
+// key AND the key carries the reassurance. Checking only the key lets the sentence flip
+// meaning; checking only the dictionary lets the line vanish from the UI.
+check(
+  'CANARY: hộp xác nhận xoá project nói rõ hội thoại KHÔNG bị xoá',
+  has(SESS, "window.t('sess.proj_del_n'") && /KHÔNG bị xoá/.test(viText('sess.proj_del_n')),
+);
 
-// ============================================================
-// 7. Đổi brain thì project đi theo
-// ============================================================
-check("đổi brain thì nạp lại danh sách project",
-  /if \(b !== lastBrain\) \{[\s\S]{0,400}loadProjects\(\);/.test(SESS));
+// ---- 3. Pin and move-to-project live in the row's "..." menu --------------------------
+// "Move to project" appears in every column that has projects: the Chat page and an
+// assistant's history (one assistant works across projects). Workflow history still lacks it
+// (usesProjects).
+runRows([
+  [
+    'menu của hàng có ghim / bỏ ghim',
+    () =>
+      /rowMenuItem\(\s*'pin',\s*chat\.pinned \? 'pin-off' : 'pin',\s*chat\.pinned \? 'proj\.pin_off' : 'sess\.pin_top',\s*\)/.test(
+        SESS,
+      ),
+  ],
+  [
+    'CANARY: Chuyển vào project chỉ vắng ở cột không có project, chứ không bị gỡ hẳn',
+    () =>
+      has(
+        SESS,
+        "if (usesProjects()) markup += rowMenuItem('proj', 'folder', 'sess.move_to', { more: true });",
+      ),
+  ],
+  [
+    'chọn project trong menu đi đúng đường assignProject',
+    () =>
+      /const quick = action\.indexOf\('move:'\) === 0 \? \(\) => assignProject\(chat, action\.slice\(5\)\) : null;/.test(
+        SESS,
+      ) && /closeRowMenu\(false\);\s*return run\(chat, trigger\);/.test(SESS),
+  ],
+]);
 
-if (fails.length) {
-  console.log("\nFAIL - test_hoi_thoai_nhom_ui: " + fails.length + " lỗi: " + fails.join(", "));
+// ---- 4. No new branches inside onRowClick ---------------------------------------------
+// test_chat_side_actions.js runs this exact block with five parameters; a stray name breaks it.
+const onclickBlock = SESS.match(/function onRowClick\(evt, rowEl, chat, open\) \{\n([\s\S]*?)\n\t\}/);
+check('vẫn tìm được khối onRowClick (test kia dựa vào nó)', !!onclickBlock);
+if (onclickBlock) {
+  const body = onclickBlock[1];
+  for (const forbidden of ['flipChatPin', 'projectMoveMenu', 'postForm(', 'showPopover']) {
+    check(
+      `onRowClick KHÔNG gọi ${forbidden} (test_chat_side_actions bóc khối này ra chạy riêng)`,
+      !has(body, forbidden),
+    );
+  }
+  check('onRowClick chỉ dò nút ...', has(body, "closest('.ci-more')"));
+}
+
+// ---- 5. Pinned items: their own group on top, sorted first by the server ---------------
+// Two halves again, since the group label lives in the dictionary.
+check(
+  'mục đã ghim gom thành nhóm riêng',
+  has(SESS, "window.t('sess.grp_pinned')") && /ghim/i.test(viText('sess.grp_pinned')),
+);
+// Icons for SORTING belong to Projects, not to single chats: every row in the list is a chat,
+// so a per-row icon classifies nothing and only adds a button to an already crowded row. This
+// was settled after the first version did the opposite.
+runRows([
+  ['CANARY: KHÔNG có nút đổi icon trên từng hội thoại', () => !has(SESS, 'class="emo"')],
+  ['CANARY: hàng hội thoại không vẽ icon riêng', () => !has(SESS, 'class="ci-icon"')],
+  [
+    'CANARY: không còn gọi endpoint icon của hội thoại',
+    () => !has(SESS, '/icon"') && !has(SESS, '/sessions/${encodeURIComponent(chat.id)}/icon'),
+  ],
+]);
+
+// Two tabs that differ only by text have to be READ to know where you are.
+runRows([
+  [
+    'tab Hội thoại có icon',
+    () =>
+      /data-tab="\$\{key\}" type="button">\$\{ic\(icon\)\}/.test(SESS) &&
+      has(SESS, "tab('chat', 'message-circle', 'sess.tab_chat')"),
+  ],
+  ['tab Thư mục có icon', () => has(SESS, "tab('files', 'folder-tree', 'sess.tab_files')")],
+  ['CSS xếp icon cạnh chữ trong tab', () => /\.cside-tab \{[^}]*display: inline-flex/.test(CSS)],
+]);
+
+// Projects are where icons really sort things, so every row gets one; without a chosen icon it
+// borrows the folder icon, so the eye can scan the icon column and users see it can change.
+// The four hover icons moved into a "..." action box, so this is now a row with a TEXT label
+// rather than a bare icon `title:`. The ability itself is what is guarded: the label half is
+// key plus dictionary text, the "opens the picker" half is still code.
+// Pinning changes the ORDER of the list while the cache keeps the old one, so the cache must
+// be dropped and reloaded, otherwise pressing Pin looks like nothing happened.
+// Same reason, newer trap: both mount points (the Chat page's history and a teammate's
+// history) share ONE cache variable, so a key without the channel flashes the whole brain's
+// chat list for a beat on the teammate page.
+runRows([
+  [
+    'project chưa đặt icon vẫn có icon mặc định',
+    () =>
+      /function projectIcon\(proj\) \{\s*return projectIconSvg\(\(proj \|\| \{\}\)\.icon\) \|\| ic\('folder'\);\s*\}/.test(
+        SESS,
+      ),
+  ],
+  ['hàng project trong menu dùng icon mặc định', () => /icon: proj\.icon \|\| 'folder'/.test(SESS)],
+  [
+    'vẫn đổi được icon của project',
+    () =>
+      /label: window\.t\('sess\.proj_icon'\),\s*icon: 'palette'/.test(SESS) &&
+      /Đổi icon/.test(viText('sess.proj_icon')) &&
+      /showIconPicker\(anchorEl, proj\.icon \|\| ''/.test(SESS),
+  ],
+  [
+    'CANARY: ghim xong thì bỏ cache danh sách (nếu không thứ tự cũ còn nguyên trên màn hình)',
+    () => /async function flipChatPin[\s\S]{0,320}listCache = null;/.test(SESS),
+  ],
+  [
+    'cache phân biệt theo cả bộ lọc project, không chỉ brain',
+    () => /listCache\.project === filterProject\(\)/.test(SESS) && /projectId = filterProject\(\)/.test(SESS),
+  ],
+  ['cache phân biệt theo cả KÊNH đang lọc', () => /listCache\.kenh === channelFilter/.test(SESS)],
+]);
+
+// ---- 6. A new chat lands in the open project -----------------------------------------
+// The claim must fire right where the id is minted: that is the only place that knows "this
+// id was just born". Since 2026-11-15 the first message waits for the claim, so the project's
+// GitHub repos and instructions reach the very first turn (the server reads the chat's project
+// when the turn starts, see main._seed_chat_repos).
+const firstSendWaits =
+  /pinPending = Promise\.all\(\[prevPinWait\.catch\(ignoreError\), projectClaim\.catch\(ignoreError\)\]\)/;
+runRows([
+  ['sessions-ui phơi cầu nối NaotaProjects', () => has(SESS, 'window.NaotaProjects = {')],
+  [
+    'claim gửi kèm brain (để server tạo được hàng chưa tồn tại)',
+    () =>
+      /claim(?:: \(sid\) =>|\(sid\)) \{[\s\S]{0,320}setChatProject\(sid, proj\)/.test(SESS) &&
+      /const setChatProject = \(sid, pid\) =>\s*postForm\(`[^`]*`, \{\s*project_id: pid,\s*brain: activeBrain\(\),\s*\}\)/.test(
+        SESS,
+      ),
+  ],
+  [
+    "không claim khi đang xem 'Tất cả' hay 'Chưa xếp nhóm'",
+    () => /if \(!sid \|\| !proj \|\| proj === 'none'\) return;/.test(SESS),
+  ],
+  [
+    'CANARY: app.js gọi claim ngay khi mint id hội thoại mới',
+    () =>
+      /activeSid = newSid\(\);[\s\S]{0,400}NaotaProjects\.claim\(activeSid\)/.test(APP),
+  ],
+  [
+    'claim bọc try/catch (thiếu module không được làm hỏng đường gửi tin)',
+    () =>
+      /try \{\s*if \(window\.NaotaProjects\) (projectClaim = )?window\.NaotaProjects\.claim/.test(APP),
+  ],
+  [
+    'claim trả về lời gọi để tin đầu tiên chờ nó',
+    () => /claim(?:: \(sid\) =>|\(sid\)) \{[\s\S]{0,200}return setChatProject\(/.test(SESS),
+  ],
+  ['tin đầu tiên chờ claim cùng lúc với ghim thư mục và repo', () => firstSendWaits.test(APP)],
+]);
+
+// ---- 7. Switching brain brings its projects along -------------------------------------
+check(
+  'đổi brain thì nạp lại danh sách project',
+  /if \(brainSwitched\) \{[\s\S]{0,400}fetchProjects\(\);/.test(SESS),
+);
+
+if (failures.length) {
+  console.log(
+    '\nFAIL - test_hoi_thoai_nhom_ui: ' + failures.length + ' lỗi: ' + failures.join(', '),
+  );
   process.exit(1);
 }
-console.log("\nOK - test_hoi_thoai_nhom_ui: tất cả pass");
+console.log('\nOK - test_hoi_thoai_nhom_ui: tất cả pass');

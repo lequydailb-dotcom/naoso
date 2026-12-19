@@ -1,115 +1,205 @@
-/* Full paths to files OUTSIDE the brain become links that open on the owner's computer.
+/* A full path to a file OUTSIDE the brain becomes a link that opens it on the owner's computer.
 
        node tests/js/test_link_file_outside_brain.js
 
-   Owner request 2026-11-09: Naota builds teaching decks in ~/Documents and names them in chat, but
-   the chat only linked brain paths, so the name was dead text. Now a full path in inline code or a
-   markdown link renders as a.nt-flocal; a click POSTs it to /files/open-local. Paths inside the
-   brain keep opening in the app, and relative, /files/raw and file:///wiki links keep their old rules.
+   Owner request of 2026-11-09: NAOSO writes teaching decks into ~/Documents and names them in chat, but
+   chat only linked paths inside the brain, so those names were dead text. A full path in inline code or
+   in a markdown link now renders as a.nt-flocal, and clicking it POSTs to /files/open-local. Paths inside
+   the brain still open in the app; relative, /files/raw and file:///wiki links keep their old rules.
 
-   The link is drawn only where a click can work: a browser at a loopback address, unless the server says no
-   (GET /files/open-local: Docker, a Linux box with no desktop). Anywhere else the path stays the text it was. */
-const fs = require("fs");
-const path = require("path");
+   The link appears only where a click can succeed: a browser on a loopback address, unless the server
+   answers no (GET /files/open-local on Docker, or a Linux box with no desktop). Everywhere else the path
+   stays plain text. */
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.join(__dirname, "..", "..");
-global.currentBrainPath = () => "brain";          // default brain -> name "Brain Default"
-const { mdToHtml, localTarget, codeLocalTarget, setLocalOpen } = require(path.join(ROOT, "dashboard", "chat-render.js"));
-const CR = fs.readFileSync(path.join(ROOT, "dashboard", "chat-render.js"), "utf8");
-const VI = require(path.join(ROOT, "dashboard", "i18n", "vi.json"));
-const EN = require(path.join(ROOT, "dashboard", "i18n", "en.json"));
+const repoRoot = path.join(__dirname, '..', '..');
+const dashboardPath = (...parts) => path.join(repoRoot, 'dashboard', ...parts);
+global.currentBrainPath = () => 'brain'; // the default brain, named "Brain Default"
+const chatRender = require(dashboardPath('chat-render.js'));
+const { mdToHtml, localTarget, codeLocalTarget, setLocalOpen } = chatRender;
+const renderSource = fs.readFileSync(dashboardPath('chat-render.js'), 'utf8');
+const viDictionary = require(dashboardPath('i18n', 'vi.json'));
+const enDictionary = require(dashboardPath('i18n', 'en.json'));
 
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra == null ? "" : "  " + extra));
-  if (!cond) fails.push(name);
+const failed = [];
+function check(label, passed, detail) {
+  const note = passed || detail == null ? '' : '  ' + detail;
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failed.push(label);
 }
-const local = (s) => { const r = localTarget(s); return r && r.local; };
-const DECK = "/Users/a/Documents/Documents - Minh Minh/Unit 4/06_Vocab_WordForms.html";
 
-check("macOS full path is local", local(DECK) === DECK);
-check("~/ path is local", local("~/Downloads/report.pdf") === "~/Downloads/report.pdf");
-check("file:// with %20 is local and decoded", local("file:///Users/a/b%20c/x.html") === "/Users/a/b c/x.html");
-check("Windows path is local", local("C:\\Users\\q\\a.docx") === "C:/Users/q/a.docx");
-check("path inside the brain stays a vault link",
-  JSON.stringify(localTarget("/Users/a/Naota OS/brains/Brain Default/wiki/x.md")) === JSON.stringify({ vault: "wiki/x.md" }));
-check("relative vault path is not local", localTarget("wiki/x.md") === null);
-check("file:///wiki/x.md keeps the old vault rule", localTarget("file:///wiki/x.md") === null);
-check("/files/raw link is not local", localTarget("/files/raw?brain=brain&path=x.md") === null);
-check("system path is not linked", localTarget("/etc/hosts") === null);
-check(".. is refused", localTarget("/Users/a/../../etc/passwd") === null);
-check("inline command with flags is not linked", codeLocalTarget("/Users/a/bin/tool --x") === null);
-check("inline folder with trailing / is linked", (codeLocalTarget("/Users/a/_build/bak/") || {}).local === "/Users/a/_build/bak/");
+const DECK = '/Users/a/Documents/Documents - Minh Minh/Unit 4/06_Vocab_WordForms.html';
+const localPathOf = (text) => {
+  const target = localTarget(text);
+  return target && target.local;
+};
 
-// Node has no `location`: the page is not on the machine, so nothing is drawn as a local link.
-const h0 = mdToHtml("Xong: `" + DECK + "` va [Navigator](</Users/a/Documents/U4/00_Navigator.html>)");
-check("away from the machine: no local link at all", !/nt-flocal/.test(h0), h0);
-check("away from the machine: the whole path stays readable in the code", h0.includes("<code>" + DECK + "</code>"), h0);
+// ---------- which strings count as a local file ----------
+check('a full macOS path is local', localPathOf(DECK) === DECK);
+check('a ~/ path is local', localPathOf('~/Downloads/report.pdf') === '~/Downloads/report.pdf');
+check(
+  'file:// with %20 is local and gets decoded',
+  localPathOf('file:///Users/a/b%20c/x.html') === '/Users/a/b c/x.html',
+);
+check('a Windows path is local', localPathOf('C:\\Users\\q\\a.docx') === 'C:/Users/q/a.docx');
+check(
+  'a path inside the brain stays a vault link',
+  JSON.stringify(localTarget('/Users/a/Naota OS/brains/Brain Default/wiki/x.md')) ===
+    JSON.stringify({ vault: 'wiki/x.md' }),
+);
 
-setLocalOpen(true);     // from here on: a browser on the machine that runs Naota
-const h1 = mdToHtml("Xong: `" + DECK + "`");
-check("inline code renders a nt-flocal link", /class="nt-flocal nt-fcode"/.test(h1) && h1.includes('data-local-path="' + DECK + '"'), h1);
-check("inline code shows just the file name", h1.includes("<code>06_Vocab_WordForms.html</code>"), h1);
-const h2 = mdToHtml("[Navigator](</Users/a/Documents/U4/00_Navigator.html>)");
-check("markdown link with <...> renders a nt-flocal link", /class="nt-flocal"/.test(h2) && />Navigator<\/a>/.test(h2), h2);
-const h3 = mdToHtml("`wiki/log.md` and [x](file:///home/u/brains/Brain%20Default/wiki/a.md)");
-check("brain links unchanged", !/nt-flocal/.test(h3) && /data-vault-path="wiki\/a.md"/.test(h3), h3);
+// [label, text] for strings localTarget must refuse
+const notLocalCases = [
+  ['a relative vault path is not local', 'wiki/x.md'],
+  ['file:///wiki/x.md keeps the old vault rule', 'file:///wiki/x.md'],
+  ['a /files/raw link is not local', '/files/raw?brain=brain&path=x.md'],
+  ['a system path is not linked', '/etc/hosts'],
+  ['.. is refused', '/Users/a/../../etc/passwd'],
+];
+for (const [label, text] of notLocalCases) check(label, localTarget(text) === null);
 
-// ---- where the link is offered ----
-function page(hostname, answer, stored) {
-  const asked = [];
-  const store = Object.assign({}, stored || {});
-  global.location = { hostname: hostname };
-  global.localStorage = { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = String(v); },
-    removeItem: (k) => { delete store[k]; } };
-  global.fetch = (url) => { asked.push(url); return Promise.resolve({ ok: true, json: () => Promise.resolve(answer) }); };
+check(
+  'inline code that is a command with flags is not linked',
+  codeLocalTarget('/Users/a/bin/tool --x') === null,
+);
+check(
+  'inline code naming a folder with a trailing / is linked',
+  (codeLocalTarget('/Users/a/_build/bak/') || {}).local === '/Users/a/_build/bak/',
+);
+
+// ---------- rendering ----------
+// Node has no `location`, i.e. the page is not on this machine, so no local link is drawn at all.
+const remoteHtml = mdToHtml(
+  'Xong: `' + DECK + '` va [Navigator](</Users/a/Documents/U4/00_Navigator.html>)',
+);
+check('not on the machine: no local link anywhere', !/nt-flocal/.test(remoteHtml), remoteHtml);
+check(
+  'not on the machine: the full path stays readable inside the code',
+  remoteHtml.includes('<code>' + DECK + '</code>'),
+  remoteHtml,
+);
+
+setLocalOpen(true); // from here on, a browser on the same machine as NAOSO
+const codeHtml = mdToHtml('Xong: `' + DECK + '`');
+check(
+  'inline code renders an nt-flocal link',
+  /class="nt-flocal nt-fcode"/.test(codeHtml) &&
+    codeHtml.includes('data-local-path="' + DECK + '"'),
+  codeHtml,
+);
+check(
+  'inline code shows only the file name',
+  codeHtml.includes('<code>06_Vocab_WordForms.html</code>'),
+  codeHtml,
+);
+const angleLinkHtml = mdToHtml('[Navigator](</Users/a/Documents/U4/00_Navigator.html>)');
+check(
+  'a markdown link written with <...> renders an nt-flocal link',
+  /class="nt-flocal"/.test(angleLinkHtml) && />Navigator<\/a>/.test(angleLinkHtml),
+  angleLinkHtml,
+);
+const brainHtml = mdToHtml(
+  '`wiki/log.md` and [x](file:///home/u/brains/Brain%20Default/wiki/a.md)',
+);
+check(
+  'brain links are unchanged',
+  !/nt-flocal/.test(brainHtml) && /data-vault-path="wiki\/a.md"/.test(brainHtml),
+  brainHtml,
+);
+
+// ---------- click handler and dictionary ----------
+check(
+  'the click handler posts to /files/open-local',
+  /closest\('a\.nt-flocal'\)/.test(renderSource) &&
+    /fetch\('\/files\/open-local', \{ method: 'POST'/.test(renderSource),
+);
+const messageKeys = [
+  'crender.open_local',
+  'crender.opened_local',
+  'crender.revealed_local',
+  'crender.open_local_fail',
+];
+for (const key of messageKeys) {
+  check('i18n key ' + key + ' in vi and en', !!viDictionary[key] && !!enDictionary[key]);
+}
+
+// ---------- where the link is offered ----------
+// Pretend the page is served from `hostname`, with a server that answers GET /files/open-local with
+// `answer` and a localStorage seeded from `saved`.
+function servePageFrom(hostname, answer, saved) {
+  const requests = [];
+  const storage = { ...(saved || {}) };
+  global.location = { hostname };
+  global.localStorage = {
+    getItem: (key) => (key in storage ? storage[key] : null),
+    setItem: (key, value) => {
+      storage[key] = String(value);
+    },
+    removeItem: (key) => {
+      delete storage[key];
+    },
+  };
+  global.fetch = (url) => {
+    requests.push(url);
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(answer) });
+  };
   setLocalOpen(null);
-  return { asked: asked, store: store };
+  return { asked: requests, store: storage };
 }
-const settle = () => new Promise((r) => setImmediate(() => setImmediate(r)));
-const linked = () => /nt-flocal/.test(mdToHtml("`" + DECK + "`"));
-
-(async function () {
-  let pg = page("naota.example.com", { available: true });
-  check("on a domain: no link, and the server is not asked", !linked() && pg.asked.length === 0);
-  pg = page("192.168.1.20", { available: true });
-  check("on a LAN address: no link", !linked() && pg.asked.length === 0);
-
-  pg = page("localhost", { available: true });
-  check("on localhost: link drawn at once", linked());
-  check("on localhost: the server is asked once, however many paths are drawn",
-    linked() && pg.asked.length === 1 && pg.asked[0] === "/files/open-local", JSON.stringify(pg.asked));
-  await settle();
-  check("the server agrees: links stay", linked() && !("nt_local_open_off" in pg.store));
-
-  pg = page("127.0.0.1", { available: false });
-  check("on 127.0.0.1 before the answer: link drawn", linked());
-  await settle();
-  check("the server says no (Docker, no desktop): later paths are plain text", !linked());
-  check("the no is remembered for the next visit", pg.store.nt_local_open_off === "1");
-
-  pg = page("localhost", { available: false }, { nt_local_open_off: "1" });
-  check("next visit after a no: plain text from the first paint", !linked());
-  pg = page("localhost", { available: true }, { nt_local_open_off: "1" });
-  linked();
-  await settle();
-  check("a yes later (moved out of Docker) brings the links back", linked() && !("nt_local_open_off" in pg.store));
-
-  pg = page("localhost", { nonsense: 1 });
-  linked();
-  await settle();
-  check("an answer with no verdict changes nothing", linked());
-
-  delete global.location; delete global.localStorage; delete global.fetch;
-  finish();
-})();
-
-check("click handler posts to /files/open-local", /closest\("a\.nt-flocal"\)/.test(CR) && /"\/files\/open-local"/.test(CR));
-for (const k of ["crender.open_local", "crender.opened_local", "crender.revealed_local", "crender.open_local_fail"]) {
-  check("i18n key " + k + " in vi and en", !!VI[k] && !!EN[k]);
-}
+const settle = () => new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
+const deckIsLinked = () => /nt-flocal/.test(mdToHtml('`' + DECK + '`'));
 
 function finish() {
-  if (fails.length) { console.log("\nFAIL - " + fails.length + " check(s)"); process.exit(1); }
-  console.log("\nOK - test_link_file_outside_brain: all pass");
+  if (failed.length) {
+    console.log('\nFAIL - ' + failed.length + ' check(s)');
+    process.exit(1);
+  }
+  console.log('\nOK - test_link_file_outside_brain: all pass');
 }
+
+(async () => {
+  let page = servePageFrom('naota.example.com', { available: true });
+  check(
+    'on a domain: no link and no question to the server',
+    !deckIsLinked() && page.asked.length === 0,
+  );
+  page = servePageFrom('192.168.1.20', { available: true });
+  check('on a LAN address: no link', !deckIsLinked() && page.asked.length === 0);
+
+  page = servePageFrom('localhost', { available: true });
+  check('on localhost: the link is drawn right away', deckIsLinked());
+  check(
+    'on localhost: the server is asked once, however many paths get drawn',
+    deckIsLinked() && page.asked.length === 1 && page.asked[0] === '/files/open-local',
+    JSON.stringify(page.asked),
+  );
+  await settle();
+  check('the server agrees: links stay', deckIsLinked() && !('nt_local_open_off' in page.store));
+
+  page = servePageFrom('127.0.0.1', { available: false });
+  check('on 127.0.0.1 before the answer arrives: link drawn', deckIsLinked());
+  await settle();
+  check('the server says no (Docker, no desktop): later paths are plain text', !deckIsLinked());
+  check('the no is remembered for the next visit', page.store.nt_local_open_off === '1');
+
+  page = servePageFrom('localhost', { available: false }, { nt_local_open_off: '1' });
+  check('the visit after a no: plain text from the first paint', !deckIsLinked());
+  page = servePageFrom('localhost', { available: true }, { nt_local_open_off: '1' });
+  deckIsLinked();
+  await settle();
+  check(
+    'a later yes (moved off Docker) brings the links back',
+    deckIsLinked() && !('nt_local_open_off' in page.store),
+  );
+
+  page = servePageFrom('localhost', { nonsense: 1 });
+  deckIsLinked();
+  await settle();
+  check('an answer with no verdict changes nothing', deckIsLinked());
+
+  delete global.location;
+  delete global.localStorage;
+  delete global.fetch;
+  finish();
+})();

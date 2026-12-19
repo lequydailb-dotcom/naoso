@@ -367,7 +367,7 @@ Stop it with `stop-naota.bat`. Open http://localhost:7777
 >   docker compose up -d --pull always
 >   ```
 >   The `sed` line changes EVERY `image:` line in the file, so use it only when the file has a single
->   service; with several, edit Naota's line by hand. For the update button in the app, add the
+>   service; with several, edit NAOSO's line by hand. For the update button in the app, add the
 >   `watchtower` service exactly as in [`docker-compose.yml`](docker-compose.yml). Write errors after the
 >   switch: the mounted folders must belong to the container's user 10001, so run
 >   `sudo chown -R 10001:10001 brains data claude-auth codex-auth`.
@@ -404,7 +404,7 @@ nothing to edit.
 
 ## Signing Claude in is the only mandatory step
 
-Naota's "brain" is the Claude Code CLI. The login token lives in `~/.claude`
+NAOSO's "brain" is the Claude Code CLI. The login token lives in `~/.claude`
 (Docker: the `claude-auth` volume). Sign in once and it survives every restart and update.
 If you already signed in on another machine, you can copy the `~/.claude` folder across.
 

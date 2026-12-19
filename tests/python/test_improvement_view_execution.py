@@ -1,4 +1,9 @@
-"""Real Runner/ledger/products/cleanup with a clearly simulated engine adapter."""
+"""The real Runner, ledger, products and cleanup, driven by an openly simulated engine.
+
+``view_adapter_factory`` is reused by other suites. It reads and writes ``trials``,
+``executed``, ``closed`` and ``workspaces`` on the test case, so callers set those first.
+"""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
@@ -15,99 +20,194 @@ from improvement_comparison_results import _NATIVE_CHECKS, ComparisonResults
 import test_improvement_view_sources as sources
 import test_improvement_view_next as next_fixtures
 
+CAPABILITY_HASH = 'd' * 64
+PIN_PROFILE_KEYS = ('provider', 'model', 'reasoning', 'cli_path', 'sdk_version')
+WORKSPACE_IDENTITY_KEYS = ('trial_id', 'attempt', 'input_hash')
+SIMULATED_ARTIFACT = '{"value":"simulated view result"}\r\n'
+
+
+def supported_capability():
+    return {'supported': True, 'capability_hash': CAPABILITY_HASH}
+
+
+def simulated_engine_events(pin, trial_id, receipt):
+    """The engine stream a successful native run would emit, built by hand."""
+    usage = {
+        'input_tokens': 3,
+        'output_tokens': 2,
+        'cache_read_input_tokens': 0,
+        'cache_creation_input_tokens': 0,
+    }
+    session_id = receipt['session_id']
+    return [
+        {'type': 'native_system', 'subtype': 'init', 'data': {'session_id': session_id}},
+        {
+            'type': 'observation',
+            'model': pin['model'],
+            'message_id': 'simulated-view-' + trial_id,
+            'session_id': session_id,
+            'usage': usage,
+        },
+        {
+            'type': 'artifact',
+            'content': SIMULATED_ARTIFACT,
+            'hash': hashlib.sha256(SIMULATED_ARTIFACT.encode()).hexdigest(),
+        },
+        {'type': 'installation_receipt', 'receipt': receipt, 'hash': IM._hash(receipt)},
+        {
+            'type': 'terminal',
+            'subtype': 'success',
+            'is_error': False,
+            'artifact_status': 'observed',
+        },
+    ]
+
+
+def mandatory_verdict(trial_report, check_id):
+    """Verdict of the first mandatory row carrying ``check_id``."""
+    return next(row for row in trial_report['mandatory'] if row['id'] == check_id)['verdict']
+
+
+def history_cannot_warm(host, reason):
+    """Reading stored results must never fall back to observing live sources."""
+    return patch.object(host, '_snapshot_observe', side_effect=AssertionError(reason))
+
 
 class ViewExecutionTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase):
     owned_service = next_fixtures.ViewNextTests.owned_service
     admit = next_fixtures.ViewNextTests.admit
 
     def view_adapter_factory(self, pin, *, workspace_root, before_engine_start):
-        test = self
+        case = self
 
         class SimulatedAdapter:
             def verify(self):
-                return {'supported': True, 'capability_hash': 'd' * 64}
+                return supported_capability()
 
             async def execute(self, native_request, workspace):
-                test.executed += 1
-                identity = {key: workspace[key] for key in ('trial_id', 'attempt', 'input_hash')}
+                case.executed += 1
+                trial_id = native_request['trial_id']
+                identity = {key: workspace[key] for key in WORKSPACE_IDENTITY_KEYS}
 
-                def packet(sequence, kind, **fields):
+                def frame(sequence, kind, **fields):
                     return {'version': 1, 'sequence': sequence, 'type': kind, **identity, **fields}
 
                 try:
-                    test.workspaces[native_request['trial_id']] = workspace
-                    manifest = test.trials.workspace.validate(workspace)
-                    current = test.trials.get(test.owner, native_request['trial_id'])
-                    test.assertEqual(manifest['effective_view'], current['request']['view'])
-                    profile = native.TrialProfile({key: pin[key] for key in ('provider', 'model', 'reasoning', 'cli_path', 'sdk_version')},
-                        SB.FixtureBroker(manifest['case']['fixtures'], manifest['grant_hash']), SB.trial_system_prompt(manifest))
-                    profile.bind_installation(manifest, workspace, 'd' * 64)
-                    receipt = profile.installation_receipt('simulated-view-' + str(test.executed))
-                    yield packet(1, 'worker_ready', capability_hash='d' * 64)
+                    case.workspaces[trial_id] = workspace
+                    manifest = case.trials.workspace.validate(workspace)
+                    stored = case.trials.get(case.owner, trial_id)
+                    case.assertEqual(manifest['effective_view'], stored['request']['view'])
+                    profile = native.TrialProfile(
+                        {key: pin[key] for key in PIN_PROFILE_KEYS},
+                        SB.FixtureBroker(manifest['case']['fixtures'], manifest['grant_hash']),
+                        SB.trial_system_prompt(manifest),
+                    )
+                    profile.bind_installation(manifest, workspace, CAPABILITY_HASH)
+                    receipt = profile.installation_receipt('simulated-view-' + str(case.executed))
+                    yield frame(1, 'worker_ready', capability_hash=CAPABILITY_HASH)
+
                     await before_engine_start()
-                    current = await asyncio.to_thread(test.trials.get, test.owner, native_request['trial_id'])
-                    test.assertIsNotNone(CallLedger(test.assets.store).get(current['attempts'][0]['call_id'])['engine_at'])
-                    yield packet(2, 'engine_start_requested')
-                    artifact = '{"value":"simulated view result"}\r\n'
-                    events = [
-                        {'type': 'native_system', 'subtype': 'init', 'data': {'session_id': receipt['session_id']}},
-                        {'type': 'observation', 'model': pin['model'], 'message_id': 'simulated-view-' + native_request['trial_id'],
-                            'session_id': receipt['session_id'], 'usage': {'input_tokens': 3, 'output_tokens': 2,
-                                'cache_read_input_tokens': 0, 'cache_creation_input_tokens': 0}},
-                        {'type': 'artifact', 'content': artifact, 'hash': hashlib.sha256(artifact.encode()).hexdigest()},
-                        {'type': 'installation_receipt', 'receipt': receipt, 'hash': IM._hash(receipt)},
-                        {'type': 'terminal', 'subtype': 'success', 'is_error': False, 'artifact_status': 'observed'}]
+                    # The runner must have stamped engine_at on the ledger call before it
+                    # lets the engine start.
+                    stored = await asyncio.to_thread(case.trials.get, case.owner, trial_id)
+                    call_id = stored['attempts'][0]['call_id']
+                    case.assertIsNotNone(CallLedger(case.assets.store).get(call_id)['engine_at'])
+                    yield frame(2, 'engine_start_requested')
+
+                    events = simulated_engine_events(pin, trial_id, receipt)
                     for sequence, event in enumerate(events, 3):
-                        yield packet(sequence, 'engine_event', event=event)
-                    yield packet(8, 'worker_complete', fixture_events=[], tool_denials=[])
+                        yield frame(sequence, 'engine_event', event=event)
+                    yield frame(8, 'worker_complete', fixture_events=[], tool_denials=[])
                 finally:
-                    test.closed += 1
+                    case.closed += 1
 
         return SimulatedAdapter()
 
-    async def test_owned_pair_runs_real_pipeline_and_pins_v4_results_without_promoting_simulated_evidence(self):
+    def run_one_cell(self, service, position):
+        with patch.object(native.ClaudeTrialAdapter, 'verify', return_value=supported_capability()):
+            reservation = self.admit(service, key='simulated-view-owned-next-' + str(position))
+        runner = TrialRunner(
+            self.trials,
+            context_loader=self.host.context_loader,
+            live_guard=self.host.live_guard,
+            adapter_factory=self.view_adapter_factory,
+        )
+        return reservation, runner
+
+    async def test_simulated_pair_runs_the_real_pipeline_but_never_earns_a_pass(
+        self,
+    ):
         service, metadata = self.owned_service()
-        self.trials, self.executed, self.closed, self.workspaces = service.trials, 0, 0, {}
-        original, reports = self.f.f.f.skill.read_bytes(), []
-        before = self.counts()[-1]
+        self.trials = service.trials
+        self.executed = 0
+        self.closed = 0
+        self.workspaces = {}
+        skill_bytes = self.f.f.f.skill.read_bytes()
+        ledger_before = self.counts()[-1]
+        trial_reports = []
+
         for position in (0, 1):
-            with patch.object(native.ClaudeTrialAdapter, 'verify', return_value={'supported': True, 'capability_hash': 'd' * 64}):
-                admitted = self.admit(service, key='simulated-view-owned-next-' + str(position))
-            runner = TrialRunner(self.trials, context_loader=self.host.context_loader,
-                live_guard=self.host.live_guard, adapter_factory=self.view_adapter_factory)
-            result = await runner.run(self.owner, admitted.trial_id)
-            self.assertEqual(result['status'], 'completed', result)
-            report = result['result']
-            self.assertEqual(report['version'], 4)
-            self.assertEqual(report['request_hash'], IM._hash(admitted.request))
-            self.assertEqual(report['experiment_lineage'], admitted.request['lineage'])
-            self.assertEqual(report['effective_view'], admitted.request['view'])
-            self.assertEqual({row['id'] for row in report['mandatory']}, set(_NATIVE_CHECKS))
-            self.assertNotEqual(report['verdict'], 'pass')
-            for identifier in ('actual_reasoning', 'asset_observed_use'):
-                self.assertEqual(next(row for row in report['mandatory'] if row['id'] == identifier)['verdict'], 'unknown')
-            self.assertEqual((report['usage']['tokens_in'], report['usage']['tokens_out']), (3, 2))
-            self.assertIsNone(report['usage']['requests'])
-            self.assertTrue(self.trials.workspace.cleanup_proven(admitted.trial_id, 1, self.workspaces[admitted.trial_id]))
-            with patch.object(self.host, '_snapshot_observe', side_effect=AssertionError('History cannot warm sources')):
-                self.assertEqual(self.trials.read_result(self.owner, admitted.trial_id, 1), report)
-            reports.append(report)
+            reservation, runner = self.run_one_cell(service, position)
+            run_outcome = await runner.run(self.owner, reservation.trial_id)
+            self.assertEqual(run_outcome['status'], 'completed', run_outcome)
+            trial_report = run_outcome['result']
+            self.assertEqual(trial_report['version'], 4)
+            self.assertEqual(trial_report['request_hash'], IM._hash(reservation.request))
+            self.assertEqual(trial_report['experiment_lineage'], reservation.request['lineage'])
+            self.assertEqual(trial_report['effective_view'], reservation.request['view'])
+            self.assertEqual({row['id'] for row in trial_report['mandatory']}, set(_NATIVE_CHECKS))
+            # A simulated engine may finish, but it must never earn a pass.
+            self.assertNotEqual(trial_report['verdict'], 'pass')
+            for unobservable in ('actual_reasoning', 'asset_observed_use'):
+                self.assertEqual(mandatory_verdict(trial_report, unobservable), 'unknown')
+            usage = trial_report['usage']
+            self.assertEqual((usage['tokens_in'], usage['tokens_out']), (3, 2))
+            self.assertIsNone(usage['requests'])
+            workspace = self.workspaces[reservation.trial_id]
+            self.assertTrue(
+                self.trials.workspace.cleanup_proven(reservation.trial_id, 1, workspace)
+            )
+            with history_cannot_warm(self.host, 'History cannot warm sources'):
+                self.assertEqual(
+                    self.trials.read_result(self.owner, reservation.trial_id, 1), trial_report
+                )
+            trial_reports.append(trial_report)
+
         self.assertEqual((self.executed, self.closed), (2, 2))
-        self.assertEqual(self.counts()[-1], before + 2)
-        self.assertEqual(self.f.f.f.skill.read_bytes(), original)
-        self.assertNotEqual(reports[0]['effective_view']['view_hash'], reports[1]['effective_view']['view_hash'])
-        comparison = ComparisonResults(self.f.plans)
-        saved = comparison.create(self.owner, self.comparison['id'], expected_generation=self.generation(),
-            event_key='simulated-view-comparison-report')
-        combined = comparison.read(self.owner, saved['report_id'])
-        self.assertFalse(combined['summary']['selection_supported'])
-        self.host.revoke(self.owner, self.comparison['experiment_id'], expected_generation=1,
-            event_key='simulated-view-history-revoke')
-        self.assets.set_policy(self.owner, 'off', expected_version=0, event_key='simulated-view-history-off')
-        with patch.object(self.host, '_snapshot_observe', side_effect=AssertionError('Revoked history cannot warm sources')):
-            for report in reports:
-                self.assertEqual(self.trials.read_result(self.owner, report['trial_id'], 1), report)
-            self.assertEqual(comparison.read(self.owner, saved['report_id']), combined)
+        self.assertEqual(self.counts()[-1], ledger_before + 2)
+        self.assertEqual(self.f.f.f.skill.read_bytes(), skill_bytes)
+        first_view, second_view = (trial_report['effective_view'] for trial_report in trial_reports)
+        self.assertNotEqual(first_view['view_hash'], second_view['view_hash'])
+
+        comparison_results = ComparisonResults(self.f.plans)
+        saved = comparison_results.create(
+            self.owner,
+            self.comparison['id'],
+            expected_generation=self.generation(),
+            event_key='simulated-view-comparison-report',
+        )
+        combined_report = comparison_results.read(self.owner, saved['report_id'])
+        self.assertFalse(combined_report['summary']['selection_supported'])
+
+        # After revocation and with the policy off, every stored report still reads back
+        # unchanged, again without warming any live source.
+        self.host.revoke(
+            self.owner,
+            self.comparison['experiment_id'],
+            expected_generation=1,
+            event_key='simulated-view-history-revoke',
+        )
+        self.assets.set_policy(
+            self.owner, 'off', expected_version=0, event_key='simulated-view-history-off'
+        )
+        with history_cannot_warm(self.host, 'Revoked history cannot warm sources'):
+            for trial_report in trial_reports:
+                self.assertEqual(
+                    self.trials.read_result(self.owner, trial_report['trial_id'], 1), trial_report
+                )
+            self.assertEqual(
+                comparison_results.read(self.owner, saved['report_id']), combined_report
+            )
 
 
 if __name__ == '__main__':

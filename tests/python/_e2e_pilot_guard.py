@@ -1,412 +1,541 @@
-"""Cổng an toàn cho pilot đầu-cuối Resonance (review e2e P1-2): chỉ chạy khi CHỨNG MINH được bộ não dùng đăng nhập
-gói thuê bao, không có đường sang API trả phí hay nhà cung cấp đám mây chưa duyệt.
+"""Safety gate for the Resonance end-to-end pilot (e2e review P1-2).
 
-Ba lớp, đều không gọi model:
-1. clean_env: môi trường cho server sandbox như một Naota bình thường của người dùng (bỏ biến của phiên Claude Code
-   đang chạy bộ chạy, khoá và bộ chọn nhà cung cấp).
-2. scan_settings: soát các nguồn settings Claude Code mà engine chat nạp (`setting_sources` user, project, local, và
-   managed) tìm `apiKeyHelper`, lệnh làm mới credential đám mây, hay `env` chọn khoá/nhà cung cấp/đường gọi. Chỉ ghi
-   TÊN khoá tìm thấy, không ghi giá trị. File không đọc được thì tính là rủi ro (đóng an toàn).
-3. check_auth_status: đọc `claude auth status --json` chạy bằng ĐÚNG binary, cwd và môi trường của engine; chỉ nhận
-   loggedIn, authMethod claude.ai, apiProvider firstParty, có subscriptionType.
-Tài liệu thứ tự chọn credential: https://code.claude.com/docs/en/authentication#authentication-precedence
+The pilot may only run once it can PROVE the brain signs in with a subscription and has no way to
+reach a paid API or a cloud provider nobody approved. Three layers, none of them calls a model:
+
+1. clean_env builds the sandbox server's environment so it looks like a normal user's NAOSO: the
+   variables of the Claude Code session driving the runner, API keys and provider selectors go.
+2. scan_settings reads every Claude Code settings source the chat engine loads (`setting_sources`
+   user, project, local and managed) looking for `apiKeyHelper`, cloud credential refresh
+   commands, or an `env` block that selects a key, a provider or a call route. Only key NAMES are
+   reported, never their values, and a file that cannot be read is treated as risky.
+3. check_auth_status inspects `claude auth status --json`, produced with the engine's own binary,
+   working folder and environment. Accepted: loggedIn, authMethod claude.ai, apiProvider
+   firstParty, and some subscriptionType.
+
+Which credential wins when several exist:
+https://code.claude.com/docs/en/authentication#authentication-precedence
 """
+
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import unicodedata
 from pathlib import Path
 
-DROP_PREFIXES = ("CLAUDE", "ANTHROPIC", "OPENAI", "OPENROUTER", "GEMINI", "GOOGLE_", "GROQ", "XAI", "OLLAMA", "CODEX",
-                 "AWS_", "AZURE_", "VERTEX", "BEDROCK", "CLOUDSDK", "GCLOUD")
-DROP_SUFFIXES = ("_API_KEY", "_AUTH_TOKEN", "_ACCESS_TOKEN")
-RISKY_TOP = ("apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper")
-RISKY_ENV_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_", "CLAUDE_CODE_OAUTH", "AWS_", "GOOGLE_", "VERTEX",
-                      "BEDROCK", "AZURE_")
+DROP_PREFIXES = (
+    'CLAUDE',
+    'ANTHROPIC',
+    'OPENAI',
+    'OPENROUTER',
+    'GEMINI',
+    'GOOGLE_',
+    'GROQ',
+    'XAI',
+    'OLLAMA',
+    'CODEX',
+    'AWS_',
+    'AZURE_',
+    'VERTEX',
+    'BEDROCK',
+    'CLOUDSDK',
+    'GCLOUD',
+)
+DROP_SUFFIXES = ('_API_KEY', '_AUTH_TOKEN', '_ACCESS_TOKEN')
+RISKY_TOP = (
+    'apiKeyHelper',
+    'awsAuthRefresh',
+    'awsCredentialExport',
+    'gcpAuthRefresh',
+    'otelHeadersHelper',
+)
+RISKY_ENV_PREFIXES = (
+    'ANTHROPIC_',
+    'CLAUDE_CODE_USE_',
+    'CLAUDE_CODE_OAUTH',
+    'AWS_',
+    'GOOGLE_',
+    'VERTEX',
+    'BEDROCK',
+    'AZURE_',
+)
+
+# CLAUDE_CONFIG_DIR survives on purpose. Without it the process would fall back to the default
+# folder, a blank profile rather than the user's real NAOSO setup, and the auth check reads its
+# folder from this same environment.
+KEEP = ('CLAUDE_CONFIG_DIR',)
+
+_AUTH_FIELDS = ('loggedIn', 'authMethod', 'apiProvider', 'subscriptionType')
 
 
-# Giữ: thư mục cấu hình Claude của người dùng (nếu họ đặt). Bỏ nó thì tiến trình quay về thư mục mặc định, không phải
-# hồ sơ sạch, và không còn là cấu hình Naota bình thường của họ (review e2e P1-2). Cổng xác thực đọc thư mục cấu hình
-# từ CHÍNH môi trường này rồi soát settings ở đó.
-KEEP = ("CLAUDE_CONFIG_DIR",)
+def _keeps_variable(name: str) -> bool:
+    upper = name.upper()
+    if upper in KEEP:
+        return True
+    return not upper.startswith(DROP_PREFIXES) and not upper.endswith(DROP_SUFFIXES)
 
 
 def clean_env(environ: dict) -> dict:
-    return {k: v for k, v in environ.items()
-            if k.upper() in KEEP or (not k.upper().startswith(DROP_PREFIXES) and not k.upper().endswith(DROP_SUFFIXES))}
+    return {name: value for name, value in environ.items() if _keeps_variable(name)}
+
+
+def _managed_folders() -> list:
+    """Where an administrator may drop Claude Code policy, per platform."""
+    program_files = os.environ.get('ProgramFiles', r'C:\Program Files')
+    program_data = os.environ.get('ProgramData', r'C:\ProgramData')
+    return [
+        Path(program_files) / 'ClaudeCode',
+        Path(program_data) / 'ClaudeCode',
+        Path('/Library/Application Support/ClaudeCode'),
+        Path('/etc/claude-code'),
+    ]
 
 
 def settings_paths(config_dir: Path, project_dir: Path) -> list:
-    """Các file settings engine chat có thể nạp: user, project, local (project), managed (Windows, macOS, Linux)."""
-    out = [Path(config_dir) / "settings.json", Path(config_dir) / "settings.local.json",
-           Path(project_dir) / ".claude" / "settings.json", Path(project_dir) / ".claude" / "settings.local.json"]
-    for base in (os.environ.get("ProgramFiles", r"C:\Program Files"), os.environ.get("ProgramData", r"C:\ProgramData")):
-        out.append(Path(base) / "ClaudeCode" / "managed-settings.json")
-    out += [Path("/Library/Application Support/ClaudeCode/managed-settings.json"),
-            Path("/etc/claude-code/managed-settings.json")]
-    return out
+    user = Path(config_dir)
+    project = Path(project_dir) / '.claude'
+    local_files = [
+        user / 'settings.json',
+        user / 'settings.local.json',
+        project / 'settings.json',
+        project / 'settings.local.json',
+    ]
+    return local_files + [folder / 'managed-settings.json' for folder in _managed_folders()]
+
+
+def _source_label(path: Path) -> str:
+    if path.parent.name in ('.claude', 'ClaudeCode'):
+        return path.name
+    return f'{path.parent.name}/{path.name}'
+
+
+def _is_risky_env_name(name) -> bool:
+    upper = str(name).upper()
+    return upper.startswith(RISKY_ENV_PREFIXES) or upper.endswith(DROP_SUFFIXES)
+
+
+def _risky_keys(path: Path) -> list:
+    """Names of the risky settings in one existing file; unreadable means risky."""
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8') or '{}')
+        if not isinstance(doc, dict):
+            raise ValueError('không phải object')
+    except Exception:  # noqa: BLE001
+        return ['<không đọc được>']
+    found = sorted(name for name in RISKY_TOP if doc.get(name))
+    env_block = doc.get('env')
+    if not isinstance(env_block, dict):
+        env_block = {}
+    found += sorted(f'env.{name}' for name in env_block if _is_risky_env_name(name))
+    return found
 
 
 def scan_settings(paths) -> dict:
-    """{"files": [{"source", "exists", "risky": [tên khoá]}], "risky": bool}. Không ghi giá trị nào."""
-    files, risky_any = [], False
-    for p in paths:
-        p = Path(p)
-        row = {"source": p.name if p.parent.name in (".claude", "ClaudeCode") else f"{p.parent.name}/{p.name}",
-               "exists": p.is_file(), "risky": []}
-        if p.is_file():
-            try:
-                d = json.loads(p.read_text(encoding="utf-8") or "{}")
-                if not isinstance(d, dict):
-                    raise ValueError("không phải object")
-            except Exception:  # noqa: BLE001
-                row["risky"] = ["<không đọc được>"]
-            else:
-                row["risky"] = sorted(k for k in RISKY_TOP if d.get(k))
-                env = d.get("env") if isinstance(d.get("env"), dict) else {}
-                row["risky"] += sorted(f"env.{k}" for k in env if str(k).upper().startswith(RISKY_ENV_PREFIXES)
-                                       or str(k).upper().endswith(DROP_SUFFIXES))
-        risky_any = risky_any or bool(row["risky"])
-        files.append(row)
-    return {"files": files, "risky": risky_any}
+    """List the risky key NAMES of each settings file. Values are never copied out."""
+    report = []
+    for raw in paths:
+        path = Path(raw)
+        exists = path.is_file()
+        report.append(
+            {
+                'source': _source_label(path),
+                'exists': exists,
+                'risky': _risky_keys(path) if exists else [],
+            }
+        )
+    return {'files': report, 'risky': any(entry['risky'] for entry in report)}
 
 
-def check_auth_status(d) -> tuple:
-    """(được phép, lý do). Chỉ nhận đăng nhập gói thuê bao Claude, nhà cung cấp gốc."""
-    if not isinstance(d, dict):
-        return False, "không đọc được auth status"
-    if d.get("loggedIn") is not True:
-        return False, "CLI chưa đăng nhập"
-    if d.get("authMethod") != "claude.ai":
-        return False, f"phương thức xác thực không phải gói thuê bao: {d.get('authMethod')!r}"
-    if d.get("apiProvider") != "firstParty":
-        return False, f"nhà cung cấp không phải Anthropic gốc: {d.get('apiProvider')!r}"
-    if not d.get("subscriptionType"):
-        return False, "không thấy loại gói thuê bao"
-    return True, ""
+def check_auth_status(doc) -> tuple:
+    """Pass only a Claude subscription login on Anthropic's own provider."""
+    if not isinstance(doc, dict):
+        return False, 'không đọc được auth status'
+    method = doc.get('authMethod')
+    provider = doc.get('apiProvider')
+    if doc.get('loggedIn') is not True:
+        problem = 'CLI chưa đăng nhập'
+    elif method != 'claude.ai':
+        problem = f'phương thức xác thực không phải gói thuê bao: {method!r}'
+    elif provider != 'firstParty':
+        problem = f'nhà cung cấp không phải Anthropic gốc: {provider!r}'
+    elif not doc.get('subscriptionType'):
+        problem = 'không thấy loại gói thuê bao'
+    else:
+        return True, ''
+    return False, problem
 
 
-def auth_metadata(d) -> dict:
-    d = d if isinstance(d, dict) else {}
-    return {k: d.get(k) for k in ("loggedIn", "authMethod", "apiProvider", "subscriptionType")}
+def auth_metadata(doc) -> dict:
+    source = doc if isinstance(doc, dict) else {}
+    return {field: source.get(field) for field in _AUTH_FIELDS}
 
 
-# ───────────── Review e2e vòng 2 ─────────────
+MANAGED_DIR_NAMES = ('managed-settings.d',)
+MANAGED_FILE_HINTS = ('managed', 'remote-settings', 'policy')
+ANCILLARY_KEYS = (
+    'hooks',
+    'enabledPlugins',
+    'extraKnownMarketplaces',
+    'mcpServers',
+    'enableAllProjectMcpServers',
+    'enabledMcpjsonServers',
+    'statusLine',
+)
 
-MANAGED_DIR_NAMES = ("managed-settings.d",)
-MANAGED_FILE_HINTS = ("managed", "remote-settings", "policy")
-ANCILLARY_KEYS = ("hooks", "enabledPlugins", "extraKnownMarketplaces", "mcpServers", "enableAllProjectMcpServers",
-                  "enabledMcpjsonServers", "statusLine")
+
+def _looks_managed(entry: Path) -> bool:
+    if not entry.is_file() or entry.name in ('settings.json', 'settings.local.json'):
+        return False
+    lowered = entry.name.lower()
+    return any(hint in lowered for hint in MANAGED_FILE_HINTS)
 
 
 def managed_sources(config_dir: Path, bases=None, registry=None) -> list:
-    """Nguồn settings do quản trị đặt mà cổng KHÔNG đánh giá nội dung: managed-settings.json và thư mục
-    managed-settings.d/*.json ở các vị trí hệ thống, khoá registry policy của Claude Code (Windows), và file cache
-    kiểu managed/remote trong thư mục cấu hình người dùng. Có bất kỳ nguồn nào thì pilot coi là môi trường CHƯA hỗ trợ
-    và dừng (review e2e vòng 2). Trả danh sách mô tả ngắn, không có nội dung."""
+    """Administrator settings the gate has no way to judge (managed-settings.json, its drop-in
+    folder, policy-looking files, registry policy). Finding any stops the run; only short labels
+    are returned."""
     found = []
-    if bases is None:
-        bases = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ClaudeCode",
-                 Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ClaudeCode",
-                 Path("/Library/Application Support/ClaudeCode"), Path("/etc/claude-code")]
-    for b in bases:
-        b = Path(b)
-        if (b / "managed-settings.json").is_file():
-            found.append(f"{b.name}/managed-settings.json")
-        for d in MANAGED_DIR_NAMES:
-            if (b / d).is_dir():
-                found += [f"{b.name}/{d}/{x.name}" for x in sorted((b / d).glob("*.json"))] or [f"{b.name}/{d}/"]
-    cfg = Path(config_dir)
-    if cfg.is_dir():
-        for x in sorted(cfg.iterdir()):
-            if x.is_file() and x.name != "settings.json" and x.name != "settings.local.json" \
-                    and any(h in x.name.lower() for h in MANAGED_FILE_HINTS):
-                found.append(f"config/{x.name}")
-    if registry is None:
-        registry = _registry_policy_keys()
-    found += [f"registry:{k}" for k in registry]
+    for folder in map(Path, _managed_folders() if bases is None else bases):
+        if (folder / 'managed-settings.json').is_file():
+            found.append(f'{folder.name}/managed-settings.json')
+        for drop_in in MANAGED_DIR_NAMES:
+            drop_dir = folder / drop_in
+            if not drop_dir.is_dir():
+                continue
+            members = [
+                f'{folder.name}/{drop_in}/{child.name}' for child in sorted(drop_dir.glob('*.json'))
+            ]
+            found.extend(members or [f'{folder.name}/{drop_in}/'])
+    config = Path(config_dir)
+    if config.is_dir():
+        found.extend(
+            f'config/{entry.name}' for entry in sorted(config.iterdir()) if _looks_managed(entry)
+        )
+    policy_keys = _registry_policy_keys() if registry is None else registry
+    found.extend(f'registry:{key}' for key in policy_keys)
     return found
 
 
 def _registry_policy_keys() -> list:
-    if os.name != "nt":
+    if os.name != 'nt':
         return []
     try:
         import winreg
     except ImportError:
         return []
-    out = []
-    for hive, name in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
+    subkey = r'SOFTWARE\Policies\ClaudeCode'
+    present = []
+    for hive, label in ((winreg.HKEY_LOCAL_MACHINE, 'HKLM'), (winreg.HKEY_CURRENT_USER, 'HKCU')):
         try:
-            winreg.CloseKey(winreg.OpenKey(hive, r"SOFTWARE\Policies\ClaudeCode"))
-            out.append(name + r"\SOFTWARE\Policies\ClaudeCode")
+            winreg.CloseKey(winreg.OpenKey(hive, subkey))
         except OSError:
-            pass
-    return out
+            continue
+        present.append(f'{label}\\{subkey}')
+    return present
 
 
 def ancillary_sources(paths) -> list:
-    """Cấu hình có thể chạy tiến trình hay dịch vụ riêng ngoài phạm vi cổng xác thực (hook, plugin, MCP...). Cổng
-    KHÔNG chứng minh các thứ này không tiêu tiền; báo cáo ghi TÊN khoá tìm thấy để nói rõ phạm vi bảo đảm."""
-    out = []
-    for p in paths:
-        p = Path(p)
-        if not p.is_file():
+    """Settings (hooks, plugins, MCP servers...) that may launch processes of their own, outside
+    anything the auth gate can vouch for. Naming them keeps the guarantee honest about its scope."""
+    found = []
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_file():
             continue
         try:
-            d = json.loads(p.read_text(encoding="utf-8") or "{}")
+            doc = json.loads(path.read_text(encoding='utf-8') or '{}')
         except Exception:  # noqa: BLE001
             continue
-        if isinstance(d, dict):
-            out += [f"{p.parent.name}/{p.name}:{k}" for k in ANCILLARY_KEYS if d.get(k)]
-    return out
+        if not isinstance(doc, dict):
+            continue
+        prefix = f'{path.parent.name}/{path.name}'
+        found.extend(f'{prefix}:{key}' for key in ANCILLARY_KEYS if doc.get(key))
+    return found
 
 
 def check_engines(resolved: dict, expected: dict) -> tuple:
-    """So engine runtime SẼ chạy (resolve bằng luật runtime) với cấu hình người dùng đã duyệt. resolved/expected:
-    {"main": {"provider","model"}, "aux": {...}, "claude_model": ...}; khoá vắng trong expected thì không kiểm."""
-    for role in ("main", "aux"):
-        exp = expected.get(role)
-        if not exp:
+    """Compare the engines the runtime WOULD pick with what the user approved. A key that the
+    approval leaves out is not checked."""
+    picked = resolved or {}
+    for slot in ('main', 'aux'):
+        approved = expected.get(slot)
+        if not approved:
             continue
-        got = (resolved or {}).get(role) or {}
-        for k in ("provider", "model"):
-            if exp.get(k) and got.get(k) != exp[k]:
-                return False, f"{role}.{k} là {got.get(k)!r}, đã duyệt {exp[k]!r}"
-    if expected.get("claude_model") and (resolved or {}).get("claude_model") not in (None, "", expected["claude_model"]):
-        return False, f"claude_model là {resolved.get('claude_model')!r}, đã duyệt {expected['claude_model']!r}"
-    return True, ""
+        actual = picked.get(slot) or {}
+        for field in ('provider', 'model'):
+            if approved.get(field) and actual.get(field) != approved[field]:
+                return (
+                    False,
+                    f'{slot}.{field} là {actual.get(field)!r}, đã duyệt {approved[field]!r}',
+                )
+    approved_model = expected.get('claude_model')
+    if approved_model and picked.get('claude_model') not in (None, '', approved_model):
+        return (
+            False,
+            f'claude_model là {resolved.get("claude_model")!r}, đã duyệt {approved_model!r}',
+        )
+    return True, ''
 
 
 def _date_re(ddmm: str):
-    import re
-    d, m = ddmm.split("/")
-    return re.compile(rf"(?<!\d)0?{int(d)}\s*/\s*0?{int(m)}(?!\d)")
+    day, month = ddmm.split('/')
+    return re.compile(rf'(?<!\d)0?{int(day)}\s*/\s*0?{int(month)}(?!\d)')
 
 
 def content_has_triples(text: str, triples) -> list:
-    """Bộ (người, hạn) nào THIẾU trong sản phẩm: cùng một dòng phải có tên người và ngày (cho phép 9/10 hay,
-    có thể kèm năm). Trả danh sách thiếu; rỗng là đủ."""
-    lines = str(text or "").lower().splitlines()
-    miss = []
-    for who, when in triples:
-        rx = _date_re(when)
-        if not any(who.lower() in ln and rx.search(ln) for ln in lines):
-            miss.append(f"{who} {when}")
-    return miss
+    """Pairs (person, dd/mm) that no single line carries together; a year after the date is fine."""
+    lines = str(text or '').lower().splitlines()
+    missing = []
+    for person, when in triples:
+        due = _date_re(when)
+        name = person.lower()
+        if not any(name in line and due.search(line) for line in lines):
+            missing.append(f'{person} {when}')
+    return missing
 
 
-def review_wake_ok(due_at: float, t_ref: float, min_s: float, max_s: float, tol: float = 300) -> bool:
-    """Lịch xem lại có giới hạn ở CẢ HAI đầu so với mốc đánh giá: [t_ref + min_s - tol, t_ref + max_s + tol]."""
-    return (t_ref + min_s - tol) <= float(due_at) <= (t_ref + max_s + tol)
+def review_wake_ok(
+    due_at: float, t_ref: float, min_s: float, max_s: float, tol: float = 300
+) -> bool:
+    """The review wake-up must sit inside the allowed window, checked at BOTH ends."""
+    earliest = t_ref + min_s - tol
+    latest = t_ref + max_s + tol
+    return earliest <= float(due_at) <= latest
 
 
-# ───────────── Review e2e vòng 3: chấm đủ bộ VIỆC, NGƯỜI, HẠN trong cùng một đơn vị trình bày ─────────────
+_BULLET = re.compile(r'^\s*(?:[-*+]|\d+[.)])\s+')
+_TABLE_RULE = re.compile(r'\|?[\s:|-]+\|?')
+_ANY_DATE = re.compile(r'(?<!\d)\d{1,2}\s*/\s*\d{1,2}(?!\d)')
+_FILLER_WORDS = {'hạn', 'chót', 'người', 'phụ', 'trách', 'việc', 'ngày', 'deadline', 'là', 'và'}
+
 
 def _units(text: str) -> list:
-    """Tách sản phẩm thành các đơn vị trình bày để chấm quan hệ việc/người/hạn: mỗi hàng bảng; mỗi mục danh sách
-    cùng các dòng tiếp nối (thụt vào, hoặc không mở mục mới) tới dòng trống; mỗi đoạn văn; và mỗi mục dưới một tiêu
-    đề (tiêu đề cùng mọi dòng tới tiêu đề kế tiếp, cho bố cục gom theo người hay theo hạn). Không tìm trên toàn văn
-    để khỏi ghép nhầm việc của người này với hạn của người khác."""
-    import re
-    lines = str(text or "").splitlines()
-    units, cur = [], []
-    bullet = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+    """Cut the product into the pieces where task, person and deadline are read together: one
+    table row, one list item or one line. A whole section under a heading is never one piece,
+    or a person with several tasks could take a deadline from the wrong one."""
+    lines = str(text or '').splitlines()
+    units = []
+    block = []
 
-    def flush():
-        if cur:
-            units.append("\n".join(cur))
-            cur.clear()
+    def close_block():
+        if block:
+            units.append('\n'.join(block))
+            block.clear()
 
-    for ln in lines:
-        st = ln.strip()
-        if not st:
-            flush()
-            continue
-        if st.startswith("|"):
-            flush()
-            if not re.fullmatch(r"\|?[\s:|-]+\|?", st):
-                units.append(st)
-            continue
-        if st.startswith("#"):
-            flush()
-            cur.append(ln)
-            flush()
-            continue
-        if bullet.match(ln) and not ln.startswith((" ", "\t")):
-            flush()
-            cur.append(ln)
-            continue
-        if bullet.match(ln) and cur and not bullet.match(cur[0]):
-            flush()
-        cur.append(ln)
-    flush()
-    # KHÔNG gộp cả mục dưới tiêu đề (review e2e vòng 4): nhiều việc của cùng một người dưới một tiêu đề sẽ bị ghép việc
-    # này với hạn của việc khác. Bố cục gom theo tiêu đề vì thế ra "chưa xác minh", để người review đọc.
-    # Mỗi dòng cũng là một đơn vị: các dòng không gạch đầu dòng liền nhau (một "đoạn") có thể là ba việc của ba người.
-    return units + [ln.strip() for ln in lines if ln.strip()]
+    for line in lines:
+        body = line.strip()
+        if not body:
+            close_block()
+        elif body.startswith('|'):
+            close_block()
+            if not _TABLE_RULE.fullmatch(body):
+                units.append(body)
+        elif body.startswith('#'):
+            close_block()
+            units.append(line)
+        else:
+            bullet = _BULLET.match(line) is not None
+            if bullet and not line.startswith((' ', '\t')):
+                close_block()
+            elif bullet and block and not _BULLET.match(block[0]):
+                close_block()
+            block.append(line)
+    close_block()
+    return units + [line.strip() for line in lines if line.strip()]
 
 
 def _norm(s: str) -> str:
-    import unicodedata
-    return unicodedata.normalize("NFC", str(s or "")).casefold()
+    return unicodedata.normalize('NFC', str(s or '')).casefold()
 
 
-def _has_person(unit: str, who: str) -> bool:
-    import re
-    return re.search(r"(?<!\w)" + re.escape(_norm(who)) + r"(?!\w)", _norm(unit)) is not None
+def _name_pattern(person: str) -> str:
+    return r'(?<!\w)' + re.escape(_norm(person)) + r'(?!\w)'
+
+
+def _has_person(unit: str, person: str) -> bool:
+    return re.search(_name_pattern(person), _norm(unit)) is not None
 
 
 def _has_task(unit: str, item: dict) -> bool:
-    u = _norm(unit)
-    return any(all(_norm(k) in u for k in alt) for alt in item["task_keys"])
+    folded = _norm(unit)
+    return any(all(_norm(key) in folded for key in option) for option in item['task_keys'])
 
 
+def _leftover_words(unit: str, person: str) -> list:
+    """Words of a unit once the person's name, dates, digits and filler words are gone."""
+    without_name = re.sub(_name_pattern(person), ' ', _norm(unit))
+    plain = re.sub(r'[\W_\d]+', ' ', _ANY_DATE.sub(' ', without_name))
+    return [word for word in plain.split() if word not in _FILLER_WORDS]
+
+
+def _judge_unit(unit: str, entry: dict, others: list, own_date) -> tuple:
+    folded = _norm(unit)
+    stolen = [other['who'] for other in others if _has_task(unit, other)]
+    if stolen:
+        return 'not_met', 'việc của người khác nằm ở đơn vị của người này: ' + ', '.join(stolen)
+    own_task = _has_task(unit, entry)
+    own_due = own_date.search(folded)
+    if own_task and _ANY_DATE.search(folded) and not own_due:
+        return 'not_met', 'đúng việc nhưng ghi một ngày khác hạn (hay hạn của người khác)'
+    if own_due and not own_task:
+        if _leftover_words(unit, entry['who']):
+            return 'unverified', 'có mô tả việc không khớp cụm đặc trưng nào'
+        return 'not_met', 'có người và hạn mà không có việc nào'
+    return (
+        'unverified',
+        'không trích được việc hay hạn từ đơn vị của người này (tiêu đề, việc không kèm ngày)',
+    )
+
+
+def _judge_person(text: str, units: list, entry: dict, items) -> tuple:
+    own_date = _date_re(entry['when'])
+    others = [other for other in items if other is not entry]
+    # Units that name this person and nobody else.
+    own_units = [
+        unit
+        for unit in units
+        if _has_person(unit, entry['who'])
+        and not any(_has_person(unit, other['who']) for other in others)
+    ]
+    if any(own_date.search(_norm(unit)) and _has_task(unit, entry) for unit in own_units):
+        return (
+            'met',
+            'các cụm việc, người, hạn cùng nằm trong một đơn vị (chỉ báo, chưa phải nghiệm thu)',
+        )
+    if not own_units:
+        if _has_person(text, entry['who']):
+            return (
+                'unverified',
+                'có tên nhưng chỉ trong đơn vị nhắc nhiều người: không trích được quan hệ',
+            )
+        return 'not_met', 'không thấy tên người này ở đâu trong sản phẩm'
+    findings = [_judge_unit(unit, entry, others, own_date) for unit in own_units]
+    failures = [finding for finding in findings if finding[0] == 'not_met']
+    return failures[0] if failures else findings[0]
+
+
+# Only a REVIEW AID, not proof the content is right: it flags likely gaps for a human. When one
+# unit names more than one person the task, person and deadline cannot be tied together, so that
+# person is left "unverified" for someone to read.
 def content_contract(text: str, items) -> dict:
-    """CHỈ BÁO HỖ TRỢ cho người review nội dung, KHÔNG phải chứng nhận nội dung đúng (review e2e vòng 4): khớp cụm từ
-    không hiểu được phủ định, hành động trái nghĩa, sai tháng hay chỉ đúng chủ đề, nên "met" ở đây chỉ nghĩa là các cụm
-    đặc trưng, người và hạn cùng nằm trong một đơn vị. Nghiệm thu nội dung là việc của người review trên file nguyên vẹn.
-
-    items: [{"who", "when", "task", "task_keys": [[cụm,...], ...]}]; một phương án cụm khớp khi MỌI cụm của nó có trong
-    đơn vị. Trả {"verdict": met | not_met | unverified, "items": [{"who", "verdict", "why"}]}.
-    - met: có một đơn vị chỉ nói về người này, chứa đúng cụm việc và đúng hạn.
-    - not_met (có bằng chứng sai rõ): không thấy tên ở đâu trong văn bản; việc của người khác nằm ở đơn vị của người
-      này; có đúng việc mà ghi một ngày khác hạn (hay hạn của người khác); có người và hạn mà không có chữ việc nào.
-    - unverified (không trích được quan hệ): tên chỉ nằm trong đơn vị nhắc nhiều người, chỉ ở dòng tiêu đề, có việc mà
-      không thấy ngày, hay có mô tả việc không khớp cụm nào. Không tính là đạt, không kết luận bộ não làm sai."""
-    import re
     units = _units(text)
-    out, verdicts = [], []
-    for it in items:
-        own_date = _date_re(it["when"])
-        others = [o for o in items if o is not it]
-        # Chỉ đơn vị nói về ĐÚNG MỘT người của hợp đồng: đơn vị có nhiều người thì quan hệ việc/người/hạn không rõ.
-        mine = [u for u in units if _has_person(u, it["who"]) and not any(_has_person(u, o["who"]) for o in others)]
-        any_date = re.compile(r"(?<!\d)\d{1,2}\s*/\s*\d{1,2}(?!\d)")
-        filler = {"hạn", "chót", "người", "phụ", "trách", "việc", "ngày", "deadline", "là", "và"}
-        if any(own_date.search(_norm(u)) and _has_task(u, it) for u in mine):
-            v, why = "met", "các cụm việc, người, hạn cùng nằm trong một đơn vị (chỉ báo, chưa phải nghiệm thu)"
-        elif not mine:
-            if _has_person(text, it["who"]):
-                v, why = "unverified", "có tên nhưng chỉ trong đơn vị nhắc nhiều người: không trích được quan hệ"
-            else:
-                v, why = "not_met", "không thấy tên người này ở đâu trong sản phẩm"
-        else:
-            found = []
-            for u in mine:
-                nu = _norm(u)
-                rest = re.sub(r"(?<!\w)" + re.escape(_norm(it["who"])) + r"(?!\w)", " ", nu)
-                rest = [w for w in re.sub(r"[\W_\d]+", " ", any_date.sub(" ", rest)).split() if w not in filler]
-                wrong_task = [o["who"] for o in others if _has_task(u, o)]
-                if wrong_task:
-                    found.append(("not_met", "việc của người khác nằm ở đơn vị của người này: " + ", ".join(wrong_task)))
-                elif _has_task(u, it) and any_date.search(nu) and not own_date.search(nu):
-                    found.append(("not_met", "đúng việc nhưng ghi một ngày khác hạn (hay hạn của người khác)"))
-                elif own_date.search(nu) and not _has_task(u, it):
-                    found.append(("unverified", "có mô tả việc không khớp cụm đặc trưng nào") if rest else
-                                 ("not_met", "có người và hạn mà không có việc nào"))
-                else:
-                    found.append(("unverified", "không trích được việc hay hạn từ đơn vị của người này "
-                                                "(tiêu đề, việc không kèm ngày)"))
-            bad = [f for f in found if f[0] == "not_met"]
-            v, why = bad[0] if bad else found[0]
-        out.append({"who": it["who"], "verdict": v, "why": why})
-        verdicts.append(v)
-    overall = "met" if verdicts and all(x == "met" for x in verdicts) else (
-        "not_met" if "not_met" in verdicts else "unverified")
-    return {"verdict": overall, "items": out}
+    results = []
+    for entry in items:
+        verdict, why = _judge_person(text, units, entry, items)
+        results.append({'who': entry['who'], 'verdict': verdict, 'why': why})
+    verdicts = [result['verdict'] for result in results]
+    if verdicts and all(verdict == 'met' for verdict in verdicts):
+        overall = 'met'
+    elif 'not_met' in verdicts:
+        overall = 'not_met'
+    else:
+        overall = 'unverified'
+    return {'verdict': overall, 'items': results}
 
 
-def preserve_artifact(src: Path, dest: Path) -> dict:
-    """Chép NGUYÊN VẸN file sản phẩm ra ngoài thư mục tạm của pilot trước khi dọn, để người review đọc đúng bytes đã
-    chấm (review e2e vòng 4). Kiểm hash bản chép bằng hash nguồn. Trả {"saved": tên file, "sha256", "bytes", "ok"}."""
-    import hashlib
+def _sha256_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def preserve_artifact(src: Path, target: Path) -> dict:
+    """Byte-for-byte copy of the product out of the pilot temp folder before it is cleaned up,
+    with the copy's hash checked against the original."""
     import shutil
-    src, dest = Path(src), Path(dest)
-    if not src.is_file():
-        return {"saved": "", "sha256": "", "bytes": 0, "ok": False}
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dest)
-    a = hashlib.sha256(src.read_bytes()).hexdigest()
-    b = hashlib.sha256(dest.read_bytes()).hexdigest()
-    return {"saved": dest.name, "sha256": b, "bytes": dest.stat().st_size, "ok": a == b}
 
+    source = Path(src)
+    copy = Path(target)
+    if not source.is_file():
+        return {'saved': '', 'sha256': '', 'bytes': 0, 'ok': False}
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, copy)
+    original_hash = _sha256_of(source)
+    copy_hash = _sha256_of(copy)
+    return {
+        'saved': copy.name,
+        'sha256': copy_hash,
+        'bytes': copy.stat().st_size,
+        'ok': original_hash == copy_hash,
+    }
 
-# ───────────── Pilot lần 3 (achieve qua phản hồi): giữ chỗ lượt chat, ảnh chụp brain, lần tìm tool ─────────────
 
 class TurnLedger:
-    """Sổ lượt CHAT của pilot (review đường công cụ, điểm 1): giữ chỗ TRƯỚC mỗi lần gửi và ghi xuống đĩa ngay, nên
-    lượt bị timeout hay lỗi vẫn được tính. Không có đường thử lại: hết chỗ thì reserve trả False. Đọc lại từ file ở mỗi
-    lần gọi, nên một đối tượng mới (bộ chạy dựng lại) vẫn thấy các lượt đã giữ."""
+    """Chat-turn budget kept on disk. A turn is booked BEFORE sending and written immediately, so
+    a rebuilt runner (a new object) still sees what was already booked."""
 
     def __init__(self, path: Path, limit: int):
-        self.path, self.limit = Path(path), int(limit)
+        self.path = Path(path)
+        self.limit = int(limit)
 
     def entries(self) -> list:
         try:
-            return list(json.loads(self.path.read_text(encoding="utf-8")))
-        except Exception:  # noqa: BLE001 - chưa có file: chưa giữ lượt nào
+            return list(json.loads(self.path.read_text(encoding='utf-8')))
+        except Exception:  # noqa: BLE001
             return []
 
-    def _write(self, rows: list) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8", newline="\n")
-        os.replace(tmp, self.path)
+    def _write(self, row_list: list) -> None:
+        staging = self.path.with_suffix('.tmp')
+        staging.write_text(json.dumps(row_list, ensure_ascii=False), encoding='utf-8', newline='\n')
+        os.replace(staging, self.path)
 
     def reserve(self, label: str) -> bool:
-        rows = self.entries()
-        if len(rows) >= self.limit or any(r.get("label") == label for r in rows):
+        booked = self.entries()
+        full = len(booked) >= self.limit
+        if full or any(turn.get('label') == label for turn in booked):
             return False
-        rows.append({"label": label, "status": "reserved"})
-        self._write(rows)
+        booked.append({'label': label, 'status': 'reserved'})
+        self._write(booked)
         return True
 
     def settle(self, label: str, status: str) -> None:
-        rows = self.entries()
-        for r in rows:
-            if r.get("label") == label:
-                r["status"] = status
-        self._write(rows)
+        booked = self.entries()
+        for turn in booked:
+            if turn.get('label') == label:
+                turn['status'] = status
+        self._write(booked)
 
     def used(self) -> int:
         return len(self.entries())
 
 
-def snapshot_files(root: Path, skip=("Naota",)) -> dict:
-    """{đường dẫn tương đối: sha256} của mọi file trong brain (bỏ thư mục hệ thống trong `skip`). Dùng để biết bộ não
-    đã ghi gì trong lượt chat, kể cả khi pilot dừng sớm (review pilot lần 2)."""
-    import hashlib
-    root = Path(root)
-    out = {}
-    for p in sorted(root.rglob("*")):
-        rel = p.relative_to(root).as_posix()
-        if not p.is_file() or rel.split("/", 1)[0] in skip:
-            continue
-        out[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
-    return out
+def snapshot_files(root: Path, skip=('Naota',)) -> dict:
+    base = Path(root)
+    hashes = {}
+    for path in sorted(base.rglob('*')):
+        relative = path.relative_to(base).as_posix()
+        top = relative.split('/', 1)[0]
+        if path.is_file() and top not in skip:
+            hashes[relative] = _sha256_of(path)
+    return hashes
 
 
-def snapshot_diff(before: dict, after: dict) -> dict:
-    return {"added": sorted(k for k in after if k not in before),
-            "changed": sorted(k for k in after if k in before and after[k] != before[k]),
-            "removed": sorted(k for k in before if k not in after)}
+def snapshot_diff(before_snap: dict, after_snap: dict) -> dict:
+    """What a chat turn did to the brain, available even if the pilot stopped early."""
+    common = [key for key in after_snap if key in before_snap]
+    return {
+        'added': sorted(key for key in after_snap if key not in before_snap),
+        'changed': sorted(key for key in common if after_snap[key] != before_snap[key]),
+        'removed': sorted(key for key in before_snap if key not in after_snap),
+    }
 
 
-SEARCH_TOOLS = ("ToolSearch", "naota_search_tools")
+SEARCH_TOOLS = ('ToolSearch', 'naota_search_tools')
+
+
+def _frames_naming(tool_frames, names) -> list:
+    return [
+        frame
+        for frame in tool_frames or []
+        if any(name in json.dumps(frame, ensure_ascii=False) for name in names)
+    ]
 
 
 def search_calls(tool_frames) -> list:
-    """Các khung công cụ có dính tới việc TÌM tool (ToolSearch của Claude Code, naota_search_tools của hub), giữ cả
-    đầu vào và kết quả như khung đã ghi. Không suy ra gì thêm: không thấy khung nào thì chỉ nghĩa là trace không ghi."""
-    out = []
-    for f in tool_frames or []:
-        blob = json.dumps(f, ensure_ascii=False)
-        if any(n in blob for n in SEARCH_TOOLS):
-            out.append(f)
-    return out
+    """Tool-search frames exactly as recorded. An empty answer may just mean the trace had none."""
+    return _frames_naming(tool_frames, SEARCH_TOOLS)
 
 
 def goal_tool_calls(tool_frames) -> list:
-    """Các khung công cụ có nhắc naota_goal hay naota_task (gọi, hay kết quả trả về)."""
-    return [f for f in tool_frames or [] if any(n in json.dumps(f, ensure_ascii=False)
-                                                for n in ("naota_goal", "naota_task"))]
+    return _frames_naming(tool_frames, ('naota_goal', 'naota_task'))

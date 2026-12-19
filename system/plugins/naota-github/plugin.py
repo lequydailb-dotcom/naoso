@@ -14,7 +14,7 @@ Ops:
   reach the chat; the merge waits for it. Default reviewer: the chat's own engine and model.
 - review_skip [repo]: the person chose to skip the open findings; merges when CI is green.
 - rerun [repo]: the person asked to rerun the PR's red CI (a job that never ran, a flaky runner). Reruns the failed
-  GitHub Actions jobs of the PR's head; needs Actions "Read and write" on Naota's GitHub token.
+  GitHub Actions jobs of the PR's head; needs Actions "Read and write" on NAOSO's GitHub token.
 """
 from __future__ import annotations
 

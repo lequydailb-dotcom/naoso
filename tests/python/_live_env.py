@@ -1,71 +1,96 @@
-"""Keep tests away from the live Naota they may be started next to.
+"""Stop a test run from touching the real NAOSO installed on the same machine.
 
-Owner incident 2026-11-22 (and 2026-11-12 before it): on a VPS, Naota itself runs this repo's tests inside the live
-container, whose environment holds NAOTA_STATE_DIR=/data/state (the real settings.json), BRAINS_DIR=/brains and
-NAOTA_ADMIN_PASSWORD. tests/run.py passed that environment to every test, and about two hundred test files only set
-their temp state folder with `os.environ.setdefault("NAOTA_STATE_DIR", ...)`, which keeps the live one. A test that
-writes the account then writes it into the owner's machine. Both times the owner's password was gone right after a
-test run, which left the public account form open to a stranger.
+Why this exists (2026-11-12 and again 2026-11-22): on a VPS the test suite ran inside the live
+container. That environment carries NAOTA_STATE_DIR=/data/state (where the real settings.json
+lives), BRAINS_DIR=/brains and NAOTA_ADMIN_PASSWORD. tests/run.py passed it straight to each test,
+and roughly two hundred tests used `os.environ.setdefault('NAOTA_STATE_DIR', ...)`, which leaves an
+existing value alone. The test that creates the admin account therefore wrote into the owner's
+state, and twice the owner's password vanished, leaving the sign-up page open to strangers.
 
-`scrub(env)` removes that inheritance, the same way for the runner (the environment it hands each test) and for every
-test process (`_paths` calls it on import, so `python tests/python/test_x.py` and pytest are covered too):
-- a folder variable that does not point inside the temp folder is dropped, so each test falls back to its own;
-- the deploy variables (admin account, bind address, deploy target) are always dropped: CI never sets them, so a
-  test sees exactly what it sees on CI.
-A process that already went through it carries NAOTA_TEST_ENV_SCRUBBED, so a test that sets one of these on purpose
-for a child process keeps it.
+`scrub(env)` cuts that inheritance. The runner applies it to every child environment, and each
+test process applies it again when `_paths` is imported, so a bare `python tests/python/test_x.py`
+or a pytest run is protected too. The rules:
+- a data-folder variable survives only if it points somewhere under a temp folder; otherwise it is
+  removed and the test uses its own folder;
+- deploy variables (admin login, bind address, deploy target and so on) are always removed. CI
+  never sets them, so a local run sees the same thing CI sees.
+After one pass the environment carries NAOTA_TEST_ENV_SCRUBBED, so later passes leave it alone and
+a test can still hand one of these variables to a child process on purpose.
 """
+
 from __future__ import annotations
 
 import os
 import tempfile
 from pathlib import Path
 
-MARK = "NAOTA_TEST_ENV_SCRUBBED"
+SCRUBBED_FLAG = 'NAOTA_TEST_ENV_SCRUBBED'
 
-# Folders that hold the owner's data. Kept only when a test pointed them into the temp folder.
-DIR_VARS = ("NAOTA_STATE_DIR", "BRAINS_DIR", "BRAIN_PATH", "OBSIDIAN_VAULT_PATH", "NAOTA_SESSIONS_DB")
+# Where the owner's data lives. Only a value under a temp folder is trusted to be a test's own.
+DATA_DIR_VARS = (
+    'NAOTA_STATE_DIR',
+    'BRAINS_DIR',
+    'BRAIN_PATH',
+    'OBSIDIAN_VAULT_PATH',
+    'NAOTA_SESSIONS_DB',
+)
 
-# Settings of the deployed machine. A test that needs one sets it itself.
-DEPLOY_VARS = ("NAOTA_ADMIN_PASSWORD", "NAOTA_ADMIN_USER", "NAOTA_RESET_2FA", "NAOTA_REQUIRE_LOGIN", "NAOTA_SETUP_2FA",
-               "NAOTA_HOST", "NAOTA_BIND", "NAOTA_PORT", "NAOTA_HOST_PORT", "NAOTA_DEPLOY_TARGET",
-               "NAOTA_AUTO_UPDATE", "DOMAIN_NAME", "NAOTA_NAME", "WATCHTOWER_TOKEN")
+# Configuration of a deployed server. Tests that need one of these set it explicitly.
+DEPLOY_SETTINGS = (
+    'NAOTA_ADMIN_PASSWORD',
+    'NAOTA_ADMIN_USER',
+    'NAOTA_RESET_2FA',
+    'NAOTA_REQUIRE_LOGIN',
+    'NAOTA_SETUP_2FA',
+    'NAOTA_HOST',
+    'NAOTA_BIND',
+    'NAOTA_PORT',
+    'NAOTA_HOST_PORT',
+    'NAOTA_DEPLOY_TARGET',
+    'NAOTA_AUTO_UPDATE',
+    'DOMAIN_NAME',
+    'NAOTA_NAME',
+    'WATCHTOWER_TOKEN',
+)
+
+TEMP_VARS = ('NAOTA_TEST_TMP', 'TMP', 'TEMP', 'TMPDIR')
 
 
-def _temp_roots(env) -> list:
-    roots = [tempfile.gettempdir()]
-    for k in ("NAOTA_TEST_TMP", "TMP", "TEMP", "TMPDIR"):
-        if env.get(k):
-            roots.append(env[k])
-    out = []
-    for r in roots:
-        try:
-            out.append(Path(r).resolve())
-        except (OSError, RuntimeError):
-            continue
-    return out
-
-
-def _inside(path: str, roots) -> bool:
+def _real_path(raw):
+    """Fully resolved Path, or None when the path cannot be resolved at all."""
     try:
-        p = Path(path).resolve()
+        return Path(raw).resolve()
     except (OSError, RuntimeError):
-        return False
-    return any(p == r or r in p.parents for r in roots)
+        return None
+
+
+def _temp_folders(env) -> list:
+    candidates = [tempfile.gettempdir()] + [env[name] for name in TEMP_VARS if env.get(name)]
+    resolved = (_real_path(raw) for raw in candidates)
+    return [root for root in resolved if root is not None]
+
+
+def _inside(path: str, temp_roots) -> bool:
+    target = _real_path(path)
+    return target is not None and any(
+        target == root or root in target.parents for root in temp_roots
+    )
 
 
 def scrub(env=None, *, mark: bool = True):
-    """Drop the live machine's folders and deploy settings from `env` (os.environ when None). Returns it."""
-    env = os.environ if env is None else env
-    if env.get(MARK):
+    """Drop inherited live-server variables from `env` (os.environ by default) and return it."""
+    if env is None:
+        env = os.environ
+    if env.get(SCRUBBED_FLAG):
         return env
-    roots = _temp_roots(env)
-    for k in DIR_VARS:
-        v = env.get(k)
-        if v is not None and not _inside(v, roots):
-            env.pop(k, None)
-    for k in DEPLOY_VARS:
-        env.pop(k, None)
+    trusted_roots = _temp_folders(env)
+    untrusted = [
+        name
+        for name in DATA_DIR_VARS
+        if env.get(name) is not None and not _inside(env[name], trusted_roots)
+    ]
+    for name in untrusted + list(DEPLOY_SETTINGS):
+        env.pop(name, None)
     if mark:
-        env[MARK] = "1"
+        env[SCRUBBED_FLAG] = '1'
     return env

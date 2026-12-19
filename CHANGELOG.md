@@ -6,6 +6,117 @@ Lịch sử phiên bản NAOSO. Bản mới nhất ở trên cùng. Xem ngay tro
 
 Định dạng: mỗi phiên bản là một khối `## [x.y.z] - ngày`, bên dưới nhóm thay đổi theo `### Thêm mới / Sửa lỗi / Cải thiện / Bảo mật`.
 
+## [1.160.1] - 2026-12-19
+### Sửa lỗi
+- **Trang chia sẻ không còn bị treo khi ghi chú có dòng bắt đầu bằng dấu |.** Dòng đó giờ hiện như chữ thường, trang mở ra bình thường.
+
+## [1.160.0] - 2026-12-19
+### Thêm mới
+- **Quay lại bản trước của một gói trong Chợ ứng dụng.** Cập nhật gói xong, NAOSO cất bản cũ trên máy. Bản mới chạy không ổn thì bấm **Quay lại bản ...** ngay trên thẻ gói. Bấm lần nữa là lên lại bản mới.
+- Cài đặt, dữ liệu và công tắc bật tắt của gói giữ nguyên khi quay lại. Bản cũ bị sửa trên máy hoặc không hợp với bản NAOSO đang chạy thì NAOSO nói rõ và không chạy nó.
+- **Bản mới không chạy được thì NAOSO tự giữ bản đang dùng**, không để gói đứng im.
+
+## [1.159.0] - 2026-12-19
+### Sửa lỗi
+- **Gửi tin từ khung Bàn với Agent không còn làm bot nghỉ.** Trước đây bấm "Gửi khách" trên thẻ tin Agent soạn thì bot dừng trả lời khách đó như khi bạn tự nhắn. Giờ bot vẫn trực, và tin này được tính là việc NAOSO làm ở tab Thống kê.
+- Muốn tự trả lời tiếp thì bấm **Để tôi trả lời** ngay trên thông báo vừa hiện. Cuộc chat bạn đã chọn tự trả lời thì vẫn giữ như cũ.
+
+## [1.158.0] - 2026-12-18
+### Cải thiện
+- **Mã nguồn NAOSO được viết lại theo cách trình bày riêng.** Bạn dùng không thấy gì khác: mọi tính năng chạy y như cũ.
+
+## [1.157.0] - 2026-12-18
+### Thêm mới
+- **Báo cáo sáng gửi được về Zalo của bạn.** Ở tab Thống kê trang Chatbot, khi đã bật Báo cáo sáng, tick thêm ô "Gửi cả về Zalo" là mỗi sáng báo cáo tới Zalo qua bot Zalo của bạn (trang Kênh), cùng lúc với chuông và Telegram.
+- Ô này tắt sẵn. Bot Zalo chưa bật, hoặc danh sách người được phép có nhiều hơn một người, thì NAOSO nói rõ lý do và không gửi cho ai khác.
+
+## [1.156.0] - 2026-12-18
+### Sửa lỗi
+- **Bot không còn tốn thêm một lượt vô ích khi chạm hạn mức token mỗi phút.** Trước đây lỗi "quá hạn mức" của Groq hay lỗi "quá dài" bị hiểu nhầm là ảnh khách gửi quá nặng, NAOSO thu nhỏ ảnh rồi gửi lại ngay và lại dính đúng lỗi đó.
+- Ảnh thật sự quá nặng thì vẫn được thu nhỏ và gửi lại như bản 1.151.0.
+
+## [1.155.0] - 2026-12-18
+### Thêm mới
+- **NAOSO tự dọn nhật ký phiên Codex cũ.** Mỗi ngày một lần, nhật ký không dùng quá 7 ngày bị xoá, mỗi tài khoản ChatGPT giữ dưới 3 GB. Máy chủ không còn đầy ổ vì thư mục Codex phình lên hàng chục GB.
+- **Chat cũ vẫn dùng tiếp được**, NAOSO tự nạp lại từ lịch sử của mình. Thống kê token được cập nhật trước mỗi lần dọn nên không mất số liệu.
+- Muốn tắt thì đặt `NAOTA_CODEX_LOG_CLEANUP=0`.
+
+## [1.154.0] - 2026-12-18
+### Cải thiện
+- **Trang Công việc mở nhanh dù đã có rất nhiều việc cũ.** Thử với 200.000 việc: mở bảng từ gần 2 giây còn dưới 0,1 giây. Tốc độ không còn phụ thuộc số việc đã lưu.
+- **Thống kê việc và số việc trên thẻ từng trợ lý tải nhanh hơn nhiều lần** khi có nhiều nhóm và nhiều lịch sử.
+- **Tìm trong chat nhóm nhanh hơn khoảng 10 lần** ở nhóm có nhiều tin. Hàng đợi và chi tiết việc của nhóm cũng mở nhanh hơn.
+- File `Naota/kanban.json` luôn giữ các việc đang làm, kể cả khi bảng có hơn 5.000 việc.
+
+## [1.153.0] - 2026-12-18
+### Bảo mật
+- **Bot trả lời khách chạy trên Antigravity CLI giờ chỉ có đúng quyền của bot.** Trước đây CLI này nạp cả cấu hình dùng chung của máy, khách lạ có thể chạm tới công cụ của chủ. Nay bot vẫn giữ model bạn chọn, nhưng chỉ thấy công cụ của chính nó; công cụ đọc file và chạy lệnh riêng của CLI bị chặn. Model cố với tới thì lượt bị cắt trước khi khách nhận được gì, rồi hỏi lại một lần.
+- Bot cần bản `agy` có lệnh `acp`; thiếu thì thẻ bot nói rõ cần cập nhật. Bot Toàn quyền chạy như cũ.
+
+### Sửa lỗi
+- **Bot Zalo nhận ra mình bị tag ngay cả sau khi khởi động lại**, không còn im khi khách tag bot trong nhóm.
+- Lượt Antigravity không có câu trả lời giờ báo đúng nguyên nhân, không bảo nâng cấp CLI nữa.
+
+## [1.152.0] - 2026-12-17
+### Thêm mới
+- **Báo cáo sáng kèm số bán từ POS.** Ở ô Báo cáo sáng (tab Thống kê trang Chatbot) có thêm ô **Kèm số bán POS**, tắt sẵn. Tick vào thì mỗi sáng báo cáo có số đơn và doanh thu hôm qua so với hôm kia, đọc từ POS đã nối vào bộ não chính.
+- NAOSO chỉ đọc POS, không sửa gì. Đơn huỷ hay hoàn không tính. Không đọc được POS thì báo cáo nói rõ lý do, không đoán số.
+
+## [1.151.0] - 2026-12-17
+### Sửa lỗi
+- **Ảnh nặng quá cũng được xem.** Ảnh dán vào chat hay ảnh khách gửi bot mà vượt cỡ nhà cung cấp cho phép thì NAOSO tự thu nhỏ rồi gửi lại cho đúng model đó, không còn báo nhầm "model không nhìn được ảnh" hay tốn thêm một bộ não khác xem hộ.
+
+## [1.150.0] - 2026-12-17
+### Sửa lỗi
+- **Dùng API key cũng xem được ảnh dán vào chat.** Với OpenRouter, Gemini API, Anthropic API..., ảnh kéo thả hay dán vào khung chat giờ tới thẳng model đang chạy. Model không nhận ảnh thì NAOSO nói rõ, không đoán.
+- **Thẻ Claude Code trên Windows báo khi chưa có token dài hạn**, bằng dòng vàng cạnh nút Dán token.
+
+## [1.149.0] - 2026-12-17
+### Thêm mới
+- **Tìm Fanpage trong hộp Fanpage đã kết nối.** Có từ 5 trang trở lên thì có ô tìm: gõ tên trang (không dấu cũng được), Page ID, Instagram hay tên bot là lọc ra ngay.
+### Cải thiện
+- **Nút trên mỗi Fanpage gọn thành biểu tượng** trên một hàng. Các hộp kết nối không còn tràn ra ngoài màn hình điện thoại.
+
+## [1.148.0] - 2026-12-17
+### Sửa lỗi
+- **Hết hộp lỗi "Can not find script file" bật lên mỗi phút trên Windows.** Gỡ NAOSO giờ xoá luôn tác vụ canh máy chủ; tác vụ cũ được tự đăng ký lại khi khởi động.
+### Cải thiện
+- **Tải cả thư mục có báo "Đang nén" kèm thanh phần trăm thật.** Không còn trông như bấm hụt khi thư mục lớn; dòng báo tự tắt khi file bắt đầu tải về.
+
+## [1.147.0] - 2026-12-16
+### Thêm mới
+- **Báo cáo sáng một chạm.** Trang Chatbot, tab Thống kê có ô **Báo cáo sáng**. Tick một lần là mỗi sáng (7:00, đổi giờ được) NAOSO gửi về chuông và Telegram số khách nhắn, khách mới, tin khách, số tin A.I. và bạn trả lời của hôm qua, so với hôm kia.
+- Báo cáo kèm số khách **đang chờ bạn trả lời** và **đơn nháp chờ duyệt**, để mở máy là biết việc đầu ngày. Không tốn lượt model nào. Mặc định tắt; bấm **Gửi thử** để xem ngay một bản.
+
+## [1.146.0] - 2026-12-16
+### Bảo mật
+- **Mật khẩu nằm trong đường link được che.** Link dạng `https://tên:mật-khẩu@máy` (proxy, kho git, máy chủ nội bộ) hiện trong kết quả lệnh, lỗi hay nhật ký giờ chỉ còn `tên:***@máy`.
+
+## [1.145.0] - 2026-12-16
+### Bảo mật
+- **Mã phiên đăng nhập không còn nằm nguyên văn trên đĩa.** NAOSO chỉ lưu bản băm, ai đọc được file phiên cũng không đăng nhập thành bạn được. Cập nhật không làm bạn bị đăng xuất.
+### Sửa lỗi
+- **Bảy thông báo ngắn trước đây không bao giờ hiện, giờ đã hiện**, ví dụ khi bật tắt "tự xếp chat vào dự án" hay khi đổi tên file trùng tên.
+### Cải thiện
+- **Thông báo dài đọc được trên điện thoại:** rộng theo chữ và ở lại lâu hơn khi câu dài.
+
+## [1.144.0] - 2026-12-16
+### Thêm mới
+- **Giờ trực của bot có ô Múi giờ.** Mặc định theo múi giờ trong Cài đặt. Bot bán cho khách ở nơi khác thì chọn múi giờ của khách, để 08:00 là 08:00 giờ bên đó.
+### Sửa lỗi
+- **Bot và nút A.I. trả lời không còn báo lỗi ngay khi ChatGPT quá tải.** NAOSO tự thử lại vài lần; bot bật "Model hết lượt hoặc quá tải" thì chuyển sang model kế tiếp. Lượt trả lời đầu sau khi khởi động không còn làm khựng các bot khác.
+### Cải thiện
+- **A.I. trả lời soạn nhanh hơn.** Tra tài liệu, xem ảnh khách gửi và đoán cách xưng hô chạy cùng lúc, khách mới không còn chờ thêm tới 12 giây.
+
+## [1.143.0] - 2026-12-16
+### Thêm mới
+- **Chọn cỡ chữ cho cả app: Nhỏ, Vừa, Lớn, Rất lớn.** Ở đầu tab Chung trong Cài đặt. Bấm là đổi ngay, mỗi máy nhớ riêng. Trên máy tính, mục này chỉ cách phóng to bằng Ctrl và dấu +.
+### Sửa lỗi
+- **Hòm thư Chatbot lúc trống không còn lệch:** biểu tượng (i) và biểu tượng trong nút không còn bị vẽ to và mờ.
+- **Dải báo "Chưa kết nối Model AI" hiện đúng câu ngay** khi vừa mở app, không còn hiện mã kỹ thuật.
+### Cải thiện
+- **Chuyển trang nhanh hơn hẳn, nhất là trên điện thoại:** bỏ hiệu ứng mờ dần, trang mới hiện ngay. Nền sao nghỉ hẳn khi bạn đang ở trang khác.
+
 ## [1.142.0] - 2026-12-15
 ### Thêm mới
 - **Khách chốt đơn là có đơn nháp chờ bạn duyệt.** Bật ở trang Chatbot, phần cài đặt của bot: "Khách chốt đơn: tự tạo đơn nháp". Khách gửi số điện thoại hoặc nói chốt, giao về... rồi ngưng nhắn vài phút thì A.I. tự điền đơn nháp trong bảng Thông tin của cuộc chat và báo bạn ở chuông.

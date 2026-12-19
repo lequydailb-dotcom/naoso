@@ -1,59 +1,76 @@
-"""Ngôn ngữ giao diện khi nâng cấp: máy mới theo trình duyệt, máy cũ giữ tiếng Việt.
+"""Interface language after an upgrade: a fresh install follows the browser, an old one stays Vietnamese.
 
-    python tests/run.py ui_lang_ban_cu
+    python tests/run.py ui_lang_ban_cu      (no network)
 
-`locale.ui_lang` mặc định là "" (chưa chọn), để dashboard đoán theo trình duyệt rồi
-ghi lại. Cái giá phải canh: máy cài TRƯỚC khi có khối locale có settings.json không chứa khoá
-này. Đọc ra "" là người dùng Việt có trình duyệt để tiếng Anh bị đổi giao diện trong im lặng.
+`locale.ui_lang` defaults to "" (nothing picked yet) so the dashboard can guess from the
+browser and store the result. The catch: installs older than the locale block have a
+settings.json without that key. Reading "" there would quietly switch a Vietnamese owner whose
+browser happens to be in English over to the English interface.
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401
+
+from _paths import SERVER  # noqa: F401  - puts server/ on sys.path
 import json
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-_tmp = Path(tempfile.mkdtemp(prefix="naota-uilang-"))
-os.environ["NAOTA_STATE_DIR"] = str(_tmp)
-import config as cfgmod  # noqa: E402
+state_dir = Path(tempfile.mkdtemp(prefix='naota-uilang-'))
+os.environ['NAOTA_STATE_DIR'] = str(state_dir)
+import config  # noqa: E402
 
-cfgmod.SETTINGS_PATH = _tmp / "settings.json"
-_fails = []
-
-
-def check(ten, ok):
-    print(f"{'ok  ' if ok else 'FAIL'} {ten}")
-    if not ok:
-        _fails.append(ten)
+config.SETTINGS_PATH = state_dir / 'settings.json'
+failures = []
 
 
-def doc(noi_dung):
-    p = cfgmod.SETTINGS_PATH
-    if noi_dung is None:
-        p.unlink(missing_ok=True)
-    else:
-        p.write_text(json.dumps(noi_dung), encoding="utf-8")
-    cfgmod._SETTINGS_CACHE["sig"] = None
-    return (cfgmod.read_settings().get("locale") or {}).get("ui_lang")
+def check(label, passed):
+    print(f'{"ok  " if passed else "FAIL"} {label}')
+    if not passed:
+        failures.append(label)
 
 
-check("máy mới tinh (chưa có settings.json) -> rỗng, để dashboard đoán", doc(None) == "")
-check("máy cũ có settings.json nhưng chưa từng có khối locale -> vi",
-      doc({"workspace_name": "Shop", "setup_done": True}) == "vi")
-check("máy cũ có locale mà thiếu ui_lang -> vi", doc({"locale": {"tz": "Asia/Ho_Chi_Minh"}}) == "vi")
-check("máy đã lưu en -> giữ en", doc({"locale": {"ui_lang": "en"}}) == "en")
-check("máy cài (đã ghi ui_lang rỗng) -> vẫn rỗng, chưa ai chọn",
-      doc({"setup_done": True, "locale": {"ui_lang": ""}}) == "")
-# Ghi lại qua write_settings không được biến "vi" suy ra thành thứ khác, và máy mới ghi lần
-# đầu thì phải giữ được trạng thái "chưa chọn".
-doc(None)
-cfgmod.write_settings(cfgmod.read_settings())
-cfgmod._SETTINGS_CACHE["sig"] = None
-check("máy mới ghi settings lần đầu -> ui_lang vẫn rỗng",
-      (cfgmod.read_settings().get("locale") or {}).get("ui_lang") == "")
+def stored_ui_lang():
+    """Drop the settings cache and read locale.ui_lang the way the server would."""
+    config._SETTINGS_CACHE['sig'] = None
+    return (config.read_settings().get('locale') or {}).get('ui_lang')
+
+
+def ui_lang_for(settings_on_disk):
+    """Put `settings_on_disk` in place (None means no file at all) and read the language."""
+    if settings_on_disk is not None:
+        config.SETTINGS_PATH.write_text(json.dumps(settings_on_disk), encoding='utf-8')
+        return stored_ui_lang()
+    config.SETTINGS_PATH.unlink(missing_ok=True)
+    return stored_ui_lang()
+
+
+CASES = [
+    ('máy mới tinh (chưa có settings.json) -> rỗng, để dashboard đoán', None, ''),
+    (
+        'máy cũ có settings.json nhưng chưa từng có khối locale -> vi',
+        {'workspace_name': 'Shop', 'setup_done': True},
+        'vi',
+    ),
+    ('máy cũ có locale mà thiếu ui_lang -> vi', {'locale': {'tz': 'Asia/Ho_Chi_Minh'}}, 'vi'),
+    ('máy đã lưu en -> giữ en', {'locale': {'ui_lang': 'en'}}, 'en'),
+    (
+        'máy cài (đã ghi ui_lang rỗng) -> vẫn rỗng, chưa ai chọn',
+        {'setup_done': True, 'locale': {'ui_lang': ''}},
+        '',
+    ),
+]
+for label, on_disk, expected in CASES:
+    check(label, ui_lang_for(on_disk) == expected)
+
+# Saving through write_settings must not turn an inferred value into something else, and the
+# very first save on a fresh install has to keep the "nothing picked" state.
+ui_lang_for(None)
+fresh_settings = config.read_settings()
+config.write_settings(fresh_settings)
+check('máy mới ghi settings lần đầu -> ui_lang vẫn rỗng', stored_ui_lang() == '')
 
 print()
-if _fails:
-    print(f"THẤT BẠI {len(_fails)}: {_fails}")
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
-print("OK - test_ui_lang_ban_cu: tất cả pass")
+print('OK - test_ui_lang_ban_cu: tất cả pass')

@@ -1,88 +1,175 @@
-/* Performance phase 3: the service worker's fallback when the server cannot be reached.
+/* Performance phase 3: what the service worker serves when the server is out of reach.
 
        node tests/js/test_hieu_nang_gd3.js
 
-   sw.js still caches NOTHING in the normal case (the reason is written at its top: a caching worker serves old code
-   after every update). One narrow exception: opening "/" and the i18n dictionaries always ask the server first and
-   take its answer; only when the server cannot be reached (network error, 502, 503, 504, 520-530) the last good copy
-   is served, so the owner sees Naota with the "Reconnecting" pill instead of an error page. freshness.js then asks
-   for the version right away and reloads a stale shell once the server is back. The pet's CSS rest has its own test
-   (test_pet_nghi_yen.js). */
-const fs = require("fs");
-const path = require("path");
-const vm = require("vm");
-const ROOT = path.join(__dirname, "../..");
-const fails = [];
-function check(name, cond) { console.log((cond ? "ok   " : "FAIL ") + name); if (!cond) fails.push(name); }
-const read = rel => fs.readFileSync(path.join(ROOT, rel), "utf8");
+   Normally sw.js caches nothing at all (its header explains why: a caching worker keeps serving
+   old code after each update). There is one small exception. The "/" page and the i18n
+   dictionaries always go to the server first and use its reply; only when the server cannot be
+   reached (network error, 502, 503, 504, 520-530) is the last good copy served, so the owner sees
+   NAOSO with the "Reconnecting" pill rather than an error page. freshness.js then checks the
+   version straight away and reloads an outdated shell once the server is back. The pet's CSS rest
+   is covered elsewhere (test_pet_nghi_yen.js). */
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 
-const sw = read("dashboard/sw.js");
-check("push and notification click are still there", /addEventListener\("push"/.test(sw) && /addEventListener\("notificationclick"/.test(sw));
+const repoRoot = path.join(__dirname, '../..');
+const readRepoFile = (relative) => fs.readFileSync(path.join(repoRoot, relative), 'utf8');
 
-// Run sw.js in a fake worker: a cache store, a network we control.
-function worker(net) {
-  const store = {};
-  const handlers = {};
-  const self = {
-    location: { origin: "https://naota.example" },
-    addEventListener: (n, fn) => { handlers[n] = fn; },
-    skipWaiting() {}, clients: { claim: async () => {} },
+const failures = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failures.push(label);
+}
+
+const ORIGIN = 'https://naota.example';
+const NOT_HANDLED = 'untouched';
+
+const workerSource = readRepoFile('dashboard/sw.js');
+check(
+  'push and notification click handlers are still registered',
+  /addEventListener\(["']push["']/.test(workerSource) &&
+    /addEventListener\(["']notificationclick["']/.test(workerSource),
+);
+
+// Load sw.js into a sandbox with an in-memory cache and a network function the test drives.
+function bootWorker(network) {
+  const cached = {};
+  const listeners = {};
+  const fakeSelf = {
+    location: { origin: ORIGIN },
+    addEventListener: (type, handler) => {
+      listeners[type] = handler;
+    },
+    skipWaiting() {},
+    clients: { claim: async () => {} },
     registration: {},
   };
-  const caches = {
-    open: async () => ({ put: async (k, r) => { store[k] = r; } }),
-    match: async (k) => store[k],
-    keys: async () => [], delete: async () => true,
+  const fakeCaches = {
+    open: async () => ({
+      put: async (key, response) => {
+        cached[key] = response;
+      },
+    }),
+    match: async (key) => cached[key],
+    keys: async () => [],
+    delete: async () => true,
   };
-  const ctx = vm.createContext({ self, caches, fetch: net, URL, Promise, console });
-  vm.runInContext(sw, ctx);
-  async function go(url, mode) {
-    let reply = "untouched";
-    const req = { url, method: "GET", mode: mode || "cors" };
-    handlers.fetch({ request: req, respondWith: (p) => { reply = p; } });
-    return reply === "untouched" ? reply : await reply;
+  const sandbox = vm.createContext({
+    self: fakeSelf,
+    caches: fakeCaches,
+    fetch: network,
+    URL,
+    Promise,
+    console,
+  });
+  vm.runInContext(workerSource, sandbox);
+
+  // Fire one fetch event; returns NOT_HANDLED when the worker leaves it to the browser.
+  async function request(url, mode) {
+    let answer = NOT_HANDLED;
+    listeners.fetch({
+      request: { url, method: 'GET', mode: mode || 'cors' },
+      respondWith: (pending) => {
+        answer = pending;
+      },
+    });
+    return answer === NOT_HANDLED ? answer : await answer;
   }
-  return { go, store };
+  return { request, cached };
 }
-const ok = (body) => ({ ok: true, status: 200, redirected: false, body, clone() { return this; } });
-const bad = (status) => ({ ok: false, status, redirected: false, clone() { return this; } });
+
+function fakeResponse(status, body) {
+  const response = { ok: status === 200, status, redirected: false };
+  if (status === 200) response.body = body;
+  response.clone = function () {
+    return this;
+  };
+  return response;
+}
 
 (async () => {
-  let online = true, status = 200;
-  const net = async (req) => { if (!online) throw new TypeError("Failed to fetch"); return status === 200 ? ok("fresh " + req.url) : bad(status); };
-  const W = worker(net);
-  const O = "https://naota.example";
+  const server = { reachable: true, status: 200 };
+  const network = async (req) => {
+    if (!server.reachable) throw new TypeError('Failed to fetch');
+    return fakeResponse(server.status, 'fresh ' + req.url);
+  };
+  const worker = bootWorker(network);
+  const homeUrl = ORIGIN + '/';
+  const dictionaryUrl = ORIGIN + '/static/i18n/vi.json';
 
-  check("an API call is not touched by the worker", (await W.go(O + "/settings")) === "untouched");
-  check("a static script is not touched either", (await W.go(O + "/static/app.js?v=1")) === "untouched");
-  check("another site is not touched", (await W.go("https://cdn.example/x.js")) === "untouched");
+  const passThroughCases = [
+    ['an API call is left to the browser', ORIGIN + '/settings'],
+    ['a static script is left alone too', ORIGIN + '/static/app.js?v=1'],
+    ['a request to another site is left alone', 'https://cdn.example/x.js'],
+  ];
+  for (const [label, url] of passThroughCases) {
+    check(label, (await worker.request(url)) === NOT_HANDLED);
+  }
 
-  const r1 = await W.go(O + "/", "navigate");
-  check("opening / with the server up: the server's page, and a copy is kept", r1.body === "fresh " + O + "/" && !!W.store[O + "/"]);
-  await W.go(O + "/static/i18n/vi.json");
-  check("the dictionary is kept too", !!W.store[O + "/static/i18n/vi.json"]);
+  const firstHome = await worker.request(homeUrl, 'navigate');
+  check(
+    'opening / while the server is up: server page served, and a copy is stored',
+    firstHome.body === 'fresh ' + homeUrl && !!worker.cached[homeUrl],
+  );
+  await worker.request(dictionaryUrl);
+  check('the dictionary gets stored as well', !!worker.cached[dictionaryUrl]);
 
-  online = false;
-  const r2 = await W.go(O + "/", "navigate");
-  check("server unreachable (network error): the kept page", r2.body === "fresh " + O + "/");
-  online = true; status = 502;
-  const r3 = await W.go(O + "/static/i18n/vi.json");
-  check("server answers 502: the kept dictionary", r3 && r3.body === "fresh " + O + "/static/i18n/vi.json");
-  status = 500;
-  const r4 = await W.go(O + "/", "navigate");
-  check("a 500 is a real answer, passed through (not hidden behind an old copy)", r4.status === 500);
-  status = 200;
-  const r5 = await W.go(O + "/?x=1", "navigate");
-  check("server back: fresh again", r5.body === "fresh " + O + "/?x=1");
+  server.reachable = false;
+  const offlineHome = await worker.request(homeUrl, 'navigate');
+  check(
+    'server unreachable (network error): stored page is served',
+    offlineHome.body === 'fresh ' + homeUrl,
+  );
 
-  const fr = read("dashboard/freshness.js");
-  check("freshness.js asks for the version soon after opening, retrying until the server answers",
-    /function kiemSom\(lan\)/.test(fr) && /setTimeout\(function \(\) \{ kiemSom\(0\); \}, 2500\);/.test(fr) && /if \(lan < 24\)/.test(fr));
-  check("a stale shell reloads by itself only on a fresh page with an empty chat box, at most once per 30 s",
-    /Date\.now\(\) - batDau < 120000 && !\(o && o\.value\.trim\(\)\) && Date\.now\(\) - luc > 30000/.test(fr));
-  check("the worker is registered for everyone in a secure context (it used to be only with push on)",
-    /"serviceWorker" in navigator && window\.isSecureContext/.test(fr) && /register\("\/sw\.js", \{ scope: "\/" \}\)/.test(fr));
+  server.reachable = true;
+  server.status = 502;
+  const gatewayDictionary = await worker.request(dictionaryUrl);
+  check(
+    'server replies 502: stored dictionary is served',
+    gatewayDictionary && gatewayDictionary.body === 'fresh ' + dictionaryUrl,
+  );
 
-  if (fails.length) { console.log("\nFAIL - test_hieu_nang_gd3: " + fails.length); process.exit(1); }
-  console.log("\nOK - test_hieu_nang_gd3: all pass");
+  server.status = 500;
+  const serverErrorHome = await worker.request(homeUrl, 'navigate');
+  check(
+    'a 500 is a genuine reply and goes through, not masked by an old copy',
+    serverErrorHome.status === 500,
+  );
+
+  server.status = 200;
+  const recoveredHome = await worker.request(ORIGIN + '/?x=1', 'navigate');
+  check('server back up: fresh content again', recoveredHome.body === 'fresh ' + ORIGIN + '/?x=1');
+
+  const freshnessSource = readRepoFile('dashboard/freshness.js');
+  check(
+    'freshness.js checks the version shortly after load, retrying until the server replies',
+    /function earlyVersionCheck\(attempt\)/.test(freshnessSource) &&
+      /const EARLY_CHECK_DELAY_MS = 2500;/.test(freshnessSource) &&
+      /later\(\(\) => earlyVersionCheck\(0\), EARLY_CHECK_DELAY_MS\);/.test(freshnessSource) &&
+      /const EARLY_MAX_TRIES = 24;/.test(freshnessSource) &&
+      /if \(attempt < EARLY_MAX_TRIES\) later\(\(\) => earlyVersionCheck\(attempt \+ 1\)/.test(
+        freshnessSource,
+      ),
+  );
+  check(
+    'an outdated shell reloads on its own only on a fresh page with an empty chat box, at most every 30 s',
+    /const YOUNG_PAGE_MS = 120000;/.test(freshnessSource) &&
+      /const AUTO_RELOAD_GAP_MS = 30000;/.test(freshnessSource) &&
+      /const typing = !!\(chatBox && chatBox\.value\.trim\(\)\);/.test(freshnessSource) &&
+      /now - openedAt < YOUNG_PAGE_MS && !typing && now - lastAuto > AUTO_RELOAD_GAP_MS/.test(
+        freshnessSource,
+      ),
+  );
+  check(
+    'the worker registers for every user in a secure context (it used to need push turned on)',
+    /'serviceWorker' in navigator && window\.isSecureContext/.test(freshnessSource) &&
+      /register\('\/sw\.js', \{ scope: '\/' \}\)/.test(freshnessSource),
+  );
+
+  if (failures.length) {
+    console.log('\nFAIL - test_hieu_nang_gd3: ' + failures.length);
+    process.exit(1);
+  }
+  console.log('\nOK - test_hieu_nang_gd3: all pass');
 })();

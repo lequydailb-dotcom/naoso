@@ -1,184 +1,372 @@
-/* Execute production app callbacks. Browser boundaries are simulated; no microphone/network. */
+// Call focus in dashboard/app.js, driven through the real callbacks: the Basic path listens for
+// the whole call, Live drops the provider after 30 s of silence and reconnects on real speech,
+// and none of the late or stale events may send, store or switch voices. Microphone, network
+// and browser objects are all fakes.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { Attention } = require('../../dashboard/voice-attention.js');
-const source = fs.readFileSync('dashboard/app.js', 'utf8');
-let now = 0, liveOptions, wakeOptions, voiceOptions, stopCount = 0;
+
+const appSource = fs.readFileSync('dashboard/app.js', 'utf8');
+
+let clock = 0;
+let liveHooks;
+let wakeHooks;
+let mainHooks;
+let providerStops = 0;
 let captureEnd = Promise.resolve(true);
-let startResult = true, basicCalls = 0;
-const timers = [], notes = [];
-const sent = [], stored = [], drafts = [], events = [];
-const button = {};
-const noop = () => {};
-const box = {
-  adaptive: {cancel(){}, running:()=>false, input:()=>false, manual:()=>false, holding:()=>false, blocked:()=>false,start(){},save(){}},
-  adaptiveOutbox:new Map(), adaptiveContinuation:'',
+let liveConnects = true;
+let fallbackCount = 0;
+const pendingTimers = [];
+const flashed = [];
+const outbox = [];
+const transcript = [];
+const draftLines = [];
+const trace = [];
+const callButton = {};
+const ignore = () => {};
+const none = () => [];
+const no = () => false;
 
-  window: { NaotaVoiceAttention: { Attention: class extends Attention { constructor() { super({now: () => now}); } } },
-    t: x => x, NaotaVoiceLive: { start: async o => { liveOptions = o; events.push('live-start'); return startResult; },
-      attachMic: async () => { events.push('attach-mic'); return true; },
-      stop: () => { stopCount++; }, isSpeaking: () => false, sendText: t => sent.push(t) } },
-  NaotaVoice: class { constructor(o) { if (!voiceOptions) voiceOptions = o; else wakeOptions = o; this.lang = 'vi-VN'; }
-    isSupported() { return true; } micHong() { return false; } isSpeaking() { return false; }
-    waitForCaptureEnd() { return captureEnd; }
-    setRecognitionLang(lang) { this.lang = lang; }
-    cancelListening() { events.push('cancel-capture'); } startListening() { events.push('wake-listen'); } stopSpeaking() {} },
-  Date: {now: () => now}, document: {getElementById: () => button},
-  voiceBtn: {classList: {add: noop, remove: noop, toggle: noop}},
-  handsFree: true, voiceMode: 'standard', isProcessing: false, savedSessionId: 'session-A',
-  turn: {micOn: () => [], micOff: () => [], endpoint: () => [], delayFor: () => 1200,
-    toolCall: () => [], turnDone: () => [], ttsEnd: () => [], interim: () => []},
-  _tinChoTimer: null, _tinChoLuot: null, _tinDutMangTimer: null, _tinDutMang: [], _choTaiLen: null,
-  _sendEpoch: 0, _tuGiong: false,
-  _theoLoi: null, _liveCtxTimer: null, _callSid: null,
-  runActions: noop, petReact: noop, nhapGiong: t => drafts.push(t), veTinTuGiong: t => t, sendMessage: t => sent.push(t),
-  capNhatOrb: noop, appendUserMessage: noop, recordTurn: (role, text) => stored.push([role, text]),
-  currentBrainPath: () => 'brain', persistSession: noop, guiNguCanhLive: noop,
-  setInterval: () => 1, clearInterval: noop, clearTimeout: noop, capNhatThanhGoi: noop,
-  setTimeout: (fn) => { timers.push(fn); return timers.length; },
-  chuyenSangCoBan: () => { basicCalls++; return true; }, ghiChuThoang: (k) => notes.push(k),
-};
-vm.createContext(box);
-vm.runInContext(source.slice(source.indexOf('const attention ='), source.indexOf('// ============================================\n// Voice V1 -')), box);
-const start = source.indexOf('let _liveStartSeq');
-const end = source.indexOf('// Ngữ cảnh giao diện vào phiên Live', start);
-vm.runInContext(source.slice(start, end), box);
-function load(name) {
-  const p = source.indexOf('function ' + name + '(');
-  vm.runInContext((source.slice(p - 6, p) === 'async ' ? 'async ' : '') + source.slice(p, source.indexOf('\n}', p) + 2), box);
+class FakeRecognizer {
+  constructor(hooks) {
+    // The first instance is the main voice, the second one the wake listener.
+    if (mainHooks) wakeHooks = hooks;
+    else mainHooks = hooks;
+    this.lang = 'vi-VN';
+  }
+  isSupported() {
+    return true;
+  }
+  micHong() {
+    return false;
+  }
+  isSpeaking() {
+    return false;
+  }
+  waitForCaptureEnd() {
+    return captureEnd;
+  }
+  setRecognitionLang(lang) {
+    this.lang = lang;
+  }
+  cancelListening() {
+    trace.push('cancel-capture');
+  }
+  startListening() {
+    trace.push('wake-listen');
+  }
+  stopSpeaking() {}
 }
-['batLive', 'tatRanhTay'].forEach(load);
-// tatLive is a one-line function, not suitable for the function extractor.
-vm.runInContext(source.match(/^function tatLive\(\).*$/m)[0], box);
-vm.runInContext(source.match(/^function cuocGoiTrenManHinh\(\).*$/m)[0], box);
-const run = s => vm.runInContext(s, box);
-function final(text) { if (voiceOptions.acceptTranscript(text)) voiceOptions.onTranscript(text); }
-(async () => {
-  // đường Cơ bản không có rào im lâu (app.js datCheDoGiong tắt rào khi không phải Live):
-  // cuộc gọi nghe suốt, câu nói sau 30 giây im vẫn được gửi như thường.
-  run('attention.enabled = false');
-  run('attention.start()'); final('đưa anh về trò chuyện');
-  assert.deepEqual(sent, ['đưa anh về trò chuyện']); sent.length = 0;
-  now = 30001; voiceOptions.onInterim('mở lịch tuần này'); final('mở lịch tuần này');
-  assert.deepEqual(sent, ['mở lịch tuần này'], 'basic path keeps listening through the call'); sent.length = 0;
 
-  // Đường Live: im 30 giây thì ngắt nhà cung cấp; câu nói THẬT đầu tiên là nối lại, không cần tên.
-  run('attention.enabled = true'); run('attention.start()');
-  box.voiceMode = 'live'; now += 29999; box.tickVoiceFocus();
-  assert.equal(stopCount, 0, 'Live stays connected before 30 seconds');
-  now += 2; box.tickVoiceFocus();
-  assert.equal(stopCount, 1, 'provider closed on idle');
-  assert.equal(events.at(-1), 'wake-listen');
-  wakeOptions.onInterim('ừ');
-  assert.equal(liveOptions, undefined, 'a single grunt does not start a connection');
-  // hai chữ thật trong chữ tạm là bắt tay NGAY, chưa giữ mic (bộ nghe còn nghe nốt câu).
-  wakeOptions.onInterim('mở trò');
-  assert.equal(drafts.at(-1), 'mở trò', 'what the waiting listener hears is shown as a draft');
-  await new Promise(setImmediate);
-  assert.equal(liveOptions && liveOptions.deferMic, true, 'early handshake without the microphone');
-  wakeOptions.onInterim('mở trò chuyện');
-  await new Promise(setImmediate);
-  assert.equal(events.filter(e => e === 'live-start').length, 1, 'one early connection, not one per interim');
-  wakeOptions.onTranscript('ừ');
-  assert.equal(drafts.at(-1), '');
-  assert.equal(stopCount, 2, 'the final was only a grunt: the early connection is closed');
-  assert.equal(run('_liveSom'), null);
-  wakeOptions.onInterim('mở trò');
-  await new Promise(setImmediate);
-  assert.equal(events.filter(e => e === 'live-start').length, 2);
-  liveOptions.onReady({session_id:'session-A'});   // bắt tay xong trước khi câu chốt
-  assert.equal(sent.length, 0, 'nothing is sent before the sentence is final');
-  wakeOptions.onTranscript('mở trò chuyện giúp anh');
-  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
-  assert.deepEqual(events.slice(-2), ['cancel-capture', 'attach-mic'], 'listener releases the mic, then the mic joins the open call');
-  assert.equal(events.filter(e => e === 'live-start').length, 2, 'the early connection is reused, not reopened');
-  liveOptions.onReady({});
-  assert.deepEqual(sent, ['mở trò chuyện giúp anh'], 'the waking sentence becomes the first message, once');
-  assert.deepEqual(stored, [['user', 'mở trò chuyện giúp anh']]);
-  run('_liveNaotaText = "Latest answer"');
-  liveOptions.onStopped(); liveOptions.onStopped();
-  assert.deepEqual(stored.at(-1), ['naota', 'Latest answer']);
-  assert.equal(stored.length, 2, 'reply without turn_done is saved exactly once on sleep');
-  sent.length = 0; stored.length = 0;
-  await box.batLive('Naota câu của phiên A');
-  const stale = liveOptions;
-  box.tatRanhTay(); box.savedSessionId = 'session-B';
-  stale.onReady({session_id:'session-A'}); wakeOptions.onTranscript('Naota câu cũ của phiên trước');
-  assert.equal(sent.length, 0); assert.equal(stored.length, 0);
-  assert.equal(run('attention.running'), false); assert.equal(button.hidden, true);
-  box.handsFree = true; run('attention.enabled = true; attention.start()');
-  await box.batLive(); liveOptions.onReady({});
-  liveOptions.onTool('ask_naota', 'running'); liveOptions.onTool('ask_naota', 'running');
-  liveOptions.onSpeakEnd(); liveOptions.onTurnDone();
-  now += 29000; box.tickVoiceFocus();
-  now += 2000; box.tickVoiceFocus();
-  assert.equal(run('_liveWaitingWake'), false, 'a spoken acknowledgement must not cancel the running tool');
-  liveOptions.onTool('ask_naota', 'done');
-  for (let i = 0; i < 8; i++) { now += 29000; box.tickVoiceFocus(); }
-  assert.equal(run('_liveWaitingWake'), false, 'a legitimate long-running tool is not cancelled by an idle timer');
-  now += 29000; box.tickVoiceFocus();
-  assert.equal(run('_liveWaitingWake'), false, 'one tool finishing must not clear another');
-  liveOptions.onTool('ask_naota', 'done');
-  now += 29000; box.tickVoiceFocus(); assert.equal(run('_liveWaitingWake'), false);
-  now += 1001; box.tickVoiceFocus(); assert.equal(run('_liveWaitingWake'), true, 'new silent Live sleeps after 30s, not 60s');
-  let release;
-  captureEnd = new Promise(resolve => { release = resolve; });
-  const starts = events.filter(e => e === 'live-start').length;
-  const opening = box.batLive('câu đang chờ nhả mic');
-  box.tatRanhTay(); release(true); await opening;
-  assert.equal(events.filter(e => e === 'live-start').length, starts, 'cancel while waiting for capture release never opens provider');
-  // nối lại hỏng GIỮA cuộc gọi không chuyển sang đường Cơ bản (giọng Edge khác hẳn, người dùng
-  // nghe như Naota tự đổi giọng nữ sang nam). Thử lại một lần đúng câu đó, rồi quay về chờ và báo.
+const fakeLive = {
+  start: async (hooks) => {
+    liveHooks = hooks;
+    trace.push('live-start');
+    return liveConnects;
+  },
+  attachMic: async () => {
+    trace.push('attach-mic');
+    return true;
+  },
+  stop: () => {
+    providerStops++;
+  },
+  isSpeaking: no,
+  sendText: (text) => outbox.push(text),
+};
+
+const sandbox = {
+  adaptUi: {
+    cancel: ignore,
+    running: no,
+    input: no,
+    manual: no,
+    holding: no,
+    blocked: no,
+    start: ignore,
+    save: ignore,
+  },
+  adaptivePending: new Map(),
+  adaptiveCarry: '',
+  window: {
+    NaotaVoiceAttention: {
+      Attention: class extends Attention {
+        constructor() {
+          super({ now: () => clock });
+        }
+      },
+    },
+    t: (key) => key,
+    NaotaVoiceLive: fakeLive,
+  },
+  NaotaVoice: FakeRecognizer,
+  Date: { now: () => clock },
+  document: { getElementById: () => callButton },
+  voiceBtn: { classList: { add: ignore, remove: ignore, toggle: ignore } },
+  talkMode: true,
+  callMode: 'standard',
+  isBusyTurn: false,
+  activeSid: 'session-A',
+  turnTaker: {
+    micOn: none,
+    micOff: none,
+    endpoint: none,
+    delayFor: () => 1200,
+    toolCall: none,
+    turnDone: none,
+    ttsEnd: none,
+    interim: none,
+  },
+  fillerTimer: null,
+  queuedFiller: null,
+  offlineQueueTimer: null,
+  offlineQueue: [],
+  uploadWait: null,
+  sendGeneration: 0,
+  fromVoice: false,
+  followState: null,
+  liveContextTimer: null,
+  callSessionId: null,
+  applyActions: ignore,
+  petReaction: ignore,
+  nhapGiong: (text) => draftLines.push(text),
+  drawVoiceMsg: (text) => text,
+  sendMessage: (text) => outbox.push(text),
+  refreshOrb: ignore,
+  appendUserMessage: ignore,
+  logTurn: (role, text) => transcript.push([role, text]),
+  currentBrainPath: () => 'brain',
+  saveSession: ignore,
+  pushLiveContext: ignore,
+  setInterval: () => 1,
+  clearInterval: ignore,
+  clearTimeout: ignore,
+  refreshCallBar: ignore,
+  setTimeout: (callback) => {
+    pendingTimers.push(callback);
+    return pendingTimers.length;
+  },
+  fallBackToStandard: () => {
+    fallbackCount++;
+    return true;
+  },
+  flashNote: (key) => flashed.push(key),
+};
+vm.createContext(sandbox);
+
+// Two blocks of app.js run whole: the listen gate up to the conversation director, and the
+// Live session state up to its UI-context helper.
+function runBetween(startMarker, endMarker) {
+  const from = appSource.indexOf(startMarker);
+  const to = appSource.indexOf(endMarker, from);
+  vm.runInContext(appSource.slice(from, to), sandbox);
+}
+runBetween('const listenGate =', '// == Voice: conversation director');
+runBetween('let liveStartCounter', '// UI context for the Live session');
+
+// stopLive and callOnScreen grew past one line, so they are pulled out like the others.
+function installFunction(fnName) {
+  const at = appSource.indexOf('function ' + fnName + '(');
+  const isAsync = appSource.slice(at - 6, at) === 'async ';
+  const body = appSource.slice(at, appSource.indexOf('\n}', at) + 2);
+  vm.runInContext((isAsync ? 'async ' : '') + body, sandbox);
+}
+['startLive', 'stopHandsFree', 'stopLive', 'callOnScreen'].forEach(installFunction);
+
+const evalApp = (code) => vm.runInContext(code, sandbox);
+const settle = () => new Promise(setImmediate);
+async function settleTimes(rounds) {
+  for (let round = 0; round < rounds; round++) await settle();
+}
+const liveStartCount = () => trace.filter((entry) => entry === 'live-start').length;
+function advance(ms) {
+  clock += ms;
+  sandbox.voiceFocusTick();
+}
+function hearFinal(text) {
+  if (mainHooks.acceptTranscript(text)) mainHooks.onTranscript(text);
+}
+
+async function main() {
+  // Basic path: no long-silence gate (datCheDoGiong in app.js turns it off outside Live), so
+  // a sentence spoken after 30 quiet seconds still goes out as usual.
+  evalApp('listenGate.enabled = false');
+  evalApp('listenGate.start()');
+  hearFinal('đưa anh về trò chuyện');
+  assert.deepEqual(outbox, ['đưa anh về trò chuyện']);
+  outbox.length = 0;
+  clock = 30001;
+  mainHooks.onInterim('mở lịch tuần này');
+  hearFinal('mở lịch tuần này');
+  assert.deepEqual(outbox, ['mở lịch tuần này'], 'Basic still hears after a long silence');
+  outbox.length = 0;
+
+  // Live path: 30 s of silence closes the provider; the first REAL words reopen it, no name needed.
+  evalApp('listenGate.enabled = true');
+  evalApp('listenGate.start()');
+  sandbox.callMode = 'live';
+  advance(29999);
+  assert.equal(providerStops, 0, 'still connected just under 30 s');
+  advance(2);
+  assert.equal(providerStops, 1, 'idle Live provider is closed');
+  assert.equal(trace.at(-1), 'wake-listen');
+  wakeHooks.onInterim('ừ');
+  assert.equal(liveHooks, undefined, 'a lone grunt opens nothing');
+  // Two real words in an interim start the handshake at once, without the mic yet.
+  wakeHooks.onInterim('mở trò');
+  assert.equal(draftLines.at(-1), 'mở trò', 'the wake listener shows what it hears as a draft');
+  await settle();
+  assert.equal(liveHooks && liveHooks.deferMic, true, 'handshake begins before the mic joins');
+  wakeHooks.onInterim('mở trò chuyện');
+  await settle();
+  assert.equal(liveStartCount(), 1, 'interims share one early connection');
+  wakeHooks.onTranscript('ừ');
+  assert.equal(draftLines.at(-1), '');
+  assert.equal(providerStops, 2, 'a grunt-only final closes the early connection');
+  assert.equal(evalApp('earlyLiveSession'), null);
+  wakeHooks.onInterim('mở trò');
+  await settle();
+  assert.equal(liveStartCount(), 2);
+  liveHooks.onReady({ session_id: 'session-A' }); // handshake done before the sentence is final
+  assert.equal(outbox.length, 0, 'no send until the sentence is final');
+  wakeHooks.onTranscript('mở trò chuyện giúp anh');
+  await settleTimes(5);
+  assert.deepEqual(
+    trace.slice(-2),
+    ['cancel-capture', 'attach-mic'],
+    'the wake listener lets go of the mic before it joins the call',
+  );
+  assert.equal(liveStartCount(), 2, 'the early connection is kept, not opened again');
+  liveHooks.onReady({});
+  assert.deepEqual(outbox, ['mở trò chuyện giúp anh'], 'the waking sentence is sent once');
+  assert.deepEqual(transcript, [['user', 'mở trò chuyện giúp anh']]);
+  evalApp('liveReplyText = "Latest answer"');
+  liveHooks.onStopped();
+  liveHooks.onStopped();
+  assert.deepEqual(transcript.at(-1), ['naota', 'Latest answer']);
+  assert.equal(transcript.length, 2, 'an unfinished reply is stored once when Live sleeps');
+  outbox.length = 0;
+  transcript.length = 0;
+
+  // A handoff that arrives after hang-up and a session switch changes nothing.
+  await sandbox.startLive('NAOSO câu của phiên A');
+  const staleHooks = liveHooks;
+  sandbox.stopHandsFree();
+  sandbox.activeSid = 'session-B';
+  staleHooks.onReady({ session_id: 'session-A' });
+  wakeHooks.onTranscript('NAOSO câu cũ của phiên trước');
+  assert.equal(outbox.length, 0);
+  assert.equal(transcript.length, 0);
+  assert.equal(evalApp('listenGate.running'), false);
+  assert.equal(callButton.hidden, true);
+
+  // Running tools hold the call awake, and each one is tracked on its own.
+  sandbox.talkMode = true;
+  evalApp('listenGate.enabled = true; listenGate.start()');
+  await sandbox.startLive();
+  liveHooks.onReady({});
+  liveHooks.onTool('ask_naota', 'running');
+  liveHooks.onTool('ask_naota', 'running');
+  liveHooks.onSpeakEnd();
+  liveHooks.onTurnDone();
+  advance(29000);
+  advance(2000);
+  assert.equal(evalApp('liveAwaitingWake'), false, 'a spoken "ok" keeps the tool running');
+  liveHooks.onTool('ask_naota', 'done');
+  for (let lap = 0; lap < 8; lap++) advance(29000);
+  assert.equal(evalApp('liveAwaitingWake'), false, 'a long tool outlives the idle timer');
+  advance(29000);
+  assert.equal(evalApp('liveAwaitingWake'), false, 'finishing one tool leaves the other counted');
+  liveHooks.onTool('ask_naota', 'done');
+  advance(29000);
+  assert.equal(evalApp('liveAwaitingWake'), false);
+  advance(1001);
+  assert.equal(evalApp('liveAwaitingWake'), true, 'a fresh silent Live sleeps at 30 s, not 60 s');
+
+  // Hanging up while the mic is still being released must not open the provider.
+  let releaseCapture;
+  captureEnd = new Promise((resolve) => {
+    releaseCapture = resolve;
+  });
+  const startsBeforeCancel = liveStartCount();
+  const pendingStart = sandbox.startLive('câu đang chờ nhả mic');
+  sandbox.stopHandsFree();
+  releaseCapture(true);
+  await pendingStart;
+  assert.equal(liveStartCount(), startsBeforeCancel, 'cancel during mic release opens nothing');
+
+  // A reconnect that fails MID-call must not fall back to Basic (the Edge voice sounds like a
+  // different person). It retries that sentence once, then waits again and tells the user.
   captureEnd = Promise.resolve(true);
-  box.handsFree = true; box.voiceMode = 'live';
-  run('attention.enabled = true; attention.start(); _liveWaitingWake = false; _liveSom = null; _cuocGoiDaNoi = true');
-  startResult = false; timers.length = 0; notes.length = 0; basicCalls = 0;
-  const before = events.filter(e => e === 'live-start').length;
-  await box.batLive('câu sau khi tạm ngắt');
-  assert.equal(basicCalls, 0, 'a mid-call reconnect failure never switches to the Basic path');
-  assert.equal(timers.length, 1, 'one retry is scheduled');
-  timers.shift()();
-  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
-  assert.equal(events.filter(e => e === 'live-start').length, before + 2, 'retried once');
-  assert.equal(basicCalls, 0);
-  assert.equal(timers.length, 0, 'no endless retry loop');
-  assert.equal(run('_liveWaitingWake'), true, 'after the retry fails the call goes back to waiting');
-  assert.deepEqual(notes, ['call.reconnect_failed']);
-  // Đầu cuộc gọi (chưa nối lần nào) vẫn chuyển đường Cơ bản như trước.
-  run('_liveWaitingWake = false; _cuocGoiDaNoi = false');
-  await box.batLive('');
-  assert.equal(basicCalls, 1, 'a first-connect failure still falls back to Basic');
-  startResult = true;
+  sandbox.talkMode = true;
+  sandbox.callMode = 'live';
+  evalApp(
+    'listenGate.enabled = true; listenGate.start(); liveAwaitingWake = false; earlyLiveSession = null; callConnected = true',
+  );
+  liveConnects = false;
+  pendingTimers.length = 0;
+  flashed.length = 0;
+  fallbackCount = 0;
+  const startsBeforeRetry = liveStartCount();
+  await sandbox.startLive('câu sau khi tạm ngắt');
+  assert.equal(fallbackCount, 0, 'no switch to Basic in the middle of a call');
+  assert.equal(pendingTimers.length, 1, 'exactly one retry is queued');
+  pendingTimers.shift()();
+  await settleTimes(5);
+  assert.equal(liveStartCount(), startsBeforeRetry + 2, 'the retry ran once');
+  assert.equal(fallbackCount, 0);
+  assert.equal(pendingTimers.length, 0, 'the retry does not queue another');
+  assert.equal(evalApp('liveAwaitingWake'), true, 'a failed retry returns the call to waiting');
+  assert.deepEqual(flashed, ['call.reconnect_failed']);
+  // Before the first successful connect the old Basic fallback still applies.
+  evalApp('liveAwaitingWake = false; callConnected = false');
+  await sandbox.startLive('');
+  assert.equal(fallbackCount, 1, 'a failed first connect still goes to Basic');
+  liveConnects = true;
 
-  // a Live connection that drops AFTER ready no longer hangs the call up: the call waits and speaking
-  // reopens it. Only Hang up, the mascot or Esc end the call.
-  run('_liveWaitingWake = false; _cuocGoiDaNoi = true'); box.handsFree = true; box.voiceMode = 'live'; notes.length = 0;
-  await box.batLive('');
-  liveOptions.onReady({});
-  liveOptions.onClosed();
-  assert.equal(box.handsFree, true, 'a dropped Live line keeps the call');
-  assert.equal(run('_liveWaitingWake'), true, 'the call goes back to waiting for speech');
-  assert.deepEqual(notes, ['call.dropped']);
-  // A late close from an older Live session is ignored.
-  run('_liveWaitingWake = false'); notes.length = 0;
-  const oldClosed = liveOptions.onClosed;
-  await box.batLive(''); liveOptions.onReady({});
-  oldClosed();
-  assert.equal(run('_liveWaitingWake'), false, 'a stale session close does not touch the new one');
-  assert.deepEqual(notes, []);
+  // Live dropping after ready no longer ends the call: it waits and speech reopens it. Only
+  // Hang up, the mascot or Esc end a call.
+  evalApp('liveAwaitingWake = false; callConnected = true');
+  sandbox.talkMode = true;
+  sandbox.callMode = 'live';
+  flashed.length = 0;
+  await sandbox.startLive('');
+  liveHooks.onReady({});
+  liveHooks.onClosed();
+  assert.equal(sandbox.talkMode, true, 'the call outlives a dropped Live line');
+  assert.equal(evalApp('liveAwaitingWake'), true, 'it waits for speech again');
+  assert.deepEqual(flashed, ['call.dropped']);
+  // A close event from an earlier Live session is ignored by the current one.
+  evalApp('liveAwaitingWake = false');
+  flashed.length = 0;
+  const earlierOnClosed = liveHooks.onClosed;
+  await sandbox.startLive('');
+  liveHooks.onReady({});
+  earlierOnClosed();
+  assert.equal(evalApp('liveAwaitingWake'), false, 'an old close leaves the new session alone');
+  assert.deepEqual(flashed, []);
 
-  // The call is pinned to its conversation: Live reconnects reuse it even after another conversation was opened.
-  run("_callSid = 'session-call'"); box.savedSessionId = 'session-agent';
-  await box.batLive('');
-  assert.equal(liveOptions.sessionId(), 'session-call', 'Live reconnects into the call conversation');
-  stored.length = 0;
-  liveOptions.onTranscript('user', 'xin chào', true);
-  assert.deepEqual(stored, [], 'no bubble of the call is drawn into another conversation');
-  box.savedSessionId = 'session-call';
-  liveOptions.onTranscript('user', 'xin chào', true);
-  assert.deepEqual(stored, [['user', 'xin chào']], 'back on the call conversation, bubbles show again');
-  box.tatRanhTay();
-  assert.equal(run('_callSid'), null, 'hang-up forgets the pinned conversation');
-  console.log('voice focus app: basic listens through the call, Live sleeps at 30 s and wakes on real speech, duplicate ready, stale handoff, no mid-call voice switch pass');
-})().catch(e => { console.error(e); process.exitCode = 1; });
+  // The call belongs to its conversation: reconnects go back there even after the user opened
+  // another one, and its bubbles only show in that conversation.
+  evalApp("callSessionId = 'session-call'");
+  sandbox.activeSid = 'session-agent';
+  await sandbox.startLive('');
+  assert.equal(liveHooks.sessionId(), 'session-call', 'reconnect targets the call conversation');
+  transcript.length = 0;
+  liveHooks.onTranscript('user', 'xin chào', true);
+  assert.deepEqual(transcript, [], 'call bubbles stay out of the other conversation');
+  sandbox.activeSid = 'session-call';
+  liveHooks.onTranscript('user', 'xin chào', true);
+  assert.deepEqual(transcript, [['user', 'xin chào']], 'bubbles return on the call conversation');
+  sandbox.stopHandsFree();
+  assert.equal(evalApp('callSessionId'), null, 'hanging up unpins the conversation');
+  console.log(
+    'voice focus app: basic listens through the call, Live sleeps at 30 s and wakes on real speech, duplicate ready, stale handoff, no mid-call voice switch pass',
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

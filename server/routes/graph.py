@@ -1,385 +1,442 @@
-"""Đồ thị note: ảnh chụp `GET /graph` và luồng realtime `WS /ws/graph`.
+"""Note graph routes: the `GET /graph` snapshot, its counts and the live `WS /ws/graph` feed.
 
-Bóc nguyên văn khỏi main.py. Chỉ đổi đúng một thứ: `_resolve_graph_roots` lấy
-đường dẫn brain/vault qua `deps` thay vì đọc biến toàn cục của main. Mọi dòng còn lại giữ
-y hệt, kể cả các chi tiết dễ tưởng là thừa:
+Moved out of main.py; the brain and vault folders arrive through `deps` (see register) rather
+than main's globals. Two details look removable and are not:
 
-- `ws_graph` TỰ kiểm đăng nhập ở đầu hàm. Middleware `_auth_guard` của main chỉ thấy request
-  HTTP, không thấy scope websocket, nên bỏ dòng đó là mở toang socket này.
-- `from watchfiles import ...` cố tình nằm TRONG hàm: thiếu thư viện thì rơi về quét thưa
-  chứ không làm chết cả app lúc khởi động.
-- `__import__('sys').stderr` giữ nguyên vì đây là bản chép đúng từ main.py, nơi không có
-  `import sys` ở đầu file.
-"""
+- `ws_graph` checks the login itself before accepting. main's `_auth_guard` middleware only
+  sees HTTP requests, never a websocket scope, so without that check the socket is open to all.
+- watchfiles is imported inside the functions that use it: when the library is missing the
+  feed falls back to the sparse rescan instead of the whole app failing at startup."""
+
 import asyncio
+import contextlib
+import dataclasses
+import importlib
 import json
 import os
+import pathlib
+import sys
 import threading
 import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable, Optional
 
-from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response
+import fastapi
 
-import config as cfgmod
-from graph_builder import graph_with_etag, _color_for, _top_folder, doc_wikilink
+import config
+import graph_builder
+from graph_builder import doc_wikilink
 
 
-@dataclass
+@dataclasses.dataclass
 class GraphDeps:
-    """Thứ duy nhất module này cần từ main: gốc brain mặc định và đường dẫn vault."""
-    default_brain_dir: Callable[[], Path]
+    """All this module needs from main: the default brain folder and the vault path."""
+
+    default_brain_dir: Callable[[], pathlib.Path]
     vault_path: Callable[[], str]
 
 
-_DEPS: GraphDeps = None
+# What register() was given; read on every request, so main may pass late-bound callables.
+_wired: dict = {'deps': None}
 
 
-def _resolve_graph_roots(source: str, path: str = None):
-    """Chuyển lựa chọn nguồn (all|brain|vault|path) → danh sách thư mục root để quét."""
+def _brain_root() -> str:
+    return str(_wired['deps'].default_brain_dir())
+
+
+def _vault_root() -> str:
+    return _wired['deps'].vault_path()
+
+
+def _resolve_graph_roots(source: str, path: Optional[str] = None) -> list:
+    """The folders to scan for a source choice (all | brain | vault), or the explicit `path`."""
     if path:
         return [path]
-    if source == "brain":
-        return [str(_DEPS.default_brain_dir())]
-    if source == "vault":
-        return [_DEPS.vault_path()]
-    return [str(_DEPS.default_brain_dir()), _DEPS.vault_path()]
+    match source:
+        case 'brain':
+            return [_brain_root()]
+        case 'vault':
+            return [_vault_root()]
+    return [_brain_root(), _vault_root()]
 
 
-# ============================================================
-# Realtime graph - theo dõi file .md mới/đổi → đẩy node mọc lên live
-# ============================================================
-def _scan_md_mtimes(roots):
-    """Quét .md trong các root → dict {fullpath: mtime}. Bỏ qua thư mục ẩn (.git, .obsidian...).
-    Dùng os.walk + cắt tỉa thư mục ẩn NGAY khi duyệt (glob cũ vẫn chui vào .git/.obsidian
-    rồi mới lọc - tốn phần lớn thời gian quét trên vault lớn) và lấy mtime từ os.scandir
-    (DirEntry.stat đã có sẵn trên Windows, khỏi getmtime từng file)."""
-    out = {}
-    for root in roots:
-        if not root or not os.path.isdir(root):
+def _quiet(errors, action: Callable, *args, default=None):
+    """`action(*args)`, or `default` when it raises one of `errors`."""
+    try:
+        return action(*args)
+    except errors:
+        return default
+
+
+# ---- Live graph: new or changed .md notes are pushed to the screen as they appear ----
+
+
+def _md_mtimes_in(folder: str, found: dict) -> None:
+    """Record the mtime of every .md file directly inside `folder`; unreadable entries are skipped."""
+    with contextlib.suppress(OSError), os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.name.endswith('.md') and entry.is_file():
+                with contextlib.suppress(OSError):
+                    found[entry.path] = entry.stat().st_mtime
+
+
+def _scan_md_mtimes(roots: Iterable) -> dict:
+    """{full path: mtime} of the .md notes under the roots, hidden folders (.git, .obsidian...) skipped.
+
+    Hidden folders are pruned while walking rather than filtered afterwards (the old glob went into
+    .git/.obsidian first, which was most of the scan time on a big vault), and the mtime comes from
+    os.scandir, whose DirEntry.stat is already filled in on Windows."""
+    found: dict = {}
+    for base in roots:
+        if not base or not os.path.isdir(base):
             continue
-        for dirpath, dirnames, _files in os.walk(root):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-            try:
-                with os.scandir(dirpath) as it:
-                    for entry in it:
-                        if entry.name.endswith(".md") and entry.is_file():
-                            try:
-                                out[entry.path] = entry.stat().st_mtime
-                            except OSError:
-                                pass
-            except OSError:
-                pass
-    return out
+        for folder, subfolders, _names in os.walk(base):
+            subfolders[:] = [name for name in subfolders if name[:1] != '.']
+            _md_mtimes_in(folder, found)
+    return found
 
 
-def _root_of(fpath, roots):
-    for root in roots:
-        try:
-            Path(fpath).relative_to(root)
-            return root
-        except ValueError:
-            continue
+def _root_of(fpath, roots: list) -> str:
+    note = pathlib.Path(fpath)
+    holder = next((candidate for candidate in roots if note.is_relative_to(candidate)), None)
+    if holder is not None:
+        return holder
     return roots[0] if roots else os.path.dirname(fpath)
 
 
-def _node_payload(fpath, roots):
-    """Tạo node dict (giống build_graph) cho 1 file + danh sách wikilink target (stem lowercase)."""
-    root = _root_of(fpath, roots)
-    root_name = Path(root).name
-    try:
-        rel = Path(fpath).relative_to(root).as_posix()
-    except ValueError:
-        rel = Path(fpath).name
-    stem = Path(fpath).stem
-    try:
-        _st = os.stat(fpath)
-        _born = min(getattr(_st, "st_birthtime", _st.st_ctime), _st.st_mtime)
-    except OSError:
-        _born = 0
-    node = {
-        "id": stem.lower(),
-        "label": stem,
-        "folder": _top_folder(rel),
-        "color": _color_for(rel),
-        "path": f"{root_name}/{rel}",
-        "links": 0,
-        "t": _born,   # mốc ra đời - node live cũng xếp đúng chỗ trong timelapse
-    }
-    targets = []
-    try:
-        content = Path(fpath).read_text(encoding="utf-8", errors="replace")
+def _born_at(fpath) -> float:
+    """When the note came to be: the earlier of its birth (or ctime) and its mtime, 0 if unreadable."""
+    info = _quiet(OSError, os.stat, fpath)
+    if info is None:
+        return 0
+    return min(getattr(info, 'st_birthtime', info.st_ctime), info.st_mtime)
+
+
+def _link_targets(fpath, own_id: str) -> list:
+    """Wikilink targets (lowercase stems) of a note, without itself, first occurrence order kept."""
+    found: list = []
+    with contextlib.suppress(Exception):
+        content = pathlib.Path(fpath).read_text(encoding='utf-8', errors='replace')
         for t in doc_wikilink(content):
-            if t != node["id"]:
-                targets.append(t)
-    except Exception:
-        pass
-    # dedup giữ thứ tự
-    targets = list(dict.fromkeys(targets))
-    return node, targets
+            if t != own_id:
+                found.append(t)
+    return list(dict.fromkeys(found))
 
 
-_GRAPH_SPARSE_RESCAN = 300   # giây - lưới an toàn: ổ mạng NFS/SMB không bắn sự kiện file
+def _node_payload(fpath, roots: list) -> tuple:
+    """The node dict for one file, shaped like build_graph's, plus its wikilink targets."""
+    note = pathlib.Path(fpath)
+    base = _root_of(fpath, roots)
+    relative = note.relative_to(base).as_posix() if note.is_relative_to(base) else note.name
+    node = dict(
+        id=note.stem.lower(),
+        label=note.stem,
+        folder=graph_builder._top_folder(relative),
+        color=graph_builder._color_for(relative),
+        path=f'{pathlib.Path(base).name}/{relative}',
+        links=0,
+        # birth time, so a live node also lands in the right place in the timelapse
+        t=_born_at(fpath),
+    )
+    return node, _link_targets(fpath, node['id'])
 
 
-def _hidden_in_roots(fpath, roots):
-    """True nếu file nằm trong thư mục ẩn (.git, .obsidian, .trash...) tính theo root chứa nó."""
-    for root in roots:
-        try:
-            rel = os.path.relpath(fpath, root)
-        except ValueError:
-            continue
-        if not rel.startswith(".."):
-            return any(part.startswith(".") for part in rel.split(os.sep))
+# Seconds between full rescans: the safety net for network drives (NFS/SMB) that send no file events.
+_GRAPH_SPARSE_RESCAN = 300
+
+
+def _hidden_in_roots(fpath, roots: Iterable) -> bool:
+    """True when the file sits in a hidden folder (.git, .obsidian, .trash...) of the root holding it."""
+    for base in roots:
+        # relpath raises ValueError across Windows drives: that root cannot hold the file
+        relative = _quiet(ValueError, os.path.relpath, fpath, base)
+        if relative is not None and not relative.startswith('..'):
+            return any(part[:1] == '.' for part in relative.split(os.sep))
     return False
 
 
 # ---- One OS file watcher per folder, shared by every graph socket ----
-# watchfiles builds its RustNotify (one inotify watch per folder) while HOLDING the GIL, so moving it to its own thread
-# did not free the event loop: in a test, a 60 000-folder tree froze the loop 0.54 s of the 0.60 s build, and
-# the owner's /health/loop after that release still showed graph.py _fs_watcher 4 times, up to 2.74 s, the latest one
-# right after a phone reconnected. Every graph tab and every reconnect built its own watcher. Now the first socket
-# builds the watcher of each folder, later sockets join it, and it lingers after the last one leaves, so a reload, a
-# second tab or a phone waking up costs nothing.
-_WATCH_LINGER_S = 900   # seconds a watcher outlives its last graph socket
+# watchfiles builds its RustNotify (one inotify watch per folder) while HOLDING the GIL, so a
+# thread of its own did not free the event loop: a 60 000-folder tree froze the loop 0.54 s of a
+# 0.60 s build in a test, and after that release the owner's /health/loop still listed graph.py
+# _fs_watcher 4 times, up to 2.74 s, the latest right after a phone reconnected. Each graph tab and
+# each reconnect used to build its own watcher. Now the first socket builds the watcher of a
+# folder, later sockets join it, and it outlives the last one for a while, so a reload, a second
+# tab or a phone waking up costs nothing.
+_WATCH_LINGER_S = 900  # how long a watcher outlives its last graph socket, in seconds
 
 
+@dataclasses.dataclass(eq=False)
 class _SharedWatch:
-    def __init__(self, root: str):
-        self.root = root
-        self.subscribers = set()          # (loop, asyncio.Queue) of each graph socket listening
-        self.stop = threading.Event()
-        self.idle_since = None            # monotonic time the last socket left, None while one listens
+    root: str
+    # (event loop, asyncio.Queue) of every graph socket listening
+    subscribers: set = dataclasses.field(default_factory=set)
+    stop: threading.Event = dataclasses.field(default_factory=threading.Event)
+    # monotonic time the last socket left; None while someone listens
+    idle_since: Optional[float] = None
 
 
-_shared_watches: dict = {}                # root -> _SharedWatch, only watchers whose thread is starting or running
+# root -> _SharedWatch, holding only watchers whose thread is starting or running
+_shared_watches: dict = {}
 _shared_lock = threading.Lock()
 
 
-def _watch_roots(roots) -> list:
-    """Existing roots, normalised, without a root that sits inside another one (it would be watched twice)."""
-    live = sorted({os.path.normpath(os.path.abspath(r)) for r in roots if r and os.path.isdir(r)})
-    out = []
-    for r in live:
-        if not any(r == o or r.startswith(o.rstrip(os.sep) + os.sep) for o in out):
-            out.append(r)
-    return out
+def _inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
 
 
-def _watch_run(w: _SharedWatch) -> None:
-    """Thread body: watch one folder and hand each batch of changed notes to every socket listening."""
+def _watch_roots(roots: Iterable) -> list:
+    """Existing roots, normalised, minus any root inside another one (it would be watched twice)."""
+    existing = {os.path.normpath(os.path.abspath(r)) for r in roots if r and os.path.isdir(r)}
+    kept: list = []
+    for folder in sorted(existing):
+        if all(not _inside(folder, outer) for outer in kept):
+            kept.append(folder)
+    return kept
+
+
+def _registered(watch: _SharedWatch) -> bool:
+    """Is `watch` still the live watcher of its folder? Call with _shared_lock held."""
+    return _shared_watches.get(watch.root) is watch
+
+
+def _hand_out(watch: _SharedWatch, paths) -> None:
+    """Give one batch of changed notes to every socket listening on `watch`."""
+    with _shared_lock:
+        listeners = list(watch.subscribers)
+    for loop, inbox in listeners:
+        # RuntimeError: that loop is closing, so nobody listens there any more
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(inbox.put_nowait, paths)
+
+
+def _watch_run(watch: _SharedWatch) -> None:
+    """Thread body: watch one folder and hand each batch of changed notes to its sockets."""
     try:
-        from watchfiles import watch, Change
-        for changes in watch(w.root, stop_event=w.stop, raise_interrupt=False,
-                             watch_filter=lambda _c, p: p.endswith(".md")):
-            paths = frozenset(p for c, p in changes if c in (Change.added, Change.modified))
-            if not paths:
-                continue
-            with _shared_lock:
-                listeners = list(w.subscribers)
-            for loop, queue in listeners:
-                try:
-                    loop.call_soon_threadsafe(queue.put_nowait, paths)
-                except RuntimeError:   # that loop is closing: nobody is listening there any more
-                    pass
-    except Exception as e:
-        print(f"[ws_graph watcher] {type(e).__name__}: {e}", file=__import__('sys').stderr)
+        import watchfiles
+
+        wanted = (watchfiles.Change.added, watchfiles.Change.modified)
+        batches = watchfiles.watch(
+            watch.root,
+            stop_event=watch.stop,
+            raise_interrupt=False,
+            watch_filter=lambda _change, path: path.endswith('.md'),
+        )
+        for changes in batches:
+            paths = frozenset(path for change, path in changes if change in wanted)
+            if paths:
+                _hand_out(watch, paths)
+    except Exception as problem:
+        print(f'[ws_graph watcher] {type(problem).__name__}: {problem}', file=sys.stderr)
     finally:
         with _shared_lock:
-            if _shared_watches.get(w.root) is w:
-                del _shared_watches[w.root]
+            if _registered(watch):
+                _shared_watches.pop(watch.root)
 
 
-def _watch_join(roots, loop, queue) -> list:
-    """Join the shared watcher of each root, starting the ones that do not run yet. Returns the watchers joined."""
+def _watch_join(roots: Iterable, loop, queue: asyncio.Queue) -> list:
+    """Join the shared watcher of each root, starting those not running yet; returns the ones joined."""
     try:
-        import watchfiles  # noqa: F401
-    except ImportError:   # môi trường thiếu watchfiles → còn mỗi quét thưa, vẫn chạy được
-        print("[ws_graph] thiếu watchfiles - node mọc theo nhịp quét thưa", file=__import__('sys').stderr)
+        importlib.import_module('watchfiles')
+    except ImportError:  # no watchfiles here: only the sparse rescan is left, which still works
+        print('[ws_graph] thiếu watchfiles - node mọc theo nhịp quét thưa', file=sys.stderr)
         return []
-    joined = []
-    for root in _watch_roots(roots):
+    watchers: list = []
+    for folder in _watch_roots(roots):
         with _shared_lock:
-            w = _shared_watches.get(root)
-            new = w is None
-            if new:
-                w = _shared_watches[root] = _SharedWatch(root)
-            w.subscribers.add((loop, queue))
-            w.idle_since = None
-        if new:
-            threading.Thread(target=_watch_run, args=(w,), name="ws-graph-watch", daemon=True).start()
-        joined.append(w)
-    return joined
+            existing = _shared_watches.get(folder)
+            watch = existing or _SharedWatch(folder)
+            _shared_watches[folder] = watch
+            watch.subscribers.add((loop, queue))
+            watch.idle_since = None
+        if existing is None:
+            runner = threading.Thread(
+                target=_watch_run, args=(watch,), name='ws-graph-watch', daemon=True
+            )
+            runner.start()
+        watchers.append(watch)
+    return watchers
 
 
-def _watch_leave(joined, loop, queue) -> None:
-    """Leave the watchers joined; one left with no socket stops after _WATCH_LINGER_S unless a socket joins again."""
-    for w in joined:
+def _watch_leave(watchers: Iterable, loop, queue: asyncio.Queue) -> None:
+    """Leave the joined watchers; one left alone stops after _WATCH_LINGER_S unless a socket rejoins."""
+    for watch in watchers:
         with _shared_lock:
-            w.subscribers.discard((loop, queue))
-            if w.subscribers or _shared_watches.get(w.root) is not w:
-                continue
-            w.idle_since = time.monotonic()
-        loop.call_later(_WATCH_LINGER_S, _watch_reap, w)
+            watch.subscribers.discard((loop, queue))
+            alone = not watch.subscribers and _registered(watch)
+            if alone:
+                watch.idle_since = time.monotonic()
+        if alone:
+            loop.call_later(_WATCH_LINGER_S, _watch_reap, watch)
 
 
-def _watch_reap(w: _SharedWatch) -> None:
+def _watch_reap(watch: _SharedWatch) -> None:
     with _shared_lock:
-        if w.subscribers or w.idle_since is None or _shared_watches.get(w.root) is not w:
+        idle = not watch.subscribers and watch.idle_since is not None and _registered(watch)
+        # a later leave restarted the clock and scheduled its own reap
+        if not idle or time.monotonic() - watch.idle_since < _WATCH_LINGER_S - 0.5:
             return
-        if time.monotonic() - w.idle_since < _WATCH_LINGER_S - 0.5:
-            return   # a later leave restarted the clock and set its own reap
-        del _shared_watches[w.root]
-    w.stop.set()
+        _shared_watches.pop(watch.root)
+    watch.stop.set()
 
 
-def _make_router() -> APIRouter:
-    router = APIRouter()
+def _newer(mtime: float, before) -> Optional[bool]:
+    """True for a note never seen, False for one changed since, None when nothing moved."""
+    if before is None:
+        return True
+    return False if mtime > before + 0.001 else None
 
-    @router.get("/graph")
+
+async def _graph_feed(socket: fastapi.WebSocket) -> None:
+    """The live feed behind /ws/graph, once the socket has been accepted."""
+    params = socket.query_params
+    roots = _resolve_graph_roots(params.get('source', 'all'), params.get('path') or None)
+    # baseline taken at connect time, so only notes born or changed afterwards are reported
+    known = await asyncio.to_thread(_scan_md_mtimes, roots)
+    queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    # Each folder's OS watch is shared with the other graph sockets (see _SharedWatch): only the
+    # first socket after a quiet spell pays for building it.
+    watchers = _watch_join(roots, loop, queue)
+
+    async def rescan_now_and_then():
+        while await asyncio.sleep(_GRAPH_SPARSE_RESCAN, True):
+            await queue.put(None)  # None asks for a full rescan
+
+    sparse = asyncio.create_task(rescan_now_and_then())
+    # The client never sends anything on this socket: this receive lives only to notice the
+    # disconnect (the old poll found it through a failing periodic send; the feed is now quiet).
+    hangup = asyncio.create_task(socket.receive())
+    pending_batch = asyncio.create_task(queue.get())
+    try:
+        while True:
+            finished, _rest = await asyncio.wait(
+                {hangup, pending_batch}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if hangup in finished:
+                # collect its exception, if any, so no warning is printed
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    hangup.result()
+                break
+            batch = pending_batch.result()
+            pending_batch = asyncio.create_task(queue.get())
+            changed: list = []
+            if batch is None:
+                # sparse rescan: diff everything, as the old poll did
+                fresh = await asyncio.to_thread(_scan_md_mtimes, roots)
+                for note, mtime in fresh.items():
+                    born = _newer(mtime, known.get(note))
+                    if born is not None:
+                        changed.append((note, born))
+                known = fresh
+            else:
+                # OS events: touch exactly the files reported
+                for note in batch:
+                    visible = not _hidden_in_roots(note, roots)
+                    # None: removed or renamed meanwhile
+                    mtime = _quiet(OSError, os.path.getmtime, note) if visible else None
+                    if mtime is None:
+                        continue
+                    born = _newer(mtime, known.get(note))
+                    if born is not None:
+                        changed.append((note, born))
+                    known[note] = mtime
+            for note, born in changed[:80]:  # a burst is capped
+                node, targets = await asyncio.to_thread(_node_payload, note, roots)
+                message = {'type': 'graph_add', 'node': node, 'linkTargets': targets, 'isNew': born}
+                await socket.send_text(json.dumps(message, ensure_ascii=False))
+    except (fastapi.WebSocketDisconnect, asyncio.CancelledError):
+        # TestClient (and some proxies) cancel the task right after sending the disconnect.
+        # CancelledError is not an Exception; letting it out would make closing the socket raise
+        # even though every graph_add before it went out fine.
+        pass
+    except Exception as problem:
+        print(f'[ws_graph] {type(problem).__name__}: {problem}', file=sys.stderr)
+    finally:
+        # Leave the shared watchers first, so nothing reaches this socket's queue any more. The
+        # watcher keeps running for the next graph socket and stops through its stop_event after
+        # _WATCH_LINGER_S, so a reload (F5) no longer builds a new one. On macOS every new watcher
+        # used to leave an FSEvents Unix socket behind when it was only cancelled, until
+        # ``maxfiles=256`` turned every API call into ``OSError: [Errno 24] Too many open files``;
+        # one long-lived watcher per folder, stopped by its event, cannot pile up like that.
+        _watch_leave(watchers, loop, queue)
+        helpers = (sparse, hangup, pending_batch)
+        for task in helpers:
+            if not task.done():
+                task.cancel()
+        # A proxy or TestClient may cancel right after the disconnect; a normal close of the
+        # socket must not turn into an error because of it.
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.gather(*helpers, return_exceptions=True)
+
+
+def _make_router() -> fastapi.APIRouter:
+    routes = fastapi.APIRouter()
+    query = fastapi.Query
+
+    @routes.get('/graph')
     async def graph(
-        request: Request,
-        source: str = Query("all", description="all | brain | vault"),
-        path: str = Query(None, description="Đường dẫn folder tùy ý (ưu tiên nếu có)"),
-        orphans: int = Query(0, description="1 = hiện cả note cô đơn (0 kết nối), như graph view Obsidian"),
+        request: fastapi.Request,
+        source: str = query('all', description='all | brain | vault'),
+        path: str = query(None, description='Đường dẫn folder tùy ý (ưu tiên nếu có)'),
+        orphans: int = query(
+            0, description='1 = hiện cả note cô đơn (0 kết nối), như graph view Obsidian'
+        ),
     ):
-        """Lớp Graphify - dựng đồ thị kết nối note từ wikilink.
-        Dựng đồ thị đụng tới đĩa (quét + đọc file đã đổi) - phải đẩy sang thread, chạy sync trên event loop là đứng cả
-        server (mọi request khác xếp hàng).
+        """The Graphify layer: the note connection graph built from wikilinks.
 
-        Kèm ETag theo chữ ký vault. Trình duyệt hỏi lại với If-None-Match (`Cache-Control: no-cache`) và nhận 304
-        trống khi không note nào đổi: quay lại một bộ não vừa xem không phải tải lại cả đồ thị. JSON viết gọn, và gzip ở
-        middleware `nen_phan_hoi`."""
-        etag, data = await asyncio.to_thread(graph_with_etag, _resolve_graph_roots(source, path),
-                                             include_orphans=bool(orphans))
-        tag = f'"g-{etag}"'
-        hdr = {"ETag": tag, "Cache-Control": "no-cache"}
-        if tag in (request.headers.get("if-none-match") or ""):
-            return Response(status_code=304, headers=hdr)
-        # on a worker thread too: the graph of a 2000-note brain is ~1 MB of JSON.
-        body = await asyncio.to_thread(json.dumps, data, ensure_ascii=False, separators=(",", ":"))
-        return Response(body, media_type="application/json", headers=hdr)
+        Building it touches the disk (a scan plus reading changed files), so it runs on a worker
+        thread; done on the event loop it would stall the whole server while every other request
+        queues. The reply carries an ETag from the vault signature: the browser asks again with
+        If-None-Match (`Cache-Control: no-cache`) and gets an empty 304 when no note changed, so
+        going back to a brain just viewed does not download the whole graph again. The JSON is
+        compact and gzipped by the `nen_phan_hoi` middleware."""
+        roots = _resolve_graph_roots(source, path)
+        signature, data = await asyncio.to_thread(
+            graph_builder.graph_with_etag, roots, include_orphans=bool(orphans)
+        )
+        quoted = f'"g-{signature}"'
+        headers = {'ETag': quoted, 'Cache-Control': 'no-cache'}
+        if quoted in (request.headers.get('if-none-match') or ''):
+            return fastapi.Response(status_code=304, headers=headers)
+        # also on a worker thread: a 2000-note brain's graph is about 1 MB of JSON
+        body = await asyncio.to_thread(json.dumps, data, ensure_ascii=False, separators=(',', ':'))
+        return fastapi.Response(body, media_type='application/json', headers=headers)
 
-    @router.get("/graph/counts")
+    @routes.get('/graph/counts')
     async def graph_counts(
-        source: str = Query("brain", description="all | brain | vault"),
-        path: str = Query(None, description="A brain folder (the picker's path:<folder> value)"),
+        source: str = query('brain', description='all | brain | vault'),
+        path: str = query(None, description="A brain folder (the picker's path:<folder> value)"),
     ):
-        """Note and link counts of one brain, as its graph shows them (the brain picker). Asked only when the
-        picker opens, never at page load, and counted from the per-file link cache on a worker thread."""
-        from graph_builder import graph_counts as _counts
-        return await asyncio.to_thread(_counts, _resolve_graph_roots(source, path))
+        """Note and link counts of one brain as its graph shows them, for the brain picker.
 
-    @router.websocket("/ws/graph")
-    async def ws_graph(ws: WebSocket):
-        """Đẩy realtime khi note .md sinh ra / đổi. Nghe SỰ KIỆN file từ HĐH qua watchfiles
-        (inotify Linux / FSEvents macOS / ReadDirectoryChangesW Windows - lib đã có sẵn theo
-        uvicorn[standard]) thay cho poll 4s/lần: vault không đổi thì nằm im tuyệt đối, node
-        mọc lên NGAY khi file được ghi thay vì đợi nhịp quét. Poll cũ mỗi tab là một vòng
-        quét toàn vault vô hạn, 99% số lần trả lời "không có gì mới".
-        Lưới an toàn: quét thưa _GRAPH_SPARSE_RESCAN giây/lần trong to_thread - bắt các thay
-        đổi mà sự kiện không phủ (vault trên ổ mạng, sự kiện rơi khi burst quá lớn)."""
-        if cfgmod.gate_active() and not cfgmod.valid_session(ws.cookies.get("naota_session", "")):
-            await ws.close(code=1008)
-            return
-        await ws.accept()
-        qp = ws.query_params
-        roots = _resolve_graph_roots(qp.get("source", "all"), qp.get("path") or None)
-        known = await asyncio.to_thread(_scan_md_mtimes, roots)   # baseline lúc kết nối → chỉ báo cái sinh ra sau đó
-        queue: asyncio.Queue = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-        # The OS watch of each folder is shared with every other graph socket (see _SharedWatch): only the first
-        # socket after a quiet spell pays for building it.
-        joined = _watch_join(roots, loop, queue)
+        Asked only when the picker opens, never at page load, and counted on a worker thread
+        from the per-file link cache."""
+        roots = _resolve_graph_roots(source, path)
+        return await asyncio.to_thread(graph_builder.graph_counts, roots)
 
-        async def _sparse_rescan():
-            while True:
-                await asyncio.sleep(_GRAPH_SPARSE_RESCAN)
-                await queue.put(None)   # None = hiệu lệnh quét lại toàn bộ
+    @routes.websocket('/ws/graph')
+    async def ws_graph(socket: fastapi.WebSocket) -> None:
+        """Push notes live as .md files are born or change.
 
-        sparse = asyncio.create_task(_sparse_rescan())
-        # Client không bao giờ gửi gì lên socket này - task receive sống CHỈ để báo disconnect
-        # (mô hình poll cũ phát hiện disconnect nhờ send định kỳ lỗi; giờ im lặng dài nên phải nghe).
-        recv = asyncio.create_task(ws.receive())
-        item = asyncio.create_task(queue.get())
-        try:
-            while True:
-                done, _pending = await asyncio.wait({recv, item}, return_when=asyncio.FIRST_COMPLETED)
-                if recv in done:
-                    try:
-                        recv.result()   # tiêu thụ exception (nếu có) cho gọn warning
-                    except (Exception, asyncio.CancelledError):
-                        pass
-                    break   # disconnect / socket lỗi → dọn
-                batch = item.result()
-                item = asyncio.create_task(queue.get())
-                changed = []
-                if batch is None:   # quét thưa: diff toàn bộ như mô hình poll cũ
-                    current = await asyncio.to_thread(_scan_md_mtimes, roots)
-                    for fp, mt in current.items():
-                        old = known.get(fp)
-                        if old is None:
-                            changed.append((fp, True))            # note MỚI sinh
-                        elif mt > old + 0.001:
-                            changed.append((fp, False))           # note đổi
-                    known = current
-                else:               # sự kiện HĐH: chỉ đụng đúng các file được báo
-                    for fp in batch:
-                        if _hidden_in_roots(fp, roots):
-                            continue
-                        try:
-                            mt = os.path.getmtime(fp)
-                        except OSError:
-                            continue   # vừa bị xoá/đổi tên giữa chừng
-                        old = known.get(fp)
-                        if old is None:
-                            changed.append((fp, True))
-                        elif mt > old + 0.001:
-                            changed.append((fp, False))
-                        known[fp] = mt
-                for fp, is_new in changed[:80]:               # chặn burst
-                    node, targets = await asyncio.to_thread(_node_payload, fp, roots)
-                    await ws.send_text(json.dumps({
-                        "type": "graph_add", "node": node,
-                        "linkTargets": targets, "isNew": is_new,
-                    }, ensure_ascii=False))
-        except WebSocketDisconnect:
-            pass
-        except asyncio.CancelledError:
-            # TestClient (và một số proxy) hủy task ngay sau khi gửi disconnect.
-            # CancelledError không thuộc Exception; để lọt ra sẽ làm lần đóng socket
-            # ném lỗi dù mọi graph_add trước đó đã gửi thành công.
-            pass
-        except Exception as e:
-            print(f"[ws_graph] {type(e).__name__}: {e}", file=__import__('sys').stderr)
-        finally:
-            # Leave the shared watchers first: nothing may be handed to this socket's queue any more. The watcher
-            # itself keeps running for the next graph socket and stops through its stop_event after
-            # _WATCH_LINGER_S, so a reload (F5) no longer builds a new one. On macOS each new watcher used to leave an
-            # FSEvents Unix socket behind when it was only cancelled, until ``maxfiles=256`` turned every API call into
-            # ``OSError: [Errno 24] Too many open files``; one long-lived watcher per folder, stopped by its event,
-            # cannot pile up like that.
-            _watch_leave(joined, loop, queue)
-            auxiliaries = (sparse, recv, item)
-            for t in auxiliaries:
-                if not t.done():
-                    t.cancel()
-            try:
-                await asyncio.gather(*auxiliaries, return_exceptions=True)
-            except asyncio.CancelledError:
-                # Proxy/TestClient có thể hủy task ngay sau khi gửi disconnect. Không để
-                # CancelledError biến một lần đóng socket bình thường thành lỗi.
-                pass
+        File EVENTS from the OS arrive through watchfiles (inotify on Linux, FSEvents on macOS,
+        ReadDirectoryChangesW on Windows, shipped with uvicorn[standard]) instead of a 4 s poll:
+        an unchanged vault stays fully quiet and a node appears AS SOON AS its file is written.
+        The old poll ran an endless full-vault scan per tab that 99% of the time found nothing.
+        Safety net: a sparse rescan every _GRAPH_SPARSE_RESCAN seconds in to_thread catches
+        what events miss (vaults on network drives, events dropped in a huge burst)."""
+        session = socket.cookies.get('naota_session', '')
+        if config.gate_active() and not config.valid_session(session):
+            await socket.close(1008)
+        else:
+            await socket.accept()
+            await _graph_feed(socket)
 
-    return router
+    return routes
 
 
-def register(app, deps: GraphDeps):
-    """Gắn router vào app. Gọi ĐÚNG vị trí dòng cũ trong main.py - xem routes/__init__.py."""
-    global _DEPS
-    _DEPS = deps
-    router = _make_router()
-    app.include_router(router)
-    return router
+def register(app, deps: GraphDeps) -> fastapi.APIRouter:
+    """Attach the router to the app, called at EXACTLY the old spot in main.py (see routes/__init__.py)."""
+    _wired['deps'] = deps
+    routes = _make_router()
+    app.include_router(routes)
+    return routes

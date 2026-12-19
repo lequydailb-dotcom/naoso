@@ -1,12 +1,14 @@
-"""The chat shows which model REALLY answers when Naota falls back.
+"""When NAOSO falls back to another model, the chat shows the one that REALLY answers.
 
     python tests/run.py route_fallback_chip      (no network, no real CLI)
 
-A customer's report: Antigravity ran out of quota, Naota moved to ChatGPT, then to Claude Code, and the model chip under
-the chat still said "Gemini 3.8 Flash" with a green dot. The server now says, for a chat, what the owner chose and
-where the turn really runs (`_route_view`): in `/sessions/{id}/meta`, in `/chat/route` for an empty chat, and in a
-"route" frame at the start of every turn. Nothing saved changes, so the chosen model comes back once its quota does.
+From a customer report: Antigravity hit its quota, NAOSO moved on to ChatGPT and then Claude Code,
+yet the model chip under the chat kept saying "Gemini 3.8 Flash" with a green dot. The server now
+reports, per chat, both what the owner picked and where the turn actually runs (`_route_view`):
+in `/sessions/{id}/meta`, in `/chat/route` for a chat with no turns yet, and in a "route" frame at
+the start of each turn. No saved setting changes, so the picked model returns once its quota does.
 """
+
 from _paths import ROOT, SERVER  # noqa: F401
 import asyncio
 import os
@@ -14,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-os.environ["NAOTA_STATE_DIR"] = tempfile.mkdtemp(prefix="naota-routechip-")
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-routechip-')
 
 import config as cfgmod  # noqa: E402
 import main  # noqa: E402
@@ -22,104 +24,182 @@ import main  # noqa: E402
 fails = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  [{extra}]" if extra and not cond else ""))
+def check(name, cond, extra=''):
+    detail = f'  [{extra}]' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
         fails.append(name)
 
 
-def mcfg_three():
-    """Usage order Antigravity (MAIN) -> ChatGPT -> Claude Code, all three plans signed in."""
-    return {"order": ["antigravity-cli", "openai-oauth", "anthropic-cli"],
-            "main": {"provider": "antigravity-cli", "model": "gemini-3.8-flash"},
-            "profiles": {"antigravity-cli": {"model": "gemini-3.8-flash", "reasoning": "off"},
-                         "openai-oauth": {"model": "gpt-5.5", "reasoning": "off"},
-                         "anthropic-cli": {"model": "opus", "reasoning": "high"}}}
+ANTIGRAVITY = 'antigravity-cli'
+CHATGPT = 'openai-oauth'
+CLAUDE = 'anthropic-cli'
 
 
-orig_connected = main._routing_connected_ids
-main._routing_connected_ids = lambda _s: ["antigravity-cli", "openai-oauth", "anthropic-cli"]
+def three_plans():
+    """Usage order Antigravity (MAIN), then ChatGPT, then Claude Code; all three signed in."""
+    return {
+        'order': [ANTIGRAVITY, CHATGPT, CLAUDE],
+        'main': {'provider': ANTIGRAVITY, 'model': 'gemini-3.8-flash'},
+        'profiles': {
+            ANTIGRAVITY: {'model': 'gemini-3.8-flash', 'reasoning': 'off'},
+            CHATGPT: {'model': 'gpt-5.5', 'reasoning': 'off'},
+            CLAUDE: {'model': 'opus', 'reasoning': 'high'},
+        },
+    }
+
+
+def rest_until(provider, until):
+    main._PIN_LIMITED[provider] = until
+
+
+def picked_antigravity(view):
+    return view['selected_provider'] == ANTIGRAVITY and view['selected_model'] == 'gemini-3.8-flash'
+
+
+real_connected = main._routing_connected_ids
+main._routing_connected_ids = lambda _s: [ANTIGRAVITY, CHATGPT, CLAUDE]
 main._PIN_LIMITED.clear()
 try:
-    m = mcfg_three()
-    # ---- 1. nothing out of quota: the chosen model runs, no fallback ----
-    v = main._route_view(m, {})
-    check("all fine: runs on the chosen card", v["provider"] == "antigravity-cli" and v["fallback"] is False, v)
-    check("all fine: the chosen model is MAIN", v["selected_provider"] == "antigravity-cli"
-          and v["selected_model"] == "gemini-3.8-flash")
-    check("all fine: no card resting, no notice", v["limited"] == {} and "content" not in v, v)
-    check("all fine: the Effort is the chosen card's", v["reasoning"] == "off", v)
+    model_cfg = three_plans()
 
-    # ---- 2. the customer's case: Antigravity, then ChatGPT out of quota -> Claude Code answers ----
+    # Case 1: no quota trouble, the picked model runs and nothing falls back.
+    view = main._route_view(model_cfg, {})
+    check(
+        'all fine: runs on the picked card',
+        view['provider'] == ANTIGRAVITY and view['fallback'] is False,
+        view,
+    )
+    check('all fine: the picked model is MAIN', picked_antigravity(view))
+    check(
+        'all fine: no card resting, no notice',
+        view['limited'] == {} and 'content' not in view,
+        view,
+    )
+    check("all fine: the Effort is the picked card's", view['reasoning'] == 'off', view)
+
+    # Case 2, the customer's: Antigravity and then ChatGPT out of quota, Claude Code answers.
     now = time.time()
-    main._PIN_LIMITED["antigravity-cli"] = now + 3600
-    main._PIN_LIMITED["openai-oauth"] = now + 600
-    v = main._route_view(m, {})
-    check("both out: Claude Code runs", v["provider"] == "anthropic-cli" and v["model"] == "opus", v)
-    check("both out: marked as a fallback for quota, with the reset time",
-          v["fallback"] is True and v["reason"] == "quota" and abs(v["until"] - (now + 3600)) < 2, v)
-    check("both out: the chosen model is still Antigravity's", v["selected_provider"] == "antigravity-cli"
-          and v["selected_model"] == "gemini-3.8-flash")
-    check("both out: every resting card is listed", set(v["limited"]) == {"antigravity-cli", "openai-oauth"}, v["limited"])
-    c = v.get("content") or ""
-    check("the notice says who ran out and who answers", "Antigravity" in c and "Claude Code" in c, c)
-    check("the notice has no long dash", "—" not in c and "–" not in c, c)
-    check("names for the chip", v["name"] == "Claude Code" and v["selected_name"] == "Antigravity", v)
-    check("the Effort of the fallback card comes along (the chip follows it)", v["reasoning"] == "high", v)
+    rest_until(ANTIGRAVITY, now + 3600)
+    rest_until(CHATGPT, now + 600)
+    view = main._route_view(model_cfg, {})
+    check(
+        'both out: Claude Code runs',
+        view['provider'] == CLAUDE and view['model'] == 'opus',
+        view,
+    )
+    check(
+        'both out: flagged as a quota fallback, with the reset time',
+        view['fallback'] is True
+        and view['reason'] == 'quota'
+        and abs(view['until'] - (now + 3600)) < 2,
+        view,
+    )
+    check("both out: the picked model is still Antigravity's", picked_antigravity(view))
+    check(
+        'both out: every resting card is listed',
+        set(view['limited']) == {ANTIGRAVITY, CHATGPT},
+        view['limited'],
+    )
+    notice = view.get('content') or ''
+    check(
+        'the notice says who ran out and who answers',
+        'Antigravity' in notice and 'Claude Code' in notice,
+        notice,
+    )
+    check('the notice has no long dash', '\u2014' not in notice and '\u2013' not in notice, notice)
+    check(
+        'names for the chip',
+        view['name'] == 'Claude Code' and view['selected_name'] == 'Antigravity',
+        view,
+    )
+    check(
+        "the fallback card's Effort comes along (the chip follows it)",
+        view['reasoning'] == 'high',
+        view,
+    )
 
-    # ---- 3. a chat pinned to ChatGPT: its own pin is the choice ----
-    row = {"pinned_provider": "openai-oauth", "pinned_model": "gpt-5.5"}
-    v = main._route_view(m, row)
-    check("pinned chat: the pin is what was chosen", v["selected_provider"] == "openai-oauth"
-          and v["selected_model"] == "gpt-5.5", v)
-    check("pinned chat out of quota: a fallback card runs, flagged", v["fallback"] is True
-          and v["provider"] == "anthropic-cli" and v["reason"] == "quota", v)
+    # Case 3: a chat pinned to ChatGPT, where the pin itself is the pick.
+    view = main._route_view(model_cfg, {'pinned_provider': CHATGPT, 'pinned_model': 'gpt-5.5'})
+    check(
+        'pinned chat: the pin is what was picked',
+        view['selected_provider'] == CHATGPT and view['selected_model'] == 'gpt-5.5',
+        view,
+    )
+    check(
+        'pinned chat out of quota: a fallback card runs and is flagged',
+        view['fallback'] is True and view['provider'] == CLAUDE and view['reason'] == 'quota',
+        view,
+    )
 
-    # ---- 4. a turn already routed (run_turn rerouted it): the view follows that route ----
-    v = main._route_view(m, {}, ("openai-oauth", "oauth", "", "gpt-5.5"))
-    check("given route: reported as is", v["provider"] == "openai-oauth" and v["model"] == "gpt-5.5" and v["fallback"])
+    # Case 4: a turn run_turn already rerouted; the view reports that route.
+    view = main._route_view(model_cfg, {}, (CHATGPT, 'oauth', '', 'gpt-5.5'))
+    check(
+        'given route: reported as it is',
+        view['provider'] == CHATGPT and view['model'] == 'gpt-5.5' and view['fallback'],
+    )
 
-    # ---- 5. quota back: the chosen model runs again by itself, nothing saved changed ----
+    # Case 5: quota is back, the picked model runs again by itself and no saved value changed.
     main._PIN_LIMITED.clear()
-    v = main._route_view(m, {})
-    check("quota back: on the chosen card again, no fallback", v["provider"] == "antigravity-cli"
-          and v["fallback"] is False and v["limited"] == {}, v)
-    check("nothing saved changed", m == mcfg_three())
+    view = main._route_view(model_cfg, {})
+    check(
+        'quota back: on the picked card again, no fallback',
+        view['provider'] == ANTIGRAVITY and view['fallback'] is False and view['limited'] == {},
+        view,
+    )
+    check('no saved value changed', model_cfg == three_plans())
 
-    # ---- 6. a chosen card that cannot run for another reason ----
+    # Case 6: a picked card that cannot run for some other reason.
     main._PIN_LIMITED.clear()
-    v = main._route_view(m, {"pinned_provider": "groq", "pinned_model": "llama-4"})
-    check("pin on a card with no key: fallback flagged as unavailable, not quota",
-          v["fallback"] is True and v["reason"] == "unavailable" and v["until"] == 0, v)
+    view = main._route_view(model_cfg, {'pinned_provider': 'groq', 'pinned_model': 'llama-4'})
+    check(
+        'pin on a card with no key: flagged as unavailable, not quota',
+        view['fallback'] is True and view['reason'] == 'unavailable' and view['until'] == 0,
+        view,
+    )
 
-    # ---- 7. the endpoints ----
-    cfgmod.update_settings({"model": mcfg_three()})
-    main._PIN_LIMITED["antigravity-cli"] = time.time() + 3600
-    main._PIN_LIMITED["openai-oauth"] = time.time() + 3600
-    d = asyncio.run(main.chat_route())
-    check("/chat/route: an empty chat learns where its first turn runs",
-          d.get("provider") == "anthropic-cli" and d.get("fallback") is True, d)
-    main.get_store().get_or_create("phien-route", brain="brain", engine="cli", model=None)
-    meta = main._sessions_meta_sync("phien-route")
-    r = meta.get("route") if isinstance(meta, dict) else None
-    check("/sessions/{id}/meta carries the route", bool(r) and r.get("provider") == "anthropic-cli"
-          and r.get("fallback") is True, meta if not isinstance(meta, dict) else r)
+    # Case 7: the HTTP endpoints.
+    cfgmod.update_settings({'model': three_plans()})
+    rest_until(ANTIGRAVITY, time.time() + 3600)
+    rest_until(CHATGPT, time.time() + 3600)
+    empty_chat = asyncio.run(main.chat_route())
+    check(
+        '/chat/route: a chat with no turns learns where its first turn runs',
+        empty_chat.get('provider') == CLAUDE and empty_chat.get('fallback') is True,
+        empty_chat,
+    )
+    main.get_store().get_or_create('phien-route', brain='brain', engine='cli', model=None)
+    meta = main._sessions_meta_sync('phien-route')
+    route = meta.get('route') if isinstance(meta, dict) else None
+    check(
+        '/sessions/{id}/meta carries the route',
+        bool(route) and route.get('provider') == CLAUDE and route.get('fallback') is True,
+        route if isinstance(meta, dict) else meta,
+    )
     main._PIN_LIMITED.clear()
 finally:
-    main._routing_connected_ids = orig_connected
+    main._routing_connected_ids = real_connected
     main._PIN_LIMITED.clear()
 
-# ---- 8. wiring ----
-src = (Path(SERVER) / "main.py").read_text(encoding="utf-8")
-dt = src[src.index("        async def _do_turn("):src.index("        async def run_turn(")]
-i_route = dt.find('"type": "route"')
-check("every turn sends a route frame", i_route > 0 and "_route_view(mcfg, _row0, (prov, kind, api_key, api_model))" in dt)
-check("the route frame goes before the first status line", 0 < i_route < dt.find('"type": "status"'))
-check("a rerouted turn says so in its frame", '"rerouted": bool(_route)' in dt)
-check("the endpoint for an empty chat exists", '@app.get("/chat/route")' in src)
+# Case 8: the wiring in main.py.
+main_source = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+start = main_source.index('class _TurnFrames:')
+turn_frames = main_source[start : main_source.index('        async def run_turn(')]
+route_at = turn_frames.find('"type": "route"')
+check(
+    'every turn sends a route frame',
+    route_at > 0
+    and '_route_view(t.mcfg, t.row, (t.prov, t.kind, t.api_key, t.api_model))' in turn_frames,
+)
+check(
+    'the route frame comes before the first status line',
+    0 < route_at < turn_frames.find('"type": "status"'),
+)
+check('a rerouted turn says so in its frame', '"rerouted": bool(t.route)' in turn_frames)
+check('the endpoint for a chat with no turns exists', '@app.get("/chat/route")' in main_source)
 
 print()
 if fails:
-    print(f"ĐỎ {len(fails)} mục")
+    print(f'ĐỎ {len(fails)} mục')
     raise SystemExit(1)
-print("Tất cả xanh.")
+print('Tất cả xanh.')

@@ -1,222 +1,387 @@
-/* Nút Chia sẻ phải có ở CẢ HAI khung mở file, không riêng trình sửa modal.
+/* The Share button must exist in BOTH places a file can be opened, not just the modal editor.
 
        node tests/js/test_nut_chia_se_trinh_sua_dinh.js
 
-   Lỗi đã gặp: "mở 1 file đây, không thấy nút chia sẻ file
-   ở đâu". Đúng: Naota có HAI khung mở file khác hẳn nhau, và bản trước chỉ gắn nút vào một cái.
+   Reported bug: "I opened a file and there is no share button anywhere". Correct: NAOSO has
+   TWO quite different file views and the earlier change only put the button in one of them.
 
-     - trình sửa modal  (dashboard/file-editor.js, bung giữa màn hình, mở từ link file trong chat)
-     - trình sửa ĐỊNH   (dashboard/console.js #noteEditor, mở từ cây vault ở cột trái)
+     - modal editor   (dashboard/file-editor.js, pops up mid-screen, opened from a chat link)
+     - docked editor  (dashboard/console.js #noteEditor, opened from the vault tree on the left)
 
-   Cây vault là đường mở file phổ biến nhất, nên bản cũ trên thực tế là "không có nút".
+   The vault tree is the most common way to open a file, so in practice there was no button.
 
-   Test CHẠY THẬT hai hàm chứ không soi mã nguồn bằng regex: _neCommonBtns của console.js phải
-   ĐẺ RA nút Chia sẻ, và shareBtn của file-editor.js phải vẽ thanh link vào ĐÚNG ô được truyền
-   vào (hostEl) chứ không cứ nhè thanh của modal mà vẽ - có vậy khung thứ hai mới dùng lại
-   được. Lý do phải chạy thật nằm ở test_pet_trang_cai_dat.js: một phép thử regex từng báo xanh
-   trong khi trang thật trắng trơn. */
-const fs = require("fs");
-const path = require("path");
+   This test RUNS both functions rather than pattern-matching their source: console.js's
+   _neCommonBtns has to PRODUCE a Share button, and file-editor.js's shareBtn has to draw the
+   link bar into the container it is given (hostEl), not always into the modal's own bar,
+   otherwise the docked view cannot reuse it. Why running matters is told in
+   test_pet_trang_cai_dat.js: a regex check once passed while the real page was blank. */
+const fs = require('fs');
+const path = require('path');
 
-const ROOT = path.resolve(__dirname, "..", "..");
-const fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
-  if (!cond) fails.push(name);
+const repoRoot = path.resolve(__dirname, '..', '..');
+const readDashboardFile = (...parts) =>
+  fs.readFileSync(path.join(repoRoot, 'dashboard', ...parts), 'utf8');
+
+const failedLabels = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failedLabels.push(label);
 }
 
-// ---- DOM giả: đủ để dựng nút và nhớ ai được gắn vào đâu ----
-function el(tag) {
-  const o = {
-    tagName: String(tag || "div").toUpperCase(),
-    _html: "", type: "", value: "", title: "", className: "", textContent: "",
-    hidden: false, disabled: false, readOnly: false, href: "", target: "", rel: "",
-    children: [], onclick: null, style: {},
-    classList: {
-      _s: new Set(),
-      add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); },
-      contains(c) { return this._s.has(c); },
+// ---- A tiny fake DOM: enough to build buttons and remember what was appended where ----
+function makeClassList() {
+  const names = new Set();
+  return {
+    add: (name) => names.add(name),
+    remove: (name) => names.delete(name),
+    contains: (name) => names.has(name),
+  };
+}
+
+function makeElement(tag) {
+  let markup = '';
+  const node = {
+    tagName: String(tag || 'div').toUpperCase(),
+    children: [],
+    classList: makeClassList(),
+    style: {},
+    onclick: null,
+    setAttribute() {},
+    addEventListener() {},
+    select() {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    appendChild(child) {
+      node.children.push(child);
+      return child;
     },
-    setAttribute() {}, addEventListener() {}, select() {},
-    appendChild(c) { this.children.push(c); return c; },
-    insertAdjacentHTML(pos, h) { this._html += String(h); },
-    querySelector: () => null, querySelectorAll: () => [],
-    get innerHTML() { return this._html; },
-    set innerHTML(v) { this._html = String(v); if (v === "") this.children.length = 0; },
+    insertAdjacentHTML(_position, extra) {
+      markup += String(extra);
+    },
+    get innerHTML() {
+      return markup;
+    },
+    set innerHTML(value) {
+      markup = String(value);
+      // Clearing a container also drops what was appended to it.
+      if (value === '') node.children.length = 0;
+    },
   };
-  return o;
-}
-// Chữ trong nút: innerHTML hoặc textContent, gộp cả con cháu.
-function chu(n) {
-  let s = String(n._html || "") + String(n.textContent || "") + " " + String(n.title || "");
-  (n.children || []).forEach((c) => { s += " " + chu(c); });
-  return s;
+  for (const prop of [
+    'type',
+    'value',
+    'title',
+    'className',
+    'textContent',
+    'href',
+    'target',
+    'rel',
+  ])
+    node[prop] = '';
+  for (const flag of ['hidden', 'disabled', 'readOnly']) node[flag] = false;
+  return node;
 }
 
-function bocHam(src, khai) {
-  const i = src.indexOf(khai);
-  if (i < 0) return null;
-  let d = 0, j = src.indexOf("{", i);
-  const dau = j;
-  for (; j < src.length; j++) {
-    if (src[j] === "{") d++;
-    else if (src[j] === "}" && !--d) break;
+// Everything a user could read off a node: its markup, text and tooltip, plus all descendants.
+function readableText(node) {
+  const own =
+    String(node.innerHTML || '') + String(node.textContent || '') + ' ' + String(node.title || '');
+  return (node.children || []).reduce((text, child) => text + ' ' + readableText(child), own);
+}
+
+// Returns the body (between the outer braces) of the function whose declaration starts with
+// `signature`, or null when that exact signature is not in the source.
+function functionBody(source, signature) {
+  const declAt = source.indexOf(signature);
+  if (declAt < 0) return null;
+  const openBrace = source.indexOf('{', declAt);
+  let depth = 0;
+  let cursor = openBrace;
+  while (cursor < source.length) {
+    const ch = source[cursor];
+    if (ch === '{') depth++;
+    else if (ch === '}' && --depth === 0) break;
+    cursor++;
   }
-  return src.slice(dau + 1, j);
+  return source.slice(openBrace + 1, cursor);
 }
 
-const vi = JSON.parse(fs.readFileSync(path.join(ROOT, "dashboard", "i18n", "vi.json"), "utf8"));
-const tt = (k) => (typeof vi[k] === "string" ? vi[k] : "!!THIEU:" + k + "!!");
-const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const ic = (ten) => '<svg data-ic="' + ten + '"></svg>';
+const viStrings = JSON.parse(readDashboardFile('i18n', 'vi.json'));
+const translate = (key) =>
+  typeof viStrings[key] === 'string' ? viStrings[key] : '!!THIEU:' + key + '!!';
+const HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+const escapeHtml = (text) =>
+  String(text == null ? '' : text).replace(/[&<>"]/g, (ch) => HTML_ENTITIES[ch]);
+const iconSvg = (name) => '<svg data-ic="' + name + '"></svg>';
+const nextTick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const noop = () => {};
+
+const consoleSrc = readDashboardFile('console.js');
+const fileEditorSrc = readDashboardFile('file-editor.js');
 
 // ============================================================
-// PHẦN 1 - console.js: _neCommonBtns phải gắn nút Chia sẻ
+// Part 1 - console.js: _neCommonBtns must add the Share button
 // ============================================================
-const consoleSrc = fs.readFileSync(path.join(ROOT, "dashboard", "console.js"), "utf8");
-const thanCommon = bocHam(consoleSrc, "function _neCommonBtns(actions, rel, it) {");
-check("bóc được _neCommonBtns khỏi console.js", !!thanCommon && thanCommon.length > 300,
-  thanCommon ? thanCommon.length + " ký tự" : "không thấy");
+// The three parameters are (actions bar, path in the brain, file entry), whatever the code names them.
+const commonBtnsDecl = /function _neCommonBtns\((\w+), (\w+), (\w+)\) \{/.exec(consoleSrc);
+const commonBtnsParams = commonBtnsDecl ? commonBtnsDecl.slice(1, 4) : ['actions', 'rel', 'it'];
+const commonBtnsBody = commonBtnsDecl ? functionBody(consoleSrc, commonBtnsDecl[0]) : null;
+check(
+  '_neCommonBtns extracted from console.js',
+  !!commonBtnsBody && commonBtnsBody.length > 300,
+  commonBtnsBody ? commonBtnsBody.length + ' ký tự' : 'không thấy',
+);
 
-function chayCommonBtns(coShareBtn) {
-  const hopShare = el("div");
-  hopShare.hidden = true;
-  hopShare.innerHTML = "rác của file trước";
-  const goiShare = [];
-  const doc = {
-    createElement: el,
-    getElementById: (id) => (id === "neShare" ? hopShare : (id === "noteEditor" ? el("div") : null)),
+// Runs the extracted body with stubbed globals. The parameter names below are the free names
+// the body refers to, so they must match console.js exactly.
+function runCommonButtons(withShareHelper) {
+  const shareSlot = makeElement('div');
+  shareSlot.hidden = true;
+  shareSlot.innerHTML = 'rác của file trước';
+  const shareCalls = [];
+  const fakeShareBtn = (brain, filePath, host, extraClass) => {
+    shareCalls.push({ b: brain, p: filePath, host, lop: extraClass });
+    const button = makeElement('button');
+    button.innerHTML = iconSvg('link');
+    button.title = translate('fedit.share_title');
+    return button;
   };
-  const win = {
-    t: tt,
-    NaotaShareBtn: coShareBtn
-      ? (b, p, host, lop) => {
-          goiShare.push({ b, p, host, lop });
-          const n = el("button");
-          n.innerHTML = ic("link");
-          n.title = tt("fedit.share_title");
-          return n;
-        }
-      : undefined,
+  const fakeDocument = {
+    createElement: makeElement,
+    getElementById: (id) => {
+      if (id === 'neShare') return shareSlot;
+      return id === 'noteEditor' ? makeElement('div') : null;
+    },
   };
-  const actions = el("span");
-  const fn = new Function(
-    "actions", "rel", "it", "document", "window", "ic", "esc",
-    "_neRenameCur", "_neDeleteCur", "_vtRaw", "_dlFile", "_neSyncFull", "closeNote", "X_ICON", "fbrain",
-    thanCommon);
-  fn(actions, "Naota/AGENTS.md", { name: "AGENTS.md", ext: ".md", type: "file" },
-     doc, win, ic, esc,
-     () => {}, () => {}, (r) => "/files/raw?path=" + r, () => {}, () => {}, () => {}, "<svg></svg>",
-     () => "brain");
-  return { actions, hopShare, goiShare };
+  const fakeWindow = { t: translate, NaotaShareBtn: withShareHelper ? fakeShareBtn : undefined };
+  const actions = makeElement('span');
+
+  const globals = {
+    document: fakeDocument,
+    window: fakeWindow,
+    ic: iconSvg,
+    esc: escapeHtml,
+    _neRenameCur: noop,
+    _neDeleteCur: noop,
+    _vtRaw: (rel) => '/files/raw?path=' + rel,
+    _dlFile: noop,
+    _neSyncFull: noop,
+    closeNote: noop,
+    X_ICON: '<svg></svg>',
+    fbrain: () => 'brain',
+  };
+  const names = Object.keys(globals);
+  const body = new Function(...commonBtnsParams, ...names, commonBtnsBody);
+  body(
+    actions,
+    'Naota/AGENTS.md',
+    { name: 'AGENTS.md', ext: '.md', type: 'file' },
+    ...names.map((name) => globals[name]),
+  );
+  return { actions, shareSlot, shareCalls };
 }
 
-const r1 = chayCommonBtns(true);
-const coNut = r1.actions.children.some((n) => /data-ic="link"/.test(chu(n)));
-check("thanh nút của trình sửa định CÓ nút Chia sẻ", coNut,
-  r1.actions.children.map((n) => chu(n).slice(0, 40)).join(" | "));
-check("nút Chia sẻ mang đúng chú giải", r1.actions.children.some(
-  (n) => chu(n).indexOf(tt("fedit.share_title")) >= 0));
-check("gọi NaotaShareBtn đúng 1 lần", r1.goiShare.length === 1, r1.goiShare.length);
-check("truyền đúng đường dẫn file đang mở", r1.goiShare[0] && r1.goiShare[0].p === "Naota/AGENTS.md",
-  r1.goiShare[0] && r1.goiShare[0].p);
-check("truyền ô #neShare làm chỗ vẽ thanh link", r1.goiShare[0] && r1.goiShare[0].host === r1.hopShare);
-// Mở file B ngay sau file A: thanh link của A không được dính lại.
-check("dọn thanh link của file mở trước", r1.hopShare.innerHTML === "" && r1.hopShare.hidden === true,
-  JSON.stringify(r1.hopShare.innerHTML) + " hidden=" + r1.hopShare.hidden);
+const withHelper = runCommonButtons(true);
+const buttonTexts = withHelper.actions.children.map(readableText);
+check(
+  'docked editor toolbar HAS a Share button',
+  buttonTexts.some((text) => /data-ic="link"/.test(text)),
+  buttonTexts.map((text) => text.slice(0, 40)).join(' | '),
+);
+check(
+  'Share button carries the right tooltip',
+  buttonTexts.some((text) => text.indexOf(translate('fedit.share_title')) >= 0),
+);
+const firstCall = withHelper.shareCalls[0];
+check(
+  'NaotaShareBtn called exactly once',
+  withHelper.shareCalls.length === 1,
+  withHelper.shareCalls.length,
+);
+check(
+  'passes the path of the open file',
+  firstCall && firstCall.p === 'Naota/AGENTS.md',
+  firstCall && firstCall.p,
+);
+check(
+  'passes #neShare as the place to draw the link bar',
+  firstCall && firstCall.host === withHelper.shareSlot,
+);
+// Opening file B right after file A: A's link bar must not linger.
+check(
+  'clears the link bar of the previously opened file',
+  withHelper.shareSlot.innerHTML === '' && withHelper.shareSlot.hidden === true,
+  JSON.stringify(withHelper.shareSlot.innerHTML) + ' hidden=' + withHelper.shareSlot.hidden,
+);
 
-// Bản cũ (chưa nạp file-editor.js, hoặc bản cũ chưa có hàm) không được nổ - các nút còn lại vẫn phải dựng.
-const r0 = chayCommonBtns(false);
-check("thiếu NaotaShareBtn thì bỏ qua êm, không vỡ thanh nút", r0.actions.children.length >= 6,
-  r0.actions.children.length + " nút");
+// Without file-editor.js loaded (or an older one lacking the helper) nothing may blow up and
+// the other buttons must still be built.
+const withoutHelper = runCommonButtons(false);
+check(
+  'missing NaotaShareBtn is skipped quietly, toolbar intact',
+  withoutHelper.actions.children.length >= 6,
+  withoutHelper.actions.children.length + ' nút',
+);
 
 // ============================================================
-// PHẦN 2 - file-editor.js: shareBtn vẽ vào ĐÚNG ô được truyền vào
+// Part 2 - file-editor.js: shareBtn draws into the container it is handed
 // ============================================================
-const feSrc = fs.readFileSync(path.join(ROOT, "dashboard", "file-editor.js"), "utf8");
-const thanShare = bocHam(feSrc, "function shareBtn(b, ceil, hostEl, lop) {");
-check("shareBtn nhận được hostEl (ô vẽ thanh link) và lop", !!thanShare,
-  thanShare ? "ok" : "chữ ký vẫn là shareBtn(b, ceil) - khung thứ hai không dùng lại được");
+const shareBtnBody = functionBody(fileEditorSrc, 'function shareBtn(b, ceil, hostEl, lop) {');
+check(
+  'shareBtn takes hostEl (link bar container) and lop',
+  !!shareBtnBody,
+  shareBtnBody ? 'ok' : 'chữ ký vẫn là shareBtn(b, ceil) - khung thứ hai không dùng lại được',
+);
+check(
+  'file-editor.js exports window.NaotaShareBtn',
+  /window\.NaotaShareBtn\s*=\s*shareBtn/.test(fileEditorSrc),
+);
 
-check("file-editor.js xuất window.NaotaShareBtn", /window\.NaotaShareBtn\s*=\s*shareBtn/.test(feSrc));
+// The Share button must NOT share an icon with the markdown toolbar's "insert link" button:
+// both sit in the same editor a few dozen pixels apart. Reported as "the icon turned back into
+// the share icon, it clashes with the add link icon". Only visible by eye on a real screen,
+// so this guards it by reading the icon each side actually asks for and comparing.
+const shareIconMatch = /btn\.innerHTML = ic\(["']([^"']+)["']\)/.exec(fileEditorSrc);
+const editorCmdsSrc = readDashboardFile('editor-cmds.js');
+const linkIconMatch = /\{\s*id:\s*["']link["'][\s\S]{0,200}?btn:\s*\{\s*icon:\s*["']([^"']+)["']/.exec(
+  editorCmdsSrc,
+);
+const shareIcon = shareIconMatch && shareIconMatch[1];
+const linkIcon = linkIconMatch && linkIconMatch[1];
+check('Share button icon found', !!shareIconMatch, shareIcon);
+check('Insert link command icon found', !!linkIconMatch, linkIcon);
+check(
+  'the two buttons do NOT use the same icon',
+  !!shareIconMatch && !!linkIconMatch && shareIcon !== linkIcon,
+  shareIcon + ' vs ' + linkIcon,
+);
+check('Share icon actually means sharing', !!shareIconMatch && /^share/.test(shareIcon), shareIcon);
+// Asking for an icon name missing from the vendored set renders an EMPTY button, silently.
+const vendoredIcons = readDashboardFile('vendor', 'lucide-icons.js');
+check(
+  'that icon exists in the vendored set',
+  !!shareIconMatch && vendoredIcons.indexOf('"' + shareIcon + '"') >= 0,
+  shareIcon,
+);
+const iconManifest = readDashboardFile('icons.manifest.json');
+check(
+  'that icon is in icons.manifest.json (so the next regeneration keeps it)',
+  !!shareIconMatch && iconManifest.indexOf('"' + shareIcon + '"') >= 0,
+);
+// Same for the Share page in the rail: the "Connections" group label already uses ic("link").
+const sharePageIconMatch = /\n\s*share:\s*['"]([^'"]+)['"],/.exec(consoleSrc);
+check(
+  'Share page icon differs from the Connections group icon',
+  !!sharePageIconMatch && sharePageIconMatch[1] !== 'link',
+  sharePageIconMatch && sharePageIconMatch[1],
+);
 
-// Nút Chia sẻ KHÔNG được đeo cùng icon với nút "Chèn liên kết" của thanh định dạng markdown:
-// hai nút nằm cùng một trình sửa, cách nhau vài chục pixel. Lỗi đã gặp: "icon đổi lại
-// thành icon share em ơi. trùng với icon thêm link mất rồi". Đây là lỗi chỉ thấy bằng mắt trên
-// máy thật, nên phải có test canh - dò icon THẬT mà mỗi bên gọi rồi so, không đọc chay.
-const mShare = /btn\.innerHTML = ic\("([^"]+)"\)/.exec(feSrc);
-const ecSrc = fs.readFileSync(path.join(ROOT, "dashboard", "editor-cmds.js"), "utf8");
-const mLink = /\{\s*id:\s*"link"[\s\S]{0,200}?btn:\s*\{\s*icon:\s*"([^"]+)"/.exec(ecSrc);
-check("đọc được icon của nút Chia sẻ", !!mShare, mShare && mShare[1]);
-check("đọc được icon của lệnh Chèn liên kết", !!mLink, mLink && mLink[1]);
-check("hai nút KHÔNG dùng chung một icon", !!mShare && !!mLink && mShare[1] !== mLink[1],
-  (mShare && mShare[1]) + " vs " + (mLink && mLink[1]));
-check("icon nút Chia sẻ mang nghĩa chia sẻ", !!mShare && /^share/.test(mShare[1]),
-  mShare && mShare[1]);
-// Gọi một tên icon không có trong bộ đã vendor thì nút hiện ra TRỐNG KHÔNG, không báo lỗi gì.
-const vendor = fs.readFileSync(path.join(ROOT, "dashboard", "vendor", "lucide-icons.js"), "utf8");
-check("icon đó có thật trong bộ đã vendor", !!mShare && vendor.indexOf('"' + mShare[1] + '"') >= 0,
-  mShare && mShare[1]);
-const manifest = fs.readFileSync(path.join(ROOT, "dashboard", "icons.manifest.json"), "utf8");
-check("icon đó có trong icons.manifest.json (để lần sinh lại sau không đánh rơi)",
-  !!mShare && manifest.indexOf('"' + mShare[1] + '"') >= 0);
-// Trang Chia sẻ trong rail cũng vậy: nhãn nhóm "Kết nối" đã đeo ic("link").
-const mTrang = /\n\s*share:\s*"([^"]+)",/.exec(consoleSrc);
-check("icon trang Chia sẻ khác icon nhóm Kết nối", !!mTrang && mTrang[1] !== "link",
-  mTrang && mTrang[1]);
+// Fake server for the share endpoints; records every request made.
+function makeShareServer(requests) {
+  return async (url, options) => {
+    requests.push({ url, body: options && options.body });
+    let payload = { ok: true };
+    if (url.indexOf('/share/of') === 0) payload = { ok: true, share: null };
+    else if (url === '/share/create') payload = { ok: true, token: 'abc123', path: '/s/abc123' };
+    return { json: async () => payload };
+  };
+}
 
-async function chayShareBtn() {
-  // Chữ ký cũ (không có hostEl) thì bóc ra là null: báo FAIL ở trên rồi, đừng nổ thêm một
-  // vệt stack che mất danh sách kết quả.
-  if (!thanShare) return;
-  const host = el("div");
+async function runShareButton() {
+  // With the old signature the body is null; that already failed above, so do not add a stack
+  // trace that would bury the result list.
+  if (!shareBtnBody) return;
+  const host = makeElement('div');
   host.hidden = true;
-  const goi = [];
-  const fetchGia = async (url, o) => {
-    goi.push({ url, body: o && o.body });
-    if (url.indexOf("/share/of") === 0) return { json: async () => ({ ok: true, share: null }) };
-    if (url === "/share/create") return { json: async () => ({ ok: true, token: "abc123", path: "/s/abc123" }) };
-    return { json: async () => ({ ok: true }) };
+  const requests = [];
+  const fakeWindow = { isSecureContext: false, location: { origin: 'https://naota.test' } };
+  const globals = {
+    document: { createElement: makeElement },
+    window: fakeWindow,
+    fetch: makeShareServer(requests),
+    location: fakeWindow.location,
+    navigator: {},
+    setTimeout: noop,
+    ic: iconSvg,
+    esc: escapeHtml,
+    tw: translate,
+    injectCss: noop,
+    elShareModal: null,
+    infoBtn: () => '',
+    infoBody: (inner) => '<div class="info-body">' + inner + '</div>',
   };
-  const win = { isSecureContext: false, location: { origin: "https://naota.test" } };
-  const fn = new Function(
-    "b", "ceil", "hostEl", "lop",
-    "document", "window", "fetch", "location", "navigator", "setTimeout",
-    "ic", "esc", "tw", "injectCss", "elShareModal", "infoBtn", "infoBody",
-    thanShare + "\nreturn btn;");
-  const btn = fn("brain", "Naota/AGENTS.md", host, "",
-    { createElement: el }, win, fetchGia, win.location, {}, () => {},
-    ic, esc, tt, () => {}, null, () => "", (h) => '<div class="info-body">' + h + "</div>");
-  await new Promise((r) => setTimeout(r, 0));
-  check("nút hỏi /share/of ngay khi mở file", goi.some((g) => g.url.indexOf("/share/of") === 0),
-    goi.map((g) => g.url).join(", "));
-  btn.onclick();
-  await new Promise((r) => setTimeout(r, 0));
-  await new Promise((r) => setTimeout(r, 0));
-  check("bấm nút thì gọi /share/create", goi.some((g) => g.url === "/share/create"),
-    goi.map((g) => g.url).join(", "));
-  check("thanh link hiện ra ở ô ĐƯỢC TRUYỀN VÀO, không phải thanh của modal", host.hidden === false,
-    "hidden=" + host.hidden);
-  const noiDung = host.children.map(chu).join(" ") + " " +
-    host.children.map((h) => (h.children || []).map((c) => String(c.value || "")).join(" ")).join(" ");
-  check("thanh link chứa đường link đầy đủ", noiDung.indexOf("https://naota.test/s/abc123") >= 0,
-    noiDung.slice(0, 160));
-  check("thanh link có nút Thu hồi", noiDung.indexOf(tt("fedit.share_revoke")) >= 0, noiDung.slice(0, 160));
+  const names = Object.keys(globals);
+  const build = new Function(
+    'b',
+    'ceil',
+    'hostEl',
+    'lop',
+    ...names,
+    shareBtnBody + '\nreturn btn;',
+  );
+  const button = build('brain', 'Naota/AGENTS.md', host, '', ...names.map((name) => globals[name]));
+  const requestedUrls = () => requests.map((request) => request.url).join(', ');
+
+  await nextTick();
+  check(
+    'button asks /share/of as soon as the file opens',
+    requests.some((request) => request.url.indexOf('/share/of') === 0),
+    requestedUrls(),
+  );
+  button.onclick();
+  await nextTick();
+  await nextTick();
+  check(
+    'clicking calls /share/create',
+    requests.some((request) => request.url === '/share/create'),
+    requestedUrls(),
+  );
+  check(
+    'link bar shows in the container PASSED IN, not the modal bar',
+    host.hidden === false,
+    'hidden=' + host.hidden,
+  );
+  // The URL lives in an input's value, so gather the grandchildren's values next to the text.
+  const inputValues = host.children.map((row) =>
+    (row.children || []).map((child) => String(child.value || '')).join(' '),
+  );
+  const barText = host.children.map(readableText).join(' ') + ' ' + inputValues.join(' ');
+  check(
+    'link bar holds the full link',
+    barText.indexOf('https://naota.test/s/abc123') >= 0,
+    barText.slice(0, 160),
+  );
+  check(
+    'link bar has the Revoke button',
+    barText.indexOf(translate('fedit.share_revoke')) >= 0,
+    barText.slice(0, 160),
+  );
 }
 
 // ============================================================
-// PHẦN 3 - khung HTML phải có sẵn ô #neShare, nếu không nút bấm xong không thấy gì
+// Part 3 - the page must already contain #neShare, or the click shows nothing
 // ============================================================
-const html = fs.readFileSync(path.join(ROOT, "dashboard", "index.html"), "utf8");
-check('index.html có ô id="neShare" trong #noteEditor', /id="neShare"/.test(html));
-check("ô #neShare mặc định ẩn", /id="neShare"[^>]*hidden/.test(html));
-check("ô #neShare dùng chung lớp .jvfe-share (để có CSS)", /id="neShare"[^>]*class="[^"]*jvfe-share|class="[^"]*jvfe-share[^"]*"[^>]*id="neShare"/.test(html));
-const css = fs.readFileSync(path.join(ROOT, "dashboard", "style.css"), "utf8");
-check(".ne-share không co giãn (không ăn mất chiều cao thân bài)", /\.ne-share\s*\{[^}]*flex:\s*none/.test(css));
+const indexHtml = readDashboardFile('index.html');
+check('index.html has id="neShare" inside #noteEditor', /id="neShare"/.test(indexHtml));
+check('#neShare is hidden by default', /id="neShare"[^>]*hidden/.test(indexHtml));
+check(
+  '#neShare shares the .jvfe-share class (for its CSS)',
+  /id="neShare"[^>]*class="[^"]*jvfe-share|class="[^"]*jvfe-share[^"]*"[^>]*id="neShare"/.test(
+    indexHtml,
+  ),
+);
+const styleCss = readDashboardFile('style.css');
+check(
+  '.ne-share does not flex (does not eat the body height)',
+  /\.ne-share\s*\{[^}]*flex:\s*none/.test(styleCss),
+);
 
-chayShareBtn().then(() => {
-  console.log("");
-  if (fails.length) { console.log("FAILED: " + fails.length); process.exit(1); }
-  console.log("Tất cả đều xanh.");
+runShareButton().then(() => {
+  console.log('');
+  if (failedLabels.length) {
+    console.log('FAILED: ' + failedLabels.length);
+    process.exit(1);
+  }
+  console.log('Tất cả đều xanh.');
 });

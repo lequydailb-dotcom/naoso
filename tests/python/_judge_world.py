@@ -1,212 +1,282 @@
-"""Dựng một "thế giới" thật cho test bộ phán xử theo agent (T3 phần J): kho SQLite tạm thật (resonance, phiên, Kanban,
-nhóm, phán xử), bộ chạy nhóm thật, engine lượt nhóm GIẢ và engine phán xử GIẢ. Không có đường nào tới model thật: engine
-giả ném lỗi nếu bị gọi với vai lạ, và `real_engine_guard` chặn mọi lối dựng engine thật nếu test có nạp main.
+"""Test fixture for the per-agent judge (T3 part J): a whole working "world" on temp SQLite files.
 
-Không phải file test (tên bắt đầu bằng `_`), `tests/run.py` không chạy trực tiếp.
+A World holds the team, task, judge and goal stores, the real team runner, a FAKE engine for team
+turns and a FAKE judge engine. The fake team engine fails loudly on a role it was not scripted
+for, and `real_engine_guard` closes every path to a real engine.
+
+The leading underscore keeps `tests/run.py` from running this file as a test of its own.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import re
 import tempfile
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import agent_judge as AJ  # noqa: E402
-import agent_judge_store as AJS  # noqa: E402
-import agent_ledger as AL  # noqa: E402
-import feedback_projector as FP  # noqa: E402
-import resonance_store as RS  # noqa: E402
+import agent_judge as judge_mod  # noqa: E402
+import agent_judge_store as judge_store_mod  # noqa: E402
+import agent_ledger as ledger_mod  # noqa: E402
+import feedback_projector as projector_mod  # noqa: E402
+import resonance_store as resonance_store_mod  # noqa: E402
 import sessions  # noqa: E402
 import task_store  # noqa: E402
-import team_runner as TR  # noqa: E402
+import team_runner as team_runner_mod  # noqa: E402
 import team_store  # noqa: E402
 
-TEMP = Path(tempfile.mkdtemp(prefix="naota-judge-world-"))
-_n = [0]
+TEMP = Path(tempfile.mkdtemp(prefix='naota-judge-world-'))
+_counter = [0]
+_ROSTER_LINE = re.compile(r'^- \[([^\]]+)\]', re.M)
 
 fails: list = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  {str(extra)[:500]}" if extra and not cond else ""))
+def check(name, cond, extra=''):
+    detail = f'  {str(extra)[:500]}' if extra and not cond else ''
+    print(f'{"ok  " if cond else "FAIL"} {name}{detail}')
     if not cond:
         fails.append(name)
 
 
 def finish():
-    if fails:
-        print(f"\n{len(fails)} FAIL")
-        raise SystemExit(1)
-    print("\nOK")
-    raise SystemExit(0)
+    print(f'\n{len(fails)} FAIL' if fails else '\nOK')
+    raise SystemExit(1 if fails else 0)
 
 
+def keys_in(prompt):
+    """Agent keys listed in a judge prompt, one `- [key]` line each."""
+    return _ROSTER_LINE.findall(prompt)
+
+
+@dataclass(eq=False)
 class FakeTeamEngine:
-    """Engine lượt nhóm giả: ghi mọi lần gọi (vai, agent), trả chữ theo kịch bản."""
+    """Team-turn engine that logs every call (agent, role, prompt) and replies from `script`,
+    a map of (agent_key, role) to a queue of texts."""
 
-    def __init__(self):
-        self.calls = []
-        self.script = {}
+    calls: list = field(default_factory=list)
+    script: dict = field(default_factory=dict)
 
     def engine_for(self, team, key, role):
         async def run(req):
-            self.calls.append({"agent": key, "role": role, "prompt": req["prompt"]})
-            q = self.script.get((key, role)) or []
-            return {"text": q.pop(0) if q else f"{key} {role} trả lời", "tokens_in": 1, "tokens_out": 1}
-        return "fake", "fake-model", run
+            self.calls.append({'agent': key, 'role': role, 'prompt': req['prompt']})
+            pending = self.script.get((key, role)) or []
+            text = pending.pop(0) if pending else f'{key} {role} trả lời'
+            return {'text': text, 'tokens_in': 1, 'tokens_out': 1}
+
+        return 'fake', 'fake-model', run
 
     def roles(self, role):
-        return [c for c in self.calls if c["role"] == role]
+        return [call for call in self.calls if call['role'] == role]
 
 
+@dataclass(eq=False)
 class FakeJudgeEngine:
-    """Engine phán xử giả. `decide(prompt) -> str` (JSON thô) hay ném lỗi. Mặc định: mọi người `silent`."""
+    """Judge engine double. Set `decide(prompt)` to return raw JSON (or raise); left unset, every
+    listed person is judged `silent`. `delay`, `raise_exc` and `unavailable` simulate a slow,
+    crashing or missing engine."""
 
-    def __init__(self):
-        self.prompts = []
-        self.decide = None
-        self.delay = 0.0
-        self.raise_exc = None
-        self.unavailable = False
+    prompts: list = field(default_factory=list)
+    decide: object = None
+    delay: float = 0.0
+    raise_exc: object = None
+    unavailable: bool = False
 
     async def ask(self, prompt, purpose, started):
         if self.unavailable:
-            raise AJ.EngineUnavailable("fake engine unavailable")
+            raise judge_mod.EngineUnavailable('fake engine unavailable')
         started()
         self.prompts.append(prompt)
         if self.delay:
             await asyncio.sleep(self.delay)
         if self.raise_exc is not None:
             raise self.raise_exc
-        if self.decide is None:
-            keys = re.findall(r"^- \[([^\]]+)\]", prompt, re.M)
-            return json.dumps({"decisions": [{"agent_key": k, "verdict": "silent", "score": 0.1, "reason": "không"}
-                                             for k in keys]})
-        return self.decide(prompt)
+        if self.decide is not None:
+            return self.decide(prompt)
+        quiet = [
+            {'agent_key': key, 'verdict': 'silent', 'score': 0.1, 'reason': 'không'}
+            for key in keys_in(prompt)
+        ]
+        return json.dumps({'decisions': quiet})
 
 
 def batch(**by_key):
-    """JSON lô: by_key = {agent_key: (verdict, score[, wait_for, ask_clarify])}."""
-    items = []
-    for k, v in by_key.items():
-        d = {"agent_key": k, "verdict": v[0], "score": v[1], "reason": f"lý do {v[0]}"}
-        if len(v) > 2:
-            d["wait_for"] = v[2]
-        if len(v) > 3:
-            d["ask_clarify"] = v[3]
-        items.append(d)
-    return json.dumps({"decisions": items}, ensure_ascii=False)
-
-
-def keys_in(prompt):
-    return re.findall(r"^- \[([^\]]+)\]", prompt, re.M)
+    """Judge reply JSON. Each keyword maps an agent_key to (verdict, score[, wait_for[,
+    ask_clarify]])."""
+    decisions = []
+    for key, outcome in by_key.items():
+        verdict, score = outcome[0], outcome[1]
+        decision = {'agent_key': key, 'verdict': verdict, 'score': score}
+        decision['reason'] = f'lý do {verdict}'
+        for position, field_name in ((2, 'wait_for'), (3, 'ask_clarify')):
+            if len(outcome) > position:
+                decision[field_name] = outcome[position]
+        decisions.append(decision)
+    return json.dumps({'decisions': decisions}, ensure_ascii=False)
 
 
 class World:
-    def __init__(self, label, members=("lan", "minh", "hoa"), roles=None, enabled=(), leader="lan",
-                 clock=None):
-        _n[0] += 1
-        d = TEMP / f"{_n[0]:02d}-{label}"
-        d.mkdir()
-        self.dir = d
-        self.gs = RS.GoalStore(d / "resonance.sqlite3")
-        self.ss = sessions.SessionStore(db_path=d / "chat.db")
-        self.ts = task_store.TaskStore(d / "kanban.sqlite3")
-        self.tm = team_store.TeamStore(d / "team.sqlite3")
-        self.js = AJS.JudgeStore(d / "agent_judge.sqlite3")
-        self.owner = RS.Principal("owner", "owner", str(d))
+    def __init__(
+        self,
+        label,
+        members=('lan', 'minh', 'hoa'),
+        roles=None,
+        enabled=(),
+        lead_agent='lan',
+        clock=None,
+    ):
+        _counter[0] += 1
+        home = TEMP / f'{_counter[0]:02d}-{label}'
+        home.mkdir()
+        self.dir = home
+        self._open_stores(home)
+        self.owner = resonance_store_mod.Principal('owner', 'owner', str(home))
         self.roles = dict(roles or {})
-        self.keys = {}
-        for slug in members:
-            ag = self.gs.agent_register(self.owner, slug)
-            if slug in enabled:
-                ag = self.gs.agent_set_enabled(self.owner, slug, True)
-            self.keys[slug] = ag["agent_key"]
-        self.slug_of = {v: k for k, v in self.keys.items()}
+        self.keys = {member: self._register(member, member in enabled) for member in members}
+        self.slug_of = {key: slug for slug, key in self.keys.items()}
         self.eng = FakeTeamEngine()
         self.jeng = FakeJudgeEngine()
         self.now = [time.time()]
         self.clock = clock or (lambda: self.now[0])
-        self.ledger = AL.CallLedger(self.gs)
-        self.wake = AL.WakeReasons(self.gs)
-        self.judge = AJ.Judge(
-            store=self.js, ledger=lambda: self.ledger, wake=lambda: self.wake, ask=AJ.mark_test_fake(self.jeng.ask),
-            engine_label=lambda: ("fake-aux", "fake-judge-model"),
-            resonance_on=lambda key: bool((self.gs.agent_any(key) or {}).get("enabled")),
-            resumed_at=lambda key, ctx: self.gs.resumed_at(key, ctx), clock=self.clock, timeout_s=2.0)
-        box = {}
-        self.pj = FP.FeedbackProjector(resonance=lambda: self.gs, sessions=lambda: self.ss, teams=lambda: self.tm,
-                                       team_view=lambda t, s, m: box["r"].team_message_view(t, s, m),
-                                       judge_label=self.judge.label)
-        self.runner = TR.TeamRunner(teams=self.tm, tasks=self.ts, sessions=self.ss, engine_for=self.eng.engine_for,
-                                    publish=lambda e: None, agent_info=self.agent_info, projector=self.pj,
-                                    ceiling=AL.TeamCeiling(self.gs), judge=self.judge)
-        box["r"] = self.runner
-        tid = team_store.new_team_id()
-        tsid = self.ss.create_session(brain=str(d), channel=f"team:{tid}")
-        self.tm.create_team(str(d), "Đội vận hành", "", tsid, team_id=tid)
-        for slug in members:
-            self.tm.add_member(tid, self.keys[slug], slug)
-        if leader:
-            self.tm.set_leader(tid, self.keys[leader])
-        self.team_id = tid
-        self.ctx = f"team:{tid}"
-        self._cm = 0
+        self.ledger = ledger_mod.CallLedger(self.gs)
+        self.wake = ledger_mod.WakeReasons(self.gs)
+        self.judge = self._build_judge()
+        self._wire_runner()
+        self._create_team(home, members, lead_agent)
+        self._sent_count = 0
+
+    def _register(self, member, switched_on):
+        record = self.gs.agent_register(self.owner, member)
+        if switched_on:
+            record = self.gs.agent_set_enabled(self.owner, member, True)
+        return record['agent_key']
+
+    def _open_stores(self, home):
+        self.gs = resonance_store_mod.GoalStore(home / 'resonance.sqlite3')
+        self.ss = sessions.SessionStore(db_path=home / 'chat.db')
+        self.ts = task_store.TaskStore(home / 'kanban.sqlite3')
+        self.tm = team_store.TeamStore(home / 'team.sqlite3')
+        self.js = judge_store_mod.JudgeStore(home / 'agent_judge.sqlite3')
+
+    def _resonance_enabled(self, key):
+        return bool((self.gs.agent_any(key) or {}).get('enabled'))
+
+    def _build_judge(self):
+        return judge_mod.Judge(
+            store=self.js,
+            ledger=lambda: self.ledger,
+            wake=lambda: self.wake,
+            ask=judge_mod.mark_test_fake(self.jeng.ask),
+            engine_label=lambda: ('fake-aux', 'fake-judge-model'),
+            resonance_on=self._resonance_enabled,
+            resumed_at=lambda key, ctx: self.gs.resumed_at(key, ctx),
+            clock=self.clock,
+            timeout_s=2.0,
+        )
+
+    def _wire_runner(self):
+        # The projector needs the runner's message view, and the runner needs the projector, so
+        # the projector reads `self.runner` lazily.
+        self.pj = projector_mod.FeedbackProjector(
+            resonance=lambda: self.gs,
+            sessions=lambda: self.ss,
+            teams=lambda: self.tm,
+            team_view=lambda t, s, m: self.runner.team_message_view(t, s, m),
+            judge_label=self.judge.label,
+        )
+        self.runner = team_runner_mod.TeamRunner(
+            teams=self.tm,
+            tasks=self.ts,
+            sessions=self.ss,
+            engine_for=self.eng.engine_for,
+            publish=lambda e: None,
+            agent_info=self.agent_info,
+            projector=self.pj,
+            ceiling=ledger_mod.TeamCeiling(self.gs),
+            judge=self.judge,
+        )
+
+    def _create_team(self, home, members, lead_agent):
+        new_id = team_store.new_team_id()
+        chat = self.ss.create_session(brain=str(home), channel=f'team:{new_id}')
+        self.tm.create_team(str(home), 'Đội vận hành', '', chat, team_id=new_id)
+        for member in members:
+            self.tm.add_member(new_id, self.keys[member], member)
+        if lead_agent:
+            self.tm.set_leader(new_id, self.keys[lead_agent])
+        self.team_id = new_id
+        self.ctx = f'team:{new_id}'
 
     def agent_info(self, root, key):
-        slug = self.slug_of.get(key)
-        if slug is None:
-            return None
-        return {"slug": slug, "name": slug.capitalize(), "system": "", "role": self.roles.get(slug, "")}
+        member = self.slug_of.get(key)
+        if member is not None:
+            return {
+                'slug': member,
+                'name': member.capitalize(),
+                'system': '',
+                'role': self.roles.get(member, ''),
+            }
+        return None
 
     @property
     def team(self):
         return self.tm.get(self.team_id)
 
-    def k(self, slug):
-        return self.keys[slug]
+    def k(self, agent_slug):
+        return self.keys[agent_slug]
+
+    def _settled(self, work):
+        """Run coroutine function `work` on the runner's loop, then wait until all background
+        jobs it started are done. Returns what `work` returned."""
+
+        async def wrapper():
+            self.runner._bind_loop()
+            result = await work()
+            await self.runner.wait_background()
+            return result
+
+        return asyncio.run(wrapper())
 
     def send(self, text, mentions=()):
-        """Chủ gửi tin qua đúng đường của route (submit rồi run_message), chờ mọi việc nền."""
-        self._cm += 1
-        box = {}
+        """Post an owner message the way the route does (submit, then run_message) and wait for
+        all the work it causes. Returns the submission."""
+        self._sent_count += 1
+        message_id = f'c{self._sent_count}-{time.time()}'
+        tagged = [self.keys[member] for member in mentions]
 
-        async def go():
-            # Như route: submit chạy ở luồng phụ khi bộ chạy đã biết event loop (gỡ chờ xếp việc nền về đúng loop).
-            self.runner._bind_loop()
-            box["sub"] = sub = await asyncio.to_thread(
-                self.runner.submit, self.team_id, text, mentions=[self.keys[m] for m in mentions],
-                client_msg_id=f"c{self._cm}-{time.time()}")
-            if sub["replies"] or sub.get("judge"):
-                await self.runner.run_message(sub)
-            await self.runner.wait_background()
-        asyncio.run(go())
-        return box["sub"]
+        async def post():
+            submission = await asyncio.to_thread(
+                self.runner.submit, self.team_id, text, mentions=tagged, client_msg_id=message_id
+            )
+            if submission['replies'] or submission.get('judge'):
+                await self.runner.run_message(submission)
+            return submission
+
+        return self._settled(post)
 
     def do(self, fn, *args, **kw):
-        """Gọi một thao tác đồng bộ của bộ chạy ở luồng phụ (như route), rồi chờ mọi việc nền nó sinh ra."""
-        box = {}
+        """Call a synchronous runner operation on a worker thread, as the route would, and wait
+        for the background work it kicked off. Returns the operation's result."""
 
-        async def go():
-            self.runner._bind_loop()
-            box["v"] = await asyncio.to_thread(fn, *args, **kw)
+        async def call():
+            result = await asyncio.to_thread(fn, *args, **kw)
+            # Let tasks the call scheduled actually start before waiting on them.
             await asyncio.sleep(0)
-            await self.runner.wait_background()
-        asyncio.run(go())
-        return box.get("v")
+            return result
+
+        return self._settled(call)
 
     def drain(self):
-        async def go():
-            await self.runner.wait_background()
-        asyncio.run(go())
+        asyncio.run(self.runner.wait_background())
 
-    def decisions(self, slug=None, kind=None):
-        rows = self.js.decisions(self.keys[slug] if slug else None, self.ctx, 500)
-        return [r for r in rows if kind is None or r["kind"] == kind]
+    def decisions(self, agent_slug=None, kind=None):
+        key = self.keys[agent_slug] if agent_slug else None
+        rows = self.js.decisions(key, self.ctx, 500)
+        return [row for row in rows if kind is None or row['kind'] == kind]
 
     def judge_calls(self):
-        return [r for r in self.ledger.rows() if r["purpose"] == "judge_batch"]
+        return [row for row in self.ledger.rows() if row['purpose'] == 'judge_batch']
 
     def messages(self):
-        return self.ss.team_messages_after(self.team["session_id"], 0, 200)
+        return self.ss.team_messages_after(self.team['session_id'], 0, 200)

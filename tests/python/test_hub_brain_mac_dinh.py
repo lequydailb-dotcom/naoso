@@ -1,200 +1,230 @@
-"""Hồi quy: phiên Codex (hoặc bất kỳ client MCP nào) gọi tool Naota mà KHÔNG tự chèn header.
+"""Regression: a Codex session (or any MCP client) calls NAOSO tools WITHOUT adding a header itself.
 
-Bối cảnh (sự cố): hub chỉ biết brain qua header `X-Naota-Vault`, và chỗ DUY NHẤT
-ghi header đó là khi CHÍNH Naota khởi động tiến trình engine (`mcp_hub.codex_vault_override`
-nhét vào argv `-c`, các engine khác ghi file cấu hình riêng từng lượt). Profile dùng chung
-`~/.codex/<tên>.config.toml` thì cố ý không mang header - nên MỌI phiên Codex do người dùng tự
-mở đều tới hub với `vault_root = None`, và `naota_task` fail-closed với câu "chưa biết đang làm
-việc trên brain nào". Người dùng không có cách nào biết thiếu cái gì.
+The incident: the hub only learned the brain from the `X-Naota-Vault` header, and the ONLY place
+writing that header was NAOSO itself when it launched an engine process
+(`mcp_hub.codex_vault_override` puts it in the `-c` argv, other engines write a per-turn config
+file). The shared profile `~/.codex/<name>.config.toml` deliberately carries no header, so EVERY
+Codex session the user opened by hand reached the hub with `vault_root = None`, and `naota_task`
+failed closed with "chưa biết đang làm việc trên brain nào". The user had no way to tell what was
+missing.
 
-Luật sau khi sửa:
-  1. Có header hợp lệ  -> dùng header, KHÔNG thêm dòng ghi chú nào (đường cũ, không đổi).
-  2. Không header      -> lấy brain của cuộc trò chuyện được cập nhật GẦN NHẤT ("brain đang mở"),
-                          và MỌI kết quả tool của lượt đó kèm một dòng nói rõ đang chạy brain nào.
-  3. Chưa có phiên nào -> nếu BRAINS_DIR chỉ có đúng MỘT brain thì dùng nó (không thể nhầm).
-  4. Không suy ra được -> vẫn lỗi, nhưng lỗi phải NÊU ĐÍCH DANH việc thiếu header và cách chữa.
+The rules after the fix:
+  1. Valid header      -> use it, and add NO note line (the old path, unchanged).
+  2. No header         -> take the brain of the MOST RECENTLY updated conversation ("the open
+                          brain"), and EVERY tool result of that turn says which brain ran.
+  3. No session yet    -> if BRAINS_DIR holds exactly ONE brain, use it (no way to be wrong).
+  4. Cannot infer      -> still an error, but it must NAME the missing header and the cure.
 
-Chạy:
+Run with:
     python tests/run.py hub_brain_mac_dinh
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+
+from _paths import ROOT, SERVER  # noqa: E402,F401  (puts server/ on sys.path)
 import asyncio
 import json
 import os
 import sys
+import time
 import tempfile
 from pathlib import Path
 
-_TMP = Path(tempfile.mkdtemp(prefix="naota-hub-brain-"))
-_BRAINS = _TMP / "brains"
-(_BRAINS / "Brain Default" / "Naota").mkdir(parents=True, exist_ok=True)
-(_BRAINS / "Brain Phu" / "Naota").mkdir(parents=True, exist_ok=True)
+scratch = Path(tempfile.mkdtemp(prefix='naota-hub-brain-'))
+brains_dir = scratch / 'brains'
+for brain_name in ('Brain Default', 'Brain Phu'):
+    (brains_dir / brain_name / 'Naota').mkdir(parents=True, exist_ok=True)
 
-os.environ["NAOTA_STATE_DIR"] = str(_TMP / "state")
-os.environ["NAOTA_SESSIONS_DB"] = str(_TMP / "conversations.db")
-os.environ["BRAINS_DIR"] = str(_BRAINS)
-(_TMP / "state").mkdir(parents=True, exist_ok=True)
+state_dir = scratch / 'state'
+os.environ['NAOTA_STATE_DIR'] = str(state_dir)
+os.environ['NAOTA_SESSIONS_DB'] = str(scratch / 'conversations.db')
+os.environ['BRAINS_DIR'] = str(brains_dir)
+state_dir.mkdir(parents=True, exist_ok=True)
 
 import mcp_hub  # noqa: E402
 import sessions  # noqa: E402
 import tasks  # noqa: E402
 
-fails = []
+failures = []
 
-MAC_DINH = str((_BRAINS / "Brain Default").resolve())
-PHU = str((_BRAINS / "Brain Phu").resolve())
-
-
-def check(name, cond):
-    print(("ok   " if cond else "FAIL ") + name)
-    if not cond:
-        fails.append(name)
+DEFAULT_BRAIN = str((brains_dir / 'Brain Default').resolve())
+OTHER_BRAIN = str((brains_dir / 'Brain Phu').resolve())
 
 
-# ── hàng đợi Kanban thật, nhưng nằm trong thư mục tạm ────────────────────────
-tasks._FEATURE = tasks.TasksFeature(tasks.TasksDeps(
-    brain_root=lambda b: b or MAC_DINH,
-    atomic_write_text=lambda p, s: Path(p).write_text(s, encoding="utf-8"),
-    execute_workflow=lambda *a, **k: None,
-    workflows_dir=lambda b: Path(b) / "workflows",
-    build_system_prompt=lambda b: "",
-    aux_model=lambda: None,
-    safe_tools=[],
-    state_dir=_TMP / "state",
-))
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-class Req:
-    """Đủ giống Request của starlette cho `mcp_hub.handle_http`."""
+# A real Kanban queue, kept inside the scratch folder.
+tasks._FEATURE = tasks.TasksFeature(
+    tasks.TasksDeps(
+        brain_root=lambda brain: brain or DEFAULT_BRAIN,
+        atomic_write_text=lambda path, text: Path(path).write_text(text, encoding='utf-8'),
+        execute_workflow=lambda *args, **kwargs: None,
+        workflows_dir=lambda brain: Path(brain) / 'workflows',
+        build_system_prompt=lambda brain: '',
+        aux_model=lambda: None,
+        safe_tools=[],
+        state_dir=state_dir,
+    )
+)
+
+
+class HubRequest:
+    """Enough of a Starlette Request for `mcp_hub.handle_http`."""
 
     def __init__(self, vault, body):
-        self.headers = {"authorization": f"Bearer {mcp_hub.hub_token()}",
-                        "x-naota-mode": "full"}
+        self.headers = {'authorization': f'Bearer {mcp_hub.hub_token()}', 'x-naota-mode': 'full'}
         if vault is not None:
-            self.headers["x-naota-vault"] = vault
+            self.headers['x-naota-vault'] = vault
         self._body = body
 
     async def json(self):
         return self._body
 
 
-def _goi_body(name, args):
-    # Lazy đang bật (nhiều connector) thì tool plugin nấp sau `naota_run_tool`; gọi thẳng qua
-    # meta-tool cho cả hai chế độ đều chạy một đường.
-    return {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "naota_run_tool", "arguments": {"name": name, "args": args}}}
+def tool_call(name, args):
+    # With lazy mode on (many connectors) plugin tools hide behind `naota_run_tool`; calling
+    # through that meta-tool takes the same path in both modes.
+    return {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'tools/call',
+        'params': {'name': 'naota_run_tool', 'arguments': {'name': name, 'args': args}},
+    }
 
 
-async def goi(vault, name, args):
+async def call_tool(vault, name, args):
     mcp_hub.invalidate_cache()
     mcp_hub.quen_brain_dang_mo()
-    resp = await mcp_hub.handle_http(Req(vault, _goi_body(name, args)))
-    data = json.loads(resp.body.decode("utf-8"))
-    con = (data.get("result") or {}).get("content") or []
-    return con[0]["text"] if con else json.dumps(data, ensure_ascii=False)
+    response = await mcp_hub.handle_http(HubRequest(vault, tool_call(name, args)))
+    payload = json.loads(response.body.decode('utf-8'))
+    content = (payload.get('result') or {}).get('content') or []
+    if content:
+        return content[0]['text']
+    return json.dumps(payload, ensure_ascii=False)
 
 
-async def chay():
-    # ── 1. Chưa có phiên chat nào, BRAINS_DIR có 2 brain -> không đoán bừa ──
-    ra = await goi(None, "naota_task", {"op": "list"})
-    check("nhiều brain + chưa có phiên nào -> vẫn từ chối, không chạy nhầm brain",
-          ra.startswith("ERROR:"))
-    check("lỗi nêu đích danh header còn thiếu", "X-Naota-Vault" in ra)
-    check("lỗi chỉ ra nguồn gây thiếu (cấu hình MCP phía client)", "cấu hình MCP" in ra)
+async def list_tasks(vault):
+    return await call_tool(vault, 'naota_task', {'op': 'list'})
 
-    # ── 2. Có header -> chạy, và KHÔNG kèm dòng ghi chú brain ──
-    ra = await goi(MAC_DINH, "naota_task", {"op": "list"})
-    check("có header -> qua được cổng brain", not ra.startswith("ERROR: chưa biết"))
-    check("có header -> không thêm dòng ghi chú thừa", "brain đang mở" not in ra)
 
-    # ── 3. Không header, đã có phiên chat -> lấy brain của phiên gần nhất ──
+async def header_scenarios():
+    # 1. No chat session yet and two brains in BRAINS_DIR: no guessing.
+    reply = await list_tasks(None)
+    check(
+        'several brains and no session -> still refused, never the wrong brain',
+        reply.startswith('ERROR:'),
+    )
+    check('the error names the missing header', 'X-Naota-Vault' in reply)
+    check('the error points at the cause (the client MCP config)', 'cấu hình MCP' in reply)
+
+    # 2. With a header: it runs and adds NO brain note.
+    reply = await list_tasks(DEFAULT_BRAIN)
+    check('with a header -> passes the brain gate', not reply.startswith('ERROR: chưa biết'))
+    check('with a header -> no extra note line', 'brain đang mở' not in reply)
+
+    # 3. No header but chat sessions exist: use the brain of the latest one.
     store = sessions.get_store()
-    sid_cu = store.create_session(brain=PHU)
-    store.append_message(sid_cu, "user", "cuộc cũ")
+    older = store.create_session(brain=OTHER_BRAIN)
+    store.append_message(older, 'user', 'cuộc cũ')
     await asyncio.sleep(0.02)
-    sid_moi = store.create_session(brain=MAC_DINH)
-    store.append_message(sid_moi, "user", "cuộc đang nói")
-    # Ghim cuộc CŨ: `list_sessions` xếp mục ghim lên đầu, nên đây là bẫy mà một cách làm
-    # "lấy phiên đầu danh sách" sẽ rơi vào - nó trả Brain Phu thay vì brain đang nói.
-    store.set_pinned(sid_cu, True)
+    newer = store.create_session(brain=DEFAULT_BRAIN)
+    store.append_message(newer, 'user', 'cuộc đang nói')
+    # Pin the OLDER one: `list_sessions` puts pinned items first, a trap for any "take the first
+    # session listed" approach, which would answer Brain Phu instead of the brain being talked in.
+    store.set_pinned(older, True)
 
-    ra = await goi(None, "naota_task", {"op": "list"})
-    check("không header -> chạy được bằng brain đang mở", not ra.startswith("ERROR:"))
-    check("nói rõ đang chạy trên brain nào", "Brain Default" in ra)
-    check("mục ghim không cướp mất brain đang mở", "Brain Phu" not in ra)
+    reply = await list_tasks(None)
+    check('no header -> runs on the open brain', not reply.startswith('ERROR:'))
+    check('it says which brain it runs on', 'Brain Default' in reply)
+    check('a pinned item does not steal the open brain', 'Brain Phu' not in reply)
 
-    # ── 4. op=add cũng phải chạy (tiêu chí nghiệm thu của sự cố) ──
-    ra = await goi(None, "naota_task", {"op": "add", "title": "việc thử từ phiên Codex"})
-    check("op=add chạy được mà không cần người dùng tự chèn header",
-          "Mã việc:" in ra or "Đã giao việc" in ra)
-    check("op=add cũng nói rõ brain", "Brain Default" in ra)
+    # 4. op=add works too (the acceptance criterion of the incident).
+    reply = await call_tool(None, 'naota_task', {'op': 'add', 'title': 'việc thử từ phiên Codex'})
+    check(
+        'op=add works without the user adding a header',
+        'Mã việc:' in reply or 'Đã giao việc' in reply,
+    )
+    check('op=add names the brain too', 'Brain Default' in reply)
 
-    # ── 5. Header trỏ vào thư mục không tồn tại -> vẫn rơi về, và nói rõ header hỏng ──
-    ra = await goi(str(_TMP / "khong-co-that"), "naota_task", {"op": "list"})
-    check("header trỏ đường dẫn không có thật -> không chết câm",
-          not ra.startswith("ERROR: chưa biết"))
-    check("báo rõ header có gửi nhưng không dùng được", "không có thật" in ra or "không dùng được" in ra)
+    # 5. A header pointing at a missing folder still falls back, and says the header is broken.
+    reply = await list_tasks(str(scratch / 'khong-co-that'))
+    check(
+        'a header pointing at a non-existent path -> no silent death',
+        not reply.startswith('ERROR: chưa biết'),
+    )
+    check(
+        'it says a header was sent but could not be used',
+        'không có thật' in reply or 'không dùng được' in reply,
+    )
 
 
-asyncio.run(chay())
+asyncio.run(header_scenarios())
 
 
-# ── 5b. Cột sessions.brain giữ BÍ DANH chứ không phải đường dẫn ────────
-# Dashboard gửi "brain" cho brain mặc định; phiên tạo từ trước hay tạo sớm qua
-# /sessions/{id}/model|project giữ nguyên chữ đó. Hub phải hiểu nó như phần còn lại của Naota,
-# và một giá trị TƯƠNG ĐỐI như "." tuyệt đối không được resolve theo cwd thành một "brain".
-def _phien_moi_nhat(brain):
-    import time
+# 5b. The sessions.brain column holds an ALIAS, not a path.
+# The dashboard sends "brain" for the default brain; sessions created earlier, or early through
+# /sessions/{id}/model|project, keep that word. The hub must read it the way the rest of NAOSO
+# does, and a RELATIVE value such as "." must never resolve against the cwd into a "brain".
+def latest_session_on(brain):
     time.sleep(0.02)
-    st = sessions.get_store()
-    sid = st.create_session(brain=brain)
-    st.append_message(sid, "user", "lượt mới nhất")
+    store = sessions.get_store()
+    session_id = store.create_session(brain=brain)
+    store.append_message(session_id, 'user', 'lượt mới nhất')
     mcp_hub.quen_brain_dang_mo()
 
 
-_phien_moi_nhat("brain")
-root, nguon, _ = mcp_hub.resolve_vault("")
-check("phiên mới nhất ghi 'brain' -> hiểu là Brain Default", root == MAC_DINH and nguon == "phien")
-root, nguon, _ = mcp_hub.resolve_vault(PHU)
-check("header hợp lệ vẫn thắng brain suy ra từ phiên", root == PHU and nguon == "header")
+latest_session_on('brain')
+root, source, _ = mcp_hub.resolve_vault('')
+check(
+    "the latest session says 'brain' -> read as Brain Default",
+    root == DEFAULT_BRAIN and source == 'phien',
+)
+root, source, _ = mcp_hub.resolve_vault(OTHER_BRAIN)
+check(
+    'a valid header still beats the brain inferred from sessions',
+    root == OTHER_BRAIN and source == 'header',
+)
 
-_phien_moi_nhat(".")
-root, nguon, _ = mcp_hub.resolve_vault("")
-check("phiên mới nhất ghi '.' -> KHÔNG thành cwd của tiến trình",
-      root != str(Path.cwd().resolve()))
-check("'.' + nhiều brain -> fail-closed, không đoán", root is None and nguon == "")
+latest_session_on('.')
+root, source, _ = mcp_hub.resolve_vault('')
+check("the latest session says '.' -> NOT the process cwd", root != str(Path.cwd().resolve()))
+check("'.' with several brains -> fail closed, no guess", root is None and source == '')
 
-_phien_moi_nhat("Brain Phu")
-root, nguon, _ = mcp_hub.resolve_vault("")
-check("đường dẫn tương đối lạ + nhiều brain -> fail-closed", root is None)
+latest_session_on('Brain Phu')
+root, source, _ = mcp_hub.resolve_vault('')
+check('an odd relative path with several brains -> fail closed', root is None)
 
-_phien_moi_nhat(PHU)
-root, nguon, _ = mcp_hub.resolve_vault("")
-check("đường dẫn tuyệt đối chuẩn -> đúng brain đó", root == PHU and nguon == "phien")
+latest_session_on(OTHER_BRAIN)
+root, source, _ = mcp_hub.resolve_vault('')
+check('a proper absolute path -> exactly that brain', root == OTHER_BRAIN and source == 'phien')
 
 
-# ── 6. BRAINS_DIR chỉ có MỘT brain -> rơi về chính nó, không cần phiên nào ──
-async def chay_mot_brain():
-    mot = _TMP / "brains-don"
-    (mot / "Brain Default").mkdir(parents=True, exist_ok=True)
-    os.environ["BRAINS_DIR"] = str(mot)
-    # Kho phiên RỖNG: `SessionStore.__init__` chốt db_path mặc định từ lúc import nên đổi
-    # `sessions.DB_PATH` không có tác dụng, phải dựng store trỏ thẳng vào DB trống.
-    cu = sessions._store
-    sessions._store = sessions.SessionStore(_TMP / "trong.db")
+# 6. BRAINS_DIR with ONE brain -> falls back to it, no session needed.
+async def single_brain_scenario():
+    lone_dir = scratch / 'brains-don'
+    (lone_dir / 'Brain Default').mkdir(parents=True, exist_ok=True)
+    os.environ['BRAINS_DIR'] = str(lone_dir)
+    # An EMPTY session store: `SessionStore.__init__` fixes the default db_path at import time, so
+    # changing `sessions.DB_PATH` does nothing; build a store pointing straight at an empty DB.
+    saved_store = sessions._store
+    sessions._store = sessions.SessionStore(scratch / 'trong.db')
     try:
         mcp_hub.quen_brain_dang_mo()
-        root, nguon, _ = mcp_hub.resolve_vault("")
-        check("đúng một brain -> rơi về chính nó",
-              root and Path(root).resolve() == (mot / "Brain Default").resolve())
-        check("ghi nhận nguồn là 'duy-nhat'", nguon == "duy-nhat")
+        root, source, _ = mcp_hub.resolve_vault('')
+        check(
+            'exactly one brain -> falls back to it',
+            root and Path(root).resolve() == (lone_dir / 'Brain Default').resolve(),
+        )
+        check("the source is recorded as 'duy-nhat'", source == 'duy-nhat')
     finally:
-        sessions._store = cu
-        os.environ["BRAINS_DIR"] = str(_BRAINS)
+        sessions._store = saved_store
+        os.environ['BRAINS_DIR'] = str(brains_dir)
         mcp_hub.quen_brain_dang_mo()
 
 
-asyncio.run(chay_mot_brain())
+asyncio.run(single_brain_scenario())
 
-print(("ĐỎ: " + str(len(fails))) if fails else "XANH: tất cả đều qua")
-sys.exit(1 if fails else 0)
+print(('ĐỎ: ' + str(len(failures))) if failures else 'XANH: tất cả đều qua')
+sys.exit(1 if failures else 0)

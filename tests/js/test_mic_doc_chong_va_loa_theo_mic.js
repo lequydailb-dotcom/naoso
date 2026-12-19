@@ -1,136 +1,226 @@
-/* Đọc bằng mic không còn dán chồng câu, và loa đi theo mic.
+/* Nói bằng mic không còn lặp chữ, và loa bật tắt theo mic.
 
        node tests/js/test_mic_doc_chong_va_loa_theo_mic.js
 
-   Lỗi đã gặp: tin nhắn ĐỌC BẰNG MIC trên điện thoại thành "Ok Ok Ok Ok có Ok có
-   vẻ Ok có vẻ ở Ok có vẻ ở bản ..." - mỗi mảnh nghe được lại chép cả câu tới lúc đó thêm một
-   lần. Cùng ảnh đó: thanh nhập trên điện thoại có kẹp giấy, mic, gửi - KHÔNG có nút loa, nên
-   không có chỗ nào bật/tắt giọng Naota.
+   Chuyện đã xảy ra: trên điện thoại, tin nhắn đọc bằng mic ra dạng "Ok Ok Ok Ok có Ok có
+   vẻ Ok có vẻ ở ...", vì mỗi mảnh nghe thêm được lại chép lại cả câu từ đầu. Cũng trên màn
+   hình đó, thanh nhập chỉ có kẹp giấy, mic và gửi, không còn nút loa, nên không có cách nào
+   bật hay tắt giọng NAOSO
 
-   Gốc lỗi thứ nhất nằm ở voice.js: onresult làm `accumulated += final` từ resultIndex trở
-   đi. Chrome Android giao resultIndex đứng ở 0 và final là CẢ câu tới lúc đó, nên cộng dồn là
-   chép lại câu ấy ở mỗi sự kiện. Chữa: dựng lại từ toàn bộ event.results mỗi lần, và giữ
-   phần đã nghe ở phiên trước trong _committed.
+   Lỗi lặp chữ nằm ở onresult của voice.js: mã cũ cộng `accumulated += final` tính từ
+   resultIndex. Chrome Android để resultIndex ở 0 và trả final là cả câu đến lúc đó, nên mỗi
+   sự kiện lại cộng thêm một bản của câu ấy. Cách chữa: mỗi lần dựng lại từ toàn bộ
+   event.results, còn phần đã nghe ở phiên trước thì giữ trong _committed.
 
-   Gốc lỗi thứ hai: style.css giấu #ttsToggleBar trên màn hẹp "để dời vào ngăn kéo", rồi
-   Bỏ luôn nút loa của ngăn kéo. Chữa theo yêu cầu: loa đi theo mic, và trả nút loa
-   về thanh nhập để thấy trạng thái. */
-const fs = require("fs");
-const path = require("path");
-const root = path.join(__dirname, "..", "..");
-const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
-const voice = read("dashboard/voice.js");
-const app = read("dashboard/app.js");
-const qs = read("dashboard/quick-settings.js");
-const css = read("dashboard/style.css");
-const html = read("dashboard/index.html");
-// (qs đã khai ở trên)
-let fails = [];
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || extra === undefined ? "" : "  [" + extra + "]"));
-  if (!cond) fails.push(name);
+   Lỗi mất nút loa: style.css giấu #ttsToggleBar trên màn hẹp với ý chuyển nó vào ngăn kéo,
+   rồi nút trong ngăn kéo cũng bị gỡ. Chữa theo yêu cầu: loa đi theo mic, mic là công tắc. */
+const fs = require('fs');
+const path = require('path');
+
+const REPO = path.join(__dirname, '..', '..');
+const readRepoFile = (relative) => fs.readFileSync(path.join(REPO, relative), 'utf8');
+const voiceJs = readRepoFile('dashboard/voice.js');
+const appJs = readRepoFile('dashboard/app.js');
+const quickSettingsJs = readRepoFile('dashboard/quick-settings.js');
+const styleCss = readRepoFile('dashboard/style.css');
+const indexHtml = readRepoFile('dashboard/index.html');
+
+let failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
 
-// ---- 1. Nhận giọng: dựng lại, không cộng dồn ----
-const onres = (voice.match(/onresult = \(event\) => \{[\s\S]*?\n    \};/) || [""])[0];
-check("tìm được onresult", !!onres);
-check("CANARY: không còn `accumulatedTranscript +=` (cộng dồn qua sự kiện là gốc lỗi)",
-  !/accumulatedTranscript \+=/.test(voice));
-check("đọc lại TOÀN BỘ results từ 0, không từ resultIndex",
-  /for \(let i = 0; i < event\.results\.length; i\+\+\)/.test(onres) && !/event\.resultIndex/.test(onres));
-check("phần final được GÁN LẠI qua _ghepChuyenBien, không nối thêm",
-  /this\.accumulatedTranscript = this\._ghepChuyenBien\(final\.trim\(\)\);/.test(onres));
+// First match of a pattern in a text, or '' when it is absent.
+const firstMatch = (text, pattern) => (text.match(pattern) || [''])[0];
 
-// Chạy thật hàm ghép bằng cách nhấc nó ra khỏi class.
-const ghepSrc = (voice.match(/_ghepChuyenBien\(finalNay\) \{[\s\S]*?\n  \}/) || [""])[0];
-check("tìm được _ghepChuyenBien", !!ghepSrc);
-// _ghepChuyenBien gọi NaotaVoice.ghepSua (bản SỬA của câu đã chốt) nên nhấc kèm.
-const suaSrc = (voice.match(/static ghepSua\(daCo, manh\) \{[\s\S]*?\n  \}/) || [""])[0];
-check("tìm được ghepSua", !!suaSrc);
-const ghep = new Function("committed", "finalNay",
-  "const NaotaVoice = class { " + suaSrc + " };" +
-  "const self = { _committed: committed, " + ghepSrc.replace(/^_ghepChuyenBien/, "_ghepChuyenBien") + " }; return self._ghepChuyenBien(finalNay);");
-check("Android giao final DÀI HƠN final trước thì lấy bản dài, không nối",
-  ghep("Ok có", "Ok có vẻ") === "Ok có vẻ", ghep("Ok có", "Ok có vẻ"));
-check("final trùng y hệt phần đã chốt thì không nhân đôi", ghep("Ok có vẻ", "Ok có vẻ") === "Ok có vẻ");
-check("câu mới thật sự khác thì nối tiếp", ghep("Xin chào", "hôm nay thế nào") === "Xin chào hôm nay thế nào");
-check("chưa chốt gì thì lấy nguyên final", ghep("", "Ok") === "Ok");
+// ---- 1. Nhận giọng dựng lại câu, không cộng dồn ----
+const resultHandler = firstMatch(voiceJs, /_onRecognizerResult\(event\) \{[\s\S]*?\n\t\}\n/);
+check('có hàm xử lý onresult', !!resultHandler);
+check(
+  'CANARY: hết `accumulatedTranscript +=` (cộng qua từng sự kiện chính là lỗi)',
+  !/accumulatedTranscript \+=/.test(voiceJs),
+);
+check(
+  'duyệt lại toàn bộ results từ đầu, không bắt đầu từ resultIndex',
+  /for \(const result of Array\.from\(event\.results\)\)/.test(resultHandler) &&
+    !/event\.resultIndex/.test(resultHandler),
+);
+check(
+  'phần final được gán lại qua _ghepChuyenBien chứ không nối vào đuôi',
+  /this\.accumulatedTranscript = this\._ghepChuyenBien\(finalPart\.trim\(\)\);/.test(resultHandler),
+);
 
-// ---- 2. Phiên tự mở lại không làm mất nửa câu đầu ----
-// Real restart/committed fallback is exercised by test_voice_mobile_regressions.js.
-check("mở nghe CHỦ ĐỘNG là lượt mới: xoá _committed", /startListening\([^)]*\) \{[\s\S]*?this\._committed = "";/.test(voice));
-// Luật: hai ô nhớ của lượt phải dọn NGAY TRƯỚC khi gửi, không phải sau (gửi trước rồi dọn thì
-// onTranscript gọi lại startListening là đọc trúng chữ cũ). Khuôn cho phép chèn thêm dòng dọn ô
-// khác (đã thêm _batDauLuot cho trần một lượt), nhưng chỉ dòng gán field, không gì khác.
-check("gửi xong dọn _committed", /this\._committed = "";\s*\n\s*this\._duoiTam = "";\s*\n(?:\s*this\._\w+ = [^\n]*\n)*\s*if \(finalText\) this\.onTranscript\(finalText\);/.test(voice));
-// Các chốt cũ của test_mic_khong_tu_gui phải còn nguyên (không được phá lúc sửa onresult).
-check("onstart/onend/onerror vẫn hạ _starting ở dòng đầu",
-  /onstart = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice)
-  && /onend = \(\) => \{\s*\n\s*this\._starting = false;/.test(voice));
+// Chạy thật hàm ghép: cắt nó ra khỏi class cùng hai hàm tĩnh nó gọi
+// (NaotaVoice.ghepSua lo bản sửa của câu đã chốt, _overlap tìm phần chồng nhau).
+const mergeMethod = firstMatch(voiceJs, /_ghepChuyenBien\(finalNay\) \{[\s\S]*?\n\t\}/);
+check('có hàm _ghepChuyenBien', !!mergeMethod);
+const repairMethod = firstMatch(voiceJs, /static ghepSua\(daCo, manh\) \{[\s\S]*?\n\t\}/);
+const overlapMethod = firstMatch(voiceJs, /static _overlap\(left, right\) \{[\s\S]*?\n\t\}/);
+check('có hàm ghepSua', !!repairMethod);
+const mergeBody = [
+  'const NaotaVoice = class { ' + repairMethod + overlapMethod + ' };',
+  'const self = { _committed: committed, ' +
+    mergeMethod.replace(/^_ghepChuyenBien/, '_ghepChuyenBien') +
+    ' }; return self._ghepChuyenBien(finalNay);',
+].join('');
+const mergeFinal = new Function('committed', 'finalNay', mergeBody);
 
-// ---- 3. Naota không đọc trùng ----
-check("enqueueSpeak bỏ đoạn y hệt đoạn vừa xếp", /if \(clean === this\._lastQueued && !opts\.force\) return;/.test(voice));
-check("stopSpeaking xoá dấu vết đoạn cuối để lượt sau đọc lại được", /this\._lastQueued = "";/.test(voice));
+check(
+  'Android gửi final dài hơn lần trước thì lấy bản dài, không nối',
+  mergeFinal('Ok có', 'Ok có vẻ') === 'Ok có vẻ',
+  mergeFinal('Ok có', 'Ok có vẻ'),
+);
+check(
+  'final giống hệt phần đã chốt thì không nhân đôi',
+  mergeFinal('Ok có vẻ', 'Ok có vẻ') === 'Ok có vẻ',
+);
+check(
+  'câu mới khác hẳn thì nối vào sau',
+  mergeFinal('Xin chào', 'hôm nay thế nào') === 'Xin chào hôm nay thế nào',
+);
+check('chưa chốt chữ nào thì lấy nguyên final', mergeFinal('', 'Ok') === 'Ok');
+
+// ---- 2. Phiên tự mở lại không đánh rơi nửa câu đầu ----
+// Đường mở lại thật và phần _committed dự phòng được chạy trong test_voice_mobile_regressions.js.
+check(
+  'người dùng tự mở nghe là lượt mới: _committed được xoá',
+  /startListening\([^)]*\) \{[\s\S]*?this\._committed = '';/.test(voiceJs),
+);
+// Hai ô nhớ của lượt phải được dọn TRƯỚC khi gửi: gửi rồi mới dọn thì onTranscript gọi lại
+// startListening sẽ đọc phải chữ cũ. Mẫu cho phép chen thêm dòng gán field khác ở giữa (như
+// dòng của _batDauLuot, giới hạn độ dài một lượt), ngoài ra không có gì khác.
+check(
+  'dọn _committed rồi mới gửi',
+  /this\._committed = '';\s*\n\s*this\._duoiTam = '';\s*\n(?:\s*this\._\w+ = [^\n]*\n)*\s*if \(finalText\) this\.onTranscript\(finalText\);/.test(
+    voiceJs,
+  ),
+);
+// Chốt cũ của test_mic_khong_tu_gui phải còn, sửa onresult không được làm mất.
+check(
+  'onstart và onend vẫn hạ _starting ngay dòng đầu',
+  /_onRecognizerStart\(\) \{\s*\n\s*this\._starting = false;/.test(voiceJs) &&
+    /_onRecognizerEnd\(\) \{\s*\n\s*this\._starting = false;/.test(voiceJs),
+);
+
+// ---- 3. NAOSO không đọc một đoạn hai lần ----
+check(
+  'enqueueSpeak bỏ qua đoạn trùng với đoạn vừa xếp hàng',
+  /clean === this\._lastQueued && !opts\.force\)\) return;/.test(voiceJs),
+);
+check(
+  'stopSpeaking quên đoạn cuối để lượt sau đọc lại được',
+  /this\._lastQueued = '';/.test(voiceJs),
+);
 
 // ---- 4. Loa đi theo mic ----
-check("quick-settings phơi window.NaotaTts.set đi qua applyState", /window\.NaotaTts = \{ set: applyState/.test(qs));
-check("bấm mic: loa bật/tắt theo handsFree", /window\.NaotaTts\.set\(handsFree\)/.test(app));
-// phím Space không còn mở mic (bấm mic là gọi), nên không còn đường "giữ Space bật loa".
-check("Space không còn mở mic", !/e\.code === "Space"/.test(app));
-check("Esc (thoát rảnh tay): tắt loa", /window\.NaotaTts\.set\(false\)/.test(app));
-// Thả Space là hết một câu, không phải tắt nghe - tắt loa ở đó là câu trả lời bị câm.
-const keyup = (app.match(/addEventListener\("keyup"[\s\S]*?\}\);/) || [""])[0];
-check("CANARY: thả Space KHÔNG tắt loa", !/NaotaTts/.test(keyup));
-// Không đẻ thêm đường gửi tin (chốt của test_mic_khong_tu_gui).
-// 5: chỗ thứ 5 là sendMessage gọi lại chính nó sau khi file đính kèm tải xong
-// (test_mic_khong_tu_gui canh kỹ chỗ đó), không phải một đường gửi tin mới.
-// 6: chỗ thứ 6 cũng là HOÃN - câu nói chen ngang gửi lại sau khi lượt cũ dừng hẳn.
-// 7: chỗ thứ 7 cũng HOÃN - câu gửi lúc mất WebSocket, gửi lại khi nối lại được.
-// 10: chỗ thứ 10 cũng HOÃN - câu nói lúc Naota đang trả lời trong cuộc gọi, gửi khi lượt xong.
-// 11: chỗ thứ 11 là cú bấm Nghe trên thẻ cuộc gọi hẹn giờ (người bấm, không phải mic tự gửi).
-// 10: nút "Gửi lại câu này" thành nút Tua lại, chỉ đưa câu hỏi về ô nhập chứ không tự gửi.
-// 11: chỗ thứ 11 cũng HOÃN - câu đang nói dở lúc ChatGPT Live hết lượt, gửi qua đường Cơ bản (chuyenSangCoBan).
-// 12: chỗ thứ 12 cũng HOÃN - tin có "/ten" lạ giữa câu, nạp lại danh sách skill/cộng sự rồi gửi.
-check("có 12 chỗ (thêm tin chờ nạp lại danh sách lệnh /) gọi sendMessage", (app.match(/(?<!function )\bsendMessage\(/g) || []).length === 12,
-  (app.match(/(?<!function )\bsendMessage\(/g) || []).length);
+check(
+  'quick-settings đưa ra window.NaotaTts.set dùng chung setSpeech',
+  /window\.NaotaTts = \{ set: setSpeech/.test(quickSettingsJs),
+);
+check('bấm mic thì loa theo trạng thái handsFree', /window\.NaotaTts\.set\(talkMode\)/.test(appJs));
+// Bấm mic là gọi, phím Space không mở mic nữa, nên cũng không còn kiểu giữ Space để bật loa.
+check('phím Space không mở mic', !/\.code === ['"]Space['"]/.test(appJs));
+check('Esc thoát rảnh tay thì tắt loa', /window\.NaotaTts\.set\(false\)/.test(appJs));
+// Thả Space chỉ là hết một câu chứ không dừng nghe; tắt loa ở đây thì câu trả lời bị câm.
+const keyupHandler = firstMatch(appJs, /addEventListener\(['"]keyup['"][\s\S]*?\}\);/);
+check('CANARY: thả Space không đụng tới loa', !/NaotaTts/.test(keyupHandler));
+// Không thêm đường gửi tin mới (chốt của test_mic_khong_tu_gui). Mười hai chỗ gọi hiện có:
+// ngoài các đường gửi thường, chỗ thứ 5 là sendMessage tự gọi lại khi file đính kèm tải xong
+// (test_mic_khong_tu_gui giữ kỹ chỗ này); các chỗ còn lại đều là HOÃN rồi gửi: câu chen ngang
+// gửi khi lượt cũ dừng hẳn, câu nói lúc mất WebSocket gửi khi nối lại, câu nói lúc NAOSO đang
+// trả lời trong cuộc gọi gửi khi xong lượt, câu dở dang khi ChatGPT Live hết lượt đi qua đường
+// Cơ bản (chuyenSangCoBan), tin có "/ten" lạ thì nạp lại danh sách skill và cộng sự rồi gửi.
+// Nút Nghe trên thẻ cuộc gọi hẹn giờ là người bấm, không phải mic tự gửi. Nút "Gửi lại câu
+// này" nay là nút Tua lại, chỉ đưa câu hỏi về ô nhập.
+const sendCalls = (appJs.match(/(?<!function )\bsendMessage\(/g) || []).length;
+check(
+  'đúng 12 chỗ gọi sendMessage (thêm tin chờ nạp lại danh sách lệnh /)',
+  sendCalls === 12,
+  sendCalls,
+);
 
-// ---- 5. Mic là công tắc DUY NHẤT (đã chốt: "không cần nút bật tắt loa nữa") ----
-check("CANARY: không còn #ttsToggleBar trong HTML", html.indexOf('id="ttsToggleBar"') === -1);
-check("không còn CSS .tts-bar-btn", !/\.tts-bar-btn/.test(css));
-check("quick-settings không còn tra cứu nút đã gỡ", !/\$\("ttsToggleBar"\)/.test(qs));
+// ---- 5. Mic là công tắc DUY NHẤT (đã chốt: không cần nút bật tắt loa riêng) ----
+check('CANARY: HTML không còn #ttsToggleBar', indexHtml.indexOf('id="ttsToggleBar"') === -1);
+check('CSS không còn .tts-bar-btn', !/\.tts-bar-btn/.test(styleCss));
+check('quick-settings không tìm nút đã gỡ nữa', !/['"]ttsToggleBar['"]/.test(quickSettingsJs));
 
-// ---- 5b. iPhone: nghe từng câu, phát bằng một phần tử Audio dùng lại ----
-// WebKit không nghe liên tục được: continuous=true là một phiên "ghi âm" không tự kết thúc,
-// onend tự mở lại càng kéo dài. Và iOS chỉ cho phát tiếng do cử chỉ khởi động, mỗi new Audio()
-// là một phần tử chưa mở khoá - nên đoạn đầu phát, các đoạn sau nghẹn.
-check("có hàm nhận diện iOS", /_laIOS\(\) \{/.test(voice) && /iP\(hone\|ad\|od\)/.test(voice));
-check("iOS: không nghe liên tục", /if \(this\._laIOS\(\)\) this\.recognition\.continuous = false;/.test(voice));
-// Khớp theo HÀNH VI, không theo chuỗi y nguyên: điều kiện mở lại phải có cả "người dùng
-// chưa dừng" lẫn "không phải iOS", nhưng cho phép chen thêm điều kiện khác (đã chen
-// thêm chốt mic hỏng hẳn). Canary dò chuỗi cứng thì mỗi lần sửa đúng cũng đỏ giả.
-check("iOS: onend KHÔNG tự mở lại phiên (hết câu là gửi)",
-  /if \(!this\.userStopped &&[^\n]*!this\._laIOS\(\) \|\| this\.managedEndpoint\)\)/.test(voice));
-check("iOS: mở khoá phần tử phát tiếng NGAY trong cử chỉ bấm mic",
-  /this\._moKhoaAudioIOS\(\); \/\/ iOS/.test(voice)
-  // `startListening` nhận tham số (cờ phân biệt máy tự gọi với người bấm),
-  // nên mẫu phải cho phép có tham số.
-  && /startListening\([^)]*\) \{[\s\S]*?_moKhoaAudioIOS\(\)[\s\S]*?this\.recognition\.start\(\)/.test(voice));
-const iosNhanh = (voice.match(/if \(this\._laIOS\(\)\) \{\s*\n\s*\/\/ Đường iOS[\s\S]*?\n      return;\n    \}/) || [""])[0];
-check("iOS: _playChunk dùng MỘT phần tử Audio dùng lại", /this\._iosAudio \|\| \(this\._iosAudio = new Audio\(\)\)/.test(iosNhanh));
-// Bỏ dòng chú thích trước khi soi, vì chú thích có nhắc "preload" để giải thích.
-const iosMa = iosNhanh.split("\n").filter((d) => !/^\s*\/\//.test(d)).join("\n");
-check("iOS: không preload, không nối qua AudioContext", iosMa && !/preload|createMediaElementSource/.test(iosMa));
-check("iOS: đoạn hỏng vẫn đi _chunkFailed như đường thường", /_chunkFailed\(i, retry\)/.test(iosNhanh));
+// ---- 5b. iPhone: nghe từng câu, phát tiếng qua một phần tử Audio dùng lại ----
+// WebKit không nghe liên tục được: continuous=true thành một phiên ghi âm không tự dừng, và
+// onend tự mở lại thì càng kéo dài. iOS cũng chỉ cho phát tiếng khi do một cú chạm khởi động;
+// mỗi new Audio() là một phần tử chưa được mở khoá, nên đoạn đầu kêu còn các đoạn sau im.
+check('có hàm nhận ra iOS', /_laIOS\(\) \{/.test(voiceJs) && /iP\(hone\|ad\|od\)/.test(voiceJs));
+check(
+  'iOS: tắt chế độ nghe liên tục',
+  /if \(this\._laIOS\(\)\) rec\.continuous = false;/.test(voiceJs),
+);
+// So theo hành vi chứ không theo nguyên chuỗi: điều kiện mở lại phải gồm "người dùng chưa
+// dừng" và "không phải iOS", nhưng vẫn cho chen điều kiện khác (như chốt mic hỏng hẳn). Mẫu
+// cứng thì mỗi lần sửa đúng lại đỏ oan.
+check(
+  'iOS: onend không tự mở lại phiên (hết câu là gửi)',
+  /const keepAlive = !this\.userStopped &&[^\n]*\n\s*if \(keepAlive && \(!this\._laIOS\(\) \|\| this\.managedEndpoint\)\)/.test(
+    voiceJs,
+  ),
+);
+// startListening có nhận tham số (cờ phân biệt máy tự gọi với người bấm), nên mẫu chừa chỗ.
+check(
+  'iOS: mở khoá phần tử phát tiếng ngay trong cú bấm mic',
+  /this\._moKhoaAudioIOS\(\); \/\/ iOS/.test(voiceJs) &&
+    /startListening\([^)]*\) \{[\s\S]*?_moKhoaAudioIOS\(\)[\s\S]*?this\.recognition\.start\(\)/.test(
+      voiceJs,
+    ),
+);
+const iosBranch = firstMatch(
+  voiceJs,
+  /if \(this\._laIOS\(\)\) \{\s*\n\s*\/\/ iOS: one reused[\s\S]*?\n\t\t\treturn;\n\t\t\}/,
+);
+check(
+  'iOS: _playChunk dùng lại MỘT phần tử Audio',
+  /this\._iosAudio \|\| \(this\._iosAudio = new Audio\(\)\)/.test(iosBranch),
+);
+// Bỏ các dòng chú thích trước khi soi, vì chú thích có nhắc chữ "preload" để giải thích.
+const iosCode = iosBranch
+  .split('\n')
+  .filter((line) => !/^\s*\/\//.test(line))
+  .join('\n');
+check(
+  'iOS: không preload và không đi qua AudioContext',
+  iosCode && !/preload|createMediaElementSource/.test(iosCode),
+);
+check(
+  'iOS: đoạn phát hỏng vẫn đi vào _chunkFailed như đường thường',
+  /_chunkFailed\(i, retry\)/.test(iosBranch),
+);
 
-// ---- 6. cache-bust ----
-const v = (f) => Number((html.match(new RegExp(f.replace(/\./g, "\\.").replace("-", "\\-") + "\\?v=(\\d+)")) || [])[1] || 0);
-check("voice.js đã bump (>= 17)", v("voice.js") >= 17, v("voice.js"));
-check("app.js đã bump (>= 101)", v("app.js") >= 101, v("app.js"));
-check("quick-settings.js đã bump (>= 7)", v("quick-settings.js") >= 7, v("quick-settings.js"));
-check("style.css đã bump (>= 81)", v("style.css") >= 81, v("style.css"));
-check("voice.js đã bump lần nữa cho đường iOS (>= 18)", v("voice.js") >= 18, v("voice.js"));
+// ---- 6. Số phiên bản trên đường dẫn (chống trình duyệt giữ bản cũ) ----
+function assetVersion(fileName) {
+  const escaped = fileName.replace(/\./g, '\\.').replace('-', '\\-');
+  const found = indexHtml.match(new RegExp(escaped + '\\?v=(\\d+)')) || [];
+  return Number(found[1] || 0);
+}
+const BUMPS = [
+  ['voice.js đã tăng số (>= 17)', 'voice.js', 17],
+  ['app.js đã tăng số (>= 101)', 'app.js', 101],
+  ['quick-settings.js đã tăng số (>= 7)', 'quick-settings.js', 7],
+  ['style.css đã tăng số (>= 81)', 'style.css', 81],
+  ['voice.js tăng số thêm lần nữa cho đường iOS (>= 18)', 'voice.js', 18],
+];
+for (const [label, fileName, minimum] of BUMPS) {
+  const version = assetVersion(fileName);
+  check(label, version >= minimum, version);
+}
 
 console.log();
-check("slash only sends after opening the selected session", /if \(\!opened\) return;[\s\S]{0,150}if \(_slash.message\) sendMessage\(_slash.message\)/.test(app));
-if (fails.length) { console.log("ĐỎ " + fails.length + " mục: " + fails.join(", ")); process.exit(1); }
-console.log("Tất cả xanh.");
+check(
+  'slash only sends after opening the selected session',
+  /if \(\!didOpen\) return;[\s\S]{0,150}if \(slashInfo.message\) sendMessage\(slashInfo.message\)/.test(
+    appJs,
+  ),
+);
+if (failed.length) {
+  console.log('ĐỎ ' + failed.length + ' mục: ' + failed.join(', '));
+  process.exit(1);
+}
+console.log('Tất cả xanh.');

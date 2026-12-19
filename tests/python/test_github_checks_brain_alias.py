@@ -1,95 +1,142 @@
-"""The chat's pre-push gate uses the saved "Check commands" whichever way the brain is spelled.
+"""The chat's pre-push gate uses the saved "Check commands" however the brain happens to be spelled.
 
-    python tests/run.py github_checks_brain_alias      (no network, no git)
+Run with: python tests/run.py github_checks_brain_alias      (no network, no git)
 
-The bug: the dashboard saved a repo record with the brain's folder ("/brains/Brain Default") while a chat turn passed
-the alias "brain" to `github_work.after_turn`. `github_repos.find` compared the strings, missed the record, and the
-gate fell back to the commands read from CI. The GitHub card on the Connections page (`local_view` -> `list_local`)
-listed nothing for the same reason. CI commands also ignored `working-directory`, so a repo with its app in a
-subfolder ran `npm ci` at the root and failed every time: the saved commands were the way around that.
+The bug: the dashboard stored a repo record under the brain folder ("/brains/Brain Default")
+while a chat turn handed the alias "brain" to `github_work.after_turn`. `github_repos.find`
+compared the two strings, missed the record, and the gate fell back to the commands read from CI.
+For the same reason the GitHub card on the Connections page (`local_view` -> `list_local`) showed
+nothing. CI commands also ignored `working-directory`, so a repo whose app lives in a subfolder
+ran `npm ci` at the root and failed every time; saved commands were the workaround.
 
 Pinned here:
-  1. find / list_local / local_view match a record saved under the folder when asked with the alias, and the reverse
-  2. another brain's folder never matches the alias (no folding into the default brain)
-  3. gate_repo, called with the alias, runs the SAVED commands
-  4. CI commands start in the step's working-directory, else the job's defaults.run, else the workflow's
-  5. a working-directory holding an expression is left to CI; the Windows form uses `cd /d`
+  1. find / list_local / local_view match a record stored under the folder when asked with the
+     alias, and the other way round
+  2. another brain's folder never matches the alias (nothing is folded into the default brain)
+  3. gate_repo called with the alias runs the SAVED commands
+  4. CI commands start in the step's working-directory, else the job's defaults.run, else the
+     workflow's
+  5. a working-directory containing an expression is left to CI; Windows uses `cd /d`
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix="naota-gh-alias-")
-os.environ["NAOTA_STATE_DIR"] = _STATE
-_BRAINS = Path(tempfile.mkdtemp(prefix="naota-gh-alias-brains-"))
-os.environ["BRAINS_DIR"] = str(_BRAINS)
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-gh-alias-')
+brains_dir = Path(tempfile.mkdtemp(prefix='naota-gh-alias-brains-'))
+os.environ['BRAINS_DIR'] = str(brains_dir)
 
 import brain_ident  # noqa: E402
 import github_gate  # noqa: E402
 import github_repos  # noqa: E402
 import github_work  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  {str(extra)[:400]}" if extra and not cond else ""))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  {str(detail)[:400]}' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-default_dir = _BRAINS / "Brain Default"
-other_dir = _BRAINS / "Shop"
-default_dir.mkdir(parents=True)
-other_dir.mkdir(parents=True)
-brain_ident.set_default_dir(lambda: default_dir)
+default_brain = brains_dir / 'Brain Default'
+shop_brain = brains_dir / 'Shop'
+for folder in (default_brain, shop_brain):
+    folder.mkdir(parents=True)
+brain_ident.set_default_dir(lambda: default_brain)
 
-SAVED = [{"name": "install web", "run": "cd web && npm ci"}, {"name": "test web", "run": "cd web && npm test"}]
-github_repos._put({"id": "r1", "brain": str(default_dir), "full_name": "owner/app", "path": str(_BRAINS / "clone"),
-                   "folder_id": "f1", "default_branch": "main", "checks": SAVED})
-github_repos._put({"id": "r2", "brain": str(other_dir), "full_name": "owner/shop", "path": str(_BRAINS / "clone2"),
-                   "folder_id": "f2", "default_branch": "main"})
+SAVED_CHECKS = [
+    {'name': 'install web', 'run': 'cd web && npm ci'},
+    {'name': 'test web', 'run': 'cd web && npm test'},
+]
 
-# 1. one brain, two spellings
-check("1. find with the alias sees the record saved under the folder",
-      (github_repos.find("brain", "owner/app") or {}).get("id") == "r1")
-check("1. find with the folder still works", (github_repos.find(str(default_dir), "owner/app") or {}).get("id") == "r1")
-check("1. list_local with the alias lists it", [r["id"] for r in github_repos.list_local("brain")] == ["r1"],
-      github_repos.list_local("brain"))
-check("1. the GitHub card (local_view) lists it", [r["full_name"] for r in github_repos.local_view("brain")] == ["owner/app"])
-github_repos._put({"id": "r3", "brain": "brain", "full_name": "owner/lib", "path": str(_BRAINS / "clone3"),
-                   "folder_id": "f3", "default_branch": "main"})
-check("1. and the reverse: a record saved under the alias is found with the folder",
-      (github_repos.find(str(default_dir), "owner/lib") or {}).get("id") == "r3")
 
-# 2. no folding
-check("2. another brain's repo is not found with the alias", github_repos.find("brain", "owner/shop") is None)
-check("2. nor listed under it", "r2" not in [r["id"] for r in github_repos.list_local("brain")])
-check("2. an unknown folder matches nothing", github_repos.find(str(_BRAINS / "gone"), "owner/app") is None)
+def store_repo(repo_id, brain, full_name, clone, folder_id, **extra):
+    record = {
+        'id': repo_id,
+        'brain': brain,
+        'full_name': full_name,
+        'path': str(brains_dir / clone),
+        'folder_id': folder_id,
+        'default_branch': 'main',
+    }
+    record.update(extra)
+    github_repos._put(record)
 
-# 3. the gate runs the saved commands
-seen = {}
-real = (github_work.fingerprint, github_work._has_work, github_gate.run_gate)
-github_work.fingerprint = lambda wt: "fp-1"
+
+def found_id(brain, full_name):
+    return (github_repos.find(brain, full_name) or {}).get('id')
+
+
+def local_ids(brain):
+    return [record['id'] for record in github_repos.list_local(brain)]
+
+
+store_repo('r1', str(default_brain), 'owner/app', 'clone', 'f1', checks=SAVED_CHECKS)
+store_repo('r2', str(shop_brain), 'owner/shop', 'clone2', 'f2')
+
+# 1. One brain, two spellings.
+check(
+    '1. find by alias sees a record stored under the folder', found_id('brain', 'owner/app') == 'r1'
+)
+check('1. find by folder still works', found_id(str(default_brain), 'owner/app') == 'r1')
+check(
+    '1. list_local by alias lists it',
+    local_ids('brain') == ['r1'],
+    github_repos.list_local('brain'),
+)
+check(
+    '1. the GitHub card (local_view) lists it',
+    [view['full_name'] for view in github_repos.local_view('brain')] == ['owner/app'],
+)
+store_repo('r3', 'brain', 'owner/lib', 'clone3', 'f3')
+check(
+    '1. and the reverse: a record stored under the alias is found by folder',
+    found_id(str(default_brain), 'owner/lib') == 'r3',
+)
+
+# 2. Nothing is folded together.
+check(
+    "2. another brain's repo is not found by the alias",
+    github_repos.find('brain', 'owner/shop') is None,
+)
+check('2. nor is it listed under the alias', 'r2' not in local_ids('brain'))
+check(
+    '2. an unknown folder matches nothing',
+    github_repos.find(str(brains_dir / 'gone'), 'owner/app') is None,
+)
+
+# 3. The gate runs the saved commands.
+gate_call = {}
+originals = (github_work.fingerprint, github_work._has_work, github_gate.run_gate)
+github_work.fingerprint = lambda worktree: 'fp-1'
 github_work._has_work = lambda repo: True
 
 
-def fake_run_gate(wt, base, checks=None, **kw):
-    seen["checks"] = checks
-    return {"ok": True}
+def recording_gate(worktree, base, checks=None, **kwargs):
+    gate_call['checks'] = checks
+    return {'ok': True}
 
 
-github_gate.run_gate = fake_run_gate
+github_gate.run_gate = recording_gate
 try:
-    wt = tempfile.mkdtemp(prefix="naota-gh-alias-wt-")
-    github_work.gate_repo("sid-1", "brain", {"full_name": "owner/app", "worktree": wt, "repo_id": "r1"}, force=True)
+    worktree = tempfile.mkdtemp(prefix='naota-gh-alias-wt-')
+    job = {'full_name': 'owner/app', 'worktree': worktree, 'repo_id': 'r1'}
+    github_work.gate_repo('sid-1', 'brain', job, force=True)
 finally:
-    github_work.fingerprint, github_work._has_work, github_gate.run_gate = real
-check("3. the gate ran the saved commands", seen.get("checks") == SAVED, seen.get("checks"))
+    github_work.fingerprint, github_work._has_work, github_gate.run_gate = originals
+check(
+    '3. the gate ran the saved commands',
+    gate_call.get('checks') == SAVED_CHECKS,
+    gate_call.get('checks'),
+)
 
-# 4. working-directory
-WF = """
+# 4. working-directory handling.
+WORKFLOW = """
 on: [push, pull_request]
 defaults:
   run:
@@ -120,26 +167,62 @@ jobs:
         working-directory: ${{ github.workspace }}/x
         run: echo x
 """
-cmds = {c["name"]: c["run"] for c in github_gate.commands_from_workflow(WF, host="linux")}
-check("4. job defaults.run.working-directory", cmds.get("npm ci") == "cd web && npm ci", cmds)
-check("4. a step's own working-directory wins, quoted", cmds.get("lint docs") == "cd 'docs site' && npm run lint", cmds)
-check("4. a multi-line step starts with its own cd line", cmds.get("multi") == "cd web\nnpm test\nnpm run build", cmds)
-check("4. workflow defaults.run when the job has none", cmds.get("pytest") == "cd app && pytest", cmds)
-check("4. working-directory '.' runs at the root", cmds.get("root") == "make check", cmds)
 
-# 5. expressions and Windows
-check("5. an expression in working-directory is left to CI", "from CI only" not in cmds, cmds)
-WIN_WF = WF.replace("runs-on: ubuntu-latest", "runs-on: windows-latest")
-win = {c["name"]: c["run"] for c in github_gate.commands_from_workflow(WIN_WF, host="windows")}
-check("5. Windows uses cd /d", win.get("npm ci") == 'cd /d "web" && npm ci', win)
-plain = github_gate.commands_from_workflow("on: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n",
-                                           host="linux")
-check("5. no working-directory: the command is unchanged", [c["run"] for c in plain] == ["make"], plain)
 
-for name in ("server/github_gate.py", "server/github_repos.py", "tests/python/test_github_checks_brain_alias.py"):
-    s = (ROOT / name).read_text(encoding="utf-8")
-    check(f"{name} has no long dash", chr(0x2014) not in s and chr(0x2013) not in s)
+def commands_by_name(workflow, host):
+    return {
+        item['name']: item['run']
+        for item in github_gate.commands_from_workflow(workflow, host=host)
+    }
 
-if fails:
-    raise SystemExit(f"{len(fails)} check(s) failed: {fails}")
-print("all ok")
+
+linux = commands_by_name(WORKFLOW, 'linux')
+check(
+    '4. the job defaults.run.working-directory applies',
+    linux.get('npm ci') == 'cd web && npm ci',
+    linux,
+)
+check(
+    "4. a step's own working-directory wins, and is quoted",
+    linux.get('lint docs') == "cd 'docs site' && npm run lint",
+    linux,
+)
+check(
+    '4. a multi-line step begins with its own cd line',
+    linux.get('multi') == 'cd web\nnpm test\nnpm run build',
+    linux,
+)
+check(
+    '4. the workflow defaults.run applies when the job has none',
+    linux.get('pytest') == 'cd app && pytest',
+    linux,
+)
+check("4. working-directory '.' runs at the root", linux.get('root') == 'make check', linux)
+
+# 5. Expressions and Windows.
+check('5. an expression in working-directory is left to CI', 'from CI only' not in linux, linux)
+windows = commands_by_name(
+    WORKFLOW.replace('runs-on: ubuntu-latest', 'runs-on: windows-latest'), 'windows'
+)
+check('5. Windows uses cd /d', windows.get('npm ci') == 'cd /d "web" && npm ci', windows)
+bare = github_gate.commands_from_workflow(
+    'on: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n',
+    host='linux',
+)
+check(
+    '5. without working-directory the command is untouched',
+    [item['run'] for item in bare] == ['make'],
+    bare,
+)
+
+for relative in (
+    'server/github_gate.py',
+    'server/github_repos.py',
+    'tests/python/test_github_checks_brain_alias.py',
+):
+    text = (ROOT / relative).read_text(encoding='utf-8')
+    check(f'{relative} contains no long dash', chr(0x2014) not in text and chr(0x2013) not in text)
+
+if failures:
+    raise SystemExit(f'{len(failures)} check(s) failed: {failures}')
+print('all ok')

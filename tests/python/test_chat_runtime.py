@@ -1,138 +1,153 @@
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import asyncio
+"""ChatRuntime runs chat jobs on its own; browser tabs only watch them and may come and go."""
 
+import _paths  # noqa: F401
+import asyncio
+import functools
+import sys
+from collections import deque
+
+import chat_runtime
 from chat_runtime import ChatRuntime
 
 
-async def _collect(target, event):
-    target.append(event)
+def piece(session_id, text, **extra):
+    """One streamed chunk of an answer, as the runtime publishes it."""
+    return {'type': 'stream', 'session_id': session_id, 'content': text, **extra}
 
 
-def test_job_survives_client_disconnect_and_replays_snapshot():
-    async def scenario():
-        runtime = ChatRuntime()
-        release = asyncio.Event()
-        received = []
+def collecting_client(events):
+    """Client callback that appends each event it gets to `events`."""
 
-        async def work():
-            await release.wait()
+    async def on_event(event) -> None:
+        events.append(event)
 
-        task = asyncio.create_task(work())
-        runtime.register_job("sid-1", task, "chat:turn-1")
-        runtime.add_client("tab-1", lambda event: _collect(received, event))
-
-        await runtime.publish(
-            {"type": "stream", "session_id": "sid-1", "content": "dang chay"}
-        )
-        runtime.remove_client("tab-1")
-
-        assert not task.cancelled()
-        assert not task.done()
-        assert runtime.snapshot() == [{"session_id": "sid-1", "text": "dang chay"}]
-
-        reconnected = []
-        runtime.add_client("tab-2", lambda event: _collect(reconnected, event))
-        await runtime.publish(
-            {"type": "stream", "session_id": "sid-1", "content": " tiep"}
-        )
-        assert reconnected[-1]["content"] == " tiep"
-        assert runtime.snapshot() == [
-            {"session_id": "sid-1", "text": "dang chay tiep"}
-        ]
-
-        release.set()
-        await task
-        runtime.finish_job("sid-1", task)
-        assert runtime.snapshot() == []
-
-    asyncio.run(scenario())
+    return on_event
 
 
-def test_stop_cancels_only_selected_session():
-    async def scenario():
-        runtime = ChatRuntime()
-        hold = asyncio.Event()
+async def blocked_on(event):
+    await event.wait()
 
-        async def work():
-            await hold.wait()
 
-        first = asyncio.create_task(work())
-        second = asyncio.create_task(work())
-        runtime.register_job("sid-1", first, "chat:first")
-        runtime.register_job("sid-2", second, "chat:second")
+def sync_test(coroutine_fn):
+    """Expose an async scenario to pytest as an ordinary test function."""
 
-        assert runtime.cancel_session("sid-1") == "chat:first"
+    @functools.wraps(coroutine_fn)
+    def run_it(*args, **kwargs):
+        asyncio.run(coroutine_fn(*args, **kwargs))
+
+    return run_it
+
+
+@sync_test
+async def test_job_survives_client_disconnect_and_replays_snapshot() -> None:
+    jobs = ChatRuntime()
+    finish_signal = asyncio.Event()
+    job = asyncio.create_task(blocked_on(finish_signal))
+    jobs.register_job('sid-1', job, 'chat:turn-1')
+    jobs.add_client('tab-1', collecting_client([]))
+
+    await jobs.publish(piece('sid-1', 'dang chay'))
+    jobs.remove_client('tab-1')
+
+    # The last tab went away. The job must carry on and the text so far must be remembered.
+    assert not job.cancelled()
+    assert not job.done()
+    assert jobs.snapshot() == [{'session_id': 'sid-1', 'text': 'dang chay'}]
+
+    seen_by_new_tab = []
+    jobs.add_client('tab-2', collecting_client(seen_by_new_tab))
+    await jobs.publish(piece('sid-1', ' tiep'))
+    assert seen_by_new_tab[-1]['content'] == ' tiep'
+    assert jobs.snapshot() == [{'session_id': 'sid-1', 'text': 'dang chay tiep'}]
+
+    finish_signal.set()
+    await job
+    jobs.finish_job('sid-1', job)
+    assert jobs.snapshot() == []
+
+
+@sync_test
+async def test_stop_cancels_only_selected_session() -> None:
+    jobs = ChatRuntime()
+    stays_closed = asyncio.Event()
+    job_a = asyncio.create_task(blocked_on(stays_closed))
+    job_b = asyncio.create_task(blocked_on(stays_closed))
+    jobs.register_job('sid-1', job_a, 'chat:first')
+    jobs.register_job('sid-2', job_b, 'chat:second')
+
+    assert jobs.cancel_session('sid-1') == 'chat:first'
+    await asyncio.sleep(0)
+    assert job_a.cancelled()
+    assert not job_b.done()
+
+    job_b.cancel()
+    await asyncio.gather(job_b, return_exceptions=True)
+
+
+@sync_test
+async def test_slow_page_gets_stream_pieces_folded_not_dropped() -> None:
+    """A tab that falls behind during a streamed answer is kept, not disconnected.
+
+    Rather than reaching BACKLOG_MAX and being dropped, its queued chunks of the same answer are
+    merged into one event, in order. Nothing other than such chunks is ever merged.
+    """
+    jobs = ChatRuntime()
+    tab_ready = asyncio.Event()
+    arrived = []
+    disconnects = []
+
+    async def behind_tab(event) -> None:
+        await tab_ready.wait()
+        arrived.append(event)
+
+    jobs.add_client('phone', behind_tab, lambda: disconnects.append(True))
+    chunks = chat_runtime.BACKLOG_MAX * 3
+    saved_wait = chat_runtime.SEND_WAIT_S
+    chat_runtime.SEND_WAIT_S = 0.001
+    try:
+        for _ in range(chunks):
+            await jobs.publish(piece('s', 'ab', tts=False))
+        await jobs.publish({'type': 'tool_call', 'session_id': 's', 'tool': 'Bash'})
+        await jobs.publish(piece('s', 'Z', tts=False))
+        await jobs.publish(piece('other', 'Q', tts=False))
+    finally:
+        chat_runtime.SEND_WAIT_S = saved_wait
+
+    tab_ready.set()
+    for _ in range(50):
         await asyncio.sleep(0)
-        assert first.cancelled()
-        assert not second.done()
 
-        second.cancel()
-        await asyncio.gather(second, return_exceptions=True)
-
-    asyncio.run(scenario())
-
-
-def test_slow_page_gets_stream_pieces_folded_not_dropped():
-    """A page that falls behind while an answer streams token by token is not dropped at BACKLOG_MAX; the
-    queued pieces of one answer fold into one event, in order, and nothing else is merged."""
-    import chat_runtime as cr
-
-    async def scenario():
-        runtime = ChatRuntime()
-        gate = asyncio.Event()
-        got = []
-        dropped = []
-
-        async def slow(event):
-            await gate.wait()
-            got.append(event)
-
-        runtime.add_client("phone", slow, lambda: dropped.append(True))
-        n = cr.BACKLOG_MAX * 3
-        old_wait = cr.SEND_WAIT_S
-        cr.SEND_WAIT_S = 0.001
-        try:
-            for i in range(n):
-                await runtime.publish({"type": "stream", "session_id": "s", "content": "ab", "tts": False})
-            await runtime.publish({"type": "tool_call", "session_id": "s", "tool": "Bash"})
-            await runtime.publish({"type": "stream", "session_id": "s", "content": "Z", "tts": False})
-            await runtime.publish({"type": "stream", "session_id": "other", "content": "Q", "tts": False})
-        finally:
-            cr.SEND_WAIT_S = old_wait
-        gate.set()
-        for _ in range(50):
-            await asyncio.sleep(0)
-        assert not dropped
-        assert [e["type"] for e in got] == ["stream", "stream", "tool_call", "stream", "stream"]
-        assert got[0]["content"] + got[1]["content"] == "ab" * n
-        assert got[3]["content"] == "Z" and got[4]["content"] == "Q" and got[4]["session_id"] == "other"
-
-    asyncio.run(scenario())
+    assert not disconnects
+    kinds = [event['type'] for event in arrived]
+    assert kinds == ['stream', 'stream', 'tool_call', 'stream', 'stream']
+    assert arrived[0]['content'] + arrived[1]['content'] == 'ab' * chunks
+    tail_same_session, tail_other_session = arrived[3], arrived[4]
+    assert (
+        tail_same_session['content'] == 'Z'
+        and tail_other_session['content'] == 'Q'
+        and tail_other_session['session_id'] == 'other'
+    )
 
 
-def test_folding_never_edits_an_event_another_page_holds():
-    from collections import deque
-    from chat_runtime import _xep_hang
+def test_folding_never_edits_an_event_another_page_holds() -> None:
+    enqueue = chat_runtime._xep_hang
+    shared = piece('s', 'a')
+    other_tab = deque([shared])
+    this_tab = deque([shared])
 
-    first = {"type": "stream", "session_id": "s", "content": "a"}
-    other_page = deque([first])
-    this_page = deque([first])
-    _xep_hang(this_page, {"type": "stream", "session_id": "s", "content": "b"})
-    assert this_page[-1]["content"] == "ab"
-    assert first["content"] == "a" and other_page[0]["content"] == "a"
-    _xep_hang(this_page, {"type": "stream", "session_id": "s", "content": "c", "tts": True})
-    assert len(this_page) == 2   # different fields: kept apart
+    enqueue(this_tab, piece('s', 'b'))
+    assert this_tab[-1]['content'] == 'ab'
+    # The merge has to work on a copy: the very same dict is still queued for the other tab.
+    assert shared['content'] == 'a' and other_tab[0]['content'] == 'a'
+
+    enqueue(this_tab, piece('s', 'c', tts=True))
+    assert len(this_tab) == 2  # a different tts flag keeps the chunks apart
 
 
-if __name__ == "__main__":
-    # CI chạy TỪNG FILE như script (`python tests/python/test_x.py`), không gọi pytest.
-    # Thiếu block này thì file chỉ định nghĩa hàm rồi thoát 0 - test "xanh" mà chưa từng
-    # chạy một assertion nào. Bảy file từng ở tình trạng đó, và bốn assertion trong số
-    # chúng đang ĐỎ mà không ai biết (xem CHANGELOG 0.13.2).
-    import sys
+if __name__ == '__main__':
     try:
         import pytest
     except ImportError:
-        print("bỏ qua: chưa cài pytest")
+        print('bỏ qua: chưa cài pytest')
         sys.exit(0)
-    sys.exit(pytest.main([__file__, "-q"]))
+    sys.exit(pytest.main([__file__, '-q']))

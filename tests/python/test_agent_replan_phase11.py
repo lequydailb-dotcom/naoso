@@ -1,649 +1,634 @@
-"""Phase 11: agent được tự lập lại kế hoạch, trong đúng quyền và ngân sách đã cấp.
+"""Phase 11: an agent may re-plan on its own, but only inside the permissions and budget it holds.
 
-Bất biến quan trọng nhất: replan KHÔNG BAO GIỜ cấp thêm quyền. Mọi test dưới đây
-đều được kiểm chứng ngược - gỡ hàng rào ra thì phải đỏ.
-"""
+The invariant that matters most: a replan NEVER widens permission. Each test here was also run
+against code with its guard removed, and it went red there."""
+
 from _paths import SERVER  # noqa: E402,F401
 
 import asyncio
+import copy
+import sys
+import textwrap
+from types import SimpleNamespace
 
 from cryptography.fernet import Fernet
 
-import workflow_graph as wg
+import workflow_graph as graph_mod
 from agent_runtime import AgentPolicy, AgentRunner, CapabilityGrant
 from context_runtime import ObserveRuntime
 from workflow_runtime import WorkflowCanary
 
+OBJECTIVE = 'cà phê'
+SESSION = 'sid-agent'
 
-def _crypto():
-    fernet = Fernet(Fernet.generate_key())
-    return (lambda v: "enc:" + fernet.encrypt(v.encode()).decode(),
-            lambda v: fernet.decrypt(v[4:].encode()).decode())
+BASE_WORKFLOW = {
+    'name': 'Agent demo',
+    'nodes': [
+        {'id': 'a', 'kind': 'model_step', 'agent': 'researcher', 'task': 'Tìm {{input}}'},
+        {
+            'id': 'b',
+            'kind': 'capability',
+            'capability': 'cal_list',
+            'effect': 'read',
+            'depends_on': ['a'],
+        },
+    ],
+}
+
+EXTRA_STEP = {'kind': 'model_step', 'agent': 'researcher', 'task': 'thêm'}
+DIG_DEEPER = {'kind': 'model_step', 'agent': 'researcher', 'task': 'đào sâu', 'depends_on': ['b']}
+
+RESEARCHER_AGENT = textwrap.dedent(
+    """\
+    ---
+    type: agent
+    name: researcher
+    slug: researcher
+    role: r
+    skills: []
+    ---
+    x
+    """
+)
 
 
-def _settings(rounds=2, total=24, per_replan=3, repeat=2):
-    return {
-        "context_runtime": {
-            "mode": "canary",
-            "workflow_canary": {
-                "allocation_basis_points": 10_000, "allowed_slugs": ["demo"],
-                "allow_write_nodes": False,
-            },
-            "agent_canary": {
-                "policy_version": "test-agent-v1",
-                "allocation_basis_points": 10_000, "allowed_slugs": ["demo"],
-                "max_replan_rounds": rounds, "max_total_nodes": total,
-                "max_nodes_per_replan": per_replan, "failure_repeat_limit": repeat,
-            },
-        }
+def canary_settings(rounds=2, total=24, per_replan=3, repeat=2):
+    """Settings that admit the `demo` workflow to both canaries, with the agent limits given."""
+    workflow_canary = {
+        'allocation_basis_points': 10_000,
+        'allowed_slugs': ['demo'],
+        'allow_write_nodes': False,
     }
+    agent_canary = {
+        'policy_version': 'test-agent-v1',
+        'allocation_basis_points': 10_000,
+        'allowed_slugs': ['demo'],
+        'max_replan_rounds': rounds,
+        'max_total_nodes': total,
+        'max_nodes_per_replan': per_replan,
+        'failure_repeat_limit': repeat,
+    }
+    runtime = {'mode': 'canary', 'workflow_canary': workflow_canary, 'agent_canary': agent_canary}
+    return {'context_runtime': runtime}
 
 
-BASE = {"name": "Agent demo", "nodes": [
-    {"id": "a", "kind": "model_step", "agent": "researcher", "task": "Tìm {{input}}"},
-    {"id": "b", "kind": "capability", "capability": "cal_list", "effect": "read",
-     "depends_on": ["a"]},
-]}
+class StubGate:
+    """Quality gate that keeps asking for more until it has been consulted `pass_after` times."""
 
-
-class _Gate:
-    """Quality Gate giả: chưa đủ vòng thì đòi thêm."""
-
-    def __init__(self, pass_after=1):
-        self.calls = 0
+    def __init__(self, pass_after):
         self.pass_after = pass_after
+        self.calls = 0
 
     def evaluate(self, objective, response, channel, **kwargs):
         self.calls += 1
-
-        class D:
-            status = "pass" if self.calls >= self.pass_after else "gather_more"
-        return D()
+        verdict = 'pass' if self.calls >= self.pass_after else 'gather_more'
+        return SimpleNamespace(status=verdict)
 
 
-def _stack(tmp_path, settings=None, gate=None):
-    settings = settings or _settings()
-    crypto = _crypto()
-    runtime = ObserveRuntime(tmp_path / "rt", settings_reader=lambda: settings)
-    canary = WorkflowCanary(runtime, lambda: settings, None,
-                            state_encryptor=crypto[0], state_decryptor=crypto[1])
-    runner = AgentRunner(canary, lambda: settings, gate)
-    return runtime, canary, runner, settings
+def fernet_pair():
+    """Encrypt and decrypt callables for the canary's persisted state."""
+    fernet = Fernet(Fernet.generate_key())
+
+    def encrypt(value):
+        return 'enc:' + fernet.encrypt(value.encode()).decode()
+
+    def decrypt(value):
+        return fernet.decrypt(value[4:].encode()).decode()
+
+    return encrypt, decrypt
 
 
-def _executor(calls, fail_on=()):
-    """Ghi lại MỌI node đã chạy, kể cả node capability.
+def recording_step(ran, fail_on=()):
+    """A node runner that logs each node id it is given and fails the ids listed in `fail_on`.
 
-    Node capability đi qua capability_runner chứ không qua executor prompt, nên nếu
-    chỉ ghi ở executor thì các assert "node này tuyệt đối không được chạy" sẽ xanh
-    một cách giả tạo - test không còn thấy node capability chạy nữa.
+    It serves both as the model step executor and as the capability runner, so the log shows
+    exactly which nodes of either kind were executed.
     """
-    async def run(node, prompt):
-        calls.append(node.id)
+
+    async def run_node(node, _extra):
+        ran.append(node.id)
         if node.id in fail_on:
-            return {"error": "boom", "output": ""}
-        return {"output": f"out-{node.id}"}
-    return run
+            return {'error': 'boom', 'output': ''}
+        return {'output': f'out-{node.id}'}
+
+    return run_node
 
 
-def _capability_runner_for(calls, fail_on=()):
-    async def run(node, approved):
-        calls.append(node.id)
-        if node.id in fail_on:
-            return {"error": "boom", "output": ""}
-        return {"output": f"out-{node.id}"}
-    return run
+def scripted_planner(*batches):
+    """Planner that proposes the given batches in order, then nothing."""
+    remaining = list(batches)
+
+    async def propose(objective, summary, granted):
+        if not remaining:
+            return []
+        return remaining.pop(0)
+
+    return propose
 
 
-def _planner(*batches):
-    """Trả lần lượt từng lô đề xuất; hết lô thì không đề xuất gì nữa."""
-    queue = list(batches)
+class Stack:
+    """Observe runtime, workflow canary and agent runner wired together, with one turn prepared."""
 
-    async def plan(objective, summary, granted):
-        return queue.pop(0) if queue else []
-    return plan
+    def __init__(
+        self, folder, session=SESSION, pass_after=99, settings=None, workflow=None, brain=None
+    ):
+        settings = settings or canary_settings()
+        encrypt, decrypt = fernet_pair()
+        self.runtime = ObserveRuntime(folder / 'rt', settings_reader=lambda: settings)
+        self.canary = WorkflowCanary(
+            self.runtime,
+            lambda: settings,
+            None,
+            state_encryptor=encrypt,
+            state_decryptor=decrypt,
+        )
+        self.runner = AgentRunner(self.canary, lambda: settings, StubGate(pass_after))
+        self.graph = graph_mod.compile_workflow(workflow or BASE_WORKFLOW, 'demo')
+        self.session = session
+        self.trace = self.runtime.start_turn(session, str(brain or folder), 'dashboard')
+        self.canary.prepare(self.trace, self.graph, session)
 
+    def run(self, executor, planner, ran=None, fail_on=(), objective=OBJECTIVE):
+        capability_runner = recording_step(ran if ran is not None else [], fail_on)
+        return asyncio.run(
+            self.runner.run(
+                self.trace,
+                self.graph,
+                objective,
+                self.session,
+                executor,
+                planner,
+                capability_runner=capability_runner,
+            )
+        )
 
-def _run(runner, trace, graph, executor, planner, tmp_path, calls=None, fail_on=()):
-    return asyncio.run(runner.run(
-        trace, graph, "cà phê", "sid-agent", executor, planner,
-        capability_runner=_capability_runner_for(calls if calls is not None else [], fail_on)))
-
-
-# ------------------------------------------------- không cấp thêm quyền
-
-def test_replan_cannot_introduce_an_ungranted_capability(tmp_path):
-    runtime, canary, runner, _ = _stack(tmp_path, gate=_Gate(pass_after=99))
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    result = _run(runner, trace, graph, _executor(calls), _planner([
-        {"kind": "capability", "capability": "mail_send_KHONG_DUOC_CAP",
-         "effect": "read", "depends_on": ["b"]},
-    ]), tmp_path, calls)
-    assert result.status == "ESCALATED"
-    assert "replan_capability_not_granted" in result.stop_reason
-    assert calls == ["a", "b"], "node vượt quyền tuyệt đối không được chạy"
-
-
-def test_replan_cannot_introduce_a_write_when_none_was_granted(tmp_path):
-    runtime, canary, runner, _ = _stack(tmp_path, gate=_Gate(pass_after=99))
-    graph = wg.compile_workflow(BASE, "demo")
-    assert not graph.write_node_ids
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    result = _run(runner, trace, graph, _executor(calls), _planner([
-        {"kind": "capability", "capability": "cal_list", "effect": "write",
-         "depends_on": ["b"]},
-    ]), tmp_path, calls)
-    assert result.status == "ESCALATED"
-    assert result.stop_reason == "replan_write_not_granted"
-    assert calls == ["a", "b"]
+    def run_logged(self, planner, fail_on=()):
+        """Run with one shared log for both runners and return (result, log)."""
+        ran = []
+        result = self.run(recording_step(ran, fail_on), planner, ran, fail_on)
+        return result, ran
 
 
-def test_replan_cannot_summon_an_ungranted_agent(tmp_path):
-    runtime, canary, runner, _ = _stack(tmp_path, gate=_Gate(pass_after=99))
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    result = _run(runner, trace, graph, _executor(calls), _planner([
-        {"kind": "model_step", "agent": "agent-la-hoac", "task": "x", "depends_on": ["b"]},
-    ]), tmp_path, calls)
-    assert result.status == "ESCALATED"
-    assert "replan_agent_not_granted" in result.stop_reason
+# Group 1: a replan never adds permission. The grant comes from the author's base graph alone.
+def test_new_capability_outside_grant_is_escalated(tmp_path):
+    proposal = {
+        'kind': 'capability',
+        'capability': 'mail_send_KHONG_DUOC_CAP',
+        'effect': 'read',
+        'depends_on': ['b'],
+    }
+    result, ran = Stack(tmp_path).run_logged(scripted_planner([proposal]))
+    assert result.status == 'ESCALATED'
+    assert 'replan_capability_not_granted' in result.stop_reason
+    assert ran == ['a', 'b'], 'node vượt quyền tuyệt đối không được chạy'
 
 
-def test_replan_cannot_add_node_kinds_the_author_did_not_write(tmp_path):
-    """workflow_call và wait_user là thứ người viết khai, không phải model tự thêm.
-
-    Mỗi kind phải chạy trên MỘT task riêng: dùng lại task cũ thì lần chạy thứ hai
-    không khởi tạo được checkpoint và ta đo nhầm sang lỗi runtime.
-    """
-    graph = wg.compile_workflow(BASE, "demo")
-    for kind in ("workflow_call", "wait_user", "compensation"):
-        runtime, canary, runner, _ = _stack(tmp_path / kind, gate=_Gate(pass_after=99))
-        trace = runtime.start_turn(f"sid-{kind}", str(tmp_path), "dashboard")
-        canary.prepare(trace, graph, f"sid-{kind}")
-        result = _run(runner, trace, graph, _executor([]), _planner([
-            {"kind": kind, "workflow": "con", "workflow_revision": "r", "depends_on": ["b"]},
-        ]), tmp_path)
-        assert result.status == "ESCALATED", kind
-        assert "replan_node_kind_not_allowed" in result.stop_reason
+def test_write_effect_is_refused_when_base_graph_had_none(tmp_path):
+    stack = Stack(tmp_path)
+    assert not stack.graph.write_node_ids
+    proposal = {
+        'kind': 'capability',
+        'capability': 'cal_list',
+        'effect': 'write',
+        'depends_on': ['b'],
+    }
+    result, ran = stack.run_logged(scripted_planner([proposal]))
+    assert result.status == 'ESCALATED'
+    assert result.stop_reason == 'replan_write_not_granted'
+    assert ran == ['a', 'b']
 
 
-def test_one_bad_node_stops_the_whole_round(tmp_path):
-    """Không được lặng lẽ bỏ node xấu rồi chạy phần còn lại."""
-    runtime, canary, runner, _ = _stack(tmp_path, gate=_Gate(pass_after=99))
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    result = _run(runner, trace, graph, _executor(calls), _planner([
-        {"kind": "model_step", "agent": "researcher", "task": "hợp lệ", "depends_on": ["b"]},
-        {"kind": "capability", "capability": "khong-duoc-cap", "effect": "read"},
-    ]), tmp_path, calls)
-    assert result.status == "ESCALATED"
-    assert calls == ["a", "b"], "cả lô bị chặn, kể cả node hợp lệ"
+def test_unknown_agent_cannot_be_called_in(tmp_path):
+    proposal = {'kind': 'model_step', 'agent': 'agent-la-hoac', 'task': 'x', 'depends_on': ['b']}
+    result, _ = Stack(tmp_path).run_logged(scripted_planner([proposal]))
+    assert result.status == 'ESCALATED'
+    assert 'replan_agent_not_granted' in result.stop_reason
 
 
-# ------------------------------------------------- replan hợp lệ
+# workflow_call and wait_user belong to the workflow author; the model may not add them.
+def test_author_only_node_kinds_are_refused(tmp_path):
+    for kind in ('workflow_call', 'wait_user', 'compensation'):
+        # Each kind gets its own runtime folder while all of them share one brain.
+        stack = Stack(tmp_path / kind, session=f'sid-{kind}', brain=tmp_path)
+        proposal = {
+            'kind': kind,
+            'workflow': 'con',
+            'workflow_revision': 'r',
+            'depends_on': ['b'],
+        }
+        result = stack.run(recording_step([]), scripted_planner([proposal]))
+        assert result.status == 'ESCALATED', kind
+        assert 'replan_node_kind_not_allowed' in result.stop_reason
 
-def test_valid_replan_runs_only_the_new_nodes(tmp_path):
-    gate = _Gate(pass_after=2)
-    runtime, canary, runner, _ = _stack(tmp_path, gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    result = _run(runner, trace, graph, _executor(calls), _planner([
-        {"kind": "model_step", "agent": "researcher", "task": "đào sâu", "depends_on": ["b"]},
-    ]), tmp_path, calls)
-    assert result.status == "COMPLETED"
+
+# One bad node must block the whole batch, not be dropped while its neighbours run.
+def test_single_invalid_node_blocks_its_batch(tmp_path):
+    batch = [
+        {'kind': 'model_step', 'agent': 'researcher', 'task': 'hợp lệ', 'depends_on': ['b']},
+        {'kind': 'capability', 'capability': 'khong-duoc-cap', 'effect': 'read'},
+    ]
+    result, ran = Stack(tmp_path).run_logged(scripted_planner(batch))
+    assert result.status == 'ESCALATED'
+    assert ran == ['a', 'b'], 'cả lô bị chặn, kể cả node hợp lệ'
+
+
+# Group 2: a valid replan runs only the nodes it adds; earlier nodes are not repeated.
+def test_accepted_replan_executes_just_the_added_node(tmp_path):
+    result, ran = Stack(tmp_path, pass_after=2).run_logged(scripted_planner([DIG_DEEPER]))
+    assert result.status == 'COMPLETED'
     assert result.replan_rounds == 1
-    assert result.added_node_ids == ("r1_0",)
-    # Node cũ KHÔNG chạy lại, chỉ node mới chạy.
-    assert calls == ["a", "b", "r1_0"]
-    assert result.output == "out-r1_0", "output lấy từ node mới nhất"
+    assert result.added_node_ids == ('r1_0',)
+
+    assert ran == ['a', 'b', 'r1_0']
+    assert result.output == 'out-r1_0', 'output lấy từ node mới nhất'
 
 
-def test_replan_can_reuse_capabilities_already_granted(tmp_path):
-    gate = _Gate(pass_after=2)
-    runtime, canary, runner, _ = _stack(tmp_path, gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    result = _run(runner, trace, graph, _executor(calls), _planner([
-        {"kind": "capability", "capability": "cal_list", "effect": "read", "depends_on": ["b"]},
-    ]), tmp_path, calls)
-    assert result.status == "COMPLETED" and calls == ["a", "b", "r1_0"]
+def test_granted_capability_may_be_used_again(tmp_path):
+    proposal = {
+        'kind': 'capability',
+        'capability': 'cal_list',
+        'effect': 'read',
+        'depends_on': ['b'],
+    }
+    result, ran = Stack(tmp_path, pass_after=2).run_logged(scripted_planner([proposal]))
+    assert result.status == 'COMPLETED' and ran == ['a', 'b', 'r1_0']
 
 
-# ------------------------------------------------- ngân sách và dừng
-
-def test_replan_rounds_are_bounded(tmp_path):
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, _settings(rounds=2), gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    good = {"kind": "model_step", "agent": "researcher", "task": "thêm"}
-    result = _run(runner, trace, graph, _executor(calls),
-                  _planner([good], [good], [good], [good]), tmp_path)
-    assert result.status == "STOPPED"
-    assert result.stop_reason == "replan_budget_exhausted"
-    assert result.replan_rounds == 2, "đúng hai vòng, không hơn"
+# Group 3: budgets and stop conditions.
+def test_round_limit_stops_the_loop(tmp_path):
+    stack = Stack(tmp_path, settings=canary_settings(rounds=2))
+    # Model steps are logged here; capability nodes go to a throwaway log of their own.
+    planner = scripted_planner([EXTRA_STEP], [EXTRA_STEP], [EXTRA_STEP], [EXTRA_STEP])
+    result = stack.run(recording_step([]), planner)
+    assert result.status == 'STOPPED'
+    assert result.stop_reason == 'replan_budget_exhausted'
+    assert result.replan_rounds == 2, 'đúng hai vòng, không hơn'
 
 
-def test_total_node_budget_is_bounded(tmp_path):
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, _settings(rounds=8, total=3), gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    good = {"kind": "model_step", "agent": "researcher", "task": "thêm"}
-    result = _run(runner, trace, graph, _executor([]),
-                  _planner([good], [good], [good]), tmp_path)
-    assert result.status == "STOPPED"
-    assert result.stop_reason == "node_budget_exhausted"
+def test_overall_node_cap_stops_the_loop(tmp_path):
+    stack = Stack(tmp_path, settings=canary_settings(rounds=8, total=3))
+    planner = scripted_planner([EXTRA_STEP], [EXTRA_STEP], [EXTRA_STEP])
+    result = stack.run(recording_step([]), planner)
+    assert result.status == 'STOPPED'
+    assert result.stop_reason == 'node_budget_exhausted'
 
 
-def test_too_many_nodes_in_one_replan_is_refused(tmp_path):
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, _settings(per_replan=2), gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    good = {"kind": "model_step", "agent": "researcher", "task": "thêm"}
-    result = _run(runner, trace, graph, _executor([]), _planner([good, good, good]), tmp_path)
-    assert result.status == "ESCALATED" and result.stop_reason == "replan_too_many_nodes"
+def test_oversized_batch_is_escalated(tmp_path):
+    stack = Stack(tmp_path, settings=canary_settings(per_replan=2))
+    result = stack.run(recording_step([]), scripted_planner([EXTRA_STEP] * 3))
+    assert result.status == 'ESCALATED' and result.stop_reason == 'replan_too_many_nodes'
 
 
-def test_repeated_failure_signature_escalates(tmp_path):
-    """Gặp lại đúng một lỗi nhiều lần thì dừng, không thử mãi."""
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, _settings(rounds=8, repeat=2), gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    calls = []
-    good = {"kind": "model_step", "agent": "researcher", "task": "thêm"}
-    result = _run(runner, trace, graph, _executor(calls, fail_on=("b",)),
-                  _planner([good], [good], [good], [good]), tmp_path, calls, ("b",))
-    assert result.status == "ESCALATED"
-    assert result.stop_reason == "repeated_failure_signature"
-    assert result.escalation, "phải có lời giải thích cho người dùng"
+# Hitting the same failure again and again ends the run rather than looping forever.
+def test_same_failure_twice_escalates(tmp_path):
+    stack = Stack(tmp_path, settings=canary_settings(rounds=8, repeat=2))
+    planner = scripted_planner([EXTRA_STEP], [EXTRA_STEP], [EXTRA_STEP], [EXTRA_STEP])
+    result, _ = stack.run_logged(planner, fail_on=('b',))
+    assert result.status == 'ESCALATED'
+    assert result.stop_reason == 'repeated_failure_signature'
+    assert result.escalation, 'phải có lời giải thích cho người dùng'
 
 
-def test_planner_with_nothing_to_add_stops_cleanly(tmp_path):
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    result = _run(runner, trace, graph, _executor([]), _planner(), tmp_path)
-    assert result.status == "STOPPED"
-    assert result.stop_reason == "planner_had_nothing_to_add"
+def test_empty_proposal_ends_quietly(tmp_path):
+    result = Stack(tmp_path).run(recording_step([]), scripted_planner())
+    assert result.status == 'STOPPED'
+    assert result.stop_reason == 'planner_had_nothing_to_add'
 
 
-def test_planner_exception_does_not_break_the_run(tmp_path):
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
+def test_crashing_planner_stops_without_raising(tmp_path):
+    async def broken_planner(objective, summary, granted):
+        raise RuntimeError('planner hỏng')
 
-    async def boom(objective, summary, granted):
-        raise RuntimeError("planner hỏng")
-
-    result = _run(runner, trace, graph, _executor([]), boom, tmp_path)
-    assert result.status == "STOPPED"
-    assert result.stop_reason.startswith("planner_error:")
+    result = Stack(tmp_path).run(recording_step([]), broken_planner)
+    assert result.status == 'STOPPED'
+    assert result.stop_reason.startswith('planner_error:')
 
 
-def test_replan_dependency_must_point_at_an_existing_node(tmp_path):
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-agent", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-agent")
-    result = _run(runner, trace, graph, _executor([]), _planner([
-        {"kind": "model_step", "agent": "researcher", "task": "x",
-         "depends_on": ["node-khong-ton-tai"]},
-    ]), tmp_path)
-    assert result.status == "ESCALATED"
-    assert "replan_unknown_dependency" in result.stop_reason
+def test_dependency_on_missing_node_is_escalated(tmp_path):
+    proposal = {
+        'kind': 'model_step',
+        'agent': 'researcher',
+        'task': 'x',
+        'depends_on': ['node-khong-ton-tai'],
+    }
+    result = Stack(tmp_path).run(recording_step([]), scripted_planner([proposal]))
+    assert result.status == 'ESCALATED'
+    assert 'replan_unknown_dependency' in result.stop_reason
 
 
-# ------------------------------------------------- grant
-
-def test_grant_is_derived_from_the_base_graph_only():
-    graph = wg.compile_workflow(BASE, "demo")
-    grant = CapabilityGrant.from_graph(graph)
-    assert grant.agent_slugs == frozenset({"researcher"})
-    assert grant.capability_names == frozenset({"cal_list"})
+def test_grant_reflects_only_the_authored_graph():
+    grant = CapabilityGrant.from_graph(graph_mod.compile_workflow(BASE_WORKFLOW, 'demo'))
+    assert grant.agent_slugs == frozenset({'researcher'})
+    assert grant.capability_names == frozenset({'cal_list'})
     assert grant.allows_write is False
     assert grant.allows_nested_workflow is False
 
 
-# ------------------------------------------------- mặc định tắt
+def shipped_defaults():
+    import config as config_mod
 
-def test_defaults_do_not_admit_any_agent(tmp_path):
-    import copy
-    import config as cfgmod
+    return copy.deepcopy(config_mod._DEFAULT)
 
-    settings = copy.deepcopy(cfgmod._DEFAULT)
-    policy = AgentPolicy.from_settings(settings)
+
+# Out of the box nothing is admitted.
+def test_shipped_policy_admits_no_agent(tmp_path):
+    policy = AgentPolicy.from_settings(shipped_defaults())
     assert policy.allocation_basis_points == 0
     assert policy.allowed_slugs == ()
-    admitted, _bucket, reason = policy.admits("demo", "phiên bất kỳ")
-    assert not admitted and reason == "mode_not_canary"
+    admitted, _bucket, reason = policy.admits('demo', 'phiên bất kỳ')
+    assert not admitted and reason == 'mode_not_canary'
 
 
-def test_runtime_stop_reasons_do_not_trigger_a_replan(tmp_path):
-    """Checkpoint hỏng là 'người khác đang giữ task', không phải 'kết quả chưa đạt'.
+# A failed checkpoint means another worker owns the task, not that the answer fell short, so it
+# must not lead to a replan.
+def test_checkpoint_failure_skips_the_planner(tmp_path):
+    stack = Stack(tmp_path, session='sid-term')
+    original_checkpoint = stack.canary._checkpoint
 
-    Replan lúc đó là chạy đè lên tiến trình kia.
-    """
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-term", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-term")
-
-    real = canary._checkpoint
-    calls = {"n": 0}
-
-    def flaky(tr, state, initialize=False):
+    def refuse_later_checkpoints(trace, state, initialize=False):
         if initialize:
-            return real(tr, state, initialize=True)
-        calls["n"] += 1
+            return original_checkpoint(trace, state, initialize=True)
         return False
 
-    canary._checkpoint = flaky
-    planned = {"n": 0}
+    stack.canary._checkpoint = refuse_later_checkpoints
+    planner_calls = []
 
     async def counting_planner(objective, summary, granted):
-        planned["n"] += 1
-        return [{"kind": "model_step", "agent": "researcher", "task": "thêm"}]
+        planner_calls.append(objective)
+        return [EXTRA_STEP]
 
-    result = _run(runner, trace, graph, _executor([]), counting_planner, tmp_path)
-    assert result.status == "STOPPED"
-    assert result.stop_reason == "checkpoint_failed"
-    assert planned["n"] == 0, "không được hỏi planner khi runtime đã bảo dừng"
-
-
-def test_a_failed_replan_does_not_erase_earlier_good_work(tmp_path):
-    """Vòng replan hỏng không được biến kết quả tốt của vòng trước thành chuỗi rỗng."""
-    gate = _Gate(pass_after=99)
-    runtime, canary, runner, _ = _stack(tmp_path, _settings(rounds=1), gate=gate)
-    graph = wg.compile_workflow({"name": "x", "nodes": [
-        {"id": "a", "kind": "model_step", "agent": "researcher", "task": "t"}]}, "demo")
-    trace = runtime.start_turn("sid-best", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-best")
-
-    async def executor(node, prompt):
-        if node.id.startswith("r"):
-            return {"error": "boom", "output": ""}
-        return {"output": "KẾT QUẢ TỐT"}
-
-    result = _run(runner, trace, graph, executor, _planner([
-        {"kind": "model_step", "agent": "researcher", "task": "thêm"},
-    ]), tmp_path)
-    assert result.status == "STOPPED"
-    assert result.output == "KẾT QUẢ TỐT", "phải trả lại việc đã làm được"
-    assert result.output_node_id == "a", "và nói rõ kết quả đến từ node nào"
+    result = stack.run(recording_step([]), counting_planner)
+    assert result.status == 'STOPPED'
+    assert result.stop_reason == 'checkpoint_failed'
+    assert len(planner_calls) == 0, 'không được hỏi planner khi runtime đã bảo dừng'
 
 
-def test_output_provenance_points_at_the_newest_node_when_replan_works(tmp_path):
-    gate = _Gate(pass_after=2)
-    runtime, canary, runner, _ = _stack(tmp_path, gate=gate)
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-prov", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-prov")
-    result = _run(runner, trace, graph, _executor([]), _planner([
-        {"kind": "model_step", "agent": "researcher", "task": "đào sâu", "depends_on": ["b"]},
-    ]), tmp_path)
-    assert result.status == "COMPLETED"
-    assert result.output_node_id == "r1_0" and result.output == "out-r1_0"
+# A replan round that fails must not replace the good output of the round before it with ''.
+def test_failed_round_keeps_the_earlier_output(tmp_path):
+    single_step = {
+        'name': 'x',
+        'nodes': [{'id': 'a', 'kind': 'model_step', 'agent': 'researcher', 'task': 't'}],
+    }
+    stack = Stack(
+        tmp_path, session='sid-best', settings=canary_settings(rounds=1), workflow=single_step
+    )
+
+    async def replanned_nodes_fail(node, prompt):
+        if node.id.startswith('r'):
+            return {'error': 'boom', 'output': ''}
+        return {'output': 'KẾT QUẢ TỐT'}
+
+    result = stack.run(replanned_nodes_fail, scripted_planner([EXTRA_STEP]))
+    assert result.status == 'STOPPED'
+    assert result.output == 'KẾT QUẢ TỐT', 'phải trả lại việc đã làm được'
+    assert result.output_node_id == 'a', 'và nói rõ kết quả đến từ node nào'
 
 
-# ------------------------------------------------- bất biến chung
+def test_successful_replan_reports_newest_node_as_source(tmp_path):
+    stack = Stack(tmp_path, session='sid-prov', pass_after=2)
+    result = stack.run(recording_step([]), scripted_planner([DIG_DEEPER]))
+    assert result.status == 'COMPLETED'
+    assert result.output_node_id == 'r1_0' and result.output == 'out-r1_0'
 
-def test_only_workflows_that_declare_agent_get_replan():
-    plain = wg.compile_workflow(BASE, "demo")
+
+# Flipping the agent flag must change the revision too, so a resume never mixes the two modes.
+def test_replan_requires_the_agent_flag():
+    plain = graph_mod.compile_workflow(BASE_WORKFLOW, 'demo')
     assert plain.allows_replan is False
-    declared = wg.compile_workflow({**BASE, "agent": True}, "demo")
-    assert declared.allows_replan is True
-    # Đổi cờ agent phải đổi cả revision, để resume không nhầm hai chế độ.
-    assert declared.revision != plain.revision or declared.allows_replan
+    flagged = graph_mod.compile_workflow({**BASE_WORKFLOW, 'agent': True}, 'demo')
+    assert flagged.allows_replan is True
+
+    assert flagged.revision != plain.revision or flagged.allows_replan
 
 
-def test_repo_defaults_never_admit_the_agent_path(tmp_path, monkeypatch):
-    """Chạy thật qua main: mặc định thì workflow khai agent vẫn KHÔNG được replan."""
-    import copy
-    import asyncio as aio
-    import config as cfgmod
+def make_brain(tmp_path, workflow_text):
+    """A brain folder holding the `demo` workflow and the `researcher` agent."""
+    brain_dir = tmp_path / 'brain'
+    (brain_dir / 'workflows').mkdir(parents=True)
+    (brain_dir / 'agents').mkdir(parents=True)
+    (brain_dir / 'workflows' / 'demo.md').write_text(workflow_text, encoding='utf-8')
+    (brain_dir / 'agents' / 'researcher.md').write_text(RESEARCHER_AGENT, encoding='utf-8')
+    return brain_dir
+
+
+def point_main_at(monkeypatch, main, brain_dir, settings, engine_class, silence_run_log=False):
+    """Route main's brain lookups to `brain_dir` and replace the engine with `engine_class`."""
+
+    def skip(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(main, 'claude_engine', lambda **kwargs: engine_class())
+    monkeypatch.setattr(main, '_brain_root', lambda brain: str(brain_dir))
+    monkeypatch.setattr(main, '_workflows_dir', lambda brain: brain_dir / 'workflows')
+    monkeypatch.setattr(main, '_agents_dir', lambda brain: brain_dir / 'agents')
+    monkeypatch.setattr(main, '_agent_memory', lambda brain, slug: '')
+    if silence_run_log:
+        monkeypatch.setattr(main, '_log_agent_run', skip)
+    monkeypatch.setattr(main.system_sync, 'ensure_synced', skip)
+    monkeypatch.setattr(main.system_sync, 'mirror_skills', skip)
+    monkeypatch.setattr(main.cfgmod, 'read_settings', lambda: settings)
+
+
+async def collect(stream):
+    return [event async for event in stream]
+
+
+# Runs through main for real: on the shipped defaults a workflow that declares an agent still
+# cannot replan and falls back to the old runner, which emits no graph events.
+def test_main_with_shipped_defaults_uses_the_old_runner(tmp_path, monkeypatch):
     import main
 
-    settings = copy.deepcopy(cfgmod._DEFAULT)
-    brain = tmp_path / "brain"
-    (brain / "workflows").mkdir(parents=True)
-    (brain / "agents").mkdir(parents=True)
-    (brain / "workflows" / "demo.md").write_text(
-        "---\ntype: workflow\nname: Demo\nslug: demo\nstatus: active\nagent: true\n"
-        "steps:\n  - agent: researcher\n    task: 'Tìm {{input}}'\n---\n",
-        encoding="utf-8")
-    (brain / "agents" / "researcher.md").write_text(
-        "---\ntype: agent\nname: researcher\nslug: researcher\nrole: r\nskills: []\n---\nx\n",
-        encoding="utf-8")
+    workflow_text = textwrap.dedent(
+        """\
+        ---
+        type: workflow
+        name: Demo
+        slug: demo
+        status: active
+        agent: true
+        steps:
+          - agent: researcher
+            task: 'Tìm {{input}}'
+        ---
+        """
+    )
+    brain_dir = make_brain(tmp_path, workflow_text)
+    prompts = []
 
-    calls = []
-
-    class FakeEngine:
-        def __init__(self, *a, **k):
+    class PromptLogger:
+        def __init__(self):
             self.model = None
 
         async def query(self, prompt):
-            calls.append(prompt)
-            yield {"type": "final", "content": "KQ"}
+            prompts.append(prompt)
+            yield {'type': 'final', 'content': 'KQ'}
 
-    monkeypatch.setattr(main, "claude_engine", lambda **k: FakeEngine())
-    monkeypatch.setattr(main, "_brain_root", lambda b: str(brain))
-    monkeypatch.setattr(main, "_workflows_dir", lambda b: brain / "workflows")
-    monkeypatch.setattr(main, "_agents_dir", lambda b: brain / "agents")
-    monkeypatch.setattr(main, "_agent_memory", lambda b, s: "")
-    monkeypatch.setattr(main, "_log_agent_run", lambda *a, **k: None)
-    monkeypatch.setattr(main.system_sync, "ensure_synced", lambda *a, **k: None)
-    monkeypatch.setattr(main.system_sync, "mirror_skills", lambda *a, **k: None)
-    monkeypatch.setattr(main.cfgmod, "read_settings", lambda: settings)
+    point_main_at(
+        monkeypatch, main, brain_dir, shipped_defaults(), PromptLogger, silence_run_log=True
+    )
+    stream = main.execute_workflow('brain', 'demo', input='x', session_id='s')
+    events = asyncio.run(collect(stream))
 
-    async def go():
-        return [x async for x in main.execute_workflow("brain", "demo", input="x",
-                                                       session_id="s")]
-
-    events = aio.run(go())
-    # Rơi về runner cũ: không có event của đường graph.
-    assert all("node" not in x for x in events if x["type"] == "step_done")
-    assert calls == ["Tìm x"]
+    assert all('node' not in event for event in events if event['type'] == 'step_done')
+    assert prompts == ['Tìm x']
 
 
-def test_agent_pause_is_not_recorded_as_a_failure(tmp_path, monkeypatch):
-    """Chờ người duyệt là kết cục BÌNH THƯỜNG. Ghi FAILED vào trace là ghi sai.
-
-    Chạy thật execute_workflow_graph, không quét chuỗi source.
-    """
-    import asyncio as aio
-    import copy
-    import config as cfgmod
+# Waiting for a person's approval is a NORMAL stop; recording FAILED in the trace would be wrong.
+# The first node is a model step and the second a write, so the run halts there and asks.
+def test_wait_for_approval_is_traced_as_waiting(tmp_path, monkeypatch):
     import main
 
-    settings = copy.deepcopy(cfgmod._DEFAULT)
-    settings["context_runtime"]["mode"] = "canary"
-    settings["context_runtime"]["workflow_canary"].update({
-        "allocation_basis_points": 10_000, "allowed_slugs": ["demo"],
-        "allow_write_nodes": True,
-    })
+    settings = shipped_defaults()
+    settings['context_runtime']['mode'] = 'canary'
+    settings['context_runtime']['workflow_canary'].update(
+        {
+            'allocation_basis_points': 10_000,
+            'allowed_slugs': ['demo'],
+            'allow_write_nodes': True,
+        }
+    )
+    workflow_text = textwrap.dedent(
+        """\
+        ---
+        type: workflow
+        name: Demo
+        slug: demo
+        status: active
+        nodes:
+          - id: a
+            kind: model_step
+            agent: researcher
+            task: 'soạn'
+          - id: w
+            kind: capability
+            capability: mail_send
+            effect: write
+            depends_on: [a]
+        ---
+        """
+    )
+    brain_dir = make_brain(tmp_path, workflow_text)
 
-    brain = tmp_path / "brain"
-    (brain / "workflows").mkdir(parents=True)
-    (brain / "agents").mkdir(parents=True)
-    # Node đầu là bước model, node sau là ghi -> chạy tới đó thì dừng hỏi.
-    (brain / "workflows" / "demo.md").write_text(
-        "---\ntype: workflow\nname: Demo\nslug: demo\nstatus: active\n"
-        "nodes:\n"
-        "  - id: a\n    kind: model_step\n    agent: researcher\n    task: 'soạn'\n"
-        "  - id: w\n    kind: capability\n    capability: mail_send\n"
-        "    effect: write\n    depends_on: [a]\n---\n", encoding="utf-8")
-    (brain / "agents" / "researcher.md").write_text(
-        "---\ntype: agent\nname: researcher\nslug: researcher\nrole: r\nskills: []\n---\nx\n",
-        encoding="utf-8")
-
-    class FakeEngine:
-        def __init__(self, *a, **k):
+    class DraftingEngine:
+        def __init__(self):
             self.model = None
 
         async def query(self, prompt):
-            yield {"type": "final", "content": "đã soạn"}
+            yield {'type': 'final', 'content': 'đã soạn'}
 
-    monkeypatch.setattr(main, "claude_engine", lambda **k: FakeEngine())
-    monkeypatch.setattr(main, "_brain_root", lambda b: str(brain))
-    monkeypatch.setattr(main, "_workflows_dir", lambda b: brain / "workflows")
-    monkeypatch.setattr(main, "_agents_dir", lambda b: brain / "agents")
-    monkeypatch.setattr(main, "_agent_memory", lambda b, s: "")
-    monkeypatch.setattr(main.system_sync, "ensure_synced", lambda *a, **k: None)
-    monkeypatch.setattr(main.system_sync, "mirror_skills", lambda *a, **k: None)
-    monkeypatch.setattr(main.cfgmod, "read_settings", lambda: settings)
+    point_main_at(monkeypatch, main, brain_dir, settings, DraftingEngine)
+    statuses = []
 
-    recorded = []
-    monkeypatch.setattr(main._CONTEXT_RUNTIME, "finish",
-                        lambda trace, status="COMPLETED", reason="": recorded.append(status))
+    def remember_status(turn_trace, status='COMPLETED', reason=''):
+        statuses.append(status)
 
-    async def go():
-        return [x async for x in main.execute_workflow_graph(
-            "brain", "demo", "x", None, "sid-pause")]
-
-    events = aio.run(go())
-    assert any(x["type"] == "wait_user" for x in events), "phải báo đang chờ duyệt"
-    assert recorded == ["WAITING_USER"], f"trace ghi sai trạng thái: {recorded}"
+    monkeypatch.setattr(main._CONTEXT_RUNTIME, 'finish', remember_status)
+    stream = main.execute_workflow_graph('brain', 'demo', 'x', None, 'sid-pause')
+    events = asyncio.run(collect(stream))
+    assert any(event['type'] == 'wait_user' for event in events), 'phải báo đang chờ duyệt'
+    assert statuses == ['WAITING_USER'], f'trace ghi sai trạng thái: {statuses}'
 
 
-# ------------------------------------------------- planner bằng model
-
-def _planner_stack(tmp_path, monkeypatch, settings=None):
-    import copy
-    import config as cfgmod
+# The model-backed planner. The granted names are put into the tool schema itself, so the model
+# has no free hand to invent new ones.
+def main_with_groq_planner(monkeypatch):
     import main
 
-    settings = settings or copy.deepcopy(cfgmod._DEFAULT)
-    monkeypatch.setattr(main.cfgmod, "read_settings", lambda: settings)
-    monkeypatch.setattr(main, "_chat_provider",
-                        lambda mcfg: ("groq", "api", "secret", "llama-3.3"))
+    settings = shipped_defaults()
+    monkeypatch.setattr(main.cfgmod, 'read_settings', lambda: settings)
+    monkeypatch.setattr(
+        main, '_chat_provider', lambda model_cfg: ('groq', 'api', 'secret', 'llama-3.3')
+    )
     return main
 
 
-def test_planner_only_offers_agents_and_capabilities_that_were_granted(tmp_path, monkeypatch):
-    """Danh sách đã cấp đi vào chính schema tool, nên model không tự do bịa tên.
+def planner_of(main):
+    """The planner that execute_workflow_graph gives the agent runner, so a test can call it."""
+    import inspect
 
-    Nhưng prompt KHÔNG phải hàng rào - đó chỉ là để model đỡ đoán mò.
-    """
-    main = _planner_stack(tmp_path, monkeypatch)
+    body = inspect.getsource(main.execute_workflow_graph)
+    assert '_plan_extra_steps, sink' in body, 'execute_workflow_graph no longer passes its planner'
+    return main._plan_extra_steps
+
+
+def test_planner_schema_lists_only_granted_names(tmp_path, monkeypatch):
+    main = main_with_groq_planner(monkeypatch)
     captured = {}
 
     async def fake_plan(prov, key, model, messages, reasoning, spec):
-        captured["spec"] = spec
-        captured["messages"] = messages
-        return {"status": "ok", "arguments": {"steps": [
-            {"kind": "model_step", "agent": "researcher", "task": "đào sâu"}]}}
+        captured.update(spec=spec, messages=messages)
+        step = {'kind': 'model_step', 'agent': 'researcher', 'task': 'đào sâu'}
+        return {'status': 'ok', 'arguments': {'steps': [step]}}
 
-    monkeypatch.setattr(main.engine, "single_tool_plan", fake_plan)
-    planner = _extract_planner(main)
-    out = asyncio.run(planner("mục tiêu", {"nodes": {"b": {"status": "FAILED"}}},
-                              {"agents": ["researcher"], "capabilities": ["cal_list"],
-                               "allows_write": False}))
-    assert out == [{"kind": "model_step", "agent": "researcher", "task": "đào sâu"}]
-    props = captured["spec"]["function"]["parameters"]["properties"]["steps"]["items"]["properties"]
-    assert props["agent"]["enum"] == ["researcher"]
-    assert props["capability"]["enum"] == ["cal_list"]
-    assert props["kind"]["enum"] == ["model_step", "capability"]
-
-
-def test_planner_stays_silent_when_it_cannot_help(tmp_path, monkeypatch):
-    main = _planner_stack(tmp_path, monkeypatch)
-
-    async def empty(*a, **k):
-        return {"status": "ok", "arguments": {"steps": []}}
-
-    monkeypatch.setattr(main.engine, "single_tool_plan", empty)
-    planner = _extract_planner(main)
-    assert asyncio.run(planner("x", {"nodes": {}}, {"agents": ["a"], "capabilities": []})) == []
-
-    # Model lỗi cũng không được làm hỏng vòng chạy.
-    async def boom(*a, **k):
-        raise RuntimeError("provider chết")
-
-    monkeypatch.setattr(main.engine, "single_tool_plan", boom)
-    assert asyncio.run(planner("x", {"nodes": {}}, {"agents": ["a"], "capabilities": []})) == []
-
-    # Không có quyền nào thì không hỏi model làm gì.
-    called = []
-
-    async def counting(*a, **k):
-        called.append(1)
-        return {"status": "ok", "arguments": {"steps": []}}
-
-    monkeypatch.setattr(main.engine, "single_tool_plan", counting)
-    assert asyncio.run(planner("x", {"nodes": {}}, {"agents": [], "capabilities": []})) == []
-    assert not called, "không có quyền thì đừng tốn một model call"
+    monkeypatch.setattr(main.engine, 'single_tool_plan', fake_plan)
+    plan = planner_of(main)
+    granted = {'agents': ['researcher'], 'capabilities': ['cal_list'], 'allows_write': False}
+    steps = asyncio.run(plan('mục tiêu', {'nodes': {'b': {'status': 'FAILED'}}}, granted))
+    assert steps == [{'kind': 'model_step', 'agent': 'researcher', 'task': 'đào sâu'}]
+    schema = captured['spec']['function']['parameters']['properties']['steps']['items']
+    fields = schema['properties']
+    assert fields['agent']['enum'] == ['researcher']
+    assert fields['capability']['enum'] == ['cal_list']
+    assert fields['kind']['enum'] == ['model_step', 'capability']
 
 
-def test_planner_proposals_still_go_through_the_permission_check(tmp_path, monkeypatch):
-    """Prompt không phải hàng rào: model bịa tên vẫn bị code chặn."""
-    main = _planner_stack(tmp_path, monkeypatch)
+# A failing model must not break the run, and with nothing granted the model is never asked.
+def test_planner_returns_nothing_when_it_cannot_help(tmp_path, monkeypatch):
+    main = main_with_groq_planner(monkeypatch)
 
-    async def rogue(*a, **k):
-        return {"status": "ok", "arguments": {"steps": [
-            {"kind": "capability", "capability": "mail_send_KHONG_CAP"}]}}
+    def plan_with(fake):
+        monkeypatch.setattr(main.engine, 'single_tool_plan', fake)
 
-    monkeypatch.setattr(main.engine, "single_tool_plan", rogue)
-    planner = _extract_planner(main)
-    proposed = asyncio.run(planner("x", {"nodes": {}},
-                                   {"agents": ["researcher"], "capabilities": ["cal_list"]}))
-    assert proposed, "planner cứ trả về, việc chặn là của tầng dưới"
+    async def no_steps(*args, **kwargs):
+        return {'status': 'ok', 'arguments': {'steps': []}}
 
-    runtime, canary, runner, _ = _stack(tmp_path, gate=_Gate(pass_after=99))
-    graph = wg.compile_workflow(BASE, "demo")
-    trace = runtime.start_turn("sid-rogue", str(tmp_path), "dashboard")
-    canary.prepare(trace, graph, "sid-rogue")
+    plan_with(no_steps)
+    plan = planner_of(main)
+    some_grant = {'agents': ['a'], 'capabilities': []}
+    assert asyncio.run(plan('x', {'nodes': {}}, some_grant)) == []
 
-    async def use_rogue(objective, summary, granted):
+    async def provider_down(*args, **kwargs):
+        raise RuntimeError('provider chết')
+
+    plan_with(provider_down)
+    assert asyncio.run(plan('x', {'nodes': {}}, some_grant)) == []
+
+    model_calls = []
+
+    async def counted(*args, **kwargs):
+        model_calls.append(1)
+        return {'status': 'ok', 'arguments': {'steps': []}}
+
+    plan_with(counted)
+    assert asyncio.run(plan('x', {'nodes': {}}, {'agents': [], 'capabilities': []})) == []
+    assert not model_calls, 'không có quyền thì đừng tốn một model call'
+
+
+# The prompt is no fence: a name the model makes up is still stopped by the code below it.
+def test_invented_capability_is_still_blocked_downstream(tmp_path, monkeypatch):
+    main = main_with_groq_planner(monkeypatch)
+
+    async def invents_capability(*args, **kwargs):
+        step = {'kind': 'capability', 'capability': 'mail_send_KHONG_CAP'}
+        return {'status': 'ok', 'arguments': {'steps': [step]}}
+
+    monkeypatch.setattr(main.engine, 'single_tool_plan', invents_capability)
+    plan = planner_of(main)
+    grant = {'agents': ['researcher'], 'capabilities': ['cal_list']}
+    proposed = asyncio.run(plan('x', {'nodes': {}}, grant))
+    assert proposed, 'planner cứ trả về, việc chặn là của tầng dưới'
+
+    stack = Stack(tmp_path, session='sid-rogue')
+
+    async def replay_proposal(objective, summary, granted):
         return proposed
 
-    result = asyncio.run(runner.run(trace, graph, "x", "sid-rogue", _executor([]),
-                                    use_rogue,
-                                    capability_runner=_capability_runner_for([])))
-    assert result.status == "ESCALATED"
-    assert "replan_capability_not_granted" in result.stop_reason
+    result = stack.run(recording_step([]), replay_proposal, objective='x')
+    assert result.status == 'ESCALATED'
+    assert 'replan_capability_not_granted' in result.stop_reason
 
 
-def _extract_planner(main):
-    """Lấy closure planner ra khỏi execute_workflow_graph để test gọi thẳng."""
-    import inspect
-    source = inspect.getsource(main.execute_workflow_graph)
-    start = source.index("    async def planner(")
-    end = source.index("    async def drive(", start)
-    body = "\n".join(line[4:] for line in source[start:end].splitlines())
-    ns = {"json": main.json, "cfgmod": main.cfgmod, "engine": main.engine,
-          "_chat_provider": main._chat_provider}
-    exec(compile(body, "<planner>", "exec"), ns)
-    return ns["planner"]
-
-
-if __name__ == "__main__":
-    import sys
+if __name__ == '__main__':
     import pytest
-    sys.exit(pytest.main([__file__, "-q"]))
+
+    sys.exit(pytest.main([__file__, '-q']))

@@ -1,21 +1,24 @@
-"""A gated background workflow step of an agent set to Ollama runs on Ollama, with only the step's tools.
+"""A gated background workflow step for an agent set to Ollama runs on Ollama, with only its own tools.
 
-    python tests/run.py workflow_gated_ollama      (no network: Ollama and the hub are faked)
+    python tests/run.py workflow_gated_ollama      (offline: Ollama and the hub are both faked)
 
-In an auto-mode (gated) workflow, `_workflow_agent_helpers._mk` built a Claude Code engine for an agent set
-to `ollama-local`, so the step ran on Claude with the Ollama model dropped. Now, like the ChatGPT branch:
-  - the step runs on Ollama (local or cloud), at the run's level, with no terminal;
-  - the hub answers only the step's own tools by name (Read -> naota_read_file, a granted plugin tool by its name);
-  - there is no fallback chain: Ollama not set up or unreachable fails the step with its own error, never Claude;
-  - a grant the list cannot express refuses the step instead of widening it.
+In an auto-mode (gated) workflow, `_workflow_agent_helpers._mk` used to build a Claude Code engine
+for an agent configured as `ollama-local`, so the step ran on Claude and the Ollama model was
+silently lost. It now mirrors the ChatGPT branch:
+  - the step runs on Ollama (local or cloud), at the run's permission level, without a terminal;
+  - the hub serves only the step's own tools, by name (Read -> naota_read_file, a granted plugin
+    tool under its own name);
+  - no fallback chain: Ollama missing or unreachable fails the step with its own error, never Claude;
+  - a grant the tool list cannot express refuses the step rather than widening it.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
 import tempfile
 from pathlib import Path
 
-os.environ.setdefault("NAOTA_STATE_DIR", tempfile.mkdtemp(prefix="naota-wf-gated-ollama-"))
+os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-wf-gated-ollama-'))
 
 import aux_engine  # noqa: E402
 import engine  # noqa: E402
@@ -23,100 +26,163 @@ import main  # noqa: E402
 import mcp_hub  # noqa: E402
 
 fails = []
+LOCAL_ENDPOINT = 'http://127.0.0.1:11434'
 
 
-def check(name, cond, extra=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  [{str(extra)[:300]}]" if not cond and extra else ""))
+def check(name, cond, extra=''):
+    note = f'  [{str(extra)[:300]}]' if not cond and extra else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
         fails.append(name)
 
 
-saved = {}
+originals = {}
 
 
 def patch(obj, name, value):
-    saved.setdefault((id(obj), name), (obj, name, getattr(obj, name)))
+    """Replace obj.name, remembering the first original so the finally block can restore it."""
+    originals.setdefault((id(obj), name), (obj, name, getattr(obj, name)))
     setattr(obj, name, value)
 
 
-BRAIN = Path(tempfile.mkdtemp(prefix="naota-wf-gated-ollama-brain-")).resolve()
-settings = {"model": {"ollama_local_endpoint": "http://127.0.0.1:11434", "ollama_key": "ok-test"}}
-seen = {}
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-wf-gated-ollama-brain-')).resolve()
+settings = {'model': {'ollama_local_endpoint': LOCAL_ENDPOINT, 'ollama_key': 'ok-test'}}
+observed = {}
 
 
-def no_claude(*a, **k):
-    raise AssertionError("Claude fallback")
+def refuse_claude(*args, **kwargs):
+    raise AssertionError('Claude fallback')
 
 
-async def fake_discover(mode="full", vault_root=None, tool_allowlist=None, **kw):
-    seen["discover"] = {"mode": mode, "allow": tool_allowlist}
-    return [{"type": "function", "function": {"name": n, "parameters": {}}} for n in (tool_allowlist or [])], {}
+async def fake_discover(mode='full', vault_root=None, tool_allowlist=None, **kwargs):
+    observed['discover'] = {'mode': mode, 'allow': tool_allowlist}
+    tools = [
+        {'type': 'function', 'function': {'name': name, 'parameters': {}}}
+        for name in (tool_allowlist or [])
+    ]
+    return tools, {}
 
 
-def fake_ollama(api_key, model, messages, reasoning, tools, route, *a, **k):
-    seen["call"] = {"model": model, "tools": [t["function"]["name"] for t in tools]}
+def fake_ollama(api_key, model, messages, reasoning, tools, route, *args, **kwargs):
+    observed['call'] = {'model': model, 'tools': [tool['function']['name'] for tool in tools]}
 
-    async def gen():
-        yield {"type": "text", "content": "done"}
-    return gen()
+    async def reply():
+        yield {'type': 'text', 'content': 'done'}
+
+    return reply()
 
 
-async def collect(e, prompt="go"):
-    out = []
-    async for ev in e.query(prompt):
-        out.append(ev)
-    return out
+async def collect(step_engine, prompt='go'):
+    return [event async for event in step_engine.query(prompt)]
+
+
+def run_step(step_engine):
+    return asyncio.run(collect(step_engine))
+
+
+def starts_with_error(events):
+    return events and events[0].get('type') == 'error'
+
+
+def install_fakes():
+    patch(main.cfgmod, 'read_settings', lambda: settings)
+    patch(aux_engine.cfgmod, 'read_settings', lambda: settings)
+    patch(main, 'claude_engine', refuse_claude)
+    patch(mcp_hub, 'discover_all', fake_discover)
+    patch(engine, 'ollama_local_chat_with_mcp', fake_ollama)
+    patch(engine, 'ollama_chat_with_mcp', fake_ollama)
+    patch(engine, 'chay_trong_phien_coding', lambda f: f())
+
+
+def check_local_step(make_step):
+    step = make_step(
+        'You are the writer.',
+        model='qwen3-coder',
+        provider='ollama-local',
+        extra_tools=['naota_generate_image'],
+    )
+    check(
+        'the gated step is built on Ollama, not Claude Code',
+        isinstance(step, aux_engine._ApiAuxEngine)
+        and step.provider == 'ollama-local'
+        and step.model == 'qwen3-coder',
+        type(step).__name__,
+    )
+    check(
+        "at the run's level, with no terminal", step.naota_mode == 'auto' and step.terminal is False
+    )
+    check(
+        "the hub answers only the step's tools, by name",
+        step.tool_allowlist == ['naota_generate_image', 'naota_read_file', 'naota_write_file'],
+        step.tool_allowlist,
+    )
+    events = run_step(step)
+    discover_seen = observed.get('discover') or {}
+    check(
+        'the turn asks the hub with that list',
+        discover_seen.get('allow') == step.tool_allowlist and discover_seen.get('mode') == 'auto',
+        observed.get('discover'),
+    )
+    call_seen = observed.get('call') or {}
+    check(
+        'Ollama runs it with exactly those tools',
+        call_seen.get('tools') == step.tool_allowlist
+        and any(event.get('content') == 'done' for event in events),
+        (observed.get('call'), events),
+    )
+
+
+def check_cloud_step(make_step):
+    step = make_step('x', model='gpt-oss:120b', provider='ollama')
+    check(
+        'Ollama Cloud: on Ollama as well',
+        isinstance(step, aux_engine._ApiAuxEngine) and step.provider == 'ollama',
+    )
+
+
+def check_missing_setup_fails_closed(make_step):
+    settings['model'].pop('ollama_local_endpoint')
+    events = run_step(make_step('x', model='qwen3-coder', provider='ollama-local'))
+    check(
+        'Ollama not set up: the step fails with its own error, never on Claude',
+        starts_with_error(events),
+        events,
+    )
+    settings['model']['ollama_local_endpoint'] = LOCAL_ENDPOINT
+
+
+def check_inexpressible_grant():
+    # Bash has no hub equivalent, so the step is refused rather than given a wider tool set.
+    make_step = main._workflow_agent_helpers(str(BRAIN), ['Read', 'Bash'], mode='auto')[0]
+    step = make_step('x', model='qwen3-coder', provider='ollama-local')
+    events = run_step(step)
+    check(
+        'a grant the list cannot express refuses the step',
+        step.refuse and starts_with_error(events) and step.tool_allowlist == [],
+        (step.refuse, events),
+    )
+
 
 try:
-    patch(main.cfgmod, "read_settings", lambda: settings)
-    patch(aux_engine.cfgmod, "read_settings", lambda: settings)
-    patch(main, "claude_engine", no_claude)
-    patch(mcp_hub, "discover_all", fake_discover)
-    patch(engine, "ollama_local_chat_with_mcp", fake_ollama)
-    patch(engine, "ollama_chat_with_mcp", fake_ollama)
-    patch(engine, "chay_trong_phien_coding", lambda f: f())
+    install_fakes()
+    make_step = main._workflow_agent_helpers(str(BRAIN), ['Read', 'Write'], mode='auto')[0]
+    check_local_step(make_step)
+    check_cloud_step(make_step)
+    check_missing_setup_fails_closed(make_step)
+    check_inexpressible_grant()
 
-    mk = main._workflow_agent_helpers(str(BRAIN), ["Read", "Write"], mode="auto")[0]
-    e = mk("You are the writer.", model="qwen3-coder", provider="ollama-local", extra_tools=["naota_generate_image"])
-    check("the gated step is built on Ollama, not Claude Code", isinstance(e, aux_engine._ApiAuxEngine)
-          and e.provider == "ollama-local" and e.model == "qwen3-coder", type(e).__name__)
-    check("at the run's level, with no terminal", e.naota_mode == "auto" and e.terminal is False)
-    check("the hub answers only the step's tools, by name",
-          e.tool_allowlist == ["naota_generate_image", "naota_read_file", "naota_write_file"], e.tool_allowlist)
-    out = asyncio.run(collect(e))
-    check("the turn asks the hub with that list", (seen.get("discover") or {}).get("allow") == e.tool_allowlist
-          and (seen.get("discover") or {}).get("mode") == "auto", seen.get("discover"))
-    check("Ollama runs it with exactly those tools", (seen.get("call") or {}).get("tools") == e.tool_allowlist
-          and any(ev.get("content") == "done" for ev in out), (seen.get("call"), out))
-
-    # Ollama Cloud too.
-    e2 = mk("x", model="gpt-oss:120b", provider="ollama")
-    check("Ollama Cloud: on Ollama as well", isinstance(e2, aux_engine._ApiAuxEngine) and e2.provider == "ollama")
-
-    # Fail closed: Ollama not set up -> the step's own error, no Claude.
-    settings["model"].pop("ollama_local_endpoint")
-    e3 = mk("x", model="qwen3-coder", provider="ollama-local")
-    out3 = asyncio.run(collect(e3))
-    check("Ollama not set up: the step fails with its own error, never on Claude",
-          out3 and out3[0].get("type") == "error", out3)
-    settings["model"]["ollama_local_endpoint"] = "http://127.0.0.1:11434"
-
-    # A grant the list cannot express refuses the step.
-    mk2 = main._workflow_agent_helpers(str(BRAIN), ["Read", "Bash"], mode="auto")[0]
-    e4 = mk2("x", model="qwen3-coder", provider="ollama-local")
-    out4 = asyncio.run(collect(e4))
-    check("a grant the list cannot express refuses the step", e4.refuse and out4 and out4[0].get("type") == "error"
-          and e4.tool_allowlist == [], (e4.refuse, out4))
-
-    # Ungated runs and other providers are unchanged: an ungated Ollama step still goes through aux_engine.swap.
-    src = (SERVER / "main.py").read_text(encoding="utf-8")
-    check("only gated Ollama steps take the new branch",
-          'if prov in ("ollama", "ollama-local") and tools is not None:' in src)
+    # Ungated runs and other providers keep their old route: ungated Ollama still goes through
+    # aux_engine.swap.
+    main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+    check(
+        'only gated Ollama steps take the new branch',
+        'if gated and prov in ("ollama", "ollama-local"):' in main_source,
+    )
 finally:
-    for obj, name, value in saved.values():
+    for obj, name, value in originals.values():
         setattr(obj, name, value)
 
 if fails:
-    print(f"\nFAIL - test_workflow_gated_ollama: {len(fails)}")
+    print(f'\nFAIL - test_workflow_gated_ollama: {len(fails)}')
     raise SystemExit(1)
-print("\nOK - test_workflow_gated_ollama: all pass")
+print('\nOK - test_workflow_gated_ollama: all pass')

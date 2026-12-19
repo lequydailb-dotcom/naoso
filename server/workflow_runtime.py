@@ -1,150 +1,212 @@
-"""Adaptive Runtime Phase 10: chạy workflow như capability graph, có checkpoint.
+"""Run a workflow as a checkpointed graph so a crashed task can pick up where it stopped.
 
-Điểm mấu chốt của phase này KHÔNG phải là viết một engine workflow mới. Runner cũ đã
-chạy được prompt chain; cái nó thiếu là TRẠNG THÁI. Task Kanban chạy workflow mà tiến
-trình chết là chạy lại từ bước 0, kể cả những bước đã ghi ra ngoài. Phase 10 bọc đúng
-định dạng cũ vào cỗ máy đồ thị + checkpoint của runtime mới, giữ nguyên engine, giữ
-nguyên prompt, giữ nguyên bộ event mà dashboard đang nghe.
+The old runner already knew how to feed one prompt into the next. What it lacked was
+memory: when the process died, a Kanban task started again from the first step, even
+if an earlier step had already written something outside. This module keeps the same
+engine, the same prompts and the same dashboard events, and adds a saved state after
+every batch of nodes.
 
-Ba bất biến của phase này:
+Rules this module never bends:
 
-1. **Node đã xong không chạy lại.** Resume đọc checkpoint, node `COMPLETED` giữ nguyên
-   output cũ. Với node ghi thì đây là ranh giới không được phép sai.
-2. **Node ghi không bao giờ tự chạy.** Workflow chạy nền không có ai để hỏi, nên gặp
-   node ghi là dừng ở `WAITING_USER` và trả quyền quyết định về người dùng. Đây là lý
-   do `wait_user` nằm trong danh sách node kind của spec.
-3. **Workflow con ghim theo revision.** Gọi workflow con mà không ghim revision thì
-   lineage vô nghĩa và resume không tái lập được, nên tầng đồ thị bắt buộc trường này.
+* A node marked COMPLETED in the saved state keeps its output and is not run again.
+  For nodes that write, getting this wrong means doing the outside action twice.
+* A write node (or a `wait_user` node) never runs on its own. A background run has
+  nobody to ask, so it parks in WAITING_USER and hands the decision to the owner.
+* A nested workflow call must name the exact revision it expects. Without that pin a
+  resume could silently run a different child graph.
 """
+
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Optional
+from hashlib import sha256
+from collections.abc import Awaitable, Callable
+from typing import Any, Optional
 
 import context_runtime
 import secrets_store
 import workflow_graph
 from workflow_graph import WorkflowGraph, WorkflowNode
 
-WORKFLOW_POLICY_VERSION = "workflow-graph-canary-v1"
-STATE_SCHEMA_VERSION = "workflow-state-v1"
+WORKFLOW_POLICY_VERSION = 'workflow-graph-canary-v1'
+STATE_SCHEMA_VERSION = 'workflow-state-v1'
 
-# Executor của một node: nhận (node, prompt đã nội suy) -> (text, events).
+# Runs one prompt node: gets the node and its filled-in prompt, returns a result dict.
 NodeExecutor = Callable[[WorkflowNode, str], Awaitable[dict]]
-# Chạy một node capability. `approved` chỉ True khi người dùng đã duyệt đúng mã.
+# Runs one capability node; the flag says whether the owner approved this exact node.
 CapabilityRunner = Callable[[WorkflowNode, bool], Awaitable[dict]]
 GraphLoader = Callable[[str], Optional[WorkflowGraph]]
 
+# Letters for approval codes: no 0/O or 1/I so a code read aloud is not misheard.
+_CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+_CODE_LENGTH = 6
 
-def _int(value: Any, default: int) -> int:
+
+def _as_int(raw: Any, fallback: int) -> int:
+    """Best effort int(); anything unparsable becomes the fallback."""
     try:
-        return int(value)
+        return int(raw)
     except (TypeError, ValueError, OverflowError):
-        return int(default)
+        return int(fallback)
+
+
+def _clamp(value, low, high):
+    return max(low, min(value, high))
+
+
+def _digest(value: Any) -> str:
+    canonical = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+        default=str,
+    )
+    return sha256(canonical.encode('utf-8', errors='replace')).hexdigest()
 
 
 def _pending_code(task_id: str, node: WorkflowNode) -> str:
-    """Mã duyệt suy ra từ task + node + arguments, không phải số ngẫu nhiên."""
-    digest = _sha({"task": str(task_id or ""), "node": node.id,
-                   "capability": node.capability_name or node.capability_id,
-                   "arguments": node.arguments})
-    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    value = int(digest[:16], 16)
-    out = []
-    for _ in range(6):
-        value, index = divmod(value, len(alphabet))
-        out.append(alphabet[index])
-    return "".join(out)
+    """Derive the approval code from the task, the node and its arguments.
+
+    Being derived (not random) means the same intent gets the same code after a
+    restart, and an approval given for one node cannot be replayed on another.
+    """
+    fingerprint = _digest(
+        {
+            'arguments': node.arguments,
+            'capability': node.capability_name or node.capability_id,
+            'node': node.id,
+            'task': str(task_id or ''),
+        }
+    )
+    number = int(fingerprint[:16], 16)
+    base = len(_CODE_LETTERS)
+    letters = []
+    while len(letters) < _CODE_LENGTH:
+        number, digit = divmod(number, base)
+        letters.append(_CODE_LETTERS[digit])
+    return ''.join(letters)
 
 
-def _sha(value: Any) -> str:
-    return hashlib.sha256(json.dumps(
-        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
-    ).encode("utf-8", errors="replace")).hexdigest()
+def _trace_task(trace) -> str:
+    return getattr(trace, 'task_id', '')
+
+
+def _node_error(code: str) -> dict:
+    """What one node run reports when it could not produce a result."""
+    return {'status': 'FAILED', 'output': '', 'error': code}
+
+
+def _early_failure(reason: str, task_id: str) -> WorkflowRunResult:
+    return WorkflowRunResult('FAILED', stop_reason=reason, task_id=task_id)
+
+
+def _failed_entry(error: str) -> dict:
+    return {'status': 'FAILED', 'output': '', 'error': error, 'attempts': 0, 'verified': None}
 
 
 @dataclass(frozen=True)
 class WorkflowPolicy:
-    mode: str
-    allocation_basis_points: int
-    salt: str
-    allowed_slugs: tuple[str, ...]
-    max_nodes: int
-    max_parallel: int
-    node_timeout_seconds: float
-    max_nesting_depth: int
-    allow_write_nodes: bool
-    version: str
+    mode: str  # 'off', 'canary' or 'on'
+    allocation_basis_points: int  # share of sessions admitted, out of 10 000
+    salt: str  # mixed into the session hash that picks the bucket
+    allowed_slugs: tuple[str, ...]  # only these workflows may take the graph path
+    max_nodes: int  # bigger graphs fall back to the legacy runner
+    max_parallel: int  # nodes started together inside one layer
+    node_timeout_seconds: float  # per node, clamped to 5..1800
+    max_nesting_depth: int  # how deep workflow_call may nest
+    allow_write_nodes: bool  # whether a graph with write nodes may start at all
+    version: str  # recorded with each pinned task
 
     @classmethod
-    def from_settings(cls, settings: dict) -> "WorkflowPolicy":
-        runtime = (settings or {}).get("context_runtime") or {}
-        runtime = runtime if isinstance(runtime, dict) else {}
-        raw = runtime.get("workflow_canary")
-        raw = raw if isinstance(raw, dict) else {}
+    def from_settings(cls, settings: dict) -> 'WorkflowPolicy':
+        section = (settings or {}).get('context_runtime') or {}
+        if not isinstance(section, dict):
+            section = {}
+        cfg = section.get('workflow_canary')
+        if not isinstance(cfg, dict):
+            cfg = {}
+
+        slugs = []
+        for item in cfg.get('allowed_slugs') or []:
+            cleaned = str(item).strip()
+            if cleaned:
+                slugs.append(cleaned)
+
+        timeout = float(_as_int(cfg.get('node_timeout_seconds'), 300))
         return cls(
-            mode=str(raw.get("mode", runtime.get("mode", "off"))).casefold(),
-            allocation_basis_points=max(0, min(_int(raw.get("allocation_basis_points"), 0), 10_000)),
-            salt=str(raw.get("salt") or WORKFLOW_POLICY_VERSION),
-            # Danh sách rỗng = fail-closed, y hệt các phase trước.
-            allowed_slugs=tuple(str(x).strip() for x in (raw.get("allowed_slugs") or []) if str(x).strip()),
-            max_nodes=max(1, min(_int(raw.get("max_nodes"), 24), workflow_graph.MAX_NODES)),
-            max_parallel=max(1, min(_int(raw.get("max_parallel"), 3), workflow_graph.MAX_PARALLEL_WIDTH)),
-            node_timeout_seconds=max(5.0, min(float(_int(raw.get("node_timeout_seconds"), 300)), 1800.0)),
-            max_nesting_depth=max(0, min(_int(raw.get("max_nesting_depth"), 1),
-                                         workflow_graph.MAX_NESTING_DEPTH)),
-            # Node ghi trong workflow LUÔN phải hỏi người dùng. Cờ này chỉ quyết định
-            # workflow có node ghi thì được chạy tới chỗ hỏi, hay bị chặn từ đầu.
-            allow_write_nodes=bool(raw.get("allow_write_nodes", False)),
-            version=str(raw.get("policy_version") or WORKFLOW_POLICY_VERSION)[:120],
+            mode=str(cfg.get('mode', section.get('mode', 'off'))).casefold(),
+            allocation_basis_points=_clamp(
+                _as_int(cfg.get('allocation_basis_points'), 0), 0, 10_000
+            ),
+            salt=str(cfg.get('salt') or WORKFLOW_POLICY_VERSION),
+            # An empty allowlist admits nothing, same as the earlier canaries.
+            allowed_slugs=tuple(slugs),
+            max_nodes=_clamp(_as_int(cfg.get('max_nodes'), 24), 1, workflow_graph.MAX_NODES),
+            max_parallel=_clamp(
+                _as_int(cfg.get('max_parallel'), 3), 1, workflow_graph.MAX_PARALLEL_WIDTH
+            ),
+            node_timeout_seconds=_clamp(timeout, 5.0, 1800.0),
+            max_nesting_depth=_clamp(
+                _as_int(cfg.get('max_nesting_depth'), 1), 0, workflow_graph.MAX_NESTING_DEPTH
+            ),
+            # Write nodes always stop and ask. This flag only decides whether a graph
+            # containing them may start at all.
+            allow_write_nodes=bool(cfg.get('allow_write_nodes', False)),
+            version=str(cfg.get('policy_version') or WORKFLOW_POLICY_VERSION)[:120],
         )
 
     def admits(self, slug: str, session_id: str) -> tuple[bool, int, str]:
         from fast_path_runtime import stable_bucket
+
         bucket = stable_bucket(session_id, self.salt)
-        if self.mode not in ("canary", "on"):
-            return False, bucket, "mode_not_canary"
-        if bucket >= self.allocation_basis_points:
-            return False, bucket, "outside_allocation"
-        if slug not in self.allowed_slugs:
-            return False, bucket, "workflow_not_allowlisted"
-        return True, bucket, "admitted"
+        if self.mode not in ('canary', 'on'):
+            verdict = 'mode_not_canary'
+        elif bucket >= self.allocation_basis_points:
+            verdict = 'outside_allocation'
+        elif slug not in self.allowed_slugs:
+            verdict = 'workflow_not_allowlisted'
+        else:
+            return True, bucket, 'admitted'
+        return False, bucket, verdict
 
 
 @dataclass(frozen=True)
 class WorkflowAdmission:
-    action: str
-    reason: str
+    action: str  # 'execute' runs the graph path, 'legacy' keeps the old runner
+    reason: str  # short machine code explaining the decision
     graph: WorkflowGraph | None = None
     bucket: Optional[int] = None
     policy_version: str = WORKFLOW_POLICY_VERSION
-    message: str = ""
+    message: str = ''
 
 
 @dataclass
 class WorkflowRunResult:
-    status: str
-    output: str = ""
-    stop_reason: str = ""
-    task_id: str = ""
-    completed_nodes: tuple[str, ...] = ()
-    reused_nodes: tuple[str, ...] = ()
-    pending_node_id: str = ""
-    events: list[dict] = field(default_factory=list)
+    status: str  # COMPLETED, FAILED or WAITING_USER
+    output: str = ''
+    stop_reason: str = ''
+    task_id: str = ''
+    completed_nodes: tuple[str, ...] = ()  # ran during this call
+    reused_nodes: tuple[str, ...] = ()  # finished earlier and taken from the checkpoint
+    pending_node_id: str = ''
+    events: list[dict] = field(default_factory=list)  # every event emitted, in order
 
 
 class WorkflowCanary:
-    """Chạy một `WorkflowGraph`, checkpoint sau từng node, resume không chạy lại."""
+    """Execute a `WorkflowGraph`, saving state after each batch so resume skips done work."""
 
-    def __init__(self, runtime: context_runtime.ObserveRuntime,
-                 settings_reader: Callable[[], dict],
-                 graph_loader: GraphLoader | None = None,
-                 state_encryptor: Callable[[str], str] | None = None,
-                 state_decryptor: Callable[[str], str] | None = None):
+    def __init__(
+        self,
+        runtime: context_runtime.ObserveRuntime,
+        settings_reader: Callable[[], dict],
+        graph_loader: GraphLoader | None = None,
+        state_encryptor: Callable[[str], str] | None = None,
+        state_decryptor: Callable[[str], str] | None = None,
+    ):
         self.runtime = runtime
         self.settings_reader = settings_reader
         self.graph_loader = graph_loader
@@ -153,308 +215,406 @@ class WorkflowCanary:
 
     def policy(self) -> WorkflowPolicy:
         try:
-            return WorkflowPolicy.from_settings(self.settings_reader() or {})
+            current = self.settings_reader() or {}
+            return WorkflowPolicy.from_settings(current)
         except Exception:
             return WorkflowPolicy.from_settings({})
 
-    # ------------------------------------------------------------------ admission
+    # Admission -------------------------------------------------------------------
 
     def prepare(self, trace, graph: WorkflowGraph, session_id: str) -> WorkflowAdmission:
         policy = self.policy()
+        version = policy.version
         if not trace:
-            return WorkflowAdmission("legacy", "trace_unavailable", policy_version=policy.version)
-        admitted, bucket, reason = policy.admits(graph.slug, session_id)
-        if not admitted:
-            return WorkflowAdmission("legacy", reason, bucket=bucket, policy_version=policy.version)
-        if len(graph.nodes) > policy.max_nodes:
-            return WorkflowAdmission("legacy", "graph_too_large", bucket=bucket,
-                                     policy_version=policy.version)
-        if graph.write_node_ids and not policy.allow_write_nodes:
-            return WorkflowAdmission("legacy", "write_nodes_not_enabled", bucket=bucket,
-                                     policy_version=policy.version)
-        path = self.runtime.pin_execution_path(
-            trace, "workflow", bucket, policy.version, "workflow_admission")
-        if path != "workflow":
-            return WorkflowAdmission("legacy", "task_already_pinned", bucket=bucket,
-                                     policy_version=policy.version)
-        return WorkflowAdmission("execute", "admitted", graph, bucket, policy.version)
+            return WorkflowAdmission('legacy', 'trace_unavailable', policy_version=version)
 
-    # ------------------------------------------------------------------ state
+        ok, bucket, reason = policy.admits(graph.slug, session_id)
+        if ok:
+            if len(graph.nodes) > policy.max_nodes:
+                reason = 'graph_too_large'
+            elif graph.write_node_ids and not policy.allow_write_nodes:
+                reason = 'write_nodes_not_enabled'
+            else:
+                pinned = self.runtime.pin_execution_path(
+                    trace, 'workflow', bucket, version, 'workflow_admission'
+                )
+                if pinned == 'workflow':
+                    return WorkflowAdmission('execute', 'admitted', graph, bucket, version)
+                reason = 'task_already_pinned'
+        return WorkflowAdmission('legacy', reason, bucket=bucket, policy_version=version)
 
-    def _initial_state(self, graph: WorkflowGraph, input_text: str, session_id: str,
-                       depth: int = 0) -> dict:
-        return {
-            "schema_version": STATE_SCHEMA_VERSION,
-            "policy_version": self.policy().version,
-            "workflow_slug": graph.slug,
-            "workflow_revision": graph.revision,
-            "graph_version": graph.graph_version,
-            "adapter": graph.adapter,
-            "session_id": str(session_id or ""),
-            "input": str(input_text or ""),
-            "depth": int(depth),
-            "status": "RUNNING",
-            "nodes": {x.id: {"status": "PENDING", "output": "", "attempts": 0,
-                             "verified": None, "error": ""} for x in graph.nodes},
-            "pending_node_id": "",
-            "pending_code": "",
-            "approved_nodes": [],
-            "output": "",
-            "stop_reason": "",
-            "created_at": 0.0,
-        }
+    # Saved state -----------------------------------------------------------------
+
+    def _fresh_state(
+        self, graph: WorkflowGraph, input_text: str, session_id: str, depth: int = 0
+    ) -> dict:
+        per_node = {}
+        for node in graph.nodes:
+            per_node[node.id] = {
+                'status': 'PENDING',
+                'output': '',
+                'attempts': 0,
+                'verified': None,
+                'error': '',
+            }
+        return dict(
+            schema_version=STATE_SCHEMA_VERSION,
+            policy_version=self.policy().version,
+            workflow_slug=graph.slug,
+            workflow_revision=graph.revision,
+            graph_version=graph.graph_version,
+            adapter=graph.adapter,
+            session_id=str(session_id or ''),
+            input=str(input_text or ''),
+            depth=int(depth),
+            status='RUNNING',
+            nodes=per_node,
+            pending_node_id='',
+            pending_code='',
+            approved_nodes=[],
+            output='',
+            stop_reason='',
+            created_at=0.0,
+        )
 
     def _checkpoint(self, trace, state: dict, initialize: bool = False) -> bool:
-        payload = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        serialized = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        label = f'workflow:{state["workflow_slug"]}@{state["workflow_revision"]}'
+        # Nothing reaches disk unencrypted: a failing encryptor means no checkpoint.
         try:
-            encrypted = self.state_encryptor(payload)
+            sealed = self.state_encryptor(serialized)
+            sealed_label = self.state_encryptor(label) if initialize else ''
         except Exception:
             return False
-        digest = _sha(state)
-        if initialize:
-            try:
-                objective = self.state_encryptor(
-                    f"workflow:{state['workflow_slug']}@{state['workflow_revision']}")
-            except Exception:
-                return False
-            return self.runtime.initialize_orchestrator(
-                trace, _sha(state["session_id"]), objective, encrypted, digest,
-                state["status"], {"kind": "workflow"}, None)
-        return self.runtime.checkpoint_orchestrator(trace, encrypted, digest, state["status"])
+        fingerprint = _digest(state)
+        if not initialize:
+            return self.runtime.checkpoint_orchestrator(trace, sealed, fingerprint, state['status'])
+        return self.runtime.initialize_orchestrator(
+            trace,
+            _digest(state['session_id']),
+            sealed_label,
+            sealed,
+            fingerprint,
+            state['status'],
+            {'kind': 'workflow'},
+            None,
+        )
 
     def load_state(self, task_id: str) -> dict | None:
         snapshot = self.runtime.load_orchestrator_checkpoint(task_id)
-        if not snapshot or not snapshot.get("checkpoint"):
+        saved = (snapshot or {}).get('checkpoint')
+        if not saved:
             return None
         try:
-            state = json.loads(self.state_decryptor(snapshot["checkpoint"]["state_encrypted"]))
+            state = json.loads(self.state_decryptor(saved['state_encrypted']))
         except Exception:
             return None
-        if state.get("schema_version") != STATE_SCHEMA_VERSION:
-            return None
-        return state
+        return state if state.get('schema_version') == STATE_SCHEMA_VERSION else None
 
-    # ------------------------------------------------------------------ execution
+    # Running nodes ---------------------------------------------------------------
 
     @staticmethod
-    def _interpolate(node: WorkflowNode, state: dict, graph: WorkflowGraph) -> str:
-        """Giữ đúng ngữ nghĩa cũ: `{{input}}` và `{{prev}}` là thay chuỗi, không hơn."""
-        previous = ""
-        if node.depends_on:
-            # Runner cũ chỉ thấy output của bước LIỀN TRƯỚC. Với đồ thị, "liền trước"
-            # là dependency khai đầu tiên - trùng khớp với chuỗi thẳng của adapter cũ.
-            previous = str((state["nodes"].get(node.depends_on[0]) or {}).get("output") or "")
-        return node.task.replace("{{input}}", state.get("input") or "").replace(
-            "{{prev}}", previous)
+    def _render_prompt(node: WorkflowNode, state: dict) -> str:
+        """Plain string substitution of `{{input}}` and `{{prev}}`, exactly as before.
 
-    async def _run_node(self, node: WorkflowNode, state: dict, graph: WorkflowGraph,
-                        executor: NodeExecutor, policy: WorkflowPolicy,
-                        capability_runner: CapabilityRunner | None = None) -> dict:
-        prompt = self._interpolate(node, state, graph)
-        approved = node.id in set(state.get("approved_nodes") or [])
+        The old chain runner only saw the output of the step right before it. In a
+        graph that step is the first declared dependency, which matches the straight
+        chain the legacy adapter builds.
+        """
+        upstream = ''
+        if node.depends_on:
+            first = state['nodes'].get(node.depends_on[0]) or {}
+            upstream = str(first.get('output') or '')
+        filled = node.task.replace('{{input}}', state.get('input') or '')
+        return filled.replace('{{prev}}', upstream)
+
+    async def _execute_node(
+        self,
+        node: WorkflowNode,
+        state: dict,
+        executor: NodeExecutor,
+        policy: WorkflowPolicy,
+        capability_runner: CapabilityRunner | None = None,
+    ) -> dict:
+        prompt = self._render_prompt(node, state)
+        approved = node.id in set(state.get('approved_nodes') or [])
+        limit = policy.node_timeout_seconds
         try:
-            if node.kind == "capability":
-                if capability_runner is None:
-                    return {"status": "FAILED", "output": "",
-                            "error": "capability_runner_not_available"}
-                result = await asyncio.wait_for(
-                    capability_runner(node, approved), timeout=policy.node_timeout_seconds)
+            if node.kind != 'capability':
+                raw = await asyncio.wait_for(executor(node, prompt), timeout=limit)
+            elif capability_runner is None:
+                return _node_error('capability_runner_not_available')
             else:
-                result = await asyncio.wait_for(
-                    executor(node, prompt), timeout=policy.node_timeout_seconds)
+                raw = await asyncio.wait_for(capability_runner(node, approved), timeout=limit)
         except asyncio.TimeoutError:
-            return {"status": "FAILED", "output": "", "error": "node_timeout"}
+            return _node_error('node_timeout')
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            return {"status": "FAILED", "output": "", "error": f"node_error:{type(exc).__name__}"}
-        result = result if isinstance(result, dict) else {}
+            return _node_error(f'node_error:{type(exc).__name__}')
+
+        if not isinstance(raw, dict):
+            raw = {}
+        problem = raw.get('error')
         return {
-            "status": "COMPLETED" if not result.get("error") else "FAILED",
-            "output": str(result.get("output") or ""),
-            "verified": result.get("verified"),
-            "attempts": _int(result.get("attempts"), 1),
-            "error": str(result.get("error") or ""),
+            'status': 'FAILED' if problem else 'COMPLETED',
+            'output': str(raw.get('output') or ''),
+            'verified': raw.get('verified'),
+            'attempts': _as_int(raw.get('attempts'), 1),
+            'error': str(problem or ''),
         }
 
-    async def run(self, trace, graph: WorkflowGraph, input_text: str, session_id: str,
-                  executor: NodeExecutor, emit: Callable[[dict], Awaitable[None]] | None = None,
-                  resume_state: dict | None = None, depth: int = 0,
-                  capability_runner: CapabilityRunner | None = None) -> WorkflowRunResult:
-        policy = self.policy()
-        events: list[dict] = []
+    def _check_nested(self, node: WorkflowNode, depth: int, policy: WorkflowPolicy) -> str:
+        """Return an error code when a nested workflow call may not run, else ''."""
+        if depth >= policy.max_nesting_depth:
+            return 'nesting_depth_exceeded'
+        loader = self.graph_loader
+        child = loader(node.workflow_slug) if loader else None
+        pinned = child is not None and child.revision == node.workflow_revision
+        return '' if pinned else 'nested_revision_mismatch'
 
-        async def _emit(event: dict) -> None:
-            events.append(event)
+    async def run(
+        self,
+        trace,
+        graph: WorkflowGraph,
+        input_text: str,
+        session_id: str,
+        executor: NodeExecutor,
+        emit: Callable[[dict], Awaitable[None]] | None = None,
+        resume_state: dict | None = None,
+        depth: int = 0,
+        capability_runner: CapabilityRunner | None = None,
+    ) -> WorkflowRunResult:
+        policy = self.policy()
+        task_id = _trace_task(trace)
+        log: list[dict] = []
+
+        async def publish(event: dict) -> None:
+            log.append(event)
             if emit is not None:
                 await emit(event)
 
-        state = resume_state or self._initial_state(graph, input_text, session_id, depth)
-        reused: list[str] = []
-        if resume_state is not None:
-            # Ghim lại: revision đổi giữa chừng thì KHÔNG resume, vì node đã xong
-            # không còn tương ứng với đồ thị hiện tại.
-            if state.get("workflow_revision") != graph.revision:
-                return WorkflowRunResult("FAILED", stop_reason="workflow_revision_mismatch",
-                                         task_id=getattr(trace, "task_id", ""))
-            reused = [nid for nid, item in state["nodes"].items()
-                      if item.get("status") == "COMPLETED"]
-            await _emit({"type": "resume", "reused": len(reused),
-                         "workflow": graph.name})
+        if resume_state:
+            state = resume_state
         else:
-            state["created_at"] = time.time()
-            if not self._checkpoint(trace, state, initialize=True):
-                return WorkflowRunResult("FAILED", stop_reason="checkpoint_unavailable",
-                                         task_id=getattr(trace, "task_id", ""))
-            await _emit({"type": "start", "workflow": graph.name, "steps": len(graph.nodes)})
+            state = self._fresh_state(graph, input_text, session_id, depth)
+        nodes = state['nodes']
 
-        completed: list[str] = []
+        reused: list[str] = []
+        if resume_state is None:
+            state['created_at'] = time.time()
+            opened = self._checkpoint(trace, state, initialize=True)
+            if not opened:
+                return _early_failure('checkpoint_unavailable', task_id)
+            await publish({'type': 'start', 'workflow': graph.name, 'steps': len(graph.nodes)})
+        else:
+            # The graph changed revision since the state was saved: the finished nodes
+            # no longer line up with the current graph, so refuse to resume.
+            if state.get('workflow_revision') != graph.revision:
+                return _early_failure('workflow_revision_mismatch', task_id)
+            reused = [key for key, item in nodes.items() if item.get('status') == 'COMPLETED']
+            await publish({'type': 'resume', 'reused': len(reused), 'workflow': graph.name})
+
+        def done(node_id) -> bool:
+            return (nodes.get(node_id) or {}).get('status') == 'COMPLETED'
+
+        finished: list[str] = []
+
+        def outcome_of(status: str, output: str, reason: str, waiting: str = ''):
+            return WorkflowRunResult(
+                status,
+                output,
+                reason,
+                task_id,
+                tuple(finished),
+                tuple(reused),
+                waiting,
+                log,
+            )
+
         for layer in graph.execution_layers():
-            runnable = []
+            todo = []
             for node_id in layer:
                 node = graph.node(node_id)
-                entry = state["nodes"].get(node_id) or {}
-                if entry.get("status") == "COMPLETED":
-                    continue  # BẤT BIẾN 1: node đã xong không bao giờ chạy lại.
-                if any((state["nodes"].get(dep) or {}).get("status") != "COMPLETED"
-                       for dep in node.depends_on):
-                    state["nodes"][node_id] = {**entry, "status": "SKIPPED",
-                                               "error": "dependency_failed"}
-                    continue
-                runnable.append(node)
+                previous = nodes.get(node_id) or {}
+                if previous.get('status') == 'COMPLETED':
+                    continue  # never run a finished node again
+                if all(done(dep) for dep in node.depends_on):
+                    todo.append(node)
+                else:
+                    nodes[node_id] = {**previous, 'status': 'SKIPPED', 'error': 'dependency_failed'}
 
-            # BẤT BIẾN 2: gặp node ghi là dừng và hỏi, không tự chạy.
-            approved_nodes = set(state.get("approved_nodes") or [])
-            for node in runnable:
-                if node.id in approved_nodes:
-                    continue          # đã duyệt rồi thì không hỏi lại
-                if node.is_write or node.kind == "wait_user":
-                    state["pending_node_id"] = node.id
-                    state["status"] = "WAITING_USER"
-                    state["stop_reason"] = ("write_node_needs_confirmation"
-                                            if node.is_write else "wait_user_node")
-                    # Mã suy ra từ task + node + arguments, KHÔNG phải số ngẫu nhiên:
-                    # sau restart vẫn tính lại được đúng mã cho đúng ý định, và một
-                    # cú duyệt không dùng lại được cho node khác.
-                    state["pending_code"] = _pending_code(
-                        getattr(trace, "task_id", ""), node)
-                    self._checkpoint(trace, state)
-                    await _emit({"type": "wait_user", "node": node.id,
-                                 "reason": state["stop_reason"],
-                                 "code": state["pending_code"],
-                                 "task_id": getattr(trace, "task_id", ""),
-                                 "prompt": node.prompt or node.task})
-                    return WorkflowRunResult(
-                        "WAITING_USER", state.get("output") or "", state["stop_reason"],
-                        getattr(trace, "task_id", ""), tuple(completed), tuple(reused),
-                        node.id, events)
+            # Stop and ask before any write node or explicit wait point.
+            already_ok = set(state.get('approved_nodes') or [])
+            gate = next(
+                (
+                    n
+                    for n in todo
+                    if n.id not in already_ok and (n.is_write or n.kind == 'wait_user')
+                ),
+                None,
+            )
+            if gate is not None:
+                reason = 'write_node_needs_confirmation' if gate.is_write else 'wait_user_node'
+                state['pending_node_id'] = gate.id
+                state['status'] = 'WAITING_USER'
+                state['stop_reason'] = reason
+                state['pending_code'] = _pending_code(task_id, gate)
+                self._checkpoint(trace, state)
+                await publish(
+                    {
+                        'type': 'wait_user',
+                        'node': gate.id,
+                        'reason': reason,
+                        'code': state['pending_code'],
+                        'task_id': task_id,
+                        'prompt': gate.prompt or gate.task,
+                    }
+                )
+                return outcome_of('WAITING_USER', state.get('output') or '', reason, gate.id)
 
-            if not runnable:
+            if not todo:
                 continue
 
-            for node in runnable:
-                if node.kind == "workflow_call":
-                    if depth >= policy.max_nesting_depth:
-                        state["nodes"][node.id] = {"status": "FAILED", "output": "",
-                                                   "error": "nesting_depth_exceeded",
-                                                   "attempts": 0, "verified": None}
-                        continue
-                    child = self.graph_loader(node.workflow_slug) if self.graph_loader else None
-                    if child is None or child.revision != node.workflow_revision:
-                        state["nodes"][node.id] = {"status": "FAILED", "output": "",
-                                                   "error": "nested_revision_mismatch",
-                                                   "attempts": 0, "verified": None}
-                        continue
+            for node in todo:
+                if node.kind == 'workflow_call':
+                    problem = self._check_nested(node, depth, policy)
+                    if problem:
+                        nodes[node.id] = _failed_entry(problem)
 
-            batch = [x for x in runnable if x.kind != "workflow_call"
-                     or state["nodes"].get(x.id, {}).get("status") != "FAILED"]
-            for index in range(0, len(batch), policy.max_parallel):
-                chunk = batch[index:index + policy.max_parallel]
-                for node in chunk:
-                    await _emit({"type": "step_start", "i": node.metadata.get("legacy_index", 0),
-                                 "node": node.id, "agent": node.agent, "agent_slug": node.agent,
-                                 "task": self._interpolate(node, state, graph)})
-                results = await asyncio.gather(*[
-                    self._run_node(node, state, graph, executor, policy, capability_runner)
-                    for node in chunk
-                ], return_exceptions=True)
-                for node, result in zip(chunk, results):
-                    if isinstance(result, BaseException):
-                        result = {"status": "FAILED", "output": "",
-                                  "error": f"node_error:{type(result).__name__}"}
-                    state["nodes"][node.id] = {
-                        "status": result["status"], "output": result.get("output") or "",
-                        "attempts": _int(result.get("attempts"), 1),
-                        "verified": result.get("verified"), "error": result.get("error") or "",
+            ready = [
+                n
+                for n in todo
+                if n.kind != 'workflow_call' or nodes.get(n.id, {}).get('status') != 'FAILED'
+            ]
+            width = policy.max_parallel
+            for start in range(0, len(ready), width):
+                group = ready[start : start + width]
+                for node in group:
+                    await publish(
+                        {
+                            'type': 'step_start',
+                            'i': node.metadata.get('legacy_index', 0),
+                            'node': node.id,
+                            'agent': node.agent,
+                            'agent_slug': node.agent,
+                            'task': self._render_prompt(node, state),
+                        }
+                    )
+                outcomes = await asyncio.gather(
+                    *(
+                        self._execute_node(node, state, executor, policy, capability_runner)
+                        for node in group
+                    ),
+                    return_exceptions=True,
+                )
+                for node, outcome in zip(group, outcomes):
+                    if isinstance(outcome, BaseException):
+                        outcome = _node_error(f'node_error:{type(outcome).__name__}')
+                    text = outcome.get('output') or ''
+                    nodes[node.id] = {
+                        'status': outcome['status'],
+                        'output': text,
+                        'attempts': _as_int(outcome.get('attempts'), 1),
+                        'verified': outcome.get('verified'),
+                        'error': outcome.get('error') or '',
                     }
-                    if result["status"] == "COMPLETED":
-                        completed.append(node.id)
-                    await _emit({"type": "step_done",
-                                 "i": node.metadata.get("legacy_index", 0),
-                                 "node": node.id, "agent": node.agent, "agent_slug": node.agent,
-                                 "output": result.get("output") or "",
-                                 "verified": result.get("verified")})
-                # Checkpoint sau MỖI lô, trước khi chạy lô kế: tiến trình chết ở đây
-                # thì resume không mất phần đã xong.
+                    if outcome['status'] == 'COMPLETED':
+                        finished.append(node.id)
+                    await publish(
+                        {
+                            'type': 'step_done',
+                            'i': node.metadata.get('legacy_index', 0),
+                            'node': node.id,
+                            'agent': node.agent,
+                            'agent_slug': node.agent,
+                            'output': text,
+                            'verified': outcome.get('verified'),
+                        }
+                    )
+                # Save before the next batch so a crash here keeps what already ran.
+                # A failed save usually means another process resumed this same task
+                # (optimistic lock lost); carrying on would run nodes twice.
                 if not self._checkpoint(trace, state):
-                    # Checkpoint hỏng thường là do OCC: một tiến trình khác đã resume
-                    # đúng task này. Đi tiếp là hai bên cùng chạy một node - dừng ngay.
-                    await _emit({"type": "error", "content": "checkpoint_failed"})
-                    return WorkflowRunResult(
-                        "FAILED", state.get("output") or "", "checkpoint_failed",
-                        getattr(trace, "task_id", ""), tuple(completed), tuple(reused),
-                        "", events)
+                    await publish({'type': 'error', 'content': 'checkpoint_failed'})
+                    return outcome_of('FAILED', state.get('output') or '', 'checkpoint_failed')
 
-        output_entry = state["nodes"].get(graph.output_node_id) or {}
-        failed = [nid for nid, item in state["nodes"].items() if item.get("status") == "FAILED"]
-        state["output"] = str(output_entry.get("output") or "")
-        state["status"] = "FAILED" if failed else "COMPLETED"
-        state["stop_reason"] = "node_failed" if failed else "objective_satisfied"
-        state["pending_node_id"] = ""
+        broken = any(item.get('status') == 'FAILED' for item in nodes.values())
+        final = nodes.get(graph.output_node_id) or {}
+        state['output'] = str(final.get('output') or '')
+        state['status'] = 'FAILED' if broken else 'COMPLETED'
+        state['stop_reason'] = 'node_failed' if broken else 'objective_satisfied'
+        state['pending_node_id'] = ''
         self._checkpoint(trace, state)
-        await _emit({"type": "done", "result": state["output"]})
-        return WorkflowRunResult(
-            state["status"], state["output"], state["stop_reason"],
-            getattr(trace, "task_id", ""), tuple(completed), tuple(reused), "", events)
+        await publish({'type': 'done', 'result': state['output']})
+        return outcome_of(state['status'], state['output'], state['stop_reason'])
 
-    async def resume(self, trace, task_id: str, graph: WorkflowGraph, executor: NodeExecutor,
-                     emit: Callable[[dict], Awaitable[None]] | None = None,
-                     confirmed_node_id: str = "", confirmation_code: str = "",
-                     capability_runner: CapabilityRunner | None = None) -> WorkflowRunResult:
-        """Chạy tiếp từ checkpoint. Node đã COMPLETED giữ nguyên, không gọi lại executor."""
+    async def resume(
+        self,
+        trace,
+        task_id: str,
+        graph: WorkflowGraph,
+        executor: NodeExecutor,
+        emit: Callable[[dict], Awaitable[None]] | None = None,
+        confirmed_node_id: str = '',
+        confirmation_code: str = '',
+        capability_runner: CapabilityRunner | None = None,
+    ) -> WorkflowRunResult:
+        """Continue from the saved state; finished nodes keep their output untouched."""
         state = self.load_state(task_id)
         if state is None:
-            return WorkflowRunResult("FAILED", stop_reason="workflow_state_unavailable",
-                                     task_id=task_id)
-        pending = state.get("pending_node_id") or ""
-        if pending:
-            expected = str(state.get("pending_code") or "")
-            # Mã sai thì đứng yên y như node sai. Duyệt phải gắn với ĐÚNG ý định này.
-            if expected and str(confirmation_code or "").strip().upper() != expected:
-                return WorkflowRunResult("WAITING_USER", state.get("output") or "",
-                                         "confirmation_code_mismatch", task_id,
-                                         pending_node_id=pending)
-            if confirmed_node_id != pending:
-                # Không có xác nhận đúng node thì vẫn đứng yên, không tự đi tiếp.
-                return WorkflowRunResult("WAITING_USER", state.get("output") or "",
-                                         state.get("stop_reason") or "wait_user_node",
-                                         task_id, pending_node_id=pending)
-            node = graph.node(pending)
-            if node is not None and node.kind == "wait_user":
-                state["nodes"][pending] = {
-                    "status": "COMPLETED", "output": state.get("input") or "",
-                    "attempts": 1, "verified": True, "error": "",
+            return _early_failure('workflow_state_unavailable', task_id)
+
+        waiting_on = state.get('pending_node_id') or ''
+        if waiting_on:
+            held = state.get('output') or ''
+            wanted = str(state.get('pending_code') or '')
+            given = str(confirmation_code or '').strip().upper()
+            # The approval must match this exact intent; a wrong code changes nothing.
+            if wanted and given != wanted:
+                return WorkflowRunResult(
+                    'WAITING_USER',
+                    held,
+                    'confirmation_code_mismatch',
+                    task_id,
+                    pending_node_id=waiting_on,
+                )
+            if confirmed_node_id != waiting_on:
+                return WorkflowRunResult(
+                    'WAITING_USER',
+                    held,
+                    state.get('stop_reason') or 'wait_user_node',
+                    task_id,
+                    pending_node_id=waiting_on,
+                )
+
+            gate = graph.node(waiting_on)
+            if gate is not None and gate.kind == 'wait_user':
+                state['nodes'][waiting_on] = {
+                    'status': 'COMPLETED',
+                    'output': state.get('input') or '',
+                    'attempts': 1,
+                    'verified': True,
+                    'error': '',
                 }
-            state["pending_node_id"] = ""
-            state["pending_code"] = ""
-            state["status"] = "RUNNING"
-            # Node ghi ĐÃ được duyệt: ghi vào state để vòng chạy tới không dừng lại lần
-            # nữa. Danh sách này là bằng chứng duyệt, nên nó đi cùng checkpoint.
-            approved = list(state.get("approved_nodes") or [])
-            if pending not in approved:
-                approved.append(pending)
-            state["approved_nodes"] = approved
-        return await self.run(trace, graph, state.get("input") or "",
-                              state.get("session_id") or "", executor, emit,
-                              resume_state=state, depth=_int(state.get("depth"), 0),
-                              capability_runner=capability_runner)
+            state['pending_node_id'] = ''
+            state['pending_code'] = ''
+            state['status'] = 'RUNNING'
+            # Record the approval in the saved state so the next pass does not stop
+            # here again; the list is the proof of consent and travels with it.
+            granted = list(state.get('approved_nodes') or [])
+            if waiting_on not in granted:
+                granted.append(waiting_on)
+            state['approved_nodes'] = granted
+
+        return await self.run(
+            trace,
+            graph,
+            state.get('input') or '',
+            state.get('session_id') or '',
+            executor,
+            emit,
+            resume_state=state,
+            depth=_as_int(state.get('depth'), 0),
+            capability_runner=capability_runner,
+        )

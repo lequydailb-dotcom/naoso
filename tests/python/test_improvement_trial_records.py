@@ -1,94 +1,144 @@
-"""Cold metadata/revocation needs no native, SQL context or prompt dependencies."""
+"""Cold context records: read and revoke a host context straight from the store.
+
+The dashboard opens these records before any of the heavy trial code is loaded. They therefore
+must not build the host, must not capture sources, must not call an engine and must never create
+a file that was not already there.
+"""
+
 from _paths import ROOT, SERVER  # noqa: F401
 
 import gc
-import importlib.util
 import hashlib
+import importlib.util
 import sqlite3
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
-import test_improvement_trial_host as fixtures
 import improvement_store as IM
+import test_improvement_trial_host as fixtures
 from improvement_blobs import RevisionBlobs
 from resonance_store import Principal
 
-if importlib.util.find_spec("improvement_trial_records"):
-    import improvement_trial_records as records
-else:
-    records = None
+RECORDS_MODULE = 'improvement_trial_records'
+records = (
+    importlib.import_module(RECORDS_MODULE) if importlib.util.find_spec(RECORDS_MODULE) else None
+)
+
+EXPERIMENT = 'experiment-host'
+REVOKE_EVENT = 'cold-revoke-event'
+
+
+def fingerprint_tree(folder):
+    """Map every file under `folder` to the sha256 of its bytes."""
+    fingerprints = {}
+    for entry in folder.rglob('*'):
+        if entry.is_file():
+            fingerprints[entry] = hashlib.sha256(entry.read_bytes()).hexdigest()
+    return fingerprints
+
+
+def ignoring_sqlite_shm(fingerprints):
+    return {
+        entry: value for entry, value in fingerprints.items() if not entry.name.endswith('-shm')
+    }
+
+
+def host_store_must_not(method, reason):
+    """Make one HostContextStore method blow up, proving the records never go through it."""
+    return patch.object(fixtures.HOST.HostContextStore, method, side_effect=AssertionError(reason))
 
 
 class ContextRecordTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(records, "Dependency-free context records are missing")
-        self.f = fixtures.HostContextTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.meta = self.f.create()
-        self.owner = self.f.f.owner
-        self.assets = self.f.f.assets
+        self.assertIsNotNone(records, 'Dependency-free context records are missing')
+        host_case = fixtures.HostContextTests()
+        host_case.setUp()
+        self.addCleanup(host_case.doCleanups)
+        self.host_case = host_case
+        self.created = host_case.create()
+        scratch = host_case.f
+        self.owner, self.assets, self.root = scratch.owner, scratch.assets, scratch.root
 
-    def test_cold_existing_reader_returns_exact_metadata_without_observers_or_writes(self):
-        def files():
-            return {p: hashlib.sha256(p.read_bytes()).hexdigest()
-                    for p in self.f.f.root.rglob("*") if p.is_file()}
-        # The fixture leaves SQLite connections in reference cycles. If the garbage collector frees them inside the
-        # measured window, the last one checkpoints the WAL into the database and the read looks like a write: CI
-        # failed this way with code that passed the day before. Free them first, then hold one plain
-        # connection open across the window, so the WAL and SHM the reader relies on exist and nothing checkpoints.
+    def _records(self, store=None):
+        return records.HostContextRecords(self.assets if store is None else store)
+
+    def _revoke(self, context_records, principal, event_key):
+        return context_records.revoke(
+            principal, EXPERIMENT, expected_generation=1, event_key=event_key
+        )
+
+    def _pin_wal_files(self):
+        """Keep SQLite's WAL and SHM files alive for the length of the test.
+
+        The host fixture leaves connections caught in reference cycles. If the garbage collector
+        happened to close the last of them while we compare file hashes, SQLite would checkpoint
+        the WAL into the main database and a pure read would look like a write; that made CI fail
+        once on unchanged code. Collecting up front and keeping one ordinary connection open
+        avoids the checkpoint altogether.
+        """
         gc.collect()
-        holder = sqlite3.connect(self.assets.store.path)
-        self.addCleanup(holder.close)
-        holder.execute("SELECT count(*) FROM sqlite_master").fetchone()
-        before = files()
-        wrapper = IM.read_existing(self.assets.store.path, self.assets.blobs)
-        with patch.object(fixtures.HOST.HostContextStore, "__init__", side_effect=AssertionError("No host wiring")), \
-                patch.object(fixtures.HOST.HostContextStore, "_observe", side_effect=AssertionError("No source capture")):
-            value = records.HostContextRecords(wrapper).get(self.owner, "experiment-host")
-        self.assertEqual(value, self.meta)
-        after = files()
-        self.assertEqual(set(after), set(before))
-        # SQLite readers coordinate through the already-existing SHM. Logical
-        # database, WAL, encrypted blobs and all other bytes must stay unchanged.
-        self.assertEqual({p: digest for p, digest in after.items() if not p.name.endswith("-shm")},
-                         {p: digest for p, digest in before.items() if not p.name.endswith("-shm")})
+        keeper = sqlite3.connect(self.assets.store.path)
+        self.addCleanup(keeper.close)
+        keeper.execute('SELECT count(*) FROM sqlite_master').fetchone()
 
-    def test_missing_database_is_not_created_by_get_or_revoke(self):
-        root = self.f.f.root / "absent"
-        wrapper = IM.read_existing(root / "resonance.sqlite3", RevisionBlobs(root / "blobs"))
-        self.assertIsNone(wrapper)
-        self.assertFalse(root.exists())
+    def test_cold_read_matches_creation_and_changes_no_bytes(self):
+        self._pin_wal_files()
+        files_before = fingerprint_tree(self.root)
+        cold = IM.read_existing(self.assets.store.path, self.assets.blobs)
+        no_wiring = host_store_must_not('__init__', 'No host wiring')
+        no_capture = host_store_must_not('_observe', 'No source capture')
+        with no_wiring, no_capture:
+            fetched = self._records(cold).get(self.owner, EXPERIMENT)
+        self.assertEqual(fetched, self.created)
 
-    def test_revoke_works_without_sources_and_preserves_context_and_idempotency(self):
-        pure = records.HostContextRecords(self.assets)
-        with patch.object(fixtures.HOST.HostContextStore, "_observe", side_effect=AssertionError("No capture")):
-            value = pure.revoke(self.owner, "experiment-host", expected_generation=1, event_key="cold-revoke-event")
-            self.assertEqual(value["grant_status"], "revoked")
-            self.assertEqual(value["generation"], 2)
-            self.assertEqual(value["baseline_context_hash"], self.meta["baseline_context_hash"])
-            self.assertEqual(pure.revoke(self.owner, "experiment-host", expected_generation=1,
-                                        event_key="cold-revoke-event"), value)
-            self.assertEqual(pure.get(self.owner, "experiment-host"), value)
+        files_after = fingerprint_tree(self.root)
+        self.assertEqual(set(files_after), set(files_before))
+        # Only the SHM file that was already there may change while readers coordinate; the
+        # database, its WAL and every encrypted blob stay byte for byte the same.
+        self.assertEqual(ignoring_sqlite_shm(files_after), ignoring_sqlite_shm(files_before))
+
+    def test_absent_database_is_left_absent(self):
+        nowhere = self.root / 'absent'
+        blobs = RevisionBlobs(nowhere / 'blobs')
+        self.assertIsNone(IM.read_existing(nowhere / 'resonance.sqlite3', blobs))
+        self.assertFalse(nowhere.exists())
+
+    def test_revoke_needs_no_sources_keeps_the_hash_and_replays_safely(self):
+        context_records = self._records()
+        with host_store_must_not('_observe', 'No capture'):
+            revoked = self._revoke(context_records, self.owner, REVOKE_EVENT)
+            self.assertEqual(revoked['grant_status'], 'revoked')
+            self.assertEqual(revoked['generation'], 2)
+            self.assertEqual(
+                revoked['baseline_context_hash'], self.created['baseline_context_hash']
+            )
+            # Sending the very same event again hands back the stored record, not a second revoke.
+            replay = self._revoke(context_records, self.owner, REVOKE_EVENT)
+            self.assertEqual(replay, revoked)
+            self.assertEqual(context_records.get(self.owner, EXPERIMENT), revoked)
         with self.assertRaises(IM.ConflictError):
-            pure.revoke(self.owner, "experiment-host", expected_generation=1, event_key="cold-other-event")
+            self._revoke(context_records, self.owner, 'cold-other-event')
         with self.assets.store._conn() as connection:
-            self.assertEqual(connection.execute("SELECT COUNT(*) FROM agent_calls").fetchone()[0], 0)
+            (calls,) = connection.execute('SELECT COUNT(*) FROM agent_calls').fetchone()
+            self.assertEqual(calls, 0)
 
-    def test_cross_brain_and_non_owner_cannot_read_or_revoke(self):
-        pure = records.HostContextRecords(self.assets)
-        for principal in (self.f.f.other, Principal("agent", "agent", self.owner.brain_id)):
-            with self.subTest(principal=principal), self.assertRaises(PermissionError):
-                pure.get(principal, "experiment-host")
-            with self.subTest(principal=principal), self.assertRaises(PermissionError):
-                pure.revoke(principal, "experiment-host", expected_generation=1, event_key="cold-denied-event")
+    def test_other_brain_and_same_brain_agent_are_turned_away(self):
+        context_records = self._records()
+        outsiders = (self.host_case.f.other, Principal('agent', 'agent', self.owner.brain_id))
+        attempts = (
+            lambda who: context_records.get(who, EXPERIMENT),
+            lambda who: self._revoke(context_records, who, 'cold-denied-event'),
+        )
+        for outsider in outsiders:
+            for attempt in attempts:
+                with self.subTest(principal=outsider), self.assertRaises(PermissionError):
+                    attempt(outsider)
 
-    def test_corrupt_private_binding_never_returns_partial_metadata(self):
-        with patch.object(self.assets.blobs, "read", return_value=b"untrusted"):
+    def test_damaged_private_binding_yields_nothing_partial(self):
+        with patch.object(self.assets.blobs, 'read', return_value=b'untrusted'):
             with self.assertRaises(IM.AssetUnavailable):
-                records.HostContextRecords(self.assets).get(self.owner, "experiment-host")
+                self._records().get(self.owner, EXPERIMENT)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

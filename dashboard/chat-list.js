@@ -1,96 +1,144 @@
-/* chat-list.js - a numbered list continues itself in every chat box (owner, 2026-11-11).
- *
- * Owner: "in every chat box, when the line above carries a number, Enter at the end of the line jumps to the next
- * number, like in Claude". So a NEW LINE typed under "1. first" opens with "2. ":
- *   - the new line is whatever key makes one in that box: Enter on a phone, Shift+Enter on a computer (plain Enter
- *     still sends there, see NaotaActs.enterSends in chat-acts.js);
- *   - a new line on an item that is still empty ("2. " and nothing else) takes the number away, which ends the list;
- *   - a new line in the middle of a list pushes the numbers below it up by one.
- * It works AFTER the browser has put the line break in (the `input` event), not on keydown: a phone keyboard and an IME
- * report Enter as an unnamed key, while the line break they insert always arrives as an input event.
- * One delegated listener serves every chat screen (owner rule of 2026-11-05): the boxes are listed in BOXES.
- * The pure part is exported for node tests.
- */
+// chat-list.js: danh sách đánh số tự nối dòng trong mọi ô chat (anh Vương dặn 11/11/2026).
+// Anh muốn giống Claude: dòng trên có số thì xuống dòng ở cuối dòng sẽ ra số kế tiếp. Gõ xuống
+// dòng dưới "1. việc đầu" thì dòng mới mở sẵn "2. ":
+//   - "xuống dòng" là phím tạo dòng mới của ô đó: Enter trên điện thoại, Shift+Enter trên máy
+//     tính (Enter trơn ở máy tính vẫn là gửi, xem NaotaActs.enterSends trong chat-acts.js);
+//   - xuống dòng ở một mục còn trống ("2. " không có gì) thì bỏ số đi, tức là kết thúc danh sách;
+//   - xuống dòng ở giữa danh sách thì các số bên dưới tăng thêm một.
+// Chạy SAU khi trình duyệt đã chèn dấu xuống dòng (sự kiện `input`), không bắt keydown: bàn phím
+// điện thoại và bộ gõ báo Enter là phím không tên, còn dấu xuống dòng chúng chèn thì luôn tới
+// qua sự kiện input. Một trình nghe chung cho mọi màn chat (luật 05/11/2026), danh sách ô ở BOXES.
+// Phần tính toán thuần được xuất ra cho test node.
 (function () {
-  "use strict";
+	'use strict';
 
-  // The chat boxes: main chat, Team chat, customer reply and its AI draft, the answer under a background-job question,
-  // the chatbot trial. A new chat screen adds its box here.
-  var BOXES = "#chatInput, .tm-input, .ib-cin textarea, .ib-draft-t, .viec-tl-o, #cbTryText";
+	// Các ô chat: chat chính, chat Team, ô trả lời khách và bản nháp A.I. của nó, ô trả lời câu hỏi
+	// của việc chạy nền, ô thử chatbot. Màn chat mới thì thêm ô của nó vào đây.
+	const BOXES = '#chatInput, .tm-input, .ib-cin textarea, .ib-draft-t, .viec-tl-o, #cbTryText';
 
-  // indent, number, "." or ")", the gap, the text of the item.
-  var ITEM = /^([ \t]*)(\d{1,9})([.)])([ \t]+)(.*)$/;
+	const LIST_ITEM = /^(?<indent>[ \t]*)(?<num>\d{1,9})(?<mark>[.)])(?<gap>[ \t]+)(?<text>.*)$/;
 
-  // `value` is the text of the box right after a line break was typed, `caret` the position just behind that break.
-  // Returns the edit to make ({ start, end, text, caret }: replace [start, end) with text, then put the caret there), or
-  // null when the line above is not a list item.
-  function continueList(value, caret) {
-    value = String(value == null ? "" : value);
-    if (!(caret > 0) || caret > value.length || value.charAt(caret - 1) !== "\n") return null;
-    var lineStart = value.lastIndexOf("\n", caret - 2) + 1;
-    var m = ITEM.exec(value.slice(lineStart, caret - 1));
-    if (!m) return null;
-    var indent = m[1], num = Number(m[2]), mark = m[3];
-    var restEnd = value.indexOf("\n", caret);
-    if (restEnd < 0) restEnd = value.length;
+	// Một dòng thành { indent, num, mark, gap, text }, hoặc null nếu dòng đó không phải mục số.
+	function parseItem(line) {
+		const found = LIST_ITEM.exec(line);
+		if (!found) return null;
+		const parts = found.groups;
+		return {
+			indent: parts.indent,
+			num: Number(parts.num),
+			mark: parts.mark,
+			gap: parts.gap,
+			text: parts.text,
+		};
+	}
 
-    if (!m[5].trim()) {
-      // An empty item: the list ends here. Only when the item above is the previous number (so this number came from
-      // us, not from someone typing "1. " and thinking), and nothing follows the caret on its line.
-      if (value.slice(caret, restEnd).trim() || lineStart === 0) return null;
-      var above = ITEM.exec(value.slice(value.lastIndexOf("\n", lineStart - 2) + 1, lineStart - 1));
-      if (!above || above[1] !== indent || above[3] !== mark || Number(above[2]) !== num - 1) return null;
-      return { start: lineStart, end: caret, text: "", caret: lineStart };
-    }
+	function endOfLine(text, from) {
+		const at = text.indexOf('\n', from);
+		return at < 0 ? text.length : at;
+	}
 
-    var head = indent + (num + 1) + mark + " ";
-    // Items below that carried on the count (num+1, num+2, ...) each move up by one.
-    var tail = "", end = restEnd, expect = num + 1;
-    while (end < value.length) {
-      var next = value.indexOf("\n", end + 1);
-      if (next < 0) next = value.length;
-      var n = ITEM.exec(value.slice(end + 1, next));
-      if (!n || n[1] !== indent || n[3] !== mark || Number(n[2]) !== expect) break;
-      tail += "\n" + n[1] + (expect + 1) + n[3] + n[4] + n[5];
-      expect++;
-      end = next;
-    }
-    if (!tail) return { start: caret, end: caret, text: head, caret: caret + head.length };
-    return { start: caret, end: end, text: head + value.slice(caret, restEnd) + tail, caret: caret + head.length };
-  }
+	// `other` là mục cùng danh sách với `item` (cùng thụt lề, cùng dấu) và mang đúng số `num`.
+	function sameListAt(other, item, num) {
+		return !!other && other.indent === item.indent && other.mark === item.mark && other.num === num;
+	}
 
-  // The input event of a line break the user just typed (not a paste, not an IME still composing).
-  function isLineBreak(e) {
-    if (!e || e.isComposing) return false;
-    var type = e.inputType;
-    return type === "insertLineBreak" || type === "insertParagraph" || (type === "insertText" && e.data === "\n");
-  }
+	// Mục trống ngay dưới mục số liền trước: bỏ số, danh sách dừng. Chỉ làm khi số này đúng là do
+	// mình thêm (mục trên mang số trước nó) và sau con trỏ trên dòng đó không còn chữ.
+	function endList(text, caret, lineStart, lineEnd, item) {
+		if (lineStart === 0 || text.slice(caret, lineEnd).trim()) return null;
+		const aboveStart = text.lastIndexOf('\n', lineStart - 2) + 1;
+		const above = parseItem(text.slice(aboveStart, lineStart - 1));
+		if (!sameListAt(above, item, item.num - 1)) return null;
+		return { start: lineStart, end: caret, text: '', caret: lineStart };
+	}
 
-  var pure = { continueList: continueList, isLineBreak: isLineBreak, BOXES: BOXES };
-  if (typeof module !== "undefined" && module.exports) module.exports = pure;
-  if (typeof document === "undefined" || !document.addEventListener) return;
+	// Mở mục số kế tiếp; các mục bên dưới đang đếm tiếp (num+1, num+2...) mỗi mục tăng một.
+	function openNextItem(text, caret, lineEnd, item) {
+		const head = item.indent + (item.num + 1) + item.mark + ' ';
+		let shifted = '';
+		let reach = lineEnd;
+		let expected = item.num + 1;
+		while (reach < text.length) {
+			const stop = endOfLine(text, reach + 1);
+			const below = parseItem(text.slice(reach + 1, stop));
+			if (!sameListAt(below, item, expected)) break;
+			expected += 1;
+			shifted += '\n' + below.indent + expected + below.mark + below.gap + below.text;
+			reach = stop;
+		}
+		const cursor = caret + head.length;
+		if (shifted === '') return { start: caret, end: caret, text: head, caret: cursor };
+		return {
+			start: caret,
+			end: reach,
+			text: head + text.slice(caret, lineEnd) + shifted,
+			caret: cursor,
+		};
+	}
 
-  // Make the edit the way typing would, so Ctrl+Z takes it back; where the browser refuses, set the text directly and
-  // tell the box's own listeners (auto-grow, drafts) with an input event. Neither event is a line break, so this never
-  // loops.
-  function apply(box, edit) {
-    var before = box.value;
-    box.setSelectionRange(edit.start, edit.end);
-    try { document.execCommand(edit.text ? "insertText" : "delete", false, edit.text); } catch (e) { /* fall through */ }
-    if (box.value === before) {
-      box.setRangeText(edit.text, edit.start, edit.end, "end");
-      box.dispatchEvent(new Event("input", { bubbles: true }));
-    }
-    box.setSelectionRange(edit.caret, edit.caret);
-  }
+	// `value`: chữ trong ô ngay sau khi gõ xuống dòng; `caret`: vị trí ngay sau dấu xuống dòng đó.
+	// Trả về việc cần sửa { start, end, text, caret } (thay đoạn [start, end) bằng text rồi đặt con
+	// trỏ ở caret), hoặc null khi dòng trên không phải mục số.
+	function continueList(value, caret) {
+		const text = String(value == null ? '' : value);
+		const justBroke = caret > 0 && caret <= text.length && text.charAt(caret - 1) === '\n';
+		if (!justBroke) return null;
+		const lineStart = text.lastIndexOf('\n', caret - 2) + 1;
+		const item = parseItem(text.slice(lineStart, caret - 1));
+		if (!item) return null;
+		const lineEnd = endOfLine(text, caret);
+		if (item.text.trim()) return openNextItem(text, caret, lineEnd, item);
+		return endList(text, caret, lineStart, lineEnd, item);
+	}
 
-  document.addEventListener("input", function (e) {
-    var box = e.target;
-    if (!isLineBreak(e) || !box || box.tagName !== "TEXTAREA" || !box.matches || !box.matches(BOXES)) return;
-    if (box.selectionStart !== box.selectionEnd) return;
-    var edit = continueList(box.value, box.selectionStart);
-    if (edit) apply(box, edit);
-  });
+	// Sự kiện input của một lần xuống dòng người dùng vừa gõ (không phải dán, không phải bộ gõ đang soạn).
+	function isLineBreak(event) {
+		if (!event || event.isComposing) return false;
+		switch (event.inputType) {
+			case 'insertLineBreak':
+			case 'insertParagraph':
+				return true;
+			case 'insertText':
+				return event.data === '\n';
+			default:
+				return false;
+		}
+	}
 
-  window.NaotaChatList = pure;
+	const pure = { continueList, isLineBreak, BOXES };
+	if (typeof module !== 'undefined' && module.exports) module.exports = pure;
+	if (typeof document === 'undefined' || !document.addEventListener) return;
+
+	// Sửa như đang gõ để Ctrl+Z hoàn tác được; trình duyệt nào không cho thì đặt chữ thẳng vào và
+	// báo các trình nghe riêng của ô (tự giãn, nháp) bằng một sự kiện input. Cả hai đều không phải
+	// xuống dòng nên không bao giờ lặp vòng.
+	function applyEdit(box, edit) {
+		const { start, end, text, caret } = edit;
+		const original = box.value;
+		box.setSelectionRange(start, end);
+		try {
+			document.execCommand(edit.text ? 'insertText' : 'delete', false, text);
+		} catch (_refused) {
+			// làm theo cách dưới
+		}
+		if (box.value === original) {
+			box.setRangeText(text, start, end, 'end');
+			box.dispatchEvent(new Event('input', { bubbles: true }));
+		}
+		box.setSelectionRange(caret, caret);
+	}
+
+	function isChatBox(node) {
+		return !!node && node.tagName === 'TEXTAREA' && !!node.matches && node.matches(BOXES);
+	}
+
+	document.addEventListener('input', (event) => {
+		const box = event.target;
+		const plainCaret = isChatBox(box) && box.selectionStart === box.selectionEnd;
+		if (!isLineBreak(event) || !plainCaret) return;
+		const edit = continueList(box.value, box.selectionStart);
+		if (edit) applyEdit(box, edit);
+	});
+
+	window.NaotaChatList = pure;
 })();

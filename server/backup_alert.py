@@ -1,60 +1,89 @@
-"""Tell the owner in the bell when the GitHub brain sync keeps failing.
+"""Ring the bell when the GitHub brain sync fails again and again.
 
-A failed sync only showed as a status line on the Self-learning page, so a backup that had stopped weeks earlier went
-unnoticed until someone opened that page. Now `main._do_backup` hands every result to `record`: it counts failures in a
-row in the backup settings, and once a second failure in a row happens it files ONE notice a day in the bell with the
-error and the step to take. A success resets the count and marks the notice it filed read, so the bell stops asking. A sync that
-found another one running is not counted.
+A broken sync used to surface only as a status line on the Self-learning page, so a backup that
+had quietly stopped could stay unnoticed for weeks. `main._do_backup` now passes every outcome to
+`record`, which keeps a run of consecutive failures in the backup settings. From the second
+failure in a row it files a single bell notice per day carrying the error and what to do next.
+A successful sync clears the run and marks that notice read so the bell goes quiet; a sync that
+bumped into another one already running counts as neither.
 
-One failure alone does not ring: a dropped connection on one round fixes itself on the next.
-"""
-from __future__ import annotations
+A lone failure stays silent because a dropped connection usually heals on the next round."""
 
 import sys
 import time
 
 import localefmt
 
-# Failures in a row before the bell rings.
-ALERT_AFTER = 2
+ALERT_AFTER = 2  # consecutive failures before the owner is told
+ERROR_CHARS = 300
 
 
-def _dedup_key(day: str) -> str:
-    return f"backup-failing:{day}"
+def _notice_key(day: str) -> str:
+    return 'backup-failing:' + day
 
 
-def record(backup_cfg: dict, result: dict, *, inbox=None, today: str = "") -> dict:
-    """Update `backup_cfg` (the `backup` section of the settings, edited in place) with the outcome of one sync and
-    file a bell notice when failures repeat. Returns the notice filed, or {}. Never raises."""
-    if inbox is None:
-        import inbox as inbox_module
-        inbox = inbox_module
-    day = today or time.strftime("%Y-%m-%d")
+def _notice_body(streak: int, error: str) -> str:
+    vietnamese = (
+        f'Đồng bộ brain với GitHub đã lỗi {streak} lần liên tiếp, '
+        'bản sao lưu đang không được cập nhật. '
+        f'Lỗi gần nhất: {error}\n'
+        'Mở trang Tự học, khung Đồng bộ brain với GitHub, để xem và bấm Đồng bộ ngay.'
+    )
+    english = (
+        f'Syncing brains with GitHub failed {streak} times in a row, '
+        'so the backup is not being updated. '
+        f'Last error: {error}\n'
+        'Open the Self-learning page, Sync brains with GitHub box, to check and click Sync now.'
+    )
+    return localefmt.chu(vietnamese, english)
+
+
+def _apply(settings: dict, outcome: dict, bell, day: str) -> dict | None:
+    """Update the counters; return the bell notice when one is filed, else None."""
+    if outcome.get('busy'):
+        # A manual "Sync now" overlapping a long scheduled run: the lock was taken, nothing failed.
+        return None
+    if outcome.get('ok'):
+        settings['fail_streak'] = 0
+        # This key belongs to the notice really filed, possibly on an earlier day.
+        earlier = str(settings.pop('alert_key', '') or '')
+        if earlier:
+            bell.read_by_dedup(earlier)
+        return None
+    run = 1 + int(settings.get('fail_streak') or 0)
+    settings['fail_streak'] = run
+    if run < ALERT_AFTER:
+        return None
+    message = str(outcome.get('error') or '').strip()[:ERROR_CHARS]
+    key = _notice_key(day)
+    settings['alert_key'] = key
+    return bell.add(
+        _notice_body(run, message),
+        kind='system',
+        source='backup',
+        level='important',
+        title=localefmt.chu('Sao lưu GitHub đang lỗi', 'GitHub backup is failing'),
+        dedup=key,
+    )
+
+
+def record(backup_cfg: dict, result: dict, *, inbox=None, today: str = '') -> dict:
+    """Fold one sync `result` into `backup_cfg` (the settings' `backup` section, changed in place).
+
+    Files a bell notice once failures repeat and returns it, otherwise {}. Errors are logged,
+    never raised."""
+    bell = inbox
+    if bell is None:
+        import inbox as default_bell
+
+        bell = default_bell
+    day = today or time.strftime('%Y-%m-%d')
+    notice = {}
     try:
-        if result.get("busy"):
-            # Another sync holds the lock (a manual "Sync now" during a long scheduled one): not a failure.
-            return {}
-        if result.get("ok"):
-            backup_cfg["fail_streak"] = 0
-            filed = str(backup_cfg.pop("alert_key", "") or "")
-            if filed:
-                # The key of the notice actually filed, which may be from an earlier day than the recovery.
-                inbox.read_by_dedup(filed)
-            return {}
-        streak = int(backup_cfg.get("fail_streak") or 0) + 1
-        backup_cfg["fail_streak"] = streak
-        if streak < ALERT_AFTER:
-            return {}
-        error = str(result.get("error") or "").strip()[:300]
-        backup_cfg["alert_key"] = _dedup_key(day)
-        return inbox.add(localefmt.chu(
-            f"Đồng bộ brain với GitHub đã lỗi {streak} lần liên tiếp, bản sao lưu đang không được cập nhật. "
-            f"Lỗi gần nhất: {error}\nMở trang Tự học, khung Đồng bộ brain với GitHub, để xem và bấm Đồng bộ ngay.",
-            f"Syncing brains with GitHub failed {streak} times in a row, so the backup is not being updated. "
-            f"Last error: {error}\nOpen the Self-learning page, Sync brains with GitHub box, to check and click Sync now."),
-            kind="system", source="backup", level="important",
-            title=localefmt.chu("Sao lưu GitHub đang lỗi", "GitHub backup is failing"),
-            dedup=_dedup_key(day))
-    except Exception as e:  # noqa: BLE001
-        print(f"[backup alert] {type(e).__name__}: {e}", file=sys.stderr)
-        return {}
+        filed = _apply(backup_cfg, result, bell, day)
+    except Exception as exc:  # noqa: BLE001
+        print(f'[backup alert] {type(exc).__name__}: {exc}', file=sys.stderr)
+    else:
+        if filed is not None:
+            notice = filed
+    return notice

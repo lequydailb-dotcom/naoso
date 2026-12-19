@@ -1,95 +1,180 @@
-// The Copy button of a code block works in every container that renders markdown (main chat, Team chat, file viewer),
-// not only inside the main chat's #chatArea. chat-render.js owns one delegated listener on the document.
+// A code block's Copy button works in every place that renders markdown (main chat, Team chat, file
+// viewer), not only inside #chatArea of the main chat. chat-render.js owns a single delegated listener
+// on the document.
 //
 //     node tests/js/test_code_copy_anywhere.js
-"use strict";
-const fs = require("fs");
-const path = require("path");
-const vm = require("vm");
-const D = path.join(__dirname, "..", "..", "dashboard");
-const src = fs.readFileSync(path.join(D, "chat-render.js"), "utf8");
-const actsSrc = fs.readFileSync(path.join(D, "chat-acts.js"), "utf8");
-const app = fs.readFileSync(path.join(D, "app.js"), "utf8");
-const indexHtml = fs.readFileSync(path.join(D, "index.html"), "utf8");
-let fails = 0;
-function check(name, cond, extra) {
-  console.log((cond ? "ok   " : "FAIL ") + name + (cond || !extra ? "" : "  " + extra));
-  if (!cond) fails++;
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const dashboardDir = path.join(__dirname, '..', '..', 'dashboard');
+const readDashboard = (name) => fs.readFileSync(path.join(dashboardDir, name), 'utf8');
+const renderJs = readDashboard('chat-render.js');
+const chatActsJs = readDashboard('chat-acts.js');
+const appJs = readDashboard('app.js');
+const indexHtml = readDashboard('index.html');
+
+let failures = 0;
+function check(label, passed, detail) {
+  const note = !passed && detail ? '  ' + detail : '';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + note);
+  if (!passed) failures++;
 }
 
-// A minimal browser: chat-render.js only needs addEventListener on document and window while it loads.
-function load(secure) {
+// The smallest browser chat-render.js can load in: it only registers listeners on document and window.
+// `secure` toggles window.isSecureContext, which decides between the clipboard API and execCommand.
+function loadPage(secure) {
   const listeners = { click: [] };
-  const copied = [];
-  const execs = [];
-  const document = {
-    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
-    createElement() {
-      return { style: {}, select() {}, remove() {}, set value(v) { this._v = v; }, get value() { return this._v; } };
+  const clipboardWrites = [];
+  const domCalls = [];
+  const fakeDocument = {
+    addEventListener(type, handler) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(handler);
     },
-    querySelector() { return null; },
-    execCommand(cmd) { execs.push(cmd); return true; },
-    body: { appendChild(n) { execs.push("append:" + n.value); }, classList: { add() {}, remove() {} } },
+    querySelector: () => null,
+    execCommand(command) {
+      domCalls.push(command);
+      return true;
+    },
+    createElement: () => ({
+      style: {},
+      select() {},
+      remove() {},
+      get value() {
+        return this._v;
+      },
+      set value(text) {
+        this._v = text;
+      },
+    }),
+    body: {
+      classList: { add() {}, remove() {} },
+      appendChild(node) {
+        domCalls.push('append:' + node.value);
+      },
+    },
   };
-  const window = {
-    t: (k) => (k === "app.copied" ? "Copied" : k),
-    ic: (n) => "<svg data-ic=\"" + n + "\"></svg>",
+  const fakeWindow = {
+    document: fakeDocument,
     isSecureContext: secure,
     addEventListener() {},
+    t: (key) => (key === 'app.copied' ? 'Copied' : key),
+    ic: (name) => '<svg data-ic="' + name + '"></svg>',
   };
-  const navigator = { clipboard: { writeText: (s) => { copied.push(s); return Promise.resolve(); } } };
-  const ctx = { window, document, navigator, history: {}, setTimeout, clearTimeout, console, Promise };
-  window.document = document;
-  vm.createContext(ctx);
-  vm.runInContext(src, ctx);
-  vm.runInContext(actsSrc, ctx);   // index.html loads chat-acts.js (the shared copy helper) after chat-render.js
-  return { listeners, copied, execs, window };
-}
-
-// The button as chat-render.js draws it: .code-wrap > .code-head > button.code-copy, and a <pre> in the wrap.
-function codeButton(container) {
-  const pre = { innerText: "print(1)\n" };
-  const wrap = { querySelector: (s) => (s === "pre" ? pre : null), parentNode: container };
-  const btn = {
-    textContent: "⧉ Copy", innerHTML: "⧉ Copy", tagName: "BUTTON",
-    classList: { contains: (c) => c === "code-copy" },
-    closest: (s) => (s === ".code-wrap" ? wrap : null),
+  const clipboard = {
+    writeText: (text) => {
+      clipboardWrites.push(text);
+      return Promise.resolve();
+    },
   };
-  return btn;
+  const sandbox = vm.createContext({
+    window: fakeWindow,
+    document: fakeDocument,
+    navigator: { clipboard },
+    history: {},
+    setTimeout,
+    clearTimeout,
+    console,
+    Promise,
+  });
+  vm.runInContext(renderJs, sandbox);
+  // index.html loads chat-acts.js (the shared copy helper) right after chat-render.js.
+  vm.runInContext(chatActsJs, sandbox);
+  return { listeners, copied: clipboardWrites, execs: domCalls };
 }
 
-function click(env, target) {
-  const e = { target, button: 0, preventDefault() {}, stopPropagation() {}, defaultPrevented: false };
-  env.listeners.click.forEach((fn) => { try { fn(e); } catch (err) { /* other handlers need more DOM */ } });
+// The button the way chat-render.js draws it: .code-wrap > .code-head > button.code-copy, with a <pre>
+// inside the same wrap.
+function makeCopyButton(container) {
+  const pre = { innerText: 'print(1)\n' };
+  const wrap = {
+    parentNode: container,
+    querySelector: (selector) => (selector === 'pre' ? pre : null),
+  };
+  return {
+    tagName: 'BUTTON',
+    textContent: '⧉ Copy',
+    innerHTML: '⧉ Copy',
+    classList: { contains: (name) => name === 'code-copy' },
+    closest: (selector) => (selector === '.code-wrap' ? wrap : null),
+  };
 }
 
-(async function () {
-  const env = load(true);
-  check("chat-render.js registers click listeners on the document", env.listeners.click.length > 0);
-  const btn = codeButton({ id: "team-msgs" });   // a Team message list, not #chatArea
-  click(env, btn);
-  await new Promise((r) => setTimeout(r, 5));
-  check("clicking Copy of a code block in the Team chat copies the code", env.copied.length === 1 && env.copied[0] === "print(1)\n",
-    JSON.stringify(env.copied));
-  check("the button says Copied", /data-ic="check"/.test(btn.innerHTML) && /Copied/.test(btn.innerHTML), btn.innerHTML);
+function clickOn(page, target) {
+  const event = {
+    target,
+    button: 0,
+    defaultPrevented: false,
+    preventDefault() {},
+    stopPropagation() {},
+  };
+  for (const handler of page.listeners.click) {
+    try {
+      handler(event);
+    } catch (error) {
+      // Other click handlers in the file expect more DOM than this fake offers.
+    }
+  }
+}
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-  const plain = load(false);
-  const b2 = codeButton({});
-  click(plain, b2);
-  await new Promise((r) => setTimeout(r, 5));
-  check("plain HTTP (no secure context): falls back to a hidden textarea and execCommand",
-    plain.copied.length === 0 && plain.execs.indexOf("copy") >= 0 && plain.execs.indexOf("append:print(1)\n") >= 0,
-    JSON.stringify(plain.execs));
+(async () => {
+  const securePage = loadPage(true);
+  check(
+    'chat-render.js registers click listeners on the document',
+    securePage.listeners.click.length > 0,
+  );
+  const teamButton = makeCopyButton({ id: 'team-msgs' }); // a Team message list, not #chatArea
+  clickOn(securePage, teamButton);
+  await settle();
+  check(
+    'Copy on a code block in the Team chat copies the code',
+    securePage.copied.length === 1 && securePage.copied[0] === 'print(1)\n',
+    JSON.stringify(securePage.copied),
+  );
+  check(
+    'the button then says Copied',
+    /data-ic="check"/.test(teamButton.innerHTML) && /Copied/.test(teamButton.innerHTML),
+    teamButton.innerHTML,
+  );
 
-  const other = load(true);
-  click(other, { classList: { contains: () => false }, closest: () => null, tagName: "SPAN" });
-  check("a click elsewhere copies nothing", other.copied.length === 0);
+  const httpPage = loadPage(false);
+  clickOn(httpPage, makeCopyButton({}));
+  await settle();
+  check(
+    'plain HTTP (no secure context): falls back to a hidden textarea plus execCommand',
+    httpPage.copied.length === 0 &&
+      httpPage.execs.indexOf('copy') >= 0 &&
+      httpPage.execs.indexOf('append:print(1)\n') >= 0,
+    JSON.stringify(httpPage.execs),
+  );
 
-  check("app.js no longer carries its own code-copy handler on #chatArea", !/classList\.contains\("code-copy"\)/.test(app));
-  check("the document-level handler lives in chat-render.js",
-    /document\.addEventListener\("click", function \(e\) \{\s*var t = e\.target;\s*if \(!t \|\| !t\.classList \|\| !t\.classList\.contains\("code-copy"\)\) return;/.test(src));
-  check("chat-render.js cache bumped", Number((indexHtml.match(/chat-render\.js\?v=(\d+)/) || [])[1] || 0) >= 22);
+  const elsewherePage = loadPage(true);
+  clickOn(elsewherePage, {
+    tagName: 'SPAN',
+    classList: { contains: () => false },
+    closest: () => null,
+  });
+  check('a click anywhere else copies nothing', elsewherePage.copied.length === 0);
 
-  if (fails) { console.log("\nFAIL - test_code_copy_anywhere: " + fails); process.exit(1); }
-  console.log("\nOK - test_code_copy_anywhere");
+  check(
+    'app.js no longer has its own code-copy handler on #chatArea',
+    !/classList\.contains\("code-copy"\)/.test(appJs),
+  );
+  check(
+    'the document-level handler lives in chat-render.js',
+    /const codeCopyClicked = \(event\) => \{\s*var button = event\.target;\s*if \(!button \|\| !button\.classList \|\| !button\.classList\.contains\('code-copy'\)\) return;/.test(
+      renderJs,
+    ) && /document\.addEventListener\('click', codeCopyClicked\);/.test(renderJs),
+  );
+  const renderVersion = Number((indexHtml.match(/chat-render\.js\?v=(\d+)/) || [])[1] || 0);
+  check('chat-render.js cache version bumped', renderVersion >= 22);
+
+  if (failures) {
+    console.log('\nFAIL - test_code_copy_anywhere: ' + failures);
+    process.exit(1);
+  }
+  console.log('\nOK - test_code_copy_anywhere');
 })();

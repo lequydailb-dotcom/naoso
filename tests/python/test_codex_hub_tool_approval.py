@@ -1,21 +1,27 @@
-"""Bug: Codex refused every Naota hub tool call whenever Naota put it in a sandbox.
+"""Codex in a sandbox must be allowed to call NAOSO hub tools without asking anyone.
 
-Naota never runs Codex interactively: `codex exec --ask-for-approval never`, app-server `approvalPolicy: "never"`.
-Under a sandbox (read-only for suggest jobs and restricted workflow steps, workspace-write for auto jobs and gated
-Team steps) Codex asks for approval before an MCP tool call, so every hub call ended in "MCP tool call requires
-approval, but approval policy is never" and background jobs on Codex read no data. Fix: the hub entry of the Codex
-profile carries `default_tools_approval_mode = "approve"`; the hub itself still enforces X-Naota-Mode.
+The bug: NAOSO never runs Codex interactively (`codex exec --ask-for-approval never`, and
+`approvalPolicy: "never"` on the app-server). Once a sandbox is on (read-only for suggest jobs
+and restricted workflow steps, workspace-write for auto jobs and gated Team steps), Codex wants
+an approval for every MCP tool call. With nobody to approve, each hub call failed with "MCP
+tool call requires approval, but approval policy is never", and background Codex jobs ran with
+no data. Now the hub entry of the Codex profile has `default_tools_approval_mode = "approve"`;
+the hub keeps enforcing X-Naota-Mode on its side.
 
-Checked here without a Codex binary:
-  - the profile still parses as TOML, the key sits in the `naota` server table next to its `url`, headers unchanged;
-  - the app-server path (codex_steer.profile_overrides) passes the key as a `-c` override;
-  - an extra ChatGPT account's folder (plan_accounts.prepare) gets a copy that carries it, replacing an older copy;
-  - the chat channel block tells the model not to "fix" a refusal by editing ~/.codex/config.toml.
-When a real Codex is installed (PATH or NAOTA_CODEX_BIN), it must still load the profile (`codex -p <name> mcp list`).
+Checked without any Codex binary:
+  * the profile still parses, the key sits in the `naota` server table next to `url`, and the
+    headers did not change;
+  * codex_steer.profile_overrides gives the app-server the same key as a `-c` override;
+  * plan_accounts.prepare writes a fresh copy with the key into an extra ChatGPT account
+    folder, replacing an outdated copy;
+  * the chat channel block warns the model off "fixing" a refusal in ~/.codex/config.toml.
+When a real Codex is around (PATH or NAOTA_CODEX_BIN), `codex -p <name> mcp list` must still
+load the profile.
 
     python tests/run.py codex_hub_tool_approval
 """
-from _paths import ROOT, SERVER  # noqa: E402,F401
+
+import _paths  # noqa: F401
 import json
 import os
 import shutil
@@ -26,115 +32,174 @@ import time
 import tomllib
 from pathlib import Path
 
-# Hard-set, not setdefault: this test writes a Codex profile under HOME and account folders under the state dir.
-_TMP = Path(tempfile.mkdtemp(prefix="naota-codex-approval-"))
-os.environ["NAOTA_STATE_DIR"] = str(_TMP / "state")
-os.environ["HOME"] = str(_TMP / "home")
-os.environ["USERPROFILE"] = str(_TMP / "home")
-os.environ.pop("CODEX_HOME", None)
-for _d in ("state", "home"):
-    (_TMP / _d).mkdir(parents=True, exist_ok=True)
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-codex-approval-'))
+os.environ['NAOTA_STATE_DIR'] = str(SCRATCH / 'state')
+for home_variable in ('HOME', 'USERPROFILE'):
+    os.environ[home_variable] = str(SCRATCH / 'home')
+os.environ.pop('CODEX_HOME', None)
+for folder in ('state', 'home'):
+    (SCRATCH / folder).mkdir(parents=True, exist_ok=True)
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8')
 
 import channel_context  # noqa: E402
 import codex_steer  # noqa: E402
 import mcp_hub  # noqa: E402
 import plan_accounts  # noqa: E402
 
-fails = []
+failures = []
+
+APPROVAL_KEY = getattr(mcp_hub, 'CODEX_TOOLS_APPROVAL_KEY', 'default_tools_approval_mode')
+APPROVAL_FLAG = f'mcp_servers.naota.{APPROVAL_KEY}="approve"'
+CHATGPT = 'openai-oauth'
+STALE_COPY = '[mcp_servers.naota]\nurl = "http://127.0.0.1:7777/hub/mcp"\n'
 
 
-def check(name, cond, detail=""):
-    print(("ok   " if cond else "FAIL ") + name + (f"  [{detail}]" if detail and not cond else ""))
-    if not cond:
-        fails.append(name)
+def check(label, passed, shown='') -> None:
+    tail = f'  [{shown}]' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-def load(path):
+def load_toml(path):
+    """Parsed table plus a flag that says whether the file could be read and parsed."""
     try:
-        return tomllib.loads(Path(path).read_text(encoding="utf-8")), True
+        text = Path(path).read_text(encoding='utf-8')
+        return tomllib.loads(text), True
     except (OSError, tomllib.TOMLDecodeError):
         return {}, False
 
 
-def hub_entry(cfg):
-    return (cfg.get("mcp_servers") or {}).get("naota") or {}
+def naota_server(table):
+    return (table.get('mcp_servers') or {}).get('naota') or {}
 
 
-# Read with getattr so this file still runs (and turns RED) on a tree without the fix.
-KEY = getattr(mcp_hub, "CODEX_TOOLS_APPROVAL_KEY", "default_tools_approval_mode")
-OVERRIDE = f'mcp_servers.naota.{KEY}="approve"'
+def backdate_one_hour(path):
+    stamp = time.time() - 3600
+    os.utime(path, (stamp, stamp))
 
-# ---- the shared profile ----
-name = mcp_hub.codex_profile("full")
-check("profile written under its usual name", name == mcp_hub.codex_profile_name(), name)
-cfg, parsed = load(mcp_hub.codex_profile_path())
-check("profile still parses as TOML", parsed)
-entry = hub_entry(cfg)
-check("hub entry approves its own tool calls", entry.get(KEY) == "approve", entry)
-check("the key sits in the server table, not among the HTTP headers", KEY not in (entry.get("http_headers") or {}))
-check("hub entry keeps its url (without one Codex refuses the whole file: 'invalid transport')",
-      entry.get("url") == mcp_hub.hub_url(), entry.get("url"))
-headers = entry.get("http_headers") or {}
-check("headers unchanged: hub token, mode full, engine codex",
-      str(headers.get("Authorization", "")).startswith("Bearer ") and headers.get("X-Naota-Mode") == "full"
-      and headers.get("X-Naota-Engine") == "codex", headers)
-check("the profile holds the hub entry only", set(cfg.get("mcp_servers") or {}) == {"naota"}, cfg.get("mcp_servers"))
 
-# ---- app-server (chat turns): the profile is flattened into -c overrides ----
-overrides = codex_steer.profile_overrides(name, Path.home() / ".codex")
-check("app-server gets the approval as a -c override", OVERRIDE in overrides, overrides)
-
-# ---- an extra ChatGPT account (its own CODEX_HOME) ----
-PROVIDER = "openai-oauth"
-folder = plan_accounts.home(PROVIDER, "acct2")
-check("extra account folder exists", folder is not None and Path(folder).is_dir(), folder)
-copy = Path(folder) / mcp_hub.codex_profile_path().name
-# A copy left from before the fix: older than account 1's profile, without the key.
-copy.write_text('[mcp_servers.naota]\nurl = "http://127.0.0.1:7777/hub/mcp"\n', encoding="utf-8")
-old = time.time() - 3600
-os.utime(copy, (old, old))
-plan_accounts.prepare(PROVIDER, folder)
-copy_cfg, copy_parsed = load(copy)
-check("extra account's profile copy parses as TOML", copy_parsed)
-check("extra account's profile copy approves hub calls too", hub_entry(copy_cfg).get(KEY) == "approve",
-      hub_entry(copy_cfg))
-check("app-server on the extra account passes the approval",
-      OVERRIDE in codex_steer.profile_overrides(name, Path(folder)))
-
-# ---- model guidance: a refusal is not fixed by editing the user's Codex config ----
-block = channel_context.build_channel_block("dashboard", port=7777)
-check("chat block warns against a hand-written mcp_servers.naota in ~/.codex/config.toml",
-      "~/.codex/config.toml" in block and "mcp_servers.naota" in block)
-
-# ---- a real Codex, when installed, still loads the profile ----
-codex = os.environ.get("NAOTA_CODEX_BIN") or shutil.which("codex")
-if codex:
-    env = dict(os.environ, CODEX_HOME=str(Path.home() / ".codex"))
+def listed_servers(stdout):
     try:
-        version = subprocess.run([codex, "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
-        r = subprocess.run([codex, "-p", name, "mcp", "list", "--json"], capture_output=True, text=True,
-                           timeout=60, env=env, cwd=str(_TMP))
-        if "profile" in (r.stderr or "") and "not found" in (r.stderr or ""):
-            print(f"skip real Codex check: {version} has no profile files")
-        else:
-            listed = []
-            try:
-                listed = [s.get("name") for s in json.loads(r.stdout or "[]")]
-            except (ValueError, AttributeError):
-                pass
-            check(f"real Codex ({version}) loads the profile with the key", r.returncode == 0 and "naota" in listed,
-                  (r.stderr or "")[-300:])
-    except (OSError, subprocess.TimeoutExpired) as e:
-        print(f"skip real Codex check: {type(e).__name__}: {e}")
-else:
-    print("skip real Codex check: no codex binary")
+        return [server.get('name') for server in json.loads(stdout or '[]')]
+    except (ValueError, AttributeError):
+        return []
 
-if fails:
-    print(f"\nFAIL {len(fails)}: " + "; ".join(fails))
+
+def run_quietly(argv, timeout, **options):
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, **options)
+
+
+def check_with_real_codex(profile):
+    """Load the profile with an installed Codex, or say why that step is skipped."""
+    binary = os.environ.get('NAOTA_CODEX_BIN') or shutil.which('codex')
+    if not binary:
+        print('skip real Codex check: no codex binary')
+        return
+    env = {**os.environ, 'CODEX_HOME': str(Path.home() / '.codex')}
+    try:
+        version = run_quietly([binary, '--version'], 30).stdout.strip()
+        listing = run_quietly(
+            [binary, '-p', profile, 'mcp', 'list', '--json'], 60, env=env, cwd=str(SCRATCH)
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f'skip real Codex check: {type(exc).__name__}: {exc}')
+        return
+    stderr = listing.stderr or ''
+    if 'profile' in stderr and 'not found' in stderr:
+        print(f'skip real Codex check: {version} has no profile files')
+        return
+    check(
+        f'an installed Codex ({version}) loads the profile that has the key',
+        listing.returncode == 0 and 'naota' in listed_servers(listing.stdout),
+        stderr[-300:],
+    )
+
+
+def check_shared_profile():
+    profile = mcp_hub.codex_profile('full')
+    check('the profile keeps its usual name', profile == mcp_hub.codex_profile_name(), profile)
+    table, parsed = load_toml(mcp_hub.codex_profile_path())
+    check('the profile is still valid TOML', parsed)
+    server = naota_server(table)
+    headers = server.get('http_headers') or {}
+    check(
+        'the hub entry approves calls to its own tools',
+        server.get(APPROVAL_KEY) == 'approve',
+        server,
+    )
+    check('the key is a server setting, not an HTTP header', APPROVAL_KEY not in headers)
+    check(
+        "the hub entry still has its url (Codex drops the whole file otherwise: 'invalid transport')",
+        server.get('url') == mcp_hub.hub_url(),
+        server.get('url'),
+    )
+    check(
+        'headers as before: bearer token, mode full, engine codex',
+        str(headers.get('Authorization', '')).startswith('Bearer ')
+        and headers.get('X-Naota-Mode') == 'full'
+        and headers.get('X-Naota-Engine') == 'codex',
+        headers,
+    )
+    check(
+        'the hub is the only server in the profile',
+        set(table.get('mcp_servers') or {}) == {'naota'},
+        table.get('mcp_servers'),
+    )
+    return profile
+
+
+def check_app_server(profile):
+    # Chat turns run on the app-server, which gets the profile as -c overrides.
+    overrides = codex_steer.profile_overrides(profile, Path.home() / '.codex')
+    check(
+        'the app-server receives the approval as a -c override',
+        APPROVAL_FLAG in overrides,
+        overrides,
+    )
+
+
+def check_extra_account(profile):
+    # A second ChatGPT account has a CODEX_HOME of its own, and an old copy there must go.
+    folder = plan_accounts.home(CHATGPT, 'acct2')
+    check(
+        'the extra account folder is created', folder is not None and Path(folder).is_dir(), folder
+    )
+    copy = Path(folder) / mcp_hub.codex_profile_path().name
+    copy.write_text(STALE_COPY, encoding='utf-8')
+    backdate_one_hour(copy)
+    plan_accounts.prepare(CHATGPT, folder)
+    table, parsed = load_toml(copy)
+    check('the profile copy of the extra account is valid TOML', parsed)
+    check(
+        'the profile copy of the extra account approves hub calls as well',
+        naota_server(table).get(APPROVAL_KEY) == 'approve',
+        naota_server(table),
+    )
+    check(
+        'the app-server of the extra account gets the approval too',
+        APPROVAL_FLAG in codex_steer.profile_overrides(profile, Path(folder)),
+    )
+
+
+def check_chat_warning():
+    # A refusal must not tempt the model into editing the Codex config of the user.
+    block = channel_context.build_channel_block('dashboard', port=7777)
+    check(
+        'the chat block warns against writing mcp_servers.naota into ~/.codex/config.toml',
+        '~/.codex/config.toml' in block and 'mcp_servers.naota' in block,
+    )
+
+
+profile = check_shared_profile()
+check_app_server(profile)
+check_extra_account(profile)
+check_chat_warning()
+check_with_real_codex(profile)
+
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + '; '.join(failures))
     sys.exit(1)
-print("OK - test_codex_hub_tool_approval")
+print('OK - test_codex_hub_tool_approval')

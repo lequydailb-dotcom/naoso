@@ -1,175 +1,166 @@
-"""Mã xác thực 2 lớp (TOTP - RFC 6238) cho cổng đăng nhập NAOSO.
+"""Two-factor login codes (TOTP, RFC 6238) for the NAOSO login gate.
 
-Module này CỐ Ý thuần tuý: chỉ toán và chuỗi, không đọc/ghi cấu hình, không import `config`.
-Nơi lưu secret và mã khôi phục là `config.py`; nơi ráp vào cổng đăng nhập là `main.py`. Tách
-như vậy để test chạy offline được và để không đẻ thêm một vòng import quanh `config`.
+Pure on purpose: only arithmetic and strings. Storing the secret and the recovery codes is the job
+of `config.py`, and wiring this into the login gate is the job of `main.py`. Keeping config out of
+here means the tests run offline and no new import cycle forms around `config`.
 
-Vì sao tự viết thay vì thêm thư viện: TOTP là HMAC-SHA1 trên một bộ đếm 30 giây, đúng 20 dòng
-thật sự, và nó đã đứng yên từ RFC 6238 (2011). Thêm một dependency cho ngần đó code là đổi một
-thứ mình đọc hết được lấy một thứ mình không kiểm soát, ngay tại cổng đăng nhập.
+Why no library: TOTP is an HMAC-SHA1 over a 30-second counter, a couple of dozen lines that have
+not moved since 2011. Pulling in a dependency for that would trade code we can read in full for
+code we do not control, right at the front door.
 
-CHỐNG DÙNG LẠI MÃ: `kiem()` trả về bước thời gian đã khớp, và nơi gọi PHẢI lưu lại rồi từ chối
-mọi bước <= bước đã dùng. Thiếu vế đó thì một mã bị nhìn trộm còn xài được suốt 90 giây - đó là
-lỗ mà phần lớn bản TOTP tự viết mắc phải, vì nó không lộ ra trong lúc dùng thử.
-"""
+Replay guard: `kiem()` returns the time step it matched. The caller must store that step and refuse
+every step at or below it afterwards, otherwise a code someone glimpsed stays usable for the whole
+90-second window."""
+
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
 import secrets
-import struct
 import time
+import sys
 import unicodedata
+from io import BytesIO
 from urllib.parse import quote
 
-CHU_KY = 30            # giây mỗi bước, mặc định của RFC và của mọi app Authenticator
-SO_CHU_SO = 6
-CUA_SO = 1             # chấp nhận lệch 1 bước hai phía → bù đồng hồ điện thoại lệch tối đa 30s
+CHU_KY: int = 30  # seconds per step; the RFC default and what every authenticator app assumes
+SO_CHU_SO: int = 6
+CUA_SO: int = 1  # accept one step of drift either way, so a phone clock up to 30s off still works
 
-# Bảng chữ mã khôi phục: bỏ 0/O/1/I/L để người ta chép tay không nhầm. Mã khôi phục hay được
-# in ra giấy rồi gõ lại lúc hoảng (mất điện thoại), nên dễ đọc quan trọng hơn ngắn.
-_CHU_KHOI_PHUC = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-SO_MA_KHOI_PHUC = 10
+# Recovery code alphabet without 0, O, 1, I and L. People copy these codes from paper in a panic
+# after losing a phone, so being easy to read matters more than being short.
+_CHU_KHOI_PHUC = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+SO_MA_KHOI_PHUC: int = 10
 
-
-def sinh_secret(so_byte: int = 20) -> str:
-    """Secret base32 cho app Authenticator. 20 byte = 160 bit, đúng khuyến nghị của RFC 4226."""
-    return base64.b32encode(secrets.token_bytes(so_byte)).decode("ascii").rstrip("=")
-
-
-def _giai_secret(secret: str) -> bytes:
-    s = (secret or "").strip().replace(" ", "").upper()
-    s += "=" * (-len(s) % 8)          # base32 đòi bội số của 8; secret hiển thị thường bỏ đệm
-    return base64.b32decode(s, casefold=True)
+# Label pieces are capped in characters (not bytes). The workspace name appears twice in the URI,
+# so a long one quickly pushes the QR to a version too dense for a phone camera to read off a
+# monitor. 24 characters keeps the code scannable even when every letter carries a diacritic.
+_LABEL_CHARS = 24
 
 
-def buoc_hien_tai(luc: float | None = None) -> int:
-    return int((time.time() if luc is None else luc) // CHU_KY)
+def sinh_secret(nbytes: int = 20) -> str:
+    """A fresh base32 secret for an authenticator app (20 bytes = 160 bits, as RFC 4226 advises)."""
+    raw = secrets.token_bytes(nbytes)
+    return base64.b32encode(raw).decode('ascii').rstrip('=')
 
 
-def ma_cua_buoc(secret: str, buoc: int) -> str:
-    """Mã 6 chữ số của một bước thời gian. Đây là toàn bộ RFC 6238."""
-    khoa = _giai_secret(secret)
-    dam = hmac.new(khoa, struct.pack(">Q", max(0, int(buoc))), hashlib.sha1).digest()
-    lech = dam[-1] & 0x0F                                   # truncation động
-    so = struct.unpack(">I", dam[lech:lech + 4])[0] & 0x7FFFFFFF
-    return str(so % (10 ** SO_CHU_SO)).zfill(SO_CHU_SO)
+def _secret_bytes(secret: str) -> bytes:
+    """Decode a secret the way users paste it: spaces, lower case and missing padding allowed."""
+    compact = (secret or '').strip().replace(' ', '').upper()
+    padding = '=' * (-len(compact) % 8)
+    return base64.b32decode(compact + padding, casefold=True)
 
 
-def kiem(secret: str, ma: str, *, buoc_da_dung: int = 0, luc: float | None = None,
-         cua_so: int = CUA_SO) -> int | None:
-    """Mã có đúng không. Trả BƯỚC đã khớp (để nơi gọi ghi lại), None nếu sai.
-
-    `buoc_da_dung` là bước của lần đăng nhập thành công gần nhất: mọi bước <= nó bị từ chối,
-    nên một mã đã dùng thì dùng lại không được nữa dù còn trong cửa sổ 30 giây.
-    """
-    ma = "".join(ch for ch in str(ma or "") if ch.isdigit())
-    if len(ma) != SO_CHU_SO or not (secret or "").strip():
-        return None
-    hien_tai = buoc_hien_tai(luc)
-    for d in range(-cua_so, cua_so + 1):
-        b = hien_tai + d
-        if b <= int(buoc_da_dung or 0) or b < 0:
-            continue                                        # đã dùng rồi → không nhận lại
-        if hmac.compare_digest(ma_cua_buoc(secret, b), ma):
-            return b
-    return None
+def buoc_hien_tai(at: float | None = None) -> int:
+    """The time step that contains `at` (now when omitted)."""
+    moment = time.time() if at is None else at
+    return int(moment // CHU_KY)
 
 
-def _sach(s: str) -> str:
-    """Dọn nhãn otpauth, GIỮ NGUYÊN dấu tiếng Việt.
-
-    Bản đầu bóc sạch dấu ("Nguyễn Văn A" -> "Nguyen Van A") vì sợ app Authenticator hiện chuỗi hỏng.
-    Nỗi sợ đó lỗi thời: Key Uri Format cho phép nhãn là UTF-8 phần trăm-mã-hoá, và các app
-    phổ biến (Google, Microsoft, 1Password, Bitwarden) đọc đúng từ lâu. Với một sản phẩm dùng
-    tiếng Việt thì hiện đúng tên người ta đáng giá hơn nhiều so với rủi ro đó.
-
-    Chỉ còn bỏ đúng hai nhóm gây hỏng THẬT:
-      - ký tự điều khiển (xuống dòng, tab...) - làm vỡ chuỗi URI;
-      - dấu ':' - nó là dấu ngăn giữa issuer và tên tài khoản, lọt vào là hỏng cú pháp nhãn.
-    """
-    s = unicodedata.normalize("NFC", str(s or ""))
-    return "".join(ch for ch in s if ch.isprintable() and ch != ":").strip()
+def ma_cua_buoc(secret: str, step: int) -> str:
+    """The numeric code for one time step: HOTP over the step counter, as RFC 6238 defines."""
+    counter = max(0, int(step)).to_bytes(8, 'big')
+    digest = hmac.new(_secret_bytes(secret), counter, hashlib.sha1).digest()
+    start = digest[-1] & 0x0F  # dynamic truncation picks four bytes from here
+    window = int.from_bytes(digest[start : start + 4], 'big')
+    value = (window & 0x7FFFFFFF) % (10**SO_CHU_SO)
+    return f'{value:0{SO_CHU_SO}d}'
 
 
-def otpauth_uri(secret: str, ten_dang_nhap: str, ten_workspace: str = "NAOTA") -> str:
-    """Chuỗi `otpauth://` để app Authenticator quét QR hoặc nhập tay.
-
-    CHỈ kèm `algorithm`/`digits`/`period` khi chúng KHÁC mặc định. Ba giá trị SHA1 / 6 số /
-    30 giây là mặc định của Key Uri Format và mọi app Authenticator đều tự hiểu, nên viết ra
-    không thêm thông tin gì - chỉ làm chuỗi dài thêm 34 ký tự.
-
-    Nghe như chuyện thẩm mỹ nhưng không phải: chuỗi dài đẩy QR từ phiên bản 6 lên 8, tức từ
-    41x41 ô lên 49x49 ô trong cùng một khung hình. Ô nhỏ đi là camera điện thoại soi màn hình
-    máy tính không bắt được nữa - đúng lỗi đã gặp.
-    """
-    # Cắt ngắn tên: tên workspace nằm HAI chỗ trong URI (đầu nhãn + tham số issuer) nên mỗi ký
-    # tự tốn gấp đôi. Đo thật: workspace 48 ký tự đẩy QR từ v6 (49 ô) lên v11 (69 ô) - đủ để
-    # quét không ra nữa. Người dùng đặt tên dài không có lỗi gì, nên chặn ở đây thay vì để họ
-    # gặp một cái QR hỏng mà không hiểu vì sao.
-    # Cắt ở 24 KÝ TỰ chứ không phải 24 byte: chữ có dấu chiếm 6 ký tự sau khi mã hoá ("ý" ->
-    # %C3%BD), nên cùng một giới hạn thì tên tiếng Việt tốn chỗ hơn tên không dấu. Đã đo: kể cả
-    # 24 ký tự có dấu hết thì QR vẫn giữ 8px mỗi ô, tức vẫn quét thoải mái.
-    issuer = _sach(ten_workspace)[:24].strip() or "Naota"
-    tai_khoan = _sach(ten_dang_nhap)[:24].strip() or "admin"
-    label = quote(f"{issuer}:{tai_khoan}", safe="")
-    uri = f"otpauth://totp/{label}?secret={secret}&issuer={quote(issuer, safe='')}"
-    # Ai đổi hằng số ở đầu file thì URI tự khai lại - bỏ im lặng ở đây là app sinh mã sai.
-    if SO_CHU_SO != 6:
-        uri += f"&digits={SO_CHU_SO}"
-    if CHU_KY != 30:
-        uri += f"&period={CHU_KY}"
-    return uri
+def _digits_only(text) -> str:
+    return ''.join(filter(str.isdigit, str(text or '')))
 
 
-def qr_svg(noi_dung: str) -> str:
-    """QR dạng SVG (chuỗi) cho `noi_dung`. "" nếu máy không có segno.
+def kiem(
+    secret: str,
+    ma: str,
+    *,
+    buoc_da_dung: int = 0,
+    at: float | None = None,
+    drift: int = CUA_SO,
+) -> int | None:
+    """The step a valid code belongs to (the caller records it), or None for a wrong code."""
+    # `buoc_da_dung` is the step of the last successful login. It and every earlier step are
+    # refused, so a code that worked once cannot be replayed inside its window.
+    typed = _digits_only(ma)
+    usable = len(typed) == SO_CHU_SO and bool((secret or '').strip())
+    centre = buoc_hien_tai(at)
+    lowest = max(int(buoc_da_dung or 0) + 1, 0, centre - drift)
+    steps = range(lowest, centre + drift + 1) if usable else ()
+    matches = (step for step in steps if hmac.compare_digest(ma_cua_buoc(secret, step), typed))
+    return next(matches, None)
 
-    Vẽ QR ở SERVER chứ không ở trình duyệt: dựng QR phía client cần một thư viện JS nữa, mà
-    thứ được mã hoá ở đây là secret 2FA - càng ít chỗ đi qua càng tốt. Không có segno thì trả
-    rỗng và giao diện lui về cho người dùng nhập tay secret; mất tiện, không mất tính năng.
-    """
+
+# The Key Uri Format allows a percent-encoded UTF-8 label and the common apps (Google, Microsoft,
+# 1Password, Bitwarden) show it correctly, so a person's real name keeps its diacritics. Only two
+# things are dropped because they truly break the URI: control characters, and ':' which separates
+# the issuer from the account name.
+def _clean_label(text: str) -> str:
+    """One otpauth label piece, NFC-composed, without control characters or ':'."""
+    composed = unicodedata.normalize('NFC', str(text or ''))
+    kept = [ch for ch in composed if ch != ':' and ch.isprintable()]
+    return ''.join(kept).strip()
+
+
+def _short_label(text: str, fallback: str) -> str:
+    return _clean_label(text)[:_LABEL_CHARS].strip() or fallback
+
+
+# `digits` and `period` are only written when they differ from the format's defaults (and the
+# algorithm is always the default SHA1). Spelling out defaults adds nothing but length, and a
+# longer string makes the QR denser, which is exactly what stopped phones from scanning it off a
+# screen before.
+def otpauth_uri(secret: str, ten_dang_nhap: str, ten_workspace: str = 'NAOSO') -> str:
+    """The `otpauth://` string an authenticator app scans from a QR code or takes typed in."""
+    issuer = _short_label(ten_workspace, 'NAOSO')
+    account = _short_label(ten_dang_nhap, 'admin')
+    label = quote(issuer + ':' + account, safe='')
+    params = [f'secret={secret}', 'issuer=' + quote(issuer, safe='')]
+    # The constants are read at call time: if someone changes them, the URI must say so, or the
+    # app would quietly generate codes the server never accepts.
+    for key, value, default in (('digits', SO_CHU_SO, 6), ('period', CHU_KY, 30)):
+        if value != default:
+            params.append(f'{key}={value}')
+    return f'otpauth://totp/{label}?' + '&'.join(params)
+
+
+# Drawn on the server so the 2FA secret does not pass through yet another client library. With no
+# QR the screen falls back to showing the secret for manual entry: less convenient, same feature.
+def qr_svg(text: str) -> str:
+    """An SVG QR code for `text`, or '' when segno is not installed."""
     try:
         import segno
     except Exception:
-        return ""
+        return ''
+    out = BytesIO()  # segno writes bytes even for SVG, a StringIO raises TypeError
     try:
-        import io
-        # segno GHI RA BYTES kể cả với kind="svg" - đưa StringIO vào là TypeError. Bọc except
-        # rồi trả "" nên lỗi này không hiện ra ở đâu cả: QR biến mất, giao diện lặng lẽ lui về
-        # nhập tay, và không ai biết vì sao. Nên vừa dùng BytesIO cho đúng, vừa in lỗi ra log.
-        buf = io.BytesIO()
-        # border=4: ĐÚNG CHUẨN QR. Vùng trắng quanh mã phải rộng 4 ô thì máy quét mới tách được
-        # mã ra khỏi nền. Bản cũ để 2 và đó là một trong ba lý do quét không ra.
-        #
-        # light="#fff": nền TRẮNG THẬT, không để trong suốt. Trước đây QR dựa vào màu nền của
-        # thẻ bọc nó; đúng ở tông sáng, nhưng ai đổi sang tông tối là mã đen nằm trên nền tối.
-        #
-        # scale=8: mỗi ô 8px thay vì 5. Người dùng soi điện thoại vào MÀN HÌNH máy tính chứ
-        # không phải vào tờ giấy, nên ô to là thứ quyết định quét được hay không.
-        segno.make(noi_dung, error="m").save(buf, kind="svg", scale=8, border=4,
-                                             dark="#111", light="#fff")
-        return buf.getvalue().decode("utf-8")
-    except Exception as e:  # noqa: BLE001 - thiếu QR không được làm hỏng cả màn bật 2FA
-        import sys
-        print(f"[totp qr] không vẽ được QR: {type(e).__name__}: {e}", file=sys.stderr)
-        return ""
+        # border=4 is the quiet zone the QR standard asks for; a solid white background keeps the
+        # code readable on a dark theme; 8px modules are what a phone needs to read a monitor.
+        symbol = segno.make(text, error='m')
+        symbol.save(out, kind='svg', scale=8, border=4, dark='#111', light='#fff')
+    except Exception as exc:  # noqa: BLE001 - a missing QR must not break turning 2FA on
+        sys.stderr.write(f'[totp qr] không vẽ được QR: {type(exc).__name__}: {exc}\n')
+        return ''
+    return out.getvalue().decode('utf-8')
 
 
-def sinh_ma_khoi_phuc(so_ma: int = SO_MA_KHOI_PHUC) -> list[str]:
-    """Danh sách mã khôi phục dạng 'ABCD-EFGH'. Dùng khi mất điện thoại.
-
-    KHÔNG có nó thì bật 2FA là tự đặt một cái bẫy: mất máy là mất luôn đường vào, và cách duy
-    nhất còn lại là SSH vào server sửa tay settings.json - đúng thứ người dùng bật 2FA để khỏi
-    phải làm.
-    """
-    def _khoi(n):
-        return "".join(secrets.choice(_CHU_KHOI_PHUC) for _ in range(n))
-    return [f"{_khoi(4)}-{_khoi(4)}" for _ in range(max(1, int(so_ma)))]
+def _random_block(length: int) -> str:
+    return ''.join(secrets.choice(_CHU_KHOI_PHUC) for _ in range(length))
 
 
-def chuan_hoa_ma_khoi_phuc(ma: str) -> str:
-    """'abcd efgh' / 'ABCD-EFGH' / 'abcdefgh' → 'ABCD-EFGH'. So sánh phải bỏ qua cách gõ."""
-    s = "".join(ch for ch in str(ma or "").upper() if ch in _CHU_KHOI_PHUC)
-    return f"{s[:4]}-{s[4:8]}" if len(s) == 8 else s
+# Without recovery codes, turning 2FA on sets a trap: lose the phone and the only way back in is
+# editing settings.json over SSH, the very chore 2FA users want to avoid.
+def sinh_ma_khoi_phuc(count: int = SO_MA_KHOI_PHUC) -> list[str]:
+    """Recovery codes shaped 'ABCD-EFGH', for the day the phone is lost."""
+    total = max(1, int(count))
+    return ['-'.join((_random_block(4), _random_block(4))) for _ in range(total)]
+
+
+def chuan_hoa_ma_khoi_phuc(typed: str) -> str:
+    """Normalise how a recovery code was typed: 'abcd efgh', 'abcdefgh' -> 'ABCD-EFGH'."""
+    letters = [ch for ch in str(typed or '').upper() if ch in _CHU_KHOI_PHUC]
+    joined = ''.join(letters)
+    if len(joined) != 8:
+        return joined
+    return joined[:4] + '-' + joined[4:]

@@ -1,216 +1,303 @@
-/* folder-picker.js - hộp CHỌN thư mục dùng chung cho cả dashboard.
+/* Shared folder chooser for the whole dashboard.
 
-   Vì sao có file này: app.js đã có một hộp chọn thư mục (#folderModal) nhưng nó GẮN CHẶT vào
-   một việc duy nhất - chọn brain: nút "Dùng folder này" của nó gọi thẳng addCustomBrain rồi
-   nạp lại graph. Mượn lại đúng cái hộp đó cho trang Coding thì mỗi lần bấm chọn thư mục code,
-   brain của người dùng cũng bị đổi theo. Nên phần TÁI DÙNG ĐƯỢC ở đây là bộ lớp CSS
-   (.folder-modal, .fm-*) và endpoint GET /browse: file này chỉ thêm đúng phần khung nối và
-   một hàm callback, không chép lại kiểu dáng nào.
+   The brain chooser in app.js (#folderModal) is hard-wired to one job: its confirm button
+   adds a brain and reloads the graph. Reusing that dialog for the Coding page would switch
+   the user's brain every time they picked a code folder. So this file only reuses the CSS
+   classes (.folder-modal, .fm-*) and the GET /browse endpoint, and hands the chosen path to
+   a callback.
 
-   Cách dùng:
+   Usage:
 
      NaotaFolderPicker.open({
-       tieuDe: "Thêm thư mục",       // chữ ở đầu hộp
-       ghiChu: "...",                 // dòng gợi ý ở chân hộp khi chưa có gì để nói
-       nhanDung: "Dùng thư mục này",  // chữ trên nút xác nhận
-       batDau: "/home/me/code",       // thư mục mở sẵn (rỗng = màn ĐIỂM XUẤT PHÁT)
-       brain: "brain",                // brain đang mở, để lấy đúng điểm xuất phát
-       demMd: false,                  // true mới hiện số file .md (chỉ hợp khi chọn brain)
-       chon: async function (path) { ... return "câu lỗi" hoặc để trống là đóng hộp; },
+       tieuDe: 'Add folder',        // dialog title
+       ghiChu: '...',               // footer hint shown when there is nothing else to say
+       nhanDung: 'Use this folder', // confirm button label
+       batDau: '/home/me/code',     // folder to open first (empty = list of starting points)
+       brain: 'brain',              // current brain, so the server picks the right starts
+       demMd: false,                // true counts .md files per folder (brain picking only)
+       chon: async function (path) { return 'error text' or nothing to close; },
      });
 
-   KHÔNG dùng ký tự em dash. Chữ hiện ra lấy từ từ điển window.t. */
+   All visible text comes from the window.t dictionary. */
 (function () {
-  "use strict";
+	'use strict';
 
-  var W = (typeof window !== "undefined") ? window : {};
-  var t = function (k, v) { return (W.t ? W.t(k, v) : k); };
-  var ic = function (n) { return (W.ic ? W.ic(n) : ""); };
-  function esc(s) {
-    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-      return ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c];
-    });
-  }
+	var host = typeof window !== 'undefined' ? window : {};
 
-  /** Nhãn phụ của một điểm xuất phát.
-   *
-   *  Viết ĐỦ CHỮ từng khoá thay vì ghép `"fp.start_" + x.ghi_chu`: ghép chuỗi thì bộ quét i18n
-   *  không thấy khoá nào, nên xoá nhầm một dòng trong vi.json vẫn xanh và người dùng là người
-   *  đầu tiên thấy mã khoá hiện trên màn hình. */
-  function nhanDiem(ghiChu) {
-    if (ghiChu === "brain") return t("fp.start_brain");
-    if (ghiChu === "brains") return t("fp.start_brains");
-    if (ghiChu === "home") return t("fp.start_home");
-    if (ghiChu === "drive") return t("fp.start_drive");
-    return "";
-  }
+	function translate(key, vars) {
+		return host.t ? host.t(key, vars) : key;
+	}
 
-  function open(o) {
-    o = o || {};
-    dong();
-    var hienTai = "", dangTai = false, diemDs = null;
+	function icon(name) {
+		return host.ic ? host.ic(name) : '';
+	}
 
-    var lop = document.createElement("div");
-    lop.className = "modal-overlay open";
-    lop.id = "fpModal";
-    lop.innerHTML = '' +
-      '<div class="folder-modal" role="dialog" aria-modal="true">' +
-        '<div class="fm-head">' +
-          "<span>" + ic("folder-open") + " " + esc(o.tieuDe || t("fp.title")) + "</span>" +
-          '<span class="fp-nut">' +
-            // Đường VỀ màn điểm xuất phát. Duyệt sâu vài tầng rồi muốn nhảy sang một nhánh
-            // khác hẳn thì không có nút này là phải bấm "lên trên" chục lần hoặc đóng hộp đi
-            // mở lại.
-            '<button type="button" class="fm-close" data-nha title="' + esc(t("fp.starts")) +
-              '">' + ic("house") + "</button>" +
-            '<button type="button" class="fm-close" data-dong>' + ic("x") + "</button>" +
-          "</span>" +
-        "</div>" +
-        // Ô đường dẫn vừa là chỗ BÁO đang đứng ở đâu, vừa là chỗ DÁN một đường dẫn dài rồi
-        // Enter để nhảy thẳng tới. Người đã có sẵn đường dẫn trong tay không phải bấm lần
-        // lượt qua mười tầng thư mục mới tới nơi.
-        '<div class="fm-path">' +
-          '<input type="text" class="fp-go" spellcheck="false" autocomplete="off"' +
-                ' aria-label="' + esc(t("fp.path_label")) + '" placeholder="' + esc(t("fp.path_ph")) + '">' +
-        "</div>" +
-        '<div class="fm-list"></div>' +
-        '<div class="fm-foot">' +
-          '<span class="fm-hint"></span>' +
-          '<button type="button" class="fm-use" data-dung>' +
-            esc(o.nhanDung || t("fp.use")) + "</button>" +
-        "</div>" +
-      "</div>";
-    document.body.appendChild(lop);
+	var HTML_ENTITIES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 
-    var ds = lop.querySelector(".fm-list");
-    var oGo = lop.querySelector(".fp-go");
-    var goi = lop.querySelector(".fm-hint");
-    var nutDung = lop.querySelector("[data-dung]");
+	function escapeHtml(value) {
+		var text = value === null || value === undefined ? '' : String(value);
+		return text.replace(/[&<>"']/g, function (ch) {
+			return HTML_ENTITIES[ch];
+		});
+	}
 
-    function mach(cau, loi) {
-      goi.textContent = cau || "";
-      goi.classList.toggle("fm-hint-loi", !!loi);
-    }
+	// Each i18n key is written out in full (no 'fp.start_' + kind) so the dictionary scanner
+	// can see it: a key deleted by mistake would otherwise only show up as raw text on screen.
+	var START_KIND_KEYS = {
+		brain: 'fp.start_brain',
+		brains: 'fp.start_brains',
+		home: 'fp.start_home',
+		drive: 'fp.start_drive',
+	};
 
-    /** Danh sách điểm xuất phát, hỏi server MỘT lần rồi giữ lại. Hỏng thì coi như không có,
-     *  và mọi đường gọi lui về hành vi cũ (duyệt thẳng thư mục nhà). */
-    async function taiDiem() {
-      if (diemDs) return diemDs;
-      try {
-        var r = await fetch("/browse/starts?brain=" + encodeURIComponent(o.brain || ""));
-        var d = await r.json();
-        diemDs = (d && d.diem) || [];
-      } catch (e) { diemDs = []; }
-      return diemDs;
-    }
+	function startKindLabel(kind) {
+		return Object.prototype.hasOwnProperty.call(START_KIND_KEYS, kind)
+			? translate(START_KIND_KEYS[kind])
+			: '';
+	}
 
-    /** Màn ĐIỂM XUẤT PHÁT, thay cho việc mở thẳng ở thư mục nhà.
-     *
-     *  Trên VPS thư mục nhà thường chỉ có file ẩn, mà /browse lọc hết file ẩn, nên hộp mở ra
-     *  trống trơn và người dùng phải quay về gõ tay đường dẫn - đúng thứ hộp duyệt sinh ra để
-     *  tránh. Không lấy được điểm nào thì vẫn duyệt thư mục nhà như trước, chứ không bày một
-     *  màn rỗng thứ hai. */
-    async function veDiem() {
-      var ds2 = await taiDiem();
-      if (!lop.parentNode) return;
-      // Không có điểm nào (server cũ, hoặc mọi chỗ đều không tồn tại) thì duyệt thẳng thư
-      // mục nhà như bản trước. Gọi taiThuMuc chứ KHÔNG gọi duyet(""): duyet("") quay ngược
-      // về chính hàm này và thành vòng lặp không lối ra.
-      if (!ds2.length) return taiThuMuc("");
-      hienTai = "";
-      if (document.activeElement !== oGo) oGo.value = "";
-      ds.innerHTML = "";
-      ds2.forEach(function (x) {
-        hang("", x.ten, function () { duyet(x.duong_dan); },
-             nhanDiem(x.ghi_chu), x.git, x.duong_dan);
-      });
-      nutDung.disabled = true;      // chưa đứng ở thư mục nào thì chưa chọn được gì
-      mach(t("fp.starts_note"));
-    }
+	function buildShell(title, confirmLabel) {
+		var homeButton =
+			'<button type="button" class="fm-close" data-nha title="' +
+			escapeHtml(translate('fp.starts')) +
+			'">' +
+			icon('house') +
+			'</button>';
+		var closeButton = '<button type="button" class="fm-close" data-dong>' + icon('x') + '</button>';
+		var parts = [
+			'<div class="folder-modal" role="dialog" aria-modal="true">',
+			'<div class="fm-head">',
+			'<span>' + icon('folder-open') + ' ' + escapeHtml(title) + '</span>',
+			'<span class="fp-nut">' + homeButton + closeButton + '</span>',
+			'</div>',
+			// The path box both shows where we are and accepts a pasted path (Enter jumps there),
+			// so someone who already has the path does not click through ten levels.
+			'<div class="fm-path">',
+			'<input type="text" class="fp-go" spellcheck="false" autocomplete="off"' +
+				' aria-label="' +
+				escapeHtml(translate('fp.path_label')) +
+				'" placeholder="' +
+				escapeHtml(translate('fp.path_ph')) +
+				'">',
+			'</div>',
+			'<div class="fm-list"></div>',
+			'<div class="fm-foot">',
+			'<span class="fm-hint"></span>',
+			'<button type="button" class="fm-use" data-dung>' + escapeHtml(confirmLabel) + '</button>',
+			'</div>',
+			'</div>',
+		];
+		return parts.join('');
+	}
 
-    /** Đường vào chung: rỗng = màn điểm xuất phát, có đường dẫn = duyệt thư mục đó. */
-    function duyet(p) {
-      return p ? taiThuMuc(p) : veDiem();
-    }
+	function open(options) {
+		var opts = options || {};
+		dong();
 
-    async function taiThuMuc(p) {
-      dangTai = true;
-      mach(t("common.loading"));
-      try {
-        var r = await fetch("/browse?md=" + (o.demMd ? "1" : "0") + "&path=" + encodeURIComponent(p || ""));
-        var d = await r.json();
-        if (!lop.parentNode) return;             // người dùng đã đóng hộp trong lúc chờ
-        hienTai = d.path || "";
-        // Không đụng ô khi người dùng đang gõ dở trong đó: ghi đè giữa chừng là cướp phím.
-        if (document.activeElement !== oGo) oGo.value = hienTai;
-        ds.innerHTML = "";
-        if (d.parent !== null && d.parent !== undefined) {
-          hang("up", t("fp.up"), function () { duyet(d.parent); }, "");
-        }
-        (d.dirs || []).forEach(function (x) {
-          var nhan = x.git ? t("fp.git") : (x.md ? x.md + " .md" : "");
-          hang("", x.name, function () { duyet(x.path); }, nhan, x.git, x.path);
-        });
-        nutDung.disabled = !hienTai;
-        if (d.error) mach(d.error, true);
-        else if (!(d.dirs || []).length) mach(t("fp.empty"));
-        else mach(o.ghiChu || t("fp.pick"));
-      } catch (e) {
-        if (lop.parentNode) mach(t("app.err_net"), true);
-      }
-      dangTai = false;
-    }
+		var currentPath = '';
+		var busy = false;
+		var cachedStarts = null;
 
-    function hang(lopThem, ten, bam, nhan, laGit, duongDan) {
-      var row = document.createElement("div");
-      row.className = "fm-row" + (lopThem ? " " + lopThem : "");
-      if (duongDan) row.title = duongDan;
-      row.innerHTML = '<span class="fm-name">' + ic(lopThem === "up" ? "arrow-up" : (laGit ? "folder-git" : "folder")) +
-        " " + esc(ten) + "</span>" +
-        (nhan ? '<span class="fm-md">' + esc(nhan) + "</span>" : "");
-      row.onclick = bam;
-      ds.appendChild(row);
-    }
+		var overlay = document.createElement('div');
+		overlay.className = 'modal-overlay open';
+		overlay.id = 'fpModal';
+		overlay.innerHTML = buildShell(
+			opts.tieuDe || translate('fp.title'),
+			opts.nhanDung || translate('fp.use'),
+		);
+		document.body.appendChild(overlay);
 
-    function dongHop() { if (lop.parentNode) lop.parentNode.removeChild(lop); }
+		var list = overlay.querySelector('.fm-list');
+		var pathInput = overlay.querySelector('.fp-go');
+		var hint = overlay.querySelector('.fm-hint');
+		var confirmButton = overlay.querySelector('[data-dung]');
 
-    lop.onclick = function (e) { if (e.target === lop) dongHop(); };
-    lop.querySelector("[data-dong]").onclick = dongHop;
-    lop.querySelector("[data-nha]").onclick = function () { if (!dangTai) veDiem(); };
-    lop.addEventListener("keydown", function (e) { if (e.key === "Escape") dongHop(); });
-    oGo.onkeydown = function (e) {
-      if (e.key !== "Enter" || dangTai) return;
-      e.preventDefault();
-      duyet((oGo.value || "").trim());
-    };
-    nutDung.onclick = async function () {
-      // Lấy chữ TRONG ô chứ không lấy biến: người dùng có thể vừa dán một đường dẫn rồi bấm
-      // thẳng nút này mà chưa Enter, và bỏ qua cái họ vừa gõ là lặng lẽ làm sai ý.
-      var p = (oGo.value || "").trim() || hienTai;
-      if (!p) return;
-      nutDung.disabled = true;
-      mach(t("common.loading"));
-      var loi = "";
-      try { loi = (o.chon ? await o.chon(p) : "") || ""; }
-      catch (e) { loi = t("app.err_net"); }
-      nutDung.disabled = false;
-      if (loi) { mach(loi, true); return; }
-      dongHop();
-    };
+		function isOpen() {
+			return !!overlay.parentNode;
+		}
 
-    duyet(o.batDau || "");     // rỗng = màn điểm xuất phát (xem veDiem)
-    setTimeout(function () { try { nutDung.focus(); } catch (e) {} }, 0);
-  }
+		function setHint(text, isError) {
+			hint.textContent = text || '';
+			hint.classList.toggle('fm-hint-loi', !!isError);
+		}
 
-  function dong() {
-    var cu = document.getElementById("fpModal");
-    if (cu && cu.parentNode) cu.parentNode.removeChild(cu);
-  }
+		// Never overwrite the box while the user is typing in it: that steals their keystrokes.
+		function showPath(text) {
+			if (document.activeElement !== pathInput) pathInput.value = text;
+		}
 
-  W.NaotaFolderPicker = { open: open, dong: dong };
-  // Phơi cho test node: tests/js/test_hop_chon_thu_muc.js dựng một DOM giả rồi GỌI THẬT hàm
-  // open(), thay vì quét chuỗi trên mã nguồn.
-  if (typeof module !== "undefined" && module.exports) {
-    module.exports = { open: open, dong: dong };
-  }
+		function addRow(extraClass, label, onPick, tag, isGit, fullPath) {
+			var row = document.createElement('div');
+			row.className = extraClass ? 'fm-row ' + extraClass : 'fm-row';
+			if (fullPath) row.title = fullPath;
+			var iconName = 'folder';
+			if (extraClass === 'up') iconName = 'arrow-up';
+			else if (isGit) iconName = 'folder-git';
+			var html = '<span class="fm-name">' + icon(iconName) + ' ' + escapeHtml(label) + '</span>';
+			if (tag) html += '<span class="fm-md">' + escapeHtml(tag) + '</span>';
+			row.innerHTML = html;
+			row.onclick = onPick;
+			list.appendChild(row);
+		}
+
+		// Starting points are fetched once per dialog. A failure counts as "none", which falls
+		// back to the old behaviour of browsing the home folder.
+		async function loadStarts() {
+			if (cachedStarts) return cachedStarts;
+			try {
+				var res = await fetch('/browse/starts?brain=' + encodeURIComponent(opts.brain || ''));
+				var body = await res.json();
+				cachedStarts = (body && body.diem) || [];
+			} catch (err) {
+				cachedStarts = [];
+			}
+			return cachedStarts;
+		}
+
+		// The starting-points screen. On a VPS the home folder often holds only hidden files,
+		// which /browse filters out, so opening there showed an empty list.
+		async function showStarts() {
+			var starts = await loadStarts();
+			if (!isOpen()) return;
+			// No starts (older server, or none exist): browse home directly. Calling
+			// browseFolder rather than navigate('') matters, navigate('') would come straight back.
+			if (starts.length === 0) return browseFolder('');
+			currentPath = '';
+			showPath('');
+			list.innerHTML = '';
+			starts.forEach(function (start) {
+				addRow(
+					'',
+					start.ten,
+					function () {
+						navigate(start.duong_dan);
+					},
+					startKindLabel(start.ghi_chu),
+					start.git,
+					start.duong_dan,
+				);
+			});
+			confirmButton.disabled = true; // not standing in any folder yet
+			setHint(translate('fp.starts_note'));
+		}
+
+		// Single entry point: an empty path means the starting points.
+		function navigate(target) {
+			if (!target) return showStarts();
+			return browseFolder(target);
+		}
+
+		function folderTag(entry) {
+			if (entry.git) return translate('fp.git');
+			return entry.md ? entry.md + ' .md' : '';
+		}
+
+		async function browseFolder(target) {
+			busy = true;
+			setHint(translate('common.loading'));
+			var countFlag = opts.demMd ? '1' : '0';
+			try {
+				var res = await fetch(
+					'/browse?md=' + countFlag + '&path=' + encodeURIComponent(target || ''),
+				);
+				var listing = await res.json();
+				if (!isOpen()) return; // closed while we were waiting
+				var dirs = listing.dirs || [];
+				currentPath = listing.path || '';
+				showPath(currentPath);
+				list.innerHTML = '';
+				var parent = listing.parent;
+				if (parent !== null && parent !== undefined) {
+					addRow(
+						'up',
+						translate('fp.up'),
+						function () {
+							navigate(parent);
+						},
+						'',
+					);
+				}
+				dirs.forEach(function (entry) {
+					addRow(
+						'',
+						entry.name,
+						function () {
+							navigate(entry.path);
+						},
+						folderTag(entry),
+						entry.git,
+						entry.path,
+					);
+				});
+				confirmButton.disabled = !currentPath;
+				if (listing.error) setHint(listing.error, true);
+				else if (dirs.length === 0) setHint(translate('fp.empty'));
+				else setHint(opts.ghiChu || translate('fp.pick'));
+			} catch (err) {
+				if (isOpen()) setHint(translate('app.err_net'), true);
+			}
+			busy = false;
+		}
+
+		function close() {
+			if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+		}
+
+		async function confirmChoice() {
+			// Read the box, not currentPath: the user may have pasted a path and clicked
+			// straight away without pressing Enter, and ignoring that would quietly do the wrong thing.
+			var chosen = (pathInput.value || '').trim() || currentPath;
+			if (!chosen) return;
+			confirmButton.disabled = true;
+			setHint(translate('common.loading'));
+			var problem;
+			try {
+				problem = opts.chon ? await opts.chon(chosen) : '';
+			} catch (err) {
+				problem = translate('app.err_net');
+			}
+			confirmButton.disabled = false;
+			if (problem) {
+				setHint(problem, true);
+			} else {
+				close();
+			}
+		}
+
+		overlay.onclick = function (ev) {
+			if (ev.target === overlay) close();
+		};
+		overlay.querySelector('[data-dong]').onclick = close;
+		overlay.querySelector('[data-nha]').onclick = function () {
+			if (!busy) showStarts();
+		};
+		overlay.addEventListener('keydown', function (ev) {
+			if (ev.key === 'Escape') close();
+		});
+		pathInput.onkeydown = function (ev) {
+			if (busy || ev.key !== 'Enter') return;
+			ev.preventDefault();
+			navigate((pathInput.value || '').trim());
+		};
+		confirmButton.onclick = confirmChoice;
+
+		navigate(opts.batDau || '');
+		setTimeout(function () {
+			try {
+				confirmButton.focus();
+			} catch (err) {}
+		}, 0);
+	}
+
+	// Remove any picker that is still on the page.
+	function dong() {
+		var existing = document.getElementById('fpModal');
+		if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+	}
+
+	host.NaotaFolderPicker = { open: open, dong: dong };
+	// Node tests build a fake DOM and call open() for real.
+	if (typeof module !== 'undefined' && module.exports) {
+		module.exports = { open: open, dong: dong };
+	}
 })();

@@ -1,76 +1,117 @@
-"""Windows mở Naota như một app - bản đối xứng của bộ launcher macOS.
+"""Windows opens NAOSO like an app, the counterpart of the macOS launcher set.
 
     python tests/run.py windows_launcher
 
-Không chạy được .bat/.ps1 trên CI Linux nên đây là test TĨNH: canh các bất biến mà
-vi phạm là hành vi hỏng thật, không canh câu chữ trang trí.
+CI runs on Linux and cannot execute .bat or .ps1, so this is a static check. It guards the rules
+whose breakage changes real behaviour and leaves cosmetic wording alone.
 
-Bất biến quan trọng nhất: "NAOTA.bat" phải THĂM DÒ /health TRƯỚC khi gọi
-start-naota.vbs - vì vbs đó LUÔN kill instance cũ trước khi bật. Thiếu bước thăm dò
-là double-click lần hai (mở lại cửa sổ) thành restart server, giết sạch việc nền
-đang chạy dở. Đó là loại lỗi bấm thấy chạy được ngay nên không ai nghi ngờ.
+The rule that matters most: NAOTA.bat must probe /health before it calls start-naota.vbs, because
+that script always kills the running instance before starting a new one. Without the probe, a
+second double-click (just to bring the window back) restarts the server and wipes every
+background job in flight. It looks fine the moment you click, so nobody suspects it.
 """
+
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import sys
 
-_fails = []
+failed_labels = []
 
 
-def check(ten, cond, them=""):
-    print(("ok   " if cond else "FAIL ") + ten + (("  [" + str(them) + "]") if them and not cond else ""))
-    if not cond:
-        _fails.append(ten)
+def expect(label, passed, shown=''):
+    suffix = f'  [{shown}]' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-BAT = ROOT / "NAOTA.bat"
-AS_BAT = ROOT / "naota-autostart.bat"
-AS_PS1 = ROOT / "naota-autostart.ps1"
+launcher_path = ROOT / 'NAOTA.bat'
+autostart_bat_path = ROOT / 'naota-autostart.bat'
+autostart_ps1_path = ROOT / 'naota-autostart.ps1'
 
-check("có NAOTA.bat ở gốc repo (đối xứng NAOTA.app bên Mac)", BAT.exists())
-check("có naota-autostart.bat + .ps1", AS_BAT.exists() and AS_PS1.exists())
+expect('NAOTA.bat sits at the repo root (the Windows twin of NAOTA.app)', launcher_path.exists())
+expect(
+    'naota-autostart.bat and naota-autostart.ps1 both exist',
+    autostart_bat_path.exists() and autostart_ps1_path.exists(),
+)
 
-bat = BAT.read_text(encoding="utf-8")
-ps1 = AS_PS1.read_text(encoding="utf-8")
-as_bat = AS_BAT.read_text(encoding="utf-8")
+launcher = launcher_path.read_text(encoding='utf-8')
+autostart_ps1 = autostart_ps1_path.read_text(encoding='utf-8')
+autostart_bat = autostart_bat_path.read_text(encoding='utf-8')
 
-# ---- NAOTA.bat ----
-i_health = bat.find("/health")
-i_vbs = bat.find("wscript //nologo start-naota.vbs")   # dòng GỌI thật, không phải comment nhắc tên
-check("CANARY: thăm dò /health TRƯỚC khi gọi start-naota.vbs (vbs kill instance cũ - "
-      "thiếu bước này là double-click lần hai giết việc nền đang chạy)",
-      0 < i_health < i_vbs)
-check("tôn trọng NAOTA_PORT, không hardcode một cổng", "NAOTA_PORT" in bat)
-check("mở dạng cửa sổ app (--app=), không chỉ mở tab trần", "--app=" in bat)
-check("có fallback trình duyệt mặc định khi không có Edge/Chrome", 'start "" %URL%' in bat)
-check("máy thiếu curl vẫn mở được (Windows cũ)", "where curl" in bat)
-check("chờ server lên có GIỚI HẠN, không xoay vô hạn", "gtr 45" in bat or "gtr 40" in bat)
-check("cd /d về thư mục script trước (không tin working directory kế thừa - "
-      "cùng bài học với start-naota.vbs)", 'cd /d "%~dp0"' in bat)
+# The launcher script.
+health_probe_at = launcher.find('/health')
+# Look for the actual call line, not a comment that merely names the script.
+vbs_call_at = launcher.find('wscript //nologo start-naota.vbs')
+expect(
+    'CANARY: /health is probed before start-naota.vbs runs (the vbs kills the old instance, '
+    'so skipping the probe lets a second double-click kill running background work)',
+    0 < health_probe_at < vbs_call_at,
+)
+expect('the port comes from NAOTA_PORT instead of a fixed number', 'NAOTA_PORT' in launcher)
+expect('it opens an app window (--app=) rather than a plain tab', '--app=' in launcher)
+expect(
+    'with neither Edge nor Chrome it falls back to the default browser',
+    'start "" %URL%' in launcher,
+)
+expect('older Windows without curl can still open it', 'where curl' in launcher)
+expect(
+    'the wait for the server is bounded, never an endless spin',
+    'gtr 45' in launcher or 'gtr 40' in launcher,
+)
+expect(
+    'it first does cd /d into its own folder (the inherited working directory is not trusted, '
+    'as start-naota.vbs learned)',
+    'cd /d "%~dp0"' in launcher,
+)
 
-# ---- autostart ----
-# autostart ghi CHUNG một mục với nút trong dashboard (HKCU Run "Naota"), không còn shortcut trong
-# Startup: hai mục cùng bật là lúc đăng nhập hai bản Naota giành nhau cổng 7777.
-check("autostart ghi HKCU Run (không cần admin), cùng tên với dashboard",
-      "CurrentVersion\\Run" in ps1 and '$Name = "Naota"' in ps1)
-check("lệnh trỏ wscript + start-naota.vbs /open (chạy nền rồi mở dashboard)",
-      "wscript.exe //nologo" in ps1 and "start-naota.vbs" in ps1 and '`" /open"' in ps1)
-check("có đủ ba việc install/uninstall/status", all(k in ps1 for k in ("install", "uninstall", "status")))
-check("uninstall xoá mục Run và dọn shortcut kiểu cũ", "Remove-ItemProperty -Path $RunKey -Name $Name" in ps1 and "Remove-Item $Lnk" in ps1)
-check("wrapper .bat gọi ps1 với ExecutionPolicy Bypass (máy user mặc định chặn ps1)",
-      "ExecutionPolicy Bypass" in as_bat)
+# Autostart. It writes the very entry the dashboard toggle uses (HKCU Run "Naota") and no longer
+# a Startup-folder shortcut: with both in place, two NAOSO copies fight over port 7777 at login.
+expect(
+    'autostart uses HKCU Run (no admin needed) under the dashboard entry name',
+    'CurrentVersion\\Run' in autostart_ps1 and '$Name = "Naota"' in autostart_ps1,
+)
+expect(
+    'the command runs wscript with start-naota.vbs /open (start in background, open dashboard)',
+    'wscript.exe //nologo' in autostart_ps1
+    and 'start-naota.vbs' in autostart_ps1
+    and '`" /open"' in autostart_ps1,
+)
+expect(
+    'install, uninstall and status are all offered',
+    all(action in autostart_ps1 for action in ('install', 'uninstall', 'status')),
+)
+expect(
+    'uninstall removes the Run entry and cleans up the old-style shortcut',
+    'Remove-ItemProperty -Path $RunKey -Name $Name' in autostart_ps1
+    and 'Remove-Item $Lnk' in autostart_ps1,
+)
+expect(
+    'the .bat wrapper runs the ps1 with ExecutionPolicy Bypass (users block ps1 by default)',
+    'ExecutionPolicy Bypass' in autostart_bat,
+)
 
-# ---- README hai thứ tiếng đều chỉ tới launcher ----
-vi = (ROOT / "docs" / "i18n" / "vi" / "README.md").read_text(encoding="utf-8")
-en = (ROOT / "README.en.md").read_text(encoding="utf-8")
-check("README (vi) nhắc NAOTA.bat", "NAOTA.bat" in vi and "naota-autostart.bat" in vi)
-check("README (en) nhắc NAOTA.bat", "NAOTA.bat" in en and "naota-autostart.bat" in en)
+# Both READMEs point people at the launcher.
+for language, readme_path in (
+    ('vi', ROOT / 'docs' / 'i18n' / 'vi' / 'README.md'),
+    ('en', ROOT / 'README.en.md'),
+):
+    readme = readme_path.read_text(encoding='utf-8')
+    expect(
+        f'the {language} README mentions NAOTA.bat',
+        'NAOTA.bat' in readme and 'naota-autostart.bat' in readme,
+    )
 
-# ---- không em dash (luật repo, TTS khựng) ----
-for ten, s in (("NAOTA.bat", bat), ("naota-autostart.ps1", ps1), ("naota-autostart.bat", as_bat)):
-    check(f"{ten} không dùng em dash", "—" not in s)
+# The repo bans the em dash (text to speech trips over it).
+EM_DASH = chr(0x2014)
+for name, text in (
+    ('NAOTA.bat', launcher),
+    ('naota-autostart.ps1', autostart_ps1),
+    ('naota-autostart.bat', autostart_bat),
+):
+    expect(f'{name} contains no em dash', EM_DASH not in text)
 
 print()
-if _fails:
-    print(f"{len(_fails)} test HỎNG: " + ", ".join(_fails))
+if failed_labels:
+    print(f'{len(failed_labels)} test HỎNG: ' + ', '.join(failed_labels))
     sys.exit(1)
-print("Tất cả test windows_launcher đã qua.")
+print('Tất cả test windows_launcher đã qua.')

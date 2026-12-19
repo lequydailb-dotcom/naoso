@@ -1,6 +1,9 @@
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+"""A chat turn keeps running in the background when the browser tab closes in the middle of it."""
+
+import _paths  # noqa: F401
 import asyncio
 import json
+import sys
 import time
 from types import SimpleNamespace
 
@@ -10,126 +13,133 @@ import main
 from chat_runtime import ChatRuntime
 from sessions import SessionStore
 
+SESSION = 'session-background'
+BACKGROUND_REPLY = 'ket qua nen'
+FAKE_PROVIDER = ('openrouter', 'api', 'test-key', 'test-model')
 
-class _DisconnectingWebSocket:
-    cookies = {}
 
-    def __init__(self, payload):
-        self._payload = json.dumps(payload)
-        self.sent = []
+class OneShotSocket:
+    """Client that sends exactly one frame and then hangs up."""
 
-    async def accept(self):
-        pass
+    cookies: dict = {}
 
-    async def close(self, code=None):
-        pass
+    def __init__(self, frame) -> None:
+        self.pending = [json.dumps(frame)]
+        self.sent: list = []
+        self.accepted = False
+        self.close_code = None
 
-    async def send_text(self, value):
+    async def accept(self) -> None:
+        self.accepted = True
+
+    async def close(self, code=None) -> None:
+        self.close_code = code
+
+    async def send_text(self, value) -> None:
         self.sent.append(json.loads(value))
 
     async def receive_text(self):
-        if self._payload is not None:
-            value, self._payload = self._payload, None
-            return value
+        if self.pending:
+            return self.pending.pop()
         raise WebSocketDisconnect()
 
 
-def test_websocket_disconnect_does_not_cancel_turn(monkeypatch, tmp_path):
-    async def scenario():
-        runtime = ChatRuntime()
-        store = SessionStore(tmp_path / "conversations.db")
-        ws = _DisconnectingWebSocket({
-            "message": "lam tiep khi dong tab",
-            "brain": "brain",
-            "session_id": "session-background",
-        })
-
-        monkeypatch.setattr(main, "_CHAT_RUNTIME", runtime)
-        monkeypatch.setattr(main, "get_store", lambda: store)
-        monkeypatch.setattr(main.cfgmod, "gate_active", lambda: False)
-        monkeypatch.setattr(main.cfgmod, "read_settings", lambda: {"model": {}})
-        monkeypatch.setattr(
-            main, "_chat_provider",
-            lambda _cfg: ("openrouter", "api", "test-key", "test-model"),
-        )
-        monkeypatch.setattr(main, "_reasoning_level", lambda _cfg: "off")
-        # `**_kw` bắt buộc: build_system_prompt nay nhận thêm `lang` (khối NGÔN NGỮ).
-        # Stub một tham số làm lời gọi thật ném TypeError, và lượt chat chết câm giữa
-        # chừng - test đo nhầm sang nhánh lỗi thay vì nhánh đang muốn kiểm.
-        monkeypatch.setattr(main, "build_system_prompt", lambda _brain, **_kw: "system")
-        monkeypatch.setattr(main.channel_context, "build_channel_block", lambda *a, **k: "")
-        monkeypatch.setattr(
-            main, "claude_engine",
-            lambda **_kwargs: SimpleNamespace(session_id=None),
-        )
-        monkeypatch.setattr(main, "log_conversation", lambda *a, **k: None)
-        monkeypatch.setattr(main.usage_store, "record", lambda *a, **k: None)
-
-        async def no_schedule(*_args, **_kwargs):
-            return None
-
-        async def no_compact(*_args, **_kwargs):
-            return False
-
-        async def no_learn(*_args, **_kwargs):
-            return None
-
-        async def fake_stream(*_args, **_kwargs):
-            async def events():
-                await asyncio.sleep(0.03)
-                yield {"type": "text", "content": "ket qua nen"}
-
-            return events()
-
-        monkeypatch.setattr(main, "_schedule_cancel_action", no_schedule)
-        monkeypatch.setattr(main, "_api_stream_mcp", fake_stream)
-        monkeypatch.setattr(main.compaction, "maybe_compact", no_compact)
-        monkeypatch.setattr(main.learn_feature, "enqueue", no_learn)
-
-        await main.websocket_endpoint(ws)
-
-        # Socket đã đóng nhưng job vẫn thuộc runtime của server.
-        assert runtime.get_job("session-background") is not None
-
-        # Chờ việc nền xong bằng cách HỎI LẠI, không phải ngủ một khoảng chốt cứng.
-        # Bản cũ `await asyncio.sleep(0.08)` cho việc nền đúng 80ms để chạy xong một luồng
-        # đã có sẵn 30ms ngủ bên trong (fake_stream) CỘNG với ghi SQLite - trên máy chạy CI
-        # đang tải nặng là không đủ, và test đỏ oan trong khi mã không sai gì. Bắt được
-        # nhờ log CI mới biết gọi tên test đỏ (xem test_ci_noi_ro_test_do.py);
-        # trước đó nó chỉ là một lần "CI chập chờn" không ai lần ra.
-        #
-        # Trần rộng KHÔNG làm test chậm đi: xong sớm là thoát sớm. Và nó vẫn bắt được lỗi
-        # thật - việc nền chết hẳn thì hết 10 giây vẫn không xong, test đỏ kèm lý do.
-        async def cho_xong(dieu_kien, tran_s=10.0):
-            het = time.monotonic() + tran_s
-            while time.monotonic() < het:
-                if dieu_kien():
-                    return True
-                await asyncio.sleep(0.01)
-            return dieu_kien()
-
-        xong = await cho_xong(
-            lambda: runtime.get_job("session-background") is None
-            and len(store.get_messages("session-background")) >= 2)
-        assert xong, "việc nền không chạy xong trong 10 giây"
-
-        messages = store.get_messages("session-background")
-        assert [m["role"] for m in messages] == ["user", "assistant"]
-        assert messages[-1]["content"] == "ket qua nen"
-        assert runtime.get_job("session-background") is None
-
-    asyncio.run(scenario())
+async def ignore(*_args, **_kwargs) -> None:
+    return
 
 
-if __name__ == "__main__":
-    # CI chạy TỪNG FILE như script (`python tests/python/test_x.py`), không gọi pytest.
-    # Thiếu block này thì file chỉ định nghĩa hàm rồi thoát 0 - test "xanh" mà chưa từng
-    # chạy một assertion nào. Bảy file từng ở tình trạng đó, và bốn assertion trong số
-    # chúng đang ĐỎ mà không ai biết (xem CHANGELOG).
-    import sys
+async def no_compaction(*_args, **_kwargs):
+    return False
+
+
+async def slow_answer(*_args, **_kwargs):
+    async def chunks():
+        await asyncio.sleep(0.030)
+        yield {'type': 'text', 'content': BACKGROUND_REPLY}
+
+    return chunks()
+
+
+async def eventually(predicate, timeout=10.0):
+    """Keep asking `predicate` until it is true or `timeout` seconds have gone by.
+
+    This used to be a flat 80 ms sleep, for a reply that sleeps 30 ms itself and then writes to
+    SQLite. A busy CI machine needed longer, so the test failed without any bug; that only came
+    to light once CI printed the name of the red test (test_ci_noi_ro_test_do.py). Polling stops
+    the moment the work is done, so the generous limit is free, and a turn that really dies still
+    fails after 10 seconds.
+    """
+    stop_at = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= stop_at:
+            return predicate()
+        await asyncio.sleep(0.010)
+    return True
+
+
+def install_fakes(monkeypatch, runtime, store) -> None:
+    def nothing(*_args, **_kwargs):
+        return None
+
+    # build_system_prompt is called with a `lang` keyword as well. A stub taking only the brain
+    # would raise TypeError, the turn would quietly die and the test would cover the error path
+    # rather than the one it is about, so the stub accepts extra keywords.
+    def system_prompt(_brain, **_kw):
+        return 'system'
+
+    for target, name, value in (
+        (main, '_CHAT_RUNTIME', runtime),
+        (main, 'get_store', lambda: store),
+        (main, '_chat_provider', lambda _cfg: FAKE_PROVIDER),
+        (main, '_reasoning_level', lambda _cfg: 'off'),
+        (main, 'build_system_prompt', system_prompt),
+        (main, 'claude_engine', lambda **_kwargs: SimpleNamespace(session_id=None)),
+        (main, 'log_conversation', nothing),
+        (main, '_schedule_cancel_action', ignore),
+        (main, '_api_stream_mcp', slow_answer),
+        (main.cfgmod, 'gate_active', lambda: False),
+        (main.cfgmod, 'read_settings', lambda: {'model': {}}),
+        (main.channel_context, 'build_channel_block', lambda *_a, **_k: ''),
+        (main.usage_store, 'record', nothing),
+        (main.compaction, 'maybe_compact', no_compaction),
+        (main.learn_feature, 'enqueue', ignore),
+    ):
+        monkeypatch.setattr(target, name, value)
+
+
+async def close_tab_mid_turn(monkeypatch, tmp_path) -> None:
+    runtime = ChatRuntime()
+    store = SessionStore(tmp_path / 'conversations.db')
+    install_fakes(monkeypatch, runtime, store)
+    frame = {'message': 'lam tiep khi dong tab', 'brain': 'brain', 'session_id': SESSION}
+
+    await main.websocket_endpoint(OneShotSocket(frame))
+
+    # The client has left, but the turn is still on the books and running.
+    assert runtime.get_job(SESSION) is not None
+
+    done = await eventually(
+        lambda: runtime.get_job(SESSION) is None and len(store.get_messages(SESSION)) >= 2
+    )
+    assert done, 'việc nền không chạy xong trong 10 giây'
+
+    rows = store.get_messages(SESSION)
+    assert [row['role'] for row in rows] == ['user', 'assistant']
+    assert rows[-1]['content'] == BACKGROUND_REPLY
+    assert runtime.get_job(SESSION) is None
+
+
+def test_websocket_disconnect_does_not_cancel_turn(monkeypatch, tmp_path) -> None:
+    asyncio.run(close_tab_mid_turn(monkeypatch, tmp_path))
+
+
+if __name__ == '__main__':
+    # CI starts each file as a script, not through pytest. Without this block the file would just
+    # define its test and exit 0: green, with not one assert run. Seven files once sat like that,
+    # hiding four failing asserts (see CHANGELOG).
     try:
         import pytest
     except ImportError:
-        print("bỏ qua: chưa cài pytest")
+        print('bỏ qua: chưa cài pytest')
         sys.exit(0)
-    sys.exit(pytest.main([__file__, "-q"]))
+    sys.exit(pytest.main([__file__, '-q']))
