@@ -1,320 +1,359 @@
-"""Memory and lessons from chat: tool `naota_memory`.
+"""The `naota_memory` tool: managing memories and assistant lessons by asking in chat.
 
-    python tests/python/test_memory_chat.py
+Run with `python tests/python/test_memory_chat.py`.
 
-Goal: delete, edit or retract a memory by asking in chat. The memory list and the lesson lists
-left the settings column; this tool does the same work from chat, on any engine. Runs the bundled plugin through the
-real host (`main` wires `memory_chat`), no model call.
+The settings column no longer shows the memory list or the lesson lists, so deleting, editing
+or taking back a memory happens in chat, on whichever engine is in use. The bundled plugin is
+loaded through the real host (`main` wires up `memory_chat`); no model is called.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path)
 import asyncio
 import importlib.util
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 
-STATE = tempfile.mkdtemp(prefix='naota-memchat-')
-os.environ['NAOTA_STATE_DIR'] = STATE
-BR = Path(tempfile.mkdtemp(prefix='naota-memchat-brain-'))
-(BR / 'agents').mkdir()
-(BR / 'agents' / 'viet-bai.md').write_text(
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-memchat-')
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-memchat-brain-'))
+(BRAIN / 'agents').mkdir()
+(BRAIN / 'agents' / 'viet-bai.md').write_text(
     '---\nname: Viết bài\nrole: Viết bài Facebook\n---\nViết ngắn.\n', encoding='utf-8'
 )
 
-import agent_lessons as AL  # noqa: E402
+import agent_lessons  # noqa: E402
 import main  # noqa: E402
 import mcp_hub  # noqa: E402
-import memory_control as MC  # noqa: E402
+import memory_control  # noqa: E402
+import memory_receipt  # noqa: E402
 
-fails = []
-
-
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:300] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+REPO = _paths.ROOT
+PLUGIN_DIR = REPO / 'system' / 'plugins' / 'naota-memory'
+failures = []
 
 
-spec = importlib.util.spec_from_file_location(
-    'naota_memory_plugin', ROOT / 'system' / 'plugins' / 'naota-memory' / 'plugin.py'
-)
-plugin = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plugin)
-regs = []
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:300] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-class Ctx:
+def read(path):
+    return Path(path).read_text(encoding='utf-8')
+
+
+def write(path, text):
+    Path(path).write_text(text, encoding='utf-8')
+
+
+def has_no_dash(text):
+    return '\u2014' not in text and '\u2013' not in text
+
+
+class PluginHost:
+    """The slice of the plugin context that naota-memory uses; tool registrations are kept."""
+
+    registered = []
+
     def __init__(self, vault_root):
         self.vault_root = vault_root
         self.slug = 'naota-memory'
 
-    def register_tool(self, *a, **kw):
-        regs.append((a, kw))
+    def register_tool(self, *args, **options):
+        PluginHost.registered.append((args, options))
 
-    def register_hook(self, *a, **k):
+    def register_hook(self, *args, **options):
         pass
 
 
-plugin.register(Ctx(str(BR)))
-(name, desc, handler), kw = regs[0]
+plugin_spec = importlib.util.spec_from_file_location(
+    'naota_memory_plugin', PLUGIN_DIR / 'plugin.py'
+)
+plugin = importlib.util.module_from_spec(plugin_spec)
+plugin_spec.loader.exec_module(plugin)
+plugin.register(PluginHost(str(BRAIN)))
+(tool_name, tool_description, tool_handler), tool_options = PluginHost.registered[0]
 
 
-def call(args, root=BR):
-    return asyncio.new_event_loop().run_until_complete(handler(args, Ctx(str(root))))
+def run_sync(coroutine):
+    return asyncio.new_event_loop().run_until_complete(coroutine)
+
+
+def ask(args, root=BRAIN):
+    """Call the tool the way the hub would, for the brain at `root`."""
+    return run_sync(tool_handler(args, PluginHost(str(root))))
+
+
+def refused(args, root=BRAIN):
+    return ask(args, root).startswith('ERROR')
 
 
 check(
-    'one tool, naota_memory, at level safe', name == 'naota_memory' and kw.get('min_mode') == 'safe'
+    'one tool, naota_memory, at level safe',
+    tool_name == 'naota_memory' and tool_options.get('min_mode') == 'safe',
 )
 check('owner only: a customer-facing bot never sees it', 'naota_memory' in mcp_hub.OWNER_ONLY_TOOLS)
 check(
     'description is plain and says the person has no other screen for this',
-    'không có màn hình nào' in desc and '\u2014' not in desc and '\u2013' not in desc,
+    'không có màn hình nào' in tool_description and has_no_dash(tool_description),
 )
-man = (ROOT / 'system' / 'plugins' / 'naota-memory' / 'plugin.yaml').read_text(encoding='utf-8')
-check('manifest: bundled, on, lists the tool', 'enabled: true' in man and '- naota_memory' in man)
+manifest = read(PLUGIN_DIR / 'plugin.yaml')
+check(
+    'manifest: bundled, on, lists the tool',
+    'enabled: true' in manifest and '- naota_memory' in manifest,
+)
 
-# ---- memory of the brain ----
-mem = main._brain_memory_dir(str(BR))
-(mem / 'facts').mkdir(parents=True, exist_ok=True)
-(mem / 'facts' / 'kenh-ban.md').write_text(
-    '---\ntype: business\nsource: chat 2026-10-03\n---\nBán nước mắm qua Zalo.\n', encoding='utf-8'
+# The brain's own memories.
+memory_dir = main._brain_memory_dir(str(BRAIN))
+facts = memory_dir / 'facts'
+facts.mkdir(parents=True, exist_ok=True)
+write(
+    facts / 'kenh-ban.md',
+    '---\ntype: business\nsource: chat 2026-10-03\n---\nBán nước mắm qua Zalo.\n',
 )
-(mem / 'MEMORY.md').write_text(
-    '# Bộ nhớ\n- [Kênh bán](facts/kenh-ban.md) - Zalo\n', encoding='utf-8'
-)
-out = call({'op': 'list'})
+write(memory_dir / 'MEMORY.md', '# Bộ nhớ\n- [Kênh bán](facts/kenh-ban.md) - Zalo\n')
+listing = ask({'op': 'list'})
 check(
     'list: each memory with slug, type, source, and the learning switch',
-    'kenh-ban | business | chat 2026-10-03' in out and 'Ghi nhớ mới: BẬT' in out,
-    out,
+    'kenh-ban | business | chat 2026-10-03' in listing and 'Ghi nhớ mới: BẬT' in listing,
+    listing,
 )
-out = call({'op': 'edit', 'slug': 'kenh-ban', 'text': 'Bán nước mắm qua Zalo và Facebook.'})
-txt = (mem / 'facts' / 'kenh-ban.md').read_text(encoding='utf-8')
+reply = ask({'op': 'edit', 'slug': 'kenh-ban', 'text': 'Bán nước mắm qua Zalo và Facebook.'})
+edited = read(facts / 'kenh-ban.md')
 check(
     "edit rewrites it and marks it as the owner's",
-    'Facebook' in txt and 'origin: owner-edited' in txt,
-    out,
+    'Facebook' in edited and 'origin: owner-edited' in edited,
+    reply,
 )
-check(
-    'edit of an unknown slug says so',
-    call({'op': 'edit', 'slug': 'khong-co', 'text': 'x'}).startswith('ERROR'),
-)
-out = call({'op': 'forget', 'slug': 'kenh-ban'})
+check('edit of an unknown slug says so', refused({'op': 'edit', 'slug': 'khong-co', 'text': 'x'}))
+reply = ask({'op': 'forget', 'slug': 'kenh-ban'})
+tombstones = json.dumps(memory_control.forgotten(memory_dir), ensure_ascii=False)
 check(
     'forget removes it, keeps only a fingerprint, says the chat stays',
-    not (mem / 'facts' / 'kenh-ban.md').exists()
-    and MC.is_forgotten(mem, slug='kenh-ban')
-    and 'nước mắm' not in json.dumps(MC.forgotten(mem), ensure_ascii=False)
-    and 'lịch sử chat' in out,
-    out,
+    not (facts / 'kenh-ban.md').exists()
+    and memory_control.is_forgotten(memory_dir, slug='kenh-ban')
+    and 'nước mắm' not in tombstones
+    and 'lịch sử chat' in reply,
+    reply,
 )
-check('a path in the slug is refused', call({'op': 'forget', 'slug': '../x'}).startswith('ERROR'))
-out = call({'op': 'learning', 'enabled': False})
-check('learning off from chat', MC.learning_enabled(mem) is False and 'TẮT' in out)
-check('learning: no value means show', 'TẮT' in call({'op': 'learning'}))
-call({'op': 'learning', 'enabled': True})
-check('learning back on', MC.learning_enabled(mem) is True)
-call({'op': 'profile', 'text': 'Gọi tôi là anh. Trả lời ngắn.'})
+check('a path in the slug is refused', refused({'op': 'forget', 'slug': '../x'}))
+reply = ask({'op': 'learning', 'enabled': False})
+check(
+    'learning off from chat',
+    memory_control.learning_enabled(memory_dir) is False and 'TẮT' in reply,
+)
+check('learning: no value means show', 'TẮT' in ask({'op': 'learning'}))
+ask({'op': 'learning', 'enabled': True})
+check('learning back on', memory_control.learning_enabled(memory_dir) is True)
+ask({'op': 'profile', 'text': 'Gọi tôi là anh. Trả lời ngắn.'})
 check(
     "profile set from chat is in every brain's prompt",
-    'Gọi tôi là anh' in main.build_system_prompt(str(BR)),
+    'Gọi tôi là anh' in main.build_system_prompt(str(BRAIN)),
 )
-check('profile: no text means show', 'Gọi tôi là anh' in call({'op': 'profile'}))
-call({'op': 'profile', 'text': ''})
-check('profile: empty text clears it', MC.read_profile() == '')
-check('no brain: refuses instead of guessing', call({'op': 'list'}, root='').startswith('ERROR'))
-check('unknown op lists the valid ones', 'lesson_revoke' in call({'op': 'x'}))
+check('profile: no text means show', 'Gọi tôi là anh' in ask({'op': 'profile'}))
+ask({'op': 'profile', 'text': ''})
+check('profile: empty text clears it', memory_control.read_profile() == '')
+check('no brain: refuses instead of guessing', refused({'op': 'list'}, root=''))
+check('unknown op lists the valid ones', 'lesson_revoke' in ask({'op': 'x'}))
 
-# ---- lessons of an assistant ----
-out = call({'op': 'lessons', 'agent': 'Viết bài'})
+# Lessons belonging to one assistant.
+reply = ask({'op': 'lessons', 'agent': 'Viết bài'})
 check(
-    'an assistant with no lessons yet: says so (found by its name)', 'Chưa có bài học' in out, out
+    'an assistant with no lessons yet: says so (found by its name)',
+    'Chưa có bài học' in reply,
+    reply,
 )
-out = call({'op': 'lesson_add', 'agent': 'viet-bai', 'text': 'Luôn kèm giá trong bài.'})
-check("lesson_add: the person's own lesson, used everywhere", 'dùng ở mọi nơi' in out, out)
-key = main._agent_jobs_key(main._brain_key(str(BR)), 'viet-bai')
-store = main._pulse_store()
-rows = AL.lessons(store, key, status='active')
+reply = ask({'op': 'lesson_add', 'agent': 'viet-bai', 'text': 'Luôn kèm giá trong bài.'})
+check("lesson_add: the person's own lesson, used everywhere", 'dùng ở mọi nơi' in reply, reply)
+agent_key = main._agent_jobs_key(main._brain_key(str(BRAIN)), 'viet-bai')
+pulse = main._pulse_store()
+active = agent_lessons.lessons(pulse, agent_key, status='active')
 check(
     'it is stored as an owner lesson in scope *',
-    rows and rows[0]['scope'] == '*' and rows[0]['source'] == 'owner',
-    rows,
+    active and active[0]['scope'] == '*' and active[0]['source'] == 'owner',
+    active,
 )
-lid = rows[0]['id'] if rows else 0
-agmem = mem / 'agents' / 'viet-bai'
-agmem.mkdir(parents=True, exist_ok=True)
-(agmem / 'MEMORY.md').write_text(
+lesson_id = active[0]['id'] if active else 0
+agent_memory = memory_dir / 'agents' / 'viet-bai'
+agent_memory.mkdir(parents=True, exist_ok=True)
+write(
+    agent_memory / 'MEMORY.md',
     '# Viết bài\nPhần chủ viết.\n\n## Bài học (tự học)\n- Mở bài bằng câu hỏi\n- Dùng emoji\n',
-    encoding='utf-8',
 )
-out = call({'op': 'lessons', 'agent': 'viet-bai'})
+reply = ask({'op': 'lessons', 'agent': 'viet-bai'})
 check(
     'lessons lists stored ones (L) and old file ones (C)',
-    f'L{lid} | mọi nơi | owner' in out
-    and 'C1 | bài học cũ' in out
-    and 'C2 | bài học cũ (MEMORY.md) | Dùng emoji' in out,
-    out,
+    f'L{lesson_id} | mọi nơi | owner' in reply
+    and 'C1 | bài học cũ' in reply
+    and 'C2 | bài học cũ (MEMORY.md) | Dùng emoji' in reply,
+    reply,
 )
-out = call({'op': 'lesson_revoke', 'agent': 'viet-bai', 'id': f'L{lid}'})
+revoke_stored = {'op': 'lesson_revoke', 'agent': 'viet-bai', 'id': f'L{lesson_id}'}
+reply = ask(revoke_stored)
 check(
-    'revoke a stored lesson', 'Đã thu hồi' in out and AL.get(store, lid)['status'] == 'revoked', out
+    'revoke a stored lesson',
+    'Đã thu hồi' in reply and agent_lessons.get(pulse, lesson_id)['status'] == 'revoked',
+    reply,
 )
-check(
-    'revoking it again says there is none',
-    call({'op': 'lesson_revoke', 'agent': 'viet-bai', 'id': f'L{lid}'}).startswith('ERROR'),
-)
-out = call({'op': 'lesson_revoke', 'agent': 'viet-bai', 'id': 'C2'})
-md = (agmem / 'MEMORY.md').read_text(encoding='utf-8')
+check('revoking it again says there is none', refused(revoke_stored))
+ask({'op': 'lesson_revoke', 'agent': 'viet-bai', 'id': 'C2'})
+agent_file = read(agent_memory / 'MEMORY.md')
 check(
     "remove one old file lesson, the owner's own part untouched",
-    'Dùng emoji' not in md and 'Mở bài bằng câu hỏi' in md and 'Phần chủ viết.' in md,
-    md,
+    'Dùng emoji' not in agent_file
+    and 'Mở bài bằng câu hỏi' in agent_file
+    and 'Phần chủ viết.' in agent_file,
+    agent_file,
 )
-check(
-    'an unknown assistant says so', call({'op': 'lessons', 'agent': 'Không ai'}).startswith('ERROR')
-)
+check('an unknown assistant says so', refused({'op': 'lessons', 'agent': 'Không ai'}))
 
-src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-# ---- the receipt under an answer, and no empty "đã quên" (memory_receipt) ----
-import memory_receipt as R  # noqa: E402
-import time as _t  # noqa: E402
+main_source = read(_paths.SERVER / 'main.py')
 
-(mem / 'facts' / 'gio-mo-cua.md').write_text(
-    '---\ntype: business\n---\nMở cửa 8h-21h.\n', encoding='utf-8'
-)
-(mem / 'facts' / 'xung-ho.md').write_text(
-    '---\ntype: preference\n---\nGọi là anh.\n', encoding='utf-8'
-)
-(mem / 'MEMORY.md').write_text(
+# The receipt shown under an answer, and no empty "đã quên" claims (memory_receipt).
+write(facts / 'gio-mo-cua.md', '---\ntype: business\n---\nMở cửa 8h-21h.\n')
+write(facts / 'xung-ho.md', '---\ntype: preference\n---\nGọi là anh.\n')
+write(
+    memory_dir / 'MEMORY.md',
     '# Bộ nhớ\n- [Giờ mở cửa](facts/gio-mo-cua.md)\n- [Xưng hô](facts/xung-ho.md)\n',
-    encoding='utf-8',
 )
-snap = R.snapshot(mem)
+before_turn = memory_receipt.snapshot(memory_dir)
 check(
     'nothing done in the turn: no receipt, and nothing changed',
-    R.facts_diff(snap, mem) == [] and not R.changed(snap, mem),
+    memory_receipt.facts_diff(before_turn, memory_dir) == []
+    and not memory_receipt.changed(before_turn, memory_dir),
 )
-_t.sleep(0.02)
-(mem / 'facts' / 'kenh-moi.md').write_text(
-    '---\ntype: business\n---\nBán thêm qua TikTok.\n', encoding='utf-8'
-)
-(mem / 'facts' / 'xung-ho.md').write_text(
-    '---\ntype: preference\n---\nGọi là anh Vương.\n', encoding='utf-8'
-)
-call({'op': 'forget', 'slug': 'gio-mo-cua'})
-d = {i['slug']: i for i in R.facts_diff(snap, mem)}
+time.sleep(0.02)
+write(facts / 'kenh-moi.md', '---\ntype: business\n---\nBán thêm qua TikTok.\n')
+write(facts / 'xung-ho.md', '---\ntype: preference\n---\nGọi là anh Vương.\n')
+ask({'op': 'forget', 'slug': 'gio-mo-cua'})
+by_slug = {item['slug']: item for item in memory_receipt.facts_diff(before_turn, memory_dir)}
 check(
     'the receipt knows what was saved, changed and forgotten in the turn, with titles',
-    d.get('kenh-moi', {}).get('act') == 'new'
-    and d['kenh-moi']['title'] == 'Bán thêm qua TikTok.'
-    and d.get('xung-ho', {}).get('act') == 'updated'
-    and d.get('gio-mo-cua', {}).get('act') == 'forgot'
-    and d['gio-mo-cua']['title'] == 'Giờ mở cửa',
-    d,
+    by_slug.get('kenh-moi', {}).get('act') == 'new'
+    and by_slug['kenh-moi']['title'] == 'Bán thêm qua TikTok.'
+    and by_slug.get('xung-ho', {}).get('act') == 'updated'
+    and by_slug.get('gio-mo-cua', {}).get('act') == 'forgot'
+    and by_slug['gio-mo-cua']['title'] == 'Giờ mở cửa',
+    by_slug,
 )
-blk = R.receipt_block(list(d.values()), '/brain/x')
+RECEIPT_OPEN = '<!-- NAOTA_NHO: '
+receipt = memory_receipt.receipt_block(list(by_slug.values()), '/brain/x')
 check(
     'hidden block the dashboard draws, with the brain for Undo',
-    blk.startswith('<!-- NAOTA_NHO: ')
-    and json.loads(blk[len('<!-- NAOTA_NHO: ') : -4])['brain'] == '/brain/x',
+    receipt.startswith(RECEIPT_OPEN)
+    and json.loads(receipt[len(RECEIPT_OPEN) : -4])['brain'] == '/brain/x',
 )
-check('plain fallback line', 'Bán thêm qua TikTok.' in R.receipt_text(list(d.values())))
-snap2 = R.snapshot(mem)
+check(
+    'plain fallback line',
+    'Bán thêm qua TikTok.' in memory_receipt.receipt_text(list(by_slug.values())),
+)
+before_lesson = memory_receipt.snapshot(memory_dir)
 check(
     'a lesson added through the tool counts as a change (no file moves)',
-    call({'op': 'lesson_add', 'agent': 'viet-bai', 'text': 'Ngắn gọn.'}) and R.changed(snap2, mem),
+    ask({'op': 'lesson_add', 'agent': 'viet-bai', 'text': 'Ngắn gọn.'})
+    and memory_receipt.changed(before_lesson, memory_dir),
 )
-snap3 = R.snapshot(mem)
-call({'op': 'forget', 'slug': 'khong-co'})
-check('a failed tool call is not a change', not R.changed(snap3, mem))
-for t in (
+before_failed_call = memory_receipt.snapshot(memory_dir)
+ask({'op': 'forget', 'slug': 'khong-co'})
+check(
+    'a failed tool call is not a change',
+    not memory_receipt.changed(before_failed_call, memory_dir),
+)
+CLAIMS = (
     'Dạ em đã ghi nhớ anh thích báo cáo buổi sáng.',
     'Em đã quên ghi nhớ về kênh bán rồi ạ.',
     'Mình đã nhớ rồi nhé!',
     'Em đã thu hồi bài học đó.',
     'I will remember that from now on.',
     'Saved to memory.',
-):
-    check(f'claim caught: {t}', R.detect_claim(t) != '')
-for t in (
+)
+NOT_CLAIMS = (
     'Em nhớ là anh nói bán qua Zalo.',
     'Doanh thu hôm nay 12 triệu.',
     'I remember you said Zalo.',
     'Anh muốn em ghi nhớ điều gì không?',
     '`em đã ghi nhớ` là câu mẫu trong code',
-):
-    check(f'not a claim: {t}', R.detect_claim(t) == '')
+)
+for sentence in CLAIMS:
+    check(f'claim caught: {sentence}', memory_receipt.detect_claim(sentence) != '')
+for sentence in NOT_CLAIMS:
+    check(f'not a claim: {sentence}', memory_receipt.detect_claim(sentence) == '')
+claim_note = memory_receipt.claim_note()
 check(
     'the note is plain and says what to do',
-    'không đổi gì' in R.claim_note() and '\u2014' not in R.claim_note(),
+    'không đổi gì' in claim_note and '\u2014' not in claim_note,
 )
-sid_r = main.get_store().create_session(brain=main._brain_key(str(BR)), channel='web')
-pub = []
+
+# push_to_chat: the receipt is stored with the line and also pushed live.
+session_id = main.get_store().create_session(brain=main._brain_key(str(BRAIN)), channel='web')
+published = []
 
 
-async def _pub(ev):
-    pub.append(ev)
+async def capture_publish(event):
+    published.append(event)
 
 
-_orig_pub = main._CHAT_RUNTIME.publish
-main._CHAT_RUNTIME.publish = _pub
+real_publish = main._CHAT_RUNTIME.publish
+main._CHAT_RUNTIME.publish = capture_publish
 try:
-    asyncio.new_event_loop().run_until_complete(main.push_to_chat(sid_r, 'Đã nhớ: x', nho=blk))
-    asyncio.new_event_loop().run_until_complete(main.push_to_chat(sid_r, 'y', nho='<script>'))
+    run_sync(main.push_to_chat(session_id, 'Đã nhớ: x', nho=receipt))
+    run_sync(main.push_to_chat(session_id, 'y', nho='<script>'))
 finally:
-    main._CHAT_RUNTIME.publish = _orig_pub
-msgs = [m['content'] for m in main.get_store().get_messages(sid_r)]
+    main._CHAT_RUNTIME.publish = real_publish
+stored = [message['content'] for message in main.get_store().get_messages(session_id)]
 check(
     'push_to_chat stores the receipt block with the line (F5 draws it again) and pushes it live',
-    msgs and msgs[0].endswith(blk) and pub and pub[0]['content'].endswith(blk),
-    msgs,
+    stored
+    and stored[0].endswith(receipt)
+    and published
+    and published[0]['content'].endswith(receipt),
+    stored,
 )
-check('push_to_chat takes only a real receipt block, nothing else', msgs[-1] == 'y', msgs)
+check('push_to_chat takes only a real receipt block, nothing else', stored[-1] == 'y', stored)
+TURN_WIRING = (
+    't.mem_before = await asyncio.to_thread(memory_receipt.snapshot, _brain_memory_dir(t.brain))',
+    'asyncio.to_thread(memory_receipt.facts_diff, t.mem_before, _brain_memory_dir(t.brain), t.sid)',
+    'memory_receipt.detect_claim(t.answer)',
+    'turn_started=(t.mem_before or {}).get("t0") or 0',
+)
 check(
     'the turn takes a snapshot first (in a thread), then pushes the receipt or the note after saving',
-    't.mem_before = await asyncio.to_thread(memory_receipt.snapshot, _brain_memory_dir(t.brain))' in src
-    and 'asyncio.to_thread(memory_receipt.facts_diff, t.mem_before, _brain_memory_dir(t.brain), t.sid)'
-    in src
-    and 'memory_receipt.detect_claim(t.answer)' in src
-    and 'turn_started=(t.mem_before or {}).get("t0") or 0' in src,
+    all(snippet in main_source for snippet in TURN_WIRING),
 )
 check(
     'an agent lesson recorded in the turn counts as a change',
-    'memory_control.note_change(_brain_memory_dir(brain))' in src,
+    'memory_control.note_change(_brain_memory_dir(brain))' in main_source,
 )
 
-# ---- the screen no longer carries these lists ----
-ws = (ROOT / 'dashboard' / 'workspace.js').read_text(encoding='utf-8')
-html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-ra = (ROOT / 'dashboard' / 'resonance-agent.js').read_text(encoding='utf-8')
-lui = (ROOT / 'dashboard' / 'agent-lessons-ui.js').read_text(encoding='utf-8')
+# These lists are gone from the screens.
+DASHBOARD = REPO / 'dashboard'
+workspace_js = read(DASHBOARD / 'workspace.js')
+index_html = read(DASHBOARD / 'index.html')
+resonance_js = read(DASHBOARD / 'resonance-agent.js')
+lessons_ui_js = read(DASHBOARD / 'agent-lessons-ui.js')
 check(
     'the Naota Core card has no memory list',
-    'NaotaCoreMemory' not in ws
-    and 'core-memory.js' not in html
-    and not (ROOT / 'dashboard' / 'core-memory.js').exists(),
+    'NaotaCoreMemory' not in workspace_js
+    and 'core-memory.js' not in index_html
+    and not (DASHBOARD / 'core-memory.js').exists(),
 )
 check(
     'the Auto panel has no lessons list',
-    '/resonance/lessons?' not in ra and 'lessonsHtml' not in ra,
+    '/resonance/lessons?' not in resonance_js and 'lessonsHtml' not in resonance_js,
 )
 check(
     'the pulse part keeps only the daily limit',
-    '/revoke' not in lui
-    and '/promote' not in lui
-    and 'legacy' not in lui
-    and 'lessons-budget-sel' in lui,
+    all(gone not in lessons_ui_js for gone in ('/revoke', '/promote', 'legacy'))
+    and 'lessons-budget-sel' in lessons_ui_js,
 )
 
 print()
-if fails:
-    print(f'FAIL - {len(fails)} check(s)')
+if failures:
+    print(f'FAIL - {len(failures)} check(s)')
     raise SystemExit(1)
 print('OK - test_memory_chat: all pass')

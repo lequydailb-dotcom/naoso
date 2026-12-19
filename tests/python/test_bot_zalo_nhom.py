@@ -1,23 +1,26 @@
-"""Bot chuyên trách trong NHÓM Zalo cá nhân + chế độ "Tự đánh giá".
+"""A dedicated bot inside a personal Zalo GROUP, plus the "Tự đánh giá" (self-judging) mode.
 
-    python tests/run.py bot_zalo_nhom      (KHÔNG mạng, MCP giả)
+    python tests/run.py bot_zalo_nhom      (offline, the MCP is a fake)
 
-Tình huống: thả nick Naota An vào một nhóm, tag @Naota An
-và KHÔNG có gì xảy ra. Nguyên nhân là bản cũ cố ý bỏ mọi tin nhóm (`chat_type != "private"`),
-nên tag hay không thì bot cũng không nhận. Yêu cầu thêm: không cần tag, bot tự đánh giá tin nào
-đáng trả lời (câu hỏi mà tài liệu của nó trả lời được) thì mới lên tiếng.
+How this started: the Naota An account was added to a group, someone tagged @Naota An, and
+nothing happened. The old code threw away every group message on purpose (`chat_type !=
+"private"`), so tagged or not, the bot never saw it. The follow-up request: even without a tag,
+the bot should judge for itself which messages deserve an answer (questions its documents can
+answer) and only speak up for those.
 
-Bốn thứ file này canh, mỗi thứ một kiểu hỏng:
+What is guarded here, one way of breaking per item:
 
-  1. NHÓM ĐI QUA ĐÚNG CỬA. Nhóm chưa cho phép thì im TUYỆT ĐỐI (đây là nick người thật, một câu
-     "em chưa được bật" trước mặt cả nhóm là khai ra mình là máy) nhưng phải hiện lên hàng chờ
-     để chủ bấm Cho phép. Trả lời trong nhóm thì gửi type=1, không phải type=0.
-  2. NHẬN RA MÌNH ĐƯỢC GỌI. Tag bằng tên trong chữ, bằng `mentions`, hay reply vào tin của bot.
-     Tag người khác thì KHÔNG phải gọi bot.
-  3. TỰ ĐÁNH GIÁ rẻ tới đắt: không giống câu hỏi thì bỏ, không có tài liệu thì bỏ (kèm lý do
-     trong nhật ký), qua hết mới tốn một lượt model. Tag thì trả lời luôn, không qua bộ đánh giá.
-  4. KHÔNG THÀNH MÁY PHÁT THANH. Chờ để nhường người đang nhắn tay, giới hạn số lần tự trả lời
-     mỗi nhóm/mỗi người, và tin bị bỏ qua không được làm lệch thống kê của bot.
+  1. THE GROUP DOOR. A group nobody allowed gets total silence, because this is a real person's
+     account and a line like "I am not enabled yet" in front of the whole group gives the robot
+     away. The group still shows up in the waiting list so the owner can press Allow. Replies to
+     a group go out with type=1, never type=0.
+  2. KNOWING IT WAS CALLED. A tag by name in the text, through `mentions`, or a reply to one of
+     the bot's own messages. Tagging somebody else is NOT a call to the bot.
+  3. SELF-JUDGING, cheapest check first: not shaped like a question means drop it, no matching
+     document means drop it (with the reason in the log), and only what survives costs a model
+     turn. A tag skips the judge and gets an answer straight away.
+  4. NOT A LOUDSPEAKER. Wait so a human typing by hand goes first, and skipped messages must not
+     skew the bot's statistics.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,8 +32,9 @@ import time
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-zpnhom-')
-# Chế độ Tự đánh giá do BỘ PHÁN XỬ quyết. File này khoá LUẬT CŨ (cửa từ khoá, hạn mức, mã bỏ qua) mà
-# người vận hành còn dùng ở chế độ Chạy thử, nên ép chế độ đó: luật cũ quyết, bộ phán xử chỉ ghi.
+# The self-judging mode is normally decided by the reply-policy judge. This file pins the OLD rules
+# (keyword gate, quotas, skip codes) that operators still rely on in the dry-run mode, so force
+# that mode: the old rules decide and the judge only records.
 os.environ['NAOTA_REPLY_POLICY_SHADOW'] = '1'
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -44,67 +48,65 @@ import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
 import zalo_personal_channel as zc  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    suffix = '  [' + str(detail) + ']' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-CONN = {'id': 'zalo-1', 'label': 'Naota An', 'connector_id': 'zalo'}
-NHOM = '5550001'  # nhóm chủ sẽ cho phép
-NHOM_LA = '5550009'  # nhóm chưa ai cho phép
-HV = '5550002'  # chat riêng với một học viên
-UID_BOT = '5559999'  # id Zalo của chính nick bot
+ACCOUNT = {'id': 'zalo-1', 'label': 'Naota An', 'connector_id': 'zalo'}
+GROUP = '5550001'  # the owner will allow this one
+STRANGER_GROUP = '5550009'  # nobody ever allows this one
+STUDENT = '5550002'  # a private chat with one student
+BOT_UID = '5559999'  # the Zalo id of the bot account itself
 
-THREADS = [
-    {'threadId': NHOM, 'name': 'Lớp NAOTA', 'type': 'group'},
-    {'threadId': NHOM_LA, 'name': 'Nhóm lạ', 'type': 'group'},
-    {'threadId': HV, 'name': 'Học viên A', 'type': 'user'},
+thread_table = [
+    {'threadId': GROUP, 'name': 'Lớp NAOTA', 'type': 'group'},
+    {'threadId': STRANGER_GROUP, 'name': 'Nhóm lạ', 'type': 'group'},
+    {'threadId': STUDENT, 'name': 'Học viên A', 'type': 'user'},
 ]
-LIST_CALLS = []  # mỗi lần hỏi zalo_list_threads
-GUI = []  # mọi lần gọi zalo_send_message
-KHO_TIN = []  # tin "MCP" sẽ trả ở lần đọc kế tiếp
-TRA_LOI = {'v': 'Dạ để em hướng dẫn nhé'}
-LOI_ENGINE = {
-    'v': None
-}  # a str = the engine core returns an error string; an Exception = the engine raises
-LUOT_ENGINE = []
+list_calls = []  # one entry per zalo_list_threads request
+sent = []  # every zalo_send_message call
+inbox = []  # what the fake MCP hands back on the next read
+reply = {'text': 'Dạ để em hướng dẫn nhé'}
+# None = a normal answer; a str = the engine core returns that error text; an Exception = it raises
+engine_error = {'value': None}
+turns = []
 
 
-def _ms(giay_truoc=0):
-    return int((time.time() - giay_truoc) * 1000)
+def ms_ago(seconds=0):
+    return int((time.time() - seconds) * 1000)
 
 
-async def _goi_gia(conn, tool, args):
-    if tool == 'zalo_send_message':
-        GUI.append(dict(args))
-        return {'success': True}
-    if tool == 'zalo_list_threads':
-        LIST_CALLS.append(1)
-        return {'threads': [dict(t) for t in THREADS]}
+async def fake_mcp(conn, tool, args):
     if tool == 'zalo_get_messages':
-        tin = list(KHO_TIN)
-        KHO_TIN.clear()
-        return {'messages': tin, 'nextCursor': 'c' + str(time.time())}
+        batch = inbox[:]
+        del inbox[:]
+        return {'messages': batch, 'nextCursor': 'c' + str(time.time())}
+    if tool == 'zalo_list_threads':
+        list_calls.append(1)
+        return {'threads': [dict(row) for row in thread_table]}
+    if tool == 'zalo_send_message':
+        sent.append(dict(args))
+        return {'success': True}
     return {}
 
 
-zc._ket_noi = lambda: [dict(CONN)]
-zc._goi = _goi_gia
-zc.CHO_KHACH_IM = 0  # giao từng tin ngay: file này canh các rào khác; cửa sổ chờ ở test_zalo_cho_khach_nhan_xong.py
-zc.NHUONG_GIAY = 0.05  # test không chờ 20 giây thật
-zc.THU_LAI_TEN_GIAY = 0  # và làm mới bảng cuộc chat được ngay, không chờ 15 giây
+zc._ket_noi = lambda: [dict(ACCOUNT)]
+zc._goi = fake_mcp
+# Hand each message over at once: the customer quiet window has its own file
+# (test_zalo_cho_khach_nhan_xong.py), this one watches the other gates.
+zc.CHO_KHACH_IM = 0
+zc.NHUONG_GIAY = 0.05  # no real 20 second wait for a human
+zc.THU_LAI_TEN_GIAY = 0  # and the chat table may refresh right away instead of after 15 seconds
 
 
-async def _engine(text, meta, progress, *, channel='', bot=None):
-    LUOT_ENGINE.append(
+async def fake_engine(text, meta, progress, *, channel='', bot=None):
+    turns.append(
         {
             'text': text,
             'channel': channel,
@@ -112,63 +114,55 @@ async def _engine(text, meta, progress, *, channel='', bot=None):
             'prompt': chatbot_runtime.build_bot_prompt(bot),
         }
     )
-    if isinstance(LOI_ENGINE['v'], Exception):
-        raise LOI_ENGINE['v']
-    if LOI_ENGINE['v']:
-        return LOI_ENGINE['v']
-    return {'text': TRA_LOI['v'], 'files': []}
+    failure = engine_error['value']
+    if isinstance(failure, Exception):
+        raise failure
+    if failure:
+        return failure
+    return {'text': reply['text'], 'files': []}
 
 
 BRAIN = Path(tempfile.mkdtemp(prefix='brain-zpnhom-'))
-(BRAIN / 'cai-dat.md').write_text(
-    '# Hướng dẫn cài đặt Naota\n\n'
-    '## Lỗi cổng 7777 đang được dùng\n\n'
-    'Nếu Naota báo lỗi cổng 7777 đang được dùng, hãy tắt tiến trình Naota cũ rồi khởi động lại '
-    'bằng file start-naota.bat.\n\n'
-    '## Đổi bộ não của Naota\n\n'
-    'Vào trang Models, chọn bộ não mới ở mục Model chính rồi bấm Lưu. Đổi bộ não không làm mất '
-    'bộ nhớ của Naota.\n',
-    encoding='utf-8',
+INSTALL_DOC = '\n\n'.join(
+    [
+        '# Hướng dẫn cài đặt Naota',
+        '## Lỗi cổng 7777 đang được dùng',
+        'Nếu Naota báo lỗi cổng 7777 đang được dùng, hãy tắt tiến trình Naota cũ rồi khởi động lại '
+        'bằng file start-naota.bat.',
+        '## Đổi bộ não của Naota',
+        'Vào trang Models, chọn bộ não mới ở mục Model chính rồi bấm Lưu. Đổi bộ não không làm mất '
+        'bộ nhớ của Naota.\n',
+    ]
 )
+(BRAIN / 'cai-dat.md').write_text(INSTALL_DOC, encoding='utf-8')
 
 
-def _pin_all():
-    """The Agent's Documents section (a bot reads only what its Agent lists): every .md of this test brain.
-    The grounding rules still drop operating folders and scoped files, so this test checks the same as before."""
-    return {
-        'assets': {
-            'files': [
-                {'id': str(i), 'path': p}
-                for i, p in enumerate(
-                    sorted(x.relative_to(BRAIN).as_posix() for x in BRAIN.rglob('*.md'))
-                )
-            ]
-        }
-    }
+def documents_section():
+    """The Agent's Documents list, since a bot only reads what its Agent pins: every .md here.
+
+    Grounding still drops operating folders and scoped files, so the coverage is unchanged."""
+    paths = sorted(md.relative_to(BRAIN).as_posix() for md in BRAIN.rglob('*.md'))
+    return {'assets': {'files': [{'id': str(n), 'path': rel} for n, rel in enumerate(paths)]}}
 
 
-chatbot_runtime.wire(
-    answer=_engine,
-    brain_root=lambda b: str(BRAIN),
-    read_agent=lambda br, slug: (
-        {**_pin_all(), 'name': 'Lan', 'role': 'Trợ lý lớp NAOTA'},
-        'Trả lời ngắn gọn, thân thiện.',
-    ),
-)
+def read_agent(brain, slug):
+    card = dict(documents_section(), name='Lan', role='Trợ lý lớp NAOTA')
+    return card, 'Trả lời ngắn gọn, thân thiện.'
 
-# ============================================================
-# 0. Bộ đánh giá tầng 1: một hàm thuần, thử trực tiếp
-# ============================================================
+
+chatbot_runtime.wire(answer=fake_engine, brain_root=lambda b: str(BRAIN), read_agent=read_agent)
+
+# ---- 0. the first-tier judge is a pure function, so call it directly ----
 import chatbot_tu_dong as td  # noqa: E402
 
-CAU_HOI = [
+LOOKS_LIKE_QUESTIONS = (
     'Naota báo lỗi cổng 7777 đang bị dùng thì làm sao ạ?',
     'cho mình hỏi cách đổi bộ não với',
     'khong vao duoc trang models, huong dan giup em',
     'Bước cài đặt Node như nào mọi người',
     'có ai biết vì sao bị lỗi không',
-]
-KHONG_PHAI = [
+)
+NOT_QUESTIONS = (
     'ok',
     'haha đúng rồi cả nhà ơi',
     'cảm ơn anh nhiều nha',
@@ -177,735 +171,714 @@ KHONG_PHAI = [
     '?',
     '',
     '   ',
-]
-for c in CAU_HOI:
-    check(f'tầng 1 nhận ra câu hỏi: {c[:40]}', td.nhin_nhu_cau_hoi(c)[0], td.nhin_nhu_cau_hoi(c))
-for c in KHONG_PHAI:
-    check(
-        f'tầng 1 bỏ tin không phải câu hỏi: {c[:40]!r}',
-        not td.nhin_nhu_cau_hoi(c)[0],
-        td.nhin_nhu_cau_hoi(c),
-    )
-
-# ============================================================
-# 1. Bot gắn Zalo cá nhân, form bot bây giờ có phần nhóm
-# ============================================================
-zp = next(k for k in channels.cho_giao_dien() if k['id'] == 'zalo_personal')
-check('form bot hiện phần nhóm cho Zalo cá nhân (bot đứng được trong nhóm)', zp['co_nhom'], zp)
-
-bid, loi = chatbot_store.create_bot(
-    {
-        'name': 'Lan',
-        'agent_slug': 'lan',
-        'brain': 'b',
-        'account_ids': ['zalo-1'],
-        'muc_quyen': 'suggest',
-        'reply_when': 'auto',
-    }
 )
-check('tạo được bot với reply_when=auto', bool(bid) and not loi, loi)
-check('reply_when=auto được lưu', chatbot_store.get_bot(bid)['reply_when'] == 'auto')
-chatbot_store.update_bot(bid, {'reply_when': 'khong-ro'})
-check('giá trị lạ bị bỏ qua, giữ nguyên auto', chatbot_store.get_bot(bid)['reply_when'] == 'auto')
-chatbot_store.update_bot(bid, {'reply_when': 'mention'})
+for line in LOOKS_LIKE_QUESTIONS:
+    verdict = td.nhin_nhu_cau_hoi(line)
+    check(f'tầng 1 nhận ra câu hỏi: {line[:40]}', verdict[0], verdict)
+for line in NOT_QUESTIONS:
+    verdict = td.nhin_nhu_cau_hoi(line)
+    check(f'tầng 1 bỏ tin không phải câu hỏi: {line[:40]!r}', not verdict[0], verdict)
+
+# ---- 1. a bot on personal Zalo: the bot form now has a group section ----
+zalo_card = [card for card in channels.cho_giao_dien() if card['id'] == 'zalo_personal'][0]
+check(
+    'form bot hiện phần nhóm cho Zalo cá nhân (bot đứng được trong nhóm)',
+    zalo_card['co_nhom'],
+    zalo_card,
+)
+
+bot_id, create_error = chatbot_store.create_bot(
+    dict(
+        name='Lan',
+        agent_slug='lan',
+        brain='b',
+        account_ids=['zalo-1'],
+        muc_quyen='suggest',
+        reply_when='auto',
+    )
+)
+check('tạo được bot với reply_when=auto', bool(bot_id) and not create_error, create_error)
 
 
-def _guis():
-    return [g for g in GUI]
+def reply_mode():
+    return chatbot_store.get_bot(bot_id)['reply_when']
 
 
-def _tin_tho():
-    with conversations._conn() as cx:
-        return [
-            (r[0], r[1])
-            for r in cx.execute('SELECT text, sender_type FROM messages ORDER BY id').fetchall()
-        ]
+check('reply_when=auto được lưu', reply_mode() == 'auto')
+chatbot_store.update_bot(bot_id, {'reply_when': 'khong-ro'})
+check('giá trị lạ bị bỏ qua, giữ nguyên auto', reply_mode() == 'auto')
+chatbot_store.update_bot(bot_id, {'reply_when': 'mention'})
 
 
-def nhom_msg(text, mid, nguoi='Học viên A', uid='7770001', thread=NHOM, giay_truoc=2, **them):
-    m = {
-        'threadId': thread,
-        'from': uid,
-        'senderName': nguoi,
-        'type': 'text',
-        'text': text,
-        'id': mid,
-        'ts': _ms(giay_truoc),
-        'threadType': 1,
-    }
-    m.update(them)
-    return m
+def stored_messages():
+    """Every stored inbox row as (text, sender_type), oldest first."""
+    with conversations._conn() as db:
+        rows = db.execute('SELECT text, sender_type FROM messages ORDER BY id').fetchall()
+    return [(row[0], row[1]) for row in rows]
 
 
-async def doc(cho=0.3):
-    await zc.doc_mot_lan(dict(CONN))
-    # Máy CI chậm thì lượt trả lời chạy nền chưa xong sau một mốc ngủ cố định (đã đỏ một lần trên CI, cùng SHA xanh
-    # ở lần chạy kia). Chờ đúng các lượt đang chạy (`_VIEC`) xong, tối đa 6 giây, rồi mới ngủ thêm `cho`.
-    t0 = time.time()
-    while zc._VIEC and time.time() - t0 < 6:
+def group_msg(text, mid, nguoi='Học viên A', uid='7770001', thread=GROUP, giay_truoc=2, **extra):
+    msg = dict(
+        threadId=thread,
+        senderName=nguoi,
+        text=text,
+        type='text',
+        id=mid,
+        threadType=1,
+        ts=ms_ago(giay_truoc),
+    )
+    msg['from'] = uid
+    msg.update(extra)
+    return msg
+
+
+def own_msg(text, mid, seconds_ago=1):
+    """A message from the bot account itself, flagged isSelf (an echo or a hand-typed line)."""
+    msg = group_msg(text, mid, nguoi='Naota An', uid=BOT_UID, giay_truoc=seconds_ago)
+    msg['isSelf'] = True
+    return msg
+
+
+def untyped_msg(text, mid, thread, uid='7770901'):
+    """The shape `zalo_get_messages` really documents: no threadType at all."""
+    msg = {'threadId': thread, 'id': mid, 'text': text, 'type': 'text', 'ts': ms_ago(2)}
+    msg.update({'from': uid, 'senderName': 'Ai đó'})
+    return msg
+
+
+def feed(*msgs):
+    inbox.extend(msgs)
+
+
+async def poll(settle=0.3):
+    await zc.doc_mot_lan(dict(ACCOUNT))
+    # A slow CI machine may not finish the background reply within one fixed sleep (it went red
+    # once with the same SHA green on the other run). So wait for the running turns (`_VIEC`)
+    # first, at most 6 seconds, and only then sleep the extra `settle`.
+    deadline = time.time() + 6
+    while zc._VIEC and time.time() < deadline:
         await asyncio.sleep(0.02)
-    await asyncio.sleep(cho)
+    await asyncio.sleep(settle)
 
 
-async def chay():
-    ok, err = chatbot_runtime.start_bot(bid)
-    check('bật bot chạy được', ok, err)
+def last_turn():
+    return turns[-1]
 
-    # ---------- 1. nhóm CHƯA cho phép: im tuyệt đối nhưng hiện lên hàng chờ ------------------
-    KHO_TIN.append(nhom_msg('@Naota An cho hỏi lỗi cổng 7777', 'a1', thread=NHOM_LA))
-    KHO_TIN.append(nhom_msg('haha', 'a2', thread=NHOM_LA))
-    n0 = len(LUOT_ENGINE)
-    await doc()
+
+def log_rows():
+    return chatbot_log.doc(bot_id, 500)
+
+
+def sent_to_group():
+    return bool(sent) and sent[0]['threadId'] == GROUP and sent[0]['type'] == 1
+
+
+async def stranger_group_stays_silent():
+    feed(
+        group_msg('@Naota An cho hỏi lỗi cổng 7777', 'a1', thread=STRANGER_GROUP),
+        group_msg('haha', 'a2', thread=STRANGER_GROUP),
+    )
+    before = len(turns)
+    await poll()
     check(
         'nhóm chưa cho phép: KHÔNG gửi gì vào nhóm (nick thật, không khai mình là máy)',
-        not GUI,
-        GUI,
+        not sent,
+        sent,
     )
-    check('và không tốn một lượt model', len(LUOT_ENGINE) == n0)
-    cho = chatbot_runtime.nhom_cho(bid)
+    check('và không tốn một lượt model', len(turns) == before)
+    waiting = chatbot_runtime.nhom_cho(bot_id)
     check(
         'nhưng nhóm hiện lên hàng chờ để chủ bấm Cho phép',
-        any(x['chat_id'] == NHOM_LA for x in cho),
-        cho,
+        STRANGER_GROUP in [row['chat_id'] for row in waiting],
+        waiting,
     )
-    check('kèm tên nhóm thật', any(x.get('ten') == 'Nhóm lạ' for x in cho), cho)
+    check('kèm tên nhóm thật', 'Nhóm lạ' in [row.get('ten') for row in waiting], waiting)
 
-    # ---------- 2. nhóm đã cho phép, chế độ "được gọi tên" -----------------------------------
-    chatbot_store.update_bot(bid, {'groups': [NHOM]})
-    KHO_TIN.append(nhom_msg('Naota báo lỗi cổng 7777 đang bị dùng thì làm sao ạ?', 'b1'))
-    n0 = len(LUOT_ENGINE)
-    await doc()
+
+async def mention_mode():
+    chatbot_store.update_bot(bot_id, {'groups': [GROUP]})
+    feed(group_msg('Naota báo lỗi cổng 7777 đang bị dùng thì làm sao ạ?', 'b1'))
+    before = len(turns)
+    await poll()
     check(
         'không tag thì bot im (mặc định chỉ khi được gọi tên)',
-        not GUI and len(LUOT_ENGINE) == n0,
-        GUI,
+        len(turns) == before and not sent,
+        sent,
     )
 
-    KHO_TIN.append(nhom_msg('@Naota An đổi bộ não ở đâu vậy', 'b2'))
-    await doc()
-    check('tag tên bot trong chữ thì bot trả lời đúng một lần', len(GUI) == 1, GUI)
+    feed(group_msg('@Naota An đổi bộ não ở đâu vậy', 'b2'))
+    await poll()
+    check('tag tên bot trong chữ thì bot trả lời đúng một lần', len(sent) == 1, sent)
     check(
         'gửi vào ĐÚNG nhóm và là tin nhóm (type=1), không phải chat riêng',
-        GUI and GUI[0]['threadId'] == NHOM and GUI[0]['type'] == 1,
-        GUI,
+        sent_to_group(),
+        sent,
     )
     check(
         'model biết ai đang hỏi trong nhóm (tên đứng đầu tin)',
-        LUOT_ENGINE and LUOT_ENGINE[-1]['text'].startswith('[Học viên A]'),
-        LUOT_ENGINE[-1:] and LUOT_ENGINE[-1]['text'],
+        bool(turns) and last_turn()['text'].startswith('[Học viên A]'),
+        turns[-1:] and last_turn()['text'],
     )
     check(
         "lượt tag thật KHÔNG bị dạy đoạn 'không ai gọi tên bạn'",
-        'không ai gọi tên bạn' not in LUOT_ENGINE[-1]['prompt'],
+        'không ai gọi tên bạn' not in last_turn()['prompt'],
     )
 
-    # tiếng vọng của câu bot vừa gửi trong nhóm: không tính là người thật nhắn tay
-    KHO_TIN.append(
-        {
-            'threadId': NHOM,
-            'from': UID_BOT,
-            'senderName': 'Naota An',
-            'type': 'text',
-            'isSelf': True,
-            'text': GUI[0]['text'],
-            'id': 'e1',
-            'ts': _ms(1),
-            'threadType': 1,
-        }
-    )
-    await doc(0.1)
+    # The echo of what the bot just posted is not a human typing by hand.
+    feed(own_msg(sent[0]['text'], 'e1'))
+    await poll(0.1)
     check(
         "CANARY: tiếng vọng câu bot ở nhóm không thành 'chủ tự nhắn' (không thì bot tự khoá miệng)",
-        not zc.chu_vua_nhan_tay('zalo-1', NHOM),
+        not zc.chu_vua_nhan_tay('zalo-1', GROUP),
     )
-    check("và không ghi thành tin 'người thật'", ('human' not in [r[1] for r in _tin_tho()]))
+    senders = {kind for _, kind in stored_messages()}
+    check("và không ghi thành tin 'người thật'", 'human' not in senders)
 
-    # học được id + tên của chính nick từ tin của nó, rồi nhận tag bằng `mentions`
-    KHO_TIN.append(
-        {
-            'threadId': NHOM,
-            'from': UID_BOT,
-            'senderName': 'Naota An',
-            'type': 'text',
-            'isSelf': True,
-            'text': 'Mọi người nhớ nộp bài nhé',
-            'id': 'e2',
-            'ts': _ms(1),
-            'threadType': 1,
-        }
-    )
-    await doc(0.1)
-    zc._TAY.clear()  # tin trên là người tự nhắn tay, đừng để nó chặn các ca sau
+    # The account's own id and name are learned from its messages; then `mentions` tags work.
+    feed(own_msg('Mọi người nhớ nộp bài nhé', 'e2'))
+    await poll(0.1)
+    zc._TAY.clear()  # that line was typed by hand, it must not block the cases below
+    learned = zc._ID_MINH.get('zalo-1') or {}
     check(
-        'học được id Zalo của chính nick từ tin của nó',
-        (zc._ID_MINH.get('zalo-1') or {}).get('uid') == UID_BOT,
-        zc._ID_MINH,
+        'học được id Zalo của chính nick từ tin của nó', learned.get('uid') == BOT_UID, zc._ID_MINH
     )
 
-    GUI.clear()
-    KHO_TIN.append(nhom_msg('giá bao nhiêu vậy', 'b3', mentions=[UID_BOT]))
-    await doc()
-    check('tag bằng `mentions` (không có tên trong chữ) vẫn nhận ra', len(GUI) == 1, GUI)
-
-    GUI.clear()
-    KHO_TIN.append(nhom_msg('cho hỏi thêm', 'b4', mentions=[{'uid': UID_BOT, 'pos': 0, 'len': 5}]))
-    await doc()
-    check('`mentions` dạng object cũng nhận ra', len(GUI) == 1, GUI)
-
-    GUI.clear()
-    KHO_TIN.append(
-        nhom_msg(
-            'vậy còn bước sau thì sao',
-            'b5',
-            replyTo={'senderName': 'Naota An', 'text': 'Dạ để em hướng dẫn nhé', 'msgId': 'x'},
-        )
+    cases = (
+        (
+            'tag bằng `mentions` (không có tên trong chữ) vẫn nhận ra',
+            group_msg('giá bao nhiêu vậy', 'b3', mentions=[BOT_UID]),
+        ),
+        (
+            '`mentions` dạng object cũng nhận ra',
+            group_msg('cho hỏi thêm', 'b4', mentions=[{'uid': BOT_UID, 'pos': 0, 'len': 5}]),
+        ),
+        (
+            'reply vào tin của bot thì bot trả lời',
+            group_msg(
+                'vậy còn bước sau thì sao',
+                'b5',
+                replyTo={'senderName': 'Naota An', 'text': 'Dạ để em hướng dẫn nhé', 'msgId': 'x'},
+            ),
+        ),
     )
-    await doc()
-    check('reply vào tin của bot thì bot trả lời', len(GUI) == 1, GUI)
+    for label, msg in cases:
+        sent.clear()
+        feed(msg)
+        await poll()
+        check(label, len(sent) == 1, sent)
 
-    GUI.clear()
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(nhom_msg('@Nam ơi mai họp lúc mấy giờ', 'b6'))
-    KHO_TIN.append(nhom_msg('cảm ơn bạn nhé', 'b7', replyTo={'senderName': 'Nam', 'text': 'ok'}))
-    await doc()
+    sent.clear()
+    before = len(turns)
+    feed(
+        group_msg('@Nam ơi mai họp lúc mấy giờ', 'b6'),
+        group_msg('cảm ơn bạn nhé', 'b7', replyTo={'senderName': 'Nam', 'text': 'ok'}),
+    )
+    await poll()
     check(
         'tag người KHÁC, hoặc reply vào người khác, không phải gọi bot',
-        not GUI and len(LUOT_ENGINE) == n0,
-        GUI,
+        len(turns) == before and not sent,
+        sent,
     )
 
-    # ---------- 2a. bot TỰ TAG người đang hỏi ---------------------------------------
-    # Tin có tag đi bằng CLI (`msg send --mention`) chứ không qua MCP. CLI giả ở đây; test_bot_zalo_tag.py canh chi tiết lệnh.
+
+async def bot_tags_the_asker():
+    # A tagged message goes out through the CLI (`msg send --mention`), not the MCP. The CLI is a
+    # fake here; test_bot_zalo_tag.py watches the exact command line.
     import zalo_cli
 
-    cli_goi = []
-    real_cli = zalo_cli.run_cli
+    cli_runs = []
+    original_cli = zalo_cli.run_cli
 
-    async def _cli_gia(conn, command, positionals=None, options=None, timeout=120):
-        cli_goi.append(
-            {
-                'conn': dict(conn),
-                'command': list(command),
-                'pos': list(positionals or []),
-                'opts': list(options or []),
-            }
+    async def fake_cli(conn, command, positionals=None, options=None, timeout=120):
+        cli_runs.append(
+            dict(
+                conn=dict(conn),
+                command=list(command),
+                pos=list(positionals or []),
+                opts=list(options or []),
+            )
         )
         return True, {'message': {'msgId': 't1'}}, ''
 
-    zalo_cli.run_cli = _cli_gia
-    CONN['env'] = {'HOME': '/state/zalo-1'}
-    GUI.clear()
+    def tagged_line():
+        return cli_runs[0]['pos'][1] if cli_runs else ''
+
+    zalo_cli.run_cli = fake_cli
+    ACCOUNT['env'] = {'HOME': '/state/zalo-1'}
+    sent.clear()
     zc._TAY.clear()
-    KHO_TIN.append(
-        nhom_msg('@Naota An đổi bộ não ở đâu vậy', 't1', nguoi='Minh Anh', uid='7770777')
-    )
-    await doc()
+    feed(group_msg('@Naota An đổi bộ não ở đâu vậy', 't1', nguoi='Minh Anh', uid='7770777'))
+    await poll()
     check(
         'bot trả lời trong nhóm bằng tin CÓ TAG người hỏi (qua CLI), không gửi thêm bản thường qua MCP',
-        len(cli_goi) == 1 and GUI == [],
-        (cli_goi, GUI),
+        sent == [] and len(cli_runs) == 1,
+        (cli_runs, sent),
     )
+    expected_pos = [GROUP, '@Minh Anh ' + reply['text']]
+    expected_opts = ['-t', '1', '--mention', '0:7770777:9']
     check(
         "tin mở đầu bằng '@Tên' của đúng người hỏi, tag đúng uid và đúng vị trí",
-        cli_goi
-        and cli_goi[0]['pos'] == [NHOM, '@Minh Anh ' + TRA_LOI['v']]
-        and cli_goi[0]['opts'] == ['-t', '1', '--mention', '0:7770777:9'],
-        cli_goi,
+        bool(cli_runs)
+        and cli_runs[0]['pos'] == expected_pos
+        and cli_runs[0]['opts'] == expected_opts,
+        cli_runs,
     )
-    cau_tag = cli_goi[0]['pos'][1] if cli_goi else ''
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(nhom_msg(cau_tag, 't2', uid='5551234', nguoi=''))
-    await doc()
+    echoed = tagged_line()
+    before = len(turns)
+    feed(group_msg(echoed, 't2', uid='5551234', nguoi=''))
+    await poll()
     check(
         'CANARY: tiếng vọng của tin CÓ TAG (không cờ isSelf) không làm bot tự trả lời chính nó, cũng không ghi thành tin khách',
-        len(LUOT_ENGINE) == n0 and (cau_tag, 'customer') not in _tin_tho(),
-        (len(LUOT_ENGINE) - n0,),
+        len(turns) == before and (echoed, 'customer') not in stored_messages(),
+        (len(turns) - before,),
     )
-    # Mỗi tin gửi đi chỉ có MỘT tiếng vọng, nên thử kiểu có cờ isSelf trên một lượt trả lời mới.
-    cli_goi.clear()
+    # Each outgoing message echoes only ONCE, so the isSelf variant needs a fresh reply turn.
+    cli_runs.clear()
     zc._TAY.clear()
-    KHO_TIN.append(
-        nhom_msg(
+    feed(
+        group_msg(
             '@Naota An hướng dẫn giúp em cách đổi bộ não', 't3', nguoi='Minh Anh', uid='7770777'
         )
     )
-    await doc()
-    cau_tag = cli_goi[0]['pos'][1] if cli_goi else ''
-    KHO_TIN.append(
-        {
-            'threadId': NHOM,
-            'from': UID_BOT,
-            'senderName': 'Naota An',
-            'type': 'text',
-            'isSelf': True,
-            'text': cau_tag,
-            'id': 't4',
-            'ts': _ms(1),
-            'threadType': 1,
-        }
-    )
-    await doc(0.1)
+    await poll()
+    feed(own_msg(tagged_line(), 't4'))
+    await poll(0.1)
     check(
         "CANARY: tiếng vọng có cờ isSelf của tin CÓ TAG không thành 'chủ tự nhắn' (không thì bot im 10 phút)",
-        not zc.chu_vua_nhan_tay('zalo-1', NHOM),
+        not zc.chu_vua_nhan_tay('zalo-1', GROUP),
     )
-    zalo_cli.run_cli = real_cli
-    CONN.pop('env', None)
+    zalo_cli.run_cli = original_cli
+    ACCOUNT.pop('env', None)
     zc._TAY.clear()
 
-    # ---------- 2a2. ẢNH kèm chú thích có tag -------------------------------------------
-    # Dạng tin ảnh THẬT của MCP (zalo-agent-cli normalizeMessage): type "chat.photo", text = chú thích, hoặc đường dẫn ảnh, hoặc "[chat.photo]" khi
-    # ảnh trơn. Trước đây mọi tin không phải chữ bị bỏ nên tag nằm trong chú thích ảnh không bao giờ tới bot (báo cáo).
-    GUI.clear()
+
+async def photo_with_caption():
+    # The REAL photo shape from the MCP (zalo-agent-cli normalizeMessage): type "chat.photo" and
+    # text is the caption, or the image path, or "[chat.photo]" for a bare photo. Every non-text
+    # message used to be dropped, so a tag inside a photo caption never reached the bot (a report).
+    def photo(text, mid):
+        return group_msg(text, mid, type='chat.photo', nguoi='Ngô Văn Nam', uid='7770555')
+
+    caption = '@Naota An hướng dẫn thao tác tạo Agent giúp em'
+    sent.clear()
     zc._TAY.clear()
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(
-        nhom_msg(
-            '@Naota An hướng dẫn thao tác tạo Agent giúp em',
-            'ph1',
-            type='chat.photo',
-            nguoi='Ngô Văn Nam',
-            uid='7770555',
-        )
-    )
-    await doc()
+    before = len(turns)
+    feed(photo(caption, 'ph1'))
+    await poll()
     check(
         'CANARY: ảnh có chú thích TAG bot thì bot trả lời (trước đây mọi tin ảnh bị bỏ)',
-        len(GUI) == 1 and len(LUOT_ENGINE) == n0 + 1,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before + 1 and len(sent) == 1,
+        (sent, len(turns) - before),
     )
-    check(
-        'gửi vào đúng nhóm, kiểu nhóm',
-        GUI and GUI[0]['threadId'] == NHOM and GUI[0]['type'] == 1,
-        GUI,
-    )
+    check('gửi vào đúng nhóm, kiểu nhóm', sent_to_group(), sent)
+    seen = last_turn()['text']
     check(
         'model nhận CHÚ THÍCH làm nội dung tin, kèm tên người gửi',
-        LUOT_ENGINE[-1]['text'].startswith('[Ngô Văn Nam]')
-        or 'tạo Agent giúp em' in LUOT_ENGINE[-1]['text'],
-        LUOT_ENGINE[-1]['text'],
+        seen.startswith('[Ngô Văn Nam]') or 'tạo Agent giúp em' in seen,
+        seen,
     )
+    meta = last_turn()['meta']
     check(
         'meta đánh dấu tin có ảnh, và vẫn là lượt được gọi tên',
-        LUOT_ENGINE[-1]['meta'].get('co_anh') is True
-        and LUOT_ENGINE[-1]['meta'].get('mentioned') is True,
-        LUOT_ENGINE[-1]['meta'],
+        meta.get('co_anh') is True and meta.get('mentioned') is True,
+        meta,
     )
     check(
         'model được báo tin có kèm ảnh mà nó không xem được',
-        'kèm một ảnh' in LUOT_ENGINE[-1]['text'] and 'tạo Agent giúp em' in LUOT_ENGINE[-1]['text'],
-        LUOT_ENGINE[-1]['text'],
+        'kèm một ảnh' in seen and 'tạo Agent giúp em' in seen,
+        seen,
     )
     check(
         "Hộp thư ghi tin đó là ảnh (loại 'image') kèm chú thích",
-        ('@Naota An hướng dẫn thao tác tạo Agent giúp em', 'customer') in _tin_tho(),
+        (caption, 'customer') in stored_messages(),
     )
 
-    GUI.clear()
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(
-        nhom_msg(
-            'https://f55-zpc.zdn.vn/abc/def.jpg',
-            'ph2',
-            type='chat.photo',
-            nguoi='Ngô Văn Nam',
-            uid='7770555',
-        )
-    )
-    KHO_TIN.append(
-        nhom_msg('[chat.photo]', 'ph3', type='chat.photo', nguoi='Ngô Văn Nam', uid='7770555')
-    )
-    await doc()
+    sent.clear()
+    before = len(turns)
+    feed(photo('https://f55-zpc.zdn.vn/abc/def.jpg', 'ph2'), photo('[chat.photo]', 'ph3'))
+    await poll()
     check(
         "CANARY: ảnh TRƠN (đường dẫn hoặc '[chat.photo]') vẫn bị bỏ, bot không trả lời một đường dẫn",
-        not GUI and len(LUOT_ENGINE) == n0,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before and not sent,
+        (sent, len(turns) - before),
     )
 
-    GUI.clear()
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(
-        nhom_msg(
-            'ảnh chụp màn hình lỗi, ai biết cách sửa không',
-            'ph4',
-            type='chat.photo',
-            nguoi='Ngô Văn Nam',
-            uid='7770555',
-        )
-    )
-    await doc()
+    sent.clear()
+    before = len(turns)
+    feed(photo('ảnh chụp màn hình lỗi, ai biết cách sửa không', 'ph4'))
+    await poll()
     check(
         'ảnh có chú thích nhưng KHÔNG gọi bot thì im như tin chữ (chế độ chỉ khi được gọi tên)',
-        not GUI and len(LUOT_ENGINE) == n0,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before and not sent,
+        (sent, len(turns) - before),
     )
 
-    # ---------- 2b. tiếng vọng KHÔNG có cờ "của mình" -----------------------------------------
-    # Ví dụ trong tài liệu của MCP không có cờ isSelf. Nếu câu bot vừa gửi quay về như tin của một
-    # khách thì trong nhóm bot sẽ tự trả lời chính nó, và Hộp thư ghi câu bot nói thành tin khách.
-    GUI.clear()
+
+async def echo_without_self_flag():
+    # The MCP documentation example carries no isSelf flag. If the bot's own line came back looking
+    # like a customer's, the bot would answer itself in the group and the inbox would file the
+    # bot's words as a customer message.
+    sent.clear()
     zc._TAY.clear()
-    TRA_LOI['v'] = 'Dạ bạn vào trang Models, chọn bộ não mới ở mục Model chính rồi bấm Lưu nhé'
-    KHO_TIN.append(nhom_msg('@Naota An đổi bộ não thế nào vậy', 'v1'))
-    await doc()
-    check('(chuẩn bị) bot trả lời câu tag', len(GUI) == 1, GUI)
-    cau_bot = GUI[0]['text'] if GUI else ''
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(nhom_msg(cau_bot, 'v2', uid='5551234', nguoi=''))
-    await doc()
+    reply['text'] = 'Dạ bạn vào trang Models, chọn bộ não mới ở mục Model chính rồi bấm Lưu nhé'
+    feed(group_msg('@Naota An đổi bộ não thế nào vậy', 'v1'))
+    await poll()
+    check('(chuẩn bị) bot trả lời câu tag', len(sent) == 1, sent)
+    bot_line = sent[0]['text'] if sent else ''
+    before = len(turns)
+    feed(group_msg(bot_line, 'v2', uid='5551234', nguoi=''))
+    await poll()
     check(
         'CANARY: tiếng vọng không có cờ isSelf thì bot KHÔNG tự trả lời chính nó',
-        len(GUI) == 1 and len(LUOT_ENGINE) == n0,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before and len(sent) == 1,
+        (sent, len(turns) - before),
     )
-    check('và không bị ghi thành tin khách trong Hộp thư', (cau_bot, 'customer') not in _tin_tho())
-    KHO_TIN.append(nhom_msg('@Naota An hỏi nhanh giá bao nhiêu vậy', 'v3', uid=UID_BOT))
-    await doc()
+    check(
+        'và không bị ghi thành tin khách trong Hộp thư',
+        (bot_line, 'customer') not in stored_messages(),
+    )
+    feed(group_msg('@Naota An hỏi nhanh giá bao nhiêu vậy', 'v3', uid=BOT_UID))
+    await poll()
     check(
         'tin từ chính id của nick (đã học) không bao giờ là khách, dù không có cờ',
-        len(GUI) == 1 and len(LUOT_ENGINE) == n0,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before and len(sent) == 1,
+        (sent, len(turns) - before),
     )
-    KHO_TIN.append(nhom_msg('Dạ', 'v4', uid='5551235'))
-    await doc(0.2)
+    feed(group_msg('Dạ', 'v4', uid='5551235'))
+    await poll(0.2)
     check(
         "nhưng tin NGẮN của khách trùng chữ bot vừa nói ('Dạ') vẫn là tin khách",
-        ('Dạ', 'customer') in _tin_tho(),
+        ('Dạ', 'customer') in stored_messages(),
     )
-    TRA_LOI['v'] = 'Dạ để em hướng dẫn nhé'
+    reply['text'] = 'Dạ để em hướng dẫn nhé'
 
-    # ---------- 2c. cuộc chat CHƯA BIẾT là nhóm hay chat riêng ----------------------------------
-    # `zalo_get_messages` không có threadType (ví dụ của MCP chỉ có id, threadId, text, from, ts),
-    # loại cuộc chat chỉ biết qua bảng `zalo_list_threads` làm mới mỗi vài phút. Nhóm nick vừa vào
-    # sau lần làm mới chưa có trong bảng; nhận nhầm nó là chat riêng thì bot trả lời MỌI tin trong
-    # nhóm như chat riêng và gửi sai kiểu.
-    def _khong_loai(text, mid, thread, uid='7770901'):
-        return {
-            'threadId': thread,
-            'from': uid,
-            'senderName': 'Ai đó',
-            'type': 'text',
-            'text': text,
-            'id': mid,
-            'ts': _ms(2),
-        }
 
-    GUI.clear()
-    NHOM_MOI, NHOM_MO = '5550055', '5550066'
-    THREADS.append({'threadId': NHOM_MOI, 'name': 'Nhóm mới vào', 'type': 'group'})
-    n_list = len(LIST_CALLS)
-    KHO_TIN.append(_khong_loai('@Naota An cho hỏi lỗi cổng 7777', 'u1', NHOM_MOI))
-    n0 = len(LUOT_ENGINE)
-    await doc()
+async def chat_kind_unknown():
+    # `zalo_get_messages` has no threadType (the MCP example only has id, threadId, text, from,
+    # ts); the kind of chat is only known from the `zalo_list_threads` table, refreshed every few
+    # minutes. A group joined after the last refresh is not in it yet; mistaking it for a private
+    # chat would make the bot answer EVERY group message, with the wrong send type.
+    sent.clear()
+    new_group, unknown_chat = '5550055', '5550066'
+    thread_table.append({'threadId': new_group, 'name': 'Nhóm mới vào', 'type': 'group'})
+    lists_before = len(list_calls)
+    feed(untyped_msg('@Naota An cho hỏi lỗi cổng 7777', 'u1', new_group))
+    before = len(turns)
+    await poll()
     check(
         'cuộc chat lạ chưa có trong bảng thì HỎI LẠI bảng ngay, không chờ hết hạn',
-        len(LIST_CALLS) > n_list,
-        (len(LIST_CALLS), n_list),
+        len(list_calls) > lists_before,
+        (len(list_calls), lists_before),
     )
+    waiting = chatbot_runtime.nhom_cho(bot_id)
     check(
         'và nhận ra đó là NHÓM (hiện lên hàng chờ với tên thật), không lọt thành chat riêng',
-        any(
-            x['chat_id'] == NHOM_MOI and x.get('ten') == 'Nhóm mới vào'
-            for x in chatbot_runtime.nhom_cho(bid)
-        ),
-        chatbot_runtime.nhom_cho(bid),
+        (new_group, 'Nhóm mới vào') in [(row['chat_id'], row.get('ten')) for row in waiting],
+        chatbot_runtime.nhom_cho(bot_id),
     )
-    check('nhóm chưa cho phép nên bot không nói gì', not GUI and len(LUOT_ENGINE) == n0, GUI)
+    check('nhóm chưa cho phép nên bot không nói gì', len(turns) == before and not sent, sent)
 
-    KHO_TIN.append(_khong_loai('Chào em, cho anh hỏi giá', 'u2', NHOM_MO))
-    await doc()
+    feed(untyped_msg('Chào em, cho anh hỏi giá', 'u2', unknown_chat))
+    await poll()
     check(
         'CANARY fail-closed: hỏi lại bảng rồi mà vẫn không biết loại thì bot KHÔNG trả lời '
         '(đoán là chat riêng nghĩa là trả lời mọi tin của một nhóm)',
-        not GUI and len(LUOT_ENGINE) == n0,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before and not sent,
+        (sent, len(turns) - before),
     )
-    check('nhưng tin vẫn vào Hộp thư', ('Chào em, cho anh hỏi giá', 'customer') in _tin_tho())
+    check(
+        'nhưng tin vẫn vào Hộp thư',
+        ('Chào em, cho anh hỏi giá', 'customer') in stored_messages(),
+    )
 
-    # ---------- 3. chế độ TỰ ĐÁNH GIÁ ----------------------------------------------------------
-    chatbot_store.update_bot(bid, {'reply_when': 'auto'})
-    GUI.clear()
-    truoc_log = len(chatbot_log.doc(bid, 500))
 
-    KHO_TIN.append(
-        nhom_msg(
+async def self_judging_mode():
+    chatbot_store.update_bot(bot_id, {'reply_when': 'auto'})
+    sent.clear()
+    log_rows()
+
+    feed(
+        group_msg(
             'Naota báo lỗi cổng 7777 đang bị dùng thì làm sao ạ?',
             'c1',
             uid='7770101',
             nguoi='Học viên B',
         )
     )
-    n0 = len(LUOT_ENGINE)
-    await doc(0.4)
+    before = len(turns)
+    await poll(0.4)
     check(
         'Tự đánh giá: câu hỏi tài liệu trả lời được thì bot trả lời dù không tag',
-        len(GUI) == 1 and len(LUOT_ENGINE) == n0 + 1,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before + 1 and len(sent) == 1,
+        (sent, len(turns) - before),
     )
-    check('gửi vào nhóm (type=1)', GUI and GUI[0]['type'] == 1 and GUI[0]['threadId'] == NHOM, GUI)
+    check('gửi vào nhóm (type=1)', sent_to_group(), sent)
+    prompt = last_turn()['prompt']
     check(
         'model được dạy đây là tin nhóm không ai gọi tên và quyền im lặng',
-        'không ai gọi tên bạn' in LUOT_ENGINE[-1]['prompt']
-        and '[IM_LANG]' in LUOT_ENGINE[-1]['prompt'],
+        '[IM_LANG]' in prompt and 'không ai gọi tên bạn' in prompt,
     )
-    check(
-        'và có TÀI LIỆU tra sẵn trong prompt (căn cứ để trả lời)',
-        '7777' in LUOT_ENGINE[-1]['prompt'],
-    )
+    check('và có TÀI LIỆU tra sẵn trong prompt (căn cứ để trả lời)', '7777' in prompt)
 
-    # ---- a Tự đánh giá turn that FAILS stays out of the group ----
-    # Seen in a 69-member Zalo group: the engine failed on a message nobody addressed to the bot, and the
-    # bot posted "Em đang gặp trục trặc kỹ thuật..." tagged to that person.
-    for ma, loi, cau in (
+    # A self-judged turn that FAILS must stay out of the group. Seen in a 69-member Zalo group:
+    # the engine failed on a message nobody had addressed to the bot, and the bot still posted
+    # "Em đang gặp trục trặc kỹ thuật..." tagged to that person.
+    broken_turns = (
         ('lt-x', RuntimeError('engine sập'), 'Naota báo lỗi cổng 7777 đang bị dùng thì làm sao ạ?'),
         (
             'lt-s',
             '⚠ Codex không trả về nội dung nào.',
             'Naota báo lỗi cổng 7777 khi khởi động thì xử lý sao ạ?',
         ),
-    ):
-        GUI.clear()
-        LOI_ENGINE['v'] = loi
-        n0 = len(LUOT_ENGINE)
-        KHO_TIN.append(nhom_msg(cau, ma, uid='77702' + ma[-1], nguoi='Johnny'))
-        await doc(0.4)
-        ten = 'lõi trả chuỗi lỗi' if isinstance(loi, str) else 'engine văng lỗi'
-        check(
-            f'Tự đánh giá hỏng ({ten}): bot KHÔNG gửi câu xin lỗi vào nhóm',
-            len(LUOT_ENGINE) == n0 + 1 and not GUI,
-            (len(LUOT_ENGINE) - n0, GUI),
-        )
-        ghi = [r for r in chatbot_log.doc(bid, 500) if r.get('bo_qua') == 'loi_tu_dong']
-        check(
-            f'Tự đánh giá hỏng ({ten}): lỗi gốc vẫn vào nhật ký bot cho chủ',
-            ghi and ('Codex' if isinstance(loi, str) else 'engine sập') in ghi[0]['loi'],
-            ghi[:1],
-        )
-    GUI.clear()
-    LOI_ENGINE['v'] = '⚠ Codex không trả về nội dung nào.'
-    KHO_TIN.append(
-        nhom_msg('Naota An ơi lỗi cổng 7777 làm sao em', 'lt-g', uid='7770299', nguoi='Học viên C')
     )
-    await doc(0.4)
-    # Yêu cầu: trục trặc kỹ thuật không gửi gì cho khách, kể cả người đã gọi bot.
-    # Chủ nghe ở chuông thông báo của Naota, lỗi gốc nằm trong nhật ký bot.
-    check('người GỌI bot mà lượt hỏng thì KHÔNG nhận câu xin lỗi nào', not GUI, GUI)
-    LOI_ENGINE['v'] = None
-    GUI.clear()
+    for mid, failure, question in broken_turns:
+        sent.clear()
+        engine_error['value'] = failure
+        before = len(turns)
+        feed(group_msg(question, mid, uid='77702' + mid[-1], nguoi='Johnny'))
+        await poll(0.4)
+        as_text = isinstance(failure, str)
+        kind = 'lõi trả chuỗi lỗi' if as_text else 'engine văng lỗi'
+        check(
+            f'Tự đánh giá hỏng ({kind}): bot KHÔNG gửi câu xin lỗi vào nhóm',
+            not sent and len(turns) == before + 1,
+            (len(turns) - before, sent),
+        )
+        logged = [row for row in log_rows() if row.get('bo_qua') == 'loi_tu_dong']
+        needle = 'Codex' if as_text else 'engine sập'
+        check(
+            f'Tự đánh giá hỏng ({kind}): lỗi gốc vẫn vào nhật ký bot cho chủ',
+            bool(logged) and needle in logged[0]['loi'],
+            logged[:1],
+        )
+    sent.clear()
+    engine_error['value'] = '⚠ Codex không trả về nội dung nào.'
+    feed(
+        group_msg('Naota An ơi lỗi cổng 7777 làm sao em', 'lt-g', uid='7770299', nguoi='Học viên C')
+    )
+    await poll(0.4)
+    # The rule: a technical failure sends the customer nothing, even someone who called the bot.
+    # The owner hears about it from Naota's notification bell; the raw error is in the bot log.
+    check('người GỌI bot mà lượt hỏng thì KHÔNG nhận câu xin lỗi nào', not sent, sent)
+    engine_error['value'] = None
+    sent.clear()
 
-    # câu hỏi nhưng tài liệu không có: im, ghi lý do
-    GUI.clear()
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(
-        nhom_msg('Ai biết quán cà phê nào ngon gần Landmark không?', 'c2', uid='7770102')
-    )
-    await doc(0.4)
+    # A question the documents cannot answer: stay quiet and record why.
+    before = len(turns)
+    feed(group_msg('Ai biết quán cà phê nào ngon gần Landmark không?', 'c2', uid='7770102'))
+    await poll(0.4)
     check(
         'câu hỏi ngoài tài liệu: bot im và không tốn lượt model',
-        not GUI and len(LUOT_ENGINE) == n0,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before and not sent,
+        (sent, len(turns) - before),
     )
-    ds = chatbot_log.doc(bid, 500)
-    bo = [r for r in ds if r.get('bo_qua')]
+    skipped = [row for row in log_rows() if row.get('bo_qua')]
+    first = skipped[0] if skipped else {}
     check(
         'nhật ký ghi lý do bỏ qua để chủ chỉnh tài liệu',
-        bo and bo[0]['bo_qua'] == 'khong_co_tai_lieu' and 'Landmark' in bo[0]['hoi'],
-        bo[:1],
+        bool(skipped) and first['bo_qua'] == 'khong_co_tai_lieu' and 'Landmark' in first['hoi'],
+        skipped[:1],
     )
     check(
         'lý do viết bằng tiếng Việt có dấu, người đọc hiểu',
-        bo and 'tài liệu' in bo[0]['dap'],
-        bo[:1],
+        bool(skipped) and 'tài liệu' in first['dap'],
+        skipped[:1],
     )
 
-    # tin trò chuyện: bỏ ngay ở tầng 1, không ghi nhật ký (nhóm đông sẽ tràn nhật ký)
-    dem_log = len(chatbot_log.doc(bid, 500))
-    KHO_TIN.append(nhom_msg('haha đúng rồi cả nhà ơi', 'c3', uid='7770103'))
-    await doc(0.3)
+    # Small talk is dropped at tier one without a log row (a busy group would flood the log).
+    rows_before = len(log_rows())
+    feed(group_msg('haha đúng rồi cả nhà ơi', 'c3', uid='7770103'))
+    await poll(0.3)
     check(
         'tin trò chuyện: im, và KHÔNG ghi nhật ký cho từng câu',
-        not GUI and len(chatbot_log.doc(bid, 500)) == dem_log,
+        not sent and len(log_rows()) == rows_before,
     )
 
-    # tag thì trả lời luôn, kể cả lạc đề (không qua bộ đánh giá)
-    GUI.clear()
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(nhom_msg('@Naota An hôm nay trời đẹp nhỉ', 'c4', uid='7770104'))
-    await doc(0.3)
+    # A tag is answered straight away, even off topic, without the judge.
+    sent.clear()
+    before = len(turns)
+    feed(group_msg('@Naota An hôm nay trời đẹp nhỉ', 'c4', uid='7770104'))
+    await poll(0.3)
     check(
         'được tag thì trả lời luôn, không qua bộ đánh giá',
-        len(GUI) == 1 and len(LUOT_ENGINE) == n0 + 1,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before + 1 and len(sent) == 1,
+        (sent, len(turns) - before),
     )
     check(
         "lượt tag không bị dạy đoạn 'không ai gọi tên bạn'",
-        'không ai gọi tên bạn' not in LUOT_ENGINE[-1]['prompt'],
+        'không ai gọi tên bạn' not in last_turn()['prompt'],
     )
 
-    # chat riêng không đổi dù đang ở chế độ Tự đánh giá
-    GUI.clear()
-    KHO_TIN.append(
-        {
-            'threadId': HV,
-            'from': HV,
-            'senderName': 'Học viên A',
-            'type': 'text',
-            'text': 'Chào em',
-            'id': 'p1',
-            'ts': _ms(2),
-            'threadType': 0,
-        }
-    )
-    await doc()
+    # A private chat behaves the same while the self-judging mode is on.
+    sent.clear()
+    feed(group_msg('Chào em', 'p1', uid=STUDENT, thread=STUDENT, threadType=0))
+    await poll()
     check(
         'chat riêng vẫn luôn trả lời, đúng type=0',
-        len(GUI) == 1 and GUI[0]['type'] == 0 and GUI[0]['threadId'] == HV,
-        GUI,
+        len(sent) == 1 and sent[0]['threadId'] == STUDENT and sent[0]['type'] == 0,
+        sent,
     )
 
-    # bot tự chọn im (IM_LANG) trong lượt tự đánh giá
-    GUI.clear()
-    TRA_LOI['v'] = '[IM_LANG]'
-    KHO_TIN.append(nhom_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', 'c5', uid='7770105'))
-    await doc(0.4)
-    check('bot viết [IM_LANG] thì không gửi gì', not GUI, GUI)
-    TRA_LOI['v'] = 'Dạ để em hướng dẫn nhé'
+    # The model itself may choose silence (IM_LANG) on a self-judged turn.
+    sent.clear()
+    reply['text'] = '[IM_LANG]'
+    feed(group_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', 'c5', uid='7770105'))
+    await poll(0.4)
+    check('bot viết [IM_LANG] thì không gửi gì', not sent, sent)
+    reply['text'] = 'Dạ để em hướng dẫn nhé'
 
-    # ---------- 4. nhường người đang nhắn tay ------------------------------------------------
-    GUI.clear()
+
+async def yield_and_stop_while_waiting():
+    # Someone types by hand while the bot is waiting: the bot steps aside.
+    sent.clear()
     zc.NHUONG_GIAY = 0.4
-    KHO_TIN.append(
-        nhom_msg('Naota báo lỗi cổng 7777 đang bị dùng thì làm sao ạ?', 'd1', uid='7770106')
-    )
-    await zc.doc_mot_lan(dict(CONN))
+    feed(group_msg('Naota báo lỗi cổng 7777 đang bị dùng thì làm sao ạ?', 'd1', uid='7770106'))
+    await zc.doc_mot_lan(dict(ACCOUNT))
     await asyncio.sleep(0.1)
-    KHO_TIN.append(
-        {
-            'threadId': NHOM,
-            'from': UID_BOT,
-            'senderName': 'Naota An',
-            'type': 'text',
-            'isSelf': True,
-            'text': 'Để mình trả lời bạn ngay đây',
-            'id': 'd2',
-            'ts': _ms(0),
-            'threadType': 1,
-        }
-    )
-    await zc.doc_mot_lan(dict(CONN))
+    feed(own_msg('Để mình trả lời bạn ngay đây', 'd2', seconds_ago=0))
+    await zc.doc_mot_lan(dict(ACCOUNT))
     await asyncio.sleep(0.7)
-    check('người đang nhắn tay trong lúc bot chờ thì bot NHƯỜNG, không nói chồng', not GUI, GUI)
+    check('người đang nhắn tay trong lúc bot chờ thì bot NHƯỜNG, không nói chồng', not sent, sent)
     zc.NHUONG_GIAY = 0.05
     zc._TAY.clear()
 
-    # tắt bot đúng lúc nó đang chờ: nút Tắt phải có tác dụng NGAY, kể cả với lượt đang ngủ
-    GUI.clear()
+    # Switching the bot off mid-wait: the Off button must bite at once, sleeping turns included.
+    sent.clear()
     zc.NHUONG_GIAY = 0.4
-    KHO_TIN.append(nhom_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', 's1', uid='7770902'))
-    await zc.doc_mot_lan(dict(CONN))
+    feed(group_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', 's1', uid='7770902'))
+    await zc.doc_mot_lan(dict(ACCOUNT))
     await asyncio.sleep(0.1)
-    chatbot_runtime.stop_bot(bid)
+    chatbot_runtime.stop_bot(bot_id)
     await asyncio.sleep(0.7)
-    check('CANARY: tắt bot trong lúc lượt đang chờ thì lượt đó KHÔNG được nói nữa', not GUI, GUI)
-    ok, err = chatbot_runtime.start_bot(bid)
-    check('bật lại được', ok and zc.co_bot('zalo-1'), err)
+    check('CANARY: tắt bot trong lúc lượt đang chờ thì lượt đó KHÔNG được nói nữa', not sent, sent)
+    restarted, start_error = chatbot_runtime.start_bot(bot_id)
+    check('bật lại được', restarted and zc.co_bot('zalo-1'), start_error)
     zc.NHUONG_GIAY = 0.05
     zc._TAY.clear()
 
-    # ---------- 4b. tiếng vọng trong chế độ Tự đánh giá -----------------------------------------
-    # Câu bot có dấu hỏi và nói đúng chủ đề tài liệu, nên nếu nó quay về như tin khách thì bộ đánh
-    # giá sẽ cho qua và bot tự trả lời chính nó. (không còn khoảng nghỉ nào để dựa vào.)
-    GUI.clear()
+
+async def echo_in_self_judging_mode():
+    # The bot's line has a question mark and sits right on the documents' topic, so if it came back
+    # as a customer message the judge would let it through and the bot would answer itself.
+    # (There is no cool-down left to lean on.)
+    sent.clear()
     zc._TAY.clear()
-    TRA_LOI['v'] = (
+    reply['text'] = (
         'Bạn thử đổi bộ não ở trang Models của Naota nhé, còn lỗi cổng 7777 thì bạn '
         'đã tắt tiến trình cũ chưa?'
     )
-    KHO_TIN.append(nhom_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', 'w1', uid='7770401'))
-    await doc(0.4)
-    check('(chuẩn bị) bot tự trả lời câu hỏi', len(GUI) == 1, GUI)
-    n0 = len(LUOT_ENGINE)
-    KHO_TIN.append(nhom_msg(GUI[0]['text'] if GUI else 'x', 'w2', uid='5551299'))
-    await doc(0.4)
+    feed(group_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', 'w1', uid='7770401'))
+    await poll(0.4)
+    check('(chuẩn bị) bot tự trả lời câu hỏi', len(sent) == 1, sent)
+    before = len(turns)
+    feed(group_msg(sent[0]['text'] if sent else 'x', 'w2', uid='5551299'))
+    await poll(0.4)
     check(
         'CANARY: tiếng vọng câu bot (có dấu hỏi, đúng chủ đề tài liệu) không kéo bot tự trả lời '
         'chính nó',
-        len(GUI) == 1 and len(LUOT_ENGINE) == n0,
-        (GUI, len(LUOT_ENGINE) - n0),
+        len(turns) == before and len(sent) == 1,
+        (sent, len(turns) - before),
     )
-    TRA_LOI['v'] = 'Dạ để em hướng dẫn nhé'
+    reply['text'] = 'Dạ để em hướng dẫn nhé'
 
-    # ---------- 5. không còn hạn mức tự trả lời ------------------------------------
-    # Đã gỡ để mô hình tự quyết định. Trước đó tối đa 8 lần mỗi nhóm, 3 lần mỗi
-    # người mỗi giờ và 20 giây nghỉ giữa hai lần. Giờ câu hỏi nào qua bộ đánh giá cũng được trả lời.
-    GUI.clear()
-    for i, uid in enumerate(('7770201', '7770202', '7770203')):
-        KHO_TIN.append(nhom_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', f'cap{i}', uid=uid))
-        await doc(0.4)
-    check('CANARY: ba người hỏi liên tiếp đều được bot tự trả lời', len(GUI) == 3, GUI)
-    GUI.clear()
-    for i in range(3):
-        KHO_TIN.append(
-            nhom_msg('Đổi bộ não của Naota ở đâu vậy mọi người?', f'f{i}', uid='7770301')
-        )
-        await doc(0.4)
-    check('một người hỏi ba lần liền cũng được trả lời cả ba', len(GUI) == 3, GUI)
+
+async def no_reply_quota():
+    # The quotas were removed so the model decides. They used to be at most 8 per group, 3 per
+    # person per hour and 20 seconds between two replies. Now every question the judge passes
+    # gets an answer.
+    question = 'Đổi bộ não của Naota ở đâu vậy mọi người?'
+    sent.clear()
+    for n, uid in enumerate(['7770201', '7770202', '7770203']):
+        feed(group_msg(question, 'cap' + str(n), uid=uid))
+        await poll(0.4)
+    check('CANARY: ba người hỏi liên tiếp đều được bot tự trả lời', len(sent) == 3, sent)
+    sent.clear()
+    for n in range(3):
+        feed(group_msg(question, 'f' + str(n), uid='7770301'))
+        await poll(0.4)
+    check('một người hỏi ba lần liền cũng được trả lời cả ba', len(sent) == 3, sent)
+    quota_codes = {'het_han_muc', 'het_han_nguoi', 'vua_tra_loi'}
     check(
         'không lượt nào bị bỏ qua vì hạn mức',
-        not any(
-            r.get('bo_qua') in ('het_han_muc', 'het_han_nguoi', 'vua_tra_loi')
-            for r in chatbot_log.doc(bid, 500)
-        ),
+        all(row.get('bo_qua') not in quota_codes for row in log_rows()),
     )
 
-    # ---------- 6. thống kê không bị tin bỏ qua làm lệch ----------------------------------
-    tt = chatbot_log.tom_tat(bid)
-    ds = chatbot_log.doc(bid, 500)
-    n_bo = sum(1 for r in ds if r.get('bo_qua'))
-    check('tóm tắt tách riêng số tin bỏ qua', tt.get('bo_qua') == n_bo and n_bo >= 2, tt)
-    check('và không tính chúng vào số lượt', tt['luot'] == len(ds) - n_bo, (tt, len(ds), n_bo))
-    # Only the turn that really failed while someone CALLED the bot counts as stuck (one is added on purpose).
-    n_hong = sum(1 for r in ds if r.get('loi') and not r.get('bo_qua'))
-    check('cũng không làm loãng tỉ lệ bí', n_hong == 1 and tt['bi'] == n_hong, (tt, n_hong))
 
-    chatbot_runtime.stop_bot(bid)
+def stats_ignore_skips():
+    summary = chatbot_log.tom_tat(bot_id)
+    rows = log_rows()
+    n_skipped = len([row for row in rows if row.get('bo_qua')])
+    check(
+        'tóm tắt tách riêng số tin bỏ qua',
+        n_skipped >= 2 and summary.get('bo_qua') == n_skipped,
+        summary,
+    )
+    check(
+        'và không tính chúng vào số lượt',
+        summary['luot'] == len(rows) - n_skipped,
+        (summary, len(rows), n_skipped),
+    )
+    # Only a turn that truly failed while somebody CALLED the bot counts as stuck; exactly one was
+    # planted above.
+    n_broken = len([row for row in rows if row.get('loi') and not row.get('bo_qua')])
+    check(
+        'cũng không làm loãng tỉ lệ bí',
+        n_broken == 1 and summary['bi'] == n_broken,
+        (summary, n_broken),
+    )
 
 
-asyncio.run(chay())
+async def run_bot():
+    started, start_error = chatbot_runtime.start_bot(bot_id)
+    check('bật bot chạy được', started, start_error)
+    await stranger_group_stays_silent()
+    await mention_mode()
+    await bot_tags_the_asker()
+    await photo_with_caption()
+    await echo_without_self_flag()
+    await chat_kind_unknown()
+    await self_judging_mode()
+    await yield_and_stop_while_waiting()
+    await echo_in_self_judging_mode()
+    await no_reply_quota()
+    stats_ignore_skips()
+    chatbot_runtime.stop_bot(bot_id)
 
-# ============================================================
-# 7. Luật im ở tầng chung: auto không bị `_ly_do_im` chặn nhầm, nhóm lạ vẫn bị chặn
-# ============================================================
-_cfg = {'id': 'b', 'groups': [NHOM], 'reply_when': 'auto'}
-_nhom = {'chat_type': 'group', 'chat_id': NHOM}
+
+asyncio.run(run_bot())
+
+# ---- 7. the shared silence rule: `_ly_do_im` must not block auto, a stranger group stays shut ----
+AUTO = {'id': 'b', 'groups': [GROUP], 'reply_when': 'auto'}
+IN_GROUP = {'chat_type': 'group', 'chat_id': GROUP}
+
+
+def silence_reason(**changes):
+    return chatbot_runtime._ly_do_im(dict(AUTO, **changes), IN_GROUP)
+
+
 check(
     'auto + nhóm đã cho phép + không tag: cho đi tiếp (bộ đánh giá quyết sau)',
-    chatbot_runtime._ly_do_im(_cfg, _nhom) == '',
+    silence_reason() == '',
 )
-check(
-    'auto nhưng nhóm chưa cho phép vẫn im',
-    chatbot_runtime._ly_do_im(dict(_cfg, groups=[]), _nhom) == 'nhom_chua_bat',
-)
+check('auto nhưng nhóm chưa cho phép vẫn im', silence_reason(groups=[]) == 'nhom_chua_bat')
 check(
     'mention + không tag vẫn im như cũ',
-    chatbot_runtime._ly_do_im(dict(_cfg, reply_when='mention'), _nhom) == 'khong_goi_ten',
+    silence_reason(reply_when='mention') == 'khong_goi_ten',
 )
 check(
     'CANARY fail-closed: giá trị reply_when lạ thì im, không mở',
-    chatbot_runtime._ly_do_im(dict(_cfg, reply_when='tu-dong-di'), _nhom) == 'khong_goi_ten',
+    silence_reason(reply_when='tu-dong-di') == 'khong_goi_ten',
 )
-check(
-    "chỉ 'auto' đúng chữ mới bật bộ đánh giá",
-    td.can_danh_gia(_cfg, _nhom)
-    and not td.can_danh_gia(dict(_cfg, reply_when='always'), _nhom)
-    and not td.can_danh_gia(_cfg, dict(_nhom, mentioned=True))
-    and not td.can_danh_gia(_cfg, dict(_nhom, reply_to_bot=True))
-    and not td.can_danh_gia(_cfg, {'chat_type': 'private', 'chat_id': HV}),
-)
+judged = [
+    td.can_danh_gia(AUTO, IN_GROUP),
+    td.can_danh_gia(dict(AUTO, reply_when='always'), IN_GROUP),
+    td.can_danh_gia(AUTO, dict(IN_GROUP, mentioned=True)),
+    td.can_danh_gia(AUTO, dict(IN_GROUP, reply_to_bot=True)),
+    td.can_danh_gia(AUTO, {'chat_type': 'private', 'chat_id': STUDENT}),
+]
+check("chỉ 'auto' đúng chữ mới bật bộ đánh giá", judged[0] and not any(judged[1:]))
 
-# ============================================================
-# 8. Học id của chính nick: sai id còn tệ hơn không có id
-# ============================================================
+# ---- 8. learning the account's own id: a wrong id is worse than none ----
 zc._ID_MINH.clear()
 zc._hoc_danh_tinh(
     'c1', {'threadId': '5550777', 'from': '5550777', 'senderName': 'Khách', 'isSelf': True}
@@ -923,13 +896,13 @@ check(
     zc._ID_MINH['c2']['uid'] == '',
     zc._ID_MINH['c2'],
 )
+tag_probe = {'text': 'hi', 'metadata': {'mentions': ['5559999']}}
 check(
-    'nhận diện tag không dựa vào id đã bị bỏ',
-    zc.nhan_dien_goi('c2', {'text': 'hi', 'metadata': {'mentions': ['5559999']}}) == (False, False),
+    'nhận diện tag không dựa vào id đã bị bỏ', zc.nhan_dien_goi('c2', tag_probe) == (False, False)
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('ALL PASS')

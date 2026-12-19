@@ -1,141 +1,170 @@
-"""Sửa chữ nghe nhầm theo ngữ cảnh (nghe_sua.sua) và gợi ý hotwords cho Whisper.
+"""Fixing misheard words from context (nghe_sua.sua) and the hotword hint for Whisper.
 
     python tests/run.py nghe_sua
 
-Vì sao file này tồn tại: người dùng nói lẫn Việt - Anh, máy nghe chép sai tên trợ lý
-rồi bộ não trả lời bám nghĩa đen. Lớp này sửa theo ÂM và NGỮ CẢNH trước khi câu đi vào bộ não.
-NAOTA 1.0.0: mẫu nghe nhầm đổi theo tên mới ("Naôta", "Nauta", "Nota", "Nau ta"). Ranh giới quan
-trọng: không đổi tên người thứ ba ("nhắn cho Nauta"), không đổi tên riêng hai chữ ("Naôta
-Beckham"), không đụng câu tiếng Việt thường có âm gần ("nào ta", "lao ta"), không sửa gì thì trả
-y nguyên.
+Why this exists: owners mix Vietnamese and English, the recogniser misspells the assistant's name,
+and the brain then answers the literal words. This layer fixes by SOUND and CONTEXT before the
+sentence reaches the brain. NAOTA 1.0.0 changed the misheard forms to the new name ("Naôta",
+"Nauta", "Nota", "Nau ta"). The lines that matter: a third person keeps their name ("nhắn cho
+Nauta"), a two-word proper name stays ("Naôta Beckham"), ordinary Vietnamese with a close sound is
+left alone ("nào ta", "lao ta"), and a sentence with nothing to fix comes back unchanged.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: E402,F401  (puts server/ on sys.path)
 
 import nghe_sua  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(f'{"ok   " if passed else "FAIL "}{label}')
+    if not passed:
+        failed.append(label)
 
 
-TV = ['Naota']
-S = lambda s, tv=TV: nghe_sua.sua(s, tv)  # noqa: E731
+NAME_ONLY = ['Naota']
 
-# ---- 1. Khoá âm: cách viết khác của "Naota" phải về cùng một khoá ----
-for w in ('Naota', 'NAOTA', 'naota', 'Naôta'):
-    check(f'khoá âm của {w!r} trùng Naota', nghe_sua.khoa_am(w) == nghe_sua.khoa_am('Naota'))
-check('Java KHÔNG trùng khoá Naota', nghe_sua.khoa_am('Java') != nghe_sua.khoa_am('Naota'))
 
-# ---- 2. Gọi tên: sửa ở mọi vị trí khi trùng âm hoàn toàn ----
-check(
-    'đầu câu: Naôta -> Naota', S('Naôta mở trang việc giúp anh') == 'Naota mở trang việc giúp anh'
-)
-check(
-    'hey Naôta',
-    S('hey Naôta, doanh thu hôm nay bao nhiêu') == 'hey Naota, doanh thu hôm nay bao nhiêu',
-)
-check('cuối câu: cảm ơn Naôta', S('cảm ơn Naôta') == 'cảm ơn Naota')
-check(
-    'sửa nhiều chỗ trong một câu',
-    S('Naôta ơi, Naôta nghe rõ không') == 'Naota ơi, Naota nghe rõ không',
-)
-check(
-    'giữ nguyên xuống dòng và dấu câu quanh chỗ sửa',
-    S('Ok Naôta.\nMở trang cài đặt!') == 'Ok Naota.\nMở trang cài đặt!',
-)
+def fix(text, vocabulary=NAME_ONLY):
+    return nghe_sua.sua(text, vocabulary)
 
-# ---- 3. Trùng vừa phải: CHỈ sửa ở vị trí gọi tên ----
-check('Nauta ơi (gọi tên) -> Naota', S('Nauta ơi, mấy giờ rồi') == 'Naota ơi, mấy giờ rồi')
-check(
-    'bị tách hai tiếng: Nau ta, đầu câu -> Naota', S('Nau ta, đọc tin mới') == 'Naota, đọc tin mới'
-)
-check('cảm ơn Nota -> Naota', S('cảm ơn Nota') == 'cảm ơn Naota')
-check(
-    'Nauta đầu câu mà không gọi tên thì giữ nguyên',
-    S('Nauta mở trang việc giúp anh') == 'Nauta mở trang việc giúp anh',
-)
 
-# ---- 4. Không sửa bừa ----
-GIU = [
-    'nhắn cho Naôta là tôi đến muộn',  # người thứ ba
+def unchanged(text, vocabulary=NAME_ONLY):
+    return fix(text, vocabulary) == text
+
+
+# Part 1: every spelling of "Naota" shares one sound key.
+target_key = nghe_sua.khoa_am('Naota')
+for spelling in ('Naota', 'NAOTA', 'naota', 'Naôta'):
+    check(f'the sound key of {spelling!r} matches Naota', nghe_sua.khoa_am(spelling) == target_key)
+check('Java does NOT share the Naota key', nghe_sua.khoa_am('Java') != target_key)
+
+# Part 2: an exact sound match is fixed wherever it stands.
+EXACT = [
+    (
+        'at the start: Naôta -> Naota',
+        'Naôta mở trang việc giúp anh',
+        'Naota mở trang việc giúp anh',
+    ),
+    (
+        'hey Naôta',
+        'hey Naôta, doanh thu hôm nay bao nhiêu',
+        'hey Naota, doanh thu hôm nay bao nhiêu',
+    ),
+    ('at the end: cảm ơn Naôta', 'cảm ơn Naôta', 'cảm ơn Naota'),
+    (
+        'several spots in one sentence',
+        'Naôta ơi, Naôta nghe rõ không',
+        'Naota ơi, Naota nghe rõ không',
+    ),
+    (
+        'line breaks and punctuation around the fix stay',
+        'Ok Naôta.\nMở trang cài đặt!',
+        'Ok Naota.\nMở trang cài đặt!',
+    ),
+]
+for label, heard, meant in EXACT:
+    check(label, fix(heard) == meant)
+
+# Part 3: a looser match is ONLY fixed where the name is being called.
+LOOSE = [
+    ('Nauta ơi (calling the name) -> Naota', 'Nauta ơi, mấy giờ rồi', 'Naota ơi, mấy giờ rồi'),
+    ('split in two: Nau ta at the start -> Naota', 'Nau ta, đọc tin mới', 'Naota, đọc tin mới'),
+    ('cảm ơn Nota -> Naota', 'cảm ơn Nota', 'cảm ơn Naota'),
+    (
+        'Nauta at the start without calling the name stays',
+        'Nauta mở trang việc giúp anh',
+        'Nauta mở trang việc giúp anh',
+    ),
+]
+for label, heard, meant in LOOSE:
+    check(label, fix(heard) == meant)
+
+# Part 4: no fixing at random.
+LEAVE_ALONE = [
+    'nhắn cho Naôta là tôi đến muộn',  # a third person
     'gặp Nauta lúc 3 giờ',
-    'Naôta Beckham đá bóng hay',  # tên riêng hai chữ
-    'hôm nay nào ta cùng xem số liệu',  # "nào ta" là tiếng Việt thường
+    'Naôta Beckham đá bóng hay',  # a two-word proper name
+    'hôm nay nào ta cùng xem số liệu',  # "nào ta" is plain Vietnamese
     'Nào ta đi thôi',
     'lao ta về quê',
-    'học Java với anh Nam',  # Java không phải Naota
+    'học Java với anh Nam',  # Java is not Naota
     'đọc file README.md và mở https://github.com/x',
     'doanh thu tháng này bao nhiêu',
     '',
 ]
-for s in GIU:
-    check(f'giữ nguyên: {s[:40]!r}', S(s) == s)
-check('không có gì sửa thì trả CÙNG đối tượng', S('xin chào') == 'xin chào')
-check('đã đúng Naota thì không đổi gì', S('Naota ơi mở lịch') == 'Naota ơi mở lịch')
-check(
-    'chạy hai lần ra cùng kết quả (idempotent)',
-    S(S('Naôta ơi Nau ta nghe không')) == S('Naôta ơi Nau ta nghe không'),
-)
-check('bộ từ vựng rỗng: trả y nguyên', nghe_sua.sua('Naôta ơi', []) == 'Naôta ơi')
+for sentence in LEAVE_ALONE:
+    check(f'left as is: {sentence[:40]!r}', unchanged(sentence))
+check('nothing to fix gives back the SAME text', unchanged('xin chào'))
+check('an already correct Naota is not touched', unchanged('Naota ơi mở lịch'))
+twice = 'Naôta ơi Nau ta nghe không'
+check('running it twice gives the same result (idempotent)', fix(fix(twice)) == fix(twice))
+check('an empty vocabulary gives the text back', nghe_sua.sua('Naôta ơi', []) == 'Naôta ơi')
 
-# ---- 5. Từ vựng người dùng khai: nhiều từ, cụm hai tiếng ----
-TV2 = ['Naota', 'OpenRouter', 'Pancake']
+# Part 5: words the owner declared, several of them, including two-syllable ones.
+DECLARED = ['Naota', 'OpenRouter', 'Pancake']
 check(
-    'Open Router (tách) -> OpenRouter',
-    S('đổi bộ não sang open router đi', TV2) == 'đổi bộ não sang OpenRouter đi',
+    'Open Router (split) -> OpenRouter',
+    fix('đổi bộ não sang open router đi', DECLARED) == 'đổi bộ não sang OpenRouter đi',
 )
-check('Pan cake -> Pancake', S('xem đơn trên pan cake', TV2) == 'xem đơn trên Pancake')
-check('Bánh kếp không thành Pancake', S('ăn bánh kếp', TV2) == 'ăn bánh kếp')
+check('Pan cake -> Pancake', fix('xem đơn trên pan cake', DECLARED) == 'xem đơn trên Pancake')
+check('Bánh kếp does not turn into Pancake', unchanged('ăn bánh kếp', DECLARED))
 
-# ---- 6. Rút bộ từ vựng từ settings + gợi ý cho Whisper ----
-cfg = {'voice': {'hotwords': 'OpenRouter, Pancake\n naota ; Zalo,, Pancake'}}
-tv = nghe_sua.vocabulary(cfg)
+# Part 6: the vocabulary taken from settings, and the hint for Whisper.
+settings = {'voice': {'hotwords': 'OpenRouter, Pancake\n naota ; Zalo,, Pancake'}}
+words = nghe_sua.vocabulary(settings)
 check(
-    "Naota luôn đứng đầu, không nhân đôi dù người dùng gõ 'naota'",
-    tv[0] == 'Naota' and tv.count('Naota') == 1 and not any(t.lower() == 'naota' for t in tv[1:]),
+    "Naota always comes first and only once, even when the owner typed 'naota'",
+    words[0] == 'Naota'
+    and words.count('Naota') == 1
+    and all(w.lower() != 'naota' for w in words[1:]),
 )
 check(
-    'tách bằng phẩy, chấm phẩy, xuống dòng; bỏ trùng',
-    tv == ['Naota', 'OpenRouter', 'Pancake', 'Zalo'],
+    'split on commas, semicolons and new lines; duplicates dropped',
+    words == ['Naota', 'OpenRouter', 'Pancake', 'Zalo'],
 )
-check('không có cài đặt vẫn có Naota', nghe_sua.vocabulary({}) == ['Naota'])
+check('with no settings Naota is still there', nghe_sua.vocabulary({}) == ['Naota'])
 check(
-    'gợi ý Whisper là danh sách ngăn phẩy, khép dấu chấm',
-    nghe_sua.goi_y_whisper(tv, ky_thuat=()) == 'Naota, OpenRouter, Pancake, Zalo.',
+    'the Whisper hint is a comma list ending in a full stop',
+    nghe_sua.goi_y_whisper(words, ky_thuat=()) == 'Naota, OpenRouter, Pancake, Zalo.',
 )
-check('gợi ý rỗng khi không có từ', nghe_sua.goi_y_whisper([], ky_thuat=()) == '')
+check('the hint is empty when there are no words', nghe_sua.goi_y_whisper([], ky_thuat=()) == '')
 
-# ---- 7. Mồi thêm từ tiếng Anh hay nói xen ("GitHub Actions" thành "huyết áp Action") ----
-gy = nghe_sua.goi_y_whisper(tv)
-check('mặc định mồi kèm từ tiếng Anh thông dụng', 'GitHub Actions' in gy and 'deploy' in gy)
+# Part 7: priming with English words people mix in ("GitHub Actions" heard as "huyết áp Action").
+hint = nghe_sua.goi_y_whisper(words)
 check(
-    'từ người dùng khai đứng CUỐI (Whisper chỉ giữ phần cuối prompt)',
-    gy.endswith('Naota, OpenRouter, Pancake, Zalo.'),
+    'by default common English words are primed too',
+    all(w in hint for w in ('GitHub Actions', 'deploy')),
 )
-gy2 = nghe_sua.goi_y_whisper(['Naota', 'github'])
 check(
-    'không nhân đôi từ người dùng đã khai (không phân biệt hoa thường)',
-    [x.strip(' .').lower() for x in gy2.split(',')].count('github') == 1
-    and gy2.endswith('Naota, github.'),
+    "the owner's words come LAST (Whisper only keeps the end of the prompt)",
+    hint.endswith('Naota, OpenRouter, Pancake, Zalo.'),
 )
-dai = ['Tu%02d dai dai dai dai' % i for i in range(20)]  # ~460 ký tự, chừa chỗ cho vài từ mồi
-gy3 = nghe_sua.goi_y_whisper(dai)
+with_github = nghe_sua.goi_y_whisper(['Naota', 'github'])
+pieces = [piece.strip(' .').lower() for piece in with_github.split(',')]
 check(
-    'quá trần thì bỏ bớt từ mồi chung, giữ nguyên từ người dùng',
-    gy3.endswith(', '.join(dai) + '.')
-    and len(gy3) <= nghe_sua.MAX_GOI_Y
-    and gy3.startswith('GitHub')
-    and 'email' not in gy3,
+    'a word the owner declared is not doubled (case does not matter)',
+    pieces.count('github') == 1 and with_github.endswith('Naota, github.'),
 )
-check('vừa trần thì nằm trong MAX_GOI_Y', len(nghe_sua.goi_y_whisper(tv)) <= nghe_sua.MAX_GOI_Y)
-check('từ mồi chung KHÔNG đi vào lớp sửa mờ', 'GitHub' not in nghe_sua.vocabulary(cfg))
+long_words = [
+    f'Tu{n:02d} dai dai dai dai' for n in range(20)
+]  # about 460 characters, room for a few primers
+crowded = nghe_sua.goi_y_whisper(long_words)
+check(
+    "over the limit the shared primers are trimmed and the owner's words kept",
+    crowded.endswith(', '.join(long_words) + '.')
+    and len(crowded) <= nghe_sua.MAX_GOI_Y
+    and crowded.startswith('GitHub')
+    and 'email' not in crowded,
+)
+check('a hint that fits stays within MAX_GOI_Y', len(hint) <= nghe_sua.MAX_GOI_Y)
+check(
+    'the shared primers do NOT enter the fuzzy fixing layer',
+    'GitHub' not in nghe_sua.vocabulary(settings),
+)
 
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+if failed:
+    print('\nFAIL:', len(failed), failed)
     raise SystemExit(1)
 print('\nOK - nghe_sua')

@@ -1,9 +1,9 @@
-"""A qualification domain marker that shows up mid-operation is refused.
+"""A qualification domain marker that appears partway through an operation is refused.
 
-These cases reuse the plain incomplete-report fixtures and slip in an immutable marker with no
-anchor. That marker is a deliberate negative control: it is not a valid qualification run and
-proves nothing about a product, a native run or quality. Cases that sit on the authenticated
-engineering store are in the product_boundaries tests.
+The cases sit on the plain incomplete-report fixtures and drop in an immutable marker
+that has no anchor. That marker is a negative control on purpose: it is not a valid
+qualification run and says nothing about a product, a native run or quality. Cases on
+the authenticated engineering store live in the product_boundaries tests.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -22,124 +22,130 @@ from improvement_trial_service import OwnerTrialService
 import test_improvement_comparison_reports as comparison_report_tests
 
 ANCHOR_REQUIRED = 'qualification_store_anchor_required'
-UNANCHORED_RUN_HASH = 'a' * 64
+RUN_HASH = 'a' * 64
+EXPERIMENT = 'association-experiment'
+
+
+def _is_report_blob(raw):
+    """True only for the report blob, the one payload carrying both of these keys."""
+    payload = json.loads(raw)
+    return isinstance(payload, dict) and 'result_refs' in payload and 'summary' in payload
 
 
 class QualificationProductRaceTests(unittest.TestCase):
     def setUp(self):
-        self.fixture = comparison_report_tests.ComparisonReportTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
-        self.assets = self.fixture.assets
-        self.store = self.fixture.store
-        self.owner = self.fixture.owner
+        reports = comparison_report_tests.ComparisonReportTests()
+        reports.setUp()
+        self.addCleanup(reports.doCleanups)
+        self.fixture = reports
+        self.assets, self.store, self.owner = reports.assets, reports.store, reports.owner
 
-    def write_unanchored_marker(self, conn):
-        # Nothing here pretends to be a real run, login or result. Ordinary use has to refuse a
-        # marker without an anchor outright; quietly downgrading it would hide the problem.
+    def write_unanchored_marker(self, connection):
+        # Not a real run, login or result. Normal use must reject an anchorless marker
+        # outright; silently downgrading it would only hide the fault.
         self.assets._event(
-            conn,
+            connection,
             self.owner,
-            'native-qualification:' + UNANCHORED_RUN_HASH,
+            'native-qualification:' + RUN_HASH,
             'native_qualification_session',
-            {'run_hash': UNANCHORED_RUN_HASH},
+            {'run_hash': RUN_HASH},
             {'unanchored_control_fixture': True},
         )
 
-    def mark_domain(self):
-        with self.store._Tx(self.store) as conn:
-            self.write_unanchored_marker(conn)
+    def insert_marker(self):
+        """Commit the anchorless marker in a transaction of its own."""
+        store = self.store
+        with store._Tx(store) as transaction:
+            self.write_unanchored_marker(transaction)
 
-    def assert_refused_for_missing_anchor(self):
+    def refused(self):
         return self.assertRaisesRegex(PermissionError, ANCHOR_REQUIRED)
 
-    def row_count(self, table):
-        with closing(self.store._conn()) as conn:
-            return conn.execute('SELECT count(*) FROM ' + table).fetchone()[0]
+    def rows_in(self, table):
+        with closing(self.store._conn()) as reader:
+            (total,) = reader.execute('SELECT count(*) FROM ' + table).fetchone()
+        return total
+
+    def plans(self):
+        return self.fixture.harness.plans()
 
     def test_domain_change_during_report_blob_write_stops_last_publication(self):
         real_write = self.assets.blobs.write
-        marked = []
+        marks = []
 
-        def write_then_mark(brain, raw):
+        def write_and_mark_report(brain, raw):
             digest = real_write(brain, raw)
-            payload = json.loads(raw)
-            # Only the report blob itself (it carries both keys) triggers the late marker.
-            is_report = (
-                isinstance(payload, dict) and 'result_refs' in payload and 'summary' in payload
-            )
-            if is_report:
-                self.mark_domain()
-                marked.append(True)
+            if _is_report_blob(raw):
+                self.insert_marker()
+                marks.append(True)
             return digest
 
-        with patch.object(self.assets.blobs, 'write', side_effect=write_then_mark):
-            with self.assert_refused_for_missing_anchor():
-                self.fixture.create()
-        self.assertEqual(marked, [True])
-        self.assertEqual(self.row_count('improvement_comparison_reports'), 0)
+        with patch.object(self.assets.blobs, 'write', side_effect=write_and_mark_report):
+            with self.refused():
+                self.fixture.create()  # the publish of the report itself is refused
+        self.assertEqual(marks, [True])
+        self.assertEqual(self.rows_in('improvement_comparison_reports'), 0)
 
     def test_domain_change_after_fresh_report_proof_stops_return(self):
-        report = self.fixture.create()
+        created = self.fixture.create()
         reports = self.fixture.reports()
         real_evidence = reports._evidence
 
-        def evidence_then_mark(*args, **kwargs):
-            evidence = real_evidence(*args, **kwargs)
-            self.mark_domain()
-            return evidence
+        def evidence_and_mark(*args, **kwargs):
+            proof = real_evidence(*args, **kwargs)
+            self.insert_marker()
+            return proof
 
-        with patch.object(reports, '_evidence', side_effect=evidence_then_mark):
-            with self.assert_refused_for_missing_anchor():
-                reports.read(self.owner, report['report_id'])
-        self.assertEqual(
-            self.row_count('improvement_comparison_reports'),
-            1,
-            'original encrypted history remains',
-        )
+        with patch.object(reports, '_evidence', side_effect=evidence_and_mark):
+            with self.refused():
+                reports.read(self.owner, created['report_id'])
+        stored = self.rows_in('improvement_comparison_reports')
+        self.assertEqual(stored, 1, 'original encrypted history remains')
 
     def test_domain_change_before_selection_transaction_stops_keep_base_publication(self):
-        plans = self.fixture.harness.plans()
+        plans = self.plans()
         real_tx = self.store._Tx
-        marked = []
+        marks = []
 
-        def mark_then_open_tx(store):
-            # Commit the marker in its own transaction, then hand back a fresh one for the
-            # selection, so the marker lands just before the selection is written.
-            with real_tx(store) as conn:
-                self.write_unanchored_marker(conn)
-            marked.append(True)
+        def commit_marker_then_open(store):
+            # The marker commits in a transaction of its own; the selection then gets a
+            # fresh one, so the marker lands immediately before the selection write.
+            with real_tx(store) as connection:
+                self.write_unanchored_marker(connection)
+            marks.append(True)
             return real_tx(store)
 
-        with patch.object(self.store, '_Tx', side_effect=mark_then_open_tx):
-            with self.assert_refused_for_missing_anchor():
+        generation = self.fixture.lineage.frozen['generation']
+        with patch.object(self.store, '_Tx', side_effect=commit_marker_then_open):
+            with self.refused():
                 plans.select(
                     self.owner,
-                    'association-experiment',
+                    EXPERIMENT,
                     'keep_base',
                     ordinal=None,
-                    expected_generation=self.fixture.lineage.frozen['generation'],
+                    expected_generation=generation,
                     event_key='late-domain-selection',
                 )
-        self.assertEqual(marked, [True])
-        self.assertEqual(self.row_count('improvement_experiment_selections'), 0)
+        self.assertEqual(marks, [True])
+        self.assertEqual(self.rows_in('improvement_experiment_selections'), 0)
 
     def test_domain_change_while_owned_role_resolves_stops_result_return(self):
-        async def run_role_that_marks_late():
-            plans = self.fixture.harness.plans()
+        async def owned_role_marks_late():
+            plans = self.plans()
             execution = OperationExecution(plans, OwnerTrialService(plans.host))
-            tasks = OperationTasks(execution, OperationRunner(execution))
-            workflow = RoleWorkflow(execution, tasks)
+            workflow = RoleWorkflow(
+                execution, OperationTasks(execution, OperationRunner(execution))
+            )
 
             async def mark_then_answer():
-                self.mark_domain()
+                self.insert_marker()
                 return {'control_fixture': 'not a product or model result'}
 
             try:
-                with self.assert_refused_for_missing_anchor():
+                with self.refused():
                     await workflow._run_owned(
                         self.owner,
-                        'association-experiment',
+                        EXPERIMENT,
                         'late-domain-role-result',
                         {'control_fixture': True},
                         mark_then_answer,
@@ -147,7 +153,7 @@ class QualificationProductRaceTests(unittest.TestCase):
             finally:
                 await workflow.close()
 
-        asyncio.run(run_role_that_marks_late())
+        asyncio.run(owned_role_marks_late())
 
 
 if __name__ == '__main__':

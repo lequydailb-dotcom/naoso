@@ -1,22 +1,26 @@
-"""Plugin desktop-apps: mở / đóng / liệt kê app trên máy chạy Naota.
+"""The desktop-apps plugin: open, close and list apps on the machine Naota runs on.
 
     python tests/run.py desktop_apps
 
-Không mở gì thật: bốn hàm hệ thống (_scan_installed, _list_running, _launch, _kill) bị thay
-bằng hàm giả và ghi lại lời gọi. Test khoá:
-  1. Khớp mờ: bí danh tiếng Việt / tiếng Anh, không dấu, exact thắng contains, dưới ngưỡng thì
-     không mở bừa.
-  2. Chạy trong Docker -> check_fn trả câu lý do (tool bị chặn với câu đó, không phải im).
-  3. Mở: URL đi thẳng; đường dẫn tuyệt đối ngoài home và ngoài brain bị chặn; app khớp -> gọi
-     _launch đúng target.
-  4. Đóng: khớp ảnh tiến trình rồi tiêu đề cửa sổ; tiến trình hệ thống không bao giờ đóng; đóng
-     lịch sự còn sống thì báo và gợi ý force; force=true gọi _kill với force.
-  5. Manifest: enabled, ba tool, min_mode đúng mức (list readonly, open safe, close full).
+Nothing real is opened: the four system hooks (_scan_installed, _list_running, _launch, _kill)
+are swapped for fakes that record their calls. Pinned down here:
+  1. Fuzzy matching: Vietnamese and English aliases, accents ignored, an exact hit beats a partial
+     one, and below the threshold nothing is opened on a guess.
+  2. Inside Docker, check_fn returns a reason (the tool is blocked with that sentence, not
+     silently).
+  3. Opening: URLs go straight through; absolute paths outside home and outside the brain are
+     refused; a matched app calls _launch with the right target.
+  4. Closing: match the process image, then the window title; system processes are never closed;
+     a polite close that leaves the app running says so and suggests force; force=true calls
+     _kill with force.
+  5. Manifest: enabled, three tools, each at its own min_mode (list readonly, open safe, close
+     full).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import importlib.util
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -26,31 +30,38 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-dapps-')
 import plugins_host  # noqa: E402
 import deploy_info  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-spec = importlib.util.spec_from_file_location(
-    'desktop_apps_plugin', ROOT / 'system' / 'plugins' / 'desktop-apps' / 'plugin.py'
-)
-m = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(m)
+def load_plugin():
+    plugin_file = ROOT / 'system' / 'plugins' / 'desktop-apps' / 'plugin.py'
+    spec = importlib.util.spec_from_file_location('desktop_apps_plugin', plugin_file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-# ---- Hàm giả ----
+
+apps = load_plugin()
+
+# Fakes for the four system hooks.
 INSTALLED = [
-    {'name': 'Google Chrome', 'path': 'C:/sm/Google Chrome.lnk'},
-    {'name': 'Microsoft Edge', 'path': 'C:/sm/Microsoft Edge.lnk'},
-    {'name': 'Excel', 'path': 'C:/sm/Excel.lnk'},
-    {'name': 'Word', 'path': 'C:/sm/Word.lnk'},
-    {'name': 'WordPad', 'path': 'C:/sm/WordPad.lnk'},
-    {'name': 'Visual Studio Code', 'path': 'C:/sm/Visual Studio Code.lnk'},
-    {'name': 'Zalo', 'path': 'C:/sm/Zalo.lnk'},
-    {'name': 'Antigravity', 'path': 'C:/sm/Antigravity.lnk'},
+    {'name': name, 'path': f'C:/sm/{name}.lnk'}
+    for name in (
+        'Google Chrome',
+        'Microsoft Edge',
+        'Excel',
+        'Word',
+        'WordPad',
+        'Visual Studio Code',
+        'Zalo',
+        'Antigravity',
+    )
 ]
 RUNNING = [
     {'image': 'chrome.exe', 'pid': '1', 'title': 'YouTube - Google Chrome'},
@@ -60,265 +71,317 @@ RUNNING = [
     {'image': 'sublime_text.exe', 'pid': '5', 'title': 'bài viết.md - Sublime Text'},
     {'image': 'python.exe', 'pid': '6', 'title': ''},
 ]
-calls = {'launch': [], 'kill': []}
-state = {'running': list(RUNNING)}
-
-m._scan_installed = lambda: list(INSTALLED)
-m._CACHE['t'] = 0.0
-m._list_running = lambda: list(state['running'])
-m._launch = lambda target, kind: (calls['launch'].append((target, kind)) or '')
+launches = []
+kills = []
+machine = {'running': list(RUNNING)}
 
 
-def _fake_kill(image, force):
-    calls['kill'].append((image, force))
-    if force or image == 'sublime_text.exe':
-        state['running'] = [r for r in state['running'] if r['image'].lower() != image.lower()]
+def without_chrome():
+    return [proc for proc in RUNNING if proc['image'] != 'chrome.exe']
+
+
+def fake_launch(target, kind):
+    launches.append((target, kind))
     return ''
 
 
-m._kill = _fake_kill
-m.time.sleep = lambda s: None  # đóng lịch sự có chờ 1,5 giây - bỏ chờ trong test
+def fake_kill(image, force):
+    kills.append((image, force))
+    # A forced kill always works; politely only Sublime actually quits.
+    if force or image == 'sublime_text.exe':
+        machine['running'] = [
+            proc for proc in machine['running'] if proc['image'].lower() != image.lower()
+        ]
+    return ''
 
 
-class Ctx:
+apps._scan_installed = lambda: list(INSTALLED)
+apps._CACHE['t'] = 0.0
+apps._list_running = lambda: list(machine['running'])
+apps._launch = fake_launch
+apps._kill = fake_kill
+apps.time.sleep = lambda seconds: None  # the polite close waits 1.5 s; skip it in tests
+
+
+class FakeContext:
     vault_root = str(Path(tempfile.mkdtemp(prefix='naota-brain-')))
 
 
-ctx = Ctx()
+ctx = FakeContext()
 
-# ---- 1. Khớp mờ ----
-ten = [a['name'] for a in INSTALLED]
-check("khớp: 'chrome' -> Google Chrome", m.best_match('chrome', ten)[0] == 'Google Chrome')
+
+def open_app(name, **extra):
+    return apps._open({'name': name, **extra}, ctx)
+
+
+def close_app(name, **extra):
+    return apps._close({'name': name, **extra}, ctx)
+
+
+# Part 1: fuzzy matching.
+app_names = [entry['name'] for entry in INSTALLED]
+
+
+def best(query, names=app_names):
+    return apps.best_match(query, names)[0]
+
+
+check("match: 'chrome' -> Google Chrome", best('chrome') == 'Google Chrome')
 check(
-    "khớp: 'trình duyệt' -> một trình duyệt",
-    m.best_match('trình duyệt', ten)[0] in ('Google Chrome', 'Microsoft Edge'),
+    "match: 'trình duyệt' -> a browser",
+    best('trình duyệt') in ('Google Chrome', 'Microsoft Edge'),
 )
-check("khớp: 'word' -> Word chứ không phải WordPad", m.best_match('word', ten)[0] == 'Word')
+check("match: 'word' -> Word, not WordPad", best('word') == 'Word')
+check("match: 'vscode' -> Visual Studio Code", best('vscode') == 'Visual Studio Code')
+check("match: 'Antigraviti' (typo) still finds Antigravity", best('Antigraviti') == 'Antigravity')
+check("match: 'photoshop' is not installed -> empty", best('photoshop') == '')
 check(
-    "khớp: 'vscode' -> Visual Studio Code", m.best_match('vscode', ten)[0] == 'Visual Studio Code'
-)
-check(
-    "khớp: 'Antigraviti' (gõ sai) vẫn ra Antigravity",
-    m.best_match('Antigraviti', ten)[0] == 'Antigravity',
-)
-check("khớp: 'photoshop' không có -> rỗng", m.best_match('photoshop', ten)[0] == '')
-check(
-    'khong_dau: bỏ dấu, đ->d, gộp khoảng trắng',
-    m.khong_dau('  Máy  Tính Đặc biệt ') == 'may tinh dac biet',
+    'khong_dau: accents dropped, đ->d, spaces collapsed',
+    apps.khong_dau('  Máy  Tính Đặc biệt ') == 'may tinh dac biet',
 )
 
-# ---- 2. Docker chặn ----
-_goc = deploy_info.deploy_mode
+# Part 2: Docker blocks the plugin.
+real_deploy_mode = deploy_info.deploy_mode
 deploy_info.deploy_mode = lambda: 'docker'
-why = m.check_ready()
-check('docker: check_fn trả lý do nhắc máy chủ', isinstance(why, str) and 'máy chủ' in why)
+reason = apps.check_ready()
+check(
+    'docker: check_fn returns a reason mentioning the server',
+    isinstance(reason, str) and 'máy chủ' in reason,
+)
 deploy_info.deploy_mode = lambda: 'windows'
-# CI chạy trên Linux không màn hình: giả DISPLAY để nhánh "Linux không có DISPLAY" không bắt nhầm.
-_disp = os.environ.get('DISPLAY')
+# CI runs on a headless Linux box: fake DISPLAY so the "Linux without DISPLAY" branch stays out.
+saved_display = os.environ.get('DISPLAY')
 os.environ['DISPLAY'] = ':0'
-check('windows/có màn hình: check_fn trả None', m.check_ready() is None)
-if _disp is None:
+check('windows with a screen: check_fn returns None', apps.check_ready() is None)
+if saved_display is None:
     del os.environ['DISPLAY']
 else:
-    os.environ['DISPLAY'] = _disp
-deploy_info.deploy_mode = _goc
+    os.environ['DISPLAY'] = saved_display
+deploy_info.deploy_mode = real_deploy_mode
 
-# ---- 3. Mở ----
-out = m._open({'name': 'https://youtube.com'}, ctx)
+# Part 3: opening.
+result = open_app('https://youtube.com')
 check(
-    'mở URL: gọi _launch kind=url, không nói là đã hiện lên',
-    calls['launch'][-1] == ('https://youtube.com', 'url') and out.startswith('[unverified]'),
+    'open URL: _launch kind=url, and no claim that it is on screen',
+    launches[-1] == ('https://youtube.com', 'url') and result.startswith('[unverified]'),
 )
-# Opening an app that is not running: watched until a new process answers to it.
-state['running'] = [r for r in RUNNING if r['image'] != 'chrome.exe']
-_launch_goc = m._launch
 
 
-def _launch_then_appears(target, kind):
-    calls['launch'].append((target, kind))
-    state['running'] = state['running'] + [
+# An app that is not running yet is watched until a new process answers for it.
+def launch_then_show_up(target, kind):
+    launches.append((target, kind))
+    machine['running'] = machine['running'] + [
         {'image': 'chrome.exe', 'pid': '99', 'title': 'New Tab - Google Chrome'}
     ]
     return ''
 
 
-m._launch = _launch_then_appears
-out = m._open({'name': 'chrome'}, ctx)
+machine['running'] = without_chrome()
+apps._launch = launch_then_show_up
+result = open_app('chrome')
+check('open app: _launch gets the shortcut path', launches[-1][0] == 'C:/sm/Google Chrome.lnk')
 check(
-    'mở app: _launch đúng đường dẫn shortcut', calls['launch'][-1][0] == 'C:/sm/Google Chrome.lnk'
+    'open app: a new process appears -> [done] naming the app',
+    result.startswith('[done]') and 'Google Chrome' in result,
 )
+apps._launch = fake_launch
+machine['running'] = without_chrome()
+result = open_app('zalo')
 check(
-    'mở app: thấy tiến trình mới -> [done] nêu tên app',
-    out.startswith('[done]') and 'Google Chrome' in out,
+    'open app: no process shows up -> [unverified], told not to claim it opened',
+    result.startswith('[unverified]') and 'Đừng nói là đã mở' in result,
 )
-m._launch = _launch_goc
-state['running'] = [r for r in RUNNING if r['image'] != 'chrome.exe']
-out = m._open({'name': 'zalo'}, ctx)
+
+# Already running with a window: brought to the front, not launched again.
+machine['running'] = list(RUNNING)
+raised_images = []
+
+
+def raise_and_confirm(entry, running):
+    raised_images.append(entry['image'])
+    return True, True
+
+
+apps._raise_window = raise_and_confirm
+launches_before = len(launches)
+result = open_app('chrome')
 check(
-    'mở app: không thấy tiến trình nào -> [unverified], dặn đừng nói là đã mở',
-    out.startswith('[unverified]') and 'Đừng nói là đã mở' in out,
+    'app already running: its window is raised, no second copy is opened',
+    raised_images == ['chrome.exe']
+    and len(launches) == launches_before
+    and result.startswith('[done]'),
 )
-# Already running with a window: raised, not launched a second time.
-state['running'] = list(RUNNING)
-raised = []
-m._raise_window = lambda entry, running: (raised.append(entry['image']) or (True, True))
-n_truoc = len(calls['launch'])
-out = m._open({'name': 'chrome'}, ctx)
+apps._raise_window = lambda entry, running: (True, False)
+result = open_app('chrome')
 check(
-    'app đang chạy: đưa cửa sổ lên trước, không mở bản thứ hai',
-    raised == ['chrome.exe'] and len(calls['launch']) == n_truoc and out.startswith('[done]'),
+    'raised but could not be read back -> [unverified]',
+    result.startswith('[unverified]') and len(launches) == launches_before,
 )
-m._raise_window = lambda entry, running: (True, False)
-out = m._open({'name': 'chrome'}, ctx)
+apps._raise_window = lambda entry, running: (False, False)
+result = open_app('chrome')
 check(
-    'đưa lên trước mà không đọc lại được -> [unverified]',
-    out.startswith('[unverified]') and len(calls['launch']) == n_truoc,
+    'cannot be raised (app sits in the tray) -> falls back to launching',
+    len(launches) == launches_before + 1,
 )
-m._raise_window = lambda entry, running: (False, False)
-out = m._open({'name': 'chrome'}, ctx)
-check('không đưa lên được (app nằm khay) -> rơi về mở như cũ', len(calls['launch']) == n_truoc + 1)
-state['running'] = list(RUNNING)
-out = m._open({'name': 'photoshop'}, ctx)
+machine['running'] = list(RUNNING)
+result = open_app('photoshop')
 check(
-    'mở app không có: ERROR [failed] + gợi ý gọi list',
-    out.startswith('ERROR: [failed]') and 'naota_app_list' in out,
+    'opening a missing app: ERROR [failed] plus a hint to call list',
+    result.startswith('ERROR: [failed]') and 'naota_app_list' in result,
 )
-out = m._open({'name': 'zallo app'}, ctx)
-check('tên gần giống mà không chắc: [ask], không mở bừa', out.startswith('[ask]') and 'Zalo' in out)
-n_truoc = len(calls['launch'])
-ngoai = Path(tempfile.gettempdir()).resolve()
-# Tìm một đường dẫn tuyệt đối TỒN TẠI nằm ngoài home lẫn brain (thư mục gốc ổ đĩa hoặc /etc).
-ngoai_home = None
-for cand in (Path(os.environ.get('SystemRoot', 'C:/Windows')), Path('/etc'), Path('/usr')):
-    if cand.exists():
+result = open_app('zallo app')
+check(
+    'a close but uncertain name: [ask], nothing opened on a guess',
+    result.startswith('[ask]') and 'Zalo' in result,
+)
+
+launches_before = len(launches)
+
+
+def existing_path_outside_home():
+    """An absolute path that EXISTS and lies outside both home and the brain."""
+    for candidate in (Path(os.environ.get('SystemRoot', 'C:/Windows')), Path('/etc'), Path('/usr')):
+        if not candidate.exists():
+            continue
         try:
-            cand.resolve().relative_to(Path.home().resolve())
+            candidate.resolve().relative_to(Path.home().resolve())
         except ValueError:
-            ngoai_home = cand
-            break
-if ngoai_home is not None:
-    out = m._open({'name': str(ngoai_home)}, ctx)
+            return candidate
+    return None
+
+
+outside = existing_path_outside_home()
+if outside is not None:
+    result = open_app(str(outside))
     check(
-        'mở đường dẫn ngoài home/brain: chặn, không _launch',
-        out.startswith('ERROR') and len(calls['launch']) == n_truoc,
+        'opening a path outside home/brain: refused, no _launch',
+        result.startswith('ERROR') and len(launches) == launches_before,
     )
-trong_brain = Path(ctx.vault_root) / 'bao-cao.md'
-trong_brain.write_text('x', encoding='utf-8')
-out = m._open({'name': str(trong_brain)}, ctx)
+brain_file = Path(ctx.vault_root) / 'bao-cao.md'
+brain_file.write_text('x', encoding='utf-8')
+result = open_app(str(brain_file))
 check(
-    'mở file trong brain: được, kind=path',
-    calls['launch'][-1][1] == 'path' and out.startswith('[unverified]'),
+    'opening a file inside the brain: allowed, kind=path',
+    launches[-1][1] == 'path' and result.startswith('[unverified]'),
 )
-n_truoc = len(calls['launch'])
-for duoi in ('.bat', '.cmd', '.ps1', '.exe', '.vbs', '.lnk', '.sh', '.command'):
-    f = Path(ctx.vault_root) / f'chay{duoi}'
-    f.write_text('echo x', encoding='utf-8')
-    out = m._open({'name': str(f)}, ctx)
+launches_before = len(launches)
+EXECUTABLE_SUFFIXES = ('.bat', '.cmd', '.ps1', '.exe', '.vbs', '.lnk', '.sh', '.command')
+for suffix in EXECUTABLE_SUFFIXES:
+    script = Path(ctx.vault_root) / f'chay{suffix}'
+    script.write_text('echo x', encoding='utf-8')
+    result = open_app(str(script))
     check(
-        f'CANARY: file chạy được {duoi} trong brain KHÔNG được mở (lượt auto có thể vừa ghi nó)',
-        out.startswith('ERROR') and len(calls['launch']) == n_truoc,
+        f'CANARY: a runnable {suffix} file in the brain is NOT opened (an auto turn may have just written it)',
+        result.startswith('ERROR') and len(launches) == launches_before,
     )
-out = m._open({'name': ''}, ctx)
-check('mở thiếu name: ERROR', out.startswith('ERROR'))
+check('opening without a name: ERROR', open_app('').startswith('ERROR'))
 
-# ---- 4. Đóng ----
-img, why = m.resolve_close('chrome', RUNNING)
-check("đóng: 'chrome' -> chrome.exe", img == 'chrome.exe')
-img, why = m.resolve_close('excel', RUNNING)
-check("đóng: 'excel' -> EXCEL.EXE (không phân biệt hoa thường)", img == 'EXCEL.EXE')
-img, why = m.resolve_close('sublime', RUNNING)
-check("đóng: khớp theo tiêu đề/ảnh 'sublime'", img == 'sublime_text.exe')
-img, why = m.resolve_close('bài viết', RUNNING)
-check('đóng: khớp theo tiêu đề cửa sổ tiếng Việt', img == 'sublime_text.exe')
-img, why = m.resolve_close('explorer', RUNNING)
-check('đóng: explorer là hệ thống -> chặn', img == '' and 'hệ thống' in why)
-img, why = m.resolve_close('python', RUNNING)
-check('đóng: python (chính Naota) -> chặn', img == '')
-img, why = m.resolve_close('photoshop', RUNNING)
-check('đóng: không chạy -> lý do nêu naota_app_list', img == '' and 'naota_app_list' in why)
-
-out = m._close({'name': 'chrome'}, ctx)
-check('đóng lịch sự: gọi _kill force=False', calls['kill'][-1] == ('chrome.exe', False))
-check(
-    'đóng lịch sự còn sống: [unverified], gợi ý force',
-    out.startswith('[unverified]') and 'force=true' in out and 'vẫn đang chạy' in out,
+# Part 4: closing.
+CLOSE_TARGETS = (
+    ('chrome', "close: 'chrome' -> chrome.exe", 'chrome.exe'),
+    ('excel', "close: 'excel' -> EXCEL.EXE (case-insensitive)", 'EXCEL.EXE'),
+    ('sublime', "close: matched by title/image 'sublime'", 'sublime_text.exe'),
+    ('bài viết', 'close: matched by a Vietnamese window title', 'sublime_text.exe'),
 )
-out = m._close({'name': 'chrome', 'force': True}, ctx)
-check('ép tắt: gọi _kill force=True', calls['kill'][-1] == ('chrome.exe', True))
-check('ép tắt: đọc lại thấy đã tắt -> [done]', out.startswith('[done] Đã đóng') and 'ép tắt' in out)
-out = m._close({'name': 'sublime'}, ctx)
-check('đóng lịch sự mà app tắt thật: [done]', out.startswith('[done] Đã đóng sublime_text.exe'))
-state['running'] = list(RUNNING)
-m._kill = lambda image, force: ''  # the OS refuses: the process survives even a forced kill
-out = m._close({'name': 'excel', 'force': True}, ctx)
+for query, label, image in CLOSE_TARGETS:
+    found, _ = apps.resolve_close(query, RUNNING)
+    check(label, found == image)
+found, reason = apps.resolve_close('explorer', RUNNING)
+check('close: explorer is a system process -> refused', found == '' and 'hệ thống' in reason)
+found, reason = apps.resolve_close('python', RUNNING)
+check('close: python (Naota itself) -> refused', found == '')
+found, reason = apps.resolve_close('photoshop', RUNNING)
 check(
-    'ép tắt mà vẫn chạy -> ERROR [failed], không báo đã đóng',
-    out.startswith('ERROR: [failed]') and 'vẫn đang chạy' in out,
-)
-m._kill = _fake_kill
-out = m._close({'name': 'explorer'}, ctx)
-check(
-    'đóng explorer qua handler: ERROR, không gọi _kill',
-    out.startswith('ERROR') and calls['kill'][-1][0] != 'explorer.exe',
+    'close: not running -> the reason points to naota_app_list',
+    found == '' and 'naota_app_list' in reason,
 )
 
-# ---- 4b. Short names match exactly ----
-check("'wp' không khớp mờ sang wps.exe", m.best_match('wp', ['WPS Office', 'WhatsApp'])[0] == '')
+result = close_app('chrome')
+check('polite close: _kill with force=False', kills[-1] == ('chrome.exe', False))
 check(
-    "'cmd' (bí danh ngắn) vẫn khớp đúng tên cmd", m.best_match('cmd', ['cmd', 'cmdkey'])[0] == 'cmd'
+    'polite close and still running: [unverified], suggests force',
+    result.startswith('[unverified]') and 'force=true' in result and 'vẫn đang chạy' in result,
 )
-img, why = m.resolve_close(
-    'wp', RUNNING + [{'image': 'wps.exe', 'pid': '7', 'title': 'WPS Office'}]
-)
-check("đóng 'wp' không đóng nhầm wps.exe", img == '')
+result = close_app('chrome', force=True)
+check('forced close: _kill with force=True', kills[-1] == ('chrome.exe', True))
 check(
-    'image_matches: Visual Studio Code -> Code.exe',
-    m.image_matches('Visual Studio Code', 'Code.exe'),
+    'forced close: read back as gone -> [done]',
+    result.startswith('[done] Đã đóng') and 'ép tắt' in result,
 )
+result = close_app('sublime')
 check(
-    'image_matches: Microsoft Edge -> msedge.exe', m.image_matches('Microsoft Edge', 'msedge.exe')
+    'polite close that really quits: [done]',
+    result.startswith('[done] Đã đóng sublime_text.exe'),
 )
-check('image_matches: Google Chrome -> chrome.exe', m.image_matches('Google Chrome', 'chrome.exe'))
-check('image_matches: Zalo không khớp chrome.exe', not m.image_matches('Zalo', 'chrome.exe'))
+machine['running'] = list(RUNNING)
+apps._kill = lambda image, force: ''  # the OS refuses: the process outlives even a forced kill
+result = close_app('excel', force=True)
 check(
-    'mô tả tool dặn [unverified] không được nói là xong',
-    '[unverified]' in m.OUTCOME_RULE and 'KHÔNG BAO GIỜ' in m.OUTCOME_RULE,
+    'forced close but still running -> ERROR [failed], never reported as closed',
+    result.startswith('ERROR: [failed]') and 'vẫn đang chạy' in result,
 )
-
-# ---- 5. Liệt kê ----
-import json
-
-state['running'] = list(RUNNING)  # các test đóng ở trên đã "tắt" chrome trong danh sách giả
-d = json.loads(m._list({'filter': 'chrome'}, ctx))
-check('list lọc: installed chỉ còn Chrome', d['installed'] == ['Google Chrome'])
+apps._kill = fake_kill
+result = close_app('explorer')
 check(
-    'list: running gom theo ảnh, có tiêu đề',
-    any(
-        r['image'] == 'chrome.exe' and r['windows'] == 2
-        for r in json.loads(m._list({}, ctx))['running']
-    ),
+    'closing explorer through the handler: ERROR, no _kill',
+    result.startswith('ERROR') and kills[-1][0] != 'explorer.exe',
 )
 
-# ---- 6. Manifest qua plugins_host ----
-desc = {x['slug']: x for x in plugins_host.describe(None)}
-check(
-    'manifest: có slug desktop-apps, enabled', desc.get('desktop-apps', {}).get('enabled') is True
+# Part 4b: short names must match exactly.
+check("'wp' does not fuzzy-match wps.exe", best('wp', ['WPS Office', 'WhatsApp']) == '')
+check("'cmd' (a short alias) still matches cmd exactly", best('cmd', ['cmd', 'cmdkey']) == 'cmd')
+with_wps = RUNNING + [{'image': 'wps.exe', 'pid': '7', 'title': 'WPS Office'}]
+found, _ = apps.resolve_close('wp', with_wps)
+check("closing 'wp' does not close wps.exe by mistake", found == '')
+IMAGE_PAIRS = (
+    ('Visual Studio Code', 'Code.exe'),
+    ('Microsoft Edge', 'msedge.exe'),
+    ('Google Chrome', 'chrome.exe'),
 )
+for app_name, image in IMAGE_PAIRS:
+    check(f'image_matches: {app_name} -> {image}', apps.image_matches(app_name, image))
+check('image_matches: Zalo does not match chrome.exe', not apps.image_matches('Zalo', 'chrome.exe'))
 check(
-    'manifest: nạp không lỗi',
-    desc.get('desktop-apps', {}).get('loaded') is True and not desc['desktop-apps']['error'],
+    'the tool description says [unverified] must never be reported as done',
+    '[unverified]' in apps.OUTCOME_RULE and 'KHÔNG BAO GIỜ' in apps.OUTCOME_RULE,
+)
+
+# Part 5: listing.
+machine['running'] = list(RUNNING)  # the close tests above "quit" chrome in the fake list
+filtered = json.loads(apps._list({'filter': 'chrome'}, ctx))
+check('list filtered: installed has only Chrome', filtered['installed'] == ['Google Chrome'])
+everything = json.loads(apps._list({}, ctx))
+check(
+    'list: running is grouped by image, with titles',
+    any(row['image'] == 'chrome.exe' and row['windows'] == 2 for row in everything['running']),
+)
+
+# Part 6: the manifest as plugins_host sees it.
+described = {entry['slug']: entry for entry in plugins_host.describe(None)}
+plugin_info = described.get('desktop-apps', {})
+check('manifest: slug desktop-apps present and enabled', plugin_info.get('enabled') is True)
+check(
+    'manifest: loads without error',
+    plugin_info.get('loaded') is True and not described['desktop-apps']['error'],
 )
 tools, route = plugins_host.plugin_tools('full', None)
-mm = {t['fn']: route[t['fn']]['required_mode'] for t in tools if t['fn'].startswith('naota_app_')}
+modes = {
+    tool['fn']: route[tool['fn']]['required_mode']
+    for tool in tools
+    if tool['fn'].startswith('naota_app_')
+}
 check(
-    'mức quyền: list readonly, open safe, close full',
-    mm == {'naota_app_list': 'readonly', 'naota_app_open': 'safe', 'naota_app_close': 'full'},
+    'permission levels: list readonly, open safe, close full',
+    modes == {'naota_app_list': 'readonly', 'naota_app_open': 'safe', 'naota_app_close': 'full'},
 )
-tools_s, route_s = plugins_host.plugin_tools('suggest', None)
-res = asyncio.run(route_s['naota_app_open']['call']({'name': 'chrome'}))
-check('chế độ suggest: mở app bị chặn bằng code', res.startswith('ERROR') and 'mức quyền' in res)
+_, suggest_route = plugins_host.plugin_tools('suggest', None)
+blocked = asyncio.run(suggest_route['naota_app_open']['call']({'name': 'chrome'}))
+check(
+    'suggest mode: opening an app is blocked in code',
+    blocked.startswith('ERROR') and 'mức quyền' in blocked,
+)
 
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+if failures:
+    print('\nFAIL:', len(failures), failures)
     raise SystemExit(1)
 print('\nOK - desktop-apps')

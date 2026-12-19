@@ -1,10 +1,11 @@
-"""naota_plan: the task checklist tool of the API brains (server/plan_tool.py).
+"""naota_plan, the checklist tool handed to the API brains (server/plan_tool.py).
 
-    python tests/run.py plan_tool      (no network, no model)
+Run with: python tests/run.py plan_tool   (offline, no model is called)
 
-Claude Code, Codex and Grok keep a checklist for a long job and the chat draws it as the plan card;
-the seven API brains had no such tool. naota_plan gives it to them, on the owner's chat turns only, switchable in the
-composer "+" menu. The list reaches the card through the tool_call event (turn_plan reads naota_plan like TodoWrite).
+Claude Code, Codex and Grok already keep a checklist during a long job, and chat renders it as the
+plan card. The seven API brains had nothing like it. naota_plan fills that gap on the owner's own
+chat turns, and the owner can switch it off from the composer "+" menu. The list reaches the card
+through the tool_call event, where turn_plan reads naota_plan the same way it reads TodoWrite.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -13,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-plan-tool-'))
 try:
@@ -24,199 +26,197 @@ import plan_tool  # noqa: E402
 import turn_plan  # noqa: E402
 import main  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + ('' if cond or not extra else f'  [{str(extra)[:300]}]')
+def check(label, passed, detail=''):
+    note = f'  [{str(detail)[:300]}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
+
+
+def todos(*pairs):
+    """Build the tool input from (text, status) pairs."""
+    return {'todos': [{'content': text, 'status': status} for text, status in pairs]}
+
+
+def verdict(*pairs):
+    return plan_tool.check(todos(*pairs))
+
+
+def tool_answers():
+    check(
+        'a valid list is stored and counted',
+        verdict(('a', 'completed'), ('b', 'in_progress'), ('c', 'pending')).startswith(
+            'OK: đã lưu, xong 1/3'
+        ),
     )
-    if not cond:
-        fails.append(name)
+    check(
+        'a finished list says everything is done',
+        verdict(('a', 'completed'), ('b', 'completed')) == 'OK: xong cả 2/2 mục.',
+    )
+    check('an empty list is rejected', plan_tool.check({'todos': []}).startswith('ERROR'))
+    check(
+        'a call without todos is rejected',
+        plan_tool.check({}).startswith('ERROR') and plan_tool.check(None).startswith('ERROR'),
+    )
+    check(
+        'two items in progress at once are rejected',
+        'in_progress' in verdict(('a', 'in_progress'), ('b', 'in_progress')),
+    )
+    check('a status it does not know is rejected', 'status' in verdict(('a', 'doing')))
+    check('an item without text is rejected', verdict(('  ', 'pending')).startswith('ERROR: mục 1'))
+    check('more than 30 items are rejected', verdict(*[('x', 'pending')] * 31).startswith('ERROR'))
+    check(
+        'the reply stays short (one tool round, not a report)',
+        len(verdict(('a', 'pending'))) < 120,
+    )
 
 
-T = lambda *items: {'todos': [{'content': c, 'status': s} for c, s in items]}  # noqa: E731
+def tool_shape():
+    tools, route = [], {}
+    for _ in range(2):
+        plan_tool.add_to(tools, route)
+    check(
+        "added a single time, in the hub's tool format",
+        len(tools) == 1
+        and tools[0]['fn'] == 'naota_plan'
+        and tools[0]['schema']['required'] == ['todos']
+        and 'naota_plan' in route,
+    )
+    routed = asyncio.run(main.mcp_client.call_route(route, 'naota_plan', todos(('a', 'pending'))))
+    check('its route replies like any other hub tool', routed.startswith('OK'))
+    advertised = plan_tool.DESCRIPTION + json.dumps(plan_tool.SCHEMA, ensure_ascii=False)
+    check(
+        'description plus schema stay small (about 200 tokens per request)', len(advertised) < 600
+    )
+    check(
+        'on unless the owner turns it off',
+        plan_tool.enabled({})
+        and plan_tool.enabled({'chat': {}})
+        and not plan_tool.enabled({'chat': {'plan_tool': False}}),
+    )
 
-# ---- the tool's answer ----
-check(
-    'a good list is saved and counted',
-    plan_tool.check(T(('a', 'completed'), ('b', 'in_progress'), ('c', 'pending'))).startswith(
-        'OK: đã lưu, xong 1/3'
-    ),
-)
-check(
-    'all done says so',
-    plan_tool.check(T(('a', 'completed'), ('b', 'completed'))) == 'OK: xong cả 2/2 mục.',
-)
-check('empty list is refused', plan_tool.check({'todos': []}).startswith('ERROR'))
-check(
-    'missing todos is refused',
-    plan_tool.check({}).startswith('ERROR') and plan_tool.check(None).startswith('ERROR'),
-)
-check(
-    'two items in progress are refused',
-    'in_progress' in plan_tool.check(T(('a', 'in_progress'), ('b', 'in_progress'))),
-)
-check('an unknown status is refused', 'status' in plan_tool.check(T(('a', 'doing'))))
-check(
-    'an item with no text is refused',
-    plan_tool.check(T(('  ', 'pending'))).startswith('ERROR: mục 1'),
-)
-check(
-    'more than 30 items is refused',
-    plan_tool.check(T(*[('x', 'pending')] * 31)).startswith('ERROR'),
-)
-check(
-    'the answer is short (a tool round, not a report)',
-    len(plan_tool.check(T(('a', 'pending')))) < 120,
-)
 
-# ---- the tool's shape ----
-tools, route = [], {}
-plan_tool.add_to(tools, route)
-plan_tool.add_to(tools, route)
-check(
-    "added once, in the hub's tool format",
-    len(tools) == 1
-    and tools[0]['fn'] == 'naota_plan'
-    and tools[0]['schema']['required'] == ['todos']
-    and 'naota_plan' in route,
-)
-check(
-    'the route answers like any hub tool',
-    asyncio.run(main.mcp_client.call_route(route, 'naota_plan', T(('a', 'pending')))).startswith(
-        'OK'
-    ),
-)
-check(
-    'description and schema stay small (about 200 tokens a request)',
-    len(plan_tool.DESCRIPTION + json.dumps(plan_tool.SCHEMA, ensure_ascii=False)) < 600,
-)
-check(
-    'on by default, off when the owner switches it off',
-    plan_tool.enabled({})
-    and plan_tool.enabled({'chat': {}})
-    and not plan_tool.enabled({'chat': {'plan_tool': False}}),
-)
-
-# ---- the plan card reads it ----
-op = turn_plan.plan_op(
-    {
+def plan_card_reads_it():
+    event = {
         'type': 'tool_call',
         'name': 'naota_plan',
-        'input': T(('Đọc số liệu', 'completed'), ('So sánh', 'in_progress')),
+        'input': todos(('Đọc số liệu', 'completed'), ('So sánh', 'in_progress')),
     }
-)
-check(
-    'turn_plan reads naota_plan like TodoWrite',
-    op
-    == {
+    operation = turn_plan.plan_op(event)
+    expected = {
         'op': 'set',
         'items': [
             {'text': 'Đọc số liệu', 'status': 'done'},
             {'text': 'So sánh', 'status': 'active'},
         ],
-    },
-    op,
-)
-
-# ---- only the owner's chat turns get it ----
-seen = {}
+    }
+    check('turn_plan treats naota_plan like TodoWrite', operation == expected, operation)
 
 
-# One shared pair, like the hub's cache: adding naota_plan must not change it in place.
-SHARED_TOOLS, SHARED_ROUTE = (
-    [{'fn': 'naota_read_file', 'name': 'naota_read_file'}],
-    {'naota_read_file': {'call': None}},
-)
+# The hub caches one tools/route pair and hands the same objects out every time, so offering
+# naota_plan must work on a copy.
+HUB_TOOLS = [{'fn': 'naota_read_file', 'name': 'naota_read_file'}]
+HUB_ROUTE = {'naota_read_file': {'call': None}}
+offered = {}
+chat_settings = {'chat': {}}
 
 
-async def _discover(mode, **kw):
-    return SHARED_TOOLS, SHARED_ROUTE
+async def cached_discovery(mode, **kw):
+    return HUB_TOOLS, HUB_ROUTE
 
 
-async def _deepseek(key, model, messages, reasoning, tools, route):
-    seen['tools'] = [t.get('fn') or t.get('name') for t in tools]
-    seen['route'] = sorted(route)
+async def recording_deepseek(key, model, messages, reasoning, tools, route):
+    offered['tools'] = [tool.get('fn') or tool.get('name') for tool in tools]
+    offered['route'] = sorted(route)
     yield {'type': 'text', 'content': 'ok'}
 
 
-def run_turn(**kw):
-    seen.clear()
+def tools_offered(**turn_options):
+    offered.clear()
 
-    async def go():
-        out = main._api_stream_mcp(
-            'deepseek', 'k', 'deepseek-chat', [{'role': 'user', 'content': 'làm báo cáo'}], **kw
+    async def drain():
+        stream = main._api_stream_mcp(
+            'deepseek',
+            'k',
+            'deepseek-chat',
+            [{'role': 'user', 'content': 'làm báo cáo'}],
+            **turn_options,
         )
-        if asyncio.iscoroutine(out):
-            out = await out
-        return [ev async for ev in out]
+        if asyncio.iscoroutine(stream):
+            stream = await stream
+        return [event async for event in stream]
 
-    asyncio.run(go())
-    return seen.get('tools') or []
+    asyncio.run(drain())
+    return offered.get('tools') or []
 
 
-orig = (
-    main.mcp_hub.discover_all,
-    main.mcp_hub.registry_inventory,
-    main.engine.deepseek_chat_with_mcp,
-    main._hub_enabled,
-    main.cfgmod.read_settings,
-)
-main.mcp_hub.discover_all = _discover
-main.mcp_hub.registry_inventory = lambda *a, **k: ([], {})
-main.engine.deepseek_chat_with_mcp = _deepseek
-main._hub_enabled = lambda: True
-settings = {'chat': {}}
-real_read = orig[4]
-main.cfgmod.read_settings = lambda *a, **k: dict(real_read(*a, **k), chat=settings['chat'])
-try:
+def only_owner_turns_get_it():
+    real_read = main.cfgmod.read_settings
+
+    def settings_with_chat(*a, **k):
+        return dict(real_read(*a, **k), chat=chat_settings['chat'])
+
+    with (
+        patch.object(main.mcp_hub, 'discover_all', cached_discovery),
+        patch.object(main.mcp_hub, 'registry_inventory', lambda *a, **k: ([], {})),
+        patch.object(main.engine, 'deepseek_chat_with_mcp', recording_deepseek),
+        patch.object(main, '_hub_enabled', lambda: True),
+        patch.object(main.cfgmod, 'read_settings', settings_with_chat),
+    ):
+        check(
+            "the owner's chat turn is offered naota_plan",
+            'naota_plan' in tools_offered(owner_sid='s_owner'),
+            offered,
+        )
+        check(
+            "the owner's turn has it in the route as well",
+            'naota_plan' in offered.get('route', []),
+            offered,
+        )
+        check(
+            'a turn without an owner chat (bot, background job) is not offered it',
+            'naota_plan' not in tools_offered(),
+            offered,
+        )
+        chat_settings['chat'] = {'plan_tool': False}
+        check(
+            'turned off by the owner: not offered',
+            'naota_plan' not in tools_offered(owner_sid='s_owner'),
+            offered,
+        )
+        chat_settings['chat'] = {}
+        tools_offered(owner_sid='s_owner')
+        check(
+            "the hub's cached pair is left untouched",
+            [tool['fn'] for tool in HUB_TOOLS] == ['naota_read_file']
+            and list(HUB_ROUTE) == ['naota_read_file'],
+            (HUB_TOOLS, list(HUB_ROUTE)),
+        )
+
+
+def switch_is_wired():
+    main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
     check(
-        "owner's chat turn: naota_plan is offered",
-        'naota_plan' in run_turn(owner_sid='s_owner'),
-        seen,
+        'the settings route stores the switch',
+        'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):' in main_source,
     )
-    check("owner's chat turn: the route has it too", 'naota_plan' in seen.get('route', []), seen)
+    check('GET /chat/plan reports it', '@app.get("/chat/plan")' in main_source)
+    steps_js = (ROOT / 'dashboard' / 'chat-steps.js').read_text(encoding='utf-8')
     check(
-        'a turn with no owner chat (bot, background job): not offered',
-        'naota_plan' not in run_turn(),
-        seen,
+        'the composer "+" menu carries the switch',
+        "id: 'plan-tool'" in steps_js and 'plan_tool: !!on' in steps_js,
     )
-    settings['chat'] = {'plan_tool': False}
-    check(
-        'switched off by the owner: not offered',
-        'naota_plan' not in run_turn(owner_sid='s_owner'),
-        seen,
-    )
-    settings['chat'] = {}
-    run_turn(owner_sid='s_owner')
-    check(
-        "the hub's cached list is not changed in place",
-        [t['fn'] for t in SHARED_TOOLS] == ['naota_read_file']
-        and list(SHARED_ROUTE) == ['naota_read_file'],
-        (SHARED_TOOLS, list(SHARED_ROUTE)),
-    )
-finally:
-    (
-        main.mcp_hub.discover_all,
-        main.mcp_hub.registry_inventory,
-        main.engine.deepseek_chat_with_mcp,
-        main._hub_enabled,
-        main.cfgmod.read_settings,
-    ) = orig
+    check('the step block shows a naota_plan call by name', 'naota_plan' in steps_js)
 
-# ---- the switch ----
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-check(
-    'settings route saves the switch',
-    'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):' in src,
-)
-check('GET /chat/plan reports it', '@app.get("/chat/plan")' in src)
-js = (ROOT / 'dashboard' / 'chat-steps.js').read_text(encoding='utf-8')
-check('the composer + menu has the switch', "id: 'plan-tool'" in js and 'plan_tool: !!on' in js)
-check('the step block names a naota_plan call', 'naota_plan' in js)
 
-print('\n' + (f'{len(fails)} FAIL' if fails else 'All green'))
-raise SystemExit(1 if fails else 0)
+tool_answers()
+tool_shape()
+plan_card_reads_it()
+only_owner_turns_get_it()
+switch_is_wired()
+
+print('\n' + (f'{len(failures)} FAIL' if failures else 'All green'))
+raise SystemExit(1 if failures else 0)

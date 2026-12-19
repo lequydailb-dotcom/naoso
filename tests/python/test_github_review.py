@@ -1,17 +1,17 @@
-"""GitHub inside chat, phase G5: cross review, lessons per repo, metrics, several repos and several engines.
+"""Chat-driven GitHub, phase G5: cross review, per-repo lessons, metrics, many repos and many engines.
 
-    python tests/run.py github_review      (no network: local fake GitHub and bare repos; needs git and bash)
+    python tests/run.py github_review      (offline: a local fake GitHub plus bare repos; git and bash required)
 
-Acceptance criteria covered here:
-  11. Two chats on two engines never mix their engine or credentials (PR bodies, git environment).
-  12. A chat with two repos, one green and one red, shows the worst state and never reports done.
-Plus spec 10 (cross review by another engine family, findings back to the author, rejection recorded, skipped review
-noted on the PR), 13.1 (lessons written to the brain after a real failure, then fed to the next turn) and 13.2
-(metrics per engine and model).
+Pinned down here. Criterion 11: two chats on two engines keep their engine and credentials apart (PR body,
+git environment). Criterion 12: a chat holding one green and one red repo shows the worse state and never
+claims it is done. Also spec 10 (a review from another engine family, findings returned to the author, a
+rejection recorded, a skipped review noted on the PR), 13.1 (a real failure turns into a lesson in the
+brain that the next turn reads) and 13.2 (metrics by engine and model).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import importlib.util
 import os
 import sys
 import tempfile
@@ -25,528 +25,562 @@ except Exception:
 
 from _fake_github import FakeGitHub, GOOD_TOKEN  # noqa: E402
 
-fake = FakeGitHub()
-os.environ['NAOTA_GITHUB_API'] = fake.url
+hub = FakeGitHub()
+os.environ['NAOTA_GITHUB_API'] = hub.url
 
 import github_repos  # noqa: E402
 import github_store  # noqa: E402
-import github_work as w  # noqa: E402
+import github_work as work  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
-
-
-posted, turns, reviews = [], [], []
-review_answer = {'text': '{"findings": []}', 'fail': False}
+failed = []
+notes = []  # (session, text, ok)
+started = []  # (session, prompt)
+asked = []  # (provider, prompt, model) every review request
+reviewer = {'text': '{"findings": []}', 'fail': False}
+CLEAN = '{"findings": []}'
+FINDING = '{"findings": [{"file": "src/a.py", "line": 1, "problem": "a phải là số âm", "scenario": "gọi f(2)"}]}'
+ENGINE_OF = {'cc': 'anthropic-cli', 'cx': 'openai'}
+ALL_REVIEWERS = ['anthropic-cli', 'openai', 'gemini']
 
 
-async def notify(sid, text, ok):
-    posted.append((sid, text, ok))
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed.append(label)
 
 
-async def start_turn(sid, text):
-    turns.append((sid, text))
+async def _on_notify(sid, text, ok):
+    notes.append((sid, text, ok))
+
+
+async def _on_turn(sid, text):
+    started.append((sid, text))
     return True
 
 
-async def review(prompt, provider, model=''):
-    reviews.append((provider, prompt, model))
-    if review_answer['fail']:
+async def _fake_review(prompt, provider, model=''):
+    asked.append((provider, prompt, model))
+    if reviewer['fail']:
         raise RuntimeError('reviewer down')
-    return review_answer['text']
+    return reviewer['text']
 
 
-ENGINES = {'cc': 'anthropic-cli', 'cx': 'openai'}
-w.configure(
-    notify=notify,
-    start_turn=start_turn,
-    review=review,
-    reviewers=lambda: ['anthropic-cli', 'openai', 'gemini'],
-    session_info=lambda sid: {
+def plain_info(sid):
+    return {
         'title': f'Việc {sid}',
-        'engine': ENGINES.get(sid[:2], 'anthropic-cli'),
+        'engine': ENGINE_OF.get(sid[:2], 'anthropic-cli'),
         'model': 'm-' + sid[:2],
-    },
+    }
+
+
+work.configure(
+    notify=_on_notify,
+    start_turn=_on_turn,
+    review=_fake_review,
+    reviewers=lambda: list(ALL_REVIEWERS),
+    session_info=plain_info,
 )
-run = lambda coro: asyncio.run(coro)  # noqa: E731
-BRAIN = tempfile.mkdtemp(prefix='brain-')
+brain_dir = tempfile.mkdtemp(prefix='brain-')
 github_repos.connect(GOOD_TOKEN)
-S = github_store.store
-env_before = dict(os.environ)
+rows = github_store.store
+environ_at_start = dict(os.environ)
 
 
-def setup(chat, repos):
-    for r in repos:
-        if r not in fake.repos:
-            fake.add_repo(r, files={'README.md': 'x\n', 'src/a.py': 'a = 1\n'})
-    github_repos.attach(chat, BRAIN, BRAIN, repos)
-    for r in repos:
-        github_repos.set_checks(BRAIN, r, [])
-    return {x['full_name']: Path(x['worktree']) for x in github_repos.session_repos(chat, BRAIN)}
+def drive(coro):
+    return asyncio.run(coro)
 
 
-def change(chat, wt, name, text, msg='đổi'):
-    (wt / name).write_text(text, encoding='utf-8')
-    run(w.after_turn(chat, BRAIN, msg))
+def tick():
+    drive(work.tick())
 
 
-# ---- parsing ----
-check(
-    'parse: JSON inside prose is read',
-    w.parse_findings('Here: {"findings":[{"file":"a.py","line":3,"problem":"x"}]}')[0]['line'] == 3,
-)
-check(
-    "parse: unreadable answer is None, not 'no findings'",
-    w.parse_findings('looks fine to me') is None,
-)
-check('parse: an empty list is no findings', w.parse_findings('{"findings": []}') == [])
+def open_chat(sid, repos):
+    for name in repos:
+        if name not in hub.repos:
+            hub.add_repo(name, files={'README.md': 'x\n', 'src/a.py': 'a = 1\n'})
+    github_repos.attach(sid, brain_dir, brain_dir, repos)
+    for name in repos:
+        github_repos.set_checks(brain_dir, name, [])
+    return {
+        item['full_name']: Path(item['worktree'])
+        for item in github_repos.session_repos(sid, brain_dir)
+    }
 
 
-def green(chat, fn):
-    fake.set_checks(S().get(chat, fn)['head_sha'], [('test', 'completed', 'success')])
+def write_turn(sid, tree, rel, body, msg='đổi'):
+    (tree / rel).write_text(body, encoding='utf-8')
+    drive(work.after_turn(sid, brain_dir, msg))
 
 
-async def _review_now_wait(sid, fn, provider=''):
-    out = w.review_now(sid, fn, provider)
-    t = w._PERSON_REVIEWS.get(w._person_key(sid, fn))
-    if t is not None:
-        await t
+def one_repo(sid, repo, body, review_on=False, auto=True):
+    """Open a single-repo chat, set its switches, write src/a.py and return the worktree."""
+    tree = open_chat(sid, [repo])[repo]
+    if review_on:
+        github_repos.set_review(brain_dir, repo, True)
+    if not auto:
+        github_repos.set_auto_merge(brain_dir, repo, False)
+    write_turn(sid, tree, 'src/a.py', body)
+    return tree
+
+
+def ci(sid, repo, *runs):
+    hub.set_checks(rows().get(sid, repo)['head_sha'], list(runs))
+
+
+def pass_ci(sid, repo):
+    ci(sid, repo, ('test', 'completed', 'success'))
+
+
+def integ(sid, repo):
+    return rows().get(sid, repo)['integ']
+
+
+def said(sid, *parts):
+    return any(s == sid and all(p in text for p in parts) for s, text, _ in notes)
+
+
+async def _wait_person_review(sid, repo, provider=''):
+    out = work.review_now(sid, repo, provider)
+    pending = work._PERSON_REVIEWS.get(work._person_key(sid, repo))
+    if pending is not None:
+        await pending
     return out
 
 
-def review_now(sid, fn, provider=''):
-    return run(_review_now_wait(sid, fn, provider))
+def review_now(sid, repo, provider=''):
+    return drive(_wait_person_review(sid, repo, provider))
 
 
-FINDING = '{"findings": [{"file": "src/a.py", "line": 1, "problem": "a phải là số âm", "scenario": "gọi f(2)"}]}'
-
-# ---- off by default, the person decides ----
-wts = setup('cc0', ['acme/off'])
-change('cc0', wts['acme/off'], 'src/a.py', 'a = 10\n')
-green('cc0', 'acme/off')
-n = len(reviews)
-run(w.tick())
-check(
-    'cross review is off by default: no review, CI green merges',
-    len(reviews) == n and S().get('cc0', 'acme/off')['integ'] == 'merged',
-)
-check(
-    'the repo switch reads off by default',
-    github_repos.review_settings(github_repos.find(BRAIN, 'acme/off'))['on'] is False,
-)
-
-# ---- switch on: the chat's own engine reviews, findings wait for the person ----
-wts = setup('cc1', ['acme/app'])
-github_repos.set_review(BRAIN, 'acme/app', True)
-wt = wts['acme/app']
-change('cc1', wt, 'src/a.py', 'a = 2\n')
-review_answer['text'] = FINDING
-green('cc1', 'acme/app')
-nt = len(turns)
-run(w.tick())
-r = S().get('cc1', 'acme/app')
-check('switch on: the diff is reviewed', reviews and 'a = 2' in reviews[-1][1])
-check(
-    "the chat's own engine and model review by default",
-    reviews[-1][0] == 'anthropic-cli' and reviews[-1][2] == 'm-cc',
-)
-check(
-    'a finding holds the merge', r['integ'] != 'merged' and not fake.pulls['acme/app'][0]['merged']
-)
-check('findings are NOT sent to the author on their own', len(turns) == nt)
-check(
-    'the chat shows the findings and the two choices',
-    any(sid == 'cc1' and 'a phải là số âm' in t and 'Bỏ qua' in t for sid, t, _ in posted),
-)
-check(
-    'the panel lists the open findings',
-    w.session_state('cc1')['repos'][0]['review_open'][0]['problem'] == 'a phải là số âm',
-)
-run(w.tick())
-check('the same head is reviewed only once', sum(1 for x in reviews if 'a = 2' in x[1]) == 1)
-out = run(w.review_fix('cc1', 'acme/app'))
-check(
-    "'Fix them' starts one fix round with the findings",
-    len(turns) == nt + 1
-    and turns[-1][1].startswith(w.FIX_MARKER + ' Review chéo')
-    and 'a phải là số âm' in turns[-1][1],
-)
-run(w.after_turn('cc1', BRAIN, turns[-1][1]))  # the author looked and changed nothing
-check(
-    'an author rejecting the findings releases them',
-    not w.open_findings(S().get('cc1', 'acme/app')),
-)
-run(w.tick())
-check('then the PR merges', S().get('cc1', 'acme/app')['integ'] == 'merged')
-
-# ---- 'Skip and merge' ----
-wts = setup('cc2', ['acme/two'])
-github_repos.set_review(BRAIN, 'acme/two', True)
-change('cc2', wts['acme/two'], 'src/a.py', 'a = 3\n')
-green('cc2', 'acme/two')
-run(w.tick())
-check(
-    'held by a finding',
-    S().get('cc2', 'acme/two')['integ'] == 'ready' and w.open_findings(S().get('cc2', 'acme/two')),
-)
-run(w.review_skip('cc2', 'acme/two'))
-check("'Skip and merge' merges at once", S().get('cc2', 'acme/two')['integ'] == 'merged')
-
-# ---- a new commit leaves old findings behind ----
-wts = setup('cc8', ['acme/newer'])
-github_repos.set_auto_merge(BRAIN, 'acme/newer', False)
-change('cc8', wts['acme/newer'], 'src/a.py', 'a = 30\n')
-green('cc8', 'acme/newer')
-run(w.tick())
-review_now('cc8', 'acme/newer')
-check("a person's review records findings", w.open_findings(S().get('cc8', 'acme/newer')))
-review_answer['text'] = '{"findings": []}'
-change('cc8', wts['acme/newer'], 'src/a.py', 'a = -30\n')
-check(
-    'a newer commit: the old findings no longer hold the merge',
-    not w.open_findings(S().get('cc8', 'acme/newer')),
-)
-
-# ---- Review now, switch off: the merge waits for it ----
-wts = setup('cc3', ['acme/manual'])
-change('cc3', wts['acme/manual'], 'src/a.py', 'a = 4\n')
-review_answer['text'] = FINDING
-n = len(reviews)
+def refusal(fn, *args):
+    try:
+        fn(*args)
+    except github_repos.RepoError as err:
+        return str(err)
+    return ''
 
 
-async def start_then_tick():
-    gate = asyncio.Event()
-    orig = w._review
-
-    async def slow(prompt, provider, model=''):
-        await gate.wait()  # the review is still running while CI turns green
-        return await orig(prompt, provider, model)
-
-    w.configure(review=slow)
-    out = w.review_now('cc3', 'acme/manual', 'gemini')
-    task = w._PERSON_REVIEWS[w._person_key('cc3', 'acme/manual')]
-    green('cc3', 'acme/manual')
-    await w.tick()  # CI green while the review still runs: no merge past it
-    mid = S().get('cc3', 'acme/manual')['integ']
-    gate.set()
-    await task
-    w.configure(review=orig)
-    return out, mid
+def parsing():
+    found = work.parse_findings('Here: {"findings":[{"file":"a.py","line":3,"problem":"x"}]}')
+    expect('a JSON object buried in prose is still parsed', found[0]['line'] == 3)
+    expect(
+        "an answer that cannot be read gives None rather than 'no findings'",
+        work.parse_findings('looks fine to me') is None,
+    )
+    expect('an empty findings list means nothing was found', work.parse_findings(CLEAN) == [])
 
 
-out, mid = run(start_then_tick())
-check(
-    'Review now names the engine a person picked',
-    out['reviewer'].startswith('gemini') and reviews[-1][0] == 'gemini',
-)
-check("CI green during a person's review does not merge past it", mid != 'merged')
-run(w.tick())
-check('its findings then hold the merge', S().get('cc3', 'acme/manual')['integ'] != 'merged')
-try:
-    review_now('cc3', 'acme/manual', 'openai-oauth')
-    bad = ''
-except github_repos.RepoError as e:
-    bad = str(e)
-check('a plan run through a CLI cannot be picked to review', 'openai-oauth' in bad)
-run(w.review_skip('cc3', 'acme/manual'))
-check("skip after a person's review merges", S().get('cc3', 'acme/manual')['integ'] == 'merged')
-try:
-    review_now('cc3', 'acme/manual')
-    after = ''
-except github_repos.RepoError as e:
-    after = str(e)
-check('nothing to review once merged', bool(after))
-review_answer['text'] = '{"findings": []}'
-
-# ---- a repo can pin its reviewer ----
-wts = setup('cc4', ['acme/pin'])
-github_repos.set_review(BRAIN, 'acme/pin', True, 'openai')
-change('cc4', wts['acme/pin'], 'src/a.py', 'a = 5\n')
-green('cc4', 'acme/pin')
-run(w.tick())
-check(
-    "the repo's pinned reviewer reviews",
-    reviews[-1][0] == 'openai' and S().get('cc4', 'acme/pin')['integ'] == 'merged',
-)
-check(
-    'a clean review is said in the chat',
-    any(sid == 'cc4' and 'review' in t.lower() for sid, t, _ in posted),
-)
-
-# ---- a later job in the same chat: its own request names the PR and guides the review ----
-TASKS = {'cc7': 'Đổi lời chào thành tiếng Anh'}
-w.configure(
-    session_info=lambda sid: {
-        'title': 'Tiêu đề cũ của cuộc trò chuyện',
-        'task': TASKS.get(sid, ''),
-        'engine': ENGINES.get(sid[:2], 'anthropic-cli'),
-        'model': 'm-' + sid[:2],
-    }
-)
-wts = setup('cc7', ['acme/task'])
-github_repos.set_review(BRAIN, 'acme/task', True)
-change('cc7', wts['acme/task'], 'src/a.py', 'a = 11\n')
-pr7 = fake.pulls['acme/task'][0]
-check(
-    "the PR is named after the job's own request, not the chat title",
-    pr7['title'] == 'Đổi lời chào thành tiếng Anh',
-)
-n = len(reviews)
-green('cc7', 'acme/task')
-run(w.tick())
-check(
-    'the reviewer gets the latest request to judge against',
-    len(reviews) == n + 1 and 'Đổi lời chào thành tiếng Anh' in reviews[-1][1],
-)
-w.configure(
-    session_info=lambda sid: {
-        'title': f'Việc {sid}',
-        'engine': ENGINES.get(sid[:2], 'anthropic-cli'),
-        'model': 'm-' + sid[:2],
-    }
-)
-
-# ---- no engine can review: the chat says why, the merge goes on ----
-w.configure(reviewers=lambda: [])
-wts = setup('cc5', ['acme/solo'])
-github_repos.set_review(BRAIN, 'acme/solo', True)
-change('cc5', wts['acme/solo'], 'src/a.py', 'a = 12\n')
-green('cc5', 'acme/solo')
-run(w.tick())
-check('no reviewer: the merge is not held', S().get('cc5', 'acme/solo')['integ'] == 'merged')
-check(
-    'no reviewer: the chat says why and what can review',
-    any(sid == 'cc5' and 'API' in t and 'ChatGPT' in t for sid, t, _ in posted),
-)
-w.configure(reviewers=lambda: ['anthropic-cli', 'openai', 'gemini'])
-
-# ---- reviewer broken: skipped, not stuck ----
-review_answer['fail'] = True
-wts = setup('ccD', ['acme/down'])
-github_repos.set_review(BRAIN, 'acme/down', True)
-change('ccD', wts['acme/down'], 'src/a.py', 'a = 13\n')
-green('ccD', 'acme/down')
-run(w.tick())
-check(
-    'a broken reviewer is skipped with a notice and the PR merges',
-    S().get('ccD', 'acme/down')['integ'] == 'merged',
-)
-fail_note = [t for sid, t, _ in posted if sid == 'ccD' and 'reviewer down' in t]
-check(
-    'every reviewer down: the notice names those tried and why',
-    bool(fail_note) and 'anthropic-cli' in fail_note[-1] and 'openai' in fail_note[-1],
-)
-review_answer['fail'] = False
-
-# ---- the chat's engine cannot run: the next one reviews ----
-_orig_review = w._review
+def default_off():
+    one_repo('cc0', 'acme/off', 'a = 10\n')
+    pass_ci('cc0', 'acme/off')
+    before = len(asked)
+    tick()
+    expect(
+        'by default there is no cross review and a green CI merges',
+        len(asked) == before and integ('cc0', 'acme/off') == 'merged',
+    )
+    settings = github_repos.review_settings(github_repos.find(brain_dir, 'acme/off'))
+    expect('the per-repo switch starts out off', settings['on'] is False)
 
 
-async def review_first_down(prompt, provider, model=''):
-    reviews.append((provider, prompt, model))
+def switch_on_findings():
+    one_repo('cc1', 'acme/app', 'a = 2\n', review_on=True)
+    reviewer['text'] = FINDING
+    pass_ci('cc1', 'acme/app')
+    turns_before = len(started)
+    tick()
+    job = rows().get('cc1', 'acme/app')
+    expect('with the switch on the diff gets reviewed', asked and 'a = 2' in asked[-1][1])
+    expect(
+        'unless told otherwise the chat engine and model do the review',
+        asked[-1][0] == 'anthropic-cli' and asked[-1][2] == 'm-cc',
+    )
+    expect(
+        'a finding keeps the PR from merging',
+        job['integ'] != 'merged' and not hub.pulls['acme/app'][0]['merged'],
+    )
+    expect('the findings are NOT pushed to the author by themselves', len(started) == turns_before)
+    expect(
+        'the chat shows the findings plus both choices', said('cc1', 'a phải là số âm', 'Bỏ qua')
+    )
+    panel = work.session_state('cc1')['repos'][0]['review_open']
+    expect('the panel shows the findings still open', panel[0]['problem'] == 'a phải là số âm')
+    tick()
+    expect('one head is reviewed a single time', sum(1 for x in asked if 'a = 2' in x[1]) == 1)
+    drive(work.review_fix('cc1', 'acme/app'))
+    expect(
+        "'Fix them' starts a single fix round carrying the findings",
+        len(started) == turns_before + 1
+        and started[-1][1].startswith(work.FIX_MARKER + ' Review chéo')
+        and 'a phải là số âm' in started[-1][1],
+    )
+    drive(work.after_turn('cc1', brain_dir, started[-1][1]))  # author checked and changed nothing
+    expect(
+        'when the author rejects the findings they are released',
+        not work.open_findings(rows().get('cc1', 'acme/app')),
+    )
+    tick()
+    expect('after that the PR merges', integ('cc1', 'acme/app') == 'merged')
+
+
+def skip_and_newer_commit():
+    one_repo('cc2', 'acme/two', 'a = 3\n', review_on=True)
+    pass_ci('cc2', 'acme/two')
+    tick()
+    expect(
+        'a finding is holding it',
+        integ('cc2', 'acme/two') == 'ready' and work.open_findings(rows().get('cc2', 'acme/two')),
+    )
+    drive(work.review_skip('cc2', 'acme/two'))
+    expect("'Skip and merge' merges right away", integ('cc2', 'acme/two') == 'merged')
+
+    tree = one_repo('cc8', 'acme/newer', 'a = 30\n', auto=False)
+    pass_ci('cc8', 'acme/newer')
+    tick()
+    review_now('cc8', 'acme/newer')
+    expect(
+        'a review asked by a person stores findings',
+        work.open_findings(rows().get('cc8', 'acme/newer')),
+    )
+    reviewer['text'] = CLEAN
+    write_turn('cc8', tree, 'src/a.py', 'a = -30\n')
+    expect(
+        'after a newer commit the old findings stop holding the merge',
+        not work.open_findings(rows().get('cc8', 'acme/newer')),
+    )
+
+
+async def _slow_review_over_green():
+    release = asyncio.Event()
+    real = work._review
+
+    async def waiting(prompt, provider, model=''):
+        await release.wait()  # CI goes green while this review is still going
+        return await real(prompt, provider, model)
+
+    work.configure(review=waiting)
+    out = work.review_now('cc3', 'acme/manual', 'gemini')
+    pending = work._PERSON_REVIEWS[work._person_key('cc3', 'acme/manual')]
+    pass_ci('cc3', 'acme/manual')
+    await work.tick()  # green CI while the review runs must not merge past it
+    during = integ('cc3', 'acme/manual')
+    release.set()
+    await pending
+    work.configure(review=real)
+    return out, during
+
+
+def person_review_switch_off():
+    one_repo('cc3', 'acme/manual', 'a = 4\n')
+    reviewer['text'] = FINDING
+    out, during = drive(_slow_review_over_green())
+    expect(
+        'Review now uses the engine the person chose',
+        out['reviewer'].startswith('gemini') and asked[-1][0] == 'gemini',
+    )
+    expect("green CI in the middle of a person's review does not merge past it", during != 'merged')
+    tick()
+    expect('then its findings hold the merge', integ('cc3', 'acme/manual') != 'merged')
+    expect(
+        'a plan that runs through a CLI cannot be chosen as reviewer',
+        'openai-oauth' in refusal(review_now, 'cc3', 'acme/manual', 'openai-oauth'),
+    )
+    drive(work.review_skip('cc3', 'acme/manual'))
+    expect("skipping after a person's review merges", integ('cc3', 'acme/manual') == 'merged')
+    expect(
+        'once merged there is nothing left to review',
+        bool(refusal(review_now, 'cc3', 'acme/manual')),
+    )
+    reviewer['text'] = CLEAN
+
+
+def pinned_and_task_request():
+    tree = open_chat('cc4', ['acme/pin'])['acme/pin']
+    github_repos.set_review(brain_dir, 'acme/pin', True, 'openai')
+    write_turn('cc4', tree, 'src/a.py', 'a = 5\n')
+    pass_ci('cc4', 'acme/pin')
+    tick()
+    expect(
+        'the reviewer pinned on the repo does the review',
+        asked[-1][0] == 'openai' and integ('cc4', 'acme/pin') == 'merged',
+    )
+    expect(
+        'the chat is told the review came back clean',
+        any(s == 'cc4' and 'review' in text.lower() for s, text, _ in notes),
+    )
+
+    requests = {'cc7': 'Đổi lời chào thành tiếng Anh'}
+    work.configure(
+        session_info=lambda sid: {
+            'title': 'Tiêu đề cũ của cuộc trò chuyện',
+            'task': requests.get(sid, ''),
+            'engine': ENGINE_OF.get(sid[:2], 'anthropic-cli'),
+            'model': 'm-' + sid[:2],
+        }
+    )
+    one_repo('cc7', 'acme/task', 'a = 11\n', review_on=True)
+    expect(
+        "the PR takes its title from the job's own request, not from the chat title",
+        hub.pulls['acme/task'][0]['title'] == 'Đổi lời chào thành tiếng Anh',
+    )
+    before = len(asked)
+    pass_ci('cc7', 'acme/task')
+    tick()
+    expect(
+        'the reviewer is handed the latest request to measure against',
+        len(asked) == before + 1 and 'Đổi lời chào thành tiếng Anh' in asked[-1][1],
+    )
+    work.configure(session_info=plain_info)
+
+
+def no_or_broken_reviewer():
+    work.configure(reviewers=lambda: [])
+    one_repo('cc5', 'acme/solo', 'a = 12\n', review_on=True)
+    pass_ci('cc5', 'acme/solo')
+    tick()
+    expect('with no reviewer the merge is not held up', integ('cc5', 'acme/solo') == 'merged')
+    expect(
+        'with no reviewer the chat explains why and what could review',
+        said('cc5', 'API', 'ChatGPT'),
+    )
+    work.configure(reviewers=lambda: list(ALL_REVIEWERS))
+
+    reviewer['fail'] = True
+    one_repo('ccD', 'acme/down', 'a = 13\n', review_on=True)
+    pass_ci('ccD', 'acme/down')
+    tick()
+    expect(
+        'a reviewer that breaks is skipped with a notice and the PR merges',
+        integ('ccD', 'acme/down') == 'merged',
+    )
+    down = [text for s, text, _ in notes if s == 'ccD' and 'reviewer down' in text]
+    expect(
+        'with every reviewer down the notice lists who was tried and why',
+        bool(down) and 'anthropic-cli' in down[-1] and 'openai' in down[-1],
+    )
+    reviewer['fail'] = False
+
+
+async def _claude_down(prompt, provider, model=''):
+    asked.append((provider, prompt, model))
     if provider == 'anthropic-cli':
         raise RuntimeError('claude down')
-    return '{"findings": []}'
+    return CLEAN
 
 
-w.configure(review=review_first_down)
-n0 = len(reviews)
-wts = setup('cc9', ['acme/next'])
-github_repos.set_review(BRAIN, 'acme/next', True)
-change('cc9', wts['acme/next'], 'src/a.py', 'a = 14\n')
-green('cc9', 'acme/next')
-run(w.tick())
-tried = [x[0] for x in reviews[n0:]]
-check(
-    'a reviewer that cannot run hands over to the next one',
-    tried == ['anthropic-cli', 'openai'],
-)
-check(
-    "the next reviewer's clean review lets the PR merge",
-    S().get('cc9', 'acme/next')['integ'] == 'merged'
-    and (S().get('cc9', 'acme/next')['gate'] or {}).get('reviewer') == 'openai',
-)
-check(
-    "no 'did not run' notice when the next reviewer ran",
-    not any(
-        sid == 'cc9' and ('did not run' in t or 'không chạy được' in t) for sid, t, _ in posted
-    ),
-)
-w.configure(review=_orig_review)
+def fallback_reviewer():
+    real = work._review
+    work.configure(review=_claude_down)
+    start = len(asked)
+    one_repo('cc9', 'acme/next', 'a = 14\n', review_on=True)
+    pass_ci('cc9', 'acme/next')
+    tick()
+    expect(
+        'when a reviewer cannot run the next one takes over',
+        [x[0] for x in asked[start:]] == ['anthropic-cli', 'openai'],
+    )
+    job = rows().get('cc9', 'acme/next')
+    expect(
+        'a clean review from the fallback reviewer lets the PR merge',
+        job['integ'] == 'merged' and (job['gate'] or {}).get('reviewer') == 'openai',
+    )
+    expect(
+        "since the fallback ran there is no 'did not run' notice",
+        not any(
+            s == 'cc9' and ('did not run' in text or 'không chạy được' in text)
+            for s, text, _ in notes
+        ),
+    )
+    work.configure(review=real)
 
-# ---- a restart drops a review in flight: its flag must not hold the merge ----
-r = S().get('cc8', 'acme/newer')
-S().update('cc8', 'acme/newer', gate=dict(r.get('gate') or {}, review_running=True))
-w.reconcile_on_start()
-check(
-    "restart clears a stale 'review running'",
-    not (S().get('cc8', 'acme/newer')['gate'] or {}).get('review_running'),
-)
 
-# ---- 13.1 lessons ----
-wts = setup('cc5', ['acme/learn'])
-wl = wts['acme/learn']
-github_repos.set_auto_merge(BRAIN, 'acme/learn', False)
-change('cc5', wl, 'src/a.py', 'a = 6\n')
-fake.set_checks(
-    S().get('cc5', 'acme/learn')['head_sha'], [('unit-tests', 'completed', 'failure', 901)]
-)
-run(w.tick())
-change('cc5', wl, 'src/a.py', 'a = 7\n', msg=turns[-1][1])
-fake.set_checks(S().get('cc5', 'acme/learn')['head_sha'], [('unit-tests', 'completed', 'success')])
-run(w.tick())
-lessons = w.read_lessons(BRAIN, 'acme/learn')
-check('13.1: a CI failure fixed later becomes a lesson', any('unit-tests' in x for x in lessons))
-check(
-    '13.1: lessons live in the brain, not in the repo',
-    w.lessons_path(BRAIN, 'acme/learn').is_file()
-    and str(w.lessons_path(BRAIN, 'acme/learn')).startswith(BRAIN)
-    and not (wl / 'Naota').exists(),
-)
-check(
-    "13.1: the next turn's prompt carries the lesson",
-    'unit-tests' in github_repos.prompt_block('cc5', BRAIN),
-)
-for i in range(40):
-    w.add_lesson(BRAIN, 'acme/learn', f'bài học {i}')
-check(
-    '13.1: lessons stay under the ceiling',
-    len(w.read_lessons(BRAIN, 'acme/learn')) == w.LESSONS_MAX,
-)
-check(
-    '13.1: a duplicate lesson is not added',
-    w.add_lesson(BRAIN, 'acme/learn', 'bài học 39') is False,
-)
+def restart_clears_flag():
+    job = rows().get('cc8', 'acme/newer')
+    rows().update('cc8', 'acme/newer', gate=dict(job.get('gate') or {}, review_running=True))
+    work.reconcile_on_start()
+    expect(
+        "a restart wipes an old 'review running' flag",
+        not (rows().get('cc8', 'acme/newer')['gate'] or {}).get('review_running'),
+    )
 
-# ---- 13.2 metrics ----
-ms = w.metrics_summary()
-by = {(m['engine'], m['model']): m for m in ms}
-check(
-    '13.2: metrics per engine and model',
-    ('anthropic-cli', 'm-cc') in by and by[('anthropic-cli', 'm-cc')]['jobs'] >= 3,
-)
-check(
-    '13.2: share green on the first push and review findings are counted',
-    0 <= by[('anthropic-cli', 'm-cc')]['first_push_green_pct'] <= 100
-    and by[('anthropic-cli', 'm-cc')]['review_findings'] >= 1,
-)
 
-# ---- criterion 12: two repos, one green one red ----
-wts = setup('cc6', ['acme/g', 'acme/r'])
-change('cc6', wts['acme/g'], 'src/a.py', 'a = 8\n')
-change('cc6', wts['acme/r'], 'src/a.py', 'a = 9\n')
-fake.set_checks(S().get('cc6', 'acme/g')['head_sha'], [('test', 'completed', 'success')])
-fake.set_checks(S().get('cc6', 'acme/r')['head_sha'], [('test', 'completed', 'failure', 950)])
-run(w.tick())
-rows = S().for_session('cc6')
-check(
-    'each repo keeps its own state',
-    {r['full_name']: r['integ'] for r in rows} == {'acme/g': 'merged', 'acme/r': 'pr_open'},
-)
-ic = github_store.icon(rows)
-check("criterion 12: one repo merged does not make the chat 'merged'", ic['state'] != 'merged')
-S().update('cc6', 'acme/r', exec='stuck', stuck_reason='x')
-check(
-    "criterion 12: a stuck repo makes the chat 'needs attention'",
-    github_store.icon(S().for_session('cc6'))['state'] == 'broken',
-)
-check(
-    'criterion 12: the next job waits for every repo of the chat', run(w.maybe_next('cc6')) is False
-)
+def lessons():
+    tree = one_repo('cc5', 'acme/learn', 'a = 6\n', auto=False)
+    ci('cc5', 'acme/learn', ('unit-tests', 'completed', 'failure', 901))
+    tick()
+    write_turn('cc5', tree, 'src/a.py', 'a = 7\n', msg=started[-1][1])
+    ci('cc5', 'acme/learn', ('unit-tests', 'completed', 'success'))
+    tick()
+    expect(
+        '13.1: a CI failure that later got fixed turns into a lesson',
+        any('unit-tests' in x for x in work.read_lessons(brain_dir, 'acme/learn')),
+    )
+    where = work.lessons_path(brain_dir, 'acme/learn')
+    expect(
+        '13.1: lessons are kept in the brain and not in the repo',
+        where.is_file() and str(where).startswith(brain_dir) and not (tree / 'Naota').exists(),
+    )
+    expect(
+        '13.1: the prompt of the next turn includes the lesson',
+        'unit-tests' in github_repos.prompt_block('cc5', brain_dir),
+    )
+    for i in range(40):
+        work.add_lesson(brain_dir, 'acme/learn', f'bài học {i}')
+    expect(
+        '13.1: the number of lessons is capped',
+        len(work.read_lessons(brain_dir, 'acme/learn')) == work.LESSONS_MAX,
+    )
+    expect(
+        '13.1: a lesson already present is not added again',
+        work.add_lesson(brain_dir, 'acme/learn', 'bài học 39') is False,
+    )
 
-# ---- criterion 11: two chats, two engines ----
-wa = setup('cxA', ['acme/eng'])['acme/eng']
-wb = setup('ccB', ['acme/eng'])['acme/eng']
-change('cxA', wa, 'x.txt', 'a\n')
-change('ccB', wb, 'y.txt', 'b\n')
-pa = next(
-    p for p in fake.pulls['acme/eng'] if p['head']['ref'] == S().get('cxA', 'acme/eng')['branch']
-)
-pb = next(
-    p for p in fake.pulls['acme/eng'] if p['head']['ref'] == S().get('ccB', 'acme/eng')['branch']
-)
-check(
-    "criterion 11: each PR names its own chat's engine",
-    'openai m-cx' in pa['body'] and 'anthropic-cli m-cc' in pb['body'],
-)
-check(
-    "criterion 11: each chat's metrics row keeps its engine",
-    S().get('cxA', 'acme/eng')['engine'] == 'openai'
-    and S().get('ccB', 'acme/eng')['engine'] == 'anthropic-cli',
-)
-git_now = {k: v for k, v in os.environ.items() if k.startswith('GIT_')}
-git_before = {k: v for k, v in env_before.items() if k.startswith('GIT_')}
-check(
-    'criterion 11: no credential or identity leaks into the process environment',
-    git_now == git_before and GOOD_TOKEN not in ''.join(os.environ.values()),
-)
 
-# ---- the naota_github tool: "review this PR" and "skip them" from the chat ----
-import importlib.util  # noqa: E402
+def metrics():
+    table = {(m['engine'], m['model']): m for m in work.metrics_summary()}
+    key = ('anthropic-cli', 'm-cc')
+    expect('13.2: metrics are split by engine and model', key in table and table[key]['jobs'] >= 3)
+    expect(
+        '13.2: the green-on-first-push share and the review findings are counted',
+        0 <= table[key]['first_push_green_pct'] <= 100 and table[key]['review_findings'] >= 1,
+    )
 
-_spec = importlib.util.spec_from_file_location(
-    'naota_github_plugin', ROOT / 'system/plugins/naota-github/plugin.py'
-)
-plug = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(plug)
+
+def two_repos_one_chat():
+    trees = open_chat('cc6', ['acme/g', 'acme/r'])
+    write_turn('cc6', trees['acme/g'], 'src/a.py', 'a = 8\n')
+    write_turn('cc6', trees['acme/r'], 'src/a.py', 'a = 9\n')
+    ci('cc6', 'acme/g', ('test', 'completed', 'success'))
+    ci('cc6', 'acme/r', ('test', 'completed', 'failure', 950))
+    tick()
+    chat_rows = rows().for_session('cc6')
+    expect(
+        'every repo holds its own state',
+        {row['full_name']: row['integ'] for row in chat_rows}
+        == {'acme/g': 'merged', 'acme/r': 'pr_open'},
+    )
+    expect(
+        "criterion 12: a single merged repo does not turn the chat 'merged'",
+        github_store.icon(chat_rows)['state'] != 'merged',
+    )
+    rows().update('cc6', 'acme/r', exec='stuck', stuck_reason='x')
+    expect(
+        "criterion 12: one stuck repo puts the chat on 'needs attention'",
+        github_store.icon(rows().for_session('cc6'))['state'] == 'broken',
+    )
+    expect(
+        'criterion 12: follow-up work waits on every repo in the chat',
+        drive(work.maybe_next('cc6')) is False,
+    )
+
+
+def two_engines():
+    left = open_chat('cxA', ['acme/eng'])['acme/eng']
+    right = open_chat('ccB', ['acme/eng'])['acme/eng']
+    write_turn('cxA', left, 'x.txt', 'a\n')
+    write_turn('ccB', right, 'y.txt', 'b\n')
+
+    def pr_of(sid):
+        branch = rows().get(sid, 'acme/eng')['branch']
+        return next(p for p in hub.pulls['acme/eng'] if p['head']['ref'] == branch)
+
+    expect(
+        'criterion 11: every PR names the engine of its own chat',
+        'openai m-cx' in pr_of('cxA')['body'] and 'anthropic-cli m-cc' in pr_of('ccB')['body'],
+    )
+    expect(
+        'criterion 11: the metrics row of each chat keeps that engine',
+        rows().get('cxA', 'acme/eng')['engine'] == 'openai'
+        and rows().get('ccB', 'acme/eng')['engine'] == 'anthropic-cli',
+    )
+
+    def git_vars(env):
+        return {k: v for k, v in env.items() if k.startswith('GIT_')}
+
+    expect(
+        'criterion 11: no credential or identity ends up in the process environment',
+        git_vars(os.environ) == git_vars(environ_at_start)
+        and GOOD_TOKEN not in ''.join(os.environ.values()),
+    )
 
 
 class Ctx:
     vault_root = None
 
 
-async def tool(args):
-    out = plug._chay(args, Ctx())
-    if asyncio.iscoroutine(out):
-        out = await out
-    t = w._PERSON_REVIEWS.get(w._person_key('ccT', 'acme/tool'))
-    if t is not None:
-        await t
-    return out
+def tool_from_chat():
+    spec = importlib.util.spec_from_file_location(
+        'naota_github_plugin', ROOT / 'system/plugins/naota-github/plugin.py'
+    )
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+
+    async def _call(args):
+        out = plugin._chay(args, Ctx())
+        if asyncio.iscoroutine(out):
+            out = await out
+        pending = work._PERSON_REVIEWS.get(work._person_key('ccT', 'acme/tool'))
+        if pending is not None:
+            await pending
+        return out
+
+    def call(**args):
+        return drive(_call(dict(args, chat_id='web:ccT')))
+
+    one_repo('ccT', 'acme/tool', 'a = 21\n', auto=False)
+    reviewer['text'] = FINDING
+    before = len(asked)
+    out = call(op='review')
+    expect(
+        "review from the tool starts reviewing the chat's single PR",
+        'Đã bắt đầu review' in out and len(asked) == before + 1,
+    )
+    expect(
+        'status from the tool shows the findings waiting on the person',
+        'a phải là số âm' in call(op='status'),
+    )
+    out = call(op='review', provider='grok-cli')
+    expect(
+        'review from the tool turns down an engine that cannot review',
+        out.startswith('ERROR') and 'grok-cli' in out,
+    )
+    expect(
+        'review from the tool reports a repo with no PR in this chat',
+        call(op='review', repo='acme/none').startswith('ERROR'),
+    )
+    ci('ccT', 'acme/tool', ('Build', 'completed', 'failure', 9901))
+    out = call(op='rerun')
+    expect(
+        "rerun from the tool reruns the red CI of the chat's single PR",
+        'Đã chạy lại CI' in out and 9901 in hub.reruns,
+    )
+    pass_ci('ccT', 'acme/tool')
+    tick()
+    out = call(op='review_skip')
+    expect(
+        'review_skip from the tool drops the findings and merges',
+        'merge' in out and integ('ccT', 'acme/tool') == 'merged',
+    )
+    reviewer['text'] = CLEAN
 
 
-wts = setup('ccT', ['acme/tool'])
-github_repos.set_auto_merge(BRAIN, 'acme/tool', False)
-change('ccT', wts['acme/tool'], 'src/a.py', 'a = 21\n')
-review_answer['text'] = FINDING
-n = len(reviews)
-out = run(tool({'op': 'review', 'chat_id': 'web:ccT'}))
-check(
-    "tool review starts a review of the chat's only PR",
-    'Đã bắt đầu review' in out and len(reviews) == n + 1,
-)
-out = run(tool({'op': 'status', 'chat_id': 'web:ccT'}))
-check('tool status lists the findings waiting for the person', 'a phải là số âm' in out)
-out = run(tool({'op': 'review', 'chat_id': 'web:ccT', 'provider': 'grok-cli'}))
-check(
-    'tool review refuses an engine that cannot review',
-    out.startswith('ERROR') and 'grok-cli' in out,
-)
-out = run(tool({'op': 'review', 'chat_id': 'web:ccT', 'repo': 'acme/none'}))
-check('tool review names a repo the chat has no PR for', out.startswith('ERROR'))
-fake.set_checks(S().get('ccT', 'acme/tool')['head_sha'], [('Build', 'completed', 'failure', 9901)])
-out = run(tool({'op': 'rerun', 'chat_id': 'web:ccT'}))
-check(
-    "tool rerun reruns the red CI of the chat's only PR",
-    'Đã chạy lại CI' in out and 9901 in fake.reruns,
-)
-green('ccT', 'acme/tool')
-run(w.tick())
-out = run(tool({'op': 'review_skip', 'chat_id': 'web:ccT'}))
-check(
-    'tool review_skip drops the findings and merges',
-    'merge' in out and S().get('ccT', 'acme/tool')['integ'] == 'merged',
-)
-review_answer['text'] = '{"findings": []}'
+parsing()
+default_off()
+switch_on_findings()
+skip_and_newer_commit()
+person_review_switch_off()
+pinned_and_task_request()
+no_or_broken_reviewer()
+fallback_reviewer()
+restart_clears_flag()
+lessons()
+metrics()
+two_repos_one_chat()
+two_engines()
+tool_from_chat()
 
-fake.close()
+hub.close()
 print()
-if _fails:
-    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
+if failed:
+    print(f'FAIL {len(failed)} test: ' + ', '.join(failed))
     sys.exit(1)
 print('TẤT CẢ PASS')

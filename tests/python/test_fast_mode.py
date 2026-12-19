@@ -1,177 +1,194 @@
-"""Fast mode helpers: support matrix, per-provider parameters, refusal detection,
-the per-turn ContextVar and the last observed state per brain.
+"""Fast mode helpers: which models support it, the parameters each provider needs, how a refusal
+is recognised, the per-turn ContextVar, and the last state seen for each brain.
 
-    python tests/run.py fast_mode
+Run: python tests/run.py fast_mode
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import contextlib
 import json
-import sys
 
-import fast_mode as F  # noqa: E402
+import fast_mode  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    tail = f'  [{extra}]' if extra and not cond else ''
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{tail}")
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-# Support matrix (spec: Claude only Opus 5.5, Opus 5, Opus 4.8; empty model or the "opus" alias is Opus 5.5).
-for m, ok in (
-    ('', True),
-    ('opus', True),
-    ('claude-opus-5-5', True),
-    ('claude-opus-5', True),
-    ('claude-opus-4-8', True),
-    ('claude-opus-4-7', False),
-    ('claude-sonnet-5-5', False),
-    ('sonnet', False),
-    ('claude-opus-5-50', False),
-    ('claude-opus-5-20261001', True),
-    ('claude-opus-5-5-20261001', True),
-):
-    check(f'claude_supports({m!r}) == {ok}', F.claude_supports(m) is ok)
+# Which Claude models support it. Per the spec only Opus 5.5, Opus 5 and Opus 4.8 do; an empty
+# model and the "opus" alias both mean Opus 5.5.
+CLAUDE_SUPPORT = {
+    '': True,
+    'opus': True,
+    'claude-opus-5-5': True,
+    'claude-opus-5': True,
+    'claude-opus-4-8': True,
+    'claude-opus-4-7': False,
+    'claude-sonnet-5-5': False,
+    'sonnet': False,
+    'claude-opus-5-50': False,
+    'claude-opus-5-20261001': True,
+    'claude-opus-5-5-20261001': True,
+}
+for model, supported in CLAUDE_SUPPORT.items():
+    check(
+        f'claude_supports({model!r}) == {supported}',
+        fast_mode.claude_supports(model) is supported,
+    )
+
+
+def sdk_settings(model, on):
+    return json.loads(fast_mode.claude_sdk_settings(model, on) or '{}')
+
 
 check(
     'Claude Code: fastMode true only when on and supported',
-    json.loads(F.claude_sdk_settings('claude-opus-5-5', True) or '{}') == {'fastMode': True},
+    sdk_settings('claude-opus-5-5', True) == {'fastMode': True},
 )
-# Review: Claude Code persists /fast in ~/.claude/settings.json, so off must say false explicitly.
+# From review: Claude Code keeps /fast in ~/.claude/settings.json, so "off" has to send false
+# explicitly.
 check(
     'Claude Code: off or unsupported sends fastMode false (overrides a persisted /fast)',
-    json.loads(F.claude_sdk_settings('claude-opus-5-5', False)) == {'fastMode': False}
-    and json.loads(F.claude_sdk_settings('claude-sonnet-5-5', True)) == {'fastMode': False},
+    all(
+        json.loads(fast_mode.claude_sdk_settings(model, on)) == {'fastMode': False}
+        for model, on in (('claude-opus-5-5', False), ('claude-sonnet-5-5', True))
+    ),
 )
 
-h, b = F.anthropic_params('claude-opus-4-8', True)
+headers, body = fast_mode.anthropic_params('claude-opus-4-8', True)
 check(
     'Anthropic API: beta header and speed when on',
-    h == {'anthropic-beta': 'fast-mode-2026-02-01'} and b == {'speed': 'fast'},
-    (h, b),
+    (headers, body) == ({'anthropic-beta': 'fast-mode-2026-02-01'}, {'speed': 'fast'}),
+    (headers, body),
 )
 check(
     'Anthropic API: nothing when off or unsupported',
-    F.anthropic_params('claude-opus-4-8', False) == ({}, {})
-    and F.anthropic_params('claude-sonnet-5-5', True) == ({}, {}),
+    all(
+        fast_mode.anthropic_params(model, on) == ({}, {})
+        for model, on in (('claude-opus-4-8', False), ('claude-sonnet-5-5', True))
+    ),
 )
 
+PRIORITY = {'service_tier': 'priority'}
 check(
-    'OpenAI API uses service_tier fast', F.compat_params('openai', True) == {'service_tier': 'fast'}
+    'OpenAI API uses service_tier fast',
+    fast_mode.compat_params('openai', True) == {'service_tier': 'fast'},
 )
 check(
     'OpenRouter and Gemini use service_tier priority',
-    F.compat_params('openrouter', True) == {'service_tier': 'priority'}
-    and F.compat_params('gemini', True) == {'service_tier': 'priority'},
+    all(fast_mode.compat_params(name, True) == PRIORITY for name in ('openrouter', 'gemini')),
 )
+NO_FAST_MODE = ('groq', 'deepseek', 'ollama', 'ollama-local', 'grok-cli', 'antigravity-cli')
 check(
     'brains without Fast mode get nothing',
-    all(
-        F.compat_params(p, True) == {}
-        for p in ('groq', 'deepseek', 'ollama', 'ollama-local', 'grok-cli', 'antigravity-cli')
-    ),
+    all(fast_mode.compat_params(name, True) == {} for name in NO_FAST_MODE),
 )
-check('compat params are empty when off', F.compat_params('openai', False) == {})
+check('compat params are empty when off', fast_mode.compat_params('openai', False) == {})
 check(
     'ChatGPT OAuth Responses uses service_tier priority only when on',
-    F.responses_params(True) == {'service_tier': 'priority'} and F.responses_params(False) == {},
+    (fast_mode.responses_params(True), fast_mode.responses_params(False)) == (PRIORITY, {}),
 )
 
-check(
-    'Codex on with a priority tier asks for priority',
-    F.codex_override('gpt-6.1-sol', True, ['priority']) == 'service_tier="priority"',
+DEFAULT_TIER = 'service_tier="default"'
+CODEX_CASES = (
+    (
+        'Codex on with a priority tier asks for priority',
+        ('gpt-6.1-sol', True, ['priority']),
+        'service_tier="priority"',
+    ),
+    (
+        'Codex off forces the normal tier (some models default to priority)',
+        ('gpt-6-sol', False, ['priority']),
+        DEFAULT_TIER,
+    ),
+    ('Codex on for a model without a priority tier sends nothing', ('x', True, []), None),
+    (
+        'Codex off for a model without tiers still forces default (config may set priority)',
+        ('x', False, []),
+        DEFAULT_TIER,
+    ),
 )
-check(
-    'Codex off forces the normal tier (some models default to priority)',
-    F.codex_override('gpt-6-sol', False, ['priority']) == 'service_tier="default"',
-)
-check(
-    'Codex on for a model without a priority tier sends nothing',
-    F.codex_override('x', True, []) is None,
-)
-check(
-    'Codex off for a model without tiers still forces default (config may set priority)',
-    F.codex_override('x', False, []) == 'service_tier="default"',
-)
+for name, args, expected in CODEX_CASES:
+    got = fast_mode.codex_override(*args)
+    check(name, got is None if expected is None else got == expected)
 
+refused = fast_mode.refused
 check(
     'refused: 400 naming the parameter',
-    F.refused(400, 'This model does not support the `speed` parameter', 'speed'),
+    refused(400, 'This model does not support the `speed` parameter', 'speed'),
 )
 check(
     'refused: 422 naming service_tier',
-    F.refused(422, 'invalid value for service_tier', 'service_tier'),
+    refused(422, 'invalid value for service_tier', 'service_tier'),
 )
 check(
     'refused: Anthropic overload on speed counts',
-    F.refused(529, 'overloaded', 'speed') and F.refused(429, 'rate limited', 'speed'),
+    refused(529, 'overloaded', 'speed') and refused(429, 'rate limited', 'speed'),
 )
-check('not refused: 400 about something else', not F.refused(400, 'max_tokens too large', 'speed'))
+check('not refused: 400 about something else', not refused(400, 'max_tokens too large', 'speed'))
 check(
     'not refused: 429 for service_tier is a normal rate limit',
-    not F.refused(429, 'rate limited', 'service_tier'),
+    not refused(429, 'rate limited', 'service_tier'),
 )
-check('not refused: success', not F.refused(200, '', 'speed'))
+check('not refused: success', not refused(200, '', 'speed'))
 
-check('ContextVar defaults to off (background runs never set it)', F.current() is False)
+check('ContextVar defaults to off (background runs never set it)', fast_mode.current() is False)
 
 
-async def _turn():
-    tok = F.use(True)
+@contextlib.contextmanager
+def fast_turn():
+    """Switch Fast mode on for the code inside, as a chat turn does, and undo it afterwards."""
+    token = fast_mode.use(True)
     try:
-        inner = await asyncio.create_task(_peek())
-        return F.current(), inner
+        yield
     finally:
-        F.CURRENT.reset(tok)
+        fast_mode.CURRENT.reset(token)
 
 
-async def _peek():
-    return F.current()
+async def read_flag():
+    return fast_mode.current()
 
 
-async def _turn_bg():
-    tok = F.use(True)
-    try:
-        bg = await asyncio.create_task(F.normal(_peek()))
-        return F.current(), bg
-    finally:
-        F.CURRENT.reset(tok)
+async def turn_with_child(wrap=lambda coro: coro):
+    """Inside a fast turn, run read_flag() as a child task (through `wrap`); return both views."""
+    with fast_turn():
+        child = await asyncio.create_task(wrap(read_flag()))
+        return fast_mode.current(), child
 
 
-on, inner = asyncio.run(_turn())
-check('a turn that turns it on sees it', on is True)
-on2, bg = asyncio.run(_turn_bg())
+seen_in_turn, _ = asyncio.run(turn_with_child())
+check('a turn that turns it on sees it', seen_in_turn is True)
+seen_in_turn, seen_in_background = asyncio.run(turn_with_child(fast_mode.normal))
 check(
     'background work spawned from a turn through normal() runs at the normal tier',
-    on2 is True and bg is False,
+    seen_in_turn is True and seen_in_background is False,
 )
-check('after the turn it is off again', F.current() is False)
+check('after the turn it is off again', fast_mode.current() is False)
 
-F.remember('anthropic-cli', 'cooldown', 'rate limit')
-F.remember('openai', 'fallback', 'service_tier not supported')
-st = F.states()
+fast_mode.remember('anthropic-cli', 'cooldown', 'rate limit')
+fast_mode.remember('openai', 'fallback', 'service_tier not supported')
+states = fast_mode.states()
+claude_state = states.get('anthropic-cli', {})
 check(
     'remembers the last state per brain',
-    st.get('anthropic-cli', {}).get('state') == 'cooldown'
-    and st['anthropic-cli'].get('reason') == 'rate limit'
-    and st.get('openai', {}).get('state') == 'fallback',
-    st,
+    (claude_state.get('state'), claude_state.get('reason')) == ('cooldown', 'rate limit')
+    and states.get('openai', {}).get('state') == 'fallback',
+    states,
 )
-F.remember('anthropic-cli', 'on')
+fast_mode.remember('anthropic-cli', 'on')
 check(
     'a later state replaces the earlier one',
-    F.states()['anthropic-cli'] == {'state': 'on', 'reason': ''},
-    F.states(),
+    fast_mode.states()['anthropic-cli'] == {'state': 'on', 'reason': ''},
+    fast_mode.states(),
 )
 
-if fails:
-    print('\nFAIL - test_fast_mode: %d' % len(fails))
-    sys.exit(1)
+if failures:
+    print(f'\nFAIL - test_fast_mode: {len(failures)}')
+    raise SystemExit(1)
 print('\nOK - test_fast_mode: all pass')

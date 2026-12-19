@@ -1,4 +1,8 @@
-"""Concrete private session/M0 owners; static observer seams, no native child."""
+"""The host QualificationSession and its private M0 scope, with no native child.
+
+Release observation and runtime identity are fixed through patched seams; everything
+else (store, blobs, private root, environments) is the real owner code.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -16,177 +20,160 @@ from unittest.mock import patch
 import improvement_native_qualifications as registry
 import test_improvement_native_sdk as native
 
+ENDPOINT = 'http://127.0.0.1:15432'
+FINGERPRINT = 'a' * 64
+REVIEW = 'b' * 64
+SESSION_EVENT = "SELECT * FROM improvement_events WHERE operation='native_qualification_session'"
+
+
+def _candidates(prefix, review=REVIEW):
+    return patch.object(
+        registry,
+        'REVIEWED_QUALIFICATION_CANDIDATES',
+        {(*prefix, FINGERPRINT): review} if review else {},
+        create=True,
+    )
+
+
+def _no_scratch(reason):
+    return AssertionError(reason)
+
 
 class QualificationSessionTests(unittest.TestCase):
     def setUp(self):
-        self.assertIsNotNone(
-            importlib.util.find_spec('improvement_qualification_session'),
-            'concrete host QualificationSession missing',
-        )
+        spec = importlib.util.find_spec('improvement_qualification_session')
+        self.assertIsNotNone(spec, 'concrete host QualificationSession missing')
         self.m = importlib.import_module('improvement_qualification_session')
-        self.pin = native.pin()
-        self.pin['profile_version'] = 'claude-owned-images-v3'
+        pin = native.pin()
+        pin['profile_version'] = 'claude-owned-images-v3'
+        self.pin = pin
         self.runtime = {
             'platform': sys.platform,
-            'cli_hash': self.pin['cli_hash'],
-            'sdk_version': self.pin['sdk_version'],
-            'profile_hash': self.pin['profile_hash'],
+            'cli_hash': pin['cli_hash'],
+            'sdk_version': pin['sdk_version'],
+            'profile_hash': pin['profile_hash'],
             'managed_policy': 'absent',
         }
-        self.prefix = (
-            sys.platform,
-            self.pin['cli_version'],
-            self.pin['cli_hash'],
-            self.pin['sdk_version'],
-            self.pin['profile_version'],
-            self.pin['profile_hash'],
-        )
-        self.fingerprint, self.review_hash = 'a' * 64, 'b' * 64
-        self.endpoint = 'http://127.0.0.1:15432'
+        identity = ('cli_version', 'cli_hash', 'sdk_version', 'profile_version', 'profile_hash')
+        self.prefix = (sys.platform, *(pin[name] for name in identity))
+        self.fingerprint, self.review_hash = FINGERPRINT, REVIEW
+        self.endpoint = ENDPOINT
+
+    def options(self, **changes):
+        settings = {
+            'pin': self.pin,
+            'endpoint': self.endpoint,
+            'expected_fingerprint': self.fingerprint,
+            'lifetime_seconds': 300,
+            'maximum_queries': 4,
+        }
+        settings.update(changes)
+        return settings
+
+    def blocked_scratch(self, reason):
+        return patch.object(self.m.tempfile, 'TemporaryDirectory', side_effect=_no_scratch(reason))
 
     def open(self, **changes):
-        options = dict(
-            pin=self.pin,
-            endpoint=self.endpoint,
-            expected_fingerprint=self.fingerprint,
-            lifetime_seconds=300,
-            maximum_queries=4,
-        )
+        release = {
+            'version': 1,
+            'fingerprint': self.fingerprint,
+            'manifests': {'engineering': 'not launch authority'},
+        }
         with (
-            patch.object(
-                registry,
-                'REVIEWED_QUALIFICATION_CANDIDATES',
-                {(*self.prefix, self.fingerprint): self.review_hash},
-                create=True,
-            ),
+            _candidates(self.prefix),
             patch.object(self.m, '_runtime_identity', return_value=copy.deepcopy(self.runtime)),
-            patch.object(
-                self.m,
-                'observe_release',
-                return_value={
-                    'version': 1,
-                    'fingerprint': self.fingerprint,
-                    'manifests': {'engineering': 'not launch authority'},
-                },
-            ),
+            patch.object(self.m, 'observe_release', return_value=release),
         ):
-            session = self.m.QualificationSession.open(**{**options, **changes})
+            session = self.m.QualificationSession.open(**self.options(**changes))
         self.addCleanup(session.cleanup)
         return session
 
+    def workspace(self, session, *parts, nested=False):
+        folder = session.root.joinpath(*parts)
+        folder.mkdir(parents=nested)
+        return folder
+
     def test_no_reviewed_candidate_refuses_before_inventory_or_scratch_allocation(self):
+        no_inventory = AssertionError('unreviewed inventory')
         with (
-            patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {}, create=True),
-            patch.object(
-                self.m, 'observe_release', side_effect=AssertionError('unreviewed inventory')
-            ),
-            patch.object(
-                self.m.tempfile,
-                'TemporaryDirectory',
-                side_effect=AssertionError('unreviewed scratch'),
-            ),
+            _candidates(self.prefix, review=None),
+            patch.object(self.m, 'observe_release', side_effect=no_inventory),
+            self.blocked_scratch('unreviewed scratch'),
         ):
             with self.assertRaisesRegex(PermissionError, 'qualification_candidate_unreviewed'):
-                self.m.QualificationSession.open(
-                    pin=self.pin,
-                    endpoint=self.endpoint,
-                    expected_fingerprint=self.fingerprint,
-                    lifetime_seconds=300,
-                    maximum_queries=4,
-                )
+                self.m.QualificationSession.open(**self.options())
 
     def test_runtime_or_source_drift_refuses_before_scratch_allocation(self):
-        candidates = {(*self.prefix, self.fingerprint): self.review_hash}
-        for field, value in (
+        drifts = (
             ('cli_hash', 'f' * 64),
             ('sdk_version', 'foreign'),
             ('profile_hash', 'f' * 64),
             ('managed_policy', 'present'),
-        ):
+        )
+        for field, value in drifts:
+            drifted = dict(self.runtime, **{field: value})
             with (
                 self.subTest(field=field),
-                patch.object(
-                    registry, 'REVIEWED_QUALIFICATION_CANDIDATES', candidates, create=True
-                ),
-                patch.object(
-                    self.m, '_runtime_identity', return_value={**self.runtime, field: value}
-                ),
-                patch.object(
-                    self.m.tempfile,
-                    'TemporaryDirectory',
-                    side_effect=AssertionError('drift scratch'),
-                ),
+                _candidates(self.prefix),
+                patch.object(self.m, '_runtime_identity', return_value=drifted),
+                self.blocked_scratch('drift scratch'),
             ):
                 with self.assertRaises(PermissionError):
-                    self.m.QualificationSession.open(
-                        pin=self.pin,
-                        endpoint=self.endpoint,
-                        expected_fingerprint=self.fingerprint,
-                        lifetime_seconds=300,
-                        maximum_queries=4,
-                    )
+                    self.m.QualificationSession.open(**self.options())
+        # Same runtime, but the observed release is not the reviewed one.
         with (
-            patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', candidates, create=True),
+            _candidates(self.prefix),
             patch.object(self.m, '_runtime_identity', return_value=self.runtime),
             patch.object(self.m, 'observe_release', return_value={'fingerprint': 'f' * 64}),
-            patch.object(
-                self.m.tempfile, 'TemporaryDirectory', side_effect=AssertionError('drift scratch')
-            ),
+            self.blocked_scratch('drift scratch'),
         ):
             with self.assertRaises(PermissionError):
-                self.m.QualificationSession.open(
-                    pin=self.pin,
-                    endpoint=self.endpoint,
-                    expected_fingerprint=self.fingerprint,
-                    lifetime_seconds=300,
-                    maximum_queries=4,
-                )
+                self.m.QualificationSession.open(**self.options())
 
     def test_actual_fresh_private_root_records_encrypted_m0_scope_before_any_call(self):
         session = self.open()
         scope = session.scope()
-        self.assertEqual(scope['domain'], 'qualification')
+        expected = {
+            'domain': 'qualification',
+            'pin_hash': self.m.IM._hash(self.pin),
+            'release_fingerprint': self.fingerprint,
+            'review_hash': self.review_hash,
+        }
+        self.assertEqual(scope['domain'], expected['domain'])
         self.assertIs(scope['account_ready'], False)
-        self.assertEqual(scope['pin_hash'], self.m.IM._hash(self.pin))
-        self.assertEqual(scope['release_fingerprint'], self.fingerprint)
-        self.assertEqual(scope['review_hash'], self.review_hash)
+        for field in ('pin_hash', 'release_fingerprint', 'review_hash'):
+            self.assertEqual(scope[field], expected[field])
         self.assertEqual(scope['maximum_queries'], 4)
         self.assertEqual(session.read_scope(), scope)
+        # Mutating the returned scope cannot change what is stored.
         scope['domain'] = 'caller-mutation'
         self.assertEqual(session.read_scope()['domain'], 'qualification')
-        with closing(session.assets.store._conn()) as connection:
-            self.assertEqual(
-                connection.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 0
-            )
-            row = connection.execute(
-                "SELECT * FROM improvement_events WHERE operation='native_qualification_session'"
-            ).fetchone()
-            self.assertIsNotNone(row)
-            envelope = json.loads(row['result_json'])
-        raw = session.assets.blobs._path(
-            session.principal.brain_id, envelope['blob_hash']
-        ).read_text()
-        self.assertTrue(raw.startswith('enc:'))
-        self.assertNotIn('127.0.0.1', raw)
-        self.assertTrue(session.assets.store.path.is_relative_to(session.root))
-        self.assertTrue(session.assets.blobs.root.is_relative_to(session.root))
+        assets = session.assets
+        with closing(assets.store._conn()) as connection:
+            calls = connection.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0]
+            self.assertEqual(calls, 0)
+            event = connection.execute(SESSION_EVENT).fetchone()
+            self.assertIsNotNone(event)
+            envelope = json.loads(event['result_json'])
+        blob = assets.blobs._path(session.principal.brain_id, envelope['blob_hash'])
+        stored = blob.read_text()
+        self.assertTrue(stored.startswith('enc:'))
+        self.assertNotIn('127.0.0.1', stored)
+        self.assertTrue(assets.store.path.is_relative_to(session.root))
+        self.assertTrue(assets.blobs.root.is_relative_to(session.root))
 
     def test_each_actual_environment_uses_fresh_empty_home_and_no_ambient_auth(self):
         session = self.open()
-        cwd = session.root / 'trials' / 'attempt'
-        cwd.mkdir(parents=True)
-        with patch.dict(
-            'os.environ',
-            {
-                'ANTHROPIC_API_KEY': 'host-key-never-copy',
-                'CLAUDE_CONFIG_DIR': 'host-config-never-copy',
-            },
-        ):
-            first = session.environment(cwd)
-            second = session.environment(cwd)
+        cwd = self.workspace(session, 'trials', 'attempt', nested=True)
+        host_secrets = {
+            'ANTHROPIC_API_KEY': 'host-key-never-copy',
+            'CLAUDE_CONFIG_DIR': 'host-config-never-copy',
+        }
+        with patch.dict('os.environ', host_secrets):
+            first, second = session.environment(cwd), session.environment(cwd)
         self.assertNotEqual(first['HOME'], second['HOME'])
-        self.assertEqual(list(Path(first['HOME']).iterdir()), [])
-        self.assertEqual(list(Path(second['HOME']).iterdir()), [])
+        for environment in (first, second):
+            self.assertEqual(list(Path(environment['HOME']).iterdir()), [])
         self.assertTrue(Path(first['HOME']).is_relative_to(session.root))
         self.assertEqual(first['USERPROFILE'], first['HOME'])
         self.assertEqual(first['ANTHROPIC_API_KEY'], 'naota-native-qualification-dummy')
@@ -196,18 +183,16 @@ class QualificationSessionTests(unittest.TestCase):
 
     def test_private_environment_supplies_closed_wire_paths_when_posix_base_omits_appdata(self):
         session = self.open()
-        cwd = session.root / 'portable-trial'
-        cwd.mkdir()
-        original = self.m.worker_environment
+        cwd = self.workspace(session, 'portable-trial')
+        real_worker_environment = self.m.worker_environment
 
-        def posix_base(*args, **kwargs):
+        def without_appdata(*args, **kwargs):
+            base = real_worker_environment(*args, **kwargs)
             return {
-                name: value
-                for name, value in original(*args, **kwargs).items()
-                if name not in ('APPDATA', 'LOCALAPPDATA')
+                key: value for key, value in base.items() if key not in ('APPDATA', 'LOCALAPPDATA')
             }
 
-        with patch.object(self.m, 'worker_environment', side_effect=posix_base):
+        with patch.object(self.m, 'worker_environment', side_effect=without_appdata):
             environment = session.environment(cwd)
         home = Path(environment['HOME'])
         self.assertEqual(environment['APPDATA'], str(home / 'AppData' / 'Roaming'))
@@ -218,53 +203,48 @@ class QualificationSessionTests(unittest.TestCase):
 
     def test_foreign_workspace_and_closed_session_never_get_an_environment(self):
         session = self.open()
-        outside = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: outside.rmdir())
+        foreign = Path(tempfile.mkdtemp())
+        self.addCleanup(foreign.rmdir)
         with self.assertRaises(PermissionError):
-            session.environment(outside)
-        cwd = session.root / 'trials'
-        cwd.mkdir()
+            session.environment(foreign)
+        cwd = self.workspace(session, 'trials')
         session.close()
         with self.assertRaises(PermissionError):
             session.environment(cwd)
-        self.assertEqual(
-            session.read_scope()['domain'],
-            'qualification',
-            'forensic read remains available after close',
-        )
+        domain = session.read_scope()['domain']
+        self.assertEqual(domain, 'qualification', 'forensic read remains available after close')
         self.assertTrue(session.root.exists())
 
     def test_parent_traversal_cannot_make_a_foreign_workspace_appear_within_root(self):
         session = self.open()
-        outside = Path(tempfile.mkdtemp(prefix='qual-outside-', dir=session.root.parent))
-        self.addCleanup(lambda: outside.rmdir())
-        alias = session.root / '..' / outside.name
+        sibling = Path(tempfile.mkdtemp(prefix='qual-outside-', dir=session.root.parent))
+        self.addCleanup(sibling.rmdir)
         with self.assertRaises(PermissionError):
-            session.environment(alias)
+            session.environment(session.root / '..' / sibling.name)
 
     def test_expired_environment_and_unsettled_owner_keep_forensic_state_without_cleanup(self):
         session = self.open()
-        cwd = session.root / 'trials'
-        cwd.mkdir()
-        with patch.object(self.m.time, 'time', return_value=session.scope()['deadline_at']):
+        cwd = self.workspace(session, 'trials')
+        deadline = session.scope()['deadline_at']
+        with patch.object(self.m.time, 'time', return_value=deadline):
             with self.assertRaisesRegex(PermissionError, 'expired'):
                 session.environment(cwd)
-        owner = object()
-        session._owners.add(owner)
+        holder = object()
+        session._owners.add(holder)
         with self.assertRaisesRegex(RuntimeError, 'owners_unsettled'):
             session.cleanup()
         self.assertTrue(session.root.exists())
         self.assertEqual(session.read_scope()['domain'], 'qualification')
-        session._owners.remove(owner)
+        session._owners.remove(holder)
 
     def test_actual_scope_blob_corruption_cannot_be_read_as_a_valid_run(self):
         session = self.open()
         with closing(session.assets.store._conn()) as connection:
-            row = connection.execute(
+            event = connection.execute(
                 "SELECT result_json FROM improvement_events WHERE operation='native_qualification_session'"
             ).fetchone()
-        digest = json.loads(row[0])['blob_hash']
-        session.assets.blobs._path(session.principal.brain_id, digest).unlink()
+        blob_hash = json.loads(event[0])['blob_hash']
+        session.assets.blobs._path(session.principal.brain_id, blob_hash).unlink()
         with self.assertRaises(Exception) as caught:
             session.read_scope()
         self.assertIn(type(caught.exception).__name__, ('AssetUnavailable', 'PermissionError'))
@@ -279,10 +259,8 @@ class QualificationSessionTests(unittest.TestCase):
         import improvement_native_release as release
         import test_improvement_native_release as inventory
 
-        owner, helper = (
-            'improvement_qualification_session.py',
-            'improvement_qualification_environment.py',
-        )
+        owner = 'improvement_qualification_session.py'
+        helper = 'improvement_qualification_environment.py'
         self.assertIn(
             owner,
             profile.PROFILE_SOURCES,
@@ -298,52 +276,46 @@ class QualificationSessionTests(unittest.TestCase):
         )
         fixture.write_source(owner, owner_text)
         fixture.write_source(helper, 'VALUE=2\n')
-        configuration = inventory.pin()
+        config = inventory.pin()
+        sha256 = self.m.hashlib.sha256
+        config['profile_hash'] = release._fingerprint(
+            {
+                name: sha256((fixture.source / name).read_bytes()).hexdigest()
+                for name in profile.PROFILE_SOURCES
+            }
+        )
 
-        def current_hash():
-            return release._fingerprint(
-                {
-                    name: self.m.hashlib.sha256((fixture.source / name).read_bytes()).hexdigest()
-                    for name in profile.PROFILE_SOURCES
-                }
+        def observe():
+            return release.observe_release(
+                config, source_root=fixture.source, site_packages=fixture.packages
             )
 
-        configuration['profile_hash'] = current_hash()
-        # Actual source/RECORD closure; inert runtime/manifest seams make this
-        # portable, and are explicitly not launch/native qualification proof.
+        runtime = {'executable': {'sha256': '1' * 64}, 'dll': {'sha256': '2' * 64}}
+        # The source and RECORD closure is real; the runtime and manifest seams are inert
+        # so this runs anywhere, and it proves nothing about launch or native qualification.
         with (
-            patch.object(
-                release,
-                '_runtime_pins',
-                return_value={'executable': {'sha256': '1' * 64}, 'dll': {'sha256': '2' * 64}},
-            ),
+            patch.object(release, '_runtime_pins', return_value=runtime),
             patch(
                 'improvement_native_bootstrap.validate_bootstrap_manifest',
                 side_effect=lambda value: copy.deepcopy(value),
             ),
         ):
-            original = release.observe_release(
-                configuration, source_root=fixture.source, site_packages=fixture.packages
-            )
-            self.assertIn(owner, original['content']['source'])
-            self.assertIn(helper, original['content']['source'])
+            before = observe()
+            for name in (owner, helper):
+                self.assertIn(name, before['content']['source'])
             fixture.write_source(owner, owner_text + 'CHANGED=1\n')
             with self.assertRaisesRegex(ValueError, 'profile_changed'):
-                release.observe_release(
-                    configuration, source_root=fixture.source, site_packages=fixture.packages
-                )
+                observe()
             fixture.write_source(owner, owner_text)
             fixture.write_source(helper, 'VALUE=3\n')
-            changed = release.observe_release(
-                configuration, source_root=fixture.source, site_packages=fixture.packages
-            )
-            self.assertNotEqual(changed['fingerprint'], original['fingerprint'])
+            after = observe()
+            self.assertNotEqual(after['fingerprint'], before['fingerprint'])
             self.assertNotEqual(
-                changed['content']['source'][helper], original['content']['source'][helper]
+                after['content']['source'][helper], before['content']['source'][helper]
             )
 
     def test_closed_bounds_and_dummy_endpoint_refuse_without_opening_authority(self):
-        for changes in (
+        bad_options = (
             {'lifetime_seconds': True},
             {'lifetime_seconds': 0},
             {'lifetime_seconds': 3601},
@@ -351,7 +323,8 @@ class QualificationSessionTests(unittest.TestCase):
             {'maximum_queries': 0},
             {'maximum_queries': 33},
             {'endpoint': 'http://localhost:15432'},
-        ):
+        )
+        for changes in bad_options:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.open(**changes)
 

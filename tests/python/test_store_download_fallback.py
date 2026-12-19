@@ -1,5 +1,5 @@
 """A stale saved token no longer breaks Store downloads.
-Run: python tests/run.py store_download_fallback
+Run it with: python tests/run.py store_download_fallback
 
 Pack installs failed at the download step with "Không tìm thấy tệp ở địa chỉ này (404)" even
 though every pack file answered 200. Store downloads send any saved token for the host, and GitHub
@@ -23,38 +23,36 @@ def check(label, passed, detail=''):
         failed_labels.append(label)
 
 
-class FakeResponse:
+class AsyncScope:
+    """`async with` support shared by the response and client doubles."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return None
+
+
+class FakeResponse(AsyncScope):
     def __init__(self, status, body=b''):
         self.status_code = status
         self.body = body
         self.headers = {}
 
-    async def aiter_bytes(self, n):
+    async def aiter_bytes(self, _chunk_size):
         yield self.body
 
-    async def __aenter__(self):
-        return self
 
-    async def __aexit__(self, *exc):
-        return False
-
-
-class FakeClient:
+class FakeClient(AsyncScope):
     """Stands in for httpx.AsyncClient; `answer` decides each reply, `requests` logs them."""
 
     requests = []
     answer = None
 
-    def __init__(self, *args, **kwargs):
-        pass
+    def __init__(self, *_args, **_kwargs):
+        """Accepts and ignores whatever httpx.AsyncClient would be given."""
 
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    def stream(self, method, url, headers=None):
+    def stream(self, _method, url, headers=None):
         sent_headers = headers or {}
         FakeClient.requests.append((url, dict(sent_headers)))
         return FakeClient.answer(url, sent_headers)
@@ -76,9 +74,10 @@ def download(url):
     """Run one download; return (body, None) on success or (None, error)."""
     FakeClient.requests = []
     try:
-        return asyncio.run(packs_fetch.tai(url)), None
+        body = asyncio.run(packs_fetch.tai(url))
     except packs_fetch.LoiTai as error:
         return None, error
+    return body, None
 
 
 def use_tokens(**by_host):

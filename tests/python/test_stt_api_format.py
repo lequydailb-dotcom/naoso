@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -24,18 +25,19 @@ except Exception:
 
 import stt  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    detail = f'  [{them}]' if them and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + detail)
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    shown = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failures.append(label)
 
 
-def run(coro):
-    return asyncio.run(coro)
+def prepare(data, name):
+    """What _api_ready hands the vendor for these bytes and this file name."""
+    return asyncio.run(stt._api_ready(data, name))
 
 
 # ---- 1. Telling the format from the first bytes (no ffmpeg involved) ----
@@ -65,25 +67,25 @@ check('garbage is unknown', sniff(b'fake audio') == '' and sniff(b'') == '')
 
 # A recognised format is passed through untouched; only a wrong extension is fixed, because
 # the vendors go by the file name.
-sent_bytes, sent_name = run(stt._api_ready(OGG, 'voice.ogg'))
+sent_bytes, sent_name = prepare(OGG, 'voice.ogg')
 check(
     'a Telegram .ogg goes as is, same name',
     sent_bytes is OGG and sent_name == 'voice.ogg',
     sent_name,
 )
-sent_bytes, sent_name = run(stt._api_ready(OGG, 'voice.opus'))
+sent_bytes, sent_name = prepare(OGG, 'voice.opus')
 check(
     '.opus is an ogg name the vendors take: kept',
     sent_bytes is OGG and sent_name == 'voice.opus',
     sent_name,
 )
-sent_bytes, sent_name = run(stt._api_ready(M4A, 'voice0.aac'))
+sent_bytes, sent_name = prepare(M4A, 'voice0.aac')
 check(
     'a real m4a under a wrong name goes as is, renamed .m4a',
     sent_bytes is M4A and sent_name == 'voice0.m4a',
     sent_name,
 )
-sent_bytes, sent_name = run(stt._api_ready(OGG, ''))
+_payload, sent_name = prepare(OGG, '')
 check('no name at all gets one from the format', sent_name == 'voice.ogg', sent_name)
 
 
@@ -91,30 +93,24 @@ check('no name at all gets one from the format', sent_name == 'voice.ogg', sent_
 UPLOADS = []
 
 
-class FakeResponse:
-    def __init__(self, status_code, body):
-        self.status_code = status_code
-        self._body = body
-
-    def json(self):
-        return self._body
+HEARD = {'text': 'Alo em nghe hiểu không?'}
 
 
 class RecordingClient:
-    """Replaces httpx.AsyncClient: records each upload and answers as a vendor would."""
+    """Stands in for httpx.AsyncClient: keeps every upload and answers like a vendor would."""
 
-    def __init__(self, *args, **kwargs):
-        pass
+    def __init__(self, *_args, **_kwargs):
+        self.uploads = UPLOADS
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *exc):
-        return False
+    async def __aexit__(self, *_exc):
+        return None
 
-    async def post(self, url, headers=None, data=None, files=None, **kwargs):
-        UPLOADS.append((url, data, files))
-        return FakeResponse(200, {'text': 'Alo em nghe hiểu không?'})
+    async def post(self, url, headers=None, data=None, files=None, **_kwargs):
+        self.uploads.append((url, data, files))
+        return SimpleNamespace(status_code=200, json=lambda: HEARD)
 
 
 def last_uploaded_file():
@@ -142,7 +138,7 @@ try:
             ('voice.aac', stt.groq_nghe),
         ):
             UPLOADS.clear()
-            reply = run(transcribe(clip, file_name, 'KEY'))
+            reply = asyncio.run(transcribe(clip, file_name, 'KEY'))
             uploaded_name, uploaded_body = last_uploaded_file() if UPLOADS else ('', b'')
             check(
                 f'CANARY: a Zalo voice message named {file_name} reaches {transcribe.__name__} as mp3 and is heard',
@@ -164,7 +160,7 @@ try:
 
     stt._as_mp3 = conversion_unavailable
     UPLOADS.clear()
-    run(stt.openai_nghe(ADTS, 'voice0.m4a', 'KEY'))
+    asyncio.run(stt.openai_nghe(ADTS, 'voice0.m4a', 'KEY'))
     check(
         'no ffmpeg -> the original bytes and name go unchanged',
         UPLOADS and last_uploaded_file() == ('voice0.m4a', ADTS),
@@ -177,7 +173,7 @@ finally:
 check('no em dash in stt.py', chr(0x2014) not in (SERVER / 'stt.py').read_text(encoding='utf-8'))
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('Tất cả xanh.')

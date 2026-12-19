@@ -1,21 +1,21 @@
-"""When an Antigravity turn calls tools, its `tool_call` frames must reach the chat box.
+"""Tool steps of an Antigravity turn have to arrive in the chat box as `tool_call` frames.
 
     python tests/run.py buoc_tool_ve_dung_phien
 
-History: the step-by-step progress block showed nothing for an Antigravity brain. This file
-was written to reproduce that, and it ended up DISPROVING the first theory.
+Background: with an Antigravity brain the step-by-step progress block stayed empty. This file
+began as a reproduction of that bug and ended up REFUTING the first explanation.
 
-The theory (wrong): the Antigravity branch sent `tool_call` without `session_id`, and since
-`app.js` routes every frame by that field (`const sid = data.session_id || null`), the frame
-was dropped. Running a real turn through `main.websocket_endpoint` showed every frame did
-carry `session_id`: `_SendProxy` in `main.py` stands in for the socket and stamps the sid on
-EVERY frame of the turn, so a missing sid cannot happen at this layer.
+That explanation (wrong) was that the Antigravity branch emitted `tool_call` with no
+`session_id`, and because `app.js` routes each frame by that field (`const sid = data.session_id
+|| null`) the frame got lost. Pushing a real turn through `main.websocket_endpoint` showed every
+frame did have it: `_SendProxy` in `main.py` stands between the turn and the socket and stamps the
+sid onto EVERY frame, so a frame without one cannot come out of this layer.
 
-The actual cause sat one layer lower, in the CLI event reader; see `test_agy_buoc_tool.py`.
+The real fault was one level down, in the CLI event reader; `test_agy_buoc_tool.py` covers it.
 
-This file stays because it pins the complete path for the engine the user runs: engine
-emits tool events -> antigravity branch of `_do_turn` -> WebSocket frames -> enough fields
-for the dashboard to build the step list. A break anywhere along that path turns it red.
+The file is kept because it nails the whole road for the engine the user actually runs: engine
+yields tool events, the antigravity branch of `_do_turn` turns them into WebSocket frames, and
+those frames hold enough for the dashboard to draw the step list. Break any link and it goes red.
 """
 
 import _paths  # noqa: F401
@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-agy-'))
@@ -34,191 +35,188 @@ import main  # noqa: E402
 from chat_runtime import ChatRuntime  # noqa: E402
 from sessions import SessionStore  # noqa: E402
 
-_fails = []
+failed = []
 
-SESSION_ID = 'phien-agy'
-
-
-def check(name, cond, detail='') -> None:
-    suffix = ('  [' + str(detail) + ']') if (not cond and detail) else ''
-    print(('ok   ' if cond else 'FAIL ') + name + suffix)
-    if not cond:
-        _fails.append(name)
+SID = 'phien-agy'
+QUESTION = {'message': 'Doanh thu hôm nay sao anh?', 'brain': 'brain', 'session_id': SID}
+TOOLS_CALLED = ['pos_statistics', 'pos_order']
+TICK = 0.02  # seconds between polls
 
 
-class _ListeningSocket:
-    """Sends one message, then keeps listening until the turn is done before hanging up.
+def check(label, ok, why='') -> None:
+    tail = '  [' + str(why) + ']' if why and not ok else ''
+    print(('ok   ' if ok else 'FAIL ') + label + tail)
+    if not ok:
+        failed.append(label)
 
-    Same idea as the fake socket in test_luot_chat_codex.
+
+class OneShotSocket:
+    """Hands over one message, then waits for the turn to finish before it disconnects.
+
+    The same trick the fake socket in test_luot_chat_codex uses.
     """
 
     cookies = {}
 
     def __init__(self, payload) -> None:
-        self._first_message = json.dumps(payload)
-        self.sent = []
+        self.pending = [json.dumps(payload)]
+        self.sent: list = []
 
     async def accept(self) -> None:
-        pass
+        self.accepted = True
 
     async def close(self, code=None) -> None:
-        pass
+        self.closed = code
 
     async def send_text(self, value) -> None:
         self.sent.append(json.loads(value))
 
+    def _finished(self):
+        return 'turn_done' in [f.get('type') for f in self.sent]
+
     async def receive_text(self):
-        if self._first_message is not None:
-            message, self._first_message = self._first_message, None
-            return message
-        for _ in range(400):
-            if any(frame.get('type') == 'turn_done' for frame in self.sent):
-                break
-            await asyncio.sleep(0.02)
+        if self.pending:
+            return self.pending.pop()
+        tries = 0
+        while tries < 400 and not self._finished():
+            await asyncio.sleep(TICK)
+            tries += 1
         raise WebSocketDisconnect()
 
-    def frames(self, kind):
-        return [frame for frame in self.sent if frame.get('type') == kind]
+    def of_type(self, kind):
+        return [f for f in self.sent if f.get('type') == kind]
 
 
-class _FakeAntigravity:
-    """Just the surface `_do_turn` uses on the antigravity-cli branch, with two tool calls."""
+class StubAntigravity:
+    """Only what the antigravity-cli branch of `_do_turn` touches; the turn makes two tool calls."""
 
     def __init__(self, cwd=None, model=None, tag=None, instructions=None) -> None:
-        self.session_id = None
         self.mode = 'full'
+        self.session_id = None
 
     def is_available(self):
         return True
 
     async def query(self, prompt):
-        for tool_name in ('pos_statistics', 'pos_order'):
-            yield {'type': 'tool_call', 'name': tool_name}
-        yield {'type': 'final', 'content': 'Doanh thu hôm nay 2,4 triệu.'}
-        yield {'type': 'usage', 'input_tokens': 900, 'output_tokens': 40}
+        events = [{'type': 'tool_call', 'name': name} for name in TOOLS_CALLED]
+        events.append({'type': 'final', 'content': 'Doanh thu hôm nay 2,4 triệu.'})
+        events.append({'type': 'usage', 'input_tokens': 900, 'output_tokens': 40})
+        for event in events:
+            yield event
 
 
-async def _do_nothing(*_args, **_kwargs) -> None:
-    return
+async def noop(*args, **kwargs) -> None:
+    del args, kwargs
 
 
-def _run_one_turn(patcher, workdir):
-    runtime = ChatRuntime()
-    store = SessionStore(workdir / 'conversations.db')
-    socket = _ListeningSocket(
-        {'message': 'Doanh thu hôm nay sao anh?', 'brain': 'brain', 'session_id': SESSION_ID}
-    )
+def ignore(*args, **kwargs):
+    return None
+
+
+def play_turn(patch, folder):
+    jobs = ChatRuntime()
+    store = SessionStore(folder / 'conversations.db')
+    sock = OneShotSocket(QUESTION)
     provider = ('antigravity-cli', 'oauth', '', 'gemini-3.8-flash-high')
-    replacements = [
-        (main, '_CHAT_RUNTIME', runtime),
-        (main, 'get_store', lambda: store),
-        (main.cfgmod, 'gate_active', lambda: False),
-        (main.cfgmod, 'read_settings', lambda: {'model': {}}),
-        (main, '_chat_provider', lambda _cfg: provider),
-        (main, '_reasoning_level', lambda _cfg: 'off'),
-        (main, 'build_system_prompt', lambda *a, **k: 'system'),
-        (main.channel_context, 'build_channel_block', lambda *a, **k: ''),
-        (main, 'claude_engine', lambda **_kw: SimpleNamespace(session_id=None)),
-        (main.antigravity_cli, 'AntigravityCLI', _FakeAntigravity),
-        (main, '_apply_antigravity_hub', lambda *a, **k: None),
-        (main, '_schedule_registry_discovery_shadow', lambda *a, **k: None),
-        (main, 'log_conversation', lambda *a, **k: None),
-        (main.usage_store, 'record', lambda *a, **k: None),
-        (main, '_schedule_cancel_action', _do_nothing),
-        (main.learn_feature, 'enqueue', _do_nothing),
-    ]
-    for owner, attribute, replacement in replacements:
-        patcher.setattr(owner, attribute, replacement)
+    patches = {
+        (main, '_CHAT_RUNTIME'): jobs,
+        (main, 'get_store'): lambda: store,
+        (main.cfgmod, 'gate_active'): lambda: False,
+        (main.cfgmod, 'read_settings'): lambda: {'model': {}},
+        (main, '_chat_provider'): lambda cfg: provider,
+        (main, '_reasoning_level'): lambda cfg: 'off',
+        (main, 'build_system_prompt'): lambda *a, **k: 'system',
+        (main.channel_context, 'build_channel_block'): lambda *a, **k: '',
+        (main, 'claude_engine'): lambda **kw: SimpleNamespace(session_id=None),
+        (main.antigravity_cli, 'AntigravityCLI'): StubAntigravity,
+        (main, '_apply_antigravity_hub'): ignore,
+        (main, '_schedule_registry_discovery_shadow'): ignore,
+        (main, 'log_conversation'): ignore,
+        (main.usage_store, 'record'): ignore,
+        (main, '_schedule_cancel_action'): noop,
+        (main.learn_feature, 'enqueue'): noop,
+    }
+    for (target, attr), value in patches.items():
+        patch.setattr(target, attr, value)
 
-    async def scenario() -> None:
-        await main.websocket_endpoint(socket)
-        for _ in range(60):
-            if runtime.get_job(SESSION_ID) is None:
-                break
-            await asyncio.sleep(0.02)
+    async def go() -> None:
+        await main.websocket_endpoint(sock)
+        waited = 0
+        while waited < 60 and jobs.get_job(SID) is not None:
+            await asyncio.sleep(TICK)
+            waited += 1
 
-    asyncio.run(scenario())
-    return socket, store
+    asyncio.run(go())
+    return sock, store
 
 
-def run_checks(patcher, tmp_path) -> None:
-    socket, _store = _run_one_turn(patcher, tmp_path)
-    error_frames = socket.frames('error')
-    tool_frames = socket.frames('tool_call')
-    answer_frames = socket.frames('response')
+def run_checks(patch, folder) -> None:
+    sock = play_turn(patch, folder)[0]
+    errors = sock.of_type('error')
+    calls = sock.of_type('tool_call')
+    answers = sock.of_type('response')
+    results = sock.of_type('tool_result')
 
     check(
         'lượt Antigravity chạy trọn, không gói lỗi nào',
-        not error_frames,
-        error_frames[0].get('content') if error_frames else '',
+        len(errors) == 0,
+        errors[0].get('content') if errors else '',
     )
     check(
         'có gửi khung tool_call ra dashboard',
-        len(tool_frames) >= 2,
-        [frame.get('type') for frame in socket.sent],
+        len(calls) >= 2,
+        [f.get('type') for f in sock.sent],
     )
-    tool_names = [frame.get('tool') for frame in tool_frames]
-    check(
-        'khung tool_call mang đúng tên công cụ',
-        tool_names[:2] == ['pos_statistics', 'pos_order'],
-        tool_names,
-    )
+    names = [f.get('tool') for f in calls]
+    check('khung tool_call mang đúng tên công cụ', names[:2] == TOOLS_CALLED, names)
 
-    without_sid = [frame for frame in tool_frames if not frame.get('session_id')]
+    sids = [f.get('session_id') for f in calls]
+    n_missing = sum(1 for sid in sids if not sid)
     check(
         'MỌI khung tool_call đều mang session_id',
-        not without_sid,
-        'thiếu ở %d/%d khung' % (len(without_sid), len(tool_frames)),
+        n_missing == 0,
+        'thiếu ở %d/%d khung' % (n_missing, len(calls)),
     )
-    check(
-        'session_id đúng bằng phiên đang mở',
-        all(frame.get('session_id') == SESSION_ID for frame in tool_frames),
-        [frame.get('session_id') for frame in tool_frames],
-    )
+    check('session_id đúng bằng phiên đang mở', all(sid == SID for sid in sids), sids)
 
-    # Canary: the answer frame has always carried session_id. Should that ever break, the
-    # whole reply would vanish, not just the progress list, so it must fail loudly.
-    check(
-        'khung response vẫn mang session_id (canary)',
-        bool(answer_frames) and answer_frames[0].get('session_id') == SESSION_ID,
-    )
+    # Canary: the answer frame has always had session_id. If that ever broke the whole reply
+    # would disappear, not only the step list, so it has to fail loudly here.
+    first_answer = answers[0] if answers else {}
+    check('khung response vẫn mang session_id (canary)', first_answer.get('session_id') == SID)
 
-    result_frames = socket.frames('tool_result')
     check(
         'mọi khung tool_result (nếu có) đều mang session_id',
-        all(frame.get('session_id') for frame in result_frames),
-        len(result_frames),
+        all(f.get('session_id') for f in results),
+        len(results),
     )
 
 
-def test_khung_tool_mang_session_id(monkeypatch, tmp_path) -> None:
+def test_tool_frames_carry_the_session_id(monkeypatch, tmp_path) -> None:
     run_checks(monkeypatch, tmp_path)
-    assert not _fails, _fails
+    assert not failed, failed
 
 
-class _UndoablePatcher:
-    """Tiny monkeypatch replacement for running this file without pytest."""
+class ScriptPatcher:
+    """A small stand-in for pytest's monkeypatch so the file also runs as a plain script."""
 
     def __init__(self) -> None:
-        self._originals = []
+        self.saved = []
 
     def setattr(self, obj, name, value) -> None:
-        self._originals.append((obj, name, getattr(obj, name)))
+        self.saved.append((obj, name, getattr(obj, name)))
         setattr(obj, name, value)
 
     def undo(self) -> None:
-        for obj, name, original in reversed(self._originals):
-            setattr(obj, name, original)
+        while self.saved:
+            obj, name, value = self.saved.pop()
+            setattr(obj, name, value)
 
 
 if __name__ == '__main__':
-    import pathlib
-
-    patcher = _UndoablePatcher()
-    scratch = pathlib.Path(tempfile.mkdtemp(prefix='naota-agy-run-'))
+    patch = ScriptPatcher()
     try:
-        run_checks(patcher, scratch)
+        run_checks(patch, Path(tempfile.mkdtemp(prefix='naota-agy-run-')))
     finally:
-        patcher.undo()
-    print(('\nFAILED: ' + ', '.join(_fails)) if _fails else '\nAll passed')
-    sys.exit(1 if _fails else 0)
+        patch.undo()
+    print('\nFAILED: ' + ', '.join(failed) if failed else '\nAll passed')
+    sys.exit(1 if failed else 0)

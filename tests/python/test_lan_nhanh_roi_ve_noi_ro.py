@@ -1,17 +1,18 @@
-"""Làn nhanh rơi về bộ não chính thì phải NÓI RA, không được lặng lẽ.
+"""When the fast voice lane falls back to the main brain, the owner must be told.
 
-    python tests/run.py lan_nhanh_roi_ve
+Run with `python tests/run.py lan_nhanh_roi_ve`.
 
-Vì sao file này tồn tại: có lỗi báo "sau vài lần cập nhật, bật mic là bỏ qua lớp nói
-chuyện nhanh, đi thẳng vào lớp suy luận". Soi mã thì đường rẽ vào làn nhanh không đổi;
-thứ đổi được trải nghiệm mà KHÔNG để lại dấu vết nào trên màn hình là nhánh rơi về bộ não chính
-khi bộ não giọng lỗi: nó chỉ in stderr và gửi một `status` bị "Naota đang suy nghĩ..." đè lên
-ngay. Bốn lớp canh:
-  1. voice_brain nhớ lỗi gần nhất, xoá khi chạy lại tốt, và soạn câu báo gọi đúng tên bộ não.
-  2. run_voice_turn: nhánh except gửi bong bóng `system` (ở lại trong khung chat) TRƯỚC khi gọi
-     run_turn, và đường trót lọt xoá lỗi cũ.
-  3. GET /voice/options trả `last_error` để thẻ Giọng nói ở Cài đặt hiện lại.
-  4. Tin từ mic không đi làn nhanh thì ghi log đúng MỘT lần cho mỗi cấu hình.
+Background: a report said that after a few updates the mic skipped the quick talking layer and
+went straight to the reasoning one. The routing into the fast lane had not changed. What had
+changed the experience without leaving any trace on screen was the fallback taken when the
+voice brain fails: it printed to stderr and sent a `status` that "Naota is thinking..." at once
+covered up. This file guards four layers:
+  1. voice_brain keeps the latest error, clears it after a good run, and writes a notice that
+     names the right brain.
+  2. run_voice_turn posts a `system` bubble (which stays in the chat) in its except branch
+     BEFORE calling run_turn, and the successful path clears the old error.
+  3. GET /voice/options returns `last_error` so the Voice card in Settings can show it again.
+  4. A mic message that does not take the fast lane is logged exactly ONCE per configuration.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -25,132 +26,169 @@ from contextlib import redirect_stderr
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-voicefb-')
 
 from fastapi.testclient import TestClient  # noqa: E402
-import voice_brain as vb  # noqa: E402
+import voice_brain  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+LONG_DASHES = ('\u2014', '\u2013')
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ---- 1. voice_brain nhớ lỗi và soạn câu báo ----
-vb.xoa_loi_lan_nhanh()
-check('chưa có lỗi thì loi_lan_nhanh_gan_nhat rỗng', vb.loi_lan_nhanh_gan_nhat() == {})
-rec = vb.ghi_loi_lan_nhanh(
-    'claude', RuntimeError('Chưa cài hoặc  chưa đăng nhập\nClaude Code (claude).'), now=1000.0
-)
-check('ghi lỗi: đúng provider', rec['provider'] == 'claude')
-check('ghi lỗi: nhãn là nhãn ở thẻ cài đặt', rec['label'] == vb.BRAIN_PROVIDERS['claude']['label'])
-check(
-    'ghi lỗi: gom khoảng trắng, không xuống dòng',
-    rec['error'] == 'Chưa cài hoặc chưa đăng nhập Claude Code (claude).',
-)
-check('ghi lỗi: có mốc giờ', rec['at'] == 1000.0)
-check('lỗi gần nhất đọc lại được', vb.loi_lan_nhanh_gan_nhat()['error'] == rec['error'])
-vb.ghi_loi_lan_nhanh('groq', 'x' * 1000)
-check('lỗi dài bị cắt', len(vb.loi_lan_nhanh_gan_nhat()['error']) <= 300)
-check('ghi lỗi mới thay lỗi cũ', vb.loi_lan_nhanh_gan_nhat()['provider'] == 'groq')
-vb.xoa_loi_lan_nhanh()
-check('xoá xong thì rỗng', vb.loi_lan_nhanh_gan_nhat() == {})
-check('provider lạ vẫn có tên', vb.ten_bo_nao('bo-nao-la') == 'bo-nao-la')
+def has_long_dash(text):
+    return any(dash in text for dash in LONG_DASHES)
 
-cau = vb.cau_roi_ve_bo_nao_chinh('antigravity', RuntimeError('Chưa cài Antigravity CLI (agy).'))
-check('câu báo gọi đúng tên bộ não', vb.BRAIN_PROVIDERS['antigravity']['label'] in cau)
-check('câu báo chép lại lỗi thật', 'Chưa cài Antigravity CLI (agy).' in cau)
-check('câu báo nói lượt này đi bộ não chính', 'bộ não chính' in cau)
-# thẻ Giọng nói không còn ô chọn bộ não giọng (máy tự chọn), nên chỗ sửa là trang Models.
-check('câu báo chỉ chỗ sửa (trang Models)', 'trang Models' in cau)
-check('câu báo không có gạch dài', '—' not in cau and '–' not in cau)
-check('lỗi rỗng vẫn ra câu đọc được', 'không rõ lỗi' in vb.cau_roi_ve_bo_nao_chinh('groq', ''))
-# lỗi tên model thì chỉ ô Model của thẻ Giọng nói (người dùng tưởng bị đăng xuất).
-cau = vb.cau_roi_ve_bo_nao_chinh(
-    'antigravity',
-    RuntimeError(
-        'invalid model selection (--model "gpt-6-luna"): model gpt-6-luna is not recognized'
-    ),
-)
-check(
-    'lỗi tên model: chỉ ô Model ở thẻ Giọng nói, không bảo vào trang Models',
-    'Chọn lại model ở Cài đặt, Giọng nói, Nâng cao.' in cau and 'trang Models' not in cau,
-)
 
-# ---- 2. run_voice_turn: nhánh except nói ra TRƯỚC khi rơi về run_turn ----
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-i0 = src.index('async def run_voice_turn(')
-i1 = src.index('spoken, ui_action = voice_brain.parse_ui(reply)', i0)
-doan = src[i0:i1]
-m_exc = re.search(r'except Exception as exc:(.*?)await run_turn\(', doan, re.S)
-check('nhánh except của run_voice_turn vẫn rơi về run_turn', m_exc is not None)
-than = m_exc.group(1) if m_exc else ''
-check('nhánh except NHỚ lỗi (ghi_loi_lan_nhanh)', 'voice_brain.ghi_loi_lan_nhanh(' in than)
-check(
-    'nhánh except gửi bong bóng `system` (ở lại khung chat) trước run_turn',
-    '"type": "system"' in than and 'cau_roi_ve_bo_nao_chinh(' in than,
-)
-sau_exc = doan[doan.index('except Exception as exc:') :] if m_exc else ''
-check(
-    'đường trót lọt XOÁ lỗi cũ trước khi đọc marker', 'voice_brain.xoa_loi_lan_nhanh()' in sau_exc
-)
-
-# ---- 3. /voice/options trả last_error ----
-cl = TestClient(main.app, base_url='http://127.0.0.1:7777')
-vb.xoa_loi_lan_nhanh()
-r = cl.get('/voice/options')
-check('GET /voice/options 200', r.status_code == 200)
-o = r.json() if r.status_code == 200 else {}
-check('chưa lỗi: last_error là dict rỗng', o.get('last_error') == {})
-vb.ghi_loi_lan_nhanh('codex', 'Chưa kết nối ChatGPT (OAuth) ở trang Models.', now=2000.0)
-o = cl.get('/voice/options').json()
-le = o.get('last_error') or {}
-check(
-    'có lỗi: last_error mang provider, label, error, at',
-    le.get('provider') == 'codex'
-    and le.get('label')
-    and 'ChatGPT' in le.get('error', '')
-    and le.get('at') == 2000.0,
-)
-vb.xoa_loi_lan_nhanh()
-
-# ---- 3b. thẻ Cài đặt và i18n ----
-cjs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check(
-    'console.js vẽ last_error vào thẻ Giọng nói',
-    re.search(r"const (\w+) = \w+\.last_error \|\| \{\},\s*\w+ = \$\('v2LastErr'\)", cjs)
-    is not None,
-)
-for lang in ('vi', 'en'):
-    d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
-    txt = d.get('settings.v2_last_error', '')
+def error_memory_and_notice():
+    voice_brain.xoa_loi_lan_nhanh()
+    check('chưa có lỗi thì loi_lan_nhanh_gan_nhat rỗng', voice_brain.loi_lan_nhanh_gan_nhat() == {})
+    messy = RuntimeError('Chưa cài hoặc  chưa đăng nhập\nClaude Code (claude).')
+    record = voice_brain.ghi_loi_lan_nhanh('claude', messy, now=1000.0)
+    check('ghi lỗi: đúng provider', record['provider'] == 'claude')
     check(
-        f'i18n {lang} có settings.v2_last_error đủ 3 chỗ trống',
-        all(k in txt for k in ('{brain}', '{error}', '{min}')),
+        'ghi lỗi: nhãn là nhãn ở thẻ cài đặt',
+        record['label'] == voice_brain.BRAIN_PROVIDERS['claude']['label'],
     )
-    check(f'i18n {lang} không có gạch dài', '—' not in txt and '–' not in txt)
+    check(
+        'ghi lỗi: gom khoảng trắng, không xuống dòng',
+        record['error'] == 'Chưa cài hoặc chưa đăng nhập Claude Code (claude).',
+    )
+    check('ghi lỗi: có mốc giờ', record['at'] == 1000.0)
+    check(
+        'lỗi gần nhất đọc lại được',
+        voice_brain.loi_lan_nhanh_gan_nhat()['error'] == record['error'],
+    )
+    voice_brain.ghi_loi_lan_nhanh('groq', 'x' * 1000)
+    latest = voice_brain.loi_lan_nhanh_gan_nhat
+    check('lỗi dài bị cắt', len(latest()['error']) <= 300)
+    check('ghi lỗi mới thay lỗi cũ', latest()['provider'] == 'groq')
+    voice_brain.xoa_loi_lan_nhanh()
+    check('xoá xong thì rỗng', latest() == {})
+    check('provider lạ vẫn có tên', voice_brain.ten_bo_nao('bo-nao-la') == 'bo-nao-la')
 
-# ---- 4. tin từ mic không đi làn nhanh: log MỘT lần cho mỗi cấu hình ----
-main._LAN_NHANH_DA_BAO.clear()
-buf = io.StringIO()
-with redirect_stderr(buf):
-    a = main._bao_lan_nhanh_bo_qua({'mode': 'standard', 'provider': ''})
-    b = main._bao_lan_nhanh_bo_qua({'mode': 'standard', 'provider': ''})
-    c = main._bao_lan_nhanh_bo_qua({'mode': 'fast', 'provider': ''})
-    d = main._bao_lan_nhanh_bo_qua(None)
-    e = main._bao_lan_nhanh_bo_qua({'mode': 'fast', 'provider': 'claude'})
-log = buf.getvalue()
-check('chế độ chuẩn: không đi làn nhanh', a is True and b is True)
-check('chế độ chuẩn: chỉ log MỘT lần', log.count('[voice lane]') == 3 and "'standard'" in log)
-check(
-    'Làn nhanh nhưng chưa chọn bộ não: log nói đúng', c is True and 'chưa chọn bộ não giọng' in log
-)
-check('không đọc được cài đặt: log nói đúng', d is True and 'không đọc được' in log)
-check('Làn nhanh có bộ não: đi làn nhanh, không log', e is False)
+    notice = voice_brain.cau_roi_ve_bo_nao_chinh(
+        'antigravity', RuntimeError('Chưa cài Antigravity CLI (agy).')
+    )
+    check(
+        'câu báo gọi đúng tên bộ não', voice_brain.BRAIN_PROVIDERS['antigravity']['label'] in notice
+    )
+    check('câu báo chép lại lỗi thật', 'Chưa cài Antigravity CLI (agy).' in notice)
+    check('câu báo nói lượt này đi bộ não chính', 'bộ não chính' in notice)
+    # The Voice card no longer has a voice-brain picker (it is chosen automatically), so the
+    # place to fix things is the Models page.
+    check('câu báo chỉ chỗ sửa (trang Models)', 'trang Models' in notice)
+    check('câu báo không có gạch dài', not has_long_dash(notice))
+    check(
+        'lỗi rỗng vẫn ra câu đọc được',
+        'không rõ lỗi' in voice_brain.cau_roi_ve_bo_nao_chinh('groq', ''),
+    )
+    # A bad model name points at the Model field of the Voice card; owners read the Models page
+    # hint as "you were signed out".
+    bad_model = RuntimeError(
+        'invalid model selection (--model "gpt-6-luna"): model gpt-6-luna is not recognized'
+    )
+    notice = voice_brain.cau_roi_ve_bo_nao_chinh('antigravity', bad_model)
+    check(
+        'lỗi tên model: chỉ ô Model ở thẻ Giọng nói, không bảo vào trang Models',
+        'Chọn lại model ở Cài đặt, Giọng nói, Nâng cao.' in notice and 'trang Models' not in notice,
+    )
+
+
+def run_voice_turn_speaks_before_falling_back():
+    main_py = (SERVER / 'main.py').read_text(encoding='utf-8')
+    start = main_py.index('async def run_voice_turn(')
+    stop = main_py.index('spoken, ui_action = voice_brain.parse_ui(reply)', start)
+    voice_turn = main_py[start:stop]
+    fallback = re.search(r'except Exception as exc:(.*?)await run_turn\(', voice_turn, re.S)
+    check('nhánh except của run_voice_turn vẫn rơi về run_turn', fallback is not None)
+    handler = fallback.group(1) if fallback else ''
+    check('nhánh except NHỚ lỗi (ghi_loi_lan_nhanh)', 'voice_brain.ghi_loi_lan_nhanh(' in handler)
+    check(
+        'nhánh except gửi bong bóng `system` (ở lại khung chat) trước run_turn',
+        '"type": "system"' in handler and 'cau_roi_ve_bo_nao_chinh(' in handler,
+    )
+    from_except_on = ''
+    if fallback:
+        from_except_on = voice_turn[voice_turn.index('except Exception as exc:') :]
+    check(
+        'đường trót lọt XOÁ lỗi cũ trước khi đọc marker',
+        'voice_brain.xoa_loi_lan_nhanh()' in from_except_on,
+    )
+
+
+def options_endpoint_reports_last_error():
+    client = TestClient(main.app, base_url='http://127.0.0.1:7777')
+    voice_brain.xoa_loi_lan_nhanh()
+    response = client.get('/voice/options')
+    check('GET /voice/options 200', response.status_code == 200)
+    options = response.json() if response.status_code == 200 else {}
+    check('chưa lỗi: last_error là dict rỗng', options.get('last_error') == {})
+    voice_brain.ghi_loi_lan_nhanh(
+        'codex', 'Chưa kết nối ChatGPT (OAuth) ở trang Models.', now=2000.0
+    )
+    reported = client.get('/voice/options').json().get('last_error') or {}
+    check(
+        'có lỗi: last_error mang provider, label, error, at',
+        reported.get('provider') == 'codex'
+        and reported.get('label')
+        and 'ChatGPT' in reported.get('error', '')
+        and reported.get('at') == 2000.0,
+    )
+    voice_brain.xoa_loi_lan_nhanh()
+
+
+def settings_card_and_translations():
+    console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+    check(
+        'console.js vẽ last_error vào thẻ Giọng nói',
+        re.search(r"const (\w+) = \w+\.last_error \|\| \{\},\s*\w+ = \$\('v2LastErr'\)", console_js)
+        is not None,
+    )
+    for lang in ('vi', 'en'):
+        strings = json.loads(
+            (ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8')
+        )
+        template = strings.get('settings.v2_last_error', '')
+        check(
+            f'i18n {lang} có settings.v2_last_error đủ 3 chỗ trống',
+            all(slot in template for slot in ('{brain}', '{error}', '{min}')),
+        )
+        check(f'i18n {lang} không có gạch dài', not has_long_dash(template))
+
+
+def skipped_fast_lane_logged_once():
+    main._LAN_NHANH_DA_BAO.clear()
+    captured = io.StringIO()
+    skipped = main._bao_lan_nhanh_bo_qua
+    with redirect_stderr(captured):
+        standard_first = skipped({'mode': 'standard', 'provider': ''})
+        standard_again = skipped({'mode': 'standard', 'provider': ''})
+        fast_without_brain = skipped({'mode': 'fast', 'provider': ''})
+        unreadable = skipped(None)
+        fast_with_brain = skipped({'mode': 'fast', 'provider': 'claude'})
+    log = captured.getvalue()
+    check('chế độ chuẩn: không đi làn nhanh', standard_first is True and standard_again is True)
+    check('chế độ chuẩn: chỉ log MỘT lần', log.count('[voice lane]') == 3 and "'standard'" in log)
+    check(
+        'Làn nhanh nhưng chưa chọn bộ não: log nói đúng',
+        fast_without_brain is True and 'chưa chọn bộ não giọng' in log,
+    )
+    check('không đọc được cài đặt: log nói đúng', unreadable is True and 'không đọc được' in log)
+    check('Làn nhanh có bộ não: đi làn nhanh, không log', fast_with_brain is False)
+
+
+error_memory_and_notice()
+run_voice_turn_speaks_before_falling_back()
+options_endpoint_reports_last_error()
+settings_card_and_translations()
+skipped_fast_lane_logged_once()
 
 print()
-if _fails:
-    print('FAIL:', len(_fails), '->', '; '.join(_fails))
+if failures:
+    print('FAIL:', len(failures), '->', '; '.join(failures))
     raise SystemExit(1)
 print('OK - lan_nhanh_roi_ve_noi_ro')

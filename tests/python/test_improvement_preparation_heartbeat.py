@@ -1,6 +1,6 @@
-"""Workspace preparation that runs slowly or is cancelled, against the real lease and runner.
+"""Slow or cancelled workspace preparation, run through the real lease and trial runner.
 
-The adapter is inert, so nothing here reaches a native worker or a model.
+The adapter does nothing, so no native worker or model is ever reached.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -15,125 +15,128 @@ from unittest.mock import patch
 import improvement_trial_runner as runner_module
 import test_improvement_trial_runner as trial_runner_tests
 
-# Preparation sleeps a little past a 2 second lease, so only a working heartbeat keeps the
-# claim alive until it returns.
-SHORT_LEASE = 2
-PREPARE_DELAY = 2.4
+# The lease is cut to 2 seconds and preparation takes 2.4, so the claim survives only if
+# the heartbeat keeps renewing it while the filesystem work is going on.
+LEASE = 2
+SLOW_PREPARE = 2.4
+GATE_SECONDS = 5
 
 
 @contextlib.contextmanager
 def short_lease():
     with (
-        patch.object(runner_module, 'LEASE_SECONDS', SHORT_LEASE),
+        patch.object(runner_module, 'LEASE_SECONDS', LEASE),
         patch.object(runner_module, 'HEARTBEAT_SECONDS', 0.05),
     ):
         yield
 
 
 class PreparationHeartbeatTests(unittest.IsolatedAsyncioTestCase):
-    # Borrow the trial runner fixture wholesale: same store, guard, adapter and recorder.
-    _borrowed = trial_runner_tests.TrialRunnerTests
-    setUp = _borrowed.setUp
-    guard = _borrowed.guard
-    factory = _borrowed.factory
-    recorder = _borrowed.recorder
-    runner = _borrowed.runner
-    run_trial = _borrowed.run_trial
-    call = _borrowed.call
+    # Reuse the trial runner fixture as is: its store, guard, adapter and recorder.
+    _fixture = trial_runner_tests.TrialRunnerTests
+    setUp = _fixture.setUp
+    guard = _fixture.guard
+    factory = _fixture.factory
+    recorder = _fixture.recorder
+    runner = _fixture.runner
+    run_trial = _fixture.run_trial
+    call = _fixture.call
 
     @property
     def workspace(self):
         return self.f.trials.workspace
 
+    def wrap_prepare(self, before):
+        """Patch workspace.prepare so ``before()`` runs first, then the real prepare."""
+        real = self.workspace.prepare
+
+        def wrapped(*args, **kwargs):
+            before()
+            return real(*args, **kwargs)
+
+        return patch.object(self.workspace, 'prepare', side_effect=wrapped)
+
     def assert_refunded_before_engine(self):
-        """The call never reached the engine, was refunded, and left no attempt folder."""
-        self.assertIsNone(self.call()['engine_at'])
+        """No engine contact, a refunded call, and no attempt folder left behind."""
+        call = self.call()
+        self.assertIsNone(call['engine_at'])
         self.assertEqual(self.call()['status'], 'refunded')
-        attempt_dir, _ = self.workspace._paths(self.trial['trial_id'], 1)
-        self.assertFalse(attempt_dir.exists())
+        folder = self.workspace._paths(self.trial['trial_id'], 1)[0]
+        self.assertFalse(folder.exists())
 
     async def test_validating_heartbeat_renews_during_slow_workspace_preparation(self):
+        trials = self.f.trials
+        real_heartbeat = trials.heartbeat
+        in_prepare = threading.Event()
+        renewals = []
         real_prepare = self.workspace.prepare
-        real_heartbeat = self.f.trials.heartbeat
-        preparing = threading.Event()
-        beats_while_preparing = []
 
         def slow_prepare(*args, **kwargs):
-            preparing.set()
+            in_prepare.set()
             try:
-                time.sleep(PREPARE_DELAY)
+                time.sleep(SLOW_PREPARE)
                 return real_prepare(*args, **kwargs)
             finally:
-                preparing.clear()
+                in_prepare.clear()
 
-        def counting_heartbeat(*args, **kwargs):
-            beat = real_heartbeat(*args, **kwargs)
-            if preparing.is_set():
-                beats_while_preparing.append(beat)
-            return beat
+        def heartbeat_spy(*args, **kwargs):
+            renewed = real_heartbeat(*args, **kwargs)
+            if in_prepare.is_set():
+                renewals.append(renewed)
+            return renewed
 
-        original_deadline = self.trial['request']['deadline_at']
+        requested_deadline = self.trial['request']['deadline_at']
         with (
             short_lease(),
             patch.object(self.workspace, 'prepare', side_effect=slow_prepare),
-            patch.object(self.f.trials, 'heartbeat', side_effect=counting_heartbeat),
+            patch.object(trials, 'heartbeat', side_effect=heartbeat_spy),
         ):
-            result = await self.run_trial()
-        self.assertEqual(result['status'], 'completed', result['attempts'])
-        self.assertTrue(
-            beats_while_preparing, 'Filesystem preparation must not monopolize the heartbeat mutex'
-        )
-        # Renewing the lease must not stretch the deadline the owner asked for.
-        self.assertEqual(result['request']['deadline_at'], original_deadline)
+            outcome = await self.run_trial()
+        self.assertEqual(outcome['status'], 'completed', outcome['attempts'])
+        self.assertTrue(renewals, 'Filesystem preparation must not monopolize the heartbeat mutex')
+        # A renewed lease leaves the owner's requested deadline untouched.
+        self.assertEqual(outcome['request']['deadline_at'], requested_deadline)
         self.assertEqual(self.call()['status'], 'ok')
 
     async def test_withdrawal_during_slow_preparation_refunds_without_engine_ack(self):
-        real_prepare = self.workspace.prepare
-
-        def revoke_then_prepare(*args, **kwargs):
+        def withdraw_and_stall():
             self.revoked = True
-            time.sleep(PREPARE_DELAY)
-            return real_prepare(*args, **kwargs)
+            time.sleep(SLOW_PREPARE)
 
-        with (
-            short_lease(),
-            patch.object(self.workspace, 'prepare', side_effect=revoke_then_prepare),
-        ):
-            result = await self.run_trial()
-        self.assertEqual(result['status'], 'not_run')
+        with short_lease(), self.wrap_prepare(withdraw_and_stall):
+            outcome = await self.run_trial()
+        self.assertEqual(outcome['status'], 'not_run')
         self.assertNotIn('ack', self.log)
         self.assert_refunded_before_engine()
 
     async def test_repeated_cancellation_holds_ownership_until_preparation_thread_ends(self):
-        real_prepare = self.workspace.prepare
-        prepare_started, let_prepare_finish = threading.Event(), threading.Event()
+        entered, release = threading.Event(), threading.Event()
 
-        def gated_prepare(*args, **kwargs):
-            prepare_started.set()
-            if not let_prepare_finish.wait(5):
+        def wait_for_release():
+            entered.set()
+            if not release.wait(GATE_SECONDS):
                 raise TimeoutError('Test preparation gate was never released')
-            return real_prepare(*args, **kwargs)
 
-        with patch.object(self.workspace, 'prepare', side_effect=gated_prepare):
-            run = asyncio.create_task(self.run_trial())
+        with self.wrap_prepare(wait_for_release):
+            task = asyncio.create_task(self.run_trial())
             try:
-                self.assertTrue(await asyncio.to_thread(prepare_started.wait, 5))
-                # Cancel twice: a second cancel must not shake the task loose either.
+                self.assertTrue(await asyncio.to_thread(entered.wait, GATE_SECONDS))
+                # Two cancels in a row; neither may let the task finish early.
                 for _ in range(2):
-                    run.cancel()
+                    task.cancel()
                     await asyncio.sleep(0.02)
-                self.assertFalse(run.done())
-                # While the preparation thread still runs, nobody else may own the brain.
-                rival = self.workspace.acquire_brain_execution(self.f.owner.brain_id)
-                if rival is not None:
-                    rival.close()
+                self.assertFalse(task.done())
+                # The preparation thread is still busy, so the brain must stay owned.
+                other = self.workspace.acquire_brain_execution(self.f.owner.brain_id)
+                if other is not None:
+                    other.close()
                 self.assertIsNone(
-                    rival, 'Cancellation cannot release ownership before filesystem work ends'
+                    other, 'Cancellation cannot release ownership before filesystem work ends'
                 )
             finally:
-                let_prepare_finish.set()
-                settled = await asyncio.gather(run, return_exceptions=True)
-        self.assertIsInstance(settled[0], asyncio.CancelledError)
+                release.set()
+                outcomes = await asyncio.gather(task, return_exceptions=True)
+        self.assertIsInstance(outcomes[0], asyncio.CancelledError)
         self.assert_refunded_before_engine()
 
 

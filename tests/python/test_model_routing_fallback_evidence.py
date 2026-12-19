@@ -1,4 +1,4 @@
-"""Regression tests for model routing and fallback execution evidence."""
+"""Which model really ran: the fallback chain and Kanban jobs keep evidence of it."""
 
 from __future__ import annotations
 
@@ -9,54 +9,95 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-_TEST_DIR = Path(__file__).resolve().parent
-if str(_TEST_DIR) not in sys.path:
-    sys.path.insert(0, str(_TEST_DIR))
-from _paths import ROOT, SERVER  # noqa: E402,F401
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import _paths  # noqa: E402,F401  (puts server/ on sys.path)
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota_model_evidence_test_'))
-os.environ['NAOTA_STATE_DIR'] = str(_TMP / 'state')
-os.environ['BRAINS_DIR'] = str(_TMP / 'brains')
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota_model_evidence_test_'))
+os.environ['NAOTA_STATE_DIR'] = str(SCRATCH / 'state')
+os.environ['BRAINS_DIR'] = str(SCRATCH / 'brains')
 
 import pytest  # noqa: E402
 import aux_engine  # noqa: E402
 from tasks import TasksDeps, TasksFeature  # noqa: E402
 
+CONFIGURED = {'provider': 'anthropic-cli', 'model': 'claude-sonnet-4-6'}
+PRIMARY = ('anthropic-cli', 'claude-sonnet-4-6')
+FALLBACK_KEYS = ('fallback_from', 'fallback_reason')
 
-class _FakeEngine:
+
+def fails(message):
+    return [{'type': 'error', 'content': message}]
+
+
+def acts_then_fails(tool, message):
+    return [{'type': 'tool_call', 'name': tool}, {'type': 'error', 'content': message}]
+
+
+class ScriptedEngine:
+    """An engine that replays a fixed list of events and counts how often it was asked."""
+
     def __init__(
         self, provider: str, model: str, *, available: bool = True, events=None, tag: str = ''
     ):
-        self.provider, self.model, self._available = provider, model, available
-        self._events = list(events or [{'type': 'final', 'content': 'done'}])
-        self.tag, self.calls = tag, 0
+        self.provider = provider
+        self.model = model
+        self.tag = tag
+        self.calls = 0
+        self._up = available
+        self._script = list(events) if events else [{'type': 'final', 'content': 'done'}]
 
     def is_available(self) -> bool:
-        return self._available
+        return self._up
 
     def reset_session(self):
         return None
 
     async def query(self, _prompt: str):
         self.calls += 1
-        for ev in self._events:
-            yield ev
+        for event in self._script:
+            yield event
 
 
-def _make_feature(tmp_path: Path) -> tuple[Path, TasksFeature]:
+def primary_engine(**options):
+    return ScriptedEngine(*PRIMARY, **options)
+
+
+def drain(chain):
+    async def collect():
+        return [event async for event in chain.query('hello')]
+
+    return asyncio.run(collect())
+
+
+def reached_final(events):
+    return any(event.get('type') == 'final' for event in events)
+
+
+def evidence(engine):
+    return aux_engine.execution_info(engine, configured=CONFIGURED)
+
+
+def who(info):
+    return info['provider'], info['model'], info['fallback_from']
+
+
+def tasks_feature(tmp_path: Path) -> tuple[Path, TasksFeature]:
     brain = tmp_path / 'BrainModel'
     brain.mkdir(exist_ok=True)
 
-    def _atomic_mk(p, t):
-        Path(p).parent.mkdir(parents=True, exist_ok=True)
-        Path(p).write_text(t, encoding='utf-8')
+    def write_text(path, text):
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8')
 
     deps = TasksDeps(
-        brain_root=lambda _v: str(brain),
-        atomic_write_text=_atomic_mk,
-        execute_workflow=lambda *_a, **_k: iter(()),
-        workflows_dir=lambda b: Path(b) / 'workflows',
-        build_system_prompt=lambda _b: 'sys',
+        brain_root=lambda _value: str(brain),
+        atomic_write_text=write_text,
+        execute_workflow=lambda *_args, **_kwargs: iter(()),
+        workflows_dir=lambda root: Path(root) / 'workflows',
+        build_system_prompt=lambda _brain: 'sys',
         aux_model=lambda: None,
         safe_tools=[],
         state_dir=tmp_path / 'state',
@@ -64,269 +105,183 @@ def _make_feature(tmp_path: Path) -> tuple[Path, TasksFeature]:
     return brain, TasksFeature(deps)
 
 
-def test_fallback_chain_records_primary_and_fallback_evidence():
-    """_FallbackChain and execution_info record actual provider/model and fallback reason."""
-
-    async def _collect(chain):
-        return [ev async for ev in chain.query('hello')]
-
-    cfg = {'provider': 'anthropic-cli', 'model': 'claude-sonnet-4-6'}
-    aux_engine._COOLDOWN.clear()
+def test_the_chain_reports_what_ran_and_why_it_fell_back():
+    """_FallbackChain plus execution_info name the provider/model that ran and the fallback reason."""
+    cooldown = aux_engine._COOLDOWN
+    cooldown.clear()
     try:
-        # Case 1: healthy primary engine runs cleanly with no fallback.
-        p1, s1 = (
-            _FakeEngine('anthropic-cli', 'claude-sonnet-4-6'),
-            _FakeEngine('openrouter', 'openai/gpt-4o-mini'),
-        )
-        c1 = aux_engine._FallbackChain([p1, s1])
-        assert (
-            any(ev.get('type') == 'final' for ev in asyncio.run(_collect(c1)))
-            and p1.calls == 1
-            and s1.calls == 0
-        )
-        assert aux_engine.execution_info(c1, configured=cfg) == {
-            'provider': 'anthropic-cli',
-            'model': 'claude-sonnet-4-6',
-        }
+        # A healthy primary runs alone.
+        first, spare = primary_engine(), ScriptedEngine('openrouter', 'openai/gpt-4o-mini')
+        chain = aux_engine._FallbackChain([first, spare])
+        assert reached_final(drain(chain)) and (first.calls, spare.calls) == (1, 0)
+        assert evidence(chain) == dict(zip(('provider', 'model'), PRIMARY, strict=True))
 
-        # Case 2: primary fails before tool_call -> secondary runs and records fallback evidence.
-        aux_engine._COOLDOWN.clear()
-        p2 = _FakeEngine(
-            'anthropic-cli',
-            'claude-sonnet-4-6',
-            events=[{'type': 'error', 'content': 'rate limit 429'}],
-        )
-        s2 = _FakeEngine('openai', 'gpt-5-mini')
-        c2 = aux_engine._FallbackChain([p2, s2])
-        assert (
-            any(ev.get('type') == 'final' for ev in asyncio.run(_collect(c2)))
-            and p2.calls == 1
-            and s2.calls == 1
-        )
-        info2 = aux_engine.execution_info(c2, configured=cfg)
-        assert (info2['provider'], info2['model'], info2['fallback_from']) == (
-            'openai',
-            'gpt-5-mini',
-            'anthropic-cli',
-        )
-        assert '429' in info2['fallback_reason']
+        # The primary fails before any tool call: the second engine runs and the switch is recorded.
+        cooldown.clear()
+        first = primary_engine(events=fails('rate limit 429'))
+        spare = ScriptedEngine('openai', 'gpt-5-mini')
+        chain = aux_engine._FallbackChain([first, spare])
+        assert reached_final(drain(chain)) and (first.calls, spare.calls) == (1, 1)
+        info = evidence(chain)
+        assert who(info) == ('openai', 'gpt-5-mini', 'anthropic-cli')
+        assert '429' in info['fallback_reason']
 
-        # Case 3: primary in cooldown -> secondary runs directly with cooldown reason.
-        pc, sc = (
-            _FakeEngine('anthropic-cli', 'claude-sonnet-4-6'),
-            _FakeEngine('openai', 'gpt-5-mini'),
-        )
-        cc = aux_engine._FallbackChain([pc, sc])
-        assert (
-            any(ev.get('type') == 'final' for ev in asyncio.run(_collect(cc)))
-            and pc.calls == 0
-            and sc.calls == 1
-        )
-        infoc = aux_engine.execution_info(cc, configured=cfg)
-        assert (infoc['provider'], infoc['fallback_from']) == ('openai', 'anthropic-cli')
-        assert 'cooldown' in infoc['fallback_reason'].lower()
+        # The primary is now cooling down: the second engine runs straight away, citing the cooldown.
+        first, spare = primary_engine(), ScriptedEngine('openai', 'gpt-5-mini')
+        chain = aux_engine._FallbackChain([first, spare])
+        assert reached_final(drain(chain)) and (first.calls, spare.calls) == (0, 1)
+        info = evidence(chain)
+        assert (info['provider'], info['fallback_from']) == ('openai', 'anthropic-cli')
+        assert 'cooldown' in info['fallback_reason'].lower()
 
-        # Case 4: primary in cooldown, secondary fails, primary recovers -> NO self-fallback.
-        prec = _FakeEngine('anthropic-cli', 'claude-sonnet-4-6')
-        sfail = _FakeEngine(
-            'openai', 'gpt-5-mini', events=[{'type': 'error', 'content': 'rate limit 429'}]
-        )
-        crec = aux_engine._FallbackChain([prec, sfail])
-        assert (
-            any(ev.get('type') == 'final' for ev in asyncio.run(_collect(crec)))
-            and prec.calls == 1
-            and sfail.calls == 1
-        )
-        assert aux_engine.execution_info(crec, configured=cfg) == {
-            'provider': 'anthropic-cli',
-            'model': 'claude-sonnet-4-6',
-        }
+        # Still cooling, the second engine fails and the primary recovers: no fallback onto itself.
+        first = primary_engine()
+        spare = ScriptedEngine('openai', 'gpt-5-mini', events=fails('rate limit 429'))
+        chain = aux_engine._FallbackChain([first, spare])
+        assert reached_final(drain(chain)) and (first.calls, spare.calls) == (1, 1)
+        assert evidence(chain) == {'provider': PRIMARY[0], 'model': PRIMARY[1]}
 
-        # Case 5: primary fails AFTER tool_call -> chain stops without running secondary.
-        aux_engine._COOLDOWN.clear()
-        p5 = _FakeEngine(
-            'anthropic-cli',
-            'claude-sonnet-4-6',
-            events=[
-                {'type': 'tool_call', 'name': 'send'},
-                {'type': 'error', 'content': 'network reset'},
-            ],
-        )
-        s5 = _FakeEngine('openai', 'gpt-5-mini')
-        c5 = aux_engine._FallbackChain([p5, s5])
-        assert asyncio.run(_collect(c5))[-1]['type'] == 'error' and p5.calls == 1 and s5.calls == 0
-        assert 'network reset' in c5.last_run().get('error', '')
+        # The primary fails AFTER a tool call: the chain stops, the second engine never runs.
+        cooldown.clear()
+        first = primary_engine(events=acts_then_fails('send', 'network reset'))
+        spare = ScriptedEngine('openai', 'gpt-5-mini')
+        chain = aux_engine._FallbackChain([first, spare])
+        assert drain(chain)[-1]['type'] == 'error' and (first.calls, spare.calls) == (1, 0)
+        assert 'network reset' in chain.last_run().get('error', '')
 
-        # Case 6: primary unavailable -> secondary runs; single-engine mismatch also records fallback_from.
-        aux_engine._COOLDOWN.clear()
-        p6, s6 = (
-            _FakeEngine('anthropic-cli', 'claude-sonnet-4-6', available=False),
-            _FakeEngine('gemini', 'gemini-2.5-flash'),
-        )
-        c6 = aux_engine._FallbackChain([p6, s6])
-        assert any(ev.get('type') == 'final' for ev in asyncio.run(_collect(c6)))
-        info6 = aux_engine.execution_info(c6, configured=cfg)
-        assert (info6['provider'], info6['model'], info6['fallback_from']) == (
-            'gemini',
-            'gemini-2.5-flash',
-            'anthropic-cli',
-        )
-        assert info6['fallback_reason']
-        single = aux_engine.execution_info(
-            _FakeEngine('openrouter', 'openai/gpt-4o-mini'), configured=cfg
-        )
-        assert (single['provider'], single['fallback_from']) == (
-            'openrouter',
-            'anthropic-cli',
-        ) and single['fallback_reason']
+        # An unavailable primary hands over; a lone engine that differs from the setting also says so.
+        cooldown.clear()
+        first = primary_engine(available=False)
+        spare = ScriptedEngine('gemini', 'gemini-2.5-flash')
+        chain = aux_engine._FallbackChain([first, spare])
+        assert reached_final(drain(chain))
+        info = evidence(chain)
+        assert who(info) == ('gemini', 'gemini-2.5-flash', 'anthropic-cli')
+        assert info['fallback_reason']
+        lone = evidence(ScriptedEngine('openrouter', 'openai/gpt-4o-mini'))
+        assert (lone['provider'], lone['fallback_from']) == ('openrouter', 'anthropic-cli')
+        assert lone['fallback_reason']
 
-        # Case 7: primary unavailable and secondary runs and yields error (terminal all-fail & acted early return).
-        aux_engine._COOLDOWN.clear()
-        p7 = _FakeEngine('anthropic-cli', 'claude-sonnet-4-6', available=False)
-        s7 = _FakeEngine(
-            'openai', 'gpt-5-mini', events=[{'type': 'error', 'content': 'bad gateway 502'}]
-        )
-        c7 = aux_engine._FallbackChain([p7, s7])
-        assert asyncio.run(_collect(c7))[-1]['type'] == 'error' and p7.calls == 0 and s7.calls == 1
-        info7 = aux_engine.execution_info(c7, configured=cfg)
-        assert (info7['provider'], info7['model'], info7['fallback_from']) == (
-            'openai',
-            'gpt-5-mini',
-            'anthropic-cli',
-        )
-        assert info7['fallback_reason'] and '502' in c7.last_run().get('error', '')
+        # An unavailable primary and a failing second engine: every engine failed.
+        cooldown.clear()
+        first = primary_engine(available=False)
+        spare = ScriptedEngine('openai', 'gpt-5-mini', events=fails('bad gateway 502'))
+        chain = aux_engine._FallbackChain([first, spare])
+        assert drain(chain)[-1]['type'] == 'error' and (first.calls, spare.calls) == (0, 1)
+        info = evidence(chain)
+        assert who(info) == ('openai', 'gpt-5-mini', 'anthropic-cli')
+        assert info['fallback_reason'] and '502' in chain.last_run().get('error', '')
 
-        aux_engine._COOLDOWN.clear()
-        p8 = _FakeEngine('anthropic-cli', 'claude-sonnet-4-6', available=False)
-        s8 = _FakeEngine(
-            'gemini',
-            'gemini-2.5-flash',
-            events=[
-                {'type': 'tool_call', 'name': 'read'},
-                {'type': 'error', 'content': 'tool timeout'},
-            ],
+        # The second engine acted and then failed: the early return still keeps the evidence.
+        cooldown.clear()
+        first = primary_engine(available=False)
+        spare = ScriptedEngine(
+            'gemini', 'gemini-2.5-flash', events=acts_then_fails('read', 'tool timeout')
         )
-        c8 = aux_engine._FallbackChain([p8, s8])
-        assert asyncio.run(_collect(c8))[-1]['type'] == 'error' and p8.calls == 0 and s8.calls == 1
-        info8 = aux_engine.execution_info(c8, configured=cfg)
-        assert (info8['provider'], info8['model'], info8['fallback_from']) == (
-            'gemini',
-            'gemini-2.5-flash',
-            'anthropic-cli',
-        )
-        assert info8['fallback_reason'] and 'tool timeout' in c8.last_run().get('error', '')
+        chain = aux_engine._FallbackChain([first, spare])
+        assert drain(chain)[-1]['type'] == 'error' and (first.calls, spare.calls) == (0, 1)
+        info = evidence(chain)
+        assert who(info) == ('gemini', 'gemini-2.5-flash', 'anthropic-cli')
+        assert info['fallback_reason'] and 'tool timeout' in chain.last_run().get('error', '')
     finally:
-        aux_engine._COOLDOWN.clear()
+        cooldown.clear()
 
 
-def test_kanban_execute_and_card_surface_model_fallback_metadata(tmp_path: Path):
-    """Kanban _execute and _card must surface provider, model, fallback_from, and fallback_reason."""
+def test_a_kanban_job_and_its_card_show_the_fallback(tmp_path: Path):
+    """Kanban _execute and _card expose provider, model, fallback_from and fallback_reason."""
     aux_engine._COOLDOWN.clear()
-    brain, feat = _make_feature(tmp_path)
+    brain, feature = tasks_feature(tmp_path)
     try:
-        tid = feat.store.enqueue(
+        task_id = feature.store.enqueue(
             str(brain), 'Model audit', 'Run check', capability='files', status='ready'
         )
-        task = feat.store.get_task(tid)
-        primary = _FakeEngine(
-            'anthropic-cli',
-            'claude-sonnet-4-6',
-            events=[{'type': 'error', 'content': 'plan quota exhausted'}],
+        task = feature.store.get_task(task_id)
+        chain = aux_engine._FallbackChain(
+            [
+                primary_engine(events=fails('plan quota exhausted')),
+                ScriptedEngine(
+                    'openrouter',
+                    'openai/gpt-4o-mini',
+                    events=[{'type': 'final', 'content': 'Verified result'}],
+                ),
+            ]
         )
-        fallback = _FakeEngine(
-            'openrouter',
-            'openai/gpt-4o-mini',
-            events=[{'type': 'final', 'content': 'Verified result'}],
-        )
-        chain = aux_engine._FallbackChain([primary, fallback])
+
+        def make_claude(**kwargs):
+            return primary_engine(tag=kwargs.get('tag', ''))
 
         with (
-            patch.object(
-                aux_engine,
-                'read_spec',
-                return_value={'provider': 'anthropic-cli', 'model': 'claude-sonnet-4-6'},
-            ),
+            patch.object(aux_engine, 'read_spec', return_value=dict(CONFIGURED)),
             patch.object(aux_engine, 'apply', return_value=chain),
-            patch(
-                'tasks.claude_engine',
-                side_effect=lambda **kw: _FakeEngine(
-                    'anthropic-cli', 'claude-sonnet-4-6', tag=kw.get('tag', '')
-                ),
-            ),
+            patch('tasks.claude_engine', side_effect=make_claude),
         ):
-            res, err, _ask, meta = asyncio.run(feat._execute(task))
+            result, error, _asked, meta = asyncio.run(feature._execute(task))
 
-        assert not err and 'Verified result' in res
-        assert (meta['provider'], meta['model'], meta['fallback_from']) == (
-            'openrouter',
-            'openai/gpt-4o-mini',
-            'anthropic-cli',
-        )
+        assert not error and 'Verified result' in result
+        assert who(meta) == ('openrouter', 'openai/gpt-4o-mini', 'anthropic-cli')
         assert 'quota' in meta['fallback_reason'].lower()
-        card = TasksFeature._card({**task, 'metadata': meta})
-        for key in ('provider', 'model', 'fallback_from', 'fallback_reason'):
-            assert key in card['metadata'], key
+        card_meta = TasksFeature._card({**task, 'metadata': meta})['metadata']
+        missing = [key for key in ('provider', 'model', *FALLBACK_KEYS) if key not in card_meta]
+        assert not missing, missing
     finally:
         aux_engine._COOLDOWN.clear()
-        feat.store.close()
+        feature.store.close()
 
 
-def test_run_worker_preserves_run_metadata_and_clears_stale_fallback_on_retry(tmp_path: Path):
-    """_run_worker records provider/model on error and needs_input and clears stale fallback on clean retry."""
-    brain, feat = _make_feature(tmp_path)
+def test_the_worker_keeps_run_metadata_and_drops_a_stale_fallback(tmp_path: Path):
+    """_run_worker stores provider/model on error and needs_input, and a clean retry drops old fallback keys."""
+    brain, feature = tasks_feature(tmp_path)
     try:
-        tid = feat.store.enqueue(
+        stale = {
+            'provider': 'openrouter',
+            'model': 'openai/gpt-4o-mini',
+            'fallback_from': 'anthropic-cli',
+            'fallback_reason': 'rate limit 429',
+        }
+        task_id = feature.store.enqueue(
             str(brain),
             'Retry model audit',
             'Run check',
             capability='files',
             status='ready',
-            metadata={
-                'provider': 'openrouter',
-                'model': 'openai/gpt-4o-mini',
-                'fallback_from': 'anthropic-cli',
-                'fallback_reason': 'rate limit 429',
-            },
+            metadata=stale,
         )
 
-        async def _step(
-            wid: str, res: str = '', err: str = '', ask: bool = False, **meta_extra
+        async def run_once(
+            worker: str, res: str = '', err: str = '', ask: bool = False, **run_meta
         ) -> dict:
-            async def _exec(_task):
-                return (
-                    res,
-                    err,
-                    ask,
-                    {
-                        'route': 'auto',
-                        'capability': 'files',
-                        'execution_mode': 'auto',
-                        'tool_calls': ['Read'],
-                        **meta_extra,
-                    },
-                )
+            meta = {
+                'route': 'auto',
+                'capability': 'files',
+                'execution_mode': 'auto',
+                'tool_calls': ['Read'],
+                **run_meta,
+            }
 
-            feat._execute = _exec
-            await feat._run_worker(feat.store.claim(tid, wid), wid)
-            return feat.store.get_task(tid)
+            async def scripted_execute(_task):
+                return res, err, ask, meta
 
-        async def _run_sequence():
-            # 1) Transient error on primary clears stale fallback_from/fallback_reason.
-            t_err = await _step(
-                'w1', err='connection reset', provider='anthropic-cli', model='claude-sonnet-4-6'
-            )
-            assert t_err['status'] == 'ready'
-            assert (t_err['metadata']['provider'], t_err['metadata']['model']) == (
-                'anthropic-cli',
-                'claude-sonnet-4-6',
-            )
-            assert (
-                'fallback_from' not in t_err['metadata']
-                and 'fallback_reason' not in t_err['metadata']
-            )
+            feature._execute = scripted_execute
+            await feature._run_worker(feature.store.claim(task_id, worker), worker)
+            return feature.store.get_task(task_id)
 
-            # 2) needs_input after fallback records current provider/model/fallback and qa.
-            t_ask = await _step(
+        def on_primary(meta):
+            return (meta['provider'], meta['model']) == PRIMARY
+
+        def no_fallback(meta):
+            return not any(key in meta for key in FALLBACK_KEYS)
+
+        async def scenario():
+            # A passing error on the primary drops the stale fallback keys.
+            after_error = await run_once(
+                'w1', err='connection reset', provider=PRIMARY[0], model=PRIMARY[1]
+            )
+            assert after_error['status'] == 'ready'
+            assert on_primary(after_error['metadata'])
+            assert no_fallback(after_error['metadata'])
+
+            # needs_input after a fallback records the current provider, model and fallback.
+            asking = await run_once(
                 'w2',
                 res='[[NEEDS_INPUT]] Target branch?',
                 ask=True,
@@ -335,61 +290,36 @@ def test_run_worker_preserves_run_metadata_and_clears_stale_fallback_on_retry(tm
                 fallback_from='anthropic-cli',
                 fallback_reason='rate limit 429',
             )
-            assert t_ask['status'] == 'blocked' and t_ask['block_kind'] == 'needs_input'
-            assert (
-                t_ask['metadata']['provider'],
-                t_ask['metadata']['model'],
-                t_ask['metadata']['fallback_from'],
-            ) == ('openai', 'gpt-5-mini', 'anthropic-cli')
+            assert (asking['status'], asking['block_kind']) == ('blocked', 'needs_input')
+            assert who(asking['metadata']) == ('openai', 'gpt-5-mini', 'anthropic-cli')
 
-            # 3) Clean needs_input retry on primary clears stale fallback_from/fallback_reason.
-            feat.store.answer(tid, 'main')
-            t_ask2 = await _step(
+            # A clean needs_input retry on the primary drops the stale fallback keys.
+            feature.store.answer(task_id, 'main')
+            asking_again = await run_once(
                 'w3',
                 res='[[NEEDS_INPUT]] Confirm deploy?',
                 ask=True,
-                provider='anthropic-cli',
-                model='claude-sonnet-4-6',
+                provider=PRIMARY[0],
+                model=PRIMARY[1],
             )
-            assert (t_ask2['metadata']['provider'], t_ask2['metadata']['model']) == (
-                'anthropic-cli',
-                'claude-sonnet-4-6',
-            )
-            assert (
-                'fallback_from' not in t_ask2['metadata']
-                and 'fallback_reason' not in t_ask2['metadata']
-            )
+            assert on_primary(asking_again['metadata'])
+            assert no_fallback(asking_again['metadata'])
 
-            # 4) Clean completion retry on primary preserves qa and keeps fallback keys absent.
-            feat.store.answer(tid, 'yes')
-            t_done = await _step(
-                'w4',
-                res='Verified clean primary run',
-                provider='anthropic-cli',
-                model='claude-sonnet-4-6',
+            # A clean finish on the primary keeps qa and still has no fallback keys.
+            feature.store.answer(task_id, 'yes')
+            finished = await run_once(
+                'w4', res='Verified clean primary run', provider=PRIMARY[0], model=PRIMARY[1]
             )
-            assert t_done['status'] == 'done' and t_done['metadata'].get('qa')
-            assert (t_done['metadata']['provider'], t_done['metadata']['model']) == (
-                'anthropic-cli',
-                'claude-sonnet-4-6',
-            )
-            assert (
-                'fallback_from' not in t_done['metadata']
-                and 'fallback_reason' not in t_done['metadata']
-            )
-            card = TasksFeature._card(t_done)
-            assert (card['metadata']['provider'], card['metadata']['model']) == (
-                'anthropic-cli',
-                'claude-sonnet-4-6',
-            )
-            assert (
-                'fallback_from' not in card['metadata']
-                and 'fallback_reason' not in card['metadata']
-            )
+            assert finished['status'] == 'done' and finished['metadata'].get('qa')
+            assert on_primary(finished['metadata'])
+            assert no_fallback(finished['metadata'])
+            card_meta = TasksFeature._card(finished)['metadata']
+            assert on_primary(card_meta)
+            assert no_fallback(card_meta)
 
-        asyncio.run(_run_sequence())
+        asyncio.run(scenario())
     finally:
-        feat.store.close()
+        feature.store.close()
 
 
 if __name__ == '__main__':

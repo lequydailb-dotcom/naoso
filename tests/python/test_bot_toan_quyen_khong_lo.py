@@ -1,18 +1,22 @@
-"""A full-access dedicated bot never shows technical text to customers, and never rewrites the owner's model.
+"""Full-access customer bots never leak technical text, and never change the owner's model.
 
-    python tests/run.py bot_toan_quyen_khong_lo      (NO network)
+    python tests/run.py bot_toan_quyen_khong_lo      (offline)
 
-A bot at "Toàn quyền" runs the owner's own engine path. Two pieces of that path were written for the OWNER:
-  1. `_tg_ket` glued "⚠ Có lỗi giữa lượt: ..." and the Codex model warning onto the reply. Fine for the owner on
-     Telegram, wrong in a customer group. For a bot they now go to `canh_bao`, which the bot log shows the owner.
-  2. When the model was not in the Codex catalog, the turn "self-healed" by writing the owner's MAIN model. For a bot
-     that model is the Agent's, so a customer bot changed the owner's own brain.
+A bot set to "Toàn quyền" goes through the same engine path as the owner, and two parts of that
+path were built with only the owner in mind:
+  1. `_tg_ket` appended "⚠ Có lỗi giữa lượt: ..." and the Codex model warning to the reply. That is
+     useful to the owner on Telegram and wrong in a customer group, so for a bot both now land in
+     `canh_bao`, which the owner reads in the bot log.
+  2. When a model was missing from the Codex catalog, the turn "healed" itself by rewriting the
+     owner's MAIN model. For a bot that model belongs to its Agent, so a customer chat ended up
+     changing the owner's own brain.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-toanquyen-')
 try:
@@ -22,82 +26,105 @@ except Exception:
 
 import main  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{str(detail)[:300]}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{str(detail)[:300]}]'))
+    if not passed:
+        failed.append(label)
 
 
-# ---- 1. _tg_ket ----
-chu = main._tg_ket('Dạ còn hàng ạ', ['a.jpg'], "⚠ Model 'x' đã tự đổi.\n\n", ['hub sập'])
+def region_before(text, marker, width):
+    """The `width` characters that come right before `marker` in `text`."""
+    at = text.index(marker)
+    return text[at - width : at]
+
+
+# 1. How _tg_ket assembles a reply for the owner and for a customer.
+ANSWER = 'Dạ còn hàng ạ'
+MODEL_WARNING = "⚠ Model 'x' đã tự đổi.\n\n"
+owner_reply = main._tg_ket(ANSWER, ['a.jpg'], MODEL_WARNING, ['hub sập'])
+customer_reply = main._tg_ket(ANSWER, ['a.jpg'], MODEL_WARNING, ['hub sập'], khach=True)
+customer_notes = customer_reply.get('canh_bao', '')
+
 check(
     'owner channel unchanged: warning on top, mid-turn error at the bottom',
-    chu['text'].startswith('⚠ Model')
-    and chu['text'].endswith('⚠ Có lỗi giữa lượt: hub sập')
-    and 'canh_bao' not in chu,
-    chu,
+    owner_reply['text'].startswith('⚠ Model')
+    and owner_reply['text'].endswith('⚠ Có lỗi giữa lượt: hub sập')
+    and 'canh_bao' not in owner_reply,
+    owner_reply,
 )
-khach = main._tg_ket(
-    'Dạ còn hàng ạ', ['a.jpg'], "⚠ Model 'x' đã tự đổi.\n\n", ['hub sập'], khach=True
+check(
+    'customer bot: the reply is only the answer', customer_reply['text'] == ANSWER, customer_reply
 )
-check('customer bot: the reply is only the answer', khach['text'] == 'Dạ còn hàng ạ', khach)
-# The files a turn wrote are the owner's, never a customer's (see test_bot_no_turn_files.py).
-check('customer bot: no engine-gathered file rides along', khach['files'] == [], khach)
-check('owner channel keeps its files', chu['files'] == ['a.jpg'], chu)
+# Files produced during a turn belong to the owner, never to a customer (see test_bot_no_turn_files.py).
+check(
+    'customer bot: no engine-gathered file rides along',
+    customer_reply['files'] == [],
+    customer_reply,
+)
+check('owner channel keeps its files', owner_reply['files'] == ['a.jpg'], owner_reply)
 check(
     'customer bot: warning and error go to canh_bao for the bot log',
-    "Model 'x'" in khach.get('canh_bao', '') and 'hub sập' in khach.get('canh_bao', ''),
-    khach,
+    "Model 'x'" in customer_notes and 'hub sập' in customer_notes,
+    customer_reply,
 )
 check(
     'customer bot, clean turn: no canh_bao at all',
     'canh_bao' not in main._tg_ket('Dạ', [], '', [], khach=True),
 )
 
-# ---- 2. wiring in the engine core ----
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-core = src[src.index('async def _tg_answer_engine(') : src.index('async def _tg_help_text(')]
-# Every branch (Codex, Claude Code, the API engines, Antigravity CLI and Grok Build) replies through one helper.
+# 2. The wiring inside the engine core.
+main_code = (SERVER / 'main.py').read_text(encoding='utf-8')
+engine_core = main_code[
+    main_code.index('async def _tg_answer_engine(') : main_code.index('async def _tg_help_text(')
+]
+# All branches (Codex, Claude Code, the API engines, Antigravity CLI, Grok Build) reply via one helper.
+reply_returns = engine_core.count('return _engine_reply(')
 check(
     'every reply of the engine core marks a full-access bot as a customer turn',
-    core.count('_tg_ket(') == 1 and core.count('khach=turn.bot_full)') == 1 and core.count('return _engine_reply(') == 4,
-    core.count('return _engine_reply('),
+    engine_core.count('_tg_ket(') == 1
+    and engine_core.count('khach=turn.bot_full)') == 1
+    and reply_returns == 4,
+    reply_returns,
 )
-i = core.index('_set_main_model(settings, "openai-oauth", model)')
+SELF_HEAL = '_set_main_model(settings, "openai-oauth", model)'
+before_heal = region_before(engine_core, SELF_HEAL, 400)
 check(
     "the Codex model self-heal never writes the owner's main model for a bot (nor an agent turn)",
-    'owner_model = not turn.bot_full and not turn.agent\n        if owner_model:' in core[i - 400 : i],
-    core[i - 400 : i],
+    'owner_model = not turn.bot_full and not turn.agent\n        if owner_model:' in before_heal,
+    before_heal,
 )
-# the dashboard WebSocket path had the same overwrite. A session with a pinned model (an agent chat pins its
-# agent's model) fixes only its pin; the owner's main model is rewritten only when the stale model came from it.
-ws = src[src.index('async def websocket_endpoint(') :]
-j = ws.index('_set_main_model(settings, "openai-oauth", model)')
+# The dashboard WebSocket path had the same overwrite. A session with a pinned model (agent chats
+# pin their agent's model) only repairs that pin; the owner's main model is rewritten only when
+# the outdated model came from it.
+websocket_code = main_code[main_code.index('async def websocket_endpoint(') :]
+wide_window = region_before(websocket_code, SELF_HEAL, 900)
+near_window = region_before(websocket_code, SELF_HEAL, 200)
 check(
     "dashboard Codex self-heal: a pinned session fixes its pin, not the owner's main model",
-    # the store write runs in a worker thread (performance stage 3); either form is the same call.
+    # The store write happens in a worker thread (performance stage 3); both spellings are one call.
     (
-        't.store.set_pinned_model(t.sid, "openai-oauth", model)' in ws[j - 900 : j]
+        't.store.set_pinned_model(t.sid, "openai-oauth", model)' in wide_window
         or 'asyncio.to_thread(t.store.set_pinned_model, t.sid, "openai-oauth", model)'
-        in ws[j - 900 : j]
+        in wide_window
     )
-    and 'else:' in ws[j - 200 : j],
-    ws[j - 900 : j],
+    and 'else:' in near_window,
+    wide_window,
 )
+runtime_file = SERVER / 'chatbot_runtime.py'
 check(
     'chatbot_runtime puts canh_bao in the bot log',
-    "(out or {}).get('canh_bao')" in (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8'),
+    "(out or {}).get('canh_bao')" in runtime_file.read_text(encoding='utf-8'),
 )
 
-# main.py keeps one em dash on purpose (a regex that parses memory lines), so it is not checked here.
-for f in (SERVER / 'chatbot_runtime.py', __import__('pathlib').Path(__file__)):
-    check(f'no em dash in {f.name}', chr(0x2014) not in f.read_text(encoding='utf-8'))
+# main.py deliberately keeps one em dash (inside a regex that parses memory lines), so it is skipped.
+for path in (runtime_file, Path(__file__)):
+    check(f'no em dash in {path.name}', chr(0x2014) not in path.read_text(encoding='utf-8'))
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failed:
+    print(f'ĐỎ {len(failed)} mục: ' + ', '.join(failed))
     sys.exit(1)
 print('Tất cả xanh.')

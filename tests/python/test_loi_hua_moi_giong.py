@@ -1,23 +1,22 @@
-"""The empty-promise detector must catch EVERY way of speaking (mình / em / tôi).
+"""The empty-promise detector has to recognise a promise in EVERY voice (mình / em / tôi).
 
     python tests/run.py loi_hua_moi_giong
 
-Split out of `test_xung_ho.py`, which was removed because forms of address are
-each user's own choice, not a system rule. This part was worth keeping since it
-has nothing to do with that rule: `background_status.detect_promise` appends a
-correction line when Naota promises something it will not do. A pattern that
-only knew one voice ("em ... báo lại") would go quiet the moment the voice
-changed, and nothing would complain.
+This came out of `test_xung_ho.py`. That file was dropped because how a user wants to be addressed
+is their own choice, not a system rule, but this part had nothing to do with that rule and stays:
+`background_status.detect_promise` adds a correction line whenever Naota promises something it is
+not going to do. A pattern that knew only one voice ("em ... báo lại") would stop firing as soon as
+the voice changed, and no test would notice.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path before the server imports below)
 import sys
 
 import background_status
 
-failed_labels = []
+failures = []
 
-# One sentence per voice and wording that must be flagged as a promise.
+# Each of these, in its own voice and wording, has to be flagged as a promise.
 PROMISES = (
     'Ok, mình sẽ báo lại sau nhé',
     'Mình đang dò lại code, có kết quả mình báo ngay',
@@ -31,22 +30,25 @@ PLAIN_REPORT = 'Doanh thu hôm nay 4,2 triệu, tăng 12% so hôm qua.'
 
 
 def verify(label, passed):
-    print(f'       {"ok  " if passed else "FAIL"} {label}')
+    mark = 'ok  ' if passed else 'FAIL'
+    print(f'       {mark} {label}')
     if not passed:
-        failed_labels.append(label)
+        failures.append(label)
 
 
-def is_flagged(sentence):
+def flagged_as_promise(sentence):
     return bool(background_status.detect_promise(sentence, 'vi'))
 
 
-for sentence in PROMISES:
-    verify(f'promise detected: {sentence[:40]!r}', is_flagged(sentence))
-
-verify('a sentence with no promise gets no wrongful correction', not is_flagged(PLAIN_REPORT))
+for promise in PROMISES:
+    verify(f'promise detected: {promise[:40]!r}', flagged_as_promise(promise))
+verify(
+    'a sentence with no promise gets no wrongful correction',
+    not flagged_as_promise(PLAIN_REPORT),
+)
 
 print()
-if failed_labels:
-    print(f'ĐỎ {len(failed_labels)} mục: ' + '; '.join(failed_labels[:4]))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + '; '.join(failures[:4]))
     sys.exit(1)
 print('Tất cả xanh.')

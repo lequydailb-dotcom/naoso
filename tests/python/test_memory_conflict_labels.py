@@ -1,178 +1,165 @@
-"""Memory recall flags a conflict only when two records state different things about one specific subject.
+"""Recall reports a memory conflict only for two records that disagree on one specific subject.
 
-    python tests/run.py memory_conflict_labels
+Run with `python tests/run.py memory_conflict_labels`. No model, no network.
 
-Bug: retrieve() paired any two recalled records of different files that shared a `subject`, and the
-subject was the text before the first ":" of a paragraph, else the heading. A report listed generic labels ("Vì sao:"),
-but any other shared label still collided. One brain prefixes memories with a brand tag ("GROUP: ...", "SOHO: ..."):
-57 files got subject `group` and the chat showed a false conflict almost every turn (1844 file pairs). Shared headings
-did the same: "## Bài học (tự học)", which the core itself writes into every memory/agents/<slug>/MEMORY.md, and
-"Liên quan", "Luật chủ đạo", "Quyết định đã chốt".
+The bug: retrieve() paired any two recalled records from different files whose `subject`
+matched, and the subject was simply the text before a paragraph's first ":" (or else its
+heading). A report had added generic labels such as "Vì sao:", yet every other shared label
+still collided. One brain starts its memories with a brand tag ("GROUP: ...", "SOHO: ..."), so
+57 files had subject `group` and chat showed a bogus conflict on nearly every turn (1844 file
+pairs). Shared headings did the same: "## Bài học (tự học)", which the core writes into every
+memory/agents/<slug>/MEMORY.md, plus "Liên quan", "Luật chủ đạo" and "Quyết định đã chốt".
 
-The rule now (server/memory_index.py, _label_subject): a subject comes only from a leading label of two or more words
-that is not generic. A one-word label is a tag; a real label right behind it still counts, scoped by the tag. A heading
-never makes a subject. Checked here with a real index on a temporary brain:
-- the false positives from the report give no conflict, also at the scale of the report;
-- "Giá gói Pro: 500k" against "Giá gói Pro: 700k" in two files is still a conflict, with or without a tag in front.
-No model call, no network.
+The current rule (`_label_subject` in server/memory_index.py): only a leading label of at least
+two words that is not generic yields a subject. A one-word label is a tag; a real label right
+after it still counts, prefixed by the tag. Headings never yield a subject. A real index on a
+temporary brain is used to check that:
+- the false positives from the report produce no conflict, including at the report's scale;
+- "Giá gói Pro: 500k" in one file and "Giá gói Pro: 700k" in another is still a conflict,
+  with or without a tag in front.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path)
 import os
 import sys
 import tempfile
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-conflict-labels-'))
-try:
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:  # noqa: BLE001
-    pass
 
 import memory_index  # noqa: E402
-from memory_index import MemoryIndex, _label_subject  # noqa: E402
 
-fails = []
-
-
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+failures = []
 
 
-def recall(files: dict, query: str, limit: int = 12):
-    """Write `files` into a fresh brain and recall `query` from a fresh index."""
-    root = Path(tempfile.mkdtemp(prefix='naota-conflict-labels-'))
-    brain = root / 'b'
-    for relative, text in files.items():
-        path = brain / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding='utf-8')
-    return MemoryIndex(root / 'state').retrieve(brain, query, limit=limit)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:400] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-def files_of(got) -> set:
-    return {record['content_ref'] for record in got.records}
+def recall(files, query, limit=12):
+    """Lay `files` out in a new brain and run `query` against a new index over it."""
+    workdir = Path(tempfile.mkdtemp(prefix='naota-conflict-labels-'))
+    brain = workdir / 'b'
+    for rel_path, body in files.items():
+        target = brain / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding='utf-8')
+    return memory_index.MemoryIndex(workdir / 'state').retrieve(brain, query, limit=limit)
 
 
-def conflict_files(got) -> list:
-    by_id = {record['record_id']: record['content_ref'] for record in got.records}
-    return [tuple(sorted((by_id.get(a), by_id.get(b)))) for a, b in got.conflicts]
+def recalled_files(result):
+    return {record['content_ref'] for record in result.records}
 
 
-FACT = '---\ntype: business\n---\n'
+def conflicting_pairs(result):
+    file_of = {record['record_id']: record['content_ref'] for record in result.records}
+    return [
+        tuple(sorted((file_of.get(left), file_of.get(right)))) for left, right in result.conflicts
+    ]
 
-# ═════ 1. The subject rule on its own ═════
-check(
-    'a specific label is the subject',
-    _label_subject('- Giá gói Pro: 500k một tháng.') == 'gia goi pro',
-)
-check(
-    'a one-word tag is not a subject',
-    _label_subject('GROUP: khách sỉ được giảm 10 phần trăm.') == '',
-)
-check(
-    'a bold one-word tag is not a subject', _label_subject('**SOHO:** giao hàng trong ngày.') == ''
-)
-check(
-    'a real label behind a tag counts, scoped by the tag',
-    _label_subject('GROUP: Giá gói Pro: 500k.') == 'group gia goi pro',
-    _label_subject('GROUP: Giá gói Pro: 500k.'),
-)
-check(
-    'a generic label behind a tag is still nothing',
-    _label_subject('GROUP: Lưu ý: gọi trước khi giao.') == '',
-)
-check(
-    'two tags in a row are nothing (one level only)', _label_subject('GROUP: SOHO: giá 500k.') == ''
-)
-check('a generic label is not a subject', _label_subject('**Vì sao:** chủ dặn.') == '')
-check(
-    'a section name written as a label is not a subject',
-    _label_subject('**Quyết định đã chốt:** dùng giao hàng nhanh.') == '',
-)
-check('no label, no subject', _label_subject('Khách sỉ được giảm 10 phần trăm.') == '')
 
-# ═════ 2. False positives from the report ═════
-got = recall(
+def expect_no_conflict(label, result):
+    check(label, not result.conflicts, conflicting_pairs(result))
+
+
+FRONT = '---\ntype: business\n---\n'
+
+# Part 1: the subject rule by itself.
+SUBJECT_CASES = [
+    ('a specific label is the subject', '- Giá gói Pro: 500k một tháng.', 'gia goi pro'),
+    ('a one-word tag is not a subject', 'GROUP: khách sỉ được giảm 10 phần trăm.', ''),
+    ('a bold one-word tag is not a subject', '**SOHO:** giao hàng trong ngày.', ''),
+    (
+        'a real label behind a tag counts, scoped by the tag',
+        'GROUP: Giá gói Pro: 500k.',
+        'group gia goi pro',
+    ),
+    ('a generic label behind a tag is still nothing', 'GROUP: Lưu ý: gọi trước khi giao.', ''),
+    ('two tags in a row are nothing (one level only)', 'GROUP: SOHO: giá 500k.', ''),
+    ('a generic label is not a subject', '**Vì sao:** chủ dặn.', ''),
+    (
+        'a section name written as a label is not a subject',
+        '**Quyết định đã chốt:** dùng giao hàng nhanh.',
+        '',
+    ),
+    ('no label, no subject', 'Khách sỉ được giảm 10 phần trăm.', ''),
+]
+for label, paragraph, subject in SUBJECT_CASES:
+    found = memory_index._label_subject(paragraph)
+    check(label, found == subject, found)
+
+# Part 2: the false positives listed in the report.
+result = recall(
     {
-        'memory/facts/group-si.md': FACT
+        'memory/facts/group-si.md': FRONT
         + 'GROUP: khách sỉ mua trên 10 hộp được giảm 10 phần trăm.\n',
-        'memory/facts/group-giao.md': FACT
+        'memory/facts/group-giao.md': FRONT
         + 'GROUP: giao hàng nội thành trong ngày, ngoại thành hai ngày.\n',
     },
     'GROUP khách sỉ giảm giá và giao hàng',
 )
-check('brand tag: both facts are recalled', len(got.records) == 2, files_of(got))
-check(
-    'brand tag: two unrelated GROUP facts are no conflict', not got.conflicts, conflict_files(got)
-)
+check('brand tag: both facts are recalled', len(result.records) == 2, recalled_files(result))
+expect_no_conflict('brand tag: two unrelated GROUP facts are no conflict', result)
 check(
     'brand tag: no context item names a conflict',
-    not any(item.conflicts_with for item in got.context_items()),
+    not any(item.conflicts_with for item in result.context_items()),
 )
 
-got = recall(
-    {
-        f'memory/facts/group-{n}.md': FACT
-        + f'**GROUP:** chương trình khuyến mãi số {n} cho khách sỉ, áp dụng tới cuối tháng.\n'
-        for n in range(12)
-    },
-    'GROUP chương trình khuyến mãi khách sỉ',
+many_group_files = {
+    f'memory/facts/group-{n}.md': FRONT
+    + f'**GROUP:** chương trình khuyến mãi số {n} cho khách sỉ, áp dụng tới cuối tháng.\n'
+    for n in range(12)
+}
+result = recall(many_group_files, 'GROUP chương trình khuyến mãi khách sỉ')
+check(
+    'brand tag at scale: many GROUP files recalled',
+    len(result.records) >= 6,
+    len(result.records),
 )
-check('brand tag at scale: many GROUP files recalled', len(got.records) >= 6, len(got.records))
-check('brand tag at scale: no conflict', not got.conflicts, conflict_files(got))
+expect_no_conflict('brand tag at scale: no conflict', result)
 
-lessons = '# {name}\n\nViết ngắn gọn.\n\n## Bài học (tự học)\n- {lesson}\n'
-got = recall(
-    {
-        'memory/agents/sales/MEMORY.md': lessons.format(
-            name='Sales', lesson='Báo giá luôn kèm phí ship cho khách.'
-        ),
-        'memory/agents/writer/MEMORY.md': lessons.format(
-            name='Writer', lesson='Bài Facebook giữ dưới 150 chữ cho khách.'
-        ),
-        'memory/agents/support/MEMORY.md': lessons.format(
-            name='Support', lesson='Trả lời khách trong 5 phút đầu.'
-        ),
-    },
-    'bài học tự học cho khách',
-)
+AGENT_MEMORY = '# {name}\n\nViết ngắn gọn.\n\n## Bài học (tự học)\n- {lesson}\n'
+agent_lessons = {
+    'sales': ('Sales', 'Báo giá luôn kèm phí ship cho khách.'),
+    'writer': ('Writer', 'Bài Facebook giữ dưới 150 chữ cho khách.'),
+    'support': ('Support', 'Trả lời khách trong 5 phút đầu.'),
+}
+agent_files = {
+    f'memory/agents/{slug}/MEMORY.md': AGENT_MEMORY.format(name=name, lesson=lesson)
+    for slug, (name, lesson) in agent_lessons.items()
+}
+result = recall(agent_files, 'bài học tự học cho khách')
 check(
     'core lessons heading: all three agent memories recalled',
-    {
-        'memory/agents/sales/MEMORY.md',
-        'memory/agents/writer/MEMORY.md',
-        'memory/agents/support/MEMORY.md',
-    }
-    <= files_of(got),
-    files_of(got),
+    set(agent_files) <= recalled_files(result),
+    recalled_files(result),
 )
-check(
-    "core lessons heading: '## Bài học (tự học)' in several agents is no conflict",
-    not got.conflicts,
-    conflict_files(got),
+expect_no_conflict(
+    "core lessons heading: '## Bài học (tự học)' in several agents is no conflict", result
 )
 
-sections = (
-    FACT
-    + '# {title}\n\n{body}\n\n## Liên quan\n- {link}\n\n## Luật chủ đạo\n{rule}\n\n## Quyết định đã chốt\n{decision}\n'
+SECTIONED = (
+    FRONT
+    + '# {title}\n\n{body}\n\n## Liên quan\n- {link}\n\n## Luật chủ đạo\n{rule}\n\n'
+    + '## Quyết định đã chốt\n{decision}\n'
 )
-got = recall(
+result = recall(
     {
-        'memory/facts/hop-qua.md': sections.format(
+        'memory/facts/hop-qua.md': SECTIONED.format(
             title='Hộp quà Tết',
             body='Hộp quà Tết giá 120 nghìn.',
             link='[[Tết]] và [[Hộp quà]]',
             rule='Luôn gói giấy đỏ cho hộp quà.',
             decision='Chốt nhập 500 hộp quà trước rằm tháng chạp.',
         ),
-        'memory/facts/giao-hang.md': sections.format(
+        'memory/facts/giao-hang.md': SECTIONED.format(
             title='Giao hàng',
             body='Giao nội thành 20 nghìn.',
             link='[[Ship]] và [[Grab]]',
@@ -184,60 +171,59 @@ got = recall(
 )
 check(
     'shared headings: both files recalled',
-    files_of(got) == {'memory/facts/hop-qua.md', 'memory/facts/giao-hang.md'},
-    files_of(got),
+    recalled_files(result) == {'memory/facts/hop-qua.md', 'memory/facts/giao-hang.md'},
+    recalled_files(result),
 )
-check(
-    "shared headings: 'Liên quan', 'Luật chủ đạo', 'Quyết định đã chốt' are no conflict",
-    not got.conflicts,
-    conflict_files(got),
+expect_no_conflict(
+    "shared headings: 'Liên quan', 'Luật chủ đạo', 'Quyết định đã chốt' are no conflict", result
 )
 
-got = recall(
+result = recall(
     {
-        'memory/facts/chot-a.md': FACT
+        'memory/facts/chot-a.md': FRONT
         + '**Quyết định đã chốt:** dùng Grab cho mọi đơn gấp trong nội thành.\n',
-        'memory/facts/chot-b.md': FACT
+        'memory/facts/chot-b.md': FRONT
         + '**Quyết định đã chốt:** nhập thêm 500 hộp quà trước Tết.\n',
     },
     'quyết định đã chốt grab hộp quà',
 )
-check('section name as a label: both recalled', len(got.records) == 2, files_of(got))
-check('section name as a label: no conflict', not got.conflicts, conflict_files(got))
+check('section name as a label: both recalled', len(result.records) == 2, recalled_files(result))
+expect_no_conflict('section name as a label: no conflict', result)
 
-# ═════ 3. Real conflicts are still flagged ═════
-pro_pair = ('memory/facts/gia-pro-a.md', 'memory/facts/gia-pro-b.md')
-got = recall(
+# Part 3: a real disagreement is still reported.
+PRO_A, PRO_B = 'memory/facts/gia-pro-a.md', 'memory/facts/gia-pro-b.md'
+result = recall(
     {
-        pro_pair[0]: FACT + '- Giá gói Pro: 500k một tháng.\n',
-        pro_pair[1]: FACT + '- Giá gói Pro: 700k một tháng.\n',
+        PRO_A: FRONT + '- Giá gói Pro: 500k một tháng.\n',
+        PRO_B: FRONT + '- Giá gói Pro: 700k một tháng.\n',
     },
     'giá gói pro bao nhiêu',
 )
 check(
     'CANARY: the same specific subject with two values in two files is a conflict',
-    conflict_files(got) == [pro_pair],
-    conflict_files(got),
+    conflicting_pairs(result) == [(PRO_A, PRO_B)],
+    conflicting_pairs(result),
 )
-ids = {item.id: item.conflicts_with for item in got.context_items()}
+partners = {item.id: item.conflicts_with for item in result.context_items()}
 check(
     'CANARY: each side of the conflict names the other',
-    len(ids) == 2 and all(len(other) == 1 and other[0] in ids for other in ids.values()),
-    ids,
+    len(partners) == 2
+    and all(len(others) == 1 and others[0] in partners for others in partners.values()),
+    partners,
 )
 
-got = recall(
+result = recall(
     {
-        pro_pair[0]: FACT + 'GROUP: Giá gói Pro: 500k một tháng.\n',
-        pro_pair[1]: FACT + 'GROUP: Giá gói Pro: 700k một tháng.\n',
-        'memory/facts/soho-pro.md': FACT + 'SOHO: Giá gói Pro: 900k một tháng.\n',
+        PRO_A: FRONT + 'GROUP: Giá gói Pro: 500k một tháng.\n',
+        PRO_B: FRONT + 'GROUP: Giá gói Pro: 700k một tháng.\n',
+        'memory/facts/soho-pro.md': FRONT + 'SOHO: Giá gói Pro: 900k một tháng.\n',
     },
     'giá gói pro bao nhiêu',
 )
 check(
     'CANARY: behind a brand tag the same subject is still a conflict',
-    conflict_files(got) == [pro_pair],
-    conflict_files(got),
+    conflicting_pairs(result) == [(PRO_A, PRO_B)],
+    conflicting_pairs(result),
 )
 
 check(
@@ -247,7 +233,7 @@ check(
 )
 
 print()
-if fails:
-    print(f'FAIL - {len(fails)} check(s): ' + '; '.join(fails))
+if failures:
+    print(f'FAIL - {len(failures)} check(s): ' + '; '.join(failures))
     raise SystemExit(1)
 print('OK - test_memory_conflict_labels: all pass')

@@ -1,10 +1,12 @@
-"""T3: các chỗ nối giữa nhịp thích nghi (P), bộ phán xử (J) và học trong đội (L) qua main.py thật.
+"""T3: the seams between the adaptive pulse (P), the judge (J) and team learning (L), exercised
+through the real main.py.
 
     python tests/run.py t3_integration -v
 
-Không model nào được gọi: chốt chặn làm test DỪNG NGAY nếu có đường nào dựng engine thật (engine nhóm, chat, Cộng hưởng,
-phán xử). Kiểm: vòng nhịp dựng bộ phán xử, lý do related_review/wait_unblocked có người phục vụ, hàm gửi của bộ phán xử
-đăng tin chủ động đúng ngữ cảnh, mục "judge" của trang nhịp không lỗi.
+No model is ever called: a guard STOPS the test the moment any path tries to build a real engine
+(team engine, chat, Resonance, judge). Checked: the pulse loop builds the judge, the
+related_review / wait_unblocked / reaction_review reasons have someone serving them, the judge's
+sender posts proactive messages into the right chat, and the pulse page's "judge" section works.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -14,111 +16,103 @@ from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-t3-int-')
 os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
-BR = Path(tempfile.mkdtemp(prefix='naota-t3-int-brain-'))
-(BR / 'agents').mkdir()
-(BR / 'agents' / 'lan.md').write_text(
-    '---\nname: Lan\nrole: Trợ lý\n---\nBạn là Lan.\n', encoding='utf-8', newline='\n'
-)
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-t3-int-brain-'))
+agents_dir = BRAIN / 'agents'
+agents_dir.mkdir()
+lan_profile = '---\nname: Lan\nrole: Trợ lý\n---\nBạn là Lan.\n'
+(agents_dir / 'lan.md').write_text(lan_profile, encoding='utf-8', newline='\n')
 
 import main  # noqa: E402
 import agent_judge  # noqa: E402
 import agent_pulse_host  # noqa: E402
-import resonance_store as RS  # noqa: E402
+import resonance_store  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    tail = f'  {str(detail)[:400]}' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failures.append(label)
 
 
 class RealEngineUsed(AssertionError):
     pass
 
 
-def _no_real_engine(*a, **k):
+def refuse_real_engine(*_args, **_kwargs):
     raise RealEngineUsed('test tried to build a REAL engine')
 
 
-main.team_engine.build = _no_real_engine
-main.claude_engine = _no_real_engine
-main.CodexCLI = _no_real_engine
+main.team_engine.build = refuse_real_engine
+main.claude_engine = refuse_real_engine
+main.CodexCLI = refuse_real_engine
 check(
     'chốt phán xử không dựng engine thật đang bật cho test',
     os.environ.get('NAOTA_NO_REAL_JUDGE_ENGINE') == '1',
 )
 
-rs = main._resonance_store()
-BK = main._brain_key(str(BR))
-owner = RS.Principal('owner', 'owner', BK)
-lan = rs.agent_set_enabled(owner, 'lan', True)
+goals = main._resonance_store()
+brain_key = main._brain_key(str(BRAIN))
+lan = goals.agent_set_enabled(resonance_store.Principal('owner', 'owner', brain_key), 'lan', True)
+lan_key = lan['agent_key']
+lan_dm = f'dm:{lan_key}'
 
-host = main._pulse_host()
+
+def judge():
+    return main._AGENT_JUDGE[0]
+
+
+pulse = main._pulse_host()
 check(
     'vòng nhịp dựng bộ phán xử cùng lúc (sau khởi động lại lý do chờ có người phục vụ)',
-    main._AGENT_JUDGE[0] is not None,
+    judge() is not None,
 )
-handlers = dict(agent_pulse_host._REASON_HANDLERS)
+served_codes = set(agent_pulse_host._REASON_HANDLERS)
 check(
     'lý do related_review và wait_unblocked có hàm phục vụ của bộ phán xử',
-    'related_review' in handlers and 'wait_unblocked' in handlers,
+    {'related_review', 'wait_unblocked'} <= served_codes,
 )
-check(
-    "bộ phán xử có hàm gửi tin (không còn 'no_sender')",
-    main._judge_send in main._AGENT_JUDGE[0]._senders,
-)
+check("bộ phán xử có hàm gửi tin (không còn 'no_sender')", main._judge_send in judge()._senders)
 check(
     'host nhịp nối payload phán xử của nhóm (judge_daily qua runner._judge_caps, review T3 J P1); chat riêng rỗng',
-    host.deps.judge_payload(f"dm:{lan['agent_key']}") == {}
-    and main._learn_judge_payload(f"dm:{lan['agent_key']}") == {},
+    pulse.deps.judge_payload(lan_dm) == {} and main._learn_judge_payload(lan_dm) == {},
 )
 
-view = agent_pulse_host.view(rs, lan['agent_key'])
+pulse_view = agent_pulse_host.view(goals, lan_key)
+sections = pulse_view['parts']
 check(
     "trang nhịp có mục 'judge' của bộ phán xử, không lỗi chữ ký",
-    'judge' in view['parts'] and 'error' not in (view['parts']['judge'] or {}),
-    view['parts'].get('judge'),
+    'judge' in sections and 'error' not in (sections['judge'] or {}),
+    sections.get('judge'),
 )
 
-S = main.get_store().create_session(brain=str(BR), channel='agent:lan')
-main._pulse_dm_session = lambda key: (S, 'lan')
-before = len(main.get_store().get_messages(S))
-got = main._judge_send(
-    {
-        'agent_key': lan['agent_key'],
-        'context_ref': f"dm:{lan['agent_key']}",
-        'decision_id': 7,
-        'source_event': 'goal:g1',
-    },
+chat_store = main.get_store()
+dm_session = chat_store.create_session(brain=str(BRAIN), channel='agent:lan')
+main._pulse_dm_session = lambda key: (dm_session, 'lan')
+count_before = len(chat_store.get_messages(dm_session))
+posted = main._judge_send(
+    {'agent_key': lan_key, 'context_ref': lan_dm, 'decision_id': 7, 'source_event': 'goal:g1'},
     {'draft': 'Anh xem giúp mục tiêu g1'},
     'send',
 )
-msgs = main.get_store().get_messages(S)
+dm_messages = chat_store.get_messages(dm_session)
+newest = dm_messages[-1]
 check(
     'hàm gửi của bộ phán xử đăng đúng một tin chủ động vào chat riêng của trợ lý',
-    got
-    and len(msgs) == before + 1
-    and msgs[-1]['role'] == 'assistant'
-    and 'mục tiêu g1' in msgs[-1]['content'],
-    (got, msgs[-1:]),
+    posted
+    and len(dm_messages) == count_before + 1
+    and newest['role'] == 'assistant'
+    and 'mục tiêu g1' in newest['content'],
+    (posted, dm_messages[-1:]),
 )
-check(
-    'hàm gửi bỏ qua bản nháp rỗng',
-    main._judge_send(
-        {'agent_key': lan['agent_key'], 'context_ref': f"dm:{lan['agent_key']}"},
-        {'draft': ' '},
-        'send',
-    )
-    is None,
+blank_draft = main._judge_send(
+    {'agent_key': lan_key, 'context_ref': lan_dm}, {'draft': ' '}, 'send'
 )
+check('hàm gửi bỏ qua bản nháp rỗng', blank_draft is None)
 
-# ═════ phần L: lượt xem xét reaction, mục bài học, hạn mức, bộ gửi riêng ═════
+# ---- part L: reaction review, the lessons section, daily budget, its own sender ----
 import asyncio  # noqa: E402
 import agent_budget  # noqa: E402
 import agent_ledger  # noqa: E402
@@ -128,59 +122,63 @@ check(
     'lý do reaction_review có hàm phục vụ của phần L',
     'reaction_review' in agent_pulse_host._REASON_HANDLERS,
 )
+lessons = sections.get('lessons')
 check(
     "trang nhịp có mục 'lessons' của phần L (chữ ký fn(store, agent_key)), không lỗi",
-    'lessons' in view['parts']
-    and 'error' not in (view['parts']['lessons'] or {})
-    and view['parts']['lessons'].get('slug') == 'lan',
-    view['parts'].get('lessons'),
+    'lessons' in sections
+    and 'error' not in (sections['lessons'] or {})
+    and sections['lessons'].get('slug') == 'lan',
+    lessons,
 )
 check(
     'hạn mức ngày import được và nối kho mặc định (P và J gọi lười try_spend(key, purpose))',
-    agent_budget.try_spend(lan['agent_key'], 'scan') == (True, '')
-    and agent_budget.try_spend(lan['agent_key'], 'proactive_judge') == (True, ''),
+    all(
+        agent_budget.try_spend(lan_key, purpose) == (True, '')
+        for purpose in ('scan', 'proactive_judge')
+    ),
 )
 main._learn_register_sender()
+review_sender = agent_review.ReviewHost.on_judge_send
 check(
     'bộ gửi riêng của lượt xem xét reaction đã đăng ký với bộ phán xử',
-    any(
-        getattr(f, '__func__', None) is agent_review.ReviewHost.on_judge_send
-        for f in main._AGENT_JUDGE[0]._senders
-    ),
+    any(getattr(sender, '__func__', None) is review_sender for sender in judge()._senders),
+)
+review_draft = main._judge_send(
+    {'agent_key': lan_key, 'context_ref': lan_dm, 'decision_id': 8},
+    {'draft': 'Bản sửa', 'origin': 'reaction_review'},
+    'send',
 )
 check(
     'hàm gửi chung của phán xử bỏ qua tin của lượt xem xét reaction (không gửi hai lần)',
-    main._judge_send(
-        {'agent_key': lan['agent_key'], 'context_ref': f"dm:{lan['agent_key']}", 'decision_id': 8},
-        {'draft': 'Bản sửa', 'origin': 'reaction_review'},
-        'send',
-    )
-    is None,
+    review_draft is None,
 )
-mid = main.get_store().append_message(S, 'assistant', 'Câu trả lời của Lan')
-lg = main.get_store().set_dm_reaction(
-    S, mid, value='sad', reasons=['too_long'], nonce='t3int-1', agent_key=lan['agent_key']
+answer_id = chat_store.append_message(dm_session, 'assistant', 'Câu trả lời của Lan')
+reaction = chat_store.set_dm_reaction(
+    dm_session, answer_id, value='sad', reasons=['too_long'], nonce='t3int-1', agent_key=lan_key
 )
-main._feedback_projector().project('dm', lg['log_id'])
-rr = agent_ledger.WakeReasons(rs).reasons(
-    agent_key=lan['agent_key'], code='reaction_review', status='pending'
-)
-check('reaction trên tin của trợ lý bật Auto tạo lý do reaction_review', len(rr) == 1)
-res = asyncio.run(agent_review.default().serve_reaction_review(rr[0])) if rr else {}
-rows = agent_ledger.CallLedger(rs).rows(reason_ref=f"wr:{rr[0]['id']}") if rr else []
+main._feedback_projector().project('dm', reaction['log_id'])
+wake_reasons = agent_ledger.WakeReasons(goals)
+pending_reviews = wake_reasons.reasons(agent_key=lan_key, code='reaction_review', status='pending')
+check('reaction trên tin của trợ lý bật Auto tạo lý do reaction_review', len(pending_reviews) == 1)
+review_result = {}
+ledger_rows = []
+if pending_reviews:
+    review_result = asyncio.run(agent_review.default().serve_reaction_review(pending_reviews[0]))
+    ledger_rows = agent_ledger.CallLedger(goals).rows(reason_ref=f"wr:{pending_reviews[0]['id']}")
 check(
     'lượt xem xét qua main.py: chốt chặn engine thật, lượt hoàn, lý do giữ pending',
-    res.get('outcome') == 'engine_error'
-    and rows
-    and rows[0]['status'] == 'refunded'
-    and agent_ledger.WakeReasons(rs).get(rr[0]['id'])['status'] == 'pending',
-    (res, rows),
+    review_result.get('outcome') == 'engine_error'
+    and ledger_rows
+    and ledger_rows[0]['status'] == 'refunded'
+    and agent_ledger.WakeReasons(goals).get(pending_reviews[0]['id'])['status'] == 'pending',
+    (review_result, ledger_rows),
 )
 
 check(
     'ghép T3: nhãn của chủ không mở cửa sổ quay lại (móc policy_change của phán xử là no-op có chủ đích)',
-    main._AGENT_JUDGE[0].policy_change is main._judge_policy_change_noop,
+    judge().policy_change is main._judge_policy_change_noop,
 )
 
-print(f"\n{'FAIL' if fails else 'PASS'} - test_t3_integration: {len(fails)} lỗi")
-raise SystemExit(1 if fails else 0)
+verdict = 'FAIL' if failures else 'PASS'
+print(f'\n{verdict} - test_t3_integration: {len(failures)} lỗi')
+raise SystemExit(1 if failures else 0)

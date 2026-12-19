@@ -1,20 +1,20 @@
-"""On Windows Codex receives `windows.sandbox`, so `--sandbox workspace-write` can really write.
+"""On Windows Codex is given `windows.sandbox`, so `--sandbox workspace-write` can write files.
 
     python tests/run.py codex_windows_sandbox
 
-The bug: without `[windows] sandbox` in config.toml, Codex on Windows silently turns
-`workspace-write` into `read-only`. Every `auto` background job on a native Windows install
-was unable to save its output and stopped as though waiting for the owner. Passing
-`windows.sandbox="unelevated"` (no admin prompt) makes the session genuinely
-`workspace-write`; the reporter confirmed it on codex-cli 0.162.1.
+The fault: when config.toml has no `[windows] sandbox`, Codex on Windows quietly runs
+`workspace-write` as `read-only`. On native Windows installs every `auto` background job could
+not save what it made and stopped as if it were waiting for the owner. Adding
+`windows.sandbox="unelevated"` (no admin prompt) gives a real `workspace-write` session, which
+the reporter confirmed on codex-cli 0.162.1.
 
-Checked here, with Windows simulated since CI runs on Linux:
-  1. Windows with a sandbox: both the `codex exec` argv and the `codex app-server` argv
-     carry the override
-  2. full access (no sandbox): no override
-  3. not Windows: no override, argv unchanged
-  4. a `[windows] sandbox` already set in that Codex home's config.toml is respected (no
-     override that would win over it)
+CI runs on Linux, so Windows is faked here. Checked:
+  1. on Windows with a sandbox, the override is in both the `codex exec` argv and the
+     `codex app-server` argv;
+  2. with full access and no sandbox, it is left out;
+  3. off Windows, it is left out and argv stays as it was;
+  4. if the Codex home's config.toml already picks a `[windows] sandbox`, Naota adds nothing
+     that would override that choice.
 """
 
 import _paths  # noqa: F401
@@ -28,95 +28,95 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-codex-wi
 import claude_cli  # noqa: E402
 import codex_steer  # noqa: E402
 
-fails = []
-OVERRIDE = 'windows.sandbox="unelevated"'
+failures = []
+SANDBOX_FLAG = 'windows.sandbox="unelevated"'
 
 
-def check(name, cond, extra='') -> None:
-    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + detail)
-    if not cond:
-        fails.append(name)
+def check(label, passed, shown='') -> None:
+    tail = f'  {str(shown)[:400]}' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-def has_override(argv):
-    """True when argv contains the pair `-c windows.sandbox="unelevated"`."""
-    return any(flag == '-c' and value == OVERRIDE for flag, value in zip(argv, argv[1:]))
+def carries_flag(argv):
+    """True when `-c` is directly followed by the windows.sandbox value somewhere in argv."""
+    pairs = zip(argv, argv[1:])
+    return ('-c', SANDBOX_FLAG) in pairs
 
 
-def codex_home(config_text=None, prefix='naota-codex-win-home-'):
-    home = Path(tempfile.mkdtemp(prefix=prefix))
-    if config_text is not None:
-        (home / 'config.toml').write_text(config_text, encoding='utf-8')
-    return home
+def new_codex_home(prefix, config=None):
+    folder = Path(tempfile.mkdtemp(prefix=prefix))
+    if config is not None:
+        (folder / 'config.toml').write_text(config, encoding='utf-8')
+    return folder
 
 
-def make_cli(sandbox, home):
-    cli = claude_cli.CodexCLI(cwd=tempfile.mkdtemp(prefix='naota-codex-win-cwd-'), tag='bg-test')
-    cli.codex_home = str(home)
-    cli.sandbox = sandbox
+def codex_cli(sandbox, home):
+    workdir = tempfile.mkdtemp(prefix='naota-codex-win-cwd-')
+    cli = claude_cli.CodexCLI(cwd=workdir, tag='bg-test')
     cli.transport = 'ws'
+    cli.codex_home, cli.sandbox = str(home), sandbox
     return cli
 
 
-def app_server_argv(cli):
+def server_argv(cli):
     return codex_steer._args(cli, None)
 
 
-plain_home = codex_home('model = "gpt-5"\n')
+def running_on_windows(answer):
+    return patch.object(claude_cli, '_windows', lambda: answer)
 
-with patch.object(claude_cli, '_windows', lambda: True):
-    # 1. Sandboxed runs on Windows.
-    writer = make_cli('workspace-write', plain_home)
+
+home_with_model = new_codex_home('naota-codex-win-home-', 'model = "gpt-5"\n')
+
+with running_on_windows(True):
+    # Sandboxed runs on Windows.
+    writer = codex_cli('workspace-write', home_with_model)
     exec_argv = writer._build_args()
-    serve_argv = app_server_argv(writer)
-    check('1. codex exec carries windows.sandbox', has_override(exec_argv), exec_argv)
+    before_exec = exec_argv[: exec_argv.index('exec')]
+    check('1. codex exec gets windows.sandbox', carries_flag(exec_argv), exec_argv)
+    check('1. the flag comes ahead of the exec subcommand', carries_flag(before_exec), exec_argv)
     check(
-        '1. the override sits before the exec subcommand',
-        has_override(exec_argv[: exec_argv.index('exec')]),
+        '1. --sandbox workspace-write is passed as before',
+        'workspace-write' in exec_argv,
         exec_argv,
     )
-    check('1. --sandbox workspace-write is still passed', 'workspace-write' in exec_argv, exec_argv)
-    check('1. codex app-server carries windows.sandbox', has_override(serve_argv), serve_argv)
+    app_argv = server_argv(writer)
+    check('1. codex app-server gets windows.sandbox', carries_flag(app_argv), app_argv)
     check(
-        '1. read-only gets it too',
-        has_override(make_cli('read-only', plain_home)._build_args()),
+        '1. a read-only sandbox gets it as well',
+        carries_flag(codex_cli('read-only', home_with_model)._build_args()),
     )
 
-    # 2. No sandbox at all.
-    unrestricted = make_cli(None, plain_home)
+    # Full access, no sandbox.
+    open_cli = codex_cli(None, home_with_model)
     check(
-        '2. full access: no override',
-        not has_override(unrestricted._build_args())
-        and not has_override(app_server_argv(unrestricted)),
+        '2. full access: no flag anywhere',
+        not carries_flag(open_cli._build_args()) and not carries_flag(server_argv(open_cli)),
     )
 
-    # 4. The user's own choice in config.toml wins.
-    configured_home = codex_home(
-        '[windows]\nsandbox = "elevated"\n', prefix='naota-codex-win-home2-'
-    )
-    respects_config = make_cli('workspace-write', configured_home)
+    # A choice already made in config.toml wins.
+    chosen_home = new_codex_home('naota-codex-win-home2-', '[windows]\nsandbox = "elevated"\n')
+    chosen = codex_cli('workspace-write', chosen_home)
     check(
-        '4. config.toml choice kept (exec)',
-        not has_override(respects_config._build_args()),
-        respects_config._build_args(),
+        '4. the config.toml choice stands (exec)',
+        not carries_flag(chosen._build_args()),
+        chosen._build_args(),
     )
+    check('4. the config.toml choice stands (app-server)', not carries_flag(server_argv(chosen)))
+    empty_home = new_codex_home('naota-codex-win-home3-')
     check(
-        '4. config.toml choice kept (app-server)',
-        not has_override(app_server_argv(respects_config)),
-    )
-    bare_home = codex_home(prefix='naota-codex-win-home3-')
-    check(
-        '4. no config.toml at all: override added',
-        has_override(make_cli('workspace-write', bare_home)._build_args()),
+        '4. with no config.toml the flag is added',
+        carries_flag(codex_cli('workspace-write', empty_home)._build_args()),
     )
 
-# 3. Linux and macOS are left alone.
-with patch.object(claude_cli, '_windows', lambda: False):
-    posix_cli = make_cli('workspace-write', plain_home)
-    check('3. Linux/macOS: no override (exec)', not has_override(posix_cli._build_args()))
-    check('3. Linux/macOS: no override (app-server)', not has_override(app_server_argv(posix_cli)))
+# Linux and macOS keep argv as it was.
+with running_on_windows(False):
+    other_os = codex_cli('workspace-write', home_with_model)
+    check('3. Linux/macOS: no flag (exec)', not carries_flag(other_os._build_args()))
+    check('3. Linux/macOS: no flag (app-server)', not carries_flag(server_argv(other_os)))
 
-if fails:
-    raise SystemExit(f'{len(fails)} check(s) failed: {fails}')
+if failures:
+    raise SystemExit(f'{len(failures)} check(s) failed: {failures}')
 print('all ok')

@@ -1,13 +1,16 @@
-"""Ollama máy nhà nhận được công cụ, tool đọc file bóc được PDF/Word, chip Apple được tính là GPU.
+"""Local Ollama gets tools, the file reader extracts PDF and Word text, Apple chips count as GPU.
 
-    python tests/run.py ollama_local_tool_pdf      (KHÔNG mạng, KHÔNG cần Ollama)
+Run alone:  python tests/run.py ollama_local_tool_pdf
+No network and no Ollama needed.
 
-Lỗi đã gặp trên Mac mini:
-  1. Chọn Ollama (Local) thì model "không có quyền tool": `_api_stream_mcp` chỉ nạp tool cho một danh sách provider mà danh sách
-     đó thiếu `ollama-local`, nên nhánh `ollama_local_chat_with_mcp` không bao giờ chạy.
-  2. `naota_read_file` đọc PDF/DOCX bằng `read_text`, ra toàn mã nhị phân.
-  4. Trang Local Model trên chip Apple ghi "Chạy bằng CPU và RAM" trong khi Ollama chạy 100% GPU: gợi ý model chỉ coi là GPU khi có
-     VRAM rời, và nhận diện chip bằng `uname -m` (Python bản Intel qua Rosetta thấy x86_64).
+Found on a Mac mini:
+  1. With Ollama (Local) selected the model "has no tool access". `_api_stream_mcp` loads tools
+     only for a list of providers, `ollama-local` was missing from it, and so the
+     `ollama_local_chat_with_mcp` branch never ran.
+  2. `naota_read_file` read PDF and DOCX through `read_text` and returned binary noise.
+  4. On Apple silicon the Local Model page said "runs on CPU and RAM" while Ollama ran fully on
+     the GPU: recommendations only counted a GPU with dedicated VRAM, and the chip was detected
+     with `uname -m`, which an Intel Python under Rosetta reports as x86_64.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -35,73 +38,76 @@ import main  # noqa: E402
 import ollama_catalog  # noqa: E402
 import ollama_local  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{str(detail)[:300]}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    tail = '' if passed else f'  [{str(detail)[:300]}]'
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failures.append(label)
 
 
-# ============================================================
-# 1. Ollama (Local) được nạp công cụ
-# ============================================================
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-i = src.index('async def _api_stream_mcp(')
-than = src[i : src.index('\nasync def ', i + 10) if '\nasync def ' in src[i + 10 :] else len(src)]
-# nhánh có thể bọc trong `_boc(...)` (cờ phiên Coding), vẫn là gọi thẳng *_chat_with_mcp.
-nhanh = set(
-    re.findall(r'prov == "([a-z-]+)":\s*\n\s*return (?:_boc\()?engine\.\w+_chat_with_mcp', than)
-)
+# Part 1: Ollama (Local) is handed the tools.
+main_py = (SERVER / 'main.py').read_text(encoding='utf-8')
+function_start = main_py.index('async def _api_stream_mcp(')
+has_next = '\nasync def ' in main_py[function_start + 10 :]
+function_end = main_py.index('\nasync def ', function_start + 10) if has_next else len(main_py)
+function_body = main_py[function_start:function_end]
+# A branch may be wrapped in `_boc(...)` (the Coding session flag); it still calls
+# *_chat_with_mcp directly.
+TOOL_BRANCH = r'prov == "([a-z-]+)":\s*\n\s*return (?:_boc\()?engine\.\w+_chat_with_mcp'
+tool_branches = set(re.findall(TOOL_BRANCH, function_body))
 check(
     'tìm thấy các nhánh có tool của _api_stream_mcp',
-    {'ollama-local', 'openrouter', 'deepseek'} <= nhanh,
-    nhanh,
+    {'ollama-local', 'openrouter', 'deepseek'} <= tool_branches,
+    tool_branches,
 )
+tool_providers = set(main._API_TOOL_PROVIDERS)
 check(
     'mọi provider có nhánh tool đều được nạp tool (CANARY chống sót như ollama-local)',
-    nhanh <= set(main._API_TOOL_PROVIDERS),
-    nhanh - set(main._API_TOOL_PROVIDERS),
+    tool_branches <= tool_providers,
+    tool_branches - tool_providers,
 )
 
-goi = {}
+captured = {}
 
 
-async def _discover(mode, **kw):
+async def one_builtin_tool(mode, **_options):
     return [{'name': 'naota_read_file'}], {'naota_read_file': 'builtin'}
 
 
-async def _ollama_local(key, model, messages, reasoning, tools, route):
-    goi['tools'] = tools
+async def record_tools(key, model, messages, reasoning, tools, route):
+    captured['tools'] = tools
     yield {'type': 'text', 'content': 'ok'}
 
 
-goc = (
+saved = (
     main.mcp_hub.discover_all,
     main.mcp_hub.registry_inventory,
     main.engine.ollama_local_chat_with_mcp,
     main._hub_enabled,
 )
-main.mcp_hub.discover_all = _discover
-main.mcp_hub.registry_inventory = lambda *a, **k: ([], {})
-main.engine.ollama_local_chat_with_mcp = _ollama_local
+main.mcp_hub.discover_all = one_builtin_tool
+main.mcp_hub.registry_inventory = lambda *_args, **_options: ([], {})
+main.engine.ollama_local_chat_with_mcp = record_tools
 main._hub_enabled = lambda: True
 try:
 
-    async def _chay():
-        out = main._api_stream_mcp(
+    async def run_turn():
+        stream = main._api_stream_mcp(
             'ollama-local', '', 'qwen3.5:9b', [{'role': 'user', 'content': 'đọc file a.md'}]
         )
-        if asyncio.iscoroutine(out):
-            out = await out
-        return [ev async for ev in out]
+        if asyncio.iscoroutine(stream):
+            stream = await stream
+        return [event async for event in stream]
 
-    evs = asyncio.run(_chay())
+    asyncio.run(run_turn())
+    handed = [tool['name'] for tool in captured.get('tools') or []]
     check(
         'Ollama (Local) đi nhánh có tool và nhận đủ tool của hub',
-        [t['name'] for t in goi.get('tools') or []] == ['naota_read_file'],
-        goi,
+        handed == ['naota_read_file'],
+        captured,
     )
 finally:
     (
@@ -109,148 +115,166 @@ finally:
         main.mcp_hub.registry_inventory,
         main.engine.ollama_local_chat_with_mcp,
         main._hub_enabled,
-    ) = goc
+    ) = saved
 
-# ============================================================
-# 2. Bóc chữ PDF và Word
-# ============================================================
-TMP = Path(tempfile.mkdtemp(prefix='naota-doc-text-'))
+# Part 2: extracting text from PDF and Word files.
+WORKDIR = Path(tempfile.mkdtemp(prefix='naota-doc-text-'))
 
 
-def pdf_mot_trang(text: str) -> bytes:
-    """Một PDF tối giản có đúng một dòng chữ, viết tay bằng thư viện chuẩn (không cần công cụ tạo PDF nào)."""
-    stream = f'BT /F1 12 Tf 72 720 Td ({text}) Tj ET'.encode()
-    objs = [
+def single_page_pdf(text: str) -> bytes:
+    """Hand-assemble the smallest PDF holding one line of text, using only the standard library."""
+    content = f'BT /F1 12 Tf 72 720 Td ({text}) Tj ET'.encode()
+    objects = [
         b'<< /Type /Catalog /Pages 2 0 R >>',
         b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
         b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
-        b'<< /Length ' + str(len(stream)).encode() + b' >>\nstream\n' + stream + b'\nendstream',
+        b'<< /Length ' + str(len(content)).encode() + b' >>\nstream\n' + content + b'\nendstream',
         b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
     ]
-    out, offs = io.BytesIO(), []
-    out.write(b'%PDF-1.4\n')
-    for n, o in enumerate(objs, 1):
-        offs.append(out.tell())
-        out.write(f'{n} 0 obj\n'.encode() + o + b'\nendobj\n')
-    xref = out.tell()
-    out.write(f'xref\n0 {len(objs) + 1}\n0000000000 65535 f \n'.encode())
-    for o in offs:
-        out.write(f'{o:010d} 00000 n \n'.encode())
-    out.write(
-        f'trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
-    )
-    return out.getvalue()
+    pdf = io.BytesIO()
+    pdf.write(b'%PDF-1.4\n')
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(pdf.tell())
+        pdf.write(f'{number} 0 obj\n'.encode() + body + b'\nendobj\n')
+    xref_at = pdf.tell()
+    count = len(objects) + 1
+    pdf.write(f'xref\n0 {count}\n0000000000 65535 f \n'.encode())
+    for offset in offsets:
+        pdf.write(f'{offset:010d} 00000 n \n'.encode())
+    pdf.write(f'trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n'.encode())
+    return pdf.getvalue()
 
 
-cau = 'Doanh thu quy ba tang muoi hai phan tram so voi quy hai nho kenh ban le moi'
-(TMP / 'bao-cao.pdf').write_bytes(pdf_mot_trang(cau))
-t = doc_text.extract(TMP / 'bao-cao.pdf')
-check('PDF có chữ: bóc ra đúng câu, có đánh số trang', cau in t and '--- Trang 1 ---' in t, t[:200])
-(TMP / 'scan.pdf').write_bytes(pdf_mot_trang(''))
-t = doc_text.extract(TMP / 'scan.pdf')
-check('PDF scan (không có chữ): nói thẳng, không trả rỗng', 'gần như không có chữ' in t, t)
-(TMP / 'hong.pdf').write_bytes(b'%PDF-1.4 rac')
+def extract(name, data=None):
+    path = WORKDIR / name
+    if data is not None:
+        path.write_bytes(data)
+    return doc_text.extract(path)
+
+
+sentence = 'Doanh thu quy ba tang muoi hai phan tram so voi quy hai nho kenh ban le moi'
+text = extract('bao-cao.pdf', single_page_pdf(sentence))
 check(
-    'PDF hỏng: câu lỗi, không ném ra ngoài', doc_text.extract(TMP / 'hong.pdf').startswith('ERROR:')
+    'PDF có chữ: bóc ra đúng câu, có đánh số trang',
+    sentence in text and '--- Trang 1 ---' in text,
+    text[:200],
+)
+text = extract('scan.pdf', single_page_pdf(''))
+check('PDF scan (không có chữ): nói thẳng, không trả rỗng', 'gần như không có chữ' in text, text)
+check(
+    'PDF hỏng: câu lỗi, không ném ra ngoài',
+    extract('hong.pdf', b'%PDF-1.4 rac').startswith('ERROR:'),
 )
 
-with zipfile.ZipFile(TMP / 'hop-dong.docx', 'w') as z:
-    z.writestr(
-        'word/document.xml',
-        '<w:document><w:body><w:p><w:r><w:t>Điều 1: Bên A &amp; Bên B</w:t></w:r></w:p>'
-        '<w:p><w:r><w:t>Thời hạn</w:t><w:tab/><w:t>18 tháng</w:t></w:r></w:p></w:body></w:document>',
-    )
-t = doc_text.extract(TMP / 'hop-dong.docx')
+
+def write_zip(name, member, content):
+    with zipfile.ZipFile(WORKDIR / name, 'w') as archive:
+        archive.writestr(member, content)
+
+
+write_zip(
+    'hop-dong.docx',
+    'word/document.xml',
+    '<w:document><w:body><w:p><w:r><w:t>Điều 1: Bên A &amp; Bên B</w:t></w:r></w:p>'
+    '<w:p><w:r><w:t>Thời hạn</w:t><w:tab/><w:t>18 tháng</w:t></w:r></w:p></w:body></w:document>',
+)
+text = extract('hop-dong.docx')
 check(
     'DOCX: bóc chữ, giữ xuống dòng theo đoạn, giải mã &amp;',
-    t == 'Điều 1: Bên A & Bên B\nThời hạn\t18 tháng',
-    t,
+    text == 'Điều 1: Bên A & Bên B\nThời hạn\t18 tháng',
+    text,
 )
-with zipfile.ZipFile(TMP / 'khong-phai.docx', 'w') as z:
-    z.writestr('a.txt', 'x')
-check(
-    'DOCX thiếu document.xml: câu lỗi rõ',
-    'không phải file Word' in doc_text.extract(TMP / 'khong-phai.docx'),
-)
-goc_max = doc_text.MAX_DOCX_XML_BYTES
+write_zip('khong-phai.docx', 'a.txt', 'x')
+check('DOCX thiếu document.xml: câu lỗi rõ', 'không phải file Word' in extract('khong-phai.docx'))
+saved_limit = doc_text.MAX_DOCX_XML_BYTES
 doc_text.MAX_DOCX_XML_BYTES = 10
 try:
-    check(
-        'DOCX giãn ra quá lớn (zip bomb): chặn, không đọc',
-        'quá lớn' in doc_text.extract(TMP / 'hop-dong.docx'),
-    )
+    check('DOCX giãn ra quá lớn (zip bomb): chặn, không đọc', 'quá lớn' in extract('hop-dong.docx'))
 finally:
-    doc_text.MAX_DOCX_XML_BYTES = goc_max
+    doc_text.MAX_DOCX_XML_BYTES = saved_limit
 
-HUB = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
+hub_py = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
+hub_needles = (
+    'extension = path.suffix.lower()',
+    'if extension in doc_text.SUFFIXES:',
+    'await asyncio.to_thread(doc_text.extract, path)',
+)
 check(
     'naota_read_file dùng doc_text cho .pdf/.docx (chạy ngoài event loop)',
-    'extension = path.suffix.lower()' in HUB
-    and 'if extension in doc_text.SUFFIXES:' in HUB
-    and 'await asyncio.to_thread(doc_text.extract, path)' in HUB,
+    all(needle in hub_py for needle in hub_needles),
 )
-check(
-    'requirements ghim pypdf',
-    re.search(r'^pypdf==\d', (ROOT / 'requirements.txt').read_text(encoding='utf-8'), re.M),
-)
+requirements = (ROOT / 'requirements.txt').read_text(encoding='utf-8')
+check('requirements ghim pypdf', re.search(r'^pypdf==\d', requirements, re.M))
 
-# ============================================================
-# 4. Chip Apple là GPU
-# ============================================================
+# Part 4: an Apple chip is a GPU.
 ollama_catalog.thu_vien = lambda force=False: {
     'items': [
         {'name': 'qwen3.5:9b', 'size_gb': 6.6, 'tags': ['tools']},
         {'name': 'deepseek-r1:14b', 'size_gb': 9.0, 'tags': ['thinking']},
     ]
 }
-apple = {
-    'source': 'auto',
-    'ram_gb': 32,
-    'has_gpu': True,
-    'vram_gb': 0,
-    'gpu_name': ollama_local.APPLE_GPU,
-}
-ds = ollama_catalog.goi_y(apple)
-ghi = [d.get('note', '') for d in ds]
+
+
+def machine(has_gpu, gpu_name):
+    return {'source': 'auto', 'ram_gb': 32, 'has_gpu': has_gpu, 'vram_gb': 0, 'gpu_name': gpu_name}
+
+
+apple_picks = ollama_catalog.goi_y(machine(True, ollama_local.APPLE_GPU))
+apple_notes = [pick.get('note', '') for pick in apple_picks]
 check(
     'chip Apple: gợi ý ghi chạy bằng GPU của chip, không phải CPU và RAM',
-    ghi and all('GPU của chip Apple' in g for g in ghi) and not any('CPU và RAM' in g for g in ghi),
-    ghi,
+    apple_notes
+    and all('GPU của chip Apple' in note for note in apple_notes)
+    and not any('CPU và RAM' in note for note in apple_notes),
+    apple_notes,
 )
 check(
     'chip Apple: model suy nghĩ dài không bị dán nhãn chậm vì chạy CPU',
-    not any(d.get('cham_vi_nghi') for d in ds),
-    ds,
+    not any(pick.get('cham_vi_nghi') for pick in apple_picks),
+    apple_picks,
 )
-cpu = {'source': 'auto', 'ram_gb': 32, 'has_gpu': False, 'vram_gb': 0, 'gpu_name': ''}
 check(
     'máy không GPU vẫn ghi CPU và RAM như cũ',
-    any('CPU và RAM' in d.get('note', '') for d in ollama_catalog.goi_y(cpu)),
+    any('CPU và RAM' in pick.get('note', '') for pick in ollama_catalog.goi_y(machine(False, ''))),
 )
 
-goc_chay = ollama_local._chay
+
+def rosetta_python(command):
+    # Under Rosetta uname reports x86_64, while sysctl still knows the chip is arm64.
+    if command[-1] == 'hw.optional.arm64':
+        return '1\n'
+    return 'x86_64\n' if command[0] == 'uname' else ''
+
+
+def intel_mac(command):
+    return 'x86_64\n' if command[0] == 'uname' else ''
+
+
+saved_runner = ollama_local._chay
 try:
-    ollama_local._chay = lambda cmd: {'hw.optional.arm64': '1\n'}.get(
-        cmd[-1], 'x86_64\n' if cmd[0] == 'uname' else ''
-    )
+    ollama_local._chay = rosetta_python
     check(
         'Python bản Intel qua Rosetta (uname báo x86_64): vẫn nhận ra chip Apple qua sysctl',
         ollama_local.la_apple_silicon(),
     )
-    ollama_local._chay = lambda cmd: 'x86_64\n' if cmd[0] == 'uname' else ''
+    ollama_local._chay = intel_mac
     check('Mac Intel thật: không phải chip Apple', not ollama_local.la_apple_silicon())
 finally:
-    ollama_local._chay = goc_chay
+    ollama_local._chay = saved_runner
 
+manual_specs_needles = (
+    'if probed.get("gpu_name") == ollama_local.APPLE_GPU:',
+    'specs["has_gpu"] = True',
+    'specs["gpu_name"] = probed["gpu_name"]',
+)
 check(
     'khai tay RAM trên Mac chip Apple không làm mất GPU dùng chung',
-    'if probed.get("gpu_name") == ollama_local.APPLE_GPU:' in src
-    and 'specs["has_gpu"] = True' in src
-    and 'specs["gpu_name"] = probed["gpu_name"]' in src,
+    all(needle in main_py for needle in manual_specs_needles),
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả xanh.')

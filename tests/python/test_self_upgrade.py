@@ -1,67 +1,82 @@
-"""Improve on the owner's request (2026-11-15): `server/self_upgrade.py` and the bundled tool `naota_improve`.
+"""Naota improving itself when the owner asks (2026-11-15): server/self_upgrade.py and the
+bundled `naota_improve` tool.
 
-    python tests/run.py self_upgrade -v
+Run alone: python tests/run.py self_upgrade -v
 
-Owner: "khi anh yêu cầu nó cải tiến thì nó cũng có thể thay đổi được chính nó và cải tiến toàn bộ hệ thống được",
-scope: everything in the brain and Naota's own code. Checked here, no model, no network:
-- only a turn the owner started may change anything (Auto's wake-ups, customer bots and turnless runs may not);
-- only the brain's own definitions (agents, skills, workflows, loops, memory, its CLAUDE.md), never plugins, hidden
-  folders, the learning switch or anything outside the brain;
-- every save keeps a backup with an id; undo restores it (a created file is removed), an undo can be undone, a file
-  edited again after the change keeps its current text in the undo;
-- a definition file that would no longer load is refused (frontmatter, skill description over 1,024 characters);
-- Naota's own code: attached next to the chat's other repos only on an install that can push to the official repo;
-  anywhere else (no write access, GitHub not connected) nothing is cloned and op=report gives a prefilled issue link;
-- update: refused while no newer release exists, otherwise starts the Update button's path after the turn ends;
-- the tool is owner-only in the hub and needs Full access for source and update.
+The owner's words were "khi anh yêu cầu nó cải tiến thì nó cũng có thể thay đổi được chính nó
+và cải tiến toàn bộ hệ thống được": the brain and Naota's own code are both in scope. Covered
+below, with no model and no network:
+- Who may change things: only a turn the owner started. Auto's wake-ups, customer-facing bots
+  and runs without a turn are refused.
+- What may change: the brain's own definitions (agents, skills, workflows, loops, memory, its
+  CLAUDE.md). Plugins, hidden folders, the learning switch and anything outside the brain are
+  off limits.
+- Safety net: each save keeps a numbered backup. Undo puts it back (a file that was created is
+  deleted), an undo can itself be undone, and a file touched again after the change has its
+  current text kept by the undo.
+- A definition that would stop loading is refused (missing frontmatter, a skill description
+  longer than 1,024 characters).
+- Naota's source: attached beside the chat's other repos only where this install can push to
+  the official repo. Anywhere else (no write access, GitHub not linked) nothing is cloned and
+  op=report hands back a prefilled issue link.
+- Update: refused while no newer release exists; otherwise the Update button's path runs once
+  the turn is over.
+- The hub shows the tool to the owner only, and source and update need Full access.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT  # noqa: E402
 import asyncio
 import importlib.util
 import os
 import re
-import tempfile
 from pathlib import Path
+from tempfile import mkdtemp
+from urllib.parse import parse_qs, urlparse
 
-os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-self-upgrade-')
+os.environ['NAOTA_STATE_DIR'] = mkdtemp(prefix='naota-self-upgrade-')
 
 import mcp_hub  # noqa: E402
 import plugins_host  # noqa: E402
 import self_upgrade as SU  # noqa: E402
 import turn_context  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:500]}' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  {str(detail)[:500]}' if detail and not passed else ''
+    print(f'{"ok  " if passed else "FAIL"} {label}{note}')
+    if not passed:
+        failures.append(label)
 
 
-def raises(fn, *a, **kw):
+def refusal(func, *args, **kwargs):
+    """The ImproveError text when func refuses, or '' when it goes through."""
+    message = ''
     try:
-        fn(*a, **kw)
-    except SU.ImproveError as e:
-        return str(e)
-    return ''
+        func(*args, **kwargs)
+    except SU.ImproveError as exc:
+        message = str(exc)
+    return message
 
 
-BR = Path(tempfile.mkdtemp(prefix='naota-self-upgrade-brain-'))
-(BR / 'agents').mkdir()
+BRAIN = Path(mkdtemp(prefix='naota-self-upgrade-brain-'))
+for folder in ('agents', 'plugins/x', 'memory'):
+    (BRAIN / folder).mkdir(parents=True)
 AGENT = '---\nname: Lan\nrole: Trợ lý chạy bộ\n---\nBạn là Lan.\n'
-(BR / 'agents' / 'lan.md').write_text(AGENT, encoding='utf-8')
-(BR / 'plugins' / 'x').mkdir(parents=True)
-(BR / 'memory').mkdir()
-OUT = Path(tempfile.mkdtemp(prefix='naota-self-upgrade-out-'))
-root = str(BR)
+LAN = BRAIN / 'agents' / 'lan.md'
+LAN.write_text(AGENT, encoding='utf-8')
+OUTSIDE = Path(mkdtemp(prefix='naota-self-upgrade-out-'))
+root = str(BRAIN)
+SKILL_FILE = BRAIN / 'skills' / 'viet-email' / 'SKILL.md'
+MEMORY_FILE = BRAIN / 'memory' / 'agents' / 'lan' / 'MEMORY.md'
 
-# ═════ ai được sửa ═════
+
+def lan_text():
+    return LAN.read_text(encoding='utf-8')
+
+
+# Part 1: which turns count as the owner asking
 check('chủ trên dashboard: được', SU.owner_turn({'kenh': 'dashboard', 'la_chu': True}))
 check(
     'việc Kanban hay nhắc hẹn chủ đã giao: được',
@@ -74,321 +89,326 @@ check(
     not SU.owner_turn(None) and not SU.owner_turn({}),
 )
 
-# ═════ được sửa gì ═════
-for p, kind in (
+
+# Part 2: which files are inside the editable area
+def zone_of(path):
+    try:
+        return SU.resolve(root, path)[2]
+    except SU.ImproveError as exc:
+        return f'ERR {exc}'
+
+
+for path, kind in (
     ('agents/lan.md', 'agent'),
     ('skills/viet-email/SKILL.md', 'skill'),
     ('workflows/bao-cao.md', 'workflow'),
     ('Naota/loops/quet-don.md', 'loop'),
     ('memory/agents/lan/MEMORY.md', 'memory'),
     ('CLAUDE.md', 'brain_rules'),
-    (str(BR / 'agents' / 'lan.md'), 'agent'),
+    (str(LAN), 'agent'),
 ):
-    try:
-        got = SU.resolve(root, p)[2]
-    except SU.ImproveError as e:
-        got = f'ERR {e}'
-    check(f'vùng được sửa: {Path(p).name if os.path.isabs(p) else p} -> {kind}', got == kind, got)
-for p in (
+    shown = Path(path).name if os.path.isabs(path) else path
+    zone = zone_of(path)
+    check(f'vùng được sửa: {shown} -> {kind}', zone == kind, zone)
+for path in (
     'plugins/x/plugin.py',
     '.claude/settings.json',
     'agents/.hidden.md',
     'memory/learning.json',
     'memory/forgotten.json',
     '../ngoai.md',
-    str(OUT / 'a.md'),
+    str(OUTSIDE / 'a.md'),
     'settings.json',
     'agents',
 ):
-    check(f'không được sửa: {p}', bool(raises(SU.resolve, root, p)))
+    check(f'không được sửa: {path}', bool(refusal(SU.resolve, root, path)))
 
-# ═════ lưu, sao lưu, hoàn tác ═════
+# Part 3: save, backup, undo
 new_agent = AGENT.replace('Bạn là Lan.', 'Bạn là Lan. Luôn nhắc lấy BIB trước ngày chạy.')
-c1 = SU.save(
+first = SU.save(
     root, 'agents/lan.md', content=new_agent, reason='Chủ bảo nhắc BIB', actor='dashboard', now=1000
 )
 check(
     'lưu: ghi file mới, có mã thay đổi và diff',
-    (BR / 'agents' / 'lan.md').read_text(encoding='utf-8') == new_agent
-    and c1['id'] == 1
-    and c1['added'] == 1
-    and c1['removed'] == 1
-    and '+Bạn là Lan. Luôn nhắc' in c1['diff'],
-    c1,
+    lan_text() == new_agent
+    and (first['id'], first['added'], first['removed']) == (1, 1, 1)
+    and '+Bạn là Lan. Luôn nhắc' in first['diff'],
+    first,
 )
 check(
     'lưu không đổi gì: không ghi thay đổi',
     SU.save(root, 'agents/lan.md', content=new_agent).get('unchanged'),
 )
-c2 = SU.save(
+second = SU.save(
     root,
     'agents/lan.md',
     edits=[{'old': 'Luôn nhắc lấy BIB', 'new': 'Luôn nhắc lấy BIB và gửi xe'}],
 )
-check(
-    'sửa theo đoạn (edits)',
-    'lấy BIB và gửi xe' in (BR / 'agents' / 'lan.md').read_text(encoding='utf-8') and c2['id'] == 2,
-    c2,
-)
+check('sửa theo đoạn (edits)', 'lấy BIB và gửi xe' in lan_text() and second['id'] == 2, second)
+missing_old = refusal(SU.save, root, 'agents/lan.md', edits=[{'old': 'không có', 'new': 'x'}])
+repeated_old = refusal(SU.save, root, 'agents/lan.md', edits=[{'old': '-', 'new': 'x'}])
 check(
     'edits: đoạn old không có hay có nhiều lần thì từ chối',
-    bool(raises(SU.save, root, 'agents/lan.md', edits=[{'old': 'không có', 'new': 'x'}]))
-    and bool(raises(SU.save, root, 'agents/lan.md', edits=[{'old': '-', 'new': 'x'}])),
+    bool(missing_old) and bool(repeated_old),
 )
 check(
     'content và edits cùng lúc: từ chối',
-    bool(raises(SU.save, root, 'agents/lan.md', content='x', edits=[{'old': 'a', 'new': 'b'}])),
+    bool(refusal(SU.save, root, 'agents/lan.md', content='x', edits=[{'old': 'a', 'new': 'b'}])),
 )
 check(
     'file định nghĩa mất frontmatter: từ chối, file giữ nguyên',
-    bool(raises(SU.save, root, 'agents/lan.md', content='Chỉ còn chữ'))
-    and 'lấy BIB và gửi xe' in (BR / 'agents' / 'lan.md').read_text(encoding='utf-8'),
+    bool(refusal(SU.save, root, 'agents/lan.md', content='Chỉ còn chữ'))
+    and 'lấy BIB và gửi xe' in lan_text(),
 )
-long_desc = '---\nname: Viết email\ndescription: ' + ('x' * 1025) + '\n---\nThân\n'
+too_long = '---\nname: Viết email\ndescription: ' + 'x' * 1025 + '\n---\nThân\n'
 check(
     'skill: description over 1,024 characters is refused',
-    '1024' in raises(SU.save, root, 'skills/viet-email/SKILL.md', content=long_desc),
+    '1024' in refusal(SU.save, root, 'skills/viet-email/SKILL.md', content=too_long),
 )
-c3 = SU.save(
+skill_change = SU.save(
     root,
     'skills/viet-email/SKILL.md',
     content='---\nname: Viết email\ndescription: Viết email ngắn\n---\nThân\n',
 )
 check(
     'skill mới: tạo file, đánh dấu tạo mới',
-    c3['created'] and (BR / 'skills' / 'viet-email' / 'SKILL.md').is_file(),
-    c3,
+    skill_change['created'] and SKILL_FILE.is_file(),
+    skill_change,
 )
-check('nội dung rỗng bị từ chối', bool(raises(SU.save, root, 'memory/x.md', content='   ')))
+check('nội dung rỗng bị từ chối', bool(refusal(SU.save, root, 'memory/x.md', content='   ')))
 
-u1 = SU.undo(root, c2['id'], actor='dashboard')
+undo_second = SU.undo(root, second['id'], actor='dashboard')
 check(
     'hoàn tác: về đúng bản trước',
-    (BR / 'agents' / 'lan.md').read_text(encoding='utf-8') == new_agent
-    and u1['undo_of'] == c2['id'],
-    u1,
+    lan_text() == new_agent and undo_second['undo_of'] == second['id'],
+    undo_second,
 )
 check(
     'hoàn tác hai lần cùng một thay đổi: từ chối',
-    'đã được hoàn tác' in raises(SU.undo, root, c2['id'])
-    or 'already undone' in raises(SU.undo, root, c2['id']),
+    'đã được hoàn tác' in refusal(SU.undo, root, second['id'])
+    or 'already undone' in refusal(SU.undo, root, second['id']),
 )
-u2 = SU.undo(root, u1['id'])
-check(
-    'hoàn tác chính lần hoàn tác: lấy lại bản đã sửa',
-    'lấy BIB và gửi xe' in (BR / 'agents' / 'lan.md').read_text(encoding='utf-8'),
-    u2,
-)
-u3 = SU.undo(root, c3['id'])
-check(
-    'hoàn tác file đã tạo: xoá file',
-    not (BR / 'skills' / 'viet-email' / 'SKILL.md').exists() and u3['removed_file'],
-)
-c4 = SU.save(root, 'memory/agents/lan/MEMORY.md', content='# Bộ nhớ\n- A\n')
-(BR / 'memory' / 'agents' / 'lan' / 'MEMORY.md').write_text(
-    '# Bộ nhớ\n- A\n- B tự thêm sau\n', encoding='utf-8'
-)
-u4 = SU.undo(root, c4['id'])
+redo = SU.undo(root, undo_second['id'])
+check('hoàn tác chính lần hoàn tác: lấy lại bản đã sửa', 'lấy BIB và gửi xe' in lan_text(), redo)
+undo_skill = SU.undo(root, skill_change['id'])
+check('hoàn tác file đã tạo: xoá file', not SKILL_FILE.exists() and undo_skill['removed_file'])
+memory_change = SU.save(root, 'memory/agents/lan/MEMORY.md', content='# Bộ nhớ\n- A\n')
+MEMORY_FILE.write_text('# Bộ nhớ\n- A\n- B tự thêm sau\n', encoding='utf-8')
+undo_memory = SU.undo(root, memory_change['id'])
 check(
     'file bị sửa thêm sau thay đổi: vẫn hoàn tác, có ghi chú và bản hiện tại hoàn tác lại được',
-    u4.get('note') and not (BR / 'memory' / 'agents' / 'lan' / 'MEMORY.md').exists(),
-    u4,
+    undo_memory.get('note') and not MEMORY_FILE.exists(),
+    undo_memory,
 )
-SU.undo(root, u4['id'])
+SU.undo(root, undo_memory['id'])
 check(
     'hoàn tác lần đó: lấy lại cả dòng tự thêm sau',
-    'B tự thêm sau' in (BR / 'memory' / 'agents' / 'lan' / 'MEMORY.md').read_text(encoding='utf-8'),
+    'B tự thêm sau' in MEMORY_FILE.read_text(encoding='utf-8'),
 )
-h = SU.history(root, 3)
-check(
-    'lịch sử: mới nhất trước',
-    [x['id'] for x in h] == sorted([x['id'] for x in h], reverse=True) and len(h) == 3,
-    h,
-)
+recent = SU.history(root, 3)
+ids = [row['id'] for row in recent]
+check('lịch sử: mới nhất trước', ids == sorted(ids, reverse=True) and len(recent) == 3, recent)
 check(
     'mã thay đổi lạ: báo rõ',
-    bool(raises(SU.undo, root, 999)) and bool(raises(SU.undo, root, 'abc')),
+    bool(refusal(SU.undo, root, 999)) and bool(refusal(SU.undo, root, 'abc')),
 )
 
-# Skill hệ thống: sửa được khi chủ bảo, có câu nói rõ hệ quả.
+# A system skill can be edited when the owner says so, with a note about what that means.
 import system_sync  # noqa: E402
 
-_orig = system_sync.is_system_skill
+real_is_system = system_sync.is_system_skill
 system_sync.is_system_skill = lambda slug: slug == 'naota-builder'
 try:
-    c5 = SU.save(
+    system_change = SU.save(
         root,
         'skills/naota-builder/SKILL.md',
         content='---\nname: B\ndescription: Dựng năng lực\n---\nx\n',
     )
 finally:
-    system_sync.is_system_skill = _orig
-check('skill hệ thống: sửa được, kèm ghi chú không còn tự cập nhật theo app', 'note' in c5, c5)
+    system_sync.is_system_skill = real_is_system
+check(
+    'skill hệ thống: sửa được, kèm ghi chú không còn tự cập nhật theo app',
+    'note' in system_change,
+    system_change,
+)
 
-# ═════ mã nguồn Naota ═════
+# Part 4: Naota's own source code, with the GitHub side faked
 import github_repos  # noqa: E402
 from github_api import GitHubError  # noqa: E402
-from urllib.parse import parse_qs, urlparse  # noqa: E402
 
-state = {
+fake_gh = {
     'connected': True,
     'repos': [{'full_name': 'acme/shop'}],
     'attach': [],
     'meta': {'permissions': {'push': True}},
 }
-gh = {k: getattr(github_repos, k) for k in ('status', 'session_repos', 'attach', 'client')}
-github_repos.status = lambda: {'connected': state['connected'], 'has_git': True}
+real_gh = {
+    name: getattr(github_repos, name) for name in ('status', 'session_repos', 'attach', 'client')
+}
 
 
-class _Client:
+class FakeGitHub:
     def repo(self, full_name):
-        state.setdefault('asked', []).append(full_name)
-        if isinstance(state['meta'], Exception):
-            raise state['meta']
-        return state['meta']
+        fake_gh.setdefault('asked', []).append(full_name)
+        answer = fake_gh['meta']
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
-def _session_repos(sid, brain=''):
+def fake_session_repos(sid, brain=''):
     return [
-        dict(r, worktree=f"/wt/{r['full_name']}", branch='naota/abc', can_push=True)
-        for r in state['repos']
+        {**repo, 'worktree': f"/wt/{repo['full_name']}", 'branch': 'naota/abc', 'can_push': True}
+        for repo in fake_gh['repos']
     ]
 
 
-def _attach(sid, brain, brain_root, names):
-    state['attach'].append((sid, brain, brain_root, list(names)))
-    state['repos'] = [{'full_name': n} for n in names]
+def fake_attach(sid, brain, brain_root, names):
+    fake_gh['attach'].append((sid, brain, brain_root, list(names)))
+    fake_gh['repos'] = [{'full_name': name} for name in names]
     return {}
 
 
-github_repos.session_repos, github_repos.attach = _session_repos, _attach
-github_repos.client = lambda: _Client()
+github_repos.status = lambda: {'connected': fake_gh['connected'], 'has_git': True}
+github_repos.session_repos = fake_session_repos
+github_repos.attach = fake_attach
+github_repos.client = FakeGitHub
 try:
-    got = SU.attach_source('s1', root)
+    result = SU.attach_source('s1', root)
     check(
         'máy có quyền ghi repo gốc: gắn, giữ repo cũ của chat, thêm repo chính thức',
-        state['attach'] == [('s1', root, root, ['acme/shop', SU.SOURCE_REPO])]
-        and got['attached']['full_name'] == SU.SOURCE_REPO
-        and state['asked'] == [SU.SOURCE_REPO],
-        state,
+        fake_gh['attach'] == [('s1', root, root, ['acme/shop', SU.SOURCE_REPO])]
+        and result['attached']['full_name'] == SU.SOURCE_REPO
+        and fake_gh['asked'] == [SU.SOURCE_REPO],
+        fake_gh,
     )
     SU.attach_source('s1', root)
-    check('gắn lần hai: không gắn lại', len(state['attach']) == 1)
-    check('không rõ khung chat: từ chối', bool(raises(SU.attach_source, '', root)))
+    check('gắn lần hai: không gắn lại', len(fake_gh['attach']) == 1)
+    check('không rõ khung chat: từ chối', bool(refusal(SU.attach_source, '', root)))
 
-    # 20/11/2026: a user's install (GitHub account novagengroup) cloned the official repo, edited it and failed the
-    # push. Without write access nothing is cloned or attached; the model is sent to op=report.
+    # 20/11/2026: one install (GitHub account novagengroup) cloned the official repo, changed it
+    # and then could not push. With no write access nothing is cloned or attached any more, and
+    # the model is pointed at op=report instead.
     for label, meta in (
         ('push false', {'permissions': {'push': False, 'pull': True}}),
         ('GitHub không trả permissions', {'full_name': SU.SOURCE_REPO}),
         ('404', GitHubError(404, 'Not Found')),
         ('403', GitHubError(403, 'Forbidden')),
     ):
-        state.update(meta=meta, repos=[{'full_name': 'acme/shop'}], attach=[])
-        got = SU.attach_source('s3', root)
+        fake_gh.update(meta=meta, repos=[{'full_name': 'acme/shop'}], attach=[])
+        result = SU.attach_source('s3', root)
         check(
             f'không có quyền ghi ({label}): không gắn, không clone, chuyển sang báo lỗi',
-            got.get('report') is True and got['attached'] is None and state['attach'] == [],
-            got,
+            result.get('report') is True and result['attached'] is None and fake_gh['attach'] == [],
+            result,
         )
-    state.update(connected=False, meta={'permissions': {'push': True}}, attach=[])
-    got = SU.attach_source('s4', root)
+    fake_gh.update(connected=False, meta={'permissions': {'push': True}}, attach=[])
+    result = SU.attach_source('s4', root)
     check(
         'GitHub chưa kết nối: không đòi token, chuyển sang báo lỗi',
-        got.get('report') is True and state['attach'] == [] and not SU.can_write_source(),
-        got,
+        result.get('report') is True and fake_gh['attach'] == [] and not SU.can_write_source(),
+        result,
     )
-    state.update(connected=True, meta=GitHubError(502, 'Bad Gateway'))
+    fake_gh.update(connected=True, meta=GitHubError(502, 'Bad Gateway'))
     check(
         'GitHub trục trặc (502): báo thử lại, không đưa link báo lỗi cho người duy trì',
-        'thử lại' in raises(SU.attach_source, 's5', root).lower()
-        or 'try again' in raises(SU.attach_source, 's5', root),
+        'thử lại' in refusal(SU.attach_source, 's5', root).lower()
+        or 'try again' in refusal(SU.attach_source, 's5', root),
     )
-    state.update(meta=TimeoutError('timed out'))
-    check('mất mạng: báo thử lại', bool(raises(SU.attach_source, 's5', root)))
-    state.update(meta={'permissions': {'push': False}}, repos=[])
-    st = SU.source_status('s6', root)
+    fake_gh.update(meta=TimeoutError('timed out'))
+    check('mất mạng: báo thử lại', bool(refusal(SU.attach_source, 's5', root)))
+    fake_gh.update(meta={'permissions': {'push': False}}, repos=[])
+    source_state = SU.source_status('s6', root)
     check(
         'trạng thái: nói máy này không ghi được repo gốc',
-        st['can_write'] is False and st['attached'] is None,
-        st,
+        source_state['can_write'] is False and source_state['attached'] is None,
+        source_state,
     )
 finally:
-    for k, v in gh.items():
-        setattr(github_repos, k, v)
+    for name, original in real_gh.items():
+        setattr(github_repos, name, original)
 
-# ═════ link báo lỗi cho nhà phát triển ═════
-url = SU.report_url(
+
+# Part 5: the prefilled issue link for the developer
+def query_of(link):
+    return parse_qs(urlparse(link).query)
+
+
+link = SU.report_url(
     'Zalo  ảnh lớn\nbị lỗi', 'Gửi ảnh 12 MB thì lỗi.\nCách tái hiện: ...', '0.606.1'
 )
-q = parse_qs(urlparse(url).query)
+fields = query_of(link)
 check(
     'link báo lỗi: mở trang tạo issue của repo gốc',
-    url.startswith(f'https://github.com/{SU.SOURCE_REPO}/issues/new?'),
-    url,
+    link.startswith(f'https://github.com/{SU.SOURCE_REPO}/issues/new?'),
+    link,
 )
 check(
     'link báo lỗi: tiêu đề một dòng, nội dung kèm phiên bản',
-    q['title'] == ['Zalo ảnh lớn bị lỗi']
-    and q['body'][0].startswith('Gửi ảnh 12 MB')
-    and q['body'][0].endswith('Naota v0.606.1'),
-    q,
+    fields['title'] == ['Zalo ảnh lớn bị lỗi']
+    and fields['body'][0].startswith('Gửi ảnh 12 MB')
+    and fields['body'][0].endswith('Naota v0.606.1'),
+    fields,
 )
-big = SU.report_url('Lỗi dài', 'Dòng chẩn đoán dài. ' * 2000)
+long_link = SU.report_url('Lỗi dài', 'Dòng chẩn đoán dài. ' * 2000)
 check(
     'nội dung quá dài: cắt cho vừa link, có ghi chú đã cắt',
-    len(big) <= SU.REPORT_URL_MAX and 'cut to fit' in parse_qs(urlparse(big).query)['body'][0],
-    len(big),
+    len(long_link) <= SU.REPORT_URL_MAX and 'cut to fit' in query_of(long_link)['body'][0],
+    len(long_link),
 )
-check('thiếu tiêu đề: từ chối', bool(raises(SU.report_url, '  ', 'nội dung')))
+check('thiếu tiêu đề: từ chối', bool(refusal(SU.report_url, '  ', 'nội dung')))
 
-# ═════ tự cập nhật ═════
-calls = {'start': 0, 'busy': [True, True, False]}
+# Part 6: updating Naota itself
+updates = {'start': 0, 'busy': [True, True, False]}
 
 
-async def _start():
-    calls['start'] += 1
+async def fake_start():
+    updates['start'] += 1
     return {'ok': True, 'mode': 'native'}
 
 
-def _busy(chat_id):
-    return calls['busy'].pop(0) if calls['busy'] else False
+def turn_still_running(chat_id):
+    return updates['busy'].pop(0) if updates['busy'] else False
 
 
-async def _no_sleep(_s):
+async def instant_sleep(_seconds):
     await asyncio.sleep(0)
 
 
-async def scenario():
-    SU.wire(start=_start, versions=lambda: _v('0.562.0', '0.562.0'), turn_busy=_busy)
-    same = await SU.schedule_update('web:s1', sleep=_no_sleep)
-    SU.wire(versions=lambda: _v('0.562.0', '0.563.0'))
-    ok = await SU.schedule_update('web:s1', sleep=_no_sleep, poll_s=0.01)
-    again = await SU.schedule_update('web:s1', sleep=_no_sleep)
+async def version_pair(current, latest):
+    return current, latest
+
+
+async def update_story():
+    SU.wire(
+        start=fake_start,
+        versions=lambda: version_pair('0.562.0', '0.562.0'),
+        turn_busy=turn_still_running,
+    )
+    no_release = await SU.schedule_update('web:s1', sleep=instant_sleep)
+    SU.wire(versions=lambda: version_pair('0.562.0', '0.563.0'))
+    booked = await SU.schedule_update('web:s1', sleep=instant_sleep, poll_s=0.01)
+    twice = await SU.schedule_update('web:s1', sleep=instant_sleep)
     await SU._UPDATE['task']
-    return same, ok, again
+    return no_release, booked, twice
 
 
-async def _v(a, b):
-    return a, b
-
-
-same, ok, again = asyncio.run(scenario())
+no_release, booked, twice = asyncio.run(update_story())
 check(
     'chưa có bản mới hơn: không cập nhật, nói rõ chờ Release',
-    not same['ok'] and 'Release' in same['error'] and calls['start'] in (0, 1),
-    same,
+    not no_release['ok'] and 'Release' in no_release['error'] and updates['start'] in (0, 1),
+    no_release,
 )
 check(
     'có bản mới: hẹn cập nhật, trả bản hiện tại và bản mới',
-    ok['ok'] and ok['latest'] == '0.563.0',
-    ok,
+    booked['ok'] and booked['latest'] == '0.563.0',
+    booked,
 )
-check('hẹn hai lần: không chạy đôi', again.get('already') or again.get('ok'), again)
+check('hẹn hai lần: không chạy đôi', twice.get('already') or twice.get('ok'), twice)
 check(
     'cập nhật chạy SAU khi lượt chat kết thúc, đúng một lần',
-    calls['start'] == 1 and calls['busy'] == [],
-    calls,
+    updates['start'] == 1 and updates['busy'] == [],
+    updates,
 )
 check(
     'so phiên bản theo số',
@@ -397,53 +417,49 @@ check(
     and SU._newer('1.0.0', '0.999.9'),
 )
 
-# ═════ công cụ naota_improve ═════
-spec = importlib.util.spec_from_file_location(
-    'naota_improve_plugin', ROOT / 'system/plugins/naota-improve/plugin.py'
-)
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-ctx = plugins_host.PluginContext(
-    'naota-improve', 'bundled', ROOT / 'system/plugins/naota-improve', root
-)
-mod.register(ctx)
+# Part 7: the naota_improve tool as engines see it
+PLUGIN_DIR = ROOT / 'system/plugins/naota-improve'
+loader = importlib.util.spec_from_file_location('naota_improve_plugin', PLUGIN_DIR / 'plugin.py')
+plugin = importlib.util.module_from_spec(loader)
+loader.loader.exec_module(plugin)
+ctx = plugins_host.PluginContext('naota-improve', 'bundled', PLUGIN_DIR, root)
+plugin.register(ctx)
 tool = ctx._tools[0]
 check('tool naota_improve đăng ký', tool['name'] == 'naota_improve')
+
+
+def needs(op):
+    return plugins_host._required_mode(tool, {'op': op})
+
+
 check(
     'đọc trạng thái chạy ở mọi mức; sửa brain cần safe; mã nguồn và cập nhật chỉ Full',
-    plugins_host._required_mode(tool, {'op': 'status'}) == 'readonly'
-    and plugins_host._required_mode(tool, {'op': 'save'}) == 'safe'
-    and plugins_host._required_mode(tool, {'op': 'source'}) == 'full'
-    and plugins_host._required_mode(tool, {'op': 'update'}) == 'full'
-    and plugins_host._required_mode(tool, {'op': 'report'}) == 'readonly'
-    and not plugins_host._min_mode_ok(plugins_host._required_mode(tool, {'op': 'save'}), 'suggest'),
+    [needs(op) for op in ('status', 'save', 'source', 'update', 'report')]
+    == ['readonly', 'safe', 'full', 'full', 'readonly']
+    and not plugins_host._min_mode_ok(needs('save'), 'suggest'),
 )
 check('chỉ phiên của chủ thấy tool (bot khách không)', 'naota_improve' in mcp_hub.OWNER_ONLY_TOOLS)
 
 
 def call(args, turn):
-    tok = turn_context.bind(turn) if turn is not None else None
+    bound = None if turn is None else turn_context.bind(turn)
     try:
         return asyncio.run(tool['handler'](args, ctx))
     finally:
-        if tok is not None:
-            turn_context.reset(tok)
+        if bound is not None:
+            turn_context.reset(bound)
 
 
-before = (BR / 'agents' / 'lan.md').read_text(encoding='utf-8')
-out = call(
-    {'op': 'save', 'path': 'agents/lan.md', 'content': before + '\nThêm.\n'},
-    turn_context.make('pulse', chat_id='web:s1'),
-)
+original_lan = lan_text()
+grown = {'op': 'save', 'path': 'agents/lan.md', 'content': original_lan + '\nThêm.\n'}
+reply = call(grown, turn_context.make('pulse', chat_id='web:s1'))
 check(
     'tool: lượt tự thức của Auto bị từ chối, file giữ nguyên',
-    out.startswith('ERROR')
-    and 'CHỦ' in out
-    and (BR / 'agents' / 'lan.md').read_text(encoding='utf-8') == before,
-    out,
+    reply.startswith('ERROR') and 'CHỦ' in reply and lan_text() == original_lan,
+    reply,
 )
-out = call({'op': 'save', 'path': 'agents/lan.md', 'content': before + '\nThêm.\n'}, None)
-check('tool: không có lượt thì cũng từ chối', out.startswith('ERROR'), out)
+reply = call(grown, None)
+check('tool: không có lượt thì cũng từ chối', reply.startswith('ERROR'), reply)
 owner = turn_context.make(
     'dashboard',
     chat_id='s9',
@@ -451,99 +467,97 @@ owner = turn_context.make(
     session_id='s9',
     agent={'key': 'ag_1', 'slug': 'lan', 'config_version': 1},
 )
-out = call(
-    {'op': 'save', 'path': 'agents/lan.md', 'content': before + '\nThêm.\n', 'reason': 'Chủ bảo'},
-    owner,
-)
+reply = call(dict(grown, reason='Chủ bảo'), owner)
 check(
     'tool: chủ yêu cầu thì lưu, trả mã hoàn tác và nhắc báo chủ',
-    'op=undo id=' in out and 'Thêm.' in (BR / 'agents' / 'lan.md').read_text(encoding='utf-8'),
-    out,
+    'op=undo id=' in reply and 'Thêm.' in lan_text(),
+    reply,
 )
-cid = SU.history(root, 1)[0]['id']
-out = call({'op': 'undo', 'id': cid}, owner)
+latest_id = SU.history(root, 1)[0]['id']
+reply = call({'op': 'undo', 'id': latest_id}, owner)
+check('tool: hoàn tác', f'Đã hoàn tác #{latest_id}' in reply and lan_text() == original_lan, reply)
+reply = call({'op': 'save', 'path': 'plugins/x/plugin.py', 'content': 'x'}, owner)
 check(
-    'tool: hoàn tác',
-    f'Đã hoàn tác #{cid}' in out
-    and (BR / 'agents' / 'lan.md').read_text(encoding='utf-8') == before,
-    out,
+    'tool: ngoài vùng thì báo lỗi rõ', reply.startswith('ERROR') and 'naota_plugin' in reply, reply
 )
-out = call({'op': 'save', 'path': 'plugins/x/plugin.py', 'content': 'x'}, owner)
-check('tool: ngoài vùng thì báo lỗi rõ', out.startswith('ERROR') and 'naota_plugin' in out, out)
-SU.wire(versions=lambda: _v('0.562.0', '0.562.0'))
-out = call({'op': 'status'}, owner)
+SU.wire(versions=lambda: version_pair('0.562.0', '0.562.0'))
+reply = call({'op': 'status'}, owner)
 check(
     'tool: trạng thái chỉ đúng file của chính trợ lý, thay đổi gần đây, phiên bản',
-    'agents/lan.md' in out and 'Thay đổi gần đây' in out and 'v0.562.0' in out,
-    out,
+    'agents/lan.md' in reply and 'Thay đổi gần đây' in reply and 'v0.562.0' in reply,
+    reply,
 )
-out = call({'op': 'history'}, turn_context.make('pulse'))
-check('tool: xem lịch sử không cần quyền chủ', out.startswith('#'), out)
-out = call({'op': 'update'}, turn_context.make('pulse'))
-check('tool: cập nhật từ lượt tự thức bị từ chối', out.startswith('ERROR') and 'CHỦ' in out, out)
-out = call({'op': 'update'}, owner)
+reply = call({'op': 'history'}, turn_context.make('pulse'))
+check('tool: xem lịch sử không cần quyền chủ', reply.startswith('#'), reply)
+reply = call({'op': 'update'}, turn_context.make('pulse'))
+check(
+    'tool: cập nhật từ lượt tự thức bị từ chối', reply.startswith('ERROR') and 'CHỦ' in reply, reply
+)
+reply = call({'op': 'update'}, owner)
 check(
     'tool: chủ bảo cập nhật mà chưa có bản mới thì nói rõ',
-    out.startswith('ERROR') and 'Release' in out,
-    out,
+    reply.startswith('ERROR') and 'Release' in reply,
+    reply,
 )
 
-out = call(
+reply = call(
     {'op': 'report', 'title': 'Lỗi gửi ảnh Zalo', 'body': 'Ảnh 12 MB không gửi được.'},
     turn_context.make('pulse'),
 )
 check(
     'tool: op=report trả link issue điền sẵn, nói rõ chưa gửi gì',
-    f'github.com/{SU.SOURCE_REPO}/issues/new?' in out
-    and 'nothing has been sent' in out
-    and 'Submit' in out
-    and 'v0.562.0' in out.replace('%20', ' '),
-    out,
+    f'github.com/{SU.SOURCE_REPO}/issues/new?' in reply
+    and 'nothing has been sent' in reply
+    and 'Submit' in reply
+    and 'v0.562.0' in reply.replace('%20', ' '),
+    reply,
 )
-out = call({'op': 'report', 'body': 'x'}, owner)
-check('tool: op=report thiếu tiêu đề thì báo lỗi', out.startswith('ERROR'), out)
-_orig_attach = SU.attach_source
+reply = call({'op': 'report', 'body': 'x'}, owner)
+check('tool: op=report thiếu tiêu đề thì báo lỗi', reply.startswith('ERROR'), reply)
+real_attach_source = SU.attach_source
 SU.attach_source = lambda sid, root_: {'repo': SU.SOURCE_REPO, 'report': True, 'attached': None}
 try:
-    out = call({'op': 'source'}, owner)
+    reply = call({'op': 'source'}, owner)
 finally:
-    SU.attach_source = _orig_attach
+    SU.attach_source = real_attach_source
 check(
     'tool: op=source trên máy không ghi được: dặn không sửa code, chuyển sang op=report',
-    'do NOT edit' in out and 'op=report' in out and 'Not attached' in out,
-    out,
+    'do NOT edit' in reply and 'op=report' in reply and 'Not attached' in reply,
+    reply,
 )
 
-src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+# Part 8: the wiring in main.py, the prompts, and no long dashes in the new files
+main_text = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+WIRE = (
+    r'self_upgrade\.wire\(\s*start=_self_upgrade_start,\s*versions=_self_upgrade_versions,'
+    r'\s*turn_busy=luot_dang_chay\.has_turn,?\s*\)'
+)
 check(
     'main: nối đường cập nhật của nút Cập nhật, phiên bản và lượt đang chạy',
-    re.search(
-        r'self_upgrade\.wire\(\s*start=_self_upgrade_start,\s*versions=_self_upgrade_versions,'
-        r'\s*turn_busy=luot_dang_chay\.has_turn,?\s*\)',
-        src,
-    )
-    and 'outcome = await _update_core()' in src
-    and 'return await _update_core()' in src,
+    re.search(WIRE, main_text)
+    and 'outcome = await _update_core()' in main_text
+    and 'return await _update_core()' in main_text,
 )
 check(
     'prompt trợ lý: chủ bảo cải tiến thì dùng naota_improve, không ai bảo thì chỉ đề xuất',
-    'CHỦ bảo cải tiến' in src and '`naota_improve`' in src,
+    'CHỦ bảo cải tiến' in main_text and '`naota_improve`' in main_text,
 )
-claude_md = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
-core = (ROOT / 'system' / 'agents' / 'naota-core.md').read_text(encoding='utf-8')
+project_rules = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
+core_role = (ROOT / 'system' / 'agents' / 'naota-core.md').read_text(encoding='utf-8')
 check(
     'CLAUDE.md và vai Naota Core: cải tiến khi chủ yêu cầu qua naota_improve',
-    '`naota_improve`' in claude_md and '`naota_improve`' in core,
+    '`naota_improve`' in project_rules and '`naota_improve`' in core_role,
 )
-for f in (
+for rel in (
     'server/self_upgrade.py',
     'system/plugins/naota-improve/plugin.py',
     'system/plugins/naota-improve/plugin.yaml',
 ):
-    text = (ROOT / f).read_text(encoding='utf-8')
-    check(f'không ký tự gạch ngang dài: {f}', '—' not in text and '–' not in text)
+    body = (ROOT / rel).read_text(encoding='utf-8')
+    check(f'không ký tự gạch ngang dài: {rel}', '\u2014' not in body and '\u2013' not in body)
 
-if fails:
-    print(f'\n{len(fails)} FAIL')
+if not failures:
+    print('\nTẤT CẢ OK')
+else:
+    print(f'\n{len(failures)} FAIL')
     raise SystemExit(1)
-print('\nTẤT CẢ OK')

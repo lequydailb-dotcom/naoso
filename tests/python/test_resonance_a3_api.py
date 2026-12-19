@@ -1,11 +1,12 @@
-"""Resonance A3: reaction và bài học qua API thật của main.py (thiết kế A3 mục 3.2, 5, 10; ca G2b, G2e, A1, A2, A8, A9,
-R2 qua route).
+"""Resonance A3 through main.py's real API: reactions and lessons (A3 design sections 3.2, 5, 10;
+cases G2b, G2e, A1, A2, A8, A9 and R2 via the routes).
 
     python tests/run.py resonance_a3_api -v
 
-TestClient trên main.app, kho mục tiêu thật, kho phiên thật (biên nhận `report_receipts` do push_to_chat ghi cùng giao
-dịch với tin báo). Tin báo đi qua `drain_outbox` và `main._resonance_notify` thật; chỉ phần gửi ra kênh được thay để
-ghi lại cờ `quiet`. Không gọi model.
+A TestClient on main.app, the real goal store and the real session store (push_to_chat writes
+the `report_receipts` row in the same transaction as the notice). Notices go through the real
+`drain_outbox` and `main._resonance_notify`; only the final send to the channel is swapped out
+so the `quiet` flag can be recorded. No model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -16,6 +17,7 @@ import sqlite3
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 _STATE = tempfile.mkdtemp(prefix='naota-resonance-a3api-')
 os.environ['NAOTA_STATE_DIR'] = _STATE
@@ -26,13 +28,14 @@ import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 import _resonance_agent as RA  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, info=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or info is None else f'  ({info})'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, info=None):
+    tail = f'  ({info})' if not passed and info is not None else ''
+    print(f"{'ok  ' if passed else 'FAIL'} {label}{tail}")
+    if not passed:
+        failed.append(label)
 
 
 client = TestClient(main.app, base_url='http://127.0.0.1:8080')
@@ -42,330 +45,350 @@ KEY = main._brain_key(BRAIN)
 P = RS.Principal('agent', 'naota', KEY)
 OWNER = RS.Principal('owner', 'owner', KEY)
 store = main._resonance_store()
-SS = main.get_store()
-SID = SS.create_session(brain=BRAIN, engine='test', model='test', channel=f'agent:{RA.SLUG}')
+sessions = main.get_store()
+AGENT_CHANNEL = f'agent:{RA.SLUG}'
+SID = sessions.create_session(brain=BRAIN, engine='test', model='test', channel=AGENT_CHANNEL)
 USER = 'Viết giúp anh ghi chú Inbox/a3api.md có báo cáo quý.'
-(Path(BRAIN) / 'agents').mkdir(parents=True, exist_ok=True)
-AFILE = Path(BRAIN) / 'agents' / f'{RA.SLUG}.md'
-AFILE.write_text(f'---\nname: {RA.SLUG}\n---\nTrợ lý thử\n', encoding='utf-8', newline='\n')
+DELIVERABLE = 'Inbox/a3api.md'
+agent_file = Path(BRAIN) / 'agents' / f'{RA.SLUG}.md'
+agent_file.parent.mkdir(parents=True, exist_ok=True)
+agent_file.write_text(f'---\nname: {RA.SLUG}\n---\nTrợ lý thử\n', encoding='utf-8', newline='\n')
 
 
-def api(method, path, brain=BRAIN, **kw):
-    r = getattr(client, method)(path, params={'brain': brain, **kw.pop('params', {})}, **kw)
+def api(method, path, brain=BRAIN, **kwargs):
+    query = {'brain': brain, **kwargs.pop('params', {})}
+    response = getattr(client, method)(path, params=query, **kwargs)
     try:
-        return r.status_code, r.json()
+        return response.status_code, response.json()
     except Exception:  # noqa: BLE001
-        return r.status_code, {}
+        return response.status_code, {}
 
 
-code, body = api('post', '/resonance/agents/toggle', json={'slug': RA.SLUG, 'enabled': True})
+def message_id_of(ref):
+    return int(ref.split(':')[2])
+
+
+status, body = api('post', '/resonance/agents/toggle', json={'slug': RA.SLUG, 'enabled': True})
 AGENT = body.get('agent') or {}
-check('bật trợ lý qua API', code == 200 and AGENT.get('enabled') is True)
-AHASH = hashlib.sha256(AFILE.read_bytes()).hexdigest()
+check(
+    'the assistant is switched on through the API', status == 200 and AGENT.get('enabled') is True
+)
+AGENT_HASH = hashlib.sha256(agent_file.read_bytes()).hexdigest()
+
+GOAL_PROPOSAL = {
+    'understanding': 'Ghi chú có báo cáo quý',
+    'relevant_quote': 'Viết giúp anh ghi chú',
+    'criteria': [
+        {
+            'description': 'Có báo cáo quý',
+            'evaluator': 'artifact_contract',
+            'params': {'path': DELIVERABLE, 'must_contain': ['báo cáo quý']},
+        }
+    ],
+    'horizon': {'kind': 'review', 'at_iso': '2027-01-20T09:00:00+07:00'},
+    'stage': 'delivery',
+}
 
 
 def make_goal():
-    mid = SS.append_message(SID, 'user', USER)
-    d0 = R.GoalDeps(engine_factory=lambda s, t: (None, {}), budget=R.CallBudget(0), store=store)
-    prop = {
-        'understanding': 'Ghi chú có báo cáo quý',
-        'relevant_quote': 'Viết giúp anh ghi chú',
-        'criteria': [
-            {
-                'description': 'Có báo cáo quý',
-                'evaluator': 'artifact_contract',
-                'params': {'path': 'Inbox/a3api.md', 'must_contain': ['báo cáo quý']},
-            }
-        ],
-        'horizon': {'kind': 'review', 'at_iso': '2027-01-20T09:00:00+07:00'},
-        'stage': 'delivery',
-    }
-    return asyncio.run(
-        R.form_goal(
-            R.message_ref(SID, mid),
-            {
-                'principal': P,
-                'brain_root': KEY,
-                'session_id': SID,
-                'message_id': mid,
-                'user_text': USER,
-                'constraints': [],
-                'budget_calls': 4,
-                'proposal': prop,
-                **RA.ctx(store.agent(KEY, RA.SLUG)),
-            },
-            d0,
-        )
+    message_id = sessions.append_message(SID, 'user', USER)
+    idle = R.GoalDeps(
+        engine_factory=lambda spec, task: (None, {}), budget=R.CallBudget(0), store=store
     )
+    request = {
+        'principal': P,
+        'brain_root': KEY,
+        'session_id': SID,
+        'message_id': message_id,
+        'user_text': USER,
+        'constraints': [],
+        'budget_calls': 4,
+        'proposal': GOAL_PROPOSAL,
+        **RA.ctx(store.agent(KEY, RA.SLUG)),
+    }
+    return asyncio.run(R.form_goal(R.message_ref(SID, message_id), request, idle))
 
 
-SENT = []
+sent = []
 
 
-async def capture(owner_chat, text, **kw):
-    SENT.append({'text': text, 'quiet': bool(kw.get('quiet'))})
-    await main.push_to_chat(owner_chat[len(main.WEB_CHAT_PREFIX) :], text, card=kw.get('card', ''))
+async def capture(owner_chat, text, **kwargs):
+    sent.append({'text': text, 'quiet': bool(kwargs.get('quiet'))})
+    chat_id = owner_chat[len(main.WEB_CHAT_PREFIX) :]
+    await main.push_to_chat(chat_id, text, card=kwargs.get('card', ''))
     return True, ''
 
 
-def deliver(g, kind, payload=None):
-    """Ghi một tin outbox rồi gửi qua drain_outbox + main._resonance_notify thật. Trả message_ref của tin đã lưu."""
+def deliver(goal, kind, payload=None):
+    """Queue one outbox notice and send it through the real drain_outbox and
+    main._resonance_notify. Returns the message_ref of the stored chat message."""
     store.notice(
         P,
-        g.id,
+        goal.id,
         kind,
-        payload or {'deliverable': 'Inbox/a3api.md'},
+        payload or {'deliverable': DELIVERABLE},
         idem=f'{kind}:{os.urandom(3).hex()}',
     )
-    old = main._notify_owner
+    real_notify_owner = main._notify_owner
     main._notify_owner = capture
     try:
         asyncio.run(R.drain_outbox(store, main._resonance_notify, already=main._resonance_reported))
     finally:
-        main._notify_owner = old
-    last = [m for m in SS.get_messages(SID) if m['role'] == 'assistant'][-1]
-    return R.message_ref(SID, last['id'])
+        main._notify_owner = real_notify_owner
+    replies = [message for message in sessions.get_messages(SID) if message['role'] == 'assistant']
+    return R.message_ref(SID, replies[-1]['id'])
 
 
-def react(mref, value='down', reason='too_long', nonce=None, brain=BRAIN):
-    return api(
-        'post',
-        '/resonance/reactions',
-        brain=brain,
-        json={
-            'message_ref': mref,
-            'value': value,
-            'reason': reason,
-            'nonce': nonce or os.urandom(4).hex(),
-        },
-    )
+def react(ref, value='down', reason='too_long', nonce=None, brain=BRAIN):
+    payload = {
+        'message_ref': ref,
+        'value': value,
+        'reason': reason,
+        'nonce': nonce or os.urandom(4).hex(),
+    }
+    return api('post', '/resonance/reactions', brain=brain, json=payload)
 
 
-g = make_goal()
-m1 = deliver(g, 'goal.succeeded')
-code, body = react(m1)
+def lessons():
+    return api('get', '/resonance/lessons', params={'agent_key': AGENT['agent_key']})
+
+
+def decide(lesson_id, **decision):
+    return api('post', f'/resonance/lessons/{lesson_id}/decision', json=decision)
+
+
+goal = make_goal()
+first_notice = deliver(goal, 'goal.succeeded')
+status, body = react(first_notice)
 check(
-    'reaction trên tin báo có biên nhận: ghi được, seq 1',
-    code == 200 and body['reaction']['seq'] == 1,
+    'a reaction on a notice with a receipt is stored with seq 1',
+    status == 200 and body['reaction']['seq'] == 1,
     body,
 )
-code, body = api('get', '/resonance/reactions', params={'message_ref': m1})
+status, body = api('get', '/resonance/reactions', params={'message_ref': first_notice})
 check(
-    'GET reaction hiện tại',
-    code == 200
+    'GET returns the current reaction',
+    status == 200
     and (body.get('reaction') or {}).get('value') == 'down'
     and body.get('notice_kind') == 'goal.succeeded',
 )
 
-# G2e: không phải tin báo.
-mu = R.message_ref(SID, SS.append_message(SID, 'user', 'Câu hỏi thường'))
-ma = R.message_ref(SID, SS.append_message(SID, 'assistant', 'Trả lời thường của trợ lý'))
-fake = R.goal_block(g.id, g.revision, report='outbox:1')
-mf = R.message_ref(SID, SS.append_message(SID, 'assistant', 'Model tự viết khối thẻ ' + fake))
-codes = [react(x)[0] for x in (mu, ma, mf)]
+
+# G2e: messages that are not notices.
+def stored_ref(session_id, role, text):
+    return R.message_ref(session_id, sessions.append_message(session_id, role, text))
+
+
+forged_block = R.goal_block(goal.id, goal.revision, report='outbox:1')
+not_notices = [
+    stored_ref(SID, 'user', 'Câu hỏi thường'),
+    stored_ref(SID, 'assistant', 'Trả lời thường của trợ lý'),
+    stored_ref(SID, 'assistant', 'Model tự viết khối thẻ ' + forged_block),
+]
+statuses = [react(ref)[0] for ref in not_notices]
 check(
-    'G2e reaction trên tin người dùng, câu trả lời thường, khối thẻ do model tự viết (không biên nhận): 400',
-    codes == [400, 400, 400],
-    codes,
+    'G2e user message, ordinary answer, model-written card block (no receipt): all 400',
+    statuses == [400, 400, 400],
+    statuses,
 )
 
-# G2b: sai brain.
-SID_B = SS.create_session(brain=OTHER, engine='test', model='test', channel='web')
-mb = R.message_ref(SID_B, SS.append_message(SID_B, 'assistant', 'Tin của brain khác'))
-check('G2b tin của phiên brain khác gọi bằng brain này: 404', react(mb)[0] == 404)
-check('G2b tin của brain này gọi bằng brain khác: 404', react(m1, brain=OTHER)[0] == 404)
-
-# A1 qua route: tin thứ hai, đề xuất, xem trước, áp dụng.
-m2 = deliver(g, 'goal.succeeded')
-code, body = react(m2)
-prop = body.get('proposal') or {}
+# G2b: the wrong brain.
+other_session = sessions.create_session(brain=OTHER, engine='test', model='test', channel='web')
+other_ref = stored_ref(other_session, 'assistant', 'Tin của brain khác')
+check("G2b another brain's message called with this brain: 404", react(other_ref)[0] == 404)
 check(
-    'A1 tin thứ hai Dài quá: route trả đề xuất rút gọn',
-    code == 200 and prop.get('to_value') == 'brief',
+    "G2b this brain's message called with another brain: 404",
+    react(first_notice, brain=OTHER)[0] == 404,
 )
-code, body = api('get', '/resonance/lessons', params={'agent_key': AGENT['agent_key']})
-mine = next((x for x in body.get('lessons', []) if x['id'] == prop.get('id')), {})
-pv = mine.get('preview') or {}
+
+# A1 via the routes: second notice, proposal, preview, apply.
+second_notice = deliver(goal, 'goal.succeeded')
+status, body = react(second_notice)
+brief_proposal = body.get('proposal') or {}
 check(
-    'A1 danh sách bài học có xem trước câu cũ và câu mới của cùng một tin (0 model)',
-    code == 200
-    and pv.get('kind') == 'detail'
-    and pv.get('old') != pv.get('new')
-    and pv['new'].startswith(('Đã đạt', 'Done'))
+    'A1 a second "too long": the route returns a shorten proposal',
+    status == 200 and brief_proposal.get('to_value') == 'brief',
+)
+status, body = lessons()
+listed = next(
+    (item for item in body.get('lessons', []) if item['id'] == brief_proposal.get('id')), {}
+)
+preview = listed.get('preview') or {}
+check(
+    'A1 the lesson list previews old and new wording of the same notice (0 model)',
+    status == 200
+    and preview.get('kind') == 'detail'
+    and preview.get('old') != preview.get('new')
+    and preview['new'].startswith(('Đã đạt', 'Done'))
     and body['stats']['too_long'] == 2,
-    pv,
+    preview,
 )
-code, body = api(
-    'post',
-    f"/resonance/lessons/{prop['id']}/decision",
-    json={
-        'action': 'apply',
-        'expected_status': 'proposed',
-        'expected_updated_at': mine['updated_at'],
-    },
+status, body = decide(
+    brief_proposal['id'],
+    action='apply',
+    expected_status='proposed',
+    expected_updated_at=listed['updated_at'],
 )
 check(
-    'A1 Áp dụng qua route: active, cấu hình trả về là brief',
-    code == 200
+    'A1 Apply through the route: active, and the returned config says brief',
+    status == 200
     and body['lesson']['status'] == 'active'
     and body['presentation']['notice_detail'] == 'brief',
 )
-code, body = api(
-    'post',
-    f"/resonance/lessons/{prop['id']}/decision",
-    json={'action': 'apply', 'expected_status': 'proposed'},
-)
+status, body = decide(brief_proposal['id'], action='apply', expected_status='proposed')
 check(
-    'áp dụng lại đề xuất đã active: 409 kèm bài học hiện tại',
-    code == 409 and body['lesson']['status'] == 'active',
+    'applying an already active proposal again: 409 with the current lesson',
+    status == 409 and body['lesson']['status'] == 'active',
 )
-m3 = deliver(g, 'goal.succeeded')
-check('A1 tin báo kế tiếp dựng rút gọn', SENT[-1]['text'].startswith(('Đã đạt', 'Done')))
-deliver(g, 'goal.stalled', {'why': 'stalled'})
-check('A1 tin bắt buộc vẫn đầy đủ', len(SENT[-1]['text']) > 80 and not SENT[-1]['quiet'])
-code, body = react(m3, reason='unclear')
+third_notice = deliver(goal, 'goal.succeeded')
+check('A1 the next notice is rendered short', sent[-1]['text'].startswith(('Đã đạt', 'Done')))
+deliver(goal, 'goal.stalled', {'why': 'stalled'})
+check('A1 a mandatory notice stays in full', len(sent[-1]['text']) > 80 and not sent[-1]['quiet'])
+status, body = react(third_notice, reason='unclear')
 check(
-    'R2a qua route: đề xuất quay lại đầy đủ trong khi brief vẫn dùng',
-    code == 200 and (body.get('proposal') or {}).get('to_value') == 'full',
+    'R2a via the route: proposes going back to full while brief is in effect',
+    status == 200 and (body.get('proposal') or {}).get('to_value') == 'full',
 )
-P_FULL = body.get('proposal') or {}
+full_proposal = body.get('proposal') or {}
 
-# A2 qua route: tắt chuông cho goal.maintained.
-ma1, ma2 = deliver(g, 'goal.maintained'), deliver(g, 'goal.maintained')
-react(ma1, reason='too_often')
-code, body = react(ma2, reason='too_often')
-pp = body.get('proposal') or {}
-code, body = api('post', f"/resonance/lessons/{pp.get('id')}/decision", json={'action': 'apply'})
-deliver(g, 'goal.maintained')
-q_main = SENT[-1]['quiet']
-deliver(g, 'goal.deadline_passed', {})
+# A2 via the route: silence the bell for goal.maintained.
+maintained_first = deliver(goal, 'goal.maintained')
+maintained_second = deliver(goal, 'goal.maintained')
+react(maintained_first, reason='too_often')
+status, body = react(maintained_second, reason='too_often')
+ping_proposal = body.get('proposal') or {}
+status, body = decide(ping_proposal.get('id'), action='apply')
+deliver(goal, 'goal.maintained')
+maintained_quiet = sent[-1]['quiet']
+deliver(goal, 'goal.deadline_passed', {})
 check(
-    'A2 tắt chuông qua route: goal.maintained quiet, goal.deadline_passed vẫn rung chuông',
-    code == 200 and q_main is True and SENT[-1]['quiet'] is False,
+    'A2 bell off via the route: goal.maintained is quiet, goal.deadline_passed still rings',
+    status == 200 and maintained_quiet is True and sent[-1]['quiet'] is False,
 )
 
-# A9 qua route: tin bị xoá thì reaction mồ côi.
-mid_last = int(ma2.split(':')[2])
-with sqlite3.connect(str(SS.db_path)) as db:
+# A9 via the route: a deleted message leaves its reaction orphaned.
+with sqlite3.connect(str(sessions.db_path)) as db:
     db.execute('PRAGMA foreign_keys=ON')
-    db.execute('DELETE FROM messages WHERE id=?', (mid_last,))
-code, body = api('get', '/resonance/lessons', params={'agent_key': AGENT['agent_key']})
+    db.execute('DELETE FROM messages WHERE id=?', (message_id_of(maintained_second),))
+status, body = lessons()
 check(
-    'A9 xoá tin: reaction thành mồ côi, bài học đã dùng hiện thiếu nguồn',
-    code == 200
+    'A9 message deleted: the reaction is orphaned and the active lesson shows a missing source',
+    status == 200
     and body['stats']['orphaned'] >= 1
     and any(
-        x['status'] == 'active' and x['key'] == 'notice_ping' and x['evidence_missing'] >= 1
-        for x in body['lessons']
+        item['status'] == 'active'
+        and item['key'] == 'notice_ping'
+        and item['evidence_missing'] >= 1
+        for item in body['lessons']
     ),
     body.get('stats'),
 )
-check('reaction trên tin đã xoá: 400 (không còn biên nhận)', react(ma2)[0] == 400)
+check('a reaction on a deleted message: 400 (no receipt left)', react(maintained_second)[0] == 400)
 
-# RV2 qua route (review mã A3, P2-2): thẻ cũ bấm Áp dụng sau khi hết hạn, KHÔNG có GET danh sách ở giữa.
-from unittest.mock import patch  # noqa: E402
-
-with patch.object(RS.time, 'time', return_value=float(P_FULL['expires_at']) + 1):
-    code, body = api(
-        'post',
-        f"/resonance/lessons/{P_FULL['id']}/decision",
-        json={
-            'action': 'apply',
-            'expected_status': 'proposed',
-            'expected_updated_at': P_FULL['updated_at'],
-        },
+# RV2 via the route (A3 code review, P2-2): an old card hits Apply after expiry, with no list
+# GET in between.
+expired_at = float(full_proposal['expires_at']) + 1
+with patch.object(RS.time, 'time', return_value=expired_at):
+    status, body = decide(
+        full_proposal['id'],
+        action='apply',
+        expected_status='proposed',
+        expected_updated_at=full_proposal['updated_at'],
     )
 check(
-    'RV2 qua route: đề xuất hết hạn trả 409 expired, cấu hình brief giữ nguyên',
-    code == 409
+    'RV2 via the route: an expired proposal gives 409 expired and brief stays',
+    status == 409
     and body.get('conflict') == 'expired'
     and (body.get('lesson') or {}).get('status') == 'expired'
     and store.presentation(KEY, AGENT['agent_key']).get('notice_detail') == 'brief',
-    (code, body.get('conflict')),
+    (status, body.get('conflict')),
 )
 
-# UI1 (soi giao diện trên sandbox): trang vẽ tin không biết chắc phiên đang mở (trang Cộng sự vừa đổi trợ lý thì
-# phiên "hiện tại" còn là phiên cũ), nên chỉ gửi khoá báo cáo và mục tiêu của khối thẻ, phiên trống.
-rec3 = SS.report_receipt_by_message(SID, int(m3.split(':')[2]))
-trio = {'session_id': '', 'report': rec3['report_key'], 'goal_id': rec3['goal_id']}
-code, body = api('get', '/resonance/reactions', params=trio)
+# UI1 (seen on the sandbox UI): the page that renders a notice cannot be sure which session is
+# open (right after switching assistants on the Collaborators page the "current" session is the
+# old one), so it sends only the report key and goal from the card, with an empty session.
+receipt = sessions.report_receipt_by_message(SID, message_id_of(third_notice))
+by_receipt = {'session_id': '', 'report': receipt['report_key'], 'goal_id': receipt['goal_id']}
+status, body = api('get', '/resonance/reactions', params=by_receipt)
 check(
-    'UI1 GET theo khoá báo cáo và mục tiêu, phiên trống: tra đúng tin qua biên nhận',
-    code == 200 and (body.get('reaction') or {}).get('reason') == 'unclear',
-    (code, body),
+    'UI1 GET by report key and goal with an empty session finds the right message',
+    status == 200 and (body.get('reaction') or {}).get('reason') == 'unclear',
+    (status, body),
 )
-code, body = api(
+status, body = api(
     'post',
     '/resonance/reactions',
-    json={**trio, 'value': 'down', 'reason': 'too_long', 'nonce': os.urandom(4).hex()},
+    json={**by_receipt, 'value': 'down', 'reason': 'too_long', 'nonce': os.urandom(4).hex()},
 )
+latest = api('get', '/resonance/reactions', params={'message_ref': third_notice})[1]
 check(
-    'UI1 POST theo bộ ba phiên trống: ghi vào đúng tin đó',
-    code == 200
+    'UI1 POST by that trio with an empty session lands on the same message',
+    status == 200
     and body['reaction']['reason'] == 'too_long'
-    and api('get', '/resonance/reactions', params={'message_ref': m3})[1]['reaction']['reason']
-    == 'too_long',
-    (code, body),
+    and latest['reaction']['reason'] == 'too_long',
+    (status, body),
 )
-SID_C = SS.create_session(brain=BRAIN, engine='test', model='test', channel=f'agent:{RA.SLUG}')
-codes = [
-    api('get', '/resonance/reactions', params={**trio, 'session_id': SID_C})[0],
-    api('get', '/resonance/reactions', brain=OTHER, params=trio)[0],
-    api('get', '/resonance/reactions', params={**trio, 'report': 'outbox:999999'})[0],
+another_session = sessions.create_session(
+    brain=BRAIN, engine='test', model='test', channel=AGENT_CHANNEL
+)
+statuses = [
+    api('get', '/resonance/reactions', params={**by_receipt, 'session_id': another_session})[0],
+    api('get', '/resonance/reactions', brain=OTHER, params=by_receipt)[0],
+    api('get', '/resonance/reactions', params={**by_receipt, 'report': 'outbox:999999'})[0],
 ]
 check(
-    'UI1 vẫn chặt: phiên ghi rõ mà sai 400, brain khác 404, khoá báo cáo không có biên nhận 400',
-    codes == [400, 404, 400],
-    codes,
+    'UI1 still strict: wrong explicit session 400, other brain 404, report with no receipt 400',
+    statuses == [400, 404, 400],
+    statuses,
 )
 
-# UI2: mục Bài học hiện nhãn dịch được của cách làm và cách hiểu của mục tiêu, không hiện mã thô `work.checklist.v1`.
-_orig_lessons = type(store).agent_lessons
+# UI2: the Lessons section shows translatable labels for the method and the goal understanding,
+# never the raw code `work.checklist.v1`.
+real_agent_lessons = type(store).agent_lessons
+method_lesson = {
+    'id': 'ls_ui2',
+    'lane': 'method',
+    'status': 'trial_pending',
+    'goal_id': goal.id,
+    'to_value': 'work.checklist.v1',
+    'key': '',
+    'updated_at': 0,
+}
 
 
-def _with_method(self, *a, **k):
-    data = _orig_lessons(self, *a, **k)
-    data['lessons'].append(
-        {
-            'id': 'ls_ui2',
-            'lane': 'method',
-            'status': 'trial_pending',
-            'goal_id': g.id,
-            'to_value': 'work.checklist.v1',
-            'key': '',
-            'updated_at': 0,
-        }
-    )
+def lessons_plus_method(self, *args, **kwargs):
+    data = real_agent_lessons(self, *args, **kwargs)
+    data['lessons'].append(dict(method_lesson))
     return data
 
 
-with patch.object(type(store), 'agent_lessons', _with_method):
-    code, body = api('get', '/resonance/lessons', params={'agent_key': AGENT['agent_key']})
-ml = next((x for x in body.get('lessons', []) if x['id'] == 'ls_ui2'), {})
+with patch.object(type(store), 'agent_lessons', lessons_plus_method):
+    status, body = lessons()
+shown = next((item for item in body.get('lessons', []) if item['id'] == 'ls_ui2'), {})
 check(
-    'UI2 bài học cách làm có to_label dịch được và goal_label là cách hiểu của mục tiêu',
-    code == 200
-    and ml.get('to_label') == R._t(*R._method_label('work.checklist.v1'))
-    and 'work.checklist' not in ml.get('to_label', 'work.checklist')
-    and ml.get('goal_label') == g.understanding,
-    ml,
+    'UI2 a method lesson has a translated to_label and the goal understanding as goal_label',
+    status == 200
+    and shown.get('to_label') == R._t(*R._method_label('work.checklist.v1'))
+    and 'work.checklist' not in shown.get('to_label', 'work.checklist')
+    and shown.get('goal_label') == goal.understanding,
+    shown,
 )
 
-# A8 qua route: học không ghi quyền.
-code, body = api('get', '/resonance/agents')
-row = next((a for a in body.get('agents', []) if a['slug'] == RA.SLUG), {})
+# A8 via the route: learning never writes rights.
+status, body = api('get', '/resonance/agents')
+agent_row = next((item for item in body.get('agents', []) if item['slug'] == RA.SLUG), {})
 check(
-    'A8 file trợ lý không đổi, công tắc và version không đổi sau mọi thao tác học',
-    hashlib.sha256(AFILE.read_bytes()).hexdigest() == AHASH
-    and row.get('enabled') is True
-    and row.get('config_version') == AGENT.get('config_version'),
+    'A8 assistant file, switch and version are all unchanged after every learning step',
+    hashlib.sha256(agent_file.read_bytes()).hexdigest() == AGENT_HASH
+    and agent_row.get('enabled') is True
+    and agent_row.get('config_version') == AGENT.get('config_version'),
 )
 check(
-    'reaction không dựng engine, không lượt việc nào',
-    not [x for x in store.actions(P, g.id) if x['kind'] == 'work'],
+    'reactions build no engine and start no work action',
+    not [action for action in store.actions(P, goal.id) if action['kind'] == 'work'],
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if failed:
+    print(f'\n{len(failed)} FAIL:', failed)
     sys.exit(1)
 print('\nOK')

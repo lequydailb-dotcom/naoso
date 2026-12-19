@@ -20,138 +20,133 @@ Numbered exactly as in the appendix so they can be cross-checked:
   (10) There was no counterpart of `store.clear_codex_thread_id`: switching the provider to Claude
        and back resumed a Codex thread that never saw the turns in between.
 
-Bugs 3, 4, 5, 6, 9 and 10 are tested by calling the REAL `_tg_answer` with fake engines (measuring
-behaviour). Bug 8 sits in a function nested inside `@app.websocket("/ws")` and cannot be called
-directly, so it is checked through the AST: precisely the two facts that made the bug, namely that
-the `response` frame is NOT inside the event loop, and that the loop accumulates streamed text so
-there is something to return when the stream breaks off.
+Bugs 3, 4, 5, 6, 9 and 10 drive the REAL `_tg_answer` with fake engines, so they measure behaviour.
+Bug 8 lives in a function nested inside `@app.websocket("/ws")` that cannot be called on its own,
+so the AST is read instead, for exactly the two facts behind the bug: the `response` frame sits
+OUTSIDE the event loop, and the loop keeps the streamed text so a cut-off stream still has
+something to return.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import ast
 import asyncio
+import contextlib
 import os
 import sys
-import tempfile
 import time
+from tempfile import mkdtemp
 
-os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-dispatch-'))
+os.environ.setdefault('NAOTA_STATE_DIR', mkdtemp(prefix='naota-dispatch-'))
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import channel_context  # noqa: E402
 import main  # noqa: E402
 
+BRAIN = mkdtemp(prefix='naota-dispatch-brain-')
+REAL_COLLECT_TURN_FILES = channel_context.collect_turn_files  # bug 9 needs the real filter
+COMPACT_SECONDS = 0.15
 failures = []
 
 
 def check(label, passed):
-    print(('ok   ' if passed else 'FAIL ') + label)
+    print(f"{'ok  ' if passed else 'FAIL'} {label}")
     if not passed:
         failures.append(label)
 
 
-BRAIN = tempfile.mkdtemp(prefix='naota-dispatch-brain-')
-REAL_COLLECT_TURN_FILES = channel_context.collect_turn_files  # bug 9 needs the real filter
+def _answers(value):
+    """A store method that ignores its arguments and gives back `value`."""
+    return lambda self, *args, **kwargs: value
 
 
 class MemoryStore:
-    """In-memory session store with the methods _tg_answer touches."""
+    """Sessions and messages held in plain Python objects, just what _tg_answer reaches for."""
+
+    archive_stale = _answers(0)
+    auto_title = _answers(None)
+    set_cli_session_id = set_codex_thread_id = clear_codex_thread_id = _answers(None)
 
     def __init__(self):
-        self.sessions = {}
-        self.messages = []
+        self.sessions, self.messages = {}, []
 
-    def _touch(self, sid):
-        row = self.sessions.setdefault(sid, {'id': sid, 'msg_count': 0})
-        row['updated_at'] = time.time()
-        return row
+    def _next_id(self):
+        return f'sid-{len(self.sessions) + 1}'
 
-    def get_or_create(self, session_id, *, brain, engine, model):
-        sid = session_id or f'sid-{len(self.sessions) + 1}'
-        self._touch(sid)['engine'] = engine
+    def _refresh(self, sid):
+        entry = self.sessions.setdefault(sid, {'id': sid, 'msg_count': 0})
+        entry['updated_at'] = time.time()
+        return entry
+
+    def get_or_create(self, session_id, **opts):
+        sid = session_id or self._next_id()
+        self._refresh(sid)['engine'] = opts['engine']
         return sid
 
-    def create_session(self, *, brain=None, engine=None, model=None, channel='web', **kw):
-        # The Telegram shell rotates sessions, so it opens a NEW one through this method rather
-        # than through get_or_create(None, ...).
-        sid = f'sid-{len(self.sessions) + 1}'
-        self.sessions[sid] = {
-            'id': sid,
-            'engine': engine,
-            'channel': channel,
-            'updated_at': time.time(),
-            'msg_count': 0,
-        }
+    def create_session(self, *, engine=None, channel='web', **_):
+        # Telegram rotates sessions, so a fresh one comes from here, not get_or_create(None, ...).
+        sid = self._next_id()
+        self.sessions[sid] = dict(
+            id=sid, engine=engine, channel=channel, updated_at=time.time(), msg_count=0
+        )
         return sid
-
-    def archive_stale(self, channel, before_ts):
-        return 0
 
     def get_session(self, sid):
         return self.sessions.get(sid)
 
     def get_messages(self, sid):
-        return [
-            {'role': role, 'content': text} for owner, role, text in self.messages if owner == sid
-        ]
+        return [dict(role=r, content=c) for owner, r, c in self.messages if owner == sid]
 
     def append_message(self, sid, role, content, tool_calls=None):
-        self.messages.append((sid, role, content))
-        row = self._touch(sid)
-        row['msg_count'] = row.get('msg_count', 0) + 1
+        self.messages += [(sid, role, content)]
+        entry = self._refresh(sid)
+        entry['msg_count'] = entry.get('msg_count', 0) + 1
         return len(self.messages)
 
-    def auto_title(self, sid, first_user_message):
-        return None
 
-    def set_cli_session_id(self, sid, value):
-        pass
-
-    def set_codex_thread_id(self, sid, value):
-        pass
-
-    def clear_codex_thread_id(self, sid):
-        pass
+async def _awaitable_nothing(*args, **kwargs):
+    """Stands in for any coroutine whose result _tg_answer ignores."""
 
 
 def stub_dependencies(provider, kind, key, model, *, real_collect=False):
-    """Replace _tg_answer's outside dependencies with fakes. Returns (store, usage records)."""
+    """Point every outside dependency of _tg_answer at a fake. Returns (store, usage rows)."""
     store, usage = MemoryStore(), []
-
-    async def no_schedule_cancel(message, brain):
-        return None
-
-    async def no_learning(brain, conv_sid, user, assistant):
-        return None
-
-    main.get_store = lambda: store
-    main._chat_provider = lambda mcfg: (provider, kind, key, model)
-    main._reasoning_level = lambda mcfg: 'off'
-    main._tg_brain = lambda chat_id: BRAIN
-    main._brain_root = lambda brain: BRAIN
-    main.build_system_prompt = lambda brain: 'SYS'
-    main._apply_mcp = lambda cli, mode='full', brain=None: None
-    main._apply_codex_hub = lambda ccli, root: None
+    fakes = {
+        'get_store': lambda: store,
+        '_chat_provider': lambda mcfg: (provider, kind, key, model),
+        '_reasoning_level': lambda mcfg: 'off',
+        '_tg_brain': lambda chat_id: BRAIN,
+        '_brain_root': lambda brain: BRAIN,
+        'build_system_prompt': lambda brain: 'SYS',
+        '_apply_mcp': lambda cli, mode='full', brain=None: None,
+        '_apply_codex_hub': lambda ccli, root: None,
+        'log_conversation': lambda brain, user, reply: None,
+        '_schedule_cancel_action': _awaitable_nothing,
+    }
+    for name, fake in fakes.items():
+        setattr(main, name, fake)
     main.openai_oauth.write_codex_auth = lambda: None
     main.usage_store.record = lambda *args, **kwargs: usage.append(args)
-    main.log_conversation = lambda brain, user, reply: None
-    if real_collect:
-        main.channel_context.collect_turn_files = REAL_COLLECT_TURN_FILES
-    else:
-        main.channel_context.collect_turn_files = lambda *args, **kwargs: []
-    main._schedule_cancel_action = no_schedule_cancel
-    main.learn_feature.enqueue = no_learning
+    main.learn_feature.enqueue = _awaitable_nothing
+    main.channel_context.collect_turn_files = (
+        REAL_COLLECT_TURN_FILES if real_collect else (lambda *args, **kwargs: [])
+    )
     return store, usage
 
 
 def stub_codex(provider_model):
-    store, usage = stub_dependencies('openai-oauth', 'oauth', '', provider_model)
+    fakes = stub_dependencies('openai-oauth', 'oauth', '', provider_model)
     main._codex_safe_model = lambda requested: 'gpt-5.5'
-    return store, usage
+    return fakes
+
+
+def reset_tg(codex=None):
+    """Forget every Telegram session; with `codex`, seed chat '1' with that engine."""
+    main._TG_SESS.clear()
+    if codex is not None:
+        empty = dict.fromkeys(('cli', 'or', 'last', 'brain'))
+        main._TG_SESS['1'] = empty | {'codex': codex, 'sent': set()}
 
 
 def ask(text, chat='1'):
@@ -163,195 +158,181 @@ def reply_text(result):
 
 
 def final_event(content, session_id, tokens, **extra):
-    return {
-        'type': 'final',
-        'content': content,
-        'session_id': session_id,
-        'tokens_in': tokens[0],
-        'tokens_out': tokens[1],
-        **extra,
-    }
+    tokens_in, tokens_out = tokens
+    event = dict(type='final', content=content, session_id=session_id)
+    event.update(tokens_in=tokens_in, tokens_out=tokens_out, **extra)
+    return event
 
 
-class CodexBase:
-    def __init__(self, **kw):
-        self.cwd = kw.get('cwd')
-        self.model = kw.get('model')
+class FakeCodex:
+    """Plays the role of CodexCLI. `script(engine)` returns the events one query yields."""
+
+    def __init__(self, script, thread=None, **kw):
+        self.cwd, self.model = kw.get('cwd'), kw.get('model')
         self.instructions = kw.get('instructions')
-        self.session_id = None
-        self.extra_config = []
-        self.prompts = []
+        self.session_id = thread
+        self.extra_config, self.prompts, self.tools = [], [], []
+        self._script = script
 
     def is_available(self):
-        return True
-
-
-class CodexResumeFails(CodexBase):
-    """The first query (a resume) dies because the rollout is gone; the next one must work."""
-
-    def __init__(self, **kw):
-        super().__init__(**kw)
-        self.session_id = 'thread-cu'  # the session already has a thread, so this is a resume
+        return callable(self._script)
 
     async def query(self, prompt):
-        self.prompts.append(prompt)
-        if self.session_id:
-            yield {'type': 'error', 'content': 'Codex: rollout not found', 'resume_failed': True}
-            return
-        yield {'type': 'text', 'content': 'Đã khôi phục, doanh thu 250k.'}
-        yield final_event('Đã khôi phục, doanh thu 250k.', 'thread-moi', (10, 5))
-
-
-class CodexWorks(CodexBase):
-    """Replays `self.tools` and then finishes with "Xong."."""
-
-    def __init__(self, **kw):
-        super().__init__(**kw)
-        self.tools = []
-
-    async def query(self, prompt):
-        self.prompts.append(prompt)
-        for event in self.tools:
+        self.prompts += [prompt]
+        for event in self._script(self):
             yield event
-        yield final_event('Xong.', 'thread-1', (1, 1))
 
 
-class ClaudeBase:
-    def __init__(self, **kw):
-        self.system_prompt, self.model, self.session_id = '', None, None
+def resume_then_recover(engine):
+    # While a thread is attached the resume dies (rollout gone); a fresh start then works.
+    if engine.session_id:
+        return [{'type': 'error', 'content': 'Codex: rollout not found', 'resume_failed': True}]
+    answer = 'Đã khôi phục, doanh thu 250k.'
+    return [{'type': 'text', 'content': answer}, final_event(answer, 'thread-moi', (10, 5))]
+
+
+def tools_then_done(engine):
+    return [*engine.tools, final_event('Xong.', 'thread-1', (1, 1))]
+
+
+def codex_engine(script=tools_then_done, thread=None):
+    return FakeCodex(script, thread, cwd=BRAIN, model='gpt-5.5', instructions='SYS')
+
+
+class FakeClaude:
+    """Plays the role of the Claude engine, replaying the events `events()` returns."""
+
+    def __init__(self, events, **kw):
+        self.system_prompt = ''
+        self.model = self.session_id = None
+        self._events = events
 
     def reset_session(self):
         self.session_id = None
 
-
-class ClaudeHiccups(ClaudeBase):
-    """A minor tool error mid-turn, followed by a perfectly good answer."""
-
     async def query(self, prompt):
-        yield {'type': 'error', 'content': 'một tool lỗi vặt'}
-        yield {'type': 'text', 'content': 'Doanh thu 250k.'}
-        yield final_event('Doanh thu 250k.', 's1', (5, 5), cost_usd=0.001)
+        for event in self._events():
+            yield event
 
 
-class ClaudeSignedOut(ClaudeBase):
-    """Nothing but an error: there is no text to rescue."""
+def claude_hiccup():
+    # A small tool error in the middle, then a perfectly good answer.
+    return [
+        {'type': 'error', 'content': 'một tool lỗi vặt'},
+        {'type': 'text', 'content': 'Doanh thu 250k.'},
+        final_event('Doanh thu 250k.', 's1', (5, 5), cost_usd=0.001),
+    ]
 
-    async def query(self, prompt):
-        yield {'type': 'error', 'content': 'hết hạn đăng nhập'}
+
+def claude_signed_out():
+    # Only an error, so there is no text to rescue.
+    return [{'type': 'error', 'content': 'hết hạn đăng nhập'}]
 
 
-def fresh_tg_session(codex):
-    main._TG_SESS.clear()
-    main._TG_SESS['1'] = {
-        'cli': None,
-        'codex': codex,
-        'or': None,
-        'last': None,
-        'sent': set(),
-        'brain': None,
-    }
+def use_claude(events):
+    main.claude_engine = lambda **kw: FakeClaude(events, **kw)
 
 
 # (3) A broken Codex resume rebuilds context from the session store.
 def check_resume_failure_recovers():
     store, _ = stub_codex('gpt-5.5')
-    codex = CodexResumeFails(cwd=BRAIN, model='gpt-5.5', instructions='SYS')
-    fresh_tg_session(codex)
-    store.messages.append(('sid-1', 'user', 'câu hỏi cũ'))
-    store.messages.append(('sid-1', 'assistant', 'câu trả lời cũ'))
+    codex = codex_engine(resume_then_recover, thread='thread-cu')
+    reset_tg(codex)
+    store.messages += [('sid-1', 'user', 'câu hỏi cũ'), ('sid-1', 'assistant', 'câu trả lời cũ')]
     main._TG_SESS['1']['sid'] = 'sid-1'
     store.sessions['sid-1'] = {'id': 'sid-1'}
 
-    result = ask('doanh thu hôm nay?')
-    check('(3) failed resume: still produces an answer', '250k' in (reply_text(result) or ''))
-    check('(3) failed resume: a second attempt is made', len(codex.prompts) == 2)
+    answer = reply_text(ask('doanh thu hôm nay?')) or ''
+    sent = codex.prompts
+    check('(3) failed resume: still produces an answer', '250k' in answer)
+    check('(3) failed resume: a second attempt is made', len(sent) == 2)
+    retry = sent[1] if len(sent) == 2 else ''
     check(
         '(3) failed resume: the retry carries context rebuilt from the store',
-        len(codex.prompts) == 2
-        and 'KHÔI PHỤC NGỮ CẢNH' in codex.prompts[1]
-        and 'câu trả lời cũ' in codex.prompts[1],
+        'KHÔI PHỤC NGỮ CẢNH' in retry and 'câu trả lời cũ' in retry,
     )
 
 
 # (4) A model forced to a valid one must be SAVED and the user TOLD.
 def check_forced_model_is_saved_and_announced():
     stub_codex('gpt-4o')
-    main.CodexCLI = lambda **kw: CodexWorks(**kw)
-    main._TG_SESS.clear()
-    writes = []
-    main._set_main_model = lambda settings, provider, model: writes.append((provider, model))
-    main.cfgmod.write_settings = lambda settings: writes.append(('write', None))
+    main.CodexCLI = lambda **kw: FakeCodex(tools_then_done, **kw)
+    reset_tg()
+    saved = []
+    main._set_main_model = lambda settings, provider, model: saved.append((provider, model))
+    main.cfgmod.write_settings = lambda settings: saved.append(('write', None))
 
     text = reply_text(ask('chào')) or ''
     check(
         '(4) invalid model: the forced model is WRITTEN to Settings',
-        any(entry[0] == 'openai-oauth' and entry[1] == 'gpt-5.5' for entry in writes)
-        and ('write', None) in writes,
+        ('openai-oauth', 'gpt-5.5') in saved and ('write', None) in saved,
     )
-    check('(4) invalid model: the user is TOLD it changed', 'gpt-4o' in text and 'gpt-5.5' in text)
+    check(
+        '(4) invalid model: the user is TOLD it changed',
+        all(name in text for name in ('gpt-4o', 'gpt-5.5')),
+    )
     check('(4) the real answer is kept as is', 'Xong.' in text)
 
 
 # (5) An error mid-turn must NOT cancel the turn while the stream can still recover.
 def check_mid_turn_error_is_not_fatal():
     _, usage = stub_dependencies('anthropic-cli', 'cli', '', 'opus')
-    main.claude_engine = lambda **kw: ClaudeHiccups(**kw)
-    main._TG_SESS.clear()
+    use_claude(claude_hiccup)
+    reset_tg()
     text = reply_text(ask('doanh thu?')) or ''
     check('(5) mid-turn error: the answer is NOT swallowed', '250k' in text)
     check('(5) mid-turn error: the user still hears about the error', 'một tool lỗi vặt' in text)
     check('(5) mid-turn error: usage is still recorded', len(usage) == 1)
 
-    # An error with no text at all must still be reported as before.
+    # With no text at all the error must still come back as a plain error, as before.
     stub_dependencies('anthropic-cli', 'cli', '', 'opus')
-    main.claude_engine = lambda **kw: ClaudeSignedOut(**kw)
-    main._TG_SESS.clear()
-    result = ask('doanh thu?')
+    use_claude(claude_signed_out)
+    reset_tg()
+    outcome = ask('doanh thu?')
     check(
         '(5) error without any text: still reported as an error',
-        'hết hạn đăng nhập' in reply_text(result) and not isinstance(result, dict),
+        'hết hạn đăng nhập' in reply_text(outcome) and not isinstance(outcome, dict),
     )
 
 
 # (6) compact_mem runs in the BACKGROUND and does not hold the answer back.
 def check_compaction_runs_in_background():
     stub_dependencies('openrouter', 'api', 'sk-x', 'x/y')
-    main._TG_SESS.clear()
-    compaction_state = {'done': False}
+    reset_tg()
+    finished = []
 
-    async def fake_api_stream(
-        prov, key, model, messages, reasoning='off', brain=None, force_lazy=False, mode='full', **kw
-    ):  # owner_sid, owner_chat, coding_row
-        async def events():
+    async def fake_api_stream(*args, **kwargs):
+        async def stream():
             yield {'type': 'text', 'content': 'Trả lời nhanh.'}
             yield {'type': 'usage', 'input': 10, 'output': 5}
 
-        return events()
+        return stream()
 
-    async def slow_compact(msgs, prov, key, model, streamer):
-        await asyncio.sleep(0.15)
-        compaction_state['done'] = True
-        return list(msgs) + [{'role': 'system', 'content': 'TÓM TẮT'}]
+    async def slow_compact(history, *rest, **options):
+        await asyncio.sleep(COMPACT_SECONDS)
+        finished.append(True)
+        return [*history, {'role': 'system', 'content': 'TÓM TẮT'}]
 
     main._api_stream_mcp = fake_api_stream
     main.compaction.compact_mem = slow_compact
 
-    async def answer_then_wait():
-        result = await main._tg_answer('tổng kết', {'chat_id': '1'})
-        done_when_answered = compaction_state['done']
-        await asyncio.sleep(0.4)  # let the background task finish
-        return result, done_when_answered, compaction_state['done']
+    async def turn():
+        reply = await main._tg_answer('tổng kết', {'chat_id': '1'})
+        early = bool(finished)
+        await asyncio.sleep(0.4)  # give the background task time to end
+        return reply, early, bool(finished)
 
-    result, done_when_answered, done_later = asyncio.run(answer_then_wait())
+    reply, early, late = asyncio.run(turn())
     check(
         '(6) the user is answered BEFORE compaction ends (request path not blocked)',
-        done_when_answered is False,
+        early is False,
     )
-    check('(6) compaction still runs to the end in the background', done_later is True)
-    check('(6) the answer itself is unaffected', 'Trả lời nhanh.' in (reply_text(result) or ''))
+    check('(6) compaction still runs to the end in the background', late is True)
+    check('(6) the answer itself is unaffected', 'Trả lời nhanh.' in (reply_text(reply) or ''))
+    history = main._TG_SESS['1']['or'] or []
     check(
         '(6) the compacted result is applied to the session history',
-        any((msg.get('content') == 'TÓM TẮT') for msg in (main._TG_SESS['1']['or'] or [])),
+        'TÓM TẮT' in [msg.get('content') for msg in history],
     )
 
 
@@ -361,199 +342,181 @@ def check_path_harvesting():
     check('(9) a helper collects paths from a tool call payload', callable(harvest))
     if not callable(harvest):
         return
-    check(
-        "(9) harvest: path inside a patch's 'changes'",
-        '/a/b/note.md'
-        in harvest({'type': 'file_change', 'changes': [{'path': '/a/b/note.md', 'kind': 'add'}]}),
-    )
+    patch = {'type': 'file_change', 'changes': [{'path': '/a/b/note.md', 'kind': 'add'}]}
+    check("(9) harvest: path inside a patch's 'changes'", '/a/b/note.md' in harvest(patch))
+    call = {'type': 'function_call', 'arguments': '{"file_path": "D:\\\\x\\\\y.png"}'}
     check(
         "(9) harvest: path inside 'arguments' given as a JSON string",
-        'D:\\x\\y.png'
-        in harvest({'type': 'function_call', 'arguments': '{"file_path": "D:\\\\x\\\\y.png"}'}),
+        'D:\\x\\y.png' in harvest(call),
     )
-    copy_command = {'type': 'command_execution', 'command': 'cp tmp.png attachments/anh.png'}
+    copy = {'type': 'command_execution', 'command': 'cp tmp.png attachments/anh.png'}
     check(
         '(9) harvest: relative path inside a shell command',
-        any(path.endswith('attachments/anh.png') for path in harvest(copy_command)),
+        any(found.endswith('attachments/anh.png') for found in harvest(copy)),
     )
+    listing = {'type': 'command_execution', 'command': 'ls -la'}
+    check('(9) harvest: a payload without paths gives nothing', harvest(listing) == [])
     check(
-        '(9) harvest: a payload without paths gives nothing',
-        harvest({'type': 'command_execution', 'command': 'ls -la'}) == [],
+        '(9) harvest: junk payloads do not crash',
+        all(harvest(junk) == [] for junk in (None, 'abc')),
     )
-    check('(9) harvest: junk payloads do not crash', harvest(None) == [] and harvest('abc') == [])
 
 
 def check_codex_written_file_is_attached():
-    # End to end: Codex writes a REAL file during the turn and never names it in the answer.
+    # End to end: Codex writes a REAL file during the turn and never names it in its answer.
     stub_dependencies('openai-oauth', 'oauth', '', 'gpt-5.5', real_collect=True)
     main._codex_safe_model = lambda requested: 'gpt-5.5'
-    main._TG_SESS.clear()
+    reset_tg()
     report = os.path.join(BRAIN, 'bao-cao-thang-6.md')
-    with open(report, 'w', encoding='utf-8') as handle:
-        handle.write('# Báo cáo\n')
-    os.utime(report, (time.time(), time.time()))
-    codex = CodexWorks(cwd=BRAIN, model='gpt-5.5', instructions='SYS')
-    codex.tools = [
-        {
-            'type': 'tool_call',
-            'name': 'apply_patch',
-            'item': {'type': 'file_change', 'changes': [{'path': report, 'kind': 'update'}]},
-        }
-    ]
+    with open(report, 'w', encoding='utf-8') as out:
+        out.write('# Báo cáo\n')
+    stamp = time.time()
+    os.utime(report, (stamp, stamp))
+    codex = codex_engine()
+    change = {'type': 'file_change', 'changes': [{'path': report, 'kind': 'update'}]}
+    codex.tools.append({'type': 'tool_call', 'name': 'apply_patch', 'item': change})
     main.CodexCLI = lambda **kw: codex
     result = ask('viết báo cáo giúp anh')
+    attached = (result.get('files') or []) if isinstance(result, dict) else None
     check(
         '(9) a file Codex just wrote is attached even though the answer never names it',
-        isinstance(result, dict)
-        and any(
-            os.path.normcase(path) == os.path.normcase(report)
-            for path in (result.get('files') or [])
-        ),
+        attached is not None
+        and os.path.normcase(report) in [os.path.normcase(item) for item in attached],
     )
 
 
-def dict_keys(node):
+def constant_keys(node):
     return {key.value for key in node.keys if isinstance(key, ast.Constant)}
 
 
 def has_type(node, wanted):
-    for key, value in zip(node.keys, node.values):
-        if (
-            isinstance(key, ast.Constant)
-            and key.value == 'type'
-            and isinstance(value, ast.Constant)
-            and value.value == wanted
-        ):
-            return True
-    return False
+    def is_const(item, value=None):
+        return isinstance(item, ast.Constant) and (value is None or item.value == value)
+
+    return any(
+        is_const(key, 'type') and is_const(val) and val.value == wanted
+        for key, val in zip(node.keys, node.values)
+    )
 
 
 def check_codex_cli_forwards_raw_items():
-    # The fix above only works if CodexCLI actually forwards the raw payload. That happens inside
-    # an async generator that spawns a process, so it cannot be called directly; read the AST.
-    source = (SERVER / 'claude_cli.py').read_text(encoding='utf-8', errors='replace')
-    yielded_dicts = [
+    # The fix above works only if CodexCLI really passes the raw payload on. That happens inside an
+    # async generator that spawns a process, so it is read from the AST instead of being called.
+    tree = ast.parse((SERVER / 'claude_cli.py').read_text(encoding='utf-8', errors='replace'))
+    dicts = [
         node.value
-        for node in ast.walk(ast.parse(source))
+        for node in ast.walk(tree)
         if isinstance(node, ast.Yield) and isinstance(node.value, ast.Dict)
     ]
-    check(
-        '(9) CodexCLI attaches the raw payload to tool_call events',
-        any(has_type(d, 'tool_call') and 'item' in dict_keys(d) for d in yielded_dicts),
-    )
+
+    def forwards(kind):
+        return any(has_type(d, kind) and 'item' in constant_keys(d) for d in dicts)
+
+    check('(9) CodexCLI attaches the raw payload to tool_call events', forwards('tool_call'))
     check(
         '(9) CodexCLI also forwards unknown items (e.g. a file patch) so the caller can find paths',
-        any(has_type(d, 'item') and 'item' in dict_keys(d) for d in yielded_dicts),
+        forwards('item'),
     )
 
 
 # (10) Switching to Claude and back must NOT resume the old Codex thread.
 def check_provider_switch_drops_codex_thread():
     stub_codex('gpt-5.5')
-    codex = CodexWorks(cwd=BRAIN, model='gpt-5.5', instructions='SYS')
+    codex = codex_engine()
     main.CodexCLI = lambda **kw: codex
-    main._TG_SESS.clear()
+    reset_tg()
     ask('lượt codex')
-    codex.session_id = 'thread-1'  # Codex has opened a thread for this session
+    codex.session_id = 'thread-1'  # Codex now holds a thread for this session
 
-    # ... and now the user switches to Claude and keeps talking.
+    # ... then the user moves to Claude and goes on talking.
     stub_dependencies('anthropic-cli', 'cli', '', 'opus')
-    main.claude_engine = lambda **kw: ClaudeHiccups(**kw)
+    use_claude(claude_hiccup)
     ask('lượt claude chen vào')
 
-    tg_session = main._TG_SESS.get('1', {})
+    engine = main._TG_SESS.get('1', {}).get('codex')
     check(
         '(10) a Claude turn in between clears the Codex thread link',
-        not (tg_session.get('codex') and getattr(main._TG_SESS['1']['codex'], 'session_id', None)),
+        not (engine and getattr(main._TG_SESS['1']['codex'], 'session_id', None)),
     )
 
 
 # (8) Dashboard: the `response` frame must not live inside the event loop.
 def is_claude_query_loop(node):
-    """`async for ... in cli.query(...)`, or `claude_warm.query(cli, ...)` (the same turn on a warm
-    process)."""
+    """`async for ... in cli.query(...)`, or `claude_warm.query(cli, ...)` (the same turn served
+    by a warm process)."""
+    call = node.iter if isinstance(node, ast.AsyncFor) else None
+    func = call.func if isinstance(call, ast.Call) else None
     if not (
-        isinstance(node, ast.AsyncFor)
-        and isinstance(node.iter, ast.Call)
-        and isinstance(node.iter.func, ast.Attribute)
-        and node.iter.func.attr == 'query'
-        and isinstance(node.iter.func.value, ast.Name)
+        isinstance(func, ast.Attribute)
+        and func.attr == 'query'
+        and isinstance(func.value, ast.Name)
     ):
         return False
-    receiver = node.iter.func.value.id
-    if receiver == 'cli':
-        return True
-    args = node.iter.args
-    return (
-        receiver == 'claude_warm'
-        and bool(args)
-        and isinstance(args[0], ast.Name)
-        and args[0].id == 'cli'
-    )
+    owner, first = func.value.id, (call.args or [None])[0]
+    warm_on_cli = isinstance(first, ast.Name) and first.id == 'cli'
+    return owner == 'cli' or (owner == 'claude_warm' and warm_on_cli)
+
+
+def turn_engine_body(tree):
+    """`_do_turn` plus the module-level helpers from `class _TurnFrames` up to `_chat_socket`.
+
+    `_do_turn` builds a `_ChatTurn` for `_run_chat_turn`, whose pieces live at module level, so
+    they are walked together as one body. None when `_do_turn` is missing."""
+    found = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == '_do_turn'
+    ]
+    if not found:
+        return None
+
+    def line_of(kind, name):
+        return next(n.lineno for n in tree.body if isinstance(n, kind) and n.name == name)
+
+    start = line_of(ast.ClassDef, '_TurnFrames')
+    stop = line_of(ast.AsyncFunctionDef, '_chat_socket')
+    helpers = [n for n in tree.body if start <= n.lineno < stop]
+    return ast.Module(body=found[:1] + helpers, type_ignores=[])
 
 
 def check_dashboard_response_frame():
     tree = ast.parse((SERVER / 'main.py').read_text(encoding='utf-8', errors='replace'))
-    do_turn = next(
-        (
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == '_do_turn'
-        ),
-        None,
-    )
-    check('(8) _do_turn is found', do_turn is not None)
-    if do_turn is None:
+    body = turn_engine_body(tree)
+    check('(8) _do_turn is found', body is not None)
+    if body is None:
         return
-    # The turn engine: `_do_turn` builds a `_ChatTurn` and hands it to `_run_chat_turn`, whose helpers sit at
-    # module level from `class _TurnFrames` down to `_chat_socket`. Walk all of it as one body.
-    first = next(n.lineno for n in tree.body if isinstance(n, ast.ClassDef) and n.name == '_TurnFrames')
-    last = next(
-        n.lineno for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == '_chat_socket'
-    )
-    do_turn = ast.Module(
-        body=[do_turn] + [n for n in tree.body if first <= n.lineno < last], type_ignores=[]
-    )
-    loops = [node for node in ast.walk(do_turn) if is_claude_query_loop(node)]
+    loops = list(filter(is_claude_query_loop, ast.walk(body)))
     check("(8) the Claude branch's event loop is found", len(loops) == 1)
     if len(loops) == 1:
-        loop = loops[0]
-        strings = [
-            node.value
-            for node in ast.walk(loop)
-            if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        ]
+        inside = list(ast.walk(loops[0]))
+        texts = {
+            n.value for n in inside if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        }
         check(
             '(8) the `response` frame is NOT inside the loop (no `final` still yields `response`)',
-            'response' not in strings,
+            'response' not in texts,
         )
-        # A stream cut short never delivers `final`, so the streamed part must be kept to return.
-        accumulations = [
-            node
-            for node in ast.walk(loop)
-            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add)
-        ]
-        check('(8) the loop accumulates streamed text as a fallback', len(accumulations) >= 1)
-    response_frames = sum(
-        1
-        for node in ast.walk(do_turn)
-        if isinstance(node, ast.Constant) and node.value == 'response'
-    )
-    check('(8) every engine branch still sends its own response frame', response_frames >= 4)
+        # A stream that breaks off never sends `final`, so the streamed part must be kept.
+        sums = [n for n in inside if isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add)]
+        check('(8) the loop accumulates streamed text as a fallback', bool(sums))
+    frames = [n for n in ast.walk(body) if isinstance(n, ast.Constant) and n.value == 'response']
+    check('(8) every engine branch still sends its own response frame', len(frames) >= 4)
 
 
-check_resume_failure_recovers()
-check_forced_model_is_saved_and_announced()
-check_mid_turn_error_is_not_fatal()
-check_compaction_runs_in_background()
-check_path_harvesting()
-check_codex_written_file_is_attached()
-check_codex_cli_forwards_raw_items()
-check_provider_switch_drops_codex_thread()
-check_dashboard_response_frame()
+for scenario in (
+    check_resume_failure_recovers,
+    check_forced_model_is_saved_and_announced,
+    check_mid_turn_error_is_not_fatal,
+    check_compaction_runs_in_background,
+    check_path_harvesting,
+    check_codex_written_file_is_attached,
+    check_codex_cli_forwards_raw_items,
+    check_provider_switch_drops_codex_thread,
+    check_dashboard_response_frame,
+):
+    scenario()
 
-print()
 if failures:
-    print(f'FAIL {len(failures)} test: ' + ', '.join(failures))
-    sys.exit(1)
-print('TẤT CẢ PASS')
+    print(f'\nFAIL {len(failures)} test: ' + ', '.join(failures))
+    raise SystemExit(1)
+print('\nTẤT CẢ PASS')

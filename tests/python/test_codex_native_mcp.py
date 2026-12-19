@@ -1,153 +1,162 @@
-"""Test bộ MCP NATIVE của Codex (kho gốc ~/.codex/config.toml) trong claude_cli.py. Chạy tay / CI:
+"""Codex's own MCP servers (the ones in ~/.codex/config.toml) as claude_cli.py reads and adds them.
 
     python tests/run.py codex_native_mcp
 
-Chỉ test các hàm PURE (parse output `codex mcp list --json` / bảng text, dựng argv `mcp add`) -
-không cần cài Codex CLI, không spawn tiến trình.
+Only pure helpers are exercised: reading `codex mcp list --json` or its older text table, and
+building the argv for `mcp add`. Codex does not need to be installed and nothing is spawned.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+import _paths  # noqa: F401  (puts server/ on sys.path)
 import json
-import os
 import sys
 
-
 from claude_cli import (  # noqa: E402
-    codex_mcp_parse_list,
-    codex_mcp_parse_list_text,
-    _codex_mcp_add_args,
+    _codex_mcp_add_args as add_argv,
+    codex_mcp_parse_list as parse_json,
+    codex_mcp_parse_list_text as parse_table,
 )
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok  ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(f'{"ok  " if passed else "FAIL "}{label}')
+    if not passed:
+        failures.append(label)
 
 
-# ---- 1. codex_mcp_parse_list: list phẳng (transport dạng dict) ----
-flat = json.dumps(
-    [
-        {
-            'name': 'github',
-            'transport': {'type': 'streamable_http', 'url': 'https://api.github.com/mcp'},
-        },
-        {
-            'name': 'docs',
-            'transport': {'type': 'stdio', 'command': 'npx', 'args': ['docs-mcp', '--x']},
-        },
-    ]
-)
-got = codex_mcp_parse_list(flat)
-check('flat: đủ 2 server', [s['name'] for s in got] == ['github', 'docs'])
-check('flat: server http giữ url', got[0]['url'] == 'https://api.github.com/mcp')
-check('flat: server stdio gộp command + args', got[1]['command'] == 'npx docs-mcp --x')
-check(
-    'flat: transport lấy từ dict',
-    got[0]['transport'] == 'streamable_http' and got[1]['transport'] == 'stdio',
-)
-check('flat: mặc định coi là connected', all(s['connected'] for s in got))
+def names(servers):
+    return [server['name'] for server in servers]
 
-# ---- 2. hình dạng map tên→cấu hình (kiểu mcp_servers trong config.toml) ----
-asmap = json.dumps(
-    {
-        'mcp_servers': {
-            'zalo': {'command': 'python', 'args': ['-m', 'zalo_mcp']},
-            'pos': {'url': 'https://mcp.pos.vn/mcp'},
-        }
-    }
-)
-got = codex_mcp_parse_list(asmap)
-check('map: đủ 2 server, tên lấy từ key', sorted(s['name'] for s in got) == ['pos', 'zalo'])
-check(
-    'map: url phẳng vẫn đọc được',
-    next(s for s in got if s['name'] == 'pos')['url'] == 'https://mcp.pos.vn/mcp',
-)
 
-# ---- 3. bọc {"servers": [...]} + trạng thái enabled/auth ----
-wrapped = json.dumps(
-    {
-        'servers': [
-            {'name': 'a', 'url': 'https://a/mcp', 'enabled': False},
-            {'name': 'b', 'url': 'https://b/mcp', 'auth_status': 'unauthenticated'},
-            {'name': 'c', 'url': 'https://c/mcp'},
+def by_name(servers, name):
+    return next(server for server in servers if server['name'] == name)
+
+
+# A flat list where each transport is a dict.
+servers = parse_json(
+    json.dumps(
+        [
+            {
+                'name': 'github',
+                'transport': {'type': 'streamable_http', 'url': 'https://api.github.com/mcp'},
+            },
+            {
+                'name': 'docs',
+                'transport': {'type': 'stdio', 'command': 'npx', 'args': ['docs-mcp', '--x']},
+            },
         ]
-    }
+    )
 )
-got = codex_mcp_parse_list(wrapped)
+github, docs = servers
+check('flat list: both servers come back', names(servers) == ['github', 'docs'])
+check('flat list: the http server keeps its url', github['url'] == 'https://api.github.com/mcp')
 check(
-    'wrapped: enabled=False → tắt, không connected',
-    got[0]['status'] == 'tắt' and got[0]['connected'] is False,
+    'flat list: command and args of the stdio server are joined',
+    docs['command'] == 'npx docs-mcp --x',
 )
 check(
-    'wrapped: unauthenticated → cần đăng nhập, không connected',
-    'đăng nhập' in got[1]['status'] and got[1]['connected'] is False,
+    'flat list: the transport type is read from the dict',
+    github['transport'] == 'streamable_http' and docs['transport'] == 'stdio',
 )
-check('wrapped: bình thường → connected', got[2]['connected'] is True)
+check(
+    'flat list: servers count as connected by default',
+    all(server['connected'] for server in servers),
+)
 
-# ---- 4. đầu vào hỏng không nổ ----
-check('rác không phải JSON → []', codex_mcp_parse_list('codex: error blah') == [])
-check('chuỗi rỗng → []', codex_mcp_parse_list('') == [])
-check('JSON số → []', codex_mcp_parse_list('42') == [])
-check(
-    'list phần tử rác bị bỏ, thiếu name bị bỏ',
-    codex_mcp_parse_list('[1, {"url": "https://x"}, {"name": "ok"}]')
-    == [
+# A name-to-settings map, shaped like mcp_servers in config.toml.
+servers = parse_json(
+    json.dumps(
         {
-            'name': 'ok',
-            'url': '',
-            'command': '',
-            'transport': '',
-            'status': 'đã khai báo',
-            'connected': True,
+            'mcp_servers': {
+                'zalo': {'command': 'python', 'args': ['-m', 'zalo_mcp']},
+                'pos': {'url': 'https://mcp.pos.vn/mcp'},
+            }
         }
-    ],
+    )
+)
+check('map: both servers, named after their keys', sorted(names(servers)) == ['pos', 'zalo'])
+check(
+    'map: a plain url field is read too', by_name(servers, 'pos')['url'] == 'https://mcp.pos.vn/mcp'
 )
 
-# ---- 5. fallback bảng text (codex cũ không có --json) ----
-txt = """Name    Command    Args
+# Wrapped in {"servers": [...]}, with enabled and auth states.
+disabled, needs_login, normal = parse_json(
+    json.dumps(
+        {
+            'servers': [
+                {'name': 'a', 'url': 'https://a/mcp', 'enabled': False},
+                {'name': 'b', 'url': 'https://b/mcp', 'auth_status': 'unauthenticated'},
+                {'name': 'c', 'url': 'https://c/mcp'},
+            ]
+        }
+    )
+)
+check(
+    'wrapped: enabled=False shows as off and not connected',
+    disabled['status'] == 'tắt' and disabled['connected'] is False,
+)
+check(
+    'wrapped: unauthenticated asks for a sign-in and is not connected',
+    'đăng nhập' in needs_login['status'] and needs_login['connected'] is False,
+)
+check('wrapped: an ordinary server is connected', normal['connected'] is True)
+
+# Bad input never raises.
+check('text that is not JSON gives []', parse_json('codex: error blah') == [])
+check('an empty string gives []', parse_json('') == [])
+check('a bare JSON number gives []', parse_json('42') == [])
+only_valid = {
+    'name': 'ok',
+    'url': '',
+    'command': '',
+    'transport': '',
+    'status': 'đã khai báo',
+    'connected': True,
+}
+check(
+    'junk items and items without a name are skipped',
+    parse_json('[1, {"url": "https://x"}, {"name": "ok"}]') == [only_valid],
+)
+
+# Older Codex builds have no --json and print a table instead.
+TABLE = """Name    Command    Args
 ────    ───────    ────
 docs    npx        docs-mcp
 zalo    python     -m zalo_mcp
 """
-got = codex_mcp_parse_list_text(txt)
-check('text: lấy đúng tên, bỏ header + kẻ bảng', [s['name'] for s in got] == ['docs', 'zalo'])
 check(
-    "text: 'No MCP servers configured' → []",
-    codex_mcp_parse_list_text('No MCP servers configured.\n') == [],
+    'table: names read, header and rule lines skipped',
+    names(parse_table(TABLE)) == ['docs', 'zalo'],
 )
-check('text: rỗng → []', codex_mcp_parse_list_text('') == [])
+check(
+    "table: 'No MCP servers configured' gives []", parse_table('No MCP servers configured.\n') == []
+)
+check('table: empty text gives []', parse_table('') == [])
 
-# ---- 6. _codex_mcp_add_args ----
+# Building the `mcp add` argv.
+HTTP_ADD = ['mcp', 'add', 'pos', '--url', 'https://x/mcp']
+check('add over http uses --url', add_argv('pos', url='https://x/mcp') == HTTP_ADD)
 check(
-    'add http: --url',
-    _codex_mcp_add_args('pos', url='https://x/mcp')
-    == ['mcp', 'add', 'pos', '--url', 'https://x/mcp'],
+    'bearer_env adds --bearer-token-env-var with the variable NAME, never a token',
+    add_argv('pos', url='https://x/mcp', bearer_env='POS_TOKEN')
+    == HTTP_ADD + ['--bearer-token-env-var', 'POS_TOKEN'],
 )
 check(
-    'add http + bearer_env: thêm --bearer-token-env-var (TÊN biến, không phải token)',
-    _codex_mcp_add_args('pos', url='https://x/mcp', bearer_env='POS_TOKEN')
-    == ['mcp', 'add', 'pos', '--url', 'https://x/mcp', '--bearer-token-env-var', 'POS_TOKEN'],
-)
-check(
-    "add stdio từ chuỗi: sau '--'",
-    _codex_mcp_add_args('d', command='npx docs-mcp --x')
+    "a stdio command given as a string goes after '--'",
+    add_argv('d', command='npx docs-mcp --x')
     == ['mcp', 'add', 'd', '--', 'npx', 'docs-mcp', '--x'],
 )
 check(
-    'add stdio từ list: giữ nguyên phần tử',
-    _codex_mcp_add_args('d', command=['python', '-m', 'm'])
-    == ['mcp', 'add', 'd', '--', 'python', '-m', 'm'],
+    'a stdio command given as a list keeps its items',
+    add_argv('d', command=['python', '-m', 'm']) == ['mcp', 'add', 'd', '--', 'python', '-m', 'm'],
 )
 check(
-    'url thắng command khi đưa cả hai',
-    _codex_mcp_add_args('d', url='https://x', command='npx y')
-    == ['mcp', 'add', 'd', '--url', 'https://x'],
+    'with both given, url wins over command',
+    add_argv('d', url='https://x', command='npx y') == ['mcp', 'add', 'd', '--url', 'https://x'],
 )
 
-if _fails:
-    print(f'\nFAIL - test_codex_native_mcp: {len(_fails)} lỗi: {_fails}')
+if failures:
+    print(f'\nFAIL - test_codex_native_mcp: {len(failures)} lỗi: {failures}')
     sys.exit(1)
 print('\nOK - test_codex_native_mcp: tất cả pass')

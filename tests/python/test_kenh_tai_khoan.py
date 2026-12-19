@@ -1,63 +1,56 @@
-"""Sổ đăng ký kênh + tài khoản kênh + trả lời khách từ Naota (Chatbot V2).
+"""Channel registry, channel accounts, and replying to customers from Naota (Chatbot V2).
 
-    python tests/run.py kenh_tai_khoan      (KHÔNG mạng)
+    python tests/run.py kenh_tai_khoan      (no network needed)
 
-Bốn thứ file này canh, đều là loại hỏng lặng lẽ:
+All four areas below tend to break without anyone noticing:
 
-1. **Sổ đăng ký kênh** (`server/channels`): kho bot, kho hội thoại và bộ giám sát đều đọc từ
-   MỘT sổ; năng lực suy từ chính module (có hàm `gui` mới có "trả lời từ Naota").
-2. **Di trú**: bot cũ giữ token TRONG bản ghi -> tài khoản kênh id = id bot, token còn nguyên,
-   hội thoại cũ vẫn khớp khoá `kenh:bot_id`, và token KHÔNG còn nằm trong chatbots.json.
-3. **Một bot nhiều tài khoản**: mỗi tài khoản một poller, lượt qua tài khoản nào thì ghi vào
-   kho theo tài khoản đó; tài khoản đang bot khác trực thì không gắn được (409 là cả hai chết).
-4. **API chung cho mọi kênh**: /channels, /channels/accounts một khuôn, watch chỉ cho kênh
-   tài khoản, xoá từ chối khi còn bot trực; /conversations/{id}/reply gửi qua sổ, ghi tin
-   `human`, và TIẾP QUẢN cuộc chat có bot.
+1. The channel registry (`server/channels`). The bot store, the conversation store and the
+   supervisor all read the same registry, and a channel's abilities come from its own module
+   (only a module with `gui` can "reply from Naota").
+2. Migration. An old bot kept its token inside its own record; it becomes a channel account whose
+   id is the bot id, the token survives, old conversations still match the `kenh:bot_id` key, and
+   chatbots.json no longer holds the token.
+3. One bot, several accounts. Each account gets its own poller and a turn is filed under the
+   account it came in on; an account already served by another bot cannot be attached (two
+   pollers on one token both die with 409).
+4. One API for every channel: /channels and /channels/accounts share one shape, watch exists only
+   for account-type channels, delete refuses while a bot still serves the account, and
+   /conversations/{id}/reply sends through the registry, stores a `human` message and TAKES OVER
+   a chat that has a bot.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402
 import asyncio
 import json
 import os
 import sys
 import tempfile
 
-_STATE = tempfile.mkdtemp(prefix='naota-kenh-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-
-try:
+STATE_ROOT = tempfile.mkdtemp(prefix='naota-kenh-')
+os.environ['NAOTA_STATE_DIR'] = STATE_ROOT
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 from config import STATE_DIR  # noqa: E402
 import secrets_store  # noqa: E402
 
-# Bản ghi bot CŨ đặt sẵn TRƯỚC khi nạp kho, để test đúng đường di trú.
+# The OLD-style bot record is written before any store loads, so the real migration path runs.
+LEGACY_BOT = {
+    'id': 'bot_cu1',
+    'name': 'Bot cũ',
+    'agent': {'brain': 'b', 'slug': 'cskh'},
+    'brain': 'b',
+    'channel': 'zalo',
+    'bot_username': 'BotCu',
+    'token_enc': secrets_store.encrypt('9:cu'),
+    'enabled': False,
+    'groups': [],
+    'created_at': 1,
+    'updated_at': 1,
+}
+CHATBOTS_FILE = STATE_DIR / 'chatbots.json'
 STATE_DIR.mkdir(parents=True, exist_ok=True)
-(STATE_DIR / 'chatbots.json').write_text(
-    json.dumps(
-        {
-            'version': 1,
-            'bots': [
-                {
-                    'id': 'bot_cu1',
-                    'name': 'Bot cũ',
-                    'agent': {'brain': 'b', 'slug': 'cskh'},
-                    'brain': 'b',
-                    'channel': 'zalo',
-                    'bot_username': 'BotCu',
-                    'token_enc': secrets_store.encrypt('9:cu'),
-                    'enabled': False,
-                    'groups': [],
-                    'created_at': 1,
-                    'updated_at': 1,
-                }
-            ],
-        }
-    ),
-    encoding='utf-8',
-)
+CHATBOTS_FILE.write_text(json.dumps({'version': 1, 'bots': [LEGACY_BOT]}), encoding='utf-8')
 
 import channels  # noqa: E402
 import channel_accounts  # noqa: E402
@@ -65,71 +58,42 @@ import chatbot_runtime  # noqa: E402
 import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-# ============================================================
-# 1. Sổ đăng ký kênh
-# ============================================================
-# thêm Slack và WhatsApp (cả hai kind=bot, tài khoản là token).
+# --- Part 1: the channel registry ---
+EVERY_CHANNEL = {
+    'zalo',
+    'zalo_personal',
+    'zalo_oa',
+    'messenger',
+    'threads',
+    'telegram',
+    'slack',
+    'whatsapp',
+    'wechat',
+    'lark',
+    'api',
+}
+# Personal Zalo has a Transport (the bot can answer) but no token, so it is a bot channel yet not
+# one whose accounts are created from a token.
+TOKEN_CHANNELS = EVERY_CHANNEL - {'zalo_personal'}
+
 check(
     'sổ có mười kênh: Zalo Bot, Zalo cá nhân, Zalo OA, Messenger, Threads, Telegram, Slack, WhatsApp, Lark, '
     'API nội bộ',
-    set(channels.ids())
-    == {
-        'zalo',
-        'zalo_personal',
-        'zalo_oa',
-        'messenger',
-        'threads',
-        'telegram',
-        'slack',
-        'whatsapp',
-        'wechat',
-        'lark',
-        'api',
-    },
+    set(channels.ids()) == EVERY_CHANNEL,
 )
-# Zalo cá nhân có Transport (bot tự trả lời) nhưng không có token, nên `bot_ids` có ba
-# kênh còn `bot_token_ids` (kênh tạo tài khoản bằng token) vẫn hai.
-check(
-    'kênh gắn được bot = kênh có Transport',
-    set(channels.bot_ids())
-    == {
-        'zalo',
-        'zalo_personal',
-        'zalo_oa',
-        'messenger',
-        'threads',
-        'telegram',
-        'slack',
-        'whatsapp',
-        'wechat',
-        'lark',
-        'api',
-    },
-)
+check('kênh gắn được bot = kênh có Transport', set(channels.bot_ids()) == EVERY_CHANNEL)
 check(
     'kênh tạo tài khoản bằng token: mọi kênh trừ Zalo cá nhân',
-    set(channels.bot_token_ids())
-    == {
-        'zalo',
-        'zalo_oa',
-        'messenger',
-        'threads',
-        'telegram',
-        'slack',
-        'whatsapp',
-        'wechat',
-        'lark',
-        'api',
-    },
+    set(channels.bot_token_ids()) == TOKEN_CHANNELS,
 )
 check(
     'kho bot, kho hội thoại đọc CÙNG sổ',
@@ -140,45 +104,52 @@ check(
     'mặc định kênh bot vẫn là Telegram (bản ghi cũ không có channel là bot Telegram)',
     chatbot_store.KENH_DEFAULT == 'telegram',
 )
-zp = channels.spec('zalo_personal')
+personal_zalo = channels.spec('zalo_personal')
 check(
     'Zalo cá nhân là kênh kind=account, có công tắc ghi, có trả lời từ Naota',
-    zp and zp.kind == 'account' and zp.nl('ghi_theo_cong_tac') and zp.nl('tra_loi_tu_naota'),
+    personal_zalo
+    and personal_zalo.kind == 'account'
+    and personal_zalo.nl('ghi_theo_cong_tac')
+    and personal_zalo.nl('tra_loi_tu_naota'),
 )
-tg = channels.spec('telegram')
+telegram = channels.spec('telegram')
 check(
     'Telegram: kind=bot, có nhóm, gửi file, trả lời từ Naota',
-    tg and tg.kind == 'bot' and tg.nl('nhom') and tg.nl('gui_file') and tg.nl('tra_loi_tu_naota'),
+    telegram
+    and telegram.kind == 'bot'
+    and telegram.nl('nhom')
+    and telegram.nl('gui_file')
+    and telegram.nl('tra_loi_tu_naota'),
 )
-ui = channels.cho_giao_dien()
+UI_FIELDS = ('id', 'nhan', 'logo', 'kind', 'nang_luc', 'lay_token', 'tom_tat')
+first_ui_entry = channels.cho_giao_dien()[0]
 check(
     'bản cho giao diện có logo, nhãn, năng lực, cách lấy token (giao diện không đoán theo id)',
-    all(k in ui[0] for k in ('id', 'nhan', 'logo', 'kind', 'nang_luc', 'lay_token', 'tom_tat')),
+    all(field in first_ui_entry for field in UI_FIELDS),
 )
 check(
     'kênh lạ: gui() trả lỗi chứ không ném',
     asyncio.run(channels.gui('viber', {}, '1', 'x'))[0] is False,
 )
 
-# ============================================================
-# 2. Di trú bot cũ
-# ============================================================
-b = chatbot_store.get_bot('bot_cu1')
+# --- Part 2: the old bot after migration ---
+legacy = chatbot_store.get_bot('bot_cu1')
 check(
     'CANARY: bot cũ có đúng một tài khoản, id = id bot',
-    [a['id'] for a in b['accounts']] == ['bot_cu1'] and b['token_set'] is True,
+    [account['id'] for account in legacy['accounts']] == ['bot_cu1']
+    and legacy['token_set'] is True,
 )
 check('token còn nguyên sau di trú', chatbot_store.get_token('bot_cu1') == '9:cu')
-raw = json.loads((STATE_DIR / 'chatbots.json').read_text(encoding='utf-8'))
+stored_bot = json.loads(CHATBOTS_FILE.read_text(encoding='utf-8'))['bots'][0]
 check(
     'token KHÔNG còn trong chatbots.json, bot chỉ trỏ qua accounts',
-    'token_enc' not in raw['bots'][0] and raw['bots'][0]['accounts'] == ['bot_cu1'],
+    'token_enc' not in stored_bot and stored_bot['accounts'] == ['bot_cu1'],
 )
-raw_tk = (STATE_DIR / 'channel_accounts.json').read_text(encoding='utf-8')
-check('token ở kho tài khoản vẫn mã hoá, không dạng thô', '9:cu' not in raw_tk)
+accounts_file_text = (STATE_DIR / 'channel_accounts.json').read_text(encoding='utf-8')
+check('token ở kho tài khoản vẫn mã hoá, không dạng thô', '9:cu' not in accounts_file_text)
 check(
     'channel/bot_username của bot là ảnh của tài khoản',
-    b['channel'] == 'zalo' and b['bot_username'] == 'BotCu',
+    legacy['channel'] == 'zalo' and legacy['bot_username'] == 'BotCu',
 )
 conversations.ghi_su_kien(
     {
@@ -197,35 +168,45 @@ check(
     conversations.che_do('zalo', 'bot_cu1', 'c9') == 'ai',
 )
 
-# ============================================================
-# 3. Tài khoản kênh: tạo, trùng, gắn bot, một tài khoản một bot
-# ============================================================
-aid, err = channel_accounts.create_account(
+# --- Part 3: channel accounts: create, duplicates, attach, one bot per account ---
+telegram_account, error = channel_accounts.create_account(
     {'channel': 'telegram', 'token': '3:t', 'label': 'TG', 'external_id': 'tgb'}
 )
-check('tạo tài khoản token Telegram', bool(aid) and aid.startswith('acc_') and not err)
-_, err = channel_accounts.create_account(
+check(
+    'tạo tài khoản token Telegram',
+    bool(telegram_account) and telegram_account.startswith('acc_') and not error,
+)
+_, error = channel_accounts.create_account(
     {'channel': 'telegram', 'token': '3:t2', 'external_id': '@TGB'}
 )
-check('cùng tên bot trên cùng kênh thì từ chối (409 là cả hai poller chết)', 'đã có' in err)
-_, err = channel_accounts.create_account({'channel': 'zalo_personal', 'token': 'x'})
-check('kênh không nhận token thì từ chối kèm danh sách kênh có', 'không gắn được' in err)
-check('tài khoản công khai KHÔNG kèm token', 'token_enc' not in channel_accounts.get_account(aid))
+check('cùng tên bot trên cùng kênh thì từ chối (409 là cả hai poller chết)', 'đã có' in error)
+_, error = channel_accounts.create_account({'channel': 'zalo_personal', 'token': 'x'})
+check('kênh không nhận token thì từ chối kèm danh sách kênh có', 'không gắn được' in error)
+check(
+    'tài khoản công khai KHÔNG kèm token',
+    'token_enc' not in channel_accounts.get_account(telegram_account),
+)
 
-ok, err = chatbot_store.update_bot('bot_cu1', {'account_ids': ['bot_cu1', aid]})
+
+def legacy_account_ids():
+    return chatbot_store.account_ids_of(chatbot_store.get_bot('bot_cu1'))
+
+
+updated, error = chatbot_store.update_bot('bot_cu1', {'account_ids': ['bot_cu1', telegram_account]})
 check(
     'bot trực HAI tài khoản (Zalo Bot + Telegram)',
-    ok
-    and [a['channel'] for a in chatbot_store.get_bot('bot_cu1')['accounts']]
+    updated
+    and [account['channel'] for account in chatbot_store.get_bot('bot_cu1')['accounts']]
     == ['zalo', 'telegram'],
 )
-bid2, err = chatbot_store.create_bot(
-    {'name': 'Bot 2', 'agent_slug': 'cskh', 'brain': 'b', 'account_ids': aid}
+second_bot, error = chatbot_store.create_bot(
+    {'name': 'Bot 2', 'agent_slug': 'cskh', 'brain': 'b', 'account_ids': telegram_account}
 )
 check(
-    'tài khoản đang bot khác trực thì bot mới KHÔNG gắn được', bid2 is None and 'đang do bot' in err
+    'tài khoản đang bot khác trực thì bot mới KHÔNG gắn được',
+    second_bot is None and 'đang do bot' in error,
 )
-bid2, err = chatbot_store.create_bot(
+second_bot, error = chatbot_store.create_bot(
     {
         'name': 'Bot 2',
         'agent_slug': 'cskh',
@@ -237,19 +218,23 @@ bid2, err = chatbot_store.create_bot(
 )
 check(
     'dán token mới lúc tạo bot -> tài khoản mới sinh ra và gắn vào bot',
-    bool(bid2) and chatbot_store.get_bot(bid2)['accounts'][0]['external_id'] == 'BotHai',
+    bool(second_bot)
+    and chatbot_store.get_bot(second_bot)['accounts'][0]['external_id'] == 'BotHai',
 )
 check(
     'token_owner tìm ra bot đang giữ tên bot đó theo kênh',
-    (chatbot_store.token_owner('bothai', channel='zalo') or {}).get('id') == bid2,
+    (chatbot_store.token_owner('bothai', channel='zalo') or {}).get('id') == second_bot,
 )
-check('bots_using_account', [x['id'] for x in chatbot_store.bots_using_account(aid)] == ['bot_cu1'])
+check(
+    'bots_using_account',
+    [bot['id'] for bot in chatbot_store.bots_using_account(telegram_account)] == ['bot_cu1'],
+)
 
 
-# ============================================================
-# 4. Bộ giám sát: mỗi tài khoản một poller, lượt ghi đúng tài khoản
-# ============================================================
-class FakeT:
+# --- Part 4: the supervisor: one poller per account, each turn filed under its account ---
+class FakeTransport:
+    """Stands in for a channel poller: remembers its callbacks and pretends to be polling."""
+
     def __init__(self, token, chat_id, answer_fn, command_fn=None, **kw):
         self.token = token
         self.answer_fn = answer_fn
@@ -261,269 +246,284 @@ class FakeT:
 
     def start(self):
         self.status = 'polling'
-        self._task = type('T', (), {'done': lambda s: False})()
+        self._task = type('NeverDone', (), {'done': lambda _self: False})()
 
     def stop(self):
         self.status = 'stopped'
 
 
-for k in ('zalo', 'telegram'):
-    channels.module(k).Transport = FakeT
+for channel_id in ('zalo', 'telegram'):
+    channels.module(channel_id).Transport = FakeTransport
 
 
-async def _ans(text, meta=None, progress=None, channel='', bot=None):
+async def echo_channel(text, meta=None, progress=None, channel='', bot=None):
     return {'text': f'[{channel}] ok', 'files': []}
 
 
-chatbot_runtime.wire(answer=_ans, brain_root=lambda b: _STATE, read_agent=lambda b, s: ({}, ''))
-ok, err = chatbot_runtime.start_bot('bot_cu1')
-run = chatbot_runtime._RUNNING.get('bot_cu1') or {}
+chatbot_runtime.wire(
+    answer=echo_channel,
+    brain_root=lambda _brain: STATE_ROOT,
+    read_agent=lambda _brain, _slug: ({}, ''),
+)
+started, error = chatbot_runtime.start_bot('bot_cu1')
+running = chatbot_runtime._RUNNING.get('bot_cu1') or {}
 check(
     'bật bot -> hai poller, mỗi tài khoản một',
-    ok and set(run.get('pollers', {})) == {'bot_cu1', aid},
+    started and set(running.get('pollers', {})) == {'bot_cu1', telegram_account},
 )
-st = chatbot_runtime.status('bot_cu1')
+status = chatbot_runtime.status('bot_cu1')
 check(
     'trạng thái gộp: running, kèm từng tài khoản',
-    st['state'] == 'running'
-    and sorted(x['account_id'] for x in st['accounts']) == sorted(['bot_cu1', aid]),
+    status['state'] == 'running'
+    and sorted(entry['account_id'] for entry in status['accounts'])
+    == sorted(['bot_cu1', telegram_account]),
 )
-tb = run['pollers'][aid]
-out = asyncio.run(
-    tb.answer_fn(
-        'hỏi', {'chat_id': '77', 'chat_type': 'private', 'user_name': 'Lan', 'message_id': 1}
-    )
+telegram_poller = running['pollers'][telegram_account]
+private_chat = {'chat_id': '77', 'chat_type': 'private', 'user_name': 'Lan', 'message_id': 1}
+answer = asyncio.run(telegram_poller.answer_fn('hỏi', private_chat))
+check(
+    'lượt qua poller Telegram gọi engine với kênh telegram',
+    answer.get('text') == '[telegram] ok',
 )
-check('lượt qua poller Telegram gọi engine với kênh telegram', out.get('text') == '[telegram] ok')
-ds = conversations.danh_sach(bot_id='bot_cu1')
+legacy_conversations = conversations.danh_sach(bot_id='bot_cu1')
 check(
     'CANARY: hội thoại ghi theo ĐÚNG tài khoản nhận tin (telegram:acc_...), không theo id bot',
-    any(d['channel'] == 'telegram' and d['channel_account_id'] == f'telegram:{aid}' for d in ds),
+    any(
+        row['channel'] == 'telegram' and row['channel_account_id'] == f'telegram:{telegram_account}'
+        for row in legacy_conversations
+    ),
 )
-res = asyncio.run(tb.command_fn('help', '', '77', {'chat_id': '77', 'message_id': 2}))
-tin = conversations.tin_nhan([d for d in ds if d['channel'] == 'telegram'][0]['id'])
-check('lệnh qua poller cũng vào đúng tài khoản', res.get('reply') and tin[-2]['text'] == '/help')
+command_reply = asyncio.run(
+    telegram_poller.command_fn('help', '', '77', {'chat_id': '77', 'message_id': 2})
+)
+telegram_chat = [row for row in legacy_conversations if row['channel'] == 'telegram'][0]
+telegram_messages = conversations.tin_nhan(telegram_chat['id'])
+check(
+    'lệnh qua poller cũng vào đúng tài khoản',
+    command_reply.get('reply') and telegram_messages[-2]['text'] == '/help',
+)
 check(
     'precheck của poller nhận meta có tài khoản và cho qua chat riêng',
-    tb.kw['precheck_fn']('x', {'chat_id': '77', 'chat_type': 'private'}) is None,
+    telegram_poller.kw['precheck_fn']('x', {'chat_id': '77', 'chat_type': 'private'}) is None,
 )
-# poller Telegram lỗi -> thẻ bot đỏ dù poller Zalo vẫn chạy
-tb.status = 'error'
-tb.last_error = '401 Unauthorized'
-st = chatbot_runtime.status('bot_cu1')
+# A failing Telegram poller turns the bot card red even while the Zalo poller keeps running.
+telegram_poller.status = 'error'
+telegram_poller.last_error = '401 Unauthorized'
+status = chatbot_runtime.status('bot_cu1')
 check(
     'một tài khoản lỗi thì trạng thái chung là lỗi, kèm lý do',
-    st['state'] == 'error' and '401' in st['last_error'],
+    status['state'] == 'error' and '401' in status['last_error'],
 )
 check(
     'tắt bot dừng mọi poller',
     chatbot_runtime.stop_bot('bot_cu1') and chatbot_runtime.status('bot_cu1')['state'] == 'off',
 )
 
-# ============================================================
-# 5. API: /channels, /channels/accounts, watch, delete, reply
-# ============================================================
+# --- Part 5: the HTTP API: /channels, /channels/accounts, watch, delete, reply ---
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-c = TestClient(main.app, base_url='http://127.0.0.1')
-r = c.get('/channels')
+client = TestClient(main.app, base_url='http://127.0.0.1')
+ACCOUNT_FIELDS = {
+    'id',
+    'account_key',
+    'kind',
+    'channel',
+    'logo',
+    'label',
+    'state',
+    'watch',
+    'bot_id',
+    'so_hoi_thoai',
+    'chua_doc',
+    'nang_luc',
+    'xoa_duoc',
+}
+
+
+def delete_account(account_id, **form):
+    return client.post(f'/channels/accounts/{account_id}/delete', data=form or None)
+
+
+resp = client.get('/channels')
 check(
     'GET /channels trả sổ đăng ký',
-    r.status_code == 200 and {x['id'] for x in r.json()['channels']} == set(channels.ids()),
+    resp.status_code == 200
+    and {entry['id'] for entry in resp.json()['channels']} == set(channels.ids()),
 )
-r = c.get('/channels/accounts')
-acc = r.json()['accounts']
+resp = client.get('/channels/accounts')
+listed = resp.json()['accounts']
 check(
     'GET /channels/accounts: MỘT khuôn cho mọi kênh (cùng bộ khoá)',
-    r.status_code == 200
-    and len(acc) >= 3
-    and all(
-        set(
-            (
-                'id',
-                'account_key',
-                'kind',
-                'channel',
-                'logo',
-                'label',
-                'state',
-                'watch',
-                'bot_id',
-                'so_hoi_thoai',
-                'chua_doc',
-                'nang_luc',
-                'xoa_duoc',
-            )
-        )
-        <= set(a)
-        for a in acc
-    ),
+    resp.status_code == 200
+    and len(listed) >= 3
+    and all(ACCOUNT_FIELDS <= set(account) for account in listed),
 )
-tk_tg = [a for a in acc if a['id'] == aid][0]
+telegram_row = [account for account in listed if account['id'] == telegram_account][0]
 check(
     'tài khoản bot: kind=bot, bot trực đúng tên, có số hội thoại',
-    tk_tg['kind'] == 'bot'
-    and tk_tg['bot_id'] == 'bot_cu1'
-    and tk_tg['so_hoi_thoai'] >= 1
-    and tk_tg['watch'] is None,
+    telegram_row['kind'] == 'bot'
+    and telegram_row['bot_id'] == 'bot_cu1'
+    and telegram_row['so_hoi_thoai'] >= 1
+    and telegram_row['watch'] is None,
 )
-r = c.post(f'/channels/accounts/{aid}/watch', data={'on': '1'})
+resp = client.post(f'/channels/accounts/{telegram_account}/watch', data={'on': '1'})
 check(
     'tài khoản bot KHÔNG có công tắc ghi (400 nói rõ)',
-    r.status_code == 400 and 'đang bật' in r.json()['error'],
+    resp.status_code == 400 and 'đang bật' in resp.json()['error'],
 )
-r = c.post(f'/channels/accounts/{aid}/delete')
+resp = delete_account(telegram_account)
 check(
     'xoá tài khoản còn bot trực -> từ chối',
-    r.status_code == 400 and 'đang do bot' in r.json()['error'],
+    resp.status_code == 400 and 'đang do bot' in resp.json()['error'],
 )
-# Câu từ chối phải kèm ĐỦ dữ liệu để giao diện dựng câu hỏi: tên bot, BRAIN của bot, và đây có
-# phải tài khoản cuối cùng của nó không. Thiếu brain là quay lại đúng ngõ cụt cũ - tài khoản
-# kênh toàn cục còn bot thuộc một brain, nên con bot đang giữ nó rất hay nằm ở brain khác và
-# người dùng không có cách nào biết để mà đổi sang.
-_tc = r.json()
+# The refusal has to carry everything the page needs to ask a proper question: the bot's name,
+# the bot's BRAIN, and whether this is its last account. Without the brain we are back at the old
+# dead end: channel accounts are global but a bot belongs to one brain, so the bot holding the
+# account is often in another brain and the user had no way to find out where to switch to.
+refusal = resp.json()
 check(
     'từ chối kèm tên bot, brain của bot, và cờ tài khoản cuối cùng',
-    _tc.get('bot_id') == 'bot_cu1'
-    and _tc.get('bot_brain') == 'b'
-    and _tc.get('bot_mot_tk') is False,
+    refusal.get('bot_id') == 'bot_cu1'
+    and refusal.get('bot_brain') == 'b'
+    and refusal.get('bot_mot_tk') is False,
 )
 
-# go_khoi_bot=1: gỡ khỏi bot rồi xoá LUÔN, trong một lượt. Dùng một tài khoản THÊM VÀO chứ
-# không xoá `aid`: phần reply ở cuối file còn gửi bằng token của nó.
-_a2, _ = channel_accounts.create_account(
+# go_khoi_bot=1 detaches the account from its bot and deletes it in the same call. A THIRD account
+# is added for this, because `telegram_account` is still needed by the reply checks further down.
+spare_account, _ = channel_accounts.create_account(
     {'channel': 'telegram', 'token': '8:phu', 'external_id': 'phubot'}
 )
-chatbot_store.update_bot('bot_cu1', {'account_ids': ['bot_cu1', aid, _a2]})
-check(
-    'gắn thêm tài khoản thứ ba vào bot',
-    _a2 in chatbot_store.account_ids_of(chatbot_store.get_bot('bot_cu1')),
-)
-r = c.post(f'/channels/accounts/{_a2}/delete', data={'go_khoi_bot': '1'})
-check('gỡ khỏi bot rồi xoá -> ok', r.status_code == 200 and r.json().get('ok'))
-check('tài khoản biến mất thật', channel_accounts.get_account(_a2) is None)
-check(
-    'và nó được gỡ khỏi bot, không để lại id mồ côi',
-    _a2 not in chatbot_store.account_ids_of(chatbot_store.get_bot('bot_cu1')),
-)
+chatbot_store.update_bot('bot_cu1', {'account_ids': ['bot_cu1', telegram_account, spare_account]})
+check('gắn thêm tài khoản thứ ba vào bot', spare_account in legacy_account_ids())
+resp = delete_account(spare_account, go_khoi_bot='1')
+check('gỡ khỏi bot rồi xoá -> ok', resp.status_code == 200 and resp.json().get('ok'))
+check('tài khoản biến mất thật', channel_accounts.get_account(spare_account) is None)
+check('và nó được gỡ khỏi bot, không để lại id mồ côi', spare_account not in legacy_account_ids())
 check(
     'các tài khoản còn lại của bot KHÔNG bị đụng tới',
-    chatbot_store.account_ids_of(chatbot_store.get_bot('bot_cu1')) == ['bot_cu1', aid],
+    legacy_account_ids() == ['bot_cu1', telegram_account],
 )
-check('và không báo là đã tắt bot nào', not r.json().get('bot_tat'))
+check('và không báo là đã tắt bot nào', not resp.json().get('bot_tat'))
 
-# Tài khoản CUỐI CÙNG của một bot: gỡ ra là bot hết token, không bật lên được nữa. Phải TẮT
-# hẳn nó cho cấu hình nói thật, và phải nói ra để người dùng biết - con bot đó nằm ở trang
-# khác, có khi ở brain khác, nên họ không nhìn thấy hệ quả.
-_a1, _ = channel_accounts.create_account(
+# Removing a bot's LAST account leaves it without a token, so it can no longer start. The bot must
+# be switched OFF so its settings tell the truth, and the reply must say so: that bot lives on
+# another page, maybe in another brain, and the user would not otherwise see the effect.
+solo_account, _ = channel_accounts.create_account(
     {'channel': 'telegram', 'token': '9:solo', 'external_id': 'solobot'}
 )
-_bsolo, _e = chatbot_store.create_bot(
-    {'name': 'Bot Solo', 'agent_slug': 'cskh', 'brain': 'b', 'account_ids': _a1}
+solo_bot, _error = chatbot_store.create_bot(
+    {'name': 'Bot Solo', 'agent_slug': 'cskh', 'brain': 'b', 'account_ids': solo_account}
 )
-chatbot_store.set_enabled(_bsolo, True)
+chatbot_store.set_enabled(solo_bot, True)
 check(
     'dựng được bot chỉ có MỘT tài khoản, đang bật',
-    bool(_bsolo) and chatbot_store.get_bot(_bsolo).get('enabled') is True,
+    bool(solo_bot) and chatbot_store.get_bot(solo_bot).get('enabled') is True,
 )
-_r0 = c.post(f'/channels/accounts/{_a1}/delete')
-check('cờ tài khoản cuối cùng được báo đúng', _r0.json().get('bot_mot_tk') is True)
-r = c.post(f'/channels/accounts/{_a1}/delete', data={'go_khoi_bot': '1'})
-check('gỡ tài khoản cuối cùng -> vẫn xoá được', r.status_code == 200 and r.json().get('ok'))
+first_try = delete_account(solo_account)
+check('cờ tài khoản cuối cùng được báo đúng', first_try.json().get('bot_mot_tk') is True)
+resp = delete_account(solo_account, go_khoi_bot='1')
+check('gỡ tài khoản cuối cùng -> vẫn xoá được', resp.status_code == 200 and resp.json().get('ok'))
 check(
     'và bot bị TẮT chứ không để nó khoe đang bật mà không trực gì',
-    chatbot_store.get_bot(_bsolo).get('enabled') is False,
+    chatbot_store.get_bot(solo_bot).get('enabled') is False,
 )
 check(
     'bản ghi bot vẫn còn (gắn tài khoản khác vào là bật lại được)',
-    chatbot_store.get_bot(_bsolo) is not None,
+    chatbot_store.get_bot(solo_bot) is not None,
 )
-check('và server nói rõ đã tắt bot nào', r.json().get('bot_tat') == 'Bot Solo')
+check('và server nói rõ đã tắt bot nào', resp.json().get('bot_tat') == 'Bot Solo')
 
 
-async def _fake_verify(tok):
+async def token_always_valid(token):
     return {'ok': True, 'username': 'moibot', 'bot_name': 'Mới'}
 
 
-channels.module('telegram').verify_token = _fake_verify
-r = c.post('/channels/verify-token', data={'channel': 'telegram', 'token': '5:m'})
-check('verify-token qua module kênh', r.json().get('ok') and r.json()['username'] == 'moibot')
-r = c.post('/channels/accounts', data={'channel': 'telegram', 'token': '5:m', 'label': 'Mới'})
-aid3 = r.json().get('id')
+telegram_module = channels.module('telegram')
+telegram_module.verify_token = token_always_valid
+new_token_form = {'channel': 'telegram', 'token': '5:m'}
+resp = client.post('/channels/verify-token', data=new_token_form)
+check('verify-token qua module kênh', resp.json().get('ok') and resp.json()['username'] == 'moibot')
+resp = client.post('/channels/accounts', data=dict(new_token_form, label='Mới'))
+free_account = resp.json().get('id')
 check(
     'POST /channels/accounts chưa có tên thì tự kiểm rồi tạo',
-    bool(aid3) and r.json()['account']['external_id'] == 'moibot',
+    bool(free_account) and resp.json()['account']['external_id'] == 'moibot',
 )
-r = c.post('/channels/verify-token', data={'channel': 'telegram', 'token': '5:m'})
+resp = client.post('/channels/verify-token', data=new_token_form)
 check(
     'token đã là tài khoản rảnh -> chỉ về tài khoản đó thay vì báo trùng bot',
-    r.json().get('ok') is False and r.json().get('account_id') == aid3,
+    resp.json().get('ok') is False and resp.json().get('account_id') == free_account,
 )
-r = c.post(f'/channels/accounts/{aid3}/delete')
+resp = delete_account(free_account)
 check(
-    'xoá tài khoản rảnh -> ok', r.status_code == 200 and channel_accounts.get_account(aid3) is None
+    'xoá tài khoản rảnh -> ok',
+    resp.status_code == 200 and channel_accounts.get_account(free_account) is None,
 )
-r = c.post('/chatbots/verify-token', data={'channel': 'telegram', 'token': '5:m'})
-check('đường cũ /chatbots/verify-token vẫn chạy (bí danh)', r.json().get('ok') is True)
+resp = client.post('/chatbots/verify-token', data=new_token_form)
+check('đường cũ /chatbots/verify-token vẫn chạy (bí danh)', resp.json().get('ok') is True)
 
-# reply
-sent = []
+# Replying to a customer from Naota.
+DELIVERED = []
 
 
-async def _fake_gui(tk, chat_id, text, chat_type='private'):
-    sent.append((tk.get('token'), chat_id, text, chat_type))
+async def deliver_ok(account, chat_id, text, chat_type='private'):
+    DELIVERED.append((account.get('token'), chat_id, text, chat_type))
     return True, ''
 
 
-channels.module('telegram').gui = _fake_gui
-conv = [d for d in conversations.danh_sach(bot_id='bot_cu1') if d['channel'] == 'telegram'][0]
-r = c.post(f"/conversations/{conv['id']}/reply", data={'text': 'Dạ có ạ'})
-check(
-    'reply: gửi bằng token của tài khoản, đúng chat, ok',
-    r.json().get('ok') and sent == [('3:t', '77', 'Dạ có ạ', 'private')],
-)
-check(
-    'reply: tin vào kho là tin human, và TIẾP QUẢN cuộc có bot',
-    r.json().get('tiep_quan') is True
-    and conversations.chi_tiet(conv['id'])['mode'] == 'human'
-    and conversations.tin_nhan(conv['id'])[-1]['sender_type'] == 'human',
-)
-r = c.post(f"/conversations/{conv['id']}/reply", data={'text': '   '})
-check('reply tin rỗng -> 400', r.status_code == 400)
-
-
-async def _bad_gui(tk, chat_id, text, chat_type='private'):
+async def deliver_fails(account, chat_id, text, chat_type='private'):
     return False, 'chat not found'
 
 
-channels.module('telegram').gui = _bad_gui
-truoc = len(conversations.tin_nhan(conv['id']))
-r = c.post(f"/conversations/{conv['id']}/reply", data={'text': 'x'})
+telegram_module.gui = deliver_ok
+telegram_conv = [
+    row for row in conversations.danh_sach(bot_id='bot_cu1') if row['channel'] == 'telegram'
+][0]
+reply_url = f"/conversations/{telegram_conv['id']}/reply"
+resp = client.post(reply_url, data={'text': 'Dạ có ạ'})
+check(
+    'reply: gửi bằng token của tài khoản, đúng chat, ok',
+    resp.json().get('ok') and DELIVERED == [('3:t', '77', 'Dạ có ạ', 'private')],
+)
+check(
+    'reply: tin vào kho là tin human, và TIẾP QUẢN cuộc có bot',
+    resp.json().get('tiep_quan') is True
+    and conversations.chi_tiet(telegram_conv['id'])['mode'] == 'human'
+    and conversations.tin_nhan(telegram_conv['id'])[-1]['sender_type'] == 'human',
+)
+resp = client.post(reply_url, data={'text': '   '})
+check('reply tin rỗng -> 400', resp.status_code == 400)
+
+telegram_module.gui = deliver_fails
+stored_before = len(conversations.tin_nhan(telegram_conv['id']))
+resp = client.post(reply_url, data={'text': 'x'})
 check(
     'gửi hỏng -> 400 kèm lý do, KHÔNG ghi tin vào kho',
-    r.status_code == 400
-    and 'chat not found' in r.json()['error']
-    and len(conversations.tin_nhan(conv['id'])) == truoc,
+    resp.status_code == 400
+    and 'chat not found' in resp.json()['error']
+    and len(conversations.tin_nhan(telegram_conv['id'])) == stored_before,
 )
-r = c.get('/conversations/channels')
+resp = client.get('/conversations/channels')
 check(
     'bí danh cũ /conversations/channels trả cùng khuôn tài khoản',
-    r.status_code == 200 and 'accounts' in r.json(),
+    resp.status_code == 200 and 'accounts' in resp.json(),
 )
 
-# Nguồn: không em dash
-for f in (
+# The channel sources themselves must not contain an em dash.
+CHANNEL_SOURCES = (
     'channels/__init__.py',
     'channels/telegram.py',
     'channels/zalo_bot.py',
     'channels/zalo_personal.py',
     'channel_accounts.py',
     'routes/channels.py',
-):
-    check(f'{f} không dùng em dash', '\u2014' not in (SERVER / f).read_text(encoding='utf-8'))
+)
+for relative in CHANNEL_SOURCES:
+    source_text = (SERVER / relative).read_text(encoding='utf-8')
+    check(f'{relative} không dùng em dash', '\u2014' not in source_text)
 
-if _fails:
-    print(f'\nĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'\nĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_kenh_tai_khoan: tất cả pass')

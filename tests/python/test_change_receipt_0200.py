@@ -1,4 +1,4 @@
-"""a chat turn that creates or edits a schedule, loop, partner, workflow or skill gets a receipt line.
+"""A chat turn that creates or edits a schedule, loop, partner, workflow or skill earns a receipt line.
 
 Run:
     python tests/run.py change_receipt
@@ -12,104 +12,103 @@ from pathlib import Path
 
 import change_receipt as cr  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-root = Path(tempfile.mkdtemp(prefix='naota-receipt-'))
-(root / 'Naota' / 'loops').mkdir(parents=True)
-(root / 'agents').mkdir()
-(root / 'skills' / 'old').mkdir(parents=True)
-(root / 'skills' / 'old' / 'SKILL.md').write_text('---\nname: Old skill\n---\nx', encoding='utf-8')
-(root / 'agents' / 'lan.md').write_text('---\nname: Lan\n---\nbody', encoding='utf-8')
-(root / 'Naota' / 'reminders.json').write_text(
-    json.dumps({'reminders': [{'id': 'r_old', 'status': 'pending', 'label': 'Old'}]}),
-    encoding='utf-8',
-)
+brain = Path(tempfile.mkdtemp(prefix='naota-receipt-'))
+REMINDERS = brain / 'Naota' / 'reminders.json'
 
-check('no snapshot, no receipt', cr.diff(None, root) == [])
-snap = cr.snapshot(root)
-check('unchanged brain gives nothing', cr.diff(snap, root) == [])
+
+def put(rel, text):
+    target = brain / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
+
+
+def save_reminders(*rows):
+    REMINDERS.write_text(json.dumps({'reminders': list(rows)}), encoding='utf-8')
+
+
+(brain / 'Naota' / 'loops').mkdir(parents=True)
+put('skills/old/SKILL.md', '---\nname: Old skill\n---\nx')
+put('agents/lan.md', '---\nname: Lan\n---\nbody')
+save_reminders({'id': 'r_old', 'status': 'pending', 'label': 'Old'})
+
+check('no snapshot, no receipt', cr.diff(None, brain) == [])
+before = cr.snapshot(brain)
+check('unchanged brain gives nothing', cr.diff(before, brain) == [])
 
 time.sleep(0.01)
-(root / 'Naota' / 'reminders.json').write_text(
-    json.dumps(
-        {
-            'reminders': [
-                {'id': 'r_old', 'status': 'cancelled', 'label': 'Old'},
-                {'id': 'r_new', 'status': 'pending', 'label': 'Báo doanh thu 7h'},
-            ]
-        }
-    ),
-    encoding='utf-8',
+save_reminders(
+    {'id': 'r_old', 'status': 'cancelled', 'label': 'Old'},
+    {'id': 'r_new', 'status': 'pending', 'label': 'Báo doanh thu 7h'},
 )
-(root / 'Naota' / 'loops' / 'quet-don.md').write_text(
-    '---\nname: Quét đơn\n---\n', encoding='utf-8'
-)
-(root / 'agents' / 'lan.md').write_text('---\nname: Lan (sửa)\n---\nbody 2', encoding='utf-8')
-(root / 'skills' / 'viet-email').mkdir()
-(root / 'skills' / 'viet-email' / 'SKILL.md').write_text(
-    '---\nname: "Viết email"\n---\n', encoding='utf-8'
-)
-items = cr.diff(snap, root)
-by = {(i['kind'], i['id']): i for i in items}
+put('Naota/loops/quet-don.md', '---\nname: Quét đơn\n---\n')
+put('agents/lan.md', '---\nname: Lan (sửa)\n---\nbody 2')
+put('skills/viet-email/SKILL.md', '---\nname: "Viết email"\n---\n')
+
+changes = cr.diff(before, brain)
+index = {(c['kind'], c['id']): c for c in changes}
+
+
+def field(kind, cid, key):
+    return index.get((kind, cid), {}).get(key)
+
+
 check(
     'new reminder',
-    by.get(('reminder', 'r_new'), {}).get('act') == 'new'
-    and by[('reminder', 'r_new')]['title'] == 'Báo doanh thu 7h',
+    (field('reminder', 'r_new', 'act'), field('reminder', 'r_new', 'title'))
+    == ('new', 'Báo doanh thu 7h'),
 )
-check(
-    'cancelled reminder shows as removed', by.get(('reminder', 'r_old'), {}).get('act') == 'removed'
-)
-check('new loop with its name', by.get(('loop', 'quet-don'), {}).get('title') == 'Quét đơn')
-check('edited agent', by.get(('agent', 'lan'), {}).get('act') == 'updated')
-check('new skill name unquoted', by.get(('skill', 'viet-email'), {}).get('title') == 'Viết email')
-check('old skill untouched not listed', ('skill', 'old') not in by)
+check('cancelled reminder shows as removed', field('reminder', 'r_old', 'act') == 'removed')
+check('new loop with its name', field('loop', 'quet-don', 'title') == 'Quét đơn')
+check('edited agent', field('agent', 'lan', 'act') == 'updated')
+check('new skill name unquoted', field('skill', 'viet-email', 'title') == 'Viết email')
+check('old skill untouched not listed', ('skill', 'old') not in index)
 
-block = cr.receipt_block(items, '/brains/shop')
-check('block shape', block.startswith('<!-- NAOTA_DOI: ') and block.endswith(' -->'))
-data = json.loads(block[len('<!-- NAOTA_DOI: ') : -4])
+OPEN, CLOSE = '<!-- NAOTA_DOI: ', ' -->'
+block = cr.receipt_block(changes, '/brains/shop')
+check('block shape', block.startswith(OPEN) and block.endswith(CLOSE))
+payload = json.loads(block[len(OPEN) : -len(' -->')])
 check(
     'block carries brain and items',
-    data['brain'] == '/brains/shop' and len(data['items']) == len(items),
+    payload['brain'] == '/brains/shop' and len(payload['items']) == len(changes),
 )
+hostile = [{'kind': 'loop', 'id': 'x', 'title': 'evil --> <script>', 'act': 'new'}]
 check(
     'block cannot be closed early by a title',
-    '-->'
-    not in cr.receipt_block(
-        [{'kind': 'loop', 'id': 'x', 'title': 'evil --> <script>', 'act': 'new'}], 'b'
-    )[:-4],
+    '-->' not in cr.receipt_block(hostile, 'b')[: -len(CLOSE)],
 )
-check('plain text line names each change', 'Quét đơn' in cr.receipt_text(items))
-check(
-    'items capped',
-    len(cr.diff({'loop': {}, 'agent': {}, 'workflow': {}, 'skill': {}, 'reminder': {}}, root))
-    <= cr.MAX_ITEMS,
-)
+check('plain text line names each change', 'Quét đơn' in cr.receipt_text(changes))
+empty_snapshot = {kind: {} for kind in ('loop', 'agent', 'workflow', 'skill', 'reminder')}
+check('items capped', len(cr.diff(empty_snapshot, brain)) <= cr.MAX_ITEMS)
 
-# A partner's own chat (Partners page) gets no receipt line: a schedule some flow made meanwhile could land
-# there, nobody undoes from it, and the work that made it reports in its own chat. Naota chats keep the line. The
-# diff itself still runs there, so an assistant the partner made without a model still gets one picked.
-_main = (SERVER / 'main.py').read_text(encoding='utf-8')
-_diff_at = _main.find(
+# A partner's own chat (Partners page) gets no receipt line: a schedule some other flow made in
+# the meantime could land there, nobody undoes anything from it, and the work that made it reports
+# in its own chat. Naota chats keep the line. The diff still runs there, so an assistant the partner
+# made without a model still gets one picked.
+main_py = (SERVER / 'main.py').read_text(encoding='utf-8')
+at_diff = main_py.find(
     'made = await asyncio.to_thread(change_receipt.diff, t.caps_before, _brain_root(t.brain),'
 )
-_pick_at = _main.find('picked = await asyncio.to_thread(_apply_auto_agent_model,', _diff_at)
-_push_at = _main.find(
+at_pick = main_py.find('picked = await asyncio.to_thread(_apply_auto_agent_model,', at_diff)
+PUSH = (
     'if made and not t.agent_chat:\n'
-    '            await push_to_chat(t.sid, change_receipt.receipt_text(made),',
-    _pick_at,
+    '            await push_to_chat(t.sid, change_receipt.receipt_text(made),'
 )
-check("a partner's own chat gets no receipt line, other chats still do", _push_at > 0)
+at_push = main_py.find(PUSH, at_pick)
+check("a partner's own chat gets no receipt line, other chats still do", at_push > 0)
 check(
-    "the diff and the model pick still run in a partner's chat", 0 < _diff_at < _pick_at < _push_at
+    "the diff and the model pick still run in a partner's chat",
+    0 < at_diff < at_pick < at_push,
 )
 
 print()
-print('FAIL' if fails else 'PASS', f'({len(fails)} failed)')
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failures else 'PASS', f'({len(failures)} failed)')
+raise SystemExit(1 if failures else 0)

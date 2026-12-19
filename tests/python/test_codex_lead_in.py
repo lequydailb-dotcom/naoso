@@ -1,142 +1,144 @@
-"""A Codex lead-in ("Let me check the class list.") never reaches the answer a customer gets.
+"""The short "let me check" line Codex writes before a step stays out of the customer reply.
 
-    python tests/python/test_codex_lead_in.py      (no network, fake Codex)
+    python tests/python/test_codex_lead_in.py      (offline, stand-in Codex)
 
-Bug seen: a Messenger bot on Codex sent "Em tra danh sách lớp hiện có để xác nhận ạ." before its real answer.
-Codex sends a lead-in as its own agent message (measured on Codex 0.160 `exec --json`: one message, a command, then the
-answer), and both readers joined every message of the turn into `final`, which channels send as the reply. The
-app-server reader is pinned in test_codex_steer_0213.py.
+Seen on a Messenger bot running Codex: the customer first got "Em tra danh sách lớp hiện có
+để xác nhận ạ." and only then the real answer. Codex 0.160 `exec --json` sends such a lead-in
+as a separate agent message (message, command, answer), and both readers glued every message of
+the turn into `final`, which is what channels send. The app-server reader has its own test in
+test_codex_steer_0213.py.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import asyncio
-import json
 import sys
 import tempfile
 
 from claude_cli import CODEX_LEAD_IN_MAX, CodexCLI, codex_answer_text
 
-try:
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
-_fails = []
+failures = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, shown=''):
+    tail = '' if passed else f'  [{shown!r}]'
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
 LEAD = 'Em tra danh sách lớp hiện có để xác nhận ạ.'
 ANSWER = 'Dạ, Trung tâm có lớp Báo bài 2A ạ. Mình cần hỗ trợ con môn nào ạ?'
+ASK_NAME = 'Mình cho em xin tên của con được không ạ?'
+CANNOT_CHECK = 'Em chưa kiểm tra được vì nguồn dữ liệu đang lỗi ạ.'
 
-# ---- 1. The rule ----
+
+def message(text, phase=None, before_step=False):
+    item = {'text': text}
+    if phase:
+        item['phase'] = phase
+    if before_step:
+        item['before_step'] = True
+    return item
+
+
+def reply(*messages):
+    return codex_answer_text(list(messages))
+
+
+# How the reply is picked from the messages of one turn.
 check(
-    'phase commentary is left out, final_answer kept',
-    codex_answer_text(
-        [{'text': LEAD, 'phase': 'commentary'}, {'text': ANSWER, 'phase': 'final_answer'}]
+    'commentary phase is dropped and final_answer kept',
+    reply(message(LEAD, phase='commentary'), message(ANSWER, phase='final_answer')) == ANSWER,
+)
+check(
+    'without phases a short message ahead of a step is a lead-in',
+    reply(message(LEAD, before_step=True), message(ANSWER)) == ANSWER,
+)
+check(
+    'two steps with two lead-ins still leave just the answer',
+    reply(
+        message(LEAD, before_step=True),
+        message('Em xem lịch học tiếp ạ.', before_step=True),
+        message(ANSWER),
     )
     == ANSWER,
 )
 check(
-    'no phase: a short message before a step is a lead-in',
-    codex_answer_text([{'text': LEAD, 'before_step': True}, {'text': ANSWER}]) == ANSWER,
+    'a question back to the customer with no step after it stays',
+    reply(message(ASK_NAME)) == ASK_NAME,
 )
 check(
-    'several steps, several lead-ins: only the answer',
-    codex_answer_text(
-        [
-            {'text': LEAD, 'before_step': True},
-            {'text': 'Em xem lịch học tiếp ạ.', 'before_step': True},
-            {'text': ANSWER},
-        ]
-    )
-    == ANSWER,
+    'saying a step failed after a lead-in stays',
+    reply(message(LEAD, before_step=True), message(CANNOT_CHECK)) == CANNOT_CHECK,
+)
+price_list = 'Bảng giá các lớp: ' + 'lớp 2A 500 nghìn, ' * 30
+check(
+    'a long message ahead of a step is real content, not a lead-in',
+    len(price_list) > CODEX_LEAD_IN_MAX
+    and reply(message(price_list, before_step=True), message('Đã lưu.'))
+    == price_list + '\nĐã lưu.',
 )
 check(
-    'a clarifying question with no step after it is kept',
-    codex_answer_text([{'text': 'Mình cho em xin tên của con được không ạ?'}])
-    == 'Mình cho em xin tên của con được không ạ?',
+    'final_answer ahead of a step stays, the phase beats the position',
+    reply(message('Có ạ.', phase='final_answer', before_step=True)) == 'Có ạ.',
 )
 check(
-    'a stated limit after a failed step is kept',
-    codex_answer_text(
-        [
-            {'text': LEAD, 'before_step': True},
-            {'text': 'Em chưa kiểm tra được vì nguồn dữ liệu đang lỗi ạ.'},
-        ]
-    )
-    == 'Em chưa kiểm tra được vì nguồn dữ liệu đang lỗi ạ.',
+    'a turn with nothing but lead-ins keeps them instead of going blank',
+    reply(message(LEAD, phase='commentary')) == LEAD,
 )
-long_text = 'Bảng giá các lớp: ' + 'lớp 2A 500 nghìn, ' * 30
-check(
-    'a long message before a step is content, not a lead-in',
-    len(long_text) > CODEX_LEAD_IN_MAX
-    and codex_answer_text([{'text': long_text, 'before_step': True}, {'text': 'Đã lưu.'}])
-    == long_text + '\nĐã lưu.',
-)
-check(
-    'final_answer before a step stays (phase wins over position)',
-    codex_answer_text([{'text': 'Có ạ.', 'phase': 'final_answer', 'before_step': True}]) == 'Có ạ.',
-)
-check(
-    'only lead-ins in the turn: kept rather than an empty reply',
-    codex_answer_text([{'text': LEAD, 'phase': 'commentary'}]) == LEAD,
-)
-check('a turn without messages stays empty', codex_answer_text([]) == '')
+check('a turn with no messages gives an empty reply', reply() == '')
 
-# ---- 2. `codex exec --json` reader: the shape measured on Codex 0.160 ----
-events = [
+
+# The `codex exec --json` reader, fed the event order measured on Codex 0.160.
+def command_item(status):
+    return {'id': 'item_1', 'type': 'command_execution', 'command': 'ls', 'status': status}
+
+
+def agent_message(item_id, text):
+    return {'id': item_id, 'type': 'agent_message', 'text': text}
+
+
+measured_turn = [
     {'type': 'thread.started', 'thread_id': 't1'},
-    {'type': 'item.completed', 'item': {'id': 'item_0', 'type': 'agent_message', 'text': LEAD}},
-    {
-        'type': 'item.started',
-        'item': {
-            'id': 'item_1',
-            'type': 'command_execution',
-            'command': 'ls',
-            'status': 'in_progress',
-        },
-    },
-    {
-        'type': 'item.completed',
-        'item': {
-            'id': 'item_1',
-            'type': 'command_execution',
-            'command': 'ls',
-            'status': 'completed',
-        },
-    },
-    {'type': 'item.completed', 'item': {'id': 'item_2', 'type': 'agent_message', 'text': ANSWER}},
+    {'type': 'item.completed', 'item': agent_message('item_0', LEAD)},
+    {'type': 'item.started', 'item': command_item('in_progress')},
+    {'type': 'item.completed', 'item': command_item('completed')},
+    {'type': 'item.completed', 'item': agent_message('item_2', ANSWER)},
     {'type': 'turn.completed', 'usage': {}},
 ]
-script = 'import json\n' + ''.join(f'print(json.dumps({e!r}), flush=True)\n' for e in events)
-cli = CodexCLI(cwd=tempfile.gettempdir())
-cli.cli_path = sys.executable
-cli._build_args = lambda: [sys.executable, '-c', script]
 
 
-async def _collect():
-    return [e async for e in cli.query('x')]
+def play(events):
+    lines = ['import json'] + [f'print(json.dumps({event!r}), flush=True)' for event in events]
+    cli = CodexCLI(cwd=tempfile.gettempdir())
+    cli.cli_path = sys.executable
+    cli._build_args = lambda: [sys.executable, '-c', '\n'.join(lines) + '\n']
+
+    async def collect():
+        return [frame async for frame in cli.query('x')]
+
+    return asyncio.run(collect())
 
 
-evs = asyncio.run(_collect())
-final = next((e for e in evs if e['type'] == 'final'), {})
-shown = [e['content'] for e in evs if e['type'] == 'text']
+frames = play(measured_turn)
+final = next((frame for frame in frames if frame['type'] == 'final'), {})
+live_text = [frame['content'] for frame in frames if frame['type'] == 'text']
 check(
-    'exec: the customer answer has no lead-in', final.get('content') == ANSWER, final.get('content')
+    'exec: what the customer gets has no lead-in',
+    final.get('content') == ANSWER,
+    final.get('content'),
 )
 check(
-    "exec: the lead-in is still shown live (owner's chat, progress)",
-    shown == [LEAD, '\n\n' + ANSWER],
-    shown,
+    'exec: the lead-in still streams live for the owner chat and progress',
+    live_text == [LEAD, '\n\n' + ANSWER],
+    live_text,
 )
 
 print()
-if _fails:
-    print(f'FAIL - {len(_fails)} check(s) failed')
+if failures:
+    print(f'FAIL - {len(failures)} check(s) failed')
     sys.exit(1)
 print('ALL PASS')

@@ -1,15 +1,16 @@
-"""Engine KHÔNG có tool file native phải đọc được cây mã nguồn của phiên Coding.
+"""An engine WITHOUT native file tools must still reach the source tree of a Coding session.
 
     python tests/run.py coding_tool_context
 
-Chặn cứng được gỡ ở đây (spec mục 2.2): trang Coding đổi `cwd` sang repo, nhưng chỉ engine
-CLI hưởng vì chỉ chúng có tool file native. Engine API đọc ghi qua `mcp_hub`, mà hub nhận
-`vault_root = brain` vô điều kiện, nên một engine như vậy ngồi trong phiên Coding là không đọc
-nổi một file nào của repo. (Cảnh đầu tiên là với `chatgpt-web`, đã gỡ.)
+This removes a hard block (spec section 2.2). The Coding page moves `cwd` to the repo, but only
+the CLI engines benefit, since only they have native file tools. API engines read and write
+through `mcp_hub`, and the hub always took `vault_root = brain`, so such an engine sitting in a
+Coding session could not open a single file of the repo. (It was first seen with
+`chatgpt-web`, which is gone now.)
 
-Phép thử quan trọng nhất KHÔNG phải "repo đọc được", mà là **phiên chat thường không đổi một
-chút nào**. Nới rào là việc dễ làm quá tay; thay đổi này chỉ được có tác dụng đúng trong
-phiên coding.
+The most important check is NOT "the repo is readable" but **an ordinary chat session does not
+change at all**. Loosening a fence is easy to overdo; this change may only take effect inside a
+coding session.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,305 +21,304 @@ import sys
 import tempfile
 from pathlib import Path
 
-_TMP = tempfile.mkdtemp(prefix='naota-codingctx-')
-os.environ['NAOTA_STATE_DIR'] = _TMP
+STATE = tempfile.mkdtemp(prefix='naota-codingctx-')
+os.environ['NAOTA_STATE_DIR'] = STATE
 
 import coding_store  # noqa: E402
 import coding_ctx  # noqa: E402
 import mcp_hub  # noqa: E402
 
-_fails = []
+errors = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        errors.append(label)
 
 
-def _git(args, cwd):
-    subprocess.run(
-        ['git'] + args, cwd=cwd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding='utf-8')
 
 
-# ---- Dựng một brain và một repo git thật, nằm ở hai chỗ khác nhau ----
+def commit_all(repo):
+    """git init the folder and commit everything in it."""
+    for args in (
+        ['init', '-q'],
+        ['config', 'user.email', 't@t'],
+        ['config', 'user.name', 't'],
+        ['add', '-A'],
+        ['commit', '-qm', 'đầu'],
+    ):
+        subprocess.run(
+            ['git', *args],
+            cwd=str(repo),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
-BRAIN = Path(_TMP) / 'brain'
-(BRAIN / 'notes').mkdir(parents=True, exist_ok=True)
-(BRAIN / 'notes' / 'ghi-chu.md').write_text('ghi chú trong brain', encoding='utf-8')
 
-REPO = Path(_TMP) / 'du-an'
-(REPO / 'server').mkdir(parents=True, exist_ok=True)
-(REPO / 'server' / 'auth.py').write_text('def login():\n    return None\n', encoding='utf-8')
-_git(['init', '-q'], str(REPO))
-_git(['config', 'user.email', 't@t'], str(REPO))
-_git(['config', 'user.name', 't'], str(REPO))
-_git(['add', '-A'], str(REPO))
-_git(['commit', '-qm', 'đầu'], str(REPO))
+def session_context(session):
+    return coding_ctx.CodingToolContext.from_session(session)
 
-repo_row = coding_store.them_thu_muc(str(REPO), brain='brain', ten='du-an')
+
+# A brain and a real git repo, in two separate places.
+BRAIN = Path(STATE) / 'brain'
+BRAIN_NOTE = BRAIN / 'notes' / 'ghi-chu.md'
+write(BRAIN_NOTE, 'ghi chú trong brain')
+
+REPO = Path(STATE) / 'du-an'
+REPO_ROOT = str(REPO.resolve())
+AUTH = REPO / 'server' / 'auth.py'
+write(AUTH, 'def login():\n    return None\n')
+commit_all(REPO)
+
+main_folder = coding_store.them_thu_muc(str(REPO), brain='brain', ten='du-an')
 SID = 'phien-coding-1'
-coding_store.dat_rang_buoc(SID, thu_muc_id=repo_row['id'])
+PLAIN_SID = 'phien-chat-thuong'
+coding_store.dat_rang_buoc(SID, thu_muc_id=main_folder['id'])
 
 
-# ---- 1. CodingToolContext đọc đúng kho ----
-
-ctx = coding_ctx.CodingToolContext.from_session(SID)
-check('phiên coding -> có workspace_root', ctx.active)
-check('workspace_root trỏ đúng repo', Path(ctx.workspace_root) == REPO.resolve())
-check('nhận ra đây là repo git', ctx.is_git_repo)
-check('mức quyền mặc định là auto (không phải full)', ctx.permission_mode == 'auto')
-check('auto thì cho ghi', ctx.cho_ghi)
-check('auto thì cho chạy lệnh', ctx.cho_chay_lenh)
+# Part 1: CodingToolContext reads the right ledger.
+ctx = session_context(SID)
+check('phiên coding thì có workspace_root', ctx.active)
+check('workspace_root chính là repo', Path(ctx.workspace_root) == REPO.resolve())
+check('nhận ra thư mục là repo git', ctx.is_git_repo)
+check('mức quyền ban đầu là auto, không phải full', ctx.permission_mode == 'auto')
+check('auto được ghi', ctx.cho_ghi)
+check('auto được chạy lệnh', ctx.cho_chay_lenh)
 
 coding_store.dat_rang_buoc(SID, muc_quyen='suggest')
-ctx_s = coding_ctx.CodingToolContext.from_session(SID)
-check('suggest thì KHÔNG cho ghi', not ctx_s.cho_ghi)
-check('suggest thì KHÔNG cho chạy lệnh', not ctx_s.cho_chay_lenh)
+plan_ctx = session_context(SID)
+check('suggest thì không được ghi', not plan_ctx.cho_ghi)
+check('suggest thì không được chạy lệnh', not plan_ctx.cho_chay_lenh)
 coding_store.dat_rang_buoc(SID, muc_quyen='auto')
 
-check('mô tả cho prompt có nêu thư mục', str(REPO.resolve()) in ctx.mo_ta())
-check('mô tả cho prompt có nêu mức quyền', 'auto' in ctx.mo_ta())
+summary = ctx.mo_ta()
+check('mô tả đưa vào prompt có ghi thư mục', REPO_ROOT in summary)
+check('mô tả đưa vào prompt có ghi mức quyền', 'auto' in summary)
+check('một thư mục thì danh sách gốc chỉ có nó', ctx.workspace_roots == (REPO_ROOT,))
 
-check('một thư mục -> danh sách gốc có đúng nó', ctx.workspace_roots == (str(REPO.resolve()),))
+
+# Part 1b: SEVERAL folders in one session.
+# A CLI engine only gets the MAIN folder, because its native file tools follow `cwd` and a
+# process can stand in one place only. An engine going through the hub runs no process, so that
+# limit does not apply to it; ignoring that would quietly let it read less than the very
+# folders the Coding page just promised belong to this task.
+REPO2 = Path(STATE) / 'du-an-hai'
+REPO2_ROOT = str(REPO2.resolve())
+UTIL = REPO2 / 'lib' / 'util.py'
+write(UTIL, 'X = 1\n')
+side_folder = coding_store.them_thu_muc(str(REPO2), brain='brain', ten='du-an-hai')
+coding_store.dat_rang_buoc(SID, thu_muc_ids=[main_folder['id'], side_folder['id']])
+
+multi = session_context(SID)
+roots = multi.workspace_roots
+check('gắn hai thư mục thì cả hai nằm trong danh sách gốc', set(roots) == {REPO_ROOT, REPO2_ROOT})
+check('thư mục chính đứng đầu', roots[0] == REPO_ROOT)
+check('workspace_root (số ít) vẫn là thư mục chính', multi.workspace_root == REPO_ROOT)
+check('mô tả cho prompt có cả thư mục phụ', REPO2_ROOT in multi.mo_ta())
+check('goc_file_cua_phien trả đúng danh sách ấy', coding_ctx.goc_file_cua_phien(SID) == roots)
+check('phiên thường thì goc_file_cua_phien rỗng', coding_ctx.goc_file_cua_phien(PLAIN_SID) == ())
 
 
-# ---- 1b. NHIỀU thư mục trong một phiên ----
-#
-# Engine CLI chỉ hưởng thư mục CHÍNH vì tool file native của nó chạy theo `cwd`, mà một tiến
-# trình chỉ đứng được một chỗ. Engine qua hub KHÔNG chạy tiến trình nào, nên giới hạn đó
-# không áp cho nó - và không tận dụng thì nó đọc được ít hơn đúng những thư mục mà trang
-# Coding vừa hứa là thuộc việc này, im lặng.
+def hub_path(rel, root):
+    return mcp_hub._safe_path(str(BRAIN), rel, workspace_root=root)
 
-REPO2 = Path(_TMP) / 'du-an-hai'
-(REPO2 / 'lib').mkdir(parents=True, exist_ok=True)
-(REPO2 / 'lib' / 'util.py').write_text('X = 1\n', encoding='utf-8')
-repo2_row = coding_store.them_thu_muc(str(REPO2), brain='brain', ten='du-an-hai')
-coding_store.dat_rang_buoc(SID, thu_muc_ids=[repo_row['id'], repo2_row['id']])
 
-ctx2 = coding_ctx.CodingToolContext.from_session(SID)
+# The hub has to reach files in the SIDE folder too, not just the main one.
+check('hub đọc được file ở thư mục phụ', hub_path('lib/util.py', list(roots)) == UTIL.resolve())
 check(
-    'gắn hai thư mục -> cả hai vào danh sách gốc',
-    set(ctx2.workspace_roots) == {str(REPO.resolve()), str(REPO2.resolve())},
-)
-check('thư mục CHÍNH đứng đầu danh sách', ctx2.workspace_roots[0] == str(REPO.resolve()))
-check('workspace_root (số ít) vẫn là thư mục chính', ctx2.workspace_root == str(REPO.resolve()))
-check('mô tả cho prompt có nêu cả thư mục phụ', str(REPO2.resolve()) in ctx2.mo_ta())
-check(
-    'goc_file_cua_phien trả đúng danh sách đó',
-    coding_ctx.goc_file_cua_phien(SID) == ctx2.workspace_roots,
-)
-check(
-    'phiên thường -> goc_file_cua_phien rỗng',
-    coding_ctx.goc_file_cua_phien('phien-chat-thuong') == (),
-)
-
-# Hub phải đọc được file ở thư mục PHỤ, không chỉ thư mục chính.
-_p2 = mcp_hub._safe_path(str(BRAIN), 'lib/util.py', workspace_root=list(ctx2.workspace_roots))
-check('hub đọc được file ở thư mục PHỤ', _p2 == (REPO2 / 'lib' / 'util.py').resolve())
-_p1 = mcp_hub._safe_path(str(BRAIN), 'server/auth.py', workspace_root=list(ctx2.workspace_roots))
-check('hub vẫn đọc đúng file ở thư mục CHÍNH', _p1 == (REPO / 'server' / 'auth.py').resolve())
-_pb = mcp_hub._safe_path(str(BRAIN), 'notes/ghi-chu.md', workspace_root=list(ctx2.workspace_roots))
-check(
-    'brain vẫn THẮNG khi file có thật trong brain',
-    _pb == (BRAIN / 'notes' / 'ghi-chu.md').resolve(),
+    'hub vẫn đọc đúng file ở thư mục chính',
+    hub_path('server/auth.py', list(roots)) == AUTH.resolve(),
 )
 check(
-    'truyền MỘT chuỗi vẫn chạy như cũ (mọi chỗ gọi cũ không phải sửa)',
-    mcp_hub._safe_path(str(BRAIN), 'server/auth.py', workspace_root=str(REPO))
-    == (REPO / 'server' / 'auth.py').resolve(),
+    'file có thật trong brain thì brain vẫn được ưu tiên',
+    hub_path('notes/ghi-chu.md', list(roots)) == BRAIN_NOTE.resolve(),
 )
 check(
-    'danh sách RỖNG = không có gốc làm việc nào, y hệt None',
+    'truyền một chuỗi vẫn chạy như trước (chỗ gọi cũ không phải sửa)',
+    hub_path('server/auth.py', str(REPO)) == AUTH.resolve(),
+)
+check(
+    'danh sách rỗng nghĩa là không có gốc làm việc, giống None',
     mcp_hub._goc_lam_viec([]) == [] and mcp_hub._goc_lam_viec(None) == [],
 )
 
-# Trả lại một thư mục cho các phần thử phía dưới.
-coding_store.dat_rang_buoc(SID, thu_muc_ids=[repo_row['id']])
+# Back to a single folder for the parts below.
+coding_store.dat_rang_buoc(SID, thu_muc_ids=[main_folder['id']])
 
 
-# ---- 2. Phiên KHÔNG phải coding: rỗng, và rỗng là bình thường ----
-
-trong = coding_ctx.CodingToolContext.from_session('phien-chat-thuong')
-check('phiên thường -> không active', not trong.active)
-check('phiên thường -> workspace_root rỗng', trong.workspace_root == '')
-check('phiên thường -> mô tả rỗng (không nhét rác vào prompt)', trong.mo_ta() == '')
-check('session_id rỗng không nổ', not coding_ctx.CodingToolContext.from_session('').active)
-check('session_id None không nổ', not coding_ctx.CodingToolContext.from_session(None).active)
-
-
-# ---- 3. Rào đường dẫn: hai gốc ----
+# Part 2: a session that is not a coding session is empty, and that is normal.
+plain = session_context(PLAIN_SID)
+check('phiên thường thì không active', not plain.active)
+check('phiên thường thì workspace_root rỗng', plain.workspace_root == '')
+check('phiên thường thì mô tả rỗng, không chèn rác vào prompt', plain.mo_ta() == '')
+check('session_id rỗng không gây lỗi', not session_context('').active)
+check('session_id None không gây lỗi', not session_context(None).active)
 
 
-def doc(rel, ws=None):
-    tools, route = mcp_hub._builtin_tools('full', str(BRAIN), workspace_root=ws)
-    return asyncio.run(route['naota_read_file']['call']({'path': rel}))
+# Part 3: the path fence with two roots.
+def call_tool(tool, args, root=None):
+    """Run one built-in hub tool with the brain as vault and `root` as workspace."""
+    _tools, route = mcp_hub._builtin_tools('full', str(BRAIN), workspace_root=root)
+    return asyncio.run(route[tool]['call'](args))
+
+
+def read(rel, root=None):
+    return call_tool('naota_read_file', {'path': rel}, root)
 
 
 check(
-    'KHÔNG có workspace: đọc được file trong brain',
-    'ghi chú trong brain' in doc('notes/ghi-chu.md'),
+    'không có workspace: đọc được file trong brain',
+    'ghi chú trong brain' in read('notes/ghi-chu.md'),
 )
-r = doc('server/auth.py')
-check('KHÔNG có workspace: file repo KHÔNG đọc được (đúng hành vi cũ)', r.startswith('ERROR:'))
-# Lưu ý: đường dẫn tương đối kiểu này ghép vào brain vẫn hợp lệ VỀ MẶT CHỮ, chỉ là không có
-# file ở đó - nên câu lỗi là "không có file", không phải "nằm ngoài". Đây chính là lý do rào
-# hai gốc phải xét TỒN TẠI chứ không chỉ xét chứa.
-check('KHÔNG có workspace: báo không có file (không phải nằm ngoài)', 'không có file' in r)
-r = doc('../../../etc/passwd')
+reply = read('server/auth.py')
+check('không có workspace: file của repo không đọc được (như cũ)', reply.startswith('ERROR:'))
+# A relative path like this, joined to the brain, is still valid AS TEXT; there is simply no
+# file there, so the error says "no file", not "outside". That is why the two-root fence must
+# test EXISTENCE and not only containment.
+check('không có workspace: báo là không có file, không phải nằm ngoài', 'không có file' in reply)
+reply = read('../../../etc/passwd')
 check(
-    'KHÔNG có workspace: thoát ra ngoài brain vẫn bị chặn bằng câu cũ',
-    'nằm ngoài bộ não đang làm việc' in r,
-)
-
-ws = str(REPO.resolve())
-check('CÓ workspace: đọc được file trong repo', 'def login()' in doc('server/auth.py', ws))
-check(
-    'CÓ workspace: vẫn đọc được file trong brain (không cướp gốc cũ)',
-    'ghi chú trong brain' in doc('notes/ghi-chu.md', ws),
+    'không có workspace: thoát khỏi brain vẫn bị chặn với câu cũ',
+    'nằm ngoài bộ não đang làm việc' in reply,
 )
 
-r = doc('../../../etc/passwd', ws)
-check('CÓ workspace: thoát ra ngoài cả hai gốc vẫn bị chặn', r.startswith('ERROR:'))
+ws = REPO_ROOT
+check('có workspace: đọc được file trong repo', 'def login()' in read('server/auth.py', ws))
 check(
-    'CÓ workspace: câu lỗi nói rõ MỌI nơi được phép đọc (spec 7.1)',
-    'bộ não' in r and 'thư mục làm việc' in r,
-)
-check('CÓ workspace: câu lỗi in ra thư mục làm việc để model biết mình đang ở đâu', ws in r)
-
-
-# ---- 4. Vault luôn thắng khi hai gốc cùng nhận ----
-
-(REPO / 'notes').mkdir(exist_ok=True)
-(REPO / 'notes' / 'ghi-chu.md').write_text('BẢN TRONG REPO', encoding='utf-8')
-check(
-    'trùng đường dẫn ở hai gốc -> vault thắng, không lặng lẽ đọc file repo',
-    'ghi chú trong brain' in doc('notes/ghi-chu.md', ws),
+    'có workspace: vẫn đọc được file trong brain (gốc cũ không bị chiếm)',
+    'ghi chú trong brain' in read('notes/ghi-chu.md', ws),
 )
 
-# Luật chọn gốc phải xét TỒN TẠI rồi mới tới THƯ MỤC CHA. Thiếu bước này thì mọi đường dẫn
-# repo rơi vào brain và trả "không có file" - đúng chặn cứng mà tham số này sinh ra để gỡ.
-check('file chỉ có ở repo -> đọc từ repo', 'def login()' in doc('server/auth.py', ws))
-check('file chỉ có ở brain -> đọc từ brain', 'ghi chú' in doc('notes/ghi-chu.md', ws))
-
-
-# ---- 5. Ghi file: cũng theo hai gốc, và vẫn chặn ra ngoài ----
-
-
-def ghi(rel, noi_dung, ws=None):
-    tools, route = mcp_hub._builtin_tools('full', str(BRAIN), workspace_root=ws)
-    return asyncio.run(route['naota_write_file']['call']({'path': rel, 'content': noi_dung}))
-
-
-ghi('server/moi.py', '# file mới\n', ws)
+reply = read('../../../etc/passwd', ws)
+check('có workspace: ra ngoài cả hai gốc vẫn bị chặn', reply.startswith('ERROR:'))
 check(
-    'CÓ workspace: file MỚI rơi vào repo vì brain không có thư mục server/',
+    'có workspace: câu lỗi kể đủ mọi chỗ được đọc (spec 7.1)',
+    'bộ não' in reply and 'thư mục làm việc' in reply,
+)
+check('có workspace: câu lỗi in thư mục làm việc để model biết đang ở đâu', ws in reply)
+
+
+# Part 4: when both roots hold the path, the vault wins.
+write(REPO / 'notes' / 'ghi-chu.md', 'BẢN TRONG REPO')
+check(
+    'cùng đường dẫn ở hai gốc thì vault thắng, không lặng lẽ đọc bản trong repo',
+    'ghi chú trong brain' in read('notes/ghi-chu.md', ws),
+)
+
+# The root is chosen by EXISTENCE first and by PARENT FOLDER second. Without that step every
+# repo path falls into the brain and gives "no file", the very block this parameter removes.
+check('file chỉ có trong repo thì đọc từ repo', 'def login()' in read('server/auth.py', ws))
+check('file chỉ có trong brain thì đọc từ brain', 'ghi chú' in read('notes/ghi-chu.md', ws))
+
+
+# Part 5: writing follows the two roots as well and still blocks escapes.
+def save(rel, text, root=None):
+    return call_tool('naota_write_file', {'path': rel, 'content': text}, root)
+
+
+save('server/moi.py', '# file mới\n', ws)
+check(
+    'có workspace: file mới vào repo vì brain không có thư mục server/',
     (REPO / 'server' / 'moi.py').is_file(),
 )
-check('CÓ workspace: file mới KHÔNG rơi nhầm vào brain', not (BRAIN / 'server' / 'moi.py').exists())
+check('có workspace: file mới không lạc vào brain', not (BRAIN / 'server' / 'moi.py').exists())
 (BRAIN / 'chi-brain').mkdir(exist_ok=True)
-ghi('chi-brain/moi.md', 'nháp', ws)
+save('chi-brain/moi.md', 'nháp', ws)
 check(
-    'CÓ workspace: file mới trong thư mục CHỈ brain có thì rơi vào brain',
+    'có workspace: file mới trong thư mục chỉ brain có thì vào brain',
     (BRAIN / 'chi-brain' / 'moi.md').is_file(),
 )
-# thư mục cha có ở CẢ HAI gốc (notes/ có ở cả brain lẫn repo từ mục 4) thì file mới là
-# của repo, kể cả file ở gốc: tạo `moi_goc.py` trong phiên Coding không được rơi vào gốc brain.
-ghi('notes/moi.md', 'nháp', ws)
+
+
+def only_in_repo(rel):
+    return (REPO / rel).is_file() and not (BRAIN / rel).exists()
+
+
+# When the parent folder exists under BOTH roots (notes/ is in brain and repo since part 4), a
+# new file belongs to the repo, top-level files included: `moi_goc.py` created in a Coding
+# session must not land at the brain root.
+save('notes/moi.md', 'nháp', ws)
 check(
-    'CÓ workspace: thư mục cha có ở cả hai gốc thì file mới rơi vào repo',
-    (REPO / 'notes' / 'moi.md').is_file() and not (BRAIN / 'notes' / 'moi.md').exists(),
+    'có workspace: thư mục cha có ở cả hai gốc thì file mới vào repo', only_in_repo('notes/moi.md')
 )
-ghi('moi_goc.py', 'x = 1\n', ws)
+save('moi_goc.py', 'x = 1\n', ws)
+check('có workspace: file mới ở gốc vào repo, không vào gốc brain', only_in_repo('moi_goc.py'))
+
+reply = save('../../../tmp/ngoai.py', 'x', ws)
+check('ghi ra ngoài cả hai gốc thì trả câu lỗi, không ném exception', reply.startswith('ERROR:'))
+check('câu lỗi khi ghi cũng kể đủ chỗ được ghi', 'bộ não' in reply and 'thư mục làm việc' in reply)
+check('câu lỗi khi ghi in thư mục làm việc', ws in reply)
+
+
+# Part 6: listing a folder follows the two roots too.
+def listing(rel, root=None):
+    return call_tool('naota_list_dir', {'path': rel}, root)
+
+
+check('có workspace: liệt kê được thư mục trong repo', 'auth.py' in listing('server', ws))
+check('không có workspace: không liệt kê được thư mục repo', 'auth.py' not in listing('server'))
+
+
+# Part 7: invariant, an ordinary session behaves exactly as before.
+def tool_names(**extra):
+    tools, _route = mcp_hub._builtin_tools('full', str(BRAIN), **extra)
+    return [tool['fn'] for tool in tools]
+
+
+baseline = tool_names()
 check(
-    'CÓ workspace: file mới ở GỐC rơi vào repo, không vào gốc brain',
-    (REPO / 'moi_goc.py').is_file() and not (BRAIN / 'moi_goc.py').exists(),
+    'workspace_root=None cho đúng bộ tool như khi không truyền',
+    baseline == tool_names(workspace_root=None),
 )
+check('có workspace cũng không thêm bớt tool nào', baseline == tool_names(workspace_root=ws))
 
-r = ghi('../../../tmp/ngoai.py', 'x', ws)
-check('ghi ra ngoài cả hai gốc -> câu lỗi NÓI ĐƯỢC, không ném exception', r.startswith('ERROR:'))
+
+# Part 8: the cache key has to include the workspace, or two repos would share one route.
+# Test the BEHAVIOUR rather than a string in the key: the old check pinned the exact expression
+# `str(workspace_root or "")`, so moving the root from ONE string to a LIST turned it red even
+# though the key still told them apart. What matters is that different roots give different keys.
+hub_source = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
 check(
-    'câu lỗi khi ghi cũng nêu đủ các nơi được phép ghi', 'bộ não' in r and 'thư mục làm việc' in r
-)
-check('câu lỗi khi ghi in ra thư mục làm việc', ws in r)
-
-
-# ---- 6. Liệt kê thư mục cũng theo hai gốc ----
-
-
-def ls(rel, ws=None):
-    tools, route = mcp_hub._builtin_tools('full', str(BRAIN), workspace_root=ws)
-    return asyncio.run(route['naota_list_dir']['call']({'path': rel}))
-
-
-check('CÓ workspace: liệt kê được thư mục trong repo', 'auth.py' in ls('server', ws))
-check('KHÔNG có workspace: thư mục repo không liệt kê được', 'auth.py' not in ls('server'))
-
-
-# ---- 7. Bất biến: phiên thường phải chạy y như trước ----
-
-t1, r1 = mcp_hub._builtin_tools('full', str(BRAIN))
-t2, r2 = mcp_hub._builtin_tools('full', str(BRAIN), workspace_root=None)
-check(
-    'workspace_root=None cho ra đúng bộ tool như không truyền gì',
-    [x['fn'] for x in t1] == [x['fn'] for x in t2],
-)
-check(
-    'thêm workspace KHÔNG thêm bớt tool nào',
-    [x['fn'] for x in t1]
-    == [x['fn'] for x in mcp_hub._builtin_tools('full', str(BRAIN), workspace_root=ws)[0]],
-)
-
-
-# ---- 8. Khoá cache phải chứa workspace, kẻo hai repo dùng chung một route ----
-
-# Soi HÀNH VI chứ không tìm chuỗi trong khoá cache: bản cũ khẳng định đúng một biểu
-# thức `str(workspace_root or "")`, nên đổi gốc từ MỘT chuỗi sang DANH SÁCH là test đỏ dù
-# khoá vẫn phân biệt đúng. Cái phải giữ là hai bộ gốc khác nhau cho ra hai khoá khác nhau.
-_src = (SERVER / 'mcp_hub.py').read_text(encoding='utf-8')
-check(
-    'hai bộ gốc khác nhau -> hai khoá cache khác nhau (không dùng chung route)',
+    'hai bộ gốc khác nhau cho hai khoá cache khác nhau (không chung route)',
     mcp_hub._ten_goc([str(REPO)]) != mcp_hub._ten_goc([str(REPO), str(REPO2)]),
 )
 check(
-    'không có gốc nào -> khoá rỗng, tức phiên chat thường không đổi khoá',
+    'không có gốc nào thì khoá rỗng, phiên chat thường giữ nguyên khoá',
     mcp_hub._ten_goc(None) == '' and mcp_hub._ten_goc([]) == '',
 )
-check('khoá cache của discover_all có tính tới gốc làm việc', '_ten_goc(workspace_root)' in _src)
+check('khoá cache của discover_all tính cả gốc làm việc', '_ten_goc(workspace_root)' in hub_source)
 check(
-    'discover_all truyền workspace_root xuống _builtin_tools',
-    'workspace_root=workspace_root)' in _src,
+    'discover_all chuyển workspace_root xuống _builtin_tools',
+    'workspace_root=workspace_root)' in hub_source,
 )
 
 
-# ---- 9. Sổ hỏng không được làm chết một lượt chat ----
-
-
-class _KhoHong:
-    def cwd_cua_phien(self, *a, **k):
+# Part 9: a broken ledger must not kill a chat turn.
+class BrokenLedger:
+    def cwd_cua_phien(self, *args, **kwargs):
         raise RuntimeError('sổ hỏng')
 
 
-_that = coding_ctx.coding_store
+real_ledger = coding_ctx.coding_store
+coding_ctx.coding_store = BrokenLedger()
 try:
-    coding_ctx.coding_store = _KhoHong()
-    check(
-        'kho coding hỏng -> trả context rỗng, không ném',
-        not coding_ctx.CodingToolContext.from_session(SID).active,
-    )
+    check('kho coding hỏng thì trả context rỗng, không ném lỗi', not session_context(SID).active)
 finally:
-    coding_ctx.coding_store = _that
+    coding_ctx.coding_store = real_ledger
 
 
-# ---- 10. Ranh giới: coding_ctx không kéo theo nửa server ----
-
-_cc = (SERVER / 'coding_ctx.py').read_text(encoding='utf-8')
-for cam in ('import main', 'from main', 'fastapi', 'import mcp_hub'):
-    check(f"coding_ctx thuần, không '{cam}'", cam not in _cc)
+# Part 10: coding_ctx must not drag half the server along.
+ctx_source = (SERVER / 'coding_ctx.py').read_text(encoding='utf-8')
+for banned in ('import main', 'from main', 'fastapi', 'import mcp_hub'):
+    check(f"coding_ctx thuần, không '{banned}'", banned not in ctx_source)
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if errors:
+    print(f'THẤT BẠI {len(errors)}: {errors}')
     sys.exit(1)
 print('OK - test_coding_tool_context: tất cả pass')

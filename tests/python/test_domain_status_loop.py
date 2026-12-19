@@ -1,76 +1,78 @@
-"""GET /domain/status must never block the server.
+"""GET /domain/status must never hold up the server.
 
-    python tests/run.py domain_status_loop      (no network: lookups are replaced by slow fakes)
+Run: python tests/run.py domain_status_loop   (no network: every lookup is a slow fake)
 
-The report: "Bị mất kết nối khi 1 người khác truy cập vào naota ở máy khác". Each dashboard load
-calls /domain/status (branding.js loadExtras), and the route used to look up the server's
-public IP (three HTTPS services, DNS plus a 4 s timeout each, failures not cached) and resolve
-the saved domain ON THE EVENT LOOP. On a server with slow DNS or slow outbound HTTPS, a single
-visitor froze everything for 12 to 24 s (Playwright showed the other tab's ping going
-unanswered past its 20 s wait, then dropping with code "ping"). Locked in here:
+The bug report read "Bị mất kết nối khi 1 người khác truy cập vào naota ở máy khác". Every
+dashboard load calls /domain/status (loadExtras in branding.js), and that route used to look up
+the server's public IP (three HTTPS services, each with DNS and a 4 s timeout, failures never
+cached) and resolve the saved domain right ON THE EVENT LOOP. On a box with slow DNS or slow
+outgoing HTTPS, one visitor could freeze everyone for 12 to 24 s: in Playwright the other tab's
+ping went unanswered past its 20 s wait and the socket dropped with code "ping". This file pins:
 
-1. the event loop keeps turning while /domain/status waits on slow lookups, so other pages
+1. while /domain/status waits on slow lookups, the event loop keeps running, so other pages
    still get their pong;
-2. a failed public IP lookup is remembered for a while, so later visitors skip it;
-3. pages opened at the same moment share one lookup.
+2. a failed public IP lookup is remembered for a while, so the next visitors skip it;
+3. pages that open at the same moment share a single lookup.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import contextlib
 import os
 import socket
 import sys
-import tempfile
-import threading
 import time
 import urllib.request
+from collections import Counter
+from tempfile import mkdtemp
+from threading import Lock
 
-os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-domain-loop-test-')
-os.environ['NAOTA_REQUIRE_LOGIN'] = '0'
-os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
-os.environ.pop('NAOTA_DEPLOY_TARGET', None)
+os.environ.update(
+    NAOTA_STATE_DIR=mkdtemp(prefix='naota-domain-loop-test-'), NAOTA_REQUIRE_LOGIN='0'
+)
+for unwanted in ('NAOTA_ADMIN_PASSWORD', 'NAOTA_DEPLOY_TARGET'):
+    os.environ.pop(unwanted, None)
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import httpx  # noqa: E402
-import config as c  # noqa: E402
+import config  # noqa: E402
 import main  # noqa: E402
-import routes.domain as dom  # noqa: E402
+import routes.domain as domain_routes  # noqa: E402
 
-_failures = []
+failures = []
 
 
 def expect(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  ({detail})' if detail and not cond else ''))
+    note = f'  ({detail})' if detail and not cond else ''
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{note}")
     if not cond:
-        _failures.append(name)
+        failures.append(name)
 
 
-# Seconds each fake lookup sleeps. The old route ran three IP lookups plus the DNS one on the loop.
+# How long every fake lookup sleeps. The old route did three IP lookups and one DNS lookup, all on
+# the loop.
 LOOKUP_S = 0.4
 SAVED_DOMAIN_IP = '203.0.113.7'
-lookup_counts = {'urlopen': 0, 'dns': 0}
-_count_lock = threading.Lock()
+calls = Counter()
+calls_lock = Lock()
 
 
-def count_lookup(kind):
-    with _count_lock:
-        lookup_counts[kind] += 1
+def slow(kind, outcome):
+    """A blocking fake that counts its calls, sleeps LOOKUP_S, then runs `outcome`."""
+
+    def fake(*args, **kwargs):
+        with calls_lock:
+            calls[kind] += 1
+        time.sleep(LOOKUP_S)
+        return outcome()
+
+    return fake
 
 
-def slow_failing_urlopen(url, timeout=None, **kw):
-    count_lookup('urlopen')
-    time.sleep(LOOKUP_S)
+def unreachable():
     raise OSError('network unreachable (test)')
-
-
-def slow_gethostbyname(name):
-    count_lookup('dns')
-    time.sleep(LOOKUP_S)
-    return SAVED_DOMAIN_IP
 
 
 async def https_probe_unreachable(domain, hostinger=False):
@@ -78,93 +80,93 @@ async def https_probe_unreachable(domain, hostinger=False):
 
 
 def reset_ip_cache(ip=None, ts=0.0):
-    dom._PUBLIC_IP_CACHE.update(ip=ip, ts=ts, miss_ts=0.0)
+    domain_routes._PUBLIC_IP_CACHE.update(ip=ip, ts=ts, miss_ts=0.0)
 
 
-urllib.request.urlopen = slow_failing_urlopen
-socket.gethostbyname = slow_gethostbyname
-dom._probe_https = https_probe_unreachable
-c.update_settings({'domain': {'custom': 'naota.example.com'}})
+urllib.request.urlopen = slow('urlopen', unreachable)
+socket.gethostbyname = slow('dns', lambda: SAVED_DOMAIN_IP)
+domain_routes._probe_https = https_probe_unreachable
+config.update_settings({'domain': {'custom': 'naota.example.com'}})
 
 
 async def hit_status(concurrent_requests):
-    """Send several /domain/status requests at once and measure the worst event-loop stall.
+    """Fire several /domain/status requests together and report the worst event-loop stall.
 
-    A ticker wakes every 20 ms; any gap much longer than that means something blocked the loop.
-    """
-    gaps = []
-    done = asyncio.Event()
+    A ticker wakes up every 20 ms; a gap much longer than that means the loop was blocked."""
+    stalls = []
+    finished = asyncio.Event()
 
-    async def ticker():
-        previous = time.monotonic()
-        while not done.is_set():
+    async def watch_loop():
+        last = time.monotonic()
+        while not finished.is_set():
             await asyncio.sleep(0.02)
-            now = time.monotonic()
-            gaps.append(now - previous)
-            previous = now
+            stalls.append(time.monotonic() - last)
+            last += stalls[-1]
 
-    ticking = asyncio.create_task(ticker())
+    watcher = asyncio.create_task(watch_loop())
     transport = httpx.ASGITransport(app=main.app, client=('127.0.0.1', 50000))
     async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:7777') as client:
-        replies = await asyncio.gather(
-            *[client.get('/domain/status') for _ in range(concurrent_requests)]
-        )
-    done.set()
-    await ticking
-    return replies, max(gaps or [0.0])
+        requests = (client.get('/domain/status') for _ in range(concurrent_requests))
+        replies = await asyncio.gather(*requests)
+    finished.set()
+    await watcher
+    return replies, max(stalls, default=0.0)
 
 
-def urlopen_calls_during(concurrent_requests):
-    before = lookup_counts['urlopen']
-    replies, worst_stall = asyncio.run(hit_status(concurrent_requests))
-    return replies, worst_stall, lookup_counts['urlopen'] - before
+def ip_lookups_during(concurrent_requests):
+    """Run hit_status and also say how many IP lookups it caused."""
+    start = calls['urlopen']
+    replies, worst = asyncio.run(hit_status(concurrent_requests))
+    return replies, worst, calls['urlopen'] - start
 
 
-# 1. Slow failing lookups: the route answers and the loop keeps turning.
+# 1. Lookups that are slow and fail: the route still answers and the loop keeps running.
 reset_ip_cache()
-replies, worst_stall = asyncio.run(hit_status(1))
-status = replies[0].json()
+replies, worst = asyncio.run(hit_status(1))
+first = replies[0]
+status = first.json()
 expect(
     '/domain/status answers while the lookups fail',
-    replies[0].status_code == 200 and status.get('server_ip') is None,
-    replies[0].text[:200],
+    first.status_code == 200 and status.get('server_ip') is None,
+    first.text[:200],
 )
 expect('the saved domain is still resolved', status.get('dns_ip') == SAVED_DOMAIN_IP, status)
+blocking_total = LOOKUP_S * 4  # three IP services plus the DNS lookup, back to back
 expect(
-    f'the event loop keeps turning during slow lookups (longest stall {worst_stall:.2f}s, lookups take '
-    f'{LOOKUP_S * 3 + LOOKUP_S:.1f}s)',
-    worst_stall < LOOKUP_S,
-    f'{worst_stall:.2f}s',
+    f'the event loop keeps turning during slow lookups (longest stall {worst:.2f}s, lookups take '
+    f'{blocking_total:.1f}s)',
+    worst < LOOKUP_S,
+    f'{worst:.2f}s',
 )
 
-# 2. The next visitor does not pay again for a lookup that just failed.
-replies, worst_stall, extra_calls = urlopen_calls_during(1)
+# 2. A lookup that just failed is not paid for again by the next visitor.
+replies, worst, extra = ip_lookups_during(1)
 expect(
     'the next visitor does not repeat a lookup that just failed',
-    extra_calls == 0,
-    f'{extra_calls} more requests',
+    extra == 0,
+    f'{extra} more requests',
 )
 
-# 3. Three pages at once share a single round of lookups.
+# 3. Three pages at once share one round of lookups.
 reset_ip_cache()
-replies, worst_stall, extra_calls = urlopen_calls_during(3)
+replies, worst, extra = ip_lookups_during(3)
 expect(
     'three pages opened together cost one round of lookups (3 services)',
-    extra_calls == 3,
-    f'{extra_calls} requests',
+    extra == 3,
+    f'{extra} requests',
 )
-expect('and none of them stalls the loop', worst_stall < LOOKUP_S, f'{worst_stall:.2f}s')
+expect('and none of them stalls the loop', worst < LOOKUP_S, f'{worst:.2f}s')
 
-# A successful lookup is still cached as before.
+# A lookup that worked is still cached, as before.
 reset_ip_cache(ip='198.51.100.4', ts=time.time())
-replies, worst_stall, extra_calls = urlopen_calls_during(1)
+replies, worst, extra = ip_lookups_during(1)
 expect(
     'a found address is served from the cache',
-    replies[0].json().get('server_ip') == '198.51.100.4' and extra_calls == 0,
+    replies[0].json().get('server_ip') == '198.51.100.4' and extra == 0,
     replies[0].text[:200],
 )
 
-if _failures:
-    print(f'\n{len(_failures)} FAIL')
-    sys.exit(1)
+if failures:
+    print(f'\n{len(failures)} FAIL')
+    raise SystemExit(1)
 print('\nOK - test_domain_status_loop: all pass')

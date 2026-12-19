@@ -1,170 +1,174 @@
-"""The archive of a team (Info tab, "See all") reads files and links one page at a time.
+"""A team's archive (Info tab, "See all") pages through its files and links instead of stopping.
 
-    python tests/run.py session_assets_pages
+Run alone: python tests/run.py session_assets_pages
 
-Owner, 19/11/2026: "phần file với link trong nhóm cần phân trang ... zalo nó làm xem tất cả này xong ấn vào thì nó vào
-kho lưu trữ". The plain call of GET /sessions/{id}/assets stops at the newest 200 files and 200 links, so a team with
-more had files the panel never showed. The archive asks one kind at a time (`kind`), with a search (`q`) and a page
-(`offset`, `limit`), and reaches every row. The plain call also says the true totals (`counts`), so the headings of the
-Info tab count every file, not only the ones it received.
+Asked for by the owner on 19/11/2026: "phần file với link trong nhóm cần phân trang ... zalo nó
+làm xem tất cả này xong ấn vào thì nó vào kho lưu trữ". Called with no options,
+GET /sessions/{id}/assets returns only the newest 200 files and 200 links, so in a busy team some
+files never appeared. The archive asks for one kind at a time (`kind`), optionally with a search
+(`q`), one page at a time (`offset`, `limit`), and so every row can be reached. The plain call
+now also returns real totals (`counts`), letting the Info tab headings count every file rather
+than just the ones it was sent.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402
 import os
 import sys
-import tempfile
 from pathlib import Path
+from tempfile import mkdtemp
 
-os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-assetpages-'))
+os.environ.setdefault('NAOTA_STATE_DIR', mkdtemp(prefix='naota-assetpages-'))
 
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 from sessions import get_store  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:300] + ']') if not cond and extra else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{str(detail)[:300]}]' if detail and not passed else ''
+    print(f'{"ok  " if passed else "FAIL"} {label}{note}')
+    if not passed:
+        failures.append(label)
 
 
-BRAIN = tempfile.mkdtemp(prefix='naota-brain-assetpages-')
-broot = Path(BRAIN)
-os.environ['NAOTA_FILES_ROOT'] = (
-    BRAIN  # the browse ceiling is the brain itself (see test_tai_san_gan_tay)
-)
-docs = broot / 'docs'
-docs.mkdir(parents=True, exist_ok=True)
-N_DOCS, N_IMGS, N_LINKS = 230, 7, 215
-for i in range(N_DOCS):
-    (docs / f'bao-cao-{i:03d}.md').write_text('x', encoding='utf-8')
-for i in range(N_IMGS):
-    (docs / f'anh-{i}.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 16)
-(docs / 'Kế hoạch Việt.md').write_text('x', encoding='utf-8')
+BRAIN = mkdtemp(prefix='naota-brain-assetpages-')
+# The brain itself is the browse ceiling (as in test_tai_san_gan_tay).
+os.environ['NAOTA_FILES_ROOT'] = BRAIN
+docs_dir = Path(BRAIN) / 'docs'
+docs_dir.mkdir(parents=True, exist_ok=True)
+DOC_COUNT, IMAGE_COUNT, LINK_COUNT = 230, 7, 215
+ALL_FILES = DOC_COUNT + 1  # the reports plus one file with an accented name
+PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'0' * 16
+ACCENTED = 'Kế hoạch Việt.md'
 
-st = get_store()
+for n in range(DOC_COUNT):
+    (docs_dir / f'bao-cao-{n:03d}.md').write_text('x', encoding='utf-8')
+for n in range(IMAGE_COUNT):
+    (docs_dir / f'anh-{n}.png').write_bytes(PNG_BYTES)
+(docs_dir / ACCENTED).write_text('x', encoding='utf-8')
+
+store = get_store()
 SID = 'cuoc-kho-luu-tru'
-st.get_or_create(SID, brain=BRAIN, engine='cli', model='x')
-# One message per file and link, so each has its own time: the older the index, the older the message.
-for i in range(N_DOCS):
-    st.append_message(SID, 'assistant', f'Xong: [Báo cáo {i}](docs/bao-cao-{i:03d}.md)')
-for i in range(N_IMGS):
-    st.append_message(SID, 'assistant', f'![ảnh {i}](docs/anh-{i}.png)')
-for i in range(N_LINKS):
-    st.append_message(SID, 'assistant', f'Nguồn https://vd.vn/trang-{i:03d}')
-st.append_message(SID, 'assistant', '[Kế hoạch](docs/Kế hoạch Việt.md)')
+store.get_or_create(SID, brain=BRAIN, engine='cli', model='x')
+# Each file and link arrives in its own message, so each has its own time; a lower number means
+# an earlier message.
+bodies = (
+    [f'Xong: [Báo cáo {n}](docs/bao-cao-{n:03d}.md)' for n in range(DOC_COUNT)]
+    + [f'![ảnh {n}](docs/anh-{n}.png)' for n in range(IMAGE_COUNT)]
+    + [f'Nguồn https://vd.vn/trang-{n:03d}' for n in range(LINK_COUNT)]
+    + ['[Kế hoạch](docs/Kế hoạch Việt.md)']
+)
+for body in bodies:
+    store.append_message(SID, 'assistant', body)
 
-c = TestClient(main.app, base_url='http://127.0.0.1')
-API = f'/sessions/{SID}/assets'
+http = TestClient(main.app, base_url='http://127.0.0.1')
+ASSETS = f'/sessions/{SID}/assets'
 
-# ---- the plain call: lists cut at 200 as before, counts are the true totals ----
-d = c.get(API, params={'brain': BRAIN}).json()
+
+def fetch(**params):
+    return http.get(ASSETS, params={'brain': BRAIN, **params}).json()
+
+
+def names(page):
+    return [row['name'] for row in page['items']]
+
+
+# A) The plain call: each list still capped at 200, but counts tell the real totals
+plain = fetch()
 check(
     'the plain call still cuts each list at 200',
-    len(d['files']) == 200 and len(d['links']) == 200,
-    (len(d['files']), len(d['links'])),
+    (len(plain['files']), len(plain['links'])) == (200, 200),
+    (len(plain['files']), len(plain['links'])),
 )
 check(
     'counts are the true totals, images apart from files',
-    d.get('counts') == {'images': N_IMGS, 'files': N_DOCS + 1, 'links': N_LINKS},
-    d.get('counts'),
+    plain.get('counts') == {'images': IMAGE_COUNT, 'files': ALL_FILES, 'links': LINK_COUNT},
+    plain.get('counts'),
 )
 
-# ---- one kind a page at a time ----
-p1 = c.get(API, params={'brain': BRAIN, 'kind': 'file', 'limit': 20}).json()
+# B) One kind, one page at a time
+first = fetch(kind='file', limit=20)
 check(
     'a page of files: 20 rows, the total of every file',
-    p1['total'] == N_DOCS + 1 and len(p1['items']) == 20,
-    (p1.get('total'), len(p1.get('items', []))),
+    first['total'] == ALL_FILES and len(first['items']) == 20,
+    (first.get('total'), len(first.get('items', []))),
 )
-check('files only, no picture in the files kind', all(not f['image'] for f in p1['items']))
-check(
-    'newest first',
-    [f['ts'] for f in p1['items']] == sorted([f['ts'] for f in p1['items']], reverse=True),
-)
-check(
-    'the newest file is on the first page',
-    p1['items'][0]['name'] == 'Kế hoạch Việt.md',
-    p1['items'][0]['name'],
-)
-last = c.get(API, params={'brain': BRAIN, 'kind': 'file', 'offset': 220, 'limit': 20}).json()
+check('files only, no picture in the files kind', not any(row['image'] for row in first['items']))
+stamps = [row['ts'] for row in first['items']]
+check('newest first', stamps == sorted(stamps, reverse=True))
+check('the newest file is on the first page', names(first)[0] == ACCENTED, names(first)[0])
+tail = fetch(kind='file', offset=220, limit=20)
 check(
     'the last page reaches files the plain call never sent (beyond 200)',
-    len(last['items']) == N_DOCS + 1 - 220 and last['items'][-1]['name'] == 'bao-cao-000.md',
-    [f['name'] for f in last['items']][-3:],
+    len(tail['items']) == ALL_FILES - 220 and names(tail)[-1] == 'bao-cao-000.md',
+    names(tail)[-3:],
 )
-every = []
-for off in range(0, N_DOCS + 1, 20):
-    every += [
-        f['name']
-        for f in c.get(
-            API, params={'brain': BRAIN, 'kind': 'file', 'offset': off, 'limit': 20}
-        ).json()['items']
-    ]
+walked = []
+for start in range(0, ALL_FILES, 20):
+    walked.extend(names(fetch(kind='file', offset=start, limit=20)))
 check(
     'paging through gives every file once',
-    len(every) == N_DOCS + 1 and len(set(every)) == N_DOCS + 1,
-    len(every),
+    len(walked) == ALL_FILES and len(set(walked)) == ALL_FILES,
+    len(walked),
 )
 
-imgs = c.get(API, params={'brain': BRAIN, 'kind': 'image', 'limit': 24}).json()
+pictures = fetch(kind='image', limit=24)
 check(
     'the image kind holds only pictures',
-    imgs['total'] == N_IMGS and all(f['image'] for f in imgs['items']),
-    imgs.get('total'),
+    pictures['total'] == IMAGE_COUNT and all(row['image'] for row in pictures['items']),
+    pictures.get('total'),
 )
-lk = c.get(API, params={'brain': BRAIN, 'kind': 'link', 'offset': 200, 'limit': 20}).json()
+links = fetch(kind='link', offset=200, limit=20)
 check(
     'links page past 200 too',
-    lk['total'] == N_LINKS
-    and len(lk['items']) == N_LINKS - 200
-    and lk['items'][-1]['url'] == 'https://vd.vn/trang-000',
-    lk.get('items', [])[-1:],
+    links['total'] == LINK_COUNT
+    and len(links['items']) == LINK_COUNT - 200
+    and links['items'][-1]['url'] == 'https://vd.vn/trang-000',
+    links.get('items', [])[-1:],
 )
 
-# ---- search ----
-s1 = c.get(API, params={'brain': BRAIN, 'kind': 'file', 'q': 'ke hoach viet'}).json()
+# C) Search
+hit = fetch(kind='file', q='ke hoach viet')
 check(
     'search ignores accents and case, every word must match',
-    s1['total'] == 1 and s1['items'][0]['name'] == 'Kế hoạch Việt.md',
-    s1,
+    hit['total'] == 1 and names(hit)[0] == ACCENTED,
+    hit,
 )
-s2 = c.get(API, params={'brain': BRAIN, 'kind': 'file', 'q': 'bao-cao-01'}).json()
-check('search finds part of a name', s2['total'] == 10, s2.get('total'))
-s3 = c.get(API, params={'brain': BRAIN, 'kind': 'link', 'q': 'trang-21'}).json()
-check('links are searched by url', s3['total'] == 5, s3.get('total'))
+partial = fetch(kind='file', q='bao-cao-01')
+check('search finds part of a name', partial['total'] == 10, partial.get('total'))
+by_url = fetch(kind='link', q='trang-21')
+check('links are searched by url', by_url['total'] == 5, by_url.get('total'))
 check(
     'nothing found is an empty page, not an error',
-    c.get(API, params={'brain': BRAIN, 'kind': 'file', 'q': 'khong co gi'}).json()['total'] == 0,
+    fetch(kind='file', q='khong co gi')['total'] == 0,
 )
 
-# ---- bounds ----
-big = c.get(API, params={'brain': BRAIN, 'kind': 'file', 'limit': 5000}).json()
+# D) Limits and bad input
+huge = fetch(kind='file', limit=5000)
 check(
-    'a page is at most 100 rows', len(big['items']) == 100 and big['limit'] == 100, big.get('limit')
+    'a page is at most 100 rows',
+    len(huge['items']) == 100 and huge['limit'] == 100,
+    huge.get('limit'),
 )
-neg = c.get(API, params={'brain': BRAIN, 'kind': 'file', 'offset': -5, 'limit': 0}).json()
+clamped = fetch(kind='file', offset=-5, limit=0)
 check(
     'a negative offset reads from the start, a zero limit reads one row',
-    neg['offset'] == 0 and len(neg['items']) == 1,
+    clamped['offset'] == 0 and len(clamped['items']) == 1,
 )
 check(
     'an unknown kind is refused',
-    c.get(API, params={'brain': BRAIN, 'kind': 'video'}).status_code == 400,
+    http.get(ASSETS, params={'brain': BRAIN, 'kind': 'video'}).status_code == 400,
 )
 check(
     'no such conversation is 404',
-    c.get('/sessions/khong-co/assets', params={'kind': 'file'}).status_code == 404,
+    http.get('/sessions/khong-co/assets', params={'kind': 'file'}).status_code == 404,
 )
 
 print('')
-if fails:
-    print(f'FAIL {len(fails)}')
+if not failures:
+    print('OK test_session_assets_pages')
+else:
+    print(f'FAIL {len(failures)}')
     sys.exit(1)
-print('OK test_session_assets_pages')

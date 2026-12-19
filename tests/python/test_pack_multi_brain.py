@@ -1,15 +1,17 @@
-"""One Store pack installed in several brains (owner, 16/11/2026).
+"""A single Store pack can live in more than one brain (owner decision, 16/11/2026).
 
     python tests/run.py pack_multi_brain      (no network)
 
-Community report: a pack installed in brain A showed "Installed" in brain B with only Turn off and Uninstall, so its
-assistants and skills could never reach B. The ledger now keeps one entry per brain: installing from B adds B, an
-update refreshes every brain, uninstalling clears every brain, and the old one-brain ledger is still read.
+From the community: after installing a pack in brain A, brain B showed it as "Installed" with
+only Turn off and Uninstall, so its assistants and skills had no way into B. Now the ledger
+holds one entry per brain. Installing from B adds B, an update reaches every brain, uninstall
+empties every brain, and a ledger written in the old single-brain shape still loads.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -18,183 +20,222 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-pack-mul
 import improvement_assets  # noqa: E402
 import pack_vault  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=None):
+    suffix = '' if passed or detail is None else f'  [{detail}]'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-def make_pack(root: Path, version: str) -> Path:
-    pack = root / 'naota.humanizer'
-    (pack / 'skills' / 'humanizer').mkdir(parents=True, exist_ok=True)
-    (pack / 'skills' / 'humanizer' / 'SKILL.md').write_text(
+PACK_ID = 'naota.humanizer'
+
+
+def build_pack(parent: Path, version: str) -> Path:
+    """Lay out a pack folder with one skill and one agent, both stamped with `version`."""
+    folder = parent / PACK_ID
+    skill_dir = folder / 'skills' / 'humanizer'
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / 'SKILL.md').write_text(
         f'---\nname: humanizer\ndescription: v{version}\n---\nBody {version}\n', encoding='utf-8'
     )
-    (pack / 'agents').mkdir(exist_ok=True)
-    (pack / 'agents' / 'bien-tap.md').write_text(
+    agents_dir = folder / 'agents'
+    agents_dir.mkdir(exist_ok=True)
+    (agents_dir / 'bien-tap.md').write_text(
         f'---\nname: Bien tap\nslug: bien-tap\n---\nv{version}\n', encoding='utf-8'
     )
-    return pack
+    return folder
 
 
-tmp = Path(tempfile.mkdtemp(prefix='naota-pack-multi-fs-'))
-saved_dir = pack_vault.HIEU_UNG_DIR
-pack_vault.HIEU_UNG_DIR = tmp / 'packs-state'
-pack_vault.HIEU_UNG_DIR.mkdir(parents=True)
-pid = 'naota.humanizer'
-try:
-    brain_a, brain_b = tmp / 'Thao M-Mola', tmp / 'EMBA'
-    for b in (brain_a, brain_b):
-        (b / 'agents').mkdir(parents=True)
-        (b / 'skills').mkdir()
-    pack = make_pack(tmp / 'packs-v1', '1')
+def skill_file(brain):
+    return brain / 'skills' / 'humanizer' / 'SKILL.md'
 
-    pack_vault.cai_moi_brain(pid, pack, str(brain_a))
-    w = pack_vault.brain_of(pid, str(brain_b))
-    check(
-        'installed in A, seen from B: offered for B',
-        w['other'] is True and w['here'] == 0 and w['name'] == 'Thao M-Mola',
-        w,
-    )
 
-    bao = pack_vault.cai(pid, pack, str(brain_b))
-    check(
-        'installing from B puts the items in B',
-        (brain_b / 'skills' / 'humanizer' / 'SKILL.md').is_file()
-        and (brain_b / 'agents' / 'bien-tap.md').is_file()
-        and len(bao['them']) == 2,
-        bao,
-    )
-    check('and keeps them in A', (brain_a / 'skills' / 'humanizer' / 'SKILL.md').is_file())
-    check('the ledger lists both brains', len(pack_vault.brains(pid)) == 2, pack_vault.brains(pid))
-    check(
-        'from B nothing is flagged any more',
-        pack_vault.brain_of(pid, str(brain_b))['other'] is False,
-    )
-    check(
-        'both brains count',
-        pack_vault.con_lai(pid)['present'] == 4
-        and pack_vault.con_lai(pid, str(brain_a))['present'] == 2,
-    )
-    so = pack_vault.doc_so(pid)
-    check(
-        'the old top-level keys mirror the first brain for an older Naota',
-        so.get('brain') == str(brain_a) and 'skills/humanizer' in (so.get('items') or {}),
-        so.keys(),
-    )
-    check(
-        "the Auto registry sees the pack's agent in each brain",
-        pack_vault.agent_packs(str(brain_a)).get('bien-tap') == pid
-        and pack_vault.agent_packs(str(brain_b)).get('bien-tap') == pid,
-    )
+def present(root=None):
+    if root is None:
+        return pack_vault.con_lai(PACK_ID)['present']
+    return pack_vault.con_lai(PACK_ID, str(root))['present']
+
+
+def check_self_improvement_guard(brain):
+    label = 'a pack skill in the second brain is still protected from self-improvement'
     try:
         improvement_assets.capture_source(
-            brain_b, 'skill', 'humanizer', pack_state_dir=pack_vault.HIEU_UNG_DIR
+            brain, 'skill', 'humanizer', pack_state_dir=pack_vault.HIEU_UNG_DIR
         )
-        check('a pack skill in the second brain is still protected from self-improvement', False)
-    except improvement_assets.SourceError as e:
-        check(
-            'a pack skill in the second brain is still protected from self-improvement',
-            str(e) == 'pack_source_protected',
-            str(e),
-        )
+    except improvement_assets.SourceError as error:
+        check(label, str(error) == 'pack_source_protected', str(error))
+    else:
+        check(label, False)
 
-    # The user edits the agent in B, then the pack is updated from A.
-    edited = brain_b / 'agents' / 'bien-tap.md'
-    edited.write_text('---\nname: Bien tap\nslug: bien-tap\n---\nmy own text\n', encoding='utf-8')
-    pack2 = make_pack(tmp / 'packs-v2', '2')
-    bao = pack_vault.cai_moi_brain(pid, pack2, str(brain_a))
+
+def clear_user_copy(brain):
+    """Remove the pack items from `brain`, sparing any file the user rewrote."""
+    leftovers = (
+        brain / 'skills' / 'humanizer',
+        brain / 'agents' / 'bien-tap-2.md',
+        brain / 'agents' / 'bien-tap.md',
+    )
+    for path in leftovers:
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.is_file() and 'my own text' not in path.read_text(encoding='utf-8'):
+            path.unlink()
+
+
+def run_ledger_scenario(scratch):
+    first = scratch / 'Thao M-Mola'
+    second = scratch / 'EMBA'
+    for brain in (first, second):
+        (brain / 'agents').mkdir(parents=True)
+        (brain / 'skills').mkdir()
+    pack_v1 = build_pack(scratch / 'packs-v1', '1')
+
+    # Installed in the first brain only.
+    pack_vault.cai_moi_brain(PACK_ID, pack_v1, str(first))
+    view = pack_vault.brain_of(PACK_ID, str(second))
     check(
-        'an update refreshes the other brain too',
-        'Body 2' in (brain_b / 'skills' / 'humanizer' / 'SKILL.md').read_text(encoding='utf-8')
-        and bao['brains_khac'] == ['EMBA'],
-        bao,
+        'living in A, viewed from B: B is offered the install',
+        view['other'] is True and view['here'] == 0 and view['name'] == 'Thao M-Mola',
+        view,
+    )
+
+    # Added to the second brain.
+    result = pack_vault.cai(PACK_ID, pack_v1, str(second))
+    check(
+        'install from B writes the items into B',
+        skill_file(second).is_file()
+        and (second / 'agents' / 'bien-tap.md').is_file()
+        and len(result['them']) == 2,
+        result,
+    )
+    check('A keeps its copy', skill_file(first).is_file())
+    check(
+        'the ledger now names both brains',
+        len(pack_vault.brains(PACK_ID)) == 2,
+        pack_vault.brains(PACK_ID),
     )
     check(
-        'but never overwrites what the user edited there',
-        'my own text' in edited.read_text(encoding='utf-8'),
+        'viewed from B there is no warning any more',
+        pack_vault.brain_of(PACK_ID, str(second))['other'] is False,
+    )
+    check('items are counted in both brains', present() == 4 and present(first) == 2)
+    ledger = pack_vault.doc_so(PACK_ID)
+    check(
+        'for older Naota builds the top-level keys still mirror the first brain',
+        ledger.get('brain') == str(first) and 'skills/humanizer' in (ledger.get('items') or {}),
+        ledger.keys(),
+    )
+    check(
+        'the Auto registry finds the pack agent in each brain',
+        pack_vault.agent_packs(str(first)).get('bien-tap') == PACK_ID
+        and pack_vault.agent_packs(str(second)).get('bien-tap') == PACK_ID,
+    )
+    check_self_improvement_guard(second)
+
+    # The owner rewrites the agent in B, then the pack is updated from A.
+    edited_agent = second / 'agents' / 'bien-tap.md'
+    edited_agent.write_text(
+        '---\nname: Bien tap\nslug: bien-tap\n---\nmy own text\n', encoding='utf-8'
+    )
+    pack_v2 = build_pack(scratch / 'packs-v2', '2')
+    result = pack_vault.cai_moi_brain(PACK_ID, pack_v2, str(first))
+    check(
+        'the update also reaches the second brain',
+        'Body 2' in skill_file(second).read_text(encoding='utf-8')
+        and result['brains_khac'] == ['EMBA'],
+        result,
+    )
+    check(
+        'and leaves the file the owner edited alone',
+        'my own text' in edited_agent.read_text(encoding='utf-8'),
     )
 
-    plan = pack_vault.ke_hoach_go(pid)
+    plan = pack_vault.ke_hoach_go(PACK_ID)
+    every_row = plan['xoa'] + plan['giu']
     check(
-        'the uninstall plan covers both brains',
-        set(plan['brains']) == {str(brain_a), str(brain_b)}
-        and all(x.get('brain') for x in plan['xoa'] + plan['giu']),
+        'the uninstall plan spans both brains',
+        set(plan['brains']) == {str(first), str(second)}
+        and all(row.get('brain') for row in every_row),
         plan,
     )
-    pack_vault.go(pid)
+    pack_vault.go(PACK_ID)
     check(
-        'uninstall clears every brain, keeping the edited file',
-        not (brain_a / 'skills' / 'humanizer').exists()
-        and not (brain_b / 'skills' / 'humanizer').exists()
-        and edited.is_file()
-        and not pack_vault.doc_so(pid),
+        'uninstall empties both brains but keeps the edited file',
+        not (first / 'skills' / 'humanizer').exists()
+        and not (second / 'skills' / 'humanizer').exists()
+        and edited_agent.is_file()
+        and not pack_vault.doc_so(PACK_ID),
     )
 
-    # A ledger written by an older Naota (one brain) is read as before.
-    pack_vault.cai(pid, pack, str(brain_a))
-    items = pack_vault.doc_so(pid)['items']
-    pack_vault._ghi_so(pid, {'brain': str(brain_a), 'items': items})
+    # Rewrite the ledger in the single-brain shape an older Naota produced.
+    pack_vault.cai(PACK_ID, pack_v1, str(first))
+    old_items = pack_vault.doc_so(PACK_ID)['items']
+    pack_vault._ghi_so(PACK_ID, {'brain': str(first), 'items': old_items})
     check(
-        'an old one-brain ledger still reads',
-        pack_vault.brains(pid) == [str(brain_a)]
-        and pack_vault.con_lai(pid, str(brain_a))['present'] == 2,
+        'a single-brain ledger from an older build still loads',
+        pack_vault.brains(PACK_ID) == [str(first)] and present(first) == 2,
     )
-    pack_vault.cai(pid, pack, str(brain_b))
-    check('and gains a second brain without losing the first', len(pack_vault.brains(pid)) == 2)
-
-    # A brain whose items the user deleted is dropped on the next update instead of being filled again.
-    for p in (
-        brain_b / 'skills' / 'humanizer',
-        brain_b / 'agents' / 'bien-tap-2.md',
-        brain_b / 'agents' / 'bien-tap.md',
-    ):
-        if p.is_dir():
-            import shutil
-
-            shutil.rmtree(p)
-        elif p.is_file() and 'my own text' not in p.read_text(encoding='utf-8'):
-            p.unlink()
-    pack_vault.cai_moi_brain(pid, pack2, str(brain_a))
+    pack_vault.cai(PACK_ID, pack_v1, str(second))
     check(
-        'a brain the user emptied is not filled again by an update from another brain',
-        pack_vault.brains(pid) == [str(brain_a)]
-        and not (brain_b / 'skills' / 'humanizer').exists(),
-        pack_vault.brains(pid),
+        'it can take a second brain without dropping the first',
+        len(pack_vault.brains(PACK_ID)) == 2,
     )
+
+    # If the owner empties a brain by hand, the next update must not refill it.
+    clear_user_copy(second)
+    pack_vault.cai_moi_brain(PACK_ID, pack_v2, str(first))
+    check(
+        'an update from A does not refill a brain the owner emptied',
+        pack_vault.brains(PACK_ID) == [str(first)]
+        and not (second / 'skills' / 'humanizer').exists(),
+        pack_vault.brains(PACK_ID),
+    )
+
+
+original_state_dir = pack_vault.HIEU_UNG_DIR
+scratch_root = Path(tempfile.mkdtemp(prefix='naota-pack-multi-fs-'))
+pack_vault.HIEU_UNG_DIR = scratch_root / 'packs-state'
+pack_vault.HIEU_UNG_DIR.mkdir(parents=True)
+try:
+    run_ledger_scenario(scratch_root)
 finally:
-    pack_vault.HIEU_UNG_DIR = saved_dir
+    pack_vault.HIEU_UNG_DIR = original_state_dir
 
-routes = (ROOT / 'server' / 'routes' / 'packs.py').read_text(encoding='utf-8')
+
+def read(*parts):
+    return ROOT.joinpath(*parts).read_text(encoding='utf-8')
+
+
+routes = read('server', 'routes', 'packs.py')
 check(
-    'the add-to-brain route copies from the installed pack folder, nothing downloaded',
+    'add-to-brain copies from the pack folder already on disk, no download',
     "@router.post('/packs/add-to-brain')" in routes
     and 'place = _vault().cai' in routes
     and 'asyncio.to_thread(place, pid, pack_dir, root)' in routes,
 )
-check('uninstall tells the Auto registry about every brain', 'for root in roots:' in routes)
-inst = (ROOT / 'server' / 'pack_install.py').read_text(encoding='utf-8')
+check('uninstall informs the Auto registry for each brain', 'for root in roots:' in routes)
+installer = read('server', 'pack_install.py')
 check(
-    'install and update go through cai_moi_brain',
-    'pack_vault.cai_moi_brain(pack_id, pack_dir, brain_root)' in inst,
+    'install and update both call cai_moi_brain',
+    'pack_vault.cai_moi_brain(pack_id, pack_dir, brain_root)' in installer,
 )
-js = (ROOT / 'dashboard' / 'packs.js').read_text(encoding='utf-8')
+store_js = read('dashboard', 'packs.js')
 check(
-    'the card offers Install in this brain',
-    "act: 'addbrain'" in js and "'/packs/add-to-brain'" in js,
+    'the card has an Install in this brain action',
+    "act: 'addbrain'" in store_js and "'/packs/add-to-brain'" in store_js,
 )
 for lang in ('vi', 'en'):
-    d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
+    strings = json.loads(read('dashboard', 'i18n', f'{lang}.json'))
     check(
-        f'{lang}.json has the button and error strings',
-        all(d.get(k) for k in ('store.btn.add_to_brain', 'store.add_to_brain_failed')),
+        f'{lang}.json defines the button and the failure message',
+        all(strings.get(key) for key in ('store.btn.add_to_brain', 'store.add_to_brain_failed')),
     )
 
 print()
-if fails:
-    print(f'FAIL - test_pack_multi_brain: {len(fails)}: ' + ', '.join(fails))
+if failures:
+    print(f'FAIL - test_pack_multi_brain: {len(failures)}: ' + ', '.join(failures))
     raise SystemExit(1)
 print('OK - test_pack_multi_brain: all pass')

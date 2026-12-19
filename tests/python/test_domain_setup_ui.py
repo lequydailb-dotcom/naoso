@@ -1,105 +1,105 @@
-"""Hợp đồng UI cho tên giọng thân thiện và wizard tên miền.
+"""Giao diện tên giọng đọc dễ hiểu và trình hướng dẫn gắn tên miền: kiểm trên mã nguồn.
 
-Chạy:
-    .venv/Scripts/python.exe server/test_domain_setup_ui.py
+Chạy từ gốc kho:  .venv/Scripts/python.exe tests/python/test_domain_setup_ui.py
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-from pathlib import Path
 import json
 
 
-INDEX = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-BRANDING = (ROOT / 'dashboard' / 'branding.js').read_text(encoding='utf-8')
-# Đây là test HỢP ĐỒNG trên mã nguồn: nó khẳng định backend có xử lý một số tình huống,
-# bằng cách tìm chuỗi trong nguồn. Các nhóm route được bóc dần khỏi main.py sang
-# routes/, nên đọc mỗi main.py là đỏ oan mỗi lần bóc một khối. Ghép cả main.py lẫn routes/
-# để test bám vào HÀNH VI CÒN TỒN TẠI chứ không bám vào chỗ nó đang nằm.
-MAIN = '\n'.join(
-    [(SERVER / 'main.py').read_text(encoding='utf-8')]
-    + [p.read_text(encoding='utf-8') for p in sorted((SERVER / 'routes').glob('*.py'))]
-)
-HOSTINGER = (ROOT / 'docker-compose.hostinger.yml').read_text(encoding='utf-8')
-VPS = (ROOT / 'docker-compose.yml').read_text(encoding='utf-8')
-DOC = (ROOT / 'docs' / '15-thuong-hieu-ten-mien.md').read_text(encoding='utf-8')
+def read(*parts):
+    return ROOT.joinpath(*parts).read_text(encoding='utf-8')
 
-VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 
-fails = []
+INDEX = read('dashboard', 'index.html')
+BRANDING = read('dashboard', 'branding.js')
+# Test này đối chiếu chuỗi trong mã nguồn để xác nhận backend có lo vài tình huống. Các nhóm
+# route đang được tách dần từ main.py sang thư mục routes/, nên nếu chỉ đọc main.py thì mỗi lần
+# tách một khối test lại đỏ oan. Ghép main.py với mọi file trong routes/ để test bám theo hành vi
+# còn đó, không bám theo vị trí của nó.
+ROUTE_FILES = sorted(SERVER.joinpath('routes').glob('*.py'))
+MAIN = '\n'.join(path.read_text(encoding='utf-8') for path in [SERVER / 'main.py', *ROUTE_FILES])
+HOSTINGER = read('docker-compose.hostinger.yml')
+VPS = read('docker-compose.yml')
+DOC = read('docs', '15-thuong-hieu-ten-mien.md')
+VI = json.loads(read('dashboard', 'i18n', 'vi.json'))
+
+failures = []
 
 
 def check(name: str, condition: bool) -> None:
-    if condition:
-        print(f'PASS: {name}')
-    else:
-        print(f'FAIL: {name}')
-        fails.append(name)
+    print(f"{'PASS' if condition else 'FAIL'}: {name}")
+    if not condition:
+        failures.append(name)
 
 
-# tên giọng dời từ HTML vào từ điển (radio đổi thành ô chọn, nhãn đi theo data-i18n).
-# Mã giọng thì vẫn phải nằm nguyên trong index.html.
+def voice_kept(dict_key, friendly, edge_code):
+    """The friendly name lives in the dictionary, the Edge voice code stays in index.html."""
+    return friendly in VI.get(dict_key, '') and f'value="{edge_code}"' in INDEX
+
+
+# Tên giọng đã chuyển từ HTML sang từ điển (nút radio thành ô chọn, nhãn lấy theo data-i18n), còn
+# mã giọng vẫn phải ở nguyên trong index.html.
 check(
     'UI ghi đúng tên giọng Hoài My và giữ mã Edge',
-    'Hoài My' in VI.get('qs.voice_opt_hoaimy', '') and 'value="vi-VN-HoaiMyNeural"' in INDEX,
+    voice_kept('qs.voice_opt_hoaimy', 'Hoài My', 'vi-VN-HoaiMyNeural'),
 )
 check(
     'UI đổi NamMinh thành Nam Minh nhưng giữ mã Edge',
-    'Nam Minh' in VI.get('qs.voice_opt_namminh', '') and 'value="vi-VN-NamMinhNeural"' in INDEX,
+    voice_kept('qs.voice_opt_namminh', 'Nam Minh', 'vi-VN-NamMinhNeural'),
 )
 check('card tên miền có hành động lưu và kiểm tra rõ ràng', 'Lưu &amp; kiểm tra' in INDEX)
 check(
-    'card có hai link tài liệu', 'docs/15-thuong-hieu-ten-mien.md' in INDEX and 'DEPLOY.md' in INDEX
+    'card có hai link tài liệu',
+    all(link in INDEX for link in ('docs/15-thuong-hieu-ten-mien.md', 'DEPLOY.md')),
 )
-# Chữ trong wizard đã vào từ điển i18n: branding.js dựng số bước rồi gọi khoá,
-# câu tiếng Việt nằm trong vi.json. Kiểm CẢ HAI vế (giao diện gọi đúng khoá + khoá mang
-# đúng câu) để đổi nội dung khoá hay gỡ bước khỏi giao diện đều làm test đỏ.
+
+
+def step_shown(number, key, sentence):
+    # branding.js tự dựng số thứ tự bước rồi gọi khoá từ điển; câu chữ tiếng Việt nằm trong
+    # vi.json. Kiểm cả hai phía (giao diện gọi đúng khoá, khoá chứa đúng câu) để sửa nội dung khoá
+    # hay bỏ một bước khỏi giao diện đều làm test đỏ.
+    return f'<b>{number}. ' in BRANDING and key in BRANDING and VI.get(key) == sentence
+
+
+WIZARD_STEPS = (
+    (1, 'brand.step1_title', 'Lưu tên miền'),
+    (2, 'brand.step2_title', 'Trỏ DNS về VPS'),
+    (3, 'brand.step3_title', 'Bật HTTPS'),
+)
 check(
     'wizard có ba bước và nút sao chép',
-    '<b>1. ' in BRANDING
-    and 'brand.step1_title' in BRANDING
-    and VI.get('brand.step1_title') == 'Lưu tên miền'
-    and '<b>2. ' in BRANDING
-    and 'brand.step2_title' in BRANDING
-    and VI.get('brand.step2_title') == 'Trỏ DNS về VPS'
-    and '<b>3. ' in BRANDING
-    and 'brand.step3_title' in BRANDING
-    and VI.get('brand.step3_title') == 'Bật HTTPS'
-    and 'data-copy' in BRANDING,
+    all(step_shown(*step) for step in WIZARD_STEPS) and 'data-copy' in BRANDING,
 )
+hostinger_key = 'brand.step3_hostinger_title'
 check(
     'wizard có nhánh Hostinger riêng',
-    'brand.step3_hostinger_title' in BRANDING
-    and VI.get('brand.step3_hostinger_title') == 'Kích hoạt route HTTPS trên Hostinger'
-    and 'DOMAIN_NAME=' in BRANDING
-    and 'Redeploy' in BRANDING,
+    hostinger_key in BRANDING
+    and VI.get(hostinger_key) == 'Kích hoạt route HTTPS trên Hostinger'
+    and all(word in BRANDING for word in ('DOMAIN_NAME=', 'Redeploy')),
 )
-check(
-    'backend trả metadata môi trường cho UI',
-    all(
-        x in MAIN
-        for x in (
-            "'deployment_target'",
-            "'route_domain'",
-            "'ui_can_enable_ssl'",
-            "'requires_redeploy'",
-        )
-    ),
-)
+ENV_FIELDS = ("'deployment_target'", "'route_domain'", "'ui_can_enable_ssl'", "'requires_redeploy'")
+check('backend trả metadata môi trường cho UI', all(field in MAIN for field in ENV_FIELDS))
 check(
     'backend không giả vờ sửa được Traefik Hostinger',
     'Hostinger quản lý HTTPS bằng Traefik' in MAIN,
 )
 check(
     'compose Hostinger khai báo target và route hiện tại',
-    'NAOTA_DEPLOY_TARGET=hostinger' in HOSTINGER
-    and 'DOMAIN_NAME: ${DOMAIN_NAME:-localhost}' in HOSTINGER,
+    all(
+        line in HOSTINGER
+        for line in ('NAOTA_DEPLOY_TARGET=hostinger', 'DOMAIN_NAME: ${DOMAIN_NAME:-localhost}')
+    ),
 )
 check(
     'compose VPS mặc định được backend nhận là Caddy',
-    'WATCHTOWER_TOKEN' in VPS and 'NAOTA_DEPLOY_TARGET: vps' not in VPS,
+    'WATCHTOWER_TOKEN' in VPS and VPS.find('NAOTA_DEPLOY_TARGET: vps') < 0,
 )
-check('tài liệu mô tả wizard mới', 'Lưu & kiểm tra' in DOC and 'Sao chép biến' in DOC)
+check(
+    'tài liệu mô tả wizard mới',
+    all(phrase in DOC for phrase in ('Lưu & kiểm tra', 'Sao chép biến')),
+)
 
-if fails:
-    raise SystemExit(f'\nFAIL - test_domain_setup_ui: {len(fails)} lỗi')
+if failures:
+    raise SystemExit(f'\nFAIL - test_domain_setup_ui: {len(failures)} lỗi')
 print('\nOK - test_domain_setup_ui: tất cả pass')

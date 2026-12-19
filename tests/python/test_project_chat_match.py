@@ -1,18 +1,19 @@
-"""Chats go into the project they belong to: suggest, assign on request, and by themselves when sure.
+"""Chats find the project they belong to: suggested, filed on request, or filed alone when certain.
 
     python tests/run.py project_chat_match      (no model, no network)
 
-A chat had `sessions.project_id`, but only the dashboard could set it and a project carried nothing that
-tells which chats are its, so the owner sorted every chat by hand. Covered here:
-  1. scoring (project_match): a chat whose words are one project's own is "sure", one with a little evidence "maybe",
-     a word several projects share counts for little, and an unrelated chat is "none";
-  2. the tool `naota_project`: op=suggest_chats lists unassigned chats of THIS brain only (read only), op=assign_chat
-     puts a chat in a project, refuses to move one already in another project without force, takes it out with
-     project=none, and every assignment is logged with what it replaced;
-  3. the automatic pass at the end of a turn: nothing while the switch is off (the default); with it on a sure chat is
-     assigned once with an Undo line, a likely one gets one "may belong to" line, and a chat already in a project or
-     already told is left alone;
-  4. the dashboard: the switch in the project menu, the line with Undo / "Add to it", their words.
+`sessions.project_id` existed, yet only the dashboard could set it and nothing in a project said
+which chats were its own, so the owner filed every chat by hand. This file holds:
+  1. scoring (project_match): a chat in one project's own words is "sure", a chat with a bit of
+     evidence is "maybe", a word shared by several projects weighs little, and an unrelated
+     chat is "none";
+  2. the `naota_project` tool: op=suggest_chats lists the unfiled chats of THIS brain only and
+     changes nothing; op=assign_chat files a chat, will not move one out of another project
+     without force, unfiles with project=none, and logs every assignment with what it replaced;
+  3. the automatic pass at the end of a turn: nothing while the switch is off (the default);
+     once on, a sure chat is filed once with an Undo line, a likely one gets a single "may
+     belong to" line, and chats already filed or already told are left alone;
+  4. the dashboard: the switch in the project menu, the Undo / "Add to it" line, and the words.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -25,246 +26,294 @@ from pathlib import Path
 
 STATE = tempfile.mkdtemp(prefix='naota-projmatch-')
 os.environ['NAOTA_STATE_DIR'] = STATE
-BR = Path(tempfile.mkdtemp(prefix='naota-projmatch-brain-')).resolve()
-OTHER = Path(tempfile.mkdtemp(prefix='naota-projmatch-other-')).resolve()
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-projmatch-brain-')).resolve()
+OTHER_BRAIN = Path(tempfile.mkdtemp(prefix='naota-projmatch-other-')).resolve()
 
 import main  # noqa: E402
-import project_context as PC  # noqa: E402
+import project_context as PC  # noqa: E402,F401
 import project_match as PM  # noqa: E402
-import turn_context  # noqa: E402
+import turn_context  # noqa: E402,F401
 
-fails = []
-
-
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+failures = []
 
 
-spec = importlib.util.spec_from_file_location(
-    'naota_project_plugin', ROOT / 'system' / 'plugins' / 'naota-project' / 'plugin.py'
-)
-plugin = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plugin)
-regs = []
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:400] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-class Ctx:
+def load_project_plugin():
+    path = ROOT / 'system' / 'plugins' / 'naota-project' / 'plugin.py'
+    spec = importlib.util.spec_from_file_location('naota_project_plugin', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+registered_tools = []
+
+
+class PluginContext:
+    """Just enough of the host context for the project plugin to register its tool."""
+
     def __init__(self, vault_root):
         self.vault_root = vault_root
         self.slug = 'naota-project'
 
-    def register_tool(self, *a, **kw):
-        regs.append((a, kw))
+    def register_tool(self, *args, **options):
+        registered_tools.append((args, options))
 
-    def register_hook(self, *a, **k):
+    def register_hook(self, *args, **options):
         pass
 
 
-plugin.register(Ctx(str(BR)))
-(name, desc, handler), kw = regs[0]
+load_project_plugin().register(PluginContext(str(BRAIN)))
+(tool_name, tool_description, tool_handler), tool_options = registered_tools[0]
 
 
-def call(args, root=BR):
-    return asyncio.new_event_loop().run_until_complete(handler(args, Ctx(str(root))))
+def run_tool(arguments, root=BRAIN):
+    loop = asyncio.new_event_loop()
+    return loop.run_until_complete(tool_handler(arguments, PluginContext(str(root))))
 
 
-st = main.get_store()
-lcx = st.create_project('Biển Xanh', brain=str(BR))
-st.update_project(
-    lcx, instructions='Bán nước mắm truyền thống, chăm khách mua sỉ và lẻ, giao hàng toàn quốc.'
+def assign(session_id, **fields):
+    return run_tool({'op': 'assign_chat', 'session_id': session_id, **fields})
+
+
+store = main.get_store()
+
+
+def project_of(session_id):
+    return store.get_session(session_id).get('project_id')
+
+
+def make_project(name, brain, instructions=None):
+    project_id = store.create_project(name, brain=str(brain))
+    if instructions:
+        store.update_project(project_id, instructions=instructions)
+    return project_id
+
+
+fish_sauce = make_project(
+    'Biển Xanh',
+    BRAIN,
+    'Bán nước mắm truyền thống, chăm khách mua sỉ và lẻ, giao hàng toàn quốc.',
 )
-st.add_project_note(lcx, 'nước mắm cá cơm', kind='term', source='owner')
-jos = st.create_project('Naota', brain=str(BR))
-st.update_project(
-    jos, instructions='Phần mềm trợ lý AI, cài đặt VPS, lỗi cập nhật, plugin và chatbot.'
+store.add_project_note(fish_sauce, 'nước mắm cá cơm', kind='term', source='owner')
+software = make_project(
+    'Naota', BRAIN, 'Phần mềm trợ lý AI, cài đặt VPS, lỗi cập nhật, plugin và chatbot.'
 )
-far = st.create_project(
-    'Biển Xanh', brain=str(OTHER)
-)  # same name, another brain: never a candidate
+# Same name in a different brain: it must never be a candidate.
+make_project('Biển Xanh', OTHER_BRAIN)
 
 
-def chat(title, *msgs, brain=BR):
-    sid = st.get_or_create(None, brain=str(brain), engine='cli', model='x')
-    st.rename(sid, title)
-    for i, m in enumerate(msgs):
-        st.append_message(sid, 'user' if i % 2 == 0 else 'assistant', m)
-    return sid
+def new_chat(title, *messages, brain=BRAIN):
+    """A titled chat whose messages alternate user / assistant, starting with the user."""
+    session_id = store.get_or_create(None, brain=str(brain), engine='cli', model='x')
+    store.rename(session_id, title)
+    roles = ('user', 'assistant')
+    for index, text in enumerate(messages):
+        store.append_message(session_id, roles[index % 2], text)
+    return session_id
 
 
-sure_sid = chat(
+sure_chat = new_chat(
     'Đơn nước mắm Biển Xanh',
     'Khách hỏi giá nước mắm cá cơm Biển Xanh loại 40 độ đạm',
     'Dạ giá sỉ là...',
 )
-maybe_sid = chat('Hỏi giá sỉ', 'Khách muốn mua sỉ giao toàn quốc')
-none_sid = chat('Công thức bánh flan', 'Chỉ mình cách làm bánh flan mềm')
-other_sid = chat('Đơn nước mắm Biển Xanh', 'nước mắm cá cơm Biển Xanh', brain=OTHER)
-in_jos = chat('Lỗi cập nhật VPS', 'Naota báo lỗi cập nhật trên VPS')
-st.set_project(in_jos, jos)
+maybe_chat = new_chat('Hỏi giá sỉ', 'Khách muốn mua sỉ giao toàn quốc')
+unrelated_chat = new_chat('Công thức bánh flan', 'Chỉ mình cách làm bánh flan mềm')
+foreign_chat = new_chat('Đơn nước mắm Biển Xanh', 'nước mắm cá cơm Biển Xanh', brain=OTHER_BRAIN)
+filed_chat = new_chat('Lỗi cập nhật VPS', 'Naota báo lỗi cập nhật trên VPS')
+store.set_project(filed_chat, software)
 
-root = main._project_brain_root(str(BR))
-same = main._same_project_brain
-projects = PM.brain_projects(st, root, same)
+brain_root = main._project_brain_root(str(BRAIN))
+same_brain = main._same_project_brain
+candidates = PM.brain_projects(store, brain_root, same_brain)
 check(
-    "only this brain's projects are candidates", {p['id'] for p in projects} == {lcx, jos}, projects
-)
-
-# 1. Scoring.
-j = PM.judge(st, st.get_session(sure_sid), projects)
-check(
-    "a chat in one project's own words is sure",
-    j['tier'] == 'sure' and j['project']['id'] == lcx,
-    j,
-)
-j = PM.judge(st, st.get_session(maybe_sid), projects)
-check(
-    'a chat with a little evidence is only maybe',
-    j['tier'] == 'maybe' and j['project']['id'] == lcx,
-    j,
-)
-check(
-    'an unrelated chat is none', PM.judge(st, st.get_session(none_sid), projects)['tier'] == 'none'
-)
-prof = {'a': {'phan': 1.0, 'mem': 1.0}, 'b': {'phan': 1.0}}
-r = PM.score_chat([({'phan'}, 3.0)], prof, PM._spread(prof))
-check('a word two projects share counts half', r and r[0]['score'] == 1.5, r)
-
-# 2. The tool.
-check(
-    'the tool offers the new ops',
-    'op=suggest_chats' in desc
-    and 'op=assign_chat' in desc
-    and {'suggest_chats', 'assign_chat'} <= set(kw['schema']['properties']['op']['enum']),
-)
-out = call({'op': 'suggest_chats'})
-check(
-    'suggest lists the sure chat first, with its project and why',
-    out.index(sure_sid) < out.index(maybe_sid) and '[sure]' in out and 'Biển Xanh' in out,
-    out,
-)
-check(
-    'suggest never lists a chat of another brain, one already in a project or one with no match',
-    other_sid not in out and in_jos not in out and none_sid not in out,
-    out,
-)
-check('suggest changes nothing', not st.get_session(sure_sid).get('project_id'))
-out = call({'op': 'assign_chat', 'session_id': sure_sid, 'project': 'Biển Xanh'})
-check(
-    'assign puts the chat in the project of this brain',
-    st.get_session(sure_sid).get('project_id') == lcx and 'Hoàn tác' in out,
-    out,
-)
-out = call({'op': 'assign_chat', 'session_id': in_jos, 'project': lcx})
-check(
-    'a chat already in another project is not moved without force',
-    out.startswith('ERROR') and st.get_session(in_jos)['project_id'] == jos,
-    out,
-)
-out = call({'op': 'assign_chat', 'session_id': in_jos, 'project': lcx, 'force': True})
-check('with force (the owner said so) it moves', st.get_session(in_jos)['project_id'] == lcx, out)
-call({'op': 'assign_chat', 'session_id': in_jos, 'project': jos, 'force': True})
-out = call({'op': 'assign_chat', 'session_id': sure_sid, 'project': 'none'})
-check('project=none takes it out', not st.get_session(sure_sid).get('project_id'), out)
-out = call({'op': 'assign_chat', 'session_id': other_sid, 'project': lcx})
-check(
-    'a chat of another brain is refused',
-    out.startswith('ERROR') and not st.get_session(other_sid).get('project_id'),
-    out,
-)
-check(
-    'assigning needs a project',
-    call({'op': 'assign_chat', 'session_id': maybe_sid}).startswith('ERROR'),
-)
-log = [
-    json.loads(x) for x in (Path(STATE) / PM.ASSIGN_LOG).read_text(encoding='utf-8').splitlines()
-]
-check(
-    'every assignment is logged with what it replaced',
-    any(e['session_id'] == in_jos and e['from'] == jos and e['to'] == lcx for e in log),
-    log[-3:],
+    'only the projects of this brain are candidates',
+    {project['id'] for project in candidates} == {fish_sauce, software},
+    candidates,
 )
 
-# 3. The automatic pass.
-off = {'chat': {}}
-on = {'chat': {'auto_project': True}}
+
+# ---- 1. scoring ---------------------------------------------------------------------------
+def verdict(session_id):
+    return PM.judge(store, store.get_session(session_id), candidates)
+
+
+sure = verdict(sure_chat)
 check(
-    'switch off (the default): nothing happens',
-    PM.after_turn(st, root, same, sure_sid, off) == []
-    and not st.get_session(sure_sid).get('project_id'),
+    "a chat written in one project's own words is sure",
+    sure['tier'] == 'sure' and sure['project']['id'] == fish_sauce,
+    sure,
 )
-items = PM.after_turn(st, root, same, sure_sid, on)
+maybe = verdict(maybe_chat)
 check(
-    'switch on, sure: assigned, with an Undo line',
-    items and items[0]['act'] == 'moved' and st.get_session(sure_sid).get('project_id') == lcx,
-    items,
+    'a chat with only a little evidence is maybe',
+    maybe['tier'] == 'maybe' and maybe['project']['id'] == fish_sauce,
+    maybe,
 )
-blk = PM.receipt_block(items, 'brain')
+check('an unrelated chat is none', verdict(unrelated_chat)['tier'] == 'none')
+profiles = {'a': {'phan': 1.0, 'mem': 1.0}, 'b': {'phan': 1.0}}
+scored = PM.score_chat([({'phan'}, 3.0)], profiles, PM._spread(profiles))
 check(
-    'the line is a NAOTA_DOI block the chat draws',
-    blk.startswith('<!-- NAOTA_DOI: ') and '"chat_project"' in blk and sure_sid in blk,
-    blk,
+    'a word that two projects share counts for half', scored and scored[0]['score'] == 1.5, scored
 )
-items = PM.after_turn(st, root, same, maybe_sid, on)
+
+# ---- 2. the tool ------------------------------------------------------------------------
+op_choices = set(tool_options['schema']['properties']['op']['enum'])
 check(
-    'switch on, maybe: one suggestion, the chat stays put',
-    items
-    and items[0]['act'] == 'suggest'
-    and items[0]['pid'] == lcx
-    and not st.get_session(maybe_sid).get('project_id'),
-    items,
+    'the tool describes and accepts the new ops',
+    'op=suggest_chats' in tool_description
+    and 'op=assign_chat' in tool_description
+    and {'suggest_chats', 'assign_chat'} <= op_choices,
 )
-check('each chat is told once', PM.after_turn(st, root, same, maybe_sid, on) == [])
-check('a chat already in a project is left alone', PM.after_turn(st, root, same, in_jos, on) == [])
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
+listing = run_tool({'op': 'suggest_chats'})
+check(
+    'suggest puts the sure chat first, with its project and the reason',
+    listing.index(sure_chat) < listing.index(maybe_chat)
+    and '[sure]' in listing
+    and 'Biển Xanh' in listing,
+    listing,
+)
+check(
+    'suggest leaves out chats of another brain, chats already filed and chats with no match',
+    all(session not in listing for session in (foreign_chat, filed_chat, unrelated_chat)),
+    listing,
+)
+check('suggest changes nothing', not project_of(sure_chat))
+reply = assign(sure_chat, project='Biển Xanh')
+check(
+    'assign files the chat in the project of this brain',
+    project_of(sure_chat) == fish_sauce and 'Hoàn tác' in reply,
+    reply,
+)
+reply = assign(filed_chat, project=fish_sauce)
+check(
+    'a chat filed in another project stays put without force',
+    reply.startswith('ERROR') and store.get_session(filed_chat)['project_id'] == software,
+    reply,
+)
+reply = assign(filed_chat, project=fish_sauce, force=True)
+check(
+    'with force (the owner asked) it does move',
+    store.get_session(filed_chat)['project_id'] == fish_sauce,
+    reply,
+)
+assign(filed_chat, project=software, force=True)
+reply = assign(sure_chat, project='none')
+check('project=none unfiles the chat', not project_of(sure_chat), reply)
+reply = assign(foreign_chat, project=fish_sauce)
+check(
+    'a chat from another brain is refused',
+    reply.startswith('ERROR') and not project_of(foreign_chat),
+    reply,
+)
+check('assign without a project is an error', assign(maybe_chat).startswith('ERROR'))
+log_lines = (Path(STATE) / PM.ASSIGN_LOG).read_text(encoding='utf-8').splitlines()
+assignments = [json.loads(line) for line in log_lines]
+check(
+    'each assignment is logged together with what it replaced',
+    any(
+        entry['session_id'] == filed_chat
+        and entry['from'] == software
+        and entry['to'] == fish_sauce
+        for entry in assignments
+    ),
+    assignments[-3:],
+)
+
+# ---- 3. the automatic pass ------------------------------------------------------------------
+SWITCH_OFF = {'chat': {}}
+SWITCH_ON = {'chat': {'auto_project': True}}
+
+
+def after_turn(session_id, settings):
+    return PM.after_turn(store, brain_root, same_brain, session_id, settings)
+
+
+check(
+    'with the switch off (the default) nothing happens',
+    after_turn(sure_chat, SWITCH_OFF) == [] and not project_of(sure_chat),
+)
+filed = after_turn(sure_chat, SWITCH_ON)
+check(
+    'switch on and sure: the chat is filed, with an Undo line',
+    filed and filed[0]['act'] == 'moved' and project_of(sure_chat) == fish_sauce,
+    filed,
+)
+receipt = PM.receipt_block(filed, 'brain')
+check(
+    'the line is a NAOTA_DOI block that the chat renders',
+    receipt.startswith('<!-- NAOTA_DOI: ') and '"chat_project"' in receipt and sure_chat in receipt,
+    receipt,
+)
+suggested = after_turn(maybe_chat, SWITCH_ON)
+check(
+    'switch on and maybe: one suggestion, and the chat is not moved',
+    suggested
+    and suggested[0]['act'] == 'suggest'
+    and suggested[0]['pid'] == fish_sauce
+    and not project_of(maybe_chat),
+    suggested,
+)
+check('a chat is told only once', after_turn(maybe_chat, SWITCH_ON) == [])
+check('a chat already in a project is not touched', after_turn(filed_chat, SWITCH_ON) == [])
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'the web chat runs the pass after the change receipt',
-    'project_match.after_turn, t.store, _project_brain_root(t.brain)' in src
-    and src.index('project_match.after_turn') > src.index('change_receipt.receipt_block(made'),
+    'project_match.after_turn, t.store, _project_brain_root(t.brain)' in main_source
+    and main_source.index('project_match.after_turn')
+    > main_source.index('change_receipt.receipt_block(made'),
 )
+SWITCH_LOOP = 'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):'
 check(
-    'the switch is saved from the menu and read by the sidebar',
-    'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):' in src and '"auto_project": project_match.auto_on()' in src,
+    'the menu saves the switch and the sidebar reads it',
+    SWITCH_LOOP in main_source and '"auto_project": project_match.auto_on()' in main_source,
 )
 
-# 4. Dashboard.
-ui = (ROOT / 'dashboard/sessions-ui.js').read_text(encoding='utf-8')
+# ---- 4. dashboard -----------------------------------------------------------------------------
+sessions_js = (ROOT / 'dashboard/sessions-ui.js').read_text(encoding='utf-8')
 check(
-    'the project menu has the switch',
-    "window.t('sess.auto_project')" in ui
-    and 'run: () => flipAutoFiling(),' in ui
-    and 'JSON.stringify({ auto_project: enable })' in ui,
+    'the project menu carries the switch',
+    "window.t('sess.auto_project')" in sessions_js
+    and 'run: () => flipAutoFiling(),' in sessions_js
+    and 'JSON.stringify({ auto_project: enable })' in sessions_js,
 )
-doi = (ROOT / 'dashboard/chat-doi.js').read_text(encoding='utf-8')
+doi_js = (ROOT / 'dashboard/chat-doi.js').read_text(encoding='utf-8')
 check(
-    'the line draws Undo for a chat put in a project and Add for a suggestion',
-    "'chat_project'" in doi
-    and 'doi-proj' in doi
-    and "'/sessions/' + encodeURIComponent(id) + '/project'" in doi,
+    'the line shows Undo for a filed chat and Add for a suggestion',
+    "'chat_project'" in doi_js
+    and 'doi-proj' in doi_js
+    and "'/sessions/' + encodeURIComponent(id) + '/project'" in doi_js,
+)
+WORDING_KEYS = (
+    'sess.auto_project',
+    'sess.auto_project_on',
+    'sess.auto_project_off',
+    'sess.auto_project_fail',
+    'doi.moved',
+    'doi.suggest',
+    'doi.k_project',
+    'doi.apply',
+    'doi.applied',
 )
 for lang in ('vi', 'en'):
-    d = json.loads((ROOT / f'dashboard/i18n/{lang}.json').read_text(encoding='utf-8'))
-    keys = (
-        'sess.auto_project',
-        'sess.auto_project_on',
-        'sess.auto_project_off',
-        'sess.auto_project_fail',
-        'doi.moved',
-        'doi.suggest',
-        'doi.k_project',
-        'doi.apply',
-        'doi.applied',
-    )
+    strings = json.loads((ROOT / f'dashboard/i18n/{lang}.json').read_text(encoding='utf-8'))
+    missing = [key for key in WORDING_KEYS if not strings.get(key)]
     check(
-        f'its words exist in {lang}', all(d.get(k) for k in keys), [k for k in keys if not d.get(k)]
+        f'every word it uses exists in {lang}',
+        all(strings.get(key) for key in WORDING_KEYS),
+        missing,
     )
 
-if fails:
-    print(f'\nFAIL - test_project_chat_match: {len(fails)}')
+if failures:
+    print(f'\nFAIL - test_project_chat_match: {len(failures)}')
     raise SystemExit(1)
 print('\nOK - test_project_chat_match: all pass')

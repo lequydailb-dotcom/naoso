@@ -1,4 +1,4 @@
-"""The autonomous Kanban queue: TaskStore claims and cleanup, the dispatcher, worker reports."""
+"""Kanban work that runs on its own: TaskStore claims and cleanup, the dispatcher, worker reports."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import asyncio
@@ -10,432 +10,462 @@ from task_store import TaskStore
 from tasks import TasksDeps, TasksFeature
 
 DAY_SECONDS = 86400
+LIVE_STATUSES = ('running', 'ready', 'triage')
 
 
-# ---- Fixtures ----
+# ---- shared helpers ----
 
 
-def write_text_file(path, text):
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding='utf-8')
+def save_text(path, text):
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(text, encoding='utf-8')
 
 
-async def no_workflow_steps(*_args, **_kwargs):
-    # An async generator that yields nothing.
-    if False:
-        yield {}
+async def empty_workflow(*_args, **_kwargs):
+    """Async generator with no steps at all."""
+    return
+    yield  # pragma: no cover - only makes this function a generator
 
 
-async def report_ok(*_args, **_kwargs):
+async def accept_report(*_args, **_kwargs):
     return True
 
 
-def make_feature(tmp_path, brains):
-    """A TasksFeature wired to the given brain folders; unknown brains fall back to the first."""
+def build_feature(tmp_path, brains):
+    """TasksFeature over `brains`; a value that is not an existing folder maps to brains[0]."""
+    fallback = str(brains[0])
 
-    def brain_root(value):
-        candidate = Path(str(value))
-        return str(candidate) if candidate.is_dir() else str(brains[0])
+    def resolve_brain(value):
+        folder = Path(str(value))
+        if folder.is_dir():
+            return str(folder)
+        return fallback
 
-    deps = TasksDeps(
-        brain_root=brain_root,
-        atomic_write_text=write_text_file,
-        execute_workflow=no_workflow_steps,
-        workflows_dir=lambda brain: Path(brain_root(brain)) / 'workflows',
-        build_system_prompt=lambda brain: 'system',
-        aux_model=lambda: None,
-        safe_tools=['Read', 'Write'],
-        state_dir=tmp_path / 'state',
-        scheduler_brains=lambda: [str(p) for p in brains],
-        report=report_ok,
+    return TasksFeature(
+        TasksDeps(
+            brain_root=resolve_brain,
+            atomic_write_text=save_text,
+            execute_workflow=empty_workflow,
+            workflows_dir=lambda brain: Path(resolve_brain(brain)) / 'workflows',
+            build_system_prompt=lambda brain: 'system',
+            aux_model=lambda: None,
+            safe_tools=['Read', 'Write'],
+            state_dir=tmp_path / 'state',
+            scheduler_brains=lambda: [str(folder) for folder in brains],
+            report=accept_report,
+        )
     )
-    return TasksFeature(deps)
 
 
-def open_queue(tmp_path, make_brain=True):
-    """A TaskStore in tmp_path plus the brain root string it serves."""
-    store = TaskStore(tmp_path / 'queue.sqlite3')
-    root = str(tmp_path / 'brain')
-    if make_brain:
-        Path(root).mkdir()
-    return store, root
+def new_store(tmp_path, with_brain_dir=True):
+    """Fresh TaskStore under tmp_path, together with the brain path it works for."""
+    brain_path = tmp_path / 'brain'
+    if with_brain_dir:
+        brain_path.mkdir()
+    return TaskStore(tmp_path / 'queue.sqlite3'), str(brain_path)
 
 
-def enqueue_ready(store, root, title, intent, capability='files', **extra):
+def add_ready(store, root, title, intent, capability='files', **extra):
     return store.enqueue(root, title, intent, capability=capability, status='ready', **extra)
 
 
-def status_of(store, task_id):
+def current_status(store, task_id):
     return store.get_task(task_id)['status']
 
 
-def capture_reports(feature):
-    """Swap the feature's report hook for one that records (text, kwargs) pairs."""
-    sent = []
-
-    async def record(chat_id, text, **kwargs):
-        sent.append((text, kwargs))
-
-    feature.deps.report = record
-    return sent
+def gone(store, *task_ids):
+    return all(store.get_task(task_id) is None for task_id in task_ids)
 
 
-# ---- Store and migration ----
+def kept(store, *task_ids):
+    return all(store.get_task(task_id) is not None for task_id in task_ids)
 
 
-def test_legacy_json_migrates_once_and_keeps_snapshot(tmp_path):
+def record_reports(feature):
+    """Replace the report hook with one that keeps every (text, options) it is given."""
+    delivered = []
+
+    async def keep(chat_id, text, **options):
+        delivered.append((text, options))
+
+    feature.deps.report = keep
+    return delivered
+
+
+# ---- store and the one-time JSON migration ----
+
+
+def test_old_kanban_json_is_imported_and_mirrored(tmp_path):
     brain = tmp_path / 'Brain A'
-    legacy_board = brain / 'Naota' / 'kanban.json'
-    legacy_board.parent.mkdir(parents=True)
-    legacy_task = {
-        'id': 't_old',
-        'title': 'Legacy task',
-        'intent': 'Keep this task',
-        'status': 'ready',
-        'priority': 2,
-        'needs_approval': False,
+    board_file = brain / 'Naota' / 'kanban.json'
+    board_file.parent.mkdir(parents=True)
+    old_board = {
+        'orchestration': 'auto',
+        'tasks': [
+            {
+                'id': 't_old',
+                'title': 'Legacy task',
+                'intent': 'Keep this task',
+                'status': 'ready',
+                'priority': 2,
+                'needs_approval': False,
+            }
+        ],
     }
-    legacy_board.write_text(
-        json.dumps({'orchestration': 'auto', 'tasks': [legacy_task]}), encoding='utf-8'
-    )
-    feature = make_feature(tmp_path, [brain])
-    root = feature._ensure(str(brain))
-    assert feature.store.board_mode(root) == 'auto'
+    board_file.write_text(json.dumps(old_board), encoding='utf-8')
+    feature = build_feature(tmp_path, [brain])
+    brain_key = feature._ensure(str(brain))
+    assert feature.store.board_mode(brain_key) == 'auto'
     assert feature.store.get_task('t_old')['intent'] == 'Keep this task'
 
-    # The JSON file stays as a read-only mirror of the SQLite store.
-    feature._snapshot(root)
-    mirror = json.loads(legacy_board.read_text(encoding='utf-8'))
+    # Afterwards the JSON file is only a read-only copy of what SQLite holds.
+    feature._snapshot(brain_key)
+    mirror = json.loads(board_file.read_text(encoding='utf-8'))
     assert mirror['schema'] == 2
     assert mirror['source'] == 'kanban.sqlite3'
-    assert [t['id'] for t in mirror['tasks']] == ['t_old']
+    assert [task['id'] for task in mirror['tasks']] == ['t_old']
     feature.store.close()
 
 
-def test_claim_is_compare_and_set_and_targets_exact_task(tmp_path):
-    store, root = open_queue(tmp_path)
-    first = enqueue_ready(store, root, 'First', 'one')
-    second = enqueue_ready(store, root, 'Second', 'two')
+def test_claim_takes_only_the_named_task_once(tmp_path):
+    store, root = new_store(tmp_path)
+    untouched = add_ready(store, root, 'First', 'one')
+    target = add_ready(store, root, 'Second', 'two')
 
-    claimed = store.claim(second, 'worker-2')
-    assert claimed and claimed['id'] == second
-    assert status_of(store, first) == 'ready'
-    # A second worker racing for the same task loses.
-    assert store.claim(second, 'worker-race') is None
+    taken = store.claim(target, 'worker-2')
+    assert taken and taken['id'] == target
+    assert current_status(store, untouched) == 'ready'
+    # Whoever comes second for the same task gets nothing.
+    assert store.claim(target, 'worker-race') is None
 
-    finished = store.complete(second, 'worker-2', 'finished')
-    assert finished['status'] == 'done'
-    assert status_of(store, first) == 'ready'
-    assert len(store.list_runs(second)) == 1
+    assert store.complete(target, 'worker-2', 'finished')['status'] == 'done'
+    assert current_status(store, untouched) == 'ready'
+    assert len(store.list_runs(target)) == 1
     store.close()
 
 
-def test_dependency_waits_and_promotes_after_parent_done(tmp_path):
-    store, root = open_queue(tmp_path)
-    parent = enqueue_ready(store, root, 'Parent', 'parent')
+def test_child_becomes_ready_once_parent_is_done(tmp_path):
+    store, root = new_store(tmp_path)
+    parent = add_ready(store, root, 'Parent', 'parent')
     child = store.enqueue(root, 'Child', 'child', deps=[parent], capability='files', status='todo')
-    assert store.promote_dependencies(root) == 0
+    assert store.promote_dependencies(root) == 0, 'parent still open'
     assert store.claim(parent, 'worker-parent')
     store.complete(parent, 'worker-parent', 'ok')
     assert store.promote_dependencies(root) == 1
-    assert status_of(store, child) == 'ready'
+    assert current_status(store, child) == 'ready'
     store.close()
 
 
-def test_recovers_only_codex_global_flag_blocks_once(tmp_path):
-    store, root = open_queue(tmp_path)
-    flag_victim = enqueue_ready(store, root, 'Affected', 'run', capability='code')
-    waiting_on_user = enqueue_ready(store, root, 'Needs input', 'wait', capability='external-write')
-    assert store.claim(flag_victim, 'worker-a')
-    store.block(
-        flag_victim,
-        'worker-a',
-        'engine',
-        "Codex lỗi (exit 2): error: unexpected argument '--ask-for-approval' found",
-    )
-    assert store.claim(waiting_on_user, 'worker-b')
-    store.block(waiting_on_user, 'worker-b', 'needs_input', 'Cần người dùng chọn tài khoản')
+def test_only_the_removed_codex_flag_block_is_lifted_once(tmp_path):
+    store, root = new_store(tmp_path)
+    codex_victim = add_ready(store, root, 'Affected', 'run', capability='code')
+    asks_owner = add_ready(store, root, 'Needs input', 'wait', capability='external-write')
+    old_flag_error = "Codex lỗi (exit 2): error: unexpected argument '--ask-for-approval' found"
+    assert store.claim(codex_victim, 'worker-a')
+    store.block(codex_victim, 'worker-a', 'engine', old_flag_error)
+    assert store.claim(asks_owner, 'worker-b')
+    store.block(asks_owner, 'worker-b', 'needs_input', 'Cần người dùng chọn tài khoản')
 
-    # Only the block caused by the removed Codex flag is lifted, and only once.
+    # The first sweep lifts exactly the Codex-flag block; a second sweep finds nothing.
     assert store.recover_codex_global_flag_blocks(root) == 1
-    recovered = store.get_task(flag_victim)
-    assert recovered['status'] == 'ready'
-    assert recovered['attempts'] == 0
-    assert recovered['block_reason'] == ''
-    assert status_of(store, waiting_on_user) == 'blocked'
+    lifted = store.get_task(codex_victim)
+    assert lifted['status'] == 'ready'
+    assert lifted['attempts'] == 0
+    assert lifted['block_reason'] == ''
+    assert current_status(store, asks_owner) == 'blocked'
     assert store.recover_codex_global_flag_blocks(root) == 0
-    events = store.list_events(flag_victim)
-    assert any(event['event_type'] == 'system_recovered' for event in events)
+    event_types = {event['event_type'] for event in store.list_events(codex_victim)}
+    assert 'system_recovered' in event_types
     store.close()
 
 
-# ---- Dispatcher ----
+# ---- dispatcher ----
 
 
-def test_dispatcher_scans_all_brains_and_workers_finish_independently(tmp_path):
-    async def scenario():
+async def wait_until(condition, rounds=100, pause=0.02):
+    for _ in range(rounds):
+        if condition():
+            return
+        await asyncio.sleep(pause)
+
+
+def test_dispatcher_serves_every_brain_and_each_worker_finishes(tmp_path):
+    async def finish_slowly(task):
+        await asyncio.sleep(0.02)
+        return f'done {task["title"]}', '', False, {'provider': 'test'}
+
+    async def drive():
         brains = [tmp_path / 'Brain A', tmp_path / 'Brain B']
-        for brain in brains:
-            brain.mkdir()
-        feature = make_feature(tmp_path, brains)
+        for folder in brains:
+            folder.mkdir()
+        feature = build_feature(tmp_path, brains)
+        feature._execute = finish_slowly
+        queued = []
+        for number, folder in enumerate(brains):
+            brain_key = feature._ensure(str(folder))
+            feature.store.set_orchestration(brain_key, 'auto')
+            queued.append(add_ready(feature.store, brain_key, f'Task {number}', 'execute'))
 
-        async def slow_success(task):
-            await asyncio.sleep(0.02)
-            return f'done {task["title"]}', '', False, {'provider': 'test'}
+        def statuses():
+            return [current_status(feature.store, task_id) for task_id in queued]
 
-        feature._execute = slow_success
-        task_ids = []
-        for index, brain in enumerate(brains):
-            root = feature._ensure(str(brain))
-            feature.store.set_orchestration(root, 'auto')
-            task_ids.append(enqueue_ready(feature.store, root, f'Task {index}', 'execute'))
         feature.start()
-        for _ in range(100):
-            if all(status_of(feature.store, tid) == 'done' for tid in task_ids):
-                break
-            await asyncio.sleep(0.02)
-        assert [status_of(feature.store, tid) for tid in task_ids] == ['done', 'done']
-        assert all(feature.store.list_runs(tid)[0]['status'] == 'completed' for tid in task_ids)
+        await wait_until(lambda: all(status == 'done' for status in statuses()))
+        assert statuses() == ['done', 'done']
+        assert all(
+            feature.store.list_runs(task_id)[0]['status'] == 'completed' for task_id in queued
+        )
         await feature.shutdown()
 
-    asyncio.run(scenario())
+    asyncio.run(drive())
 
 
-def test_run_selected_task_does_not_pick_older_ready_task(tmp_path):
-    async def scenario():
+def test_running_a_chosen_task_leaves_older_ready_work_alone(tmp_path):
+    async def return_own_id(task):
+        return task['id'], '', False, {}
+
+    async def drive():
         brain = tmp_path / 'Brain'
         brain.mkdir()
-        feature = make_feature(tmp_path, [brain])
-        root = feature._ensure(str(brain))
-        older = enqueue_ready(feature.store, root, 'Older', 'older', priority=1)
-        selected = enqueue_ready(feature.store, root, 'Selected', 'selected', priority=3)
-
-        async def echo_id(task):
-            return task['id'], '', False, {}
-
-        feature._execute = echo_id
-        assert await feature._claim_and_spawn(selected)
-        await feature._workers[selected]
-        assert status_of(feature.store, selected) == 'done'
-        assert status_of(feature.store, older) == 'ready'
+        feature = build_feature(tmp_path, [brain])
+        brain_key = feature._ensure(str(brain))
+        earlier = add_ready(feature.store, brain_key, 'Older', 'older', priority=1)
+        chosen = add_ready(feature.store, brain_key, 'Selected', 'selected', priority=3)
+        feature._execute = return_own_id
+        assert await feature._claim_and_spawn(chosen)
+        await feature._workers[chosen]
+        assert current_status(feature.store, chosen) == 'done'
+        assert current_status(feature.store, earlier) == 'ready'
         await feature.shutdown()
 
-    asyncio.run(scenario())
+    asyncio.run(drive())
 
 
-# ---- Board cleanup ----
+# ---- tidying the board ----
 
 
-def test_auto_archive_old_terminal_tasks(tmp_path):
-    """Finished one-off jobs do not sit on the board forever: done or cancelled jobs past the
-    age limit become archived during housekeeping, while fresh and live jobs stay put."""
-    store, root = open_queue(tmp_path, make_brain=False)
-    stale_done = store.enqueue(root, 'Xong lâu rồi', 'old-done', status='done')
-    stale_cancelled = store.enqueue(root, 'Huỷ lâu rồi', 'old-cancel', status='cancelled')
-    fresh_done = store.enqueue(root, 'Mới xong', 'fresh-done', status='done')
-    still_ready = store.enqueue(root, 'Đang chờ', 'ready-1', status='ready')
-    four_days_ago = time.time() - 4 * DAY_SECONDS
+def backdate(store, days, *task_ids):
+    placeholders = ','.join('?' for _ in task_ids)
+    stamp = time.time() - days * DAY_SECONDS
     with store._lock:
         store._db.execute(
-            'UPDATE tasks SET updated_at=? WHERE id IN (?,?)',
-            (four_days_ago, stale_done, stale_cancelled),
+            f'UPDATE tasks SET updated_at=? WHERE id IN ({placeholders})', (stamp, *task_ids)
         )
         store._db.commit()
 
-    archived_count = store.archive_old_terminal(root, age_days=3)
-    assert archived_count == 2
-    assert status_of(store, stale_done) == 'archived'
-    assert status_of(store, stale_cancelled) == 'archived'
-    assert status_of(store, fresh_done) == 'done'
-    assert status_of(store, still_ready) == 'ready'
-    # A second run finds nothing more to archive.
-    assert store.archive_old_terminal(root, age_days=3) == 0
+
+def test_old_finished_jobs_are_archived_by_housekeeping(tmp_path):
+    """One-off jobs that ended (done or cancelled) longer ago than the limit get archived, so the
+    board does not fill up forever; recent and still-open jobs are left as they are."""
+    store, root = new_store(tmp_path, with_brain_dir=False)
+    long_done = store.enqueue(root, 'Xong lâu rồi', 'old-done', status='done')
+    long_cancelled = store.enqueue(root, 'Huỷ lâu rồi', 'old-cancel', status='cancelled')
+    recent_done = store.enqueue(root, 'Mới xong', 'fresh-done', status='done')
+    waiting = store.enqueue(root, 'Đang chờ', 'ready-1', status='ready')
+    backdate(store, 4, long_done, long_cancelled)
+
+    assert store.archive_old_terminal(root, age_days=3) == 2
+    assert current_status(store, long_done) == 'archived'
+    assert current_status(store, long_cancelled) == 'archived'
+    assert current_status(store, recent_done) == 'done'
+    assert current_status(store, waiting) == 'ready'
+    assert store.archive_old_terminal(root, age_days=3) == 0, 'nothing left to archive'
 
 
-def test_purge_terminal_deletes_shelved_jobs(tmp_path):
-    """A real cleanup: archived and cancelled jobs are deleted from the store with their events
-    and runs; live and done jobs are untouched, and only the named brain is cleaned."""
-    store, root = open_queue(tmp_path, make_brain=False)
-    other_root = str(tmp_path / 'brain-khac')
-    archived = store.enqueue(root, 'Đã cất', 'a', status='archived')
-    cancelled = store.enqueue(root, 'Đã huỷ', 'c', status='cancelled')
-    done = store.enqueue(root, 'Đã xong', 'd', status='done')
-    ready = store.enqueue(root, 'Đang chờ', 'r', status='ready')
-    other_brain_archived = store.enqueue(other_root, 'Brain khác', 'x', status='archived')
+def test_purge_removes_archived_and_cancelled_of_one_brain(tmp_path):
+    """Purging really deletes archived and cancelled jobs, events and runs included; open and done
+    jobs stay, and no other brain is touched."""
+    store, root = new_store(tmp_path, with_brain_dir=False)
+    neighbour = str(tmp_path / 'brain-khac')
+    shelved = store.enqueue(root, 'Đã cất', 'a', status='archived')
+    dropped = store.enqueue(root, 'Đã huỷ', 'c', status='cancelled')
+    finished = store.enqueue(root, 'Đã xong', 'd', status='done')
+    waiting = store.enqueue(root, 'Đang chờ', 'r', status='ready')
+    neighbour_shelved = store.enqueue(neighbour, 'Brain khác', 'x', status='archived')
 
-    purged = store.purge_terminal(root)
-    assert purged == 2
-    assert store.get_task(archived) is None
-    assert store.get_task(cancelled) is None
-    assert store.get_task(done) is not None
-    assert store.get_task(ready) is not None
-    assert store.get_task(other_brain_archived) is not None, 'không được dọn lan sang brain khác'
-    # Events of a deleted job go with it, leaving no orphans.
-    assert store.list_events(archived) == []
+    assert store.purge_terminal(root) == 2
+    assert gone(store, shelved)
+    assert gone(store, dropped)
+    assert kept(store, finished)
+    assert kept(store, waiting)
+    assert kept(store, neighbour_shelved), 'không được dọn lan sang brain khác'
+    # The deleted job's events leave with it.
+    assert store.list_events(shelved) == []
     assert store.purge_terminal(root) == 0
 
 
-def test_purge_terminal_includes_done_when_asked(tmp_path):
-    """Done jobs are kept by default as a record of finished work; removed only on request."""
-    store, root = open_queue(tmp_path, make_brain=False)
-    done = store.enqueue(root, 'Đã xong', 'd', status='done')
-    ready = store.enqueue(root, 'Đang chờ', 'r', status='ready')
+def test_purge_deletes_done_jobs_only_on_request(tmp_path):
+    """Done jobs are kept as a log of finished work unless the caller asks for them."""
+    store, root = new_store(tmp_path, with_brain_dir=False)
+    finished = store.enqueue(root, 'Đã xong', 'd', status='done')
+    waiting = store.enqueue(root, 'Đang chờ', 'r', status='ready')
     assert store.purge_terminal(root, statuses=('done',)) == 1
-    assert store.get_task(done) is None
-    assert store.get_task(ready) is not None
+    assert gone(store, finished)
+    assert kept(store, waiting)
 
 
-def test_purge_terminal_never_touches_running_jobs(tmp_path):
-    """Safety latch: even when live statuses are passed in, nothing gets deleted."""
-    store, root = open_queue(tmp_path, make_brain=False)
-    running = store.enqueue(root, 'Đang chạy', 'run', status='running')
-    assert store.purge_terminal(root, statuses=('running', 'ready', 'triage')) == 0
-    assert store.get_task(running) is not None
+def test_purge_refuses_live_statuses(tmp_path):
+    """Even when a caller passes live statuses, the purge deletes nothing."""
+    store, root = new_store(tmp_path, with_brain_dir=False)
+    in_progress = store.enqueue(root, 'Đang chạy', 'run', status='running')
+    assert store.purge_terminal(root, statuses=LIVE_STATUSES) == 0
+    assert kept(store, in_progress)
 
 
-def test_clear_board_removes_all_but_running_jobs(tmp_path):
-    """Wiping the board removes every job except one a worker currently holds: deleting that
-    from the store mid-run would leave an orphaned worker."""
-    store, root = open_queue(tmp_path, make_brain=False)
-    other_root = str(tmp_path / 'brain-khac')
-    statuses = ('triage', 'todo', 'ready', 'review', 'blocked', 'done', 'cancelled', 'archived')
-    cleared = [store.enqueue(root, f'Việc {s}', s, status=s) for s in statuses]
-    running = store.enqueue(root, 'Đang chạy', 'run', status='running')
-    other_brain_ready = store.enqueue(other_root, 'Brain khác', 'x', status='ready')
+def test_clearing_the_board_spares_the_running_job(tmp_path):
+    """Clearing the board deletes everything except a job a worker holds right now, since
+    removing it mid-run would strand that worker."""
+    store, root = new_store(tmp_path, with_brain_dir=False)
+    neighbour = str(tmp_path / 'brain-khac')
+    every_other_status = (
+        'triage',
+        'todo',
+        'ready',
+        'review',
+        'blocked',
+        'done',
+        'cancelled',
+        'archived',
+    )
+    removable = [
+        store.enqueue(root, f'Việc {status}', status, status=status)
+        for status in every_other_status
+    ]
+    in_progress = store.enqueue(root, 'Đang chạy', 'run', status='running')
+    neighbour_waiting = store.enqueue(neighbour, 'Brain khác', 'x', status='ready')
 
-    removed = store.clear_board(root)
-    assert removed == len(cleared)
-    assert all(store.get_task(task_id) is None for task_id in cleared)
-    assert store.get_task(running) is not None, 'việc đang chạy phải được giữ'
-    assert store.get_task(other_brain_ready) is not None, 'không được dọn lan sang brain khác'
+    assert store.clear_board(root) == len(removable)
+    assert gone(store, *removable)
+    assert kept(store, in_progress), 'việc đang chạy phải được giữ'
+    assert kept(store, neighbour_waiting), 'không được dọn lan sang brain khác'
     assert store.clear_board(root) == 0
 
 
-# ---- Worker results: keep the conclusion, drop the running commentary ----
+# ---- worker output: keep the conclusion, not the thinking aloud ----
 
-# Seen in the wild: a worker narrates ("Tôi sẽ lần theo...", "Lệnh shell vừa bị chặn...")
-# before it concludes. Collecting all of that as the result sent a wall of text to Telegram.
-WORKER_NARRATION = [
+# Taken from real runs: a worker talks through its steps ("Tôi sẽ lần theo...", "Lệnh shell vừa
+# bị chặn...") before it concludes, and keeping all of it sent a wall of text to Telegram.
+THINKING_ALOUD = [
     'Tôi sẽ lần theo chỗ ShortMason đang xử lý IPN, tìm luồng subscription hiện có.',
     'Lệnh shell vừa bị chặn bởi môi trường sandbox, nên tôi đổi sang truy vấn tối giản.',
     'Tôi đang kiểm tra xem workspace có nguồn truy cập thay thế ngoài shell không.',
 ]
-FINAL_ANSWER = 'Đã tạo file bonus.md, đã kiểm chứng bằng test.'
+CONCLUSION = 'Đã tạo file bonus.md, đã kiểm chứng bằng test.'
 
 
-class ScriptedEngine:
-    """Fake engine that replays a fixed event list, the way a real one streams text then final."""
+class ReplayEngine:
+    """Engine double that streams a fixed list of events, like a real engine's text then final."""
 
     def __init__(self, events):
-        self.events = events
+        self._events = list(events)
 
     def is_available(self):
         return True
 
     async def query(self, _prompt):
-        for event in self.events:
+        for event in self._events:
             yield event
 
 
-def text_events(lines):
+def as_text_events(lines):
     return [{'type': 'text', 'content': line} for line in lines]
 
 
-def test_query_keeps_final_and_drops_narration(tmp_path):
-    """The result is the worker's conclusion, not the whole narration."""
-    feature = make_feature(tmp_path, [tmp_path / 'Brain'])
-    events = text_events(WORKER_NARRATION) + [{'type': 'final', 'content': FINAL_ANSWER}]
-    result, error, _ = asyncio.run(feature._query(ScriptedEngine(events), 'p'))
+def run_query(tmp_path, events):
+    feature = build_feature(tmp_path, [tmp_path / 'Brain'])
+    return asyncio.run(feature._query(ReplayEngine(events), 'p'))
+
+
+def test_result_is_the_final_answer_without_the_narration(tmp_path):
+    """What gets stored is the worker's conclusion, not everything it said on the way."""
+    stream = as_text_events(THINKING_ALOUD) + [{'type': 'final', 'content': CONCLUSION}]
+    result, error, _ = run_query(tmp_path, stream)
     assert error == ''
     assert result == 'Đã tạo file bonus.md, đã kiểm chứng bằng test.'
     assert 'Tôi sẽ lần theo' not in result
 
 
-def test_query_without_final_keeps_text(tmp_path):
-    """An engine that never sends final (older CLIs) must still yield a non-empty result."""
-    feature = make_feature(tmp_path, [tmp_path / 'Brain'])
-    events = text_events(['Chỉ có dòng này.'])
-    result, _, _ = asyncio.run(feature._query(ScriptedEngine(events), 'p'))
+def test_text_is_kept_when_no_final_event_arrives(tmp_path):
+    """Older CLIs never send a final event; the result must still not be empty."""
+    result, _, _ = run_query(tmp_path, as_text_events(['Chỉ có dòng này.']))
     assert result == 'Chỉ có dòng này.'
 
 
-def test_needs_input_reason_is_one_short_line(tmp_path):
-    """A block reason is one short idea readable on a phone, not 1000 characters of narration."""
-    question = 'Cần anh cho biết bonus cộng theo gói nào.'
-    raw = '[[NEEDS_INPUT]]\n' + '\n'.join(WORKER_NARRATION) + '\n' + question
-    reason = TasksFeature._needs_input_reason(raw)
+def test_needs_input_reason_fits_one_short_line(tmp_path):
+    """The block reason must read as one short line on a phone, not a page of narration."""
+    owner_question = 'Cần anh cho biết bonus cộng theo gói nào.'
+    worker_output = '\n'.join(['[[NEEDS_INPUT]]', *THINKING_ALOUD, owner_question])
+    reason = TasksFeature._needs_input_reason(worker_output)
     assert len(reason) <= 220
     assert '\n' not in reason
-    # It takes the LAST idea (the actual question), not the opening commentary.
+    # The LAST idea is the real question; the opening commentary is not it.
     assert 'bonus cộng theo gói nào' in reason
 
 
-def test_report_is_short_and_not_repeated(tmp_path):
-    """A Telegram notice is one title line plus a short reason, never the result pasted twice."""
-    feature = make_feature(tmp_path, [tmp_path / 'Brain'])
-    sent = capture_reports(feature)
-    blocked_job = {
-        'title': 'Thiết kế credit bonus cho subscription WarriorPlus',
-        'status': 'blocked',
-        'result': '\n'.join(WORKER_NARRATION * 6),
-        'block_reason': 'Cần anh chốt bonus cộng theo gói nào.',
-        'chat_id': '1',
-    }
-    asyncio.run(feature._report(blocked_job))
-    message, options = sent[0]
-    assert len(message) <= 400, f'thông báo dài {len(message)} ký tự'
-    assert 'Thiết kế credit bonus' in message
-    assert 'Cần anh chốt bonus cộng theo gói nào.' in message
-    # The narrated result is not pasted into a blocked-job notice.
-    assert 'Tôi sẽ lần theo' not in message
-    assert message.count('Cần anh chốt bonus') == 1
-    # A technical stop is Naota's to deal with (Naota Core takes the incident and pings the owner
-    # only when a person is truly needed), so the notice is quiet and says nothing is required.
-    # Only a permission request still rings; see test_viec_nen_hop_ly.py.
+def deliver_report(tmp_path, job):
+    feature = build_feature(tmp_path, [tmp_path / 'Brain'])
+    delivered = record_reports(feature)
+    asyncio.run(feature._report(job))
+    return delivered[0]
+
+
+def test_blocked_notice_is_short_quiet_and_said_once(tmp_path):
+    """A Telegram notice for a blocked job: a title line and a short reason, nothing doubled."""
+    text, options = deliver_report(
+        tmp_path,
+        {
+            'title': 'Thiết kế credit bonus cho subscription WarriorPlus',
+            'status': 'blocked',
+            'result': '\n'.join(THINKING_ALOUD * 6),
+            'block_reason': 'Cần anh chốt bonus cộng theo gói nào.',
+            'chat_id': '1',
+        },
+    )
+    assert len(text) <= 400, f'thông báo dài {len(text)} ký tự'
+    assert 'Thiết kế credit bonus' in text
+    assert 'Cần anh chốt bonus cộng theo gói nào.' in text
+    # The narrated result is not copied into a blocked notice.
+    assert 'Tôi sẽ lần theo' not in text
+    assert text.count('Cần anh chốt bonus') == 1
+    # A technical stop is Naota's own problem (Naota Core takes the incident and only pings the
+    # owner when a person is truly needed), so the notice is quiet and says no action is needed.
+    # Permission requests are the one kind that still rings; see test_viec_nen_hop_ly.py.
     assert options.get('quiet') is True, options
-    assert 'không cần làm gì' in message
+    assert 'không cần làm gì' in text
 
 
-def test_report_done_sends_full_result_with_short_copy(tmp_path):
-    """A finished job sends the FULL result plus a short copy for outside channels.
+def test_done_notice_carries_the_whole_result_and_a_short_copy(tmp_path):
+    """A finished job reports its FULL result, plus a short copy for outside channels.
 
-    The contract changed because of a concrete bug: a background job finishing did not push its
-    whole result into the chat where it was asked for, only onto the Tasks page.
+    This changed after a real bug: a background job that finished only showed its result on the
+    Tasks page, not in the chat that asked for it.
 
-    The old code cut the result to 240 characters for every channel. That suits Telegram, a
-    glance on a phone, but not the web chat: the person who just handed over the job got a
-    stub and an invitation to read the rest elsewhere. Now `_report` sends both and
-    `_notify_owner` picks per channel: web and the inbox get the full `text`, Telegram and Zalo
-    get `ngan`.
+    The old code cut every result to 240 characters. Fine for a glance on Telegram, wrong for the
+    web chat, where the person who handed over the job got a stub and a pointer elsewhere.
+    `_report` now sends both versions and `_notify_owner` picks per channel: web and the inbox
+    use the full `text`, Telegram and Zalo use `ngan`.
     """
-    feature = make_feature(tmp_path, [tmp_path / 'Brain'])
-    sent = capture_reports(feature)
-    finished_job = {
-        'title': 'Lấy bảng giá Submagic',
-        'status': 'done',
-        'result': 'Đã lấy xong bảng giá.\n' + ('chi tiết dài ' * 200),
-        'chat_id': '1',
-    }
-    asyncio.run(feature._report(finished_job))
-    message, options = sent[0]
-    assert 'Lấy bảng giá Submagic' in message
-    assert 'Đã lấy xong bảng giá.' in message
-    # Canary: the full result must arrive. The old version cut it to <= 400 characters.
-    assert 'chi tiết dài' in message and len(message) > 2000, len(message)
-    # Plus a short copy small enough to glance at on a phone.
-    assert 0 < len(options.get('ngan', '')) <= 400, options.get('ngan')
+    long_result = 'Đã lấy xong bảng giá.\n' + ('chi tiết dài ' * 200)
+    text, options = deliver_report(
+        tmp_path,
+        {'title': 'Lấy bảng giá Submagic', 'status': 'done', 'result': long_result, 'chat_id': '1'},
+    )
+    assert 'Lấy bảng giá Submagic' in text
+    assert 'Đã lấy xong bảng giá.' in text
+    # Canary for the full result; the previous version cut it to at most 400 characters.
+    assert 'chi tiết dài' in text and len(text) > 2000, len(text)
+    short_copy = options.get('ngan', '')
+    assert 0 < len(short_copy) <= 400, options.get('ngan')
     assert 'Lấy bảng giá Submagic' in options['ngan']
-    # A clean finish is reported quietly: it still reaches the chat that asked and the inbox,
-    # but raises no red dot and no push notification.
+    # A clean finish is quiet: it reaches the asking chat and the inbox, but no red dot or push.
     assert options.get('quiet') is True, options
 
 
 if __name__ == '__main__':
-    # CI runs each file as a plain script, not through pytest. Without this block the file
-    # would only define functions and exit 0, "green" without running one assertion. Seven
-    # files were once in that state and four of their assertions were silently red (see
-    # CHANGELOG).
+    # CI runs every file as a plain script rather than through pytest. Without this block the
+    # module would just define functions and exit 0, green without a single assertion run. Seven
+    # files once sat in that state, hiding four red assertions (see CHANGELOG).
     import sys
 
     try:

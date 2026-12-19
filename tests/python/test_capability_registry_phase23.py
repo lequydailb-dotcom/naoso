@@ -1,7 +1,7 @@
-"""Capability registry and deterministic resolver (phases 2 and 3 of context runtime).
+"""Phases 2 and 3 of the context runtime: the capability registry and the deterministic resolver.
 
-The registry indexes every tool a brain can reach; the resolver picks tools for a query
-under hard filters (mode, effect, source type, health) and must never store the query.
+Every tool a brain can reach is indexed by the registry. The resolver chooses tools for a query
+behind hard filters (mode, effect, source type, health), and it must never keep the query text.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -10,253 +10,256 @@ import json
 import sqlite3
 import time
 
-from capability_registry import CapabilityRegistry, brain_scope
+from capability_registry import CapabilityRegistry
 from capability_resolver import ActorPolicy, DeterministicResolver
 from context_runtime import ObserveRuntime
 import mcp_hub
 
-BRAIN_A = 'brain-a'
-BRAIN_B = 'brain-b'
+FIRST = 'brain-a'
+SECOND = 'brain-b'
+QUERY_SCHEMA = {'type': 'object', 'properties': {'q': {'type': 'string'}}}
 
 
-def _tool(name, description, aliases=()):
-    return {
-        'aliases': list(aliases),
-        'description': description,
-        'fn': name,
-        'name': name,
-        'schema': {'type': 'object', 'properties': {'q': {'type': 'string'}}},
-        'server': 'synthetic',
-    }
+def make_tool(fn, description, aliases=()):
+    return dict(
+        fn=fn,
+        name=fn,
+        server='synthetic',
+        description=description,
+        aliases=list(aliases),
+        schema=QUERY_SCHEMA,
+    )
 
 
-def _route(source_type, source_id, effect, required_mode, health='healthy'):
-    return {
-        'effect': effect,
-        'health': health,
-        'required_mode': required_mode,
-        'source_id': source_id,
-        'source_type': source_type,
-    }
+def make_route(source_type, source_id, effect, required_mode, health='healthy'):
+    return dict(
+        source_type=source_type,
+        source_id=source_id,
+        effect=effect,
+        required_mode=required_mode,
+        health=health,
+    )
 
 
-def _snapshot():
-    """Three tools from two sources: read and delete on a calendar MCP, one vault write."""
-    tools = [
-        _tool('calendar_list', 'Xem lịch và danh sách sự kiện hôm nay', ['xem lịch', 'đọc lịch']),
-        _tool('calendar_delete', 'Xóa sự kiện khỏi lịch', ['xóa lịch', 'hủy sự kiện']),
-        _tool('vault_write', 'Ghi note vào vault', ['ghi note']),
-    ]
-    route = {
-        'calendar_list': _route('mcp', 'calendar-demo', 'read', 'readonly'),
-        'calendar_delete': _route('mcp', 'calendar-demo', 'danger', 'full'),
-        'vault_write': _route('builtin', 'naota-core', 'write', 'safe'),
-    }
-    return tools, route
+SNAPSHOT = [
+    # (fn, description, aliases, route)
+    (
+        'calendar_list',
+        'Xem lịch và danh sách sự kiện hôm nay',
+        ('xem lịch', 'đọc lịch'),
+        ('mcp', 'calendar-demo', 'read', 'readonly'),
+    ),
+    (
+        'calendar_delete',
+        'Xóa sự kiện khỏi lịch',
+        ('xóa lịch', 'hủy sự kiện'),
+        ('mcp', 'calendar-demo', 'danger', 'full'),
+    ),
+    (
+        'vault_write',
+        'Ghi note vào vault',
+        ('ghi note',),
+        ('builtin', 'naota-core', 'write', 'safe'),
+    ),
+]
 
 
-def _loaded_registry(path, brain=BRAIN_A):
-    registry = CapabilityRegistry(path)
-    tools, route = _snapshot()
-    registry.refresh_tools(brain, tools, route)
-    return registry
+def snapshot():
+    """Three tools from two sources: calendar read and delete over MCP, plus one vault write."""
+    tools = [make_tool(fn, text, aliases) for fn, text, aliases, _ in SNAPSHOT]
+    routes = {fn: make_route(*where) for fn, _, _, where in SNAPSHOT}
+    return tools, routes
 
 
-def _runtime_settings():
-    return {'context_runtime': {'mode': 'shadow', 'retention_days': 14}}
+def filled_registry(path, brain=FIRST):
+    reg = CapabilityRegistry(path)
+    reg.refresh_tools(brain, *snapshot())
+    return reg
 
 
-def _ids(results):
-    return [item['capability_id'] for item in results]
+def capability_ids(rows):
+    return [row['capability_id'] for row in rows]
 
 
-def test_registry_refresh_is_incremental_stable_and_brain_scoped(tmp_path) -> None:
-    registry = CapabilityRegistry(tmp_path)
-    tools, route = _snapshot()
-    initial = registry.refresh_tools(BRAIN_A, tools, route)
-    assert initial['capability_count'] == 3
-    assert initial['source_count'] == 2
-    assert initial['changed_sources'] == 2
-    calendar_ids = _ids(registry.search('lịch', BRAIN_A))
-    first_revision = initial['revision']
+def picked_names(report):
+    return [row['name'] for row in report['selected']]
 
-    # Refreshing with identical input is a no-op.
-    repeat = registry.refresh_tools(BRAIN_A, tools, route)
-    assert repeat['changed_sources'] == 0
-    assert repeat['revision'] == first_revision
-    registry.close()
 
-    # Data survives a reopen and stays inside its brain.
+def test_refresh_is_incremental_stable_and_per_brain(tmp_path) -> None:
+    reg = CapabilityRegistry(tmp_path)
+    tools, routes = snapshot()
+    first = reg.refresh_tools(FIRST, tools, routes)
+    counts = (first['capability_count'], first['source_count'], first['changed_sources'])
+    assert counts == (3, 2, 2)
+    calendar = capability_ids(reg.search('lịch', FIRST))
+    revision = first['revision']
+
+    # The same input again changes nothing.
+    again = reg.refresh_tools(FIRST, tools, routes)
+    assert (again['changed_sources'], again['revision']) == (0, revision)
+    reg.close()
+
+    # Reopened, the registry still has the data, and only inside its own brain.
     reopened = CapabilityRegistry(tmp_path)
-    assert _ids(reopened.search('lịch', BRAIN_A)) == calendar_ids
-    assert reopened.revision(BRAIN_A) == first_revision
-    assert reopened.search('lịch', BRAIN_B) == []
+    assert capability_ids(reopened.search('lịch', FIRST)) == calendar
+    assert reopened.revision(FIRST) == revision
+    assert reopened.search('lịch', SECOND) == []
 
-    # Editing one description touches exactly one source.
-    edited = [dict(item) for item in tools]
-    edited[2] = dict(edited[2], description='Ghi note hoặc báo cáo vào vault')
-    after_edit = reopened.refresh_tools(BRAIN_A, edited, route)
-    assert after_edit['changed_sources'] == 1
-    assert after_edit['revision'] != first_revision
-    integrity = reopened.integrity_check(BRAIN_A)
-    assert integrity['ok'] is True
-    assert integrity['capabilities'] == 3
-    assert integrity['duplicate_names'] == 0
+    # Changing one description touches exactly one source.
+    changed = [dict(t) for t in tools]
+    changed[2]['description'] = 'Ghi note hoặc báo cáo vào vault'
+    later = reopened.refresh_tools(FIRST, changed, routes)
+    assert later['changed_sources'] == 1
+    assert later['revision'] != revision
+    health = reopened.integrity_check(FIRST)
+    assert (health['ok'], health['capabilities'], health['duplicate_names']) == (True, 3, 0)
 
 
-def test_builtin_source_adapter_matches_hub_snapshot(tmp_path) -> None:
+def test_builtin_adapter_agrees_with_the_hub(tmp_path) -> None:
     vault = tmp_path / 'vault'
     vault.mkdir()
-    tools, route = mcp_hub._builtin_tools('full', str(vault))
-    assert tools
-    assert set(route) == {tool['fn'] for tool in tools}
-    assert all(meta['source_type'] == 'builtin' for meta in route.values())
-    assert route['naota_write_file']['effect'] == 'write'
+    tools, routes = mcp_hub._builtin_tools('full', str(vault))
+    assert len(tools) > 0
+    assert set(routes) == {t['fn'] for t in tools}
+    assert {meta['source_type'] for meta in routes.values()} == {'builtin'}
+    assert routes['naota_write_file']['effect'] == 'write'
 
-    registry = CapabilityRegistry(tmp_path / 'state')
-    summary = registry.refresh_tools(str(vault), tools, route)
-    assert summary['capability_count'] == len(tools)
-    assert registry.integrity_check(str(vault))['capabilities'] == len(tools)
-
-
-def test_removed_source_is_deactivated_without_touching_other_scope(tmp_path) -> None:
-    registry = _loaded_registry(tmp_path)
-    tools, route = _snapshot()
-    registry.refresh_tools(BRAIN_B, tools, route)
-
-    # brain-a drops the calendar source; brain-b must keep it.
-    vault_only = [item for item in tools if item['fn'] == 'vault_write']
-    registry.refresh_tools(BRAIN_A, vault_only, {'vault_write': route['vault_write']})
-    assert registry.search('lịch', BRAIN_A) == []
-    assert registry.search('lịch', BRAIN_B)
+    reg = CapabilityRegistry(tmp_path / 'state')
+    assert reg.refresh_tools(str(vault), tools, routes)['capability_count'] == len(tools)
+    assert reg.integrity_check(str(vault))['capabilities'] == len(tools)
 
 
-def test_model_profile_revision_is_stable_until_metadata_changes(tmp_path) -> None:
-    registry = CapabilityRegistry(tmp_path)
+def test_dropping_a_source_leaves_other_brains_alone(tmp_path) -> None:
+    reg = filled_registry(tmp_path)
+    tools, routes = snapshot()
+    reg.refresh_tools(SECOND, tools, routes)
 
-    def refresh(supports_tools):
-        return registry.refresh_model_profile(
-            'groq', 'llama-demo', 'api', True, {'supports_tools': supports_tools}
-        )
-
-    assert refresh(True) == refresh(True)
-    revision_before = registry.model_revision()
-    refresh(False)
-    assert registry.model_revision() != revision_before
+    # The first brain loses the calendar source; the second keeps it.
+    only_vault = [t for t in tools if t['fn'] == 'vault_write']
+    reg.refresh_tools(FIRST, only_vault, {'vault_write': routes['vault_write']})
+    assert reg.search('lịch', FIRST) == []
+    assert reg.search('lịch', SECOND)
 
 
-def test_resolver_gold_hard_filters_and_is_deterministic(tmp_path) -> None:
-    resolver = DeterministicResolver(_loaded_registry(tmp_path))
-    gold_file = ROOT / 'tests/fixtures/capability_resolver_gold.json'
-    gold = json.loads(gold_file.read_text(encoding='utf-8'))
-    for case in gold['cases']:
-        case_id = case['id']
+def test_model_revision_moves_only_with_metadata(tmp_path) -> None:
+    reg = CapabilityRegistry(tmp_path)
+
+    def profile(tools_ok):
+        meta = {'supports_tools': tools_ok}
+        return reg.refresh_model_profile('groq', 'llama-demo', 'api', True, meta)
+
+    assert profile(True) == profile(True)
+    before = reg.model_revision()
+    profile(False)
+    assert before != reg.model_revision()
+
+
+def test_gold_cases_hold_and_repeat_identically(tmp_path) -> None:
+    picker = DeterministicResolver(filled_registry(tmp_path))
+    gold_path = ROOT / 'tests/fixtures/capability_resolver_gold.json'
+    for case in json.loads(gold_path.read_text(encoding='utf-8'))['cases']:
+        label = case['id']
         actor = ActorPolicy(mode=case['actor_mode'], channel='dashboard')
-        first_run = resolver.resolve(case['query'], BRAIN_A, actor)
-        second_run = resolver.resolve(case['query'], BRAIN_A, actor)
-        picked = [item['name'] for item in first_run['selected']]
-        assert picked == [item['name'] for item in second_run['selected']], case_id
-        for wanted in case.get('expected', []):
-            assert wanted in picked, case_id
-        for banned in case.get('forbidden', []):
-            assert banned not in picked, case_id
+        report = picker.resolve(case['query'], FIRST, actor)
+        names = picked_names(report)
+        assert names == picked_names(picker.resolve(case['query'], FIRST, actor)), label
+        for name in case.get('expected', []):
+            assert name in names, label
+        for name in case.get('forbidden', []):
+            assert name not in names, label
         if case.get('expected_miss'):
-            assert first_run['miss_class'] == case['expected_miss'], case_id
-        # Only a hash of the query may appear in the report.
-        report_text = json.dumps(first_run, ensure_ascii=False)
-        assert first_run['query_hash'] and case['query'] not in report_text
+            assert report['miss_class'] == case['expected_miss'], label
+        # The report may carry a hash of the query, never the query itself.
+        assert report['query_hash']
+        assert case['query'] not in json.dumps(report, ensure_ascii=False)
 
 
-def test_resolver_has_no_popularity_bias_and_reports_embedding_overlap(tmp_path) -> None:
-    registry = _loaded_registry(tmp_path)
-    vault_write_id = registry.search('ghi note', BRAIN_A)[0]['capability_id']
+def test_no_popularity_bias_and_embedding_overlap_reported(tmp_path) -> None:
+    reg = filled_registry(tmp_path)
+    target = reg.search('ghi note', FIRST)[0]['capability_id']
 
-    class StubEmbedding:
+    class FixedEmbedding:
         def search(self, query, brain, limit):
-            return [(vault_write_id, 0.99), ('cap_missing', 0.8)]
+            return [(target, 0.99), ('cap_missing', 0.8)]
 
-    resolver = DeterministicResolver(registry, embedding=StubEmbedding())
-    report = resolver.resolve('ghi note vào vault', BRAIN_A, ActorPolicy(mode='safe'))
-    assert report['selected'][0]['name'] == 'vault_write'
-    assert report['embedding_candidate_count'] == 2
-    assert report['embedding_lexical_overlap'] == 1
+    picker = DeterministicResolver(reg, embedding=FixedEmbedding())
+    report = picker.resolve('ghi note vào vault', FIRST, ActorPolicy(mode='safe'))
+    assert picked_names(report)[0] == 'vault_write'
+    assert (report['embedding_candidate_count'], report['embedding_lexical_overlap']) == (2, 1)
 
 
-def test_hard_filters_cover_health_effect_and_source_type(tmp_path) -> None:
-    registry = CapabilityRegistry(tmp_path)
-    tools, route = _snapshot()
-    degraded_route = {name: dict(meta) for name, meta in route.items()}
-    degraded_route['calendar_list']['health'] = 'degraded'
-    registry.refresh_tools(BRAIN_A, tools, degraded_route)
-    resolver = DeterministicResolver(registry)
+def test_filters_on_health_effect_and_source_type(tmp_path) -> None:
+    tools, routes = snapshot()
+    routes = {fn: dict(meta) for fn, meta in routes.items()}
+    routes['calendar_list']['health'] = 'degraded'
+    reg = CapabilityRegistry(tmp_path)
+    reg.refresh_tools(FIRST, tools, routes)
+    picker = DeterministicResolver(reg)
 
-    read_only_effects = frozenset({'none', 'read'})
-    builtin_only = frozenset({'builtin'})
-    by_health = resolver.resolve('xem lịch', BRAIN_A, ActorPolicy(mode='full'))
-    assert by_health['miss_class'] == 'health'
-    by_effect = resolver.resolve(
-        'xóa lịch', BRAIN_A, ActorPolicy(mode='full', allowed_effects=read_only_effects)
+    def miss(query, **policy):
+        return picker.resolve(query, FIRST, ActorPolicy(mode='full', **policy))['miss_class']
+
+    assert miss('xem lịch') == 'health'
+    assert miss('xóa lịch', allowed_effects=frozenset({'none', 'read'})) == 'side_effect'
+    assert miss('xóa lịch', allowed_source_types=frozenset({'builtin'})) == 'source_type'
+
+
+def test_shadow_refresh_stays_off_the_hot_path_and_is_fast(tmp_path) -> None:
+    main_py = (SERVER / 'main.py').read_text(encoding='utf-8')
+    for needle in ('_track_shadow_task(observe())', 'await asyncio.to_thread('):
+        assert needle in main_py
+
+    # Bury the real tools under 250 unrelated plugin tools.
+    tools, routes = snapshot()
+    for n in range(250):
+        fn = 'unrelated_%03d' % n
+        tools.append(make_tool(fn, f'Synthetic unrelated capability number {n}'))
+        routes[fn] = make_route('plugin', f'p{n}', 'read', 'readonly')
+    reg = CapabilityRegistry(tmp_path)
+    reg.refresh_tools(FIRST, tools, routes)
+    picker = DeterministicResolver(reg)
+
+    t0 = time.perf_counter()
+    tops = set()
+    for _ in range(30):
+        report = picker.resolve('ghi note vào vault', FIRST, ActorPolicy(mode='safe'))
+        tops.add(picked_names(report)[0])
+    took = time.perf_counter() - t0
+    assert tops == {'vault_write'}
+    assert took < 2.0
+
+
+def test_shadow_trace_keeps_neither_query_nor_schema(tmp_path) -> None:
+    report = DeterministicResolver(filled_registry(tmp_path / 'registry')).resolve(
+        'PRIVATE QUERY MUST NOT PERSIST ghi note', FIRST, ActorPolicy(mode='safe')
     )
-    assert by_effect['miss_class'] == 'side_effect'
-    by_source = resolver.resolve(
-        'xóa lịch', BRAIN_A, ActorPolicy(mode='full', allowed_source_types=builtin_only)
+    observer = ObserveRuntime(
+        tmp_path / 'runtime',
+        settings_reader=lambda: {'context_runtime': {'mode': 'shadow', 'retention_days': 14}},
     )
-    assert by_source['miss_class'] == 'source_type'
+    trace = observer.start_turn('sid', FIRST, 'dashboard')
+    observer.record_shadow_resolution(trace, report)
+    observer.finish(trace)
+    observer.close()
 
-
-def test_shadow_refresh_is_off_hot_path_and_resolver_latency_is_bounded(tmp_path) -> None:
-    main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
-    assert '_track_shadow_task(observe())' in main_source
-    assert 'await asyncio.to_thread(' in main_source
-
-    # Pad the snapshot with 250 irrelevant plugin tools.
-    tools, route = _snapshot()
-    for number in range(250):
-        filler_name = f'unrelated_{number:03d}'
-        tools.append(_tool(filler_name, f'Synthetic unrelated capability number {number}'))
-        route[filler_name] = _route('plugin', f'p{number}', 'read', 'readonly')
-    registry = CapabilityRegistry(tmp_path)
-    registry.refresh_tools(BRAIN_A, tools, route)
-    resolver = DeterministicResolver(registry)
-
-    started = time.perf_counter()
-    reports = [
-        resolver.resolve('ghi note vào vault', BRAIN_A, ActorPolicy(mode='safe')) for _ in range(30)
-    ]
-    elapsed = time.perf_counter() - started
-    assert all(report['selected'][0]['name'] == 'vault_write' for report in reports)
-    assert elapsed < 2.0
-
-
-def test_shadow_report_persists_no_query_or_schema(tmp_path) -> None:
-    registry = _loaded_registry(tmp_path / 'registry')
-    report = DeterministicResolver(registry).resolve(
-        'PRIVATE QUERY MUST NOT PERSIST ghi note', BRAIN_A, ActorPolicy(mode='safe')
+    db_file = tmp_path / 'runtime' / 'runtime.db'
+    raw = db_file.read_bytes()
+    for secret in (b'PRIVATE QUERY MUST NOT PERSIST', b'"properties"'):
+        assert secret not in raw
+    row = (
+        sqlite3.connect(db_file)
+        .execute("SELECT payload_json FROM runtime_events WHERE event_type='resolver.shadow'")
+        .fetchone()
     )
-    runtime = ObserveRuntime(tmp_path / 'runtime', settings_reader=_runtime_settings)
-    trace = runtime.start_turn('sid', BRAIN_A, 'dashboard')
-    runtime.record_shadow_resolution(trace, report)
-    runtime.finish(trace)
-    runtime.close()
-
-    db_path = tmp_path / 'runtime' / 'runtime.db'
-    db_bytes = db_path.read_bytes()
-    assert b'PRIVATE QUERY MUST NOT PERSIST' not in db_bytes
-    assert b'"properties"' not in db_bytes
-    conn = sqlite3.connect(db_path)
-    stored_payload = conn.execute(
-        "SELECT payload_json FROM runtime_events WHERE event_type='resolver.shadow'"
-    ).fetchone()[0]
-    assert 'query_hash' in stored_payload
-    assert 'selected_ids' in stored_payload
+    payload = row[0]
+    assert 'query_hash' in payload and 'selected_ids' in payload
 
 
-def test_corrupt_registry_is_quarantined_and_rebuilt(tmp_path) -> None:
-    (tmp_path / 'capability_registry.db').write_bytes(b'not-a-sqlite-database')
-    registry = CapabilityRegistry(tmp_path)
-    integrity = registry.integrity_check(BRAIN_A)
-    assert integrity['ok'] is True
-    assert list(tmp_path.glob('capability_registry.db.corrupt-*'))
+def test_a_corrupt_registry_file_is_set_aside_and_rebuilt(tmp_path) -> None:
+    db_file = tmp_path / 'capability_registry.db'
+    db_file.write_bytes(b'not-a-sqlite-database')
+    assert CapabilityRegistry(tmp_path).integrity_check(FIRST)['ok'] is True
+    assert len(list(tmp_path.glob('capability_registry.db.corrupt-*'))) > 0
 
 
 if __name__ == '__main__':

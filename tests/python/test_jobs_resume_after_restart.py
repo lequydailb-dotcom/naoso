@@ -1,16 +1,17 @@
-"""Background jobs and workflow runs a restart cut short (owner, 16/11/2026).
+"""Background jobs and workflow runs interrupted by a restart (owner, 16/11/2026).
 
     python tests/python/test_jobs_resume_after_restart.py
 
-Owner: "Những việc nào đang dang dở kể cả ở cộng sự, ở chat hay team và workflow, khởi động lại server sau khi update
-cũng phải khởi động lại tất cả các tiến trình".
+The owner asked: "Những việc nào đang dang dở kể cả ở cộng sự, ở chat hay team và workflow,
+khởi động lại server sau khi update cũng phải khởi động lại tất cả các tiến trình".
 
-- A Kanban job (also an assistant's assigned job) that was running goes back to the queue at once when the process
-  starts, with the attempt of the dead run given back. Before, it waited out its 90 s lease and the cut cost one of its
-  three attempts, and on Windows every update is a hard kill.
-- A workflow run that was running no longer says "running" for ever: it is closed with the reason, and a run the owner
-  started in the workflow's chat leaves one line there.
-Real stores on temp SQLite, no model call.
+- A Kanban job (an assistant's assigned job too) that was mid-run returns to the queue the
+  moment the process starts, and the attempt its dead run used is refunded. Previously it sat
+  out its 90 s lease and lost one of its three attempts, and on Windows every update kills
+  the process outright.
+- A workflow run caught mid-run no longer shows "running" forever: it is closed with the
+  reason, and a run the owner launched from the workflow's chat leaves one line there.
+Real stores on temporary SQLite files, no model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -21,165 +22,188 @@ from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-jobs-resume-')
 os.environ['BRAINS_DIR'] = tempfile.mkdtemp(prefix='naota-jobs-resume-brains-')
-TMP = Path(tempfile.mkdtemp(prefix='naota-jobs-resume-w-'))
+WORK_DIR = Path(tempfile.mkdtemp(prefix='naota-jobs-resume-w-'))
 
 from task_store import TaskStore  # noqa: E402
 import workflow_runs  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:500]}' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += f'  {str(detail)[:500]}'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-# ---------- Kanban: back to the queue at boot, the attempt given back ----------
-store = TaskStore(TMP / 'kanban.sqlite3')
-root = str(TMP / 'brain')
-Path(root).mkdir()
-other = str(TMP / 'brain2')
-Path(other).mkdir()
-tid = store.enqueue(root, 'Viết báo cáo', 'làm', capability='files', status='ready')
-waiting = store.enqueue(root, 'Việc chờ', 'làm', capability='files', status='ready')
-far = store.enqueue(other, 'Việc brain khác', 'làm', capability='files', status='ready')
+def make_brain(name):
+    folder = WORK_DIR / name
+    folder.mkdir()
+    return str(folder)
+
+
+# Kanban: back in the queue at boot, with the attempt refunded.
+tasks = TaskStore(WORK_DIR / 'kanban.sqlite3')
+brain = make_brain('brain')
+other_brain = make_brain('brain2')
+
+
+def ready_job(board, title):
+    return tasks.enqueue(board, title, 'làm', capability='files', status='ready')
+
+
+def job(task_id):
+    return tasks.get_task(task_id)
+
+
+report_job = ready_job(brain, 'Viết báo cáo')
+queued_job = ready_job(brain, 'Việc chờ')
+foreign_job = ready_job(other_brain, 'Việc brain khác')
 check(
-    'setup: the job is claimed and running, one attempt used',
-    store.claim(tid, 'old-worker')
-    and store.claim(far, 'old-worker')
-    and store.get_task(tid)['status'] == 'running'
-    and store.get_task(tid)['attempts'] == 1,
-    store.get_task(tid),
+    'setup: the job is claimed and running with one attempt spent',
+    tasks.claim(report_job, 'old-worker')
+    and tasks.claim(foreign_job, 'old-worker')
+    and job(report_job)['status'] == 'running'
+    and job(report_job)['attempts'] == 1,
+    job(report_job),
 )
-lease = store.get_task(tid)['claim_expires_at']
+lease_ends = job(report_job)['claim_expires_at']
 check(
-    'its lease has not run out: the old sweep would still leave it alone',
-    lease > time.time() and store.reclaim_stale(root, set()) == 0,
+    'the lease is still valid, so the old stale sweep would skip it',
+    lease_ends > time.time() and tasks.reclaim_stale(brain, set()) == 0,
 )
-n = store.reclaim_boot(root)
-t = store.get_task(tid)
+reclaimed = tasks.reclaim_boot(brain)
+after_boot = job(report_job)
 check(
-    'at boot the cut job goes back to the queue at once',
-    n == 1 and t['status'] == 'ready' and t['claimed_by'] == '' and t['claim_expires_at'] == 0,
-    t,
+    'on boot the interrupted job goes straight back to the queue',
+    reclaimed == 1
+    and after_boot['status'] == 'ready'
+    and after_boot['claimed_by'] == ''
+    and after_boot['claim_expires_at'] == 0,
+    after_boot,
 )
-check('the attempt the dead run took is given back', t['attempts'] == 0, t['attempts'])
-runs = store.list_runs(tid)
 check(
-    'the dead run is closed as stale with the reason',
+    'the attempt used by the dead run is refunded',
+    after_boot['attempts'] == 0,
+    after_boot['attempts'],
+)
+runs = tasks.list_runs(report_job)
+check(
+    'the dead run is closed as stale, with the reason',
     runs and runs[0]['status'] == 'stale' and runs[0]['error'] == 'server restarted',
     runs,
 )
 check(
-    'a job that was only waiting, and a job of another brain, are not touched',
-    store.get_task(waiting)['status'] == 'ready'
-    and store.get_task(waiting)['attempts'] == 0
-    and store.get_task(far)['status'] == 'running',
+    'a job that was only queued and a job on another brain stay as they were',
+    job(queued_job)['status'] == 'ready'
+    and job(queued_job)['attempts'] == 0
+    and job(foreign_job)['status'] == 'running',
 )
 check(
-    'the job can be taken again right away',
-    store.claim(tid, 'new-worker') is not None and store.get_task(tid)['attempts'] == 1,
+    'the job can be claimed again immediately',
+    tasks.claim(report_job, 'new-worker') is not None and job(report_job)['attempts'] == 1,
 )
-store.reclaim_boot(root)
-check('a second cut is forgiven too', store.get_task(tid)['attempts'] == 0)
-store.claim(tid, 'w3')
-store.reclaim_boot(root)
+tasks.reclaim_boot(brain)
+check('a second interruption is refunded as well', job(report_job)['attempts'] == 0)
+tasks.claim(report_job, 'w3')
+tasks.reclaim_boot(brain)
 check(
-    'a third cut costs the attempt: a job that keeps bringing the server down cannot run for ever',
-    store.get_task(tid)['status'] == 'ready' and store.get_task(tid)['attempts'] == 1,
-    store.get_task(tid),
+    'the third interruption keeps the attempt, so a job that crashes the server cannot loop',
+    job(report_job)['status'] == 'ready' and job(report_job)['attempts'] == 1,
+    job(report_job),
 )
-check('nothing running: nothing reclaimed', store.reclaim_boot(root) == 0)
+check('with nothing running there is nothing to reclaim', tasks.reclaim_boot(brain) == 0)
 
-# ---------- workflow runs ----------
-wr = workflow_runs.WorkflowRunStore(TMP / 'runs.sqlite3')
-cut = wr.bat_dau(
-    brain='b', slug='bao-cao', name='Báo cáo tuần', input='chạy', source='web', session_id='s-web'
-)
-wr.ghi_buoc(cut, 0, agent='Lan', task='Thu số liệu')
-wr.ghi_buoc(cut, 0, output='xong số liệu')
-wr.ghi_buoc(cut, 1, agent='Minh', task='Viết báo cáo')
-bg = wr.bat_dau(brain='b', slug='bao-cao', name='Báo cáo tuần', input='chạy', source='kanban')
-waiting_run = wr.bat_dau(
+# Workflow runs.
+runs_store = workflow_runs.WorkflowRunStore(WORK_DIR / 'runs.sqlite3')
+REPORT_WORKFLOW = {'brain': 'b', 'slug': 'bao-cao', 'name': 'Báo cáo tuần', 'input': 'chạy'}
+web_run = runs_store.bat_dau(**REPORT_WORKFLOW, source='web', session_id='s-web')
+runs_store.ghi_buoc(web_run, 0, agent='Lan', task='Thu số liệu')
+runs_store.ghi_buoc(web_run, 0, output='xong số liệu')
+runs_store.ghi_buoc(web_run, 1, agent='Minh', task='Viết báo cáo')
+background_run = runs_store.bat_dau(**REPORT_WORKFLOW, source='kanban')
+approval_run = runs_store.bat_dau(
     brain='b', slug='duyet', name='Duyệt', input='x', source='web', session_id='s-wait'
 )
-wr.ket_thuc(waiting_run, 'waiting', task_id='t1')
-done_run = wr.bat_dau(brain='b', slug='xong', name='Xong', input='x', source='web')
-wr.ket_thuc(done_run, 'done', output='ok')
-boot = time.time() + 1
-rows = wr.close_cut(boot, 'Máy chủ khởi động lại giữa chừng')
+runs_store.ket_thuc(approval_run, 'waiting', task_id='t1')
+finished_run = runs_store.bat_dau(brain='b', slug='xong', name='Xong', input='x', source='web')
+runs_store.ket_thuc(finished_run, 'done', output='ok')
+boot_time = time.time() + 1
+RESTART_REASON = 'Máy chủ khởi động lại giữa chừng'
+closed_rows = runs_store.close_cut(boot_time, RESTART_REASON)
 check(
-    'the two runs that were running are closed with the reason',
-    sorted(r['id'] for r in rows) == sorted([cut, bg])
-    and wr.lay(cut)['status'] == 'error'
-    and wr.lay(cut)['error'] == 'Máy chủ khởi động lại giữa chừng'
-    and wr.lay(bg)['status'] == 'error',
-    [(r['id'], r['status']) for r in rows],
+    'both runs that were mid-run are closed with the reason',
+    sorted(row['id'] for row in closed_rows) == sorted([web_run, background_run])
+    and runs_store.lay(web_run)['status'] == 'error'
+    and runs_store.lay(web_run)['error'] == RESTART_REASON
+    and runs_store.lay(background_run)['status'] == 'error',
+    [(row['id'], row['status']) for row in closed_rows],
+)
+summary = {row['id']: (row['source'], row['session_id'], len(row['steps'])) for row in closed_rows}
+check(
+    'each closed row tells who started it and how many steps it reached',
+    summary == {web_run: ('web', 's-web', 2), background_run: ('kanban', '', 0)},
+    closed_rows,
 )
 check(
-    'the closed rows say who started them and how far they got',
-    {r['id']: (r['source'], r['session_id'], len(r['steps'])) for r in rows}
-    == {cut: ('web', 's-web', 2), bg: ('kanban', '', 0)},
-    rows,
-)
-check(
-    'a run awaiting approval and a finished run are left as they are',
-    wr.lay(waiting_run)['status'] == 'waiting' and wr.lay(done_run)['status'] == 'done',
+    'runs waiting for approval or already done are left alone',
+    runs_store.lay(approval_run)['status'] == 'waiting'
+    and runs_store.lay(finished_run)['status'] == 'done',
 )
 time.sleep(0.01)
-fresh = wr.bat_dau(brain='b', slug='moi', name='Mới', input='x', source='web')
+current_run = runs_store.bat_dau(brain='b', slug='moi', name='Mới', input='x', source='web')
 check(
-    'a run started by THIS process is never closed',
-    wr.close_cut(boot - 2, 'x') == [] and wr.lay(fresh)['status'] == 'running',
+    'a run started by the current process is never closed',
+    runs_store.close_cut(boot_time - 2, 'x') == []
+    and runs_store.lay(current_run)['status'] == 'running',
 )
 
-# ---------- the host: the workflow chat gets one line, the scheduler-owned run does not ----------
+# The host: the workflow's chat gets a single line, the scheduler's own run gets none.
 import main  # noqa: E402
 
 sessions = main.get_store()
-sid = sessions.create_session(brain='brain', channel='workflow:bao-cao')
-mst = workflow_runs.get_store()
-web = mst.bat_dau(
-    brain='brain', slug='bao-cao', name='Báo cáo tuần', input='chạy', source='web', session_id=sid
-)
-mst.ghi_buoc(web, 0, agent='Lan', task='Thu số liệu')
-mst.ghi_buoc(web, 0, output='xong')
-kb = mst.bat_dau(brain='brain', slug='bao-cao', name='Báo cáo tuần', input='chạy', source='kanban')
+chat_session = sessions.create_session(brain='brain', channel='workflow:bao-cao')
+host_runs = workflow_runs.get_store()
+HOST_WORKFLOW = dict(REPORT_WORKFLOW, brain='brain')
+chat_run = host_runs.bat_dau(**HOST_WORKFLOW, source='web', session_id=chat_session)
+host_runs.ghi_buoc(chat_run, 0, agent='Lan', task='Thu số liệu')
+host_runs.ghi_buoc(chat_run, 0, output='xong')
+scheduler_run = host_runs.bat_dau(**HOST_WORKFLOW, source='kanban')
 main._PROCESS_STARTED = time.time() + 1
-closed = main.close_cut_workflow_runs()
-msgs = sessions.get_messages(sid)
+host_closed = main.close_cut_workflow_runs()
+chat_lines = sessions.get_messages(chat_session)
 check(
     'the host closes both runs',
-    sorted(r['id'] for r in closed) == sorted([web, kb]) and mst.lay(web)['status'] == 'error',
+    sorted(row['id'] for row in host_closed) == sorted([chat_run, scheduler_run])
+    and host_runs.lay(chat_run)['status'] == 'error',
+)
+notice = chat_lines[0]['content'] if chat_lines else ''
+check(
+    'the workflow chat holds one line: where it stopped, why it was not rerun, what to press',
+    len(chat_lines) == 1
+    and chat_lines[0]['role'] == 'assistant'
+    and 'Báo cáo tuần' in notice
+    and '1 bước' in notice
+    and 'Chạy' in notice,
+    chat_lines,
 )
 check(
-    "the workflow's chat keeps one line: where it stopped, why it was not run again, what to press",
-    len(msgs) == 1
-    and msgs[0]['role'] == 'assistant'
-    and 'Báo cáo tuần' in msgs[0]['content']
-    and '1 bước' in msgs[0]['content']
-    and 'Chạy' in msgs[0]['content'],
-    msgs,
+    'a second pass adds no second line',
+    main.close_cut_workflow_runs() == [] and len(sessions.get_messages(chat_session)) == 1,
 )
+tasks_source = (SERVER / 'tasks.py').read_text(encoding='utf-8')
 check(
-    'running it twice says nothing twice',
-    main.close_cut_workflow_runs() == [] and len(sessions.get_messages(sid)) == 1,
+    'the Kanban feature reclaims once per process and before it starts dispatching',
+    'self.store.reclaim_boot(board)' in tasks_source
+    and tasks_source.index('self._reclaim_after_restart()\n')
+    < tasks_source.index('asyncio.create_task(self._dispatch_forever()'),
 )
-src = (SERVER / 'tasks.py').read_text(encoding='utf-8')
-check(
-    'the Kanban feature reclaims once per process, before it dispatches',
-    'self.store.reclaim_boot(board)' in src
-    and src.index('self._reclaim_after_restart()\n')
-    < src.index('asyncio.create_task(self._dispatch_forever()'),
-)
-check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
+check('this file has no em dash', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 
-if fails:
-    print(f'\nFAILED {len(fails)}: ' + '; '.join(fails))
+if failures:
+    print(f'\nFAILED {len(failures)}: ' + '; '.join(failures))
     raise SystemExit(1)
 print('\nALL OK')

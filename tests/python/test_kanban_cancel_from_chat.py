@@ -15,27 +15,26 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import importlib.util
 import os
+import sys
 import tempfile
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-cancel-'))
 
 import plugins_host  # noqa: E402
-import tasks as tasks_mod  # noqa: E402
+import tasks  # noqa: E402
 import turn_context  # noqa: E402
-from tasks import TasksDeps  # noqa: E402
-from tasks import TasksFeature  # noqa: E402
 
 TASK_PLUGIN_FILE = ROOT / 'system' / 'plugins' / 'naota-task' / 'plugin.py'
 
 
-async def _empty_workflow_stream(*_args, **_kwargs):
-    # An async generator that yields nothing: no workflow runs in these tests.
-    if False:
-        yield {}
+async def no_workflow_events(*_args, **_kwargs):
+    # No workflow ever runs here, so this async generator ends without yielding.
+    return
+    yield {}
 
 
-async def _accept_report(*_args, **_kwargs):
+async def report_delivered(*_args, **_kwargs):
     return True
 
 
@@ -50,18 +49,20 @@ def build_feature(tmp_path):
         # A real directory names itself; any other value falls back to ours.
         return name if name and Path(name).is_dir() else str(own_brain)
 
-    deps = TasksDeps(
-        brain_root=resolve_brain,
-        atomic_write_text=lambda path, text: None,
-        execute_workflow=_empty_workflow_stream,
-        workflows_dir=lambda brain: Path(brain) / 'workflows',
-        build_system_prompt=lambda brain: '',
-        aux_model=lambda: None,
-        safe_tools=['Read', 'Write'],
-        state_dir=tmp_path / 'state',
-        report=_accept_report,
+    feature = tasks.TasksFeature(
+        tasks.TasksDeps(
+            brain_root=resolve_brain,
+            atomic_write_text=lambda path, text: None,
+            execute_workflow=no_workflow_events,
+            workflows_dir=lambda brain: Path(brain) / 'workflows',
+            build_system_prompt=lambda brain: '',
+            aux_model=lambda: None,
+            safe_tools=['Read', 'Write'],
+            state_dir=tmp_path / 'state',
+            report=report_delivered,
+        )
     )
-    return TasksFeature(deps), str(own_brain), str(foreign_brain)
+    return feature, str(own_brain), str(foreign_brain)
 
 
 def queue_ready_job(feature, brain, title='Report'):
@@ -92,16 +93,14 @@ def load_task_plugin():
 
 
 def tool_context(vault):
-    class ToolContext:
-        vault_root = vault
-
-    return ToolContext()
+    """The smallest plugin context: only the brain folder the tool runs in."""
+    return type('ToolContext', (), {'vault_root': vault})()
 
 
 # Shared cancel service ------------------------------------------------------
 
 
-def test_cancel_moves_a_queued_job_and_logs_the_reason(tmp_path):
+def test_queued_job_is_cancelled_with_the_reason_in_its_log(tmp_path):
     feature, brain, _ = build_feature(tmp_path)
     task_id = queue_ready_job(feature, brain)
 
@@ -113,7 +112,7 @@ def test_cancel_moves_a_queued_job_and_logs_the_reason(tmp_path):
     assert expected_event in event_log(feature, task_id)
 
 
-def test_the_page_button_keeps_its_exact_log_line(tmp_path):
+def test_tasks_page_button_writes_the_same_log_line_as_before(tmp_path):
     # With no reason and no caller given, the log line must stay as the page wrote it.
     feature, brain, _ = build_feature(tmp_path)
     task_id = queue_ready_job(feature, brain)
@@ -121,7 +120,7 @@ def test_the_page_button_keeps_its_exact_log_line(tmp_path):
     assert ('operator_move', 'ready -> cancelled: operator cancel') in event_log(feature, task_id)
 
 
-def test_cancel_refuses_unknown_other_brain_and_finished_jobs(tmp_path):
+def test_unknown_foreign_and_finished_jobs_are_not_cancelled(tmp_path):
     feature, brain, foreign = build_feature(tmp_path)
 
     missing = asyncio.run(feature.cancel('nope', brain=brain))
@@ -143,14 +142,19 @@ def test_cancel_refuses_unknown_other_brain_and_finished_jobs(tmp_path):
         assert status_of(feature, task_id) == end_state
 
 
-def test_page_route_goes_through_the_shared_cancel(tmp_path):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
+def page_client(feature):
+    """A test client for an app that mounts only the Tasks routes."""
+    import fastapi
+    import fastapi.testclient
 
-    feature, brain, _ = build_feature(tmp_path)
-    app = FastAPI()
+    app = fastapi.FastAPI()
     app.include_router(feature.router)
-    client = TestClient(app)
+    return fastapi.testclient.TestClient(app)
+
+
+def test_tasks_page_route_uses_the_shared_cancel(tmp_path):
+    feature, brain, _ = build_feature(tmp_path)
+    client = page_client(feature)
 
     def post_cancel(task_id, brain_name):
         return client.post('/kanban/task/cancel', data={'id': task_id, 'brain': brain_name}).json()
@@ -176,9 +180,9 @@ def test_page_route_goes_through_the_shared_cancel(tmp_path):
 # The naota_task chat tool ---------------------------------------------------
 
 
-def test_chat_tool_cancels_a_queued_job(tmp_path, monkeypatch):
+def test_naota_task_tool_cancels_a_queued_job(tmp_path, monkeypatch):
     feature, brain, foreign = build_feature(tmp_path)
-    monkeypatch.setattr(tasks_mod, 'current', lambda: feature)
+    monkeypatch.setattr(tasks, 'current', lambda: feature)
     plugin = load_task_plugin()
     task_id = queue_ready_job(feature, brain)
 
@@ -210,26 +214,27 @@ def test_chat_tool_cancels_a_queued_job(tmp_path, monkeypatch):
     assert reply.startswith('ERROR') and 'brain' in reply
 
 
-def test_chat_tool_stops_a_running_job_with_the_reason(tmp_path, monkeypatch):
+def test_naota_task_tool_stops_a_running_worker_and_keeps_the_reason(tmp_path, monkeypatch):
     feature, brain, _ = build_feature(tmp_path)
-    monkeypatch.setattr(tasks_mod, 'current', lambda: feature)
+    monkeypatch.setattr(tasks, 'current', lambda: feature)
     plugin = load_task_plugin()
     task_id = queue_ready_job(feature, brain)
 
     async def cancel_while_running():
         worker_started = asyncio.Event()
 
-        async def hang_forever(task):
+        async def never_finishes(task):
             worker_started.set()
             await asyncio.sleep(60)
             return 'never', '', False, {}
 
-        feature._execute = hang_forever
+        feature._execute = never_finishes
         assert await feature._claim_and_spawn(task_id)
         worker = feature._workers[task_id]
         await asyncio.wait_for(worker_started.wait(), 5)
         args = {'op': 'cancel', 'id': task_id, 'reason': 'too slow'}
         reply = await plugin._chay(args, tool_context(brain))
+        # The worker ends by being cancelled; collect it without raising.
         await asyncio.gather(worker, return_exceptions=True)
         return reply
 
@@ -239,21 +244,21 @@ def test_chat_tool_stops_a_running_job_with_the_reason(tmp_path, monkeypatch):
     reason = 'worker cancelled (chat): too slow'
     assert task['status'] == 'cancelled' and task['block_reason'] == reason, task['block_reason']
     assert ('cancelled', reason) in event_log(feature, task_id)
-    # The pending reason is consumed once the worker has gone.
+    # Once the worker is gone its pending reason has been used up.
     assert not feature._cancel_reasons
 
 
 # Permission levels ----------------------------------------------------------
 
 
-def test_cancel_is_gated_exactly_like_fix():
+def test_cancel_has_the_same_permission_gate_as_fix():
     handler_ops = []
 
-    def handler(args, ctx):
+    def remember_op(args, ctx):
         handler_ops.append(args.get('op'))
         return 'ran'
 
-    tool = {'handler': handler, 'min_mode': 'safe', 'name': 'naota_task'}
+    tool = {'handler': remember_op, 'min_mode': 'safe', 'name': 'naota_task'}
 
     def blocked_and_ran(op, mode, as_bot=False):
         """Return (was the call refused, did the handler actually run)."""
@@ -262,13 +267,14 @@ def test_cancel_is_gated_exactly_like_fix():
             turn = turn_context.make('telegram', sender_id='u1', chat_id='c1', la_chu=False)
             turn['bot_id'] = 'bot_abc'
             token = turn_context.bind(turn)
+        handler_ops.clear()
+        call = plugins_host._make_call(tool, None, mode)
         try:
-            handler_ops.clear()
-            reply = asyncio.run(plugins_host._make_call(tool, None, mode)({'op': op, 'id': 'k1'}))
-            return reply.startswith('ERROR') or reply != 'ran', bool(handler_ops)
+            reply = asyncio.run(call({'op': op, 'id': 'k1'}))
         finally:
             if token is not None:
                 turn_context.reset(token)
+        return reply.startswith('ERROR') or reply != 'ran', bool(handler_ops)
 
     for mode in ('full', 'auto', 'suggest', 'gated'):
         for as_bot in (False, True):
@@ -291,11 +297,9 @@ def test_cancel_is_gated_exactly_like_fix():
 
 
 if __name__ == '__main__':
-    import sys
-
-    try:
-        import pytest
-    except ImportError:
+    if importlib.util.find_spec('pytest') is None:
         print('skipped: pytest is not installed')
         sys.exit(0)
+    import pytest
+
     sys.exit(pytest.main([__file__, '-q']))

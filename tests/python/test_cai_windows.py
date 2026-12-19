@@ -1,30 +1,31 @@
-"""Cài mới trên Windows: dò CLI không được phụ thuộc mình PATH. Chạy tay / CI:
+"""Fresh install on Windows: finding the CLIs must not rely on PATH alone. Run by hand or in CI:
 
     python tests/run.py cai_windows
 
-Ba triệu chứng đã được báo khi nhờ Claude cài Naota trên máy Windows mới, cả ba đều
-cùng một gốc:
+Three symptoms came in from people who asked Claude to install Naota on a new Windows machine, all
+with one root:
 
-  1. Cài xong, mở localhost:7777, đăng nhập thì báo "thiếu CLI".
-  2. Nhờ Claude sửa thì chat được, nhưng cài thêm Antigravity CLI xong là Claude Code lại bị
-     báo "chưa cài" và bắt cài lại từ đầu.
-  3. Có lúc còn báo thiếu claude-agent-sdk.
+  1. Install done, open localhost:7777, sign in, and it says "missing CLI".
+  2. After Claude fixes that, chat works, but installing Antigravity CLI afterwards makes Claude
+     Code show up as "not installed" again and demand a full reinstall.
+  3. Sometimes it also complains that claude-agent-sdk is missing.
 
-Gốc bệnh:
-  - Naota dò binary bằng PATH cộng một danh sách thư mục mà TOÀN BỘ là đường Unix/mac
-    (/opt/homebrew, ~/.npm-global...). Trên Windows danh sách đó vô dụng.
-  - PATH trên Windows nằm trong registry và bị mọi installer ghi vào. `setx` CẮT PATH ở 1024
-    ký tự, nên một installer khác (đúng như Antigravity) có thể xoá sạch `%APPDATA%\\npm` khỏi
-    PATH, làm một CLI vẫn nằm nguyên trên ổ đĩa trở thành "chưa cài".
-  - Tiến trình server giữ PATH của LÚC NÓ BẬT, nên cài CLI sau đó thì nó không thấy.
-  - setup.bat không kiểm mã lỗi của `pip install`, nên pip hỏng mà vẫn chạy tiếp và người dùng
-    chỉ gặp lỗi "thiếu SDK" ở tận màn đăng nhập.
+The root:
+  - Naota looked for binaries on PATH plus a folder list made ENTIRELY of Unix/mac paths
+    (/opt/homebrew, ~/.npm-global...). On Windows that list is useless.
+  - Windows keeps PATH in the registry and every installer writes to it. `setx` TRUNCATES PATH at
+    1024 characters, so another installer (Antigravity, exactly) can wipe `%APPDATA%\\npm` out of
+    PATH, and a CLI still sitting on disk becomes "not installed".
+  - The server process keeps the PATH it STARTED with, so a CLI installed later stays invisible.
+  - setup.bat ignored the exit code of `pip install`, so a broken pip ran on and the user only met
+    "missing SDK" on the sign-in screen.
 
-Phủ: dò binary (nhớ lại chỗ đã thấy, thư mục Windows, env override), câu báo thiếu CLI nói đủ
-việc cần làm, và ba file cài (install.ps1, setup.bat, install.sh) cài đủ BỐN CLI.
+Covered: binary lookup (remembering where it was found, Windows folders, env overrides), a
+missing-CLI message that lists everything to do, and the three installers (install.ps1, setup.bat,
+install.sh) installing all FOUR CLIs.
 
-KHÔNG chạm mạng.
-KHÔNG dùng ký tự em dash.
+NO network.
+NO em dash character.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -38,232 +39,238 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-caiwin-')
 
 import claude_cli as cc  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed.append(label)
 
 
-def _binary_gia(thu_muc: Path, ten: str) -> Path:
-    thu_muc.mkdir(parents=True, exist_ok=True)
-    f = thu_muc / ten
-    f.write_text('#!/bin/sh\necho gia\n', encoding='utf-8')
-    f.chmod(f.stat().st_mode | stat.S_IEXEC)
-    return f
+def fresh_dir(prefix):
+    return Path(tempfile.mkdtemp(prefix=prefix))
 
 
-# ============================================================
-# 1. NHỚ chỗ đã thấy: PATH bị cắt cụt vẫn tìm ra binary còn trên ổ đĩa
-# ============================================================
-_bin_dir = Path(tempfile.mkdtemp(prefix='naota-fakebin-'))
-_fake = _binary_gia(_bin_dir, 'naotafakecli')
-_path_that = os.environ.get('PATH', '')
-os.environ['PATH'] = str(_bin_dir)
-check('tìm được binary trên PATH', cc.tim_binary('naotafakecli') == str(_fake))
+def fake_binary(folder: Path, name: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    exe = folder / name
+    exe.write_text('#!/bin/sh\necho gia\n', encoding='utf-8')
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    return exe
 
-# Đây là ca Antigravity: PATH bị một installer khác ghi đè/cắt cụt, binary KHÔNG mất.
-os.environ['PATH'] = str(Path(tempfile.mkdtemp(prefix='naota-empty-')))
-cc._BIN_NHO['data'] = None  # tiến trình mới: đọc lại bản nhớ từ file
-check('PATH bị cắt cụt vẫn dùng lại được chỗ đã nhớ', cc.tim_binary('naotafakecli') == str(_fake))
-check(
-    'bản nhớ ghi xuống file trong STATE_DIR',
-    (Path(os.environ['NAOTA_STATE_DIR']) / 'bin_paths.json').exists(),
-)
 
-# Gỡ THẬT thì phải báo là chưa cài - bản nhớ không được biến thành lời nói dối.
-_fake.unlink()
-cc._BIN_NHO['data'] = None
+def read(base, *parts):
+    return base.joinpath(*parts).read_text(encoding='utf-8')
+
+
+def forget_memory():
+    """Make the module reload its remembered paths from disk, as a new process would."""
+    cc._BIN_NHO['data'] = None
+
+
+# ---- 1. REMEMBERING where a binary was: a truncated PATH still finds what is on disk ----
+original_path = os.environ.get('PATH', '')
+bin_dir = fresh_dir('naota-fakebin-')
+fake = fake_binary(bin_dir, 'naotafakecli')
+os.environ['PATH'] = str(bin_dir)
+check('tìm được binary trên PATH', cc.tim_binary('naotafakecli') == str(fake))
+
+# The Antigravity case: another installer overwrote or truncated PATH, the binary is still there.
+os.environ['PATH'] = str(fresh_dir('naota-empty-'))
+forget_memory()
+check('PATH bị cắt cụt vẫn dùng lại được chỗ đã nhớ', cc.tim_binary('naotafakecli') == str(fake))
+memory_file = Path(os.environ['NAOTA_STATE_DIR']) / 'bin_paths.json'
+check('bản nhớ ghi xuống file trong STATE_DIR', memory_file.exists())
+
+# A REAL uninstall must read as not installed: the memory must not turn into a lie.
+fake.unlink()
+forget_memory()
 check('gỡ CLI thật thì trả None, không giữ đường dẫn chết', cc.tim_binary('naotafakecli') is None)
-os.environ['PATH'] = _path_that
+os.environ['PATH'] = original_path
 
-# ============================================================
-# 2. Thư mục cài của Windows
-# ============================================================
+# ---- 2. Windows install folders ----
+WIN_DIRS = cc._THU_MUC_BIN_WINDOWS
+
+
+def listed(*needles):
+    return any(all(n in entry for n in needles) for entry in WIN_DIRS)
+
+
 check(
     'danh sách thư mục Windows có npm global, nvm, volta, scoop',
-    any('npm' in m for m in cc._THU_MUC_BIN_WINDOWS)
-    and any('NVM' in m for m in cc._THU_MUC_BIN_WINDOWS)
-    and any('Volta' in m for m in cc._THU_MUC_BIN_WINDOWS)
-    and any('scoop' in m for m in cc._THU_MUC_BIN_WINDOWS),
+    all(listed(word) for word in ('npm', 'NVM', 'Volta', 'scoop')),
 )
-check(
-    'có cả %LOCALAPPDATA%\\npm, không chỉ %APPDATA%\\npm',
-    any('LOCALAPPDATA' in m and 'npm' in m for m in cc._THU_MUC_BIN_WINDOWS),
-)
-# Bung biến môi trường: biến không tồn tại thì BỎ, không được trả về chuỗi còn dấu %.
-_tmp_appdata = tempfile.mkdtemp(prefix='naota-appdata-')
-os.environ['APPDATA'] = _tmp_appdata
-Path(_tmp_appdata, 'npm').mkdir(exist_ok=True)
+check('có cả %LOCALAPPDATA%\\npm, không chỉ %APPDATA%\\npm', listed('LOCALAPPDATA', 'npm'))
+# Expanding variables: an unset variable drops the entry instead of leaving a string with % in it.
+appdata = tempfile.mkdtemp(prefix='naota-appdata-')
+os.environ['APPDATA'] = appdata
+Path(appdata, 'npm').mkdir(exist_ok=True)
 os.environ.pop('NVM_SYMLINK', None)
-_dirs = cc._thu_muc_bin_windows()
+expanded = cc._thu_muc_bin_windows()
 check(
     'bung được %APPDATA%\\npm khi thư mục tồn tại',
-    any(d.endswith('npm') and _tmp_appdata in d for d in _dirs),
+    any(appdata in d and d.endswith('npm') for d in expanded),
 )
 check(
-    'biến môi trường không có thì bỏ, không trả chuỗi còn dấu %', not any('%' in d for d in _dirs)
+    'biến môi trường không có thì bỏ, không trả chuỗi còn dấu %',
+    all('%' not in d for d in expanded),
 )
 
-# ============================================================
-# 3. Env override cho cả bốn CLI (trước đây `claude` là cái duy nhất thiếu)
-# ============================================================
-_claude_gia = _binary_gia(Path(tempfile.mkdtemp(prefix='naota-cl-')), 'claude-gia')
-os.environ['NAOTA_CLAUDE_BIN'] = str(_claude_gia)
-check('NAOTA_CLAUDE_BIN chỉ thẳng được đường dẫn lạ', cc.find_claude_cli() == str(_claude_gia))
-os.environ.pop('NAOTA_CLAUDE_BIN', None)
-src_cc = (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
-src_agy = (SERVER / 'antigravity_cli.py').read_text(encoding='utf-8')
-src_grok = (SERVER / 'grok_cli.py').read_text(encoding='utf-8')
+# ---- 3. an env override for all four CLIs (`claude` used to be the one without) ----
+claude_stub = fake_binary(fresh_dir('naota-cl-'), 'claude-gia')
+os.environ['NAOTA_CLAUDE_BIN'] = str(claude_stub)
+check('NAOTA_CLAUDE_BIN chỉ thẳng được đường dẫn lạ', cc.find_claude_cli() == str(claude_stub))
+del os.environ['NAOTA_CLAUDE_BIN']
+claude_src = read(SERVER, 'claude_cli.py')
+overrides = {
+    'NAOTA_CLAUDE_BIN': claude_src,
+    'NAOTA_CODEX_BIN': claude_src,
+    'NAOTA_AGY_BIN': read(SERVER, 'antigravity_cli.py'),
+    'NAOTA_GROK_BIN': read(SERVER, 'grok_cli.py'),
+}
 check(
     'cả bốn CLI đều có cửa thoát bằng biến môi trường',
-    'NAOTA_CLAUDE_BIN' in src_cc
-    and 'NAOTA_CODEX_BIN' in src_cc
-    and 'NAOTA_AGY_BIN' in src_agy
-    and 'NAOTA_GROK_BIN' in src_grok,
+    all(var in text for var, text in overrides.items()),
 )
 
-# ============================================================
-# 4. Câu báo thiếu CLI phải nói ĐỦ ba việc
-# ============================================================
-_cau = cc.cau_thieu_cli('claude', 'Claude')
-check('câu báo có lệnh cài cụ thể', 'npm install -g @anthropic-ai/claude-code' in _cau)
-check('câu báo nhắc KHỞI ĐỘNG LẠI NAOTA (tiến trình giữ PATH cũ)', 'KHỞI ĐỘNG LẠI NAOTA' in _cau)
-check('câu báo giữ nguyên cụm cũ để người quen vẫn nhận ra', _cau.startswith('Claude CLI chưa cài'))
-for _t, _l in (
-    ('codex', 'npm install -g @openai/codex'),
-    ('agy', 'antigravity.google/cli/install'),
-    ('grok', 'x.ai/cli/install'),
-):
-    check(f'câu báo của {_t} có lệnh cài', _l in cc.cau_thieu_cli(_t))
+# ---- 4. the missing-CLI message has to say ALL three things ----
+message = cc.cau_thieu_cli('claude', 'Claude')
+check('câu báo có lệnh cài cụ thể', 'npm install -g @anthropic-ai/claude-code' in message)
+check(
+    'câu báo nhắc KHỞI ĐỘNG LẠI NAOTA (tiến trình giữ PATH cũ)',
+    'KHỞI ĐỘNG LẠI NAOTA' in message,
+)
+check(
+    'câu báo giữ nguyên cụm cũ để người quen vẫn nhận ra',
+    message.startswith('Claude CLI chưa cài'),
+)
+INSTALL_HINTS = {
+    'codex': 'npm install -g @openai/codex',
+    'agy': 'antigravity.google/cli/install',
+    'grok': 'x.ai/cli/install',
+}
+for tool, hint in INSTALL_HINTS.items():
+    check(f'câu báo của {tool} có lệnh cài', hint in cc.cau_thieu_cli(tool))
 check(
     'the missing-CLI line names the packaged-app (Claude Desktop) trap on Windows',
-    os.name != 'nt' or 'Claude Desktop' in _cau,
+    os.name != 'nt' or 'Claude Desktop' in message,
 )
 
-# Npm run from a terminal inside a packaged (MSIX) app such as Claude Desktop installs into
-# %LOCALAPPDATA%\Packages\<app>\LocalCache\Roaming\npm, invisible to a Naota started outside the app.
-_saved_win, _saved_local = cc._is_windows, os.environ.get('LOCALAPPDATA')
+# npm launched from a terminal inside a packaged (MSIX) app such as Claude Desktop installs under
+# %LOCALAPPDATA%\Packages\<app>\LocalCache\Roaming\npm, which a Naota started outside the app
+# cannot see.
+real_is_windows = cc._is_windows
+real_localappdata = os.environ.get('LOCALAPPDATA')
 try:
     cc._is_windows = lambda: True
-    _local = Path(tempfile.mkdtemp(prefix='naota-localappdata-'))
-    os.environ['LOCALAPPDATA'] = str(_local)
+    local = fresh_dir('naota-localappdata-')
+    os.environ['LOCALAPPDATA'] = str(local)
     check('no packaged copy: nothing found', cc.packaged_app_claude() is None)
-    _bin = (
-        _local
-        / 'Packages'
-        / 'Claude_test'
-        / 'LocalCache'
-        / 'Roaming'
-        / 'npm'
-        / 'node_modules'
-        / '@anthropic-ai'
-        / 'claude-code'
-        / 'bin'
-    )
-    _bin.mkdir(parents=True)
-    _exe = _bin / 'claude.exe'
-    _exe.write_bytes(b'x' * 100)
+    package_npm = local.joinpath('Packages', 'Claude_test', 'LocalCache', 'Roaming', 'npm')
+    exe_dir = package_npm.joinpath('node_modules', '@anthropic-ai', 'claude-code', 'bin')
+    exe_dir.mkdir(parents=True)
+    exe = exe_dir / 'claude.exe'
+    exe.write_bytes(b'x' * 100)
     check(
         "npm's tiny placeholder exe in a packaged app is not taken",
         cc.packaged_app_claude() is None,
     )
-    with _exe.open('r+b') as _f:
-        _f.truncate(cc._NATIVE_EXE_MIN_BYTES)
+    with open(exe, 'r+b') as handle:
+        handle.truncate(cc._NATIVE_EXE_MIN_BYTES)
     check(
         "a real Claude Code in a packaged app's private AppData is found",
-        cc.packaged_app_claude() == str(_exe),
+        cc.packaged_app_claude() == str(exe),
     )
     check(
         'the lookup falls back to it last, after PATH and the remembered path',
-        "_binary_da_nho('claude') or packaged_app_claude()" in src_cc,
+        "_binary_da_nho('claude') or packaged_app_claude()" in claude_src,
     )
     cc._is_windows = lambda: False
     check('never looked for outside Windows', cc.packaged_app_claude() is None)
 finally:
-    cc._is_windows = _saved_win
-    if _saved_local is None:
-        os.environ.pop('LOCALAPPDATA', None)
+    cc._is_windows = real_is_windows
+    if real_localappdata is not None:
+        os.environ['LOCALAPPDATA'] = real_localappdata
     else:
-        os.environ['LOCALAPPDATA'] = _saved_local
+        os.environ.pop('LOCALAPPDATA', None)
+bare_phrases = [('"Claude CLI chưa cài"', claude_src), ("'Claude CLI chưa cài'", claude_src)]
+bare_phrases.append(('"Claude CLI chưa cài"', read(SERVER, 'main.py')))
 check(
     "không còn chỗ nào trả câu trần 'Claude CLI chưa cài'",
-    '"Claude CLI chưa cài"' not in src_cc
-    and "'Claude CLI chưa cài'" not in src_cc
-    and '"Claude CLI chưa cài"' not in (SERVER / 'main.py').read_text(encoding='utf-8'),
+    not any(phrase in text for phrase, text in bare_phrases),
 )
 
-# ============================================================
-# 5. Ba file cài phải cài đủ BỐN CLI trong một lượt
-# ============================================================
-ps1 = (ROOT / 'install.ps1').read_text(encoding='utf-8')
-bat = (ROOT / 'setup.bat').read_text(encoding='utf-8')
-sh = (ROOT / 'install.sh').read_text(encoding='utf-8')
+# ---- 5. each of the three installers sets up all FOUR CLIs in one go ----
+ps1 = read(ROOT, 'install.ps1')
+bat = read(ROOT, 'setup.bat')
+sh = read(ROOT, 'install.sh')
 
-check('có install.ps1 (đường một lệnh cho Windows)', bool(ps1.strip()))
-for goi in (
+
+def has_all(text, *needles):
+    return all(n in text for n in needles)
+
+
+check('có install.ps1 (đường một lệnh cho Windows)', ps1.strip() != '')
+for package in (
     '@anthropic-ai/claude-code',
     '@openai/codex',
     'antigravity.google/cli/install.ps1',
     'x.ai/cli/install.ps1',
 ):
-    check(f'install.ps1 cài {goi}', goi in ps1)
+    check(f'install.ps1 cài {package}', package in ps1)
 check(
     "install.ps1 KIỂM mã lỗi của pip (gốc lỗi 'thiếu claude-agent-sdk')",
-    'pip install -r requirements.txt' in ps1 and '$LASTEXITCODE -ne 0' in ps1,
+    has_all(ps1, 'pip install -r requirements.txt', '$LASTEXITCODE -ne 0'),
 )
 check(
     'install.ps1 đọc lại PATH từ registry sau khi cài (kẻo tổng kết báo sai)',
-    'Refresh-Path' in ps1 and 'GetEnvironmentVariable' in ps1,
+    has_all(ps1, 'Refresh-Path', 'GetEnvironmentVariable'),
 )
 check(
     'install.ps1 không hỏi gì giữa đường (agent chạy được không cần người bấm)',
-    'pause' not in ps1.lower() and 'Read-Host' not in ps1,
+    'Read-Host' not in ps1 and 'pause' not in ps1.lower(),
 )
 check(
-    'install.ps1 viết bằng ASCII (PowerShell đọc file không BOM bằng ANSI codepage)', ps1.isascii()
+    'install.ps1 viết bằng ASCII (PowerShell đọc file không BOM bằng ANSI codepage)',
+    ps1.isascii(),
 )
 
 check(
     'setup.bat kiểm mã lỗi pip rồi dừng hẳn',
-    'pip install -r requirements.txt -q' in bat and 'thieu claude-agent-sdk' in bat,
+    has_all(bat, 'pip install -r requirements.txt -q', 'thieu claude-agent-sdk'),
 )
 check(
     'setup.bat cài thêm agy và grok',
-    ':cai_script' in bat
-    and 'antigravity.google/cli/install.ps1' in bat
-    and 'x.ai/cli/install.ps1' in bat,
+    has_all(bat, ':cai_script', 'antigravity.google/cli/install.ps1', 'x.ai/cli/install.ps1'),
 )
 check('setup.bat trỏ sang install.ps1 cho đường một lệnh', 'install.ps1' in bat)
 check('setup.bat vẫn chỉ dùng ASCII', bat.isascii())
 
 check(
     'install.sh cài agy và grok',
-    'antigravity.google/cli/install.sh' in sh
-    and 'x.ai/cli/install.sh' in sh
-    and 'cai_cli_script' in sh,
+    has_all(sh, 'antigravity.google/cli/install.sh', 'x.ai/cli/install.sh', 'cai_cli_script'),
 )
 
-# STATE_DIR mặc định CHÍNH LÀ thư mục server/, nên bản nhớ phải được .gitignore che: không che
-# thì mỗi lần chạy app là cây git bẩn thêm một file và `git add -A` commit đường dẫn máy người
-# khác (test_ignore_files.py canh đúng loại rác này).
+# The default STATE_DIR IS the server/ folder, so .gitignore has to cover the memory file.
+# Otherwise every app run dirties the tree by one file and `git add -A` commits someone else's
+# machine paths (test_ignore_files.py watches for that kind of litter).
 import subprocess  # noqa: E402
 
-_che = subprocess.run(
+ignored = subprocess.run(
     ['git', 'check-ignore', 'server/bin_paths.json'], cwd=ROOT, capture_output=True, text=True
 )
-check('bản nhớ bị .gitignore che (STATE_DIR mặc định là server/)', _che.returncode == 0)
+check('bản nhớ bị .gitignore che (STATE_DIR mặc định là server/)', ignored.returncode == 0)
 
-readme = (ROOT / 'docs' / 'i18n' / 'vi' / 'README.md').read_text(encoding='utf-8')
-readme_en = (ROOT / 'README.en.md').read_text(encoding='utf-8')
-check('README nói một lệnh cài hết cho Windows', 'install.ps1' in readme)
+readme_vi = read(ROOT, 'docs', 'i18n', 'vi', 'README.md')
+readme_en = read(ROOT, 'README.en.md')
+check('README nói một lệnh cài hết cho Windows', 'install.ps1' in readme_vi)
 check(
-    'README nhắc phải khởi động lại Naota khi cài thêm CLI', 'khởi động lại naota' in readme.lower()
+    'README nhắc phải khởi động lại Naota khi cài thêm CLI',
+    'khởi động lại naota' in readme_vi.lower(),
 )
-check('README không còn mời Gemini CLI (đã gỡ)', 'Gemini CLI' not in readme)
-# README.md gốc là tiếng Anh: ba điều trên phải đúng ở cả bản đó.
+check('README không còn mời Gemini CLI (đã gỡ)', 'Gemini CLI' not in readme_vi)
+# The root README is English, so the same three points must hold there too.
 check('README (en) nói một lệnh cài hết cho Windows', 'install.ps1' in readme_en)
 check(
     'README (en) nhắc phải khởi động lại Naota khi cài thêm CLI',
@@ -271,7 +278,7 @@ check(
 )
 check('README (en) không mời Gemini CLI', 'Gemini CLI' not in readme_en)
 
-if _fails:
-    print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))
+if failed:
+    print(f'\nFAIL {len(failed)} muc: ' + ', '.join(failed))
     sys.exit(1)
 print('\nOK - test_cai_windows: tat ca pass')

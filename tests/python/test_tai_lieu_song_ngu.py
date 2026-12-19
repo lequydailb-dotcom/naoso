@@ -1,18 +1,19 @@
-"""Tài liệu song ngữ - Đợt 5 của tầng đa ngôn ngữ.
+"""Bilingual documentation, wave 5 of the multi-language layer.
 
     python tests/run.py tai_lieu_song_ngu
 
-Tài liệu dịch TAY, không qua từ điển, nên nó không có cơ chế rơi-về nào cả. Bản dịch lệch khỏi
-bản gốc là lệch im lặng: người đọc tiếng Anh tin vào một trang không ai đọc lại, còn người viết
-tiếng Việt không biết là mình vừa làm bản kia sai.
+The docs are translated BY HAND, with no dictionary behind them, so nothing falls back when a
+translation drifts from its source. The drift is silent: an English reader trusts a page nobody
+re-read, and the Vietnamese author never learns the other copy just went wrong.
 
-Test này canh những chỗ hỏng mà đọc bằng mắt không bắt được:
-  - Link nội bộ trỏ vào hư không (đường dẫn tương đối đổi độ sâu khi file nằm trong docs/en/).
-  - Mất dòng chuyển ngôn ngữ, tức là hai bản tồn tại mà không ai tìm ra bản kia.
-  - Con số nhà cung cấp / nhóm rail nói khác nhau giữa hai thứ tiếng.
+This test guards the breakages a human reviewer misses:
+  - internal links pointing at nothing (relative paths change depth inside docs/en/);
+  - a missing language-switch line, so both copies exist but neither leads to the other;
+  - provider / rail-group counts that disagree between the two languages.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import os
 import pathlib
 import re
 import sys
@@ -21,150 +22,162 @@ _loi = []
 
 
 def check(ten, dieu_kien):
-    print(f"       {'ok  ' if dieu_kien else 'FAIL'} {ten}")
+    mark = 'ok  ' if dieu_kien else 'FAIL'
+    print(f'       {mark} {ten}')
     if not dieu_kien:
         _loi.append(ten)
 
 
 R = pathlib.Path(ROOT)
 
-# Cặp bản gốc <-> bản dịch. Thêm một trang dịch = thêm một dòng ở đây.
-CAP = [
-    # NAOTA 1.0.0: README.md là trang đầu tiếng Việt ngắn, bản đầy đủ tiếng Anh là README.en.md,
-    # bản đầy đủ tiếng Việt ở docs/i18n/vi/.
+
+def text(rel):
+    return (R / rel).read_text(encoding='utf-8')
+
+
+# Top-level pages: (Vietnamese source, English copy). NAOTA 1.0.0 made README.md a short
+# Vietnamese landing page; the full English one is README.en.md and the full Vietnamese one
+# lives in docs/i18n/vi/. CONTRIBUTING.md is English at the root (GitHub links to it itself),
+# with its Vietnamese copy under docs/i18n/vi/ as well.
+_TOP = (
     ('docs/i18n/vi/README.md', 'README.en.md'),
     ('QUICKSTART.md', 'QUICKSTART.en.md'),
-    # CONTRIBUTING.md gốc là tiếng Anh (GitHub tự hiện link tới nó), bản Việt ở docs/i18n/vi/.
     ('docs/i18n/vi/CONTRIBUTING.md', 'CONTRIBUTING.md'),
     ('DEPLOY.md', 'DEPLOY.en.md'),
     ('docs/README.md', 'docs/en/README.md'),
-    ('docs/01-bat-dau-thiet-lap.md', 'docs/en/01-getting-started.md'),
-    ('docs/02-tro-chuyen-va-giong-noi.md', 'docs/en/02-chat-and-voice.md'),
-    ('docs/03-do-thi-tri-thuc.md', 'docs/en/03-knowledge-graph.md'),
-    ('docs/04-phien-hoi-thoai.md', 'docs/en/04-sessions.md'),
-    ('docs/05-quan-ly-tep-tin.md', 'docs/en/05-file-manager.md'),
-    ('docs/06-skills.md', 'docs/en/06-skills.md'),
-    ('docs/07-agents-va-workflows.md', 'docs/en/07-agents-and-workflows.md'),
-    ('docs/08-viec-dinh-ky.md', 'docs/en/08-recurring-jobs.md'),
-    ('docs/09-mcp-va-so-lieu.md', 'docs/en/09-connections-and-business-data.md'),
-    ('docs/10-models-va-engine.md', 'docs/en/10-models-and-engines.md'),
-    ('docs/11-telegram.md', 'docs/en/11-telegram.md'),
-    ('docs/12-zalo.md', 'docs/en/12-zalo-agent-mcp.md'),
-    ('docs/13-second-brain-bo-nho-wiki.md', 'docs/en/13-second-brain.md'),
-    ('docs/14-bao-mat-tai-khoan.md', 'docs/en/14-security-and-accounts.md'),
-    ('docs/15-thuong-hieu-ten-mien.md', 'docs/en/15-branding-and-domains.md'),
-    ('docs/16-cau-hinh-env.md', 'docs/en/16-env-configuration.md'),
-    ('docs/17-khac-phuc-su-co.md', 'docs/en/17-troubleshooting.md'),
-    ('docs/18-sao-luu-github.md', 'docs/en/18-github-backup.md'),
-    ('docs/19-task-va-dataview.md', 'docs/en/19-tasks-and-dataview.md'),
-    ('docs/20-plugins.md', 'docs/en/20-plugins.md'),
-    ('docs/21-viec-kanban.md', 'docs/en/21-kanban-work.md'),
-    ('docs/22-tu-hoc.md', 'docs/en/22-self-learning.md'),
-    ('docs/23-muc-dung-token.md', 'docs/en/23-usage-and-cost.md'),
-    ('docs/24-cli-terminal.md', 'docs/en/24-cli.md'),
-    ('docs/28-hoi-thoai-khach.md', 'docs/en/28-customer-conversations.md'),
-    ('docs/25-chatbot.md', 'docs/en/25-chatbots.md'),
-    ('docs/26-kenh-zalo-bot.md', 'docs/en/26-zalo-bot-channel.md'),
-    ('docs/27-tab-code-terminal.md', 'docs/en/27-code-terminal.md'),
-    ('docs/29-slack-whatsapp.md', 'docs/en/29-slack-whatsapp.md'),
-    ('docs/34-github-trong-chat.md', 'docs/en/34-github-in-chat.md'),
-    ('docs/31-messenger-tung-buoc.md', 'docs/en/31-messenger-step-by-step.md'),
-]
+)
+# Guide chapters: Vietnamese stem under docs/ -> English stem under docs/en/. Translating one
+# more page means adding one entry here.
+_CHAPTERS = {
+    '01-bat-dau-thiet-lap': '01-getting-started',
+    '02-tro-chuyen-va-giong-noi': '02-chat-and-voice',
+    '03-do-thi-tri-thuc': '03-knowledge-graph',
+    '04-phien-hoi-thoai': '04-sessions',
+    '05-quan-ly-tep-tin': '05-file-manager',
+    '06-skills': '06-skills',
+    '07-agents-va-workflows': '07-agents-and-workflows',
+    '08-viec-dinh-ky': '08-recurring-jobs',
+    '09-mcp-va-so-lieu': '09-connections-and-business-data',
+    '10-models-va-engine': '10-models-and-engines',
+    '11-telegram': '11-telegram',
+    '12-zalo': '12-zalo-agent-mcp',
+    '13-second-brain-bo-nho-wiki': '13-second-brain',
+    '14-bao-mat-tai-khoan': '14-security-and-accounts',
+    '15-thuong-hieu-ten-mien': '15-branding-and-domains',
+    '16-cau-hinh-env': '16-env-configuration',
+    '17-khac-phuc-su-co': '17-troubleshooting',
+    '18-sao-luu-github': '18-github-backup',
+    '19-task-va-dataview': '19-tasks-and-dataview',
+    '20-plugins': '20-plugins',
+    '21-viec-kanban': '21-kanban-work',
+    '22-tu-hoc': '22-self-learning',
+    '23-muc-dung-token': '23-usage-and-cost',
+    '24-cli-terminal': '24-cli',
+    '28-hoi-thoai-khach': '28-customer-conversations',
+    '25-chatbot': '25-chatbots',
+    '26-kenh-zalo-bot': '26-zalo-bot-channel',
+    '27-tab-code-terminal': '27-code-terminal',
+    '29-slack-whatsapp': '29-slack-whatsapp',
+    '34-github-trong-chat': '34-github-in-chat',
+    '31-messenger-tung-buoc': '31-messenger-step-by-step',
+}
+CAP = list(_TOP) + [(f'docs/{v}.md', f'docs/en/{e}.md') for v, e in _CHAPTERS.items()]
 
-# ============================================================
-# 1. Cả hai bản đều tồn tại và TÌM ĐƯỢC NHAU
-# ============================================================
+
+def rel_link(target, source):
+    """Relative path from the folder holding `source` to `target`, always with forward slashes."""
+    return os.path.relpath(target, source.parent).replace(os.sep, '/')
+
+
+# ---- 1. Both copies exist and LEAD TO EACH OTHER ----
 for vi, en in CAP:
-    p_vi, p_en = R / vi, R / en
-    check(f'{en} tồn tại', p_en.is_file())
-    if not (p_vi.is_file() and p_en.is_file()):
+    src, dst = R / vi, R / en
+    check(f'{en} tồn tại', dst.is_file())
+    if not src.is_file() or not dst.is_file():
         continue
-    t_vi, t_en = p_vi.read_text(encoding='utf-8'), p_en.read_text(encoding='utf-8')
-    # Đường dẫn tương đối giữa hai file, tính từ thư mục chứa file nguồn.
-    import os
-
-    rel_en = os.path.relpath(p_en, p_vi.parent).replace(os.sep, '/')
-    rel_vi = os.path.relpath(p_vi, p_en.parent).replace(os.sep, '/')
-    check(f'{vi} có link sang bản tiếng Anh', f'({rel_en})' in t_vi)
-    check(f'{en} có link về bản tiếng Việt', f'({rel_vi})' in t_en)
+    body_vi = src.read_text(encoding='utf-8')
+    body_en = dst.read_text(encoding='utf-8')
+    check(f'{vi} có link sang bản tiếng Anh', f'({rel_link(dst, src)})' in body_vi)
+    check(f'{en} có link về bản tiếng Việt', f'({rel_link(src, dst)})' in body_en)
 
 
-# ============================================================
-# 2. Link nội bộ không được trỏ vào hư không
-# ============================================================
-# Đây là lỗi HAY GẶP NHẤT khi dịch: bản dịch nằm sâu thêm một tầng (docs/en/) nên mọi link
-# tương đối phải lùi thêm một cấp, mà markdown thì không kêu gì khi link chết.
+# ---- 2. No internal link may point at nothing ----
+# The MOST COMMON translation slip: the copy sits one level deeper (docs/en/), so every relative
+# link must climb one more step, and markdown never complains about a dead link.
 _LINK = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
-# Khối code và chữ trong nháy ngược bị bóc ra TRƯỚC khi dò link: tài liệu hay minh hoạ cú pháp
-# markdown bằng `![mô tả](attachments/ten-anh.png)`, đó là ví dụ về CÁCH VIẾT chứ không phải một
-# link cần tồn tại. Không bóc thì mỗi ví dụ như vậy thành một báo động giả, và báo động giả
-# nhiều lần thì người ta bỏ qua cả những link chết thật.
+# Code blocks and backtick spans are stripped BEFORE scanning: docs often illustrate markdown
+# with `![mô tả](attachments/ten-anh.png)`, an example of HOW TO WRITE, not a link that must
+# exist. Left in, every such sample becomes a false alarm, and enough false alarms teach people
+# to ignore the real dead links too.
 _CODE = re.compile(r'```.*?```|`[^`\n]*`', re.DOTALL)
-_hong = []
-_quet = [R / f for pair in CAP for f in pair]
-for p in _quet:
-    if not p.is_file():
-        continue
-    for m in _LINK.finditer(_CODE.sub(' ', p.read_text(encoding='utf-8'))):
-        dich = m.group(1).split('#')[0].strip()
-        if not dich or dich.startswith(('http://', 'https://', 'mailto:', '#')):
-            continue
-        if not (p.parent / dich).exists():
-            _hong.append(f'{p.relative_to(R).as_posix()} -> {dich}')
+_SKIP = ('http://', 'https://', 'mailto:', '#')
+_quet = [R / name for pair in CAP for name in pair]
+
+
+def dead_links(page):
+    found = []
+    for match in _LINK.finditer(_CODE.sub(' ', page.read_text(encoding='utf-8'))):
+        dest = match.group(1).split('#')[0].strip()
+        if dest and not dest.startswith(_SKIP) and not (page.parent / dest).exists():
+            found.append(f'{page.relative_to(R).as_posix()} -> {dest}')
+    return found
+
+
+_hong = [hit for page in _quet if page.is_file() for hit in dead_links(page)]
 check('mọi link nội bộ trong tài liệu song ngữ đều tồn tại', not _hong)
 if _hong:
     print('              ' + '; '.join(_hong[:5]))
 
 
-# ============================================================
-# 3. Hai bản không được nói khác nhau về những con số ĐẾM ĐƯỢC
-# ============================================================
-# Số nhà cung cấp và số nhóm rail đọc thẳng từ mã nguồn, chứ không chép vào test - chép là
-# tạo ra chỗ thứ ba để lệch.
-_main = (R / 'server' / 'main.py').read_text(encoding='utf-8')
-_defs = _main[_main.find('PROVIDER_DEFS = [') :]
-_defs = _defs[: _defs.find('\n]')]
-# Each row is one `_provider_card(...)` call (older code wrote dict literals `{"id": ...}`).
+# ---- 3. The copies must agree on every COUNTABLE number ----
+# Provider and rail-group counts come straight from the source code, never copied into the
+# test: a copy here would be a third place to drift.
+def block(src, opener, closer):
+    tail = src[src.find(opener) :]
+    return tail[: tail.find(closer)]
+
+
+_defs = block(text('server/main.py'), 'PROVIDER_DEFS = [', '\n]')
+# One row per `_provider_card(...)` call (older code used dict literals `{"id": ...}`).
 _so_provider = len(re.findall(r'^\s*(?:\{"id":|_provider_card\()', _defs, re.MULTILINE))
 check(f'đọc được số nhà cung cấp từ mã nguồn ({_so_provider})', _so_provider >= 8)
 
-_console = (R / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-_groups = _console[_console.find('const RAIL_GROUPS = [') :]
-_groups = _groups[: _groups.find('\n\t];')]
+_groups = block(text('dashboard/console.js'), 'const RAIL_GROUPS = [', '\n\t];')
 _so_nhom = len(re.findall(r'\bids:\s*\[', _groups))
 check(f'đọc được số nhóm rail từ mã nguồn ({_so_nhom})', _so_nhom >= 5)
 
-_readme_vi = (R / 'docs' / 'i18n' / 'vi' / 'README.md').read_text(encoding='utf-8')
-_readme_en = (R / 'README.en.md').read_text(encoding='utf-8')
-# README.md là trang đầu tiếng Việt ngắn: nó phải dẫn tới hai bản đầy đủ.
-_trang_dau = (R / 'README.md').read_text(encoding='utf-8')
+_readme_vi = text('docs/i18n/vi/README.md')
+_readme_en = text('README.en.md')
+# README.md is the short Vietnamese landing page: it must point at both full copies.
+_landing = text('README.md')
 check(
     'README.md (trang đầu) dẫn tới bản đầy đủ tiếng Việt và tiếng Anh',
-    '(README.en.md)' in _trang_dau and '(docs/i18n/vi/README.md)' in _trang_dau,
+    all(link in _landing for link in ('(README.en.md)', '(docs/i18n/vi/README.md)')),
 )
 check(
     'README.en.md (tiếng Anh) không còn câu tiếng Việt nào ngoài tên riêng',
-    'Cài đặt' not in _readme_en and 'nhà cung cấp' not in _readme_en,
+    not any(phrase in _readme_en for phrase in ('Cài đặt', 'nhà cung cấp')),
 )
-check(
-    f'README (vi) nói đúng {_so_provider} nhà cung cấp',
-    f'{_so_provider} nhà cung cấp' in _readme_vi,
-)
-check(
-    f'README (en) nói đúng {_so_provider} nhà cung cấp', f'{_so_provider} providers' in _readme_en
-)
-check(f'README (vi) nói đúng {_so_nhom} nhóm rail', f'**{_so_nhom} nhóm**' in _readme_vi)
-check(f'README (en) nói đúng {_so_nhom} nhóm rail', f'**{_so_nhom} groups**' in _readme_en)
+for lang, page, phrase in (
+    ('vi', _readme_vi, f'{_so_provider} nhà cung cấp'),
+    ('en', _readme_en, f'{_so_provider} providers'),
+):
+    check(f'README ({lang}) nói đúng {_so_provider} nhà cung cấp', phrase in page)
+for lang, page, phrase in (
+    ('vi', _readme_vi, f'**{_so_nhom} nhóm**'),
+    ('en', _readme_en, f'**{_so_nhom} groups**'),
+):
+    check(f'README ({lang}) nói đúng {_so_nhom} nhóm rail', phrase in page)
 
 
-# ============================================================
-# 4. Sổ tay thêm ngôn ngữ phải khớp với ngôn ngữ ===============================================
-# Luật của repo (CLAUDE.md): em dash làm giọng đọc TTS khựng. Bản dịch tiếng Anh là chỗ dễ
-# quên nhất vì em dash là dấu câu bình thường trong tiếng Anh.
+# ---- 4. No long dash anywhere in the docs ----
+# Repo rule (CLAUDE.md): the em dash makes the TTS voice stumble. The English copies are where
+# it slips in most easily, since it is ordinary punctuation in English.
+_LONG_DASH = '\u2014'
 _co_em_dash = [
-    p.relative_to(R).as_posix()
-    for p in _quet
-    if p.is_file() and '—' in p.read_text(encoding='utf-8')
+    page.relative_to(R).as_posix()
+    for page in _quet
+    if page.is_file() and _LONG_DASH in page.read_text(encoding='utf-8')
 ]
 check('không file tài liệu nào dùng em dash', not _co_em_dash)
 if _co_em_dash:

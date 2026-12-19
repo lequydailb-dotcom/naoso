@@ -1,15 +1,17 @@
-"""The Zalo customer bot SEES the photo it is tagged on.
+"""A Zalo customer bot actually LOOKS at a photo it gets tagged on.
 
-    python tests/run.py bot_xem_anh      (NO network: httpx MockTransport, fake ChatGPT)
+    python tests/run.py bot_xem_anh      (offline: httpx MockTransport, ChatGPT is faked)
 
-Case: the bot "Naota An" was tagged on a photo in a group and it answered that it could only read the
-caption. Two breaks, both pinned here:
-  1. THE LINK WAS DROPPED. The MCP normalizes a photo as `attachment: {url: content.href, ...}` (zalo-agent-cli 1.6.2), and
-     `chuan_hoa_tin` kept only a few metadata keys, so the link never reached the inbox or the bot.
-  2. NO EYES. The bot was told "this message has a photo you cannot see". Now the photo is saved into the bot's brain and ChatGPT on the
-     owner's plan describes it; every failure (no link, ChatGPT not signed in, bad link, error) falls back to the old honest label.
-The download keeps the same rails as everywhere a chat link is fetched: https on a hostname, every redirect hop checked BEFORE it is
-requested, a size cap, image content only.
+What happened: someone tagged the bot "Naota An" on a photo in a group, and it replied that it
+could only read the caption. There were two separate faults, and both are locked in here:
+  1. THE LINK WAS LOST. The MCP turns a photo into `attachment: {url: content.href, ...}`
+     (zalo-agent-cli 1.6.2), but `chuan_hoa_tin` copied only a handful of metadata keys, so the
+     link never got to the inbox or to the bot.
+  2. NO EYES. The bot was only told "this message has a photo you cannot see". Now the photo is
+     stored in the bot's brain and handed to the bot's model; every failure (no link, not signed
+     in, a bad link, an error) falls back to the old honest label.
+Downloading follows the same safety rules as every other chat link fetch: https to a hostname,
+each redirect hop checked BEFORE it is requested, a size limit, and image content only.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -37,95 +39,101 @@ from channels import zalo_personal as zp  # noqa: E402
 fails = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = '  [' + str(detail) + ']' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        fails.append(label)
 
 
-JPEG = b'\xff\xd8\xff\xe0' + b'x' * 200
-URL = 'https://f21-zpc.zdn.vn/jpg/7316/abc.jpg'
+JPEG_BYTES = b'\xff\xd8\xff\xe0' + b'x' * 200
+PHOTO_URL = 'https://f21-zpc.zdn.vn/jpg/7316/abc.jpg'
+CAPTION = '@Naota An đây em'
 
-# ============================================================
-# 1. The link survives normalization (real MCP shape)
-# ============================================================
-conn = {'id': 'zalo-1', 'label': 'Naota An'}
-ten = {'G1': {'name': 'Zoom | NAOTA', 'type': 'group'}}
-anh = {
+# 1. Normalising a real MCP photo message keeps the link.
+ACCOUNT = {'id': 'zalo-1', 'label': 'Naota An'}
+GROUP_NAMES = {'G1': {'name': 'Zoom | NAOTA', 'type': 'group'}}
+PHOTO_MESSAGE = {
     'id': 'm1',
     'threadId': 'G1',
     'threadType': 'group',
     'senderId': '777',
     'senderName': 'Hoàng Ngọc Vương',
     'type': 'chat.photo',
-    'text': '@Naota An đây em',
+    'text': CAPTION,
     'timestamp': int(time.time() * 1000),
-    'attachment': {'type': 'chat.photo', 'url': URL, 'description': '@Naota An đây em'},
+    'attachment': {'type': 'chat.photo', 'url': PHOTO_URL, 'description': CAPTION},
 }
-ev = zc.chuan_hoa_tin(conn, anh, ten)
+
+
+def normalise(message, names=GROUP_NAMES):
+    return zc.chuan_hoa_tin(ACCOUNT, message, names)
+
+
+with_caption = normalise(PHOTO_MESSAGE)
 check(
     'photo with caption: the link is kept in metadata',
-    ev['message_type'] == 'image' and ev['metadata'].get('image_url') == URL,
-    ev,
+    with_caption['message_type'] == 'image'
+    and with_caption['metadata'].get('image_url') == PHOTO_URL,
+    with_caption,
 )
-tron = zc.chuan_hoa_tin(
-    conn, {k: v for k, v in anh.items() if k != 'attachment'} | {'id': 'm2', 'text': URL}, ten
-)
+without_attachment = {key: value for key, value in PHOTO_MESSAGE.items() if key != 'attachment'}
+bare_photo = normalise(without_attachment | {'id': 'm2', 'text': PHOTO_URL})
 check(
     'bare photo (link as text, no attachment): the link is still found',
-    tron['metadata'].get('image_url') == URL,
-    tron['metadata'],
+    bare_photo['metadata'].get('image_url') == PHOTO_URL,
+    bare_photo['metadata'],
 )
-chu = zc.chuan_hoa_tin(
-    conn,
+text_only = normalise(
     {
         'id': 'm3',
         'threadId': 'G1',
         'type': 'webchat',
         'text': 'xem https://x.vn/a.jpg nhé',
-        'timestamp': anh['timestamp'],
-    },
-    ten,
+        'timestamp': PHOTO_MESSAGE['timestamp'],
+    }
 )
 check(
-    'a text message never gets an image link', 'image_url' not in chu['metadata'], chu['metadata']
+    'a text message never gets an image link',
+    'image_url' not in text_only['metadata'],
+    text_only['metadata'],
 )
-http = zc.chuan_hoa_tin(
-    conn, anh | {'id': 'm4', 'attachment': {'url': 'http://f21.zdn.vn/a.jpg'}, 'text': 'cap'}, ten
+plain_http = normalise(
+    PHOTO_MESSAGE | {'id': 'm4', 'attachment': {'url': 'http://f21.zdn.vn/a.jpg'}, 'text': 'cap'}
 )
-check('a plain http link is not kept', 'image_url' not in http['metadata'], http['metadata'])
+check(
+    'a plain http link is not kept',
+    'image_url' not in plain_http['metadata'],
+    plain_http['metadata'],
+)
 
-# ============================================================
-# 2. The link reaches the bot (Transport.xu_ly, private chat)
-# ============================================================
-GOT = []
+# 2. The link is handed to the bot (Transport.xu_ly, private chat).
+bot_calls = []
 
 
-async def answer_fn(text, meta, progress):
-    GOT.append((text, dict(meta)))
+async def capture_answer(text, meta, progress):
+    bot_calls.append((text, dict(meta)))
     return {'im_lang': True}
 
 
-t = zp.Transport('zalo-1', [], answer_fn)
+transport = zp.Transport('zalo-1', [], capture_answer)
 zc.chu_vua_nhan_tay = lambda conn_id, thread: False
-priv = zc.chuan_hoa_tin(
-    conn, anh | {'threadId': 'U9', 'threadType': 'dm'}, {'U9': {'name': 'Vương', 'type': 'user'}}
+private_photo = normalise(
+    PHOTO_MESSAGE | {'threadId': 'U9', 'threadType': 'dm'},
+    {'U9': {'name': 'Vương', 'type': 'user'}},
 )
-asyncio.run(t.xu_ly(priv))
+asyncio.run(transport.xu_ly(private_photo))
+first_text, first_meta = bot_calls[0] if bot_calls else ('', {})
 check(
     'the bot is called with the caption, co_anh and the link',
-    GOT
-    and GOT[0][0] == '@Naota An đây em'
-    and GOT[0][1].get('co_anh') is True
-    and GOT[0][1].get('image_url') == URL,
-    GOT,
+    bot_calls
+    and first_text == CAPTION
+    and first_meta.get('co_anh') is True
+    and first_meta.get('image_url') == PHOTO_URL,
+    bot_calls,
 )
 
-conv = {
+inbox_conversation = {
     'id': 1,
     'channel_account_id': 'zalo_personal:zalo-1',
     'external_chat_id': 'G1',
@@ -133,130 +141,134 @@ conv = {
     'title': 'Zoom',
     'channel': 'zalo_personal',
 }
-mm = cr.manual_meta(
-    conv,
-    {
-        'sender_id': '777',
-        'sender_name': 'Vương',
-        'external_message_id': 'm1',
-        'created_at': 1.0,
-        'message_type': 'image',
-        'metadata': {'image_url': URL},
-    },
-)
+inbox_photo = {
+    'sender_id': '777',
+    'sender_name': 'Vương',
+    'external_message_id': 'm1',
+    'created_at': 1.0,
+    'message_type': 'image',
+    'metadata': {'image_url': PHOTO_URL},
+}
+manual = cr.manual_meta(inbox_conversation, inbox_photo)
 check(
     "owner's 'reply for me' from the inbox carries the link too",
-    mm.get('co_anh') is True and mm.get('image_url') == URL,
-    mm,
+    manual.get('co_anh') is True and manual.get('image_url') == PHOTO_URL,
+    manual,
 )
 
-# ============================================================
-# 3. The photo goes INTO the chat: saved in the bot's brain, returned as a path for the bot's own model.
-#    No ChatGPT describing it any more; every failure falls back to the honest label.
-# ============================================================
-brain = Path(tempfile.mkdtemp(prefix='naota-bxa-brain-'))
-cr._deps['brain_root'] = lambda b: str(brain)
-CFG = {'id': 'bot1', 'brain': 'Bot Brain'}
-HTTP = []
+# 3. The photo joins the chat: stored in the bot's brain and returned as a path for the bot's own
+#    model. ChatGPT no longer describes it; any failure falls back to the honest label.
+brain_dir = Path(tempfile.mkdtemp(prefix='naota-bxa-brain-'))
+zalo_attachments = brain_dir / 'attachments' / 'zalo'
+cr._deps['brain_root'] = lambda b: str(brain_dir)
+BOT_CONFIG = {'id': 'bot1', 'brain': 'Bot Brain'}
+requested_urls = []
 
 
-def cdn(request):
-    HTTP.append(str(request.url))
-    u = str(request.url)
-    if 'redirect' in u:
+def fake_cdn(request):
+    url = str(request.url)
+    requested_urls.append(url)
+    if 'redirect' in url:
         return httpx.Response(302, headers={'location': 'https://127.0.0.1/steal.jpg'})
-    if 'big' in u:
-        return httpx.Response(
-            200,
-            headers={'content-type': 'image/jpeg'},
-            content=b'x' * (iv.image_gen.MAX_REF_BYTES + 10),
-        )
-    if 'html' in u:
+    if 'big' in url:
+        oversized = b'x' * (iv.image_gen.MAX_REF_BYTES + 10)
+        return httpx.Response(200, headers={'content-type': 'image/jpeg'}, content=oversized)
+    if 'html' in url:
         return httpx.Response(200, headers={'content-type': 'text/html'}, content=b'<html>')
-    if 'gone' in u:
+    if 'gone' in url:
         return httpx.Response(404)
-    return httpx.Response(200, headers={'content-type': 'image/jpeg'}, content=JPEG)
+    return httpx.Response(200, headers={'content-type': 'image/jpeg'}, content=JPEG_BYTES)
 
 
-mt = httpx.MockTransport(cdn)
+mock_transport = httpx.MockTransport(fake_cdn)
 iv.httpx = types.SimpleNamespace(
-    AsyncClient=lambda **kw: httpx.AsyncClient(transport=mt, **kw), Timeout=httpx.Timeout
+    AsyncClient=lambda **kw: httpx.AsyncClient(transport=mock_transport, **kw),
+    Timeout=httpx.Timeout,
 )
-DESCRIBED = []
+describe_calls = []
 
 
-async def must_not_describe(*a, **k):
-    DESCRIBED.append(a)
+async def describe_should_not_run(*a, **k):
+    describe_calls.append(a)
     return {'ok': True, 'text': 'x'}
 
 
-iv.describe_images = must_not_describe
-META = {'co_anh': True, 'image_url': URL, 'chat_id': 'G1', 'message_id': 'm1'}
-LABEL = cr._KEM_ANH
+iv.describe_images = describe_should_not_run
+PHOTO_META = {'co_anh': True, 'image_url': PHOTO_URL, 'chat_id': 'G1', 'message_id': 'm1'}
+HONEST_LABEL = cr._KEM_ANH
+GROUP_TEXT = '[Hoàng Ngọc Vương] @Naota An đây em'
 
 
-def see(meta, text='[Hoàng Ngọc Vương] @Naota An đây em'):
-    HTTP.clear()
-    return asyncio.run(cr.anh_cho_bot(text, meta, CFG))
+def look(meta, text=GROUP_TEXT):
+    requested_urls.clear()
+    return asyncio.run(cr.anh_cho_bot(text, meta, BOT_CONFIG))
 
 
-out, paths = see(META)
-saved = list((brain / 'attachments' / 'zalo' / 'G1').glob('m1.*'))
+text_out, photo_paths = look(PHOTO_META)
+saved_files = list((zalo_attachments / 'G1').glob('m1.*'))
 check(
     "the photo is saved into the bot's brain under attachments/zalo/<chat>",
-    len(saved) == 1 and saved[0].read_bytes() == JPEG,
-    saved,
+    len(saved_files) == 1 and saved_files[0].read_bytes() == JPEG_BYTES,
+    saved_files,
 )
 check(
     "the photo path is returned for the bot's own model, the caption kept as the text",
-    paths == [str(saved[0].resolve())] and out == '[Hoàng Ngọc Vương] @Naota An đây em',
-    (out, paths),
+    photo_paths == [str(saved_files[0].resolve())] and text_out == GROUP_TEXT,
+    (text_out, photo_paths),
 )
-check('no second model describes the photo (ChatGPT is not called)', DESCRIBED == [])
-see(META)
-check('the same message is not downloaded twice', HTTP == [], HTTP)
+check('no second model describes the photo (ChatGPT is not called)', describe_calls == [])
+look(PHOTO_META)
+check('the same message is not downloaded twice', requested_urls == [], requested_urls)
 
-check('a text message is untouched', see({'chat_id': 'G1'}, 'xin chào') == ('xin chào', []))
-o, ps = see({'co_anh': True, 'chat_id': 'G1', 'message_id': 'm9'})
-check('no link: the honest label, no photo', o.startswith(LABEL) and ps == [])
-for tag in ('redirect', 'big', 'html', 'gone'):
-    o, ps = see(META | {'message_id': 'b-' + tag, 'image_url': f'https://f9.zdn.vn/{tag}.jpg'})
-    check(
-        f'bad link ({tag}): the honest label, nothing saved, no internal request',
-        o.startswith(LABEL)
-        and ps == []
-        and not list((brain / 'attachments' / 'zalo' / 'G1').glob(f'b-{tag}.*'))
-        and not any('127.0.0.1' in u for u in HTTP),
-        HTTP,
+check('a text message is untouched', look({'chat_id': 'G1'}, 'xin chào') == ('xin chào', []))
+text_out, photo_paths = look({'co_anh': True, 'chat_id': 'G1', 'message_id': 'm9'})
+check(
+    'no link: the honest label, no photo',
+    text_out.startswith(HONEST_LABEL) and photo_paths == [],
+)
+for bad_kind in ('redirect', 'big', 'html', 'gone'):
+    message_id = 'b-' + bad_kind
+    text_out, photo_paths = look(
+        PHOTO_META | {'message_id': message_id, 'image_url': f'https://f9.zdn.vn/{bad_kind}.jpg'}
     )
-o, ps = see(META | {'message_id': 'h1', 'image_url': 'http://f9.zdn.vn/a.jpg'})
-check('http link refused before any request', o.startswith(LABEL) and HTTP == [] and ps == [])
-see(META | {'chat_id': '../../etc', 'message_id': '..\\x'})
+    check(
+        f'bad link ({bad_kind}): the honest label, nothing saved, no internal request',
+        text_out.startswith(HONEST_LABEL)
+        and photo_paths == []
+        and not list((zalo_attachments / 'G1').glob(f'{message_id}.*'))
+        and not any('127.0.0.1' in url for url in requested_urls),
+        requested_urls,
+    )
+text_out, photo_paths = look(
+    PHOTO_META | {'message_id': 'h1', 'image_url': 'http://f9.zdn.vn/a.jpg'}
+)
+check(
+    'http link refused before any request',
+    text_out.startswith(HONEST_LABEL) and requested_urls == [] and photo_paths == [],
+)
+look(PHOTO_META | {'chat_id': '../../etc', 'message_id': '..\\x'})
+attachments_root = zalo_attachments.resolve()
 check(
     'chat and message ids cannot climb out of attachments/zalo',
-    all(
-        p.resolve().is_relative_to((brain / 'attachments' / 'zalo').resolve())
-        for p in brain.rglob('*.jpg')
-    ),
+    all(path.resolve().is_relative_to(attachments_root) for path in brain_dir.rglob('*.jpg')),
 )
 
-# ============================================================
-# 4. Both reply paths put the photo into the turn
-# ============================================================
-src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
+# 4. Both reply paths add the photo to the turn.
+runtime_code = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
 check(
     "the live reply and the inbox 'reply for me' both attach the photos to the turn",
-    "cfg['_anh']" in src
-    and '= gan_nhan_anh(' not in src
-    # Both look at the photo next to the document lookup (asyncio.gather, in the inbox turn and
-    # the live reply).
-    and src.count("(prompt_text, cfg['_anh'])") == 2
-    and src.count('= await asyncio.gather(') >= 2
-    and 'anh_cho_bot(prompt_text, gan_anh_cho(bot_id, meta, text), cfg),' in src
-    and 'anh_cho_bot(prompt_text, meta, cfg) if customer_said else without_media(),' in src,
+    "cfg['_anh']" in runtime_code
+    and '= gan_nhan_anh(' not in runtime_code
+    # Each one fetches the photo alongside the document lookup with asyncio.gather, in the inbox
+    # turn as well as the live reply.
+    and runtime_code.count("(prompt_text, cfg['_anh'])") == 2
+    and runtime_code.count('= await asyncio.gather(') >= 2
+    and 'anh_cho_bot(prompt_text, gan_anh_cho(bot_id, meta, text), cfg),' in runtime_code
+    and 'anh_cho_bot(prompt_text, meta, cfg) if customer_said else without_media(),'
+    in runtime_code,
 )
-for f in (Path(__file__), SERVER / 'image_vision.py'):
-    check(f'no em dash in {f.name}', chr(0x2014) not in f.read_text(encoding='utf-8'))
+for path in (Path(__file__), SERVER / 'image_vision.py'):
+    check(f'no em dash in {path.name}', chr(0x2014) not in path.read_text(encoding='utf-8'))
 
 if fails:
     print('\nFAIL - test_bot_xem_anh: ' + str(len(fails)) + ' lỗi: ' + ', '.join(fails))

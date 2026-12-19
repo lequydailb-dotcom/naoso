@@ -1,16 +1,18 @@
-"""Review T3 phần P, các mục P3 rẻ và an toàn.
+"""T3 review, part P: the cheap and safe P3 fixes for the agent pulse.
 
     python tests/run.py t3_fix_pulse_p3 -v
 
-1. Thức lại, dòng mới, đặt lại, bật lại không nhanh hơn `max_tier` chủ đặt (B4-B7).
-2. Lease 15 phút lớn hơn hạn một lượt quét, và hạn lượt quét dưới mốc đối soát sổ lượt.
-3. `ledger_busy` nhả lịch (không kẹt tới khi lease hết); nhãn "Chờ hạn mức" gỡ khi hạn mức đã đủ.
-4. Model trỏ nguồn bịa: `none` (bad_source), không gắn vào cơ hội đầu.
-5. `record_contrib` không hồi sinh dòng đã `void`.
-6. Route nhịp chỉ nhận nhóm agent đang tham gia (hay đã có dòng).
-7. Lý do lớp 3 phục vụ theo ưu tiên tiêu hạn mức (`sort_by_priority`).
-8. "Huỷ"/"sửa yêu cầu" sau kết quả có bản tổng hợp phân bổ theo 6.5.
-Kho thật, đồng hồ giả, engine GIẢ. Không model thật nào.
+What is pinned here:
+1. The owner's `max_tier` ceiling holds on wake, on a new row, on reset and on switching back on.
+2. The 15 minute claim lease outlives one scan pass, and a scan ends before the ledger calls a
+   reservation stale.
+3. `ledger_busy` hands the slot back at once, and the "Chờ hạn mức" flag clears when budget is back.
+4. A model that names a source it was never shown gets `none` (bad_source) and blocks nothing.
+5. `record_contrib` never brings a voided row back to life.
+6. The pulse route only accepts teams the agent belongs to (or already has a row for).
+7. Layer 3 wake reasons are served by spending priority (`sort_by_priority`).
+8. Cancelling or editing after a synthesised result splits the signal the 6.5 way.
+Real stores, a frozen clock and a stand-in engine; no real model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -21,325 +23,358 @@ from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-fix-pp3-')
 os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
-TEMP = Path(tempfile.mkdtemp(prefix='naota-fix-pp3-w-'))
+WORK_DIR = Path(tempfile.mkdtemp(prefix='naota-fix-pp3-w-'))
 
-import agent_ledger as AL  # noqa: E402
-import agent_pulse as AP  # noqa: E402
-import agent_pulse_host as H  # noqa: E402
-import feedback_projector as FP  # noqa: E402
-import resonance_store as RS  # noqa: E402
+import agent_ledger  # noqa: E402
+import agent_pulse  # noqa: E402
+import agent_pulse_host as pulse_host  # noqa: E402
+import feedback_projector  # noqa: E402
+import resonance_store  # noqa: E402
 import sessions  # noqa: E402
 import task_store  # noqa: E402
-import team_runner as TR  # noqa: E402
+import team_runner  # noqa: E402
 import team_store  # noqa: E402
 
-fails = []
-D = 86400.0
-T0 = 2_000_000_000.0
+DAY = 86400.0
+START = 2_000_000_000.0
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    tail = f'  {str(detail)[:400]}' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failures.append(label)
 
 
-_n = [0]
+store_count = 0
 
 
-def store():
-    _n[0] += 1
-    d = TEMP / f'{_n[0]:02d}'
-    d.mkdir()
-    st = RS.GoalStore(d / 'resonance.sqlite3')
-    key = st.agent_set_enabled(RS.Principal('owner', 'owner', str(d)), 'a0', True)['agent_key']
-    AP.set_state(st, key, '*', 'on', at=T0)
-    return st, key, d
+def fresh_store():
+    """A new resonance store in its own folder with agent a0 enabled and its pulse on."""
+    global store_count
+    store_count += 1
+    folder = WORK_DIR / f'{store_count:02d}'
+    folder.mkdir()
+    goal_store = resonance_store.GoalStore(folder / 'resonance.sqlite3')
+    owner = resonance_store.Principal('owner', 'owner', str(folder))
+    agent = goal_store.agent_set_enabled(owner, 'a0', True)['agent_key']
+    agent_pulse.set_state(goal_store, agent, '*', 'on', at=START)
+    return goal_store, agent, folder
 
 
-# ═════ 1. trần max_tier ═════
-st, k, _d = store()
-AP.ensure_row(st, k, f'dm:{k}', at=T0)
-AP.set_max_tier(st, k, 5, at=T0)
-with st._Tx(st) as c:
-    c.execute(
-        "UPDATE agent_pulse SET tier=6, state='slowed' WHERE agent_key=? AND context_ref=?",
-        (k, f'dm:{k}'),
-    )
-AP.wake(st, k, f'dm:{k}', 'owner_message', at=T0 + 10)
+def write_pulse(goal_store, sql, params):
+    with goal_store._Tx(goal_store) as cursor:
+        cursor.execute(sql, params)
+
+
+def tier_of(goal_store, agent, context):
+    return agent_pulse.row(goal_store, agent, context)['tier']
+
+
+# ---- 1. the max_tier ceiling ----
+ceiling_store, ceiling_agent, _folder = fresh_store()
+direct = f'dm:{ceiling_agent}'
+agent_pulse.ensure_row(ceiling_store, ceiling_agent, direct, at=START)
+agent_pulse.set_max_tier(ceiling_store, ceiling_agent, 5, at=START)
+write_pulse(
+    ceiling_store,
+    "UPDATE agent_pulse SET tier=6, state='slowed' WHERE agent_key=? AND context_ref=?",
+    (ceiling_agent, direct),
+)
+agent_pulse.wake(ceiling_store, ceiling_agent, direct, 'owner_message', at=START + 10)
 check(
     'thức lại khi trần B5: về B5, không về B3',
-    AP.row(st, k, f'dm:{k}')['tier'] == 5,
-    AP.row(st, k, f'dm:{k}'),
+    tier_of(ceiling_store, ceiling_agent, direct) == 5,
+    agent_pulse.row(ceiling_store, ceiling_agent, direct),
 )
-AP.ensure_row(st, k, 'team:new', at=T0 + 20)
+agent_pulse.ensure_row(ceiling_store, ceiling_agent, 'team:new', at=START + 20)
 check(
     'dòng mới khi trần B5: bắt đầu ở B5',
-    AP.row(st, k, 'team:new')['tier'] == 5,
-    AP.row(st, k, 'team:new'),
+    tier_of(ceiling_store, ceiling_agent, 'team:new') == 5,
+    agent_pulse.row(ceiling_store, ceiling_agent, 'team:new'),
 )
-AP.reset(st, k, 'team:new', at=T0 + 30)
-check('đặt lại khi trần B5: về B5', AP.row(st, k, 'team:new')['tier'] == 5)
-AP.set_state(st, k, '*', 'off', at=T0 + 40)
-AP.set_state(st, k, '*', 'on', at=T0 + 50)
+agent_pulse.reset(ceiling_store, ceiling_agent, 'team:new', at=START + 30)
+check('đặt lại khi trần B5: về B5', tier_of(ceiling_store, ceiling_agent, 'team:new') == 5)
+agent_pulse.set_state(ceiling_store, ceiling_agent, '*', 'off', at=START + 40)
+agent_pulse.set_state(ceiling_store, ceiling_agent, '*', 'on', at=START + 50)
 check(
     'bật lại khi trần B5: mọi ngữ cảnh về B5',
-    AP.row(st, k, f'dm:{k}')['tier'] == 5 and AP.row(st, k, 'team:new')['tier'] == 5,
+    all(tier_of(ceiling_store, ceiling_agent, ctx) == 5 for ctx in (direct, 'team:new')),
 )
 
-# ═════ 2. lease và hạn lượt quét ═════
+# ---- 2. lease against the scan deadline ----
+lease = agent_pulse.CLAIM_S
+scan_limit = pulse_host.SCAN_TIMEOUT_S
 check(
     'lease 15 phút; lượt quét kết thúc trước lease và trước mốc đối soát sổ lượt',
-    AP.CLAIM_S >= 900 and H.SCAN_TIMEOUT_S < AP.CLAIM_S and H.SCAN_TIMEOUT_S < AL.STALE_RESERVED_S,
-    (AP.CLAIM_S, H.SCAN_TIMEOUT_S, AL.STALE_RESERVED_S),
+    lease >= 900 and scan_limit < lease and scan_limit < agent_ledger.STALE_RESERVED_S,
+    (lease, scan_limit, agent_ledger.STALE_RESERVED_S),
 )
 
 
-# ═════ 3 + 4 + 7: host ═════
-def host_for(st, key, text, opps):
-    calls = []
+# ---- 3, 4 and 7: the pulse host ----
+def build_host(goal_store, agent, model_reply, opportunities):
+    """A PulseHost whose engine always answers `model_reply`; returns host, calls, proposals."""
+    engine_calls = []
+    proposals = []
 
-    def engine_for(k_, ctx, purpose):
-        async def run_(req):
-            await req['engine_started']()
-            calls.append(req)
-            return {'text': text}
+    def engine_for(_agent, _ctx, _purpose):
+        async def answer(request):
+            await request['engine_started']()
+            engine_calls.append(request)
+            return {'text': model_reply}
 
-        return 'fake', 'fake-model', run_
+        return 'fake', 'fake-model', answer
 
-    proposed = []
-    deps = H.PulseHostDeps(
-        store=lambda: st,
-        agents=lambda: [{'agent_key': key, 'brain_id': ''}],
-        contexts=lambda k_: [f'dm:{k_}'],
-        try_busy=lambda k_, tok: True,
-        release_busy=lambda k_, tok: None,
-        opportunities=lambda k_, c_, iv: list(opps),
-        persona=lambda k_: '',
+    def propose(_agent, _ctx, _item, source):
+        proposals.append(source)
+        return 'msg:1'
+
+    deps = pulse_host.PulseHostDeps(
+        store=lambda: goal_store,
+        agents=lambda: [{'agent_key': agent, 'brain_id': ''}],
+        contexts=lambda key: [f'dm:{key}'],
+        try_busy=lambda _key, _token: True,
+        release_busy=lambda _key, _token: None,
+        opportunities=lambda _key, _ctx, _interval: list(opportunities),
+        persona=lambda _key: '',
         engine_for=engine_for,
-        propose=lambda k_, c_, item, src: proposed.append(src) or 'msg:1',
-        clock=lambda: T0 + D,
+        propose=propose,
+        clock=lambda: START + DAY,
         spawn=asyncio.ensure_future,
     )
-    return H.PulseHost(deps, budget=lambda k_, p, at=None: (True, '')), calls, proposed
+    host = pulse_host.PulseHost(deps, budget=lambda _key, _purpose, at=None: (True, ''))
+    return host, engine_calls, proposals
 
 
-st3, k3, _ = store()
-ctx3 = f'dm:{k3}'
-AP.ensure_row(st3, k3, ctx3, at=T0)
-with st3._Tx(st3) as c:
-    c.execute(
-        'UPDATE agent_pulse SET next_due_at=?, quota_wait=1 WHERE agent_key=? AND context_ref=?',
-        (T0 + 5, k3, ctx3),
-    )
-h3, calls3, _p3 = host_for(
-    st3,
-    k3,
-    '{"action": "none"}',
-    [{'source_ref': 'task:t1', 'version': '1', 'kind': 'x', 'summary': 'y'}],
+ONE_TASK = [{'source_ref': 'task:t1', 'version': '1', 'kind': 'x', 'summary': 'y'}]
+
+busy_store, busy_agent, _ = fresh_store()
+busy_ctx = f'dm:{busy_agent}'
+agent_pulse.ensure_row(busy_store, busy_agent, busy_ctx, at=START)
+write_pulse(
+    busy_store,
+    'UPDATE agent_pulse SET next_due_at=?, quota_wait=1 WHERE agent_key=? AND context_ref=?',
+    (START + 5, busy_agent, busy_ctx),
 )
-claims, _r = h3._code_pass(T0 + D)
-due_ref = h3._due_ref(claims[0])
-AL.CallLedger(st3).reserve(
-    purpose='scan', reason_ref=due_ref, agent_key=k3, context_ref=ctx3, obligation=False
+busy_host, _busy_calls, _busy_props = build_host(
+    busy_store, busy_agent, '{"action": "none"}', ONE_TASK
 )
-out3 = asyncio.run(h3.wake_step(claims[0]))
-row3 = AP.row(st3, k3, ctx3)
+busy_claims, _reasons = busy_host._code_pass(START + DAY)
+agent_ledger.CallLedger(busy_store).reserve(
+    purpose='scan',
+    reason_ref=busy_host._due_ref(busy_claims[0]),
+    agent_key=busy_agent,
+    context_ref=busy_ctx,
+    obligation=False,
+)
+busy_out = asyncio.run(busy_host.wake_step(busy_claims[0]))
+busy_row = agent_pulse.row(busy_store, busy_agent, busy_ctx)
+released = not busy_row.get('claim_token') and busy_row.get('claim_until') is None
 check(
     'ledger_busy: nhả lịch ngay (không giữ claim tới khi lease hết)',
-    out3.get('outcome') == 'ledger_busy'
-    and not row3.get('claim_token')
-    and row3.get('claim_until') is None
-    and row3['next_due_at'] is not None,
-    (out3, row3),
+    busy_out.get('outcome') == 'ledger_busy' and released and busy_row['next_due_at'] is not None,
+    (busy_out, busy_row),
 )
 check(
     "hạn mức đã đủ: nhãn 'Chờ hạn mức' gỡ (không đứng mãi tới lượt quét thành công)",
-    row3['quota_wait'] == 0,
-    row3,
+    busy_row['quota_wait'] == 0,
+    busy_row,
 )
 
-st4, k4, _ = store()
-ctx4 = f'dm:{k4}'
-AP.ensure_row(st4, k4, ctx4, at=T0)
-with st4._Tx(st4) as c:
-    c.execute(
-        'UPDATE agent_pulse SET next_due_at=? WHERE agent_key=? AND context_ref=?',
-        (T0 + 5, k4, ctx4),
-    )
-h4, calls4, proposed4 = host_for(
-    st4,
-    k4,
-    '{"action": "propose", "source_ref": "task:BIA", "title": "Việc", "brief": "b"}',
-    [{'source_ref': 'task:t1', 'version': '1', 'kind': 'x', 'summary': 'y'}],
+made_up_store, made_up_agent, _ = fresh_store()
+made_up_ctx = f'dm:{made_up_agent}'
+agent_pulse.ensure_row(made_up_store, made_up_agent, made_up_ctx, at=START)
+write_pulse(
+    made_up_store,
+    'UPDATE agent_pulse SET next_due_at=? WHERE agent_key=? AND context_ref=?',
+    (START + 5, made_up_agent, made_up_ctx),
 )
-cl4, _r = h4._code_pass(T0 + D)
-out4 = asyncio.run(h4.wake_step(cl4[0]))
+invented_source = '{"action": "propose", "source_ref": "task:BIA", "title": "Việc", "brief": "b"}'
+made_up_host, _made_up_calls, made_up_props = build_host(
+    made_up_store, made_up_agent, invented_source, ONE_TASK
+)
+made_up_claims, _reasons = made_up_host._code_pass(START + DAY)
+made_up_out = asyncio.run(made_up_host.wake_step(made_up_claims[0]))
+made_up_reason = (made_up_out.get('result') or {}).get('reason')
 check(
     'nguồn bịa: không đề xuất, kết quả none/bad_source',
-    proposed4 == [] and (out4.get('result') or {}).get('reason') == 'bad_source',
-    (out4, proposed4),
+    made_up_props == [] and made_up_reason == 'bad_source',
+    (made_up_out, made_up_props),
 )
 check(
     'nguồn bịa: cơ hội thật task:t1 không bị khoá bởi đề xuất sai nguồn',
-    not AP.proposal_blocked(st4, k4, ctx4, 'task:t1', '1'),
+    not agent_pulse.proposal_blocked(made_up_store, made_up_agent, made_up_ctx, 'task:t1', '1'),
 )
 
-st7, k7, _ = store()
-ctx7 = f'dm:{k7}'
-AP.ensure_row(st7, k7, ctx7, at=T0)
-W7 = AL.WakeReasons(st7)
-r_wait = W7.add_source(k7, ctx7, 'wait_unblocked', 'wait:1', now=T0)
-r_rx = W7.add_source(k7, ctx7, 'reaction_review', 'rx:dm:1', now=T0 + 1)
-H.register_reason_handler('wait_unblocked', lambda _h, r: None)
-H.register_reason_handler('reaction_review', lambda _h, r: None)
-h7, _c7, _p7 = host_for(st7, k7, '{"action": "none"}', [])
-_cl, rs7 = h7._code_pass(T0 + D)
+order_store, order_agent, _ = fresh_store()
+order_ctx = f'dm:{order_agent}'
+agent_pulse.ensure_row(order_store, order_agent, order_ctx, at=START)
+wake_reasons = agent_ledger.WakeReasons(order_store)
+wait_id = wake_reasons.add_source(order_agent, order_ctx, 'wait_unblocked', 'wait:1', now=START)
+reaction_id = wake_reasons.add_source(
+    order_agent, order_ctx, 'reaction_review', 'rx:dm:1', now=START + 1
+)
+for reason_code in ('wait_unblocked', 'reaction_review'):
+    pulse_host.register_reason_handler(reason_code, lambda _host, _reason: None)
+order_host, _order_calls, _order_props = build_host(
+    order_store, order_agent, '{"action": "none"}', []
+)
+_claims, served = order_host._code_pass(START + DAY)
 check(
     'lý do lớp 3 theo ưu tiên: reaction_review trước wait_unblocked dù đến sau',
-    [r['id'] for r in rs7] == [r_rx, r_wait],
-    [r['code'] for r in rs7],
+    [reason['id'] for reason in served] == [reaction_id, wait_id],
+    [reason['code'] for reason in served],
 )
 
-# ═════ 5. record_contrib không hồi sinh dòng void ═════
-st5, k5, _ = store()
-k5b = st5.agent_set_enabled(RS.Principal('owner', 'owner', str(TEMP)), 'a1', True)['agent_key']
-AP.record_contrib(
-    st5,
-    source_ref='rx:team:9',
-    result_ref='msg:1',
-    synth=k5,
-    inputs=[k5b],
-    context_ref='team:x',
-    value='love',
-    at=T0,
+# ---- 5. record_contrib leaves a voided source dead ----
+void_store, synth_agent, _ = fresh_store()
+helper_agent = void_store.agent_set_enabled(
+    resonance_store.Principal('owner', 'owner', str(WORK_DIR)), 'a1', True
+)['agent_key']
+
+
+def contribute(result_ref, at):
+    return agent_pulse.record_contrib(
+        void_store,
+        source_ref='rx:team:9',
+        result_ref=result_ref,
+        synth=synth_agent,
+        inputs=[helper_agent],
+        context_ref='team:x',
+        value='love',
+        at=at,
+    )
+
+
+contribute('msg:1', START)
+agent_pulse.void_signal(void_store, 'rx:team:9')
+second_try = contribute('msg:2', START + 1)
+all_signals = agent_pulse.signals(void_store, synth_agent) + agent_pulse.signals(
+    void_store, helper_agent
 )
-AP.void_signal(st5, 'rx:team:9')
-got5 = AP.record_contrib(
-    st5,
-    source_ref='rx:team:9',
-    result_ref='msg:2',
-    synth=k5,
-    inputs=[k5b],
-    context_ref='team:x',
-    value='love',
-    at=T0 + 1,
-)
-live5 = [
-    s
-    for s in AP.signals(st5, k5) + AP.signals(st5, k5b)
-    if s['source_ref'] == 'rx:team:9' and s['status'] == 'live'
+revived = [
+    signal
+    for signal in all_signals
+    if signal['source_ref'] == 'rx:team:9' and signal['status'] == 'live'
 ]
 check(
-    'nguồn đã void: phân bổ lại không hồi sinh dòng nào', got5 == {} and live5 == [], (got5, live5)
+    'nguồn đã void: phân bổ lại không hồi sinh dòng nào',
+    second_try == {} and revived == [],
+    (second_try, revived),
 )
 
-# ═════ 6. route chỉ nhận nhóm agent đang tham gia ═════
+# ---- 6. the route refuses teams the agent is not in ----
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-st6, k6, d6 = store()
-AP.ensure_row(st6, k6, 'team:mine', at=T0)
+route_store, route_agent, _route_folder = fresh_store()
+agent_pulse.ensure_row(route_store, route_agent, 'team:mine', at=START)
 app = FastAPI()
-H.register(
-    app,
-    H.PulseRouteDeps(
-        brain_key=lambda b: b,
-        agent_exists=lambda root, slug: True,
-        agent_key=lambda root, slug: k6,
-        store=lambda: st6,
-        seen_resolve=lambda *a: [],
-        contexts=lambda key: [f'dm:{key}', 'team:mine'],
-    ),
+route_deps = pulse_host.PulseRouteDeps(
+    brain_key=lambda brain: brain,
+    agent_exists=lambda _root, _slug: True,
+    agent_key=lambda _root, _slug: route_agent,
+    store=lambda: route_store,
+    seen_resolve=lambda *_args: [],
+    contexts=lambda key: [f'dm:{key}', 'team:mine'],
 )
-cl6 = TestClient(app)
-r_bad = cl6.post('/agents/a0/pulse/wake', json={'context_ref': 'team:unrelated'})
+pulse_host.register(app, route_deps)
+client = TestClient(app)
+outsider = client.post('/agents/a0/pulse/wake', json={'context_ref': 'team:unrelated'})
 check(
     'route: nhóm agent không tham gia bị từ chối (400), không tạo dòng có lịch',
-    r_bad.status_code == 400 and AP.row(st6, k6, 'team:unrelated') is None,
-    (r_bad.status_code, r_bad.text[:200]),
+    outsider.status_code == 400
+    and agent_pulse.row(route_store, route_agent, 'team:unrelated') is None,
+    (outsider.status_code, outsider.text[:200]),
 )
-r_ok = cl6.post('/agents/a0/pulse/reset', json={'context_ref': 'team:mine'})
-check('route: nhóm đang tham gia vẫn làm được', r_ok.status_code == 200, r_ok.text[:200])
+member = client.post('/agents/a0/pulse/reset', json={'context_ref': 'team:mine'})
+check('route: nhóm đang tham gia vẫn làm được', member.status_code == 200, member.text[:200])
 
-# ═════ 8. huỷ/sửa yêu cầu có bản tổng hợp: phân bổ 6.5 ═════
-gs = RS.GoalStore(TEMP / 'team-resonance.sqlite3')
-own = RS.Principal('owner', 'owner', str(TEMP))
-K = {s: gs.agent_set_enabled(own, s, True)['agent_key'] for s in ('lan', 'minh', 'hoa')}
-ss = sessions.SessionStore(db_path=TEMP / 'chat.db')
-ts = task_store.TaskStore(TEMP / 'kanban.sqlite3')
-tm = team_store.TeamStore(TEMP / 'team.sqlite3')
-box = {}
-pj = FP.FeedbackProjector(
-    resonance=lambda: gs,
-    sessions=lambda: ss,
-    teams=lambda: tm,
-    team_view=lambda t, s, m: box['r'].team_message_view(t, s, m),
+# ---- 8. cancelling after a synthesis follows the 6.5 split ----
+team_goals = resonance_store.GoalStore(WORK_DIR / 'team-resonance.sqlite3')
+owner = resonance_store.Principal('owner', 'owner', str(WORK_DIR))
+members = {}
+for slug in ('lan', 'minh', 'hoa'):
+    members[slug] = team_goals.agent_set_enabled(owner, slug, True)['agent_key']
+chat_store = sessions.SessionStore(db_path=WORK_DIR / 'chat.db')
+kanban = task_store.TaskStore(WORK_DIR / 'kanban.sqlite3')
+teams = team_store.TeamStore(WORK_DIR / 'team.sqlite3')
+runner_ref = {}
+projector = feedback_projector.FeedbackProjector(
+    resonance=lambda: team_goals,
+    sessions=lambda: chat_store,
+    teams=lambda: teams,
+    team_view=lambda team, session, message: runner_ref['runner'].team_message_view(
+        team, session, message
+    ),
 )
-r = TR.TeamRunner(
-    teams=tm,
-    tasks=ts,
-    sessions=ss,
-    engine_for=lambda *a: None,
-    publish=lambda e: None,
-    agent_info=lambda root, key: {'slug': key, 'name': key, 'system': ''},
-    projector=pj,
+runner = team_runner.TeamRunner(
+    teams=teams,
+    tasks=kanban,
+    sessions=chat_store,
+    engine_for=lambda *_args: None,
+    publish=lambda _event: None,
+    agent_info=lambda _root, key: {'slug': key, 'name': key, 'system': ''},
+    projector=projector,
 )
-box['r'] = r
-tid = team_store.new_team_id()
-tsid = ss.create_session(brain=str(TEMP), channel=f'team:{tid}')
-tm.create_team(str(TEMP), 'Đội', '', tsid, team_id=tid)
-for s_, k_ in K.items():
-    tm.add_member(tid, k_, s_)
-tm.set_leader(tid, K['lan'])
-task = r.submit(tid, 'Báo cáo', as_job=True, client_msg_id='j1')['task_id']
-rev = ts.get_task(task)['team_rev']
+runner_ref['runner'] = runner
+team_id = team_store.new_team_id()
+team_session = chat_store.create_session(brain=str(WORK_DIR), channel=f'team:{team_id}')
+teams.create_team(str(WORK_DIR), 'Đội', '', team_session, team_id=team_id)
+for slug, agent in members.items():
+    teams.add_member(team_id, agent, slug)
+teams.set_leader(team_id, members['lan'])
+job = runner.submit(team_id, 'Báo cáo', as_job=True, client_msg_id='j1')['task_id']
+revision = kanban.get_task(job)['team_rev']
 
 
-def step(kind, key, inputs, text):
-    s_ = tm.add_step(task, tid, kind, key, rev, '', inputs)
-    mid, _ = ss.append_team_message(
-        tsid,
+def finish_step(kind, agent, inputs, text):
+    """Add one step for `agent`, post its message, mark it done; return the message id."""
+    step = teams.add_step(job, team_id, kind, agent, revision, '', inputs)
+    message_id, _ = chat_store.append_team_message(
+        team_session,
         'assistant',
         text,
         author_kind='agent',
-        author_ref=key,
-        task_id=task,
-        step_id=s_['step_id'],
+        author_ref=agent,
+        task_id=job,
+        step_id=step['step_id'],
     )
-    tm.finish_step(s_['step_id'], 'done', mid, True)
-    return mid
+    teams.finish_step(step['step_id'], 'done', message_id, True)
+    return message_id
 
 
-m1 = step('work', K['minh'], [], 'Phần Minh')
-m2 = step('work', K['hoa'], [], 'Phần Hoà')
-step('synthesize', K['lan'], [m1, m2], 'Tổng hợp')
-shares = r.result_shares(ts.get_task(task))
+def near(value, target):
+    return abs(value - target) < 1e-9
+
+
+minh_part = finish_step('work', members['minh'], [], 'Phần Minh')
+hoa_part = finish_step('work', members['hoa'], [], 'Phần Hoà')
+finish_step('synthesize', members['lan'], [minh_part, hoa_part], 'Tổng hợp')
+shares = runner.result_shares(kanban.get_task(job))
 check(
     'phần chia khi có bản tổng hợp: 0.4 / 0.4 cho người làm, 0.2 cho người tổng hợp (6.5)',
-    abs(shares.get(K['minh'], 0) - 0.4) < 1e-9
-    and abs(shares.get(K['hoa'], 0) - 0.4) < 1e-9
-    and abs(shares.get(K['lan'], 0) - 0.2) < 1e-9,
+    near(shares.get(members['minh'], 0), 0.4)
+    and near(shares.get(members['hoa'], 0), 0.4)
+    and near(shares.get(members['lan'], 0), 0.2),
     shares,
 )
-r.cancel_job(task, owner_cancel=True)
-cc = {
-    s['agent_key']: s['share']
-    for k_ in K.values()
-    for s in AP.signals(gs, k_)
-    if s['source_ref'] == f'cancel:{task}'
-}
+runner.cancel_job(job, owner_cancel=True)
+cancel_shares = {}
+for agent in members.values():
+    for signal in agent_pulse.signals(team_goals, agent):
+        if signal['source_ref'] == f'cancel:{job}':
+            cancel_shares[signal['agent_key']] = signal['share']
 check(
     'chủ huỷ sau bản tổng hợp: tín hiệu -0,4 chia theo 6.5, không chia đều',
-    abs(cc.get(K['lan'], 0) - 0.2) < 1e-9 and abs(cc.get(K['minh'], 0) - 0.4) < 1e-9,
-    cc,
+    near(cancel_shares.get(members['lan'], 0), 0.2)
+    and near(cancel_shares.get(members['minh'], 0), 0.4),
+    cancel_shares,
 )
 
-if fails:
-    print(f'\n{len(fails)} FAIL')
+if failures:
+    print(f'\n{len(failures)} FAIL')
     raise SystemExit(1)
 print('\nOK')

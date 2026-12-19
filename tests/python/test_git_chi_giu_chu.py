@@ -1,22 +1,20 @@
-"""Git chỉ giữ CHỮ, không giữ media - và luật phải đúng THỨ TỰ.
+"""Git chỉ cất CHỮ, không cất media, và các luật phải nằm ĐÚNG THỨ TỰ.
 
-    python tests/run.py git_chi_giu_chu      (KHÔNG mạng; có dựng repo git thật nếu máy có git)
+    python tests/run.py git_chi_giu_chu      (KHÔNG cần mạng; nếu máy có git thì dựng một repo thật)
 
-Quyết định: chỉ lưu các file dạng văn bản (text, html, .md), không lưu media, để tiết kiệm cho git.
+Đã chốt: chỉ lưu file dạng văn bản (text, html, .md), bỏ media, để git nhẹ.
 
-Lý do là tính chất của chính git chứ không phải sở thích: git được thiết kế để NHỚ MÃI MÃI.
-Nội dung mỗi file commit vào thành một blob nằm vĩnh viễn trong .git/objects; xoá file về sau
-chỉ ghi thêm một dòng "từ đây không còn file này", còn blob vẫn phải giữ để quay ngược về
-commit cũ được, và `git gc` cũng không dọn được vì nó vẫn có chủ. Với CHỮ thì đó là ưu điểm
-(git nén + lưu chênh lệch, sửa cả trăm lượt vẫn nhẹ). Với MEDIA thì ngược hẳn: mp4/jpg đã nén
-sẵn bằng codec nên git không nén thêm được và hai bản render là hai file khác hẳn nhau, mỗi
-lượt xuất lại là thêm nguyên một cục, vĩnh viễn.
+Lý do nằm ở bản chất của git chứ không phải ý thích: git sinh ra để NHỚ MÃI. Mỗi file đã commit
+thành một blob ở lại vĩnh viễn trong .git/objects. Xoá file về sau chỉ thêm một dòng "từ đây không
+còn file này", blob vẫn phải giữ để còn quay về commit cũ, và `git gc` không dọn được vì blob vẫn có
+chủ. Với CHỮ thì đây là điểm mạnh (git nén và lưu phần chênh, sửa trăm lượt vẫn nhẹ). Với MEDIA thì
+ngược lại: mp4/jpg đã được codec nén sẵn nên git không nén thêm được, hai lần render là hai file
+khác hẳn nhau, mỗi lần xuất lại là cộng thêm nguyên một cục, mãi mãi.
 
-BẪY CHÍNH mà test này canh: luật allowlist CHỈ ĐÚNG KHI ĐÚNG THỨ TỰ - chặn hết, mở lại cho
-chữ, rồi chặn lần nữa mấy thư mục cấm. Bản `_ensure_gitignore_lines` cũ chỉ NỐI THÊM dòng
-thiếu vào cuối file, nên với một brain cũ thì mấy dòng "chặn lại" nằm TRƯỚC dòng "mở cho chữ"
-và git hiểu ngược: `Naota/learn-log/*.json` được mở lại. Log thô có thể chứa secret, nên đó
-không phải lỗi thẩm mỹ.
+CÁI BẪY mà test này canh: luật allowlist CHỈ ĐÚNG KHI ĐÚNG THỨ TỰ, tức là chặn hết, mở lại cho chữ,
+rồi chặn thêm lần nữa mấy thư mục cấm. Bản `_ensure_gitignore_lines` cũ chỉ NỐI dòng còn thiếu vào
+cuối file, nên ở brain cũ các dòng "chặn lại" đứng TRƯỚC dòng "mở cho chữ" và git hiểu ngược:
+`Naota/learn-log/*.json` bị mở ra. Log thô có thể chứa secret, nên đây không chỉ là chuyện đẹp xấu.
 """
 
 import json
@@ -39,205 +37,206 @@ except Exception:
 
 import git_brain as G  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
+    print(f"{'ok  ' if cond else 'FAIL'} {name}")
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ---- 1. Luật nhận diện file chữ ----
-for f in (
-    'ghi-chu.md',
-    'note.MD',
-    'bang-gia.csv',
-    'trang.html',
-    'so-do.svg',
-    'du-lieu.json',
-    'script.py',
-    'luat.yaml',
-    'bang.canvas',
-    '.gitignore',
-    'LICENSE',
-):
-    check(f'giữ file chữ: {f}', G.la_file_chu(f))
-for f in (
-    'anh.jpg',
-    'anh.PNG',
-    'clip.mp4',
-    'clip.MOV',
-    'am-thanh.mp3',
-    'tai-lieu.pdf',
-    'goi.zip',
-    'font.woff2',
-    'khong-co-duoi',
-    'anh.webp',
-    'video.mkv',
-):
-    check(f'bỏ file media/nhị phân: {f}', not G.la_file_chu(f))
+def read_repo(*parts):
+    return ROOT.joinpath(*parts).read_text(encoding='utf-8')
+
+
+# === 1. Nhận ra file chữ ===
+TEXT_FILES = 'ghi-chu.md note.MD bang-gia.csv trang.html so-do.svg du-lieu.json script.py'.split()
+TEXT_FILES += ['luat.yaml', 'bang.canvas', '.gitignore', 'LICENSE']
+BINARY_FILES = 'anh.jpg anh.PNG clip.mp4 clip.MOV am-thanh.mp3 tai-lieu.pdf goi.zip'.split()
+BINARY_FILES += ['font.woff2', 'khong-co-duoi', 'anh.webp', 'video.mkv']
+for name in TEXT_FILES:
+    check(f'giữ file chữ: {name}', G.la_file_chu(name))
+for name in BINARY_FILES:
+    check(f'bỏ file media/nhị phân: {name}', not G.la_file_chu(name))
 check(
-    'đường dẫn nhiều cấp vẫn xét ĐÚNG phần tên file',
+    'đường dẫn nhiều tầng thì chỉ xét phần tên file',
     G.la_file_chu('wiki/2026/ghi-chu.md') and not G.la_file_chu('wiki/2026/clip.mp4'),
 )
 check(
-    'thư mục tên giống media không làm lệch phép thử',
+    'thư mục mang tên giống media không làm sai kết quả',
     not G.la_file_chu('video/clip.mp4') and G.la_file_chu('video/mo-ta.md'),
 )
 
 
-# ---- 2. Bước chụp sang mirror dùng CHUNG một luật với .gitignore ----
-check('mirror bỏ media', G._backup_skip('wiki/anh.jpg') and G._backup_skip('clip.mp4'))
-check('mirror giữ chữ', not G._backup_skip('wiki/ghi-chu.md'))
+# === 2. Bước chép sang mirror dùng CHUNG luật với .gitignore ===
+skip = G._backup_skip
+check('mirror bỏ qua media', skip('wiki/anh.jpg') and skip('clip.mp4'))
+check('mirror giữ file chữ', not skip('wiki/ghi-chu.md'))
 check(
-    'mirror vẫn bỏ file nhạy cảm dù là chữ',
-    G._backup_skip('brain/Naota/learn-log/log.json')
-    and G._backup_skip('brain/memory/conversations/2026-08-08.md')
-    and G._backup_skip('brain/x.tmp'),
+    'file nhạy cảm vẫn bị mirror bỏ qua dù là chữ',
+    all(
+        skip(rel)
+        for rel in (
+            'brain/Naota/learn-log/log.json',
+            'brain/memory/conversations/2026-08-08.md',
+            'brain/x.tmp',
+        )
+    ),
 )
-SRC = (SERVER / 'git_brain.py').read_text(encoding='utf-8')
+SOURCE = (SERVER / 'git_brain.py').read_text(encoding='utf-8')
 check(
-    '_backup_skip gọi đúng hàm chung, không chép lại danh sách đuôi',
-    'if la_file_chu(name):' in SRC and 'sync_images and la_anh(name)' in SRC,
+    '_backup_skip gọi hàm dùng chung, không tự chép lại danh sách đuôi',
+    'if la_file_chu(name):' in SOURCE and 'sync_images and la_anh(name)' in SOURCE,
 )
-# Cùng một predicate lọc CẢ hai chiều: nhờ vậy khi mirror dọn media đi và đẩy việc xoá đó lên
-# repo, máy khác kéo về cũng KHÔNG xoá media thật trên đĩa của nó.
+# Cả hai chiều lọc bằng cùng một hàm: mirror dọn media rồi đẩy lệnh xoá lên repo thì máy khác kéo
+# về cũng KHÔNG xoá media thật trên đĩa của nó.
 check(
-    'áp-về cũng lọc bằng chính predicate đó (máy khác không bị xoá mất media thật)',
-    'if rel and not _backup_skip(rel, sync_images)' in SRC,
+    'chiều áp về cũng lọc bằng hàm đó (máy khác không mất media thật)',
+    'if rel and not _backup_skip(rel, sync_images)' in SOURCE,
 )
 
 
-# ---- 3. .gitignore sinh ra: đúng nội dung và ĐÚNG THỨ TỰ ----
-def _gi(tmp):
-    G._ensure_gitignore_lines(tmp)
-    return (Path(tmp) / '.gitignore').read_text(encoding='utf-8')
+# === 3. .gitignore được sinh ra: đúng nội dung, ĐÚNG THỨ TỰ ===
+def gitignore_after_ensure(folder):
+    G._ensure_gitignore_lines(folder)
+    return (Path(folder) / '.gitignore').read_text(encoding='utf-8')
 
 
-d1 = tempfile.mkdtemp()
-gi = _gi(d1)
-check('brain mới: có khối của Naota, có mốc mở/đóng', G._GI_MO in gi and G._GI_DONG in gi)
-check('brain mới: chặn tất cả trước', '\n*\n' in gi)
-check('brain mới: mở lại cho thư mục và cho .md', '\n!*/\n' in gi and '\n!*.md\n' in gi)
-i_chan, i_mo, i_camlai = gi.index('\n*\n'), gi.index('\n!*.md\n'), gi.index('Naota/learn-log/')
-check('THỨ TỰ: chặn hết → mở cho chữ → chặn lại thư mục cấm', i_chan < i_mo < i_camlai)
-check('gọi lần hai không ghi lại vô ích (idempotent)', G._ensure_gitignore_lines(d1) is False)
+def positions(text):
+    return text.index('\n*\n'), text.index('\n!*.md\n'), text.index('Naota/learn-log/')
 
 
-# ---- 4. Nâng cấp một brain CŨ: giữ luật riêng của user, dọn template cũ ----
-d2 = tempfile.mkdtemp()
-(Path(d2) / '.gitignore').write_text(
+fresh_dir = tempfile.mkdtemp()
+fresh = gitignore_after_ensure(fresh_dir)
+check('brain mới: có khối Naota với mốc mở và mốc đóng', G._GI_MO in fresh and G._GI_DONG in fresh)
+check('brain mới: chặn hết trước tiên', '\n*\n' in fresh)
+check('brain mới: mở lại cho thư mục và cho .md', '\n!*/\n' in fresh and '\n!*.md\n' in fresh)
+block_all, allow_md, reblock = positions(fresh)
+check('THỨ TỰ: chặn hết → mở cho chữ → chặn lại thư mục cấm', block_all < allow_md < reblock)
+check(
+    'gọi lần nữa thì không ghi lại thừa (idempotent)', G._ensure_gitignore_lines(fresh_dir) is False
+)
+
+
+# === 4. Nâng cấp brain CŨ: giữ luật riêng của người dùng, dọn template cũ ===
+old_dir = tempfile.mkdtemp()
+old_template = (
     '# Naota brain - KHÔNG commit: khoá, log thô (có thể chứa secret), nhật ký nền.\n'
     '.naota-learn.lock\nNaota/learn-log/\nattachments/\ninbox/\n*.tmp\n\n'
-    '# luat rieng cua toi\nbao-mat/\n',
-    encoding='utf-8',
+    '# luat rieng cua toi\nbao-mat/\n'
 )
-gi2 = _gi(d2)
-check('nâng cấp: giữ nguyên luật riêng của user', 'bao-mat/' in gi2)
-check('nâng cấp: giữ luôn cả dòng chú thích của user', '# luat rieng cua toi' in gi2)
+(Path(old_dir) / '.gitignore').write_text(old_template, encoding='utf-8')
+upgraded = gitignore_after_ensure(old_dir)
+check('nâng cấp: luật riêng của người dùng còn nguyên', 'bao-mat/' in upgraded)
+check('nâng cấp: cả dòng chú thích của người dùng cũng còn', '# luat rieng cua toi' in upgraded)
 check(
-    'nâng cấp: dòng template CŨ không nằm lẫn ngoài khối nữa',
-    gi2.count('Naota/learn-log/') == 1 and gi2.count('inbox/') == 1,
-)
-check(
-    'nâng cấp: luật riêng của user nằm SAU khối Naota (user đè lên được)',
-    gi2.index(G._GI_DONG) < gi2.index('bao-mat/'),
+    'nâng cấp: dòng template CŨ không còn lẫn bên ngoài khối',
+    upgraded.count('Naota/learn-log/') == 1 and upgraded.count('inbox/') == 1,
 )
 check(
-    'nâng cấp: THỨ TỰ trong khối vẫn đúng',
-    gi2.index('\n*\n') < gi2.index('\n!*.md\n') < gi2.index('Naota/learn-log/'),
+    'nâng cấp: luật riêng nằm SAU khối Naota (người dùng ghi đè được)',
+    upgraded.index(G._GI_DONG) < upgraded.index('bao-mat/'),
 )
+block_all, allow_md, reblock = positions(upgraded)
+check('nâng cấp: THỨ TỰ trong khối vẫn đúng', block_all < allow_md < reblock)
 
 
-# ---- 5. Thử trên git THẬT: lời nói phải khớp với việc git làm ----
-if shutil.which('git'):
-    d3 = tempfile.mkdtemp()
+# === 5. Chạy trên git THẬT: điều ta nói phải khớp với việc git làm ===
+def staged_files():
+    repo = tempfile.mkdtemp()
     for sub in ('Naota/learn-log', 'attachments', 'wiki', 'bao-mat'):
-        os.makedirs(os.path.join(d3, sub), exist_ok=True)
-    subprocess.run(['git', 'init', '-q', '.'], cwd=d3, capture_output=True)
-    G._ensure_gitignore_lines(d3)
-    with open(os.path.join(d3, '.gitignore'), 'a', encoding='utf-8') as f:
-        f.write('\nbao-mat/\n')
-    ghi = {
-        'wiki/ghi-chu.md': 'tri thuc',
-        'wiki/bang.csv': 'a,b',
-        'wiki/anh.jpg': 'x',
-        'clip.mp4': 'x',
-        'am-thanh.mp3': 'x',
-        'Naota/learn-log/log.json': '{"secret":"abc"}',
-        'attachments/note.md': 'x',
-        'attachments/anh.png': 'x',
-        'bao-mat/key.md': 'x',
-    }
-    for rel, noi_dung in ghi.items():
-        p = Path(d3) / rel
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(noi_dung, encoding='utf-8')
-    subprocess.run(['git', 'add', '-A'], cwd=d3, capture_output=True)
-    r = subprocess.run(
-        ['git', 'diff', '--cached', '--name-only'], cwd=d3, capture_output=True, text=True
+        os.makedirs(os.path.join(repo, sub), exist_ok=True)
+    subprocess.run(['git', 'init', '-q', '.'], cwd=repo, capture_output=True)
+    G._ensure_gitignore_lines(repo)
+    with open(os.path.join(repo, '.gitignore'), 'a', encoding='utf-8') as fh:
+        fh.write('\nbao-mat/\n')
+    files = dict.fromkeys(['wiki/anh.jpg', 'clip.mp4', 'am-thanh.mp3', 'attachments/note.md'], 'x')
+    files.update(
+        {
+            'wiki/ghi-chu.md': 'tri thuc',
+            'wiki/bang.csv': 'a,b',
+            'Naota/learn-log/log.json': '{"secret":"abc"}',
+            'attachments/anh.png': 'x',
+            'bao-mat/key.md': 'x',
+        }
     )
-    theo_doi = set((r.stdout or '').split())
-    check('git THẬT: commit ghi chú .md', 'wiki/ghi-chu.md' in theo_doi)
-    check('git THẬT: commit bảng .csv', 'wiki/bang.csv' in theo_doi)
-    check('git THẬT: KHÔNG commit ảnh', 'wiki/anh.jpg' not in theo_doi)
-    check('git THẬT: KHÔNG commit video', 'clip.mp4' not in theo_doi)
-    check('git THẬT: KHÔNG commit âm thanh', 'am-thanh.mp3' not in theo_doi)
+    for rel, body in files.items():
+        target = Path(repo) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding='utf-8')
+    subprocess.run(['git', 'add', '-A'], cwd=repo, capture_output=True)
+    out = subprocess.run(
+        ['git', 'diff', '--cached', '--name-only'], cwd=repo, capture_output=True, text=True
+    )
+    return set((out.stdout or '').split())
+
+
+if shutil.which('git'):
+    tracked = staged_files()
+    check('git THẬT: ghi chú .md được commit', 'wiki/ghi-chu.md' in tracked)
+    check('git THẬT: bảng .csv được commit', 'wiki/bang.csv' in tracked)
+    check('git THẬT: ảnh KHÔNG được commit', 'wiki/anh.jpg' not in tracked)
+    check('git THẬT: video KHÔNG được commit', 'clip.mp4' not in tracked)
+    check('git THẬT: âm thanh KHÔNG được commit', 'am-thanh.mp3' not in tracked)
     check(
-        'git THẬT: KHÔNG commit log thô dù nó là .json (bẫy thứ tự luật)',
-        'Naota/learn-log/log.json' not in theo_doi,
+        'git THẬT: log thô KHÔNG được commit dù là .json (bẫy thứ tự luật)',
+        'Naota/learn-log/log.json' not in tracked,
     )
     check(
-        'git THẬT: KHÔNG commit thứ trong attachments dù là .md',
-        'attachments/note.md' not in theo_doi,
+        'git THẬT: đồ trong attachments KHÔNG được commit dù là .md',
+        'attachments/note.md' not in tracked,
     )
-    check('git THẬT: luật riêng của user vẫn có tác dụng', 'bao-mat/key.md' not in theo_doi)
+    check('git THẬT: luật riêng của người dùng vẫn chạy', 'bao-mat/key.md' not in tracked)
 else:
     print('BỎ QUA phần git thật: không tìm thấy git trong PATH')
 
 
-# ---- 6. Người dùng phải ĐƯỢC BÁO là media không lên, không im lặng ----
+# === 6. Người dùng phải ĐƯỢC BÁO là media không lên, không im lặng ===
 check(
-    'báo cáo đồng bộ có chỗ đếm media bỏ qua',
-    "'media_bo_qua': 0,\n        'media_bytes': 0," in SRC,
+    'báo cáo đồng bộ có ô đếm media bị bỏ qua',
+    "'media_bo_qua': 0,\n        'media_bytes': 0," in SOURCE,
 )
 check(
-    '_sync_mirror trả về con số đó chứ không nuốt',
-    "report = {'media_bo_qua': 0, 'media_bytes': 0, 'image_rels': []}" in SRC,
+    '_sync_mirror trả con số đó ra chứ không nuốt mất',
+    "report = {'media_bo_qua': 0, 'media_bytes': 0, 'image_rels': []}" in SOURCE,
 )
-JS = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-# Chữ tiếng Việt của dashboard dời vào từ điển i18n, console.js chỉ còn gọi
-# window.t("khoa"). Nên mỗi khẳng định dưới đây soi ĐỦ HAI VẾ: giao diện có gọi đúng khoá,
-# VÀ khoá đó trong vi.json mang đúng câu cần nói. Thiếu một vế là test hở.
-_VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+CONSOLE = read_repo('dashboard', 'console.js')
+# Chữ tiếng Việt của dashboard đã dời sang từ điển i18n, console.js chỉ gọi window.t("khoa"). Vì
+# thế mỗi khẳng định dưới đây xét ĐỦ HAI VẾ: giao diện gọi đúng khoá, VÀ khoá đó trong vi.json có
+# đúng câu cần nói. Thiếu một vế là test có lỗ.
+VI = json.loads(read_repo('dashboard', 'i18n', 'vi.json'))
+
+
+def ui_says(key, phrase):
+    return key in CONSOLE and phrase in VI.get(key, '')
+
+
 check(
     'giao diện đồng bộ nói rõ chỉ lưu thông tin, không lưu media',
-    'cs.bk_media_head' in JS
-    and 'chỉ đồng bộ chữ (ghi chú, tài liệu), không đồng bộ ảnh và video'
-    in _VI.get('cs.bk_media_head', ''),
+    ui_says('cs.bk_media_head', 'chỉ đồng bộ chữ (ghi chú, tài liệu), không đồng bộ ảnh và video'),
 )
 check(
-    'giao diện nói media vẫn nằm trên máy, không phải bị xoá',
-    'cs.bk_media_c' in JS and 'vẫn nằm nguyên trên máy' in _VI.get('cs.bk_media_c', ''),
+    'giao diện nói media vẫn còn trên máy, không bị xoá',
+    ui_says('cs.bk_media_c', 'vẫn nằm nguyên trên máy'),
+)
+check('giao diện chỉ chỗ khác để sao lưu media', ui_says('cs.bk_media_i', 'Drive'))
+check(
+    'mỗi lần đồng bộ xong có báo số file media bị bỏ qua',
+    re.search(r"window\.t\('cs\.bk_skipped', \{ so: \w+\.media_bo_qua \}\)", CONSOLE) is not None,
+)
+DOC = read_repo('docs', '18-sao-luu-github.md')
+check(
+    'tài liệu có một mục riêng cho chuyện này',
+    '## Chỉ đồng bộ THÔNG TIN, không đồng bộ media' in DOC,
 )
 check(
-    'giao diện chỉ chỗ sao lưu media thay thế',
-    'cs.bk_media_i' in JS and 'Drive' in _VI.get('cs.bk_media_i', ''),
-)
-check(
-    'sau mỗi lần đồng bộ có báo số file media bị bỏ qua',
-    re.search(r"window\.t\('cs\.bk_skipped', \{ so: \w+\.media_bo_qua \}\)", JS) is not None,
-)
-DOC = (ROOT / 'docs' / '18-sao-luu-github.md').read_text(encoding='utf-8')
-check('tài liệu có mục riêng về chuyện này', '## Chỉ đồng bộ THÔNG TIN, không đồng bộ media' in DOC)
-check(
-    'tài liệu giải thích vì sao xoá không đòi lại được dung lượng',
+    'tài liệu giải thích vì sao xoá rồi vẫn không lấy lại dung lượng',
     'không đòi lại được dung lượng' in DOC,
 )
-check("tài liệu KHÔNG còn câu cũ 'ảnh vẫn lên repo'", 'Ảnh và file VẪN lên repo' not in DOC)
+check("tài liệu đã bỏ câu cũ 'ảnh vẫn lên repo'", 'Ảnh và file VẪN lên repo' not in DOC)
 
 
-if _fails:
-    raise SystemExit(f'\nFAIL - test_git_chi_giu_chu: {len(_fails)} lỗi: {_fails}')
+if failures:
+    raise SystemExit(f'\nFAIL - test_git_chi_giu_chu: {len(failures)} lỗi: {failures}')
 print('\nOK - test_git_chi_giu_chu: tất cả pass')

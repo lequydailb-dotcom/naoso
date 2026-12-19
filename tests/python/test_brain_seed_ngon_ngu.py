@@ -1,12 +1,13 @@
-"""File hạt giống của brain theo ngôn ngữ người dùng.
+"""Brain seed files follow the language the user picks.
 
     python tests/run.py brain_seed_ngon_ngu
 
-Brain mặc định được tạo lúc server khởi động, trước khi biết người dùng đọc tiếng gì, nên nó
-ra tiếng Việt; khi người dùng chốt ngôn ngữ giao diện, các file hạt giống CÒN NGUYÊN được viết
-lại sang ngôn ngữ đó. Cách nhận "còn nguyên" là so từng ký tự với bản hạt giống, nên chỗ dễ hỏng
-nhất là bản tiếng Việt trong brain_seed_i18n.py lệch khỏi hằng số gốc ở main.py / meta_tools.py:
-lệch một ký tự là không file nào được nhận ra nữa, và chuyện đó xảy ra trong im lặng.
+The default brain is created at server start, before Naota knows which language the user reads,
+so it comes out in Vietnamese. Once the user settles the interface language, every seed file that
+is STILL UNTOUCHED gets rewritten in that language. "Untouched" is decided by an exact character
+comparison with the seed text, so the fragile part is the Vietnamese copy in brain_seed_i18n.py
+drifting away from the original constants in main.py / meta_tools.py: a single differing character
+and no file is recognised any more, without any error.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -21,116 +22,121 @@ import brain_seed_i18n as bs  # noqa: E402
 import localefmt  # noqa: E402
 import meta_tools  # noqa: E402
 
-_fails = []
-DAU_VIET = re.compile('[ăđơưảãạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏõọồốổỗộờớởỡợủũụừứửữựỳỷỹỵ]', re.I)
+failures = []
+VIETNAMESE_MARKS = re.compile('[ăđơưảãạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏõọồốổỗộờớởỡợủũụừứửữựỳỷỹỵ]', re.I)
+SEEDS = bs.HAT_GIONG
 
 
-def check(ten, ok, chi_tiet=''):
-    print(f"{'ok  ' if ok else 'FAIL'} {ten}" + ('' if ok else f'  [{chi_tiet}]'))
-    if not ok:
-        _fails.append(ten)
+def check(label, passed, detail=''):
+    print(f"{'ok  ' if passed else 'FAIL'} {label}" + ('' if passed else f'  [{detail}]'))
+    if not passed:
+        failures.append(label)
 
 
-# Đọc hằng số gốc thẳng từ mã nguồn main.py (nạp cả main chỉ để lấy ba chuỗi là quá nặng).
-_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+# The original constants are read straight out of main.py's source; importing all of main just
+# for three strings would be far too heavy.
+main_code = (SERVER / 'main.py').read_text(encoding='utf-8')
 
 
-def _hang_so(ten):
-    m = re.search(rf'^{ten} = \(\n(.*?)\n\)', _src, re.S | re.M)
-    return eval('(' + m.group(1) + ')') if m else None  # noqa: S307 - chuỗi ghép từ mã của chính repo
+def constant_in_main(name):
+    found = re.search(rf'^{name} = \(\n(.*?)\n\)', main_code, re.S | re.M)
+    if not found:
+        return None
+    return eval('(' + found.group(1) + ')')  # noqa: S307 - text taken from this repo's own code
 
 
-for ten, goc in (
-    ('dashboard', _hang_so('DASHBOARD_SEED')),
-    ('memory', _hang_so('MEMORY_SEED')),
-    ('naota_readme', _hang_so('NAOTA_README')),
+ORIGINALS = (
+    ('dashboard', constant_in_main('DASHBOARD_SEED')),
+    ('memory', constant_in_main('MEMORY_SEED')),
+    ('naota_readme', constant_in_main('NAOTA_README')),
     ('wiki_index', meta_tools._WIKI_INDEX),
     ('wiki_log', meta_tools._WIKI_LOG),
     ('open_questions', meta_tools._OPEN_QUESTIONS),
     ('session_handoff', meta_tools._SESSION_HANDOFF),
-):
-    check(
-        f"bản tiếng Việt của '{ten}' giống từng ký tự hằng số gốc", bs.HAT_GIONG[ten]['vi'] == goc
-    )
-for ten, b in bs.HAT_GIONG.items():
-    check(f"'{ten}': bản tiếng Anh không lẫn chữ Việt", not DAU_VIET.search(b['en']))
-    check(
-        f"'{ten}': không em dash / en dash",
-        '—' not in b['en'] + b['vi'] and '–' not in b['en'] + b['vi'],
-    )
-
-check('giữ chỗ bộ nhớ: nhận bản tiếng Việt', bs.GIU_CHO_BO_NHO.search(bs.HAT_GIONG['memory']['vi']))
-check('giữ chỗ bộ nhớ: nhận bản tiếng Anh', bs.GIU_CHO_BO_NHO.search(bs.HAT_GIONG['memory']['en']))
-
-# chon(): theo ngôn ngữ của thiết bị đang gọi.
-goc = bs.HAT_GIONG['dashboard']['vi']
-check('chon(): không cookie -> tiếng Việt như cũ', bs.chon(goc) == goc)
-tok = localefmt.dat_ngon_ngu_yeu_cau('en')
-check('chon(): cookie en -> tiếng Anh', bs.chon(goc) == bs.HAT_GIONG['dashboard']['en'])
-check('chon(): chuỗi lạ trả nguyên văn', bs.chon('# Ghi chú riêng\n') == '# Ghi chú riêng\n')
-localefmt.bo_ngon_ngu_yeu_cau(tok)
-
-# doi_ngon_ngu(): chỉ đổi file còn nguyên.
-root = Path(tempfile.mkdtemp(prefix='brain-'))
-vt = bs._vi_tri(root)
-for ten, p in vt.items():
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(bs.HAT_GIONG[ten]['vi'], encoding='utf-8')
-vt['wiki_log'].write_text(
-    bs.HAT_GIONG['wiki_log']['vi'] + '## [2026-10-02] ingest | Sổ tay\n', encoding='utf-8'
 )
-doi = bs.doi_ngon_ngu(root, 'en')
+for key, original in ORIGINALS:
+    check(
+        f"bản tiếng Việt của '{key}' giống từng ký tự hằng số gốc",
+        SEEDS[key]['vi'] == original,
+    )
+for key, versions in SEEDS.items():
+    both = versions['en'] + versions['vi']
+    check(f"'{key}': bản tiếng Anh không lẫn chữ Việt", not VIETNAMESE_MARKS.search(versions['en']))
+    check(f"'{key}': không em dash / en dash", '\u2014' not in both and '\u2013' not in both)
+
+memory_slot = bs.GIU_CHO_BO_NHO
+check('giữ chỗ bộ nhớ: nhận bản tiếng Việt', memory_slot.search(SEEDS['memory']['vi']))
+check('giữ chỗ bộ nhớ: nhận bản tiếng Anh', memory_slot.search(SEEDS['memory']['en']))
+
+# chon() picks the language of the device making the request.
+dashboard_vi = SEEDS['dashboard']['vi']
+check('chon(): không cookie -> tiếng Việt như cũ', bs.chon(dashboard_vi) == dashboard_vi)
+language_token = localefmt.dat_ngon_ngu_yeu_cau('en')
+check('chon(): cookie en -> tiếng Anh', bs.chon(dashboard_vi) == SEEDS['dashboard']['en'])
+own_note = '# Ghi chú riêng\n'
+check('chon(): chuỗi lạ trả nguyên văn', bs.chon(own_note) == own_note)
+localefmt.bo_ngon_ngu_yeu_cau(language_token)
+
+# doi_ngon_ngu() rewrites only the files nobody edited.
+brain_root = Path(tempfile.mkdtemp(prefix='brain-'))
+seed_paths = bs._vi_tri(brain_root)
+for key, path in seed_paths.items():
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(SEEDS[key]['vi'], encoding='utf-8')
+seed_paths['wiki_log'].write_text(
+    SEEDS['wiki_log']['vi'] + '## [2026-10-02] ingest | Sổ tay\n', encoding='utf-8'
+)
+
+
+def read_seed(key):
+    return seed_paths[key].read_text(encoding='utf-8')
+
+
+rewritten = bs.doi_ngon_ngu(brain_root, 'en')
 check(
     'đổi sang en: mọi file còn nguyên được viết lại',
-    set(doi) == set(bs.HAT_GIONG) - {'wiki_log'},
-    doi,
+    set(rewritten) == set(SEEDS) - {'wiki_log'},
+    rewritten,
 )
-check(
-    'đổi sang en: Dashboard ra tiếng Anh',
-    vt['dashboard'].read_text(encoding='utf-8') == bs.HAT_GIONG['dashboard']['en'],
-)
-check(
-    'file người dùng đã sửa thì KHÔNG đụng', 'Sổ tay' in vt['wiki_log'].read_text(encoding='utf-8')
-)
+check('đổi sang en: Dashboard ra tiếng Anh', read_seed('dashboard') == SEEDS['dashboard']['en'])
+check('file người dùng đã sửa thì KHÔNG đụng', 'Sổ tay' in read_seed('wiki_log'))
 check(
     'đổi lại sang vi được (người dùng đổi ý)',
-    'dashboard' in bs.doi_ngon_ngu(root, 'vi')
-    and vt['dashboard'].read_text(encoding='utf-8') == bs.HAT_GIONG['dashboard']['vi'],
+    'dashboard' in bs.doi_ngon_ngu(brain_root, 'vi')
+    and read_seed('dashboard') == SEEDS['dashboard']['vi'],
 )
-check('đã đúng ngôn ngữ thì không ghi gì', bs.doi_ngon_ngu(root, 'vi') == [])
+check('đã đúng ngôn ngữ thì không ghi gì', bs.doi_ngon_ngu(brain_root, 'vi') == [])
 check(
-    'mã rác thì không làm gì', bs.doi_ngon_ngu(root, '') == [] and bs.doi_ngon_ngu(root, 'xx') == []
+    'mã rác thì không làm gì',
+    bs.doi_ngon_ngu(brain_root, '') == [] and bs.doi_ngon_ngu(brain_root, 'xx') == [],
 )
 
-# Phần gắn vào server: tạo file theo chon(), chốt ngôn ngữ thì đổi, learn.py nhận dòng giữ chỗ.
-_main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-for hs in ('MEMORY_SEED', 'NAOTA_README', 'DASHBOARD_SEED'):
+# Server wiring: files are created through chon(), saving the language triggers the rewrite, and
+# learn.py understands the memory placeholder line.
+for constant in ('MEMORY_SEED', 'NAOTA_README', 'DASHBOARD_SEED'):
     check(
-        f'main.py ghi {hs} qua brain_seed_i18n.chon()', f'brain_seed_i18n.chon({hs})' in _main_src
+        f'main.py ghi {constant} qua brain_seed_i18n.chon()',
+        f'brain_seed_i18n.chon({constant})' in main_code,
     )
+SAVE_THEN_SWITCH = r'locale\["ui_lang"\] = [^\n]*\n(?:[^\n]*\n){0,6}?\s*_doi_ngon_ngu_hat_giong\(locale\["ui_lang"\]\)'
 check(
     'lưu ui_lang thì đổi ngôn ngữ file hạt giống của mọi brain',
-    re.search(
-        r'locale\["ui_lang"\] = [^\n]*\n(?:[^\n]*\n){0,6}?\s*_doi_ngon_ngu_hat_giong\(locale\["ui_lang"\]\)',
-        _main_src,
-    ),
+    re.search(SAVE_THEN_SWITCH, main_code),
 )
 check(
     'meta_tools ghi file điều hướng wiki qua brain_seed_i18n.chon()',
     'brain_seed_i18n.chon(content)' in (SERVER / 'meta_tools.py').read_text(encoding='utf-8'),
 )
-_learn = (SERVER / 'learn.py').read_text(encoding='utf-8')
-check('learn.py thay dòng giữ chỗ bộ nhớ ở mọi ngôn ngữ', 'GIU_CHO_BO_NHO' in _learn)
+learn_code = (SERVER / 'learn.py').read_text(encoding='utf-8')
+check('learn.py thay dòng giữ chỗ bộ nhớ ở mọi ngôn ngữ', 'GIU_CHO_BO_NHO' in learn_code)
+replaced = memory_slot.sub(lambda _m: r'- [a\1](facts/a.md)', SEEDS['memory']['en'], count=1)
 check(
     'thay bằng hàm, không bằng chuỗi (ký ức có dấu \\ không vỡ)',
-    bs.GIU_CHO_BO_NHO.sub(
-        lambda _m: r'- [a\1](facts/a.md)', bs.HAT_GIONG['memory']['en'], count=1
-    ).count('a\\1')
-    == 1,
+    replaced.count('a\\1') == 1,
 )
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_brain_seed_ngon_ngu: tất cả pass')

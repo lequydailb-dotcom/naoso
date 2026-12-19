@@ -1,13 +1,13 @@
-"""The pet can wear an uploaded picture, which can also become the browser tab icon.
+"""An uploaded picture can dress the pet and also serve as the browser tab icon.
 
-Owner's request: "thêm chức năng có thể upload hình riêng của pet, và hình đó sẽ có thể đổi
-được favicon luôn để người ta phân biệt khi có nhiều naota". This drives the real settings
-save and the real icon routes:
-  - dashboard.pet.image only keeps a name the /avatars store really holds; "" clears it;
-    paths and junk are never written.
-  - /pet-icon, /favicon.ico and the served page use the picture while `favicon` is on, and
-    fall back to the logo when it is off.
-  - /pet-icon is public, because the login screen shows the tab icon before any session.
+What the owner asked for: "thêm chức năng có thể upload hình riêng của pet, và hình đó sẽ có
+thể đổi được favicon luôn để người ta phân biệt khi có nhiều naota". The real settings save
+and the real icon routes are exercised:
+  - dashboard.pet.image accepts only a name the /avatars store actually has; "" clears it;
+    a path or any other junk is never stored.
+  - /pet-icon, /favicon.ico and the page itself use the picture while `favicon` is on and go
+    back to the logo once it is off.
+  - /pet-icon needs no session, since the login screen already shows the tab icon.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -28,71 +28,75 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 
-def build_client():
+def make_client():
+    """A bare app that mounts only the four handlers this test needs."""
     app = FastAPI()
-    app.post('/settings')(main.settings_set)
-    app.get('/pet-icon')(main.pet_icon)
-    app.get('/favicon.ico')(main.favicon_ico)
-    app.get('/')(main.root)
+    routes = (
+        ('post', '/settings', main.settings_set),
+        ('get', '/pet-icon', main.pet_icon),
+        ('get', '/favicon.ico', main.favicon_ico),
+        ('get', '/', main.root),
+    )
+    for method, path, handler in routes:
+        getattr(app, method)(path)(handler)
     return TestClient(app)
 
 
-client = build_client()
+client = make_client()
 
-PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'\x00' * 64
-stored_name = avatar_upload.luu(PNG_BYTES)
-cache_key = stored_name.split('.')[0]
+PICTURE = b'\x89PNG\r\n\x1a\n' + b'\x00' * 64
+picture_name = avatar_upload.luu(PICTURE)
+version_tag = picture_name.split('.')[0]
 
 
-def save_pet(pet):
-    """POST the pet settings the way the dashboard does; return what was persisted."""
-    response = client.post(
-        '/settings', data={'section': 'dashboard', 'data': json.dumps({'pet': pet})}
-    )
-    assert response.status_code == 200, response.text
+def store_pet(fields):
+    """Send pet settings like the dashboard does and return the value that got saved."""
+    form = {'section': 'dashboard', 'data': json.dumps({'pet': fields})}
+    reply = client.post('/settings', data=form)
+    assert reply.status_code == 200, reply.text
     return cfgmod.read_settings()['dashboard']['pet']
 
 
-def page_html():
+def html():
     return client.get('/').text
 
 
-# Nothing uploaded yet: the tab keeps the logo.
+def icon_bytes(path):
+    return client.get(path).content
+
+
+# Before any upload the tab shows the logo.
 assert main._pet_icon_file() is None
-assert '/pet-icon' not in page_html()
+assert '/pet-icon' not in html()
 
-# A stored picture is accepted and the tab icon follows it (on by default).
-pet = save_pet({'image': stored_name, 'favicon': True})
-assert pet['image'] == stored_name and pet['favicon'] is True, pet
-icon_response = client.get('/pet-icon')
-assert (
-    icon_response.status_code == 200 and icon_response.content == PNG_BYTES
-), icon_response.status_code
-assert client.get('/favicon.ico').content == PNG_BYTES
-page = page_html()
-assert '<link rel="icon" href="/pet-icon?v=' + cache_key + '">' in page, 'page icon link'
-assert (
-    '<link rel="apple-touch-icon" href="/pet-icon?v=' + cache_key + '">' in page
-), 'apple icon link'
+# A picture from the store is taken, and the tab icon follows it (the switch defaults to on).
+saved = store_pet({'image': picture_name, 'favicon': True})
+assert saved['image'] == picture_name and saved['favicon'] is True, saved
+pet_icon = client.get('/pet-icon')
+assert pet_icon.status_code == 200 and pet_icon.content == PICTURE, pet_icon.status_code
+assert icon_bytes('/favicon.ico') == PICTURE
+served = html()
+icon_href = '/pet-icon?v=' + version_tag
+assert f'<link rel="icon" href="{icon_href}">' in served, 'page icon link'
+assert f'<link rel="apple-touch-icon" href="{icon_href}">' in served, 'apple icon link'
 
-# Rejected values: a path, a name the store does not hold, markup, a non-string.
-# The previously stored good name must survive each one.
-for junk in ('../settings.json', '0123456789abcdef0123.png', 'x"><script>', 42):
-    pet = save_pet({'image': junk})
-    assert pet['image'] == stored_name, (junk, pet)
+# Each bad value (a path, an unknown name, markup, a number) must leave the good name alone.
+for bad_value in ('../settings.json', '0123456789abcdef0123.png', 'x"><script>', 42):
+    saved = store_pet({'image': bad_value})
+    assert saved['image'] == picture_name, (bad_value, saved)
 
-# Turning the switch off keeps the picture on the pet but returns the tab to the logo.
-pet = save_pet({'favicon': False})
-assert pet['image'] == stored_name and pet['favicon'] is False, pet
+# Switch off: the pet keeps the picture, the tab goes back to the logo.
+saved = store_pet({'favicon': False})
+assert saved['image'] == picture_name and saved['favicon'] is False, saved
 assert main._pet_icon_file() is None
-assert client.get('/pet-icon').content != PNG_BYTES
-assert '/pet-icon' not in page_html()
+assert icon_bytes('/pet-icon') != PICTURE
+assert '/pet-icon' not in html()
 
-# Clearing the picture.
-pet = save_pet({'image': '', 'favicon': True})
-assert pet['image'] == '' and main._pet_icon_file() is None, pet
+# An empty name removes the picture.
+saved = store_pet({'image': '', 'favicon': True})
+assert saved['image'] == '' and main._pet_icon_file() is None, saved
 
-# Public, like /brand-logo, so the login screen gets the icon as well.
+# Open to everyone like /brand-logo, so the login screen gets the icon too.
 assert '/pet-icon' in main._AUTH_PUBLIC_EXACT
 print(
     'OK - pet own picture: stored by name only, junk rejected, tab icon follows the switch, '

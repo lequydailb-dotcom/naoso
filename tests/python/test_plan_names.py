@@ -1,10 +1,11 @@
-"""Danh bạ tên gói (04/11/2026): tên gói đang bán lấy từ naota-store, không ghi cứng trong mã Naota.
+"""Plan name catalog (2026-11-04): names of the plans on sale come from naota-store, not from code.
 
-    python tests/run.py plan_names
+Run with: python tests/run.py plan_names
 
-Chủ repo 04/11/2026: "làm tự động hóa tên các gói của các nhà cung cấp khác luôn". Codex chỉ gửi mã
-(`prolite` là gói 100 đô), nên tên nằm ở `plan-names.json` của naota-store, máy tải về 6 giờ một lần.
-Test này giữ: đọc không bao giờ chờ mạng, dữ liệu lạ bị bỏ, thứ tự ưu tiên tên.
+The owner asked on 2026-11-04 for the plan names of every provider to update on their own. Codex
+only sends a code (`prolite` is the 100 dollar plan), so the readable names live in naota-store's
+`plan-names.json`, which each machine downloads every 6 hours. Pinned here: reading never waits on
+the network, anything malformed is dropped, and the order in which a name is chosen.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -12,24 +13,24 @@ import json
 import os
 import tempfile
 
-_TMP = tempfile.mkdtemp(prefix='naota-pn-')
-os.environ['NAOTA_STATE_DIR'] = _TMP
-U = 'https://kho.example/plan-names.json'
-os.environ['NAOTA_PLAN_NAMES_URL'] = U
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-plan-names-')
+CATALOG_URL = 'https://kho.example/plan-names.json'
+os.environ['NAOTA_PLAN_NAMES_URL'] = CATALOG_URL
 
 import plan_names as pn  # noqa: E402
 import plan_limits as pl  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(ten, ok, them=None):
-    print(('PASS: ' if ok else 'FAIL: ') + ten + ('' if ok or them is None else f'  [{them}]'))
-    if not ok:
-        fails.append(ten)
+def check(label, passed, detail=None):
+    note = f'  [{detail}]' if detail is not None and not passed else ''
+    print(('PASS: ' if passed else 'FAIL: ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-GOC = {
+CATALOG = {
     'format': 'naota-plan-names',
     'format_version': 1,
     'updated': '2026-11-04',
@@ -47,114 +48,152 @@ GOC = {
         'grok': 'khong-phai-bang',
     },
 }
-
-# 1. Làm sạch: chỉ giữ mã/tên đúng mẫu, nhà lạ và kiểu lạ bị bỏ.
-s = pn.lam_sach(GOC)
-check(
-    'giữ tên hợp lệ',
-    s.get('codex', {}).get('prolite') == 'Pro' and s['codex']['team'] == 'Business',
-    s,
-)
-check('mã viết hoa được hạ thường', s['codex'].get('pro') == 'Pro 20x', s)
-check('mã có khoảng trắng bị bỏ', 'x y' not in s['codex'])
-check('tên có ký tự lạ bị bỏ', 'go' not in s['codex'])
-check('nhà lạ và bảng sai kiểu bị bỏ', 'la' not in s and 'grok' not in s, s)
-check('sai format thì rỗng', pn.lam_sach({'format': 'khac', 'providers': GOC['providers']}) == {})
-check(
-    'định dạng mới hơn thì rỗng, không đọc nửa vời', pn.lam_sach(dict(GOC, format_version=2)) == {}
-)
-
-# 2. Đọc: từ bản lưu, KHÔNG chờ mạng. Bản cũ thì khởi động đúng một lượt làm mới nền.
-goi_nen = []
-pn._lam_moi_nen = lambda u: goi_nen.append(u)
-check(
-    'chưa có bản lưu: rỗng ngay, đá một lượt làm mới',
-    pn.ten('codex', 'prolite') == '' and goi_nen == [U],
-    goi_nen,
-)
-pn._STATE['mem'] = None
-pn._ghi_cache({'fetched_at': 1_000_000.0, 'url': U, 'providers': s})
-goi_nen.clear()
-check(
-    'bản lưu còn hạn: đọc được, không làm mới',
-    pn.bang(now=1_000_000.0 + 60).get('codex', {}).get('plus') == 'Plus' and goi_nen == [],
-    goi_nen,
-)
-pn.bang(now=1_000_000.0 + pn.TTL + 1)
-check('bản lưu quá 6 giờ: vẫn trả bản cũ, đá làm mới nền', goi_nen == [U], goi_nen)
-pn._STATE['fail_at'] = 1_000_000.0 + pn.TTL + 1
-goi_nen.clear()
-pn.bang(now=1_000_000.0 + pn.TTL + 60)
-check('vừa tải hỏng: nghỉ 30 phút rồi mới thử lại', goi_nen == [], goi_nen)
-pn._STATE['fail_at'] = 0.0
-os.environ['NAOTA_PLAN_NAMES_URL'] = 'https://kho-khac.example/plan-names.json'
-pn._STATE['mem'] = None
-check('đổi kho thì không dùng bản lưu của kho cũ', pn.bang(now=1_000_000.0 + 60) == {})
-os.environ.pop('NAOTA_PLAN_NAMES_URL')
-check(
-    "the default catalog lives in NAOTA's own store",
-    pn.url_danh_ba().startswith('https://raw.githubusercontent.com/vuongtex/naota-store/'),
-)
-os.environ['NAOTA_PLAN_NAMES_URL'] = ''
-check('URL rỗng là tắt danh bạ', pn.bang() == {} and pn.url_danh_ba() == '')
-os.environ['NAOTA_PLAN_NAMES_URL'] = U
-pn._STATE['mem'] = None
-
-# 3. Tải: hợp lệ thì lưu, hỏng thì giữ bản cũ.
-import packs_fetch  # noqa: E402
+SAVED_AT = 1_000_000.0
 
 
-async def _tai_tot(url, tran=0, header=None):
-    return json.dumps(dict(GOC, providers={'codex': {'prolite': 'Pro 5x'}})).encode()
+def cleaning():
+    """Only well-formed codes and names survive; unknown providers and wrong shapes go."""
+    cleaned = pn.lam_sach(CATALOG)
+    codex = cleaned.get('codex', {})
+    check(
+        'valid names are kept',
+        codex.get('prolite') == 'Pro' and cleaned['codex']['team'] == 'Business',
+        cleaned,
+    )
+    check('an upper-case code is lowered', cleaned['codex'].get('pro') == 'Pro 20x', cleaned)
+    check('a code with a space is dropped', 'x y' not in cleaned['codex'])
+    check('a name with odd characters is dropped', 'go' not in cleaned['codex'])
+    check(
+        'an unknown provider and a table of the wrong type are dropped',
+        'la' not in cleaned and 'grok' not in cleaned,
+        cleaned,
+    )
+    wrong_format = {'format': 'khac', 'providers': CATALOG['providers']}
+    check('a different format gives nothing', pn.lam_sach(wrong_format) == {})
+    check(
+        'a newer format version gives nothing rather than half a read',
+        pn.lam_sach(dict(CATALOG, format_version=2)) == {},
+    )
+    return cleaned
 
 
-async def _tai_hong(url, tran=0, header=None):
+def reading_never_waits(cleaned):
+    """Reads come from the saved copy; a stale copy starts exactly one background refresh."""
+    refreshes = []
+    pn._lam_moi_nen = refreshes.append
+    check(
+        'nothing saved yet: empty right away, one refresh started',
+        pn.ten('codex', 'prolite') == '' and refreshes == [CATALOG_URL],
+        refreshes,
+    )
+    pn._STATE['mem'] = None
+    pn._ghi_cache({'fetched_at': SAVED_AT, 'url': CATALOG_URL, 'providers': cleaned})
+    refreshes.clear()
+    fresh = pn.bang(now=SAVED_AT + 60)
+    check(
+        'a saved copy still in date is read with no refresh',
+        fresh.get('codex', {}).get('plus') == 'Plus' and refreshes == [],
+        refreshes,
+    )
+    pn.bang(now=SAVED_AT + pn.TTL + 1)
+    check(
+        'a copy older than 6 hours is still served while a refresh starts',
+        refreshes == [CATALOG_URL],
+        refreshes,
+    )
+    pn._STATE['fail_at'] = SAVED_AT + pn.TTL + 1
+    refreshes.clear()
+    pn.bang(now=SAVED_AT + pn.TTL + 60)
+    check('right after a failed download it waits 30 minutes to retry', refreshes == [], refreshes)
+    pn._STATE['fail_at'] = 0.0
+
+    os.environ['NAOTA_PLAN_NAMES_URL'] = 'https://kho-khac.example/plan-names.json'
+    pn._STATE['mem'] = None
+    check(
+        "a different catalog URL never reuses the old catalog's copy",
+        pn.bang(now=SAVED_AT + 60) == {},
+    )
+    os.environ.pop('NAOTA_PLAN_NAMES_URL')
+    check(
+        "the default catalog lives in NAOTA's own store",
+        pn.url_danh_ba().startswith('https://raw.githubusercontent.com/vuongtex/naota-store/'),
+    )
+    os.environ['NAOTA_PLAN_NAMES_URL'] = ''
+    check('an empty URL switches the catalog off', pn.bang() == {} and pn.url_danh_ba() == '')
+    os.environ['NAOTA_PLAN_NAMES_URL'] = CATALOG_URL
+    pn._STATE['mem'] = None
+
+
+async def download_ok(url, tran=0, header=None):
+    newer = dict(CATALOG, providers={'codex': {'prolite': 'Pro 5x'}})
+    return json.dumps(newer).encode()
+
+
+async def download_offline(url, tran=0, header=None):
     raise OSError('mất mạng')
 
 
-packs_fetch.tai = _tai_tot
-check('tải được thì lưu bản mới', pn.lam_moi() and pn.ten('codex', 'prolite') == 'Pro 5x')
-packs_fetch.tai = _tai_hong
-check(
-    'tải hỏng thì báo False, giữ bản cũ',
-    not pn.lam_moi() and pn.ten('codex', 'prolite') == 'Pro 5x',
-)
-check('tải hỏng ghi mốc nghỉ', pn._STATE['fail_at'] > 0)
+def downloading():
+    """A valid download replaces the copy; a failed one keeps the old copy."""
+    import packs_fetch
 
-# 4. Thứ tự ưu tiên trong plan_limits.ten_goi.
-check('danh bạ thắng mã viết gọn', pl.ten_goi('prolite', 'codex') == 'Pro 5x')
-check('không có trong danh bạ thì viết gọn mã', pl.ten_goi('promax', 'codex') == 'Promax')
-check('không nói nhà nào thì không tra danh bạ', pl.ten_goi('prolite') == 'Prolite')
-check('tên nhà cung cấp đã có chữ hoa giữ nguyên', pl.ten_goi('SuperGrok', 'grok') == 'SuperGrok')
-check('rỗng vẫn rỗng', pl.ten_goi('', 'codex') == '')
+    packs_fetch.tai = download_ok
+    check(
+        'a successful download is saved',
+        pn.lam_moi() and pn.ten('codex', 'prolite') == 'Pro 5x',
+    )
+    packs_fetch.tai = download_offline
+    check(
+        'a failed download returns False and keeps the previous copy',
+        not pn.lam_moi() and pn.ten('codex', 'prolite') == 'Pro 5x',
+    )
+    check('a failed download records when to retry', pn._STATE['fail_at'] > 0)
 
-# 5. Nối đúng chỗ.
-main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-cli_src = (ROOT / 'server' / 'claude_cli.py').read_text(encoding='utf-8')
-check(
-    'vòng hạn mức tra danh bạ theo từng nhà',
-    'codex_plan = (meters.get("codex") or {}).get("goi") or oauth.get("plan") or ""' in main_src
-    and 'plan_limits.ten_goi(codex_plan, "codex")' in main_src
-    and 'plan_limits.ten_goi(grok_auth.get("plan") or "", "grok")' in main_src,
-)
-check(
-    'thẻ Models ChatGPT và Grok tra danh bạ',
-    '"plan": plan_limits.ten_goi(oauth.get("plan", ""), "codex")' in main_src
-    and '"plan": plan_limits.ten_goi(grok.get("plan", ""), "grok")' in main_src,
-)
-check(
-    'Claude: tên Anthropic gửi vẫn đứng trước danh bạ',
-    'plan_limits.ten_goi_claude(folder, email)' in cli_src
-    and "plan_limits.ten_goi(goi, 'claude')" in cli_src,
-)
-check(
-    'luật tên trùng luật của Claude Code',
-    pn.ten_hop_le('Pro 20x')
-    and pn.ten_hop_le('Plus+')
-    and not pn.ten_hop_le('x' * 41)
-    and not pn.ten_hop_le('-Pro'),
-)
 
-if fails:
-    raise SystemExit(f'{len(fails)} FAIL')
+def name_priority():
+    """How plan_limits.ten_goi chooses between the catalog and the code itself."""
+    check('the catalog beats the tidied code', pl.ten_goi('prolite', 'codex') == 'Pro 5x')
+    check('a code missing from the catalog is tidied', pl.ten_goi('promax', 'codex') == 'Promax')
+    check('no provider given: the catalog is not consulted', pl.ten_goi('prolite') == 'Prolite')
+    check(
+        'a provider name that already has capitals is left as is',
+        pl.ten_goi('SuperGrok', 'grok') == 'SuperGrok',
+    )
+    check('empty stays empty', pl.ten_goi('', 'codex') == '')
+
+
+def wired_in():
+    main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+    cli_source = (ROOT / 'server' / 'claude_cli.py').read_text(encoding='utf-8')
+    check(
+        'the quota loop looks names up per provider',
+        'codex_plan = (meters.get("codex") or {}).get("goi") or oauth.get("plan") or ""'
+        in main_source
+        and 'plan_limits.ten_goi(codex_plan, "codex")' in main_source
+        and 'plan_limits.ten_goi(grok_auth.get("plan") or "", "grok")' in main_source,
+    )
+    check(
+        'the ChatGPT and Grok cards on the Models page use the catalog',
+        '"plan": plan_limits.ten_goi(oauth.get("plan", ""), "codex")' in main_source
+        and '"plan": plan_limits.ten_goi(grok.get("plan", ""), "grok")' in main_source,
+    )
+    check(
+        'Claude: the name Anthropic sends still comes before the catalog',
+        'plan_limits.ten_goi_claude(folder, email)' in cli_source
+        and "plan_limits.ten_goi(goi, 'claude')" in cli_source,
+    )
+    valid = pn.ten_hop_le
+    check(
+        'the name rules match the ones used for Claude Code',
+        valid('Pro 20x') and valid('Plus+') and not valid('x' * 41) and not valid('-Pro'),
+    )
+
+
+reading_never_waits(cleaning())
+downloading()
+name_priority()
+wired_in()
+
+if failures:
+    raise SystemExit(f'{len(failures)} FAIL')
 print('OK')

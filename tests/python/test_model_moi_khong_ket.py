@@ -1,45 +1,49 @@
-"""Model MỚI của nhà cung cấp phải tới được người dùng, kể cả khi máy đã chạy lâu năm.
+"""A NEW model from a provider has to reach the owner, even on a machine that has run for years.
 
     python tests/run.py model_moi
 
-Lỗi thật: Naota không có bản claude 5.1 fable, trong khi trước đây danh sách model tự cập nhật
-theo nhà cung cấp.
+The real report: Naota had no claude 5.1 fable, although the model list used to follow the
+provider on its own.
 
-Ba lưới cùng thủng, và cả ba đều hỏng KIỂU IM LẶNG - trình chọn model vẫn hiện ra một danh
-sách trông bình thường, chỉ là thiếu mất dòng model mới:
+Three safety nets had holes, all of them SILENT ones: the model picker still showed a list that
+looked normal, it simply lacked the new model.
 
-1. **Không còn nguồn live nào cho gói Claude Code.** Một bản cũ đã gỡ đường mượn access token
-   OAuth của Claude Code để hỏi `/v1/models` (Anthropic cấm dùng token gói Pro/Max ngoài
-   Claude Code - xem `server/claude_auth.py`). Từ đó tới nay, máy không có `anthropic_api_key`
-   thì danh sách kẹt ở mấy alias ghi cứng. Nay có nguồn mới KHÔNG chạm credential của ai:
-   binary `claude` nhúng sẵn danh mục model của chính nó, đọc ra là biết bản CLI đang cài hiểu
-   những model nào, và cập nhật Claude Code là danh sách tự mới theo.
+1. **No live source left for the Claude Code plan.** An older release dropped the path that borrowed
+   Claude Code's OAuth access token to ask `/v1/models` (Anthropic forbids using Pro/Max plan tokens
+   outside Claude Code, see `server/claude_auth.py`). Since then a machine without
+   `anthropic_api_key` was stuck on a few hard-coded aliases. The new source touches nobody's
+   credentials: the `claude` binary embeds its own model catalog, so reading it tells which models
+   the installed CLI understands, and updating Claude Code refreshes the list by itself.
 
-2. **Danh sách đã nhớ ĐÈ danh sách mặc định.** `_remember_catalog` ghi bản live vào
-   `settings.json`, mà `config._deep_merge` thì THAY danh sách chứ không nối. Nên kể từ lần
-   ghi đầu tiên, bản mặc định mới trong `config.py` không bao giờ tới được người dùng nữa:
-   nâng cấp Naota bao nhiêu lần cũng vô ích, trừ khi sửa tay `settings.json`. Nay hai danh
-   sách HỢP với nhau.
+2. **The remembered list REPLACED the default list.** `_remember_catalog` writes the live list into
+   `settings.json`, and `config._deep_merge` replaces lists instead of joining them. So after the
+   first write, a new default in `config.py` never reached the owner again, however many Naota
+   upgrades followed, short of editing `settings.json` by hand. Now the two lists are unioned.
 
-3. **Dịch alias sang id thật lấy "cái đầu tiên gặp".** Alias có nghĩa là "bản mới nhất của
-   dòng này", nên dịch `fable` thành một bản cũ là lặng lẽ ghim người dùng vào model cũ.
+3. **Turning an alias into a real id took "the first one met".** An alias means "the newest of this
+   line", so turning `fable` into an old release quietly pinned the owner to an old model.
 
-Kèm hai chỗ hỏng theo cùng một dàn model mới:
-- `engine._ADAPTIVE_THINKING` sót `opus-5` và `sonnet-5`, nên bật độ sâu suy nghĩ trên hai
-  model đó là gửi `budget_tokens` - tham số dòng 5 trả 400.
-- Bảng giá gộp cả dòng Opus vào một mức 15$, trong khi Opus từ 4.5 đã còn 5$ và Fable thì
-  10$. Sai theo cả hai chiều, và sai thẳng vào con số tiền trên trang Mức dùng.
+Two more breaks came with the same new model family:
+- `engine._ADAPTIVE_THINKING` missed `opus-5` and `sonnet-5`, so a thinking depth on either sent
+  `budget_tokens`, a parameter the 5 line answers with a 400.
+- The price table put the whole Opus line at 15$, while Opus has cost 5$ since 4.5 and Fable 10$.
+  Wrong both ways, and wrong right on the money figure of the Usage page.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT, SERVER  # noqa: E402
+
 import asyncio
+import json
 import os
+import shutil
 import sys
 import tempfile
+from pathlib import Path
 
-os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-model-moi-')
-# Claude Code's model-catalog cache of the machine running the test must not leak in.
-os.environ['CLAUDE_CONFIG_DIR'] = os.path.join(os.environ['NAOTA_STATE_DIR'], 'claude-config')
+STATE_DIR = tempfile.mkdtemp(prefix='naota-model-moi-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
+# The model catalog cache of Claude Code on the machine running the test must not leak in.
+os.environ['CLAUDE_CONFIG_DIR'] = os.path.join(STATE_DIR, 'claude-config')
 
 import claude_cli  # noqa: E402
 import config as cfg  # noqa: E402
@@ -47,118 +51,126 @@ import engine  # noqa: E402
 import main  # noqa: E402
 import usage_parsers as up  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{note}')
+    if not passed:
+        failed.append(label)
 
 
-# ============================================================
-# 1. Đọc danh mục model từ chính binary `claude`
-# ============================================================
-# Không phụ thuộc máy chạy test có cài Claude Code hay không: dựng một file GIẢ mang đúng hình
-# dạng dữ liệu thật (id nằm trong dấu nháy kép, lẫn giữa rác nhị phân) rồi trỏ hàm vào đó.
-_gia = os.path.join(os.environ['NAOTA_STATE_DIR'], 'claude-gia.bin')
-with open(_gia, 'wb') as _fh:
-    _fh.write(
-        b'\x00rac"claude-opus-4-1-20250805"rac"claude-fable-5"\xff'
-        b'"claude-opus-5"..."claude-fable-5-1"..."claude-sonnet-5"'
-        b'"claude-haiku-4-5"..."claude-haiku-4-5-20251001""claude-opus-4-8"'
-        # Hai chuỗi TRÙNG KHUÔN mà không phải model - phải bị loại.
-        b'"claude-code-20250219""claude-desktop-3p"\x00'
-    )
+def positions(ids):
+    return {model: rank for rank, model in enumerate(ids)}
 
-_cu = claude_cli._file_co_danh_muc
-try:
-    claude_cli._file_co_danh_muc = lambda: __import__('pathlib').Path(_gia)
-    claude_cli._MODELS_CACHE.update(sig=None, ids=None)
-    _ids = claude_cli.list_models()
-finally:
-    claude_cli._file_co_danh_muc = _cu
 
-check('đọc được danh sách model từ danh mục nhúng trong CLI', bool(_ids), _ids)
-check('CANARY: có Fable 5.1 - đúng model từng bị thiếu', 'claude-fable-5-1' in (_ids or []))
-check(
-    'alias của từng dòng đứng trước id đầy đủ',
-    _ids[:1] == ['fable'] and set(_ids[:4]) == {'fable', 'opus', 'sonnet', 'haiku'},
-    _ids[:6],
+# Part 1: reading the model catalog out of the `claude` binary itself.
+# Independent of whether this machine has Claude Code: a FAKE file with the real data shape (ids in
+# double quotes, mixed into binary junk) stands in for the binary.
+FAKE_BINARY = Path(STATE_DIR) / 'claude-gia.bin'
+FAKE_BINARY.write_bytes(
+    b'\x00rac"claude-opus-4-1-20250805"rac"claude-fable-5"\xff'
+    b'"claude-opus-5"..."claude-fable-5-1"..."claude-sonnet-5"'
+    b'"claude-haiku-4-5"..."claude-haiku-4-5-20251001""claude-opus-4-8"'
+    # Two strings that FIT the pattern without being models: both must be dropped.
+    b'"claude-code-20250219""claude-desktop-3p"\x00'
 )
-check(
-    'CANARY: chuỗi trùng khuôn mà không phải model thì bị loại',
-    'claude-code-20250219' not in _ids and 'claude-desktop-3p' not in _ids,
-)
-check(
-    'CANARY: alias không đẻ từ mấy chuỗi rác đó',
-    'code' not in _ids[:6] and 'desktop' not in _ids[:6],
-    _ids[:6],
-)
+real_catalog_file = claude_cli._file_co_danh_muc
 
-_i = {m: n for n, m in enumerate(_ids)}
-check(
-    'CANARY: bản mới nhất của dòng đứng trên bản cũ (5.1 trước 5)',
-    _i['claude-fable-5-1'] < _i['claude-fable-5'],
-)
-check(
-    'CANARY: 4.8 đứng trên 4.1, không bị so như 4.1 > 4.8',
-    _i['claude-opus-4-8'] < _i['claude-opus-4-1-20250805'],
-)
-check(
-    'bản không gắn ngày đứng trên bản gắn ngày',
-    _i['claude-haiku-4-5'] < _i['claude-haiku-4-5-20251001'],
-)
 
-# Nhớ theo mtime: hỏi lại không quét đĩa, nhưng cập nhật Claude Code thì tự quét lại.
-claude_cli._file_co_danh_muc = lambda: __import__('pathlib').Path(_gia)
-try:
-    check('hỏi lại trả cùng kết quả (có nhớ đệm)', claude_cli.list_models() == _ids)
-finally:
-    claude_cli._file_co_danh_muc = _cu
-
-# Không cài Claude Code thì im lặng trả None để caller giữ nguyên catalog, không nổ.
-claude_cli._file_co_danh_muc = lambda: None
-try:
-    check('không đọc được thì trả None chứ không nổ', claude_cli.list_models() is None)
-finally:
-    claude_cli._file_co_danh_muc = _cu
+def forget_cached_models():
     claude_cli._MODELS_CACHE.update(sig=None, ids=None)
 
 
-# ============================================================
-# 1b. An old Claude Code binary must not hide a model this Naota release ships
-# ============================================================
-# Owner report 2026-11-10: Fable 5.2 was out, Naota did not list it. The binary's catalog was the only list shown.
-_cu_lm = claude_cli.list_models
+def list_with_binary(binary, fresh=True):
+    """list_models() with the catalog file pointed at `binary` (None means no CLI installed)."""
+    claude_cli._file_co_danh_muc = lambda: binary
+    try:
+        if fresh:
+            forget_cached_models()
+        return claude_cli.list_models()
+    finally:
+        claude_cli._file_co_danh_muc = real_catalog_file
+
+
+from_binary = list_with_binary(FAKE_BINARY)
+check('the model list is read from the catalog embedded in the CLI', bool(from_binary), from_binary)
+check(
+    'CANARY: Fable 5.1 is there, the very model that went missing',
+    'claude-fable-5-1' in (from_binary or []),
+)
+check(
+    'each line has its alias ahead of the full ids',
+    from_binary[:1] == ['fable'] and set(from_binary[:4]) == {'fable', 'opus', 'sonnet', 'haiku'},
+    from_binary[:6],
+)
+check(
+    'CANARY: strings that fit the pattern but are no model are dropped',
+    not {'claude-code-20250219', 'claude-desktop-3p'} & set(from_binary),
+)
+check(
+    'CANARY: no alias is made up from those junk strings',
+    not {'code', 'desktop'} & set(from_binary[:6]),
+    from_binary[:6],
+)
+
+rank = positions(from_binary)
+check(
+    'CANARY: the newest release of a line sorts above the older one (5.1 before 5)',
+    rank['claude-fable-5-1'] < rank['claude-fable-5'],
+)
+check(
+    'CANARY: 4.8 sorts above 4.1, not compared as 4.1 > 4.8',
+    rank['claude-opus-4-8'] < rank['claude-opus-4-1-20250805'],
+)
+check(
+    'an undated release sorts above a dated one',
+    rank['claude-haiku-4-5'] < rank['claude-haiku-4-5-20251001'],
+)
+
+# Cached by mtime: asking again does not rescan the disk, while updating Claude Code does.
+check(
+    'asking again gives the same answer (cached)',
+    list_with_binary(FAKE_BINARY, fresh=False) == from_binary,
+)
+
+# Without Claude Code the answer is a quiet None, so the caller keeps its catalog.
+check(
+    'an unreadable catalog gives None instead of raising',
+    list_with_binary(None, fresh=False) is None,
+)
+forget_cached_models()
+
+# Part 1b: an old Claude Code binary must not hide a model this Naota release ships.
+# Owner report 2026-11-10: Fable 5.2 was out and Naota did not list it, because the binary's
+# catalog was the only list shown.
+real_list_models = claude_cli.list_models
 try:
-    claude_cli.list_models = lambda: list(_ids)  # an installed CLI that stops at Fable 5.1
+    claude_cli.list_models = lambda: list(from_binary)  # an installed CLI that stops at Fable 5.1
     main._PROV_MODELS_CACHE.clear()
-    _m = asyncio.run(main._fetch_provider_models('anthropic-cli', {'anthropic_api_key': ''}))
+    merged = asyncio.run(main._fetch_provider_models('anthropic-cli', {'anthropic_api_key': ''}))
 finally:
-    claude_cli.list_models = _cu_lm
+    claude_cli.list_models = real_list_models
     main._PROV_MODELS_CACHE.clear()
+merged_list = merged or []
 check(
     'CANARY: Fable 5.2 shows although the installed CLI only knows 5.1',
-    'claude-fable-5-2' in (_m or []),
-    _m,
+    'claude-fable-5-2' in merged_list,
+    merged,
 )
 check(
     "the CLI's own models stay in the list",
-    {'claude-fable-5-1', 'claude-opus-4-1-20250805'} <= set(_m or []),
+    {'claude-fable-5-1', 'claude-opus-4-1-20250805'} <= set(merged_list),
 )
 check(
     'newest first after the merge',
-    (_m or []).index('claude-fable-5-2') < (_m or []).index('claude-fable-5-1'),
+    merged_list.index('claude-fable-5-2') < merged_list.index('claude-fable-5-1'),
 )
 check(
     'aliases still lead and nothing repeats',
-    (_m or [])[:1] == ['fable'] and len(_m) == len(set(_m)),
-    _m,
+    merged_list[:1] == ['fable'] and len(merged) == len(set(merged)),
+    merged,
 )
 check(
     'merge_models drops strings that are not model ids',
@@ -170,225 +182,182 @@ check(
     up._khoa_gia('claude-fable-5-2', up.load_prices()) == 'claude-fable-5-2',
 )
 
-
-# ============================================================
-# 1c. Models newer than the installed binary: Claude Code's model-catalog cache
-# ============================================================
-# Real bug (2026-11-10): Fable 5.2 was in Claude Code's model picker but not in Naota, because
-# the 2.1.319 binary does not embed `claude-fable-5-2`; the CLI downloads it into
+# Part 1c: models newer than the installed binary, from Claude Code's model catalog cache.
+# Real bug (2026-11-10): Fable 5.2 was in Claude Code's own picker but not in Naota, because the
+# 2.1.319 binary does not embed `claude-fable-5-2`; the CLI downloads it into
 # `<config dir>/cache/model-catalog/*.json`.
-import json as _json  # noqa: E402
+catalog_cache = Path(os.environ['CLAUDE_CONFIG_DIR']) / 'cache' / 'model-catalog'
+catalog_cache.mkdir(parents=True, exist_ok=True)
+cached_models = [
+    {'id': 'claude-opus-5-5'},
+    {'id': 'claude-fable-5-2'},
+    {'id': 'claude-fable-5-1'},
+    {'id': 'not-a-model'},
+    'rac',
+]
+cached_catalog = {'catalog': {'surface': 'cc', 'config': {'id': 'cc', 'models': cached_models}}}
+(catalog_cache / 'abc-cc.json').write_text(json.dumps(cached_catalog), encoding='utf-8')
+(catalog_cache / 'broken.json').write_text('{not json', encoding='utf-8')
 
-_catdir = os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'cache', 'model-catalog')
-os.makedirs(_catdir, exist_ok=True)
-with open(os.path.join(_catdir, 'abc-cc.json'), 'w', encoding='utf-8') as _fh:
-    _json.dump(
-        {
-            'catalog': {
-                'surface': 'cc',
-                'config': {
-                    'id': 'cc',
-                    'models': [
-                        {'id': 'claude-opus-5-5'},
-                        {'id': 'claude-fable-5-2'},
-                        {'id': 'claude-fable-5-1'},
-                        {'id': 'not-a-model'},
-                        'rac',
-                    ],
-                },
-            }
-        },
-        _fh,
-    )
-with open(os.path.join(_catdir, 'broken.json'), 'w', encoding='utf-8') as _fh:
-    _fh.write('{not json')
-try:
-    claude_cli._file_co_danh_muc = lambda: __import__('pathlib').Path(_gia)
-    claude_cli._MODELS_CACHE.update(sig=None, ids=None)
-    _ids2 = claude_cli.list_models() or []
-finally:
-    claude_cli._file_co_danh_muc = _cu
-_i2 = {m: n for n, m in enumerate(_ids2)}
+with_cache = list_with_binary(FAKE_BINARY) or []
+rank = positions(with_cache)
 check(
     'CANARY: Fable 5.2 from the CLI catalog cache reaches the list',
-    'claude-fable-5-2' in _i2,
-    _ids2,
+    'claude-fable-5-2' in rank,
+    with_cache,
 )
-check(
-    'models from the binary are still there', 'claude-opus-4-8' in _i2 and 'claude-fable-5' in _i2
-)
-check('5.2 sorts above 5.1', _i2.get('claude-fable-5-2', 99) < _i2.get('claude-fable-5-1', 0))
-check(
-    'junk entries and a broken cache file are skipped',
-    'not-a-model' not in _i2 and 'rac' not in _i2,
-)
-claude_cli._file_co_danh_muc = lambda: None
-try:
-    claude_cli._MODELS_CACHE.update(sig=None, ids=None)
-    _ids3 = claude_cli.list_models() or []
-finally:
-    claude_cli._file_co_danh_muc = _cu
+check('models from the binary are still there', {'claude-opus-4-8', 'claude-fable-5'} <= set(rank))
+check('5.2 sorts above 5.1', rank.get('claude-fable-5-2', 99) < rank.get('claude-fable-5-1', 0))
+check('junk entries and a broken cache file are skipped', not {'not-a-model', 'rac'} & set(rank))
+cache_only = list_with_binary(None) or []
 check(
     'catalog cache alone still gives a list',
-    'claude-fable-5-2' in _ids3 and set(_ids3[:2]) == {'opus', 'fable'},
-    _ids3,
+    'claude-fable-5-2' in cache_only and set(cache_only[:2]) == {'opus', 'fable'},
+    cache_only,
 )
+claude_card = next(card for card in main.PROVIDER_DEFS if card['id'] == 'anthropic-cli')
 check(
     'default Claude Code catalog lists Fable 5.2',
     'claude-fable-5-2' in cfg._DEFAULT['model']['catalog']['claude']
-    and 'claude-fable-5-2'
-    in next(d for d in main.PROVIDER_DEFS if d['id'] == 'anthropic-cli')['default_models'],
+    and 'claude-fable-5-2' in claude_card['default_models'],
 )
-claude_cli._MODELS_CACHE.update(sig=None, ids=None)
-__import__('shutil').rmtree(_catdir, ignore_errors=True)
+forget_cached_models()
+shutil.rmtree(catalog_cache, ignore_errors=True)
 
 
-# ============================================================
-# 2. Catalog đã nhớ KHÔNG được đè danh sách mặc định của app
-# ============================================================
-# Dựng lại đúng hiện trường: một máy chạy từ lâu, `settings.json` còn giữ danh sách live của
-# ngày hôm đó (chưa có Fable). Trước bản này, danh sách ấy là TẤT CẢ những gì người dùng thấy.
-_c = cfg.read_settings()
-_c.setdefault('model', {}).setdefault('catalog', {})['claude'] = [
-    'opus',
-    'sonnet',
-    'haiku',
-    'claude-opus-4-1-20250805',
-]
-_c['model']['anthropic_api_key'] = ''
-cfg.write_settings(_c)
-
-_cu2 = main._fetch_provider_models
+def save_claude_catalog(models):
+    settings = cfg.read_settings()
+    settings.setdefault('model', {}).setdefault('catalog', {})['claude'] = models
+    return settings
 
 
-async def _khong_co_nguon(provider, m):
-    return None  # không API key, không đọc được CLI - lưới cuối cùng
+# Part 2: a remembered catalog must NOT hide the app's default list.
+# The scene as it was: a long-running machine whose `settings.json` still holds that day's live
+# list (no Fable yet). Before this fix, that list was ALL the owner ever saw.
+old_machine = save_claude_catalog(['opus', 'sonnet', 'haiku', 'claude-opus-4-1-20250805'])
+old_machine['model']['anthropic_api_key'] = ''
+cfg.write_settings(old_machine)
+
+real_fetch = main._fetch_provider_models
+
+
+async def no_live_source(provider, model_cfg):
+    return None  # no API key and no readable CLI: the very last net
 
 
 try:
-    main._fetch_provider_models = _khong_co_nguon
+    main._fetch_provider_models = no_live_source
     main._PROV_MODELS_CACHE.clear()
-    _r = asyncio.run(main.provider_models_index('anthropic-cli', refresh=True))
+    shown = asyncio.run(main.provider_models_index('anthropic-cli', refresh=True))['models']
 finally:
-    main._fetch_provider_models = _cu2
+    main._fetch_provider_models = real_fetch
     main._PROV_MODELS_CACHE.clear()
 
 check(
-    'CANARY: danh sách nhớ từ đời nào vẫn KHÔNG che được model mới của app',
-    'fable' in _r['models'] and 'claude-fable-5-1' in _r['models'],
-    _r['models'],
+    "CANARY: a list remembered long ago still does NOT hide the app's new models",
+    {'fable', 'claude-fable-5-1'} <= set(shown),
+    shown,
 )
 check(
-    'và model cũ trong danh sách nhớ thì vẫn còn, không xoá của ai cái gì',
-    'claude-opus-4-1-20250805' in _r['models'],
+    'and the old model of the remembered list stays, nothing of anyone is deleted',
+    'claude-opus-4-1-20250805' in shown,
 )
-check('không có mục nào lặp lại', len(_r['models']) == len(set(_r['models'])))
-check('gói Claude Code không bao giờ ra 0 model', len(_r['models']) > 0)
+check('no entry repeats', len(shown) == len(set(shown)))
+check('the Claude Code plan never ends up with 0 models', len(shown) > 0)
 
-
-# ============================================================
-# 3. Alias phải dịch sang bản MỚI NHẤT cùng dòng
-# ============================================================
-_c = cfg.read_settings()
-# Thứ tự cố tình xáo trộn, bản cũ đứng trước - đúng thứ một settings.json chạy lâu năm hay có.
-_c['model']['catalog']['claude'] = [
-    'fable',
-    'opus',
-    'claude-fable-5',
-    'claude-opus-4-1-20250805',
-    'claude-fable-5-1',
-    'claude-opus-5',
-]
-cfg.write_settings(_c)
-check(
-    "CANARY: 'fable' ra Fable 5.1 chứ không phải bản 5 đứng trước nó trong danh sách",
-    main._claude_api_model('fable') == 'claude-fable-5-1',
-    main._claude_api_model('fable'),
-)
-check("'opus' cũng lấy bản mới nhất", main._claude_api_model('opus') == 'claude-opus-5')
-check('id đầy đủ thì giữ nguyên', main._claude_api_model('claude-opus-4-8') == 'claude-opus-4-8')
-check(
-    'dòng không có trong catalog thì trả nguyên, không đoán tên khác',
-    main._claude_api_model('haiku') == 'haiku' and main._claude_api_model('') == '',
-)
-
-
-# ============================================================
-# 4. Độ sâu suy nghĩ: dòng 5 dùng adaptive, không dùng budget_tokens
-# ============================================================
-# Gửi `budget_tokens` cho Opus 5 / Sonnet 5 là ăn 400 - hỏng cả lượt chat, mà người dùng chỉ
-# thấy một lỗi chung chung. Khớp theo chuỗi con nên "claude-opus-5" không dính "opus-4-8".
-for _m in ('claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8'):
-    _p = engine._anthropic_reasoning(_m, 'high')
-    check(
-        f'{_m}: adaptive thinking, không có budget_tokens',
-        _p.get('thinking', {}).get('type') == 'adaptive' and 'budget_tokens' not in str(_p),
-        _p,
+# Part 3: an alias turns into the NEWEST release of its line.
+# The order is shuffled on purpose, old releases first, the way a long-running settings.json has it.
+cfg.write_settings(
+    save_claude_catalog(
+        [
+            'fable',
+            'opus',
+            'claude-fable-5',
+            'claude-opus-4-1-20250805',
+            'claude-fable-5-1',
+            'claude-opus-5',
+        ]
     )
-_p = engine._anthropic_reasoning('claude-haiku-4-5', 'high')
+)
+api_model = main._claude_api_model
 check(
-    'CANARY: model cũ vẫn đi đường budget_tokens như trước',
-    _p.get('thinking', {}).get('type') == 'enabled',
+    "CANARY: 'fable' becomes Fable 5.1, not the 5 that comes first in the list",
+    api_model('fable') == 'claude-fable-5-1',
+    api_model('fable'),
+)
+check("'opus' also takes the newest release", api_model('opus') == 'claude-opus-5')
+check('a full id is kept as is', api_model('claude-opus-4-8') == 'claude-opus-4-8')
+check(
+    'a line missing from the catalog comes back unchanged, no other name is guessed',
+    api_model('haiku') == 'haiku' and api_model('') == '',
 )
 
-
-# ============================================================
-# 5. Bảng giá theo TỪNG BẢN, không gộp cả dòng vào một mức
-# ============================================================
-# Gộp là khai vống chi phí của người chạy Opus 5 lên gấp ba (15$ thay vì 5$) và khai hụt của
-# người chạy Fable đi ba lần. Con số vẫn hiện ra bình thường, chỉ là sai.
-_gia = up.load_prices()
+# Part 4: thinking depth on the 5 line is adaptive, never budget_tokens.
+# Sending `budget_tokens` to Opus 5 / Sonnet 5 earns a 400 and breaks the whole chat turn behind a
+# vague error. Matching is by substring, so "claude-opus-5" does not catch "opus-4-8".
+for model in ('claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8'):
+    params = engine._anthropic_reasoning(model, 'high')
+    check(
+        f'{model}: adaptive thinking, không có budget_tokens',
+        params.get('thinking', {}).get('type') == 'adaptive' and 'budget_tokens' not in str(params),
+        params,
+    )
+legacy = engine._anthropic_reasoning('claude-haiku-4-5', 'high')
 check(
-    'Fable có giá riêng và ĐẮT hơn Opus 5', _gia['claude-fable']['in'] > _gia['claude-opus-5']['in']
-)
-check(
-    'Opus 5 rẻ hơn mức 15$ của dòng Opus đời cũ',
-    _gia['claude-opus-5']['in'] < _gia['claude-opus']['in'],
-)
-check(
-    'khớp tiền tố DÀI NHẤT nên Fable 5.1 ăn đúng mục của nó',
-    up._khoa_gia('claude-fable-5-1', _gia) == 'claude-fable-5-1',
-)
-check(
-    'bảng quy đổi nhanh cũng tách theo bản',
-    main._gia_input_1m('claude-fable-5-1', {})[0]
-    > main._gia_input_1m('claude-opus-5', {})[0]
-    > main._gia_input_1m('claude-sonnet-5', {})[0],
+    'CANARY: an older model still goes the budget_tokens way',
+    legacy.get('thinking', {}).get('type') == 'enabled',
 )
 
-
-# ============================================================
-# 6. Ô model ở Cài đặt nạp động, không còn ba lựa chọn ghi cứng
-# ============================================================
-# Gán `select.value` một giá trị không có option thì trình duyệt lặng lẽ nhả về "" - tức mở
-# Cài đặt rồi bấm Lưu là model đang chạy bị đổi về Mặc định mà không ai nói gì.
-_app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-_html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
+# Part 5: prices per RELEASE, not one figure for the whole line.
+# One figure overstates an Opus 5 user's cost three times (15$ instead of 5$) and understates a
+# Fable user's three times. The figure still shows up normally, it is just wrong.
+prices = up.load_prices()
 check(
-    'ô model Claude ở Cài đặt hỏi server danh sách',
-    'loadClaudeModels' in _app and 'provider=anthropic-cli' in _app,
+    'Fable has its own price and costs MORE than Opus 5',
+    prices['claude-fable']['in'] > prices['claude-opus-5']['in'],
 )
 check(
-    'CANARY: không còn danh sách ba model ghi cứng trong HTML',
-    '<option value="sonnet">' not in _html and '<option value="opus">' not in _html,
+    'Opus 5 is cheaper than the old 15$ of the Opus line',
+    prices['claude-opus-5']['in'] < prices['claude-opus']['in'],
 )
-check('model đang chạy luôn có mặt trong ô, dù server không trả nó', 'idList.indexOf(current) < 0' in _app)
+check(
+    'the LONGEST prefix wins, so Fable 5.1 lands on its own row',
+    up._khoa_gia('claude-fable-5-1', prices) == 'claude-fable-5-1',
+)
+fable_in, opus_in, sonnet_in = (
+    main._gia_input_1m(model, {})[0]
+    for model in ('claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5')
+)
+check('the quick conversion table is split per release too', fable_in > opus_in > sonnet_in)
 
+# Part 6: the Settings model box is filled live, no longer three hard-coded choices.
+# Setting `select.value` to a value with no option silently falls back to "", so opening Settings
+# and pressing Save quietly reset the running model to Default.
+app_js = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
+index_html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
+check(
+    'the Claude model box in Settings asks the server for the list',
+    'loadClaudeModels' in app_js and 'provider=anthropic-cli' in app_js,
+)
+check(
+    'CANARY: the three hard-coded models are gone from the HTML',
+    not any(
+        option in index_html for option in ('<option value="sonnet">', '<option value="opus">')
+    ),
+)
+check(
+    'the running model is always in the box, even when the server does not return it',
+    'idList.indexOf(current) < 0' in app_js,
+)
 
-# ============================================================
-# 7. CÙNG LOẠI LỖI ở nhà cung cấp khác: lọc model bằng danh sách tên được phép
-# ============================================================
-# Fable 5.1 biến mất vì Naota giữ một danh sách model "được phép" rồi để nó cũ đi. OpenAI và
-# Gemini có đúng khuôn đó trong bộ lọc danh sách live: chỉ giữ tên bắt đầu bằng `gpt/o1/o3/o4/
-# chatgpt`, và chỉ giữ tên bắt đầu bằng `gemini`. Nhà cung cấp mở một dòng tên khác là dòng đó
-# không bao giờ hiện ra, không lỗi, không dấu hiệu nào. Nay lọc NGƯỢC: bỏ theo CÔNG DỤNG
-# (nhúng, giọng nói, ảnh) - mấy loại đó nhiều năm không đổi tên nên luật không lạc hậu.
-_OA = [
-    'gpt-5.2',
-    'o3',
-    'o4-mini',
-    'o5-preview',
-    'chatgpt-4o-latest',
+# Part 7: the SAME kind of bug at other providers, filtering models by an allow list of names.
+# Fable 5.1 vanished because Naota kept a list of "allowed" models and let it age. OpenAI and Gemini
+# had the same shape in their live list filters: only names starting with `gpt/o1/o3/o4/chatgpt`,
+# and only names starting with `gemini`. A provider opening a line with another name meant that line
+# never showed, with no error and no sign. Now the filter works the other way round: it drops by
+# PURPOSE (embeddings, voice, images), kinds whose names have not changed in years.
+OPENAI_CHAT = {'gpt-5.2', 'o3', 'o4-mini', 'chatgpt-4o-latest'}
+OPENAI_OTHER = {
     'text-embedding-3-large',
     'whisper-1',
     'gpt-4o-mini-tts',
@@ -400,75 +369,63 @@ _OA = [
     'gpt-4o-transcribe',
     'sora-2',
     'davinci-002',
+}
+openai_listing = [
+    'gpt-5.2',
+    'o3',
+    'o4-mini',
+    'o5-preview',
+    'chatgpt-4o-latest',
+    *sorted(OPENAI_OTHER),
 ]
-_giu = main._loc_model_chat(_OA, main._OPENAI_KHONG_CHAT)
-check('CANARY: dòng model OpenAI tên lạ vẫn tới được người dùng', 'o5-preview' in _giu, _giu)
+openai_kept = main._loc_model_chat(openai_listing, main._OPENAI_KHONG_CHAT)
 check(
-    'model chat quen thuộc vẫn còn đủ',
-    {'gpt-5.2', 'o3', 'o4-mini', 'chatgpt-4o-latest'} <= set(_giu),
-    _giu,
+    'CANARY: an OpenAI line with an unfamiliar name still reaches the owner',
+    'o5-preview' in openai_kept,
+    openai_kept,
 )
-check(
-    'model không chat được thì bị loại hết',
-    not (
-        {
-            'text-embedding-3-large',
-            'whisper-1',
-            'gpt-4o-mini-tts',
-            'dall-e-3',
-            'omni-moderation-latest',
-            'gpt-image-1',
-            'gpt-4o-audio-preview',
-            'gpt-4o-realtime-preview',
-            'gpt-4o-transcribe',
-            'sora-2',
-            'davinci-002',
-        }
-        & set(_giu)
-    ),
-    _giu,
-)
+check('the familiar chat models are all still there', OPENAI_CHAT <= set(openai_kept), openai_kept)
+check('models that cannot chat are all dropped', not OPENAI_OTHER & set(openai_kept), openai_kept)
 
-_GM = [
-    'gemini-3-pro',
-    'gemini-2.5-flash',
-    'gemma-3-27b-it',
-    'learnlm-2.0-flash',
+GOOGLE_OTHER = {
     'text-embedding-004',
     'aqa',
     'imagen-4.0',
     'veo-3.0',
     'gemini-2.5-flash-preview-tts',
+}
+google_listing = [
+    'gemini-3-pro',
+    'gemini-2.5-flash',
+    'gemma-3-27b-it',
+    'learnlm-2.0-flash',
+    *sorted(GOOGLE_OTHER),
 ]
-_giu2 = main._loc_model_chat(_GM, main._GEMINI_KHONG_CHAT)
+google_kept = set(main._loc_model_chat(google_listing, main._GEMINI_KHONG_CHAT))
 check(
-    "CANARY: dòng Google không tên 'gemini' vẫn tới được người dùng",
-    {'gemma-3-27b-it', 'learnlm-2.0-flash'} <= set(_giu2),
-    _giu2,
+    "CANARY: a Google line not named 'gemini' still reaches the owner",
+    {'gemma-3-27b-it', 'learnlm-2.0-flash'} <= google_kept,
+    sorted(google_kept),
 )
-check('dòng Gemini vẫn còn', {'gemini-3-pro', 'gemini-2.5-flash'} <= set(_giu2), _giu2)
 check(
-    'thứ không chat được thì bị loại',
-    not (
-        {'text-embedding-004', 'aqa', 'imagen-4.0', 'veo-3.0', 'gemini-2.5-flash-preview-tts'}
-        & set(_giu2)
-    ),
-    _giu2,
+    'the Gemini line is still there',
+    {'gemini-3-pro', 'gemini-2.5-flash'} <= google_kept,
+    sorted(google_kept),
 )
+check('things that cannot chat are dropped', not GOOGLE_OTHER & google_kept, sorted(google_kept))
 
-_SRC = (SERVER / 'main.py').read_text(encoding='utf-8')
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
-    "CANARY: không còn danh sách tiền tố 'được phép' của OpenAI",
-    '("gpt", "o1", "o3", "o4", "chatgpt")' not in _SRC,
+    "CANARY: the OpenAI 'allowed' prefix list is gone",
+    '("gpt", "o1", "o3", "o4", "chatgpt")' not in main_source,
 )
 check(
-    "CANARY: không còn điều kiện tên phải bắt đầu bằng 'gemini'",
-    'i.startswith("gemini")' not in _SRC,
+    "CANARY: no rule left that a name must start with 'gemini'",
+    'i.startswith("gemini")' not in main_source,
 )
-
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failed:
+    print(f'{len(failed)} test HỎNG: ' + ', '.join(failed))
     sys.exit(1)
 print('Tất cả test model_moi đã qua.')

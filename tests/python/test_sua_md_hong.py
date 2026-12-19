@@ -1,14 +1,14 @@
-"""Chữa file .md đã bị vòng lưu WYSIWYG của bản cũ làm hỏng.
+"""Repairing .md notes that the old WYSIWYG save loop damaged.
 
     python tests/python/test_sua_md_hong.py
 
-Bản cũ lưu note .md qua trình sửa trực quan là phá hai thứ (xem server/md_repair.py):
-frontmatter `---` biến thành `* * *`, và dấu gạch chéo dồn lên qua mỗi lần lưu. Bản sửa bịt
-đường đó; file đã hỏng thì phải chữa lại.
+Saving a note through the old visual editor broke two things (see server/md_repair.py): the
+`---` frontmatter fence turned into `* * *`, and backslashes doubled up on every save. The save
+path is fixed; notes already damaged need repairing.
 
-Thứ test này canh gắt nhất KHÔNG phải "có chữa được không" mà là **KHÔNG ĐƯỢC CHỮA NHẦM**:
-đây là mã tự tay ghi đè note của người dùng, nên một cái nhận dạng quá tay còn tệ hơn là để
-nguyên file hỏng. Mỗi luật đều đi kèm một ca âm tính canh đúng chỗ đó.
+The strictest part here is not "can it repair" but "it must NEVER repair the wrong thing": this
+code rewrites the user's own notes, so an over-eager match is worse than leaving a broken file.
+Every rule therefore has a negative case aimed at exactly that rule.
 """
 
 import asyncio
@@ -22,166 +22,176 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-suamd-'))
 
 import main  # noqa: E402
-import md_repair as M  # noqa: E402
+import md_repair  # noqa: E402
 
-CONSOLE = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-
-fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+DASHBOARD = ROOT / 'dashboard'
+console_js = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
+failures = []
 
 
-# =====================================================================
-# 1. Nhận dạng: bắt đúng dấu vết của lỗi
-# =====================================================================
-HONG = (
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
+
+
+def issues(text):
+    return md_repair.tim_van_de(text)
+
+
+def repaired(text):
+    return md_repair.sua(text)[0]
+
+
+BOTH_PROBLEMS = [md_repair.FRONTMATTER, md_repair.DAU_THOAT]
+
+# ---- 1. detection: the damage is recognised ----
+DAMAGED = (
     '* * *\n\nstatus: active  \npriority: high  \n\n* * *\n\n'
     '# Kế Hoạch\n\n## 1\\\\. Tóm tắt\n\n-   Mục A\n'
 )
-check('thấy cả hai vấn đề trong file hỏng thật', M.tim_van_de(HONG) == [M.FRONTMATTER, M.DAU_THOAT])
+check('thấy cả hai vấn đề trong file hỏng thật', issues(DAMAGED) == BOTH_PROBLEMS)
 
-moi, da_sua = M.sua(HONG)
+fixed_text, changes = md_repair.sua(DAMAGED)
 check(
     'dựng lại đúng khối frontmatter',
-    moi.startswith('---\nstatus: active\npriority: high\n---\n\n# Kế Hoạch'),
+    fixed_text.startswith('---\nstatus: active\npriority: high\n---\n\n# Kế Hoạch'),
 )
+trailing_spaces = ('active  \n', 'high  \n')
 check(
     'bỏ dấu cách thừa cuối dòng frontmatter (vết <br> của turndown)',
-    'active  \n' not in moi and 'high  \n' not in moi,
+    all(leftover not in fixed_text for leftover in trailing_spaces),
 )
-check("gỡ dấu gạch chéo dồn: '1\\\\.' về '1.'", '## 1. Tóm tắt' in moi)
-check('báo đúng những gì đã sửa', da_sua == [M.FRONTMATTER, M.DAU_THOAT])
-check('CANARY: chữa xong thì sạch, chạy lại không còn gì để sửa', M.tim_van_de(moi) == [])
-check('chữa hai lần cho ra y hệt (không tự phá tiếp)', M.sua(moi)[0] == moi)
+check("gỡ dấu gạch chéo dồn: '1\\\\.' về '1.'", '## 1. Tóm tắt' in fixed_text)
+check('báo đúng những gì đã sửa', changes == BOTH_PROBLEMS)
+check('CANARY: chữa xong thì sạch, chạy lại không còn gì để sửa', issues(fixed_text) == [])
+check('chữa hai lần cho ra y hệt (không tự phá tiếp)', repaired(fixed_text) == fixed_text)
 
-# Danh sách trong YAML bị turndown thoát thành "\- x"
-DS = '* * *\n\ntype: wiki  \ntags:  \n\\- một  \n\\- hai  \n\n* * *\n\n# Note\n'
+# turndown escaped the YAML list items to "\- x".
+ESCAPED_LIST = '* * *\n\ntype: wiki  \ntags:  \n\\- một  \n\\- hai  \n\n* * *\n\n# Note\n'
+list_result = repaired(ESCAPED_LIST)
 check(
     'khôi phục cả mục danh sách trong frontmatter',
-    M.sua(DS)[0].startswith('---\ntype: wiki\ntags:\n- một\n- hai\n---\n'),
+    list_result.startswith('---\ntype: wiki\ntags:\n- một\n- hai\n---\n'),
 )
+check('giữ nguyên phần thân sau frontmatter', '# Note\n' in repaired(ESCAPED_LIST))
 
-check('giữ nguyên phần thân sau frontmatter', '# Note\n' in M.sua(DS)[0])
-
-# =====================================================================
-# 2. KHÔNG ĐƯỢC CHỮA NHẦM - phần quan trọng nhất
-# =====================================================================
-check(
-    'file frontmatter còn LÀNH: không đụng vào',
-    M.tim_van_de('---\nstatus: ok\n---\n\n# Note\n') == [],
-)
-check(
-    'đường kẻ ngang GIỮA bài: không phải frontmatter',
-    M.tim_van_de('# Bài\n\n* * *\n\nĐoạn sau.\n') == [],
-)
-check(
-    '`* * *` ở đầu nhưng bên trong KHÔNG giống YAML: để yên',
-    M.tim_van_de('* * *\n\nĐây là một câu văn bình thường.\n\n* * *\n\n# Bài\n') == [],
-)
+# ---- 2. never repair the wrong thing (the part that matters most) ----
+HEALTHY = '---\nstatus: ok\n---\n\n# Note\n'
+RULE_MID_POST = '# Bài\n\n* * *\n\nĐoạn sau.\n'
+check('file frontmatter còn LÀNH: không đụng vào', issues(HEALTHY) == [])
+check('đường kẻ ngang GIỮA bài: không phải frontmatter', issues(RULE_MID_POST) == [])
+prose_between_rules = '* * *\n\nĐây là một câu văn bình thường.\n\n* * *\n\n# Bài\n'
+check('`* * *` ở đầu nhưng bên trong KHÔNG giống YAML: để yên', issues(prose_between_rules) == [])
 check(
     '`* * *` mở mà không có dòng đóng: để yên',
-    M.tim_van_de('* * *\n\nstatus: active\n\n# Bài\n') == [],
+    issues('* * *\n\nstatus: active\n\n# Bài\n') == [],
 )
+single_escape = 'Gõ \\* để in sao\n'
 check(
     'CANARY: MỘT dấu gạch chéo là hợp lệ, KHÔNG được gỡ',
-    M.tim_van_de('## 1\\. Tóm tắt\n') == []
-    and M.sua('Gõ \\* để in sao\n')[0] == 'Gõ \\* để in sao\n',
+    issues('## 1\\. Tóm tắt\n') == [] and repaired(single_escape) == single_escape,
 )
+windows_path = 'C:\\\\Users\\\\note.md\n'
 check(
     'gạch chéo trước chữ thường (đường dẫn Windows) không bị đụng',
-    M.sua('C:\\\\Users\\\\note.md\n')[0] == 'C:\\\\Users\\\\note.md\n',
+    repaired(windows_path) == windows_path,
 )
 check(
     'file rỗng / chỉ có chữ: không nhận nhầm',
-    M.tim_van_de('') == [] and M.tim_van_de('Xin chào.\n') == [],
+    issues('') == [] and issues('Xin chào.\n') == [],
 )
 
-# =====================================================================
-# 3. Endpoint: soi thì KHÔNG ghi, chữa thì ghi đúng file
-# =====================================================================
-_TMP = Path(tempfile.mkdtemp(prefix='naota-suamd-brain-')).resolve()
-BRAIN = _TMP / 'brains' / 'Bộ Não'
-(BRAIN / '06 - Sources').mkdir(parents=True)
-F_HONG = BRAIN / '06 - Sources' / 'ke-hoach.md'
-F_LANH = BRAIN / 'note-lanh.md'
-F_HR = BRAIN / 'hr-giua-bai.md'
-F_HONG.write_text(HONG, encoding='utf-8')
-F_LANH.write_text('---\nstatus: ok\n---\n\n# Lành\n', encoding='utf-8')
-F_HR.write_text('# Bài\n\n* * *\n\nĐoạn sau.\n', encoding='utf-8')
+# ---- 3. endpoints: scanning never writes, repairing writes the right files ----
+scratch = Path(tempfile.mkdtemp(prefix='naota-suamd-brain-')).resolve()
+brain_dir = scratch / 'brains' / 'Bộ Não'
+sources_dir = brain_dir / '06 - Sources'
+sources_dir.mkdir(parents=True)
+broken_note = sources_dir / 'ke-hoach.md'
+healthy_note = brain_dir / 'note-lanh.md'
+rule_note = brain_dir / 'hr-giua-bai.md'
+broken_note.write_text(DAMAGED, encoding='utf-8')
+healthy_note.write_text('---\nstatus: ok\n---\n\n# Lành\n', encoding='utf-8')
+rule_note.write_text(RULE_MID_POST, encoding='utf-8')
 
-main._brain_root = lambda brain: str(BRAIN)
-main.BRAINS_DIR = str(_TMP / 'brains')
-os.environ['NAOTA_HOST'] = '0.0.0.0'  # public → trần = gốc brain
-os.environ.pop('NAOTA_FILES_ROOT', None)
-os.environ.pop('NAOTA_REQUIRE_LOGIN', None)
+main._brain_root = lambda brain: str(brain_dir)
+main.BRAINS_DIR = str(scratch / 'brains')
+os.environ['NAOTA_HOST'] = '0.0.0.0'  # a public host caps file access at the brain root
+for name in ('NAOTA_FILES_ROOT', 'NAOTA_REQUIRE_LOGIN'):
+    os.environ.pop(name, None)
 
-soi = asyncio.run(main.files_md_hong(brain='brain'))
-check('soi: chỉ liệt file thật sự hỏng', [i['name'] for i in soi['items']] == ['ke-hoach.md'])
-check('soi: nói bằng tiếng người, không phải mã lỗi', 'khối thuộc tính' in soi['items'][0]['mo_ta'])
-check('CANARY: soi KHÔNG ghi gì lên đĩa', F_HONG.read_text(encoding='utf-8') == HONG)
 
-lanh_truoc, hr_truoc = F_LANH.read_text(encoding='utf-8'), F_HR.read_text(encoding='utf-8')
-kq = asyncio.run(main.files_md_hong_sua(brain='brain', paths=''))
-check('chữa: báo đúng số file đã sửa', kq.get('ok') and len(kq['da_sua']) == 1 and not kq['loi'])
+def read(path):
+    return path.read_text(encoding='utf-8')
+
+
+scan = asyncio.run(main.files_md_hong(brain='brain'))
 check(
-    'chữa: file trên đĩa đã đúng',
-    F_HONG.read_text(encoding='utf-8').startswith('---\nstatus: active'),
+    'soi: chỉ liệt file thật sự hỏng', [item['name'] for item in scan['items']] == ['ke-hoach.md']
 )
+check(
+    'soi: nói bằng tiếng người, không phải mã lỗi', 'khối thuộc tính' in scan['items'][0]['mo_ta']
+)
+check('CANARY: soi KHÔNG ghi gì lên đĩa', read(broken_note) == DAMAGED)
+
+untouched_before = (read(healthy_note), read(rule_note))
+repair_all = asyncio.run(main.files_md_hong_sua(brain='brain', paths=''))
+check(
+    'chữa: báo đúng số file đã sửa',
+    repair_all.get('ok') and len(repair_all['da_sua']) == 1 and not repair_all['loi'],
+)
+check('chữa: file trên đĩa đã đúng', read(broken_note).startswith('---\nstatus: active'))
 check(
     'CANARY: file lành không bị đụng tới',
-    F_LANH.read_text(encoding='utf-8') == lanh_truoc
-    and F_HR.read_text(encoding='utf-8') == hr_truoc,
+    (read(healthy_note), read(rule_note)) == untouched_before,
 )
 
-lai = asyncio.run(main.files_md_hong(brain='brain'))
-check('chữa xong thì soi lại sạch trơn', lai['items'] == [])
+rescan = asyncio.run(main.files_md_hong(brain='brain'))
+check('chữa xong thì soi lại sạch trơn', rescan['items'] == [])
 
-# Chữa CÓ CHỌN LỌC: chỉ đúng đường dẫn được nêu
-F_HONG.write_text(HONG, encoding='utf-8')
-F2 = BRAIN / '06 - Sources' / 'note-2.md'
-F2.write_text(HONG, encoding='utf-8')
-rel2 = main._files_rel(main._files_root('brain'), F2)
-kq2 = asyncio.run(main.files_md_hong_sua(brain='brain', paths=json.dumps([rel2])))
+# Selective repair: only the listed path is touched.
+broken_note.write_text(DAMAGED, encoding='utf-8')
+second_note = sources_dir / 'note-2.md'
+second_note.write_text(DAMAGED, encoding='utf-8')
+second_rel = main._files_rel(main._files_root('brain'), second_note)
+picked = asyncio.run(main.files_md_hong_sua(brain='brain', paths=json.dumps([second_rel])))
 check(
     'chữa theo danh sách: đúng một file được chọn',
-    len(kq2['da_sua']) == 1 and kq2['da_sua'][0]['name'] == 'note-2.md',
+    len(picked['da_sua']) == 1 and picked['da_sua'][0]['name'] == 'note-2.md',
 )
-check(
-    'CANARY: file KHÔNG nằm trong danh sách vẫn nguyên trạng',
-    F_HONG.read_text(encoding='utf-8') == HONG,
-)
+check('CANARY: file KHÔNG nằm trong danh sách vẫn nguyên trạng', read(broken_note) == DAMAGED)
 
-# =====================================================================
-# 4. Giao diện: tự soi khi vào trang, im lặng nếu không có gì
-# =====================================================================
+
+# ---- 4. the Files page scans on entry and stays silent when all is well ----
+def console_has(*snippets):
+    return all(snippet in console_js for snippet in snippets)
+
+
 check(
     'trang Tệp tin tự soi khi vào (không bắt người dùng đi tìm nút)',
-    'async function soiMdHong()' in CONSOLE and 'soiMdHong();' in CONSOLE,
+    console_has('async function soiMdHong()', 'soiMdHong();'),
 )
 check(
     'CANARY: không có file hỏng thì KHÔNG vẽ gì cả',
-    'if (!list.length || !fixEl.isConnected) return;' in CONSOLE,
+    console_has('if (!list.length || !fixEl.isConnected) return;'),
 )
-check('server cũ chưa có endpoint thì im lặng, không hiện lỗi', 'if (!resp.ok) return;' in CONSOLE)
-check('có nút chữa hết và nút để sau', 'id="fmFixGo"' in CONSOLE and 'id="fmFixNo"' in CONSOLE)
-check('chữa xong thì nạp lại danh sách file', 'if (fixedCount) load(cur);' in CONSOLE)
-# dời chữ tiếng Việt của dashboard vào từ điển i18n, .js chỉ còn window.t("khoa").
-# Nên soi đủ hai vế: console.js đếm d.loi và gọi đúng khoá, và khoá đó trong vi.json vẫn
-# mang đúng câu báo file không ghi được.
-VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+check(
+    'server cũ chưa có endpoint thì im lặng, không hiện lỗi', console_has('if (!resp.ok) return;')
+)
+check('có nút chữa hết và nút để sau', console_has('id="fmFixGo"', 'id="fmFixNo"'))
+check('chữa xong thì nạp lại danh sách file', console_has('if (fixedCount) load(cur);'))
+# Dashboard wording now lives in the i18n dictionary and the .js only calls window.t("key"),
+# so both halves are checked: console.js counts data.loi and uses the key, and vi.json still
+# holds the sentence about files that could not be written.
+vietnamese = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 check(
     'báo cả số file chữa hỏng chứ không nuốt đi',
-    'data.loi || []' in CONSOLE
-    and 'cs.fm_fix_done_c' in CONSOLE
-    and 'không ghi được' in VI.get('cs.fm_fix_done_c', ''),
+    console_has('data.loi || []', 'cs.fm_fix_done_c')
+    and 'không ghi được' in vietnamese.get('cs.fm_fix_done_c', ''),
 )
 
 print()
-if fails:
-    print(f'FAIL - test_sua_md_hong: {len(fails)} lỗi: ' + ', '.join(fails))
+if failures:
+    print(f'FAIL - test_sua_md_hong: {len(failures)} lỗi: ' + ', '.join(failures))
     raise SystemExit(1)
 print('OK - test_sua_md_hong: tất cả pass')

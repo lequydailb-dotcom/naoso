@@ -1,14 +1,16 @@
-"""A ChatGPT (Codex) turn never ends as an empty bubble with no reason.
+"""A ChatGPT (Codex) turn must not end as a blank bubble without saying why.
 
-    python tests/run.py codex_empty_turn      (no network: a fake Codex CLI prints JSONL)
+    python tests/run.py codex_empty_turn      (offline: a stand-in Codex CLI prints the JSONL)
 
-Field report: Claude ran out, the owner switched the chat to GPT-6 astra, and the answer was only
-"(không có nội dung trả về - thử lại hoặc đổi model)". Four paths ended a Codex turn with no word and no error:
+Seen in the field: Claude hit its limit, the owner moved the chat to GPT-6 astra, and all that
+came back was "(không có nội dung trả về - thử lại hoặc đổi model)". Four ways led there:
 
-  1. `codex exec` exited 0 before `turn.completed` (nothing to say why).
-  2. `codex exec` exited non-zero with nothing on stderr (the error was only sent when stderr had lines).
-  3. app-server: Codex reported an `error`, then the turn "completed" with no answer (the error was dropped).
-  4. The turn finished cleanly with no text at all: the chat never asked again (the Claude branch does).
+  1. `codex exec` quit with code 0 before `turn.completed`, and nothing explained it;
+  2. `codex exec` quit with a non-zero code and an empty stderr, while the error was only
+     forwarded when stderr had something in it;
+  3. on the app-server, Codex sent an `error` and then marked the turn completed with no
+     answer, and the error was lost;
+  4. the turn ended cleanly with no text and the chat did not ask again, unlike the Claude path.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,115 +21,129 @@ import sys
 import tempfile
 from pathlib import Path
 
-TMP = Path(tempfile.mkdtemp(prefix='naota-codex-empty-'))
-os.environ['NAOTA_STATE_DIR'] = str(TMP / 'state')
-os.environ['CODEX_HOME'] = str(TMP / 'codexhome')
-(TMP / 'state').mkdir()
-(TMP / 'codexhome').mkdir()
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-codex-empty-'))
+for env_name, folder in (('NAOTA_STATE_DIR', 'state'), ('CODEX_HOME', 'codexhome')):
+    os.environ[env_name] = str(SCRATCH / folder)
+    (SCRATCH / folder).mkdir()
 
 from claude_cli import CodexCLI  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  [{str(extra)[:300]}]' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, shown=''):
+    tail = f'  [{str(shown)[:300]}]' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-def run(events, exit_code=0, stderr=''):
-    script = 'import json, sys\n' + '\n'.join(
-        f'print(json.dumps({json.dumps(ev, ensure_ascii=False)}), flush=True)' for ev in events
-    )
-    if stderr:
-        script += f'\nsys.stderr.write({stderr!r})'
-    script += f'\nsys.exit({exit_code})'
-    cli = CodexCLI(cwd=str(TMP))
-    cli.cli_path = sys.executable
-    cli._build_args = lambda: [sys.executable, '-c', script]
-
-    async def go():
-        return [e async for e in cli.query('chào')]
-
-    return asyncio.run(go())
-
-
-START = {'type': 'thread.started', 'thread_id': 't1'}
-
-evs = run([START, {'type': 'turn.started'}])
-errs = [e for e in evs if e.get('type') == 'error']
-check(
-    'exit 0 before turn.completed: one error that says Codex stopped before answering',
-    len(errs) == 1 and ('Codex' in errs[0]['content']),
-    evs,
-)
-
-evs = run([START], exit_code=3)
-errs = [e for e in evs if e.get('type') == 'error']
-check(
-    'non-zero exit with nothing on stderr: still an error, with the exit code',
-    len(errs) == 1 and '3' in errs[0]['content'],
-    evs,
-)
-
-evs = run([START, {'type': 'turn.failed', 'error': {'message': 'model not supported'}}])
-errs = [e for e in evs if e.get('type') == 'error']
-check(
-    "a failed turn reports its own error once (no second 'stopped' error)",
-    len(errs) == 1 and 'model not supported' in errs[0]['content'],
-    evs,
-)
-
-evs = run(
-    [
-        START,
-        {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Dạ, em đây.'}},
-        {'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output_tokens': 2}},
+def fake_codex_source(events, exit_code, stderr):
+    """Python source for a child that prints `events` as JSONL, then exits like Codex would."""
+    lines = ['import json, sys']
+    lines += [
+        f'print(json.dumps({json.dumps(event, ensure_ascii=False)}), flush=True)'
+        for event in events
     ]
-)
+    if stderr:
+        lines.append(f'sys.stderr.write({stderr!r})')
+    lines.append(f'sys.exit({exit_code})')
+    return '\n'.join(lines)
+
+
+def play(events, exit_code=0, stderr=''):
+    source = fake_codex_source(events, exit_code, stderr)
+    cli = CodexCLI(cwd=str(SCRATCH))
+    cli.cli_path = sys.executable
+    cli._build_args = lambda: [sys.executable, '-c', source]
+
+    async def collect():
+        return [frame async for frame in cli.query('chào')]
+
+    return asyncio.run(collect())
+
+
+def errors_in(frames):
+    return [frame for frame in frames if frame.get('type') == 'error']
+
+
+def final_text(frames):
+    return next(frame for frame in frames if frame.get('type') == 'final')['content']
+
+
+THREAD_STARTED = {'type': 'thread.started', 'thread_id': 't1'}
+
+frames = play([THREAD_STARTED, {'type': 'turn.started'}])
+errors = errors_in(frames)
 check(
-    'a normal answer is unchanged, no error',
-    not [e for e in evs if e.get('type') == 'error']
-    and next(e for e in evs if e.get('type') == 'final')['content'] == 'Dạ, em đây.',
-    evs,
+    'code 0 before turn.completed: a single error saying Codex stopped before answering',
+    len(errors) == 1 and 'Codex' in errors[0]['content'],
+    frames,
 )
 
-evs = run([START, {'type': 'turn.completed', 'usage': {}}])
+frames = play([THREAD_STARTED], exit_code=3)
+errors = errors_in(frames)
 check(
-    'a clean turn with no text: an empty final at this layer, no error (the chat asks again)',
-    not [e for e in evs if e.get('type') == 'error']
-    and next(e for e in evs if e.get('type') == 'final')['content'] == '',
-    evs,
+    'non-zero code with an empty stderr: an error is still sent, naming the code',
+    len(errors) == 1 and '3' in errors[0]['content'],
+    frames,
 )
 
-steer = (ROOT / 'server' / 'codex_steer.py').read_text(encoding='utf-8')
-check(
-    "app-server: an error then a 'completed' turn with no answer reports the error",
-    "if self.status == 'completed' and not self.messages and self.error_text:" in steer,
+frames = play(
+    [THREAD_STARTED, {'type': 'turn.failed', 'error': {'message': 'model not supported'}}]
 )
+errors = errors_in(frames)
 check(
-    'app-server: gone before the turn ended reports it, whatever the exit code',
-    'if code is not None and code > 0:' in steer
-    and 'stopped before answering and reported no error' in steer,
+    'a failed turn gives its own error once, with no extra "stopped" error',
+    len(errors) == 1 and 'model not supported' in errors[0]['content'],
+    frames,
 )
 
-main_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+answer = {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Dạ, em đây.'}}
+done = {'type': 'turn.completed', 'usage': {'input_tokens': 3, 'output_tokens': 2}}
+frames = play([THREAD_STARTED, answer, done])
 check(
-    'chat: a ChatGPT turn with no text asks once more in the same thread',
-    'await _codex_run_once(t, codex, instructions, model, EMPTY_ANSWER_NUDGE, errors)' in main_src,
+    'an ordinary answer comes through as before, with no error',
+    not errors_in(frames) and final_text(frames) == 'Dạ, em đây.',
+    frames,
+)
+
+frames = play([THREAD_STARTED, {'type': 'turn.completed', 'usage': {}}])
+check(
+    'a clean turn without text: empty final here and no error (the chat layer asks again)',
+    not errors_in(frames) and final_text(frames) == '',
+    frames,
+)
+
+
+def server_source(name):
+    return (ROOT / 'server' / name).read_text(encoding='utf-8')
+
+
+steer_source = server_source('codex_steer.py')
+check(
+    'app-server: an error followed by a completed turn without answer is reported',
+    "if self.status == 'completed' and not self.messages and self.error_text:" in steer_source,
 )
 check(
-    'chat: still nothing, the owner gets a reason and what to do, not an empty bubble',
-    'ended the turn without writing anything, even when' in main_src,
+    'app-server: a process gone before the turn ends is reported for any positive code',
+    'if code is not None and code > 0:' in steer_source
+    and 'stopped before answering and reported no error' in steer_source,
+)
+
+main_source = server_source('main.py')
+check(
+    'chat: a ChatGPT turn without text gets one more try in the same thread',
+    'await _codex_run_once(t, codex, instructions, model, EMPTY_ANSWER_NUDGE, errors)'
+    in main_source,
+)
+check(
+    'chat: if it is still empty the owner sees a reason and a next step, not a blank bubble',
+    'ended the turn without writing anything, even when' in main_source,
 )
 
 print()
-if fails:
-    print(f'{len(fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     raise SystemExit(1)
 print('all ok')

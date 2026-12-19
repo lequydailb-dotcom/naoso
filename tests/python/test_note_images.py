@@ -1,19 +1,17 @@
-"""Images inserted into a note: they land in images/ and the media sweeper must NOT delete them.
+"""Pictures pasted into a note go to images/, and the media sweeper has to leave them alone.
 
-    python tests/run.py note_images      (no network)
+Run alone, offline:  python tests/run.py note_images
 
-Notes can embed images. The deadly part is not the upload but how LONG
-the image LIVES:
+Uploading is the easy half. The risk is how long the picture survives afterwards.
+`media_gc.media_dirs()` treats `attachments/` and `inbox/` as a disposable cache: by default it
+removes files older than 30 days, or trims once the area passes 300MB, on the assumption that
+nothing there is needed for the brain to stay whole. A note's picture breaks that assumption,
+since the note links to it. Stored under attachments/, the picture would quietly turn into a grey
+"image is gone" box a month later. Note pictures therefore go to `images/`, which the sweeper
+never visits.
 
-`media_gc.media_dirs()` treats `attachments/` and `inbox/` as a CACHE AREA and by default deletes
-every file older than 30 days, or when the area grows past 300MB. Its premise is "anything in
-there may vanish and the brain stays whole" - a premise that is WRONG for a note's image, because
-something points at it. Put note images in attachments/ and a month later the note shows only a
-grey "image is gone" box, without a single warning. So note images live in `images/`, out of the
-sweeper's reach.
-
-This file locks both: the logical folder `images` exists and works, and the sweeper does not touch
-it even when the files are old. It also locks that the images folder stores raster formats only.
+Pinned here: the logical folder `images` exists and receives uploads, it accepts raster formats
+only, and the sweeper skips it even when its files are old.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -27,143 +25,149 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-note-ima
 
 import media_gc  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('PASS: ' if cond else 'FAIL: ')
-        + name
-        + (('  | ' + str(extra)) if (extra and not cond) else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('PASS: ' if passed else 'FAIL: ') + label
+    if detail and not passed:
+        line += '  | ' + str(detail)
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-# ── 1. The logical folder `images` ───────────────────────────────────────────────────
+# Part 1: the server knows a logical folder called `images`.
 import main as _main  # noqa: E402
 
-check("there is a logical folder 'images' the client can name", 'images' in _main._THU_MUC_LOGIC)
+logical_folders = _main._THU_MUC_LOGIC
+check("there is a logical folder 'images' the client can name", 'images' in logical_folders)
 check(
     "'sources' and 'attachments' are still there",
-    'sources' in _main._THU_MUC_LOGIC and 'attachments' in _main._THU_MUC_LOGIC,
+    'sources' in logical_folders and 'attachments' in logical_folders,
 )
 
-# ── 2. One real upload: the image lands in the right place ──────────────────────────
+# Part 2: real uploads through the HTTP route.
 from fastapi.testclient import TestClient  # noqa: E402
 
-brain = tempfile.mkdtemp(prefix='brain-img-')
-c = TestClient(_main.app, base_url='http://127.0.0.1')
-r = c.post(
-    '/files/upload',
-    data={'brain': brain, 'folder': 'images'},
-    files={'file': ('2026-09-11-15-04-22.webp', b'RIFFxxxxWEBPVP8 ', 'image/webp')},
-).json()
-check('upload returns ok with the path it used', r.get('ok') and r.get('path'), r)
-check('the returned path is inside images/', r.get('path', '').startswith('images/'), r)
+client = TestClient(_main.app, base_url='http://127.0.0.1')
+
+
+def upload(brain, folder, filename, body, mime):
+    return client.post(
+        '/files/upload',
+        data={'brain': brain, 'folder': folder},
+        files={'file': (filename, body, mime)},
+    )
+
+
+def listing(*parts):
+    return os.listdir(os.path.join(*parts))
+
+
+STAMP_NAME = '2026-09-11-15-04-22.webp'
+note_brain = tempfile.mkdtemp(prefix='brain-img-')
+first = upload(note_brain, 'images', STAMP_NAME, b'RIFFxxxxWEBPVP8 ', 'image/webp').json()
+check('upload returns ok with the path it used', first.get('ok') and first.get('path'), first)
+check('the returned path is inside images/', first.get('path', '').startswith('images/'), first)
 check(
     'the file really is inside images/',
-    os.path.isfile(os.path.join(brain, 'images', '2026-09-11-15-04-22.webp')),
-    os.listdir(brain),
+    os.path.isfile(os.path.join(note_brain, 'images', STAMP_NAME)),
+    listing(note_brain),
 )
 check(
     'CANARY: does NOT create attachments/ (note images do not share the cache area)',
-    not os.path.isdir(os.path.join(brain, 'attachments')),
-    os.listdir(brain),
+    not os.path.isdir(os.path.join(note_brain, 'attachments')),
+    listing(note_brain),
 )
 
-# Two images pasted in the same second: the server must split the names, not overwrite the first.
-r2 = c.post(
-    '/files/upload',
-    data={'brain': brain, 'folder': 'images'},
-    files={'file': ('2026-09-11-15-04-22.webp', b'RIFFyyyyWEBPVP8 ', 'image/webp')},
-).json()
+# Pasting twice within one second yields the same timestamp name; the second must not replace
+# the first.
+second = upload(note_brain, 'images', STAMP_NAME, b'RIFFyyyyWEBPVP8 ', 'image/webp').json()
 check(
     'CANARY: two images in the same second get distinct names, no overwrite',
-    r2.get('path') != r.get('path') and len(os.listdir(os.path.join(brain, 'images'))) == 2,
-    r2,
+    second.get('path') != first.get('path') and len(listing(note_brain, 'images')) == 2,
+    second,
 )
 
-# SVG can carry script and note images render inline: the images folder takes raster only.
-r_svg = c.post(
-    '/files/upload',
-    data={'brain': brain, 'folder': 'images'},
-    files={'file': ('evil.svg', b"<svg onload='alert(1)'/>", 'image/svg+xml')},
-)
+# Note pictures are rendered inline and an SVG can carry script, so images/ takes raster only.
+svg_reply = upload(note_brain, 'images', 'evil.svg', b"<svg onload='alert(1)'/>", 'image/svg+xml')
 check(
-    'CANARY: an .svg upload to images/ is rejected with 400', r_svg.status_code == 400, r_svg.text
+    'CANARY: an .svg upload to images/ is rejected with 400',
+    svg_reply.status_code == 400,
+    svg_reply.text,
 )
 check(
     'the rejected .svg is not written to disk',
-    not any(n.endswith('.svg') for n in os.listdir(os.path.join(brain, 'images'))),
-    os.listdir(os.path.join(brain, 'images')),
+    not any(name.endswith('.svg') for name in listing(note_brain, 'images')),
+    listing(note_brain, 'images'),
 )
-r_noext = c.post(
-    '/files/upload',
-    data={'brain': brain, 'folder': 'images'},
-    files={'file': ('blob', b'xxxx', 'application/octet-stream')},
+bare_reply = upload(note_brain, 'images', 'blob', b'xxxx', 'application/octet-stream')
+check(
+    'a file with no image extension is rejected too', bare_reply.status_code == 400, bare_reply.text
 )
-check('a file with no image extension is rejected too', r_noext.status_code == 400, r_noext.text)
-r_att = c.post(
-    '/files/upload',
-    data={'brain': brain, 'folder': 'attachments'},
-    files={'file': ('doc.svg', b'<svg/>', 'image/svg+xml')},
+# The raster-only rule belongs to images/ alone; attachments/ still accepts the SVG.
+attachment_reply = upload(note_brain, 'attachments', 'doc.svg', b'<svg/>', 'image/svg+xml')
+check(
+    'other logical folders keep their old rules',
+    attachment_reply.status_code == 200,
+    attachment_reply.text,
 )
-check('other logical folders keep their old rules', r_att.status_code == 200, r_att.text)
-shutil.rmtree(os.path.join(brain, 'attachments'), ignore_errors=True)
+shutil.rmtree(os.path.join(note_brain, 'attachments'), ignore_errors=True)
 
-# A brain with a folder named like "06 - Images" must REUSE it, not create a second one.
-brain2 = tempfile.mkdtemp(prefix='brain-img2-')
-os.makedirs(os.path.join(brain2, '06 - Images'))
-r3 = c.post(
-    '/files/upload',
-    data={'brain': brain2, 'folder': 'images'},
-    files={'file': ('a.webp', b'RIFF', 'image/webp')},
-).json()
+# A brain that already has a numbered folder such as "06 - Images" keeps using it.
+numbered_brain = tempfile.mkdtemp(prefix='brain-img2-')
+os.makedirs(os.path.join(numbered_brain, '06 - Images'))
+numbered = upload(numbered_brain, 'images', 'a.webp', b'RIFF', 'image/webp').json()
 check(
     "CANARY: reuses the existing '06 - Images' folder, no second folder",
-    sorted(os.listdir(brain2)) == ['06 - Images'],
-    sorted(os.listdir(brain2)),
+    sorted(listing(numbered_brain)) == ['06 - Images'],
+    sorted(listing(numbered_brain)),
 )
-check('and the returned path points at that folder', '06 - Images/a.webp' in r3.get('path', ''), r3)
+check(
+    'and the returned path points at that folder',
+    '06 - Images/a.webp' in numbered.get('path', ''),
+    numbered,
+)
 
-# ── 3. The media sweeper must NOT touch images/ ──────────────────────────────────────
-brain3 = tempfile.mkdtemp(prefix='brain-gc-')
-old = time.time() - 90 * 86400  # 90 days ago, far past the 30-day limit
+# Part 3: the sweeper. One stale picture in each of the three folders, dated 90 days back so it
+# is well past the 30-day limit.
+swept_brain = tempfile.mkdtemp(prefix='brain-gc-')
+ninety_days_ago = time.time() - 90 * 86400
 for folder in ('images', 'attachments', 'inbox'):
-    os.makedirs(os.path.join(brain3, folder), exist_ok=True)
-    p = os.path.join(brain3, folder, 'old-image.webp')
-    with open(p, 'wb') as f:
-        f.write(b'RIFF' * 100)
-    os.utime(p, (old, old))
+    os.makedirs(os.path.join(swept_brain, folder), exist_ok=True)
+    stale = os.path.join(swept_brain, folder, 'old-image.webp')
+    with open(stale, 'wb') as handle:
+        handle.write(b'RIFF' * 100)
+    os.utime(stale, (ninety_days_ago, ninety_days_ago))
 
-areas = media_gc.media_dirs(brain3)
+cache_dirs = media_gc.media_dirs(swept_brain)
 check(
     "CANARY: images/ is NOT in the sweeper's cache area",
-    not any(os.path.basename(d) == 'images' for d in areas),
-    areas,
+    all(os.path.basename(path) != 'images' for path in cache_dirs),
+    cache_dirs,
 )
-check('attachments/ and inbox/ are still the cache area', len(areas) == 2, areas)
+check('attachments/ and inbox/ are still the cache area', len(cache_dirs) == 2, cache_dirs)
 
-res = media_gc.sweep(brain3, max_age_days=30, max_mb=0)
+report = media_gc.sweep(swept_brain, max_age_days=30, max_mb=0)
 check(
     'the sweeper does delete old images in the cache area (the rule still runs)',
-    res['files'] == 2,
-    res,
+    report['files'] == 2,
+    report,
 )
 check(
     'CANARY: the note image in images/ is STILL THERE after sweeping',
-    os.path.isfile(os.path.join(brain3, 'images', 'old-image.webp')),
+    os.path.isfile(os.path.join(swept_brain, 'images', 'old-image.webp')),
 )
 check(
     'the old image in attachments/ was swept (as designed before)',
-    not os.path.isfile(os.path.join(brain3, 'attachments', 'old-image.webp')),
+    not os.path.isfile(os.path.join(swept_brain, 'attachments', 'old-image.webp')),
 )
 
 print()
-if fails:
-    print('FAIL - test_note_images: %d checks red' % len(fails))
-    for f in fails:
-        print('  - ' + f)
+if failures:
+    print('FAIL - test_note_images: %d checks red' % len(failures))
+    for label in failures:
+        print('  - ' + label)
     sys.exit(1)
 print('OK - test_note_images: all pass')

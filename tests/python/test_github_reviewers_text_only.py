@@ -1,11 +1,12 @@
-"""Who may cross-review a GitHub job.
+"""Which engines may cross-review a GitHub job.
 
-    python tests/run.py github_reviewers_text_only      (no network)
+    python tests/run.py github_reviewers_text_only      (offline)
 
-The owner's screenshot: "review chéo bằng openai-oauth không chạy được, bỏ qua lần này" on every job written by Claude.
-The reviewer list offered the ChatGPT plan (Codex CLI), but the review turn runs text-only on a stranger's diff and
-`resonance.pick_text_only_link` refuses any engine that keeps native file and shell tools (Codex, Grok, Antigravity).
-So the review could never run on it. The list now holds only engines that can run text-only and are not resting.
+From a screenshot of the owner: every job written by Claude said "review chéo bằng openai-oauth
+không chạy được, bỏ qua lần này". The ChatGPT plan (Codex CLI) was on the reviewer list, yet a review
+turn reads a diff it did not write in text-only mode, and `resonance.pick_text_only_link` turns away
+any engine that keeps its native file and shell tools (Codex, Grok, Antigravity). That review could
+never happen. The list now only holds engines that can run text-only and are not resting.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -17,16 +18,17 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-ghrev-')
 import aux_engine  # noqa: E402
 import main  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
+def check(name, cond, detail=''):
+    print(f"{'ok  ' if cond else 'FAIL'} {name}" + (f'  [{detail}]' if detail and not cond else ''))
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-settings = {
+CLI_WITH_TOOLS = {'openai-oauth', 'grok-cli', 'antigravity-cli'}
+current = {
     'model': {
         'order': [
             'anthropic-cli',
@@ -38,43 +40,54 @@ settings = {
         ]
     }
 }
-orig = (
+resting = set()
+saved = (
     main.cfgmod.read_settings,
     aux_engine.availability,
     aux_engine._co_binary,
     main._route_ready,
 )
-resting = set()
-main.cfgmod.read_settings = lambda: settings
+main.cfgmod.read_settings = lambda: current
 aux_engine.availability = lambda spec, s=None: (True, '')
 aux_engine._co_binary = lambda p: '/usr/bin/x'
 main._route_ready = lambda m, p: p not in resting
+
+
+def use_settings(model_section):
+    current.clear()
+    current['model'] = model_section
+
+
 try:
-    got = main._github_reviewers()
+    offered = main._github_reviewers()
     check(
-        'plans run through a CLI with native tools are never offered as reviewers',
-        not {'openai-oauth', 'grok-cli', 'antigravity-cli'} & set(got),
-        got,
+        'a plan that runs through a CLI with native tools is never offered for review',
+        not CLI_WITH_TOOLS & set(offered),
+        offered,
     )
     check(
-        'Claude and API cards are offered, in the Models page order',
-        got[:3] == ['anthropic-cli', 'gemini', 'deepseek'],
-        got,
+        'Claude and the API cards are offered, ordered as on the Models page',
+        offered[:3] == ['anthropic-cli', 'gemini', 'deepseek'],
+        offered,
     )
     resting.add('gemini')
-    got = main._github_reviewers()
-    check('a card resting out of quota is left out', 'gemini' not in got and 'deepseek' in got, got)
+    offered = main._github_reviewers()
+    check(
+        'a card resting after its quota ran out is dropped',
+        'gemini' not in offered and 'deepseek' in offered,
+        offered,
+    )
     resting.clear()
     aux_engine._co_binary = lambda p: ''
     check(
-        'Claude Code without its binary is left out',
+        'Claude Code is dropped when its binary is missing',
         'anthropic-cli' not in main._github_reviewers(),
     )
 
-    # "review with the background model, not a model I never set up". The review used to send an
-    # empty model, so Groq fell back to llama-3.3-70b-versatile (shut down by Groq) and answered 404.
-    settings = {
-        'model': {
+    # "Review with the background model, not one I never configured." Reviews used to send an empty
+    # model, so Groq fell back to llama-3.3-70b-versatile (retired by Groq) and replied 404.
+    use_settings(
+        {
             'order': ['anthropic-cli', 'deepseek', 'groq'],
             'auxiliary': {'provider': 'groq', 'model': 'openai/gpt-oss-120b', 'reasoning': 'high'},
             'profiles': {
@@ -82,63 +95,62 @@ try:
                 'groq': {'model': 'qwen3-32b', 'reasoning': 'off'},
             },
         }
-    }
-    got = main._github_reviewers()
-    check("the background model's card reviews first", got[:1] == ['groq'], got)
-    spec = main._github_reviewer_spec('groq')
-    check(
-        'the background card reviews on the background model and effort',
-        spec == {'provider': 'groq', 'model': 'openai/gpt-oss-120b', 'reasoning': 'high'},
-        spec,
     )
-    spec = main._github_reviewer_spec('deepseek')
+    offered = main._github_reviewers()
+    check('the card of the background model is first to review', offered[:1] == ['groq'], offered)
+    expected_specs = [
+        (
+            'groq',
+            'the background card reviews with the background model and effort',
+            {'provider': 'groq', 'model': 'openai/gpt-oss-120b', 'reasoning': 'high'},
+        ),
+        (
+            'deepseek',
+            'any other card reviews with the model and effort set on it, never an empty model',
+            {'provider': 'deepseek', 'model': 'deepseek-v4-pro', 'reasoning': 'medium'},
+        ),
+    ]
+    for provider, label, want in expected_specs:
+        spec = main._github_reviewer_spec(provider)
+        check(label, spec == want, spec)
+    label = main._github_reviewer_label('groq')
+    check('the chat states the exact model', label == 'groq (openai/gpt-oss-120b)', label)
+    label = main._github_reviewer_label('groq', 'qwen3-32b')
     check(
-        'another card reviews on the model and effort picked on that card, never an empty model',
-        spec == {'provider': 'deepseek', 'model': 'deepseek-v4-pro', 'reasoning': 'medium'},
-        spec,
+        'reviewing its own work, the chat names its own model', label == 'groq (qwen3-32b)', label
     )
-    check(
-        'the chat names the exact model',
-        main._github_reviewer_label('groq') == 'groq (openai/gpt-oss-120b)',
-        main._github_reviewer_label('groq'),
-    )
-    check(
-        "the chat's own model is named when it reviews its own work",
-        main._github_reviewer_label('groq', 'qwen3-32b') == 'groq (qwen3-32b)',
-        main._github_reviewer_label('groq', 'qwen3-32b'),
-    )
-    settings = {
-        'model': {
+    use_settings(
+        {
             'order': ['anthropic-cli', 'gemini'],
             'auxiliary': {'provider': 'openai-oauth', 'model': 'gpt-5'},
         }
-    }
-    got = main._github_reviewers()
+    )
+    offered = main._github_reviewers()
     check(
-        'a background plan that keeps file tools still never reviews',
-        'openai-oauth' not in got,
-        got,
+        'a background plan that keeps its file tools still never reviews',
+        'openai-oauth' not in offered,
+        offered,
     )
 finally:
     main.cfgmod.read_settings, aux_engine.availability, aux_engine._co_binary, main._route_ready = (
-        orig
+        saved
     )
 
 import engine  # noqa: E402
 
 check(
-    "Groq's default is no longer the model Groq shut down",
+    'the Groq default is not the model Groq retired',
     engine.GROQ_DEFAULT_MODEL != 'llama-3.3-70b-versatile',
 )
 
-src = (SERVER / 'resonance.py').read_text(encoding='utf-8')
+resonance_src = (SERVER / 'resonance.py').read_text(encoding='utf-8')
 check(
-    "the rule this follows still stands: text-only accepts Claude's gate or an API engine's no_tools",
-    "getattr(head, 'no_tools', False) is True" in src,
+    "the rule behind this still holds: text-only takes Claude's gate or the no_tools of an API engine",
+    "getattr(head, 'no_tools', False) is True" in resonance_src,
 )
 
 print()
-if fails:
-    print(f'ĐỎ {len(fails)} mục')
+if failures:
+    print(f'ĐỎ {len(failures)} mục')
     raise SystemExit(1)
 print('Tất cả xanh.')

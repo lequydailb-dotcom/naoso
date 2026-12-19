@@ -1,16 +1,18 @@
-"""Ollama chạy trên MÁY NHÀ: dò endpoint, đọc cấu hình máy, gợi ý, tải và gỡ model.
+"""Ollama on the owner's own machine: probing the endpoint, reading the machine's specs,
+recommending, downloading and removing models.
 
-    python tests/run.py ollama_local
+Run alone:  python tests/run.py ollama_local
 
-Test này dựng một Ollama GIẢ bằng http.server rồi cho Naota nói chuyện thật với nó. Không có
-cách nào khác: máy chạy CI không có Ollama, mà đây lại là tính năng mà toàn bộ giá trị nằm ở
-chỗ nói chuyện đúng giao thức với một tiến trình bên ngoài.
+A fake Ollama built on http.server is started and Naota talks to it for real. There is no other
+way: CI machines have no Ollama, and the whole value of this feature is speaking the right
+protocol to an outside process.
 
-Thứ được canh kỹ nhất là GIẢ ĐỊNH NỀN mà bản thiết kế đầu tiên làm sai: nút "Cài Ollama" tự
-chạy script và tự đọc RAM/GPU "máy này" chỉ đúng khi Naota và Ollama cùng một máy vật lý.
-Phần đông người dùng chạy Naota trong Docker/VPS, nơi `localhost` là chính cái container.
-Đó đúng là lý do provider ollama local bị chặn cố ý từ đầu (server/config.py), nên mọi thứ ở
-đây phải chứng minh là nó không lặp lại giả định cũ.
+The point watched most closely is the base assumption the first design got wrong. An "Install
+Ollama" button that runs a script, and reads "this machine's" RAM and GPU, is only right when Naota
+and Ollama share one physical machine. Most users run Naota in Docker or on a VPS, where
+`localhost` is the container itself. That is exactly why the local ollama provider was blocked on
+purpose from the start (server/config.py), so everything here has to show the old assumption does
+not come back.
 """
 
 from _paths import ROOT, SERVER, moi_duong_dan  # noqa: E402,F401
@@ -28,30 +30,51 @@ import main  # noqa: E402
 import ollama_local  # noqa: E402
 import ollama_catalog  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if not cond and them else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    tail = '  [' + str(detail) + ']' if not passed and detail else ''
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failures.append(label)
 
 
-# ---- Ollama giả: đủ bốn endpoint Naota dùng ----------------------------------
-DA_XOA = []
+def serve(handler):
+    """Start `handler` on a free local port in a background thread; return (server, base URL)."""
+    server = HTTPServer(('127.0.0.1', 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f'http://127.0.0.1:{server.server_address[1]}'
 
 
-class OllamaGia(BaseHTTPRequestHandler):
-    def log_message(self, *a):
+def read_body(handler):
+    length = int(handler.headers.get('Content-Length') or 0)
+    return json.loads(handler.rfile.read(length) or b'{}')
+
+
+# A fake Ollama answering the four endpoints Naota uses.
+deleted_models = []
+show_reports_capabilities = [True]
+INSTALLED = [
+    {'name': 'qwen3:8b', 'size': 5_200_000_000, 'modified_at': '2026-08-28T10:00:00Z'},
+    {'name': 'gemma3:4b', 'size': 3_300_000_000, 'modified_at': '2026-08-20T10:00:00Z'},
+    {'name': 'nomic-embed-text', 'size': 274_000_000, 'modified_at': '2026-08-20T10:00:00Z'},
+]
+PULL_PROGRESS = (
+    {'status': 'pulling manifest'},
+    {'status': 'downloading', 'completed': 500, 'total': 1000},
+    {'status': 'downloading', 'completed': 1000, 'total': 1000},
+    {'status': 'success'},
+)
+
+
+class FakeOllama(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
         pass
 
-    def _tra(self, code, obj):
-        body = json.dumps(obj).encode('utf-8')
-        self.send_response(code)
+    def reply(self, status, payload):
+        body = json.dumps(payload).encode('utf-8')
+        self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -59,428 +82,413 @@ class OllamaGia(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/api/tags':
-            return self._tra(
-                200,
-                {
-                    'models': [
-                        {
-                            'name': 'qwen3:8b',
-                            'size': 5_200_000_000,
-                            'modified_at': '2026-08-28T10:00:00Z',
-                        },
-                        {
-                            'name': 'gemma3:4b',
-                            'size': 3_300_000_000,
-                            'modified_at': '2026-08-20T10:00:00Z',
-                        },
-                        {
-                            'name': 'nomic-embed-text',
-                            'size': 274_000_000,
-                            'modified_at': '2026-08-20T10:00:00Z',
-                        },
-                    ]
-                },
-            )
+            return self.reply(200, {'models': INSTALLED})
         if self.path == '/api/ps':
-            return self._tra(200, {'models': [{'name': 'qwen3:8b', 'size_vram': 5_000_000_000}]})
-        self._tra(404, {'error': 'not found'})
+            return self.reply(200, {'models': [{'name': 'qwen3:8b', 'size_vram': 5_000_000_000}]})
+        self.reply(404, {'error': 'not found'})
 
     def do_POST(self):
-        n = int(self.headers.get('Content-Length') or 0)
-        body = json.loads(self.rfile.read(n) or b'{}')
+        request = read_body(self)
         if self.path == '/api/show':
-            ten = body.get('model') or body.get('name') or ''
-            if not SHOW_CO_KHA_NANG[0]:
-                return self._tra(200, {'details': {}})  # bản Ollama cũ: không có trường này
-            kn = (
-                ['embedding']
-                if 'embed' in ten or ten.startswith('bge-')
-                else ['completion', 'tools']
-            )
-            return self._tra(200, {'capabilities': kn})
+            if not show_reports_capabilities[0]:
+                # Older Ollama builds have no capabilities field at all.
+                return self.reply(200, {'details': {}})
+            name = request.get('model') or request.get('name') or ''
+            is_embedding = 'embed' in name or name.startswith('bge-')
+            capabilities = ['embedding'] if is_embedding else ['completion', 'tools']
+            return self.reply(200, {'capabilities': capabilities})
         if self.path == '/api/pull':
             self.send_response(200)
             self.send_header('Content-Type', 'application/x-ndjson')
             self.end_headers()
-            for mo in (
-                {'status': 'pulling manifest'},
-                {'status': 'downloading', 'completed': 500, 'total': 1000},
-                {'status': 'downloading', 'completed': 1000, 'total': 1000},
-                {'status': 'success'},
-            ):
-                self.wfile.write((json.dumps(mo) + '\n').encode('utf-8'))
+            for step in PULL_PROGRESS:
+                self.wfile.write((json.dumps(step) + '\n').encode('utf-8'))
                 self.wfile.flush()
             return
-        self._tra(404, {'error': 'not found'})
+        self.reply(404, {'error': 'not found'})
 
     def do_DELETE(self):
-        n = int(self.headers.get('Content-Length') or 0)
-        body = json.loads(self.rfile.read(n) or b'{}')
-        DA_XOA.append(body.get('model') or body.get('name'))
-        self._tra(200, {})
+        request = read_body(self)
+        deleted_models.append(request.get('model') or request.get('name'))
+        self.reply(200, {})
 
 
-SHOW_CO_KHA_NANG = [True]
-srv = HTTPServer(('127.0.0.1', 0), OllamaGia)
-threading.Thread(target=srv.serve_forever, daemon=True).start()
-EP = f'http://127.0.0.1:{srv.server_address[1]}'
+ollama_server, EP = serve(FakeOllama)
+client = TestClient(main.app, base_url='http://127.0.0.1')
+normalize = ollama_local.chuan_hoa_endpoint
 
-c = TestClient(main.app, base_url='http://127.0.0.1')
-
-# ---- 1. Rào địa chỉ (đây là ô người dùng nhập mà SERVER tự đi gọi) -------------
-for xau, vi_sao in [
+# Part 1: guarding the address. The user types it and the server then calls it.
+rejected_addresses = [
     ('file:///etc/passwd', 'giao thức lạ'),
     ('http://169.254.169.254', 'dải metadata máy ảo đám mây'),
     ('http://224.0.0.1', 'địa chỉ multicast'),
-]:
+]
+for address, reason in rejected_addresses:
     try:
-        ollama_local.chuan_hoa_endpoint(xau)
-        check(f'chặn {vi_sao}', False, xau)
+        normalize(address)
+        check(f'chặn {reason}', False, address)
     except ollama_local.LoiEndpoint:
-        check(f'chặn {vi_sao}', True)
-# LoiEndpoint là con của ValueError. Gói phép thử "có phải IP không" chung một try với phát
-# ném thì chính except ValueError nuốt mất phát ném đó, và địa chỉ metadata lọt lưới. Đã dính
-# đúng vậy lúc viết, nên canh lại bằng một ca cụ thể.
+        check(f'chặn {reason}', True)
+# LoiEndpoint subclasses ValueError. Wrapping the "is this an IP" probe in the same try as the
+# raise lets that very except ValueError swallow the raise, and the metadata address slips
+# through. It happened while writing this, hence the dedicated case.
 check(
     'CANARY: LoiEndpoint không bị chính except ValueError nuốt',
     issubclass(ollama_local.LoiEndpoint, ValueError),
 )
 check(
-    'gõ thiếu http:// vẫn hiểu được',
-    ollama_local.chuan_hoa_endpoint('192.168.1.20:11434') == 'http://192.168.1.20:11434',
+    'gõ thiếu http:// vẫn hiểu được', normalize('192.168.1.20:11434') == 'http://192.168.1.20:11434'
 )
-check(
-    'cắt đường dẫn thừa',
-    ollama_local.chuan_hoa_endpoint('http://a.vn:11434/') == 'http://a.vn:11434',
-)
+check('cắt đường dẫn thừa', normalize('http://a.vn:11434/') == 'http://a.vn:11434')
 
-# ---- 1b. Thiếu CỔNG: vụ thật -------------------------------------------
-# Người dùng gõ mỗi IP máy chủ VPS, không cổng. Naota hiểu thành cổng 80, đi trúng web server
-# của chính VPS đó và nhận 301 - một mã lỗi không nói gì về Ollama, không có đường lần ra.
+# Part 1b: a missing port, from a real case. The user typed only the VPS IP. Naota took port 80,
+# hit that VPS's own web server and got a 301, a code that says nothing about Ollama.
 check(
     'CANARY: gõ thiếu cổng thì thêm 11434, KHÔNG rơi về cổng 80',
-    ollama_local.chuan_hoa_endpoint('45.77.10.20') == 'http://45.77.10.20:11434',
+    normalize('45.77.10.20') == 'http://45.77.10.20:11434',
 )
-check(
-    'và cũng vậy khi có sẵn http://',
-    ollama_local.chuan_hoa_endpoint('http://172.18.0.1') == 'http://172.18.0.1:11434',
-)
-check(
-    'cổng người dùng ghi rõ thì giữ nguyên',
-    ollama_local.chuan_hoa_endpoint('http://a.vn:8080') == 'http://a.vn:8080',
-)
-# https không cổng là ý đi qua reverse proxy ở 443. Nhét 11434 vào đó là bẻ gãy đúng cấu hình
-# người ta cố tình dựng, nên phải để yên.
+check('và cũng vậy khi có sẵn http://', normalize('http://172.18.0.1') == 'http://172.18.0.1:11434')
+check('cổng người dùng ghi rõ thì giữ nguyên', normalize('http://a.vn:8080') == 'http://a.vn:8080')
+# https without a port means a reverse proxy on 443. Adding 11434 would break a setup someone
+# built on purpose, so it is left alone.
 check(
     'CANARY: https không cổng thì để yên (reverse proxy ở 443)',
-    ollama_local.chuan_hoa_endpoint('https://ollama.vidu.com') == 'https://ollama.vidu.com',
+    normalize('https://ollama.vidu.com') == 'https://ollama.vidu.com',
 )
 
-# Ollama không có mật khẩu, nên IP công khai = máy chủ model ai cũng gọi được. Không CHẶN
-# (trỏ sang máy khác qua Internet là hợp lệ), nhưng phải nói.
-check('nhận ra IP công khai để cảnh báo', ollama_local.la_ip_cong_khai('45.77.10.20'))
-check('IP nội bộ thì không cảnh báo', not ollama_local.la_ip_cong_khai('172.18.0.1'))
-check('localhost thì không cảnh báo', not ollama_local.la_ip_cong_khai('127.0.0.1:11434'))
-check('tên miền thì không kết luận', not ollama_local.la_ip_cong_khai('https://ollama.vidu.com'))
+# Ollama has no password, so a public IP is a model server anyone can call. Pointing at another
+# machine over the Internet is legitimate, so it is not blocked, but it is pointed out.
+is_public = ollama_local.la_ip_cong_khai
+check('nhận ra IP công khai để cảnh báo', is_public('45.77.10.20'))
+check('IP nội bộ thì không cảnh báo', not is_public('172.18.0.1'))
+check('localhost thì không cảnh báo', not is_public('127.0.0.1:11434'))
+check('tên miền thì không kết luận', not is_public('https://ollama.vidu.com'))
 
-# ---- 2. same_host: KHÔNG được suy ra từ mỗi chữ localhost ---------------------
+# Part 2: same_host must never be inferred from the word localhost alone.
 check(
     'địa chỉ LAN thì chắc chắn không cùng máy',
     not ollama_local.same_host('http://192.168.1.20:11434'),
 )
-_that = main.deploy_info.deploy_mode
+real_deploy_mode = main.deploy_info.deploy_mode
 try:
     main.deploy_info.deploy_mode = lambda: 'docker'
     ollama_local.deploy_info.deploy_mode = lambda: 'docker'
-    # Đây là giả định đã làm hỏng bản thiết kế đầu: trong container, 127.0.0.1 là chính cái
-    # container chứ không phải máy người dùng ngồi trước.
+    # The assumption that broke the first design: inside a container 127.0.0.1 is the container,
+    # not the machine the user is sitting at.
     check(
         'CANARY: trong Docker thì localhost KHÔNG phải máy người dùng',
         not ollama_local.same_host('http://127.0.0.1:11434'),
     )
 finally:
-    main.deploy_info.deploy_mode = _that
-    ollama_local.deploy_info.deploy_mode = _that
+    main.deploy_info.deploy_mode = real_deploy_mode
+    ollama_local.deploy_info.deploy_mode = real_deploy_mode
 check(
-    'chạy native + localhost thì mới là cùng máy', ollama_local.same_host('http://127.0.0.1:11434')
+    'chạy native + localhost thì mới là cùng máy',
+    ollama_local.same_host('http://127.0.0.1:11434'),
 )
 
-# ---- 3. Vòng đời qua HTTP API ------------------------------------------------
-r = c.get('/ollama-local/status').json()
-check('chưa cấu hình thì không báo là nối được', r['reachable'] is False and r['endpoint'] == '')
-check('có gợi ý sẵn địa chỉ mặc định', r['goi_y_endpoint'].endswith(':11434'))
 
-r = c.post('/ollama-local/endpoint', data={'endpoint': EP}).json()
-check('lưu địa chỉ xong dò được luôn', r.get('reachable') is True, r)
-check(
-    'địa chỉ sai bị từ chối kèm lý do',
-    c.post('/ollama-local/endpoint', data={'endpoint': 'file:///x'}).status_code == 400,
-)
+def set_endpoint(value):
+    return client.post('/ollama-local/endpoint', data={'endpoint': value})
 
-r = c.get('/ollama-local/installed').json()
-ten = [m['name'] for m in r['models']]
-check('liệt kê được model đã cài', ten == ['gemma3:4b', 'nomic-embed-text', 'qwen3:8b'], ten)
-check(
-    'đổi byte sang GB cho người đọc',
-    [m['size_gb'] for m in r['models'] if m['name'] == 'qwen3:8b'] == [4.8],
-)
-# /api/ps là thứ DUY NHẤT cho biết model nào đang chiếm RAM/VRAM lúc này.
-check(
-    'biết model nào đang nạp sẵn trong bộ nhớ',
-    [m['loaded'] for m in r['models'] if m['name'] == 'qwen3:8b'] == [True],
-)
 
-# ---- 3b. Model nào CHAT được: hỏi Ollama, không đoán qua tên -------------------
-# Người dùng cài 2 model, một cái là embeddinggemma, và hỏi vì sao chỉ một cái đặt được
-# làm model chính. Câu trả lời đúng, nhưng phép lọc lúc đó chỉ dò chữ "embed" trong tên.
+def installed_by_name():
+    return client.get('/ollama-local/installed').json()['models']
+
+
+# Part 3: the life cycle through the HTTP API.
+status = client.get('/ollama-local/status').json()
+check(
+    'chưa cấu hình thì không báo là nối được',
+    status['reachable'] is False and status['endpoint'] == '',
+)
+check('có gợi ý sẵn địa chỉ mặc định', status['goi_y_endpoint'].endswith(':11434'))
+
+saved = set_endpoint(EP).json()
+check('lưu địa chỉ xong dò được luôn', saved.get('reachable') is True, saved)
+check('địa chỉ sai bị từ chối kèm lý do', set_endpoint('file:///x').status_code == 400)
+
+installed = installed_by_name()
+names = [model['name'] for model in installed]
+check('liệt kê được model đã cài', names == ['gemma3:4b', 'nomic-embed-text', 'qwen3:8b'], names)
+qwen = [model for model in installed if model['name'] == 'qwen3:8b']
+check('đổi byte sang GB cho người đọc', [model['size_gb'] for model in qwen] == [4.8])
+# /api/ps is the only source telling which model currently holds RAM or VRAM.
+check('biết model nào đang nạp sẵn trong bộ nhớ', [model['loaded'] for model in qwen] == [True])
+
+# Part 3b: which models can chat is asked from Ollama, not guessed from the name. A user with two
+# models, one of them embeddinggemma, asked why only one could become the main model. The answer
+# was right, but the filter back then only looked for "embed" in the name.
 import asyncio as _aio1  # noqa: E402
 
+can_chat = ollama_local.chat_duoc
 check(
     'Ollama nói embedding thì KHÔNG cho làm model chính',
-    not ollama_local.chat_duoc('bat-ky-ten-gi', ['embedding']),
+    not can_chat('bat-ky-ten-gi', ['embedding']),
 )
-check('Ollama nói completion thì cho', ollama_local.chat_duoc('qwen3:4b', ['completion', 'tools']))
-# Đây là cái hố của bản cũ: ba model embedding phổ biến NHẤT lại không có chữ "embed" trong
-# tên. Đặt nhầm một cái làm model chính là mọi lượt chat chết bằng câu lỗi khó hiểu.
-for _t in ('all-minilm', 'bge-m3', 'paraphrase-multilingual'):
+check('Ollama nói completion thì cho', can_chat('qwen3:4b', ['completion', 'tools']))
+# The trap of the old version: the three most common embedding models have no "embed" in their
+# names. Making one of them the main model kills every chat turn with an obscure error.
+for embedding_name in ('all-minilm', 'bge-m3', 'paraphrase-multilingual'):
     check(
-        f'CANARY: {_t} là model embedding dù tên không có chữ embed', not ollama_local.chat_duoc(_t)
+        f'CANARY: {embedding_name} là model embedding dù tên không có chữ embed',
+        not can_chat(embedding_name),
     )
-check('model chat bình thường vẫn qua được', ollama_local.chat_duoc('qwen3:4b-instruct'))
+check('model chat bình thường vẫn qua được', can_chat('qwen3:4b-instruct'))
 check(
     'hỏi được capabilities thật qua /api/show',
     _aio1.run(ollama_local.kha_nang(EP, 'qwen3:8b')) == ['completion', 'tools'],
 )
 
-_r = c.get('/ollama-local/installed').json()
-_map = {m['name']: m.get('chat_duoc') for m in _r['models']}
-check('route trả cờ chat_duoc cho MỌI model', all(v is not None for v in _map.values()), _map)
-# Đúng cảnh từng gặp: danh sách có cả model chat lẫn model embedding, và chỉ model chat
-# mới được mời đặt làm model chính.
+chat_flags = {model['name']: model.get('chat_duoc') for model in installed_by_name()}
+check(
+    'route trả cờ chat_duoc cho MỌI model',
+    all(flag is not None for flag in chat_flags.values()),
+    chat_flags,
+)
+# The scene from the field: a list with both chat and embedding models, where only the chat ones
+# may be offered as the main model.
 check(
     'model chat được đánh dấu chat được',
-    _map.get('gemma3:4b') is True and _map.get('qwen3:8b') is True,
-    _map,
+    chat_flags.get('gemma3:4b') is True and chat_flags.get('qwen3:8b') is True,
+    chat_flags,
 )
 check(
     'CANARY: model embedding trong danh sách bị đánh dấu KHÔNG chat được',
-    _map.get('nomic-embed-text') is False,
-    _map,
+    chat_flags.get('nomic-embed-text') is False,
+    chat_flags,
 )
 
-# Ollama cũ không có trường capabilities -> phải LUI VỀ đoán tên, không được coi mọi thứ là
-# chat được (đó là cách hỏng im lặng: nút hiện ra, bấm vào rồi chat mới chết).
-SHOW_CO_KHA_NANG[0] = False
+# An older Ollama without capabilities must fall back to guessing by name. Treating everything as
+# chat-capable is the silent failure: the button shows, gets clicked, and only the chat dies.
+show_reports_capabilities[0] = False
+old_build_caps = _aio1.run(ollama_local.kha_nang(EP, 'embeddinggemma:latest'))
 check(
     'CANARY: bản Ollama cũ thì lui về đoán tên, không mặc định cho qua hết',
-    not ollama_local.chat_duoc(
-        'embeddinggemma:latest', _aio1.run(ollama_local.kha_nang(EP, 'embeddinggemma:latest'))
-    ),
+    not can_chat('embeddinggemma:latest', old_build_caps),
 )
-SHOW_CO_KHA_NANG[0] = True
+show_reports_capabilities[0] = True
 
-# ---- 4. Tải model: tiến độ phải chảy về qua SSE -------------------------------
-with c.stream('POST', '/ollama-local/pull', data={'model': 'qwen3:4b'}) as resp:
-    moc = [json.loads(d[6:]) for d in resp.iter_lines() if d.startswith('data: ')]
-check('có mốc tiến độ kèm số byte', any(m.get('total') for m in moc), moc[:3])
-check('có mốc báo xong', any(m.get('status') == 'success' for m in moc))
+# Part 4: downloading a model streams its progress back over SSE.
+with client.stream('POST', '/ollama-local/pull', data={'model': 'qwen3:4b'}) as response:
+    progress = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith('data: ')]
+check('có mốc tiến độ kèm số byte', any(step.get('total') for step in progress), progress[:3])
+check('có mốc báo xong', any(step.get('status') == 'success' for step in progress))
 check(
     'đóng luồng bằng một mốc riêng, client biết dừng đọc',
-    moc and moc[-1].get('status') == '__done__',
+    progress and progress[-1].get('status') == '__done__',
 )
-# Ollama không có endpoint huỷ, và pull sau tự tiếp tục từ chỗ dở theo digest. Một endpoint
-# /pull/cancel sẽ là API không làm gì cả - một lời hứa suông.
+# Ollama has no cancel endpoint, and a later pull resumes by digest. A /pull/cancel route would be
+# an API that does nothing, an empty promise. moi_duong_dan walks routers recursively: this check
+# proves an absence, and since fastapi 0.141 app.routes misses routes inside sub-routers, so a
+# real cancel route hidden there would make the check pass by mistake.
 check(
     'KHÔNG bịa ra endpoint huỷ tải',
-    # moi_duong_dan: đi đệ quy. Phép thử này đo sự VẮNG MẶT, nên đọc thẳng app.routes là
-    # nguy hiểm nhất: từ fastapi 0.141 nó không thấy route trong router con, và một endpoint
-    # huỷ có thật nằm trong đó sẽ khiến phép thử XANH OAN.
     '/ollama-local/pull/cancel' not in moi_duong_dan(main.app),
 )
 
 
-# ---- 4b. Trỏ nhầm vào WEB SERVER: phải nói đúng bệnh, không phải mã số trần ----
-# Vụ thật: gõ thiếu cổng -> trúng web server của chính VPS -> nó đá HTTPS bằng 301, và
-# màn hình chỉ hiện "Máy chủ trả lỗi 301". Người dùng không có đường nào lần từ con số đó ra
-# nguyên nhân, nên đứng im ở đó luôn.
-class WebServerGia(BaseHTTPRequestHandler):
-    def log_message(self, *a):
+# Part 4b: pointed at a web server by mistake, the message must name the real problem, not just a
+# bare status code. In the real case the missing port hit the VPS's own web server, which
+# redirected to HTTPS with a 301, and the screen only said "server returned 301". Nobody can get
+# from that number to the cause.
+web_server_mode = ['301']
+
+
+class FakeWebServer(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
         pass
 
     def do_GET(self):
-        if TRA_LOI[0] == '301':
+        if web_server_mode[0] == '301':
             self.send_response(301)
             self.send_header('Location', 'https://vidu.com' + self.path)
             self.end_headers()
             return
-        body = b'<html><body>Xin chao</body></html>'
+        page = b'<html><body>Xin chao</body></html>'
         self.send_response(200)
         self.send_header('Content-Type', 'text/html')
-        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Length', str(len(page)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(page)
 
 
-TRA_LOI = ['301']
-srv2 = HTTPServer(('127.0.0.1', 0), WebServerGia)
-threading.Thread(target=srv2.serve_forever, daemon=True).start()
-EP2 = f'http://127.0.0.1:{srv2.server_address[1]}'
+web_server, EP2 = serve(FakeWebServer)
 
 import asyncio as _aio  # noqa: E402
 
-_p = _aio.run(ollama_local.probe(EP2))
+probe = _aio.run(ollama_local.probe(EP2))
+probe_error = probe['error'] or ''
 check(
     '301 không còn báo bằng mã số trần',
-    '301' in (_p['error'] or '') and 'chuyển hướng' in (_p['error'] or ''),
-    _p['error'],
+    '301' in probe_error and 'chuyển hướng' in probe_error,
+    probe['error'],
 )
-check('và câu đó chỉ đúng chỗ cần sửa: cổng 11434', '11434' in (_p['error'] or ''))
-check('301 thì KHÔNG coi là nối được', _p['reachable'] is False)
+check('và câu đó chỉ đúng chỗ cần sửa: cổng 11434', '11434' in probe_error)
+check('301 thì KHÔNG coi là nối được', probe['reachable'] is False)
 
-TRA_LOI[0] = 'html'
-_p = _aio.run(ollama_local.probe(EP2))
-# Trả 200 nhưng là HTML: có máy chủ ở đó, chỉ là không phải Ollama. Bản cũ để r.json() ném
-# rồi rơi vào except chung, hiện ra một câu lỗi parse JSON không ai hiểu.
+web_server_mode[0] = 'html'
+probe = _aio.run(ollama_local.probe(EP2))
+# A 200 carrying HTML: some server is there, just not Ollama. The old code let r.json() raise into
+# a generic except and showed a JSON parse error nobody understood.
 check(
     'máy chủ trả 200 nhưng không phải Ollama cũng nói rõ',
-    _p['reachable'] is False and 'không phải Ollama' in (_p['error'] or ''),
-    _p['error'],
+    probe['reachable'] is False and 'không phải Ollama' in (probe['error'] or ''),
+    probe['error'],
 )
 
-r = c.post('/ollama-local/delete', data={'model': 'gemma3:4b'}).json()
-check('gỡ model gọi đúng sang Ollama', r.get('ok') is True and 'gemma3:4b' in DA_XOA, DA_XOA)
+removal = client.post('/ollama-local/delete', data={'model': 'gemma3:4b'}).json()
+check(
+    'gỡ model gọi đúng sang Ollama',
+    removal.get('ok') is True and 'gemma3:4b' in deleted_models,
+    deleted_models,
+)
 
-# ---- 5. Gợi ý theo cấu hình máy ----------------------------------------------
-c.post('/ollama-local/specs', data={'ram_gb': 32, 'has_gpu': '1', 'vram_gb': 8})
-manh = c.get('/ollama-local/recommended').json()
-c.post('/ollama-local/specs', data={'ram_gb': 8, 'has_gpu': '0', 'vram_gb': 0})
-yeu = c.get('/ollama-local/recommended').json()
-check('gợi ý tối đa 6 model', len(manh['models']) <= 6 and len(yeu['models']) <= 6)
+
+# Part 5: recommendations follow the machine's specs.
+def recommended_for(ram_gb, has_gpu, vram_gb):
+    client.post(
+        '/ollama-local/specs', data={'ram_gb': ram_gb, 'has_gpu': has_gpu, 'vram_gb': vram_gb}
+    )
+    return client.get('/ollama-local/recommended').json()['models']
+
+
+def names_and_sizes(models):
+    return [(model['name'], model['size_gb']) for model in models]
+
+
+strong = recommended_for(32, '1', 8)
+weak = recommended_for(8, '0', 0)
+check('gợi ý tối đa 6 model', len(strong) <= 6 and len(weak) <= 6)
 check(
     'máy yếu không bị mời model quá sức',
-    all(m['size_gb'] <= 8 * 0.8 for m in yeu['models']),
-    [(m['name'], m['size_gb']) for m in yeu['models']],
+    all(model['size_gb'] <= 8 * 0.8 for model in weak),
+    names_and_sizes(weak),
 )
-# LỖI THẬT lúc dựng: xếp "lọt VRAM lên đầu" khiến máy 32GB nhận ĐÚNG cùng sáu model như máy
-# 8GB, vì tám model dưới 8GB chiếm sạch chỗ. Người mua máy mạnh mở ra không thấy model lớn nào.
+# A real bug while building this: sorting "fits in VRAM" first gave a 32GB machine the very same
+# six models as an 8GB one, since eight sub-8GB models took every slot. Whoever bought a strong
+# machine saw no large model at all.
 check(
     'CANARY: máy mạnh phải thấy model lớn, không trùng khít máy yếu',
-    {m['name'] for m in manh['models']} != {m['name'] for m in yeu['models']},
+    {model['name'] for model in strong} != {model['name'] for model in weak},
 )
 check(
     'và thật sự có model lớn trong đó',
-    max(m['size_gb'] for m in manh['models']) > 9,
-    [(m['name'], m['size_gb']) for m in manh['models']],
+    max(model['size_gb'] for model in strong) > 9,
+    names_and_sizes(strong),
 )
-# Danh sách gợi ý không nói vì sao thì người dùng không có cơ sở nào để tin nó.
-check('mỗi gợi ý kèm lý do vì sao nó ở đây', all(m.get('note') for m in manh['models']))
-# Ollama giả khai qwen3:8b và gemma3:4b đã cài; máy CPU xếp bản thinking (qwen3:8b) xuống
-# sau nên có thể rớt khỏi 6 suất - vậy soi cái nào còn trong danh sách cũng được, miễn có.
+# A recommendation that does not say why gives the user no reason to trust it.
+check('mỗi gợi ý kèm lý do vì sao nó ở đây', all(model.get('note') for model in strong))
+# The fake Ollama reports qwen3:8b and gemma3:4b as installed. On a CPU machine the thinking model
+# (qwen3:8b) ranks lower and may miss the six slots, so either one being marked is enough.
 check(
     'model đã cài được đánh dấu, khỏi mời cài lại',
-    any(m['installed'] for m in yeu['models'] if m['name'] in ('qwen3:8b', 'gemma3:4b')),
-    [(m['name'], m['installed']) for m in yeu['models']],
+    any(model['installed'] for model in weak if model['name'] in ('qwen3:8b', 'gemma3:4b')),
+    [(model['name'], model['installed']) for model in weak],
 )
-# Một họ chiếm nhiều suất thì trông như nhiều lựa chọn mà thật ra chỉ có một.
-_ho = [m['family'] for m in manh['models']]
+# One family holding many slots looks like many choices while it is really one.
+families = [model['family'] for model in strong]
 check(
-    'không để một họ model chiếm quá nửa danh sách', max(_ho.count(h) for h in set(_ho)) <= 3, _ho
+    'không để một họ model chiếm quá nửa danh sách',
+    max(families.count(family) for family in set(families)) <= 3,
+    families,
 )
 
-# ---- 5b. Đọc cấu hình máy: hụt thì phải NÓI là hụt ----------------------------
-# psutil KHÔNG phải dependency của Naota. Bản đầu chỉ có đường Linux (/proc) và Mac (sysctl),
-# nên máy Windows luôn trả 0 GB - mà "máy cá nhân cài Naota" thì Windows là ca thường gặp
-# nhất. Tệ hơn: nó vẫn khai source="auto", tức máy 64GB bị mời toàn model dưới 8GB mà không
-# có dấu hiệu nào cho thấy sai. Đó là hỏng lặng lẽ, loại khó phát hiện nhất.
+# Part 5b: reading the machine's specs. A failed read must say so. psutil is not a Naota
+# dependency, and the first version only read Linux (/proc) and Mac (sysctl), so Windows always
+# reported 0 GB, while Windows is the most common personal install. Worse, it still claimed
+# source="auto": a 64GB machine was offered only sub-8GB models with no hint anything was off.
 import unittest.mock as _mock  # noqa: E402
 
 with _mock.patch.object(ollama_local, '_ram_gb', lambda: 0.0):
-    _hut = ollama_local.detect_specs()
-check("CANARY: đọc hụt RAM thì KHÔNG được khai là 'auto'", _hut['source'] == 'unknown', _hut)
+    failed_read = ollama_local.detect_specs()
+check(
+    "CANARY: đọc hụt RAM thì KHÔNG được khai là 'auto'",
+    failed_read['source'] == 'unknown',
+    failed_read,
+)
 check('đọc được RAM thì mới khai auto', ollama_local.detect_specs()['source'] == 'auto')
 check(
     'có đường đọc RAM cho Windows, không trông vào psutil',
     'GlobalMemoryStatusEx' in (ROOT / 'server' / 'ollama_local.py').read_text(encoding='utf-8'),
 )
-# source='unknown' phải kéo theo gợi ý nói thẳng là đang đoán, chứ không im lặng.
-_goi_y_khi_hut = ollama_catalog.goi_y({'source': 'unknown', 'ram_gb': 0})
+# source='unknown' must make the recommendations admit they are a safe guess.
+guessed = ollama_catalog.goi_y({'source': 'unknown', 'ram_gb': 0})
 check(
     'và gợi ý lúc đó nói rõ là đang đoán ở mức an toàn',
-    all('chưa đọc được' in (m.get('note') or '').lower() for m in _goi_y_khi_hut),
-    [m.get('note') for m in _goi_y_khi_hut[:2]],
+    all('chưa đọc được' in (model.get('note') or '').lower() for model in guessed),
+    [model.get('note') for model in guessed[:2]],
 )
 
-# ---- 5c. Địa chỉ máy chủ nhìn từ trong Docker: DÒ chứ không đoán --------------
-# 172.17.0.1 là cổng của mạng bridge MẶC ĐỊNH, chỉ đúng với `docker run` trần. Naota cài bằng
-# docker-compose thì nằm trên mạng RIÊNG của project (dải cấp phát từ 172.18.0.0/16 trở đi vì
-# 172.17 đã bị docker0 chiếm). Nên con số viết cứng đó SAI với gần như mọi bản cài theo đúng
-# hướng dẫn - người dùng điền y như bảo mà vẫn không nối được.
+# Part 5c: the host address as seen from inside Docker is detected, not guessed. 172.17.0.1 is
+# the gateway of the default bridge and only right for a bare `docker run`. A docker-compose
+# install sits on the project's own network (allocated from 172.18.0.0/16 upward, since docker0
+# holds 172.17), so the hard-coded number was wrong for nearly every install that followed the
+# guide: the user filled in exactly what they were told and still could not connect.
 import deploy_info  # noqa: E402
 import re as _re  # noqa: E402
 
-# Soi phần MÃ THẬT: chú thích vẫn được nhắc con số cũ để giải thích vì sao nó sai, nhưng
-# nhắc trong chú thích thì không ai điền nhầm được.
-_ma_js = _re.sub(
-    r'^\s*//.*$', '', (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8'), flags=_re.M
-)
-check('CANARY: không còn viết cứng 172.17.0.1 ở giao diện', '172.17.0.1' not in _ma_js)
+console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+# Look at real code only: a comment may still mention the old number to explain why it was
+# wrong, and nobody copies an address out of a comment.
+console_code = _re.sub(r'^\s*//.*$', '', console_js, flags=_re.M)
+check('CANARY: không còn viết cứng 172.17.0.1 ở giao diện', '172.17.0.1' not in console_code)
 check('không chạy Docker thì không có cổng cầu nối', deploy_info.docker_gateway() == '')
 with _mock.patch.object(deploy_info, 'deploy_mode', lambda: 'docker'):
-    _cong = deploy_info.docker_gateway()
+    gateway = deploy_info.docker_gateway()
 check(
     'trong Docker thì dò được cổng thật từ bảng định tuyến',
-    _cong.count('.') == 3 and _cong != '0.0.0.0',
-    _cong,
+    gateway.count('.') == 3 and gateway != '0.0.0.0',
+    gateway,
 )
-# Địa chỉ phải ĐIỀN SẴN vào ô, không nằm trong placeholder xám: từng có người thấy
-# chữ "điền địa chỉ này" mà không biết địa chỉ nào - vì chữ xám trông như gợi ý, lại bị ô hẹp
-# cắt cụt giữa chừng.
-_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+# The address goes into the field as its value, not into a grey placeholder. Someone once read
+# "fill in this address" without knowing which, because grey text looks like a hint and the narrow
+# field cut it off.
 check(
     'địa chỉ dò được điền THẲNG vào ô nhập',
-    _re.search(r"(\w+)\.goi_y_endpoint \? ' value=\"' \+ esc\(\1\.goi_y_endpoint\)", _js)
+    _re.search(r"(\w+)\.goi_y_endpoint \? ' value=\"' \+ esc\(\1\.goi_y_endpoint\)", console_js)
     is not None,
 )
-# Dò hụt mà để ô trống, im lặng, là đẩy người dùng vào ngõ cụt.
-check('dò không ra thì nói thẳng và đưa lệnh tự tìm', 'ol.dk_khong_do_duoc' in _js)
-_vi = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+# A failed detection that silently leaves the field empty is a dead end.
+check('dò không ra thì nói thẳng và đưa lệnh tự tìm', 'ol.dk_khong_do_duoc' in console_js)
+vi_strings = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
 check(
     'câu hướng dẫn nói là đã điền sẵn, không bắt người dùng tự tìm địa chỉ',
-    'điền sẵn' in _vi.get('ol.dk_b4', ''),
-    _vi.get('ol.dk_b4'),
+    'điền sẵn' in vi_strings.get('ol.dk_b4', ''),
+    vi_strings.get('ol.dk_b4'),
 )
 check(
     'ví dụ tường lửa không viết cứng dải mạng sai nữa',
-    '172.17.0.0/16' not in _vi.get('ol.dk_canh_bao', ''),
+    '172.17.0.0/16' not in vi_strings.get('ol.dk_canh_bao', ''),
 )
 
-# ---- 6. Tìm kiếm + danh mục nền ----------------------------------------------
-r = c.get('/ollama-local/search', params={'q': 'coder'}).json()
-check('tìm theo tên chạy', any('coder' in m['name'] for m in r['models']))
+
+# Part 6: search and the bundled catalog.
+def search(**params):
+    return client.get('/ollama-local/search', params=params).json()
+
+
+by_name = search(q='coder')
+check('tìm theo tên chạy', any('coder' in model['name'] for model in by_name['models']))
 check(
     'lọc theo năng lực chạy',
-    all(
-        'vision' in m['tags']
-        for m in c.get('/ollama-local/search', params={'capability': 'vision'}).json()['models']
-    ),
+    all('vision' in model['tags'] for model in search(capability='vision')['models']),
 )
-# Đây là điểm khác spec: chưa cào được ollama.com nên có danh mục nền đi kèm app. Nhờ vậy
-# lần chạy ĐẦU TIÊN, khi chưa có cache nào, tab vẫn có dữ liệu - lỗ mà "giữ cache cũ" không bịt.
+# Unlike the spec, ollama.com is not scraped yet, so a fallback catalog ships with the app. The
+# very first run, before any cache exists, still has data: a gap "keep the old cache" never fills.
 check(
     'lần đầu chạy, chưa cache gì, danh mục vẫn không rỗng',
     len(ollama_catalog.thu_vien()['items']) > 10,
 )
-check('và nói rõ dữ liệu đang lấy từ đâu', r.get('catalog_source') in ('builtin', 'live'))
+check('và nói rõ dữ liệu đang lấy từ đâu', by_name.get('catalog_source') in ('builtin', 'live'))
 check('có sẵn chỗ cắm nguồn danh mục sống', callable(ollama_catalog.dat_nguon_song))
 
-# ---- 7. Đấu vào lớp provider chung --------------------------------------------
-check(
-    'ollama-local là một provider như mọi provider khác',
-    any(p['id'] == 'ollama-local' for p in main.PROVIDER_DEFS),
-)
+# Part 7: wired into the shared provider layer.
+local_defs = [provider for provider in main.PROVIDER_DEFS if provider['id'] == 'ollama-local']
+check('ollama-local là một provider như mọi provider khác', bool(local_defs))
 check(
     'nó KHÔNG dùng ô API key (thứ xác thực nó là địa chỉ)',
-    [p for p in main.PROVIDER_DEFS if p['id'] == 'ollama-local'][0]['key_field'] is None,
+    local_defs[0]['key_field'] is None,
 )
 import config as cfgmod  # noqa: E402
 
@@ -494,89 +502,98 @@ check(
     'chat dùng lại nguyên đường OpenAI-compat, chỉ đổi URL',
     callable(engine.ollama_local_stream) and callable(engine.ollama_local_chat_with_mcp),
 )
+chat_url = engine.ollama_local_url()
 check(
     'URL chat dựng từ cấu hình, không hằng số hoá',
-    engine.ollama_local_url().startswith(EP.rsplit(':', 1)[0]) or engine.ollama_local_url() != '',
+    chat_url.startswith(EP.rsplit(':', 1)[0]) or chat_url != '',
 )
 
-# ---- 8. Ô chọn model phải THẤY model đã cài (vụ thật) --------------------
-# Đã nối Ollama, tab Local liệt kê đủ model, vậy mà ô chọn model chính vẫn báo "Provider chưa
-# kết nối hoặc không có model". _fetch_provider_models không có nhánh ollama-local nên luôn
-# trả None, và provider_models_index rơi về catalog - thứ chưa bao giờ được ghi cho nhà này.
-c.post('/ollama-local/endpoint', data={'endpoint': EP})
-_pm = _aio.run(main.provider_models_index('ollama-local', refresh=True))
-check('CANARY: ô chọn model lấy được danh sách LIVE từ Ollama', _pm.get('live') is True, _pm)
+
+# Part 8: the model picker must see the installed models, a real case. Ollama was connected and
+# the Local tab listed every model, yet the main-model picker said the provider was not connected
+# or had no models. _fetch_provider_models had no ollama-local branch, so it always returned None
+# and provider_models_index fell back to a catalog that was never written for this provider.
+def local_view():
+    views = main._providers_view(cfgmod.read_settings())
+    return [view for view in views if view['id'] == 'ollama-local'][0]
+
+
+def picker_models():
+    return _aio.run(main.provider_models_index('ollama-local', refresh=True))
+
+
+set_endpoint(EP)
+picker = picker_models()
+check('CANARY: ô chọn model lấy được danh sách LIVE từ Ollama', picker.get('live') is True, picker)
 check(
     'và đó đúng là model đang cài trên máy đó',
-    'qwen3:8b' in _pm.get('models', []),
-    _pm.get('models'),
+    'qwen3:8b' in picker.get('models', []),
+    picker.get('models'),
 )
-# Model embedding không chat được; bày nó ra ô chọn là mời người dùng chọn một model chết.
+# An embedding model cannot chat; listing it in the picker invites the user to choose a dead one.
 check(
     'model embedding không chen vào ô chọn model chat',
-    'nomic-embed-text' not in _pm.get('models', []),
-    _pm.get('models'),
+    'nomic-embed-text' not in picker.get('models', []),
+    picker.get('models'),
 )
-_pv = main._providers_view(cfgmod.read_settings())
-_ol = [p for p in _pv if p['id'] == 'ollama-local'][0]
-check('đã đặt địa chỉ thì provider báo đã kết nối', _ol['configured'] is True)
-check("tên hiển thị là Local, không còn 'máy nhà'", _ol['label'] == 'Ollama (Local)', _ol['label'])
-
-# Gỡ địa chỉ: provider phải về "chưa kết nối", và ô chọn model không được giữ danh sách của
-# máy cũ - key_field=None làm configured luôn True là cái bẫy đã dính với Claude/Codex.
-c.post('/ollama-local/endpoint', data={'endpoint': ''})
-_pv = main._providers_view(cfgmod.read_settings())
+view = local_view()
+check('đã đặt địa chỉ thì provider báo đã kết nối', view['configured'] is True)
 check(
-    'chưa đặt địa chỉ thì KHÔNG báo bừa là đã kết nối',
-    [p for p in _pv if p['id'] == 'ollama-local'][0]['configured'] is False,
+    "tên hiển thị là Local, không còn 'máy nhà'", view['label'] == 'Ollama (Local)', view['label']
 )
-_pm = _aio.run(main.provider_models_index('ollama-local', refresh=True))
+
+# Clearing the address must return the provider to "not connected", and the picker must drop the
+# old machine's list. key_field=None making configured always True is the trap Claude and Codex
+# already fell into.
+set_endpoint('')
+check('chưa đặt địa chỉ thì KHÔNG báo bừa là đã kết nối', local_view()['configured'] is False)
+picker = picker_models()
 check(
     'chưa đặt địa chỉ thì không còn model nào và nói rõ vì sao',
-    not _pm.get('models') and 'địa chỉ' in (_pm.get('error') or '').lower(),
-    _pm,
+    not picker.get('models') and 'địa chỉ' in (picker.get('error') or '').lower(),
+    picker,
 )
-c.post('/ollama-local/endpoint', data={'endpoint': EP})
+set_endpoint(EP)
 
-# ---- 9. Máy không GPU: ưu tiên bản instruct, cảnh báo bản suy nghĩ dài ----------
-# Vụ thật trên VPS 2 vCPU: qwen3:4b (bản thinking) nhận "Say hi in 3 words" rồi sinh
-# gần 2.800 token suy nghĩ trước khi trả lời, quá giờ chờ. qwen3:4b-instruct trả lời gọn
-# trong 23 giây. Gợi ý cho máy CPU mà đứng đầu là bản thinking là mời người ta vào đúng bẫy đó.
-_cpu = ollama_catalog.goi_y({'source': 'manual', 'ram_gb': 8, 'has_gpu': False, 'vram_gb': 0})
-_ten_cpu = [m['name'] for m in _cpu]
-check('máy không GPU được mời bản instruct của Qwen3', 'qwen3:4b-instruct' in _ten_cpu, _ten_cpu)
+# Part 9: a machine without a GPU gets the instruct build first and a warning on long-thinking
+# models. On a 2 vCPU VPS qwen3:4b (the thinking build) was asked "Say hi in 3 words" and produced
+# nearly 2,800 thinking tokens before answering, past the timeout. qwen3:4b-instruct answered in 23
+# seconds. Leading a CPU machine's list with the thinking build walks people into that trap.
+cpu_picks = ollama_catalog.goi_y({'source': 'manual', 'ram_gb': 8, 'has_gpu': False, 'vram_gb': 0})
+cpu_names = [model['name'] for model in cpu_picks]
+check('máy không GPU được mời bản instruct của Qwen3', 'qwen3:4b-instruct' in cpu_names, cpu_names)
 check(
     'và gợi ý ĐẦU TIÊN cho máy CPU không phải model suy nghĩ dài',
-    _cpu and 'thinking' not in (_cpu[0].get('tags') or []),
-    _ten_cpu,
+    cpu_picks and 'thinking' not in (cpu_picks[0].get('tags') or []),
+    cpu_names,
 )
+thinking_picks = [model for model in cpu_picks if 'thinking' in (model.get('tags') or [])]
 check(
     'model suy nghĩ dài trên máy CPU được nói thẳng là chậm',
-    all(
-        'chậm' in (m.get('note') or '').lower() for m in _cpu if 'thinking' in (m.get('tags') or [])
-    ),
-    [(m['name'], m.get('note')) for m in _cpu],
+    all('chậm' in (model.get('note') or '').lower() for model in thinking_picks),
+    [(model['name'], model.get('note')) for model in cpu_picks],
 )
 
-# ---- 10. Chữ trên giao diện: "Local", không còn "máy nhà" ------------------------
-_vi = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
-_en = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
+# Part 10: dashboard wording says "Local", no longer "máy nhà".
+vi_strings = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+en_strings = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
 check(
     'tab gọi là Local Model',
-    _vi.get('models.tab_local') == 'Local Model',
-    _vi.get('models.tab_local'),
+    vi_strings.get('models.tab_local') == 'Local Model',
+    vi_strings.get('models.tab_local'),
 )
 check(
     "không còn 'máy nhà' trong chuỗi giao diện tab Local",
-    not any('máy nhà' in v for k, v in _vi.items() if k.startswith('ol.')),
+    not any('máy nhà' in text for key, text in vi_strings.items() if key.startswith('ol.')),
 )
 check(
-    'có nút đặt làm model chính ngay trong tab Local', 'ol.use_main' in _vi and 'ol.use_main' in _en
+    'có nút đặt làm model chính ngay trong tab Local',
+    'ol.use_main' in vi_strings and 'ol.use_main' in en_strings,
 )
 
-srv.shutdown()
+ollama_server.shutdown()
 print('')
-if fails:
-    print(f'ĐỎ {len(fails)} mục')
+if failures:
+    print(f'ĐỎ {len(failures)} mục')
     sys.exit(1)
 print('Tất cả xanh.')

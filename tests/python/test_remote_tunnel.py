@@ -1,21 +1,20 @@
-"""Remote access through the built-in Cloudflare Tunnel: server/remote_tunnel.py + routes/remote_access.py.
+"""Reaching Naota from outside the house: server/remote_tunnel.py and routes/remote_access.py.
 
-    python tests/run.py remote_tunnel      (no network: a fake cloudflared script stands in for the real one)
+    python tests/run.py remote_tunnel      (offline: small fake cloudflared / tailscale scripts)
 
-Request: someone running Naota on Windows or macOS fills in a form in Settings and reaches Naota from
-anywhere. This file pins what that must and must not do:
+The owner pastes something into Settings and expects to open Naota from anywhere. What we hold
+the feature to:
 
-1. the token is found inside whatever the owner pastes (bare, or Cloudflare's install command), the right release file
-   is picked per OS/CPU, and the log lines that carry the link are read correctly;
-2. the token is stored encrypted, never returned by GET /settings, and reaches cloudflared through the environment,
-   not argv;
-3. the tunnel never starts without a password, stops by itself when the password goes away, and while it is on,
-   login cannot be turned off;
-4. turning it on and off from the dashboard really starts and stops the process, and a stray one from an earlier run
-   is killed;
-5. Tailscale mode refuses without an installed, signed-in Tailscale, shows the "enable HTTPS" link and
-   retries by itself, switches `tailscale serve` off on disable, mode switch and password loss, and keeps it across a
-   server restart.
+1. Parsing: the token is dug out of a bare paste or of Cloudflare's install command, the
+   download name matches the OS and CPU, and the log lines carrying the public link are read.
+2. Secrecy: the token sits encrypted in settings, GET /settings never echoes it, and cloudflared
+   receives it through an environment variable instead of its argument list.
+3. Password rule: no password means no tunnel; losing the password stops a running tunnel; and
+   login stays mandatory while the tunnel is up.
+4. Lifecycle: the dashboard switch really starts and stops the child process, and a leftover
+   process from an earlier run gets killed.
+5. Tailscale: refused unless installed and signed in, shows the "enable HTTPS" link and retries,
+   turns `tailscale serve` off on disable, mode switch and password loss, and survives a restart.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -30,9 +29,8 @@ from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-remote-tunnel-test-')
 os.environ['NAOTA_REQUIRE_LOGIN'] = '0'
-os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
-os.environ.pop('NAOTA_HOST', None)
-os.environ.pop('NAOTA_PORT', None)
+for leftover in ('NAOTA_ADMIN_PASSWORD', 'NAOTA_HOST', 'NAOTA_PORT'):
+    os.environ.pop(leftover, None)
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -44,101 +42,125 @@ import config as c  # noqa: E402
 import main  # noqa: E402
 import remote_tunnel as rt  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  ({detail})' if detail and not cond else ''))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  ({detail})' if detail and not passed else ''
+    print(f"{'ok  ' if passed else 'FAIL'} {label}{note}")
+    if not passed:
+        failures.append(label)
 
 
-def wait_for(pred, seconds=10.0):
-    end = time.time() + seconds
-    while time.time() < end:
-        if pred():
+def wait_for(condition, seconds=10.0):
+    """Poll `condition` every 100 ms until it holds or the time runs out."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if condition():
             return True
         time.sleep(0.1)
-    return pred()
+    return condition()
 
 
-def alive(pid: int) -> bool:
+def process_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except OSError:
         return False
-    try:  # a zombie still answers kill(0); it is dead for our purpose
-        st = Path(f'/proc/{pid}/stat').read_text().split()
-        return st[2] != 'Z'
+    # kill(0) still succeeds on a zombie, which for this test counts as gone.
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().split()
     except Exception:
         return True
+    return fields[2] != 'Z'
 
 
-TOKEN = base64.b64encode(
-    json.dumps(
-        {
-            'a': 'acc0123456789',
-            't': '1234abcd-0000-4000-8000-feedfacecafe',
-            's': base64.b64encode(b'x' * 32).decode(),
-        }
-    ).encode()
-).decode()
+def tunnel_status():
+    return rt.MANAGER.status()
 
-# ============================================================
-# 1. Pure helpers
-# ============================================================
-check('bare token is recognised', rt.extract_token(TOKEN) == TOKEN)
+
+def state_is(expected):
+    return lambda: tunnel_status()['state'] == expected
+
+
+def quick_link_up():
+    status = tunnel_status()
+    return status['state'] == 'running' and status['url'].endswith('.trycloudflare.com')
+
+
+def pid_file():
+    return Path(c.STATE_DIR) / 'remote-tunnel.pid'
+
+
+def give_owner_password(password):
+    settings = c.read_settings()
+    hashed, salt = c.hash_password(password)
+    settings['auth'] = {'username': 'admin', 'password_hash': hashed, 'salt': salt}
+    c.write_settings(settings)
+    main._LOGIN_FAILS.clear()
+
+
+def take_owner_password():
+    settings = c.read_settings()
+    settings['auth'] = {'username': 'admin'}
+    # A plain write keeps the old password; clear_account is what actually drops it.
+    c.write_settings(settings, clear_account=True)
+
+
+def last_line(path):
+    return path.read_text().splitlines()[-1]
+
+
+secret_blob = {
+    'a': 'acc0123456789',
+    't': '1234abcd-0000-4000-8000-feedfacecafe',
+    's': base64.b64encode(b'x' * 32).decode(),
+}
+TOKEN = base64.b64encode(json.dumps(secret_blob).encode()).decode()
+
+# ---- 1. parsing helpers ---------------------------------------------------------------------
+
+check('a bare token is taken as is', rt.extract_token(TOKEN) == TOKEN)
+pasted_forms = [
+    ('found in the Windows service command', f'cloudflared.exe service install {TOKEN}'),
+    (
+        'found in the macOS brew + sudo command',
+        f'brew install cloudflared && \nsudo cloudflared service install {TOKEN}',
+    ),
+    (
+        'found in a docker run line',
+        f'docker run cloudflare/cloudflared:latest tunnel --no-autoupdate run --token {TOKEN}',
+    ),
+]
+for label, pasted in pasted_forms:
+    check(label, rt.extract_token(pasted) == TOKEN)
 check(
-    'token inside the Windows install command',
-    rt.extract_token(f'cloudflared.exe service install {TOKEN}') == TOKEN,
-)
-check(
-    'token inside the macOS command with brew and sudo',
-    rt.extract_token(f'brew install cloudflared && \nsudo cloudflared service install {TOKEN}')
-    == TOKEN,
-)
-check(
-    'token inside a docker run line',
-    rt.extract_token(
-        f'docker run cloudflare/cloudflared:latest tunnel --no-autoupdate run --token {TOKEN}'
-    )
-    == TOKEN,
-)
-check(
-    'garbage gives no token',
+    'nonsense yields an empty token',
     rt.extract_token('cloudflared service install hello eyJhbGciOiJIUzI1NiJ9.abc.def') == '',
 )
 check(
-    'token_info reads the tunnel id',
+    'token_info exposes the tunnel id',
     (rt.token_info(TOKEN) or {}).get('tunnel_id', '').startswith('1234abcd'),
 )
 
-check(
-    'Windows x64 -> windows-amd64.exe',
-    rt.asset_name('Windows', 'AMD64') == 'cloudflared-windows-amd64.exe',
-)
-check(
-    'Windows on ARM -> windows-arm64.exe',
-    rt.asset_name('Windows', 'ARM64') == 'cloudflared-windows-arm64.exe',
-)
-check(
-    'Apple Silicon -> darwin-arm64.tgz',
-    rt.asset_name('Darwin', 'arm64') == 'cloudflared-darwin-arm64.tgz',
-)
-check(
-    'Intel Mac -> darwin-amd64.tgz',
-    rt.asset_name('Darwin', 'x86_64') == 'cloudflared-darwin-amd64.tgz',
-)
-check('Linux x64 -> linux-amd64', rt.asset_name('Linux', 'x86_64') == 'cloudflared-linux-amd64')
-check('unknown platform -> no file', rt.asset_name('Plan9', 'mips') == '')
+release_files = [
+    ('Windows', 'AMD64', 'cloudflared-windows-amd64.exe'),
+    ('Windows', 'ARM64', 'cloudflared-windows-arm64.exe'),
+    ('Darwin', 'arm64', 'cloudflared-darwin-arm64.tgz'),
+    ('Darwin', 'x86_64', 'cloudflared-darwin-amd64.tgz'),
+    ('Linux', 'x86_64', 'cloudflared-linux-amd64'),
+    ('Plan9', 'mips', ''),
+]
+for os_name, cpu, wanted in release_files:
+    check(f'release file for {os_name}/{cpu} is {wanted!r}', rt.asset_name(os_name, cpu) == wanted)
 
-box = '2026-10-20T03:47:15Z INF |  https://brave-tiny-otter.trycloudflare.com                          |'
+banner = '2026-10-20T03:47:15Z INF |  https://brave-tiny-otter.trycloudflare.com                          |'
 check(
-    'quick link read from the box cloudflared prints',
-    rt.parse_quick_url(box) == 'https://brave-tiny-otter.trycloudflare.com',
+    'the quick link is read out of the printed box',
+    rt.parse_quick_url(banner) == 'https://brave-tiny-otter.trycloudflare.com',
 )
 check(
-    'the request to api.trycloudflare.com is not taken for the link',
+    'the api.trycloudflare.com request is not mistaken for the link',
     rt.parse_quick_url(
         'failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel"'
     )
@@ -150,215 +172,212 @@ cfg_line = (
     ' \\"warp-routing\\":{\\"enabled\\":false}}" version=3'
 )
 check(
-    "hostname and service read from a token tunnel's config line",
+    'hostname and service come out of the token-tunnel config line',
     rt.parse_ingress(cfg_line) == [('naota.example.com', 'http://localhost:7777')],
 )
-check('an unrelated line is not a config line', rt.parse_ingress('INF Starting tunnel') is None)
-check('localhost:7777 points at this Naota', rt.service_points_here('http://localhost:7777'))
-check('127.0.0.1:7777 points at this Naota', rt.service_points_here('http://127.0.0.1:7777'))
-check('another port does not', not rt.service_points_here('http://localhost:8080'))
-check('another machine does not', not rt.service_points_here('http://192.168.1.5:7777'))
-check('default target is loopback on the Naota port', rt.local_target() == 'http://127.0.0.1:7777')
+check('other log lines are not config lines', rt.parse_ingress('INF Starting tunnel') is None)
+for service, points_here in [
+    ('http://localhost:7777', True),
+    ('http://127.0.0.1:7777', True),
+    ('http://localhost:8080', False),
+    ('http://192.168.1.5:7777', False),
+]:
+    check(
+        f'{service} {"is" if points_here else "is not"} this Naota',
+        bool(rt.service_points_here(service)) == points_here,
+    )
+check('the default target is loopback on our port', rt.local_target() == 'http://127.0.0.1:7777')
 
-# ============================================================
-# 2. Settings: encrypted at rest, hidden from GET /settings, forces login
-# ============================================================
-check(
-    'login not required before the tunnel is on (NAOTA_REQUIRE_LOGIN=0)', c.require_login() is False
-)
+# ---- 2. settings storage ----------------------------------------------------------------------
+
+check('with the tunnel off, NAOTA_REQUIRE_LOGIN=0 wins', c.require_login() is False)
 c.update_settings({'remote_tunnel': {'enabled': False, 'mode': 'token', 'token': TOKEN}})
-raw = json.loads(c.SETTINGS_PATH.read_text(encoding='utf-8'))
+on_disk = json.loads(c.SETTINGS_PATH.read_text(encoding='utf-8'))
 check(
-    'token stored encrypted on disk',
-    str(raw.get('remote_tunnel', {}).get('token', '')).startswith('enc:'),
+    'the saved token is encrypted',
+    str(on_disk.get('remote_tunnel', {}).get('token', '')).startswith('enc:'),
 )
-check('token decrypts back', c.read_settings()['remote_tunnel']['token'] == TOKEN)
-check('GET /settings does not carry the token', TOKEN not in json.dumps(main.settings_get()))
+check('reading settings decrypts it again', c.read_settings()['remote_tunnel']['token'] == TOKEN)
+check('the token is absent from GET /settings', TOKEN not in json.dumps(main.settings_get()))
 c.update_settings({'remote_tunnel': {'enabled': True}})
-check('tunnel on -> login required, even over NAOTA_REQUIRE_LOGIN=0', c.require_login() is True)
+check('with the tunnel on, login is forced regardless', c.require_login() is True)
 c.update_settings({'remote_tunnel': {'enabled': False, 'token': ''}})
 
-# ============================================================
-# 3. Routes and supervisor, with a fake cloudflared
-# ============================================================
-work = Path(tempfile.mkdtemp(prefix='naota-fake-cf-'))
-calls = work / 'calls.log'
-fake = work / 'cloudflared'
+# ---- 3. cloudflared through the routes --------------------------------------------------------
+
+scratch = Path(tempfile.mkdtemp(prefix='naota-fake-cf-'))
+calls = scratch / 'calls.log'
+fake = scratch / 'cloudflared'
 fake.write_text(f"""#!{sys.executable}
-import os, sys, time
-args = sys.argv[1:]
-with open({str(calls)!r}, "a") as f:
-    f.write(" ".join(args) + "|" + os.environ.get("TUNNEL_TOKEN", "") + "\\n")
-if "--url" in args:
-    print("INF |  https://brave-tiny-otter.trycloudflare.com   |", flush=True)
-else:
-    print({cfg_line!r}, flush=True)
+import os
+import sys
+import time
+
+argv = sys.argv[1:]
+with open({str(calls)!r}, "a") as log:
+    log.write(" ".join(argv) + "|" + os.environ.get("TUNNEL_TOKEN", "") + "\\n")
+first_line = "INF |  https://brave-tiny-otter.trycloudflare.com   |" if "--url" in argv else {cfg_line!r}
+print(first_line, flush=True)
 print("INF Registered tunnel connection connIndex=0 location=sin01", flush=True)
 time.sleep(120)
 """)
 fake.chmod(0o755)
+
+
+def refuse_download():
+    raise AssertionError('must not download in this test')
+
+
 rt.MANAGER._find = lambda: str(fake)
-rt.MANAGER._install = lambda: (_ for _ in ()).throw(
-    AssertionError('must not download in this test')
-)
+rt.MANAGER._install = refuse_download
 rt.PASSWORD_CHECK_EVERY = 1
 
-cl = TestClient(main.app, client=('127.0.0.1', 50000), base_url='http://localhost:7777')
+browser = TestClient(main.app, client=('127.0.0.1', 50000), base_url='http://localhost:7777')
 PW = 'matkhau123'
 
-r = cl.post('/remote-access/enable', data={'mode': 'quick'})
+
+def enable(**form):
+    return browser.post('/remote-access/enable', data=form)
+
+
+def sign_in():
+    return browser.post('/auth/login', data={'username': 'admin', 'password': PW})
+
+
+resp = enable(mode='quick')
 check(
-    'no password -> 409 need_password, nothing started',
-    r.status_code == 409 and r.json().get('need_password') and rt.MANAGER._proc is None,
+    'without a password: 409 need_password and no process',
+    resp.status_code == 409 and resp.json().get('need_password') and rt.MANAGER._proc is None,
 )
 
-cfg = c.read_settings()
-cfg['auth'] = {'username': 'admin', **dict(zip(('password_hash', 'salt'), c.hash_password(PW)))}
-c.write_settings(cfg)
-main._LOGIN_FAILS.clear()
-r = cl.post('/auth/login', data={'username': 'admin', 'password': PW})
-check('signed in', r.json().get('ok') is True)
+give_owner_password(PW)
+check('owner signs in', sign_in().json().get('ok') is True)
 
-tok_api = c.create_api_token('t', 'full')['token']
-_cookies = dict(cl.cookies)
-cl.cookies.clear()
-r = cl.post(
-    '/remote-access/enable', data={'mode': 'quick'}, headers={'Authorization': f'Bearer {tok_api}'}
-)
-check('API token -> 403 (only a browser session may open the machine)', r.status_code == 403)
-for k, v in _cookies.items():
-    cl.cookies.set(k, v)
-
-r = cl.post('/remote-access/enable', data={'mode': 'quick'})
-check('quick mode accepted', r.status_code == 200 and r.json().get('ok'), r.text)
-check(
-    'quick mode reaches running with the trycloudflare link',
-    wait_for(
-        lambda: rt.MANAGER.status()['state'] == 'running'
-        and rt.MANAGER.status()['url'].endswith('.trycloudflare.com')
-    ),
-)
-first = calls.read_text().splitlines()[-1]
-check(
-    'quick mode points cloudflared at this server',
-    '--url http://127.0.0.1:7777' in first and '--no-autoupdate' in first,
-    first,
-)
-pid_quick = rt.MANAGER._proc.pid
-check(
-    'pid file written',
-    (Path(c.STATE_DIR) / 'remote-tunnel.pid').read_text().strip() == str(pid_quick),
-)
-
-r = cl.post('/auth/disable', data={'password': PW})
-check(
-    'login cannot be turned off while the tunnel is on', r.status_code == 403 and c.auth_enabled()
-)
-
-r = cl.post('/remote-access/enable', data={'mode': 'token', 'token': 'not a token at all'})
-check('a paste without a token -> 400', r.status_code == 400)
-r = cl.post(
+api_token = c.create_api_token('t', 'full')['token']
+session_cookies = dict(browser.cookies)
+browser.cookies.clear()
+resp = browser.post(
     '/remote-access/enable',
-    data={'mode': 'token', 'token': f'cloudflared.exe service install {TOKEN}'},
+    data={'mode': 'quick'},
+    headers={'Authorization': f'Bearer {api_token}'},
 )
-check(
-    'token mode accepted from the pasted install command',
-    r.status_code == 200 and r.json().get('ok'),
-    r.text,
-)
-check(
-    'the quick tunnel was stopped before the named one started',
-    wait_for(lambda: not alive(pid_quick), 5),
-)
-check(
-    "token mode reaches running with the owner's hostname",
-    wait_for(
-        lambda: rt.MANAGER.status()['url'] == 'https://naota.example.com'
-        and rt.MANAGER.status()['state'] == 'running'
-    ),
-)
-last = calls.read_text().splitlines()[-1]
-argv, env_token = last.split('|', 1)
-check('token passed through TUNNEL_TOKEN', env_token == TOKEN)
-check(
-    'token NOT on the command line',
-    TOKEN not in argv and argv.startswith('tunnel --no-autoupdate run'),
-    argv,
-)
-st = rt.MANAGER.status()
-check(
-    'status shows the tunnel id, never the token',
-    st['has_token'] and st['tunnel_id'] == '1234abcd' and TOKEN not in json.dumps(st),
-)
-check('service matches this Naota: no mismatch warning', st['service_mismatch'] == [])
+check('a bearer API token gets 403: only a browser session may do this', resp.status_code == 403)
+for cookie_name, cookie_value in session_cookies.items():
+    browser.cookies.set(cookie_name, cookie_value)
 
-r = cl.post('/remote-access/enable', data={'mode': 'token'})
+resp = enable(mode='quick')
+check('quick mode is accepted', resp.status_code == 200 and resp.json().get('ok'), resp.text)
+check('quick mode comes up with a trycloudflare link', wait_for(quick_link_up))
+quick_call = last_line(calls)
 check(
-    're-enable with an empty box keeps the saved token',
-    r.status_code == 200 and c.read_settings()['remote_tunnel']['token'] == TOKEN,
+    'cloudflared is aimed at this server',
+    '--url http://127.0.0.1:7777' in quick_call and '--no-autoupdate' in quick_call,
+    quick_call,
 )
-check('and runs again', wait_for(lambda: rt.MANAGER.status()['state'] == 'running'))
+quick_pid = rt.MANAGER._proc.pid
+check('the pid file holds the child pid', pid_file().read_text().strip() == str(quick_pid))
 
-# The password disappears (reset-auth while running): the supervisor must take the machine off the Internet.
-pid_named = rt.MANAGER._proc.pid
-cfg = c.read_settings()
-cfg['auth'] = {'username': 'admin'}
-c.write_settings(cfg, clear_account=True)  # an ordinary save keeps the owner's password
+resp = browser.post('/auth/disable', data={'password': PW})
 check(
-    'password removed -> cloudflared stopped within seconds',
-    wait_for(lambda: not alive(pid_named), 8),
+    'login cannot be switched off while the tunnel runs',
+    resp.status_code == 403 and c.auth_enabled(),
 )
-_why = (
-    rt.MANAGER.status()['error'].lower()
-    if wait_for(lambda: rt.MANAGER.status()['state'] == 'error')
-    else ''
-)
-check('... and the status says why', 'mật khẩu' in _why or 'password' in _why, _why)
 
-# Back with a password, then turned off from the dashboard.
-cfg = c.read_settings()
-cfg['auth'] = {'username': 'admin', **dict(zip(('password_hash', 'salt'), c.hash_password(PW)))}
-c.write_settings(cfg)
-main._LOGIN_FAILS.clear()
-cl.cookies.clear()
-cl.post('/auth/login', data={'username': 'admin', 'password': PW})
-r = cl.post('/remote-access/enable', data={'mode': 'quick'})
 check(
-    'on again', r.status_code == 200 and wait_for(lambda: rt.MANAGER.status()['state'] == 'running')
+    'a paste with no token in it is a 400',
+    enable(mode='token', token='not a token at all').status_code == 400,
 )
-pid_last = rt.MANAGER._proc.pid
-r = cl.post('/remote-access/disable')
+resp = enable(mode='token', token=f'cloudflared.exe service install {TOKEN}')
 check(
-    'turned off -> state off and process gone',
-    r.status_code == 200
-    and r.json().get('state') == 'off'
-    and wait_for(lambda: not alive(pid_last), 5),
+    'token mode accepts the pasted install command',
+    resp.status_code == 200 and resp.json().get('ok'),
+    resp.text,
 )
-check('turned off -> pid file removed', not (Path(c.STATE_DIR) / 'remote-tunnel.pid').exists())
-check('turned off -> login rule back to normal', c.require_login() is False)
+check(
+    'the quick tunnel is gone before the named one starts',
+    wait_for(lambda: not process_alive(quick_pid), 5),
+)
 
-# ============================================================
-# 4. Tailscale mode, with a fake tailscale CLI
-# ============================================================
-ts_state = work / 'ts_state.json'
-ts_calls = work / 'ts_calls.log'
-fake_ts = work / 'tailscale'
+
+def named_link_up():
+    status = tunnel_status()
+    return status['url'] == 'https://naota.example.com' and status['state'] == 'running'
+
+
+check("token mode comes up on the owner's hostname", wait_for(named_link_up))
+cli_args, token_from_env = last_line(calls).split('|', 1)
+check('the token travels in TUNNEL_TOKEN', token_from_env == TOKEN)
+check(
+    'the token is not in argv',
+    TOKEN not in cli_args and cli_args.startswith('tunnel --no-autoupdate run'),
+    cli_args,
+)
+status = tunnel_status()
+check(
+    'status reports the tunnel id but never the token',
+    status['has_token'] and status['tunnel_id'] == '1234abcd' and TOKEN not in json.dumps(status),
+)
+check('the ingress points here, so no mismatch warning', status['service_mismatch'] == [])
+
+resp = enable(mode='token')
+check(
+    'enabling again with an empty box reuses the stored token',
+    resp.status_code == 200 and c.read_settings()['remote_tunnel']['token'] == TOKEN,
+)
+check('... and the tunnel runs again', wait_for(state_is('running')))
+
+# Simulate reset-auth while the tunnel is up: the watchdog has to pull the plug.
+named_pid = rt.MANAGER._proc.pid
+take_owner_password()
+check(
+    'once the password is gone cloudflared stops within seconds',
+    wait_for(lambda: not process_alive(named_pid), 8),
+)
+reason = tunnel_status()['error'].lower() if wait_for(state_is('error')) else ''
+check('... and the status explains why', 'mật khẩu' in reason or 'password' in reason, reason)
+
+# Password back, tunnel on, then switched off from the dashboard.
+give_owner_password(PW)
+browser.cookies.clear()
+sign_in()
+resp = enable(mode='quick')
+check('back on', resp.status_code == 200 and wait_for(state_is('running')))
+final_pid = rt.MANAGER._proc.pid
+resp = browser.post('/remote-access/disable')
+check(
+    'switching off: state off and the process exits',
+    resp.status_code == 200
+    and resp.json().get('state') == 'off'
+    and wait_for(lambda: not process_alive(final_pid), 5),
+)
+check('switching off removes the pid file', not pid_file().exists())
+check('switching off restores the normal login rule', c.require_login() is False)
+
+# ---- 4. tailscale mode ------------------------------------------------------------------------
+
+ts_state = scratch / 'ts_state.json'
+ts_calls = scratch / 'ts_calls.log'
+fake_ts = scratch / 'tailscale'
 fake_ts.write_text(f"""#!{sys.executable}
-import json, sys, time
-args = sys.argv[1:]
-st = json.load(open({str(ts_state)!r}))
-with open({str(ts_calls)!r}, "a") as f:
-    f.write(" ".join(args) + "\\n")
-if args[:2] == ["status", "--json"]:
-    print(json.dumps({{"BackendState": st["backend"],
-                      "Self": {{"DNSName": "May-Cua-Lan.tail1234.ts.net.", "TailscaleIPs": ["100.101.102.103"]}}}}))
-elif args and args[0] == "serve":
-    if args[-1] == "off":
+import json
+import sys
+import time
+
+argv = sys.argv[1:]
+with open({str(ts_state)!r}) as handle:
+    state = json.load(handle)
+with open({str(ts_calls)!r}, "a") as log:
+    log.write(" ".join(argv) + "\\n")
+if argv[:2] == ["status", "--json"]:
+    me = {{"DNSName": "May-Cua-Lan.tail1234.ts.net.", "TailscaleIPs": ["100.101.102.103"]}}
+    print(json.dumps({{"BackendState": state["backend"], "Self": me}}))
+elif argv and argv[0] == "serve":
+    if argv[-1] == "off":
         sys.exit(0)
-    if not st["https"]:
+    if not state["https"]:
         print("Serve is not enabled on your tailnet.\\nTo enable, visit:\\n\\n    https://login.tailscale.com/f/serve?node=n123abc\\n", flush=True)
         time.sleep(60)
-    print("Available within your tailnet:\\n\\nhttps://may-cua-lan.tail1234.ts.net/\\n|-- proxy " + args[-1])
+    print("Available within your tailnet:\\n\\nhttps://may-cua-lan.tail1234.ts.net/\\n|-- proxy " + argv[-1])
 """)
 fake_ts.chmod(0o755)
 
@@ -369,153 +388,145 @@ def ts_set(backend='Running', https=True):
 
 
 def ts_lines():
-    return ts_calls.read_text().splitlines() if ts_calls.exists() else []
+    if not ts_calls.exists():
+        return []
+    return ts_calls.read_text().splitlines()
 
 
 def serve_offs():
-    return sum(1 for x in ts_lines() if x == 'serve --https=443 off')
+    return ts_lines().count('serve --https=443 off')
 
 
 rt.TS_SERVE_TIMEOUT = 2
 rt.TS_RETRY_EVERY = 1
 ts_set()
 info = rt.tailscale_info(str(fake_ts))
-check(
-    'tailscale_info reads state, name and IP',
-    info
-    == {
-        'installed': True,
-        'backend': 'Running',
-        'dns_name': 'may-cua-lan.tail1234.ts.net',
-        'ip': '100.101.102.103',
-    },
-    info,
-)
-check(
-    'tailscale_info without a binary says not installed',
-    rt.tailscale_info('')['installed'] is False,
-)
+expected_info = {
+    'installed': True,
+    'backend': 'Running',
+    'dns_name': 'may-cua-lan.tail1234.ts.net',
+    'ip': '100.101.102.103',
+}
+check('tailscale_info reports state, name and address', info == expected_info, info)
+check('no binary means installed is False', rt.tailscale_info('')['installed'] is False)
 
 rt.MANAGER._ts_find = lambda: ''
 rt.MANAGER._ts_cache = (0.0, None)
-r = cl.post('/remote-access/enable', data={'mode': 'tailscale'})
+resp = enable(mode='tailscale')
 check(
-    'tailscale not installed -> 409 need_tailscale',
-    r.status_code == 409 and r.json().get('need_tailscale'),
+    'tailscale missing: 409 need_tailscale',
+    resp.status_code == 409 and resp.json().get('need_tailscale'),
 )
-check('status says not installed', rt.MANAGER.status()['tailscale']['installed'] is False)
+check('status says tailscale is not installed', tunnel_status()['tailscale']['installed'] is False)
 
 rt.MANAGER._ts_find = lambda: str(fake_ts)
 ts_set(backend='NeedsLogin')
-r = cl.post('/remote-access/enable', data={'mode': 'tailscale'})
+resp = enable(mode='tailscale')
 check(
-    'tailscale signed out -> 409 need_tailscale_login',
-    r.status_code == 409 and r.json().get('need_tailscale_login'),
+    'tailscale signed out: 409 need_tailscale_login',
+    resp.status_code == 409 and resp.json().get('need_tailscale_login'),
 )
 
 ts_set(backend='Running', https=False)
-r = cl.post('/remote-access/enable', data={'mode': 'tailscale'})
-check('tailscale mode accepted', r.status_code == 200 and r.json().get('ok'), r.text)
-check(
-    'HTTPS not enabled yet -> waiting with the enable link',
-    wait_for(
-        lambda: rt.MANAGER.status()['enable_url']
-        == 'https://login.tailscale.com/f/serve?node=n123abc'
-        and rt.MANAGER.status()['state'] == 'waiting',
-        10,
-    ),
-)
+resp = enable(mode='tailscale')
+check('tailscale mode is accepted', resp.status_code == 200 and resp.json().get('ok'), resp.text)
+
+
+def waiting_for_https():
+    status = tunnel_status()
+    return (
+        status['enable_url'] == 'https://login.tailscale.com/f/serve?node=n123abc'
+        and status['state'] == 'waiting'
+    )
+
+
+def tailnet_link_up():
+    status = tunnel_status()
+    return status['state'] == 'running' and status['url'] == 'https://may-cua-lan.tail1234.ts.net'
+
+
+check('HTTPS still off: waiting, with the link to enable it', wait_for(waiting_for_https, 10))
 ts_set(backend='Running', https=True)
 check(
-    'owner enables HTTPS -> Naota retries by itself and runs on the ts.net link',
-    wait_for(
-        lambda: rt.MANAGER.status()['state'] == 'running'
-        and rt.MANAGER.status()['url'] == 'https://may-cua-lan.tail1234.ts.net',
-        15,
-    ),
+    'after the owner turns HTTPS on, Naota retries alone and runs on ts.net',
+    wait_for(tailnet_link_up, 15),
 )
 check(
-    'serve points tailscaled at this server on :443',
+    'serve forwards :443 to this server',
     'serve --bg --https=443 http://127.0.0.1:7777' in ts_lines(),
     ts_lines()[-3:],
 )
 check(
-    'no cloudflared started in tailscale mode',
+    'tailscale mode starts no cloudflared',
     rt.MANAGER._proc is None or rt.MANAGER._proc.poll() is not None,
 )
 
-offs = serve_offs()
-cfg = c.read_settings()
-cfg['auth'] = {'username': 'admin'}
-c.write_settings(cfg, clear_account=True)
-check('password removed -> tailscale serve switched off', wait_for(lambda: serve_offs() > offs, 8))
-check('... and state error', wait_for(lambda: rt.MANAGER.status()['state'] == 'error'))
+offs_before = serve_offs()
+take_owner_password()
+check(
+    'password gone: tailscale serve is switched off',
+    wait_for(lambda: serve_offs() > offs_before, 8),
+)
+check('... and the state is error', wait_for(state_is('error')))
 
-cfg = c.read_settings()
-cfg['auth'] = {'username': 'admin', **dict(zip(('password_hash', 'salt'), c.hash_password(PW)))}
-c.write_settings(cfg)
-main._LOGIN_FAILS.clear()
-cl.cookies.clear()
-cl.post('/auth/login', data={'username': 'admin', 'password': PW})
-r = cl.post('/remote-access/enable', data={'mode': 'tailscale'})
+give_owner_password(PW)
+browser.cookies.clear()
+sign_in()
+resp = enable(mode='tailscale')
+check('tailscale back on', resp.status_code == 200 and wait_for(state_is('running')))
+offs_before = serve_offs()
+resp = enable(mode='quick')
 check(
-    'tailscale on again',
-    r.status_code == 200 and wait_for(lambda: rt.MANAGER.status()['state'] == 'running'),
+    'moving to the quick link turns serve off once',
+    resp.status_code == 200 and serve_offs() == offs_before + 1,
 )
-offs = serve_offs()
-r = cl.post('/remote-access/enable', data={'mode': 'quick'})
-check(
-    'switching to Quick link switches serve off', r.status_code == 200 and serve_offs() == offs + 1
-)
-check(
-    '... and the quick tunnel runs',
-    wait_for(
-        lambda: rt.MANAGER.status()['state'] == 'running'
-        and rt.MANAGER.status()['url'].endswith('.trycloudflare.com')
-    ),
-)
+check('... and the quick tunnel comes up', wait_for(quick_link_up))
 
-r = cl.post('/remote-access/enable', data={'mode': 'tailscale'})
-check(
-    'back to tailscale',
-    r.status_code == 200
-    and wait_for(
-        lambda: rt.MANAGER.status()['mode'] == 'tailscale'
-        and rt.MANAGER.status()['state'] == 'running'
-    ),
-)
-offs = serve_offs()
+
+def tailscale_running():
+    status = tunnel_status()
+    return status['mode'] == 'tailscale' and status['state'] == 'running'
+
+
+resp = enable(mode='tailscale')
+check('and back to tailscale', resp.status_code == 200 and wait_for(tailscale_running))
+offs_before = serve_offs()
 rt.MANAGER.stop(wait=3, keep_serve=True)
-check('server shutdown keeps the serve entry (it lives in tailscaled)', serve_offs() == offs)
-rt.MANAGER.start()
-check('restart re-applies it', wait_for(lambda: rt.MANAGER.status()['state'] == 'running'))
-r = cl.post('/remote-access/disable')
 check(
-    'turned off -> serve switched off',
-    r.status_code == 200 and serve_offs() == offs + 1 and r.json().get('state') == 'off',
+    'a server shutdown leaves the serve entry alone (tailscaled owns it)',
+    serve_offs() == offs_before,
+)
+rt.MANAGER.start()
+check('starting again puts it back', wait_for(state_is('running')))
+resp = browser.post('/remote-access/disable')
+check(
+    'switching off turns serve off',
+    resp.status_code == 200
+    and serve_offs() == offs_before + 1
+    and resp.json().get('state') == 'off',
 )
 
-# ============================================================
-# 5. A cloudflared left behind by an earlier run is killed on start
-# ============================================================
-stray = subprocess.Popen(
+# ---- 5. leftovers from a previous run ---------------------------------------------------------
+
+leftover_cf = subprocess.Popen(
     [str(fake), 'tunnel', '--url', 'http://127.0.0.1:7777'], stdout=subprocess.DEVNULL
 )
-(Path(c.STATE_DIR) / 'remote-tunnel.pid').write_text(str(stray.pid))
+pid_file().write_text(str(leftover_cf.pid))
 time.sleep(0.3)
 check(
-    'stray cloudflared is killed',
-    rt.kill_stray() is True and wait_for(lambda: stray.poll() is not None, 5),
+    'a leftover cloudflared gets killed',
+    rt.kill_stray() is True and wait_for(lambda: leftover_cf.poll() is not None, 5),
 )
-other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
-(Path(c.STATE_DIR) / 'remote-tunnel.pid').write_text(str(other.pid))
+unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+pid_file().write_text(str(unrelated.pid))
 check(
-    'a pid that is not cloudflared is left alone', rt.kill_stray() is False and other.poll() is None
+    'a pid belonging to something else is not touched',
+    rt.kill_stray() is False and unrelated.poll() is None,
 )
-other.kill()
+unrelated.kill()
 
 rt.MANAGER.stop()
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if failures:
+    print(f'\n{len(failures)} FAIL')
     sys.exit(1)
 print('\nOK - test_remote_tunnel: all pass')

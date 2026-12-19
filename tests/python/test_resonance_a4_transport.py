@@ -1,13 +1,17 @@
-"""Resonance A4: đường truyền THẬT của công cụ nộp và API chủ dự án (thiết kế A4 mục 6.1, 10; ca G20, G22).
+"""Resonance A4: the REAL transports of the submit tool and the owner API (A4 design sections 6.1
+and 10; cases G20, G22).
 
     python tests/run.py resonance_a4_transport -v
 
-Không gọi model hay mạng thật. Ba đường mang danh tính lượt tới `naota_submit_deliverable`:
-1. engine API: plugin trong tiến trình (route thật của `plugins_host`), ngữ cảnh lượt gắn trong tiến trình;
-2. Codex: hub HTTP thật (`mcp_hub.handle_http`) với khoá `X-Naota-Turn`, chạy trong ngữ cảnh rỗng như tiến trình con;
-3. Claude Code: server MCP plugin trong tiến trình THẬT (`ClaudeSDK._plugins_server`).
-Rồi chủ dự án Cho phép qua `POST /goals/{id}/commands` của main.app (đăng đúng bản nháp, thẻ cũ 409) và xem trước bản
-nháp qua `GET /goals/{id}/drafts/{submission_id}`.
+No model and no real network. Three ways the turn identity reaches `naota_submit_deliverable`:
+1. API engines: the plugin runs in process (the real `plugins_host` route) with the turn context
+   bound in process;
+2. Codex: the real HTTP hub (`mcp_hub.handle_http`) keyed by `X-Naota-Turn`, run in an empty
+   context the way a child process would be;
+3. Claude Code: the REAL in-process plugin MCP server (`ClaudeSDK._plugins_server`).
+After that the owner approves through main.app's `POST /goals/{id}/commands` (the exact draft is
+published, a stale card gets 409) and previews the draft through
+`GET /goals/{id}/drafts/{submission_id}`.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -33,33 +37,30 @@ import claude_sdk_engine  # noqa: E402
 from mcp.types import CallToolRequest, CallToolRequestParams  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, info=None):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + ('' if cond or info is None else f'  ({str(info)[:300]})')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, info=None):
+    tail = f'  ({str(info)[:300]})' if not passed and info is not None else ''
+    print(f"{'ok  ' if passed else 'FAIL'} {label}{tail}")
+    if not passed:
+        failed.append(label)
 
 
 class Evidence:
+    """In-memory evidence store; ids are ev_1, ev_2, ..."""
+
     def __init__(self):
         self.items = {}
 
     def put(self, goal, label, text, meta):
-        eid = f'ev_{len(self.items) + 1}'
-        self.items[eid] = {
-            'text': text,
-            'content_hash': hashlib.sha256(text.encode('utf-8')).hexdigest(),
-        }
-        return eid
+        evidence_id = f'ev_{len(self.items) + 1}'
+        digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        self.items[evidence_id] = {'text': text, 'content_hash': digest}
+        return evidence_id
 
-    def valid(self, eid):
-        return self.items.get(eid)
+    def valid(self, evidence_id):
+        return self.items.get(evidence_id)
 
 
 main._RESONANCE_EVIDENCE = Evidence()
@@ -83,219 +84,241 @@ PROPOSAL = {
     'stage': 'delivery',
     'mode': 'achieve',
 }
-A = RA.enable(store, BRAIN, 'viet-bai')
+SLUG = 'viet-bai'
+writer = RA.enable(store, BRAIN, SLUG)
 _, ROUTE = plugins_host.plugin_tools('full', BRAIN, scope_vault=False)
 GOAL = ROUTE['naota_goal']['call']
 SUBMIT = ROUTE['naota_submit_deliverable']['call']
 check(
-    'G22 plugin naota-goal có cả hai công cụ: naota_goal và naota_submit_deliverable',
+    'G22 the naota-goal plugin ships both naota_goal and naota_submit_deliverable',
     'naota_goal' in ROUTE and 'naota_submit_deliverable' in ROUTE,
 )
 
 
+def create_args():
+    return {'op': 'create', **PROPOSAL}
+
+
+def submit_args(handoff=None, content=GOOD):
+    args = {'path': DELIV, 'content': content}
+    if handoff is not None:
+        args['handoff'] = handoff
+    return args
+
+
 def handoff_of(text):
-    for part in str(text).split():
-        if part.startswith('handoff='):
-            return part[len('handoff=') :].rstrip('.,')
+    """Pull the `handoff=bd_...` token out of a naota_goal reply."""
+    prefix = 'handoff='
+    for word in str(text).split():
+        if word.startswith(prefix):
+            return word[len(prefix) :].rstrip('.,')
     return ''
 
 
-# ═══════════ 1. engine API: trong tiến trình ═══════════
-with RA.turn(A, 'eA', 1, USER, BRAIN, slug='viet-bai', store=store):
-    out = asyncio.run(GOAL({'op': 'create', **PROPOSAL}))
-    h1 = handoff_of(out)
-    sub1 = asyncio.run(SUBMIT({'path': DELIV, 'content': GOOD, 'handoff': h1}))
-g1 = store.find_by_key(OWNER, R.message_ref('eA', 1))
+def submission_statuses(goal):
+    return [row['status'] for row in store.submissions(OWNER, goal.id)]
+
+
+def turn(session_id):
+    return RA.turn(writer, session_id, 1, USER, BRAIN, slug=SLUG, store=store)
+
+
+def goal_from(session_id):
+    return store.find_by_key(OWNER, R.message_ref(session_id, 1))
+
+
+# ---- 1. API engine: in process ---------------------------------------------------------------
+
+with turn('eA'):
+    api_goal_reply = asyncio.run(GOAL(create_args()))
+    api_handoff = handoff_of(api_goal_reply)
+    api_submit_reply = asyncio.run(SUBMIT(submit_args(api_handoff)))
+api_goal = goal_from('eA')
 check(
-    '1 engine API: naota_goal nói rõ phạm vi CHƯA được cho phép và trả mã bàn giao',
-    'CHƯA được cho phép' in out and h1.startswith('bd_'),
-    out[-400:],
+    '1 API engine: naota_goal says the scope is NOT approved yet and returns a handoff id',
+    'CHƯA được cho phép' in api_goal_reply and api_handoff.startswith('bd_'),
+    api_goal_reply[-400:],
 )
 check(
-    '1 engine API: nộp giữ làm nháp, chưa ghi file đích',
-    'NHÁP' in sub1
+    '1 API engine: the submission is held as a draft, the target file is not written',
+    'NHÁP' in api_submit_reply
     and not (Path(BRAIN) / DELIV).exists()
-    and [s['status'] for s in store.submissions(OWNER, g1.id)] == ['awaiting_scope'],
-    sub1,
+    and submission_statuses(api_goal) == ['awaiting_scope'],
+    api_submit_reply,
 )
-out_plain = asyncio.run(SUBMIT({'path': DELIV, 'content': GOOD}))
+outside_reply = asyncio.run(SUBMIT(submit_args()))
 check(
-    'G20 gọi ngoài lượt: ERROR no_turn, không ghi bản nộp',
-    out_plain.startswith('ERROR no_turn') and len(store.submissions(OWNER, g1.id)) == 1,
-    out_plain,
+    'G20 called outside a turn: ERROR no_turn, no submission stored',
+    outside_reply.startswith('ERROR no_turn') and len(store.submissions(OWNER, api_goal.id)) == 1,
+    outside_reply,
 )
 
 
-# ═══════════ 2. Codex: hub HTTP với khoá X-Naota-Turn ═══════════
+# ---- 2. Codex: HTTP hub with the X-Naota-Turn key --------------------------------------------
+
+
 class _Req:
     def __init__(self, headers, body):
-        self.headers = {k.lower(): v for k, v in headers.items()}
+        self.headers = {name.lower(): value for name, value in headers.items()}
         self._body = body
 
     async def json(self):
         return self._body
 
 
-async def _hub(key, name, args, i=1):
-    h = {'Authorization': 'Bearer T'}
-    if key is not None:
-        h[turn_context.HEADER] = key
+async def _hub(turn_key, tool_name, args, request_id=1):
+    headers = {'Authorization': 'Bearer T'}
+    if turn_key is not None:
+        headers[turn_context.HEADER] = turn_key
     body = {
         'jsonrpc': '2.0',
-        'id': i,
+        'id': request_id,
         'method': 'tools/call',
-        'params': {'name': name, 'arguments': args},
+        'params': {'name': tool_name, 'arguments': args},
     }
-    resp = await asyncio.create_task(
-        mcp_hub.handle_http(_Req(h, body)), context=contextvars.Context()
+    response = await asyncio.create_task(
+        mcp_hub.handle_http(_Req(headers, body)), context=contextvars.Context()
     )
-    return json.loads(resp.body)['result']['content'][0]['text']
+    return json.loads(response.body)['result']['content'][0]['text']
+
+
+async def _fake_discover(*args, **kwargs):
+    routes = {name: ROUTE[name] for name in ('naota_goal', 'naota_submit_deliverable')}
+    return [], routes
 
 
 mcp_hub.hub_token = lambda: 'T'
+mcp_hub.discover_all = _fake_discover
+
+with turn('cA'):
+    codex_key = turn_context.issue_key()
+    codex_goal_reply = asyncio.run(_hub(codex_key, 'naota_goal', create_args()))
+    codex_submit_reply = asyncio.run(
+        _hub(codex_key, 'naota_submit_deliverable', submit_args(handoff_of(codex_goal_reply)))
+    )
+codex_goal = goal_from('cA')
+check(
+    "2 Codex through the hub with a turn key: the submission lands on the turn's goal as a draft",
+    'NHÁP' in codex_submit_reply and submission_statuses(codex_goal) == ['awaiting_scope'],
+    codex_submit_reply,
+)
+keyless_reply = asyncio.run(_hub(None, 'naota_submit_deliverable', submit_args()))
+expired_reply = asyncio.run(
+    _hub(codex_key, 'naota_submit_deliverable', submit_args(content=GOOD + 'x'))
+)
+check(
+    'G22 no turn key (the Grok/Antigravity path) or the key of a finished turn: ERROR, nothing stored',
+    keyless_reply.startswith('ERROR')
+    and expired_reply.startswith('ERROR')
+    and len(store.submissions(OWNER, codex_goal.id)) == 1,
+    (keyless_reply, expired_reply),
+)
 
 
-async def _fake_discover(*a, **kw):
-    return [], {
-        'naota_goal': ROUTE['naota_goal'],
-        'naota_submit_deliverable': ROUTE['naota_submit_deliverable'],
+# ---- 3. Claude Code: in-process plugin server ------------------------------------------------
+
+
+async def _sdk(tool_name, args):
+    engine = claude_sdk_engine.ClaudeSDK(cwd=BRAIN)
+    engine.naota_vault = BRAIN
+    server = engine._plugins_server()['instance']
+    request = CallToolRequest(
+        method='tools/call', params=CallToolRequestParams(name=tool_name, arguments=args)
+    )
+    result = await server.request_handlers[CallToolRequest](request)
+    return result.root.content[0].text
+
+
+with turn('kA'):
+    sdk_goal_reply = asyncio.run(_sdk('naota_goal', create_args()))
+    sdk_submit_reply = asyncio.run(
+        _sdk('naota_submit_deliverable', submit_args(handoff_of(sdk_goal_reply)))
+    )
+sdk_goal = goal_from('kA')
+check(
+    "3 Claude Code through the real plugin server: the submission lands on the turn's goal",
+    'NHÁP' in sdk_submit_reply and submission_statuses(sdk_goal) == ['awaiting_scope'],
+    sdk_submit_reply,
+)
+
+# ---- 4. owner API: preview, approve, stale card ----------------------------------------------
+
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
+params = {'brain': BRAIN}
+
+
+def command(payload):
+    return client.post(f'/goals/{api_goal.id}/commands', params=params, json=payload)
+
+
+scope = client.get(f'/goals/{api_goal.id}', params=params).json()['goal']['scope']
+draft = scope['draft']
+check(
+    '4 card: awaiting approval, with a request and a draft (id, sha, size, no content)',
+    scope['state'] == 'pending'
+    and scope['request']['id']
+    and draft['submission_id']
+    and 'content' not in draft,
+    scope,
+)
+preview = client.get(f"/goals/{api_goal.id}/drafts/{draft['submission_id']}", params=params)
+check(
+    '4 draft preview: exactly the content the host received',
+    preview.status_code == 200 and preview.json()['content'] == GOOD,
+)
+foreign_submission = store.submissions(OWNER, codex_goal.id)[0]['id']
+foreign_preview = client.get(f'/goals/{api_goal.id}/drafts/{foreign_submission}', params=params)
+check(
+    "4 previewing another goal's submission through this goal id: 404",
+    foreign_preview.status_code == 404,
+)
+
+
+def approval(sha256):
+    return {
+        'command': 'approve_scope',
+        'request_id': scope['request']['id'],
+        'path': DELIV,
+        'submission_id': draft['submission_id'],
+        'sha256': sha256,
     }
 
 
-mcp_hub.discover_all = _fake_discover
-
-with RA.turn(A, 'cA', 1, USER, BRAIN, slug='viet-bai', store=store):
-    key = turn_context.issue_key()
-    out2 = asyncio.run(_hub(key, 'naota_goal', {'op': 'create', **PROPOSAL}))
-    sub2 = asyncio.run(
-        _hub(
-            key,
-            'naota_submit_deliverable',
-            {'path': DELIV, 'content': GOOD, 'handoff': handoff_of(out2)},
-        )
-    )
-g2 = store.find_by_key(OWNER, R.message_ref('cA', 1))
+stale = command(approval('sai'))
 check(
-    '2 Codex qua hub với khoá lượt: nộp đúng mục tiêu của lượt, giữ làm nháp',
-    'NHÁP' in sub2 and [s['status'] for s in store.submissions(OWNER, g2.id)] == ['awaiting_scope'],
-    sub2,
+    '4 stale card (draft sha differs): 409, no root created',
+    stale.status_code == 409 and store.scope_state(OWNER, api_goal.id)['root'] is None,
+    stale.text,
 )
-no_key = asyncio.run(_hub(None, 'naota_submit_deliverable', {'path': DELIV, 'content': GOOD}))
-dead = asyncio.run(_hub(key, 'naota_submit_deliverable', {'path': DELIV, 'content': GOOD + 'x'}))
+approved = command(approval(draft['sha256']))
 check(
-    'G22 không có khoá lượt (đường của Grok, Antigravity) hay khoá của lượt đã xong: ERROR, không ghi bản nộp',
-    no_key.startswith('ERROR')
-    and dead.startswith('ERROR')
-    and len(store.submissions(OWNER, g2.id)) == 1,
-    (no_key, dead),
-)
-
-
-# ═══════════ 3. Claude Code: server plugin trong tiến trình ═══════════
-async def _sdk(name, args):
-    e = claude_sdk_engine.ClaudeSDK(cwd=BRAIN)
-    e.naota_vault = BRAIN
-    server = e._plugins_server()['instance']
-    req = CallToolRequest(
-        method='tools/call', params=CallToolRequestParams(name=name, arguments=args)
-    )
-    res = await server.request_handlers[CallToolRequest](req)
-    return res.root.content[0].text
-
-
-with RA.turn(A, 'kA', 1, USER, BRAIN, slug='viet-bai', store=store):
-    out3 = asyncio.run(_sdk('naota_goal', {'op': 'create', **PROPOSAL}))
-    sub3 = asyncio.run(
-        _sdk(
-            'naota_submit_deliverable',
-            {'path': DELIV, 'content': GOOD, 'handoff': handoff_of(out3)},
-        )
-    )
-g3 = store.find_by_key(OWNER, R.message_ref('kA', 1))
-check(
-    '3 Claude Code qua server plugin thật: nộp đúng mục tiêu của lượt',
-    'NHÁP' in sub3 and [s['status'] for s in store.submissions(OWNER, g3.id)] == ['awaiting_scope'],
-    sub3,
-)
-
-# ═══════════ 4. API chủ dự án: xem trước, Cho phép, thẻ cũ ═══════════
-client = TestClient(main.app, base_url='http://127.0.0.1:8080')
-view = client.get(f'/goals/{g1.id}', params={'brain': BRAIN}).json()['goal']
-sc = view['scope']
-check(
-    '4 thẻ: chờ cho phép, có yêu cầu và bản nháp (mã, sha, kích thước, không có nội dung)',
-    sc['state'] == 'pending'
-    and sc['request']['id']
-    and sc['draft']['submission_id']
-    and 'content' not in sc['draft'],
-    sc,
-)
-pv = client.get(f"/goals/{g1.id}/drafts/{sc['draft']['submission_id']}", params={'brain': BRAIN})
-check(
-    '4 xem trước bản nháp: đúng nội dung host đã nhận',
-    pv.status_code == 200 and pv.json()['content'] == GOOD,
-)
-pv_x = client.get(
-    f"/goals/{g1.id}/drafts/{store.submissions(OWNER, g2.id)[0]['id']}", params={'brain': BRAIN}
-)
-check('4 xem trước bản nộp của mục tiêu khác qua id mục tiêu này: 404', pv_x.status_code == 404)
-bad = client.post(
-    f'/goals/{g1.id}/commands',
-    params={'brain': BRAIN},
-    json={
-        'command': 'approve_scope',
-        'request_id': sc['request']['id'],
-        'path': DELIV,
-        'submission_id': sc['draft']['submission_id'],
-        'sha256': 'sai',
-    },
-)
-check(
-    '4 thẻ cũ (sha bản nháp khác): 409, không tạo gốc',
-    bad.status_code == 409 and store.scope_state(OWNER, g1.id)['root'] is None,
-    bad.text,
-)
-ok = client.post(
-    f'/goals/{g1.id}/commands',
-    params={'brain': BRAIN},
-    json={
-        'command': 'approve_scope',
-        'request_id': sc['request']['id'],
-        'path': DELIV,
-        'submission_id': sc['draft']['submission_id'],
-        'sha256': sc['draft']['sha256'],
-    },
-)
-check(
-    '4 Cho phép đúng thẻ: đăng đúng bản nháp vào file đích, thẻ trả trạng thái đã cho phép',
-    ok.status_code == 200
-    and ok.json().get('publish') == 'succeeded'
+    '4 Approve on the right card: the exact draft is published and the card shows granted',
+    approved.status_code == 200
+    and approved.json().get('publish') == 'succeeded'
     and (Path(BRAIN) / DELIV).read_text(encoding='utf-8') == GOOD
-    and ok.json()['goal']['scope']['state'] == 'granted',
-    ok.text[:300],
+    and approved.json()['goal']['scope']['state'] == 'granted',
+    approved.text[:300],
 )
-rv = client.post(
-    f'/goals/{g1.id}/commands',
-    params={'brain': BRAIN},
-    json={'command': 'revoke_grant', 'expected_revision': ok.json()['goal']['revision']},
+revoked = command(
+    {'command': 'revoke_grant', 'expected_revision': approved.json()['goal']['revision']}
 )
 check(
-    '4 Thu hồi quyền: gốc revoked, mục tiêu tạm dừng',
-    rv.status_code == 200
-    and rv.json()['goal']['scope']['state'] == 'revoked'
-    and rv.json()['goal']['paused'],
-    rv.text[:300],
+    '4 Revoke: the root is revoked and the goal paused',
+    revoked.status_code == 200
+    and revoked.json()['goal']['scope']['state'] == 'revoked'
+    and revoked.json()['goal']['paused'],
+    revoked.text[:300],
 )
-rs = client.post(f'/goals/{g1.id}/commands', params={'brain': BRAIN}, json={'command': 'resume'})
+resumed = command({'command': 'resume'})
 check(
-    '4 Tiếp tục khi đang thu hồi: cấp lại gốc MỚI, gỡ tạm dừng',
-    rs.status_code == 200
-    and rs.json()['goal']['scope']['state'] == 'granted'
-    and not rs.json()['goal']['paused']
-    and store.scope_state(OWNER, g1.id)['root']['source_ref'].get('regrant_of'),
-    rs.text[:300],
+    '4 Resume while revoked: a NEW root is granted and the pause is lifted',
+    resumed.status_code == 200
+    and resumed.json()['goal']['scope']['state'] == 'granted'
+    and not resumed.json()['goal']['paused']
+    and store.scope_state(OWNER, api_goal.id)['root']['source_ref'].get('regrant_of'),
+    resumed.text[:300],
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL: {_fails}')
-raise SystemExit(1 if _fails else 0)
+if failed:
+    print(f'\n{len(failed)} FAIL: {failed}')
+raise SystemExit(1 if failed else 0)

@@ -1,14 +1,17 @@
-"""Disconnect for every Models card, and a chat that leaves an out-of-quota plan.
+"""Every Models card can be disconnected, and a chat moves off a plan whose quota ran out.
 
     python tests/run.py disconnect_and_quota_route     (no network, no real `agy`)
 
-Why:
-1. "The Antigravity card has no Disconnect button." Its Google session lives in the OS keyring, so Disconnect now runs
-   the CLI's own sign-out when the binary lists one, and switches the card off in Naota either way.
-2. "Google ran out of quota and Naota keeps using it; switching to ChatGPT does not stick." Two causes:
+Two owner reports behind it:
+1. "The Antigravity card has no Disconnect button." Its Google session is kept in the OS keyring,
+   so Disconnect now runs the CLI's own sign-out when the binary offers one, and in every case
+   switches the card off inside Naota.
+2. "Google is out of quota and Naota keeps using it; switching to ChatGPT does not stick." Two
+   causes:
    - `_LIMIT_ENGINE_PROVIDER` had no Antigravity entry, so an `agy` quota refusal marked nothing;
-   - a quota mark on the card the owner had just chosen kept every turn away from it, with no way to lift it.
-   And the error said "no other brain is connected" while ChatGPT was signed in.
+   - a quota mark on the card the owner had just picked kept every turn away from it, with no way
+     to clear it.
+   On top of that the error claimed "no other brain is connected" while ChatGPT was signed in.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -23,110 +26,124 @@ import config as cfgmod  # noqa: E402
 import antigravity_cli  # noqa: E402
 import main  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-def fake_agy(help_text: str) -> str:
-    d = Path(tempfile.mkdtemp(prefix='naota-fakeagy-'))
-    p = d / 'agy'
-    p.write_text(
-        "#!/usr/bin/env python3\nimport sys\n"
+def make_fake_agy(help_text: str) -> str:
+    """A stand-in `agy`: prints `help_text` for --help, else writes its arguments to ran.txt."""
+    folder = Path(tempfile.mkdtemp(prefix='naota-fakeagy-'))
+    script = folder / 'agy'
+    ran_file = str(folder / 'ran.txt')
+    script.write_text(
+        '#!/usr/bin/env python3\nimport sys\n'
         f"if '--help' in sys.argv:\n    sys.stdout.write({help_text!r}); sys.exit(0)\n"
-        f"open({str(d / 'ran.txt')!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+        f"open({ran_file!r}, 'w').write(' '.join(sys.argv[1:]))\n"
     )
-    p.chmod(0o755)
-    return str(p)
+    script.chmod(0o755)
+    return str(script)
 
 
-def use_agy(path: str):
+def point_at_agy(path: str):
     os.environ['NAOTA_AGY_BIN'] = path
     antigravity_cli._HELP_CACHE.update(path=None, text='', ts=0.0)
     antigravity_cli.forget_status()
 
 
-# ---- 1. sign-out is measured from --help, never guessed ----
-with_logout = fake_agy(
+def model_settings():
+    return cfgmod.read_settings()['model']
+
+
+# Part 1: whether a sign-out command exists is read from --help, never assumed.
+agy_with_logout = make_fake_agy(
     'Usage: agy [command]\n\nCommands:\n  models    List models\n  logout    Sign out\n'
 )
-use_agy(with_logout)
-argv = antigravity_cli.logout_argv()
-check('a binary that lists `logout` gets it run', argv == [with_logout, 'logout'], argv)
-r = antigravity_cli.logout()
-ran = Path(with_logout).parent / 'ran.txt'
+point_at_agy(agy_with_logout)
+logout_command = antigravity_cli.logout_argv()
+check(
+    'a binary that lists `logout` gets it run',
+    logout_command == [agy_with_logout, 'logout'],
+    logout_command,
+)
+outcome = antigravity_cli.logout()
+ran_file = Path(agy_with_logout).parent / 'ran.txt'
 check(
     "the CLI's own sign-out ran",
-    r.get('cli_logout') is True and ran.is_file() and ran.read_text() == 'logout',
-    r,
+    outcome.get('cli_logout') is True and ran_file.is_file() and ran_file.read_text() == 'logout',
+    outcome,
 )
 
-no_logout = fake_agy(
-    'Usage: agy [command]\n\nCommands:\n  models    List models\n  chat      Talk\n'
+point_at_agy(
+    make_fake_agy('Usage: agy [command]\n\nCommands:\n  models    List models\n  chat      Talk\n')
 )
-use_agy(no_logout)
 check('a binary with no sign-out command gets nothing run', antigravity_cli.logout_argv() is None)
-r = antigravity_cli.logout()
+outcome = antigravity_cli.logout()
 check(
     'no sign-out: still ok, Naota switches the card off instead',
-    r == {'ok': True, 'cli_logout': False},
-    r,
+    outcome == {'ok': True, 'cli_logout': False},
+    outcome,
 )
-check(
-    '`logged out` inside a description is not a command',
-    (use_agy(fake_agy('Commands:\n  models   List models once you are logged out\n')) or True)
-    and antigravity_cli.logout_argv() is None,
-)
+point_at_agy(make_fake_agy('Commands:\n  models   List models once you are logged out\n'))
+check('`logged out` inside a description is not a command', antigravity_cli.logout_argv() is None)
 
-# ---- 2. switched off in Naota: every status read says so ----
+# Part 2: once switched off in Naota, every status reader agrees.
 cfgmod.update_settings({'model': {'antigravity_off': True}})
 check('naota_off reads the flag', antigravity_cli.naota_off() is True)
-st = antigravity_cli.auth_status(True)
+full_status = antigravity_cli.auth_status(True)
 check(
     'auth_status: not connected, marked off, says how to undo',
-    st.get('connected') is False and st.get('naota_off') is True and st.get('error'),
-    st,
+    full_status.get('connected') is False
+    and full_status.get('naota_off') is True
+    and full_status.get('error'),
+    full_status,
 )
-st2 = antigravity_cli.auth_status_nen()
+quick_status = antigravity_cli.auth_status_nen()
 check(
     'the hot-path status says the same (no CLI run)',
-    st2.get('naota_off') is True and st2.get('connected') is False,
+    quick_status.get('naota_off') is True and quick_status.get('connected') is False,
 )
-view = next(p for p in main._providers_view(cfgmod.read_settings()) if p['id'] == 'antigravity-cli')
+card = next(
+    entry
+    for entry in main._providers_view(cfgmod.read_settings())
+    if entry['id'] == 'antigravity-cli'
+)
 check(
     'the Models card is not connected and carries naota_off',
-    view['configured'] is False and view['naota_off'] is True,
+    card['configured'] is False and card['naota_off'] is True,
 )
-mcfg = cfgmod.read_settings()['model']
-route = main._chat_provider_for_session(
-    mcfg, {'pinned_provider': 'antigravity-cli', 'pinned_model': ''}
+settings = model_settings()
+chosen_route = main._chat_provider_for_session(
+    settings, {'pinned_provider': 'antigravity-cli', 'pinned_model': ''}
 )
 check(
     'a chat pinned to the disconnected card runs on the main model',
-    route[0] != 'antigravity-cli',
-    route,
+    chosen_route[0] != 'antigravity-cli',
+    chosen_route,
 )
 check(
     'the chat model bar calls that pin unusable',
-    main._pin_health(mcfg, 'antigravity-cli')[0] is False,
+    main._pin_health(settings, 'antigravity-cli')[0] is False,
 )
 cfgmod.update_settings({'model': {'antigravity_off': False}})
 check('Connect again clears it', antigravity_cli.naota_off() is False)
 
-# ---- 3. an Antigravity quota refusal marks the card, and the owner's choice lifts a mark ----
+# Part 3: an Antigravity quota refusal marks its card, and picking a card clears its mark.
 main._PIN_LIMITED.clear()
-main._note_pin_limit('antigravity-cli', time.time() + 3600)
+an_hour = time.time() + 3600
+main._note_pin_limit('antigravity-cli', an_hour)
 check(
     'an agy quota refusal marks the card (it marked nothing before)',
     main._pin_limited_until('antigravity-cli') > 0,
 )
 check(
     'marked card: the route skips it',
-    main._route_ready(cfgmod.read_settings()['model'], 'antigravity-cli') is False,
+    main._route_ready(model_settings(), 'antigravity-cli') is False,
 )
 main._note_pin_limit('codex', time.time() + 9 * 86400)
 check(
@@ -139,51 +156,56 @@ check(
 )
 check('lifting a card with no mark says so', main._clear_pin_limit('openai-oauth') is False)
 
-view = main._routing_view(
-    cfgmod.read_settings()['model'],
-    [
-        {'id': 'antigravity-cli', 'configured': True, 'cli_found': True},
-        {'id': 'openai-oauth', 'configured': True, 'cli_found': True},
-    ],
-)
+signed_in_cards = [
+    {'id': card_id, 'configured': True, 'cli_found': True}
+    for card_id in ('antigravity-cli', 'openai-oauth')
+]
+routing = main._routing_view(model_settings(), signed_in_cards)
+resting = routing.get('limited', {})
 check(
     'the Models page learns which card rests and until when',
-    'antigravity-cli' in view.get('limited', {}) and 'openai-oauth' not in view['limited'],
-    view.get('limited'),
+    'antigravity-cli' in resting and 'openai-oauth' not in routing['limited'],
+    routing.get('limited'),
 )
 main._PIN_LIMITED.clear()
 
-# ---- 4. the error names signed-in plan cards as a way out, never the plan that ran out ----
-orig = main._routing_connected_ids
+# Part 4: the error offers signed-in plan cards as a way out, never the plan that ran dry.
+real_connected = main._routing_connected_ids
 main._routing_connected_ids = lambda cfg: ['openai-oauth', 'antigravity-cli']
 try:
-    labels = main._fallback_brain_labels('antigravity-cli')
+    way_out = main._fallback_brain_labels('antigravity-cli')
 finally:
-    main._routing_connected_ids = orig
-check('ChatGPT is offered as the way out', any('ChatGPT' in x for x in labels), labels)
+    main._routing_connected_ids = real_connected
+check('ChatGPT is offered as the way out', any('ChatGPT' in label for label in way_out), way_out)
 check(
     'Antigravity is not offered as its own way out',
-    not any('Antigravity' in x for x in labels),
-    labels,
+    not any('Antigravity' in label for label in way_out),
+    way_out,
 )
 
-# ---- 5. wiring ----
-src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+# Part 5: wiring in main.py.
+main_source = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+ENDPOINTS = (
+    '@app.post("/antigravity/logout")',
+    '@app.post("/antigravity/reconnect")',
+    '@app.post("/routing/retry")',
+)
 check(
     'the disconnect and retry endpoints exist',
-    '@app.post("/antigravity/logout")' in src
-    and '@app.post("/antigravity/reconnect")' in src
-    and '@app.post("/routing/retry")' in src,
+    all(endpoint in main_source for endpoint in ENDPOINTS),
+)
+MARK_LIFTERS = (
+    '_clear_pin_limit(provider)',
+    '_clear_pin_limit(chosen, lift_lock=lift_lock)',
+    '_clear_pin_limit(order[0])',
 )
 check(
     "pinning a chat, making a card MAIN and reordering lift the chosen card's mark",
-    '_clear_pin_limit(provider)' in src
-    and '_clear_pin_limit(chosen, lift_lock=lift_lock)' in src
-    and '_clear_pin_limit(order[0])' in src,
+    all(call in main_source for call in MARK_LIFTERS),
 )
 
 print()
-if fails:
-    print(f'ĐỎ {len(fails)} mục')
+if failures:
+    print(f'ĐỎ {len(failures)} mục')
     raise SystemExit(1)
 print('Tất cả xanh.')

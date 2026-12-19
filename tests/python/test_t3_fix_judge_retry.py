@@ -1,11 +1,12 @@
-"""Review T3 phần J, P2-4: lượt tự lên tiếng bị lỗi giữ danh tính "tự lên tiếng" cho nút Thử lại.
+"""T3 review, part J, P2-4: a failed volunteer turn keeps its "volunteer" identity for Retry.
 
     python tests/run.py t3_fix_judge_retry -v
 
-Trước bản sửa, `demote()` đặt `volunteer=False` nên Thử lại: (a) với tin của chủ thành lời gọi trực tiếp `member_reply`, đi
-vòng qua bộ phán xử; (b) với tin của agent (xem xét liên quan, chờ) ném "không tìm thấy tin của chủ nhóm"; (c) thử lại thành
-công vẫn để quyết định `silent/turn_blocked`; (d) câu hỏi lại `clarify` mất nội dung. Kho thật, bộ chạy nhóm thật, engine
-lượt nhóm và engine phán xử GIẢ.
+Before the fix `demote()` set `volunteer=False`, so Retry: (a) on an owner message became a
+direct `member_reply` call that skipped the judge; (b) on an agent message (related review,
+waiting) raised "no owner message found"; (c) left a successful retry at `silent/turn_blocked`;
+(d) lost the text of a `clarify` question. Real stores and team runner; the team-turn engine
+and the judge engine are FAKES.
 """
 
 import asyncio
@@ -17,110 +18,55 @@ from _judge_world import World, batch, check, finish, keys_in  # noqa: E402
 import agent_judge as AJ  # noqa: E402
 
 QUESTION = 'Cả nhóm ơi, ai biết cách xử lý doanh thu tháng này không?'
+MEMBERS = ('lan', 'minh', 'hoa')
 
 
 def failing_engine(w, fail):
-    """Engine lượt nhóm: ném lỗi khi `fail["on"]` (lượt không đăng được tin), không thì như engine giả của thế giới."""
-    orig = w.eng.engine_for
+    """Wrap the world's fake team-turn engine so it raises while `fail['on']` is set (the turn
+    could not post its message) and otherwise behaves as before."""
+    wrapped = w.eng.engine_for
 
     def engine_for(team, key, role):
-        prov, model, run = orig(team, key, role)
+        prov, model, inner = wrapped(team, key, role)
 
-        async def run2(req):
-            if fail['on']:
-                w.eng.calls.append(
-                    {'agent': key, 'role': role, 'prompt': req['prompt'], 'failed': True}
-                )
-                raise RuntimeError('engine down')
-            return await run(req)
+        async def guarded(req):
+            if not fail['on']:
+                return await inner(req)
+            w.eng.calls.append(
+                {'agent': key, 'role': role, 'prompt': req['prompt'], 'failed': True}
+            )
+            raise RuntimeError('engine down')
 
-        return prov, model, run2
+        return prov, model, guarded
 
     w.runner.engine_for = engine_for
 
 
+def broken_world(name, **kw):
+    """A World whose engine starts out failing; returns it with the switch to fix it."""
+    world = World(name, enabled=MEMBERS, **kw)
+    switch = {'on': True}
+    failing_engine(world, switch)
+    return world, switch
+
+
 def retry_run(w, mid, key):
-    box = {}
+    out = []
 
     async def go():
         w.runner._bind_loop()
-        box['sub'] = sub = await asyncio.to_thread(w.runner.retry_reply, w.team_id, mid, key)
+        sub = await asyncio.to_thread(w.runner.retry_reply, w.team_id, mid, key)
+        out.append(sub)
         if sub:
             await w.runner.run_replies(sub)
         await w.runner.wait_background()
 
     asyncio.run(go())
-    return box['sub']
+    return out[0]
 
 
-# ═════ 1. tin của chủ: thử lại vẫn là lượt tự lên tiếng, thành công thì quyết định về lại speak ═════
-w = World('retry-owner', enabled=('lan', 'minh', 'hoa'), roles={'minh': 'doanh thu', 'hoa': 'kho'})
-w.jeng.decide = lambda p: batch(
-    **{k: (('speak', 0.95) if k == w.k('minh') else ('silent', 0.1)) for k in keys_in(p)}
-)
-fail = {'on': True}
-failing_engine(w, fail)
-sub = w.send(QUESTION)
-mid = int(sub['message_id'])
-dm = [
-    d for d in w.decisions('minh') if d['source_event'] == f'msg:{mid}' and d['kind'] == 'message'
-]
-check(
-    'chuẩn bị: minh được chọn tự lên tiếng nhưng lượt lỗi nên bị hạ (silent/turn_blocked)',
-    dm and dm[0]['verdict'] == 'silent' and dm[0]['silence_code'] == 'turn_blocked',
-    dm,
-)
-fail['on'] = False
-n_before = len(w.eng.calls)
-rs = retry_run(w, mid, w.k('minh'))
-roles = [c['role'] for c in w.eng.calls[n_before:] if c['agent'] == w.k('minh')]
-check(
-    'Thử lại tin của chủ: giữ vai tự lên tiếng (volunteers), không thành lời gọi trực tiếp',
-    rs and rs.get('volunteers') == [w.k('minh')],
-    rs,
-)
-check(
-    'Thử lại tin của chủ: lượt chạy là member_volunteer, KHÔNG phải member_reply',
-    roles == ['member_volunteer'],
-    roles,
-)
-d_after = w.js.get_decision(dm[0]['id'])
-check(
-    'Thử lại thành công: quyết định về lại speak, tự lên tiếng, gắn tin',
-    d_after['verdict'] == 'speak'
-    and d_after['volunteer']
-    and d_after['message_ref'].startswith('msg:')
-    and not d_after['silence_code'],
-    d_after,
-)
-
-# ═════ 2. tin của agent (xem xét liên quan): Thử lại làm được ═════
-w2 = World('retry-agent', enabled=('lan', 'minh', 'hoa'))
-fail2 = {'on': True}
-failing_engine(w2, fail2)
-amid, _ = w2.ss.append_team_message(
-    w2.team['session_id'],
-    'assistant',
-    'Minh: doanh thu giảm 10%',
-    author_kind='agent',
-    author_ref=w2.k('minh'),
-)
-did = w2.js.add_decision(
-    {
-        'agent_key': w2.k('hoa'),
-        'context_ref': w2.ctx,
-        'source_event': f'related:{amid}',
-        'root_ref': 'msg:1',
-        'kind': 'related',
-        'verdict': 'speak',
-        'address': 'none',
-        'score': 0.9,
-        'threshold': 0.6,
-        'reason': 'liên quan kho',
-        'volunteer': True,
-        'features': {'reply_to': int(amid), 'relation': 'job'},
-    }
-)
+def calls_since(w, start, slug):
+    return [c for c in w.eng.calls[start:] if c['agent'] == w.k(slug)]
 
 
 async def run_vol(w_, mid_, decs, kind):
@@ -129,65 +75,136 @@ async def run_vol(w_, mid_, decs, kind):
     await w_.runner.wait_background()
 
 
-asyncio.run(run_vol(w2, int(amid), [AJ.public_decision(w2.js.get_decision(did))], 'related'))
-check(
-    'chuẩn bị: lượt xem xét liên quan của hoa lỗi, quyết định bị hạ',
-    w2.js.get_decision(did)['verdict'] == 'silent',
-    w2.js.get_decision(did),
+def run_volunteer_once(w, mid, decision_id, kind):
+    public = AJ.public_decision(w.js.get_decision(decision_id))
+    asyncio.run(run_vol(w, mid, [public], kind))
+
+
+# ---- 1. Owner message: Retry is still a volunteer turn, and success puts it back to speak ----
+w, fail = broken_world('retry-owner', roles={'minh': 'doanh thu', 'hoa': 'kho'})
+minh = w.k('minh')
+w.jeng.decide = lambda p: batch(
+    **{k: ('speak', 0.95) if k == minh else ('silent', 0.1) for k in keys_in(p)}
 )
-fail2['on'] = False
-try:
-    rs2 = retry_run(w2, int(amid), w2.k('hoa'))
-    err2 = None
-except Exception as ex:  # noqa: BLE001
-    rs2, err2 = None, ex
+mid = int(w.send(QUESTION)['message_id'])
+picked = [
+    d for d in w.decisions('minh') if (d['source_event'], d['kind']) == (f'msg:{mid}', 'message')
+]
 check(
-    "Thử lại trên tin của agent: không ném 'không tìm thấy tin của chủ nhóm', giữ vai tự lên tiếng",
-    err2 is None and rs2 and rs2.get('volunteers') == [w2.k('hoa')],
-    (rs2, err2),
+    'chuẩn bị: minh được chọn tự lên tiếng nhưng lượt lỗi nên bị hạ (silent/turn_blocked)',
+    picked and (picked[0]['verdict'], picked[0]['silence_code']) == ('silent', 'turn_blocked'),
+    picked,
+)
+fail['on'] = False
+start = len(w.eng.calls)
+result = retry_run(w, mid, minh)
+roles = [c['role'] for c in calls_since(w, start, 'minh')]
+check(
+    'Thử lại tin của chủ: giữ vai tự lên tiếng (volunteers), không thành lời gọi trực tiếp',
+    result and result.get('volunteers') == [minh],
+    result,
 )
 check(
-    'Thử lại trên tin của agent thành công: quyết định về lại speak',
-    w2.js.get_decision(did)['verdict'] == 'speak',
-    w2.js.get_decision(did),
+    'Thử lại tin của chủ: lượt chạy là member_volunteer, KHÔNG phải member_reply',
+    roles == ['member_volunteer'],
+    roles,
+)
+after = w.js.get_decision(picked[0]['id'])
+check(
+    'Thử lại thành công: quyết định về lại speak, tự lên tiếng, gắn tin',
+    after['verdict'] == 'speak'
+    and after['volunteer']
+    and after['message_ref'].startswith('msg:')
+    and not after['silence_code'],
+    after,
 )
 
-# ═════ 3. câu hỏi lại (clarify): Thử lại giữ nội dung câu hỏi ═════
-w3 = World('retry-clarify', enabled=('lan', 'minh', 'hoa'))
-fail3 = {'on': True}
-failing_engine(w3, fail3)
-omid, _ = w3.ss.append_team_message(
-    w3.team['session_id'],
-    'user',
-    'Chuẩn bị báo cáo quý nhé',
-    author_kind='owner',
-    author_ref='owner',
+# ---- 2. Agent message (related review): Retry works ----
+w2, fail2 = broken_world('retry-agent')
+agent_mid = int(
+    w2.ss.append_team_message(
+        w2.team['session_id'],
+        'assistant',
+        'Minh: doanh thu giảm 10%',
+        author_kind='agent',
+        author_ref=w2.k('minh'),
+    )[0]
 )
-cid = w3.js.add_decision(
+related = {
+    'agent_key': w2.k('hoa'),
+    'context_ref': w2.ctx,
+    'source_event': f'related:{agent_mid}',
+    'root_ref': 'msg:1',
+    'kind': 'related',
+    'verdict': 'speak',
+    'address': 'none',
+    'score': 0.9,
+    'threshold': 0.6,
+    'reason': 'liên quan kho',
+    'volunteer': True,
+    'features': {'reply_to': agent_mid, 'relation': 'job'},
+}
+rel_id = w2.js.add_decision(related)
+run_volunteer_once(w2, agent_mid, rel_id, 'related')
+state = w2.js.get_decision(rel_id)
+check(
+    'chuẩn bị: lượt xem xét liên quan của hoa lỗi, quyết định bị hạ',
+    state['verdict'] == 'silent',
+    state,
+)
+fail2['on'] = False
+result2 = error2 = None
+try:
+    result2 = retry_run(w2, agent_mid, w2.k('hoa'))
+except Exception as exc:  # noqa: BLE001
+    error2 = exc
+check(
+    "Thử lại trên tin của agent: không ném 'không tìm thấy tin của chủ nhóm', giữ vai tự lên tiếng",
+    error2 is None and result2 and result2.get('volunteers') == [w2.k('hoa')],
+    (result2, error2),
+)
+state = w2.js.get_decision(rel_id)
+check(
+    'Thử lại trên tin của agent thành công: quyết định về lại speak',
+    state['verdict'] == 'speak',
+    state,
+)
+
+# ---- 3. A clarify question: Retry keeps the question's text ----
+w3, fail3 = broken_world('retry-clarify')
+owner_mid = int(
+    w3.ss.append_team_message(
+        w3.team['session_id'],
+        'user',
+        'Chuẩn bị báo cáo quý nhé',
+        author_kind='owner',
+        author_ref='owner',
+    )[0]
+)
+ASK = 'Báo cáo quý mấy, năm nào?'
+clarify_id = w3.js.add_decision(
     {
         'agent_key': w3.k('minh'),
         'context_ref': w3.ctx,
-        'source_event': f'msg:{omid}',
-        'root_ref': f'msg:{omid}',
+        'source_event': f'msg:{owner_mid}',
+        'root_ref': f'msg:{owner_mid}',
         'kind': 'clarify',
         'verdict': 'speak',
         'address': 'none',
-        'ask_clarify': 'Báo cáo quý mấy, năm nào?',
+        'ask_clarify': ASK,
         'volunteer': True,
-        'features': {'reply_to': int(omid), 'expired_wait': 1},
+        'features': {'reply_to': owner_mid, 'expired_wait': 1},
     }
 )
-asyncio.run(run_vol(w3, int(omid), [AJ.public_decision(w3.js.get_decision(cid))], 'clarify'))
+run_volunteer_once(w3, owner_mid, clarify_id, 'clarify')
 fail3['on'] = False
-n3 = len(w3.eng.calls)
-rs3 = retry_run(w3, int(omid), w3.k('minh'))
-new3 = [c for c in w3.eng.calls[n3:] if c['agent'] == w3.k('minh')]
+start = len(w3.eng.calls)
+result3 = retry_run(w3, owner_mid, w3.k('minh'))
+fresh = calls_since(w3, start, 'minh')
 check(
     'Thử lại câu hỏi lại: lượt member_volunteer giữ đúng nội dung clarify',
-    rs3
-    and [c['role'] for c in new3] == ['member_volunteer']
-    and 'Báo cáo quý mấy, năm nào?' in new3[0]['prompt'],
-    [(c['role'], c['prompt'][-300:]) for c in new3],
+    result3 and [c['role'] for c in fresh] == ['member_volunteer'] and ASK in fresh[0]['prompt'],
+    [(c['role'], c['prompt'][-300:]) for c in fresh],
 )
 
 finish()

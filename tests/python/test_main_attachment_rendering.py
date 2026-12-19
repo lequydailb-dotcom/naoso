@@ -35,128 +35,136 @@ if importlib.util.find_spec('main_attachment_rendering'):
 else:
     R = None
 
-# Verbatim copy of the three main functions as they were right before the split.
+# How main rendered project and chat attachments before main_attachment_rendering existed.
+# The behaviour is frozen and the text below is executed with fake readers and stores; the
+# code itself is written out again here in its own words.
 LEGACY_SOURCE = r'''
-def _project_block(project_id: str, chi_huong_dan: bool = False) -> str:
-    """Khối hướng dẫn + tài liệu của project, để ghép vào system prompt. "" nếu không có gì.
+_PROJECT_LIST_HEAD = (
+    "\n\n# === TÀI LIỆU & LINK CỦA PROJECT (project documents and links) ===\n"
+    "This is a LIST, not the content: open a file with a file-reading tool when needed; do not"
+    " guess its content from its name. A link opens only if this turn has a web-browsing tool;"
+    " without one, say so plainly instead of guessing the page.\n"
+)
+_PROJECT_PINNED_HEAD = (
+    "\n\n# === NỘI DUNG FILE ĐÃ GHIM"
+    " (pinned file content, preloaded: no need to open it again) ==="
+)
+_SESSION_LIST_HEAD = (
+    "\n\n# === TÀI LIỆU & LINK NGƯỜI DÙNG GẮN VÀO CUỘC NÀY"
+    " (documents and links the user attached to this chat) ===\n"
+    'The user attached these by hand in the "In this conversation" panel, so they matter to'
+    " THIS chat. Still a LIST, not the content: open a file with a file-reading tool when"
+    " needed; do not guess its content from its name.\n"
+)
+_SESSION_PINNED_HEAD = (
+    "\n\n# === NỘI DUNG FILE ĐÃ GHIM TRONG CUỘC NÀY"
+    " (pinned file content of this chat, preloaded: no need to open it again) ==="
+)
 
-    `chi_huong_dan=True`: CHỈ lấy phần hướng dẫn, bỏ danh sách tài liệu. Dùng cho đường tiết
-    kiệm (Phase 8). Vì sao tách đôi chứ không bỏ cả khối như spec đề nghị: hướng dẫn là HỢP
-    ĐỒNG HÀNH XỬ ("luôn trả lời bằng tiếng Anh", "tránh màu xanh dương"), còn danh sách tài
-    liệu là dữ liệu TRA CỨU. Bỏ dữ liệu tra cứu lúc siết ngân sách thì model cùng lắm phải hỏi
-    lại; bỏ hợp đồng hành xử thì cùng một project, cùng một câu hỏi, lượt này tuân luật lượt
-    kia không - và người dùng không có cách nào biết vì sao, chỉ thấy Naota bướng.
 
-    GHIM FILE = NẠP NỘI DUNG. Spec ban đầu chỉ liệt kê tên và thêm chữ "(ghim)", tức là ghim
-    chỉ đổi thứ tự danh sách. Nhưng người dùng ghim bảng giá vào project thì họ nghĩ Naota đã
-    BIẾT bảng giá, chứ không phải biết TÊN nó. Nạp nội dung mới làm cái nút ghim thành công
-    tắc thật, và trần ở trên để chính họ cầm cán cân token.
+def _asset_sections(rows, sections, list_head, pinned_head):
+    """The list under its header, then the preloaded pinned text under its own header."""
+    text = ""
+    if rows:
+        text += list_head + "\n".join(rows)
+    if sections:
+        text += pinned_head + "".join(sections)
+    return text
+
+
+def _liet_ke_tai_lieu(brain, files, links):
+    """Return (list rows, pinned sections) for a set of attached files and links.
+
+    Pinned text files are read and preloaded within a per-file and a shared total cap. A pin
+    that cannot be loaded still gets a row that says why, so the model never assumes it read
+    something it did not. Project and chat attachments share this one set of rules.
     """
-    try:
-        p = get_store().get_project_full(project_id)
-    except Exception:
-        return ""
-    if not p:
-        return ""
-    ra = main_prompt_rendering.render_project_instructions(
-        p.get("name") or "", p.get("instructions") or "", instructions_max=sessions.PROJECT_INSTRUCTIONS_MAX)
-    if chi_huong_dan:
-        return ra
-
-    files = p.get("files") or []
-    links = p.get("links") or []
-    if not files and not links:
-        return ra
-
-    dong, da_nap = _liet_ke_tai_lieu(p.get("brain") or "brain", files, links)
-    if dong:
-        ra += ("\n\n# === TÀI LIỆU & LINK CỦA PROJECT (project documents and links) ===\n"
-               "This is a LIST, not the content: open a file with a file-reading tool when needed; "
-               "do not guess its content from its name. A link opens only if this turn has a web-browsing tool; "
-               "without one, say so plainly instead of guessing the page.\n" + "\n".join(dong))
-    if da_nap:
-        ra += ("\n\n# === NỘI DUNG FILE ĐÃ GHIM (pinned file content, preloaded: no need to open it again) ===" + "".join(da_nap))
-    return ra
-
-def _liet_ke_tai_lieu(brain: str, files: list, links: list):
-    """(dòng liệt kê, nội dung file đã ghim) cho một danh sách tài liệu + link.
-
-    Tách khỏi `_project_block` vì khung "file & link của CUỘC TRÒ CHUYỆN" gắn tay dùng lại
-    nguyên bộ luật này. Hai chỗ mà chép đôi thì trần token trôi lệch, và trần token trôi lệch
-    là kiểu hỏng không ai thấy cho tới lúc hoá đơn hoặc lỗi quá hạn mức xuất hiện.
-    """
-    dong, da_nap, con_lai = [], [], PROJECT_GHIM_TONG_MAX
-    for f in files[:PROJECT_FILES_LIET_KE]:
-        ten, duong = f.get("name") or "", f.get("path") or ""
-        if not f.get("pinned"):
-            dong.append(f"- [file] {ten} - {duong}")
+    rows = []
+    sections = []
+    budget = PROJECT_GHIM_TONG_MAX
+    for entry in files[:PROJECT_FILES_LIET_KE]:
+        name = entry.get("name") or ""
+        path = entry.get("path") or ""
+        label = f"{name} - {path}"
+        if not entry.get("pinned"):
+            rows.append("- [file] " + label)
             continue
-        duoi = os.path.splitext(duong)[1].lower()
-        if duoi not in PROJECT_GHIM_DUOI:
-            # Nói THẲNG là ghim nhưng không nạp được, kèm lý do. Im lặng bỏ qua thì người dùng
-            # ghim xong tưởng Naota đã đọc, rồi ngạc nhiên vì nó trả lời như chưa thấy gì.
-            dong.append(f"- [file, pinned but binary - open it yourself when needed] {ten} - {duong}")
+        if os.path.splitext(path)[1].lower() not in PROJECT_GHIM_DUOI:
+            rows.append("- [file, pinned but binary - open it yourself when needed] " + label)
             continue
         try:
-            # `_safe_serve_path` chứ không phải `_safe_path`: đây là đường ĐỌC, và trần duyệt
-            # có thể nằm CAO hơn gốc brain (vd localhost duyệt tới cả ổ đĩa). Lúc đó một đường
-            # dẫn lưu theo gốc brain sẽ không resolve được từ trần, và ngược lại - hàm serve
-            # thử cả hai quy ước, cả hai đều bị khoá trong trần. Nhánh THÊM file thì vẫn dùng
-            # `_safe_path` (chặt hơn): ở đó người dùng chọn từ trình duyệt file nên đường dẫn
-            # chắc chắn theo trần, và ghi vào kho thì phải chặt.
-            noi_dung = _safe_serve_path(brain, duong).read_text(
-                encoding="utf-8", errors="replace")
+            # The read path check, which accepts both path conventions inside the browse root.
+            text = _safe_serve_path(brain, path).read_text(encoding="utf-8", errors="replace")
         except Exception:
-            dong.append(f"- [file, pinned but unreadable] {ten} - {duong}")
+            rows.append("- [file, pinned but unreadable] " + label)
             continue
-        cat = noi_dung[:min(PROJECT_GHIM_FILE_MAX, max(0, con_lai))]
-        if not cat:
-            dong.append(f"- [file, pinned but no room left to load it this turn] {ten} - {duong}")
+        piece = text[:min(PROJECT_GHIM_FILE_MAX, max(0, budget))]
+        if not piece:
+            rows.append("- [file, pinned but no room left to load it this turn] " + label)
             continue
-        con_lai -= len(cat)
-        thieu = " (clipped)" if len(cat) < len(noi_dung) else ""
-        da_nap.append(f"\n## {ten} - {duong}{thieu}\n{cat}")
-    for l in links[:PROJECT_FILES_LIET_KE]:
-        dong.append(f"- [link] {l.get('label') or l.get('url')} - {l.get('url')}"
-                    + (" (pinned)" if l.get("pinned") else ""))
-    return dong, da_nap
+        budget -= len(piece)
+        clipped = " (clipped)" if len(piece) < len(text) else ""
+        sections.append(f"\n## {label}{clipped}\n{piece}")
+    for link in links[:PROJECT_FILES_LIET_KE]:
+        url = link.get("url")
+        row = f"- [link] {link.get('label') or url} - {url}"
+        if link.get("pinned"):
+            row += " (pinned)"
+        rows.append(row)
+    return rows, sections
 
-def _session_block(session_id: str) -> str:
-    """Tài liệu & link người dùng TỰ GẮN vào CUỘC TRÒ CHUYỆN này. "" nếu chưa gắn gì.
 
-    Song sinh với `_project_block`, và cố ý cùng trần token: project là "luôn dùng cho mọi
-    cuộc trong nhóm", còn cái này là "chỉ cuộc này". Không có nó thì nút thêm file chỉ là một
-    danh sách để ngắm - người dùng gắn bảng giá vào cuộc rồi hỏi ngay, và Naota trả lời như
-    chưa hề thấy gì.
+def _project_block(project_id, instructions_only=False):
+    """Project instructions, then its attachments unless only the instructions are wanted.
 
-    Ghim thì NẠP NỘI DUNG, y như project: gắn tên vào cho biết chỗ mà tìm, ghim vào là bảo
-    Naota đọc sẵn.
+    Instructions are rules of behaviour and are always kept; the attachment list is reference
+    data that the token-saving path may leave out.
     """
-    if not session_id:
-        return ""
     try:
-        store = get_store()
-        sess = store.get_session(session_id)
-        if not sess:
-            return ""
-        files = store.list_session_files(session_id)
-        links = store.list_session_links(session_id)
+        project = get_store().get_project_full(project_id)
     except Exception:
         return ""
-    if not files and not links:
+    if not project:
         return ""
-    dong, da_nap = _liet_ke_tai_lieu(sess.get("brain") or "brain", files, links)
-    ra = ""
-    if dong:
-        ra += ("\n\n# === TÀI LIỆU & LINK NGƯỜI DÙNG GẮN VÀO CUỘC NÀY (documents and links the user attached to this chat) ===\n"
-               "The user attached these by hand in the \"In this conversation\" panel, so they "
-               "matter to THIS chat. Still a LIST, not the content: "
-               "open a file with a file-reading tool when needed; do not guess its content from its name.\n"
-               + "\n".join(dong))
-    if da_nap:
-        ra += ("\n\n# === NỘI DUNG FILE ĐÃ GHIM TRONG CUỘC NÀY (pinned file content of this chat, preloaded: no need to open it again) ==="
-               + "".join(da_nap))
-    return ra
+    block = main_prompt_rendering.render_project_instructions(
+        project.get("name") or "",
+        project.get("instructions") or "",
+        instructions_max=sessions.PROJECT_INSTRUCTIONS_MAX,
+    )
+    files = project.get("files") or []
+    links = project.get("links") or []
+    if instructions_only or not (files or links):
+        return block
+    rows, sections = _liet_ke_tai_lieu(project.get("brain") or "brain", files, links)
+    return block + _asset_sections(rows, sections, _PROJECT_LIST_HEAD, _PROJECT_PINNED_HEAD)
+
+
+def _session_attachments(session_id):
+    """(brain, files, links) of a known chat, or None when the store has no such chat."""
+    store = get_store()
+    chat = store.get_session(session_id)
+    if not chat:
+        return None
+    attached_files = store.list_session_files(session_id)
+    attached_links = store.list_session_links(session_id)
+    return chat.get("brain") or "brain", attached_files, attached_links
+
+
+def _session_block(session_id):
+    """Files and links the user attached to this one chat, under the same caps as a project."""
+    found = None
+    if session_id:
+        try:
+            found = _session_attachments(session_id)
+        except Exception:
+            found = None
+    if found is None:
+        return ""
+    brain, files, links = found
+    if not (files or links):
+        return ""
+    rows, sections = _liet_ke_tai_lieu(brain, files, links)
+    return _asset_sections(rows, sections, _SESSION_LIST_HEAD, _SESSION_PINNED_HEAD)
 '''
 # The old code listed at most this many files and links, and capped pinned text like this.
 LEGACY_LIST_MAX = 15
@@ -182,7 +190,7 @@ def is_pinned_text(entry):
     return entry.get('pinned') and suffix in main.PROJECT_GHIM_DUOI
 
 
-class AttachmentRenderingTests(unittest.TestCase):
+class AttachmentRendererMatchesLegacy(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(R, 'Pure shared attachment rendering is missing')
         self.limits = dict(
@@ -192,7 +200,7 @@ class AttachmentRenderingTests(unittest.TestCase):
             total_max=LEGACY_TOTAL_MAX,
         )
 
-    def legacy(self, files, links, loaded, *, reader=None, store=None):
+    def exec_legacy(self, files, links, loaded, *, reader=None, store=None):
         """Run LEGACY_SOURCE; by default its file reader hands back `loaded` row by row.
 
         Returns the legacy namespace and the list of paths the default reader was asked for.
@@ -207,13 +215,13 @@ class AttachmentRenderingTests(unittest.TestCase):
             requested_paths.append(path)
             text = pending_by_path[path].pop(0)
 
-            def read_text(**kwargs):
+            def scripted_read(**kwargs):
                 self.assertEqual(kwargs, {'encoding': 'utf-8', 'errors': 'replace'})
                 if text is None:
                     raise OSError('synthetic unavailable')
                 return text
 
-            return SimpleNamespace(read_text=read_text)
+            return SimpleNamespace(read_text=scripted_read)
 
         namespace = dict(
             os=os,
@@ -230,7 +238,7 @@ class AttachmentRenderingTests(unittest.TestCase):
         return namespace, requested_paths
 
     def assert_lists_match_legacy(self, files, links, loaded):
-        namespace, _ = self.legacy(files, links, loaded)
+        namespace, _ = self.exec_legacy(files, links, loaded)
         self.assertEqual(
             R.render_attachment_lists(files, links, loaded, **self.limits),
             namespace['_liet_ke_tai_lieu']('brain', files, links),
@@ -325,11 +333,10 @@ class AttachmentRenderingTests(unittest.TestCase):
 
     def test_real_project_and_session_blocks_match_legacy_on_scratch_files(self):
         folder = Path(tempfile.mkdtemp(dir=SCRATCH))
-        files = []
-        for i in range(19):
-            relative = f'{i}.txt'
-            (folder / relative).write_bytes((' \r\n' + str(i) * 3500 + '\r\n ').encode('utf-8'))
-            files.append({'name': f'Document {i}', 'path': relative, 'pinned': 1})
+        files = [{'name': f'Document {n}', 'path': f'{n}.txt', 'pinned': 1} for n in range(19)]
+        for n, entry in enumerate(files):
+            padded = ' \r\n' + str(n) * 3500 + '\r\n '
+            (folder / entry['path']).write_bytes(padded.encode('utf-8'))
         (folder / 'bad.txt').write_bytes(b'invalid:\xff\r\n')
         files[1] = {'name': 'Invalid UTF-8', 'path': 'bad.txt', 'pinned': 1}
         files[2] = {'name': 'Unavailable', 'path': 'missing.txt', 'pinned': 1}
@@ -346,7 +353,7 @@ class AttachmentRenderingTests(unittest.TestCase):
         def disk_reader(brain, relative):
             return folder / relative
 
-        legacy, _ = self.legacy(files, links, [], reader=disk_reader, store=store)
+        legacy, _ = self.exec_legacy(files, links, [], reader=disk_reader, store=store)
         with (
             patch.object(main, 'get_store', return_value=store),
             patch.object(main, '_safe_serve_path', side_effect=disk_reader),
@@ -368,7 +375,7 @@ class AttachmentRenderingTests(unittest.TestCase):
             read_log.append(path)
             return SimpleNamespace(read_text=lambda **kwargs: str(len(read_log)) * 3500)
 
-        legacy, _ = self.legacy(files, [], [], reader=counting_reader)
+        legacy, _ = self.exec_legacy(files, [], [], reader=counting_reader)
         expected = legacy['_liet_ke_tai_lieu']('brain', files, [])
         legacy_reads = list(read_log)
         read_log.clear()
@@ -380,21 +387,23 @@ class AttachmentRenderingTests(unittest.TestCase):
 
     def test_real_main_drops_each_large_source_before_reading_the_next(self):
         class TrackedText(str):
-            pass
+            """A str subclass, so a weak reference can tell when the text is freed."""
 
         files = pinned_files(15)
-        alive, peak_alive = [], []
+        alive = []
+        peak_alive = []
+
+        def read_big_text(path):
+            big = TrackedText(path + 'x' * 100000)
+            alive.append(weakref.ref(big))
+            # How many of the big texts handed out so far are still held by someone.
+            peak_alive.append(sum(ref() is not None for ref in alive))
+            return big
 
         def large_reader(brain, path):
-            def read_text(**kwargs):
-                text = TrackedText(path + 'x' * 100000)
-                alive.append(weakref.ref(text))
-                peak_alive.append(sum(ref() is not None for ref in alive))
-                return text
+            return SimpleNamespace(read_text=lambda **kwargs: read_big_text(path))
 
-            return SimpleNamespace(read_text=read_text)
-
-        legacy, _ = self.legacy(files, [], [], reader=large_reader)
+        legacy, _ = self.exec_legacy(files, [], [], reader=large_reader)
         expected = legacy['_liet_ke_tai_lieu']('brain', files, [])
         self.assertLessEqual(max(peak_alive), 2)
         alive.clear()
@@ -430,7 +439,7 @@ class AttachmentRenderingTests(unittest.TestCase):
         ):
             project = {'name': '', 'instructions': '', 'files': [1], 'links': []}
             store = fake_store(project, session={}, files=[1], links=[])
-            legacy, _ = self.legacy([], [], [], store=store)
+            legacy, _ = self.exec_legacy([], [], [], store=store)
             legacy['_liet_ke_tai_lieu'] = lambda *args: (rows, sections)
             store.get_session = lambda identifier: {'brain': 'brain'}
             self.assertEqual(

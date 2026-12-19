@@ -1,91 +1,103 @@
-"""Hàng ô chọn model: không được làm nở cockpit, và dải "VỪA GỌI" đã bỏ hẳn.
+"""The model-picker row must not widen the cockpit, and the "VỪA GỌI" strip is gone for good.
 
-Phần chống-nở là hồi quy cũ (dải cạnh ô model từng đẩy cột chat ra ngoài màn hình). Phần nội
-dung: đã bỏ hai đèn "HỆ THỐNG" thay bằng ba tool vừa gọi, rồi bỏ nốt dải đó vì
-từng bước tool đã hiện ngay trong khung chat, dải xanh lá chỉ lặp lại.
+The anti-widening part guards an old regression (the strip beside the model picker once pushed
+the chat column off screen). The content part: the two "HỆ THỐNG" lights were replaced by the
+three most recent tools, and then that strip went too, because every tool step already shows
+inside the chat panel and the green strip only repeated it.
 """
 
-import json  # noqa: E402
-import re  # noqa: E402
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import json
+import re
+
+DASH = ROOT / 'dashboard'
 
 
-STYLE = (ROOT / 'dashboard' / 'style.css').read_text(encoding='utf-8')
-CONSOLE_CSS = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
-APP = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-INDEX = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-# Câu tiếng Việt trong giao diện dời vào từ điển i18n, .js chỉ còn gọi
-# window.t("khoa"). Muốn giữ nguyên bảo đảm thì phải soi CẢ HAI vế: file .js gọi
-# đúng khoá, và khoá đó trong vi.json mang đúng câu cần có.
-_VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+def _read(name):
+    return (DASH / name).read_text(encoding='utf-8')
+
+
+STYLE = _read('style.css')
+CONSOLE_CSS = _read('console.css')
+APP = _read('app.js')
+INDEX = _read('index.html')
+# Vietnamese UI sentences moved into the i18n dictionary, so the .js only calls
+# window.t("key"). Keeping a guarantee therefore means looking at BOTH halves: the .js calls the
+# right key, and that key in vi.json holds the right sentence.
+_VI = json.loads(_read('i18n/vi.json'))
 
 fails = []
 
 
 def check(name: str, condition: bool) -> None:
-    print(('PASS: ' if condition else 'FAIL: ') + name)
+    status = 'PASS' if condition else 'FAIL'
+    print(f'{status}: {name}')
     if not condition:
         fails.append(name)
 
 
-# Hai cột bên kéo được (biến CSS, mặc định 260px / 320px); điều cần giữ là cột giữa minmax(0, 1fr).
-check(
-    'cột graph được phép co dưới min-content của canvas',
-    'grid-template-columns: var(--hud-left-w, 260px) minmax(0, 1fr) var(--hud-right-w, 320px);'
-    in STYLE,
-)
+def absent(haystack, *needles):
+    return not any(n in haystack for n in needles)
+
+
+def css_block(css, selector):
+    """The body of the first `<selector> {` rule, or '' when the rule is missing."""
+    opener = selector + ' {'
+    if opener not in css:
+        return ''
+    return css.split(opener, 1)[1].split('}', 1)[0]
+
+
+# Both side columns can be dragged (CSS vars, 260px / 320px by default); what must stay is the
+# middle column's minmax(0, 1fr).
+GRID = 'grid-template-columns: var(--hud-left-w, 260px) minmax(0, 1fr) var(--hud-right-w, 320px);'
+check('cột graph được phép co dưới min-content của canvas', GRID in STYLE)
 check('mọi hàng trực tiếp của HUD không ép rộng grid', '.hud > * { min-width: 0; }' in STYLE)
 check(
     'model bar tự chặn tràn ngang',
-    '.model-bar {' in STYLE
-    and 'width: 100%; max-width: 100%; min-width: 0;' in STYLE
-    and 'padding: 8px 18px 6px;' in STYLE,
+    all(
+        rule in STYLE
+        for rule in (
+            '.model-bar {',
+            'width: 100%; max-width: 100%; min-width: 0;',
+            'padding: 8px 18px 6px;',
+        )
+    ),
 )
-# Chặn tràn ở hàng model là CẤM: menu đổi model (.mb-pop) là con position:absolute nằm
-# hoàn toàn phía trên hàng, mà hàng lại là khối chứa của nó - cắt tràn ở đây là menu
-# biến mất sạch, bấm chip không ra gì (lỗi thật đã gặp và đã sửa).
-# Việc chống nở ngang phải nằm ở .mb-chip, đúng check kế bên.
-_model_bar_block = (
-    STYLE.split('.model-bar {', 1)[1].split('}', 1)[0] if '.model-bar {' in STYLE else ''
+# Clipping overflow on the model row is FORBIDDEN: the model menu (.mb-pop) is an absolutely
+# positioned child sitting entirely above the row, and the row is its containing block. Clip
+# here and the menu vanishes, so clicking the chip does nothing (a real bug, already fixed).
+# The anti-widening belongs on .mb-chip instead, which the next check covers.
+check(
+    'model bar KHÔNG cắt tràn (cắt là mất menu đổi model)',
+    'overflow' not in css_block(STYLE, '.model-bar'),
 )
-check('model bar KHÔNG cắt tràn (cắt là mất menu đổi model)', 'overflow' not in _model_bar_block)
+CHIP = 'flex: 0 1 auto; min-width: 0; max-width: 100%; white-space: nowrap; overflow: hidden;'
 check(
     'chip model tự chặn bề ngang thay cho việc cắt tràn ở hàng',
-    '.mb-chip {' in STYLE
-    and 'flex: 0 1 auto; min-width: 0; max-width: 100%; white-space: nowrap; overflow: hidden;'
-    in STYLE,
+    '.mb-chip {' in STYLE and CHIP in STYLE,
 )
 check(
     'nhãn Terminal cho câu lệnh shell vẫn còn (orb dùng)', "label: 'Terminal', cat: 'Local'" in APP
 )
-# Bỏ hẳn dải VỪA GỌI. Bước tool đã hiện trong khung chat
-# (khối bước + chip đang chạy), dải xanh lá cạnh ô model chỉ lặp lại thứ đã thấy.
-check(
-    'dải VỪA GỌI đã bỏ khỏi HTML',
-    'id="sysBar"' not in INDEX and 'id="mcpList"' not in INDEX and 'VỪA GỌI' not in INDEX,
-)
-check(
-    'JS không còn vẽ dải tool gần nhất',
-    'trackMCP' not in APP and 'veToolGanNhat' not in APP and 'mcpList' not in APP,
-)
-check('CSS của dải đã dọn', '.sysbar' not in STYLE and '.sysbar' not in CONSOLE_CSS)
-check(
-    'khoá i18n của dải đã dọn',
-    'mb.recent' not in _VI and 'mb.no_tools' not in _VI and 'app.no_tool_yet' not in _VI,
-)
+# The VỪA GỌI strip is gone. Tool steps already appear in the chat panel (the step block plus
+# the running chip), so the green strip beside the model picker only repeated them.
+check('dải VỪA GỌI đã bỏ khỏi HTML', absent(INDEX, 'id="sysBar"', 'id="mcpList"', 'VỪA GỌI'))
+check('JS không còn vẽ dải tool gần nhất', absent(APP, 'trackMCP', 'veToolGanNhat', 'mcpList'))
+check('CSS của dải đã dọn', absent(STYLE + '\n' + CONSOLE_CSS, '.sysbar'))
+check('khoá i18n của dải đã dọn', not {'mb.recent', 'mb.no_tools', 'app.no_tool_yet'} & set(_VI))
 check(
     'hai đèn HỆ THỐNG vẫn không quay lại',
-    'id="claudeStatus"' not in INDEX
-    and 'id="ttsStatus"' not in INDEX
-    and 'updateSysStatus' not in APP,
+    absent(INDEX, 'id="claudeStatus"', 'id="ttsStatus"') and 'updateSysStatus' not in APP,
 )
-# Ghim SỐ CHÍNH XÁC thì mỗi lần sửa CSS ở nơi khác là test này đỏ oan, và người sửa sẽ học
-# cách "chỉnh test cho xanh" - đúng thói quen làm test mất giá trị. Chỉ khoá SÀN: đã lên tới
-# đây rồi thì không được tụt xuống (tụt = trình duyệt của người dùng giữ bản cũ trong cache).
-_SAN = {'style.css': 91, 'console.css': 68, 'app.js': 111}
-for _ten, _san in _SAN.items():
-    _m = re.search(re.escape(_ten) + r'\?v=(\d+)', INDEX)
-    check(f'cache bust {_ten} không tụt dưới v{_san}', _m is not None and int(_m.group(1)) >= _san)
+# Pinning an EXACT number would turn this red on every unrelated CSS edit, and people would
+# learn to "fix the test until green", which is exactly how tests lose their value. Only the
+# FLOOR is locked: once a version got this high it must not drop (a drop means users' browsers
+# keep the old cached copy).
+FLOORS = {'style.css': 91, 'console.css': 68, 'app.js': 111}
+for asset, floor in FLOORS.items():
+    hit = re.search(re.escape(asset) + r'\?v=(\d+)', INDEX)
+    check(f'cache bust {asset} không tụt dưới v{floor}', bool(hit) and int(hit.group(1)) >= floor)
 
 if fails:
     raise SystemExit(f'\nFAIL - test_sysbar_layout: {len(fails)} lỗi')

@@ -1,12 +1,13 @@
-"""A customer bot whose model is out of quota answers on the next model, when the owner switched that on.
+"""Customer bots may hop to the next model when theirs runs out of quota, if the owner allows it.
 
-    python tests/run.py bot_quota_fallback      (no network, no real CLI)
+    python tests/run.py bot_quota_fallback      (offline, no real CLI is started)
 
-A Zalo bot on Antigravity failed every turn with "Individual quota reached" while other models were
-connected; in `_tg_answer` the `not bot` test kept every customer bot out of the quota hop. Now a bot hops when its own
-switch `quota_fallback` is on: the same bot record goes to the next route of the Models order, so its Agent and access
-level stay; a turn that already called a tool is never run twice; the customer never sees the routing line. Off (the
-default) the bot keeps its model and reports the error as before. The owner's own channel turns hop as they did.
+Background: a Zalo bot on Antigravity kept failing with "Individual quota reached" even though other
+models were connected, because `_tg_answer` excluded every customer bot (`not bot`) from the quota
+hop. Each bot now carries a `quota_fallback` switch. When it is on, the very same bot record moves to
+the next route in the Models order (so its Agent and access level come along), a turn that already
+used a tool is not replayed, and the routing notice stays hidden from the customer. When it is off,
+which is the default, the bot stays on its model and passes the error on. Owner channels hop as before.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -22,189 +23,218 @@ import chatbot_store  # noqa: E402
 import main  # noqa: E402
 import model_routing  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  [{str(extra)[:300]}]' if not cond and extra else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    shown = f'  [{str(detail)[:300]}]' if not passed and detail else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failures.append(label)
 
 
 AGY = 'antigravity-cli'
-QUOTA = '⚠ Antigravity: Individual quota reached. Try again later.'
-saved = {}
-
-
-def patch(obj, name, value):
-    saved.setdefault((id(obj), name), (obj, name, getattr(obj, name)))
-    setattr(obj, name, value)
-
-
-def reset():
-    model_routing.clear_rest(AGY, 'main')
-    for store in (main._PIN_LIMITED, main._SIGNED_OUT, main._SIGNED_OUT_TOLD):
-        store.clear()
-
-
-m = {
+QUOTA_ERROR = '⚠ Antigravity: Individual quota reached. Try again later.'
+SHOP_REPLY = 'Dạ, shop còn hàng ạ.'
+MODEL_SETTINGS = {
     'order': [AGY, 'groq'],
     'main': {'provider': AGY, 'model': 'gemini-3.8-pro'},
     'groq_api_key': 'gsk_test',
     'profiles': {'groq': {'model': 'llama-4', 'reasoning': 'off'}},
 }
-calls, lines = [], []
+AGY_ROUTE = (AGY, 'agy', '', 'gemini-3.8-pro')
+
+engine_calls = []
+progress_lines = []
+originals = {}
 
 
-async def engine(text, meta, progress, *, prov, bot=None, **_kw):
-    calls.append((prov, (bot or {}).get('id'), (bot or {}).get('muc_quyen')))
+def swap(owner, attr, replacement):
+    """Replace an attribute for this test, remembering the first original value."""
+    originals.setdefault((id(owner), attr), (owner, attr, getattr(owner, attr)))
+    setattr(owner, attr, replacement)
+
+
+def forget_rests():
+    model_routing.clear_rest(AGY, 'main')
+    for marks in (main._PIN_LIMITED, main._SIGNED_OUT, main._SIGNED_OUT_TOLD):
+        marks.clear()
+
+
+def fresh_start():
+    """Each scenario begins with no rested model and an empty call log."""
+    forget_rests()
+    engine_calls.clear()
+    progress_lines.clear()
+
+
+def providers_called():
+    return [call[0] for call in engine_calls]
+
+
+def routing_notices():
+    return [line for line in progress_lines if '↻' in str(line)]
+
+
+async def quota_then_answer(text, meta, progress, *, prov, bot=None, **_kw):
+    """Antigravity is out of quota; any other provider answers normally."""
+    record = bot or {}
+    engine_calls.append((prov, record.get('id'), record.get('muc_quyen')))
     if prov == AGY:
-        return QUOTA
-    return {'text': 'Dạ, shop còn hàng ạ.', 'files': []}
+        return QUOTA_ERROR
+    return {'text': SHOP_REPLY, 'files': []}
 
 
-async def acted_engine(text, meta, progress, *, prov, **_kw):
-    calls.append((prov, None, None))
+async def tool_then_quota(text, meta, progress, *, prov, **_kw):
+    """Starts a real tool call, then hits the quota wall."""
+    engine_calls.append((prov, None, None))
     await progress('⚙ Đang dùng công cụ: zalo_send_message')
-    return QUOTA
+    return QUOTA_ERROR
 
 
-async def progress(s):
-    lines.append(s)
+async def record_progress(line):
+    progress_lines.append(line)
 
 
-async def quiet(*_a, **_k):
+async def say_nothing(*_a, **_k):
     return ''
 
 
-try:
-    patch(main.cfgmod, 'read_settings', lambda: {'model': m})
-    patch(main, '_routing_connected_ids', lambda _s: [AGY, 'groq'])
-    patch(main.inbox, 'add', lambda text, **kw: {})
-    patch(main, '_tg_answer_engine', engine)
-    patch(main, '_chat_provider_bot', lambda _m, _b: (AGY, 'agy', '', 'gemini-3.8-pro'))
-    patch(main, '_chat_provider_kenh', lambda _m, _c, _k='': (AGY, 'agy', '', 'gemini-3.8-pro'))
-    patch(main, '_record_quality_shadow', lambda *a, **k: None)
-    patch(main, '_canh_bao_hua_suong', quiet)
-
-    def turn(text, chat, bot=None, channel='zalo'):
-        return asyncio.run(
-            main._tg_answer(
-                text, {'chat_id': chat}, progress, channel=channel, bot=bot, ghi_kho=False
-            )
+def ask(text, chat_id, bot=None, channel='zalo'):
+    return asyncio.run(
+        main._tg_answer(
+            text, {'chat_id': chat_id}, record_progress, channel=channel, bot=bot, ghi_kho=False
         )
+    )
 
-    # 1. Switch off (the default): the bot keeps its model.
-    reset()
-    calls.clear()
-    lines.clear()
-    bot = {
-        'id': 'b1',
-        'slug': 'shop',
-        'brain': 'brain',
-        'muc_quyen': 'read_docs',
-        'agent': {'brain': 'brain', 'slug': 'sales'},
-    }
-    out = turn('Shop còn hàng không?', 'c1', bot)
+
+SALES_BOT = {
+    'id': 'b1',
+    'slug': 'shop',
+    'brain': 'brain',
+    'muc_quyen': 'read_docs',
+    'agent': {'brain': 'brain', 'slug': 'sales'},
+}
+SALES_BOT_HOPPING = dict(SALES_BOT, quota_fallback=True)
+
+
+def scenario_switch_off():
+    fresh_start()
+    reply = ask('Shop còn hàng không?', 'c1', SALES_BOT)
     check(
-        'switch off: the bot does not move to another model', [c[0] for c in calls] == [AGY], calls
+        'switch off: the bot does not move to another model',
+        providers_called() == [AGY],
+        engine_calls,
     )
     check(
         'switch off: the customer gets the error as before',
-        isinstance(out, str) and 'quota' in out,
-        out,
+        isinstance(reply, str) and 'quota' in reply,
+        reply,
     )
 
-    # 2. Switch on: the next model of the order answers, as the same bot.
-    reset()
-    calls.clear()
-    lines.clear()
-    bot_on = dict(bot, quota_fallback=True)
-    out = turn('Shop còn hàng không?', 'c2', bot_on)
+
+def scenario_switch_on():
+    fresh_start()
+    reply = ask('Shop còn hàng không?', 'c2', SALES_BOT_HOPPING)
     check(
         'switch on: the turn moves to the next model of the order',
-        [c[0] for c in calls] == [AGY, 'groq'],
-        calls,
+        providers_called() == [AGY, 'groq'],
+        engine_calls,
     )
-    check(
-        'the same bot answers there (its record, Agent and access level)',
-        calls[-1][1:] == ('b1', 'read_docs') if calls else False,
-        calls,
-    )
+    same_bot = engine_calls[-1][1:] == ('b1', 'read_docs') if engine_calls else False
+    check('the same bot answers there (its record, Agent and access level)', same_bot, engine_calls)
     check(
         'the customer gets the real answer',
-        isinstance(out, dict) and out.get('text') == 'Dạ, shop còn hàng ạ.',
-        out,
+        isinstance(reply, dict) and reply.get('text') == SHOP_REPLY,
+        reply,
     )
-    check('the customer never sees the routing line', not any('↻' in str(s) for s in lines), lines)
+    check('the customer never sees the routing line', not routing_notices(), progress_lines)
     check(
         'the model out of quota rests, so the next turns start elsewhere',
         bool(main._PIN_LIMITED.get(AGY)),
         main._PIN_LIMITED,
     )
 
-    # 3. A tool already ran: nothing runs twice.
-    reset()
-    calls.clear()
-    lines.clear()
-    patch(main, '_tg_answer_engine', acted_engine)
-    out = turn('Gửi báo giá giúp mình', 'c3', bot_on)
+
+def scenario_tool_already_used():
+    fresh_start()
+    swap(main, '_tg_answer_engine', tool_then_quota)
+    reply = ask('Gửi báo giá giúp mình', 'c3', SALES_BOT_HOPPING)
     check(
         'switch on, tool already called: no second run',
-        [c[0] for c in calls] == [AGY] and isinstance(out, str),
-        calls,
+        providers_called() == [AGY] and isinstance(reply, str),
+        engine_calls,
     )
 
-    # 4. The owner's own channel still hops on quota, and is told.
-    reset()
-    calls.clear()
-    lines.clear()
-    patch(main, '_tg_answer_engine', engine)
-    out = turn('Doanh thu hôm nay?', 'owner1', None, channel='telegram')
+
+def scenario_owner_channel():
+    fresh_start()
+    swap(main, '_tg_answer_engine', quota_then_answer)
+    reply = ask('Doanh thu hôm nay?', 'owner1', None, channel='telegram')
     check(
         'owner: the turn moves on as before',
-        [c[0] for c in calls] == [AGY, 'groq'] and isinstance(out, dict),
-        calls,
+        providers_called() == [AGY, 'groq'] and isinstance(reply, dict),
+        engine_calls,
     )
-    check('owner: one line says why', sum(1 for s in lines if '↻' in str(s)) == 1, lines)
-finally:
-    reset()
-    for obj, name, value in saved.values():
-        setattr(obj, name, value)
+    check('owner: one line says why', len(routing_notices()) == 1, progress_lines)
 
-# 5. The switch is stored per bot, off by default, and the page sends it.
+
+try:
+    swap(main.cfgmod, 'read_settings', lambda: {'model': MODEL_SETTINGS})
+    swap(main, '_routing_connected_ids', lambda _s: [AGY, 'groq'])
+    swap(main.inbox, 'add', lambda text, **kw: {})
+    swap(main, '_tg_answer_engine', quota_then_answer)
+    swap(main, '_chat_provider_bot', lambda _m, _b: AGY_ROUTE)
+    swap(main, '_chat_provider_kenh', lambda _m, _c, _k='': AGY_ROUTE)
+    swap(main, '_record_quality_shadow', lambda *a, **k: None)
+    swap(main, '_canh_bao_hua_suong', say_nothing)
+
+    scenario_switch_off()
+    scenario_switch_on()
+    scenario_tool_already_used()
+    scenario_owner_channel()
+finally:
+    forget_rests()
+    for owner, attr, value in originals.values():
+        setattr(owner, attr, value)
+
+
+def read_source(path):
+    return path.read_text(encoding='utf-8')
+
+
+# The switch lives on each bot record, starts off, and the bot page sends it.
 check('a bot without the switch has it off', chatbot_store.quota_fallback_on({}) is False)
 check('the store accepts the switch from the form', 'quota_fallback' in chatbot_store._PATCHABLE)
-src = (SERVER / 'chatbot_store.py').read_text(encoding='utf-8')
+
+store_code = read_source(SERVER / 'chatbot_store.py')
 check(
     "a new bot keeps the form's value",
-    "'quota_fallback': clean_bat(field('quota_fallback'))" in src,
+    "'quota_fallback': clean_bat(field('quota_fallback'))" in store_code,
 )
-check('an edit keeps it', "'quota_fallback': _switch('quota_fallback')" in src)
-mainsrc = (SERVER / 'main.py').read_text(encoding='utf-8')
+check('an edit keeps it', "'quota_fallback': _switch('quota_fallback')" in store_code)
+
+main_code = read_source(SERVER / 'main.py')
 check(
     'creating a bot accepts it',
-    'quota_fallback: str = Form("")' in mainsrc and '"quota_fallback": quota_fallback' in mainsrc,
+    'quota_fallback: str = Form("")' in main_code
+    and '"quota_fallback": quota_fallback' in main_code,
 )
-js = (ROOT / 'dashboard/chatbots.js').read_text(encoding='utf-8')
-check(
-    'the bot page has the switch and sends it',
-    bool(re.search(r"tickRow\(\s*'cbQuotaFallback',", js))
-    and "quota_fallback: flag(tickOf('#cbQuotaFallback'))" in js
-    and "const flag = (on) => (on ? '1' : '0');" in js,
-)
+
+page_code = read_source(ROOT / 'dashboard/chatbots.js')
+has_tick_row = bool(re.search(r"tickRow\(\s*'cbQuotaFallback',", page_code))
+sends_flag = "quota_fallback: flag(tickOf('#cbQuotaFallback'))" in page_code
+flag_helper = "const flag = (on) => (on ? '1' : '0');" in page_code
+check('the bot page has the switch and sends it', has_tick_row and sends_flag and flag_helper)
+
 for lang in ('vi', 'en'):
-    d = json.loads((ROOT / f'dashboard/i18n/{lang}.json').read_text(encoding='utf-8'))
+    words = json.loads(read_source(ROOT / f'dashboard/i18n/{lang}.json'))
     check(
         f'its words exist in {lang}',
-        bool(d.get('cb.quota_fallback')) and bool(d.get('cb.hint_quota_fallback')),
+        bool(words.get('cb.quota_fallback')) and bool(words.get('cb.hint_quota_fallback')),
     )
 
-if fails:
-    print(f'\nFAIL - test_bot_quota_fallback: {len(fails)}')
+if failures:
+    print(f'\nFAIL - test_bot_quota_fallback: {len(failures)}')
     raise SystemExit(1)
 print('\nOK - test_bot_quota_fallback: all pass')

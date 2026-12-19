@@ -1,22 +1,24 @@
-"""Codex bị ngắt WebSocket: không hiện lỗi đỏ, và lượt sau đi thẳng HTTPS.
+"""When Codex loses its WebSocket, no red error appears and the next turn goes straight to HTTPS.
 
-    python tests/run.py codex_ket_noi_lai      (KHÔNG mạng)
+    python tests/run.py codex_ket_noi_lai      (offline)
 
-Bug trên VPS: mỗi lượt chat bằng ChatGPT hiện liền bốn năm bong bóng
-"Codex: Reconnecting... 2/5 (stream disconnected before completion: websocket closed by server
-before response.completed)". Hai tầng hỏng:
+On the VPS every ChatGPT chat turn showed four or five bubbles in a row reading "Codex:
+Reconnecting... 2/5 (stream disconnected before completion: websocket closed by server before
+response.completed)". Two separate faults were behind it:
 
-  1. Đó là Codex TỰ thử lại (sau 5 lần nó lùi về HTTPS), lượt chưa hỏng, nhưng `codex exec
-     --json` in nó thành sự kiện `error` và Naota đẩy thẳng lên thành bong bóng lỗi.
-  2. `codex exec` là tiến trình mới mỗi lượt nên không nhớ đã lùi: lượt nào cũng mất năm lần
-     thử WebSocket trước. Không có cờ tắt (features.responses_websockets đã bị gỡ, provider
-     `openai` cấm ghi đè), nên Naota khai provider riêng cùng địa chỉ ChatGPT với
+  1. Those lines are Codex retrying by itself (after five tries it moves to HTTPS) and the turn
+     is still fine, but `codex exec --json` prints them as `error` events and Naota showed each
+     one as an error bubble.
+  2. Each turn starts a new `codex exec`, which has forgotten the earlier fallback, so every
+     turn spent five WebSocket attempts first. There is no switch to turn that off (the
+     features.responses_websockets flag is gone and the built-in `openai` provider cannot be
+     overridden), so Naota declares its own provider for the same ChatGPT address with
      supports_websockets=false.
 
-File này dựng một Codex CLI giả in đúng khuôn JSONL đó và soi cả hai tầng.
+A stand-in Codex CLI below prints that exact JSONL shape so both faults can be checked.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import asyncio
 import json
 import os
@@ -25,167 +27,158 @@ import tempfile
 import time
 from pathlib import Path
 
-TMP = Path(tempfile.mkdtemp(prefix='naota-codexws-'))
-os.environ['NAOTA_STATE_DIR'] = str(TMP / 'state')
-os.environ['CODEX_HOME'] = str(TMP / 'codexhome')
-(TMP / 'state').mkdir()
-(TMP / 'codexhome').mkdir()
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-codexws-'))
+CODEX_HOME = SCRATCH / 'codexhome'
+os.environ['NAOTA_STATE_DIR'] = str(SCRATCH / 'state')
+os.environ['CODEX_HOME'] = str(CODEX_HOME)
+(SCRATCH / 'state').mkdir()
+CODEX_HOME.mkdir()
 os.environ.pop('NAOTA_CODEX_TRANSPORT', None)
 
 import claude_cli  # noqa: E402
 from claude_cli import CodexCLI  # noqa: E402
 
-_fails = []
+failures = []
 
-
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
-
-
-MARK = Path(os.environ['NAOTA_STATE_DIR']) / 'codex_ws_hong.json'
-RECON = (
+BROKEN_WS_MARK = SCRATCH / 'state' / 'codex_ws_hong.json'
+RECONNECTING = (
     'Reconnecting... 2/5 (stream disconnected before completion: websocket closed by '
     'server before response.completed)'
 )
+FALLBACK_NOTE = 'Falling back from WebSockets to HTTPS transport. x'
+HTTP_PROVIDER = claude_cli.CODEX_HTTP_PROVIDER
+PICKS_HTTP = f'model_provider="{HTTP_PROVIDER}"'
+is_retry_notice = claude_cli.la_thong_bao_ket_noi_lai
 
 
-def co_http(args):
-    return f'model_provider="{claude_cli.CODEX_HTTP_PROVIDER}"' in args
+def check(label, passed, shown=''):
+    tail = f'  [{shown}]' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-def args_moi():
-    c = CodexCLI(cwd=str(TMP))
-    c.cli_path = 'codex'
-    return c._build_args()
+def fresh_argv():
+    cli = CodexCLI(cwd=str(SCRATCH))
+    cli.cli_path = 'codex'
+    return cli._build_args()
 
 
-# 1) Nhận diện tin thử lại.
-check('nhận ra Reconnecting n/5', claude_cli.la_thong_bao_ket_noi_lai(RECON))
+def forces_http(argv=None):
+    return PICKS_HTTP in (fresh_argv() if argv is None else argv)
+
+
+def play(events, keep_unicode=True):
+    """Run one CodexCLI turn whose child process prints `events` as JSONL."""
+    prints = [
+        f'print(json.dumps({json.dumps(event, ensure_ascii=not keep_unicode)}), flush=True)'
+        for event in events
+    ]
+    source = 'import json\n' + '\n'.join(prints)
+    cli = CodexCLI(cwd=str(SCRATCH))
+    cli.cli_path = sys.executable
+    cli._build_args = lambda: [sys.executable, '-c', source]
+
+    async def collect():
+        return [frame async for frame in cli.query('chào')]
+
+    return asyncio.run(collect())
+
+
+def write_codex_config(text):
+    (CODEX_HOME / 'config.toml').write_text(text, encoding='utf-8')
+
+
+def mark_ws_broken(seconds_ago):
+    BROKEN_WS_MARK.write_text(json.dumps({'ts': time.time() - seconds_ago}), encoding='utf-8')
+
+
+# Which lines count as a retry notice.
+check('a "Reconnecting n/5" line is a retry notice', is_retry_notice(RECONNECTING))
+check('the HTTPS fallback line is a retry notice', is_retry_notice(FALLBACK_NOTE))
 check(
-    'nhận ra lùi về HTTPS',
-    claude_cli.la_thong_bao_ket_noi_lai('Falling back from WebSockets to HTTPS transport. x'),
+    'a real error, or nothing, is not swallowed',
+    not is_retry_notice('unexpected status 401 Unauthorized') and not is_retry_notice(''),
 )
+status_line = claude_cli.cau_ket_noi_lai(RECONNECTING)
 check(
-    'lỗi thật không bị nuốt',
-    not claude_cli.la_thong_bao_ket_noi_lai('unexpected status 401 Unauthorized')
-    and not claude_cli.la_thong_bao_ket_noi_lai(''),
-)
-check(
-    'câu trạng thái tiếng Việt có số lần',
-    claude_cli.cau_ket_noi_lai(RECON)
-    == 'Kết nối tới ChatGPT bị ngắt, Codex đang tự kết nối lại (lần 2/5)…',
-    claude_cli.cau_ket_noi_lai(RECON),
+    'the Vietnamese status line carries the attempt count',
+    status_line == 'Kết nối tới ChatGPT bị ngắt, Codex đang tự kết nối lại (lần 2/5)…',
+    status_line,
 )
 
-# 2) Máy khoẻ: để Codex tự dùng WebSocket như mặc định.
-check('mặc định: không ép HTTPS', not co_http(args_moi()))
+# A healthy machine leaves Codex on its default WebSocket transport.
+check('by default HTTPS is not forced', not forces_http())
 
-# 3) Một lượt gặp WebSocket hỏng: không có sự kiện lỗi, vẫn ra câu trả lời, nhớ dấu hỏng.
-fake = [
+# A turn with a broken WebSocket: no error frame, the answer still arrives, the fault is noted.
+broken_ws_turn = [
     {'type': 'thread.started', 'thread_id': 't-ws'},
-    {'type': 'error', 'message': RECON},
-    {'type': 'error', 'message': RECON.replace('2/5', '5/5')},
-    {
-        'type': 'item.completed',
-        'item': {
-            'id': 'i0',
-            'type': 'error',
-            'message': 'Falling back from WebSockets to HTTPS transport. x',
-        },
-    },
+    {'type': 'error', 'message': RECONNECTING},
+    {'type': 'error', 'message': RECONNECTING.replace('2/5', '5/5')},
+    {'type': 'item.completed', 'item': {'id': 'i0', 'type': 'error', 'message': FALLBACK_NOTE}},
     {'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Dạ xong.'}},
     {'type': 'turn.completed', 'usage': {'input_tokens': 10, 'output_tokens': 2}},
 ]
-script = 'import json\n' + '\n'.join(
-    f'print(json.dumps({json.dumps(ev, ensure_ascii=False)}), flush=True)' for ev in fake
-)
-cli = CodexCLI(cwd=str(TMP))
-cli.cli_path = sys.executable
-cli._build_args = lambda: [sys.executable, '-c', script]
-
-
-async def _gom():
-    return [e async for e in cli.query('chào')]
-
-
-evs = asyncio.run(_gom())
-loai = [e.get('type') for e in evs]
-check('không có sự kiện error nào', 'error' not in loai, loai)
-check('ba tin thử lại thành sự kiện retry', loai.count('retry') == 3, loai)
+frames = play(broken_ws_turn)
+kinds = [frame.get('type') for frame in frames]
+final = next((frame for frame in frames if frame.get('type') == 'final'), {})
+check('not a single error frame', 'error' not in kinds, kinds)
+check('the three retry lines become retry frames', kinds.count('retry') == 3, kinds)
 check(
-    'không biến tin thử lại thành bước tool', 'item' not in loai and 'tool_call' not in loai, loai
+    'retry lines do not show up as tool steps',
+    'item' not in kinds and 'tool_call' not in kinds,
+    kinds,
 )
-check(
-    'vẫn ra câu trả lời',
-    next((e for e in evs if e.get('type') == 'final'), {}).get('content') == 'Dạ xong.',
-)
-check('ghi dấu WebSocket hỏng', MARK.is_file())
+check('the answer still comes through', final.get('content') == 'Dạ xong.')
+check('the broken WebSocket is remembered on disk', BROKEN_WS_MARK.is_file())
 
-# 4) Lượt sau đi thẳng HTTPS với provider riêng đúng khuôn đã thử thật.
-a = args_moi()
-check('sau khi hỏng: ép HTTPS', co_http(a), a)
+# The next turn goes to HTTPS through the custom provider, set up the way it was tried for real.
+argv = fresh_argv()
+provider_prefix = f'model_providers.{HTTP_PROVIDER}.'
+check('after the fault HTTPS is forced', forces_http(argv), argv)
 check(
-    'provider riêng tắt WebSocket và dùng đăng nhập ChatGPT',
-    f'model_providers.{claude_cli.CODEX_HTTP_PROVIDER}.supports_websockets=false' in a
-    and f'model_providers.{claude_cli.CODEX_HTTP_PROVIDER}.requires_openai_auth=true' in a
-    and f'model_providers.{claude_cli.CODEX_HTTP_PROVIDER}.base_url="https://chatgpt.com/backend-api/codex"'
-    in a,
+    'the custom provider turns WebSocket off and signs in with ChatGPT',
+    f'{provider_prefix}supports_websockets=false' in argv
+    and f'{provider_prefix}requires_openai_auth=true' in argv
+    and f'{provider_prefix}base_url="https://chatgpt.com/backend-api/codex"' in argv,
 )
+check('the -c flags come before the exec subcommand', argv.index('exec') > argv.index(PICKS_HTTP))
 check(
-    'cờ -c đứng TRƯỚC subcommand exec',
-    a.index('exec') > a.index(f'model_provider="{claude_cli.CODEX_HTTP_PROVIDER}"'),
-)
-check(
-    "không dùng tên provider dựng sẵn 'openai' (Codex cấm ghi đè)",
-    not any(x.startswith('model_providers.openai.') for x in a),
+    "the built-in 'openai' provider is never overridden (Codex forbids it)",
+    not any(item.startswith('model_providers.openai.') for item in argv),
 )
 
-# 5) Dấu hỏng hết hạn → thử lại WebSocket.
-MARK.write_text(json.dumps({'ts': time.time() - 4 * 86400}), encoding='utf-8')
-check('dấu cũ quá hạn: về WebSocket', not co_http(args_moi()))
+# After four days the mark has expired and WebSocket gets another chance.
+mark_ws_broken(4 * 86400)
+check('an expired mark goes back to WebSocket', not forces_http())
 
-# 6) Cờ môi trường.
+# The environment switch beats the mark in both directions.
 os.environ['NAOTA_CODEX_TRANSPORT'] = 'http'
-check('NAOTA_CODEX_TRANSPORT=http: luôn HTTPS', co_http(args_moi()))
-MARK.write_text(json.dumps({'ts': time.time()}), encoding='utf-8')
+check('NAOTA_CODEX_TRANSPORT=http always forces HTTPS', forces_http())
+mark_ws_broken(0)
 os.environ['NAOTA_CODEX_TRANSPORT'] = 'ws'
-check('NAOTA_CODEX_TRANSPORT=ws: không ép dù vừa hỏng', not co_http(args_moi()))
-os.environ.pop('NAOTA_CODEX_TRANSPORT')
+check('NAOTA_CODEX_TRANSPORT=ws does not force it even right after a fault', not forces_http())
+del os.environ['NAOTA_CODEX_TRANSPORT']
 
-# 7) Người dùng tự trỏ Codex sang provider khác → Naota không giành.
-(Path(os.environ['CODEX_HOME']) / 'config.toml').write_text(
-    'model_provider = "ollama"\n', encoding='utf-8'
-)
-check('config.toml có model_provider riêng: không ép HTTPS', not co_http(args_moi()))
-(Path(os.environ['CODEX_HOME']) / 'config.toml').write_text(
-    'model_provider = "openai"\n', encoding='utf-8'
-)
-check('config.toml để openai: vẫn ép HTTPS khi vừa hỏng', co_http(args_moi()))
+# A provider the user picked in config.toml is left in charge.
+write_codex_config('model_provider = "ollama"\n')
+check('a custom model_provider in config.toml: HTTPS not forced', not forces_http())
+write_codex_config('model_provider = "openai"\n')
+check('config.toml set to openai: HTTPS is still forced after a fault', forces_http())
 
-# 8) Lỗi thật vẫn là lỗi.
-fake2 = [
+# A real failure must still show as an error.
+failed_turn = [
     {'type': 'thread.started', 'thread_id': 't2'},
     {'type': 'turn.failed', 'error': {'message': 'unexpected status 401'}},
 ]
-cli._build_args = lambda: [
-    sys.executable,
-    '-c',
-    'import json\n' + '\n'.join(f'print(json.dumps({json.dumps(ev)}), flush=True)' for ev in fake2),
-]
-evs2 = asyncio.run(_gom())
+frames = play(failed_turn, keep_unicode=False)
 check(
-    'turn.failed vẫn báo lỗi',
-    any(e.get('type') == 'error' and '401' in e.get('content', '') for e in evs2),
+    'turn.failed is still reported as an error',
+    any(frame.get('type') == 'error' and '401' in frame.get('content', '') for frame in frames),
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('TẤT CẢ OK')

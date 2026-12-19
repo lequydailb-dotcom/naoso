@@ -1,12 +1,13 @@
-"""kept.Value: the event loop answers from memory instead of waiting on the disk.
+"""Checks for kept.Value: on the event loop a slow disk read is answered from memory.
 
-    python tests/run.py kept_values      (no network)
+Run alone with `python tests/run.py kept_values` (needs no network).
 
-Background (2026-11-13): GET /health/loop on the owner's VPS showed a single stat or small read
-taking seconds, once 93 of them. Five places read the disk straight from the event loop, so one
-slow disk froze the whole server, worst of all right after an update. The first half of this file
-pins down how `kept.Value` behaves; the second half takes each place that now uses it, makes the
-read behind it hang, and checks the loop still gets the last known value immediately.
+Why this exists (2026-11-13): /health/loop on the owner's VPS showed plain stats and tiny reads
+blocking for seconds, 93 of them in one sample. Five call sites touched the disk directly from
+the event loop, so one sluggish disk stalled every request, most visibly just after an update.
+The first group of tests fixes the contract of `kept.Value` itself. The second group takes every
+call site that was moved onto it, makes the underlying read hang, and confirms the loop still
+gets the previous answer straight away. The last group reads the server source for the wiring.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -18,16 +19,16 @@ import pytest
 
 import kept
 
-# Anything slower than this on the loop means it sat waiting for the disk.
-NOT_WAITED = 2.0
+# A call on the loop that takes longer than this was blocked on the disk.
+BLOCKED_AFTER_S = 2.0
 
 
 @pytest.fixture(autouse=True)
-def _clock(monkeypatch):
-    """Keep timing out of the results.
+def _steady_timing(monkeypatch):
+    """Take wall-clock luck out of the outcome.
 
-    Values are made old with `make_stale()`, never by sleeping past RECHECK_S. A working read
-    gets a roomy WAIT_S, and a hanging read waits on a gate that the test itself opens.
+    Tests age a value with `age_out()` instead of sleeping through RECHECK_S. Reads that work
+    get a generous WAIT_S; reads that must hang block on an Event the test releases itself.
     """
     monkeypatch.setattr(kept, 'RECHECK_S', 30.0)
     monkeypatch.setattr(kept, 'WAIT_S', 5.0)
@@ -35,77 +36,85 @@ def _clock(monkeypatch):
 
 
 @pytest.fixture
-def gates():
-    """Factory of gates for hanging reads. Every gate is opened at teardown so no thread leaks."""
-    opened_later = []
+def release_later():
+    """Hand out Events for reads that should hang; all of them get set when the test ends,
+    so no helper thread is left waiting."""
+    handed_out = []
 
-    def new_gate():
-        gate = threading.Event()
-        opened_later.append(gate)
-        return gate
+    def make_event():
+        event = threading.Event()
+        handed_out.append(event)
+        return event
 
-    yield new_gate
-    for gate in opened_later:
-        gate.set()
+    yield make_event
+    for event in handed_out:
+        event.set()
 
 
-def make_stale(value, seconds=1000.0):
-    """Shift the stored timestamp back so the value looks `seconds` old."""
+def age_out(value, seconds=1000.0):
+    """Pretend `value` was stored `seconds` ago by moving its timestamp back."""
     key, stored, stored_at = value._state
     value._state = (key, stored, stored_at - seconds)
     return value
 
 
-def wait_until(condition, seconds=10.0):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if condition():
-            return True
+def eventually(predicate, timeout_s=10.0):
+    """Poll `predicate` until it holds or the timeout passes; return its last answer."""
+    give_up_at = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() >= give_up_at:
+            return predicate()
         time.sleep(0.005)
-    return condition()
+    return True
 
 
-class FakeDisk:
-    """A read that counts successful calls, and can be told to hang on a gate or to fail."""
+class CountingReader:
+    """Stands in for a disk read. Each successful call returns the next integer.
+
+    Set `blocker` to an Event to make calls hang until it is set, or `broken` to make them
+    raise OSError.
+    """
 
     def __init__(self):
         self.reads = 0
-        self.fail = False
-        self.gate = None
+        self.broken = False
+        self.blocker = None
 
     def __call__(self):
-        if self.gate is not None:
-            self.gate.wait(30)
-        if self.fail:
+        if self.blocker:
+            self.blocker.wait(30)
+        if self.broken:
             raise OSError('disk says no')
         self.reads += 1
         return self.reads
 
 
-def timed_on_loop(call):
-    """Call `call()` inside a running event loop; return (its result, seconds spent)."""
+def call_inside_loop(fn):
+    """Run `fn()` from inside a live event loop and return (result, elapsed seconds)."""
 
-    async def body():
-        started = time.monotonic()
-        result = call()
-        return result, time.monotonic() - started
+    async def runner():
+        began = time.monotonic()
+        outcome = fn()
+        return outcome, time.monotonic() - began
 
-    return asyncio.run(body())
-
-
-def repeat_on_loop(call, times):
-    async def body():
-        return [call() for _ in range(times)]
-
-    return asyncio.run(body())
+    return asyncio.run(runner())
 
 
-def primed_value(**options):
-    """A FakeDisk and a kept.Value over it that has already been read once."""
-    disk = FakeDisk()
-    value = kept.Value(disk, **options)
+def call_inside_loop_many(fn, count):
+    """Call `fn()` `count` times from inside one live event loop and collect the results."""
+
+    async def runner():
+        return [fn() for _ in range(count)]
+
+    return asyncio.run(runner())
+
+
+def warmed_value(**options):
+    """Build a CountingReader plus a kept.Value on top of it, already read once."""
+    reader = CountingReader()
+    value = kept.Value(reader, **options)
     value.get()
-    return disk, value
+    return reader, value
 
 
 def server_source(filename):
@@ -113,301 +122,306 @@ def server_source(filename):
 
 
 def body_after(source, opening, stop):
-    """The text of `source` between `opening` and the next `stop`."""
+    """The part of `source` that follows `opening`, cut at the first `stop` after it."""
     return source.split(opening, 1)[1].split(stop, 1)[0]
 
 
-# == how kept.Value behaves ==
+# ---- the contract of kept.Value ----
 
 
-def test_other_threads_read_for_themselves_every_time():
-    value = kept.Value(FakeDisk())
+def test_off_loop_callers_always_read_fresh():
+    value = kept.Value(CountingReader())
     assert [value.get(), value.get(), value.get()] == [1, 2, 3]
 
 
-def test_fresh_s_is_honoured_by_every_caller_and_can_be_a_function():
-    freshness = {'s': 3600.0}
-    value = kept.Value(FakeDisk(), fresh_s=lambda: freshness['s'])
+def test_fresh_s_applies_to_all_callers_and_may_be_callable():
+    window = {'s': 3600.0}
+    value = kept.Value(CountingReader(), fresh_s=lambda: window['s'])
     assert value.get() == 1 and value.get() == 1
-    assert timed_on_loop(value.get)[0] == 1
-    freshness['s'] = 0.0
+    assert call_inside_loop(value.get)[0] == 1
+    window['s'] = 0.0
     assert value.get() == 2
 
 
-def test_the_loop_reuses_a_recent_value_without_asking():
-    disk, value = primed_value()
-    assert repeat_on_loop(value.get, 50) == [1] * 50 and disk.reads == 1
+def test_loop_reuses_a_young_value_and_skips_the_read():
+    reader, value = warmed_value()
+    assert call_inside_loop_many(value.get, 50) == [1] * 50 and reader.reads == 1
 
 
-def test_on_a_healthy_disk_the_loop_gets_the_new_value():
-    _, value = primed_value()
-    assert timed_on_loop(make_stale(value).get)[0] == 2
+def test_loop_sees_the_refreshed_value_when_the_disk_answers():
+    _, value = warmed_value()
+    assert call_inside_loop(age_out(value).get)[0] == 2
 
 
-def test_on_a_stalled_disk_the_loop_gets_the_last_value_at_once(monkeypatch, gates):
+def test_loop_gets_the_previous_value_straight_away_when_the_disk_hangs(monkeypatch, release_later):
     monkeypatch.setattr(kept, 'WAIT_S', 0.02)
-    disk, value = primed_value()
-    disk.gate = gates()  # from here on the disk does not answer
-    first, first_took = timed_on_loop(make_stale(value).get)
-    assert first == 1 and first_took < NOT_WAITED, (first, first_took)
+    reader, value = warmed_value()
+    reader.blocker = release_later()  # every read from now on hangs
+    got, elapsed = call_inside_loop(age_out(value).get)
+    assert got == 1 and elapsed < BLOCKED_AFTER_S, (got, elapsed)
     assert value.late == 1
-    second, second_took = timed_on_loop(value.get)
-    assert second == 1 and second_took < NOT_WAITED and value.late == 1, (
-        second,
-        second_took,
+    again, elapsed_again = call_inside_loop(value.get)
+    assert again == 1 and elapsed_again < BLOCKED_AFTER_S and value.late == 1, (
+        again,
+        elapsed_again,
         value.late,
     )
-    disk.gate.set()  # the disk wakes up and the late read lands after the callers moved on
-    assert wait_until(lambda: not value._busy)
-    assert timed_on_loop(value.get)[0] == 2 and disk.reads == 2
+    reader.blocker.set()  # the read finally returns, long after the caller went on
+    assert eventually(lambda: not value._busy)
+    assert call_inside_loop(value.get)[0] == 2 and reader.reads == 2
 
 
-def test_drop_makes_the_next_call_read_and_discards_a_read_that_started_before(monkeypatch, gates):
+def test_drop_forces_a_reread_and_throws_away_an_older_read_in_flight(monkeypatch, release_later):
     monkeypatch.setattr(kept, 'WAIT_S', 0.02)
-    disk, value = primed_value()
-    disk.gate = gates()
-    timed_on_loop(make_stale(value).get)  # a helper read is now stuck on the old files
-    value.drop()  # Naota itself changed the files
-    disk.gate.set()
-    # The stuck read finishes now, but what it read is outdated and must be thrown away.
-    assert wait_until(lambda: not value._busy)
+    reader, value = warmed_value()
+    reader.blocker = release_later()
+    call_inside_loop(age_out(value).get)  # leaves a helper read hanging on the old files
+    value.drop()  # as if Naota had just written those files itself
+    reader.blocker.set()
+    # That hanging read now completes, but it saw the old files, so its result is discarded.
+    assert eventually(lambda: not value._busy)
     assert value.age() is None
-    disk.gate = None
-    reads_so_far = disk.reads
-    assert timed_on_loop(value.get)[0] == reads_so_far + 1 and value.age() is not None
+    reader.blocker = None
+    completed = reader.reads
+    assert call_inside_loop(value.get)[0] == completed + 1 and value.age() is not None
 
 
-def test_a_changed_key_is_read_at_once():
-    current = {'k': '/a'}
-    value = kept.Value(FakeDisk(), fresh_s=3600.0, key=lambda: current['k'])
+def test_a_new_key_triggers_an_immediate_read():
+    path = {'k': '/a'}
+    value = kept.Value(CountingReader(), fresh_s=3600.0, key=lambda: path['k'])
     assert value.get() == 1 and value.get() == 1
-    current['k'] = '/b'
-    assert timed_on_loop(value.get)[0] == 2
+    path['k'] = '/b'
+    assert call_inside_loop(value.get)[0] == 2
 
 
-def test_a_failing_helper_read_keeps_the_value_and_is_not_retried_on_every_call(monkeypatch):
-    disk, value = primed_value()
-    make_stale(value)
-    disk.fail = True
-    helper_runs = []
-    original_behind = kept._behind
+def test_failed_helper_read_keeps_the_old_value_and_backs_off(monkeypatch):
+    reader, value = warmed_value()
+    age_out(value)
+    reader.broken = True
+    attempts = []
+    real_behind = kept._behind
 
-    def counting_behind(job):
-        helper_runs.append(1)
-        original_behind(job)
+    def tracked_behind(job):
+        attempts.append(1)
+        real_behind(job)
 
-    monkeypatch.setattr(kept, '_behind', counting_behind)
-    assert repeat_on_loop(value.get, 30) == [1] * 30
-    assert len(helper_runs) == 1  # one attempt, then quiet for RECHECK_S
-    disk.fail = False
-    monkeypatch.setattr(kept, 'RECHECK_S', 0.0)  # the quiet period is over
-    assert timed_on_loop(value.get)[0] == 2 and len(helper_runs) == 2
+    monkeypatch.setattr(kept, '_behind', tracked_behind)
+    assert call_inside_loop_many(value.get, 30) == [1] * 30
+    assert len(attempts) == 1  # tried once, then left alone until RECHECK_S passes
+    reader.broken = False
+    monkeypatch.setattr(kept, 'RECHECK_S', 0.0)  # pretend the back-off has run out
+    assert call_inside_loop(value.get)[0] == 2 and len(attempts) == 2
 
 
-def test_the_kill_switch_makes_the_loop_read_for_itself(monkeypatch):
-    _, value = primed_value()
+def test_kill_switch_sends_the_loop_back_to_reading_directly(monkeypatch):
+    _, value = warmed_value()
     monkeypatch.setenv('NAOTA_KEPT_OFF', '1')
-    assert timed_on_loop(value.get)[0] == 2 and timed_on_loop(value.get)[0] == 3
+    assert call_inside_loop(value.get)[0] == 2 and call_inside_loop(value.get)[0] == 3
 
 
-def test_keyed_keeps_one_value_per_argument_and_stays_bounded():
-    asked_for = []
+def test_keyed_holds_a_value_per_argument_within_its_limit():
+    requested = []
 
-    def read(argument):
-        asked_for.append(argument)
-        return argument.upper()
+    def shout(word):
+        requested.append(word)
+        return word.upper()
 
-    per_key = kept.Keyed(read, fresh_s=3600.0, limit=3)
-    first_round = [per_key.get('a'), per_key.get('b'), per_key.get('a')]
-    assert first_round == ['A', 'B', 'A'] and asked_for == ['a', 'b']
-    per_key.drop('a')
-    assert per_key.get('a') == 'A' and asked_for == ['a', 'b', 'a']
-    for argument in ('c', 'd', 'e', 'f'):
-        per_key.get(argument)
-    assert len(per_key._values) <= 3
-    per_key.drop()
-    assert per_key._values == {}
+    cache = kept.Keyed(shout, fresh_s=3600.0, limit=3)
+    answers = [cache.get('a'), cache.get('b'), cache.get('a')]
+    assert answers == ['A', 'B', 'A'] and requested == ['a', 'b']
+    cache.drop('a')
+    assert cache.get('a') == 'A' and requested == ['a', 'b', 'a']
+    for word in ('c', 'd', 'e', 'f'):
+        cache.get(word)
+    assert len(cache._values) <= 3
+    cache.drop()
+    assert cache._values == {}
 
 
-def test_report_lists_the_reads_the_loop_went_on_without(monkeypatch, gates):
+def test_report_names_the_reads_the_loop_did_not_wait_for(monkeypatch, release_later):
     monkeypatch.setattr(kept, 'WAIT_S', 0.02)
-    disk, value = primed_value(name='slow thing')
+    reader, value = warmed_value(name='slow thing')
 
-    def slow_rows():
+    def rows_for_it():
         return [row for row in kept.report()['slow'] if row['what'] == 'slow thing']
 
-    assert not slow_rows()
-    disk.gate = gates()
-    timed_on_loop(make_stale(value).get)
-    rows = slow_rows()
+    assert not rows_for_it()
+    reader.blocker = release_later()
+    call_inside_loop(age_out(value).get)
+    rows = rows_for_it()
     assert rows and rows[0]['late'] == 1 and kept.report()['late_total'] >= 1
-    # GET /health/loop is where the owner sees this report.
-    health_loop = body_after(server_source('main.py'), 'async def health_loop():', '\n\n\n')
-    assert 'report = dict(loop_watch.report())' in health_loop
-    assert 'report["disk"] = kept.report()' in health_loop
+    # The owner reads this report through GET /health/loop.
+    endpoint = body_after(server_source('main.py'), 'async def health_loop():', '\n\n\n')
+    assert 'report = dict(loop_watch.report())' in endpoint
+    assert 'report["disk"] = kept.report()' in endpoint
 
 
-# == each place moved onto kept: a hanging disk must not hold the event loop ==
+# ---- every call site moved onto kept: a hung disk must leave the loop free ----
 
 
 @pytest.fixture
-def stalled(monkeypatch, gates):
-    """`stalled(owner, 'attr')` makes owner.attr hang from now on, like a disk gone quiet."""
+def hang_reads(monkeypatch, release_later):
+    """`hang_reads(module, 'name')` replaces module.name with a version that blocks first,
+    the way a read behaves once the disk stops answering."""
 
-    def make_hang(owner, attribute):
-        original = getattr(owner, attribute)
-        gate = gates()
+    def install(target, name):
+        real = getattr(target, name)
+        blocker = release_later()
 
-        def hanging(*args, **kwargs):
-            gate.wait(30)
-            return original(*args, **kwargs)
+        def blocked(*args, **kwargs):
+            blocker.wait(30)
+            return real(*args, **kwargs)
 
-        monkeypatch.setattr(owner, attribute, hanging)
+        monkeypatch.setattr(target, name, blocked)
 
     monkeypatch.setattr(kept, 'WAIT_S', 0.02)
-    return make_hang
+    return install
 
 
-def answered_without_disk(call, value):
-    """Age `value`, run `call` on the loop and insist it came back without the disk."""
-    make_stale(value)
-    result, took = timed_on_loop(call)
-    assert took < NOT_WAITED, f'the event loop waited {took:.2f} s for the disk'
-    return result
+def served_from_memory(fn, value):
+    """Age `value`, call `fn` on the loop, and fail if the call had to wait for the disk."""
+    age_out(value)
+    outcome, elapsed = call_inside_loop(fn)
+    assert elapsed < BLOCKED_AFTER_S, f'the event loop waited {elapsed:.2f} s for the disk'
+    return outcome
 
 
-def test_pack_signature_does_not_hold_the_loop(monkeypatch, stalled):
+def test_packs_signature_answers_from_memory(monkeypatch, hang_reads):
     import packs
 
     monkeypatch.setattr(packs, 'SIGNATURE_S', 0.0)
     packs.invalidate()
-    before_hang = packs.signature()
-    stalled(packs, '_signature_now')
-    assert answered_without_disk(packs.signature, packs._SIG) == before_hang
+    expected = packs.signature()
+    hang_reads(packs, '_signature_now')
+    assert served_from_memory(packs.signature, packs._SIG) == expected
     packs._SIG.drop()
 
 
-def test_catalog_does_not_hold_the_loop(monkeypatch, stalled):
+def test_connector_catalog_answers_from_memory(monkeypatch, hang_reads):
     import mcp_catalog
 
     monkeypatch.setattr(mcp_catalog, 'CHECK_S', 0.0)
     mcp_catalog.invalidate()
-    before_hang = mcp_catalog.load()
-    assert before_hang, 'the bundled catalog is expected to list connectors'
-    stalled(mcp_catalog, '_load_now')
-    assert answered_without_disk(mcp_catalog.load, mcp_catalog._LOADED) is before_hang
+    expected = mcp_catalog.load()
+    assert expected, 'the bundled catalog is expected to list connectors'
+    hang_reads(mcp_catalog, '_load_now')
+    assert served_from_memory(mcp_catalog.load, mcp_catalog._LOADED) is expected
     mcp_catalog._LOADED.drop()
     mcp_catalog._cache.update(sig=None, by_id={})
 
 
-def test_settings_do_not_hold_the_loop_and_a_save_shows_at_once(tmp_path, monkeypatch, stalled):
+def test_settings_answer_from_memory_and_a_save_is_seen_at_once(tmp_path, monkeypatch, hang_reads):
     import config
 
     monkeypatch.setattr(config, 'SETTINGS_PATH', tmp_path / 'settings.json')
-    settings = config.read_settings()
+    current = config.read_settings()
 
-    def save_and_read_on_loop(name):
-        settings['workspace_name'] = name
-        config.write_settings(settings)
-        return timed_on_loop(config.read_settings)[0]['workspace_name']
+    def save_then_read(name):
+        current['workspace_name'] = name
+        config.write_settings(current)
+        return call_inside_loop(config.read_settings)[0]['workspace_name']
 
-    assert save_and_read_on_loop('one') == 'one'
-    # Saved through Naota, so it must show without waiting out RECHECK_S.
-    assert save_and_read_on_loop('two') == 'two'
-    stalled(config, '_settings_sig_now')
-    assert (
-        answered_without_disk(config.read_settings, config._SETTINGS_SIG)['workspace_name'] == 'two'
-    )
+    assert save_then_read('one') == 'one'
+    # Naota wrote it itself, so the new name must appear without waiting for RECHECK_S.
+    assert save_then_read('two') == 'two'
+    hang_reads(config, '_settings_sig_now')
+    from_memory = served_from_memory(config.read_settings, config._SETTINGS_SIG)
+    assert from_memory['workspace_name'] == 'two'
     config._SETTINGS_SIG.drop()
 
 
-def test_the_account_check_of_every_signed_in_request_uses_the_same_kept_signature():
+def test_signed_in_request_guard_shares_the_kept_settings_signature():
     guard = body_after(server_source('config.py'), 'def auth_guard_check(', '\ndef ')
     assert '_SETTINGS_SIG.get()' in guard and 'SETTINGS_PATH.stat()' not in guard
 
 
-def test_channel_accounts_do_not_hold_the_loop_and_a_save_shows_at_once(
-    tmp_path, monkeypatch, stalled
+def test_channel_accounts_answer_from_memory_and_a_save_is_seen_at_once(
+    tmp_path, monkeypatch, hang_reads
 ):
-    import channel_accounts as ca
+    import channel_accounts
 
-    monkeypatch.setattr(ca, 'STORE_PATH', tmp_path / 'channel_accounts.json')
+    monkeypatch.setattr(channel_accounts, 'STORE_PATH', tmp_path / 'channel_accounts.json')
 
-    def ids_on_loop():
-        return [account['id'] for account in timed_on_loop(ca._load)[0]['accounts']]
+    def account_ids():
+        loaded = call_inside_loop(channel_accounts._load)[0]
+        return [account['id'] for account in loaded['accounts']]
 
-    ca._save({'version': 1, 'accounts': [{'id': 'a1'}]})
-    assert ids_on_loop() == ['a1']
-    ca._save({'version': 1, 'accounts': [{'id': 'a1'}, {'id': 'a2'}]})
-    assert ids_on_loop() == ['a1', 'a2']
-    # Each caller gets its own copy: emptying one must not touch the kept data.
-    mutated, other = ca._load(), ca._load()
-    mutated['accounts'].clear()
-    assert len(other['accounts']) == 2 and len(ca._load()['accounts']) == 2
-    stalled(ca, '_read_text')
-    assert len(answered_without_disk(ca._load, ca._TEXT)['accounts']) == 2
-    ca._TEXT.drop()
-
-
-def test_chatbot_store_does_not_hold_the_loop(tmp_path, monkeypatch, stalled):
-    import chatbot_store as cs
-
-    monkeypatch.setattr(cs, 'STORE_PATH', tmp_path / 'chatbots.json')
-    cs._save({'version': 1, 'bots': [{'id': 'b1', 'accounts': []}]})
-    assert [bot['id'] for bot in timed_on_loop(cs._load)[0]['bots']] == ['b1']
-    stalled(cs, '_read_text')
-    assert [bot['id'] for bot in answered_without_disk(cs._load, cs._TEXT)['bots']] == ['b1']
-    cs._TEXT.drop()
+    channel_accounts._save({'version': 1, 'accounts': [{'id': 'a1'}]})
+    assert account_ids() == ['a1']
+    channel_accounts._save({'version': 1, 'accounts': [{'id': 'a1'}, {'id': 'a2'}]})
+    assert account_ids() == ['a1', 'a2']
+    # Every caller receives a private copy, so clearing one leaves the kept data whole.
+    emptied, untouched = channel_accounts._load(), channel_accounts._load()
+    emptied['accounts'].clear()
+    assert len(untouched['accounts']) == 2 and len(channel_accounts._load()['accounts']) == 2
+    hang_reads(channel_accounts, '_read_text')
+    from_memory = served_from_memory(channel_accounts._load, channel_accounts._TEXT)
+    assert len(from_memory['accounts']) == 2
+    channel_accounts._TEXT.drop()
 
 
-def test_hub_token_and_store_mtime_do_not_hold_the_loop(tmp_path, monkeypatch, stalled):
+def test_chatbot_store_answers_from_memory(tmp_path, monkeypatch, hang_reads):
+    import chatbot_store
+
+    monkeypatch.setattr(chatbot_store, 'STORE_PATH', tmp_path / 'chatbots.json')
+    chatbot_store._save({'version': 1, 'bots': [{'id': 'b1', 'accounts': []}]})
+    loaded = call_inside_loop(chatbot_store._load)[0]
+    assert [bot['id'] for bot in loaded['bots']] == ['b1']
+    hang_reads(chatbot_store, '_read_text')
+    from_memory = served_from_memory(chatbot_store._load, chatbot_store._TEXT)
+    assert [bot['id'] for bot in from_memory['bots']] == ['b1']
+    chatbot_store._TEXT.drop()
+
+
+def test_hub_token_and_store_mtime_answer_from_memory(tmp_path, monkeypatch, hang_reads):
     import mcp_hub
 
-    token_file = tmp_path / '.hub_token'
-    monkeypatch.setattr(mcp_hub, '_TOKEN_PATH', token_file)
+    token_path = tmp_path / '.hub_token'
+    monkeypatch.setattr(mcp_hub, '_TOKEN_PATH', token_path)
     token = mcp_hub.hub_token()
-    assert token and token_file.read_text(encoding='utf-8').strip() == token
-    assert mcp_hub.hub_token() == token  # written the first time, read back afterwards
-    stalled(mcp_hub, '_token_on_disk')
-    assert answered_without_disk(mcp_hub.hub_token, mcp_hub._TOKEN) == token
-    mtime = mcp_hub._store_mtime()
-    stalled(mcp_hub, '_store_mtime_now')
-    assert answered_without_disk(mcp_hub._store_mtime, mcp_hub._STORE_MTIME) == mtime
+    assert token and token_path.read_text(encoding='utf-8').strip() == token
+    assert mcp_hub.hub_token() == token  # first call writes the file, the second reads it
+    hang_reads(mcp_hub, '_token_on_disk')
+    assert served_from_memory(mcp_hub.hub_token, mcp_hub._TOKEN) == token
+    store_mtime = mcp_hub._store_mtime()
+    hang_reads(mcp_hub, '_store_mtime_now')
+    assert served_from_memory(mcp_hub._store_mtime, mcp_hub._STORE_MTIME) == store_mtime
     mcp_hub._TOKEN.drop()
     mcp_hub._STORE_MTIME.drop()
 
 
-def test_plugin_signature_does_not_hold_the_loop_and_invalidate_drops_it(stalled):
+def test_plugin_signature_answers_from_memory_until_invalidated(hang_reads):
     import plugins_host
 
-    def vault_free_signature():
+    def signature_without_vault():
         return plugins_host._signature(None, scope_vault=False)
 
     plugins_host.invalidate()
-    before_hang = vault_free_signature()
-    stalled(plugins_host, '_signature_now')
-    kept_signature = plugins_host._SIGS._values[(None, False)]
-    assert answered_without_disk(vault_free_signature, kept_signature) == before_hang
-    plugins_host.invalidate()  # called by the Plugins page and `naota_plugin` after a change
+    expected = signature_without_vault()
+    hang_reads(plugins_host, '_signature_now')
+    stored = plugins_host._SIGS._values[(None, False)]
+    assert served_from_memory(signature_without_vault, stored) == expected
+    plugins_host.invalidate()  # what the Plugins page and `naota_plugin` call after an edit
     assert plugins_host._SIGS._values == {}
 
 
-def test_resolved_paths_come_from_memory_on_the_loop(tmp_path, stalled):
+def test_resolved_brain_paths_answer_from_memory(tmp_path, hang_reads):
     kept.forget_resolved()
-    brain_dir = tmp_path / 'brain'
-    brain_dir.mkdir()
-    resolved = kept.resolved(brain_dir)
-    assert resolved == str(brain_dir.resolve())
-    stalled(kept._RESOLVED, '_read')
-    kept_path = kept._RESOLVED._values[str(brain_dir)]
-    assert answered_without_disk(lambda: kept.resolved(brain_dir), kept_path) == resolved
+    brain = tmp_path / 'brain'
+    brain.mkdir()
+    expected = kept.resolved(brain)
+    assert expected == str(brain.resolve())
+    hang_reads(kept._RESOLVED, '_read')
+    stored = kept._RESOLVED._values[str(brain)]
+    assert served_from_memory(lambda: kept.resolved(brain), stored) == expected
     kept.forget_resolved()
 
 
-# == wiring checked in the source text ==
+# ---- wiring, read from the server source ----
 
-# Share and connect handlers that must stay plain functions so FastAPI runs them off the loop.
-SYNC_HANDLERS = (
+# These share and connect endpoints must stay plain `def` so FastAPI runs them on a worker
+# thread instead of the event loop.
+PLAIN_DEF_ENDPOINTS = (
     'share_xem',
     'share_raw',
     'share_asset',
@@ -417,75 +431,80 @@ SYNC_HANDLERS = (
 )
 
 
-def test_main_wiring():
-    source = server_source('main.py')
+def test_main_py_uses_kept_values():
+    main_py = server_source('main.py')
     assert (
-        '_DEFAULT_BRAIN_DIR = kept.Value(' in source and 'return _DEFAULT_BRAIN_DIR.get()' in source
+        '_DEFAULT_BRAIN_DIR = kept.Value(' in main_py
+        and 'return _DEFAULT_BRAIN_DIR.get()' in main_py
     )
     assert (
-        'if brain and brain != "brain" and _BRAIN_IS_DIR.get(brain):\n        return brain' in source
+        'if brain and brain != "brain" and _BRAIN_IS_DIR.get(brain):\n        return brain'
+        in main_py
     )
-    assert 'return kept.resolved(root)' in source
-    # Creating, deleting or switching the default brain through Naota is visible at once.
-    assert source.count('_brain_paths_changed()') >= 4
-    for name in SYNC_HANDLERS:
-        assert f'\ndef {name}(' in source and f'async def {name}(' not in source, name
-    health = body_after(source, 'async def health(request: Request):', '\n\n\n')
+    assert 'return kept.resolved(root)' in main_py
+    # Adding, removing or switching the default brain inside Naota shows up immediately.
+    assert main_py.count('_brain_paths_changed()') >= 4
+    for endpoint in PLAIN_DEF_ENDPOINTS:
+        assert f'\ndef {endpoint}(' in main_py and f'async def {endpoint}(' not in main_py, endpoint
+    health = body_after(main_py, 'async def health(request: Request):', '\n\n\n')
     assert 'cli_path = _HEALTH_CLI.get()' in health and 'find_claude_cli()' not in health
-    prime = body_after(source, 'async def _prime_kept_values():', '\n\n\n')
-    assert 'await asyncio.wait_for(asyncio.to_thread(warm_all), timeout=10)' in prime
+    warmup = body_after(main_py, 'async def _prime_kept_values():', '\n\n\n')
+    assert 'await asyncio.wait_for(asyncio.to_thread(warm_all), timeout=10)' in warmup
 
 
-def test_connection_health_reads_on_worker_threads():
-    source = server_source('connect_health.py')
-    loop_body = body_after(source, 'async def _loop():', '\ndef ')
+THREADED_CALLS = (
+    'for conn in await asyncio.to_thread(mcp_store.resolved, True):',
+    "await asyncio.to_thread(_oauth_facts, oauth_mcp, conn['id'])",
+    'await asyncio.to_thread(_last_notified)',
+    'await asyncio.to_thread(_save_notified, fingerprint)',
+)
+
+
+def test_connect_health_does_its_reads_on_worker_threads():
+    connect_health_py = server_source('connect_health.py')
+    loop_body = body_after(connect_health_py, 'async def _loop():', '\ndef ')
     assert 'await asyncio.to_thread(probe_engines)' in loop_body
     assert 'await startup_smoke(await asyncio.to_thread(_app_version))' in loop_body
-    for line in (
-        'for conn in await asyncio.to_thread(mcp_store.resolved, True):',
-        "await asyncio.to_thread(_oauth_facts, oauth_mcp, conn['id'])",
-        'await asyncio.to_thread(_last_notified)',
-        'await asyncio.to_thread(_save_notified, fingerprint)',
-    ):
-        assert line in source
+    for call in THREADED_CALLS:
+        assert call in connect_health_py
 
 
-def test_engine_notice_reaches_the_loop_from_a_worker_thread():
-    """probe_engines runs on a worker thread now, yet its owner notice is a coroutine that only
-    the loop can start."""
-    import connect_health as ch
+def test_engine_notice_from_a_worker_thread_runs_on_the_loop():
+    """probe_engines now runs off the loop, but the owner notice it sends is a coroutine that
+    has to be scheduled on the loop."""
+    import connect_health
 
-    delivered = []
+    received = []
 
-    async def notice(text):
-        delivered.append(text)
+    async def fake_notice(text):
+        received.append(text)
 
-    async def body():
-        ch._main_loop = asyncio.get_running_loop()
-        await asyncio.to_thread(ch._send, notice('engine down'))
-        for _ in range(50):
-            if delivered:
-                break
+    async def runner():
+        connect_health._main_loop = asyncio.get_running_loop()
+        await asyncio.to_thread(connect_health._send, fake_notice('engine down'))
+        polls = 0
+        while not received and polls < 50:
             await asyncio.sleep(0.01)
+            polls += 1
 
-    asyncio.run(body())
-    ch._main_loop = None
-    assert delivered == ['engine down']
+    asyncio.run(runner())
+    connect_health._main_loop = None
+    assert received == ['engine down']
 
 
-def test_startup_warm_pass_opens_few_sessions_at_once(monkeypatch):
+def test_startup_warm_pass_limits_concurrent_sessions(monkeypatch):
     import mcp_client
 
-    assert mcp_client.warm_parallel() == 3 < mcp_client._DIAL_SONG_SONG
-    for setting, expected in (
-        ('1', 1),
-        ('99', mcp_client._DIAL_SONG_SONG),
-        ('x', 3),
-    ):
-        monkeypatch.setenv('NAOTA_MCP_WARM_PARALLEL', setting)
-        assert mcp_client.warm_parallel() == expected
-    warm = body_after(server_source('mcp_client.py'), 'async def warm_pool(conns):', '\nasync def ')
-    assert 'gate = asyncio.Semaphore(warm_parallel())' in warm
+    dial_limit = mcp_client._DIAL_SONG_SONG
+    assert mcp_client.warm_parallel() == 3 < dial_limit
+    # Env value -> expected parallelism: taken as given, capped at the dial limit, or the default.
+    for raw, wanted in (('1', 1), ('99', dial_limit), ('x', 3)):
+        monkeypatch.setenv('NAOTA_MCP_WARM_PARALLEL', raw)
+        assert mcp_client.warm_parallel() == wanted
+    warm_pool = body_after(
+        server_source('mcp_client.py'), 'async def warm_pool(conns):', '\nasync def '
+    )
+    assert 'gate = asyncio.Semaphore(warm_parallel())' in warm_pool
 
 
 if __name__ == '__main__':

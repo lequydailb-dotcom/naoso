@@ -1,17 +1,19 @@
-"""A Store pack installed again gives its assistants back to Auto without asking (owner report 2026-11-11).
+"""Reinstalling a Store pack hands its assistants back to Auto with no prompt (owner, 2026-11-11).
 
     python tests/run.py pack_reinstall_auto
 
-No network, no model, no real brain. Through the real routes, installer and registry.
+Offline: no model and no real brain, but the real routes, installer and registry.
 
-The report: brain "PSC Advisor", pack "ECC: Engineering team" (17 assistants). Uninstall the pack and install it
-again: all 17 cards say "Auto: needs confirmation" and each one has to be opened and answered. The next reinstall
-does it again. Three things asked for, all guarded here:
+What the owner hit: in the "PSC Advisor" brain the pack "ECC: Engineering team" brings 17
+assistants. After uninstall plus install, every one of the 17 cards read "Auto: needs
+confirmation" and had to be opened and answered one at a time, and the next reinstall asked
+all over again. Three requests came out of it, and this file holds all three:
 
-1. The same pack putting its own assistant back under the same name is the same assistant: no question.
-   A file the USER wrote under an old name still asks.
-2. When the question does have to be asked, one button answers it for a whole pack.
-3. An assistant with Auto off and no open goal is never a question: nothing would start whichever way it is answered.
+1. When a pack puts its own assistant back under the same name, that is the same assistant and
+   nobody is asked. A file the OWNER wrote under an old name still triggers the question.
+2. Where a question is unavoidable, a single button answers it for the entire pack.
+3. An assistant with Auto off and no open goal never needs a question, since neither answer
+   would start anything.
 """
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
@@ -24,8 +26,9 @@ from pathlib import Path
 
 STATE = tempfile.mkdtemp(prefix='naota-pack-auto-')
 os.environ['NAOTA_STATE_DIR'] = STATE
-BR = Path(tempfile.mkdtemp(prefix='naota-pack-auto-brain-')).resolve()
-(BR / 'agents').mkdir()
+BRAIN = Path(tempfile.mkdtemp(prefix='naota-pack-auto-brain-')).resolve()
+AGENTS = BRAIN / 'agents'
+AGENTS.mkdir()
 
 import main  # noqa: E402
 import agent_presence  # noqa: E402
@@ -35,359 +38,402 @@ import resonance_store as RS  # noqa: E402
 from routes import packs as packs_route  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:400] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-sent = []
+published = []
 
 
-async def fake_publish(ev):
-    sent.append(ev)
+async def record_publish(event):
+    published.append(event)
 
 
-main._CHAT_RUNTIME.publish = fake_publish
-packs_route._DEPS.co_phien = lambda request: True  # the pack routes want a signed-in session
-c = TestClient(main.app, base_url='http://127.0.0.1:8080')
+AGENTS_CHANGED = {'type': 'resonance_agents'}
+
+main._CHAT_RUNTIME.publish = record_publish
+# The pack routes only answer a signed-in session.
+packs_route._DEPS.co_phien = lambda request: True
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
 store = main._resonance_store()
-OWNER = RS.Principal('owner', 'owner', str(BR))
+OWNER = RS.Principal('owner', 'owner', str(BRAIN))
+BRAIN_ARG = f'?brain={BRAIN}'
 
 
-def pack_zip(pid: str, name: str, agents: dict) -> bytes:
-    manifest = (
-        f"format: naota-pack\nspec: 1\nid: {pid}\nversion: 1.0.0\n"
-        f'name: {{vi: "{name}", en: "{name} EN"}}\ndescription: {{vi: "Thử"}}\n'
-        f"compat: {{app: \">=0.1.0\"}}\nprovides:\n  agents: [{', '.join(agents)}]\n"
+def build_pack_zip(pack_id: str, title: str, agents: dict) -> bytes:
+    listed = ', '.join(agents)
+    manifest = '\n'.join(
+        [
+            'format: naota-pack',
+            'spec: 1',
+            f'id: {pack_id}',
+            'version: 1.0.0',
+            f'name: {{vi: "{title}", en: "{title} EN"}}',
+            'description: {vi: "Thử"}',
+            'compat: {app: ">=0.1.0"}',
+            'provides:',
+            f'  agents: [{listed}]',
+            '',
+        ]
     )
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, 'w') as z:
-        z.writestr(f'{pid}/naota-pack.yaml', manifest)
-        for slug, body in agents.items():
-            z.writestr(
-                f'{pid}/agents/{slug}.md',
-                f'---\ntype: agent\nname: {slug}\nslug: {slug}\n---\n{body}\n',
-            )
-    return buf.getvalue()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        archive.writestr(f'{pack_id}/naota-pack.yaml', manifest)
+        for slug, prompt in agents.items():
+            front = f'---\ntype: agent\nname: {slug}\nslug: {slug}\n---\n'
+            archive.writestr(f'{pack_id}/agents/{slug}.md', front + prompt + '\n')
+    return buffer.getvalue()
 
 
 TEAM = 'acme.team'
-TEAM_ZIP = pack_zip(
+TEAM_SLUGS = ('plan', 'review', 'clean')
+TEAM_ZIP = build_pack_zip(
     TEAM, 'Đội thử', {'plan': 'You plan.', 'review': 'You review.', 'clean': 'You clean.'}
 )
+TEAM_TITLES = ('Đội thử', 'Đội thử EN')
 
 
-def install(data: bytes) -> dict:
-    s = pack_install.soi(data, 'pack.zip')
-    assert s.get('ok'), s
-    r = c.post(
-        '/packs/install',
-        json={'staging_id': s['staging_id'], 'consent_sha256': s['sha256'], 'brain': str(BR)},
+def ok_json(response):
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def install(archive: bytes) -> dict:
+    staged = pack_install.soi(archive, 'pack.zip')
+    assert staged.get('ok'), staged
+    body = {
+        'staging_id': staged['staging_id'],
+        'consent_sha256': staged['sha256'],
+        'brain': str(BRAIN),
+    }
+    return ok_json(client.post('/packs/install', json=body))
+
+
+def uninstall(pack_id: str) -> dict:
+    return ok_json(client.post('/packs/uninstall', json={'id': pack_id}))
+
+
+def partners() -> dict:
+    """The Auto list as the Partners page reads it, keyed by slug (this also runs the sync)."""
+    agents = client.get('/resonance/agents' + BRAIN_ARG).json()['agents']
+    return {agent['slug']: agent for agent in agents}
+
+
+def set_auto(slug: str, enabled: bool) -> dict:
+    response = client.post(
+        '/resonance/agents/toggle' + BRAIN_ARG, json={'slug': slug, 'enabled': enabled}
     )
-    assert r.status_code == 200, r.text
-    return r.json()
+    return ok_json(response)['agent']
 
 
-def uninstall(pid: str) -> dict:
-    r = c.post('/packs/uninstall', json={'id': pid})
-    assert r.status_code == 200, r.text
-    return r.json()
+def confirm(**body):
+    return client.post('/resonance/agents/confirm' + BRAIN_ARG, json=body)
 
 
-def listing() -> dict:
-    return {a['slug']: a for a in c.get(f'/resonance/agents?brain={BR}').json()['agents']}
+def agent(slug):
+    return store.agent(str(BRAIN), slug)
 
 
-def auto(slug: str, on: bool) -> dict:
-    r = c.post(f'/resonance/agents/toggle?brain={BR}', json={'slug': slug, 'enabled': on})
-    assert r.status_code == 200, r.text
-    return r.json()['agent']
+def audit_trail(agent_key: str) -> list:
+    trail = []
+    for event in store.agent_events(str(BRAIN), agent_key):
+        payload = event['payload']
+        trail.append((event['kind'], payload.get('reason') or payload.get('origin') or ''))
+    return trail
 
 
-def kinds(key: str) -> list:
-    return [
-        (e['kind'], e['payload'].get('reason') or e['payload'].get('origin') or '')
-        for e in store.agent_events(str(BR), key)
-    ]
+def write_agent(slug, name, prompt):
+    path = AGENTS / f'{slug}.md'
+    path.write_text(f'---\nname: {name}\n---\n{prompt}\n', encoding='utf-8')
+    return path
 
 
-def open_goal(agent: dict, tag: str) -> str:
-    """An open goal of `agent`, written the way the host writes one (no model)."""
-    intent = store.add_intent(OWNER, f's-{tag}', 1, 'Lo giúp bản hướng dẫn')
+def open_goal(owner_agent: dict, tag: str) -> str:
+    """Create an open goal for `owner_agent` the way the host would, without a model."""
+    session = f's-{tag}'
+    intent = store.add_intent(OWNER, session, 1, 'Lo giúp bản hướng dẫn')
     intent_id = intent['id'] if isinstance(intent, dict) else intent
-    g, _new = store.create(
+    goal, _created = store.create(
         OWNER,
         intent_id,
         {'understanding': 'Bản hướng dẫn', 'constraints': [], 'criteria': []},
         f'key-{tag}',
-        session_id=f's-{tag}',
-        agent_key=agent['agent_key'],
-        agent_version=agent['config_version'],
+        session_id=session,
+        agent_key=owner_agent['agent_key'],
+        agent_version=owner_agent['config_version'],
     )
-    return g.id
+    return goal.id
 
 
-# ═══════════ 1. the reported case: uninstall, install again, nobody is asked ═══════════
+# ---- 1. the reported case: uninstall then install, and no one is asked ---------------------
 install(TEAM_ZIP)
-plan = auto('plan', True)
-review = auto('review', True)
-clean = store.agent_register(OWNER, 'clean')  # known to the host (it chatted), Auto never turned on
-goal = open_goal(store.agent(str(BR), 'plan'), 'plan')
-rows = listing()
+plan = set_auto('plan', True)
+review = set_auto('review', True)
+# The host knows "clean" (it chatted once) but its Auto switch was never turned on.
+clean = store.agent_register(OWNER, 'clean')
+plan_goal = open_goal(agent('plan'), 'plan')
+rows = partners()
 check(
-    "the list says which Store pack an assistant's file comes from, by id and by its name",
+    'the list names the Store pack behind an assistant file, by id and by title',
     rows['plan']['pack'] == TEAM
-    and rows['plan']['pack_name'] in ('Đội thử', 'Đội thử EN')
+    and rows['plan']['pack_name'] in TEAM_TITLES
     and rows['clean']['pack'] == TEAM,
     rows['plan'],
 )
 check(
-    'a pack that is switched off still has its name (its assistants are still in the brain)',
+    'a disabled pack keeps its title (its assistants are still in the brain)',
     pack_install.doc_so()[TEAM].get('enabled') is False
-    and agent_presence.pack_name(TEAM) in ('Đội thử', 'Đội thử EN'),
+    and agent_presence.pack_name(TEAM) in TEAM_TITLES,
 )
 check(
-    'an unknown or path-like pack id falls back to the id itself',
+    'an unknown or path-like pack id is shown as the id itself',
     agent_presence.pack_name('acme.nothing') == 'acme.nothing'
     and agent_presence.pack_name('../x') == '../x',
 )
 check(
-    'the origin is recorded while the assistant is active',
-    store.agent_origins(str(BR)).get(plan['agent_key']) == 'pack:' + TEAM,
+    'while the assistant is active its origin is on record',
+    store.agent_origins(str(BRAIN)).get(plan['agent_key']) == 'pack:' + TEAM,
 )
 
-for turn in (1, 2):
-    sent.clear()
+for attempt in (1, 2):
+    published.clear()
     uninstall(TEAM)
-    gone = {s: store.agent(str(BR), s)['status'] for s in ('plan', 'review', 'clean')}
+    statuses = {slug: agent(slug)['status'] for slug in TEAM_SLUGS}
     check(
-        f'round {turn}: uninstall leaves the three keys missing, at once',
-        set(gone.values()) == {'missing'} and not (BR / 'agents' / 'plan.md').exists(),
-        gone,
+        f'pass {attempt}: right after uninstall all three keys are missing',
+        set(statuses.values()) == {'missing'} and not (AGENTS / 'plan.md').exists(),
+        statuses,
     )
-    check(f'round {turn}: open tabs are told', {'type': 'resonance_agents'} in sent, sent)
-    sent.clear()
+    check(f'pass {attempt}: open tabs hear about it', AGENTS_CHANGED in published, published)
+    published.clear()
     install(TEAM_ZIP)
-    back = {s: store.agent(str(BR), s) for s in ('plan', 'review', 'clean')}
+    restored = {slug: agent(slug) for slug in TEAM_SLUGS}
     check(
-        f'round {turn}: install again restores all three without a click',
-        all(a['status'] == 'active' for a in back.values()),
-        back,
+        f'pass {attempt}: reinstall brings all three back with no click',
+        all(entry['status'] == 'active' for entry in restored.values()),
+        restored,
     )
     check(
-        f'round {turn}: same keys, so goals and conversations stay with them',
-        back['plan']['agent_key'] == plan['agent_key']
-        and back['review']['agent_key'] == review['agent_key']
-        and back['clean']['agent_key'] == clean['agent_key'],
+        f'pass {attempt}: the keys are unchanged, so goals and chats follow them',
+        restored['plan']['agent_key'] == plan['agent_key']
+        and restored['review']['agent_key'] == review['agent_key']
+        and restored['clean']['agent_key'] == clean['agent_key'],
     )
     check(
-        f'round {turn}: the Auto switch is as it was',
-        back['plan']['enabled'] and back['review']['enabled'] and not back['clean']['enabled'],
+        f'pass {attempt}: each Auto switch is where it was',
+        restored['plan']['enabled']
+        and restored['review']['enabled']
+        and not restored['clean']['enabled'],
     )
-    check(f'round {turn}: open tabs are told again', {'type': 'resonance_agents'} in sent, sent)
-    rows = listing()
+    check(f'pass {attempt}: open tabs hear about it again', AGENTS_CHANGED in published, published)
+    rows = partners()
+    waiting = [slug for slug, entry in rows.items() if entry['status'] == 'missing']
     check(
-        f'round {turn}: the Partners page shows no card waiting',
-        not [s for s, a in rows.items() if a['status'] == 'missing'],
-        {s: a['status'] for s, a in rows.items()},
+        f'pass {attempt}: no card is left waiting on the Partners page',
+        not waiting,
+        {slug: entry['status'] for slug, entry in rows.items()},
     )
 
 check(
-    'the restore is in the audit trail, with its reason',
-    ('restored', 'same_origin') in kinds(plan['agent_key']),
-    kinds(plan['agent_key']),
+    'the audit trail shows the restore and why',
+    ('restored', 'same_origin') in audit_trail(plan['agent_key']),
+    audit_trail(plan['agent_key']),
 )
 check(
-    "the open goal is still the assistant's",
-    [g.id for g in store.list_open(OWNER, agent_key=plan['agent_key'])] == [goal],
+    'the open goal still belongs to the assistant',
+    [goal.id for goal in store.list_open(OWNER, agent_key=plan['agent_key'])] == [plan_goal],
 )
 check(
-    'every state change still raises config_version (gates see it)',
-    store.agent(str(BR), 'plan')['config_version'] > plan['config_version'],
+    'config_version still moves on every state change (gates rely on it)',
+    agent('plan')['config_version'] > plan['config_version'],
 )
 
-# ═══════════ 2. a file the USER wrote under an old name still asks ═══════════
-own = BR / 'agents' / 'own.md'
-own.write_text('---\nname: Own\n---\nMy first assistant.\n', encoding='utf-8')
-mine = auto('own', True)
-own.unlink()
+# ---- 2. an owner-written file under an old name still asks ---------------------------------
+own_file = write_agent('own', 'Own', 'My first assistant.')
+own = set_auto('own', True)
+own_file.unlink()
 check(
-    'own assistant, file deleted by hand: missing',
-    listing().get('own') is None and store.agent(str(BR), 'own')['status'] == 'missing',
+    'own assistant whose file was deleted by hand: missing',
+    partners().get('own') is None and agent('own')['status'] == 'missing',
 )
-own.write_text('---\nname: Own\n---\nA different assistant under the old name.\n', encoding='utf-8')
-row = listing()['own']
+write_agent('own', 'Own', 'A different assistant under the old name.')
+row = partners()['own']
 check(
-    'own assistant with Auto on, a file is back: the owner is still asked',
+    'own assistant with Auto on and a file back: the owner is still asked',
     row['status'] == 'missing' and row['pack'] == '',
     row,
 )
 
-# A pack file that lands on the name of the user's own lost assistant is not "the pack putting its own back".
-own.unlink()
-listing()
+# A pack file that happens to use the name of the owner's lost assistant is not the pack's own.
+own_file.unlink()
+partners()
 OTHER = 'acme.other'
-install(pack_zip(OTHER, 'Gói khác', {'own': "The pack's assistant called own."}))
-row = listing()['own']
+install(build_pack_zip(OTHER, 'Gói khác', {'own': "The pack's assistant called own."}))
+row = partners()['own']
 check(
-    "a pack file taking the name of the user's lost assistant still asks",
+    "a pack file on the name of the owner's lost assistant still asks",
     row['status'] == 'missing'
     and row['pack'] == OTHER
-    and store.agent(str(BR), 'own')['agent_key'] == mine['agent_key'],
+    and agent('own')['agent_key'] == own['agent_key'],
     row,
 )
-r = c.post(
-    f'/resonance/agents/confirm?brain={BR}', json={'agent_key': mine['agent_key'], 'same': False}
-)
+response = confirm(agent_key=own['agent_key'], same=False)
 check(
-    'and the owner can still say it is a new assistant',
-    r.status_code == 200
-    and r.json()['agent']['agent_key'] != mine['agent_key']
-    and not r.json()['agent']['enabled'],
-    r.text,
+    'the owner can still answer that it is a new assistant',
+    response.status_code == 200
+    and response.json()['agent']['agent_key'] != own['agent_key']
+    and not response.json()['agent']['enabled'],
+    response.text,
 )
 
-# ═══════════ 3. Auto off and nothing open: never a question ═══════════
-note = BR / 'agents' / 'note.md'
-note.write_text('---\nname: Note\n---\nTakes notes.\n', encoding='utf-8')
-n0 = store.agent_register(OWNER, 'note')
-note.unlink()
-listing()
+# ---- 3. Auto off with nothing open: no question ever -----------------------------------------
+note_file = write_agent('note', 'Note', 'Takes notes.')
+note = store.agent_register(OWNER, 'note')
+note_file.unlink()
+partners()
 check(
-    'Auto off: the key still goes missing with its file',
-    store.agent(str(BR), 'note')['status'] == 'missing',
+    'Auto off: the key still turns missing along with its file',
+    agent('note')['status'] == 'missing',
 )
-note.write_text('---\nname: Note\n---\nTakes notes, rewritten.\n', encoding='utf-8')
-row = listing()['note']
+write_agent('note', 'Note', 'Takes notes, rewritten.')
+row = partners()['note']
 check(
-    'Auto off, no open goal, file back: restored without asking, switch still off',
-    row['status'] == 'active' and not row['enabled'] and row['agent_key'] == n0['agent_key'],
+    'Auto off, no open goal, file back: restored silently with the switch still off',
+    row['status'] == 'active' and not row['enabled'] and row['agent_key'] == note['agent_key'],
     row,
 )
 check(
-    'with its own reason in the audit trail',
-    ('restored', 'nothing_open') in kinds(n0['agent_key']),
-    kinds(n0['agent_key']),
+    'the audit trail gives its own reason',
+    ('restored', 'nothing_open') in audit_trail(note['agent_key']),
+    audit_trail(note['agent_key']),
 )
 
-busy = BR / 'agents' / 'busy.md'
-busy.write_text('---\nname: Busy\n---\nHas work.\n', encoding='utf-8')
-b0 = auto('busy', True)
-open_goal(store.agent(str(BR), 'busy'), 'busy')
-auto('busy', False)
-busy.unlink()
-listing()
-busy.write_text('---\nname: Busy\n---\nHas work, rewritten.\n', encoding='utf-8')
-row = listing()['busy']
+busy_file = write_agent('busy', 'Busy', 'Has work.')
+busy = set_auto('busy', True)
+open_goal(agent('busy'), 'busy')
+set_auto('busy', False)
+busy_file.unlink()
+partners()
+write_agent('busy', 'Busy', 'Has work, rewritten.')
+row = partners()['busy']
 check(
-    'Auto off but a goal is open: the owner is still asked',
-    row['status'] == 'missing' and row['goals_open'] == 1 and row['agent_key'] == b0['agent_key'],
+    'Auto off but a goal still open: the owner is asked',
+    row['status'] == 'missing' and row['goals_open'] == 1 and row['agent_key'] == busy['agent_key'],
     row,
 )
-check('a store-level restore refuses it too', store.agent_restore(str(BR), b0['agent_key']) is None)
 check(
-    'and refuses a key that is not missing', store.agent_restore(str(BR), n0['agent_key']) is None
+    'the store-level restore refuses it as well',
+    store.agent_restore(str(BRAIN), busy['agent_key']) is None,
+)
+check(
+    'and refuses a key that is not missing at all',
+    store.agent_restore(str(BRAIN), note['agent_key']) is None,
 )
 
-# ═══════════ 4. one button for a whole pack, for the cards that do wait ═══════════
-# The state of a machine upgraded from an older version: keys that went missing before any origin was recorded.
+# ---- 4. one button for every waiting card of a pack ----------------------------------------
+# Recreate a machine upgraded from an older build: keys went missing before origins existed.
 uninstall(TEAM)
-con = sqlite3.connect(str(Path(STATE) / 'resonance.sqlite3'))
-con.execute("DELETE FROM resonance_agent_events WHERE kind='origin'")
-con.commit()
-con.close()
+database = sqlite3.connect(str(Path(STATE) / 'resonance.sqlite3'))
+database.execute("DELETE FROM resonance_agent_events WHERE kind='origin'")
+database.commit()
+database.close()
 install(TEAM_ZIP)
-rows = listing()
+rows = partners()
 check(
-    'no origin on record: Auto-on assistants wait, the Auto-off one without goals does not',
+    'no recorded origin: Auto-on assistants wait, the Auto-off one with no goal does not',
     rows['plan']['status'] == 'missing'
     and rows['review']['status'] == 'missing'
     and rows['clean']['status'] == 'active',
-    {s: rows[s]['status'] for s in ('plan', 'review', 'clean')},
+    {slug: rows[slug]['status'] for slug in TEAM_SLUGS},
 )
 check(
-    'the waiting rows name their pack, so the page can group them',
+    'waiting rows carry their pack so the page can group them',
     rows['plan']['pack'] == TEAM and rows['review']['pack'] == TEAM and rows['busy']['pack'] == '',
 )
-sent.clear()
-r = c.post(f'/resonance/agents/confirm?brain={BR}', json={'pack': TEAM, 'same': True})
+published.clear()
+response = confirm(pack=TEAM, same=True)
 check(
-    'one request confirms the whole pack',
-    r.status_code == 200 and r.json().get('confirmed') == 2,
-    r.text,
+    'a single request confirms the entire pack',
+    response.status_code == 200 and response.json().get('confirmed') == 2,
+    response.text,
 )
-check('and tells the open tabs once', sent == [{'type': 'resonance_agents'}], sent)
-rows = listing()
+check('open tabs are told exactly once', published == [AGENTS_CHANGED], published)
+rows = partners()
 check(
-    'both are the old assistants again, Auto on',
-    all(rows[s]['status'] == 'active' and rows[s]['enabled'] for s in ('plan', 'review'))
+    'both are the earlier assistants again, Auto on',
+    all(rows[slug]['status'] == 'active' and rows[slug]['enabled'] for slug in ('plan', 'review'))
     and rows['plan']['agent_key'] == plan['agent_key'],
 )
-check('an assistant outside that pack is not touched', rows['busy']['status'] == 'missing')
-r = c.post(f'/resonance/agents/confirm?brain={BR}', json={'pack': 'acme.nothing', 'same': True})
+check('an assistant from outside the pack is left alone', rows['busy']['status'] == 'missing')
+response = confirm(pack='acme.nothing', same=True)
 check(
-    'an unknown pack confirms nothing',
-    r.status_code == 200 and r.json().get('confirmed') == 0,
-    r.text,
+    'confirming an unknown pack changes nothing',
+    response.status_code == 200 and response.json().get('confirmed') == 0,
+    response.text,
 )
 check(
-    'after that confirmation the origin is on record, so the next reinstall asks nobody',
-    store.agent_origins(str(BR)).get(plan['agent_key']) == 'pack:' + TEAM,
+    'after the confirmation the origin is recorded, so a later reinstall asks no one',
+    store.agent_origins(str(BRAIN)).get(plan['agent_key']) == 'pack:' + TEAM,
 )
 uninstall(TEAM)
 install(TEAM_ZIP)
 check(
-    'and it does not',
-    store.agent(str(BR), 'plan')['status'] == 'active'
-    and store.agent(str(BR), 'review')['status'] == 'active',
+    'and indeed it asks no one',
+    agent('plan')['status'] == 'active' and agent('review')['status'] == 'active',
 )
 
-# ═══════════ 5. only an untouched pack file counts as the pack's ═══════════
-packs = pack_vault.agent_packs(str(BR))
+# ---- 5. only an untouched pack file counts as belonging to the pack ------------------------
+slug_to_pack = pack_vault.agent_packs(str(BRAIN))
 check(
-    'pack files are mapped to their pack',
-    packs.get('plan') == TEAM and packs.get('clean') == TEAM,
-    packs,
+    'pack files map to their pack',
+    slug_to_pack.get('plan') == TEAM and slug_to_pack.get('clean') == TEAM,
+    slug_to_pack,
 )
-f = BR / 'agents' / 'plan.md'
-f.write_text(f.read_text(encoding='utf-8') + '\nMy own extra instruction.\n', encoding='utf-8')
-check("a pack file the user edited is the user's", 'plan' not in pack_vault.agent_packs(str(BR)))
-listing()
-check('and its origin is dropped', plan['agent_key'] not in store.agent_origins(str(BR)))
+plan_file = AGENTS / 'plan.md'
+plan_file.write_text(
+    plan_file.read_text(encoding='utf-8') + '\nMy own extra instruction.\n', encoding='utf-8'
+)
 check(
-    "a brain that holds none of the pack's files maps nothing",
+    'once the owner edits a pack file it is the owner file',
+    'plan' not in pack_vault.agent_packs(str(BRAIN)),
+)
+partners()
+check(
+    'and the recorded origin is dropped', plan['agent_key'] not in store.agent_origins(str(BRAIN))
+)
+check(
+    'a brain without any of the pack files maps nothing',
     pack_vault.agent_packs(tempfile.mkdtemp(prefix='naota-pack-auto-other-')) == {},
 )
 check(
-    'sync reports what it changed',
-    agent_presence.sync(store, str(BR), [m for m in listing()]) == {'missing': [], 'restored': []},
+    'sync returns the changes it made',
+    agent_presence.sync(store, str(BRAIN), [slug for slug in partners()])
+    == {'missing': [], 'restored': []},
 )
 
-# ═══════════ 6. wiring ═══════════
-api_src = (SERVER / 'resonance_api.py').read_text(encoding='utf-8')
-routes_src = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
+# ---- 6. wiring in the sources ---------------------------------------------------------------
+api_source = (SERVER / 'resonance_api.py').read_text(encoding='utf-8')
+routes_source = (SERVER / 'routes' / 'packs.py').read_text(encoding='utf-8')
 check(
-    'the Auto list goes through the one sync',
-    'agent_presence.sync(store, root, on_disk, pack_by_slug)' in api_src,
+    'the Auto list runs through the single sync',
+    'agent_presence.sync(store, root, on_disk, pack_by_slug)' in api_source,
 )
+# A pack may sit in several brains since 16/11/2026, so each brain is synced before and after.
+UNINSTALL_ORDER = 'for root in roots:\n            await _agents_changed(root)\n        result = await pack_install.go('
 check(
-    'uninstall records origins BEFORE the files go and syncs after',
-    # Since 16/11/2026 a pack can be in several brains: every one of them, before and after.
-    routes_src.index(
-        'for root in roots:\n            await _agents_changed(root)\n        result = await pack_install.go('
-    )
-    > 0
-    and routes_src.count('await _agents_changed(root)') == 4,
+    'uninstall stores origins BEFORE the files are removed and syncs afterwards',
+    routes_source.index(UNINSTALL_ORDER) > 0
+    and routes_source.count('await _agents_changed(root)') == 4,
 )
 
-if fails:
-    raise SystemExit(f'FAIL - test_pack_reinstall_auto: {len(fails)}: {fails}')
+if failures:
+    raise SystemExit(f'FAIL - test_pack_reinstall_auto: {len(failures)}: {failures}')
 print('PASS test_pack_reinstall_auto')

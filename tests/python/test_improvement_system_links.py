@@ -1,8 +1,8 @@
-"""Link checks must judge the test temp folder identically on every operating system.
+"""The ancestry link check has to treat the test temp folder the same way on every OS.
 
-The self-improvement asset code rejects any path whose ancestry contains a symlink. macOS parks its
-temp folder under /var, which is itself a link to /private/var, so `_paths` resolves that folder up
-front. These tests confirm the resolved folder is accepted while a link we create on purpose is not.
+Improvement assets are refused when any folder above them is a symlink. On macOS the temp folder
+lives under /var, which is a link to /private/var, so `_paths` resolves it before tests run.
+Here the resolved folder must pass and a link planted on purpose must still be refused.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -15,21 +15,22 @@ from pathlib import Path
 from improvement_blobs import AssetUnavailable, check_ancestry
 
 
-class TestTempFolderLinks(unittest.TestCase):
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='syslink-'))
+def fresh_scratch():
+    return Path(tempfile.mkdtemp(prefix='syslink-'))
 
-    def test_resolved_temp_folder_is_accepted(self):
-        check_ancestry(self.root / 'brain' / 'file.md')
+
+class AncestryLinkTests(unittest.TestCase):
+    def test_a_file_under_the_resolved_temp_folder_passes(self):
+        check_ancestry(fresh_scratch() / 'brain' / 'file.md')
 
     @unittest.skipIf(os.name == 'nt', 'symlinks need extra rights on Windows')
-    def test_planted_symlink_is_rejected(self):
-        target_dir = self.root / 'real'
-        target_dir.mkdir()
-        symlinked_dir = self.root / 'link'
-        symlinked_dir.symlink_to(target_dir, target_is_directory=True)
-        with self.assertRaises(AssetUnavailable):
-            check_ancestry(symlinked_dir / 'file.md')
+    def test_a_file_behind_a_planted_symlink_is_refused(self):
+        scratch = fresh_scratch()
+        real_dir = scratch / 'real'
+        real_dir.mkdir()
+        link_dir = scratch / 'link'
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+        self.assertRaises(AssetUnavailable, check_ancestry, link_dir / 'file.md')
 
 
 if __name__ == '__main__':

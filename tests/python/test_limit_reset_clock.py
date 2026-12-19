@@ -1,22 +1,23 @@
-"""Regression: a plan limit that names a CLOCK time.
+"""Plan limits whose reset is given as a time of day.
 
-Claude on the Pro plan prints "You've hit your limit · resets 1:50am (Asia/Bangkok)". Naota only
-read delays ("resets in 2 hours"), so the card said the provider did not say when it reopens and
-no automatic retry was scheduled. The clock time is now read in the tz in parentheses (zoneinfo),
-or in local time without one, and the NEXT occurrence of that time is the reset.
+Claude Pro says "You've hit your limit · resets 1:50am (Asia/Bangkok)". Naota used to understand
+only delays such as "resets in 2 hours", so the card claimed the provider gave no reopening time
+and nothing was scheduled to retry. Now the time is read in the zone named in parentheses (via
+zoneinfo), or in local time when no zone is named, and the reset is the next time that clock
+time comes round.
 
-Run:
+Run directly:
     python tests/python/test_limit_reset_clock.py
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  (puts server/ on sys.path, see _paths.py)
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
-# Local time for the "no time zone" samples. tzset does not exist on Windows; there the expected
-# values below are computed from the machine's own local time instead.
+# Fix local time for the samples that name no zone. Windows has no tzset; there the expected
+# values are worked out from the machine's own local time instead, so they still agree.
 os.environ['TZ'] = 'Asia/Ho_Chi_Minh'
 if hasattr(time, 'tzset'):
     time.tzset()
@@ -25,155 +26,195 @@ import limit_learner  # noqa: E402
 import limit_resume  # noqa: E402
 import model_limits  # noqa: E402
 
-fails = []
+CUSTOMER_NOTICE = "You've hit your limit · resets 1:50am (Asia/Bangkok)"
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def utc(*a) -> float:
-    return datetime(*a, tzinfo=timezone.utc).timestamp()
+def utc(*parts) -> float:
+    return datetime(*parts, tzinfo=timezone.utc).timestamp()
 
 
-def local(*a) -> float:
-    return datetime(*a).timestamp()  # naive = this machine's local time, same rule as the parser
+def local(*parts) -> float:
+    """Epoch of a naive datetime, i.e. this machine's local time, the same rule the parser uses."""
+    return datetime(*parts).timestamp()
 
 
-CUSTOMER = "You've hit your limit · resets 1:50am (Asia/Bangkok)"
-NOW = utc(2026, 10, 22, 18, 0)  # 01:00 on 23/10 in Bangkok (UTC+7)
-clock = limit_learner._reset_clock_epoch
-
-# ── the exact customer sample ──
-check(
-    'customer sample: 1:50am Bangkok, 50 minutes later',
-    clock(CUSTOMER, NOW) == utc(2026, 10, 22, 18, 50),
-)
-check(
-    "customer sample after 1:50 Bangkok: tomorrow's 1:50",
-    clock(CUSTOMER, utc(2026, 10, 22, 19, 0)) == utc(2026, 10, 23, 18, 50),
-)
-hit = limit_learner.parse_subscription_limit(CUSTOMER, engine_hint='claude-code', now=NOW)
-check('customer sample is a subscription limit', hit is not None and hit.engine == 'claude-code')
-check(
-    "customer sample has a reset time (not 'unknown')",
-    hit is not None and hit.reset_epoch == utc(2026, 10, 22, 18, 50),
-)
-check(
-    "customer sample keeps the provider's words",
-    hit is not None and hit.reset_text == 'resets 1:50am (Asia/Bangkok)',
-)
-
-# ── more forms ──
-check(
-    '12pm (UTC)',
-    clock("You've hit your session limit · resets 12pm (UTC)", NOW) == utc(2026, 10, 23, 12, 0),
-)
-check(
-    'reset at 5pm (America/New_York), DST-aware',
-    clock('Your limit will reset at 5pm (America/New_York).', NOW) == utc(2026, 10, 22, 21, 0),
-)
-check('a.m. with dots', clock('resets 9:05 a.m. (UTC)', NOW) == utc(2026, 10, 23, 9, 5))
-check('midnight (UTC)', clock('resets midnight (UTC)', NOW) == utc(2026, 10, 23, 0, 0))
-check(
-    'weekly form with a date',
-    clock('Weekly limit reached ∙ resets Oct 24, 1am (UTC)', NOW) == utc(2026, 10, 24, 1, 0),
-)
-check(
-    'a past date means next year', clock('resets Jan 2 at 3pm (UTC)', NOW) == utc(2027, 1, 2, 15, 0)
-)
-check('GMT+7 offset form', clock('resets 1:50am (GMT+7)', NOW) == utc(2026, 10, 22, 18, 50))
-
-# ── a date that carries its year (issue 1334) ──
-# The ChatGPT plan prints the year when the reset is days away. The year was not accepted, so the whole
-# sentence matched nothing and the reset read as "unknown" (reset_epoch 0).
-DATED = "You've hit your usage limit. try again at Nov 13th, 2026 3:32 PM."
-check('a year after the day is read', clock(DATED, NOW) == local(2026, 11, 13, 15, 32))
-dated = limit_learner.parse_subscription_limit(DATED, engine_hint='codex', now=NOW)
-check(
-    "the dated notice has a reset time (not 'unknown')",
-    dated is not None
-    and dated.engine == 'codex'
-    and dated.reset_epoch == local(2026, 11, 13, 15, 32),
-)
-check(
-    'the same notice without the year reads as before',
-    clock("You've hit your usage limit. try again at Nov 13th 3:32 PM.", NOW)
-    == local(2026, 11, 13, 15, 32),
-)
-check(
-    "year, then 'at', then a tz",
-    clock('resets Jan 2, 2027 at 3pm (UTC)', NOW) == utc(2027, 1, 2, 15, 0),
-)
-check('year without a comma', clock('resets Oct 24 2026 1am (UTC)', NOW) == utc(2026, 10, 24, 1, 0))
-check(
-    "the stated year wins over 'the next occurrence'",
-    clock('resets Nov 13, 2027 1am (UTC)', NOW) == utc(2027, 11, 13, 1, 0),
-)
-check(
-    'a stated year is never rolled forward: a dated time already past is unknown',
-    clock('try again at Oct 1st, 2026 3:32 PM', NOW) == 0.0,
-)
-check(
-    'Feb 30 with a year is rejected, not guessed',
-    clock('resets Feb 30, 2027 1am (UTC)', NOW) == 0.0,
-)
-
-# ── no time zone: local time ──
-now_local = local(2026, 10, 23, 0, 30)
-check(
-    '1am, no tz: local, later tonight', clock('resets 1am', now_local) == local(2026, 10, 23, 1, 0)
-)
-check(
-    '13:50, no tz: local, today',
-    clock('5-hour limit reached ∙ resets 13:50', now_local) == local(2026, 10, 23, 13, 50),
-)
-check(
-    '1am, no tz, already past: tomorrow',
-    clock('resets 1am', local(2026, 10, 23, 2, 0)) == local(2026, 10, 24, 1, 0),
-)
-check(
-    'unknown tz name falls back to local time',
-    clock('resets 1am (Mars/Olympus)', now_local) == local(2026, 10, 23, 1, 0),
-)
-
-# ── not clock times ──
-check("'resets 5 hours' is not a clock time", clock('resets 5 hours', NOW) == 0.0)
-check(
-    "'reset your API key' is not a clock time",
-    clock('Please reset your API key at console.anthropic.com', NOW) == 0.0,
-)
-check('13pm is rejected', clock('resets 13pm', NOW) == 0.0)
-check('25:00 is rejected', clock('resets 25:00', NOW) == 0.0)
-check('Feb 30 is rejected, not guessed', clock('resets Feb 30, 1am (UTC)', NOW) == 0.0)
-d = limit_learner.parse_subscription_limit(
-    'Claude usage limit reached. Try again in 2 hours 15 minutes', now=NOW
-)
-check('delay form still wins', d is not None and d.reset_epoch == NOW + 2 * 3600 + 15 * 60)
-
-# ── what the owner sees ──
-reg = limit_resume.LimitResumeRegistry()
+NOW = utc(2026, 10, 22, 18, 0)  # 01:00 on 23 October in Bangkok, which is UTC+7
+reset_at = limit_learner._reset_clock_epoch
 
 
-async def _noop(_attempt):
-    return None
+def expect_reset(name, notice, expected, now=NOW):
+    check(name, reset_at(notice, now) == expected)
 
 
-item = reg.schedule('s1', hit.reset_epoch, _noop, engine=hit.engine, now=NOW, auto_default=False)
-check(
-    "the resume card no longer reports 'no_reset'",
-    item.reason != 'no_reset' and item.resume_at == hit.reset_epoch,
+def the_customer_sample():
+    expect_reset(
+        'customer sample: 1:50am Bangkok, 50 minutes later',
+        CUSTOMER_NOTICE,
+        utc(2026, 10, 22, 18, 50),
+    )
+    expect_reset(
+        "customer sample after 1:50 Bangkok: tomorrow's 1:50",
+        CUSTOMER_NOTICE,
+        utc(2026, 10, 23, 18, 50),
+        now=utc(2026, 10, 22, 19, 0),
+    )
+    limit = limit_learner.parse_subscription_limit(
+        CUSTOMER_NOTICE, engine_hint='claude-code', now=NOW
+    )
+    found = limit is not None
+    check('customer sample is a subscription limit', found and limit.engine == 'claude-code')
+    check(
+        "customer sample has a reset time (not 'unknown')",
+        found and limit.reset_epoch == utc(2026, 10, 22, 18, 50),
+    )
+    check(
+        "customer sample keeps the provider's words",
+        found and limit.reset_text == 'resets 1:50am (Asia/Bangkok)',
+    )
+    return limit
+
+
+# (check name, notice, expected reset) read at NOW
+OTHER_WORDINGS = (
+    ('12pm (UTC)', "You've hit your session limit · resets 12pm (UTC)", utc(2026, 10, 23, 12, 0)),
+    (
+        'reset at 5pm (America/New_York), DST-aware',
+        'Your limit will reset at 5pm (America/New_York).',
+        utc(2026, 10, 22, 21, 0),
+    ),
+    ('a.m. with dots', 'resets 9:05 a.m. (UTC)', utc(2026, 10, 23, 9, 5)),
+    ('midnight (UTC)', 'resets midnight (UTC)', utc(2026, 10, 23, 0, 0)),
+    (
+        'weekly form with a date',
+        'Weekly limit reached ∙ resets Oct 24, 1am (UTC)',
+        utc(2026, 10, 24, 1, 0),
+    ),
+    ('a past date means next year', 'resets Jan 2 at 3pm (UTC)', utc(2027, 1, 2, 15, 0)),
+    ('GMT+7 offset form', 'resets 1:50am (GMT+7)', utc(2026, 10, 22, 18, 50)),
 )
-reg.cancel('s1')
-noi = model_limits.subscription_blocked_hint(hit, now=NOW)
-check(
-    "the hint gives the wait and keeps the provider's tz",
-    '50 phút' in noi and 'Asia/Bangkok' in noi and 'không nói lúc nào' not in noi,
-)
 
-if fails:
-    print(f'\nFAIL - test_limit_reset_clock: {len(fails)} failed: {fails}')
+
+def dates_with_a_year():
+    # Issue 1334: the ChatGPT plan adds the year when the reset is days off. The year was not
+    # accepted, the sentence matched nothing, and the reset showed as unknown (reset_epoch 0).
+    notice = "You've hit your usage limit. try again at Nov 13th, 2026 3:32 PM."
+    expect_reset('a year after the day is read', notice, local(2026, 11, 13, 15, 32))
+    limit = limit_learner.parse_subscription_limit(notice, engine_hint='codex', now=NOW)
+    check(
+        "the dated notice has a reset time (not 'unknown')",
+        limit is not None
+        and limit.engine == 'codex'
+        and limit.reset_epoch == local(2026, 11, 13, 15, 32),
+    )
+    for name, text, expected in (
+        (
+            'the same notice without the year reads as before',
+            "You've hit your usage limit. try again at Nov 13th 3:32 PM.",
+            local(2026, 11, 13, 15, 32),
+        ),
+        ("year, then 'at', then a tz", 'resets Jan 2, 2027 at 3pm (UTC)', utc(2027, 1, 2, 15, 0)),
+        ('year without a comma', 'resets Oct 24 2026 1am (UTC)', utc(2026, 10, 24, 1, 0)),
+        (
+            "the stated year wins over 'the next occurrence'",
+            'resets Nov 13, 2027 1am (UTC)',
+            utc(2027, 11, 13, 1, 0),
+        ),
+        (
+            'a stated year is never rolled forward: a dated time already past is unknown',
+            'try again at Oct 1st, 2026 3:32 PM',
+            0.0,
+        ),
+        ('Feb 30 with a year is rejected, not guessed', 'resets Feb 30, 2027 1am (UTC)', 0.0),
+    ):
+        expect_reset(name, text, expected)
+
+
+def no_zone_means_local_time():
+    half_past_midnight = local(2026, 10, 23, 0, 30)
+    expect_reset(
+        '1am, no tz: local, later tonight',
+        'resets 1am',
+        local(2026, 10, 23, 1, 0),
+        now=half_past_midnight,
+    )
+    expect_reset(
+        '13:50, no tz: local, today',
+        '5-hour limit reached ∙ resets 13:50',
+        local(2026, 10, 23, 13, 50),
+        now=half_past_midnight,
+    )
+    expect_reset(
+        '1am, no tz, already past: tomorrow',
+        'resets 1am',
+        local(2026, 10, 24, 1, 0),
+        now=local(2026, 10, 23, 2, 0),
+    )
+    expect_reset(
+        'unknown tz name falls back to local time',
+        'resets 1am (Mars/Olympus)',
+        local(2026, 10, 23, 1, 0),
+        now=half_past_midnight,
+    )
+
+
+def things_that_are_not_clock_times():
+    for name, text in (
+        ("'resets 5 hours' is not a clock time", 'resets 5 hours'),
+        (
+            "'reset your API key' is not a clock time",
+            'Please reset your API key at console.anthropic.com',
+        ),
+        ('13pm is rejected', 'resets 13pm'),
+        ('25:00 is rejected', 'resets 25:00'),
+        ('Feb 30 is rejected, not guessed', 'resets Feb 30, 1am (UTC)'),
+    ):
+        expect_reset(name, text, 0.0)
+    delayed = limit_learner.parse_subscription_limit(
+        'Claude usage limit reached. Try again in 2 hours 15 minutes', now=NOW
+    )
+    check(
+        'delay form still wins',
+        delayed is not None and delayed.reset_epoch == NOW + 2 * 3600 + 15 * 60,
+    )
+
+
+def what_the_owner_sees(limit):
+    registry = limit_resume.LimitResumeRegistry()
+
+    async def resume_nothing(attempt):
+        return None
+
+    card = registry.schedule(
+        's1', limit.reset_epoch, resume_nothing, engine=limit.engine, now=NOW, auto_default=False
+    )
+    check(
+        "the resume card no longer reports 'no_reset'",
+        card.reason != 'no_reset' and card.resume_at == limit.reset_epoch,
+    )
+    registry.cancel('s1')
+    hint = model_limits.subscription_blocked_hint(limit, now=NOW)
+    check(
+        "the hint gives the wait and keeps the provider's tz",
+        '50 phút' in hint and 'Asia/Bangkok' in hint and 'không nói lúc nào' not in hint,
+    )
+
+
+customer_limit = the_customer_sample()
+for wording_name, wording, wording_reset in OTHER_WORDINGS:
+    expect_reset(wording_name, wording, wording_reset)
+dates_with_a_year()
+no_zone_means_local_time()
+things_that_are_not_clock_times()
+what_the_owner_sees(customer_limit)
+
+if failures:
+    print(f'\nFAIL - test_limit_reset_clock: {len(failures)} failed: {failures}')
     sys.exit(1)
 print('\nOK - test_limit_reset_clock: all pass')

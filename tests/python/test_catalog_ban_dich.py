@@ -1,11 +1,12 @@
-"""Kho Kết nối nói tiếng Anh: lớp phủ system/mcp-catalog.en.json.
+"""The Connections store in English: the overlay file system/mcp-catalog.en.json.
 
     python tests/run.py catalog_ban_dich
 
-Catalog gốc viết tiếng Việt; bản tiếng Anh là file lớp phủ, phủ lên lúc dựng bản cho giao diện
-(server/catalog_i18n.py). Hai file sống riêng nên lệch nhau là lệch IM LẶNG: thêm một connector,
-một ô nhập hay một bước wizard vào bản gốc mà quên bản dịch thì người đọc tiếng Anh thấy chữ Việt
-lọt vào giữa trang. Test này bắt đúng những chỗ đó, cộng một lượt chạy thật qua public_catalog.
+The base catalog is written in Vietnamese; the English text is an overlay applied while the UI
+copy is built (server/catalog_i18n.py). The two files live apart, so drifting apart is SILENT:
+add a connector, an input field or a wizard step to the base and forget the translation, and an
+English reader sees Vietnamese slipped into the page. This test catches exactly those spots, and
+also does one real pass through public_catalog.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,160 +21,190 @@ import catalog_i18n  # noqa: E402
 import localefmt  # noqa: E402
 import mcp_catalog  # noqa: E402
 
-_fails = []
-DAU_VIET = re.compile('[ăđơưảãạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏõọồốổỗộờớởỡợủũụừứửữựỳỷỹỵ]', re.I)
+failures = []
+VIETNAMESE = re.compile('[ăđơưảãạằắẳẵặầấẩẫậẻẽẹềếểễệỉĩịỏõọồốổỗộờớởỡợủũụừứửữựỳỷỹỵ]', re.I)
+DASHES = ('\u2014', '\u2013')
 
 
-def check(ten, ok, chi_tiet=''):
-    print(f"{'ok  ' if ok else 'FAIL'} {ten}" + ('' if ok else f'  [{chi_tiet}]'))
-    if not ok:
-        _fails.append(ten)
+def check(label, passed, detail=''):
+    head = 'ok  ' if passed else 'FAIL'
+    print(f'{head} {label}' + (f'  [{detail}]' if not passed else ''))
+    if not passed:
+        failures.append(label)
 
 
-goc = {
-    c['id']: c
-    for c in json.loads((ROOT / 'system' / 'mcp-catalog.json').read_text(encoding='utf-8'))[
-        'connectors'
-    ]
-}
-raw_en = (ROOT / 'system' / 'mcp-catalog.en.json').read_text(encoding='utf-8')
-en = json.loads(raw_en)['connectors']
+def has_vi(text):
+    return bool(text) and VIETNAMESE.search(text) is not None
 
+
+def system_file(name):
+    return (ROOT / 'system' / name).read_text(encoding='utf-8')
+
+
+base = {entry['id']: entry for entry in json.loads(system_file('mcp-catalog.json'))['connectors']}
+overlay_text = system_file('mcp-catalog.en.json')
+overlay = json.loads(overlay_text)['connectors']
+
+unknown = set(overlay) - set(base)
+check('bản dịch không nhắc connector không có trong catalog', not unknown, unknown)
+
+
+def untranslated(cid, entry, tr):
+    """Display strings with Vietnamese in the base that the overlay leaves empty."""
+    auth = entry.get('auth') or {}
+    top = {
+        'name': entry.get('name'),
+        'description': entry.get('description'),
+        'group_line': entry.get('group_line'),
+        'risk': entry.get('risk'),
+        'guide': auth.get('guide'),
+    }
+    out = [f'{cid}.{key}' for key, text in top.items() if has_vi(text) and not tr.get(key)]
+    tr_fields = tr.get('fields') or {}
+    for field in auth.get('fields') or []:
+        key = field.get('key')
+        tr_field = tr_fields.get(key) or {}
+        for part in ('label', 'placeholder'):
+            if has_vi(field.get(part)) and not tr_field.get(part):
+                out.append(f'{cid}.fields.{key}.{part}')
+    return out
+
+
+def misaligned(cid, entry, tr):
+    """Translated lists that are matched by position must have the same length as the base."""
+    auth = entry.get('auth') or {}
+    out = []
+    steps, tr_steps = auth.get('steps') or [], tr.get('steps') or []
+    if len(steps) != len(tr_steps) and any(has_vi(s.get('text', '')) for s in steps):
+        out.append(f'{cid}.steps {len(steps)}!={len(tr_steps)}')
+    links = (auth.get('setup') or {}).get('links') or []
+    tr_links = (tr.get('setup') or {}).get('links') or []
+    if len(links) != len(tr_links) and any(has_vi(x.get('label', '')) for x in links):
+        out.append(f'{cid}.setup.links {len(links)}!={len(tr_links)}')
+    return out
+
+
+missing, uneven = [], []
+for cid, entry in base.items():
+    tr = overlay.get(cid) or {}
+    missing += untranslated(cid, entry, tr)
+    uneven += misaligned(cid, entry, tr)
 check(
-    'bản dịch không nhắc connector không có trong catalog', set(en) <= set(goc), set(en) - set(goc)
-)
-thieu, lech, chu_viet = [], [], []
-for cid, c in goc.items():
-    a = c.get('auth') or {}
-    d = en.get(cid) or {}
-    # Trường nào bản gốc có chữ Việt thì bản dịch phải có.
-    for k, v in (
-        ('name', c.get('name')),
-        ('description', c.get('description')),
-        ('group_line', c.get('group_line')),
-        ('risk', c.get('risk')),
-        ('guide', a.get('guide')),
-    ):
-        if v and DAU_VIET.search(v) and not d.get(k):
-            thieu.append(f'{cid}.{k}')
-    for f in a.get('fields') or []:
-        fd = (d.get('fields') or {}).get(f.get('key')) or {}
-        for k in ('label', 'placeholder'):
-            if f.get(k) and DAU_VIET.search(f[k]) and not fd.get(k):
-                thieu.append(f"{cid}.fields.{f.get('key')}.{k}")
-    st_goc, st_en = a.get('steps') or [], d.get('steps') or []
-    if any(DAU_VIET.search(s.get('text', '')) for s in st_goc) and len(st_goc) != len(st_en):
-        lech.append(f'{cid}.steps {len(st_goc)}!={len(st_en)}')
-    l_goc = ((a.get('setup') or {}).get('links')) or []
-    l_en = ((d.get('setup') or {}).get('links')) or []
-    if any(DAU_VIET.search(x.get('label', '')) for x in l_goc) and len(l_goc) != len(l_en):
-        lech.append(f'{cid}.setup.links {len(l_goc)}!={len(l_en)}')
-check(
-    'mọi chữ hiển thị tiếng Việt của catalog đều có bản tiếng Anh', not thieu, ', '.join(thieu[:6])
+    'mọi chữ hiển thị tiếng Việt của catalog đều có bản tiếng Anh',
+    missing == [],
+    ', '.join(missing[:6]),
 )
 check(
-    'số bước wizard và link cài đặt khớp bản gốc (khớp theo vị trí)', not lech, ', '.join(lech[:6])
+    'số bước wizard và link cài đặt khớp bản gốc (khớp theo vị trí)',
+    uneven == [],
+    ', '.join(uneven[:6]),
 )
-check('bản tiếng Anh không lẫn chữ Việt', not DAU_VIET.search(raw_en), DAU_VIET.findall(raw_en)[:5])
-check('bản tiếng Anh không dùng em dash / en dash', '—' not in raw_en and '–' not in raw_en)
+check(
+    'bản tiếng Anh không lẫn chữ Việt',
+    not has_vi(overlay_text),
+    VIETNAMESE.findall(overlay_text)[:5],
+)
+check(
+    'bản tiếng Anh không dùng em dash / en dash',
+    not any(dash in overlay_text for dash in DASHES),
+)
 
-# Chạy thật: đúng chỗ dashboard gọi.
-pub_vi = {c['id']: c for c in mcp_catalog.public_catalog()}
-tok = localefmt.dat_ngon_ngu_yeu_cau('en')
-pub_en = {c['id']: c for c in mcp_catalog.public_catalog()}
-localefmt.bo_ngon_ngu_yeu_cau(tok)
-pub_vi2 = {c['id']: c for c in mcp_catalog.public_catalog()}
 
-if 'botcake' in pub_en:
+# A real run, through the same call the dashboard makes.
+def catalog_by_id():
+    return {entry['id']: entry for entry in mcp_catalog.public_catalog()}
+
+
+shown_vi = catalog_by_id()
+token = localefmt.dat_ngon_ngu_yeu_cau('en')
+shown_en = catalog_by_id()
+localefmt.bo_ngon_ngu_yeu_cau(token)
+shown_vi_again = catalog_by_id()
+
+if 'botcake' in shown_en:
+    botcake = shown_en['botcake']
     check(
         'tiếng Anh: mô tả Botcake ra bản tiếng Anh',
-        pub_en['botcake']['description'].startswith('Customers, tags'),
+        botcake['description'].startswith('Customers, tags'),
     )
     check(
         'tiếng Anh: nhãn ô nhập cũng dịch',
-        any(f['label'] == "The page's API key" for f in pub_en['botcake']['fields']),
+        "The page's API key" in [f['label'] for f in botcake['fields']],
     )
     check(
         'tiếng Việt: vẫn là bản gốc',
-        pub_vi['botcake']['description'] == goc['botcake']['description'],
+        shown_vi['botcake']['description'] == base['botcake']['description'],
     )
-if 'gmail' in pub_en:
+if 'gmail' in shown_en:
+
+    def first_link(entry):
+        return entry['setup']['links'][0]['label']
+
     check(
         'tiếng Anh: nhãn link cài đặt dịch',
-        pub_en['gmail']['setup']['links'][0]['label'] == 'Enrol in Developer Preview',
+        first_link(shown_en['gmail']) == 'Enrol in Developer Preview',
     )
     check(
         'phủ bản dịch KHÔNG làm bẩn catalog gốc đang cache (gọi lại tiếng Việt vẫn ra tiếng Việt)',
-        pub_vi2['gmail']['setup']['links'][0]['label']
-        == goc['gmail']['auth']['setup']['links'][0]['label'],
+        first_link(shown_vi_again['gmail']) == first_link(base['gmail']['auth']),
     )
-check(
-    'tiếng Anh: không còn chữ Việt trong chữ hiển thị của connector có bản dịch',
-    not [
-        cid
-        for cid, c in pub_en.items()
-        if cid in en
-        and DAU_VIET.search(
-            json.dumps(
-                {
-                    k: c.get(k)
-                    for k in (
-                        'name',
-                        'description',
-                        'group_line',
-                        'guide',
-                        'risk',
-                        'fields',
-                        'steps',
-                        'setup',
-                    )
-                },
-                ensure_ascii=False,
-            )
-        )
-    ],
-)
-# Thứ tiếng ĐÃ đăng ký nhưng chưa có mcp-catalog.<mã>.json: phải dùng bản tiếng Anh, không rơi
-# về tiếng Việt. Giả lập bằng cách cho sổ đăng ký nhận "ja" trong lúc thử.
+VISIBLE = ('name', 'description', 'group_line', 'guide', 'risk', 'fields', 'steps', 'setup')
+leaky = [
+    cid
+    for cid, entry in shown_en.items()
+    if cid in overlay
+    and has_vi(json.dumps({key: entry.get(key) for key in VISIBLE}, ensure_ascii=False))
+]
+check('tiếng Anh: không còn chữ Việt trong chữ hiển thị của connector có bản dịch', leaky == [])
+
+# A language that IS registered but has no mcp-catalog.<code>.json yet must get English, not
+# fall back to Vietnamese. Simulated by letting the registry accept "ja" for the test.
 import lang_registry  # noqa: E402
 
-_goc_ch = lang_registry.chuan_hoa
-lang_registry.chuan_hoa = lambda m: 'ja' if str(m).startswith('ja') else _goc_ch(m)
+real_normalise = lang_registry.chuan_hoa
+real_read_overlay = catalog_i18n._doc_lop_phu
+
+
+def accept_ja(code):
+    return 'ja' if str(code).startswith('ja') else real_normalise(code)
+
+
+lang_registry.chuan_hoa = accept_ja
 try:
+    ja = catalog_i18n.lop_phu('ja')
     check(
         'thứ tiếng chưa có file catalog riêng dùng bản tiếng Anh',
-        catalog_i18n.lop_phu('ja') is catalog_i18n._doc_lop_phu('en')
-        and bool(catalog_i18n.lop_phu('ja')),
+        ja is catalog_i18n._doc_lop_phu('en') and bool(catalog_i18n.lop_phu('ja')),
     )
 finally:
-    lang_registry.chuan_hoa = _goc_ch
-# File của thứ tiếng thứ ba dịch dở: connector nào chưa có trong đó phải lấy bản tiếng Anh,
-# không rơi thẳng về tiếng Việt (lỗi người dịch sổ tay tìm ra).
-_goc_doc = catalog_i18n._doc_lop_phu
-_goc_ch2 = lang_registry.chuan_hoa
-catalog_i18n._doc_lop_phu = lambda m: (
-    {'botcake': {'description': 'JA'}} if m == 'ja' else _goc_doc(m)
+    lang_registry.chuan_hoa = real_normalise
+
+# A half-translated file for a third language: connectors it lacks must take the English text,
+# not drop straight to Vietnamese (found by someone translating the handbook).
+catalog_i18n._doc_lop_phu = lambda code: (
+    {'botcake': {'description': 'JA'}} if code == 'ja' else real_read_overlay(code)
 )
-lang_registry.chuan_hoa = lambda m: 'ja' if str(m).startswith('ja') else _goc_ch2(m)
+lang_registry.chuan_hoa = accept_ja
 try:
-    _ja = catalog_i18n.lop_phu('ja')
+    partial = catalog_i18n.lop_phu('ja')
     check(
         'thứ tiếng thứ ba dịch dở: mục đã dịch dùng bản của nó',
-        _ja['botcake']['description'] == 'JA',
+        partial['botcake']['description'] == 'JA',
     )
     check(
         'thứ tiếng thứ ba dịch dở: mục chưa dịch dùng bản tiếng Anh',
-        _ja.get('gmail') == en.get('gmail'),
+        partial.get('gmail') == overlay.get('gmail'),
     )
 finally:
-    catalog_i18n._doc_lop_phu = _goc_doc
-    lang_registry.chuan_hoa = _goc_ch2
+    catalog_i18n._doc_lop_phu = real_read_overlay
+    lang_registry.chuan_hoa = real_normalise
 check(
-    'ngôn ngữ gốc của catalog thì không phủ gì', catalog_i18n.lop_phu(lang_registry.MAC_DINH) == {}
+    'ngôn ngữ gốc của catalog thì không phủ gì',
+    catalog_i18n.lop_phu(lang_registry.MAC_DINH) == {},
 )
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_catalog_ban_dich: tất cả pass')

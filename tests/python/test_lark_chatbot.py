@@ -1,15 +1,20 @@
-"""Lark / Feishu as a CHATBOT channel.
+"""Lark and Feishu used as a customer CHATBOT channel.
 
-    python tests/run.py lark_chatbot      (NO network: a fake Lark Open API through httpx.MockTransport)
+Run with `python tests/run.py lark_chatbot`. No network: httpx.MockTransport plays the Lark
+Open API.
 
-Lark was only an admin channel; it now also serves the Chatbot page. Pinned here:
-  1. The channel registry: one module, every capability the customer bot needs (groups, text, files, reply from the inbox).
-  2. One account secret "cli_... SECRET [lark|feishu]": parsed, and verified against Lark then Feishu.
-  3. An app already used by the admin Lark channel is refused (Lark splits events between connections of one app).
-  4. The transport finds the right cloud by itself when the secret does not pin it.
-  5. Customer mode: group messages reach the bot without an @mention (the chatbot decides whether to answer), the
-     inbox gets the sender's and the group's names, a missing permission is asked once and then cached.
-  6. Replying from the inbox goes through the same Lark API.
+Lark used to be an admin channel only; now the Chatbot page can use it too. Covered here:
+  1. The channel registry lists it in one module, with every capability a customer bot needs
+     (groups, text, files, replying from the inbox).
+  2. One account secret, "cli_... SECRET [lark|feishu]", is parsed and checked against Lark,
+     then Feishu.
+  3. An app the admin Lark channel already uses is refused, because Lark splits one app's
+     events between its connections.
+  4. The transport finds the right cloud on its own when the secret does not name one.
+  5. In customer mode group messages reach the bot without an @mention (the chatbot decides
+     whether to answer), the inbox learns the sender's and the group's names, and a missing
+     permission is asked about once and then remembered.
+  6. A reply from the inbox goes out through the same Lark API.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -18,6 +23,7 @@ import json
 import os
 import sys
 import tempfile
+from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-larkbot-')
 try:
@@ -33,100 +39,147 @@ localefmt.dat_ngon_ngu_yeu_cau('vi')
 
 import bot_images  # noqa: E402
 import channels  # noqa: E402
-import config as cfgmod  # noqa: E402
+import config  # noqa: E402
 import lark_bot  # noqa: E402
 from channels import lark  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{str(detail)[:300]}]'))
+    note = '' if cond else f'  [{str(detail)[:300]}]'
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ---- fake Lark / Feishu -------------------------------------------------------------------------------------------
-CALLS = []
-APPS = {'lark': {'cli_lark': 's1', 'cli_nobot': 's3'}, 'feishu': {'cli_feishu': 's2'}}
-PERMS = {'contact': True, 'chat': True}
+def reply(payload, status=200):
+    return httpx.Response(status, json=payload)
 
 
-def handler(request):
-    url = str(request.url)
-    cloud = 'feishu' if 'feishu.cn' in url else 'lark'
-    path = request.url.path
-    CALLS.append(
-        (cloud, request.method, path, request.url.query.decode() if request.url.query else '')
-    )
-    body = json.loads(request.content.decode() or '{}') if request.content else {}
-    if path.endswith('/tenant_access_token/internal'):
-        if APPS[cloud].get(body.get('app_id')) == body.get('app_secret'):
-            return httpx.Response(
-                200,
-                json={
-                    'code': 0,
-                    'tenant_access_token': f"t-{cloud}-{body['app_id']}",
-                    'expire': 7200,
-                },
-            )
-        return httpx.Response(200, json={'code': 10003, 'msg': 'invalid param'})
-    tok = request.headers.get('authorization', '')
-    if path == '/open-apis/bot/v3/info':
-        if 'cli_nobot' in tok:
-            return httpx.Response(200, json={'code': 99991672, 'msg': 'app has no bot ability'})
-        return httpx.Response(
-            200, json={'code': 0, 'bot': {'open_id': 'ou_bot', 'app_name': 'Shop Bot'}}
-        )
-    if path.startswith('/open-apis/contact/v3/users/'):
-        if not PERMS['contact']:
-            return httpx.Response(200, json={'code': 99991672, 'msg': 'no permission'})
-        return httpx.Response(200, json={'code': 0, 'data': {'user': {'name': 'Anna Müller'}}})
-    if path.startswith('/open-apis/im/v1/chats/'):
-        if not PERMS['chat']:
-            return httpx.Response(200, json={'code': 99991672, 'msg': 'no permission'})
-        return httpx.Response(200, json={'code': 0, 'data': {'name': 'Kunden Gruppe'}})
-    if path == '/open-apis/im/v1/messages':
-        return httpx.Response(
-            200, json={'code': 0, 'data': {'message_id': 'om_sent', 'body': body}}
-        )
-    return httpx.Response(404, json={'code': 404, 'msg': 'not mocked'})
+NO_PERMISSION = {'code': 99991672, 'msg': 'no permission'}
 
 
-_Real = httpx.AsyncClient
-_mt = httpx.MockTransport(handler)
+class FakeLarkCloud:
+    """Answers the few Open API calls the bot makes, for both clouds, and logs every request."""
+
+    # cloud -> app_id -> app_secret
+    apps = {'lark': {'cli_lark': 's1', 'cli_nobot': 's3'}, 'feishu': {'cli_feishu': 's2'}}
+
+    def __init__(self):
+        self.calls = []
+        self.granted = {'contact': True, 'chat': True}
+
+    def lookups(self):
+        """How many name lookups (user or group) have been made so far."""
+        return sum(1 for call in self.calls if '/contact/' in call[2] or '/im/v1/chats/' in call[2])
+
+    def __call__(self, request):
+        cloud = 'feishu' if 'feishu.cn' in str(request.url) else 'lark'
+        path = request.url.path
+        query = request.url.query.decode() if request.url.query else ''
+        self.calls.append((cloud, request.method, path, query))
+        body = json.loads(request.content.decode() or '{}') if request.content else {}
+        auth = request.headers.get('authorization', '')
+
+        if path.endswith('/tenant_access_token/internal'):
+            app_id = body.get('app_id')
+            if self.apps[cloud].get(app_id) != body.get('app_secret'):
+                return reply({'code': 10003, 'msg': 'invalid param'})
+            return reply({'code': 0, 'tenant_access_token': f't-{cloud}-{app_id}', 'expire': 7200})
+        if path == '/open-apis/bot/v3/info':
+            if 'cli_nobot' in auth:
+                return reply({'code': 99991672, 'msg': 'app has no bot ability'})
+            return reply({'code': 0, 'bot': {'open_id': 'ou_bot', 'app_name': 'Shop Bot'}})
+        if path.startswith('/open-apis/contact/v3/users/'):
+            if not self.granted['contact']:
+                return reply(NO_PERMISSION)
+            return reply({'code': 0, 'data': {'user': {'name': 'Anna Müller'}}})
+        if path.startswith('/open-apis/im/v1/chats/'):
+            if not self.granted['chat']:
+                return reply(NO_PERMISSION)
+            return reply({'code': 0, 'data': {'name': 'Kunden Gruppe'}})
+        if path == '/open-apis/im/v1/messages':
+            return reply({'code': 0, 'data': {'message_id': 'om_sent', 'body': body}})
+        return reply({'code': 404, 'msg': 'not mocked'}, status=404)
 
 
-class _Client(_Real):
-    def __init__(self, *a, **kw):
-        kw['transport'] = _mt
-        super().__init__(*a, **kw)
+CLOUD = FakeLarkCloud()
+RealAsyncClient = httpx.AsyncClient
+MOCK_TRANSPORT = httpx.MockTransport(CLOUD)
 
 
-httpx.AsyncClient = _Client
+class MockedAsyncClient(RealAsyncClient):
+    """Every httpx.AsyncClient made while the test runs talks to FakeLarkCloud."""
 
-try:
-    # ---- 1. registry ----
-    s = channels.spec('lark')
+    def __init__(self, *args, **kwargs):
+        kwargs['transport'] = MOCK_TRANSPORT
+        super().__init__(*args, **kwargs)
+
+
+def verify(secret):
+    return asyncio.run(lark.verify_token(secret))
+
+
+def text_event(chat_type, text='Hallo, gibt es das in Blau?', mid='om_1', mentions=None):
+    """An im.message.receive_v1 envelope from Anna, in the group chat or in a private chat."""
+    message = {
+        'message_id': mid,
+        'chat_id': 'oc_g1' if chat_type == 'group' else 'oc_p1',
+        'chat_type': chat_type,
+        'message_type': 'text',
+        'content': json.dumps({'text': text}),
+        'mentions': mentions or [],
+    }
+    return {
+        'header': {'event_type': 'im.message.receive_v1', 'event_id': 'e-' + mid},
+        'event': {
+            'sender': {'sender_type': 'user', 'sender_id': {'open_id': 'ou_anna'}},
+            'message': message,
+        },
+    }
+
+
+async def deliver(bot, envelope):
+    """Feed one event to `bot` and return what it would have dispatched to the chatbot."""
+    dispatched = []
+
+    async def capture(client, chat, text, meta):
+        dispatched.append((chat, text, dict(meta)))
+
+    bot._dispatch = capture
+    async with httpx.AsyncClient() as client:
+        await bot._on_event(client, envelope)
+    return dispatched
+
+
+def customer_transport(secret='cli_lark s1'):
+    return lark.Transport(secret, '', None, giau_trang_thai=True)
+
+
+def registry_entry():
+    spec = channels.spec('lark')
     check(
         'Lark is in the channel registry as a token bot',
-        s is not None and s.kind == 'bot' and 'lark' in channels.bot_token_ids(),
+        spec is not None and spec.kind == 'bot' and 'lark' in channels.bot_token_ids(),
     )
     check(
         'capabilities: groups, text, files, reply from the inbox, attach a bot',
-        all(s.nl(k) for k in ('nhom', 'gui_chu', 'gui_file', 'tra_loi_tu_naota', 'bot')),
-        s.nang_luc,
+        all(spec.nl(cap) for cap in ('nhom', 'gui_chu', 'gui_file', 'tra_loi_tu_naota', 'bot')),
+        spec.nang_luc,
     )
-    ui = next(x for x in channels.cho_giao_dien() if x['id'] == 'lark')
+    card = next(item for item in channels.cho_giao_dien() if item['id'] == 'lark')
     check(
         'the Chatbot page gets the setup line and the Lark logo',
-        'App ID' in ui['lay_token'] and ui['logo'] == 'lark' and ui['co_nhom'],
+        'App ID' in card['lay_token'] and card['logo'] == 'lark' and card['co_nhom'],
     )
     check(
-        'a customer bot on Lark sends the images it writes', bot_images.channel_sends_files('lark')
+        'a customer bot on Lark sends the images it writes',
+        bot_images.channel_sends_files('lark'),
     )
 
-    # ---- 2. the account secret ----
+
+def account_secret():
     check(
         'parse: id, secret, no cloud',
         lark.parse_token(' cli_a  sec ') == {'app_id': 'cli_a', 'app_secret': 'sec', 'domain': ''},
@@ -136,180 +189,153 @@ try:
         lark.parse_token('cli_a sec Feishu')
         == {'app_id': 'cli_a', 'app_secret': 'sec', 'domain': 'feishu'},
     )
-
-    v = lambda tok: asyncio.run(lark.verify_token(tok))
-    r = v('cli_lark s1')
+    result = verify('cli_lark s1')
     check(
         'verify: a Lark app',
-        r.get('ok')
-        and r['username'] == 'cli_lark'
-        and r['bot_name'] == 'Shop Bot'
-        and r['account_type'] == 'Lark'
-        and r['vao_duoc_nhom'],
-        r,
+        result.get('ok')
+        and result['username'] == 'cli_lark'
+        and result['bot_name'] == 'Shop Bot'
+        and result['account_type'] == 'Lark'
+        and result['vao_duoc_nhom'],
+        result,
     )
-    r = v('cli_feishu s2')
+    result = verify('cli_feishu s2')
     check(
         'verify: a Feishu app is found without the cloud word',
-        r.get('ok') and r['account_type'] == 'Feishu',
-        r,
+        result.get('ok') and result['account_type'] == 'Feishu',
+        result,
     )
-    CALLS.clear()
-    r = v('cli_feishu s2 feishu')
+    CLOUD.calls.clear()
+    result = verify('cli_feishu s2 feishu')
     check(
         'verify: a pinned cloud asks only that cloud',
-        r.get('ok') and {c[0] for c in CALLS} == {'feishu'},
-        CALLS,
+        result.get('ok') and {call[0] for call in CLOUD.calls} == {'feishu'},
+        CLOUD.calls,
     )
-    r = v('cli_lark wrong')
-    check(
-        'verify: wrong secret says so and points at Feishu',
-        not r.get('ok') and 'feishu' in r['error'],
-        r,
-    )
-    r = v('cli_nobot s3')
-    check(
-        'verify: an app without the Bot feature gets the exact fix',
-        not r.get('ok') and 'Bot' in r['error'],
-        r,
-    )
-    r = v('cli_lark')
-    check(
-        'verify: a missing secret is caught before any call',
-        not r.get('ok') and 'App Secret' in r['error'],
-        r,
-    )
+    for name, secret, must_mention in (
+        ('verify: wrong secret says so and points at Feishu', 'cli_lark wrong', 'feishu'),
+        ('verify: an app without the Bot feature gets the exact fix', 'cli_nobot s3', 'Bot'),
+        ('verify: a missing secret is caught before any call', 'cli_lark', 'App Secret'),
+    ):
+        result = verify(secret)
+        check(name, not result.get('ok') and must_mention in result['error'], result)
 
-    # ---- 3. not the admin channel's app ----
-    cfgmod.update_settings({'lark': {'app_id': 'cli_lark'}})
-    r = v('cli_lark s1')
+
+def admin_app_is_refused():
+    config.update_settings({'lark': {'app_id': 'cli_lark'}})
+    result = verify('cli_lark s1')
     check(
         "verify: the admin channel's app is refused",
-        not r.get('ok') and 'kênh admin' in r['error'],
-        r,
+        not result.get('ok') and 'kênh admin' in result['error'],
+        result,
     )
-    cfgmod.update_settings({'lark': {'app_id': ''}})
+    config.update_settings({'lark': {'app_id': ''}})
 
-    # ---- 4. the transport finds its cloud ----
-    async def token_of(tok):
-        b = lark.Transport(tok, '', None, giau_trang_thai=True)
-        async with httpx.AsyncClient() as c:
-            t = await b._tenant_token(c)
-        return b, t
 
-    b, t = asyncio.run(token_of('cli_feishu s2'))
+async def tenant_token_for(secret):
+    transport = customer_transport(secret)
+    async with httpx.AsyncClient() as client:
+        token = await transport._tenant_token(client)
+    return transport, token
+
+
+def transport_finds_its_cloud():
+    transport, token = asyncio.run(tenant_token_for('cli_feishu s2'))
     check(
         'transport: a Feishu app with no cloud word switches to Feishu and stays there',
-        t == 't-feishu-cli_feishu'
-        and b.domain == 'feishu'
-        and b.base == lark_bot.DOMAINS['feishu'],
-        (t, b.domain),
+        token == 't-feishu-cli_feishu'
+        and transport.domain == 'feishu'
+        and transport.base == lark_bot.DOMAINS['feishu'],
+        (token, transport.domain),
     )
     try:
-        asyncio.run(token_of('cli_feishu s2 lark'))
-        pinned_ok = False
+        asyncio.run(tenant_token_for('cli_feishu s2 lark'))
+        stayed_pinned = False
     except RuntimeError:
-        pinned_ok = True
-    check("transport: a pinned cloud is never switched behind the owner's back", pinned_ok)
-    check('transport: customer mode, no allow-list', b.giau_trang_thai and not b.chat_ids)
+        stayed_pinned = True
+    check("transport: a pinned cloud is never switched behind the owner's back", stayed_pinned)
+    check(
+        'transport: customer mode, no allow-list',
+        transport.giau_trang_thai and not transport.chat_ids,
+    )
 
-    # ---- 5. customer mode events ----
-    def event(chat_type, text='Hallo, gibt es das in Blau?', mid='om_1', mentions=None):
-        return {
-            'header': {'event_type': 'im.message.receive_v1', 'event_id': 'e-' + mid},
-            'event': {
-                'sender': {'sender_type': 'user', 'sender_id': {'open_id': 'ou_anna'}},
-                'message': {
-                    'message_id': mid,
-                    'chat_id': 'oc_g1' if chat_type == 'group' else 'oc_p1',
-                    'chat_type': chat_type,
-                    'message_type': 'text',
-                    'content': json.dumps({'text': text}),
-                    'mentions': mentions or [],
-                },
-            },
-        }
 
-    async def run_event(bot, env):
-        got = []
-
-        async def fake_dispatch(client, chat, text, meta):
-            got.append((chat, text, dict(meta)))
-
-        bot._dispatch = fake_dispatch
-        async with httpx.AsyncClient() as c:
-            await bot._on_event(c, env)
-        return got
-
-    bot = lark.Transport('cli_lark s1', '', None, giau_trang_thai=True)
-    CALLS.clear()
-    got = asyncio.run(run_event(bot, event('group')))
+def customer_mode_events():
+    bot = customer_transport()
+    CLOUD.calls.clear()
+    dispatched = asyncio.run(deliver(bot, text_event('group')))
     check(
         'customer bot: a group message without @mention still reaches the chatbot',
-        len(got) == 1,
-        got,
+        len(dispatched) == 1,
+        dispatched,
     )
-    meta = got[0][2] if got else {}
+    meta = dispatched[0][2] if dispatched else {}
     check(
         "customer bot: the inbox gets the sender's name and the group's name",
         meta.get('user_name') == 'Anna Müller' and meta.get('chat_title') == 'Kunden Gruppe',
         meta,
     )
-    n_lookups = sum(1 for c in CALLS if '/contact/' in c[2] or '/im/v1/chats/' in c[2])
-    asyncio.run(run_event(bot, event('group', mid='om_2')))
-    n_after = sum(1 for c in CALLS if '/contact/' in c[2] or '/im/v1/chats/' in c[2])
+    first_lookups = CLOUD.lookups()
+    asyncio.run(deliver(bot, text_event('group', mid='om_2')))
+    later_lookups = CLOUD.lookups()
     check(
         'customer bot: names are cached, not asked on every message',
-        n_lookups == 2 and n_after == 2,
-        (n_lookups, n_after),
+        first_lookups == 2 and later_lookups == 2,
+        (first_lookups, later_lookups),
     )
 
-    PERMS['contact'] = PERMS['chat'] = False
-    bot2 = lark.Transport('cli_lark s1', '', None, giau_trang_thai=True)
-    got = asyncio.run(run_event(bot2, event('private', mid='om_3')))
+    CLOUD.granted.update(contact=False, chat=False)
+    dispatched = asyncio.run(deliver(customer_transport(), text_event('private', mid='om_3')))
     check(
         'customer bot: without the contact permission the message still goes through, id kept',
-        len(got) == 1
-        and got[0][2].get('user_name') == ''
-        and got[0][2].get('user_id') == 'ou_anna',
-        got,
+        len(dispatched) == 1
+        and dispatched[0][2].get('user_name') == ''
+        and dispatched[0][2].get('user_id') == 'ou_anna',
+        dispatched,
     )
-    PERMS['contact'] = PERMS['chat'] = True
+    CLOUD.granted.update(contact=True, chat=True)
 
     admin = lark_bot.LarkBot({'app_id': 'cli_lark', 'app_secret': 's1'}, 'ou_anna', None)
-    CALLS.clear()
-    got = asyncio.run(run_event(admin, event('group', mid='om_4')))
+    CLOUD.calls.clear()
+    dispatched = asyncio.run(deliver(admin, text_event('group', mid='om_4')))
     check(
         'admin channel unchanged: a group message without @mention is ignored, no name lookups',
-        got == [] and not any('/contact/' in c[2] for c in CALLS),
-        (got, CALLS),
+        dispatched == [] and not any('/contact/' in call[2] for call in CLOUD.calls),
+        (dispatched, CLOUD.calls),
     )
 
-    # ---- 6. reply from the inbox ----
-    CALLS.clear()
+
+def reply_from_the_inbox():
+    CLOUD.calls.clear()
     ok, err = asyncio.run(
         channels.gui('lark', {'token': 'cli_lark s1'}, 'oc_g1', 'Ja, in Blau ab Lager.', 'group')
     )
-    sent = [c for c in CALLS if c[2] == '/open-apis/im/v1/messages']
+    sent = [call for call in CLOUD.calls if call[2] == '/open-apis/im/v1/messages']
     check(
         'reply from the inbox reaches the Lark chat',
         ok and not err and sent and 'receive_id_type=chat_id' in sent[0][3],
-        (ok, err, CALLS),
+        (ok, err, CLOUD.calls),
     )
     ok, err = asyncio.run(channels.gui('lark', {'token': ''}, 'oc_g1', 'x'))
     check('an account without credentials says so', not ok and 'App ID' in err, err)
-finally:
-    httpx.AsyncClient = _Real
 
-for f in (
-    SERVER / 'channels' / 'lark.py',
-    SERVER / 'lark_bot.py',
-    __import__('pathlib').Path(__file__),
-):
-    check(f'no em dash in {f.name}', chr(0x2014) not in f.read_text(encoding='utf-8'))
+
+httpx.AsyncClient = MockedAsyncClient
+try:
+    registry_entry()
+    account_secret()
+    admin_app_is_refused()
+    transport_finds_its_cloud()
+    customer_mode_events()
+    reply_from_the_inbox()
+finally:
+    httpx.AsyncClient = RealAsyncClient
+
+for source in (SERVER / 'channels' / 'lark.py', SERVER / 'lark_bot.py', Path(__file__)):
+    check(f'no em dash in {source.name}', chr(0x2014) not in source.read_text(encoding='utf-8'))
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả xanh.')

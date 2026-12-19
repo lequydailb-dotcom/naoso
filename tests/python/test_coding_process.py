@@ -1,72 +1,82 @@
-"""Background processes of the API engines' terminal: start, inspect, wait, stop, clean up.
+"""The API engines' terminal can run jobs in the background: start, look, wait, stop, tidy up.
 
     python tests/run.py coding_process
 
-A dev server or a long build cannot sit in the foreground of a single chat turn, so these rules
-must hold:
-  - Stopping kills the WHOLE process group (dev servers spawn children; killing only the parent
-    leaves orphans behind).
-  - Each session has a cap on how many background processes it may own.
-  - Deleting a session takes all its background processes down and removes its state folder.
-  - One session can neither see nor stop the processes of another.
+A dev server or a long build does not fit in the foreground of one chat turn, so:
+  - stop takes down the ENTIRE process group, because a dev server starts children and killing
+    just the parent leaves orphans running;
+  - a session may own only a capped number of background jobs;
+  - removing a session stops every one of its jobs and deletes its state folder;
+  - a session cannot list or stop the jobs of a different session.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
 import sys
 import tempfile
-import time
+from contextlib import suppress
 from pathlib import Path
+from time import sleep
 
 STATE_DIR = tempfile.mkdtemp(prefix='naota-process-')
 os.environ['NAOTA_STATE_DIR'] = STATE_DIR
 
 import coding_terminal as ct  # noqa: E402
 
-failures = []
+misses = []
 
 
 def check(label, passed):
     print(('ok   ' if passed else 'FAIL ') + label)
     if not passed:
-        failures.append(label)
+        misses.append(label)
 
 
-def process_id_in(reply):
-    """Pull the proc_... handle out of a tool reply."""
-    words = reply.replace(',', ' ').replace('(', ' ').split()
-    return next(word for word in words if word.startswith('proc_'))
+def handle_of(reply):
+    """The proc_... handle named somewhere in a tool reply."""
+    for junk in ',(':
+        reply = reply.replace(junk, ' ')
+    return [token for token in reply.split() if token.startswith('proc_')][0]
 
 
-def is_alive(pid):
-    try:
+def alive(pid):
+    with suppress(OSError):
         os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+        return True
+    return False
 
 
-def running_members(pgid):
-    """PIDs still RUNNING in process group `pgid`, read from /proc.
+def settle():
+    """Give the shell half a second to start or reap its children."""
+    sleep(0.5)
 
-    Zombies are skipped: inside a container init does not always reap orphans, yet a zombie has
-    already died. Returns None on a machine without /proc."""
-    proc_root = Path('/proc')
-    if not proc_root.is_dir():
+
+def stat_fields(pid_dir):
+    """Fields after "(comm) " in /proc/<pid>/stat, or None when the process is gone."""
+    with suppress(OSError):
+        raw = (pid_dir / 'stat').read_text()
+        return raw[raw.rindex(')') + 2 :].split()
+    return None
+
+
+def group_still_running(pgid):
+    """PIDs of group `pgid` that are still running, per /proc; None when there is no /proc.
+
+    Zombies do not count: in a container init may never reap orphans, but a zombie is already
+    dead."""
+    proc_dir = Path('/proc')
+    if not proc_dir.is_dir():
         return None
-    members = []
-    for entry in proc_root.iterdir():
-        if not entry.name.isdigit():
+    found = []
+    for pid_dir in proc_dir.iterdir():
+        fields = stat_fields(pid_dir) if pid_dir.name.isdigit() else None
+        if fields is None:
             continue
-        try:
-            stat_line = (entry / 'stat').read_text()
-        except OSError:
-            continue
-        # Fields after "(comm) ": state is [0], pgrp is [2].
-        fields = stat_line[stat_line.rindex(')') + 2 :].split()
-        if int(fields[2]) == pgid and fields[0] != 'Z':
-            members.append(int(entry.name))
-    return members
+        # The first field is the state and the third is the group id.
+        state, _ppid, group, *_rest = fields
+        if state != 'Z' and int(group) == pgid:
+            found.append(int(pid_dir.name))
+    return found
 
 
 if os.name == 'nt' or not ct._git_bash():
@@ -74,81 +84,64 @@ if os.name == 'nt' or not ct._git_bash():
     print('OK - test_coding_process: bỏ qua trên máy không có bash')
     sys.exit(0)
 
-workspace = Path(STATE_DIR) / 'du-an'
-workspace.mkdir(parents=True)
-allowed_roots = [str(workspace.resolve())]
+project = Path(STATE_DIR) / 'du-an'
+project.mkdir(parents=True)
+roots = [str(project.resolve())]
 
-# 1. Start one, wait for it, read its log.
-reply = ct.chay_nen('for i in 1 2 3; do echo nhip $i; sleep 0.2; done', 's1', allowed_roots)
-check(
-    'starting in the background returns a proc_ handle',
-    'proc_' in reply and 'naota_process' in reply,
-)
-counter_proc = process_id_in(reply)
-reply = ct.quan_ly('wait', 's1', counter_proc, timeout=10)
-check(
-    'wait blocks until done and reports the exit code',
-    'đã xong (exit=0)' in reply and 'nhip 3' in reply,
-)
-reply = ct.quan_ly('log', 's1', counter_proc, limit=2)
-check('log returns the last N lines', 'nhip 3' in reply and 'nhip 1' not in reply)
-reply = ct.quan_ly('log', 's1', counter_proc, offset=1, limit=1)
-check('log honours offset', 'nhip 2' in reply and 'nhip 3' not in reply)
-check(
-    'a unique prefix of the handle is accepted',
-    'đã xong' in ct.quan_ly('poll', 's1', counter_proc[:10]),
-)
 
-# 2. Stopping takes down the whole group.
-group_proc = process_id_in(ct.chay_nen('sleep 300 & sleep 300 & wait', 's1', allowed_roots))
-time.sleep(0.5)
-group_leader = ct._NEN[group_proc].p.pid
-reply = ct.quan_ly('kill', 's1', group_proc)
-check('kill reports it stopped', reply.startswith('Đã dừng'))
-time.sleep(0.5)
-survivors = running_members(group_leader)
-check('kill ends the whole group, leaving no orphans', survivors is None or survivors == [])
+def start(command, session):
+    return ct.chay_nen(command, session, roots)
 
-# 3. Sessions are isolated from each other.
-other_proc = process_id_in(ct.chay_nen('sleep 300', 's2', allowed_roots))
-check('another session does not see the process', other_proc not in ct.quan_ly('list', 's1'))
-check('another session cannot stop it', ct.quan_ly('kill', 's1', other_proc).startswith('ERROR'))
-check(
-    'an unknown action is reported clearly', ct.quan_ly('abc', 's2', other_proc).startswith('ERROR')
-)
 
-# 4. Per-session cap.
-saved_cap = ct.NEN_MOI_PHIEN
-ct.NEN_MOI_PHIEN = 2
-for _ in range(2):
-    ct.chay_nen('sleep 300', 's3', allowed_roots)
-check(
-    'a start beyond the per-session cap is refused',
-    ct.chay_nen('sleep 300', 's3', allowed_roots).startswith('ERROR'),
-)
-ct.NEN_MOI_PHIEN = saved_cap
-check(
-    'the hard command fence applies to background runs too',
-    ct.chay_nen('sudo sleep 1', 's3', allowed_roots).startswith('ERROR'),
-)
+# Start a short job, wait for it and read its log.
+first = start('for i in 1 2 3; do echo nhip $i; sleep 0.2; done', 's1')
+check('chạy nền trả về mã proc_', 'proc_' in first and 'naota_process' in first)
+ticker = handle_of(first)
+waited = ct.quan_ly('wait', 's1', ticker, timeout=10)
+check('wait chờ tới khi xong rồi báo mã thoát', 'đã xong (exit=0)' in waited and 'nhip 3' in waited)
+tail = ct.quan_ly('log', 's1', ticker, limit=2)
+check('log trả N dòng cuối', 'nhip 3' in tail and 'nhip 1' not in tail)
+window = ct.quan_ly('log', 's1', ticker, offset=1, limit=1)
+check('log tính cả offset', 'nhip 2' in window and 'nhip 3' not in window)
+check('gõ phần đầu duy nhất của mã vẫn được', 'đã xong' in ct.quan_ly('poll', 's1', ticker[:10]))
 
-# 5. Deleting a session cleans up after it.
-doomed_pids = [job.p.pid for job in ct._NEN.values() if job.sid in ('s2', 's3')]
-for session in ('s2', 's3'):
-    ct.don_phien(session)
-time.sleep(0.5)
+# Stop brings down the whole group.
+family = handle_of(start('sleep 300 & sleep 300 & wait', 's1'))
+settle()
+leader_pid = ct._NEN[family].p.pid
+check('kill báo đã dừng', ct.quan_ly('kill', 's1', family).startswith('Đã dừng'))
+settle()
+left = group_still_running(leader_pid)
+check('kill dừng cả nhóm, không sót tiến trình mồ côi', not left)
+
+# Sessions stay apart.
+foreign = handle_of(start('sleep 300', 's2'))
+check('phiên khác không thấy tiến trình này', foreign not in ct.quan_ly('list', 's1'))
+check('phiên khác không dừng được nó', ct.quan_ly('kill', 's1', foreign).startswith('ERROR'))
+check('hành động lạ thì báo lỗi rõ', ct.quan_ly('abc', 's2', foreign).startswith('ERROR'))
+
+# Cap per session.
+cap_before, ct.NEN_MOI_PHIEN = ct.NEN_MOI_PHIEN, 2
+start('sleep 300', 's3')
+start('sleep 300', 's3')
 check(
-    'deleting a session kills all its background processes',
-    not any(is_alive(pid) for pid in doomed_pids),
+    'vượt trần số tiến trình của phiên thì bị từ chối', start('sleep 300', 's3').startswith('ERROR')
 )
-check('deleting a session removes its state folder', not (ct.THU_MUC / 's2').exists())
-check(
-    'deleting a session drops it from the registry',
-    not any(job.sid in ('s2', 's3') for job in ct._NEN.values()),
-)
+ct.NEN_MOI_PHIEN = cap_before
+check('rào lệnh cứng cũng áp cho chạy nền', start('sudo sleep 1', 's3').startswith('ERROR'))
+
+# Removing a session cleans up.
+gone = ('s2', 's3')
+pids = [job.p.pid for job in ct._NEN.values() if job.sid in gone]
+for sid in gone:
+    ct.don_phien(sid)
+settle()
+check('xoá phiên thì mọi tiến trình nền của nó dừng', all(not alive(pid) for pid in pids))
+check('xoá phiên thì thư mục trạng thái mất', not (ct.THU_MUC / 's2').exists())
+check('xoá phiên thì sổ đăng ký không còn nó', all(job.sid not in gone for job in ct._NEN.values()))
 
 print()
-if failures:
-    print(f'THẤT BẠI {len(failures)}: {failures}')
+if misses:
+    print(f'THẤT BẠI {len(misses)}: {misses}')
     sys.exit(1)
 print('OK - test_coding_process: tất cả pass')

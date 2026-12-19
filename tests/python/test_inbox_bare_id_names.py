@@ -1,15 +1,18 @@
-"""Chats the Page or the OA opened show the customer's name, not a bare id.
+"""A chat that the Page or the OA started is titled with the customer's name, not a raw id.
 
     python tests/run.py inbox_bare_id_names      (no network)
 
-Field report (Messenger, Tấn Minh Travel): rows like 29081869774809275 "Bạn: Làng nghỉ dưỡng..." in the inbox. Those
-chats were opened by the Page itself (auto reply, greeting, an ad's message) before the customer wrote a word, and the
-echo path never looked the customer up. Zalo OA had the same hole. Guarded:
+Where it came from: a Messenger shop (Tấn Minh Travel) saw inbox rows such as
+29081869774809275 "Bạn: Làng nghỉ dưỡng...". The Page had written first (auto reply, greeting
+or an ad message) before the customer said anything, and the echo path never asked who the
+customer was. Zalo OA had the same gap. What this file holds in place:
 
-  1. A Page / OA echo carries the customer's name (`customer_name`), and the runtime files it as the chat's title.
-  2. `nameless_customers` also lists chats with no title and no named customer, never a comment thread.
-  3. `set_customer_name` names such a chat by its id; a name the owner set is never replaced.
-  4. The Messenger bot names those chats once at start.
+  1. An echo from the Page or OA brings the customer's name (`customer_name`), and the runtime
+     stores it as the chat title.
+  2. `nameless_customers` also returns chats with no title and no named customer, but never a
+     comment thread.
+  3. `set_customer_name` titles such a chat by its id and never overwrites an owner's name.
+  4. The Messenger bot fills in those names once when it starts.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -22,174 +25,158 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-bare-id-')
 import conversations  # noqa: E402
 import chatbot_runtime  # noqa: E402
 import messenger_bot  # noqa: E402
-import zalo_oa_bot as zo  # noqa: E402
+import zalo_oa_bot  # noqa: E402
+from pathlib import Path  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  [{str(extra)[:300]}]' if extra and not cond else '')
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += f'  [{str(detail)[:300]}]'
+    print(line)
+    if not passed:
+        failures.append(label)
+
+
+PAGE_ID = '1234567890123'
+CUSTOMER_PSID = '29081869774809275'
+OA_ID = '579745863508352884'
+OA_USER_ID = '2512523625412515'
+FIRST_BARE_CHAT = '28423743810632959'
+SECOND_BARE_CHAT = '40214229228224642'
+PAGE_CONFIG = {'page_id': PAGE_ID, 'access_token': 'EAA' + 'x' * 60, 'app_secret': 'a' * 32}
+
+
+def make_page_bot(**extra):
+    return messenger_bot.MessengerBot(
+        dict(PAGE_CONFIG), '', None, giau_trang_thai=True, account_id='acc-page', **extra
     )
-    if not cond:
-        fails.append(name)
 
 
-def run(c):
-    return asyncio.run(c)
+def page_echo(recipient, message_id, text):
+    return {
+        'sender': {'id': PAGE_ID},
+        'recipient': {'id': recipient},
+        'message': {'mid': message_id, 'is_echo': True, 'text': text},
+    }
 
 
-PAGE, PSID, OA, UID = '1234567890123', '29081869774809275', '579745863508352884', '2512523625412515'
-
-# ---- 1. Echoes carry the customer's name ----
-mev = []
-
-
-async def mev_fn(kind, tt):
-    mev.append((kind, tt))
+def inbox_by_chat():
+    rows = conversations.danh_sach(channel='messenger', limit=50)
+    return {row['external_chat_id']: row for row in rows}
 
 
-mb = messenger_bot.MessengerBot(
-    {'page_id': PAGE, 'access_token': 'EAA' + 'x' * 60, 'app_secret': 'a' * 32},
+def name_lookup(names):
+    """A stand-in for the bot's `_name_of` that answers from a fixed table."""
+
+    async def lookup(client, user_id, instagram=False):
+        return names.get(user_id, '')
+
+    return lookup
+
+
+def recorder(events):
+    async def collect(kind, payload):
+        events.append((kind, payload))
+
+    return collect
+
+
+# 1. Echoes bring the customer's name along.
+page_events = []
+page_bot = make_page_bot(event_fn=recorder(page_events))
+page_bot._name_of = name_lookup({CUSTOMER_PSID: 'Hoài Phạm'})
+asyncio.run(page_bot._on_staff(page_echo(CUSTOMER_PSID, 'e1', 'Làng nghỉ dưỡng mang hơi thở...')))
+check(
+    "Messenger: an echo of the Page's own message names the customer",
+    len(page_events) == 1 and page_events[0][1].get('customer_name') == 'Hoài Phạm',
+    page_events,
+)
+
+oa_events = []
+oa_bot = zalo_oa_bot.ZaloOABot(
+    '{"oa_id": "%s"}' % OA_ID,
     '',
     None,
     giau_trang_thai=True,
-    event_fn=mev_fn,
-    account_id='acc-page',
+    account_id='acc-oa',
+    event_fn=recorder(oa_events),
 )
 
 
-async def fake_name(client, psid, instagram=False):
-    return {PSID: 'Hoài Phạm'}.get(psid, '')
+async def oa_lookup(client, user_id):
+    return {OA_USER_ID: 'Chị Lan'}.get(user_id, '')
 
 
-mb._name_of = fake_name
-run(
-    mb._on_staff(
-        {
-            'sender': {'id': PAGE},
-            'recipient': {'id': PSID},
-            'message': {'mid': 'e1', 'is_echo': True, 'text': 'Làng nghỉ dưỡng mang hơi thở...'},
-        }
-    )
-)
+oa_bot._name_of = oa_lookup
+oa_bot._client = object()
+oa_echo = {
+    'event_name': 'oa_send_text',
+    'oa_id': OA_ID,
+    'sender': {'id': OA_ID},
+    'recipient': {'id': OA_USER_ID},
+    'message': {'msg_id': 'o1', 'text': 'Dạ chào chị'},
+}
+asyncio.run(oa_bot._on_staff(oa_echo))
 check(
-    "Messenger: the Page's own message carries the customer's name",
-    len(mev) == 1 and mev[0][1].get('customer_name') == 'Hoài Phạm',
-    mev,
-)
-
-oev = []
-
-
-async def oev_fn(kind, tt):
-    oev.append((kind, tt))
-
-
-ob = zo.ZaloOABot(
-    '{"oa_id": "%s"}' % OA, '', None, giau_trang_thai=True, account_id='acc-oa', event_fn=oev_fn
+    "Zalo OA: an echo of the OA's own message names the customer",
+    len(oa_events) == 1 and oa_events[0][1].get('customer_name') == 'Chị Lan',
+    oa_events,
 )
 
 
-async def fake_oa_name(client, uid):
-    return {UID: 'Chị Lan'}.get(uid, '')
-
-
-ob._name_of = fake_oa_name
-ob._client = object()
-run(
-    ob._on_staff(
-        {
-            'event_name': 'oa_send_text',
-            'oa_id': OA,
-            'sender': {'id': OA},
-            'recipient': {'id': UID},
-            'message': {'msg_id': 'o1', 'text': 'Dạ chào chị'},
-        }
-    )
-)
-check(
-    "Zalo OA: the OA's own message carries the customer's name",
-    len(oev) == 1 and oev[0][1].get('customer_name') == 'Chị Lan',
-    oev,
-)
-
-mb2 = messenger_bot.MessengerBot(
-    {'page_id': PAGE, 'access_token': 'EAA' + 'x' * 60, 'app_secret': 'a' * 32},
-    '',
-    None,
-    giau_trang_thai=True,
-    event_fn=mev_fn,
-    account_id='acc-page',
-)
-
-
-async def broken_name(client, psid, instagram=False):
+async def lookup_fails(client, user_id, instagram=False):
     raise RuntimeError('graph down')
 
 
-mb2._name_of = broken_name
-mev.clear()
-run(
-    mb2._on_staff(
-        {
-            'sender': {'id': PAGE},
-            'recipient': {'id': '111'},
-            'message': {'mid': 'e9', 'is_echo': True, 'text': 'Xin chào'},
-        }
-    )
-)
+failing_bot = make_page_bot(event_fn=recorder(page_events))
+failing_bot._name_of = lookup_fails
+page_events.clear()
+asyncio.run(failing_bot._on_staff(page_echo('111', 'e9', 'Xin chào')))
 check(
-    'a failed lookup never costs the message',
-    len(mev) == 1 and mev[0][1].get('customer_name') == '',
-    mev,
+    'the message still goes through when the name lookup breaks',
+    len(page_events) == 1 and page_events[0][1].get('customer_name') == '',
+    page_events,
 )
 
-# ---- 1b. The runtime files the name as the chat's title ----
-BOT = {
+# 1b. The runtime turns that name into the chat title.
+PAGE_BOT_RECORD = {
     'id': 'bot_m',
     'name': 'Page bot',
     'brain': 'b',
     'channel': 'messenger',
     'accounts': [{'id': 'acc-page', 'channel': 'messenger'}],
 }
-chatbot_runtime.chatbot_store.get_bot = lambda bid: dict(BOT) if bid == 'bot_m' else None
-run(
-    chatbot_runtime.record_staff_message(
-        'bot_m',
-        {
-            'chat_id': PSID,
-            'account_id': 'acc-page',
-            'message_id': 'e1',
-            'text': 'Làng nghỉ dưỡng...',
-            'platform': 'messenger',
-            'customer_name': 'Hoài Phạm',
-        },
-    )
-)
-rows = {r['external_chat_id']: r for r in conversations.danh_sach(channel='messenger', limit=50)}
-check(
-    "a chat the Page opened shows the customer's name in the inbox",
-    rows.get(PSID, {}).get('title') == 'Hoài Phạm',
-    {k: v.get('title') for k, v in rows.items()},
+chatbot_runtime.chatbot_store.get_bot = lambda bot_id: (
+    dict(PAGE_BOT_RECORD) if bot_id == 'bot_m' else None
 )
 
-# ---- 2. / 3. Bare-id chats are found and named ----
-for cid in ('28423743810632959', '40214229228224642'):
-    run(
-        chatbot_runtime.record_staff_message(
-            'bot_m',
-            {
-                'chat_id': cid,
-                'account_id': 'acc-page',
-                'message_id': 'x' + cid,
-                'text': 'Green Pine Resort...',
-                'platform': 'messenger',
-            },
-        )
-    )
+
+def record_page_message(chat_id, message_id, text, **extra):
+    message = {
+        'chat_id': chat_id,
+        'account_id': 'acc-page',
+        'message_id': message_id,
+        'text': text,
+        'platform': 'messenger',
+        **extra,
+    }
+    asyncio.run(chatbot_runtime.record_staff_message('bot_m', message))
+
+
+record_page_message(CUSTOMER_PSID, 'e1', 'Làng nghỉ dưỡng...', customer_name='Hoài Phạm')
+titles = {chat: row.get('title') for chat, row in inbox_by_chat().items()}
+check(
+    "the inbox titles a Page-started chat with the customer's name",
+    titles.get(CUSTOMER_PSID) == 'Hoài Phạm',
+    titles,
+)
+
+# 2 and 3. Chats that only have an id are found and then named.
+for chat_id in (FIRST_BARE_CHAT, SECOND_BARE_CHAT):
+    record_page_message(chat_id, 'x' + chat_id, 'Green Pine Resort...')
 conversations.ghi_su_kien(
     {
         'channel': 'messenger',
@@ -203,63 +190,42 @@ conversations.ghi_su_kien(
         'text': 'comment',
     }
 )
-ids = conversations.nameless_customers('messenger', 'acc-page')
+nameless = conversations.nameless_customers('messenger', 'acc-page')
 check(
-    'bare-id chats the Page opened are listed (no customer row needed)',
-    '28423743810632959' in ids and '40214229228224642' in ids and PSID not in ids,
-    ids,
+    'Page-started chats with only an id are listed, no customer row required',
+    FIRST_BARE_CHAT in nameless and SECOND_BARE_CHAT in nameless and CUSTOMER_PSID not in nameless,
+    nameless,
 )
-check('a comment thread is never listed', 'c:123_456' not in ids, ids)
+check('comment threads stay off that list', 'c:123_456' not in nameless, nameless)
+named = conversations.set_customer_name('messenger', 'acc-page', FIRST_BARE_CHAT, 'Điệp Phan')
+check('set_customer_name titles a chat found by its id', named is True)
+check('the new title shows in the inbox', inbox_by_chat()[FIRST_BARE_CHAT]['title'] == 'Điệp Phan')
+renamed = conversations.set_customer_name('messenger', 'acc-page', CUSTOMER_PSID, 'Khác')
 check(
-    'set_customer_name names a chat by its id',
-    conversations.set_customer_name('messenger', 'acc-page', '28423743810632959', 'Điệp Phan')
-    is True,
-)
-rows = {r['external_chat_id']: r for r in conversations.danh_sach(channel='messenger', limit=50)}
-check('the inbox shows it', rows['28423743810632959']['title'] == 'Điệp Phan')
-check(
-    'a name already there is never replaced',
-    conversations.set_customer_name('messenger', 'acc-page', PSID, 'Khác') is False
-    and {r['external_chat_id']: r for r in conversations.danh_sach(channel='messenger', limit=50)}[
-        PSID
-    ]['title']
-    == 'Hoài Phạm',
+    'an existing name is left alone',
+    renamed is False and inbox_by_chat()[CUSTOMER_PSID]['title'] == 'Hoài Phạm',
 )
 
-# ---- 4. The Messenger bot names them at start ----
-mb3 = messenger_bot.MessengerBot(
-    {'page_id': PAGE, 'access_token': 'EAA' + 'x' * 60, 'app_secret': 'a' * 32},
-    '',
-    None,
-    giau_trang_thai=True,
-    account_id='acc-page',
-)
-
-
-async def name_all(client, psid, instagram=False):
-    return {'40214229228224642': 'Nguyễn T. Thu Phương', '999': 'Ai đó'}.get(psid, '')
-
-
-mb3.account_id = 'acc-page'  # set by the runtime after the bot is built (start_bot)
-mb3._name_of = name_all
+# 4. The Messenger bot names what is left when it starts.
+starting_bot = make_page_bot()
+starting_bot.account_id = 'acc-page'  # start_bot sets this once the bot object exists
+starting_bot._name_of = name_lookup({SECOND_BARE_CHAT: 'Nguyễn T. Thu Phương', '999': 'Ai đó'})
 messenger_bot.BACKFILL_PAUSE_S = 0
-n = run(mb3.backfill_names(client=object()))
-rows = {r['external_chat_id']: r for r in conversations.danh_sach(channel='messenger', limit=50)}
+filled = asyncio.run(starting_bot.backfill_names(client=object()))
+second_title = inbox_by_chat()[SECOND_BARE_CHAT]['title']
 check(
-    'start-up backfill names the remaining bare-id chat',
-    n >= 1 and rows['40214229228224642']['title'] == 'Nguyễn T. Thu Phương',
-    (n, rows['40214229228224642']['title']),
+    'the start-up pass names the last id-only chat',
+    filled >= 1 and second_title == 'Nguyễn T. Thu Phương',
+    (filled, second_title),
 )
-from pathlib import Path  # noqa: E402
-
+bot_source = (Path(SERVER) / 'messenger_bot.py').read_text(encoding='utf-8')
 check(
-    'Messenger starts the backfill once the bot runs',
-    'asyncio.create_task(self._safe_backfill())'
-    in (Path(SERVER) / 'messenger_bot.py').read_text(encoding='utf-8'),
+    'a running Messenger bot launches the name pass',
+    'asyncio.create_task(self._safe_backfill())' in bot_source,
 )
 
 print()
-if fails:
-    print(f'{len(fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     raise SystemExit(1)
 print('all ok')

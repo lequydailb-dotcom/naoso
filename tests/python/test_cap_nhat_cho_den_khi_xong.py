@@ -1,27 +1,32 @@
-"""Nút Cập nhật ngay chờ đến khi bản mới lên rồi tự tải lại, không báo lỗi sớm.
+"""The Update now button waits until the new version is up, then reloads; no early error.
 
-    python tests/run.py cap_nhat_cho_den_khi_xong      (KHÔNG mạng)
+    python tests/run.py cap_nhat_cho_den_khi_xong      (NO network)
 
-Lỗi thật: bấm Cập nhật ngay trên bản Docker, ít lâu sau trang
-báo "Bản mới chưa lên sau một lúc - có thể lỗi.", rồi ngay sau đó tự tải lại lên đúng bản mới.
-Gốc: trang chỉ chờ 12 lần dò x 3 giây = 36 giây, còn Watchtower phải kéo cả image mới về, máy
-yếu hay mạng chậm thì lâu hơn thế. Việc cập nhật không hề lỗi, chỉ có trang bỏ cuộc sớm.
+The real bug: on the Docker build, a while after pressing Update now the page said "Bản mới chưa
+lên sau một lúc - có thể lỗi.", and right after that it reloaded itself onto the new version.
+Cause: the page only waited 12 polls of 3 seconds = 36 seconds, while Watchtower has to pull a
+whole new image, which takes longer on a weak machine or a slow line. The update never failed;
+only the page gave up too soon.
 
-Lỗi THẬT thì server đã tự ghi vào /update/status (Watchtower báo lỗi, không thấy image mới,
-rollback), và vòng dò dừng ngay theo đó. Nên chỉ hết hẳn 10 phút mà vẫn im mới coi là kẹt.
+A REAL failure is written by the server into /update/status (Watchtower reports an error, no new
+image found, rollback), and polling stops on that at once. So only a full 10 minutes of silence
+counts as stuck.
 
-Điều được ghim:
-  1. Không còn mốc bỏ cuộc theo số lần dò (`tries >= 12`) ở cả hai nút (trang Cài đặt và Tổng quan).
-  2. Trần chờ là 10 phút, tính theo đồng hồ chứ không theo số lần dò.
-  3. Quá 45 giây thì đổi câu chữ sang "vẫn đang kéo", spinner vẫn quay, không hiện cảnh báo.
-  4. Đang chờ cập nhật mà người gác cổng phiên bản (freshness.js) thấy bản mới thì tải lại luôn,
-     không hiện thêm thanh "Tải lại / Để sau". "luôn" nghĩa là ngay khi máy chủ trả JSON hai lần liền
-     (choSanRoiTaiLai), để trang mới không mở ra giữa lúc máy chủ còn khởi động.
-  5. Lỗi thật vẫn dừng ngay: nhánh result error/pull_failed/rolled_back còn nguyên.
+What is pinned:
+  1. No give-up point by poll count (`tries >= 12`) on either button (Settings and Overview).
+  2. The waiting cap is 10 minutes, measured by the clock rather than by polls.
+  3. After 45 seconds the wording changes to "still pulling", the spinner keeps turning, and no
+     warning appears.
+  4. While an update is pending and the version watcher (freshness.js) sees the new version, the
+     page reloads at once, without an extra "Reload / Later" bar. "At once" means as soon as the
+     server answers JSON twice in a row (choSanRoiTaiLai), so the new page does not open while the
+     server is still starting.
+  5. Real failures still stop at once: the result error/pull_failed/rolled_back branch is intact.
 """
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
 import json
+import math
 import re
 import sys
 
@@ -30,91 +35,99 @@ try:
 except Exception:
     pass
 
-CONSOLE = (DASHBOARD / 'console.js').read_text(encoding='utf-8')
-FRESH = (DASHBOARD / 'freshness.js').read_text(encoding='utf-8')
-VI = json.loads((DASHBOARD / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
-EN = json.loads((DASHBOARD / 'i18n' / 'en.json').read_text(encoding='utf-8'))
 
-_fails = []
+def dashboard_file(*parts):
+    return DASHBOARD.joinpath(*parts).read_text(encoding='utf-8')
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+CONSOLE = dashboard_file('console.js')
+FRESH = dashboard_file('freshness.js')
+LOCALES = {lang: json.loads(dashboard_file('i18n', f'{lang}.json')) for lang in ('vi', 'en')}
+
+failed = []
 
 
-def poller(start_pattern):
-    """Thân hàm onclick của một nút Cập nhật ngay, từ lúc bắt đầu dò tới hết setInterval."""
-    i = re.search(start_pattern, CONSOLE).start()
-    j = CONSOLE.index('}, 3000);', i)
-    return CONSOLE[i:j]
+def check(label, passed, detail=''):
+    print(('ok   ' if passed else 'FAIL ') + label + ('' if passed else f'  [{detail!r}]'))
+    if not passed:
+        failed.append(label)
 
 
-Q = r"""['"]"""
-SPIN = rf'ic\({Q}loader{Q}, \{{ cls: {Q}ic-spin{Q} \}}\) \+ {Q} {Q} \+ '
-SETTINGS = poller(rf'\w+\.innerHTML =\s*{SPIN}window\.t\({Q}cs\.upd_running_now{Q}\);')
-OVERVIEW = poller(rf'\w+\.innerHTML =\s*{SPIN}esc\(window\.t\({Q}cs\.upd_running_now{Q}\)\);')
+def click_handler(start_regex):
+    """One Update now handler: from where polling starts up to the end of its setInterval."""
+    begin = re.search(start_regex, CONSOLE).start()
+    return CONSOLE[begin : CONSOLE.index('}, 3000);', begin)]
 
-check('không còn mốc bỏ cuộc theo số lần dò', not re.search(r'tries\s*>=?\s*\d', CONSOLE))
+
+def constant_ms(name):
+    """The value of `const NAME = 10 * 60 * 1000;` multiplied out, plus the raw text."""
+    found = re.search(rf'const {name} = ([\d\s*]+);', CONSOLE)
+    if not found:
+        return None, None
+    raw = found.group(1)
+    return math.prod(int(part) for part in raw.split('*')), raw
+
+
+QUOTE = r"""['"]"""
+SPINNER = rf'ic\({QUOTE}loader{QUOTE}, \{{ cls: {QUOTE}ic-spin{QUOTE} \}}\) \+ {QUOTE} {QUOTE} \+ '
+RUNNING = rf'window\.t\({QUOTE}cs\.upd_running_now{QUOTE}\)'
+HANDLERS = {
+    'trang Cài đặt': click_handler(rf'\w+\.innerHTML =\s*{SPINNER}{RUNNING};'),
+    'trang Tổng quan': click_handler(rf'\w+\.innerHTML =\s*{SPINNER}esc\({RUNNING}\);'),
+}
+
+check('không còn mốc bỏ cuộc theo số lần dò', re.search(r'tries\s*>=?\s*\d', CONSOLE) is None)
 check(
-    "không còn câu 'có thể lỗi' báo sớm", 'cs.upd_slow' not in CONSOLE and 'cs.upd_slow' not in VI
+    "không còn câu 'có thể lỗi' báo sớm",
+    all('cs.upd_slow' not in text for text in (CONSOLE, LOCALES['vi'])),
 )
 
-m = re.search(r'const UPD_WAIT_MS = ([\d\s*]+);', CONSOLE)
-check('trần chờ 10 phút', m and eval(m.group(1)) == 10 * 60 * 1000, m and m.group(1))
-m = re.search(r'const UPD_LONG_MS = ([\d\s*]+);', CONSOLE)
-check(
-    'quá 45 giây thì nói rõ là vẫn đang kéo', m and eval(m.group(1)) == 45 * 1000, m and m.group(1)
+wait_ms, wait_raw = constant_ms('UPD_WAIT_MS')
+check('trần chờ 10 phút', wait_ms == 10 * 60 * 1000, wait_raw)
+long_ms, long_raw = constant_ms('UPD_LONG_MS')
+check('quá 45 giây thì nói rõ là vẫn đang kéo', long_ms == 45 * 1000, long_raw)
+
+CLOCK = (
+    r'const (\w+) = Date\.now\(\);[\s\S]*?'
+    r'const (\w+) = Date\.now\(\) - \1;[\s\S]*?'
+    r'\2 >= UPD_WAIT_MS'
 )
+PULLING = rf'{SPINNER}(esc\()?window\.t\({QUOTE}cs\.upd_pulling_long{QUOTE}\)'
+for where, code in HANDLERS.items():
+    check(f'{where}: tính giờ bằng đồng hồ', re.search(CLOCK, code) is not None)
+    check(
+        f"{where}: câu 'vẫn đang kéo' đi kèm spinner, không phải cảnh báo",
+        re.search(PULLING, code) is not None,
+    )
+    check(f'{where}: báo trang đang chờ cập nhật', 'window.__naotaUpdating = true' in code)
+    # The reload goes through NaotaReloadWhenReady (waits for JSON twice in a row); still
+    # automatic, nobody is asked.
+    check(f'{where}: bản mới lên thì tự tải lại', 'setTimeout(_taiLaiKhiSan, 1500)' in code)
+    stops = 'rolled_back' in code and 'pull_failed' in code
+    check(
+        f'{where}: lỗi thật vẫn dừng ngay',
+        stops and re.search(rf'{QUOTE}error{QUOTE}', code) is not None,
+    )
+    releases = code.count('window.__naotaUpdating = false')
+    check(f'{where}: mọi lối ra thất bại đều nhả cờ đang chờ', releases >= 3, releases)
 
-for ten, body in (('trang Cài đặt', SETTINGS), ('trang Tổng quan', OVERVIEW)):
-    check(
-        f'{ten}: tính giờ bằng đồng hồ',
-        bool(
-            re.search(
-                r'const (\w+) = Date\.now\(\);[\s\S]*?const (\w+) = Date\.now\(\) - \1;[\s\S]*?\2 >= UPD_WAIT_MS',
-                body,
-            )
-        ),
-    )
-    check(
-        f"{ten}: câu 'vẫn đang kéo' đi kèm spinner, không phải cảnh báo",
-        re.search(
-            rf'{SPIN}(esc\()?window\.t\({Q}cs\.upd_pulling_long{Q}\)',
-            body,
-        ),
-    )
-    check(f'{ten}: báo trang đang chờ cập nhật', 'window.__naotaUpdating = true' in body)
-    # tải lại qua NaotaReloadWhenReady (chờ máy chủ trả JSON hai lần liền), vẫn tự động, không hỏi.
-    check(f'{ten}: bản mới lên thì tự tải lại', 'setTimeout(_taiLaiKhiSan, 1500)' in body)
-    check(
-        f'{ten}: lỗi thật vẫn dừng ngay',
-        'rolled_back' in body and 'pull_failed' in body and re.search(rf'{Q}error{Q}', body),
-    )
-    check(
-        f'{ten}: mọi lối ra thất bại đều nhả cờ đang chờ',
-        body.count('window.__naotaUpdating = false') >= 3,
-        body.count('window.__naotaUpdating = false'),
-    )
-
-i = FRESH.index('function pollVersion')
-seg = FRESH[i : FRESH.index('setInterval(pollVersion', i)]
+poll_start = FRESH.index('function pollVersion')
+poll_code = FRESH[poll_start : FRESH.index('setInterval(pollVersion', poll_start)]
+ready_code = FRESH[FRESH.index('function reloadWhenServerReady') :]
 check(
     'freshness.js: đang chờ cập nhật thì tải lại luôn, không hỏi',
-    'if (window.__naotaUpdating) reloadWhenServerReady();' in seg
+    'if (window.__naotaUpdating) reloadWhenServerReady();' in poll_code
     and 'const reloadPage = () => location.reload();' in FRESH
-    and 'if (goodRounds >= 2 || giveUp) reloadPage();'
-    in FRESH[FRESH.index('function reloadWhenServerReady') :]
-    and seg.index('__naotaUpdating') < seg.index('offerNewVersion('),
+    and 'if (goodRounds >= 2 || giveUp) reloadPage();' in ready_code
+    and poll_code.index('__naotaUpdating') < poll_code.index('offerNewVersion('),
 )
 
-for lang, d in (('vi', VI), ('en', EN)):
-    check(f"{lang}: có câu 'vẫn đang kéo'", bool(d.get('cs.upd_pulling_long')))
-    check(f'{lang}: câu hết giờ nói đúng 10 phút', '10' in d.get('cs.upd_timeout', ''))
+for lang, strings in LOCALES.items():
+    check(f"{lang}: có câu 'vẫn đang kéo'", bool(strings.get('cs.upd_pulling_long')))
+    check(f'{lang}: câu hết giờ nói đúng 10 phút', '10' in strings.get('cs.upd_timeout', ''))
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failed:
+    print(f'ĐỎ {len(failed)} mục: ' + ', '.join(failed))
     sys.exit(1)
 print('Tất cả xanh.')

@@ -1,133 +1,162 @@
-"""Regression tĩnh cho cockpit mobile.
+"""Static regression checks for the phone layout of the cockpit.
 
-Chạy:
-    .venv/Scripts/python.exe server/test_mobile_layout.py
+Run:
+    .venv/Scripts/python.exe tests/python/test_mobile_layout.py
 """
 
-import re  # noqa: E402
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-from pathlib import Path
+import re
+
+from _paths import ROOT  # noqa: E402  (also puts server/ on sys.path, see tests/python/_paths.py)
+
+DASHBOARD = ROOT / 'dashboard'
 
 
-INDEX = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-APP = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-CSS = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
-STYLE = (ROOT / 'dashboard' / 'style.css').read_text(encoding='utf-8')
-BRAIN_VIEW = (ROOT / 'dashboard' / 'brain-view.js').read_text(encoding='utf-8')
-
-fails = []
+def source(name):
+    return (DASHBOARD / name).read_text(encoding='utf-8')
 
 
-def check(name: str, condition: bool) -> None:
-    if condition:
-        print(f'PASS: {name}')
-    else:
-        print(f'FAIL: {name}')
-        fails.append(name)
+INDEX = source('index.html')
+APP = source('app.js')
+CSS = source('console.css')
+STYLE = source('style.css')
+BRAIN_VIEW = source('brain-view.js')
+MOBILE_CHAT = source('mobile-chat.js')
+PICKER = source('model-picker.js')
+
+failures = []
 
 
-check('viewport hỗ trợ safe area', 'viewport-fit=cover' in INDEX)
-# Khoá SÀN chứ không ghim số: ghim số thì mỗi lần sửa CSS ở nơi khác là test đỏ oan, và
-# người sửa sẽ học cách "chỉnh test cho xanh". Tụt xuống mới là lỗi thật (trình duyệt của
-# người dùng giữ bản CSS cũ trong cache).
-_m_css = re.search(r'console\.css\?v=(\d+)', INDEX)
+def check(label: str, passed: bool) -> None:
+    print(f'{"PASS" if passed else "FAIL"}: {label}')
+    if not passed:
+        failures.append(label)
+
+
+def all_in(text, *snippets):
+    return all(snippet in text for snippet in snippets)
+
+
+def numbers(pattern, text):
+    """The integer groups of the first match, or None when the pattern is absent."""
+    found = re.search(pattern, text)
+    return [int(group) for group in found.groups()] if found else None
+
+
+def css_block(pattern):
+    found = re.search(pattern, CSS)
+    return found.group(0) if found else None
+
+
+check('the viewport allows the safe area', 'viewport-fit=cover' in INDEX)
+
+# A FLOOR, not a pinned number: pinning would turn every unrelated CSS edit red, and people would
+# learn to "fix the test". Going down is the real bug (browsers keep the old CSS in cache).
+console_version = numbers(r'console\.css\?v=(\d+)', INDEX)
 check(
-    'cache bust console.css không tụt dưới v40', _m_css is not None and int(_m_css.group(1)) >= 40
+    'console.css cache bust never drops below v40',
+    console_version is not None and console_version[0] >= 40,
 )
-check('mobile dùng dynamic viewport', CSS.count('100dvh') >= 3)
-check('graph mobile có fallback nhỏ hơn bản cũ', 'height: 30vh;' in CSS)
-# Khoá theo SÀN, đúng tinh thần ghi ở trên chứ không ghim nguyên chuỗi: ghim nguyên chuỗi thì
-# một lần nới khoang não lên cho dễ nhìn cũng làm test đỏ oan. Cái phải chặn là chiều ngược
-# lại - khoang não TỤT xuống dưới mức đã từng có, vì dưới đó thì đồ thị lại thành cục nhỏ xíu
-# đúng như bản sửa trước đó.
-_m_ctr = re.search(r'height: clamp\((\d+)px,\s*(\d+)dvh,\s*(\d+)px\);', CSS)
-check('graph mobile có trần/sàn theo chiều cao', _m_ctr is not None)
+check('the phone layout uses the dynamic viewport', CSS.count('100dvh') >= 3)
+check('the phone graph has a smaller fallback than before', 'height: 30vh;' in CSS)
+
+# Same idea: a floor, so making the brain pane bigger stays allowed. What must not happen is the
+# pane shrinking below what it once was, which turned the graph back into a tiny blob.
+clamp = numbers(r'height: clamp\((\d+)px,\s*(\d+)dvh,\s*(\d+)px\);', CSS)
+check('the phone graph has a floor and a ceiling tied to the height', clamp is not None)
 check(
-    'khoang não mobile không tụt dưới mức cũ (190px / 27dvh / 260px)',
-    _m_ctr is not None
-    and int(_m_ctr.group(1)) >= 190
-    and int(_m_ctr.group(2)) >= 27
-    and int(_m_ctr.group(3)) >= 260,
+    'the phone brain pane stays at or above 190px / 27dvh / 260px',
+    clamp is not None
+    and all(value >= least for value, least in zip(clamp, (190, 27, 260), strict=True)),
 )
 check(
-    'transcript mobile được phép co trong viewport',
-    '.hud-right .transcript {' in CSS and 'min-height: 0;' in CSS,
+    'the phone transcript may shrink inside the viewport',
+    all_in(CSS, '.hud-right .transcript {', 'min-height: 0;'),
 )
-check('thanh năng lực mobile chia đều ba mục', '.bstat { flex: 1 1 0;' in CSS)
-check('ô nhập chừa safe area dưới', 'env(safe-area-inset-bottom, 0px)' in CSS)
+check('the phone capability bar splits three items evenly', '.bstat { flex: 1 1 0;' in CSS)
 check(
-    'desktop không bị đổi kích thước graph gốc',
+    'the composer leaves room for the bottom safe area', 'env(safe-area-inset-bottom, 0px)' in CSS
+)
+check(
+    'the desktop graph keeps its original size',
     '.hud-center {\n  position: relative; overflow: hidden;' in STYLE,
 )
-check('renderer 3D đã được gỡ', not (ROOT / 'dashboard' / 'graph3d.js').exists())
+check('the 3D renderer is removed', not (DASHBOARD / 'graph3d.js').exists())
 check(
-    'dashboard không còn nạp hoặc dựng graph 3D',
+    'the dashboard neither loads nor builds a 3D graph',
     'graph3d' not in INDEX.lower()
-    and 'forcegraph3d' not in APP.lower()
-    and 'three.min.js' not in APP.lower(),
+    and not any(name in APP.lower() for name in ('forcegraph3d', 'three.min.js')),
 )
 check(
-    'có nút mắt điều khiển overlay brain',
-    'id="brainOverlayToggle"' in INDEX and 'brain-view.js?v=1' in INDEX,
+    'an eye button controls the brain overlay',
+    all_in(INDEX, 'id="brainOverlayToggle"', 'brain-view.js?v=1'),
 )
 check(
-    'nút mắt ẩn đúng nhãn và thanh năng lực',
-    '.hud-center.brain-overlays-hidden .concept-labels' in STYLE
-    and '.hud-center.brain-overlays-hidden .brain-stats' in STYLE,
+    'the eye button hides the labels and the capability bar',
+    all_in(
+        STYLE,
+        '.hud-center.brain-overlays-hidden .concept-labels',
+        '.hud-center.brain-overlays-hidden .brain-stats',
+    ),
 )
-check('trạng thái nút mắt được nhớ', 'localStorage.setItem(STORAGE_KEY' in BRAIN_VIEW)
+check('the eye button state is remembered', 'localStorage.setItem(STORAGE_KEY' in BRAIN_VIEW)
 
-# Bàn phím ảo : ô nhập phải nằm sát bàn phím, không chừa lề vạch Home
-# khi vạch đó đã nằm dưới bàn phím. mobile-chat.js gắn lớp theo visualViewport, CSS dùng nó.
-MOBILE_CHAT = (ROOT / 'dashboard' / 'mobile-chat.js').read_text(encoding='utf-8')
+# On-screen keyboard: the composer sits right on the keyboard, with no Home-bar margin once that
+# bar is under the keyboard. mobile-chat.js sets a class from visualViewport and the CSS uses it.
 check(
-    'mobile-chat đo visualViewport và gắn lớp kb-open',
-    'visualViewport' in MOBILE_CHAT and "'kb-open'" in MOBILE_CHAT and '--vv-h' in MOBILE_CHAT,
+    'mobile-chat measures visualViewport and sets the kb-open class',
+    all_in(MOBILE_CHAT, 'visualViewport', "'kb-open'", '--vv-h'),
 )
 check(
-    'khung chat đặt theo vùng nhìn thấy khi bàn phím mở',
-    'body.kb-open .hud {' in CSS and 'var(--vv-h' in CSS and 'body.kb-open .cview {' in CSS,
+    'with the keyboard open the chat frame follows the visible area',
+    all_in(CSS, 'body.kb-open .hud {', 'var(--vv-h', 'body.kb-open .cview {'),
 )
-# Each bottom margin also keeps the room of the row under the composer card (--cp-under-h).
+# Every bottom margin also keeps the height of the row under the composer card (--cp-under-h).
 check(
-    'bàn phím mở thì ô nhập bỏ lề an toàn',
+    'with the keyboard open the composer drops the safe-area margin',
     'body.kb-open .hud-voice { margin-bottom: calc(6px + var(--cp-under-h, 0px)); }' in CSS,
 )
-# App cài trên iPhone, lúc KHÔNG gõ 100dvh có khi lệch vùng nhìn thấy (hụt đầu, thừa đáy). Khung chat
-# lúc nghỉ lấy đúng chiều cao visualViewport, không cộng độ lệch; bàn phím hạ thì kéo trang về đầu.
-_sync = re.search(
-    r'function syncKeyboard\(\) \{([\s\S]*?)\n\t\t\}\n\t\tfunction scheduleKeyboardSync', MOBILE_CHAT
+
+# In the iPhone home-screen app, 100dvh can disagree with the visible area while nobody types (top
+# cut off, extra space at the bottom). At rest the chat frame takes exactly the visualViewport
+# height, with no offset added, and when the keyboard goes down the page scrolls back to the top.
+sync_match = re.search(
+    r'function syncKeyboard\(\) \{([\s\S]*?)\n\t\t\}\n\t\tfunction scheduleKeyboardSync',
+    MOBILE_CHAT,
 )
-_sb = _sync.group(1) if _sync else ''
+sync_body = sync_match.group(1) if sync_match else ''
 check(
-    'lúc không gõ, khung chat dùng chiều cao vùng nhìn thấy (--app-h)',
-    "rootStyle.setProperty('--app-h', px(viewport.height));" in _sb
-    and 'phone.matches && !typing' in _sb,
-)
-check(
-    '--app-h chỉ là chiều cao, không cộng offsetTop hay pageTop',
-    _sb.count('--app-h') >= 1
-    and 'viewport.offsetTop' not in _sb.split("'--app-h'")[1].split('wasTyping = typing')[0],
-)
-check(
-    'bàn phím vừa hạ mà trang bị trượt thì kéo về đầu',
-    'if (wasTyping && pageSlid()) window.scrollTo(0, 0);'
-    in _sb,
+    'at rest the chat frame uses the visible height (--app-h)',
+    all_in(
+        sync_body,
+        "rootStyle.setProperty('--app-h', px(viewport.height));",
+        'phone.matches && !typing',
+    ),
 )
 check(
-    'khung chính điện thoại cao theo --app-h, thiếu thì 100dvh',
+    '--app-h is only the height, with no offsetTop or pageTop added',
+    sync_body.count('--app-h') >= 1
+    and 'viewport.offsetTop' not in sync_body.split("'--app-h'")[1].split('wasTyping = typing')[0],
+)
+check(
+    'when the keyboard has just gone down and the page slid, it scrolls back to the top',
+    'if (wasTyping && pageSlid()) window.scrollTo(0, 0);' in sync_body,
+)
+check(
+    'the phone main frame follows --app-h, falling back to 100dvh',
     CSS.count('height: 100vh; height: var(--app-h, 100dvh);') == 2,
 )
-# A see-through status bar lets the page draw under the clock, and iOS 26/27 blurs that
-# band in a home-screen app whatever the CSS does (our fixed opaque header did not stop it). A solid "default" bar
-# puts the page below it, so there is nothing left to blur. Do not bring black-translucent back.
+
+# A see-through status bar lets the page draw under the clock, and iOS 26/27 blurs that band in a
+# home-screen app whatever the CSS does (the fixed opaque header did not help). A solid "default"
+# bar puts the page below it, so nothing is left to blur. Do not bring black-translucent back.
+index_without_comments = re.sub(r'<!--[\s\S]*?-->', '', INDEX)
 check(
     'iOS status bar is solid (default), so iOS 26/27 has no page under it to blur',
     'name="apple-mobile-web-app-status-bar-style" content="default"' in INDEX
-    and 'black-translucent' not in re.sub(r'<!--[\s\S]*?-->', '', INDEX),
+    and 'black-translucent' not in index_without_comments,
 )
 check(
-    'trang quản lý không cộng chồng hai lề đáy dưới ô nhập',
+    'the admin pages do not stack two bottom margins under the composer',
     '.cview .hud-voice { margin-bottom: var(--cp-under-h, 0px); }' in CSS,
 )
 check(
@@ -135,36 +164,37 @@ check(
     'margin: 5px 8px calc(max(7px, env(safe-area-inset-bottom, 0px)) + var(--cp-under-h, 0px));'
     in CSS,
 )
-check('Android co trang theo bàn phím', 'interactive-widget=resizes-content' in INDEX)
-_cd = re.search(r'\.cd-menu \{[^}]*\}', CSS)
+check('Android resizes the page for the keyboard', 'interactive-widget=resizes-content' in INDEX)
+coding_menu = css_block(r'\.cd-menu \{[^}]*\}')
 check(
-    'menu chip Coding có nền đặc, không dùng lớp phủ trong suốt',
-    _cd is not None and 'var(--surface-1)' not in _cd.group(0) and 'var(--bg2)' in _cd.group(0),
+    'the Coding chip menu has a solid background, not a see-through overlay',
+    coding_menu is not None
+    and 'var(--surface-1)' not in coding_menu
+    and 'var(--bg2)' in coding_menu,
 )
 
-# .hud KHÔNG được fixed khi bàn phím mở - fixed dựng ngữ cảnh xếp chồng mới và ép
-# bảng chọn model (con của header) xuống dưới .cview, kẹt sau khung chat.
-_kb = re.search(r'body\.kb-open \.hud \{[^}]*\}', CSS)
+# .hud must NOT be fixed while the keyboard is open: fixed creates a new stacking context and
+# pushes the model picker (a child of the header) under .cview, stuck behind the chat frame.
+keyboard_hud = css_block(r'body\.kb-open \.hud \{[^}]*\}')
 check(
-    'khung chính khi bàn phím mở không dựng ngữ cảnh xếp chồng (không fixed)',
-    _kb is not None
-    and 'position: fixed' not in _kb.group(0)
-    and 'position: relative' in _kb.group(0),
-)
-PICKER = (ROOT / 'dashboard' / 'model-picker.js').read_text(encoding='utf-8')
-check(
-    'bảng chọn model không tự bật bàn phím trên màn cảm ứng',
-    'pointer: coarse' in PICKER and 'isTouchScreen()' in PICKER,
+    'with the keyboard open the main frame creates no stacking context (not fixed)',
+    keyboard_hud is not None
+    and 'position: fixed' not in keyboard_hud
+    and 'position: relative' in keyboard_hud,
 )
 check(
-    'bảng chọn model mở ngay, không chờ mạng',
-    'noWait: true' in PICKER and 'listOptions.cho' in PICKER,
+    'the model picker does not pop the keyboard on a touch screen',
+    all_in(PICKER, 'pointer: coarse', 'isTouchScreen()'),
 )
 check(
-    'bấm lại tên nhà đang mở là thu danh sách',
+    'the model picker opens at once, without waiting for the network',
+    all_in(PICKER, 'noWait: true', 'listOptions.cho'),
+)
+check(
+    'tapping the open provider again folds its list',
     "openProvider = openProvider === pid ? '' : pid;" in PICKER,
 )
 
-if fails:
-    raise SystemExit(f'\nFAIL - test_mobile_layout: {len(fails)} lỗi')
+if failures:
+    raise SystemExit(f'\nFAIL - test_mobile_layout: {len(failures)} lỗi')
 print('\nOK - test_mobile_layout: tất cả pass')

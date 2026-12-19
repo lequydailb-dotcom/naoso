@@ -1,61 +1,78 @@
-"""A Kanban job that hits "subscription out of usage" waits for the reset time
-instead of burning its retries.
+"""A Kanban job that runs out of subscription usage waits for the reset instead of using up its
+retries.
 
     python tests/python/test_kanban_het_luot.py
 
-Background: the chat box already scheduled a resume at the right moment via
-limit_resume, but the queue only had `_is_transient`, which matched "429" and
-put the job straight back to ready. The dispatcher picked it up again five
-seconds later, all three attempts were gone within minutes, and the job stayed
-blocked for good even though the plan reopened 47 minutes later.
+How it went wrong: the chat box already resumed at the right moment through limit_resume, but
+the queue only knew `_is_transient`. That matched "429" and returned the job to ready at once,
+the dispatcher took it again five seconds later, the three attempts were gone in minutes, and
+the job stayed blocked for good although the plan opened again 47 minutes later.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import importlib.util
 import sqlite3
+import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import aux_engine
-import tasks as tasks_mod
+import tasks
 from task_store import TaskStore
-from tasks import TasksDeps
 from tasks import TasksFeature
 
 ONE_HOUR = 3600
 
-# The tasks table as it looked before the not_before column existed.
+# The tasks table from before the not_before column was added, one column per line.
 LEGACY_TASKS_SCHEMA = """
-    CREATE TABLE tasks (id TEXT PRIMARY KEY, brain_root TEXT NOT NULL, title TEXT NOT NULL,
-        normalized_title TEXT NOT NULL, intent TEXT NOT NULL DEFAULT '',
-        route TEXT NOT NULL DEFAULT 'auto', capability TEXT NOT NULL DEFAULT 'auto',
-        execution_mode TEXT NOT NULL DEFAULT 'auto', priority INTEGER NOT NULL DEFAULT 2,
-        status TEXT NOT NULL DEFAULT 'triage', needs_approval INTEGER NOT NULL DEFAULT 0,
-        block_kind TEXT NOT NULL DEFAULT '', block_reason TEXT NOT NULL DEFAULT '',
-        created_by TEXT NOT NULL DEFAULT 'user', chat_id TEXT NOT NULL DEFAULT '',
-        idempotency_key TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 0,
-        max_attempts INTEGER NOT NULL DEFAULT 3, claimed_by TEXT NOT NULL DEFAULT '',
-        claim_expires_at REAL NOT NULL DEFAULT 0, last_heartbeat_at REAL NOT NULL DEFAULT 0,
-        current_run_id TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
-        metadata_json TEXT NOT NULL DEFAULT '{}', artifacts_json TEXT NOT NULL DEFAULT '[]',
-        created_at REAL NOT NULL, updated_at REAL NOT NULL);
-    INSERT INTO tasks(id, brain_root, title, normalized_title, status, created_at, updated_at)
-        VALUES ('t_cu', '/b', 'Cu', 'cu', 'ready', 1, 1);
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    brain_root TEXT NOT NULL,
+    title TEXT NOT NULL,
+    normalized_title TEXT NOT NULL,
+    intent TEXT NOT NULL DEFAULT '',
+    route TEXT NOT NULL DEFAULT 'auto',
+    capability TEXT NOT NULL DEFAULT 'auto',
+    execution_mode TEXT NOT NULL DEFAULT 'auto',
+    priority INTEGER NOT NULL DEFAULT 2,
+    status TEXT NOT NULL DEFAULT 'triage',
+    needs_approval INTEGER NOT NULL DEFAULT 0,
+    block_kind TEXT NOT NULL DEFAULT '',
+    block_reason TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'user',
+    chat_id TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    claimed_by TEXT NOT NULL DEFAULT '',
+    claim_expires_at REAL NOT NULL DEFAULT 0,
+    last_heartbeat_at REAL NOT NULL DEFAULT 0,
+    current_run_id TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    artifacts_json TEXT NOT NULL DEFAULT '[]',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+INSERT INTO tasks (id, brain_root, title, normalized_title, status, created_at, updated_at)
+VALUES ('t_cu', '/b', 'Cu', 'cu', 'ready', 1, 1);
 """
 
 
-def _write_file(path, text):
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding='utf-8')
+def save_text(path, text):
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(text, encoding='utf-8')
 
 
-async def _empty_workflow_stream(*_args, **_kwargs):
-    if False:
-        yield {}
+async def no_workflow_events(*_args, **_kwargs):
+    return
+    yield {}
 
 
-async def _accept_report(*_args, **_kwargs):
+async def report_delivered(*_args, **_kwargs):
     return True
 
 
@@ -63,29 +80,30 @@ def build_feature(tmp_path, monkeypatch=None, provider=None):
     """A TasksFeature on tmp_path/brain, optionally pretending `provider` is the engine."""
     brain = tmp_path / 'brain'
     brain.mkdir()
-    deps = TasksDeps(
-        brain_root=lambda vault: str(brain),
-        atomic_write_text=_write_file,
-        execute_workflow=_empty_workflow_stream,
-        workflows_dir=lambda name: Path(brain) / 'workflows',
-        build_system_prompt=lambda name: 'system',
-        aux_model=lambda: None,
-        safe_tools=['Read', 'Write'],
-        state_dir=tmp_path / 'state',
-        scheduler_brains=lambda: [str(brain)],
-        report=_accept_report,
-    )
     if provider:
         monkeypatch.setattr(aux_engine, 'read_spec', lambda *a, **k: {'provider': provider})
-    feature = TasksFeature(deps)
+    feature = TasksFeature(
+        tasks.TasksDeps(
+            brain_root=lambda vault: str(brain),
+            atomic_write_text=save_text,
+            execute_workflow=no_workflow_events,
+            workflows_dir=lambda name: Path(brain) / 'workflows',
+            build_system_prompt=lambda name: 'system',
+            aux_model=lambda: None,
+            safe_tools=['Read', 'Write'],
+            state_dir=tmp_path / 'state',
+            scheduler_brains=lambda: [str(brain)],
+            report=report_delivered,
+        )
+    )
     return feature, feature._ensure(str(brain))
 
 
 def open_store(tmp_path):
-    store = TaskStore(tmp_path / 'q.sqlite3')
-    root = str(tmp_path / 'brain')
-    Path(root).mkdir()
-    return store, root
+    """A bare task store plus the brain folder its jobs belong to."""
+    brain = tmp_path / 'brain'
+    brain.mkdir()
+    return TaskStore(tmp_path / 'q.sqlite3'), str(brain)
 
 
 def claimed_job(store, root, title, worker, **options):
@@ -101,7 +119,7 @@ def seconds_until(task):
 # Store level ----------------------------------------------------------------
 
 
-def test_store_not_before_hoan_viec_va_khong_dot_luot(tmp_path):
+def test_store_holds_a_limited_job_until_reset_without_spending_an_attempt(tmp_path):
     store, root = open_store(tmp_path)
     task_id = claimed_job(store, root, 'Viec', 'w1')
     reset_at = time.time() + ONE_HOUR
@@ -131,7 +149,7 @@ def test_store_not_before_hoan_viec_va_khong_dot_luot(tmp_path):
     store.close()
 
 
-def test_store_khong_keep_attempt_van_tinh_luot(tmp_path):
+def test_store_counts_the_attempt_when_keep_attempt_is_off(tmp_path):
     # Without keep_attempt the try is counted; with one attempt allowed that means blocked.
     store, root = open_store(tmp_path)
     task_id = claimed_job(store, root, 'Viec', 'w1', max_attempts=1)
@@ -149,12 +167,11 @@ def test_store_khong_keep_attempt_van_tinh_luot(tmp_path):
     store.close()
 
 
-def test_cot_not_before_duoc_them_vao_kho_cu(tmp_path):
+def test_older_store_gains_the_not_before_column(tmp_path):
     db_path = tmp_path / 'cu.sqlite3'
-    legacy = sqlite3.connect(str(db_path))
-    legacy.executescript(LEGACY_TASKS_SCHEMA)
-    legacy.commit()
-    legacy.close()
+    with closing(sqlite3.connect(str(db_path))) as legacy:
+        legacy.executescript(LEGACY_TASKS_SCHEMA)
+        legacy.commit()
 
     store = TaskStore(db_path)
     assert float(store.get_task('t_cu')['not_before']) == 0
@@ -162,7 +179,7 @@ def test_cot_not_before_duoc_them_vao_kho_cu(tmp_path):
     store.close()
 
 
-def test_block_giu_metadata_va_artifacts(tmp_path):
+def test_block_keeps_metadata_and_artifacts(tmp_path):
     """Regression: `_finish` replaced metadata_json with whatever it was handed and
     block() handed nothing, so the specifier's acceptance criteria vanished after a
     single retry."""
@@ -189,7 +206,7 @@ def test_block_giu_metadata_va_artifacts(tmp_path):
 # Worker level ---------------------------------------------------------------
 
 
-def test_worker_nhan_dien_het_luot_va_hoan_dung_moc(tmp_path, monkeypatch):
+def test_worker_spots_usage_limits_and_waits_for_the_right_time(tmp_path, monkeypatch):
     feature, root = build_feature(tmp_path, monkeypatch, 'antigravity-cli')
     store = feature.store
 
@@ -203,7 +220,7 @@ def test_worker_nhan_dien_het_luot_va_hoan_dung_moc(tmp_path, monkeypatch):
     task = feature._hoan_vi_het_luot(first_id, 'w1', with_reset)
     assert task['status'] == 'ready' and task['block_kind'] == 'limit'
     wait = seconds_until(task)
-    assert 47 * 60 - 30 <= wait <= 47 * 60 + tasks_mod.LIMIT_GRACE_SECONDS + 30, wait
+    assert 47 * 60 - 30 <= wait <= 47 * 60 + tasks.LIMIT_GRACE_SECONDS + 30, wait
     assert int(task['attempts']) == 0
     assert 'Google Antigravity' in task['block_reason'] and 'Tự chạy lại' in task['block_reason']
     # The dispatcher must not grab it again five seconds later.
@@ -215,7 +232,7 @@ def test_worker_nhan_dien_het_luot_va_hoan_dung_moc(tmp_path, monkeypatch):
     second_id = claimed_job(store, root, 'Khac', 'w2')
     task = feature._hoan_vi_het_luot(second_id, 'w2', no_reset)
     assert task['status'] == 'ready' and int(task['attempts']) == 1
-    default_wait = tasks_mod.LIMIT_UNKNOWN_WAIT_SECONDS
+    default_wait = tasks.LIMIT_UNKNOWN_WAIT_SECONDS
     assert default_wait - 30 <= seconds_until(task) <= default_wait + 5
 
     # The limit sentence is still caught when it only appears in the RESULT,
@@ -227,7 +244,7 @@ def test_worker_nhan_dien_het_luot_va_hoan_dung_moc(tmp_path, monkeypatch):
     store.close()
 
 
-def test_worker_moc_qua_xa_thi_chan_han_kem_ly_do(tmp_path, monkeypatch):
+def test_worker_blocks_with_a_reason_when_the_reset_is_too_far(tmp_path, monkeypatch):
     # A reset days away is not worth waiting for: block with a clear reason.
     feature, root = build_feature(tmp_path, monkeypatch, 'anthropic-cli')
     three_days_out = int(time.time()) + 3 * 24 * ONE_HOUR
@@ -239,7 +256,7 @@ def test_worker_moc_qua_xa_thi_chan_han_kem_ly_do(tmp_path, monkeypatch):
     feature.store.close()
 
 
-def test_muc_chay_giu_full_va_van_kep_muc_khac(tmp_path):
+def test_run_level_keeps_full_and_still_caps_the_others(tmp_path):
     # (job level, requested level) -> level actually used
     expected = [
         ('full', 'auto', 'full'),
@@ -252,19 +269,19 @@ def test_muc_chay_giu_full_va_van_kep_muc_khac(tmp_path):
         assert TasksFeature._muc_chay(job_level, requested) == used, (job_level, requested)
 
 
-def test_tran_giay_viec_khong_nho_hon_tran_engine(monkeypatch):
+def test_job_time_limit_never_undercuts_the_engine_limit(monkeypatch):
     # The job's wall clock must outlast the engine's own, otherwise we kill it first.
     monkeypatch.setattr(aux_engine, 'bg_max_wall_s', lambda: ONE_HOUR)
     assert TasksFeature._tran_giay_viec() >= ONE_HOUR + 60
     monkeypatch.setattr(aux_engine, 'bg_max_wall_s', lambda: 100)
-    assert TasksFeature._tran_giay_viec() == tasks_mod.WORKER_TIMEOUT_SECONDS
+    assert TasksFeature._tran_giay_viec() == tasks.WORKER_TIMEOUT_SECONDS
 
 
 # A failed final from the engine ---------------------------------------------
 
 
 class ErrorFinalCli:
-    """Mimics Claude Code closing a failed turn: a little work, then a final marked is_error."""
+    """Behaves like Claude Code ending a failed turn: some work, then a final flagged is_error."""
 
     def __init__(self, final_text):
         self.final_text = final_text
@@ -316,11 +333,9 @@ def test_error_final_out_of_extra_usage_waits_for_the_reset(tmp_path, monkeypatc
 
 
 if __name__ == '__main__':
-    import sys
-
-    try:
-        import pytest
-    except ImportError:
+    if importlib.util.find_spec('pytest') is None:
         print('bỏ qua: chưa cài pytest')
         sys.exit(0)
+    import pytest
+
     sys.exit(pytest.main([__file__, '-q']))

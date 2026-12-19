@@ -1,18 +1,23 @@
-"""A pack channel cannot quietly answer a network a core channel already answers (duplicate replies).
+"""A pack channel may not silently answer a network that a core channel already answers.
 
     python tests/run.py covered_network_ack
 
-No network. Messenger answers Facebook and Instagram. A pack channel `bridge` (temp state dir, consented) bridges
-many networks, like Zernio; its verify reports the account's `network`. Guarded here, through the real routes:
-1. `covered_networks()` lists what core channels answer (Messenger: facebook + instagram, no pack channel, no `api`),
-   and the dashboard channel list carries `networks` for core channels only.
-2. Creating an account on a covered network without `dup_ack=<network>` is a 400 `network_covered_by_core`; with it,
-   the account is created and `meta.network` recorded (and shown, whatever PUBLIC_META says).
-3. An uncovered network (TikTok) needs no acknowledgement.
-4. An account saved before the core recorded a network stays editable without the box (never locked out) as long as
-   its identity (`external_id`) is unchanged, and the edit records the network; after that an unchanged network is
-   not asked again. A legacy account repointed to another account on a covered network needs the box.
-5. `options.network` of a declared select survives `_token_form`.
+Offline. Two answers to the same customer would be the result, so the routes demand an explicit
+acknowledgement. Setup: Messenger (core) answers Facebook and Instagram; a consented pack channel
+`bridge` in a temp state dir bridges several networks the way Zernio does, and its verify step
+reports the account's `network`. Driven through the real routes:
+1. `covered_networks()` maps networks to the core channel answering them (Messenger takes facebook
+   and instagram; pack channels and `api` never appear), and the dashboard channel list fills
+   `networks` for core channels only.
+2. Adding an account on a covered network without `dup_ack=<network>` gives 400
+   `network_covered_by_core`. With it the account is created and `meta.network` is stored and
+   returned even though PUBLIC_META does not list it.
+3. A network nobody covers (TikTok) needs no acknowledgement.
+4. Accounts saved before networks were recorded never get locked out: an edit that keeps the same
+   `external_id` passes without the box and stores the network, and later edits on an unchanged
+   network are not asked again. Pointing such an account at a different covered account does need
+   the box.
+5. `_token_form` keeps `options.network` on a declared select.
 """
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
@@ -31,171 +36,196 @@ import channel_accounts  # noqa: E402
 from plugins_host import _digest_thu_muc  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:400] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = '  [' + str(detail)[:400] + ']' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-BRIDGE = """
+# The pack channel: tokens look like "ig-shop"; the prefix decides which network it reaches.
+BRIDGE_CHANNEL_SOURCE = """
 from channels import KenhSpec
 SPEC = KenhSpec(id="bridge", nhan="Bridge", kind="bot")
 PUBLIC_META = ("platform",)
-NETWORKS = ("instagram",)      # ignored: only CORE channels cover a network
+NETWORKS = ("instagram",)      # has no effect: only CORE channels can cover a network
+
+PREFIX_TO_NETWORK = {"ig": "instagram", "fb": "facebook", "tt": "tiktok"}
 
 class Transport:
     pass
 
 def prepare_token(new, old=None):
-    return {"ok": True, "token": new if new.startswith("P:") else "P:" + new}
+    stored = new if new.startswith("P:") else "P:" + new
+    return {"ok": True, "token": stored}
 
 async def verify_token(token):
-    user = token[2:]
-    net = {"ig": "instagram", "fb": "facebook", "tt": "tiktok"}.get(user.split("-")[0], "")
-    return {"ok": True, "username": user, "network": net, "meta": {"platform": net}}
+    handle = token[2:]
+    network = PREFIX_TO_NETWORK.get(handle.split("-")[0], "")
+    return {"ok": True, "username": handle, "network": network, "meta": {"platform": network}}
 """
 
-d = Path(STATE) / 'packs' / 'bridge-pack'
-(d / 'channels').mkdir(parents=True)
-(d / 'naota-pack.yaml').write_text(
-    'format: naota-pack\nspec: 1\nid: bridge-pack\nversion: 1.0.0\nname: {vi: B, en: B}\ndescription: {vi: B}\n'
-    'compat: {app: ">=0.1.0"}\nprovides:\n  channels: [channels/bridge.py]\n',
-    encoding='utf-8',
+PACK_MANIFEST = (
+    'format: naota-pack\nspec: 1\nid: bridge-pack\nversion: 1.0.0\nname: {vi: B, en: B}\n'
+    'description: {vi: B}\ncompat: {app: ">=0.1.0"}\nprovides:\n  channels: [channels/bridge.py]\n'
 )
-(d / 'channels' / 'bridge.py').write_text(BRIDGE, encoding='utf-8')
-packs.LEDGER.write_text(
-    json.dumps({'bridge-pack': {'enabled': True, 'code_digest': _digest_thu_muc(d)}})
-)
-packs.invalidate()
-channels.reload_registry()
+
+
+def install_bridge_pack():
+    pack_dir = Path(STATE) / 'packs' / 'bridge-pack'
+    (pack_dir / 'channels').mkdir(parents=True)
+    (pack_dir / 'naota-pack.yaml').write_text(PACK_MANIFEST, encoding='utf-8')
+    (pack_dir / 'channels' / 'bridge.py').write_text(BRIDGE_CHANNEL_SOURCE, encoding='utf-8')
+    consent = {'bridge-pack': {'enabled': True, 'code_digest': _digest_thu_muc(pack_dir)}}
+    packs.LEDGER.write_text(json.dumps(consent))
+    packs.invalidate()
+    channels.reload_registry()
+
+
+def add_account(token, label, ack=None):
+    form = {'channel': 'bridge', 'token': token, 'label': label}
+    if ack is not None:
+        form['dup_ack'] = ack
+    return client.post('/channels/accounts', data=form)
+
+
+def edit_account(account_id, token, ack=None):
+    form = {'token': token}
+    if ack is not None:
+        form['dup_ack'] = ack
+    return client.post(f'/channels/accounts/{account_id}/update', data=form)
+
+
+def is_covered_refusal(resp):
+    return resp.status_code == 400 and resp.json().get('code') == 'network_covered_by_core'
+
+
+def seed_legacy(token, label, meta, external_id=None):
+    record = {'channel': 'bridge', 'token': token, 'label': label, 'meta': meta}
+    if external_id is not None:
+        record['external_id'] = external_id
+    return channel_accounts.create_account(record)
+
+
+def stored_network(account_id):
+    return (channel_accounts.get_account(account_id)['meta'] or {}).get('network')
+
+
+install_bridge_pack()
 check('bridge pack channel loaded', channels.spec('bridge') is not None, channels.ids())
 
-# 1. What core channels cover.
-cov = channels.covered_networks()
+# Part 1: which networks the core channels answer.
+covered = channels.covered_networks()
 check(
     '1. Messenger covers facebook and instagram',
-    cov.get('facebook') == 'messenger' and cov.get('instagram') == 'messenger',
-    cov,
+    covered.get('facebook') == 'messenger' and covered.get('instagram') == 'messenger',
+    covered,
 )
-check('1. Telegram covers telegram (default: its logo)', cov.get('telegram') == 'telegram', cov)
-check('1. the internal API covers nothing', 'api' not in cov, cov)
-check('1. a pack channel never covers a network', 'bridge' not in cov.values(), cov)
-ui = {k['id']: k for k in channels.cho_giao_dien()}
+check(
+    '1. Telegram covers telegram (default: its logo)',
+    covered.get('telegram') == 'telegram',
+    covered,
+)
+check('1. the internal API covers nothing', 'api' not in covered, covered)
+check('1. a pack channel never covers a network', 'bridge' not in covered.values(), covered)
+listed = {entry['id']: entry for entry in channels.cho_giao_dien()}
 check(
     '1. dashboard list: networks on core channels only',
-    ui['messenger']['networks'] == ['facebook', 'instagram'] and ui['bridge']['networks'] == [],
-    (ui['messenger'].get('networks'), ui['bridge'].get('networks')),
+    listed['messenger']['networks'] == ['facebook', 'instagram']
+    and listed['bridge']['networks'] == [],
+    (listed['messenger'].get('networks'), listed['bridge'].get('networks')),
 )
 
-c = TestClient(main.app, base_url='http://127.0.0.1:8080')
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
 
-# 2. Covered network needs the acknowledgement.
-r = c.post('/channels/accounts', data={'channel': 'bridge', 'token': 'ig-shop', 'label': 'IG'})
+# Part 2: a covered network asks for the acknowledgement.
+resp = add_account('ig-shop', 'IG')
+check('2. Instagram without dup_ack is refused', is_covered_refusal(resp), resp.text)
 check(
-    '2. Instagram without dup_ack is refused',
-    r.status_code == 400 and r.json().get('code') == 'network_covered_by_core',
-    r.text,
+    '2. the refusal names the core channel', 'Messenger' in resp.json().get('error', ''), resp.text
 )
-check('2. the refusal names the core channel', 'Messenger' in r.json().get('error', ''), r.text)
 check('2. nothing was stored', not channel_accounts.list_accounts('bridge'))
-r = c.post(
-    '/channels/accounts',
-    data={'channel': 'bridge', 'token': 'ig-shop', 'label': 'IG', 'dup_ack': 'facebook'},
+resp = add_account('ig-shop', 'IG', ack='facebook')
+check('2. an ack for another network does not count', resp.status_code == 400, resp.text)
+resp = add_account('ig-shop', 'IG', ack='Instagram')
+check(
+    '2. with dup_ack the account is created',
+    resp.status_code == 200 and resp.json().get('ok'),
+    resp.text,
 )
-check('2. an ack for another network does not count', r.status_code == 400, r.text)
-r = c.post(
-    '/channels/accounts',
-    data={'channel': 'bridge', 'token': 'ig-shop', 'label': 'IG', 'dup_ack': 'Instagram'},
-)
-check('2. with dup_ack the account is created', r.status_code == 200 and r.json().get('ok'), r.text)
-acc = r.json().get('account') or {}
+created = resp.json().get('account') or {}
 check(
     '2. network recorded and visible despite PUBLIC_META',
-    (acc.get('meta') or {}).get('network') == 'instagram',
-    acc,
+    (created.get('meta') or {}).get('network') == 'instagram',
+    created,
 )
 
-# 3. Uncovered network.
-r = c.post('/channels/accounts', data={'channel': 'bridge', 'token': 'tt-shop', 'label': 'TT'})
-check('3. TikTok needs no acknowledgement', r.status_code == 200 and r.json().get('ok'), r.text)
-
-# 4. Edits.
-legacy, err = channel_accounts.create_account(
-    {
-        'channel': 'bridge',
-        'token': 'P:fb-old',
-        'label': 'old',
-        'external_id': 'fb-old',
-        'meta': {'platform': 'facebook'},
-    }
+# Part 3: nobody in core answers TikTok.
+resp = add_account('tt-shop', 'TT')
+check(
+    '3. TikTok needs no acknowledgement',
+    resp.status_code == 200 and resp.json().get('ok'),
+    resp.text,
 )
+
+# Part 4: editing accounts, old and new.
+fb_legacy, err = seed_legacy('P:fb-old', 'old', {'platform': 'facebook'}, external_id='fb-old')
 check(
     '4. legacy account stored without a network',
-    not err and not (channel_accounts.get_account(legacy)['meta'] or {}).get('network'),
+    not err and not stored_network(fb_legacy),
     err,
 )
-r = c.post(f'/channels/accounts/{legacy}/update', data={'token': 'fb-old'})
-check('4. a legacy account stays editable without the box', r.status_code == 200, r.text)
+resp = edit_account(fb_legacy, 'fb-old')
+check('4. a legacy account stays editable without the box', resp.status_code == 200, resp.text)
 check(
     '4. the edit records its network',
-    (channel_accounts.get_account(legacy)['meta'] or {}).get('network') == 'facebook',
-    channel_accounts.get_account(legacy),
+    stored_network(fb_legacy) == 'facebook',
+    channel_accounts.get_account(fb_legacy),
 )
-r = c.post(f'/channels/accounts/{legacy}/update', data={'token': 'fb-old'})
-check('4. an unchanged recorded network is not asked again', r.status_code == 200, r.text)
-legacy2, err = channel_accounts.create_account(
-    {
-        'channel': 'bridge',
-        'token': 'P:tt-old',
-        'label': 'old2',
-        'external_id': 'tt-old',
-        'meta': {'platform': 'tiktok'},
-    }
-)
-r = c.post(f'/channels/accounts/{legacy2}/update', data={'token': 'ig-other'})
+resp = edit_account(fb_legacy, 'fb-old')
+check('4. an unchanged recorded network is not asked again', resp.status_code == 200, resp.text)
+
+tt_legacy, err = seed_legacy('P:tt-old', 'old2', {'platform': 'tiktok'}, external_id='tt-old')
+resp = edit_account(tt_legacy, 'ig-other')
 check(
     '4. a legacy account repointed to Instagram needs the ack',
-    r.status_code == 400 and r.json().get('code') == 'network_covered_by_core',
-    r.text,
+    is_covered_refusal(resp),
+    resp.text,
 )
 check(
     '4. the refused repoint changed nothing',
-    channel_accounts.get_account(legacy2).get('external_id') == 'tt-old',
-    channel_accounts.get_account(legacy2),
+    channel_accounts.get_account(tt_legacy).get('external_id') == 'tt-old',
+    channel_accounts.get_account(tt_legacy),
 )
-legacy3, err = channel_accounts.create_account(
-    {'channel': 'bridge', 'token': 'P:ig-noid', 'label': 'old3', 'meta': {}}
-)
-r = c.post(f'/channels/accounts/{legacy3}/update', data={'token': 'ig-noid'})
+
+no_identity, err = seed_legacy('P:ig-noid', 'old3', {})
+resp = edit_account(no_identity, 'ig-noid')
 check(
     '4. a legacy account with no recorded identity is not waved through',
-    r.status_code == 400,
-    r.text,
+    resp.status_code == 400,
+    resp.text,
 )
-tt = next(a for a in channel_accounts.list_accounts('bridge') if a.get('external_id') == 'tt-shop')
-r = c.post(f"/channels/accounts/{tt['id']}/update", data={'token': 'ig-moved'})
+
+tiktok_account = next(
+    acc for acc in channel_accounts.list_accounts('bridge') if acc.get('external_id') == 'tt-shop'
+)
+resp = edit_account(tiktok_account['id'], 'ig-moved')
 check(
     '4. an edit that moves a TikTok account to Instagram needs the ack',
-    r.status_code == 400 and r.json().get('code') == 'network_covered_by_core',
-    r.text,
+    is_covered_refusal(resp),
+    resp.text,
 )
-r = c.post(
-    f"/channels/accounts/{tt['id']}/update", data={'token': 'ig-moved', 'dup_ack': 'instagram'}
-)
-check('4. with the ack the move goes through', r.status_code == 200, r.text)
+resp = edit_account(tiktok_account['id'], 'ig-moved', ack='instagram')
+check('4. with the ack the move goes through', resp.status_code == 200, resp.text)
 
-# 5. Declared select keeps `options.network`.
+# Part 5: `_token_form` keeps a valid `options.network` and blanks an invalid one.
 import types  # noqa: E402
 
-m = types.ModuleType('stand_in')
-m.TOKEN_FORM = {
+fake_channel = types.ModuleType('stand_in')
+fake_channel.TOKEN_FORM = {
     'fields': [
         {
             'key': 'account_id',
@@ -215,9 +245,9 @@ m.TOKEN_FORM = {
         },
     ]
 }
-tf = {f['key']: f for f in channels._token_form(m)['fields']}
-check('5. options.network kept', tf['account_id']['options']['network'] == 'platform', tf)
-check('5. a bad options.network is dropped', tf['b']['options']['network'] == '', tf)
+fields = {field['key']: field for field in channels._token_form(fake_channel)['fields']}
+check('5. options.network kept', fields['account_id']['options']['network'] == 'platform', fields)
+check('5. a bad options.network is dropped', fields['b']['options']['network'] == '', fields)
 
-print('\n' + ('ALL OK' if not fails else f'{len(fails)} FAIL: {fails}'))
-raise SystemExit(1 if fails else 0)
+print('\n' + ('ALL OK' if not failures else f'{len(failures)} FAIL: {failures}'))
+raise SystemExit(1 if failures else 0)

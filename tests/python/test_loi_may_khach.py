@@ -1,39 +1,39 @@
-"""Hộp đen lỗi giao diện phía máy chủ: nhận, gom nhóm, giới hạn, xoá.
+"""The server half of the dashboard error recorder: accept reports, group them, cap them, clear them.
 
-    python tests/run.py loi_may_khach      (KHÔNG mạng)
+    python tests/run.py loi_may_khach      (no network needed)
 
-Lỗi JS của trình duyệt khách trước đây chỉ biết được qua ảnh chụp màn hình. dashboard/loi-may-khach.js
-gửi về POST /client-errors, server/loi_may_khach.py giữ theo nhóm, trang Sức khoẻ đọc GET /client-errors.
+A JavaScript error in a customer's browser used to reach us only as a screenshot. Now
+dashboard/loi-may-khach.js posts it to POST /client-errors, server/loi_may_khach.py keeps it
+grouped, and the Health page reads it back from GET /client-errors.
 """
 
-from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
+from _paths import ROOT  # noqa: E402
+from _paths import SERVER  # noqa: E402
 import os
 import sys
 import tempfile
+from pathlib import Path
 
-_tmp = tempfile.mkdtemp(prefix='naota-loi-')
-os.environ['NAOTA_STATE_DIR'] = _tmp
+STATE_ROOT = tempfile.mkdtemp(prefix='naota-loi-')
+os.environ['NAOTA_STATE_DIR'] = STATE_ROOT
 sys.path.insert(0, str(SERVER))
 import config as cfgmod  # noqa: E402
 
-cfgmod.STATE_DIR = __import__('pathlib').Path(_tmp)
+cfgmod.STATE_DIR = Path(STATE_ROOT)
 import loi_may_khach as L  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them) + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        _fails.append(ten)
+def check(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)'
-loi = {
+IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)'
+SAMPLE_ERROR = {
     'msg': 'x is not defined',
     'src': '/static/app.js',
     'dong': 42,
@@ -43,59 +43,79 @@ loi = {
     'trang': 'chat',
 }
 
-check('một lỗi được ghi', L.ghi({'version': '0.416.0', 'errors': [loi]}, UA) == 1)
-L.ghi({'version': '0.416.0', 'errors': [loi, dict(loi)]}, UA)
-ds = L.danh_sach()
+
+def report(*errors, version=None, user_agent=None):
+    payload = {'errors': list(errors)}
+    if version:
+        payload['version'] = version
+    if user_agent is None:
+        return L.ghi(payload)
+    return L.ghi(payload, user_agent)
+
+
+# --- Recording and grouping ---
+check('một lỗi được ghi', report(SAMPLE_ERROR, version='0.416.0', user_agent=IPHONE_UA) == 1)
+report(SAMPLE_ERROR, dict(SAMPLE_ERROR), version='0.416.0', user_agent=IPHONE_UA)
+groups = L.danh_sach()
 check(
     'cùng thông điệp, file, dòng thì gom một nhóm và đếm số lần',
-    len(ds) == 1 and ds[0]['count'] == 3,
-    ds,
+    len(groups) == 1 and groups[0]['count'] == 3,
+    groups,
 )
 check(
     'nhóm mang phiên bản, máy, trang',
-    ds[0]['version'] == '0.416.0' and 'iPhone' in ds[0]['ua'] and ds[0]['trang'] == 'chat',
+    groups[0]['version'] == '0.416.0'
+    and 'iPhone' in groups[0]['ua']
+    and groups[0]['trang'] == 'chat',
 )
-L.ghi({'errors': [dict(loi, dong=43)]})
+report(dict(SAMPLE_ERROR, dong=43))
 check(
     'khác dòng là nhóm khác, mới nhất đứng đầu',
     len(L.danh_sach()) == 2 and L.danh_sach()[0]['dong'] == 43,
 )
 
+# --- Odd input and the limits ---
 check(
     'dữ liệu lạ không làm hỏng gì',
     L.ghi(None) == 0 and L.ghi({'errors': 'x'}) == 0 and L.ghi({'errors': [1, {'msg': ''}]}) == 0,
 )
-nhieu = [{'msg': f'loi {i}', 'src': '/static/a.js', 'dong': i} for i in range(50)]
-check('một lượt gửi tối đa 20 lỗi', L.ghi({'errors': nhieu}) == L.TOI_DA_MOI_LUOT == 20)
-dai = (
-    L.ghi({'errors': [{'msg': 'a' * 5000, 'stack': 's' * 9000}]})
-    and [g for g in L.danh_sach() if g['msg'].startswith('aaa')][0]
+fifty_errors = [{'msg': f'loi {i}', 'src': '/static/a.js', 'dong': i} for i in range(50)]
+check('một lượt gửi tối đa 20 lỗi', report(*fifty_errors) == L.TOI_DA_MOI_LUOT == 20)
+saved_long = report({'msg': 'a' * 5000, 'stack': 's' * 9000})
+long_group = saved_long and [g for g in L.danh_sach() if g['msg'].startswith('aaa')][0]
+check(
+    'thông điệp và ngăn xếp bị cắt ngắn',
+    len(long_group['msg']) == 500 and len(long_group['stack']) == 2000,
 )
-check('thông điệp và ngăn xếp bị cắt ngắn', len(dai['msg']) == 500 and len(dai['stack']) == 2000)
-for k in range(8):
-    L.ghi({'errors': [{'msg': f'k{k}-{i}', 'dong': i} for i in range(20)]})
+for batch in range(8):
+    report(*[{'msg': f'k{batch}-{i}', 'dong': i} for i in range(20)])
 check('giữ tối đa 100 nhóm', len(L.danh_sach()) == L.TOI_DA_NHOM == 100)
 L.xoa_het()
 check('xoá hết thì danh sách rỗng', L.danh_sach() == [])
 
-MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
+# --- How it is wired into the server ---
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+CLIENT_ERROR_ROUTES = (
+    '@app.post("/client-errors")',
+    '@app.get("/client-errors")',
+    '@app.post("/client-errors/clear")',
+)
 check(
     'có POST /client-errors, GET /client-errors, POST /client-errors/clear',
-    '@app.post("/client-errors")' in MAIN
-    and '@app.get("/client-errors")' in MAIN
-    and '@app.post("/client-errors/clear")' in MAIN,
+    all(route in main_source for route in CLIENT_ERROR_ROUTES),
 )
 check(
     'ghi file chạy ở luồng phụ, không chặn vòng sự kiện',
-    'asyncio.to_thread(loi_may_khach.ghi' in MAIN,
+    'asyncio.to_thread(loi_may_khach.ghi' in main_source,
 )
+gitignore = (ROOT / '.gitignore').read_text(encoding='utf-8')
 check(
     'file hộp đen nằm trong .gitignore (STATE_DIR mặc định là server/)',
-    'server/client_errors.json' in (ROOT / '.gitignore').read_text(encoding='utf-8'),
+    'server/client_errors.json' in gitignore,
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + '; '.join(_fails[:4]))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + '; '.join(failures[:4]))
     raise SystemExit(1)
 print('Tất cả xanh.')

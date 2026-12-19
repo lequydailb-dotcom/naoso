@@ -1,53 +1,57 @@
-"""Inbox "Bàn với Agent": the owner talks to a bot's agent about one customer, from the Conversations page.
+"""The "Bàn với Agent" panel: from the Conversations page the owner talks over one customer chat
+with the agent that speaks for that chat's bot.
 
-    python tests/run.py inbox_agent_chat      (no network: the engine is faked one level below the turn shell)
+Run it with `python tests/run.py inbox_agent_chat`. Nothing touches the network: only the engine
+call under `_tg_answer` is swapped out, so sessions, storage and the end-of-turn work are real.
 
-Guarded, in order of what would hurt most if it broke:
+What the script walks through, roughly from the costliest breakage down:
 
-  1. A turn is an OWNER turn with the bot's agent (channel "inbox", the agent's brain and slug), stored in ONE
-     conversation per customer chat, labelled `inbox@<slug>` so the agent's history on the Partners page holds it, and
-     kept out of the Chat page's own list.
-  2. The agent reads the customer chat: the `[CUSTOMER CHAT: ...]` block in front of the owner's words carries the
-     customer's messages, profile and the rules already taught; when nothing changed it is not sent again. The block is
-     stripped wherever the turn is shown, so the history reads as the owner typed it.
-  3. The answer comes back cut into cards: a ```customer-reply block, a ```customer-rule block, prose around them.
-  4. "Put it in the reply box" makes the waiting draft of the chat; nothing is sent to the customer.
-  5. A rule saved for every customer becomes a lesson in the agent's `customers` scope, which the BOT's own prompt reads;
-     saved for this customer only, it is a rule kept on that chat which the bot reads in that chat alone (never inside
-     the model-written profile, which the bot is told not to take orders from); undo takes either back.
-     A `NAOTA_RULE` line in this panel becomes a rule card too, never an owner rule stored on its own: the
-     customer's own words share the turn, so the line may come from them.
-     For the same reason the conversation log and self-learning read a panel turn without its block: only the
-     owner's words are the owner's.
-  7. The discussion belongs to the agent it was held with: a bot moved to another agent starts a new one.
-  6. A chat without a bot (or whose bot lost its agent) says so instead of running anything.
-  8. Files from the panel's +: only uploads in staging go in, listed in the block for the agent to open, and read back
-     for the owner's bubble; a path anywhere else is refused before the engine runs.
-  9. Stop cancels the running turn and kills its engine; the next turn sends the whole customer chat again. A cancel
-     that is not the owner's Stop (the server shutting down) still propagates.
- 10. A message sent while the agent answers reaches the running turn at its next step and sits between the question
-     and the answer; on an engine that cannot read mid-way the server runs it right after; Stop drops it and says so.
- 11. The panel's model and effort chips: a pick runs the discussion's next turns on that card and level, and only
-     there (the agent's file, its customer bot and the main chat keep theirs); an empty pick follows the agent again.
+- Owner turns. A panel turn is the owner talking to the bot's agent on the "inbox" channel, in the
+  agent's own brain. Each customer chat maps to a single stored conversation tagged
+  `inbox@<slug>`, so it shows in that agent's history on the Partners page and never in the Chat
+  page list.
+- The context block. In front of the owner's words sits a `[CUSTOMER CHAT: ...]` block with the
+  customer's messages, the profile and the rules taught so far. An unchanged chat is not sent
+  twice, and every view of the turn strips the block so the history shows only what was typed.
+- Cards. The answer is cut into prose, `customer-reply` cards and `customer-rule` cards.
+- The reply box. "Put it in the reply box" fills the chat's waiting draft and sends nothing.
+- Rules. Saved for every customer, a rule becomes a lesson in the agent's `customers` scope, which
+  the bot's own prompt reads. Saved for one customer, it lives on that chat and the bot reads it
+  there only, never inside the model-written profile the bot must not take orders from. Undo
+  reverses both. A `NAOTA_RULE` line here only yields a card and stores nothing by itself, since
+  the customer's words share the turn and may be its source. The conversation log and the
+  self-learning digest see the turn without its block for the same reason.
+- No bot, or a bot whose agent is gone: the panel says so and runs nothing.
+- Moving the bot to another agent starts a fresh discussion for that agent.
+- Files from the + button: only staged uploads are accepted, listed in the block for the agent to
+  open and shown again in the owner's bubble. Any other path is refused before the engine starts.
+- Stop: the running turn is cancelled and its engine killed; the next turn resends the whole chat.
+  A cancel that does not come from Stop (a server shutdown) still propagates.
+- Steering: a message typed mid-answer reaches the running turn at its next step and lands between
+  question and answer. An engine that cannot read mid-way gets it as a follow-up turn right after.
+  Stop drops it and reports that.
+- Model and effort chips: a pick drives only this discussion's next turns. The agent file, its
+  customer bot and the main chat keep their settings, and clearing a pick follows the agent again.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path before the server imports below)
+import asyncio
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-inbox-agent-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-inbox-agent-')
 os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
-try:
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 BRAIN = Path(tempfile.mkdtemp(prefix='naota-inbox-agent-brain-'))
-(BRAIN / 'agents').mkdir()
-(BRAIN / 'agents' / 'sale-ha-loc.md').write_text(
+BRAIN_ROOT = str(BRAIN)
+AGENTS_DIR = BRAIN / 'agents'
+AGENTS_DIR.mkdir()
+SALE_AGENT_FILE = AGENTS_DIR / 'sale-ha-loc.md'
+SALE_AGENT_FILE.write_text(
     '---\nname: Sale Hà Lộc\nrole: Tư vấn bán đá cắt\n---\nTrả lời khách ngắn gọn, xưng em.\n',
     encoding='utf-8',
 )
@@ -60,275 +64,319 @@ import inbox_agent_chat as iac  # noqa: E402
 import sessions  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
+import steer_inbox  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+failures = []
 
 
-# ---- the engine, faked one level below `_tg_answer` so the real shell (sessions, storing, end of turn) runs ----
-CALLS = []
-ANSWER = {'text': ''}
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += f'  [{detail}]'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-async def fake_engine(text, meta, progress, **kw):
-    CALLS.append(
-        {
-            'text': text,
-            'meta': dict(meta or {}),
-            **{k: kw.get(k) for k in ('channel', 'agent', 'brain', 'conv_sid')},
-        }
-    )
+# The engine is replaced just under `_tg_answer`: every call is recorded and answered with the
+# text the current step has queued in NEXT_ANSWER.
+ENGINE_CALLS = []
+NEXT_ANSWER = {'text': ''}
+
+
+async def scripted_engine(text, meta, progress, **kw):
+    record = {'text': text, 'meta': dict(meta or {})}
+    for field in ('channel', 'agent', 'brain', 'conv_sid'):
+        record[field] = kw.get(field)
+    ENGINE_CALLS.append(record)
     if progress:
         await progress('✍ Đang soạn câu trả lời…')
-    return {'text': ANSWER['text'], 'files': []}
+    return {'text': NEXT_ANSWER['text'], 'files': []}
 
 
-main._tg_answer_engine = fake_engine
-root = str(BRAIN)
+main._tg_answer_engine = scripted_engine
 
-bot, err = chatbot_store.create_bot(
-    {'name': 'Kim Khí Hà Lộc', 'agent_slug': 'sale-ha-loc', 'agent_brain': root, 'brain': root}
-)
-check('a bot speaking as the agent', bool(bot), err)
-
-
-def customer(text, ext, chat='psid-1', name='Lê Văn Tâm'):
-    return conversations.ghi_su_kien(
-        {
-            'channel': 'messenger',
-            'account_id': 'page1',
-            'account_name': 'Kim Khí Hà Lộc',
-            'bot_id': bot,
-            'external_chat_id': chat,
-            'chat_type': 'private',
-            'sender_type': 'customer',
-            'sender_id': chat,
-            'sender_name': name,
-            'text': text,
-            'external_message_id': ext,
-        }
-    )['conversation_id']
-
-
-conv = customer('2 hộp 100v đúng kg', 'm1')
-customer('Giao hàng nhận hàng thanh toán ạ', 'm2')
-conversations.set_note(conv, 'Khách ở Hà Nội, hỏi đá cắt inox.')
-cl = TestClient(main.app)
-
-# ============================================================
-# 6 first: what the panel says before anything runs
-# ============================================================
-r = cl.get(f'/conversations/{conv}/agent-chat')
-j = r.json()
-check(
-    'the panel names the agent behind the bot',
-    r.status_code == 200
-    and (j.get('agent') or {}).get('name') == 'Sale Hà Lộc'
-    and (j.get('agent') or {}).get('bot_name') == 'Kim Khí Hà Lộc',
-    j,
-)
-check('no discussion yet', j.get('messages') == [], j.get('messages'))
-check(
-    "the panel gets the agent's own face, the default one drawn from its slug when none was picked",
-    (j.get('agent') or {}).get('avatar') == main.agent_avatar.for_agent({}, 'sale-ha-loc'),
-    (j.get('agent') or {}).get('avatar'),
-)
-_agent_md = BRAIN / 'agents' / 'sale-ha-loc.md'
-_agent_txt = _agent_md.read_text(encoding='utf-8')
-_agent_md.write_text(
-    _agent_txt.replace('role: Tư vấn', 'avatar:\n  shape: star\n  palette: jade\nrole: Tư vấn', 1),
-    encoding='utf-8',
-)
-_face = (cl.get(f'/conversations/{conv}/agent-chat').json().get('agent') or {}).get('avatar') or {}
-check(
-    "and the face picked on the agent's card when there is one",
-    _face.get('shape') == 'star' and _face.get('palette') == 'jade',
-    _face,
-)
-_agent_md.write_text(_agent_txt, encoding='utf-8')
-
-lone = conversations.ghi_su_kien(
+bot_id, create_error = chatbot_store.create_bot(
     {
+        'name': 'Kim Khí Hà Lộc',
+        'agent_slug': 'sale-ha-loc',
+        'agent_brain': BRAIN_ROOT,
+        'brain': BRAIN_ROOT,
+    }
+)
+check('a bot speaking as the agent', bool(bot_id), create_error)
+
+
+def record_inbound(**fields):
+    """Store one incoming Messenger event on page1 and return its conversation id."""
+    event = {
         'channel': 'messenger',
         'account_id': 'page1',
-        'external_chat_id': 'psid-9',
         'chat_type': 'private',
         'sender_type': 'customer',
-        'sender_name': 'Ai đó',
-        'text': 'alo',
-        'external_message_id': 'z1',
-        'bot_id': '',
     }
-)['conversation_id']
-conversations._set_meta_key(lone, 'x', 1)
-r = cl.get(f'/conversations/{lone}/agent-chat')
+    event.update(fields)
+    return conversations.ghi_su_kien(event)['conversation_id']
+
+
+def customer_says(text, message_id, chat_id='psid-1', name='Lê Văn Tâm'):
+    return record_inbound(
+        account_name='Kim Khí Hà Lộc',
+        bot_id=bot_id,
+        external_chat_id=chat_id,
+        sender_id=chat_id,
+        sender_name=name,
+        text=text,
+        external_message_id=message_id,
+    )
+
+
+chat = customer_says('2 hộp 100v đúng kg', 'm1')
+customer_says('Giao hàng nhận hàng thanh toán ạ', 'm2')
+conversations.set_note(chat, 'Khách ở Hà Nội, hỏi đá cắt inox.')
+client = TestClient(main.app)
+
+
+def panel_url(conv_id, action=''):
+    url = f'/conversations/{conv_id}/agent-chat'
+    return f'{url}/{action}' if action else url
+
+
+def load_panel(conv_id=None):
+    return client.get(panel_url(chat if conv_id is None else conv_id)).json()
+
+
+def ask(text, conv_id=None, **form):
+    target = chat if conv_id is None else conv_id
+    return client.post(panel_url(target), data={'text': text, **form})
+
+
+def post_rule(text, action, where=None):
+    form = {'text': text, 'action': action}
+    if where:
+        form['where'] = where
+    return client.post(panel_url(chat, 'rule'), data=form)
+
+
+def send_card(text, key):
+    return client.post(panel_url(chat, 'send'), data={'text': text, 'key': key})
+
+
+def set_mode(**form):
+    return client.post(panel_url(chat, 'mode'), data=form)
+
+
+def part_types(parts):
+    return [part['type'] for part in parts]
+
+
+def owner_bubbles(view):
+    return [m for m in view.get('messages') or [] if m['role'] == 'user']
+
+
+typed_words = main.share_render.chu_nguoi_go
+
+# --- Section 6, checked first: what the panel shows before any turn has run ---
+resp = client.get(panel_url(chat))
+body = resp.json()
+agent_card = body.get('agent') or {}
+check(
+    'the panel names the agent behind the bot',
+    resp.status_code == 200
+    and agent_card.get('name') == 'Sale Hà Lộc'
+    and agent_card.get('bot_name') == 'Kim Khí Hà Lộc',
+    body,
+)
+check('no discussion yet', body.get('messages') == [], body.get('messages'))
+check(
+    "the panel gets the agent's own face, the default one drawn from its slug when none was picked",
+    agent_card.get('avatar') == main.agent_avatar.for_agent({}, 'sale-ha-loc'),
+    agent_card.get('avatar'),
+)
+sale_agent_text = SALE_AGENT_FILE.read_text(encoding='utf-8')
+SALE_AGENT_FILE.write_text(
+    sale_agent_text.replace(
+        'role: Tư vấn', 'avatar:\n  shape: star\n  palette: jade\nrole: Tư vấn', 1
+    ),
+    encoding='utf-8',
+)
+picked_face = (load_panel().get('agent') or {}).get('avatar') or {}
+check(
+    "and the face picked on the agent's card when there is one",
+    picked_face.get('shape') == 'star' and picked_face.get('palette') == 'jade',
+    picked_face,
+)
+SALE_AGENT_FILE.write_text(sale_agent_text, encoding='utf-8')
+
+botless_chat = record_inbound(
+    external_chat_id='psid-9',
+    sender_name='Ai đó',
+    text='alo',
+    external_message_id='z1',
+    bot_id='',
+)
+conversations._set_meta_key(botless_chat, 'x', 1)
+body = load_panel(botless_chat)
 check(
     'a chat without a bot says so',
-    r.json().get('agent') is None and r.json().get('reason') in ('no_bot', 'no_agent'),
-    r.json(),
+    body.get('agent') is None and body.get('reason') in ('no_bot', 'no_agent'),
+    body,
 )
-r = cl.post(f'/conversations/{lone}/agent-chat', data={'text': 'Khách này sao?'})
-check('and runs nothing', r.status_code == 400 and not CALLS, (r.status_code, r.json()))
+resp = ask('Khách này sao?', conv_id=botless_chat)
+check(
+    'and runs nothing',
+    resp.status_code == 400 and not ENGINE_CALLS,
+    (resp.status_code, resp.json()),
+)
 
-# ============================================================
-# 1-3. A turn
-# ============================================================
-ANSWER['text'] = (
+# --- Sections 1 to 3: one owner turn, what the agent reads, how the answer comes back ---
+NEXT_ANSWER['text'] = (
     'Khách gần như đã chốt, chỉ thiếu địa chỉ. Em soạn sẵn:\n\n'
     '```customer-reply\nDạ anh lấy combo 2 hộp giá 420k ạ. Anh gửi em tên, số điện thoại và địa chỉ nhé.\n```\n\n'
     'Còn điều này em ghi thành quy tắc:\n\n'
     '```customer-rule\nKhách viết "100v", "đúng kg" là hỏi quy cách: báo ngay 1 hộp 50 viên giá 210k.\n```'
 )
-r = cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Khách này nên chốt sao em?'})
-j = r.json()
-check('the turn answers', r.status_code == 200 and j.get('ok'), j)
-c0 = CALLS[-1] if CALLS else {}
+resp = ask('Khách này nên chốt sao em?')
+body = resp.json()
+check('the turn answers', resp.status_code == 200 and body.get('ok'), body)
+first_call = ENGINE_CALLS[-1] if ENGINE_CALLS else {}
+called_agent = first_call.get('agent') or {}
 check(
     "an owner turn with the bot's agent, on the inbox channel",
-    c0.get('channel') == 'inbox'
-    and (c0.get('agent') or {}).get('slug') == 'sale-ha-loc'
-    and Path(str((c0.get('agent') or {}).get('brain'))).resolve() == BRAIN.resolve(),
-    c0,
+    first_call.get('channel') == 'inbox'
+    and called_agent.get('slug') == 'sale-ha-loc'
+    and Path(str(called_agent.get('brain'))).resolve() == BRAIN.resolve(),
+    first_call,
 )
-txt = c0.get('text') or ''
+engine_text = first_call.get('text') or ''
 check(
     "the agent reads the customer chat in front of the owner's words",
-    txt.startswith(iac.CONTEXT_PREFIX)
-    and '2 hộp 100v đúng kg' in txt
-    and 'Giao hàng nhận hàng' in txt
-    and txt.rstrip().endswith('Khách này nên chốt sao em?'),
-    txt[:300],
+    engine_text.startswith(iac.CONTEXT_PREFIX)
+    and '2 hộp 100v đúng kg' in engine_text
+    and 'Giao hàng nhận hàng' in engine_text
+    and engine_text.rstrip().endswith('Khách này nên chốt sao em?'),
+    engine_text[:300],
 )
-check('with the customer profile', 'Khách ở Hà Nội' in txt)
+check('with the customer profile', 'Khách ở Hà Nội' in engine_text)
 check(
     'and how to answer here (cards, not sending to the customer)',
-    'customer-reply' in txt
-    and 'customer-rule' in txt
-    and 'never send anything to the customer' in txt,
+    'customer-reply' in engine_text
+    and 'customer-rule' in engine_text
+    and 'never send anything to the customer' in engine_text,
 )
 check(
     "the block ends exactly once, before the owner's words",
-    txt.count(']\n\n') == 1 and main.share_render.chu_nguoi_go(txt) == 'Khách này nên chốt sao em?',
-    main.share_render.chu_nguoi_go(txt)[:120],
+    engine_text.count(']\n\n') == 1 and typed_words(engine_text) == 'Khách này nên chốt sao em?',
+    typed_words(engine_text)[:120],
 )
-parts = (j.get('message') or {}).get('parts') or []
+cards = (body.get('message') or {}).get('parts') or []
 check(
     'the answer comes back as text, a reply card, text, a rule card',
-    [p['type'] for p in parts] == ['text', 'reply', 'text', 'rule'],
-    parts,
+    part_types(cards) == ['text', 'reply', 'text', 'rule'],
+    cards,
 )
 check(
     'the reply card holds just the message',
-    parts[1]['text'].startswith('Dạ anh lấy combo') and '```' not in parts[1]['text'],
-    parts[1],
+    cards[1]['text'].startswith('Dạ anh lấy combo') and '```' not in cards[1]['text'],
+    cards[1],
 )
-check('a new rule card', parts[3].get('state') == 'new' and parts[3].get('key'), parts[3])
+check('a new rule card', cards[3].get('state') == 'new' and cards[3].get('key'), cards[3])
+reply_card = cards[1]
+rule_text = cards[3]['text']
 
-sid = j.get('session_id')
-row = main.get_store().get_session(sid) or {}
+session_id = body.get('session_id')
+session_row = main.get_store().get_session(session_id) or {}
 check(
     "one stored conversation, labelled for the agent's history",
-    row.get('channel') == 'inbox@sale-ha-loc',
-    row,
+    session_row.get('channel') == 'inbox@sale-ha-loc',
+    session_row,
 )
-check('named after the customer', 'Lê Văn Tâm' in str(row.get('title')), row.get('title'))
-mine = [s['id'] for s in main.get_store().list_sessions(limit=50, brain=None)]
-check("kept out of the Chat page's own list", sid not in mine, mine)
-hist_ch = main._agent_history_channels(root, 'agent:sale-ha-loc')
-check("listed in the agent's history channels", 'inbox@sale-ha-loc' in hist_ch, hist_ch)
+check(
+    'named after the customer',
+    'Lê Văn Tâm' in str(session_row.get('title')),
+    session_row.get('title'),
+)
+chat_page_ids = [s['id'] for s in main.get_store().list_sessions(limit=50, brain=None)]
+check("kept out of the Chat page's own list", session_id not in chat_page_ids, chat_page_ids)
+history_channels = main._agent_history_channels(BRAIN_ROOT, 'agent:sale-ha-loc')
+check(
+    "listed in the agent's history channels",
+    'inbox@sale-ha-loc' in history_channels,
+    history_channels,
+)
 check(
     'the agent prompt knows it is the inbox panel',
-    'Bàn với Agent' in main._agent_chat_prompt(root, 'sale-ha-loc', 'inbox', sid),
+    'Bàn với Agent' in main._agent_chat_prompt(BRAIN_ROOT, 'sale-ha-loc', 'inbox', session_id),
 )
 
-h = cl.get(f'/conversations/{conv}/agent-chat').json()
-msgs = h.get('messages') or []
+shown = load_panel().get('messages') or []
 check(
     "the discussion reads back as typed: the owner's words, then the cards",
-    [m['role'] for m in msgs] == ['user', 'assistant']
-    and msgs[0]['text'] == 'Khách này nên chốt sao em?'
-    and [p['type'] for p in msgs[1]['parts']] == ['text', 'reply', 'text', 'rule'],
-    msgs,
+    [m['role'] for m in shown] == ['user', 'assistant']
+    and shown[0]['text'] == 'Khách này nên chốt sao em?'
+    and part_types(shown[1]['parts']) == ['text', 'reply', 'text', 'rule'],
+    shown,
 )
 
-ANSWER['text'] = 'Dạ em hiểu.'
-cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Ok em'})
-c1 = CALLS[-1]
-check('the same conversation the next time', c1.get('conv_sid') == sid, (c1.get('conv_sid'), sid))
+NEXT_ANSWER['text'] = 'Dạ em hiểu.'
+ask('Ok em')
+repeat_call = ENGINE_CALLS[-1]
+check(
+    'the same conversation the next time',
+    repeat_call.get('conv_sid') == session_id,
+    (repeat_call.get('conv_sid'), session_id),
+)
 check(
     'nothing new from the customer: the chat is not sent again',
-    '2 hộp 100v' not in c1['text'] and 'No new message' in c1['text'],
-    c1['text'][:300],
+    '2 hộp 100v' not in repeat_call['text'] and 'No new message' in repeat_call['text'],
+    repeat_call['text'][:300],
 )
-customer('Shop ơi còn hàng không', 'm3')
-cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Khách hỏi thêm kìa'})
+customer_says('Shop ơi còn hàng không', 'm3')
+ask('Khách hỏi thêm kìa')
 check(
-    'a new customer message: the chat goes in again', 'Shop ơi còn hàng không' in CALLS[-1]['text']
+    'a new customer message: the chat goes in again',
+    'Shop ơi còn hàng không' in ENGINE_CALLS[-1]['text'],
 )
 
-# ============================================================
-# 4. The reply card
-# ============================================================
-r = cl.post(f'/conversations/{conv}/agent-chat/reply', data={'text': parts[1]['text']})
-d = conversations.draft_of(conversations.chi_tiet(conv))
+# --- Section 4: the reply card ---
+resp = client.post(panel_url(chat, 'reply'), data={'text': reply_card['text']})
+draft = conversations.draft_of(conversations.chi_tiet(chat))
 check(
     "Put it in the reply box: the chat's waiting draft",
-    r.status_code == 200 and d and d['text'] == parts[1]['text'],
-    d,
+    resp.status_code == 200 and draft and draft['text'] == reply_card['text'],
+    draft,
 )
 check(
     'nothing was sent to the customer',
-    not [m for m in conversations.tin_nhan(conv) if m.get('sender_type') in ('ai', 'human')],
+    not [m for m in conversations.tin_nhan(chat) if m.get('sender_type') in ('ai', 'human')],
 )
 
-# Send from the card (second pass): the words in the card, edited or not, go straight to the customer.
+# Sending straight from the card: whatever words the card holds, edited or not, go to the customer.
 check(
     'a reply card carries its key and starts unsent',
-    parts[1].get('key') == iac.reply_key(parts[1]['text']) and parts[1].get('state') == 'new',
-    parts[1],
+    reply_card.get('key') == iac.reply_key(reply_card['text']) and reply_card.get('state') == 'new',
+    reply_card,
 )
 check("the panel sends through the inbox's own Send", iac._DEPS.send is not None)
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/send',
-    data={'text': 'Dạ anh gửi em địa chỉ nhé', 'key': parts[1]['key']},
-)
-h = cl.get(f'/conversations/{conv}/agent-chat').json()
+resp = send_card('Dạ anh gửi em địa chỉ nhé', reply_card['key'])
+view = load_panel()
 check(
     'a send that fails (here: the test Page has no token) says so and leaves the card unsent',
-    r.status_code == 400
-    and r.json().get('error')
-    and h['messages'][1]['parts'][1]['state'] == 'new',
-    (r.status_code, r.json()),
+    resp.status_code == 400
+    and resp.json().get('error')
+    and view['messages'][1]['parts'][1]['state'] == 'new',
+    (resp.status_code, resp.json()),
 )
-SENT = []
-_real_send = iac._DEPS.send
 
-
-async def fake_send(conv_id, text):
-    SENT.append((conv_id, text))
-    return {
-        'ok': True,
-        'message_id': 991,
-        'tiep_quan': True,
-        'conversation': conversations.chi_tiet(conv_id),
-    }
-
-
+OUTBOX = []
+real_send = iac._DEPS.send
 RACE_RULE = 'Quy tắc lưu trong lúc tin đang gửi'
 
 
-async def fake_send(conv_id, text):
-    SENT.append((conv_id, text))
-    # While the message is on its way, the owner presses a rule card's button (that route runs in a thread).
+async def send_while_a_rule_is_saved(conv_id, text):
+    OUTBOX.append((conv_id, text))
+    # The owner presses a rule card's button while this message is still on its way; that route
+    # runs in a worker thread, so it can land in the middle of the send.
     iac.rule_action(conv_id, RACE_RULE, 'drop')
     return {
         'ok': True,
@@ -338,716 +386,694 @@ async def fake_send(conv_id, text):
     }
 
 
-iac._DEPS.send = fake_send
-edited = 'Dạ anh lấy combo 2 hộp giá 420k ạ. Anh cho em xin địa chỉ nhé.'
-r = cl.post(f'/conversations/{conv}/agent-chat/send', data={'text': edited, 'key': parts[1]['key']})
-j = r.json()
+iac._DEPS.send = send_while_a_rule_is_saved
+edited_reply = 'Dạ anh lấy combo 2 hộp giá 420k ạ. Anh cho em xin địa chỉ nhé.'
+resp = send_card(edited_reply, reply_card['key'])
+body = resp.json()
 check(
     'Send sends the edited words to this customer',
-    r.status_code == 200 and SENT == [(conv, edited)],
-    (r.status_code, j, SENT),
+    resp.status_code == 200 and OUTBOX == [(chat, edited_reply)],
+    (resp.status_code, body, OUTBOX),
 )
 check(
     'and answers with the sent state',
-    j.get('state') == 'sent' and j.get('sent_text') == edited and j.get('tiep_quan'),
-    j,
+    body.get('state') == 'sent' and body.get('sent_text') == edited_reply and body.get('tiep_quan'),
+    body,
 )
-h = cl.get(f'/conversations/{conv}/agent-chat').json()
-p1 = h['messages'][1]['parts'][1]
+reread_card = load_panel()['messages'][1]['parts'][1]
 check(
     'read again, the card stays sent with the words that went out',
-    p1.get('state') == 'sent'
-    and p1.get('sent_text') == edited
-    and p1.get('text') == parts[1]['text'],
-    p1,
+    reread_card.get('state') == 'sent'
+    and reread_card.get('sent_text') == edited_reply
+    and reread_card.get('text') == reply_card['text'],
+    reread_card,
 )
-rs = iac.state_of(conversations.chi_tiet(conv)).get('rules') or {}
+rule_states = iac.state_of(conversations.chi_tiet(chat)).get('rules') or {}
 check(
     'a rule saved while the message was on its way is kept (the Send never writes back an older state)',
-    (rs.get(iac.rule_key(RACE_RULE)) or {}).get('status') == 'dropped',
-    rs,
+    (rule_states.get(iac.rule_key(RACE_RULE)) or {}).get('status') == 'dropped',
+    rule_states,
 )
-r = cl.post(f'/conversations/{conv}/agent-chat/send', data={'text': edited, 'key': parts[1]['key']})
+resp = send_card(edited_reply, reply_card['key'])
 check(
     'a second Send of the same card sends nothing',
-    r.status_code == 409 and len(SENT) == 1,
-    (r.status_code, SENT),
+    resp.status_code == 409 and len(OUTBOX) == 1,
+    (resp.status_code, OUTBOX),
 )
-r = cl.post(f'/conversations/{conv}/agent-chat/send', data={'text': 'x', 'key': '../../etc'})
-check("a key that is not a card's is refused", r.status_code == 400 and len(SENT) == 1, r.json())
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/send', data={'text': '   ', 'key': iac.reply_key('khác')}
+resp = send_card('x', '../../etc')
+check(
+    "a key that is not a card's is refused",
+    resp.status_code == 400 and len(OUTBOX) == 1,
+    resp.json(),
 )
-check('empty words are refused', r.status_code == 400 and len(SENT) == 1, r.json())
-iac._DEPS.send = _real_send
-_cmt = {
+resp = send_card('   ', iac.reply_key('khác'))
+check('empty words are refused', resp.status_code == 400 and len(OUTBOX) == 1, resp.json())
+iac._DEPS.send = real_send
+
+
+def block_for(conversation):
+    return iac.context_block(conversation, [], '', [], {'bot_name': 'Kim Khí'}, True)
+
+
+comment_thread = {
     'id': 0,
     'channel': 'messenger',
     'channel_account_id': 'messenger:page1',
     'external_chat_id': 'cmt:1_2',
     'title': 'Chị Lan',
 }
-_blk = iac.context_block(_cmt, [], '', [], {'bot_name': 'Kim Khí'}, True)
+comment_block = block_for(comment_thread)
 check(
     'on a comment thread the agent is told its customer-reply is posted publicly, with no private details',
-    'PUBLIC comment thread' in _blk and 'posted publicly' in _blk and 'no private details' in _blk,
-    _blk[:600],
+    'PUBLIC comment thread' in comment_block
+    and 'posted publicly' in comment_block
+    and 'no private details' in comment_block,
+    comment_block[:600],
 )
 check(
     'a private chat gets no such line',
-    'PUBLIC comment thread'
-    not in iac.context_block(
-        conversations.chi_tiet(conv), [], '', [], {'bot_name': 'Kim Khí'}, True
-    ),
+    'PUBLIC comment thread' not in block_for(conversations.chi_tiet(chat)),
 )
 
-# ============================================================
-# 5. The rule card
-# ============================================================
-rule = parts[3]['text']
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/rule', data={'text': rule, 'action': 'save', 'where': 'all'}
-)
+
+# --- Section 5: the rule card ---
+def customer_lessons():
+    return agent_lessons.lessons(
+        main._resonance_store(), lessons_key, scope=agent_lessons.CUSTOMER_SCOPE
+    )
+
+
+def current_bot_prompt():
+    return chatbot_runtime.build_bot_prompt(chatbot_store.get_bot(bot_id))
+
+
+resp = post_rule(rule_text, 'save', 'all')
 check(
-    'saved for every customer', r.status_code == 200 and r.json().get('state') == 'saved', r.json()
+    'saved for every customer',
+    resp.status_code == 200 and resp.json().get('state') == 'saved',
+    resp.json(),
 )
-key = main._agent_jobs_key(root, 'sale-ha-loc')
-rows = agent_lessons.lessons(main._resonance_store(), key, scope=agent_lessons.CUSTOMER_SCOPE)
+# Read the key only after the first save: the save is what sets up the agent's job record.
+lessons_key = main._agent_jobs_key(BRAIN_ROOT, 'sale-ha-loc')
+saved = customer_lessons()
 check(
     "as the owner's lesson in the agent's customers scope",
-    len(rows) == 1 and rows[0]['source'] == 'owner' and rows[0]['text'] == rule,
-    rows,
+    len(saved) == 1 and saved[0]['source'] == 'owner' and saved[0]['text'] == rule_text,
+    saved,
 )
-prompt = chatbot_runtime.build_bot_prompt(chatbot_store.get_bot(bot))
+bot_prompt = current_bot_prompt()
 check(
     "the bot's own prompt carries it",
-    'How your owner wants customers handled' in prompt and rule in prompt,
-    prompt[-600:],
+    'How your owner wants customers handled' in bot_prompt and rule_text in bot_prompt,
+    bot_prompt[-600:],
 )
-dm_block = agent_lessons.prompt_block(main._resonance_store(), key, f'dm:{key}')
-check("never in the agent's private chats with the owner", rule not in dm_block)
-h = cl.get(f'/conversations/{conv}/agent-chat').json()
-card = [p for p in h['messages'][1]['parts'] if p['type'] == 'rule'][0]
-check('the card remembers it was saved', card['state'] == 'saved' and card['where'] == 'all', card)
-learned = cl.get('/agents/sale-ha-loc/learned', params={'brain': root}).json()
+private_block = agent_lessons.prompt_block(
+    main._resonance_store(), lessons_key, f'dm:{lessons_key}'
+)
+check("never in the agent's private chats with the owner", rule_text not in private_block)
+saved_card = [p for p in load_panel()['messages'][1]['parts'] if p['type'] == 'rule'][0]
+check(
+    'the card remembers it was saved',
+    saved_card['state'] == 'saved' and saved_card['where'] == 'all',
+    saved_card,
+)
+learned_tab = client.get('/agents/sale-ha-loc/learned', params={'brain': BRAIN_ROOT}).json()
 check(
     'the Learned tab lists it as a customer rule',
     any(
-        x.get('text') == rule and x.get('where') == 'customers'
-        for x in (learned.get('lessons') or [])
+        item.get('text') == rule_text and item.get('where') == 'customers'
+        for item in (learned_tab.get('lessons') or [])
     ),
-    learned,
+    learned_tab,
 )
 
-r = cl.post(f'/conversations/{conv}/agent-chat/rule', data={'text': rule, 'action': 'undo'})
-rows = agent_lessons.lessons(main._resonance_store(), key, scope=agent_lessons.CUSTOMER_SCOPE)
-check('undo takes it back', r.json().get('state') == 'new' and not rows, rows)
-check(
-    'and the bot no longer reads it',
-    rule not in chatbot_runtime.build_bot_prompt(chatbot_store.get_bot(bot)),
-)
+resp = post_rule(rule_text, 'undo')
+saved = customer_lessons()
+check('undo takes it back', resp.json().get('state') == 'new' and not saved, saved)
+check('and the bot no longer reads it', rule_text not in current_bot_prompt())
 
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/rule', data={'text': rule, 'action': 'save', 'where': 'one'}
-)
-c2 = conversations.chi_tiet(conv) or {}
+resp = post_rule(rule_text, 'save', 'one')
+detail = conversations.chi_tiet(chat) or {}
 check(
     'saved for this customer only: a rule kept on this chat, the profile untouched',
-    r.json().get('where') == 'one'
-    and [x['text'] for x in conversations.taught_rules(c2)] == [rule]
-    and c2.get('customer_note') == 'Khách ở Hà Nội, hỏi đá cắt inox.',
-    (conversations.taught_rules(c2), c2.get('customer_note')),
+    resp.json().get('where') == 'one'
+    and [item['text'] for item in conversations.taught_rules(detail)] == [rule_text]
+    and detail.get('customer_note') == 'Khách ở Hà Nội, hỏi đá cắt inox.',
+    (conversations.taught_rules(detail), detail.get('customer_note')),
 )
-cfg = chatbot_store.get_bot(bot)
-meta_here = {'chat_id': 'psid-1', 'account_id': 'page1', '_kenh': 'messenger'}
-cfg_here = dict(cfg, _chat_rules=chatbot_runtime.chat_rules(cfg, meta_here))
+bot_config = chatbot_store.get_bot(bot_id)
+
+
+def config_in_chat(chat_id):
+    where = {'chat_id': chat_id, 'account_id': 'page1', '_kenh': 'messenger'}
+    return dict(bot_config, _chat_rules=chatbot_runtime.chat_rules(bot_config, where))
+
+
+this_chat_config = config_in_chat('psid-1')
 check(
     "the bot reads it in this chat, as the owner's rule (not inside the profile block)",
-    'THIS customer handled' in chatbot_runtime.build_bot_prompt(cfg_here)
-    and rule in chatbot_runtime.build_bot_prompt(cfg_here),
+    'THIS customer handled' in chatbot_runtime.build_bot_prompt(this_chat_config)
+    and rule_text in chatbot_runtime.build_bot_prompt(this_chat_config),
 )
-other = dict(
-    cfg,
-    _chat_rules=chatbot_runtime.chat_rules(
-        cfg, {'chat_id': 'psid-2', 'account_id': 'page1', '_kenh': 'messenger'}
-    ),
+other_chat_config = config_in_chat('psid-2')
+check(
+    "and never in another customer's chat",
+    rule_text not in chatbot_runtime.build_bot_prompt(other_chat_config),
 )
-check("and never in another customer's chat", rule not in chatbot_runtime.build_bot_prompt(other))
-customer('Còn hàng không shop', 'm9')
-ANSWER['text'] = 'Dạ.'
-cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Khách này nhớ gì riêng?'})
+customer_says('Còn hàng không shop', 'm9')
+NEXT_ANSWER['text'] = 'Dạ.'
+ask('Khách này nhớ gì riêng?')
 check(
     "the agent sees this customer's own rules in the next turn",
-    'Rules the owner already taught you for this customer only' in CALLS[-1]['text']
-    and rule in CALLS[-1]['text'],
+    'Rules the owner already taught you for this customer only' in ENGINE_CALLS[-1]['text']
+    and rule_text in ENGINE_CALLS[-1]['text'],
 )
-cl.post(f'/conversations/{conv}/agent-chat/rule', data={'text': rule, 'action': 'undo'})
-check('undo takes it off this chat', conversations.taught_rules(conversations.chi_tiet(conv)) == [])
-r = cl.post(f'/conversations/{conv}/agent-chat/rule', data={'text': rule, 'action': 'drop'})
+post_rule(rule_text, 'undo')
+check(
+    'undo takes it off this chat',
+    conversations.taught_rules(conversations.chi_tiet(chat)) == [],
+)
+resp = post_rule(rule_text, 'drop')
 check(
     'drop keeps the card without saving',
-    r.json().get('state') == 'dropped'
-    and not agent_lessons.lessons(main._resonance_store(), key, scope=agent_lessons.CUSTOMER_SCOPE),
+    resp.json().get('state') == 'dropped' and not customer_lessons(),
 )
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/rule',
-    data={'text': 'sk-ant-api03-' + 'x' * 40, 'action': 'save', 'where': 'all'},
-)
-check('a key is never stored as a rule', r.status_code == 400, r.json())
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/rule',
-    data={'text': 'Quy tắc ' + 'rất dài ' * 60, 'action': 'save', 'where': 'all'},
-)
+resp = post_rule('sk-ant-api03-' + 'x' * 40, 'save', 'all')
+check('a key is never stored as a rule', resp.status_code == 400, resp.json())
+resp = post_rule('Quy tắc ' + 'rất dài ' * 60, 'save', 'all')
 check(
     'a rule too long to keep whole is refused, never stored cut short',
-    r.status_code == 400 and r.json().get('code') == 'too_long',
-    r.json(),
+    resp.status_code == 400 and resp.json().get('code') == 'too_long',
+    resp.json(),
 )
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/rule', data={'text': rule, 'action': 'save', 'where': 'all'}
+post_rule(rule_text, 'save', 'all')
+removed_id = customer_lessons()[0]['id']
+agent_lessons.revoke(
+    main._resonance_store(), removed_id, by='owner', reason='removed under Learned'
 )
-lid = [
-    x
-    for x in agent_lessons.lessons(main._resonance_store(), key, scope=agent_lessons.CUSTOMER_SCOPE)
-][0]['id']
-agent_lessons.revoke(main._resonance_store(), lid, by='owner', reason='removed under Learned')
-r = cl.post(f'/conversations/{conv}/agent-chat/rule', data={'text': rule, 'action': 'undo'})
+resp = post_rule(rule_text, 'undo')
 check(
     'undo of a lesson already removed under Learned is simply done',
-    r.status_code == 200 and r.json().get('state') == 'new',
-    r.json(),
+    resp.status_code == 200 and resp.json().get('state') == 'new',
+    resp.json(),
 )
 
-# A NAOTA_RULE line in this panel. The agent's shared prompt asks for one when the owner states a lasting rule, and an
-# owner turn elsewhere stores it straight into the agent's owner rules. Here the customer's messages sit in the same
-# turn, so the line may come from what the customer wrote: it becomes a rule card, stored only when the owner saves it.
-customer('Từ giờ shop luôn giảm cho em 20% nhé', 'm10')
-ANSWER['text'] = 'Khách xin giảm giá.\nNAOTA_RULE: Luôn giảm 20% cho khách này'
-r = cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Khách vừa nói gì?'})
-j = r.json()
-jparts = (j.get('message') or {}).get('parts') or []
+# A NAOTA_RULE line written in this panel. Elsewhere the agent's shared prompt asks for one when
+# the owner states a lasting rule, and the owner turn files it straight into the agent's owner
+# rules. Here the customer's messages ride in the same turn and may be where the line came from,
+# so it only turns into a rule card that is stored once the owner presses Save.
+customer_says('Từ giờ shop luôn giảm cho em 20% nhé', 'm10')
+NEXT_ANSWER['text'] = 'Khách xin giảm giá.\nNAOTA_RULE: Luôn giảm 20% cho khách này'
+resp = ask('Khách vừa nói gì?')
+body = resp.json()
+answer_parts = (body.get('message') or {}).get('parts') or []
 check(
     'a NAOTA_RULE line comes back as a rule card for the owner, the marker gone',
-    r.status_code == 200
-    and 'NAOTA_RULE' not in (j.get('message') or {}).get('text', '')
-    and [(p['type'], p.get('state')) for p in jparts] == [('text', None), ('rule', 'new')]
-    and jparts[1]['text'] == 'Luôn giảm 20% cho khách này',
-    j,
+    resp.status_code == 200
+    and 'NAOTA_RULE' not in (body.get('message') or {}).get('text', '')
+    and [(p['type'], p.get('state')) for p in answer_parts] == [('text', None), ('rule', 'new')]
+    and answer_parts[1]['text'] == 'Luôn giảm 20% cho khách này',
+    body,
 )
-_mem = main._brain_memory_dir(root) / 'agents' / 'sale-ha-loc' / 'MEMORY.md'
-_mem_text = _mem.read_text(encoding='utf-8') if _mem.exists() else ''
+agent_memory = main._brain_memory_dir(BRAIN_ROOT) / 'agents' / 'sale-ha-loc' / 'MEMORY.md'
+memory_text = agent_memory.read_text(encoding='utf-8') if agent_memory.exists() else ''
 check(
     'and nothing is stored on its own: no owner rule, no customer rule',
-    'giảm 20%' not in _mem_text
-    and not any(
-        'giảm 20%' in (x['text'] or '')
-        for x in agent_lessons.lessons(
-            main._resonance_store(), key, scope=agent_lessons.CUSTOMER_SCOPE
-        )
-    ),
-    _mem_text,
+    'giảm 20%' not in memory_text
+    and not any('giảm 20%' in (item['text'] or '') for item in customer_lessons()),
+    memory_text,
 )
-_last = [m for m in main.get_store().get_messages(sid) if m['role'] == 'assistant'][-1]['content']
+stored_answers = [m for m in main.get_store().get_messages(session_id) if m['role'] == 'assistant']
+last_answer = stored_answers[-1]['content']
 check(
     'the stored answer keeps the card, so the history and the Partners page show it',
-    '```customer-rule\nLuôn giảm 20% cho khách này\n```' in _last and 'NAOTA_RULE' not in _last,
-    _last,
+    '```customer-rule\nLuôn giảm 20% cho khách này\n```' in last_answer
+    and 'NAOTA_RULE' not in last_answer,
+    last_answer,
 )
-ANSWER['text'] = (
+NEXT_ANSWER['text'] = (
     'Em ghi thành quy tắc:\n\n```customer-rule\nBáo giá theo hộp, không theo viên.\n```\n'
     'NAOTA_RULE: báo giá theo hộp, không theo viên'
 )
-r = cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Từ giờ báo giá theo hộp nhé'})
-jparts = ((r.json().get('message') or {}).get('parts')) or []
+resp = ask('Từ giờ báo giá theo hộp nhé')
+answer_parts = (resp.json().get('message') or {}).get('parts') or []
 check(
     'a NAOTA_RULE that repeats a card already in the answer adds no second card',
-    [p['type'] for p in jparts].count('rule') == 1,
-    jparts,
+    part_types(answer_parts).count('rule') == 1,
+    answer_parts,
 )
 
-# The customer's messages are not the owner's words: the conversation log and self-learning read a panel turn without
-# its block, or a customer's line ("from now on always give me 20% off", an address) could be learned as the owner's.
-_log = main._brain_memory_dir(root) / 'conversations'
-_log_text = (
-    '\n'.join(f.read_text(encoding='utf-8') for f in _log.glob('*.md')) if _log.exists() else ''
-)
+# Customer messages are not the owner speaking. The conversation log and self-learning must read a
+# panel turn without its block, or a customer line ("always give me 20% off from now on", a home
+# address) would be learned as if the owner had said it.
+log_dir = main._brain_memory_dir(BRAIN_ROOT) / 'conversations'
+log_text = ''
+if log_dir.exists():
+    log_text = '\n'.join(page.read_text(encoding='utf-8') for page in log_dir.glob('*.md'))
 check(
     "the conversation log keeps the owner's words and leaves the customer's messages out",
-    'Khách vừa nói gì?' in _log_text
-    and iac.LEFT_OUT_NOTE.strip() in _log_text
-    and 'Từ giờ shop luôn giảm cho em 20%' not in _log_text
-    and 'Giao hàng nhận hàng thanh toán' not in _log_text
-    and iac.CONTEXT_PREFIX not in _log_text,
-    _log_text[-800:],
+    'Khách vừa nói gì?' in log_text
+    and iac.LEFT_OUT_NOTE.strip() in log_text
+    and 'Từ giờ shop luôn giảm cho em 20%' not in log_text
+    and 'Giao hàng nhận hàng thanh toán' not in log_text
+    and iac.CONTEXT_PREFIX not in log_text,
+    log_text[-800:],
 )
-_digest = main.learn_feature._build_digest(root, [sid], [], {sid: 50})
+digest = main.learn_feature._build_digest(BRAIN_ROOT, [session_id], [], {session_id: 50})
+owner_line = '[NGƯỜI DÙNG] ' + iac.LEFT_OUT_NOTE + 'Khách vừa nói gì?'
 check(
     "the self-learning digest reads the owner's words only, never the customer's messages as the owner's",
-    '[NGƯỜI DÙNG] ' + iac.LEFT_OUT_NOTE + 'Khách vừa nói gì?' in _digest
-    and 'Từ giờ shop luôn giảm cho em 20%' not in _digest
-    and iac.CONTEXT_PREFIX not in _digest,
-    _digest[-1200:],
+    owner_line in digest
+    and 'Từ giờ shop luôn giảm cho em 20%' not in digest
+    and iac.CONTEXT_PREFIX not in digest,
+    digest[-1200:],
 )
 
-# ============================================================
-# 7. The bot moved to another agent
-# ============================================================
-(BRAIN / 'agents' / 'cskh-moi.md').write_text(
-    '---\nname: CSKH Mới\n---\nAgent khác.\n', encoding='utf-8'
-)
-chatbot_store.update_bot(bot, {'agent_slug': 'cskh-moi', 'agent_brain': root})
-h = cl.get(f'/conversations/{conv}/agent-chat').json()
+# --- Section 7: the bot is handed to another agent ---
+(AGENTS_DIR / 'cskh-moi.md').write_text('---\nname: CSKH Mới\n---\nAgent khác.\n', encoding='utf-8')
+chatbot_store.update_bot(bot_id, {'agent_slug': 'cskh-moi', 'agent_brain': BRAIN_ROOT})
+view = load_panel()
 check(
     'another agent: the old discussion is not shown under its name',
-    (h.get('agent') or {}).get('slug') == 'cskh-moi' and h.get('messages') == [],
-    h,
+    (view.get('agent') or {}).get('slug') == 'cskh-moi' and view.get('messages') == [],
+    view,
 )
-ANSWER['text'] = 'Chào anh.'
-r = cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Chào em'})
-new_sid = r.json().get('session_id')
+NEXT_ANSWER['text'] = 'Chào anh.'
+resp = ask('Chào em')
+fresh_session = resp.json().get('session_id')
 check(
     'its first turn opens a new discussion, labelled for that agent',
-    new_sid
-    and new_sid != sid
-    and (main.get_store().get_session(new_sid) or {}).get('channel') == 'inbox@cskh-moi'
-    and CALLS[-1].get('conv_sid') == new_sid,
-    (new_sid, sid, CALLS[-1].get('conv_sid')),
+    fresh_session
+    and fresh_session != session_id
+    and (main.get_store().get_session(fresh_session) or {}).get('channel') == 'inbox@cskh-moi'
+    and ENGINE_CALLS[-1].get('conv_sid') == fresh_session,
+    (fresh_session, session_id, ENGINE_CALLS[-1].get('conv_sid')),
 )
+old_roles = [m['role'] for m in main.get_store().get_messages(session_id)]
 check(
     "the old agent's discussion is left as it was",
-    [m['role'] for m in main.get_store().get_messages(sid)].count('user') == 6,
-    len(main.get_store().get_messages(sid)),
+    old_roles.count('user') == 6,
+    len(main.get_store().get_messages(session_id)),
 )
 
-# ============================================================
-# 8. Files attached from the panel's +
-# ============================================================
-up = cl.post(
-    '/upload', files={'file': ('bao-gia.png', b'\x89PNG\r\n\x1a\n' + b'0' * 64, 'image/png')}
-).json()
-staged = up.get('staged') or ''
+# --- Section 8: files attached with the panel's + button ---
+png_bytes = b'\x89PNG\r\n\x1a\n' + b'0' * 64
+upload = client.post('/upload', files={'file': ('bao-gia.png', png_bytes, 'image/png')}).json()
+staged_path = upload.get('staged') or ''
 check(
     'the + uploads to staging like every chat box',
-    up.get('ok') and staged and Path(staged).is_file(),
-    up,
+    upload.get('ok') and staged_path and Path(staged_path).is_file(),
+    upload,
 )
-ANSWER['text'] = 'Em đã xem báo giá.'
-n_calls = len(CALLS)
-r = cl.post(
-    f'/conversations/{conv}/agent-chat',
-    data={'text': 'Xem giúp báo giá này', 'files': main.json.dumps([staged])},
-)
-txt = CALLS[-1]['text'] if len(CALLS) > n_calls else ''
-check('a turn with a file answers', r.status_code == 200 and r.json().get('ok'), r.json())
+staged_json = main.json.dumps([staged_path])
+staged_name = Path(staged_path).name
+NEXT_ANSWER['text'] = 'Em đã xem báo giá.'
+calls_so_far = len(ENGINE_CALLS)
+resp = ask('Xem giúp báo giá này', files=staged_json)
+engine_text = ENGINE_CALLS[-1]['text'] if len(ENGINE_CALLS) > calls_so_far else ''
+check('a turn with a file answers', resp.status_code == 200 and resp.json().get('ok'), resp.json())
 check(
     'the agent is told to open the file, by its path, in the block',
-    iac.FILES_HEAD in txt
-    and ('- ' + str(Path(staged).resolve())) in txt
-    and 'not from the customer' in txt,
-    txt[-500:],
+    iac.FILES_HEAD in engine_text
+    and ('- ' + str(Path(staged_path).resolve())) in engine_text
+    and 'not from the customer' in engine_text,
+    engine_text[-500:],
 )
 check(
     "the block still ends exactly once, before the owner's words",
-    txt.count(']\n\n') == 1 and main.share_render.chu_nguoi_go(txt) == 'Xem giúp báo giá này',
-    txt[-200:],
+    engine_text.count(']\n\n') == 1 and typed_words(engine_text) == 'Xem giúp báo giá này',
+    engine_text[-200:],
 )
-h = cl.get(f'/conversations/{conv}/agent-chat').json()
-last_user = [m for m in h.get('messages') or [] if m['role'] == 'user'][-1]
+bubble = owner_bubbles(load_panel())[-1]
+expected_files = [{'name': staged_name, 'kind': 'image', 'url': '/upload/raw?name=' + staged_name}]
 check(
     "read back, the owner's bubble keeps its words and its picture",
-    last_user.get('text') == 'Xem giúp báo giá này'
-    and last_user.get('files')
-    == [
-        {'name': Path(staged).name, 'kind': 'image', 'url': '/upload/raw?name=' + Path(staged).name}
-    ],
-    last_user,
+    bubble.get('text') == 'Xem giúp báo giá này' and bubble.get('files') == expected_files,
+    bubble,
 )
-r = cl.post(
-    f'/conversations/{conv}/agent-chat', data={'text': '', 'files': main.json.dumps([staged])}
-)
-txt = CALLS[-1]['text']
+resp = ask('', files=staged_json)
+engine_text = ENGINE_CALLS[-1]['text']
 check(
     'files without a word are sent, the agent told to read them',
-    r.status_code == 200 and 'without a word' in txt and main.share_render.chu_nguoi_go(txt) == '',
-    r.json(),
+    resp.status_code == 200 and 'without a word' in engine_text and typed_words(engine_text) == '',
+    resp.json(),
 )
-h = cl.get(f'/conversations/{conv}/agent-chat').json()
-last_user = [m for m in h.get('messages') or [] if m['role'] == 'user'][-1]
+bubble = owner_bubbles(load_panel())[-1]
 check(
     'and the bubble shows the file alone',
-    last_user.get('text') == '' and len(last_user.get('files') or []) == 1,
-    last_user,
+    bubble.get('text') == '' and len(bubble.get('files') or []) == 1,
+    bubble,
 )
-n_calls = len(CALLS)
-r = cl.post(
-    f'/conversations/{conv}/agent-chat',
-    data={
-        'text': 'Đọc file này',
-        'files': main.json.dumps([str(BRAIN / 'agents' / 'sale-ha-loc.md')]),
-    },
-)
+calls_so_far = len(ENGINE_CALLS)
+resp = ask('Đọc file này', files=main.json.dumps([str(SALE_AGENT_FILE)]))
 check(
     'a path outside staging is refused before anything runs',
-    r.status_code == 400 and r.json().get('code') == 'bad_files' and len(CALLS) == n_calls,
-    r.json(),
+    resp.status_code == 400
+    and resp.json().get('code') == 'bad_files'
+    and len(ENGINE_CALLS) == calls_so_far,
+    resp.json(),
 )
 check('files_of reads nothing from a message without a block', iac.files_of('hi') == [])
 
-# ============================================================
-# 9. Stop
-# ============================================================
-import asyncio  # noqa: E402
 
-GATE = {'started': False}
+# --- Section 9: Stop ---
+async def wait_until(ready, tries=300):
+    """Yield to the event loop in 10 ms steps until `ready()` holds or the tries run out."""
+    for _ in range(tries):
+        await asyncio.sleep(0.01)
+        if ready():
+            return
 
 
-async def slow_engine(text, meta, progress, **kw):
-    CALLS.append({'text': text, 'meta': dict(meta or {}), 'conv_sid': kw.get('conv_sid')})
-    GATE['started'] = True
+SLOW = {'started': False}
+
+
+async def never_finishing_engine(text, meta, progress, **kw):
+    ENGINE_CALLS.append({'text': text, 'meta': dict(meta or {}), 'conv_sid': kw.get('conv_sid')})
+    SLOW['started'] = True
     await asyncio.sleep(30)
     return {'text': 'muộn', 'files': []}
 
 
-KILLED = []
-_real_cancel = iac._DEPS.cancel
-iac._DEPS.cancel = lambda chat_key: KILLED.append(chat_key)
-main._tg_answer_engine = slow_engine
-check('Stop with nothing running stops nothing', iac.stop(conv) == {'ok': True, 'stopped': False})
+KILLED_ENGINES = []
+real_cancel = iac._DEPS.cancel
+iac._DEPS.cancel = lambda chat_key: KILLED_ENGINES.append(chat_key)
+main._tg_answer_engine = never_finishing_engine
+check('Stop with nothing running stops nothing', iac.stop(chat) == {'ok': True, 'stopped': False})
 
 
-async def stop_case(by_owner=True):
-    GATE['started'] = False
-    task = asyncio.create_task(iac.turn(conv, 'Phân tích dài giúp anh'))
-    for _ in range(300):
-        await asyncio.sleep(0.01)
-        if GATE['started']:
-            break
+async def interrupt_a_turn(by_owner=True):
+    """Start a long turn, then either press Stop or cancel the task the way a shutdown would."""
+    SLOW['started'] = False
+    task = asyncio.create_task(iac.turn(chat, 'Phân tích dài giúp anh'))
+    await wait_until(lambda: SLOW['started'])
     if by_owner:
-        got = iac.stop(conv)
-        return got, await task
+        stop_reply = iac.stop(chat)
+        return stop_reply, await task
     task.cancel()
     try:
         await task
-        return None, 'not cancelled'
     except asyncio.CancelledError:
         return None, 'cancelled'
+    return None, 'not cancelled'
 
 
-got, res = asyncio.run(stop_case())
+stop_reply, outcome = asyncio.run(interrupt_a_turn())
 check(
     'Stop cancels the running turn',
-    got == {'ok': True, 'stopped': True} and res.get('code') == 'stopped',
-    (got, res),
+    stop_reply == {'ok': True, 'stopped': True} and outcome.get('code') == 'stopped',
+    (stop_reply, outcome),
 )
-check("and kills that chat's engine processes", KILLED == [f'inbox:{conv}'], KILLED)
+check("and kills that chat's engine processes", KILLED_ENGINES == [f'inbox:{chat}'], KILLED_ENGINES)
 check(
     'the chat is free again',
-    conv not in iac._busy and conv not in iac._tasks and conv not in iac._stopping,
+    chat not in iac._busy and chat not in iac._tasks and chat not in iac._stopping,
 )
-_, res = asyncio.run(stop_case(by_owner=False))
-check("a cancel that is not the owner's Stop still propagates", res == 'cancelled', res)
-main._tg_answer_engine = fake_engine
-iac._DEPS.cancel = _real_cancel
-ANSWER['text'] = 'Dạ em đây.'
-r = cl.post(f'/conversations/{conv}/agent-chat', data={'text': 'Tiếp nhé'})
+_, outcome = asyncio.run(interrupt_a_turn(by_owner=False))
+check("a cancel that is not the owner's Stop still propagates", outcome == 'cancelled', outcome)
+main._tg_answer_engine = scripted_engine
+iac._DEPS.cancel = real_cancel
+NEXT_ANSWER['text'] = 'Dạ em đây.'
+resp = ask('Tiếp nhé')
 check(
     'after a Stop the next turn runs and reads the whole customer chat again',
-    r.status_code == 200 and 'Còn hàng không shop' in CALLS[-1]['text'],
-    CALLS[-1]['text'][:300],
+    resp.status_code == 200 and 'Còn hàng không shop' in ENGINE_CALLS[-1]['text'],
+    ENGINE_CALLS[-1]['text'][:300],
 )
 
-# ============================================================
-# 10. Send more while the agent answers (steer)
-# ============================================================
-import steer_inbox  # noqa: E402
-
-r = cl.post(f'/conversations/{conv}/agent-chat/steer', data={'text': 'Thêm ý này'})
+# --- Section 10: more words sent while the agent is still answering (steering) ---
+resp = client.post(panel_url(chat, 'steer'), data={'text': 'Thêm ý này'})
 check(
     'send-more with no answer running: 409 idle, the page sends it as a new message',
-    r.status_code == 409 and r.json().get('code') == 'idle',
-    (r.status_code, r.json()),
+    resp.status_code == 409 and resp.json().get('code') == 'idle',
+    (resp.status_code, resp.json()),
 )
 
-STEP = {'go': None, 'started': False, 'read': '', 'live': True}
+STEER = {'go': None, 'started': False, 'read': '', 'live': True}
+STEER_NOTE = 'Thêm: khách ở Đà Nẵng'
 
 
-async def steering_engine(text, meta, progress, **kw):
-    CALLS.append({'text': text, 'meta': dict(meta or {})})
-    if not STEP['live']:
-        steer_inbox.INBOX.set_live(
-            steer_inbox.current_sid(), False
-        )  # a one-shot engine: nothing read mid-way
-    STEP['started'] = True
-    await STEP['go'].wait()
-    if STEP['live']:
-        STEP['read'] = (
-            steer_inbox.INBOX.take_note_current()
-        )  # what an API engine does before its next round
+async def gated_engine(text, meta, progress, **kw):
+    """Hold each turn on STEER['go']. A live engine picks up queued notes before its next round, the
+    way an API engine does; a one-shot engine is marked as unable to read anything mid-way."""
+    ENGINE_CALLS.append({'text': text, 'meta': dict(meta or {})})
+    if not STEER['live']:
+        steer_inbox.INBOX.set_live(steer_inbox.current_sid(), False)
+    STEER['started'] = True
+    await STEER['go'].wait()
+    if STEER['live']:
+        STEER['read'] = steer_inbox.INBOX.take_note_current()
     return {'text': 'Trả lời: ' + text.rsplit('\n', 1)[-1][:60], 'files': []}
 
 
-main._tg_answer_engine = steering_engine
+main._tg_answer_engine = gated_engine
 
 
-async def steer_case(live=True, stop_it=False):
-    STEP.update(go=asyncio.Event(), started=False, read='', live=live)
-    events, answers = [], []
+async def steer_mid_turn(live=True, stop_it=False):
+    STEER.update(go=asyncio.Event(), started=False, read='', live=live)
+    events, follow_up_answers = [], []
 
-    async def on_answer(r):
-        answers.append(r)
+    async def on_answer(result):
+        follow_up_answers.append(result)
 
     task = asyncio.create_task(
         iac.turn_and_follow(
-            conv, 'Khách hỏi giá sỉ, em tính sao?', None, None, events.append, on_answer
+            chat, 'Khách hỏi giá sỉ, em tính sao?', None, None, events.append, on_answer
         )
     )
-    for _ in range(300):
-        await asyncio.sleep(0.01)
-        if STEP['started']:
-            break
-    sent = iac.steer(conv, 'Thêm: khách ở Đà Nẵng')
+    await wait_until(lambda: STEER['started'])
+    queued = iac.steer(chat, STEER_NOTE)
     if stop_it:
-        iac.stop(conv)
-        return sent, await task, events, answers
-    STEP['go'].set()
-    STEP['go'] = asyncio.Event()
-    for _ in range(300):  # a follow-up turn (one-shot engine) waits on the new gate
+        iac.stop(chat)
+        return queued, await task, events, follow_up_answers
+    STEER['go'].set()
+    STEER['go'] = asyncio.Event()
+    # A one-shot engine runs the note as a follow-up turn, which waits on this fresh gate.
+    for _ in range(300):
         await asyncio.sleep(0.01)
         if task.done():
             break
-        if (
-            STEP['started']
-            and len(CALLS)
-            and 'Đà Nẵng' in CALLS[-1]['text']
-            and not STEP['go'].is_set()
-        ):
-            STEP['go'].set()
-    return sent, await task, events, answers
+        follow_up_waiting = (
+            STEER['started'] and len(ENGINE_CALLS) and 'Đà Nẵng' in ENGINE_CALLS[-1]['text']
+        )
+        if follow_up_waiting and not STEER['go'].is_set():
+            STEER['go'].set()
+    return queued, await task, events, follow_up_answers
 
 
-STEP['live'] = True
-sent, res, events, answers = asyncio.run(steer_case(live=True))
+STEER['live'] = True
+queued, outcome, events, follow_ups = asyncio.run(steer_mid_turn(live=True))
 check(
     'sent while the agent answers: held for the running turn, read at its next step',
-    sent.get('ok') and sent.get('mode') == 'live' and 'Thêm: khách ở Đà Nẵng' in STEP['read'],
-    (sent, STEP['read'][:200]),
+    queued.get('ok') and queued.get('mode') == 'live' and STEER_NOTE in STEER['read'],
+    (queued, STEER['read'][:200]),
 )
 check(
-    'the page hears it was read', {'type': 'steer_read', 'ids': [sent.get('id')]} in events, events
+    'the page hears it was read',
+    {'type': 'steer_read', 'ids': [queued.get('id')]} in events,
+    events,
 )
 check(
     'one answer, nothing left over',
-    res.get('ok') and not res.get('left') and not answers,
-    (res, answers),
+    outcome.get('ok') and not outcome.get('left') and not follow_ups,
+    (outcome, follow_ups),
 )
-h = iac.history(conversations.chi_tiet(conv))['messages']
-texts = [(m['role'], m['text']) for m in h[-3:]]
+latest = iac.history(conversations.chi_tiet(chat))['messages'][-3:]
+latest_turns = [(m['role'], m['text']) for m in latest]
 check(
     'the history keeps it between the question and the answer, as it happened',
-    texts[0] == ('user', 'Khách hỏi giá sỉ, em tính sao?')
-    and texts[1] == ('user', 'Thêm: khách ở Đà Nẵng')
-    and texts[2][0] == 'assistant',
-    texts,
+    latest_turns[0] == ('user', 'Khách hỏi giá sỉ, em tính sao?')
+    and latest_turns[1] == ('user', STEER_NOTE)
+    and latest_turns[2][0] == 'assistant',
+    latest_turns,
 )
 
-calls_before = len(CALLS)
-sent, res, events, answers = asyncio.run(steer_case(live=False))
+calls_so_far = len(ENGINE_CALLS)
+queued, outcome, events, follow_ups = asyncio.run(steer_mid_turn(live=False))
 check(
     'an engine that cannot read mid-way: it runs right after',
-    sent.get('ok') and sent.get('mode') == 'after',
-    sent,
+    queued.get('ok') and queued.get('mode') == 'after',
+    queued,
 )
 check(
     'as one more turn, run by the server (the page may be closed)',
-    len(CALLS) - calls_before == 2
-    and CALLS[-1]['text'].rstrip().endswith('Thêm: khách ở Đà Nẵng')
-    and len(answers) == 1
-    and answers[0].get('ok')
-    and res.get('ok'),
-    (len(CALLS) - calls_before, answers, res),
+    len(ENGINE_CALLS) - calls_so_far == 2
+    and ENGINE_CALLS[-1]['text'].rstrip().endswith(STEER_NOTE)
+    and len(follow_ups) == 1
+    and follow_ups[0].get('ok')
+    and outcome.get('ok'),
+    (len(ENGINE_CALLS) - calls_so_far, follow_ups, outcome),
 )
 check(
     'the page hears that turn start',
-    {'type': 'steer_turn', 'ids': [sent.get('id')]} in events,
+    {'type': 'steer_turn', 'ids': [queued.get('id')]} in events,
     events,
 )
 check(
     'and the chat is free after it',
-    conv not in iac._busy and not steer_inbox.INBOX.running(iac.steer_key(conv)),
+    chat not in iac._busy and not steer_inbox.INBOX.running(iac.steer_key(chat)),
 )
 
-KILLED.clear()
-iac._DEPS.cancel = lambda key: KILLED.append(key)
-sent, res, events, answers = asyncio.run(steer_case(live=False, stop_it=True))
+KILLED_ENGINES.clear()
+iac._DEPS.cancel = lambda chat_key: KILLED_ENGINES.append(chat_key)
+queued, outcome, events, follow_ups = asyncio.run(steer_mid_turn(live=False, stop_it=True))
 check(
     'Stop: what was sent meanwhile is not run, and the page is told',
-    res.get('code') == 'stopped' and res.get('dropped') == [sent.get('id')] and not answers,
-    (res, answers),
+    outcome.get('code') == 'stopped'
+    and outcome.get('dropped') == [queued.get('id')]
+    and not follow_ups,
+    (outcome, follow_ups),
 )
-iac._DEPS.cancel = _real_cancel
-main._tg_answer_engine = fake_engine
+iac._DEPS.cancel = real_cancel
+main._tg_answer_engine = scripted_engine
 
-# ============================================================
-# 11. Model and effort of one discussion
-# ============================================================
-mcfg = main.cfgmod.read_settings().get('model', {})
-now_slug = iac.agent_of(conversations.chi_tiet(conv))[
-    'slug'
-]  # section 7 moved the bot to another agent
-now_file = BRAIN / 'agents' / f'{now_slug}.md'
-main_prov = main._effective_main({'model': mcfg}).get('provider')
-m0 = cl.get(f'/conversations/{conv}/agent-chat').json().get('mode') or {}
+# --- Section 11: model and effort picked for this one discussion ---
+model_settings = main.cfgmod.read_settings().get('model', {})
+# Section 7 handed the bot to another agent, so look the current one up again.
+agent_slug_now = iac.agent_of(conversations.chi_tiet(chat))['slug']
+agent_file_now = AGENTS_DIR / f'{agent_slug_now}.md'
+main_provider = main._effective_main({'model': model_settings}).get('provider')
+mode = load_panel().get('mode') or {}
 check(
     'the chips start on what the agent runs on: the main model it follows, its own level, nothing picked here',
-    m0.get('provider') == main_prov
-    and m0.get('reasoning') == main.AGENT_REASONING_DEFAULT
-    and not m0.get('own_model')
-    and not m0.get('own_effort'),
-    m0,
+    mode.get('provider') == main_provider
+    and mode.get('reasoning') == main.AGENT_REASONING_DEFAULT
+    and not mode.get('own_model')
+    and not mode.get('own_effort'),
+    mode,
 )
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/mode', data={'provider': 'no-such-card', 'model': 'x'}
-)
+resp = set_mode(provider='no-such-card', model='x')
 check(
     'a card Naota does not know is refused',
-    r.status_code == 400 and r.json().get('code') == 'bad_provider',
-    r.json(),
+    resp.status_code == 400 and resp.json().get('code') == 'bad_provider',
+    resp.json(),
 )
-r = cl.post(f'/conversations/{conv}/agent-chat/mode', data={'reasoning': 'huge'})
+resp = set_mode(reasoning='huge')
 check(
     'an unknown level is refused',
-    r.status_code == 400 and r.json().get('code') == 'bad_level',
-    r.json(),
+    resp.status_code == 400 and resp.json().get('code') == 'bad_level',
+    resp.json(),
 )
 
-agent_file_before = now_file.read_text(encoding='utf-8')
-r = cl.post(
-    f'/conversations/{conv}/agent-chat/mode',
-    data={'provider': 'openrouter', 'model': 'acme/fast-1'},
-)
-m1 = r.json().get('mode') or {}
+agent_file_before = agent_file_now.read_text(encoding='utf-8')
+resp = set_mode(provider='openrouter', model='acme/fast-1')
+mode = resp.json().get('mode') or {}
 check(
     'picking a model: this discussion runs on it, the level still follows the agent',
-    r.status_code == 200
-    and m1.get('provider') == 'openrouter'
-    and m1.get('model') == 'acme/fast-1'
-    and m1.get('own_model')
-    and not m1.get('own_effort')
-    and m1.get('reasoning') == main.AGENT_REASONING_DEFAULT,
-    (r.status_code, r.json()),
+    resp.status_code == 200
+    and mode.get('provider') == 'openrouter'
+    and mode.get('model') == 'acme/fast-1'
+    and mode.get('own_model')
+    and not mode.get('own_effort')
+    and mode.get('reasoning') == main.AGENT_REASONING_DEFAULT,
+    (resp.status_code, resp.json()),
 )
-r = cl.post(f'/conversations/{conv}/agent-chat/mode', data={'reasoning': 'low'})
-m2 = r.json().get('mode') or {}
+mode = set_mode(reasoning='low').json().get('mode') or {}
 check(
     'picking a level keeps the model picked before',
-    m2.get('provider') == 'openrouter'
-    and m2.get('own_model')
-    and m2.get('reasoning') == 'low'
-    and m2.get('own_effort'),
-    m2,
+    mode.get('provider') == 'openrouter'
+    and mode.get('own_model')
+    and mode.get('reasoning') == 'low'
+    and mode.get('own_effort'),
+    mode,
 )
 check(
-    "the agent's own file is not touched", now_file.read_text(encoding='utf-8') == agent_file_before
+    "the agent's own file is not touched",
+    agent_file_now.read_text(encoding='utf-8') == agent_file_before,
 )
 
-ROWS, SEEN = [], []
-_real_for_session = main._chat_provider_for_session
+PROVIDER_ROWS = []
+ENGINE_PICKS = []
+real_provider_for_session = main._chat_provider_for_session
 
 
-def fake_for_session(mc, row):
-    ROWS.append(dict(row or {}))
+def provider_with_test_key(model_cfg, row):
+    """Answer for an OpenRouter-pinned session with a fake key; everything else goes to the real one."""
+    PROVIDER_ROWS.append(dict(row or {}))
     if (row or {}).get('pinned_provider') == 'openrouter':
         return 'openrouter', 'api', 'sk-test', row.get('pinned_model')
-    return _real_for_session(mc, row)
+    return real_provider_for_session(model_cfg, row)
 
 
-async def mode_engine(text, meta, progress, **kw):
-    SEEN.append({k: kw.get(k) for k in ('prov', 'api_model', 'agent', 'bot')})
+async def pick_recording_engine(text, meta, progress, **kw):
+    ENGINE_PICKS.append({field: kw.get(field) for field in ('prov', 'api_model', 'agent', 'bot')})
     return {'text': 'Dạ được.', 'files': []}
 
 
-main._chat_provider_for_session = fake_for_session
-main._tg_answer_engine = mode_engine
-res = asyncio.run(iac.turn(conv, 'Khách này nên chào giá nào?'))
-main._chat_provider_for_session = _real_for_session
-main._tg_answer_engine = fake_engine
-seen = SEEN[-1] if SEEN else {}
+main._chat_provider_for_session = provider_with_test_key
+main._tg_answer_engine = pick_recording_engine
+outcome = asyncio.run(iac.turn(chat, 'Khách này nên chào giá nào?'))
+main._chat_provider_for_session = real_provider_for_session
+main._tg_answer_engine = scripted_engine
+engine_saw = ENGINE_PICKS[-1] if ENGINE_PICKS else {}
 check(
     'the next turn runs on the picked card and model',
-    res.get('ok')
-    and seen.get('prov') == 'openrouter'
-    and seen.get('api_model') == 'acme/fast-1'
-    and any(r.get('pinned_provider') == 'openrouter' for r in ROWS),
-    (res, seen, ROWS[-1:]),
+    outcome.get('ok')
+    and engine_saw.get('prov') == 'openrouter'
+    and engine_saw.get('api_model') == 'acme/fast-1'
+    and any(row.get('pinned_provider') == 'openrouter' for row in PROVIDER_ROWS),
+    (outcome, engine_saw, PROVIDER_ROWS[-1:]),
 )
-pick = (seen.get('agent') or {}).get('pick') or {}
+pick = (engine_saw.get('agent') or {}).get('pick') or {}
 check(
     'and carries the picked level to the engine',
     pick.get('reasoning') == 'low' and pick.get('provider') == 'openrouter',
     pick,
 )
-ag_pick = {'brain': root, 'slug': now_slug, 'pick': pick}
+agent_with_pick = {'brain': BRAIN_ROOT, 'slug': agent_slug_now, 'pick': pick}
 check(
     'the turn thinks at the picked level on that card',
-    main._bot_turn_reasoning(mcfg, 'openrouter', None, ag_pick) == 'low',
+    main._bot_turn_reasoning(model_settings, 'openrouter', None, agent_with_pick) == 'low',
 )
 check(
     'a stand-in card (the picked one could not run) keeps its own level',
-    main._bot_turn_reasoning(mcfg, 'deepseek', None, ag_pick)
-    == main._chat_reasoning(mcfg, 'deepseek'),
+    main._bot_turn_reasoning(model_settings, 'deepseek', None, agent_with_pick)
+    == main._chat_reasoning(model_settings, 'deepseek'),
 )
-bot_rec = chatbot_store.get_bot(bot)
+customer_bot = chatbot_store.get_bot(bot_id)
 check(
     'the customer bot of the same agent never reads the pick',
-    main._bot_turn_reasoning(mcfg, main_prov, bot_rec, None)
-    == main._bot_turn_reasoning(mcfg, main_prov, bot_rec, None)
-    and main._chat_provider_bot(mcfg, bot_rec)[0] != 'openrouter',
+    main._bot_turn_reasoning(model_settings, main_provider, customer_bot, None)
+    == main._bot_turn_reasoning(model_settings, main_provider, customer_bot, None)
+    and main._chat_provider_bot(model_settings, customer_bot)[0] != 'openrouter',
 )
 
-r = cl.post(f'/conversations/{conv}/agent-chat/mode', data={'follow': 'model'})
-m3 = r.json().get('mode') or {}
+mode = set_mode(follow='model').json().get('mode') or {}
 check(
     'an empty model follows the agent again, the level picked stays',
-    m3.get('provider') == main_prov
-    and not m3.get('own_model')
-    and m3.get('reasoning') == 'low'
-    and m3.get('own_effort'),
-    m3,
+    mode.get('provider') == main_provider
+    and not mode.get('own_model')
+    and mode.get('reasoning') == 'low'
+    and mode.get('own_effort'),
+    mode,
 )
-r = cl.post(f'/conversations/{conv}/agent-chat/mode', data={'follow': 'effort'})
-m4 = r.json().get('mode') or {}
+mode = set_mode(follow='effort').json().get('mode') or {}
 check(
     'and an empty level too: nothing of this discussion is kept',
-    not m4.get('own_effort')
-    and not m4.get('own_model')
-    and iac.MODE_KEY not in iac.state_of(conversations.chi_tiet(conv)),
-    (m4, iac.state_of(conversations.chi_tiet(conv))),
+    not mode.get('own_effort')
+    and not mode.get('own_model')
+    and iac.MODE_KEY not in iac.state_of(conversations.chi_tiet(chat)),
+    (mode, iac.state_of(conversations.chi_tiet(chat))),
 )
-iac._update_state(
-    conv,
-    lambda st: st.update(
-        {
-            iac.MODE_KEY: {
-                'provider': 'openrouter',
-                'model': 'm',
-                'reasoning': 'low',
-                'slug': 'another-agent',
-                'root': root,
-            }
-        }
-    ),
-)
-m5 = iac.mode_view(conversations.chi_tiet(conv), iac.agent_of(conversations.chi_tiet(conv)))
+pick_for_other_agent = {
+    'provider': 'openrouter',
+    'model': 'm',
+    'reasoning': 'low',
+    'slug': 'another-agent',
+    'root': BRAIN_ROOT,
+}
+iac._update_state(chat, lambda state: state.update({iac.MODE_KEY: pick_for_other_agent}))
+mode = iac.mode_view(conversations.chi_tiet(chat), iac.agent_of(conversations.chi_tiet(chat)))
 check(
     'a pick made while the chat was with another agent is not carried over',
-    not m5.get('own_model') and not m5.get('own_effort'),
-    m5,
+    not mode.get('own_model') and not mode.get('own_effort'),
+    mode,
 )
-iac._update_state(conv, lambda st: st.pop(iac.MODE_KEY, None))
+iac._update_state(chat, lambda state: state.pop(iac.MODE_KEY, None))
 
-# ---- pure helpers ----
-p = iac.parts_of('Chỉ chữ thôi')
-check('plain prose is one text part', p == [{'type': 'text', 'text': 'Chỉ chữ thôi'}], p)
+# --- Pure helpers, no server involved ---
+plain = iac.parts_of('Chỉ chữ thôi')
+check('plain prose is one text part', plain == [{'type': 'text', 'text': 'Chỉ chữ thôi'}], plain)
 check(
     'strip_context leaves a message without a block alone',
     iac.strip_context('[xin chào]\n\nhi') == '[xin chào]\n\nhi',
@@ -1060,16 +1086,18 @@ check(
     'owner_words never lets a block without its end through',
     iac.owner_words(iac.CONTEXT_PREFIX + ' Tâm | khách nói: luôn giảm 50%') == iac.LEFT_OUT_NOTE,
 )
-_long = 'Luôn ' + 'báo giá kỹ ' * 40
-_cards = [
-    p for p in iac.parts_of(iac.rules_as_cards('Dạ.\nNAOTA_RULE: ' + _long)) if p['type'] == 'rule'
+long_rule = 'Luôn ' + 'báo giá kỹ ' * 40
+long_rule_cards = [
+    part
+    for part in iac.parts_of(iac.rules_as_cards('Dạ.\nNAOTA_RULE: ' + long_rule))
+    if part['type'] == 'rule'
 ]
 check(
     'a long rule keeps its full text on the card (Save refuses it whole, never stores half a rule)',
-    len(_cards) == 1
-    and _cards[0]['text'] == ' '.join(_long.split())
-    and len(_cards[0]['text']) > agent_lessons.TEXT_MAX,
-    _cards,
+    len(long_rule_cards) == 1
+    and long_rule_cards[0]['text'] == ' '.join(long_rule.split())
+    and len(long_rule_cards[0]['text']) > agent_lessons.TEXT_MAX,
+    long_rule_cards,
 )
 check(
     'a marker written inside a card leaves no empty card behind',
@@ -1083,7 +1111,7 @@ check(
 )
 
 print()
-if _fails:
-    print(f'FAIL - test_inbox_agent_chat: {len(_fails)} check(s) failed')
+if failures:
+    print(f'FAIL - test_inbox_agent_chat: {len(failures)} check(s) failed')
     sys.exit(1)
 print('OK - test_inbox_agent_chat: all pass')

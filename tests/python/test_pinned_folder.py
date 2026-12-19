@@ -1,4 +1,4 @@
-"""Pinned working folder for normal chats.
+"""A normal chat can be pinned to a working folder.
 
 python tests/run.py pinned_folder
 """
@@ -8,6 +8,7 @@ import os
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 STATE = tempfile.mkdtemp(prefix='naota-pin-')
 os.environ['NAOTA_STATE_DIR'] = STATE
@@ -15,236 +16,260 @@ from fastapi.testclient import TestClient  # noqa: E402
 import coding_store  # noqa: E402
 import main  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail) + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-def real(p):
-    return os.path.realpath(p)
+def resolved(path):
+    return os.path.realpath(path)
 
 
 brain = tempfile.mkdtemp(prefix='naota-pin-brain-')
 outside = tempfile.mkdtemp(prefix='naota-pin-out-')
+client = None
+
+
+def pin(session, path):
+    return client.post(f'/coding/session/{session}/pin', data={'path': path, 'brain': brain})
+
+
+def session_info(session):
+    return client.get(f'/coding/session/{session}', params={'brain': brain}).json()
+
+
+def session_cwd(session):
+    return coding_store.cwd_cua_phien(session)
+
+
+def bind_folder(session, folder):
+    record = coding_store.them_thu_muc(folder, brain=brain)
+    coding_store.dat_rang_buoc(session, thu_muc_id=record['id'])
+    return record
+
+
+def make_dir(*parts):
+    path = os.path.join(brain, *parts)
+    os.makedirs(path)
+    return path
+
+
 try:
-    proj = os.path.join(brain, 'projects', 'shop-site')
-    os.makedirs(proj)
+    project = make_dir('projects', 'shop-site')
+    project_real = resolved(project)
 
-    # 1. Prompt block for a normal chat with a pinned folder.
-    rec = coding_store.them_thu_muc(proj, brain=brain)
-    coding_store.dat_rang_buoc('s-in', thu_muc_id=rec['id'])
-    block = coding_store.pinned_folder_prompt('s-in', brain)
-    check('block names the absolute working folder', real(proj) in block, block)
+    # ---- 1. the prompt block a pinned normal chat receives ----------------------------
+    bind_folder('s-in', project)
+    inside_block = coding_store.pinned_folder_prompt('s-in', brain)
+    check('the block names the folder by absolute path', project_real in inside_block, inside_block)
     check(
-        'block gives the brain-relative path for API brains', 'projects/shop-site' in block, block
+        'the block also gives the path relative to the brain, for API brains',
+        'projects/shop-site' in inside_block,
+        inside_block,
     )
+    PERMISSION_WORDS = ('Toàn quyền', 'Tự động', 'Plan')
     check(
-        'block never states a permission level',
-        'Toàn quyền' not in block and 'Tự động' not in block and 'Plan' not in block,
-        block,
-    )
-
-    rec2 = coding_store.them_thu_muc(outside, brain=brain)
-    coding_store.dat_rang_buoc('s-out', thu_muc_id=rec2['id'])
-    block2 = coding_store.pinned_folder_prompt('s-out', brain)
-    check(
-        'outside folder: absolute path, no brain-relative line',
-        real(outside) in block2 and 'nằm trong brain' not in block2,
-        block2,
-    )
-    check('no folder: empty block', coding_store.pinned_folder_prompt('s-none', brain) == '')
-
-    # 2. main wires the block for normal chats and keeps the coding block and permission level.
-    row_chat = {'id': 's-in', 'channel': 'web'}
-    row_code = {'id': 's-in', 'channel': 'coding:phien'}
-    check(
-        'normal chat with a pin gets the pinned block',
-        'projects/shop-site' in main._khoi_coding(row_chat, brain),
-    )
-    check(
-        'coding session still gets the coding block',
-        main._khoi_coding(row_code, brain) == coding_store.khoi_prompt('s-in'),
-    )
-    check(
-        'normal chat with a pin still runs at full', main._muc_quyen_luot_chat(row_chat) == 'full'
-    )
-    check(
-        'turn cwd follows the pin for a normal chat',
-        main._cwd_luot_chat(row_chat, brain) == real(proj),
+        'the block never mentions a permission level',
+        not any(word in inside_block for word in PERMISSION_WORDS),
+        inside_block,
     )
 
-    # 3. One-call pin endpoint.
-    c = TestClient(main.app, base_url='http://localhost')
-    r = c.post('/coding/session/s-api/pin', data={'path': proj, 'brain': brain})
-    j = r.json()
+    outside_record = bind_folder('s-out', outside)
+    outside_block = coding_store.pinned_folder_prompt('s-out', brain)
     check(
-        'pin by absolute path binds the folder',
-        r.status_code == 200 and j.get('ok') and (j.get('folder') or {}).get('name') == 'shop-site',
-        j,
+        'a folder outside the brain: absolute path only, no brain-relative line',
+        resolved(outside) in outside_block and 'nằm trong brain' not in outside_block,
+        outside_block,
     )
     check(
-        'pin reports in_brain and brain_rel',
-        j.get('in_brain') is True and j.get('brain_rel') == 'projects/shop-site',
-        j,
-    )
-    check(
-        'folder view is English',
-        set((j.get('folder') or {}).keys()) == {'id', 'name', 'path', 'exists', 'is_git'},
-        j,
-    )
-    check('session cwd follows the pin', coding_store.cwd_cua_phien('s-api') == real(proj))
-    g = c.get('/coding/session/s-api', params={'brain': brain}).json()
-    check(
-        'GET session with brain returns folder and in_brain',
-        (g.get('folder') or {}).get('name') == 'shop-site' and g.get('in_brain') is True,
-        g,
+        'no pin at all: the block is empty',
+        coding_store.pinned_folder_prompt('s-none', brain) == '',
     )
 
-    bad = c.post(
-        '/coding/session/s-api/pin', data={'path': '../../../../no-such-place-xyz', 'brain': brain}
+    # ---- 2. main wires the block in, keeping the coding block and the permission level ----
+    chat_row = {'id': 's-in', 'channel': 'web'}
+    coding_row = {'id': 's-in', 'channel': 'coding:phien'}
+    check(
+        'a pinned normal chat gets the pinned-folder block',
+        'projects/shop-site' in main._khoi_coding(chat_row, brain),
     )
     check(
-        'relative path escaping the ceiling or missing is rejected',
-        bad.status_code == 400,
-        bad.text,
+        'a coding session still gets its coding block',
+        main._khoi_coding(coding_row, brain) == coding_store.khoi_prompt('s-in'),
     )
+    check('a pinned normal chat still runs at full', main._muc_quyen_luot_chat(chat_row) == 'full')
     check(
-        'rejected pin keeps the previous folder', coding_store.cwd_cua_phien('s-api') == real(proj)
+        'the turn working directory follows the pin',
+        main._cwd_luot_chat(chat_row, brain) == project_real,
     )
 
-    rel = c.post('/coding/session/s-rel/pin', data={'path': 'projects/shop-site', 'brain': brain})
+    # ---- 3. the one-call pin endpoint --------------------------------------------------
+    client = TestClient(main.app, base_url='http://localhost')
+    response = pin('s-api', project)
+    reply = response.json()
+    folder_view = reply.get('folder') or {}
     check(
-        'pin by a brain-relative path works',
-        rel.status_code == 200 and coding_store.cwd_cua_phien('s-rel') == real(proj),
-        rel.text,
+        'pinning by absolute path binds the folder',
+        response.status_code == 200 and reply.get('ok') and folder_view.get('name') == 'shop-site',
+        reply,
+    )
+    check(
+        'the pin reply includes in_brain and brain_rel',
+        reply.get('in_brain') is True and reply.get('brain_rel') == 'projects/shop-site',
+        reply,
+    )
+    check(
+        'the folder view uses English keys',
+        set(folder_view.keys()) == {'id', 'name', 'path', 'exists', 'is_git'},
+        reply,
+    )
+    check('the session cwd follows the pin', session_cwd('s-api') == project_real)
+    info = session_info('s-api')
+    check(
+        'GET session with a brain returns the folder and in_brain',
+        (info.get('folder') or {}).get('name') == 'shop-site' and info.get('in_brain') is True,
+        info,
     )
 
-    # Re-pinning the folder that is already pinned must not drop the worktree, branch or extra folders.
+    rejected = pin('s-api', '../../../../no-such-place-xyz')
+    check(
+        'a relative path that escapes the ceiling or does not exist is refused',
+        rejected.status_code == 400,
+        rejected.text,
+    )
+    check('a refused pin leaves the earlier folder in place', session_cwd('s-api') == project_real)
+
+    relative = pin('s-rel', 'projects/shop-site')
+    check(
+        'pinning by a path relative to the brain works',
+        relative.status_code == 200 and session_cwd('s-rel') == project_real,
+        relative.text,
+    )
+
+    # Pinning the already pinned folder again must keep worktree, branch and extra folders.
+    current_folder = coding_store.rang_buoc('s-api')['thu_muc']
     coding_store.dat_rang_buoc(
         's-api',
         worktree=outside,
         nhanh='feature-x',
-        thu_muc_ids=[coding_store.rang_buoc('s-api')['thu_muc'], rec2['id']],
+        thu_muc_ids=[current_folder, outside_record['id']],
     )
-    again = c.post('/coding/session/s-api/pin', data={'path': proj, 'brain': brain})
-    rb = coding_store.rang_buoc('s-api')
+    repin = pin('s-api', project)
+    binding = coding_store.rang_buoc('s-api')
     check(
-        're-pinning the same folder keeps worktree, branch and extra folders',
-        again.status_code == 200
-        and rb.get('worktree') == outside
-        and rb.get('nhanh') == 'feature-x'
-        and len(rb.get('thu_mucs') or []) == 2,
-        rb,
+        'pinning the same folder again keeps worktree, branch and extra folders',
+        repin.status_code == 200
+        and binding.get('worktree') == outside
+        and binding.get('nhanh') == 'feature-x'
+        and len(binding.get('thu_mucs') or []) == 2,
+        binding,
     )
-    coding_store.dat_rang_buoc('s-api', worktree='', thu_muc_ids=[rb['thu_muc']])
+    coding_store.dat_rang_buoc('s-api', worktree='', thu_muc_ids=[binding['thu_muc']])
 
-    off = c.post('/coding/session/s-api/pin', data={'path': '', 'brain': brain}).json()
+    unpinned = pin('s-api', '').json()
     check(
-        'empty path unpins',
-        off.get('ok') and off.get('folder') is None and coding_store.cwd_cua_phien('s-api') == '',
-        off,
-    )
-
-    # 3b. Small follow-ups.
-    for i in range(40):
-        open(os.path.join(brain, 'shop-note-%d.md' % i), 'w', encoding='utf-8').write('x')
-    s = c.get(
-        '/files/search',
-        params={'brain': brain, 'q': 'shop', 'mode': 'name', 'only_dirs': 'true', 'limit': 30},
-    ).json()
-    items = s.get('items') or []
-    check(
-        'folder search with only_dirs lists folders even when many files match',
-        items
-        and all(x.get('type') == 'dir' for x in items)
-        and any(x.get('name') == 'shop-site' for x in items),
-        items[:3],
+        'an empty path removes the pin',
+        unpinned.get('ok') and unpinned.get('folder') is None and session_cwd('s-api') == '',
+        unpinned,
     )
 
-    extra_dir = os.path.join(brain, 'docs-extra')
-    os.makedirs(extra_dir)
-    rec3 = coding_store.them_thu_muc(extra_dir, brain=brain)
-    c.post('/coding/session/s-x/pin', data={'path': proj, 'brain': brain})
+    # ---- 3b. smaller follow-ups ------------------------------------------------------
+    for number in range(40):
+        Path(brain, f'shop-note-{number}.md').write_text('x', encoding='utf-8')
+    search_params = {
+        'brain': brain,
+        'q': 'shop',
+        'mode': 'name',
+        'only_dirs': 'true',
+        'limit': 30,
+    }
+    hits = client.get('/files/search', params=search_params).json().get('items') or []
+    check(
+        'only_dirs search still finds folders when many files match',
+        hits
+        and all(hit.get('type') == 'dir' for hit in hits)
+        and any(hit.get('name') == 'shop-site' for hit in hits),
+        hits[:3],
+    )
+
+    extra_record = coding_store.them_thu_muc(make_dir('docs-extra'), brain=brain)
+    pin('s-x', project)
     coding_store.dat_rang_buoc(
-        's-x', thu_muc_ids=[coding_store.rang_buoc('s-x')['thu_muc'], rec3['id']]
+        's-x', thu_muc_ids=[coding_store.rang_buoc('s-x')['thu_muc'], extra_record['id']]
     )
-    gx = c.get('/coding/session/s-x', params={'brain': brain}).json()
+    extra_info = session_info('s-x')
     check(
-        'session reports its extra folders so the chip can show +N',
-        gx.get('extra_folders') == ['docs-extra'],
-        gx.get('extra_folders'),
+        'the session lists its extra folders so the chip can show +N',
+        extra_info.get('extra_folders') == ['docs-extra'],
+        extra_info.get('extra_folders'),
     )
 
-    solo = os.path.join(brain, 'solo')
-    os.makedirs(solo)
-    js = c.post('/coding/session/s-solo/pin', data={'path': solo, 'brain': brain}).json()
-    solo_id = (js.get('folder') or {}).get('id')
-    c.post('/coding/session/s-solo/pin', data={'path': '', 'brain': brain})
+    solo_reply = pin('s-solo', make_dir('solo')).json()
+    solo_id = (solo_reply.get('folder') or {}).get('id')
+    pin('s-solo', '')
     check(
-        'unpinning a folder no other conversation uses forgets it from the registry',
+        'unpinning a folder no other chat uses removes it from the registry',
         solo_id and coding_store.thu_muc(solo_id) is None,
         solo_id,
     )
-    proj_id = coding_store.rang_buoc('s-in')['thu_muc']
-    c.post('/coding/session/s-rel/pin', data={'path': '', 'brain': brain})
+    project_id = coding_store.rang_buoc('s-in')['thu_muc']
+    pin('s-rel', '')
     check(
-        'a folder still used by another conversation stays registered',
-        coding_store.thu_muc(proj_id) is not None,
+        'a folder another chat still uses stays registered',
+        coding_store.thu_muc(project_id) is not None,
     )
 
-    c.post('/coding/session/s-x/pin', data={'path': '', 'brain': brain})
+    pin('s-x', '')
     check(
-        'unpinning also forgets extra folders nobody else uses',
-        coding_store.thu_muc(rec3['id']) is None,
+        'unpinning also drops extra folders that nobody else uses',
+        coding_store.thu_muc(extra_record['id']) is None,
     )
     check(
-        'but keeps a folder another conversation still uses',
-        coding_store.thu_muc(proj_id) is not None,
+        'while a folder another chat uses is kept',
+        coding_store.thu_muc(project_id) is not None,
     )
 
     import routes.coding as coding_routes  # noqa: E402
 
-    keep = coding_routes._DEPS.resolve_path
+    original_resolve = coding_routes._DEPS.resolve_path
 
-    def _outside(b, rel):
+    def refuse_everything(brain_root, relative_path):
         raise ValueError('outside the browse ceiling')
 
-    coding_routes._DEPS.resolve_path = _outside
+    coding_routes._DEPS.resolve_path = refuse_everything
     try:
-        r_out = c.post('/coding/session/s-y/pin', data={'path': 'anything', 'brain': brain})
+        ceiling_reply = pin('s-y', 'anything')
     finally:
-        coding_routes._DEPS.resolve_path = keep
+        coding_routes._DEPS.resolve_path = original_resolve
     check(
-        'a path the ceiling rejects returns 400 with that message',
-        r_out.status_code == 400 and 'outside the browse ceiling' in r_out.text,
-        r_out.text,
+        'a path the ceiling refuses gives 400 carrying that message',
+        ceiling_reply.status_code == 400 and 'outside the browse ceiling' in ceiling_reply.text,
+        ceiling_reply.text,
     )
-    src = open(os.path.join(SERVER, 'routes', 'coding.py'), encoding='utf-8').read()
+    routes_source = Path(SERVER, 'routes', 'coding.py').read_text(encoding='utf-8')
     check(
-        'GET session and /pin run git and disk work off the event loop',
-        src.count('run_in_threadpool(') >= 2,
+        'GET session and /pin push git and disk work off the event loop',
+        routes_source.count('run_in_threadpool(') >= 2,
     )
 
-    # 4. Folder deleted from disk: the turn falls back to the brain, the block disappears.
+    # ---- 4. the pinned folder vanishes: the turn falls back to the brain, no block ------
     shutil.rmtree(outside)
     check(
-        'folder deleted from disk: empty block',
+        'with the folder deleted from disk the block is empty',
         coding_store.pinned_folder_prompt('s-out', brain) == '',
     )
 finally:
-    shutil.rmtree(brain, ignore_errors=True)
-    shutil.rmtree(outside, ignore_errors=True)
-    shutil.rmtree(STATE, ignore_errors=True)
+    for leftover in (brain, outside, STATE):
+        shutil.rmtree(leftover, ignore_errors=True)
 
-if fails:
-    print('\nFAIL - test_pinned_folder: %d' % len(fails))
+if failures:
+    print('\nFAIL - test_pinned_folder: %d' % len(failures))
     sys.exit(1)
 print('\nOK - test_pinned_folder: all pass')

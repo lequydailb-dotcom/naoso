@@ -1,13 +1,14 @@
-"""Tầng truy xuất hybrid: RRF fusion, nới rộng động, affinity nguồn.
+"""Hybrid retrieval layer: RRF fusion, dynamic widening, source affinity.
 
     python tests/run.py capability_index
 
-Trước module này, resolver chọn capability CHỈ bằng lexical. Móc embedding có sẵn nhưng chỉ
-để quan sát - kết quả ghi vào report rồi bỏ đó, không tham gia xếp hạng.
+Before this module the resolver picked capabilities by lexical match ALONE. An embedding hook
+existed but only watched: its result went into the report and stopped there, with no say in the
+ranking.
 
-Bất biến AN TOÀN quan trọng nhất: tầng này chỉ đổi THỨ TỰ và ĐỀ XUẤT THÊM ứng viên. Ứng viên
-do widening thêm vào vẫn phải đi qua `_hard_filter`, vì lọc chạy sau khi hợp nhất. Không có
-đường nào ở đây nới quyền. Có test riêng khoá chuyện đó.
+The SAFETY invariant that matters most: this layer only changes ORDER and SUGGESTS EXTRA
+candidates. Anything widening adds still goes through `_hard_filter`, because filtering runs after
+the merge. Nothing here can widen permissions, and a dedicated test locks that in.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,240 +21,201 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-capidx-')
 
 import capability_index as ci  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
+
+
+def gap(scores, first, second):
+    return scores[first] - scores[second]
 
 
 # ---- 1. RRF fusion ----
 check('rrf: danh sách rỗng → rỗng', ci.rrf_fuse([]) == {})
-_f = ci.rrf_fuse([['a', 'b', 'c']])
-check('rrf: hạng 1 điểm cao hơn hạng 2', _f['a'] > _f['b'] > _f['c'])
+single = ci.rrf_fuse([['a', 'b', 'c']])
+check('rrf: hạng 1 điểm cao hơn hạng 2', single['a'] > single['b'] > single['c'])
 
-# Điểm mấu chốt: thứ mà CẢ HAI danh sách đồng ý phải nổi lên, kể cả khi nó không đứng đầu
-# ở danh sách nào. Đây là lý do dùng RRF thay vì cộng điểm có trọng số.
-_f = ci.rrf_fuse([['a', 'b'], ['b', 'a']])
-check('rrf: hai bên đồng ý thì điểm gần nhau', abs(_f['a'] - _f['b']) < 1e-9)
-_f = ci.rrf_fuse([['x', 'b', 'a'], ['y', 'b', 'a']])
+# The crux: what BOTH lists agree on has to rise, even when neither list puts it first. That is
+# why RRF is used instead of a weighted sum of scores.
+mirrored = ci.rrf_fuse([['a', 'b'], ['b', 'a']])
+check('rrf: hai bên đồng ý thì điểm gần nhau', abs(gap(mirrored, 'a', 'b')) < 1e-9)
+agreed = ci.rrf_fuse([['x', 'b', 'a'], ['y', 'b', 'a']])
 check(
     'rrf: mục cả hai cùng xếp cao thắng mục chỉ một bên xếp nhất',
-    _f['b'] > _f['x'] and _f['b'] > _f['y'],
+    agreed['b'] > max(agreed['x'], agreed['y']),
 )
 
-check(
-    'rrf: trọng số 0 thì danh sách đó bị bỏ qua',
-    ci.rrf_fuse([['a'], ['b']], weights=[1.0, 0.0]) == ci.rrf_fuse([['a']]),
-)
-check(
-    'rrf: k lớn làm phẳng chênh lệch',
-    (ci.rrf_fuse([['a', 'b']], k=1000)['a'] - ci.rrf_fuse([['a', 'b']], k=1000)['b'])
-    < (ci.rrf_fuse([['a', 'b']], k=1)['a'] - ci.rrf_fuse([['a', 'b']], k=1)['b']),
-)
+muted = ci.rrf_fuse([['a'], ['b']], weights=[1.0, 0.0])
+check('rrf: trọng số 0 thì danh sách đó bị bỏ qua', muted == ci.rrf_fuse([['a']]))
+flat = gap(ci.rrf_fuse([['a', 'b']], k=1000), 'a', 'b')
+steep = gap(ci.rrf_fuse([['a', 'b']], k=1), 'a', 'b')
+check('rrf: k lớn làm phẳng chênh lệch', flat < steep)
 
-# ---- 2. Nới rộng theo tín hiệu YẾU, không theo ngưỡng số lượng ----
-check('không có ứng viên → nới', ci.needs_widening([], 0.18, 0.10) == 'no_candidate')
-check(
-    'ứng viên tốt nhất vẫn yếu → nới',
-    ci.needs_widening([{'score': 0.10}], 0.18, 0.10) == 'weak_top_score',
-)
-check(
-    'hai ứng viên đầu sát nhau (mơ hồ) → nới',
-    ci.needs_widening([{'score': 0.80}, {'score': 0.78}], 0.18, 0.10) == 'ambiguous_top',
-)
-check(
-    'kết quả rõ ràng → KHÔNG nới',
-    ci.needs_widening([{'score': 0.80}, {'score': 0.40}], 0.18, 0.10) == '',
-)
-check(
-    'một ứng viên mạnh duy nhất → KHÔNG nới', ci.needs_widening([{'score': 0.90}], 0.18, 0.10) == ''
-)
 
-# ---- 3. Affinity nguồn: nhẹ và có trần ----
-_ranked = [
-    {'capability_id': 'a', 'source_id': 'pos'},
-    {'capability_id': 'b', 'source_id': 'pos'},
-    {'capability_id': 'c', 'source_id': 'ads'},
+# ---- 2. widen on a WEAK signal, not on a count threshold ----
+def widen(*scores):
+    return ci.needs_widening([{'score': s} for s in scores], 0.18, 0.10)
+
+
+check('không có ứng viên → nới', widen() == 'no_candidate')
+check('ứng viên tốt nhất vẫn yếu → nới', widen(0.10) == 'weak_top_score')
+check('hai ứng viên đầu sát nhau (mơ hồ) → nới', widen(0.80, 0.78) == 'ambiguous_top')
+check('kết quả rõ ràng → KHÔNG nới', widen(0.80, 0.40) == '')
+check('một ứng viên mạnh duy nhất → KHÔNG nới', widen(0.90) == '')
+
+# ---- 3. source affinity: small and capped ----
+by_source = [
+    {'capability_id': cid, 'source_id': source}
+    for cid, source in (('a', 'pos'), ('b', 'pos'), ('c', 'ads'))
 ]
-_aff = ci.source_affinity(_ranked, boost=0.03, top_n=1)
-check('affinity: cùng nguồn với kết quả mạnh được cộng', _aff.get('b') == 0.03)
-check('affinity: nguồn khác không được cộng', 'c' not in _aff)
+boosted = ci.source_affinity(by_source, boost=0.03, top_n=1)
+check('affinity: cùng nguồn với kết quả mạnh được cộng', boosted.get('b') == 0.03)
+check('affinity: nguồn khác không được cộng', 'c' not in boosted)
 check('affinity: rỗng thì trả rỗng', ci.source_affinity([]) == {})
 
-# ---- 4. apply_fusion chỉ ĐỔI THỨ TỰ, không thêm không bớt ----
-_ranked = [
+
+# ---- 4. apply_fusion only REORDERS: nothing added, nothing dropped ----
+def lexical(*rows, **extra):
+    return [dict(extra, capability_id=cid, score=score) for cid, score in rows]
+
+
+pair = [
     {'capability_id': 'a', 'name': 'A', 'score': 0.50, 'source_id': 's1'},
     {'capability_id': 'b', 'name': 'B', 'score': 0.48, 'source_id': 's2'},
 ]
-_out = ci.apply_fusion(_ranked, semantic_ids=['b', 'a'])
-check('fusion: không thêm không bớt mục nào', len(_out) == len(_ranked))
-check('fusion: giữ nguyên các trường gốc', all('name' in x and 'score' in x for x in _out))
+fused = ci.apply_fusion(pair, semantic_ids=['b', 'a'])
+check('fusion: không thêm không bớt mục nào', len(fused) == len(pair))
+check('fusion: giữ nguyên các trường gốc', all({'name', 'score'} <= set(row) for row in fused))
 check(
     'fusion: có fused_score để trace đọc được vì sao đổi thứ tự',
-    all('fused_score' in x for x in _out),
+    all('fused_score' in row for row in fused),
 )
 check('fusion: rỗng thì trả rỗng', ci.apply_fusion([], []) == [])
-check(
-    'fusion: không có semantic vẫn chạy, giữ thứ tự lexical',
-    [x['capability_id'] for x in ci.apply_fusion(_ranked, [])] == ['a', 'b'],
-)
+order = [row['capability_id'] for row in ci.apply_fusion(pair, [])]
+check('fusion: không có semantic vẫn chạy, giữ thứ tự lexical', order == ['a', 'b'])
 
-# Đây là lý do tồn tại của cả tầng hybrid: lexical xếp c chót vì không chung từ khoá, nhưng
-# semantic hiểu ý nên xếp nhất. Nếu ảnh hưởng của hybrid quá nhỏ thì c không bao giờ lên
-# được và module này chỉ là code chạy cho có.
-_near = [
-    {'capability_id': 'a', 'score': 0.50, 'source_id': 's'},
-    {'capability_id': 'b', 'score': 0.48, 'source_id': 's'},
-    {'capability_id': 'c', 'score': 0.44, 'source_id': 's'},
-]
-_out2 = ci.apply_fusion(_near, semantic_ids=['c'])
-check('fusion: semantic KÉO ĐƯỢC mục lexical xếp chót lên đầu', _out2[0]['capability_id'] == 'c')
+# The whole reason the hybrid layer exists: lexical puts c last for lack of shared keywords, yet
+# semantic gets the meaning and puts it first. If hybrid had too little pull, c could never rise
+# and this module would be code that runs for show.
+close_call = lexical(('a', 0.50), ('b', 0.48), ('c', 0.44), source_id='s')
+lifted = ci.apply_fusion(close_call, semantic_ids=['c'])
+check('fusion: semantic KÉO ĐƯỢC mục lexical xếp chót lên đầu', lifted[0]['capability_id'] == 'c')
 
-# Nhưng có TRẦN: semantic không được kéo rác lên trên một mục khớp rất mạnh.
-_far = [
-    {'capability_id': 'manh', 'score': 0.92, 'source_id': 's'},
-    {'capability_id': 'rac', 'score': 0.20, 'source_id': 's'},
-]
-_out3 = ci.apply_fusion(_far, semantic_ids=['rac'])
+# With a CAP though: semantic must not drag junk above a very strong match.
+lopsided = lexical(('manh', 0.92), ('rac', 0.20), source_id='s')
+held = ci.apply_fusion(lopsided, semantic_ids=['rac'])
 check(
     'fusion: semantic KHÔNG kéo được mục rác lên trên mục khớp mạnh',
-    _out3[0]['capability_id'] == 'manh',
+    held[0]['capability_id'] == 'manh',
 )
 
-# ---- 5. BẤT BIẾN AN TOÀN: widening không bao giờ nới quyền ----
-# Đây là rủi ro thật của việc tìm rộng hơn: thêm ứng viên mà quên lọc là mở đường cho một
-# tool ghi/nguy hiểm lọt vào phiên chỉ-đọc.
+# ---- 5. SAFETY INVARIANT: widening never widens permissions ----
+# The real risk of searching wider: adding candidates and forgetting to filter them lets a write
+# or danger tool slip into a read-only session.
 from capability_registry import CapabilityRegistry  # noqa: E402
-from capability_resolver import ActorPolicy, DeterministicResolver  # noqa: E402
+from capability_resolver import ActorPolicy, DeterministicResolver, ResolverPolicy  # noqa: E402
 
-_tmp = Path(tempfile.mkdtemp(prefix='naota-capidx-reg-'))
-_brain = _tmp / 'brain'
-_reg = CapabilityRegistry(_tmp / 'registry')
-_tools = [
-    {
-        'fn': 'cal_list',
-        'name': 'cal_list',
-        'description': 'doc lich calendar list xem lich',
-        'schema': {'type': 'object', 'properties': {}},
-    },
-    {
-        'fn': 'cal_delete',
-        'name': 'cal_delete',
-        'description': 'xoa lich calendar delete',
-        'schema': {'type': 'object', 'properties': {}},
-    },
-]
-_routes = {
-    'cal_list': {
-        'source_type': 'mcp',
-        'source_id': 'cal',
-        'effect': 'read',
-        'required_mode': 'readonly',
-        'health': 'healthy',
-        'call': lambda a: None,
-    },
-    'cal_delete': {
-        'source_type': 'mcp',
-        'source_id': 'cal',
-        'effect': 'write',
-        'required_mode': 'safe',
-        'health': 'healthy',
-        'call': lambda a: None,
-    },
-}
-_reg.refresh_tools(_brain, _tools, _routes)
-_resolver = DeterministicResolver(_reg)
+EMPTY_SCHEMA = {'type': 'object', 'properties': {}}
 
-# LƯU Ý: capability_id là hash (cap_...), KHÔNG chứa tên tool. So khớp tên bằng
-# capability_id là assertion pass RỖNG - đã dính đúng bẫy này một lần. Luôn so bằng `name`.
-_res = _resolver.resolve('calendar', str(_brain), ActorPolicy(mode='readonly'))
-_names = {x['name'] for x in (_res.get('selected') or [])}
-_names |= {x['name'] for x in (_res.get('ranked') or [])}
+
+def tool(fn, description):
+    return {'fn': fn, 'name': fn, 'description': description, 'schema': EMPTY_SCHEMA}
+
+
+def mcp_route(effect, mode):
+    return dict(
+        source_type='mcp',
+        source_id='cal',
+        effect=effect,
+        required_mode=mode,
+        health='healthy',
+        call=lambda args: None,
+    )
+
+
+READ = ('read', 'readonly')
+WRITE = ('write', 'safe')
+
+
+def build_registry(prefix, entries):
+    """entries: (fn, description, (effect, mode)); returns (registry, brain path)."""
+    root = Path(tempfile.mkdtemp(prefix=prefix))
+    brain = root / 'brain'
+    registry = CapabilityRegistry(root / 'registry')
+    tools = [tool(fn, description) for fn, description, _ in entries]
+    routes = {fn: mcp_route(*access) for fn, _, access in entries}
+    registry.refresh_tools(brain, tools, routes)
+    return registry, str(brain)
+
+
+def names_in(result, *keys):
+    found = set()
+    for key in keys:
+        found.update(row['name'] for row in result.get(key) or [])
+    return found
+
+
+small_registry, small_brain = build_registry(
+    'naota-capidx-reg-',
+    [
+        ('cal_list', 'doc lich calendar list xem lich', READ),
+        ('cal_delete', 'xoa lich calendar delete', WRITE),
+    ],
+)
+resolver = DeterministicResolver(small_registry)
+
+# NOTE: capability_id is a hash (cap_...) and does NOT contain the tool name. Matching names
+# against capability_id makes an assertion pass EMPTY, a trap already hit once. Compare `name`.
+readonly_result = resolver.resolve('calendar', small_brain, ActorPolicy(mode='readonly'))
+readonly_names = names_in(readonly_result, 'selected', 'ranked')
 check(
     'quyền readonly: tool GHI không lọt vào kết quả dù có nới rộng',
-    'cal_delete' not in _names and 'cal_list' in _names,
+    'cal_list' in readonly_names and 'cal_delete' not in readonly_names,
 )
 
-# Ca trên KHÔNG đủ: với candidate_limit mặc định 120 và registry chỉ vài tool, nhánh
-# widening không bao giờ thêm được gì, nên nó không kiểm được cái nó tưởng đang kiểm.
-# (Phát hiện bằng mutation: gỡ hard filter khỏi widening mà test vẫn xanh.)
-# Dựng lại với limit bé để widening THẬT SỰ nạp thêm ứng viên mới.
-from capability_resolver import ResolverPolicy  # noqa: E402
+# The case above is NOT enough: with the default candidate_limit of 120 and only a few tools,
+# widening never adds anything, so it does not test what it seems to. (Found by mutation: taking
+# the hard filter out of widening left the test green.) Rebuild with a small limit so widening
+# REALLY pulls in new candidates.
+reads = [(f'cal_read_{n}', 'calendar lich doc xem', READ) for n in range(6)]
+# A WRITE tool whose description matches strongly, so it is sure to be in the widened set.
+wipe = ('cal_wipe', 'calendar lich xoa sach wipe delete', WRITE)
+wide_registry, wide_brain = build_registry('naota-capidx-widen-', reads + [wipe])
 
-_tmp2 = Path(tempfile.mkdtemp(prefix='naota-capidx-widen-'))
-_brain2 = _tmp2 / 'brain'
-_reg2 = CapabilityRegistry(_tmp2 / 'registry')
-_tools2, _routes2 = [], {}
-for _i in range(6):
-    _fn = f'cal_read_{_i}'
-    _tools2.append(
-        {
-            'fn': _fn,
-            'name': _fn,
-            'description': 'calendar lich doc xem',
-            'schema': {'type': 'object', 'properties': {}},
-        }
-    )
-    _routes2[_fn] = {
-        'source_type': 'mcp',
-        'source_id': 'cal',
-        'effect': 'read',
-        'required_mode': 'readonly',
-        'health': 'healthy',
-        'call': lambda a: None,
-    }
-# Tool GHI, mô tả khớp mạnh để nó chắc chắn nằm trong tập nới rộng.
-_tools2.append(
-    {
-        'fn': 'cal_wipe',
-        'name': 'cal_wipe',
-        'description': 'calendar lich xoa sach wipe delete',
-        'schema': {'type': 'object', 'properties': {}},
-    }
+# candidate_limit=2: the top two score close together, "ambiguous_top", so widening really runs.
+# (limit=1 is no good: one strong candidate alone makes needs_widening say it is sure enough.)
+narrow = DeterministicResolver(wide_registry, ResolverPolicy(candidate_limit=2, widen_factor=8))
+widened = names_in(
+    narrow.resolve('calendar lich', wide_brain, ActorPolicy(mode='readonly')), 'ranked'
 )
-_routes2['cal_wipe'] = {
-    'source_type': 'mcp',
-    'source_id': 'cal',
-    'effect': 'write',
-    'required_mode': 'safe',
-    'health': 'healthy',
-    'call': lambda a: None,
-}
-_reg2.refresh_tools(_brain2, _tools2, _routes2)
+check('widening THẬT SỰ nạp thêm ứng viên (nếu không thì test dưới vô nghĩa)', len(widened) > 1)
+check('widening nạp thêm nhưng tool GHI vẫn bị hard filter chặn', 'cal_wipe' not in widened)
 
-# candidate_limit=2: hai ứng viên đầu điểm sát nhau → "ambiguous_top" → widening chạy thật.
-# (limit=1 KHÔNG dùng được: một ứng viên mạnh duy nhất thì needs_widening nói đã đủ chắc.)
-_narrow = DeterministicResolver(_reg2, ResolverPolicy(candidate_limit=2, widen_factor=8))
-_res2 = _narrow.resolve('calendar lich', str(_brain2), ActorPolicy(mode='readonly'))
-_all2 = {x['name'] for x in (_res2.get('ranked') or [])}
-check('widening THẬT SỰ nạp thêm ứng viên (nếu không thì test dưới vô nghĩa)', len(_all2) > 1)
-check('widening nạp thêm nhưng tool GHI vẫn bị hard filter chặn', 'cal_wipe' not in _all2)
-
-# Và chiều ngược lại: quyền đủ thì tool ghi phải xuất hiện, chứng minh nó CÓ trong tập nới.
-_res3 = _narrow.resolve('calendar lich', str(_brain2), ActorPolicy(mode='full'))
-check(
-    'quyền full thì đúng tool ghi đó xuất hiện qua widening',
-    'cal_wipe' in {x['name'] for x in (_res3.get('ranked') or [])},
+# And the other way round: with enough permission the write tool shows up, proving it IS in the
+# widened set.
+widened_full = names_in(
+    narrow.resolve('calendar lich', wide_brain, ActorPolicy(mode='full')), 'ranked'
 )
+check('quyền full thì đúng tool ghi đó xuất hiện qua widening', 'cal_wipe' in widened_full)
 
-_res_full = _resolver.resolve('calendar', str(_brain), ActorPolicy(mode='full'))
-_full_names = {x['name'] for x in (_res_full.get('ranked') or [])}
+full_names = names_in(resolver.resolve('calendar', small_brain, ActorPolicy(mode='full')), 'ranked')
 check(
     'quyền full thì thấy nhiều hơn quyền readonly (lọc thật sự có tác dụng)',
-    len(_full_names) > len(_names),
+    len(full_names) > len(readonly_names),
 )
 
-check('report nêu widen_reason để đọc trên trang Chẩn đoán', 'widen_reason' in _res)
+check('report nêu widen_reason để đọc trên trang Chẩn đoán', 'widen_reason' in readonly_result)
 
-# Truy vấn không khớp gì: phải nới rộng rồi vẫn không bịa ra kết quả.
-_res_miss = _resolver.resolve('zzzz khong khop gi ca', str(_brain), ActorPolicy(mode='full'))
-check('truy vấn không khớp: không bịa ra selected', not (_res_miss.get('selected') or []))
+# A query that matches nothing: widen, and still invent no result.
+miss = resolver.resolve('zzzz khong khop gi ca', small_brain, ActorPolicy(mode='full'))
+check('truy vấn không khớp: không bịa ra selected', not miss.get('selected'))
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failures:
+    print(f'THẤT BẠI {len(failures)}: {failures}')
     sys.exit(1)
 print('OK - test_capability_index: tất cả pass')

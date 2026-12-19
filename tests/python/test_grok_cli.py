@@ -1,34 +1,38 @@
-"""Bộ não thứ 11: Grok Build CLI (gói SuperGrok / X Premium+).
+"""Engine thứ 11: Grok Build CLI (chạy trên gói SuperGrok / X Premium+).
 
-    python tests/run.py grok_cli        (KHÔNG mạng, KHÔNG cần cài grok)
+    python tests/run.py grok_cli        (KHÔNG ra mạng, KHÔNG cần máy có grok)
 
-Bốn chỗ dễ hỏng của mọi driver CLI, cộng hai chỗ riêng của engine này:
+Bốn chỗ driver CLI nào cũng dễ gãy, thêm hai chỗ chỉ engine này có:
 
-1. **Dịch sự kiện.** `--output-format streaming-json` phát NDJSON riêng (thought/tool_call/
-   tool_call_update/text/usage/end). Dịch sai một loại là mất câu trả lời, mất mạch hội thoại,
-   hoặc lượt nào cũng đỏ vì một dòng log vặt.
-2. **Mức quyền.** Ba mức của Naota phải xuống đúng cờ chặn. Mức `suggest` mà không chặn được
-   ghi file thì "chỉ đọc" chỉ còn là một lời hứa trong prompt.
-3. **Không đăng nhập.** Phải thành một câu người dùng làm theo được, không phải nguyên văn
-   tiếng Anh của xAI.
-4. **Cô lập theo brain.** MCP hub ghi vào `<brain>/.grok/config.toml`, không đụng `~/.grok`
-   của người dùng, và KHÔNG xoá mất phần cấu hình họ đã có trong đó.
-5. **Dò cờ trước khi truyền** (`co_co`) - bản CLI này còn mới và đổi cờ liên tục; truyền một cờ
-   chưa có là CLI thoát ngay với "unknown flag", hỏng cả lượt chat vì một tuỳ chọn phụ.
-6. **Ghi TOML không được phá file.** `tomllib` chỉ đọc, phần ghi là serializer tự viết - nên
-   phải chứng minh nó round-trip đúng, VÀ không ghi đè lên một file nó không đọc nổi.
+1. **Đọc sự kiện.** `--output-format streaming-json` in NDJSON theo kiểu riêng (thought/tool_call/
+   tool_call_update/text/usage/end). Hiểu sai một kiểu là rơi câu trả lời, đứt mạch hội thoại,
+   hoặc lượt nào cũng báo đỏ chỉ vì một dòng log lặt vặt.
+2. **Quyền.** Ba nấc quyền của Naota phải ra đúng cờ chặn. Nấc `suggest` mà không chặn được ghi
+   file thì "chỉ đọc" chỉ còn là lời hứa viết trong prompt.
+3. **Chưa đăng nhập.** Phải ra một câu người dùng làm theo được, không phải câu tiếng Anh gốc
+   của xAI.
+4. **Mỗi brain một chỗ.** MCP hub ghi vào `<brain>/.grok/config.toml`, để yên `~/.grok` của người
+   dùng, và KHÔNG làm mất phần cấu hình họ đã viết trong file đó.
+5. **Hỏi cờ trước khi truyền** (`co_co`): CLI này còn non và đổi cờ liên tục; truyền cờ nó chưa
+   có là CLI thoát ngay với "unknown flag", hỏng cả lượt chat chỉ vì một tuỳ chọn phụ.
+6. **Ghi TOML không làm hỏng file.** `tomllib` chỉ biết đọc, phần ghi là serializer tự viết, nên
+   phải chứng minh nó đọc-ghi vòng tròn đúng, VÀ không ghi lên file nó đọc không nổi.
 
-Test dựng một `grok` GIẢ bằng script Python nên chạy được ở CI không có binary thật.
+Test tự dựng một `grok` GIẢ bằng script Python, nên CI không có binary thật vẫn chạy được.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import glob
 import json
 import os
 import re
 import stat
 import sys
 import tempfile
+import time
+import tomllib
+from collections import deque
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-groktest-')
@@ -36,24 +40,17 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-groktest-')
 import grok_cli  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, detail=''):
+    tail = '  [' + str(detail) + ']' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failed.append(label)
 
 
-def chay(coro):
-    return asyncio.new_event_loop().run_until_complete(coro)
-
-
-_HELP = """Usage: grok [OPTIONS] [COMMAND]
+HELP_TEXT = """Usage: grok [OPTIONS] [COMMAND]
   -p, --single <PROMPT>          Direct prompt
       --prompt-file <PATH>       Read prompt from file
   -m, --model <MODEL>            Model
@@ -66,163 +63,183 @@ _HELP = """Usage: grok [OPTIONS] [COMMAND]
       --no-auto-update
       --device-auth
 """
+EXEC_BITS = stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH
 
 
-def _nap_help(txt=_HELP, path='/fake/grok'):
-    """Giả lập một máy CÓ `grok` và nhét sẵn `--help` vào cache.
+def pretend_installed(text=HELP_TEXT, path='/fake/grok'):
+    """Làm như máy CÓ `grok`, với `--help` đã nằm sẵn trong cache.
 
-    Phải stub cả `find_grok_cli`: `_help_text()` thoát ngay khi không tìm thấy binary, TRƯỚC
-    khi nhìn tới cache - nên chỉ nhét cache thôi thì `co_co()` vẫn trả False.
+    Phải thay luôn `find_grok_cli`: `_help_text()` không thấy binary là trả về ngay, TRƯỚC khi
+    xem cache, nên chỉ nhét cache thì `co_co()` vẫn ra False.
     """
     grok_cli.find_grok_cli = lambda: path
-    grok_cli._HELP_CACHE.update(path=path, text=txt, ts=float('inf'))
+    grok_cli._HELP_CACHE.update(path=path, text=text, ts=float('inf'))
 
 
-# ============================================================
-# 1. Dò cờ: fail-closed khi không đọc được --help
-# ============================================================
-grok_cli._HELP_CACHE.update(path=None, text='', ts=0.0)
-_that_find = grok_cli.find_grok_cli
+def forget_help():
+    grok_cli._HELP_CACHE.update(path=None, text='', ts=0.0)
+
+
+def make_executable(path: Path):
+    path.chmod(path.stat().st_mode | EXEC_BITS)
+    return str(path)
+
+
+def scripted_cli(body: str, prefix='naota-grokq-'):
+    """Một `grok` giả mà thân script do test viết."""
+    path = Path(tempfile.mkdtemp(prefix=prefix)) / 'grok'
+    path.write_text('#!/usr/bin/env python3\nimport sys, json\n' + body, encoding='utf-8')
+    return make_executable(path)
+
+
+def printing_cli(lines, code=0, stderr=''):
+    """Một `grok` giả in đúng các dòng cho trước, ghi stderr rồi thoát với mã cho trước."""
+    return scripted_cli(
+        f'for l in {json.dumps(lines)}:\n'
+        '    print(l, flush=True)\n'
+        f'sys.stderr.write({stderr!r})\n'
+        f'sys.exit({code})\n',
+        prefix='naota-fakegrok-',
+    )
+
+
+def collect(cli_path, prompt, fresh_loop=False, timeout=None):
+    engine = grok_cli.GrokCLI(cwd='/tmp')
+    engine.cli_path = cli_path
+    if timeout is not None:
+        engine.timeout = timeout
+
+    async def gather():
+        return [ev async for ev in engine.query(prompt)]
+
+    events = (
+        asyncio.new_event_loop().run_until_complete(gather())
+        if fresh_loop
+        else asyncio.run(gather())
+    )
+    return events, engine
+
+
+def of_type(events, kind):
+    return [ev for ev in events if ev['type'] == kind]
+
+
+def first_of(events, kind):
+    return next((ev for ev in events if ev['type'] == kind), None)
+
+
+def swap_env(name, value):
+    """Đặt (hoặc gỡ khi value là None) một biến môi trường; trả về giá trị cũ."""
+    old = os.environ.get(name)
+    if value is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = value
+    return old
+
+
+# ---------- 1. Hỏi cờ: không đọc được --help thì coi như không có ----------
+forget_help()
+real_find = grok_cli.find_grok_cli
 grok_cli.find_grok_cli = lambda: None
-check(
-    "CANARY: không đọc được --help -> co_co() trả False (thà thiếu cờ còn hơn 'unknown flag')",
+expect(
+    "CANARY: --help đọc không được thì co_co() ra False (thiếu cờ còn hơn dính 'unknown flag')",
     grok_cli.co_co('--output-format') is False,
 )
-_nap_help()
-check('đọc được --help thì nhận đúng cờ có thật', grok_cli.co_co('--output-format') is True)
-check('và KHÔNG nhận cờ bịa', grok_cli.co_co('--khong-he-co') is False)
+pretend_installed()
+expect('--help đọc được thì cờ có thật được nhận', grok_cli.co_co('--output-format') is True)
+expect('còn cờ bịa ra thì KHÔNG', grok_cli.co_co('--khong-he-co') is False)
 
 
-# ============================================================
-# 2. Mức quyền: ba mức của Naota -> cờ chặn của CLI
-# ============================================================
-def _deny(mode):
-    a = grok_cli.permission_cho_mode(mode)
-    return {a[i + 1] for i, x in enumerate(a) if x == '--deny'}
+# ---------- 2. Ba nấc quyền của Naota thành cờ chặn của CLI ----------
+def denied(mode):
+    args = grok_cli.permission_cho_mode(mode)
+    return {args[i + 1] for i, flag in enumerate(args) if flag == '--deny'}
 
 
-check(
-    'suggest CHẶN ghi file (chỉ đọc do CLI cưỡng chế, không phải lời hứa trong prompt)',
-    {'Write(*)', 'Edit(*)'} <= _deny('suggest'),
+expect(
+    'suggest CHẶN ghi file (CLI tự cưỡng chế chỉ đọc, không dựa vào lời trong prompt)',
+    {'Write(*)', 'Edit(*)'} <= denied('suggest'),
 )
-check('suggest CHẶN lệnh máy', 'Bash(*)' in _deny('suggest'))
-check('auto cho ghi file nhưng vẫn CHẶN lệnh máy', _deny('auto') == {'Bash(*)'})
-check('full không chặn gì ở tầng CLI', _deny('full') == set())
-for xau in ('', None, 'FULL_QUYEN', 'bậy bạ', 'yolo'):
-    check(
-        f'CANARY: mode lạ ({xau!r}) rơi về nấc CHẶT NHẤT, không phải toàn quyền',
-        {'Write(*)', 'Edit(*)', 'Bash(*)'} <= _deny(xau),
+expect('suggest CHẶN chạy lệnh máy', 'Bash(*)' in denied('suggest'))
+expect('auto được ghi file nhưng vẫn CHẶN lệnh máy', denied('auto') == {'Bash(*)'})
+expect('full không bị chặn gì ở tầng CLI', denied('full') == set())
+for odd in ('', None, 'FULL_QUYEN', 'bậy bạ', 'yolo'):
+    expect(
+        f'CANARY: nấc lạ ({odd!r}) rơi xuống mức CHẶT NHẤT chứ không thành toàn quyền',
+        {'Write(*)', 'Edit(*)', 'Bash(*)'} <= denied(odd),
     )
-check('viết hoa vẫn nhận', _deny('Full') == set())
-check(
-    'luôn đặt --permission-mode tường minh (headless mà dừng hỏi duyệt là treo tới hết giờ)',
+expect('viết hoa vẫn hiểu', denied('Full') == set())
+expect(
+    'lúc nào cũng ghi rõ --permission-mode (chạy headless mà dừng chờ duyệt là treo tới hết giờ)',
     '--permission-mode' in grok_cli.permission_cho_mode('full'),
 )
 
+# ---------- 3. argv dựng ra phải khớp hợp đồng của CLI ----------
+builder = grok_cli.GrokCLI(cwd='/tmp', model='grok-4.6')
+builder.cli_path = '/fake/grok'
+argv = builder._build_args(prompt_file='/tmp/p.txt', prompt_argv='dài' * 20000)
 
-# ============================================================
-# 3. argv dựng ra phải đúng hợp đồng của CLI
-# ============================================================
-_g = grok_cli.GrokCLI(cwd='/tmp', model='grok-4.6')
-_g.cli_path = '/fake/grok'
-_argv = _g._build_args(prompt_file='/tmp/p.txt', prompt_argv='dài' * 20000)
-check(
-    'có --output-format streaming-json (không có thì không đọc được sự kiện nào)',
-    '--output-format' in _argv and _argv[_argv.index('--output-format') + 1] == 'streaming-json',
-)
-check(
-    'model đi qua --model', '--model' in _argv and _argv[_argv.index('--model') + 1] == 'grok-4.6'
-)
-check(
-    'CANARY: prompt đi qua FILE, KHÔNG nằm trong argv ' '(Windows chặn dòng lệnh ở 32767 ký tự)',
-    '--prompt-file' in _argv and not any(len(x) > 30000 for x in _argv),
-)
-check(
-    'lượt đầu KHÔNG tự cấp id mạch (Grok sinh UUIDv7, Naota chỉ có uuid4)',
-    '--session-id' not in _argv and '--resume' not in _argv,
-)
 
-# Tắt bộ tự cập nhật: Naota chạy `grok` headless trên VPS/container, để nó tự tải bản mới giữa
-# lượt là in thêm chữ vào stdout (hỏng dòng NDJSON đang đọc) hoặc ghi vào chỗ chỉ đọc.
-check(
-    'có --no-auto-update (bộ tự cập nhật xen vào giữa lượt là hỏng dòng NDJSON)',
-    '--no-auto-update' in _argv,
+def value_after(args, flag):
+    return args[args.index(flag) + 1] if flag in args else None
+
+
+expect(
+    'có --output-format streaming-json (thiếu nó thì không đọc nổi sự kiện nào)',
+    value_after(argv, '--output-format') == 'streaming-json',
 )
-_env = grok_cli._grok_env()
-check(
-    'và ĐỒNG THỜI đặt biến GROK_DISABLE_AUTOUPDATER - hai lớp phủ cho nhau',
-    _env.get('GROK_DISABLE_AUTOUPDATER') == '1',
+expect('model được truyền qua --model', value_after(argv, '--model') == 'grok-4.6')
+expect(
+    'CANARY: prompt đi bằng FILE, KHÔNG nhét vào argv (Windows cắt dòng lệnh ở 32767 ký tự)',
+    '--prompt-file' in argv and not any(len(x) > 30000 for x in argv),
 )
-check(
-    'CANARY: môi trường vẫn KẾ THỪA của server (mất PATH là không tìm nổi binary nào)',
-    bool(_env.get('PATH')),
+expect(
+    'lượt đầu không tự đặt id mạch (Grok tự sinh UUIDv7, Naota chỉ có uuid4)',
+    '--session-id' not in argv and '--resume' not in argv,
 )
-_cu_env = os.environ.get('GROK_DISABLE_AUTOUPDATER')
-os.environ['GROK_DISABLE_AUTOUPDATER'] = '0'
-check(
-    'người dùng tự đặt khác thì TÔN TRỌNG, không đè (setdefault chứ không phải gán)',
+# Tắt tự cập nhật: Naota chạy `grok` headless trên VPS/container; nó tự tải bản mới giữa lượt là
+# in thêm chữ vào stdout (làm hỏng dòng NDJSON đang đọc) hoặc ghi vào chỗ chỉ đọc.
+expect(
+    'có --no-auto-update (tự cập nhật chen giữa lượt là hỏng dòng NDJSON)',
+    '--no-auto-update' in argv,
+)
+env = grok_cli._grok_env()
+expect(
+    'đồng thời đặt GROK_DISABLE_AUTOUPDATER - hai lớp đỡ cho nhau',
+    env.get('GROK_DISABLE_AUTOUPDATER') == '1',
+)
+expect(
+    'CANARY: môi trường vẫn THỪA HƯỞNG từ server (mất PATH là không tìm được binary nào)',
+    bool(env.get('PATH')),
+)
+kept = swap_env('GROK_DISABLE_AUTOUPDATER', '0')
+expect(
+    'người dùng đã tự đặt giá trị khác thì GIỮ, không đè (setdefault chứ không gán)',
     grok_cli._grok_env().get('GROK_DISABLE_AUTOUPDATER') == '0',
 )
-if _cu_env is None:
-    os.environ.pop('GROK_DISABLE_AUTOUPDATER', None)
-else:
-    os.environ['GROK_DISABLE_AUTOUPDATER'] = _cu_env
+swap_env('GROK_DISABLE_AUTOUPDATER', kept)
 
-_g.session_id = '0195abcd-1111-7222-8333-444455556666'
-_argv2 = _g._build_args(prompt_file='/tmp/p.txt')
-check(
-    'có mạch cũ thì --resume đúng id',
-    '--resume' in _argv2 and _argv2[_argv2.index('--resume') + 1] == _g.session_id,
+builder.session_id = '0195abcd-1111-7222-8333-444455556666'
+resumed = builder._build_args(prompt_file='/tmp/p.txt')
+expect('có mạch cũ thì --resume đúng id đó', value_after(resumed, '--resume') == builder.session_id)
+
+# CLI đời cũ không có --prompt-file thì phải lùi về argv, không được gãy.
+pretend_installed('Usage: grok\n  -p, --single <PROMPT>\n')
+legacy = builder._build_args(prompt_file='/tmp/p.txt', prompt_argv='chào')
+expect(
+    'CLI không có --prompt-file thì lùi về -p, không truyền cờ nó không biết',
+    '--prompt-file' not in legacy and legacy[-2:] == ['-p', 'chào'],
 )
-
-# Bản CLI cũ không khai --prompt-file thì phải lùi về argv chứ không gãy
-_nap_help('Usage: grok\n  -p, --single <PROMPT>\n')
-_argv3 = _g._build_args(prompt_file='/tmp/p.txt', prompt_argv='chào')
-check(
-    'bản CLI thiếu --prompt-file thì lùi về -p, không truyền cờ nó không có',
-    '--prompt-file' not in _argv3 and _argv3[-2:] == ['-p', 'chào'],
+expect('cũng không truyền --output-format khi bản đó không có', '--output-format' not in legacy)
+expect(
+    'CANARY: bản cũ cũng KHÔNG nhận --no-auto-update (biến môi trường vẫn che được ca này, cờ thì không)',
+    '--no-auto-update' not in legacy,
 )
-check('và cũng không truyền --output-format mà bản đó không khai', '--output-format' not in _argv3)
-check(
-    'CANARY: bản CLI cũ cũng KHÔNG bị truyền --no-auto-update '
-    '(biến môi trường vẫn phủ được ca này, cờ thì không)',
-    '--no-auto-update' not in _argv3,
-)
-_nap_help()
+pretend_installed()
 
-
-# ============================================================
-# 4. Dịch sự kiện streaming-json -> hợp đồng của Naota
-# ============================================================
-def _gia(dong_ra, ma=0, stderr=''):
-    """Dựng một `grok` giả in ra đúng những dòng mình muốn."""
-    d = Path(tempfile.mkdtemp(prefix='naota-fakegrok-'))
-    p = d / 'grok'
-    body = json.dumps(dong_ra)
-    p.write_text(
-        '#!/usr/bin/env python3\n'
-        'import sys, json\n'
-        f'for l in {body}:\n'
-        '    print(l, flush=True)\n'
-        f'sys.stderr.write({stderr!r})\n'
-        f'sys.exit({ma})\n',
-        encoding='utf-8',
-    )
-    p.chmod(p.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-    return str(p)
-
-
-def _chay_gia(dong_ra, ma=0, stderr='', prompt='xin chào'):
-    g = grok_cli.GrokCLI(cwd='/tmp')
-    g.cli_path = _gia(dong_ra, ma, stderr)
-
-    async def _go():
-        return [ev async for ev in g.query(prompt)]
-
-    return chay(_go()), g
-
-
-_DONG = [
+# ---------- 4. streaming-json dịch sang hợp đồng của Naota ----------
+STREAM = [
     json.dumps({'type': 'thought', 'text': 'để tôi nghĩ đã'}),
     json.dumps(
         {'type': 'tool_call', 'id': 't1', 'name': 'naota_read_file', 'input': {'path': 'MEMORY.md'}}
@@ -236,496 +253,444 @@ _DONG = [
     json.dumps({'type': 'usage', 'input': 1200, 'output': 45, 'cache_read': 900}),
     json.dumps({'type': 'end', 'stopReason': 'end_turn', 'metadata': {'sessionId': 'sess-42'}}),
 ]
-_evs, _g3 = _chay_gia(_DONG)
-_loai = [e['type'] for e in _evs]
-_final = next((e for e in _evs if e['type'] == 'final'), None)
-check(
-    'mảnh chữ được GHÉP lại thành một câu trả lời',
-    _final is not None and _final['content'] == 'Chào bạn.',
-    _final,
-)
-check(
-    'CANARY: `thought` KHÔNG lọt vào câu trả lời (lập luận nội bộ, không phải câu trả lời)',
-    _final is not None and 'nghĩ' not in _final['content'],
-    _final,
-)
-check(
-    'tool_call -> tool_call kèm tên công cụ',
-    any(e['type'] == 'tool_call' and e.get('name') == 'naota_read_file' for e in _evs),
-)
-check(
-    'CANARY: tool_call_update đang chạy dở KHÔNG thành tool_result '
-    '(không thì mỗi tool báo kết quả hai lần)',
-    len([e for e in _evs if e['type'] == 'tool_result']) == 1,
-    _loai,
-)
-check(
-    'tool_call_update xong -> tool_result',
-    any(e['type'] == 'tool_result' and 'nội dung file' in e.get('content', '') for e in _evs),
-)
-check(
-    'usage -> token vào/ra',
-    any(e['type'] == 'usage' and e.get('input_tokens') == 1200 for e in _evs),
-)
-check('id mạch từ `end` được giữ để lượt sau resume', _g3.session_id == 'sess-42')
-
-# stderr có chữ nhưng thoát 0: là LOG, không phải lỗi
-_evs2, _ = _chay_gia(_DONG, ma=0, stderr='INFO thinking...\nDEBUG ok\n')
-check(
-    'CANARY: thoát 0 mà stderr có log thì KHÔNG thành lỗi ' '(ai đặt RUST_LOG là lượt nào cũng đỏ)',
-    not any(e['type'] == 'error' for e in _evs2),
-    [e['type'] for e in _evs2],
-)
-check(
-    'và câu trả lời vẫn về đủ',
-    any(e['type'] == 'final' and e['content'] == 'Chào bạn.' for e in _evs2),
-)
-
-# Chưa đăng nhập: exit != 0, không dòng JSON nào
-_evs3, _ = _chay_gia([], ma=1, stderr='Error: not authenticated')
-_e3 = next((e for e in _evs3 if e['type'] == 'error'), None)
-check(
-    'chưa đăng nhập -> câu tiếng Việt làm theo được, không phải nguyên văn tiếng Anh',
-    _e3 is not None and 'đăng nhập' in _e3['content'] and 'grok login' in _e3['content'],
-    _e3,
-)
-check('và KHÔNG bịa thêm một câu trả lời rỗng', not any(e['type'] == 'final' for e in _evs3))
-
-# Không ra gì cả: phải nói là không ra gì, không im lặng
-_evs4, _ = _chay_gia([], ma=0)
-check(
-    'chạy xong mà không có nội dung -> nói thẳng, không im lặng',
-    any(e['type'] == 'error' for e in _evs4),
-)
-
-# Dòng không phải JSON thì GIỮ làm chữ, không vứt im lặng
-_evs5, _ = _chay_gia(['đây không phải json'], ma=0)
-check(
-    'CANARY: dòng không phải JSON được giữ làm chữ, không nuốt im lặng',
-    any(e['type'] == 'final' and 'không phải json' in e['content'] for e in _evs5),
-)
-
-# end kèm stopReason=error
-_evs6, _ = _chay_gia([json.dumps({'type': 'end', 'stopReason': 'error', 'message': 'model bận'})])
-check(
-    'end status=error -> sự kiện error',
-    any(e['type'] == 'error' and 'model bận' in e.get('content', '') for e in _evs6),
-)
 
 
-# CLI treo im (headless mà dừng lại hỏi duyệt) -> watchdog phải cắt, không treo tới vô tận.
-# Đây KHÔNG phải phòng xa: `permission_cho_mode()` fail-closed, nên trên một bản CLI không khai
-# `--permission-mode` nó không truyền cờ nào, và lúc đó không có gì ngoài watchdog gỡ được.
-_treo = Path(tempfile.mkdtemp(prefix='naota-grokhang-')) / 'grok'
-_treo.write_text(
+def run_printing(lines, code=0, stderr='', prompt='xin chào'):
+    return collect(printing_cli(lines, code, stderr), prompt, fresh_loop=True)
+
+
+events, engine = run_printing(STREAM)
+final = first_of(events, 'final')
+expect(
+    'các mảnh chữ được NỐI thành một câu trả lời',
+    final is not None and final['content'] == 'Chào bạn.',
+    final,
+)
+expect(
+    'CANARY: `thought` KHÔNG chui vào câu trả lời (đó là lập luận nội bộ)',
+    final is not None and 'nghĩ' not in final['content'],
+    final,
+)
+expect(
+    'tool_call thành tool_call có kèm tên công cụ',
+    any(ev['type'] == 'tool_call' and ev.get('name') == 'naota_read_file' for ev in events),
+)
+expect(
+    'CANARY: tool_call_update còn đang chạy KHÔNG thành tool_result (kẻo mỗi tool báo kết quả hai lần)',
+    len(of_type(events, 'tool_result')) == 1,
+    [ev['type'] for ev in events],
+)
+expect(
+    'tool_call_update đã xong thành tool_result',
+    any(ev['type'] == 'tool_result' and 'nội dung file' in ev.get('content', '') for ev in events),
+)
+expect(
+    'usage thành số token vào/ra',
+    any(ev['type'] == 'usage' and ev.get('input_tokens') == 1200 for ev in events),
+)
+expect('id mạch lấy từ `end` được giữ cho lượt sau resume', engine.session_id == 'sess-42')
+
+# stderr có chữ mà thoát 0: đó là LOG, không phải lỗi.
+events, _ = run_printing(STREAM, code=0, stderr='INFO thinking...\nDEBUG ok\n')
+expect(
+    'CANARY: thoát 0 kèm log ở stderr KHÔNG bị tính là lỗi (ai bật RUST_LOG là lượt nào cũng đỏ)',
+    not of_type(events, 'error'),
+    [ev['type'] for ev in events],
+)
+expect(
+    'câu trả lời vẫn về đầy đủ',
+    any(ev['type'] == 'final' and ev['content'] == 'Chào bạn.' for ev in events),
+)
+
+# Chưa đăng nhập: mã thoát khác 0 và không có dòng JSON nào.
+events, _ = run_printing([], code=1, stderr='Error: not authenticated')
+err = first_of(events, 'error')
+expect(
+    'chưa đăng nhập thì ra câu tiếng Việt làm theo được, không phải câu tiếng Anh gốc',
+    err is not None and 'đăng nhập' in err['content'] and 'grok login' in err['content'],
+    err,
+)
+expect('và KHÔNG tự bịa thêm câu trả lời rỗng', not of_type(events, 'final'))
+
+# Chạy xong mà không ra gì thì phải nói ra, không im.
+events, _ = run_printing([], code=0)
+expect('chạy xong mà trống trơn thì nói thẳng, không im lặng', bool(of_type(events, 'error')))
+
+# Dòng không phải JSON thì GIỮ làm chữ, không bỏ đi lặng lẽ.
+events, _ = run_printing(['đây không phải json'], code=0)
+expect(
+    'CANARY: dòng không phải JSON được giữ làm chữ, không bị nuốt',
+    any(ev['type'] == 'final' and 'không phải json' in ev['content'] for ev in events),
+)
+
+events, _ = run_printing(
+    [json.dumps({'type': 'end', 'stopReason': 'error', 'message': 'model bận'})]
+)
+expect(
+    'end có stopReason=error thành sự kiện error',
+    any(ev['type'] == 'error' and 'model bận' in ev.get('content', '') for ev in events),
+)
+
+# CLI treo im (headless mà dừng hỏi duyệt) thì watchdog phải cắt, không treo mãi. Đây KHÔNG phải
+# lo xa: `permission_cho_mode()` đóng chặt khi nghi ngờ, nên trên bản CLI không có
+# `--permission-mode` nó không truyền cờ nào, và lúc ấy chỉ còn watchdog gỡ được.
+hang_cli = Path(tempfile.mkdtemp(prefix='naota-grokhang-')) / 'grok'
+hang_cli.write_text(
     '#!/usr/bin/env python3\nimport sys, time\n'
     "if '--help' in sys.argv:\n    print('  -p, --single')\n"
     'else:\n    time.sleep(60)\n',
     encoding='utf-8',
 )
-_treo.chmod(_treo.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-_gh = grok_cli.GrokCLI(cwd='/tmp')
-_gh.cli_path = str(_treo)
-_gh.timeout = 2
-
-
-async def _go_treo():
-    return [e async for e in _gh.query('hi')]
-
-
-_t0 = __import__('time').time()
-_evsh = chay(_go_treo())
-_giay = __import__('time').time() - _t0
-check(
-    'CANARY: CLI treo im bị watchdog cắt (không có nó là lượt chat treo tới vô tận)',
-    _giay < 20,
-    f'{_giay:.1f}s',
+began = time.time()
+events, _ = collect(make_executable(hang_cli), 'hi', fresh_loop=True, timeout=2)
+took = time.time() - began
+expect(
+    'CANARY: CLI treo im bị watchdog cắt (thiếu nó lượt chat treo mãi)', took < 20, f'{took:.1f}s'
 )
-check(
-    'và nói rõ là bị cắt vì quá giờ, không im lặng',
-    any('quá 2s' in str(e.get('content', '')) for e in _evsh),
-    _evsh,
+expect(
+    'và nói rõ bị cắt do quá giờ, không im lặng',
+    any('quá 2s' in str(ev.get('content', '')) for ev in events),
+    events,
 )
-
-# File prompt tạm phải được dọn, kể cả ở lượt bị cắt giữa chừng
-import glob  # noqa: E402
-
-check(
-    'CANARY: file prompt tạm được dọn, không tích rác trong thư mục tạm',
+# File prompt tạm phải được dọn, kể cả khi lượt bị cắt ngang.
+expect(
+    'CANARY: file prompt tạm đã được dọn, thư mục tạm không đầy rác',
     glob.glob(os.path.join(tempfile.gettempdir(), 'naota-grok-*.txt')) == [],
 )
 
-
-# ============================================================
-# 4b. Trạng thái đăng nhập đọc từ file, không đẻ tiến trình
-# ============================================================
+# ---------- 4b. Trạng thái đăng nhập đọc từ file, không chạy tiến trình nào ----------
 os.environ['GROK_HOME'] = tempfile.mkdtemp(prefix='naota-grokhome-')
 os.environ.pop('XAI_API_KEY', None)
-_a = grok_cli.auth_status()
-check(
-    'chưa đăng nhập -> nói rõ phải làm gì',
-    _a['connected'] is False and 'Đăng nhập' in _a['error'],
-    _a,
+state = grok_cli.auth_status()
+expect(
+    'chưa đăng nhập thì nói rõ cần làm gì',
+    state['connected'] is False and 'Đăng nhập' in state['error'],
+    state,
 )
 os.environ['XAI_API_KEY'] = 'xai-abc'
-check(
-    'có XAI_API_KEY thì coi như đã cấu hình (đường lùi cho CI)',
+expect(
+    'có XAI_API_KEY thì tính là đã cấu hình (lối lùi cho CI)',
     grok_cli.auth_status()['method'] == 'xai-api-key',
 )
 os.environ.pop('XAI_API_KEY', None)
-Path(os.environ['GROK_HOME'], 'auth.json').write_text(
-    json.dumps({'access_token': 'xai-oat-' + 't' * 32, 'email': 'ai@x.ai', 'plan': 'SuperGrok'}),
-    encoding='utf-8',
-)
-_a2 = grok_cli.auth_status()
-check(
-    'có auth.json thì đọc ra cả tài khoản và gói',
-    _a2['connected'] and _a2['account'] == 'ai@x.ai' and _a2['plan'] == 'SuperGrok',
-    _a2,
+session_file = {'access_token': 'xai-oat-' + 't' * 32, 'email': 'ai@x.ai', 'plan': 'SuperGrok'}
+Path(os.environ['GROK_HOME'], 'auth.json').write_text(json.dumps(session_file), encoding='utf-8')
+state = grok_cli.auth_status()
+expect(
+    'có auth.json thì đọc được cả tài khoản lẫn gói',
+    state['connected'] and state['account'] == 'ai@x.ai' and state['plan'] == 'SuperGrok',
+    state,
 )
 
-
-# ============================================================
-# 5. MCP: cô lập theo brain, và KHÔNG phá cấu hình sẵn có
-# ============================================================
-_brain = Path(tempfile.mkdtemp(prefix='naota-grokbrain-'))
-_hub = grok_cli.hub_entry(
+# ---------- 5. MCP: mỗi brain một chỗ, cấu hình có sẵn KHÔNG bị phá ----------
+brain = Path(tempfile.mkdtemp(prefix='naota-grokbrain-'))
+hub = grok_cli.hub_entry(
     'http://127.0.0.1:8790/mcp',
-    {'Authorization': 'Bearer tok', 'X-Naota-Mode': 'full', 'X-Naota-Vault': str(_brain)},
+    {'Authorization': 'Bearer tok', 'X-Naota-Mode': 'full', 'X-Naota-Vault': str(brain)},
 )
-check(
-    'CANARY: entry MCP dùng khoá `url` - KHÔNG phải `httpUrl` (Gemini) hay `serverUrl` (agy)',
-    'url' in _hub and 'httpUrl' not in _hub and 'serverUrl' not in _hub,
-    _hub,
+expect(
+    'CANARY: entry MCP dùng khoá `url`, KHÔNG phải `httpUrl` (Gemini) hay `serverUrl` (agy)',
+    'url' in hub and 'httpUrl' not in hub and 'serverUrl' not in hub,
+    hub,
 )
-_p = grok_cli.ghi_mcp_settings(_brain, _hub)
-check(
-    'ghi vào TRONG brain, không đụng ~/.grok của người dùng',
-    _p is not None and str(_brain) in _p and _p.endswith('.grok/config.toml'),
-    _p,
+config_path = grok_cli.ghi_mcp_settings(brain, hub)
+expect(
+    'file ghi nằm TRONG brain, không chạm ~/.grok của người dùng',
+    config_path is not None
+    and str(brain) in config_path
+    and config_path.endswith('.grok/config.toml'),
+    config_path,
 )
-_st = grok_cli.trang_thai_mcp(_brain)
-check(
-    'đọc LẠI chính file vừa ghi thì thấy entry naota',
-    _st['co_naota'] and _st['url'] == 'http://127.0.0.1:8790/mcp' and _st['so_header'] == 3,
-    _st,
+mcp = grok_cli.trang_thai_mcp(brain)
+expect(
+    'đọc LẠI đúng file vừa ghi thì có entry naota',
+    mcp['co_naota'] and mcp['url'] == 'http://127.0.0.1:8790/mcp' and mcp['so_header'] == 3,
+    mcp,
 )
 try:
-    check(
-        'file chứa hub token nên phải chmod 600',
-        (os.stat(_p).st_mode & 0o077) == 0 or os.name == 'nt',
+    expect(
+        'file có hub token nên phải là chmod 600',
+        (os.stat(config_path).st_mode & 0o077) == 0 or os.name == 'nt',
     )
 except Exception:
     pass
 
-# Người dùng đã có cấu hình riêng trong file đó -> giữ nguyên
-Path(_p).write_text(
-    Path(_p).read_text(encoding='utf-8')
-    + '\n[models]\ndefault = "grok-4.6"\n\n[tools]\nbash_timeout = 60\n'
-    'flag = true\ndomains = ["a.com", "b.com"]\n',
-    encoding='utf-8',
-)
-grok_cli.ghi_mcp_settings(_brain, _hub)
-import tomllib  # noqa: E402
 
-_lai = tomllib.load(open(_p, 'rb'))
-check(
-    'CANARY: ghi lại hub KHÔNG xoá mất cấu hình sẵn có của người dùng',
-    _lai.get('models', {}).get('default') == 'grok-4.6'
-    and _lai.get('tools', {}).get('bash_timeout') == 60
-    and _lai.get('tools', {}).get('flag') is True
-    and _lai.get('tools', {}).get('domains') == ['a.com', 'b.com'],
-    _lai,
-)
-check('và entry naota vẫn còn', 'naota' in _lai.get('mcp_servers', {}))
-
-# hub=None -> gỡ entry naota, giữ phần còn lại
-grok_cli.ghi_mcp_settings(_brain, None)
-_lai2 = tomllib.load(open(_p, 'rb'))
-check(
-    'tắt hub thì GỠ entry naota nhưng giữ nguyên phần còn lại',
-    'naota' not in _lai2.get('mcp_servers', {})
-    and _lai2.get('models', {}).get('default') == 'grok-4.6',
-    _lai2,
-)
-
-# File HỎNG -> tuyệt đối không ghi đè
-_hong = '[mcp_servers.naota]\nurl = "quên đóng nháy\n'
-Path(_p).write_text(_hong, encoding='utf-8')
-_r = grok_cli.ghi_mcp_settings(_brain, _hub)
-check(
-    'CANARY: file config.toml HỎNG thì KHÔNG ghi đè (thà thiếu tool còn hơn xoá cấu hình)',
-    _r is None and Path(_p).read_text(encoding='utf-8') == _hong,
-)
-check(
-    'và trạng thái nói thẳng là chưa đấu được, không báo xanh giả',
-    grok_cli.trang_thai_mcp(_brain)['co_naota'] is False,
-)
+def load_toml():
+    with open(config_path, 'rb') as fh:
+        return tomllib.load(fh)
 
 
-# ============================================================
-# 6. Đăng nhập device code: bóc link + mã từ dòng CLI in ra
-# ============================================================
+# Người dùng đã tự thêm cấu hình riêng vào file: phải giữ nguyên.
+user_part = '\n[models]\ndefault = "grok-4.6"\n\n[tools]\nbash_timeout = 60\nflag = true\ndomains = ["a.com", "b.com"]\n'
+Path(config_path).write_text(
+    Path(config_path).read_text(encoding='utf-8') + user_part, encoding='utf-8'
+)
+grok_cli.ghi_mcp_settings(brain, hub)
+parsed = load_toml()
+tools = parsed.get('tools', {})
+expect(
+    'CANARY: ghi lại hub KHÔNG làm mất cấu hình người dùng đã có',
+    parsed.get('models', {}).get('default') == 'grok-4.6'
+    and tools.get('bash_timeout') == 60
+    and tools.get('flag') is True
+    and tools.get('domains') == ['a.com', 'b.com'],
+    parsed,
+)
+expect('và entry naota vẫn nằm đó', 'naota' in parsed.get('mcp_servers', {}))
+
+grok_cli.ghi_mcp_settings(brain, None)  # tắt hub
+parsed = load_toml()
+expect(
+    'tắt hub thì GỠ entry naota mà vẫn giữ phần còn lại',
+    'naota' not in parsed.get('mcp_servers', {})
+    and parsed.get('models', {}).get('default') == 'grok-4.6',
+    parsed,
+)
+
+broken = '[mcp_servers.naota]\nurl = "quên đóng nháy\n'
+Path(config_path).write_text(broken, encoding='utf-8')
+wrote = grok_cli.ghi_mcp_settings(brain, hub)
+expect(
+    'CANARY: config.toml HỎNG thì KHÔNG ghi đè (thiếu tool còn hơn mất cấu hình)',
+    wrote is None and Path(config_path).read_text(encoding='utf-8') == broken,
+)
+expect(
+    'và trạng thái nói thật là chưa nối được, không xanh giả',
+    grok_cli.trang_thai_mcp(brain)['co_naota'] is False,
+)
+
+# ---------- 6. Đăng nhập device code: lấy link và mã từ chữ CLI in ra ----------
 grok_cli._LOGIN.update(url='', code='')
 grok_cli._bat_url_code('Open https://x.ai/device and enter code ABCD-EFGH')
-check('bóc được link đăng nhập', grok_cli._LOGIN['url'] == 'https://x.ai/device')
-check('bóc được mã device code', grok_cli._LOGIN['code'] == 'ABCD-EFGH')
+expect('lấy được link đăng nhập', grok_cli._LOGIN['url'] == 'https://x.ai/device')
+expect('lấy được mã device code', grok_cli._LOGIN['code'] == 'ABCD-EFGH')
 grok_cli._LOGIN.update(url='', code='')
 grok_cli._bat_url_code('Visit https://accounts.x.ai/activate')
 grok_cli._bat_url_code('Your code: WXYZ-1234')
-check(
-    'link và mã in ra hai dòng khác nhau vẫn bóc đủ',
+expect(
+    'link và mã nằm ở hai dòng khác nhau vẫn lấy đủ',
     grok_cli._LOGIN['url'] == 'https://accounts.x.ai/activate'
     and grok_cli._LOGIN['code'] == 'WXYZ-1234',
 )
 
-
-# ============================================================
-# 7. Đăng ký provider: thêm một bộ não phải chạm đủ chỗ, sót một chỗ là lỗi câm
-# ============================================================
-_MAIN = Path(SERVER, 'main.py').read_text(encoding='utf-8')
-check('có mặt trong PROVIDER_DEFS', any(d['id'] == 'grok-cli' for d in main.PROVIDER_DEFS))
-_d = next(d for d in main.PROVIDER_DEFS if d['id'] == 'grok-cli')
-check('kind=cli (đủ tư cách bộ não gói thuê bao có tool thật)', _d['kind'] == 'cli')
-check(
-    'CANARY: default_models RỖNG - tên model xAI đổi liên tục, bảng chép tay sai lặng lẽ',
-    _d['default_models'] == [],
+# ---------- 7. Đăng ký provider: thêm engine phải chạm đủ mọi chỗ, sót một chỗ là lỗi câm ----------
+main_src = Path(SERVER, 'main.py').read_text(encoding='utf-8')
+expect('có trong PROVIDER_DEFS', any(d['id'] == 'grok-cli' for d in main.PROVIDER_DEFS))
+entry = next(d for d in main.PROVIDER_DEFS if d['id'] == 'grok-cli')
+expect('kind=cli (đủ tư cách engine gói thuê bao có tool thật)', entry['kind'] == 'cli')
+expect(
+    'CANARY: default_models để TRỐNG - tên model xAI đổi liên tục, bảng chép tay sẽ sai mà không ai hay',
+    entry['default_models'] == [],
 )
-check(
-    'có nhánh ở _api_stream (thiếu là bot/tóm tắt/đặt tiêu đề rơi xuống anthropic key rỗng)',
-    'prov == "grok-cli"' in _MAIN and '_grok_sub_stream(' in _MAIN,
+expect(
+    'có nhánh trong _api_stream (thiếu là bot/tóm tắt/đặt tiêu đề rơi về anthropic key trống)',
+    'prov == "grok-cli"' in main_src and '_grok_sub_stream(' in main_src,
 )
-check('có nhánh chat dashboard', 'if t.prov == "grok-cli":' in _MAIN)
-check('có hàm gắn MCP hub riêng', 'def _apply_grok_hub(' in _MAIN)
-check('có nhánh _set_main_model', '"grok-cli"' in _MAIN.split('_SAME_NAME_ENGINES = (', 1)[1].split(')', 1)[0])
-check('có nhánh _provider_models_live', 'grok_cli.list_models' in _MAIN)
+expect('có nhánh chat của dashboard', 'if t.prov == "grok-cli":' in main_src)
+expect('có hàm riêng để gắn MCP hub', 'def _apply_grok_hub(' in main_src)
+same_name = main_src.split('_SAME_NAME_ENGINES = (', 1)[1].split(')', 1)[0]
+expect('có nhánh trong _set_main_model', '"grok-cli"' in same_name)
+expect('có nhánh trong _provider_models_live', 'grok_cli.list_models' in main_src)
 
-import config as _cfgmod  # noqa: E402
+import config as cfgmod  # noqa: E402
 
-check('có ô catalog trong config mặc định', 'grok-cli' in (_cfgmod._DEFAULT['model']['catalog']))
+expect('config mặc định có ô catalog cho nó', 'grok-cli' in (cfgmod._DEFAULT['model']['catalog']))
 
-import sessions as _sess  # noqa: E402
+import sessions  # noqa: E402
 
-check(
-    'CANARY: có cột mạch RIÊNG (dùng chung cột là đưa id engine này cho engine kia resume)',
-    _sess.SessionStore._MACH_NATIVE.get('grok-cli') == 'grok_session_id',
+expect(
+    'CANARY: có cột mạch RIÊNG (dùng chung cột là đưa id của engine này cho engine khác resume)',
+    sessions.SessionStore._MACH_NATIVE.get('grok-cli') == 'grok_session_id',
 )
-check(
-    'và có hàm ghi/xoá cột đó',
-    hasattr(_sess.SessionStore, 'set_grok_session_id')
-    and hasattr(_sess.SessionStore, 'clear_grok_session_id'),
+expect(
+    'và có hàm ghi/xoá cột ấy',
+    hasattr(sessions.SessionStore, 'set_grok_session_id')
+    and hasattr(sessions.SessionStore, 'clear_grok_session_id'),
 )
 
-import connect_health as _ch  # noqa: E402
+import connect_health  # noqa: E402
 
-check("đèn 'mất đăng nhập' nhận ra engine mới", 'grok-cli' in _ch._PROVIDER_ENGINE)
+expect("đèn 'mất đăng nhập' biết engine mới", 'grok-cli' in connect_health._PROVIDER_ENGINE)
 
-import usage_index as _ui  # noqa: E402
+import usage_index  # noqa: E402
 
-check('báo cáo token có cột riêng', 'grok-cli' in _ui._EVENT_GROK_CLI)
+expect('báo cáo token có cột riêng', 'grok-cli' in usage_index._EVENT_GROK_CLI)
 
-_CONSOLE = Path(ROOT, 'dashboard', 'console.js').read_text(encoding='utf-8')
-check(
+console_js = Path(ROOT, 'dashboard', 'console.js').read_text(encoding='utf-8')
+expect(
     'trang Models có thẻ riêng',
-    'p.id === "grok-cli"' in _CONSOLE or "p.id === 'grok-cli'" in _CONSOLE,
+    'p.id === "grok-cli"' in console_js or "p.id === 'grok-cli'" in console_js,
 )
-check(
-    'CANARY: thẻ CÓ nút Đăng nhập - đây là engine CLI duy nhất đăng nhập được trên VPS',
-    'data-groklogin' in _CONSOLE and '/grok/login-start' in _CONSOLE,
+expect(
+    'CANARY: thẻ CÓ nút Đăng nhập - engine CLI duy nhất đăng nhập được ngay trên VPS',
+    'data-groklogin' in console_js and '/grok/login-start' in console_js,
 )
-check(
+expect(
     'thẻ có nút Kiểm tra lại và nút Ngắt',
-    'data-grokcheck' in _CONSOLE and 'data-grokdisc' in _CONSOLE,
+    'data-grokcheck' in console_js and 'data-grokdisc' in console_js,
 )
 
-# ============================================================
-# 7. ĐỌC TRẠNG THÁI ĐĂNG NHẬP - chỗ đã hỏng thật
-# ============================================================
-# Lỗi đã gặp: bấm Đăng nhập trên thẻ, mở link, accounts.x.ai hiện "Device
-# Authorized" - mà thẻ vẫn quay "đang chờ bạn xác nhận" mãi không đổi.
-#
-# Nguyên nhân hạng gốc: `auth_status` ĐOÁN sơ đồ `auth.json` (đòi `access_token`
-# hoặc `refresh_token` nằm ngay tầng cao nhất) trong khi xAI KHÔNG tài liệu hoá trường nào
-# cả - Giai đoạn 0 của kế hoạch có ghi rõ phải đo trước, và bước đó đã bị bỏ qua vì máy chưa
-# cài `grok`. Đoán sai một tầng là Naota báo "chưa đăng nhập" vĩnh viễn dù đăng nhập đã xong.
-#
-# Nên nhóm test này canh HÌNH DẠNG, không canh một sơ đồ: token lồng ở đâu cũng phải nhận ra.
-_HOME_CU = os.environ.get('GROK_HOME')
-_TIM_CU = grok_cli.find_grok_cli
-grok_cli.find_grok_cli = lambda: '/gia/grok'  # bỏ qua bước "đã cài chưa"
+# ---------- 7b. ĐỌC TRẠNG THÁI ĐĂNG NHẬP - chỗ từng hỏng thật ----------
+# Đã gặp: bấm Đăng nhập trên thẻ, mở link, accounts.x.ai báo "Device Authorized", vậy mà thẻ cứ
+# quay "đang chờ bạn xác nhận" không đổi.
+# Gốc rễ: `auth_status` ĐOÁN cấu trúc `auth.json` (đòi `access_token` hoặc `refresh_token` ở tầng
+# trên cùng) dù xAI không công bố trường nào. Kế hoạch đã dặn phải đo trước, bước đó bị bỏ vì máy
+# chưa có `grok`. Đoán lệch một tầng là Naota báo "chưa đăng nhập" mãi dù đăng nhập đã xong.
+# Vì vậy nhóm này kiểm HÌNH DẠNG chứ không kiểm một cấu trúc: token lồng ở đâu cũng phải thấy.
+home_before = os.environ.get('GROK_HOME')
+find_before = grok_cli.find_grok_cli
+grok_cli.find_grok_cli = lambda: '/gia/grok'  # bỏ qua bước kiểm "đã cài chưa"
 
 
-def _dat_auth(noi_dung, ten='auth.json'):
-    d = tempfile.mkdtemp(prefix='naota-grokhome-')
-    if noi_dung is not None:
-        Path(d, ten).write_text(json.dumps(noi_dung, ensure_ascii=False), encoding='utf-8')
-    os.environ['GROK_HOME'] = d
-    return d
+def use_auth(content, name='auth.json'):
+    home = tempfile.mkdtemp(prefix='naota-grokhome-')
+    if content is not None:
+        Path(home, name).write_text(json.dumps(content, ensure_ascii=False), encoding='utf-8')
+    os.environ['GROK_HOME'] = home
+    return home
 
 
-# Bốn hình dạng: phẳng (bản cũ đã đỡ được), lồng một tầng, tên khoá kiểu camelCase, và tên
-# file khác. Ba cái sau là ba cách bản cũ hỏng câm.
-for _ten, _shape in (
+# Bốn hình dạng: phẳng (bản cũ đã đỡ), lồng một tầng, khoá kiểu camelCase, khoá tên trơn `token`.
+# Ba cái sau là ba kiểu bản cũ hỏng mà không báo gì.
+for shape_label, shape in (
     ('phẳng như bản cũ vẫn đỡ được', {'access_token': 'a' * 40, 'email': 'q@x.ai'}),
     ('token LỒNG một tầng', {'oauth': {'accessToken': 'b' * 40}, 'user': {'email': 'q@x.ai'}}),
     ('chỉ có refresh token, viết camelCase', {'refreshToken': 'c' * 40}),
     ('khoá tên trống trơn là `token`', {'session': {'token': 'd' * 40}}),
 ):
-    _dat_auth(_shape)
-    check(
-        f'nhận ra đã đăng nhập: {_ten}',
+    use_auth(shape)
+    expect(
+        f'thấy là đã đăng nhập: {shape_label}',
         grok_cli.auth_status().get('connected') is True,
         grok_cli.auth_status(),
     )
 
-_dat_auth({'accessToken': 'e' * 40}, ten='credentials.json')
-check(
-    'CLI đổi tên file phiên thì vẫn nhận ra',
+use_auth({'accessToken': 'e' * 40}, name='credentials.json')
+expect(
+    'CLI đổi tên file phiên vẫn nhận ra',
     grok_cli.auth_status().get('connected') is True,
     grok_cli.auth_status(),
 )
-
-check(
-    'lấy được email để hiện lên thẻ',
+expect(
+    'lấy được email để hiện trên thẻ',
     (
-        _dat_auth({'oauth': {'access_token': 'f' * 40}, 'user': {'email': 'q@x.ai'}})
+        use_auth({'oauth': {'access_token': 'f' * 40}, 'user': {'email': 'q@x.ai'}})
         and grok_cli.auth_status().get('account')
     )
     == 'q@x.ai',
 )
 
-# Chiều ngược lại quan trọng ngang: đừng gật bừa.
-_dat_auth({'token_type': 'Bearer', 'expires_in': 3600})
-_d = grok_cli.auth_status()
-check(
-    'CANARY: `token_type: Bearer` KHÔNG được tính là đã đăng nhập '
-    '(gật bừa thì thẻ xanh mà chat lượt nào cũng đỏ)',
-    _d.get('connected') is False,
-    _d,
+# Chiều ngược lại cũng quan trọng không kém: không được gật bừa.
+use_auth({'token_type': 'Bearer', 'expires_in': 3600})
+state = grok_cli.auth_status()
+expect(
+    'CANARY: `token_type: Bearer` KHÔNG tính là đã đăng nhập (gật bừa thì thẻ xanh mà chat lượt nào cũng đỏ)',
+    state.get('connected') is False,
+    state,
 )
-check(
-    'CANARY: và câu lỗi phải NÓI RA là có file mà không đọc được token - gộp chung với '
-    "'chưa đăng nhập bao giờ' đúng là cái đã bắt người dùng bấm Đăng nhập lại vô ích",
-    'không nhận ra token' in (_d.get('error') or ''),
-    _d.get('error'),
+expect(
+    "CANARY: câu lỗi phải NÓI là có file nhưng không đọc ra token - gộp với 'chưa từng đăng nhập' chính "
+    'là cái từng bắt người dùng bấm Đăng nhập lại vô ích',
+    'không nhận ra token' in (state.get('error') or ''),
+    state.get('error'),
 )
-
-_dat_auth({'token': 'x'})
-check(
+use_auth({'token': 'x'})
+expect(
     'CANARY: chuỗi rác quá ngắn không phải token', grok_cli.auth_status().get('connected') is False
 )
-# Ngưỡng độ dài phải ĐỦ THẤP để không chặn nhầm một token thật. Chặn nhầm ở đây là người dùng
-# đăng nhập xong vẫn không vào được - đúng lỗi bản này đang chữa, nên đừng siết nó lên.
-check(
+# Ngưỡng độ dài phải ĐỦ THẤP để không loại nhầm token thật. Loại nhầm là người dùng đăng nhập xong
+# vẫn không vào được, đúng lỗi đang chữa, nên đừng nâng ngưỡng.
+expect(
     'CANARY: ngưỡng độ dài token để THẤP, chỉ lọc rác chứ không đoán token dài bao nhiêu',
     grok_cli._TOKEN_DAI_TOI_THIEU <= 8,
     grok_cli._TOKEN_DAI_TOI_THIEU,
 )
-
-_dat_auth(None)
-_moi = grok_cli.auth_status()
-check(
-    'thư mục trống: báo chưa đăng nhập và chỉ đúng nút phải bấm',
-    _moi.get('connected') is False and 'Đăng nhập' in (_moi.get('error') or ''),
-    _moi,
+use_auth(None)
+state = grok_cli.auth_status()
+expect(
+    'thư mục trống: báo chưa đăng nhập và chỉ ra đúng nút cần bấm',
+    state.get('connected') is False and 'Đăng nhập' in (state.get('error') or ''),
+    state,
 )
 
-# Chẩn đoán: phải đủ để lần ra lỗi, và TUYỆT ĐỐI không lộ token.
-_bi_mat = 'g' * 40
-_dat_auth({'oauth': {'access_token': _bi_mat}, 'email': 'q@x.ai'})
-_cd = grok_cli.chan_doan()
-check(
-    'chẩn đoán kể được thư mục và tên file',
-    _cd['home_ton_tai'] and any(x['ten'] == 'auth.json' for x in _cd['files']),
-    _cd,
+# Chẩn đoán phải đủ để lần ra lỗi, và TUYỆT ĐỐI không để lộ token.
+secret = 'g' * 40
+use_auth({'oauth': {'access_token': secret}, 'email': 'q@x.ai'})
+report = grok_cli.chan_doan()
+expect(
+    'chẩn đoán kể ra thư mục và tên file',
+    report['home_ton_tai'] and any(x['ten'] == 'auth.json' for x in report['files']),
+    report,
 )
-check('chẩn đoán nói rõ có nhận ra token không', _cd['co_token'] is True, _cd)
-check(
-    'CANARY: chẩn đoán KHÔNG chứa giá trị token - phần này hiện lên màn hình và đi vào '
-    'báo cáo lỗi gửi đi',
-    _bi_mat not in json.dumps(_cd, ensure_ascii=False),
+expect('chẩn đoán nói rõ có thấy token hay không', report['co_token'] is True, report)
+expect(
+    'CANARY: chẩn đoán KHÔNG chứa giá trị token - nó hiện lên màn hình và đi theo báo cáo lỗi',
+    secret not in json.dumps(report, ensure_ascii=False),
     'LỘ TOKEN',
 )
+swap_env('GROK_HOME', home_before)
+grok_cli.find_grok_cli = find_before
 
-if _HOME_CU is None:
-    os.environ.pop('GROK_HOME', None)
-else:
-    os.environ['GROK_HOME'] = _HOME_CU
-grok_cli.find_grok_cli = _TIM_CU
-
-
-# ============================================================
-# 8. Bóc link/mã và giữ lại nhật ký của `grok login`
-# ============================================================
+# ---------- 8. Lấy link/mã và giữ nhật ký của `grok login` ----------
 grok_cli._LOGIN.update(url='', code='', log=None)
 grok_cli._bat_url_code('Open https://accounts.x.ai/oauth2/device?user_code=N3FJ-B2J7 to continue')
-check(
-    'bóc đúng link đăng nhập',
+expect(
+    'lấy đúng link đăng nhập',
     grok_cli._LOGIN['url'] == 'https://accounts.x.ai/oauth2/device?user_code=N3FJ-B2J7',
     grok_cli._LOGIN['url'],
 )
-check(
-    'CANARY: bóc được mã NẰM TRONG link - bản cũ cố ý bỏ qua ca này nên thẻ chỉ hiện link '
-    'trần, đúng thứ đã gặp thật',
+expect(
+    'CANARY: lấy được mã NẰM TRONG link - bản cũ cố tình bỏ ca này nên thẻ chỉ hiện link trơn, đúng như đã gặp',
     grok_cli._LOGIN['code'] == 'N3FJ-B2J7',
     grok_cli._LOGIN['code'],
 )
-
-check(
-    'link giữ nguyên trong nhật ký (người dùng còn phải bấm vào)',
+expect(
+    'link vẫn còn trong nhật ký (người dùng còn phải bấm)',
     'accounts.x.ai' in grok_cli._che_bi_mat('Open https://accounts.x.ai/oauth2/device?a=1'),
 )
-check(
-    'CANARY: chuỗi dài trông như token thì CHE trước khi hiện ra màn hình',
+expect(
+    'CANARY: chuỗi dài trông giống token thì được CHE trước khi lên màn hình',
     'h' * 45 not in grok_cli._che_bi_mat('saved token ' + 'h' * 45),
 )
-check(
+expect(
     'mã device code ngắn không bị che nhầm', 'N3FJ-B2J7' in grok_cli._che_bi_mat('code: N3FJ-B2J7')
 )
 
-from collections import deque as _dq  # noqa: E402
-
-grok_cli._LOGIN['log'] = _dq(maxlen=grok_cli.NHAT_KY_TOI_DA)
-for _i in range(grok_cli.NHAT_KY_TOI_DA + 25):
-    grok_cli._ghi_nhat_ky(f'dòng {_i}')
-check(
-    'nhật ký có TRẦN, không phình vô hạn trong RAM',
+grok_cli._LOGIN['log'] = deque(maxlen=grok_cli.NHAT_KY_TOI_DA)
+for n in range(grok_cli.NHAT_KY_TOI_DA + 25):
+    grok_cli._ghi_nhat_ky(f'dòng {n}')
+expect(
+    'nhật ký có giới hạn, không phình mãi trong RAM',
     len(grok_cli.nhat_ky_dang_nhap()) == grok_cli.NHAT_KY_TOI_DA,
     len(grok_cli.nhat_ky_dang_nhap()),
 )
-
-_CONSOLE_LOG = Path(ROOT, 'dashboard', 'console.js').read_text(encoding='utf-8')
-check(
-    "CANARY: màn hình có hiện lại lời CLI khi chờ - bản cũ chỉ có một dòng 'đang chờ' quay "
-    'mãi, nên không ai biết `grok login` kẹt ở đâu',
-    'nhat_ky' in _CONSOLE_LOG and 'grokLog' in _CONSOLE_LOG,
+expect(
+    "CANARY: màn hình hiện lại lời CLI trong lúc chờ - bản cũ chỉ có dòng 'đang chờ' quay mãi, "
+    'không ai biết `grok login` kẹt ở đâu',
+    'nhat_ky' in console_js and 'grokLog' in console_js,
 )
-# read inside the grok poll loop: the `connected` test comes before the time-out message
-_poll_loop = _CONSOLE_LOG[_CONSOLE_LOG.find('/grok/login-poll') :]
-_seen_connected = re.search(r'\w+ && \w+\.connected', _poll_loop)
-_seen_timeout = re.search(r't\([\'"]models\.timeout_login[\'"]\)', _poll_loop)
-check(
-    'và vòng quay kiểm `connected` TRƯỚC khi kêu hết giờ',
-    '/grok/login-poll' in _CONSOLE_LOG
-    and bool(_seen_connected and _seen_timeout)
-    and _seen_connected.start() < _seen_timeout.start(),
+# Trong vòng hỏi của grok, phép kiểm `connected` phải đứng trước câu báo hết giờ.
+poll = console_js[console_js.find('/grok/login-poll') :]
+hit_connected = re.search(r'\w+ && \w+\.connected', poll)
+hit_timeout = re.search(r't\([\'"]models\.timeout_login[\'"]\)', poll)
+expect(
+    'vòng hỏi kiểm `connected` TRƯỚC khi báo hết giờ',
+    '/grok/login-poll' in console_js
+    and bool(hit_connected and hit_timeout)
+    and hit_connected.start() < hit_timeout.start(),
 )
 
-
-# ============================================================
-# 9. CHẠY THẬT một vòng đăng nhập, đúng kịch bản người dùng gặp
-# ============================================================
-# Mấy mục trên kiểm từng mảnh. Mục này ghép lại: dựng một `grok login` GIẢ hành xử y như bản
-# thật theo ca đã gặp - in link kèm mã bằng `\r` (spinner, KHÔNG xuống dòng),
-# đứng chờ, rồi mới ghi file phiên với token LỒNG trong `oauth`. Bản cũ hỏng ở cả hai chỗ
-# đó, và không mục nào ở trên một mình chứng minh được cả chuỗi chạy thông.
-_login_home = tempfile.mkdtemp(prefix='naota-grokhome-live-')
-_d = Path(tempfile.mkdtemp(prefix='naota-fakelogin-'))
-_p = _d / 'grok'
-_p.write_text(
+# ---------- 9. CHẠY THẬT một vòng đăng nhập, đúng như người dùng gặp ----------
+# Các mục trên kiểm từng mảnh; mục này nối lại. Một `grok login` GIẢ làm y như bản thật trong ca đã
+# gặp: in link kèm mã bằng `\r` (spinner, KHÔNG xuống dòng), đứng chờ, rồi mới ghi file phiên với
+# token LỒNG trong `oauth`. Bản cũ hỏng cả hai chỗ, và không mục nào ở trên tự chứng minh cả chuỗi.
+login_home = tempfile.mkdtemp(prefix='naota-grokhome-live-')
+login_cli = Path(tempfile.mkdtemp(prefix='naota-fakelogin-')) / 'grok'
+login_cli.write_text(
     '#!/usr/bin/env python3\n'
     'import sys, json, time, os, pathlib\n'
-    # spinner dùng \r: `readline` của bản cũ đứng chờ \n nên dòng này kẹt trong bộ đệm
+    # spinner bằng \r: `readline` của bản cũ chờ \n nên dòng này mắc lại trong bộ đệm
     "sys.stdout.write('Waiting for browser...\\r')\n"
     "sys.stdout.write('Open https://accounts.x.ai/oauth2/device?user_code=N3FJ-B2J7\\r')\n"
     'sys.stdout.flush()\n'
@@ -736,327 +701,267 @@ _p.write_text(
     "print('Logged in as ai@x.ai')\n",
     encoding='utf-8',
 )
-_p.chmod(_p.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+make_executable(login_cli)
+home_before = swap_env('GROK_HOME', login_home)
+# Trỏ thẳng vào binary giả và nạp sẵn `--help` thay vì để `co_co()` tự chạy: script giả bỏ qua mọi
+# tham số, gọi với `--help` là nó ghi luôn file phiên và lần đo sau mất nghĩa.
+pretend_installed(path=str(login_cli))
 
-_HOME_CU2 = os.environ.get('GROK_HOME')
-os.environ['GROK_HOME'] = _login_home
-# Trỏ thẳng vào binary giả, và nhét sẵn `--help` vào cache thay vì để `co_co()` tự chạy nó:
-# script giả này bỏ qua mọi tham số, nên gọi nó với `--help` là nó ghi luôn file phiên và
-# lượt đo sau đó không còn nghĩa gì.
-_nap_help(path=str(_p))
-
-_r = grok_cli.login_start(cho_giay=8.0)
-check('mở được vòng đăng nhập', _r.get('ok') is True, _r)
-check(
-    'CANARY: bắt được link dù CLI in bằng `\\r` không xuống dòng - `readline` của bản cũ '
-    'đứng chờ `\\n` nên dòng này kẹt lại tới lúc hết giờ',
-    'accounts.x.ai' in (_r.get('url') or ''),
-    _r,
+opened = grok_cli.login_start(cho_giay=8.0)
+expect('mở được vòng đăng nhập', opened.get('ok') is True, opened)
+expect(
+    'CANARY: bắt được link dù CLI in bằng `\\r` không xuống dòng - `readline` của bản cũ chờ `\\n` nên '
+    'dòng này mắc lại tới lúc hết giờ',
+    'accounts.x.ai' in (opened.get('url') or ''),
+    opened,
 )
-check('và hiện luôn mã cho người dùng', _r.get('code') == 'N3FJ-B2J7', _r.get('code'))
+expect('và hiện mã cho người dùng luôn', opened.get('code') == 'N3FJ-B2J7', opened.get('code'))
 
-_t0b = __import__('time').time()
-_tt = {}
-while __import__('time').time() - _t0b < 15:
-    _tt = grok_cli.login_trang_thai()
-    if _tt.get('connected'):
+deadline = time.time() + 15
+poll_state = {}
+while time.time() < deadline:
+    poll_state = grok_cli.login_trang_thai()
+    if poll_state.get('connected'):
         break
-    __import__('time').sleep(0.3)
-check(
-    'CANARY: người dùng xác nhận xong -> thẻ TỰ chuyển sang đã đăng nhập. '
-    'Đây đúng là thứ đã không xảy ra, dù accounts.x.ai đã báo Device Authorized',
-    _tt.get('connected') is True,
-    _tt,
+    time.sleep(0.3)
+expect(
+    'CANARY: người dùng xác nhận xong thì thẻ TỰ sang đã đăng nhập - đúng điều đã không xảy ra dù '
+    'accounts.x.ai báo Device Authorized',
+    poll_state.get('connected') is True,
+    poll_state,
 )
-check(
-    'và vòng quay có mang theo lời CLI để màn hình nói được điều gì đó',
-    any('Logged in' in x or 'accounts.x.ai' in x for x in _tt.get('nhat_ky') or []),
-    _tt.get('nhat_ky'),
+expect(
+    'và vòng hỏi mang theo lời CLI để màn hình có cái mà nói',
+    any('Logged in' in x or 'accounts.x.ai' in x for x in poll_state.get('nhat_ky') or []),
+    poll_state.get('nhat_ky'),
 )
-
 grok_cli.logout_huy_tien_trinh()
-if _HOME_CU2 is None:
-    os.environ.pop('GROK_HOME', None)
-else:
-    os.environ['GROK_HOME'] = _HOME_CU2
-grok_cli._HELP_CACHE.update(path=None, text='', ts=0.0)
+swap_env('GROK_HOME', home_before)
+forget_help()
 
 
-# ============================================================
-# 10. LƯỢT CHAT KHÔNG RA CHỮ - chỗ hỏng thứ hai người dùng gặp
-# ============================================================
-# Đăng nhập xong, gõ "chào grok", và nhận lại đúng một câu:
-#
+# ---------- 10. LƯỢT CHAT KHÔNG RA CHỮ - chỗ hỏng thứ hai người dùng gặp ----------
+# Đăng nhập xong, gõ "chào grok", chỉ nhận lại một câu:
 #     "Grok CLI chạy xong nhưng không trả về nội dung nào."
-#
-# Câu đó không nói được gì và không dẫn tới đâu. Nấp sau nó là HAI ca khác hẳn nhau, mà bản
-# gộp làm một:
-#
-#   a) CLI in ra JSON nhưng toàn loại sự kiện Naota chưa biết. Sơ đồ `streaming-json` là ĐOÁN
-#      từ tài liệu, chưa từng đo trên máy thật - cùng hạng lỗi với `auth.json`.
-#   b) CLI in ra ĐÚNG KHÔNG GÌ CẢ rồi thoát 0. Nhiều CLI coi `-p` là cờ BẬT chế độ headless,
-#      còn `--prompt-file` chỉ là chỗ lấy nội dung.
-#
-# Hai ca cần hai cách chữa, nên test này canh riêng từng ca.
-def _gia_kich_ban(than: str):
-    """Dựng `grok` giả với thân hàm tự viết, và trỏ cả `co_co` vào nó."""
-    d = Path(tempfile.mkdtemp(prefix='naota-grokq-'))
-    q = d / 'grok'
-    q.write_text('#!/usr/bin/env python3\nimport sys, json\n' + than, encoding='utf-8')
-    q.chmod(q.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-    return str(q)
+# Câu ấy không nói gì và không dẫn đi đâu. Sau nó là HAI ca khác hẳn mà bản cũ gộp làm một:
+#   a) CLI in JSON nhưng toàn kiểu sự kiện Naota chưa biết. Cấu trúc `streaming-json` là ĐOÁN theo
+#      tài liệu, chưa từng đo trên máy thật - cùng loại lỗi với `auth.json`.
+#   b) CLI KHÔNG in gì cả rồi thoát 0. Nhiều CLI coi `-p` là cờ BẬT chế độ headless, còn
+#      `--prompt-file` chỉ là nơi lấy nội dung.
+# Hai ca hai cách chữa, nên kiểm tách riêng.
+def ask(cli_path, prompt='chào grok'):
+    pretend_installed(path=cli_path)
+    return collect(cli_path, prompt)
 
 
-def _chay(cli_path, prompt='chào grok'):
-    g = grok_cli.GrokCLI(cwd='/tmp')
-    g.cli_path = cli_path
-
-    async def _go():
-        return [e async for e in g.query(prompt)]
-
-    return asyncio.run(_go()), g
+def ask_again(cli_path, prompt):
+    return collect(cli_path, prompt)
 
 
-# --- ca (a): JSON toàn loại lạ ---
-_la = _gia_kich_ban(
-    "print(json.dumps({'type': 'assistant_message', 'message': {'content': 'Chào bạn!'}}))\n"
-    "print(json.dumps({'type': 'result_v2', 'sessionId': 'abc-123'}))\n"
+events, _ = ask(
+    scripted_cli(
+        "print(json.dumps({'type': 'assistant_message', 'message': {'content': 'Chào bạn!'}}))\n"
+        "print(json.dumps({'type': 'result_v2', 'sessionId': 'abc-123'}))\n"
+    )
 )
-_nap_help(path=_la)
-_evs, _g = _chay(_la)
-_fin = [e for e in _evs if e['type'] == 'final']
-check(
-    'CANARY: sự kiện toàn loại LẠ nhưng có chữ -> vẫn vớt ra được câu trả lời, '
-    'không trả về ô trống',
-    _fin and 'Chào bạn!' in _fin[0]['content'],
-    _evs,
+finals = of_type(events, 'final')
+expect(
+    'CANARY: toàn kiểu sự kiện LẠ nhưng có chữ thì vẫn vớt được câu trả lời, không trả ô trống',
+    finals and 'Chào bạn!' in finals[0]['content'],
+    events,
 )
 
-# --- ca (a2): loại lạ mà KHÔNG có chữ nào -> phải kể tên loại đã thấy ---
-_la2 = _gia_kich_ban(
-    "print(json.dumps({'type': 'ping'}))\n" "print(json.dumps({'type': 'heartbeat'}))\n"
+events, _ = ask(
+    scripted_cli("print(json.dumps({'type': 'ping'}))\nprint(json.dumps({'type': 'heartbeat'}))\n")
 )
-_nap_help(path=_la2)
-_evs2, _ = _chay(_la2)
-_er = [e for e in _evs2 if e['type'] == 'error']
-check('không vớt được chữ thì báo lỗi', bool(_er), _evs2)
-check(
-    'CANARY: câu lỗi KỂ TÊN loại sự kiện đã thấy - đó là thứ duy nhất chỉ ra sơ đồ đã ' 'đổi ở đâu',
-    _er and 'ping' in _er[0]['content'] and 'heartbeat' in _er[0]['content'],
-    _er and _er[0]['content'],
+errors = of_type(events, 'error')
+expect('không vớt được chữ thì báo lỗi', bool(errors), events)
+expect(
+    'CANARY: câu lỗi KỂ TÊN các kiểu sự kiện đã thấy - chỉ có nó cho biết cấu trúc đổi ở đâu',
+    errors and 'ping' in errors[0]['content'] and 'heartbeat' in errors[0]['content'],
+    errors and errors[0]['content'],
 )
-check(
-    'và nói luôn nó in ra mấy dòng, kèm dòng đầu',
-    _er and '2 dòng' in _er[0]['content'],
-    _er and _er[0]['content'],
+expect(
+    'và nói CLI in mấy dòng, kèm dòng đầu',
+    errors and '2 dòng' in errors[0]['content'],
+    errors and errors[0]['content'],
 )
 
-# --- ca (b): im hoàn toàn, thoát 0. Đúng ca đã gặp thật ---
-# `--prompt-file` thì im, `-p` thì trả lời - mô phỏng CLI coi `-p` là cờ bật headless.
-_im = _gia_kich_ban(
-    'a = sys.argv[1:]\n'
-    "if '-p' in a:\n"
-    "    print(json.dumps({'type': 'text', 'text': 'chào anh'}))\n"
-    'sys.exit(0)\n'
+# Ca (b), đúng ca đã gặp: `--prompt-file` thì im, `-p` thì trả lời (CLI coi `-p` là cờ headless).
+events, _ = ask(
+    scripted_cli(
+        'a = sys.argv[1:]\n'
+        "if '-p' in a:\n"
+        "    print(json.dumps({'type': 'text', 'text': 'chào anh'}))\n"
+        'sys.exit(0)\n'
+    )
 )
-_nap_help(path=_im)
-_evs3, _ = _chay(_im)
-_fin3 = [e for e in _evs3 if e['type'] == 'final']
-check(
-    'CANARY: `--prompt-file` ra rỗng thì THỬ LẠI bằng `-p` trên dòng lệnh, và lượt chat '
-    'vẫn có câu trả lời thay vì một ô trống',
-    _fin3 and 'chào anh' in _fin3[0]['content'],
-    _evs3,
+finals = of_type(events, 'final')
+expect(
+    'CANARY: `--prompt-file` ra trống thì THỬ LẠI bằng `-p` trên dòng lệnh, lượt chat vẫn có câu trả lời',
+    finals and 'chào anh' in finals[0]['content'],
+    events,
 )
 
-# --- ca (b2): im hoàn toàn ở CẢ HAI đường -> câu lỗi phải dùng được ---
-_im2 = _gia_kich_ban('sys.exit(0)\n')
-_nap_help(path=_im2)
-_evs4, _ = _chay(_im2)
-_er4 = [e for e in _evs4 if e['type'] == 'error']
-check('im ở cả hai đường thì báo lỗi', bool(_er4), _evs4)
-_t4 = _er4[0]['content'] if _er4 else ''
-check(
-    'CANARY: câu lỗi nói rõ CLI không in ra gì và mã thoát là bao nhiêu',
-    'KHÔNG in ra gì' in _t4 and 'mã thoát 0' in _t4,
-    _t4,
+# Im ở CẢ HAI đường: câu lỗi phải dùng được.
+silent = scripted_cli('sys.exit(0)\n')
+events, _ = ask(silent)
+errors = of_type(events, 'error')
+expect('im ở cả hai đường thì báo lỗi', bool(errors), events)
+message = errors[0]['content'] if errors else ''
+expect(
+    'CANARY: câu lỗi nói rõ CLI KHÔNG in gì và mã thoát bao nhiêu',
+    'KHÔNG in ra gì' in message and 'mã thoát 0' in message,
+    message,
 )
-check('và đưa lệnh chạy tay để người dùng tự soi', 'grok -p' in _t4, _t4)
-check('kể cả cờ đã truyền', '--output-format' in _t4, _t4)
+expect('và đưa lệnh chạy tay để người dùng tự xem', 'grok -p' in message, message)
+expect('kể luôn các cờ đã truyền', '--output-format' in message, message)
 
-# Prompt TUYỆT ĐỐI không được lọt vào câu lỗi: nó là system prompt + ngữ cảnh brain.
-_evs5, _ = _chay(_im2, prompt='BÍ MẬT CỦA NGƯỜI DÙNG cần giữ kín')
-_t5 = ''.join(e.get('content') or '' for e in _evs5)
-check(
-    'CANARY: câu lỗi KHÔNG chứa nội dung prompt (system prompt + ngữ cảnh brain nằm trong '
-    'đó, và câu lỗi thì hiện lên màn hình rồi vào báo cáo lỗi)',
-    'BÍ MẬT CỦA NGƯỜI DÙNG' not in _t5,
-    _t5[:200],
-)
-
-# Đường bình thường KHÔNG được đi qua phần vớt: vớt hai lần là chữ nhân đôi.
-_thuong = _gia_kich_ban(
-    "print(json.dumps({'type': 'text', 'text': 'một hai '}))\n"
-    "print(json.dumps({'type': 'text', 'text': 'ba'}))\n"
-    "print(json.dumps({'type': 'end', 'stopReason': 'stop'}))\n"
-)
-_nap_help(path=_thuong)
-_evs6, _ = _chay(_thuong)
-_fin6 = [e for e in _evs6 if e['type'] == 'final']
-check(
-    'CANARY: lượt bình thường trả về ĐÚNG một lần chữ, không nhân đôi vì phần vớt',
-    _fin6 and _fin6[0]['content'] == 'một hai ba',
-    _fin6,
+# Prompt TUYỆT ĐỐI không được lọt vào câu lỗi: trong đó có system prompt và ngữ cảnh brain.
+events, _ = ask_again(silent, 'BÍ MẬT CỦA NGƯỜI DÙNG cần giữ kín')
+joined = ''.join(ev.get('content') or '' for ev in events)
+expect(
+    'CANARY: câu lỗi KHÔNG chứa nội dung prompt (system prompt và ngữ cảnh brain nằm trong đó, mà câu '
+    'lỗi thì lên màn hình rồi vào báo cáo lỗi)',
+    'BÍ MẬT CỦA NGƯỜI DÙNG' not in joined,
+    joined[:200],
 )
 
-# ============================================================
-# 11. LUỒNG THẬT của Grok, đo từ máy người dùng
-# ============================================================
-# Phần chẩn đoán thêm đã làm đúng việc của nó và trả về nguyên văn:
-#
+# Lượt bình thường KHÔNG đi qua đường vớt: vớt hai lần là chữ bị nhân đôi.
+events, _ = ask(
+    scripted_cli(
+        "print(json.dumps({'type': 'text', 'text': 'một hai '}))\n"
+        "print(json.dumps({'type': 'text', 'text': 'ba'}))\n"
+        "print(json.dumps({'type': 'end', 'stopReason': 'stop'}))\n"
+    )
+)
+finals = of_type(events, 'final')
+expect(
+    'CANARY: lượt bình thường trả chữ ĐÚNG một lần, không nhân đôi vì đường vớt',
+    finals and finals[0]['content'] == 'một hai ba',
+    finals,
+)
+
+# ---------- 11. LUỒNG THẬT của Grok, đo trên máy người dùng ----------
+# Phần chẩn đoán đã làm đúng việc và trả về nguyên văn:
 #   "Grok CLI in ra 40 dòng nhưng Naota không nhận ra loại sự kiện nào là câu trả lời
 #    (thấy: available_commands, thought). Dòng đầu CLI in ra:
 #    {"type":"available_commands","tools":["run_terminal_command","read_file",...]}"
-#
-# Hai điều rút ra, và cả hai đều là lỗi của chính phần chẩn đoán:
-#
-#   1. Sơ đồ sự kiện thật KHÔNG giống bảng Naota đoán. `available_commands` và `thought` không
-#      hề có trong tài liệu Naota dựa vào.
-#   2. Trần 40 dòng chỉ giữ phần ĐẦU, mà câu trả lời của model luôn nằm ở CUỐI - sau bảng khai
-#      báo tool và một tràng `thought`. Nên nó chẩn được phần mở đầu và mù đúng phần cần nhìn.
-#      Trần 30 sự kiện cho danh sách LOẠI cũng vậy: 40 dòng `thought` ăn hết chỗ.
-_DAU = json.dumps(
+# Rút ra hai điều, cả hai là lỗi của chính phần chẩn đoán:
+#   1. Cấu trúc sự kiện thật KHÁC bảng Naota đoán: `available_commands` và `thought` không có trong
+#      tài liệu Naota dựa vào.
+#   2. Trần 40 dòng chỉ giữ phần ĐẦU, mà câu trả lời luôn ở CUỐI, sau bảng khai tool và một tràng
+#      `thought`. Trần 30 sự kiện cho danh sách KIỂU cũng thế: 40 dòng `thought` chiếm hết chỗ.
+TOOLS_LINE = json.dumps(
     {
         'type': 'available_commands',
         'tools': ['run_terminal_command', 'read_file', 'grep', 'todo_write'],
     }
 )
-_NGHI = json.dumps({'type': 'thought', 'text': 'đang nghĩ'})
+THOUGHT_LINE = json.dumps({'type': 'thought', 'text': 'đang nghĩ'})
 
 
-def _luong_that(cuoi_json, so_nghi=40):
-    """`grok` giả phát đúng khuôn luồng thật: khai báo tool -> một tràng thought -> kết."""
-    return _gia_kich_ban(
-        f'print({_DAU!r})\n'
-        f'for _ in range({so_nghi}):\n'
-        f'    print({_NGHI!r})\n'
-        f'print({cuoi_json!r})\n'
+def real_shaped(last_line, thoughts=40):
+    """`grok` giả theo đúng khuôn luồng thật: khai tool, một tràng thought, rồi dòng kết."""
+    return scripted_cli(
+        f'print({TOOLS_LINE!r})\nfor _ in range({thoughts}):\n    print({THOUGHT_LINE!r})\nprint({last_line!r})\n'
     )
 
 
-# --- Câu trả lời nằm ở CUỐI, dưới một loại Naota chưa biết ---
-_cuoi = json.dumps(
+tail_answer = json.dumps(
     {'type': 'assistant_turn_complete', 'message': {'content': 'Chào anh, em nghe đây.'}}
 )
-_cli = _luong_that(_cuoi)
-_nap_help(path=_cli)
-_evs, _ = _chay(_cli, 'hello em')
-_fin = [e for e in _evs if e['type'] == 'final']
-check(
-    'CANARY: câu trả lời ở CUỐI luồng vẫn ra được - trần cũ giữ 40 dòng ĐẦU nên đúng chỗ '
-    'này bị cắt mất (ca đã gặp thật)',
-    _fin and 'Chào anh, em nghe đây.' in _fin[0]['content'],
-    _evs[-3:],
+events, _ = ask(real_shaped(tail_answer), 'hello em')
+finals = of_type(events, 'final')
+expect(
+    'CANARY: câu trả lời ở CUỐI luồng vẫn lấy được - trần cũ giữ 40 dòng ĐẦU nên cắt đúng chỗ này (đã gặp thật)',
+    finals and 'Chào anh, em nghe đây.' in finals[0]['content'],
+    events[-3:],
 )
-check(
-    'CANARY: bảng khai báo tool KHÔNG bị vớt nhầm thành câu trả lời',
-    _fin and 'run_terminal_command' not in _fin[0]['content'],
-    _fin,
+expect(
+    'CANARY: bảng khai tool KHÔNG bị vớt nhầm làm câu trả lời',
+    finals and 'run_terminal_command' not in finals[0]['content'],
+    finals,
 )
-check(
-    'CANARY: và `thought` cũng không - đó là lập luận nội bộ, không phải câu trả lời',
-    _fin and 'đang nghĩ' not in _fin[0]['content'],
-    _fin,
+expect(
+    'CANARY: `thought` cũng vậy - đó là lập luận nội bộ, không phải câu trả lời',
+    finals and 'đang nghĩ' not in finals[0]['content'],
+    finals,
 )
 
-# --- Không có câu trả lời: câu lỗi phải kể được DÒNG CUỐI và ĐỦ loại ---
-_cli2 = _luong_that(json.dumps({'type': 'stream_closed', 'reason': 'done'}))
-_nap_help(path=_cli2)
-_evs2, _ = _chay(_cli2, 'hello em')
-_er = [e for e in _evs2 if e['type'] == 'error']
-_t = _er[0]['content'] if _er else ''
-check('không có câu trả lời thì vẫn báo lỗi', bool(_er), _evs2)
-check(
-    'CANARY: câu lỗi kể được DÒNG CUỐI (bản cũ chỉ in dòng đầu, mà dòng đầu luôn là '
-    'bảng khai báo tool nên dẫn sai hướng)',
-    'stream_closed' in _t,
-    _t,
+events, _ = ask(real_shaped(json.dumps({'type': 'stream_closed', 'reason': 'done'})), 'hello em')
+errors = of_type(events, 'error')
+message = errors[0]['content'] if errors else ''
+expect('không có câu trả lời thì vẫn báo lỗi', bool(errors), events)
+expect(
+    'CANARY: câu lỗi kể được DÒNG CUỐI (bản cũ chỉ in dòng đầu, mà dòng đầu luôn là bảng khai tool nên chỉ sai hướng)',
+    'stream_closed' in message,
+    message,
 )
-check(
-    'CANARY: danh sách loại không bị `thought` chiếm hết chỗ - loại là TẬP, không phải '
-    '30 sự kiện đầu tiên',
-    'available_commands' in _t and 'stream_closed' in _t and 'thought' in _t,
-    _t,
+expect(
+    'CANARY: danh sách kiểu không bị `thought` chiếm hết - kiểu là một TẬP, không phải 30 sự kiện đầu',
+    'available_commands' in message and 'stream_closed' in message and 'thought' in message,
+    message,
 )
-check('có nói bao nhiêu dòng, và số đó là số THẬT chứ không phải trần', f'{2 + 40} dòng' in _t, _t)
+expect('có nói số dòng, và là số THẬT chứ không phải trần', f'{2 + 40} dòng' in message, message)
 
-# --- Lượt hai: streaming-json hụt thì đổi sang `--output-format json` ---
-# Bản cũ chỉ thử lại khi stdout RỖNG, nên ca thật ở trên (40 dòng, không chữ) không hề
-# chạm tới đường này. Điều kiện đúng là "chưa ra chữ", không phải "chưa in gì".
-_hai_duong = _gia_kich_ban(
-    'a = sys.argv[1:]\n'
-    "if 'json' in a:\n"
-    "    print(json.dumps({'text': 'Chào anh (đường json).'}))\n"
-    'else:\n'
-    f'    print({_DAU!r})\n'
-    f'    print({_NGHI!r})\n'
-    'sys.exit(0)\n'
+# streaming-json hụt thì lượt hai đổi sang `--output-format json`. Bản cũ chỉ thử lại khi stdout
+# TRỐNG, nên ca thật ở trên (40 dòng, không chữ) chưa bao giờ đi tới đây. Điều kiện đúng là "chưa ra
+# chữ", không phải "chưa in gì".
+events, _ = ask(
+    scripted_cli(
+        'a = sys.argv[1:]\n'
+        "if 'json' in a:\n"
+        "    print(json.dumps({'text': 'Chào anh (đường json).'}))\n"
+        'else:\n'
+        f'    print({TOOLS_LINE!r})\n'
+        f'    print({THOUGHT_LINE!r})\n'
+        'sys.exit(0)\n'
+    ),
+    'hello em',
 )
-_nap_help(path=_hai_duong)
-_evs3, _ = _chay(_hai_duong, 'hello em')
-_fin3 = [e for e in _evs3 if e['type'] == 'final']
-check(
-    'CANARY: streaming-json in ra dòng mà không ra chữ -> thử lại bằng `--output-format '
-    'json`, và lượt chat có câu trả lời',
-    _fin3 and 'đường json' in _fin3[0]['content'],
-    _evs3,
+finals = of_type(events, 'final')
+expect(
+    'CANARY: streaming-json có dòng mà không có chữ thì thử lại bằng `--output-format json`, lượt chat có câu trả lời',
+    finals and 'đường json' in finals[0]['content'],
+    events,
 )
 
-# --- Trần bộ đệm vẫn phải có, kẻo một câu trả lời dài nằm hết trong RAM ---
-check(
-    'bộ đệm chẩn đoán có trần cả hai đầu',
+# Bộ đệm phải có trần, kẻo một câu trả lời dài nằm hết trong RAM.
+expect(
+    'bộ đệm chẩn đoán có trần ở cả hai đầu',
     grok_cli._CHAN_DAU_TOI_DA > 0 and grok_cli._CHAN_DUOI_TOI_DA > 0,
 )
-_chan = grok_cli._chan_moi()
-_chan['so_dong'] = 500
-for _i in range(grok_cli._CHAN_DAU_TOI_DA):
-    _chan['raw'].append(f'đầu {_i}')
-for _i in range(300):
-    _chan['duoi'].append(f'đuôi {_i}')
-_d = grok_cli._chan_dong(_chan)
-check(
-    'giữ cả đầu lẫn đuôi, có dấu cắt ở giữa',
-    _d[0] == 'đầu 0' and _d[-1] == 'đuôi 299' and any('lược' in x for x in _d),
-    _d[:3],
+buffer = grok_cli._chan_moi()
+buffer['so_dong'] = 500
+for n in range(grok_cli._CHAN_DAU_TOI_DA):
+    buffer['raw'].append(f'đầu {n}')
+for n in range(300):
+    buffer['duoi'].append(f'đuôi {n}')
+kept_lines = grok_cli._chan_dong(buffer)
+expect(
+    'giữ cả đầu lẫn đuôi, có dấu lược ở giữa',
+    kept_lines[0] == 'đầu 0'
+    and kept_lines[-1] == 'đuôi 299'
+    and any('lược' in x for x in kept_lines),
+    kept_lines[:3],
 )
-check(
-    'và KHÔNG phình vô hạn',
-    len(_d) <= grok_cli._CHAN_DAU_TOI_DA + grok_cli._CHAN_DUOI_TOI_DA + 1,
-    len(_d),
+expect(
+    'và KHÔNG phình mãi',
+    len(kept_lines) <= grok_cli._CHAN_DAU_TOI_DA + grok_cli._CHAN_DUOI_TOI_DA + 1,
+    len(kept_lines),
 )
 
-# ============================================================
-# 12. MẪU VÀNG: luồng streaming-json THẬT, dán nguyên từ máy người dùng
-# ============================================================
-# Đây là thứ đáng lẽ phải có từ Giai đoạn 0 của kế hoạch, và việc thiếu nó đã đẻ ra bốn bản
-# vá đi vòng quanh. Người dùng chạy trên VPS:
-#
+# ---------- 12. MẪU VÀNG: luồng streaming-json THẬT, chép nguyên từ máy người dùng ----------
+# Thứ lẽ ra phải có ngay từ đầu kế hoạch; thiếu nó sinh ra bốn bản vá đi vòng. Người dùng chạy:
 #     $ grok -p "chào" --output-format streaming-json | tail -5
-#     {"type":"text","data":" nay"}
-#     {"type":"text","data":"?"}
-#     {"type":"available_commands","tools":[...],"commands":[...]}
-#     {"type":"usage","usage":{"input_tokens":9028,...},"signature":"..."}
-#     {"type":"end","stopReason":"end_turn","sessionId":"01a04b69-...","usage":{...}}
-#
-# Ba chỗ lệch so với bảng Naota ĐOÁN, và cái đầu tiên là gốc rễ của cả chuỗi lỗi:
-#
-#   1. Chữ nằm ở khoá `data`, KHÔNG phải `text`. Naota dò `text`/`content`/`delta` nên mọi sự
-#      kiện text trả về chuỗi rỗng - lượt chạy đúng, model trả lời đúng, người dùng thấy ô
-#      trống. Bản cũ vẫn hỏng y nguyên vì `text` là loại ĐÃ BIẾT nên không đi qua đường vớt.
-#   2. Sự kiện `usage` BỌC số liệu trong khoá `usage`; đọc tầng ngoài là mọi lượt vào bảng Mức
-#      dùng với 0 token.
+# Ba chỗ lệch so với bảng Naota ĐOÁN, chỗ đầu là gốc của cả chuỗi lỗi:
+#   1. Chữ nằm ở khoá `data`, KHÔNG phải `text`. Naota dò `text`/`content`/`delta` nên mọi sự kiện
+#      text ra chuỗi rỗng: chạy đúng, model trả lời đúng, người dùng thấy ô trống. Bản cũ vẫn hỏng vì
+#      `text` là kiểu ĐÃ BIẾT nên không qua đường vớt.
+#   2. Sự kiện `usage` BỌC số liệu trong khoá `usage`; đọc tầng ngoài là lượt nào cũng 0 token.
 #   3. Tên khoá token là `input_tokens` / `cache_read_input_tokens`.
-_MAU_VANG = [
+GOLDEN = [
     '{"type":"text","data":"Chào"}',
     '{"type":"text","data":" anh,"}',
     '{"type":"text","data":" khỏe không"}',
@@ -1067,134 +972,122 @@ _MAU_VANG = [
     '{"type":"end","stopReason":"end_turn","sessionId":"01a04b69-8bcc-71c3-8cab-4c2320bd28c2","requestId":"8ffd587e","usage":{"input_tokens":9028,"cache_read_input_tokens":4352,"cache_creation_input_tokens":0,"output_tokens":54,"reasoning_tokens":32,"total_tokens":13434},"num_turns":1,"total_cost_usd":0.020556}',
 ]
 
-_vang = _gia_kich_ban('for l in ' + repr(_MAU_VANG) + ':\n' '    print(l)\n')
-_nap_help(path=_vang)
-_evs_v, _g_v = _chay(_vang, 'chào')
-_fin_v = [e for e in _evs_v if e['type'] == 'final']
-check(
-    'CANARY: luồng THẬT ra đúng câu trả lời - khoá chữ là `data`, và bốn bản trước dò '
-    '`text`/`content`/`delta` nên lượt nào cũng ra ô trống',
-    _fin_v and _fin_v[0]['content'] == 'Chào anh, khỏe không nay?',
-    _fin_v,
+events, engine = ask(scripted_cli(f'for l in {GOLDEN!r}:\n    print(l)\n'), 'chào')
+finals = of_type(events, 'final')
+expect(
+    'CANARY: luồng THẬT ra đúng câu trả lời - khoá chữ là `data`, bốn bản trước dò `text`/`content`/`delta` '
+    'nên lượt nào cũng ô trống',
+    finals and finals[0]['content'] == 'Chào anh, khỏe không nay?',
+    finals,
 )
-check(
-    'CANARY: bảng `available_commands` ở CUỐI luồng không lọt vào câu trả lời',
-    _fin_v and 'run_terminal_command' not in _fin_v[0]['content'],
-    _fin_v,
+expect(
+    'CANARY: bảng `available_commands` ở CUỐI luồng không chui vào câu trả lời',
+    finals and 'run_terminal_command' not in finals[0]['content'],
+    finals,
 )
-
-_us = [e for e in _evs_v if e['type'] == 'usage']
-check('có sự kiện Mức dùng', bool(_us), _evs_v)
-check(
-    'CANARY: đọc đúng token dù số liệu BỌC trong khoá `usage` (đọc tầng ngoài là mọi lượt '
-    'Grok vào bảng Mức dùng với 0 token)',
-    _us and _us[0]['input_tokens'] == 9028 and _us[0]['output_tokens'] == 54,
-    _us[:1],
+usage = of_type(events, 'usage')
+expect('có sự kiện Mức dùng', bool(usage), events)
+expect(
+    'CANARY: đọc đúng token dù số liệu BỌC trong khoá `usage` (đọc tầng ngoài là lượt Grok nào cũng 0 token)',
+    usage and usage[0]['input_tokens'] == 9028 and usage[0]['output_tokens'] == 54,
+    usage[:1],
 )
-check(
-    'đọc đúng token đọc-từ-cache (`cache_read_input_tokens`)',
-    _us and any(e.get('cached') == 4352 for e in _us),
-    _us,
+expect(
+    'đọc đúng token lấy từ cache (`cache_read_input_tokens`)',
+    usage and any(ev.get('cached') == 4352 for ev in usage),
+    usage,
 )
-check(
+expect(
     'tổng token lấy từ `total_tokens` của sự kiện end',
-    any(e.get('total_tokens') == 13434 for e in _us),
-    _us,
+    any(ev.get('total_tokens') == 13434 for ev in usage),
+    usage,
 )
-
-check(
-    'CANARY: nhặt được sessionId từ `end` để lượt sau `--resume` nối đúng mạch',
-    _g_v.session_id == '01a04b69-8bcc-71c3-8cab-4c2320bd28c2',
-    _g_v.session_id,
+expect(
+    'CANARY: lấy được sessionId từ `end` để lượt sau `--resume` đúng mạch',
+    engine.session_id == '01a04b69-8bcc-71c3-8cab-4c2320bd28c2',
+    engine.session_id,
 )
-
-# Và KHÔNG được thử lại lần hai: lượt này ra chữ rồi, chạy thêm là tốn một lượt model.
-check('CANARY: lượt ra chữ thì KHÔNG chạy lại lần hai', len(_fin_v) == 1, _evs_v)
-
-# Grok Build và Antigravity cũng vậy: chữ xem trước ra từng mẩu ngay khi
-# CLI in, đúng thứ tự, TRƯỚC `final`; bảng `available_commands` không lọt vào; `final` vẫn là nguyên câu.
-_dt_v = [e['content'] for e in _evs_v if e['type'] == 'delta']
-check(
+# Và KHÔNG chạy lần hai: lượt đã ra chữ, chạy thêm là tốn thêm một lượt model.
+expect('CANARY: đã ra chữ thì KHÔNG chạy lại lần hai', len(finals) == 1, events)
+# Grok Build (như Antigravity) cho chữ xem trước ra từng mẩu ngay khi CLI in, đúng thứ tự, TRƯỚC
+# `final`; bảng `available_commands` không chui vào; `final` vẫn là nguyên câu.
+pieces = [ev['content'] for ev in events if ev['type'] == 'delta']
+expect(
     'chữ xem trước ra từng mẩu đúng như luồng thật',
-    _dt_v == ['Chào', ' anh,', ' khỏe không', ' nay', '?'],
-    _dt_v,
+    pieces == ['Chào', ' anh,', ' khỏe không', ' nay', '?'],
+    pieces,
 )
-check(
-    'mẩu chữ ra TRƯỚC câu trả lời cuối',
-    _fin_v
-    and max(i for i, e in enumerate(_evs_v) if e['type'] == 'delta') < _evs_v.index(_fin_v[0]),
-    _evs_v,
+expect(
+    'các mẩu chữ đến TRƯỚC câu trả lời cuối',
+    finals
+    and max(i for i, ev in enumerate(events) if ev['type'] == 'delta') < events.index(finals[0]),
+    events,
 )
-check('ghép các mẩu lại đúng bằng câu trả lời cuối', ''.join(_dt_v) == _fin_v[0]['content'])
+expect('nối các mẩu lại đúng bằng câu trả lời cuối', ''.join(pieces) == finals[0]['content'])
 
-grok_cli._HELP_CACHE.update(path=None, text='', ts=0.0)
-grok_cli.find_grok_cli = _that_find
+forget_help()
+grok_cli.find_grok_cli = real_find
 
-
-_CLAUDEMD = Path(ROOT, 'CLAUDE.md').read_text(encoding='utf-8')
-check(
-    'CANARY: CLAUDE.md đã kể tên bộ não mới '
-    '(câu này vào system prompt MỖI LƯỢT CHAT, sai là Naota nói sai với mọi người dùng)',
-    'Grok Build' in _CLAUDEMD and 'Eleven brains' in _CLAUDEMD,
+claude_md = Path(ROOT, 'CLAUDE.md').read_text(encoding='utf-8')
+expect(
+    'CANARY: CLAUDE.md đã nêu tên engine mới (câu này vào system prompt MỖI LƯỢT, sai là Naota nói sai với mọi người)',
+    'Grok Build' in claude_md and 'Eleven brains' in claude_md,
 )
-check('và đã đếm lại số engine CLI', 'three CLI engines' in _CLAUDEMD)
-check(
-    'CANARY: Gemini CLI đã gỡ khỏi system prompt (đường đó đã chết)',
-    'Gemini CLI was removed' in _CLAUDEMD,
+expect('và đã đếm lại số engine CLI', 'three CLI engines' in claude_md)
+expect(
+    'CANARY: Gemini CLI đã bỏ khỏi system prompt (đường đó đã chết)',
+    'Gemini CLI was removed' in claude_md,
 )
 
-
-# ── Luật chặn phải dùng tên tool CỦA GROK ─────────────────────────────────────
-# Lỗi đã gặp: thẻ Grok trên trang Models đỏ với
+# ---------- Luật chặn phải dùng tên tool CỦA GROK ----------
+# Đã gặp: thẻ Grok trên trang Models đỏ với
 #   Error: --deny "NotebookEdit(*)": unsupported tool prefix: NotebookEdit
-# trong khi chat vẫn chạy bình thường. Nguyên nhân: danh sách chặn chép nguyên của Claude
-# Code, kèm NotebookEdit - tool Grok không có. Grok CLI không bỏ qua tên lạ mà TỪ CHỐI cả
-# lượt gọi. Chat thật chạy mức full (không truyền --deny) nên không dính; chỉ lượt chat thử
-# của thẻ Models chạy mức suggest, tức lượt DUY NHẤT đụng danh sách này.
-_TOOL_GROK_CO = {'Write', 'Edit', 'Bash', 'Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Task'}
-_ten_chan = {r.split('(')[0] for bo in grok_cli._LUAT_CHAN.values() for r in bo}
-check(
-    'CANARY: luật chặn chỉ dùng tên tool GROK thật sự có '
-    '(tên lạ làm Grok từ chối cả lượt gọi, không phải bỏ qua)',
-    _ten_chan <= _TOOL_GROK_CO,
-    sorted(_ten_chan - _TOOL_GROK_CO),
+# trong khi chat vẫn chạy. Nguyên do: danh sách chặn chép từ Claude Code, có NotebookEdit mà Grok
+# không có. Grok không bỏ qua tên lạ mà TỪ CHỐI cả lượt. Chat thật chạy full (không --deny) nên
+# không dính; chỉ lượt thử của thẻ Models chạy suggest, tức lượt DUY NHẤT dùng danh sách này.
+GROK_TOOLS = {'Write', 'Edit', 'Bash', 'Read', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Task'}
+rule_names = {rule.split('(')[0] for rules in grok_cli._LUAT_CHAN.values() for rule in rules}
+expect(
+    'CANARY: luật chặn chỉ dùng tên tool GROK thật sự có (tên lạ làm Grok từ chối cả lượt, không bỏ qua)',
+    rule_names <= GROK_TOOLS,
+    sorted(rule_names - GROK_TOOLS),
 )
-check(
-    'NotebookEdit (tool của Claude Code) đã gỡ khỏi luật chặn của Grok',
+expect(
+    'NotebookEdit (tool của Claude Code) đã ra khỏi luật chặn của Grok',
     'NotebookEdit' not in str(grok_cli._LUAT_CHAN),
 )
-# Gỡ NotebookEdit không được phép nới lỏng mức suggest: nó vẫn phải chặn ghi file và lệnh máy.
-check(
-    'mức suggest vẫn chặn đủ ghi file và chạy lệnh',
-    {'Write', 'Edit', 'Bash'} <= {r.split('(')[0] for r in grok_cli._LUAT_CHAN['suggest']},
+# Bỏ NotebookEdit không được làm lỏng nấc suggest: vẫn phải chặn ghi file và chạy lệnh.
+expect(
+    'nấc suggest vẫn chặn đủ ghi file và chạy lệnh',
+    {'Write', 'Edit', 'Bash'} <= {rule.split('(')[0] for rule in grok_cli._LUAT_CHAN['suggest']},
 )
-check('mức full vẫn không chặn gì', grok_cli._LUAT_CHAN['full'] == ())
+expect('nấc full vẫn không chặn gì', grok_cli._LUAT_CHAN['full'] == ())
 
-# no turn cap by default. Only a CLI build without `--permission-mode` (which could stop to ask and
-# hang silently) keeps the 900 s net; NAOTA_GROK_TIMEOUT still sets a cap.
-_co_that, _env_that = grok_cli.co_co, os.environ.pop('NAOTA_GROK_TIMEOUT', None)
+# By default a turn has no cap. Only a CLI build without `--permission-mode` (it could stop to ask
+# and hang without a word) keeps the 900 s net; NAOTA_GROK_TIMEOUT still sets one.
+real_co_co = grok_cli.co_co
+saved_timeout = os.environ.pop('NAOTA_GROK_TIMEOUT', None)
 try:
-    _gc = grok_cli.GrokCLI(cwd='/tmp')
+    capped = grok_cli.GrokCLI(cwd='/tmp')
     grok_cli.co_co = lambda *names: '--permission-mode' in names
-    check('no cap by default when the CLI auto-approves (--permission-mode)', _gc.turn_cap() == 0)
-    grok_cli.co_co = lambda *names: False
-    check(
-        'a CLI without --permission-mode keeps the 900 s net',
-        _gc.turn_cap() == grok_cli.NO_PERMISSION_FLAG_CAP == 900.0,
+    expect(
+        'a CLI that auto-approves (--permission-mode) has no cap by default', capped.turn_cap() == 0
     )
-    for _raw, _want in (('1800', 1800.0), ('0', 0.0), ('abc', 0.0), ('-3', 0.0)):
-        os.environ['NAOTA_GROK_TIMEOUT'] = _raw
-        check(f'NAOTA_GROK_TIMEOUT={_raw!r} -> {_want}', grok_cli.turn_cap_seconds() == _want)
+    grok_cli.co_co = lambda *names: False
+    expect(
+        'without --permission-mode the 900 s net stays',
+        capped.turn_cap() == grok_cli.NO_PERMISSION_FLAG_CAP == 900.0,
+    )
+    for raw, want in (('1800', 1800.0), ('0', 0.0), ('abc', 0.0), ('-3', 0.0)):
+        os.environ['NAOTA_GROK_TIMEOUT'] = raw
+        expect(f'NAOTA_GROK_TIMEOUT={raw!r} gives {want}', grok_cli.turn_cap_seconds() == want)
 finally:
-    grok_cli.co_co = _co_that
-    os.environ.pop('NAOTA_GROK_TIMEOUT', None)
-    if _env_that is not None:
-        os.environ['NAOTA_GROK_TIMEOUT'] = _env_that
-
+    grok_cli.co_co = real_co_co
+    swap_env('NAOTA_GROK_TIMEOUT', saved_timeout)
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + '; '.join(_fails))
+if failed:
+    print(f'ĐỎ {len(failed)} mục: ' + '; '.join(failed))
 else:
     print('XANH: tất cả đều đạt')
-sys.exit(1 if _fails else 0)
+sys.exit(1 if failed else 0)

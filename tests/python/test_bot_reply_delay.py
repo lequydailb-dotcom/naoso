@@ -1,17 +1,19 @@
-"""A live customer bot waits a random few seconds before it sends a reply.
+"""Live customer bots pause for a random few seconds before each reply goes out.
 
-    python tests/run.py bot_reply_delay      (no network, a fake engine, the wait is recorded, never slept)
+    python tests/run.py bot_reply_delay      (offline: a fake engine, waits are recorded, never slept)
 
-A bot that answers every message after the same short time reads as a machine, to the customer and to the platform.
-Each bot has a "random reply time" range (default 3 to 10 seconds) that the form can change. Checks:
-  1. the setting: `reply_delay_s` is cleaned ([min, max] whole seconds 0-60), saved, kept on junk, cleared on blank;
-     `reply_delay_of` gives the bot's range, else 3 to 10, and nothing on the internal API;
-  2. the wait counts composing: a target already passed means no wait at all;
-  3. the live answer function waits once inside the range before a reply; a silent turn, a draft and a caller that
-     did not ask for it (tests, previews) never wait;
-  4. a person who takes the chat during the wait (Take over) gets it: the bot drops the reply and logs why;
-  5. wiring: the live transports ask for the wait, the create route and the form carry the field, both dictionaries
-     have its words.
+Replying to every message after the same tiny delay looks robotic to customers and to the platform.
+So every bot keeps a "random reply time" range, 3 to 10 seconds unless the form says otherwise.
+What is covered here:
+  1. the setting: `reply_delay_s` is normalised to [min, max] whole seconds within 0-60, stored, left
+     alone on junk input and cleared on blank; `reply_delay_of` returns the bot's range or 3 to 10,
+     and zero for the internal API;
+  2. time spent composing is subtracted, so a reply that is already late does not wait at all;
+  3. the live answer function waits exactly once within the range; silent turns, drafts and callers
+     that did not ask for pacing (tests, previews) skip it;
+  4. a human who takes the chat over during the pause wins: the reply is dropped and logged;
+  5. wiring: live transports request the pause, the create route and the form carry the field, and
+     both dictionaries have its words.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -34,59 +36,61 @@ import chatbot_runtime as rt  # noqa: E402
 import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, detail=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(detail)[:300] + ']') if detail and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    note = '  [' + str(detail)[:300] + ']' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failed.append(label)
 
 
-# ---- 1. the setting ------------------------------------------------------------------------------------
-c = chatbot_store.clean_reply_delay
+def stored_range(bot_id):
+    return chatbot_store.get_bot(bot_id)['reply_delay_s']
+
+
+def set_range(bot_id, value):
+    chatbot_store.update_bot(bot_id, {'reply_delay_s': value})
+
+
+def always_top(lo, hi):
+    return hi
+
+
+# 1. Normalising and storing the range.
+clean = chatbot_store.clean_reply_delay
+ACCEPTED = [
+    ('3-10', [3, 10]),
+    (' 3 - 10 ', [3, 10]),
+    ([2, 8], [2, 8]),
+    ('[1, 4]', [1, 4]),
+    ('5', [5, 5]),
+    (7, [7, 7]),
+    ('0-0', [0, 0]),
+]
+REJECTED = ('', None, 'x', '3-61', '1.5-3', '-1-3', '10-3', '1-2-3', True, [True, 2], '[1,', [])
 check(
     "clean: the form's text, a list, its JSON and one number",
-    c('3-10') == [3, 10]
-    and c(' 3 - 10 ') == [3, 10]
-    and c([2, 8]) == [2, 8]
-    and c('[1, 4]') == [1, 4]
-    and c('5') == [5, 5]
-    and c(7) == [7, 7]
-    and c('0-0') == [0, 0],
-    (c('3-10'), c('5')),
+    all(clean(raw) == want for raw, want in ACCEPTED),
+    (clean('3-10'), clean('5')),
 )
 check(
     'clean: blank, junk, fractions, out of range, reversed and booleans are unset',
-    all(
-        c(v) is None
-        for v in (
-            '',
-            None,
-            'x',
-            '3-61',
-            '1.5-3',
-            '-1-3',
-            '10-3',
-            '1-2-3',
-            True,
-            [True, 2],
-            '[1,',
-            [],
-        )
-    ),
+    all(clean(raw) is None for raw in REJECTED),
 )
-check('clean: the top of the range is allowed', c('60-60') == [60, 60] and c('0-60') == [0, 60])
+check(
+    'clean: the top of the range is allowed',
+    clean('60-60') == [60, 60] and clean('0-60') == [0, 60],
+)
 check(
     'clean: NaN and infinity are unset, not an error',
-    c('[1e999, 5]') is None and c([float('nan'), 5]) is None and c(float('inf')) is None,
+    clean('[1e999, 5]') is None
+    and clean([float('nan'), 5]) is None
+    and clean(float('inf')) is None,
 )
 
-bid, err = chatbot_store.create_bot(
+lan_id, create_error = chatbot_store.create_bot(
     {
         'name': 'Lan',
         'agent_slug': 'lan',
@@ -97,44 +101,41 @@ bid, err = chatbot_store.create_bot(
 )
 check(
     '(setup) bot created with a range',
-    bool(bid) and not err and chatbot_store.get_bot(bid)['reply_delay_s'] == [4, 9],
-    err,
+    bool(lan_id) and not create_error and stored_range(lan_id) == [4, 9],
+    create_error,
 )
-chatbot_store.update_bot(bid, {'reply_delay_s': 'abc'})
-check(
-    'update: an unreadable range keeps the old one',
-    chatbot_store.get_bot(bid)['reply_delay_s'] == [4, 9],
-)
-chatbot_store.update_bot(bid, {'reply_delay_s': '0-0'})
-check(
-    'update: 0 to 0 is kept (answer at once)', chatbot_store.get_bot(bid)['reply_delay_s'] == [0, 0]
-)
-chatbot_store.update_bot(bid, {'reply_delay_s': ''})
-check('update: blank clears it', chatbot_store.get_bot(bid)['reply_delay_s'] is None)
-bid2, _ = chatbot_store.create_bot(
+set_range(lan_id, 'abc')
+check('update: an unreadable range keeps the old one', stored_range(lan_id) == [4, 9])
+set_range(lan_id, '0-0')
+check('update: 0 to 0 is kept (answer at once)', stored_range(lan_id) == [0, 0])
+set_range(lan_id, '')
+check('update: blank clears it', stored_range(lan_id) is None)
+mai_id, _ = chatbot_store.create_bot(
     {'name': 'Mai', 'agent_slug': 'mai', 'brain': 'b', 'muc_quyen': 'suggest'}
 )
 check(
-    'a new bot without the field is unset', chatbot_store.get_bot(bid2).get('reply_delay_s') is None
+    'a new bot without the field is unset',
+    chatbot_store.get_bot(mai_id).get('reply_delay_s') is None,
 )
 
-of = chatbot_store.reply_delay_of
+range_of = chatbot_store.reply_delay_of
 check(
-    'default: 3 to 10 seconds', of({}, 'telegram') == chatbot_store.DEFAULT_REPLY_DELAY_S == (3, 10)
+    'default: 3 to 10 seconds',
+    range_of({}, 'telegram') == chatbot_store.DEFAULT_REPLY_DELAY_S == (3, 10),
 )
-check("the bot's own range", of({'reply_delay_s': [2, 5]}, 'messenger') == (2, 5))
+check("the bot's own range", range_of({'reply_delay_s': [2, 5]}, 'messenger') == (2, 5))
 check(
     'a broken stored value falls back to the default',
-    of({'reply_delay_s': 'zz'}, 'zalo') == (3, 10),
+    range_of({'reply_delay_s': 'zz'}, 'zalo') == (3, 10),
 )
 check(
     "the internal API never waits: a caller's HTTP request is waiting",
-    of({'reply_delay_s': [5, 9]}, 'api') == (0, 0),
+    range_of({'reply_delay_s': [5, 9]}, 'api') == (0, 0),
 )
 
-# ---- 2. composing counts toward the wait ---------------------------------------------------------------
-old_pick = rt._reply_pick
-rt._reply_pick = lambda lo, hi: hi
+# 2. Composing time is part of the wait.
+real_pick = rt._reply_pick
+rt._reply_pick = always_top
 check(
     'the wait is the target minus what composing took',
     rt.reply_wait_seconds({'reply_delay_s': [3, 10]}, 'zalo', 4) == 6,
@@ -144,50 +145,53 @@ check(
     rt.reply_wait_seconds({}, 'zalo', 12) == 0,
 )
 check('0 to 0 never waits', rt.reply_wait_seconds({'reply_delay_s': [0, 0]}, 'zalo', 0) == 0)
-rt._reply_pick = old_pick
-seen = set()
+rt._reply_pick = real_pick
+
+rounded_waits = set()
 for _ in range(200):
-    w = rt.reply_wait_seconds({'reply_delay_s': [3, 10]}, 'zalo', 0)
-    seen.add(round(w))
-    if not 3 <= w <= 10:
+    wait = rt.reply_wait_seconds({'reply_delay_s': [3, 10]}, 'zalo', 0)
+    rounded_waits.add(round(wait))
+    if not 3 <= wait <= 10:
         break
 check(
     'the real pick stays inside the range and varies',
-    min(seen) >= 3 and max(seen) <= 10 and len(seen) >= 5,
-    seen,
+    min(rounded_waits) >= 3 and max(rounded_waits) <= 10 and len(rounded_waits) >= 5,
+    rounded_waits,
 )
 
-# ---- 3-4. the live turn --------------------------------------------------------------------------------
-BRAIN = Path(tempfile.mkdtemp(prefix='naota-reply-delay-brain-'))
-REPLY = {'text': 'Dạ shop còn hàng ạ.'}
+# 3-4. Real turns through the live answer function.
+BRAIN_DIR = Path(tempfile.mkdtemp(prefix='naota-reply-delay-brain-'))
+NORMAL_REPLY = 'Dạ shop còn hàng ạ.'
+engine_reply = {'text': NORMAL_REPLY}
 
 
-async def engine(text, meta, progress, *, channel='', bot=None, **kw):
-    return {'text': REPLY['text'], 'files': []}
+async def fake_engine(text, meta, progress, *, channel='', bot=None, **kw):
+    return {'text': engine_reply['text'], 'files': []}
 
 
 rt.wire(
-    answer=engine,
-    brain_root=lambda b: str(BRAIN),
+    answer=fake_engine,
+    brain_root=lambda b: str(BRAIN_DIR),
     read_agent=lambda br, slug: ({'name': 'Lan', 'role': 'Bán hàng'}, 'Trả lời ngắn.'),
     session_probe=lambda key: ('sid', 0),
     session_undo=lambda key, keep: None,
 )
-chatbot_store.update_bot(bid, {'reply_delay_s': '3-10'})
-SLEPT = []
-ON_SLEEP = []
+set_range(lan_id, '3-10')
+
+waits_seen = []
+during_wait = []
 
 
-async def fake_sleep(s):
-    SLEPT.append(s)
-    for fn in ON_SLEEP:
-        fn()
+async def recording_sleep(seconds):
+    waits_seen.append(seconds)
+    for hook in during_wait:
+        hook()
 
 
-rt._reply_sleep = fake_sleep
-live = rt._make_answer_fn(bid, reply_delay=True)
-plain = rt._make_answer_fn(bid)
-M = {
+rt._reply_sleep = recording_sleep
+paced_answer = rt._make_answer_fn(lan_id, reply_delay=True)
+unpaced_answer = rt._make_answer_fn(lan_id)
+TELEGRAM_META = {
     'chat_id': '900',
     'chat_type': 'private',
     'user_id': '900',
@@ -199,159 +203,187 @@ M = {
 }
 
 
-def turn(fn, text, **more):
-    SLEPT.clear()
-    return asyncio.run(fn(text, dict(M, **more)))
+def send(answer_fn, text, **meta_overrides):
+    waits_seen.clear()
+    return asyncio.run(answer_fn(text, dict(TELEGRAM_META, **meta_overrides)))
 
 
-# The pick is pinned to the top of the range: the wait is that minus composing time, and composing a fake answer on a
-# busy CI machine can take a second, so a random pick near 3 could legitimately wait under any fixed floor.
-rt._reply_pick = lambda lo, hi: hi
-out = turn(live, 'Còn hàng không em?')
-rt._reply_pick = old_pick
-check('live: the reply goes out', (out or {}).get('text') == REPLY['text'], out)
+def field(result, key):
+    return (result or {}).get(key)
+
+
+def ai_message_count(conv_id):
+    return sum(1 for msg in conversations.tin_nhan(conv_id) if msg['sender_type'] == 'ai')
+
+
+def last_skip_reason():
+    return (chatbot_log.doc(lan_id, 1) or [{}])[-1].get('bo_qua')
+
+
+# Pinning the pick to the top keeps this stable: the measured wait is the pick minus composing time,
+# and a slow CI box can spend a second composing, so a low random pick could dip under any floor.
+rt._reply_pick = always_top
+result = send(paced_answer, 'Còn hàng không em?')
+rt._reply_pick = real_pick
+check('live: the reply goes out', field(result, 'text') == NORMAL_REPLY, result)
 check(
     'live: it waited once, the target minus composing',
-    len(SLEPT) == 1 and 5 <= SLEPT[0] <= 10,
-    SLEPT,
+    len(waits_seen) == 1 and 5 <= waits_seen[0] <= 10,
+    waits_seen,
 )
 
-out = turn(plain, 'Còn hàng không em?', message_id='m2')
+result = send(unpaced_answer, 'Còn hàng không em?', message_id='m2')
 check(
     'a caller that did not ask (tests, previews) never waits',
-    (out or {}).get('text') and SLEPT == [],
-    SLEPT,
+    field(result, 'text') and waits_seen == [],
+    waits_seen,
 )
 
-chatbot_store.update_bot(bid, {'reply_delay_s': '0-0'})
-out = turn(live, 'Ship tỉnh không em?', message_id='m3')
-check('0 to 0: the live bot answers at once', (out or {}).get('text') and SLEPT == [], SLEPT)
-chatbot_store.update_bot(bid, {'reply_delay_s': '3-10'})
+set_range(lan_id, '0-0')
+result = send(paced_answer, 'Ship tỉnh không em?', message_id='m3')
+check(
+    '0 to 0: the live bot answers at once',
+    field(result, 'text') and waits_seen == [],
+    waits_seen,
+)
+set_range(lan_id, '3-10')
 
-REPLY['text'] = '[IM_LANG]'
-out = turn(live, 'ok', message_id='m4')
-check('a silent turn never waits', (out or {}).get('im_lang') and SLEPT == [], (out, SLEPT))
-REPLY['text'] = 'Dạ shop còn hàng ạ.'
+engine_reply['text'] = '[IM_LANG]'
+result = send(paced_answer, 'ok', message_id='m4')
+check(
+    'a silent turn never waits',
+    field(result, 'im_lang') and waits_seen == [],
+    (result, waits_seen),
+)
+engine_reply['text'] = NORMAL_REPLY
 
-conv = [x for x in conversations.danh_sach(limit=50) if x.get('external_chat_id') == '900']
-cid = conv[0]['id'] if conv else 0
-check('(setup) the turns made a conversation', bool(cid), conv)
-conversations.dat_che_do(cid, 'draft')
-out = turn(live, 'Giá bao nhiêu em?', message_id='m5')
+matching = [c for c in conversations.danh_sach(limit=50) if c.get('external_chat_id') == '900']
+conv_id = matching[0]['id'] if matching else 0
+check('(setup) the turns made a conversation', bool(conv_id), matching)
+conversations.dat_che_do(conv_id, 'draft')
+result = send(paced_answer, 'Giá bao nhiêu em?', message_id='m5')
 check(
     'a draft waits for the owner, not the customer: no wait',
-    (out or {}).get('draft') and SLEPT == [],
-    (out, SLEPT),
+    field(result, 'draft') and waits_seen == [],
+    (result, waits_seen),
 )
 
-conversations.dat_che_do(cid, 'ai')
-ON_SLEEP.append(lambda: conversations.dat_che_do(cid, 'human'))
-n_ai = sum(1 for m in conversations.tin_nhan(cid) if m['sender_type'] == 'ai')
-out = turn(live, 'Có màu đỏ không em?', message_id='m6')
-ON_SLEEP.clear()
+conversations.dat_che_do(conv_id, 'ai')
+during_wait.append(lambda: conversations.dat_che_do(conv_id, 'human'))
+ai_before = ai_message_count(conv_id)
+result = send(paced_answer, 'Có màu đỏ không em?', message_id='m6')
+during_wait.clear()
 check(
     'Take over during the wait: the bot does not send',
-    (out or {}).get('im_lang') and not (out or {}).get('text') and len(SLEPT) == 1,
-    (out, SLEPT),
+    field(result, 'im_lang') and not field(result, 'text') and len(waits_seen) == 1,
+    (result, waits_seen),
 )
+check("...nor writes the reply as the bot's words", ai_message_count(conv_id) == ai_before)
+last_entry = (chatbot_log.doc(lan_id, 1) or [{}])[-1]
 check(
-    "...nor writes the reply as the bot's words",
-    sum(1 for m in conversations.tin_nhan(cid) if m['sender_type'] == 'ai') == n_ai,
+    '...and the bot log says why',
+    last_entry.get('bo_qua') == 'taken_over_while_waiting',
+    last_entry,
 )
-last = (chatbot_log.doc(bid, 1) or [{}])[-1]
-check('...and the bot log says why', last.get('bo_qua') == 'taken_over_while_waiting', last)
-conversations.dat_che_do(cid, 'ai')
+conversations.dat_che_do(conv_id, 'ai')
 
-# Personal Zalo: the bot speaks from the owner's own account. The owner answering by hand from the Zalo app is noted by
-# the channel (`zalo_personal_channel._TAY`), not as staff, and that must stop the bot's reply too.
+# On personal Zalo the bot talks through the owner's own account. When the owner types a reply in
+# the Zalo app, the channel records it in `zalo_personal_channel._TAY` (not as a staff takeover),
+# and that also has to cancel the pending bot reply.
 import zalo_personal_channel as zc  # noqa: E402
 
-ZM = dict(
-    M,
+ZALO_META = dict(
+    TELEGRAM_META,
     chat_id='901',
     user_id='901',
     account_id='zc-test',
     platform='zalo_personal',
     _kenh='zalo_personal',
 )
-ON_SLEEP.append(lambda: zc._TAY.__setitem__(('zc-test', '901'), time.time()))
-out = turn(live, 'Còn size M không em?', **ZM)
-ON_SLEEP.clear()
+during_wait.append(lambda: zc._TAY.__setitem__(('zc-test', '901'), time.time()))
+result = send(paced_answer, 'Còn size M không em?', **ZALO_META)
+during_wait.clear()
 check(
     "personal Zalo: the owner answering by hand during the wait drops the bot's reply",
-    (out or {}).get('im_lang') and not (out or {}).get('text') and len(SLEPT) == 1,
-    (out, SLEPT),
+    field(result, 'im_lang') and not field(result, 'text') and len(waits_seen) == 1,
+    (result, waits_seen),
 )
-check(
-    '...and the bot log says why',
-    (chatbot_log.doc(bid, 1) or [{}])[-1].get('bo_qua') == 'taken_over_while_waiting',
+check('...and the bot log says why', last_skip_reason() == 'taken_over_while_waiting')
+
+GROUP_META = dict(
+    ZALO_META, chat_id='g-902', user_id='u-77', chat_type='group', chat_title='Nhóm khách sỉ'
 )
-GM = dict(ZM, chat_id='g-902', user_id='u-77', chat_type='group', chat_title='Nhóm khách sỉ')
 zc._TAY.__setitem__(('zc-test', 'g-902'), time.time())
 check(
     'personal Zalo group: the owner talking in the group does not silence the bot',
     not rt._person_took_over(
-        chatbot_store.get_bot(bid), GM, 'zalo_personal', 'zc-test', 'g-902', since=1.0
+        chatbot_store.get_bot(lan_id), GROUP_META, 'zalo_personal', 'zc-test', 'g-902', since=1.0
     ),
 )
 zc._TAY.__setitem__(('zc-test', '901'), 5.0)
 check(
     'personal Zalo: a hand reply from before the turn began does not count',
     not rt._person_took_over(
-        chatbot_store.get_bot(bid), ZM, 'zalo_personal', 'zc-test', '901', since=10.0
+        chatbot_store.get_bot(lan_id), ZALO_META, 'zalo_personal', 'zc-test', '901', since=10.0
     ),
 )
 
-# ---- 5. wiring -----------------------------------------------------------------------------------------
-rt_src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
-check('the live transports ask for the wait', '_make_answer_fn(bot_id, reply_delay=True)' in rt_src)
+# 5. Wiring in the server, the form and the dictionaries.
+runtime_code = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
+main_code = (SERVER / 'main.py').read_text(encoding='utf-8')
+check(
+    'the live transports ask for the wait',
+    '_make_answer_fn(bot_id, reply_delay=True)' in runtime_code,
+)
 check(
     "only the test suite's flag skips the real wait (other tests drive live bots)",
     "_reply_sleep = asyncio.sleep if os.environ.get('NAOTA_NO_REPLY_DELAY') != '1' else _no_reply_sleep"
-    in rt_src
-    and '"NAOTA_NO_REPLY_DELAY"' not in (SERVER / 'main.py').read_text(encoding='utf-8'),
+    in runtime_code
+    and '"NAOTA_NO_REPLY_DELAY"' not in main_code,
 )
 check(
     'the wait sits before the stale-turn check (a customer writing again gets one answer)',
-    rt_src.index('await _pace_reply(')
-    < rt_src.index('if not failure and reply and _luot_cu(meta):'),
+    runtime_code.index('await _pace_reply(')
+    < runtime_code.index('if not failure and reply and _luot_cu(meta):'),
 )
-main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'create route takes the field',
-    'reply_delay_s: str = Form("")' in main_src and '"reply_delay_s": reply_delay_s' in main_src,
+    'reply_delay_s: str = Form("")' in main_code and '"reply_delay_s": reply_delay_s' in main_code,
 )
 check('update accepts the field', 'reply_delay_s' in chatbot_store._PATCHABLE)
-js = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
+
+FORM_SNIPPETS = (
+    "box('cbDelayMin', 0, '3'",
+    "box('cbDelayMax', 1, '10'",
+    'reply_delay_s: timing.delay,',
+    "return { error: 'cb.reply_delay_sai' }",
+    'if (timing.error) return alert(window.t(timing.error));',
+)
+form_code = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
 check(
     'form: two number boxes, checked and saved',
-    "box('cbDelayMin', 0, '3'" in js
-    and "box('cbDelayMax', 1, '10'" in js
-    and 'reply_delay_s: timing.delay,' in js
-    and "return { error: 'cb.reply_delay_sai' }" in js
-    and 'if (timing.error) return alert(window.t(timing.error));' in js,
+    all(snippet in form_code for snippet in FORM_SNIPPETS),
+)
+
+DICTIONARY_KEYS = (
+    'cb.reply_delay',
+    'cb.reply_delay_to',
+    'cb.reply_delay_unit',
+    'cb.reply_delay_min',
+    'cb.reply_delay_max',
+    'cb.hint_reply_delay',
+    'cb.reply_delay_sai',
 )
 for lang in ('vi', 'en'):
-    d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
+    words = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
     check(
         f"i18n {lang}: the control's words exist",
-        all(
-            d.get(k)
-            for k in (
-                'cb.reply_delay',
-                'cb.reply_delay_to',
-                'cb.reply_delay_unit',
-                'cb.reply_delay_min',
-                'cb.reply_delay_max',
-                'cb.hint_reply_delay',
-                'cb.reply_delay_sai',
-            )
-        ),
+        all(words.get(key) for key in DICTIONARY_KEYS),
     )
 
 check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if failed:
+    print(f'\n{len(failed)} FAIL')
     sys.exit(1)
 print('\nPASS')

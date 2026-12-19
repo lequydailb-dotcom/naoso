@@ -1,58 +1,57 @@
-"""A per-machine on/off switch for scheduled work.
+"""Scheduled work can be turned off on one machine without touching the others.
 
-    python tests/python/test_schedules_this_machine.py      (no network)
+Run alone (needs no network): python tests/python/test_schedules_this_machine.py
 
-Reminders and loops travel to every machine with the brain repo, so each machine that ran Naota
-fired the same job once more. The switch is kept in settings.json, which never syncs: turning it
-off on one machine leaves the schedule running on the others.
+The brain repo carries reminders and loops to every machine that clones it, so with Naota open
+on two machines a job fired twice. The on/off flag therefore lives in settings.json, a file that
+is never synced: switching it off here keeps the schedule alive on every other machine.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402
 import asyncio
 import os
 import sys
-import tempfile
+from tempfile import mkdtemp
 
-os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-sched-here-')
+os.environ['NAOTA_STATE_DIR'] = mkdtemp(prefix='naota-sched-here-')
 
 import config as cfgmod  # noqa: E402
 import main  # noqa: E402
 
-failed_names = []
+failed = []
 
 
-def check(name, passed):
-    print(('ok   ' if passed else 'FAIL ') + name)
+def check(label, passed):
+    print(f'{"ok  " if passed else "FAIL"} {label}')
     if not passed:
-        failed_names.append(name)
+        failed.append(label)
 
 
-def flip_switch(value):
-    return asyncio.run(main.schedules_this_machine_set(runs=value))
+def set_runs(flag):
+    return asyncio.run(main.schedules_this_machine_set(runs=flag))
 
 
-# Behaviour of the switch itself.
+def runs_here_from_api():
+    return asyncio.run(main.schedules_this_machine_get())['runs']
+
+
+# The flag: default, off, stored locally, read back, on again.
 check('runs by default', main.schedules_run_here() is True)
-reply = flip_switch('0')
-check('switch off answers runs=false', reply == {'ok': True, 'runs': False})
-check(
-    'off is stored in local settings',
-    cfgmod.read_settings().get('schedules_off_here') is True,
-)
-check('off is read back', asyncio.run(main.schedules_this_machine_get())['runs'] is False)
-flip_switch('1')
+check('switch off answers runs=false', set_runs('0') == {'ok': True, 'runs': False})
+check('off is stored in local settings', cfgmod.read_settings().get('schedules_off_here') is True)
+check('off is read back', runs_here_from_api() is False)
+set_runs('1')
 check('switch back on', main.schedules_run_here() is True)
 
-# Both tick loops in main.py must ask the switch before firing.
-main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
-gated_ticks = (
+# main.py: the reminder tick and the loop tick each look at the flag before they fire.
+source = (SERVER / 'main.py').read_text(encoding='utf-8')
+for label, owner in (
     ('reminder tick is gated', 'reminders_feature'),
     ('loop tick is gated', 'loop_feature'),
-)
-for label, feature in gated_ticks:
-    expected = f'if schedules_run_here():\n        await {feature}.tick()'
-    check(label, expected in main_source)
+):
+    check(label, f'if schedules_run_here():\n        await {owner}.tick()' in source)
 
-if failed_names:
+if not failed:
+    print('ALL OK')
+else:
     sys.exit(1)
-print('ALL OK')

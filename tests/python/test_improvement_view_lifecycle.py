@@ -1,4 +1,4 @@
-"""Stop/next consumers must own genuine v4 reservations, without native queries."""
+"""Stop and next-slot logic must respect real v4 view reservations; no native query is made."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -16,174 +16,168 @@ from improvement_trial_service import OwnerTrialService
 import test_improvement_view_reservations as reservations
 import test_improvement_view_sources as sources
 
+STILL_OPEN = 'pending|incomplete'
+REFUND_ROW = (
+    'SELECT c.* FROM agent_calls c JOIN improvement_trial_attempts a ON a.call_id=c.id '
+    'WHERE a.trial_id=? AND a.brain_id=?'
+)
+SECOND_APPROACH = 'Retain owner rules.\nCheck all unmatched rows in a second approach.\n'
+
+
+def row_count(connection, table):
+    return connection.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+
 
 class ViewLifecycleTests(sources.SourceFixture, unittest.IsolatedAsyncioTestCase):
-    request = reservations.ViewReservationTests.request
-    load = reservations.ViewReservationTests.load
-    bound = reservations.ViewReservationTests.bound
-    live_request = reservations.ViewReservationTests.live_request
+    # Fixture helpers borrowed by name from the reservation suite.
+    donor = reservations.ViewReservationTests
+    request = donor.request
+    load = donor.load
+    bound = donor.bound
+    live_request = donor.live_request
+    del donor
+
+    @property
+    def experiment_id(self):
+        return self.comparison['experiment_id']
 
     def lifecycle(self):
         trials, metadata = self.bound()
-        owner_service = OwnerTrialService(self.host)
-        self.addAsyncCleanup(owner_service.close)
-        service = ExperimentService(self.f.plans, owner_service)
-        self.addAsyncCleanup(service.close)
-        return trials, metadata, service
+        trial_service = OwnerTrialService(self.host)
+        self.addAsyncCleanup(trial_service.close)
+        experiments = ExperimentService(self.f.plans, trial_service)
+        self.addAsyncCleanup(experiments.close)
+        return trials, metadata, experiments
 
-    async def test_stop_cancels_and_refunds_actual_view_trial_before_finishing_experiment(self):
-        trials, metadata, service = self.lifecycle()
-        request = self.live_request(metadata)
-        reserved = trials.reserve(self.owner, request, event_key='view-lifecycle-genuine-reserve')
+    def reserve_live(self, trials, metadata, event_key):
+        return trials.reserve(self.owner, self.live_request(metadata), event_key=event_key)
+
+    def assert_next_slot_blocked(self, experiments, event_key):
+        with self.assertRaisesRegex(IM.ConflictError, STILL_OPEN):
+            experiments._next_slot(
+                self.owner, self.experiment_id, self.comparison['id'], self.generation(), event_key
+            )
+
+    async def test_stop_cancels_and_refunds_the_view_trial_before_the_experiment_ends(self):
+        trials, metadata, experiments = self.lifecycle()
+        reserved = self.reserve_live(trials, metadata, 'view-lifecycle-genuine-reserve')
         self.host.revoke(
-            self.owner,
-            self.comparison['experiment_id'],
-            expected_generation=1,
-            event_key='view-lifecycle-revoke',
+            self.owner, self.experiment_id, expected_generation=1, event_key='view-lifecycle-revoke'
         )
         self.assets.set_policy(
             self.owner, 'off', expected_version=0, event_key='view-lifecycle-off'
         )
-        with patch.object(
+        no_observation = patch.object(
             self.host,
             '_snapshot_observe',
             side_effect=AssertionError('Stop cannot observe revoked sources'),
-        ):
-            stopped = await service.cancel(
+        )
+        with no_observation:
+            stopped = await experiments.cancel(
                 self.owner,
-                self.comparison['experiment_id'],
+                self.experiment_id,
                 expected_generation=self.generation(),
                 event_key='view-lifecycle-owner-stop',
             )
         self.assertEqual(stopped['current']['phase'], 'cancelled')
         self.assertEqual(trials.get(self.owner, reserved['trial_id'])['status'], 'cancelled')
         with closing(self.assets.store._conn()) as connection:
-            call = connection.execute(
-                'SELECT c.* FROM agent_calls c JOIN improvement_trial_attempts a ON a.call_id=c.id '
-                'WHERE a.trial_id=? AND a.brain_id=?',
-                (reserved['trial_id'], self.owner.brain_id),
+            ledger_row = connection.execute(
+                REFUND_ROW, (reserved['trial_id'], self.owner.brain_id)
             ).fetchone()
-        self.assertIsNone(call['engine_at'])
-        self.assertEqual(call['status'], 'refunded')
+        self.assertIsNone(ledger_row['engine_at'])
+        self.assertEqual(ledger_row['status'], 'refunded')
 
-    async def test_pending_actual_view_cell_cannot_be_omitted_by_next_slot_reader(self):
-        trials, metadata, service = self.lifecycle()
-        trials.reserve(
-            self.owner, self.live_request(metadata), event_key='view-lifecycle-pending-reserve'
-        )
-        with self.assertRaisesRegex(IM.ConflictError, 'pending|incomplete'):
-            service._next_slot(
-                self.owner,
-                self.comparison['experiment_id'],
-                self.comparison['id'],
-                self.generation(),
-                'view-lifecycle-next-while-pending',
-            )
+    async def test_next_slot_cannot_skip_a_pending_view_cell(self):
+        trials, metadata, experiments = self.lifecycle()
+        self.reserve_live(trials, metadata, 'view-lifecycle-pending-reserve')
+        self.assert_next_slot_blocked(experiments, 'view-lifecycle-next-while-pending')
 
-    async def test_terminal_actual_view_without_published_result_cannot_burn_next_cell(self):
-        trials, metadata, service = self.lifecycle()
-        reserved = trials.reserve(
-            self.owner, self.live_request(metadata), event_key='view-lifecycle-cancel-before-query'
-        )
+    async def test_finished_view_cell_without_a_result_does_not_free_the_next_slot(self):
+        trials, metadata, experiments = self.lifecycle()
+        reserved = self.reserve_live(trials, metadata, 'view-lifecycle-cancel-before-query')
         trials.cancel(
             self.owner,
             reserved['trial_id'],
             expected_generation=reserved['generation'],
             event_key='view-lifecycle-cancel-one',
         )
-        with self.assertRaisesRegex(IM.ConflictError, 'pending|incomplete'):
-            service._next_slot(
-                self.owner,
-                self.comparison['experiment_id'],
-                self.comparison['id'],
-                self.generation(),
-                'view-lifecycle-next-terminal-no-result',
-            )
+        self.assert_next_slot_blocked(experiments, 'view-lifecycle-next-terminal-no-result')
 
-    async def test_legacy_and_view_comparisons_share_one_actual_snapshot_budget(self):
-        trials, metadata, service = self.lifecycle()
+    def freeze_second_legacy_comparison(self):
+        """Author, authorise, bind and freeze a second arm as an old-style comparison."""
         plans = self.f.plans
-        candidate = plans.authoring.stage(
+        draft = plans.authoring.stage(
             self.owner,
-            self.comparison['experiment_id'],
-            self.body_patch(
-                'Retain owner rules.\nCheck all unmatched rows in a second approach.\n'
-            ),
+            self.experiment_id,
+            self.body_patch(SECOND_APPROACH),
             event_key='view-lifecycle-second-genuine-draft',
         )
         authority = plans.authoring.authorize_diff(
             self.owner,
-            candidate['candidate_id'],
+            draft['candidate_id'],
             expected_generation=1,
-            before_hash=candidate['base_hash'],
-            after_hash=candidate['content_hash'],
+            before_hash=draft['base_hash'],
+            after_hash=draft['content_hash'],
             event_key='view-lifecycle-second-exact-diff',
         )
         arm = plans.bind_arm(
             self.owner,
-            self.comparison['experiment_id'],
-            candidate['candidate_id'],
+            self.experiment_id,
+            draft['candidate_id'],
             authority['authority_id'],
             expected_generation=self.generation(),
             event_key='view-lifecycle-second-arm',
         )
-        second = plans.freeze(
+        return plans.freeze(
             self.owner,
-            self.comparison['experiment_id'],
+            self.experiment_id,
             arm['ordinal'],
             'tuning',
             expected_generation=arm['generation'],
             event_key='view-lifecycle-second-legacy-comparison',
         )
-        matrix = json.loads(self.assets.blobs.read(self.owner.brain_id, second['matrix_hash']))
-        position = next(
-            index
-            for index in range(second['cell_count'])
-            if matrix_cell(matrix, index)['variant'] == 'baseline'
+
+    async def test_legacy_and_view_comparisons_draw_on_one_snapshot_budget(self):
+        trials, metadata, experiments = self.lifecycle()
+        legacy = self.freeze_second_legacy_comparison()
+        matrix = json.loads(self.assets.blobs.read(self.owner.brain_id, legacy['matrix_hash']))
+        baseline_cell = next(
+            cell
+            for cell in range(legacy['cell_count'])
+            if matrix_cell(matrix, cell)['variant'] == 'baseline'
         )
-        with patch.object(
+        supported = patch.object(
             ClaudeTrialAdapter,
             'verify',
             return_value={'supported': True, 'capability_hash': 'c' * 64},
-        ):
-            ExperimentAdmission(plans).admit(
+        )
+        with supported:
+            ExperimentAdmission(self.f.plans).admit(
                 self.owner,
-                self.comparison['experiment_id'],
-                second['comparison_id'],
-                position,
+                self.experiment_id,
+                legacy['comparison_id'],
+                baseline_cell,
                 expected_generation=self.generation(),
                 event_key='view-lifecycle-genuine-legacy-reservation',
             )
-        trials.reserve(
-            self.owner,
-            self.live_request(metadata),
-            event_key='view-lifecycle-genuine-view-reservation',
-        )
+        self.reserve_live(trials, metadata, 'view-lifecycle-genuine-view-reservation')
+
+        brain_id = self.owner.brain_id
         with closing(self.assets.store._conn()) as connection:
-            self.assertEqual(
-                connection.execute(
-                    'SELECT count(*) FROM improvement_experiment_trial_links'
-                ).fetchone()[0],
-                1,
-            )
-            self.assertEqual(
-                connection.execute('SELECT count(*) FROM improvement_view_trial_links').fetchone()[
-                    0
-                ],
-                1,
-            )
-            actual = service._snapshot(
-                connection, self.owner.brain_id, self.comparison['experiment_id']
-            )
-            self.assertEqual(
-                {row['comparison_id'] for row in actual[0] if 'comparison_id' in row},
-                {self.comparison['id'], second['comparison_id']},
-            )
+            for link_table in (
+                'improvement_experiment_trial_links',
+                'improvement_view_trial_links',
+            ):
+                self.assertEqual(row_count(connection, link_table), 1)
+            history = experiments._snapshot(connection, brain_id, self.experiment_id)
+            seen = {row['comparison_id'] for row in history[0] if 'comparison_id' in row}
+            self.assertEqual(seen, {self.comparison['id'], legacy['comparison_id']})
             with (
                 patch('improvement_experiment_service.MAX_COMPARISON_TRIALS', 1),
                 self.assertRaisesRegex(IM.ConflictError, 'experiment_trial_history_changed'),
             ):
-                service._snapshot(connection, self.owner.brain_id, self.comparison['experiment_id'])
+                experiments._snapshot(connection, brain_id, self.experiment_id)
 
 
 if __name__ == '__main__':

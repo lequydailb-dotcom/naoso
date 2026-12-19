@@ -1,20 +1,20 @@
-"""Stop in a web chat drops what the stopped turn would have started by itself, and nothing else.
+"""Pressing Stop in a web chat cancels what the stopped turn would have kicked off on its own, and only that.
 
-Before: messages typed while an answer was running started a fresh turn right after the owner
-pressed Stop, a naota_job op=then instruction from the stopped turn stayed pending for up to an
-hour and then latched onto a later turn's job, and a scheduled quota re-run of the chat still
-fired. The first fix cleared far too much (every job's follow-up, GitHub fix rounds, earlier
-jobs' follow-ups waiting for the chat), so this one is narrow:
+The old behaviour: messages typed during an answer opened a new turn the moment the owner pressed
+Stop, a naota_job op=then instruction left by the stopped turn sat pending for up to an hour and
+then attached itself to a later turn's job, and a scheduled quota re-run of the chat still went
+off. A first fix swept far too wide (every job's follow-up, GitHub fix rounds, follow-ups of older
+jobs waiting on the chat), so the current rule is narrow:
 
-- the stopped turn's queued typed messages do not run and the page is told (`steer_dropped`);
-  a normal finish still runs them, and a message queued without a steer id is named by its
-  client id;
-- the chat's pending instruction goes, as does the follow-up of a running job started during
-  that turn; a job from an earlier turn, another chat, a GitHub fix round and an earlier
-  follow-up waiting for the chat are untouched;
-- the chat's quota re-run is cancelled with the same `resume`/`cancelled` event a new message
-  sends;
-- Telegram and Zalo /stop behave as before.
+- queued typed messages of the stopped turn never run and the page hears so (`steer_dropped`);
+  a turn that ends normally still runs them, and a message queued with no steer id is reported
+  by its client id;
+- the chat's pending instruction is dropped, and so is the follow-up of a still-running job that
+  this turn started; jobs from earlier turns or other chats, GitHub fix rounds and older
+  follow-ups waiting on the chat stay as they are;
+- the chat's quota re-run is cancelled with the same `resume`/`cancelled` event that a new
+  message produces;
+- /stop on Telegram and Zalo is unchanged.
 
 Run:
     python tests/run.py stop_queued
@@ -40,396 +40,402 @@ import localefmt  # noqa: E402
 import luot_dang_chay  # noqa: E402
 import nghe_sua  # noqa: E402
 import steer_inbox  # noqa: E402
-import tien_trinh_nen  # noqa: E402
+import tien_trinh_nen as bg  # noqa: E402
 import turn_context  # noqa: E402
 import turn_origin  # noqa: E402
 import main  # noqa: E402
 
-_FAILS = []
-MAIN_SOURCE = (SERVER / 'main.py').read_text(encoding='utf-8')
-MAIN_TREE = ast.parse(MAIN_SOURCE)
-FAR_FUTURE = 600
+failures = []
+MAIN_TEXT = (SERVER / 'main.py').read_text(encoding='utf-8')
+MAIN_AST = ast.parse(MAIN_TEXT)
+LATER = 600  # seconds ahead for a re-run that must never fire during the test
+INBOX = steer_inbox.INBOX
+Stub = types.SimpleNamespace
 
 
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{detail}]' if detail and not cond else ''))
-    if not cond:
-        _FAILS.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-def main_async_def(name):
-    return next(
-        node
-        for node in ast.walk(MAIN_TREE)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == name
-    )
+def async_def_in_main(name):
+    for node in ast.walk(MAIN_AST):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == name:
+            return node
+    raise LookupError(name)
 
 
-def load_main_functions(namespace, label, *names):
-    """Compile the named async functions out of main.py into `namespace`, with fakes around them."""
-    module = ast.Module(body=[main_async_def(name) for name in names], type_ignores=[])
-    exec(compile(module, label, 'exec'), namespace)
+def source_of(name):
+    return ast.get_source_segment(MAIN_TEXT, async_def_in_main(name))
+
+
+def lift(namespace, filename, *names):
+    """Compile real async functions from main.py into `namespace`, whose fakes they then call."""
+    tree = ast.Module(body=[async_def_in_main(name) for name in names], type_ignores=[])
+    exec(compile(tree, filename, 'exec'), namespace)
     return namespace
 
 
-def ignore(*_args, **_kwargs):
-    return None
+def nothing(*_a, **_k):
+    """Stand-in for any hook the code under test calls and ignores."""
 
 
-async def ignore_async(*_args, **_kwargs):
-    return None
+async def nothing_async(*_a, **_k):
+    """Awaitable twin of `nothing`."""
 
 
-def held_task():
-    """A task that stays pending until Stop cancels it: stands in for a turn in progress."""
+async def wait_until(done, rounds, pause):
+    """Poll `done()` up to `rounds` times, sleeping `pause` seconds between misses."""
+    for _ in range(rounds):
+        if done():
+            return
+        await asyncio.sleep(pause)
+
+
+def blocked_turn():
+    """Stands in for a turn in progress: a task that only ends when Stop cancels it."""
     return asyncio.create_task(asyncio.Event().wait())
 
 
-def wait_for_cancelled(task):
+def settled(task):
     return asyncio.gather(task, return_exceptions=True)
 
 
-class _FastAsyncio:
-    """asyncio for the follow-up opener, whose poll otherwise sleeps 5 s a round."""
-
-    CancelledError = asyncio.CancelledError
-    current_task = staticmethod(asyncio.current_task)
-    create_task = staticmethod(asyncio.create_task)
-    to_thread = staticmethod(asyncio.to_thread)
-
-    @staticmethod
-    async def sleep(_delay):
-        await asyncio.sleep(0.01)
+async def _short_sleep(_seconds):
+    await asyncio.sleep(0.01)
 
 
-class _Runtime:
-    """A real ChatRuntime with one page attached, installed as main._CHAT_RUNTIME for Stop."""
+# The asyncio the follow-up opener sees: its 5 s poll sleep is cut to 10 ms, the rest is real.
+QuickAsyncio = Stub(
+    CancelledError=asyncio.CancelledError,
+    current_task=asyncio.current_task,
+    create_task=asyncio.create_task,
+    to_thread=asyncio.to_thread,
+    sleep=_short_sleep,
+)
+
+
+class WebChat:
+    """A real ChatRuntime with one listening page, swapped in as main._CHAT_RUNTIME.
+
+    While active it also replaces main.cancel_all so engine kills are only recorded.
+    """
 
     def __init__(self):
-        self.rt = chat_runtime.ChatRuntime()
         self.events = []
+        self.kills = []
+        self.rt = chat_runtime.ChatRuntime()
+        self.rt.add_client('page', self._receive)
 
-        async def page(event):
-            self.events.append(event)
+    async def _receive(self, event):
+        self.events.append(event)
 
-        self.rt.add_client('page', page)
+    def _kill(self, tag=None):
+        self.kills.append(tag)
+        return 1
 
     def __enter__(self):
-        self._saved = main._CHAT_RUNTIME, main.cancel_all
-        self.killed = []
-        main._CHAT_RUNTIME = self.rt
-
-        def record_kill(tag=None):
-            self.killed.append(tag)
-            return 1
-
-        main.cancel_all = record_kill
+        self._previous = (main._CHAT_RUNTIME, main.cancel_all)
+        main._CHAT_RUNTIME, main.cancel_all = self.rt, self._kill
         return self
 
     def __exit__(self, *_exc):
-        main._CHAT_RUNTIME, main.cancel_all = self._saved
+        main._CHAT_RUNTIME, main.cancel_all = self._previous
 
     def of(self, kind):
         return [event for event in self.events if event.get('type') == kind]
 
-    def hold(self, sid, suffix):
-        """Register a pending turn for `sid` and return its task."""
-        task = held_task()
+    def busy(self, sid, suffix):
+        """Register a never-ending turn for `sid` and return it."""
+        task = blocked_turn()
         self.rt.register_job(sid, task, f'chat:{sid[:12]}:{suffix}')
         return task
 
 
-def _turn_namespace(rt, engine_calls, gates):
-    """main.py's real run_turn and _start_steer_turn over a fake engine.
+def turn_namespace(rt, calls, gates):
+    """main.py's real run_turn and _start_steer_turn, wired to a fake engine.
 
-    gates[n], when present, holds the n-th engine call until it is set.
+    When gates has an entry for n, the n-th engine call waits on that event.
     """
 
-    async def fake_do_turn(conv_sid, user_message, *_args, **_kwargs):
-        engine_calls.append(user_message)
-        gate = gates.get(len(engine_calls))
+    async def engine(_sid, user_message, *_a, **_k):
+        calls.append(user_message)
+        gate = gates.get(len(calls))
         if gate is not None:
             await gate.wait()
         return 'done'
 
-    async def publish(frame):
+    async def to_page(frame):
         await rt.publish(frame)
 
-    namespace = dict(
-        asyncio=asyncio,
-        sys=sys,
-        time=time,
-        uuid=uuid,
-        nghe_sua=nghe_sua,
-        localefmt=localefmt,
-        turn_context=turn_context,
-        luot_dang_chay=luot_dang_chay,
-        steer_inbox=steer_inbox,
-        WEB_CHAT_PREFIX='web:',
-        _brain_root=lambda brain: brain,
-        cfgmod=types.SimpleNamespace(read_settings=lambda: {'recall': {'enabled': False}}),
-        store=types.SimpleNamespace(get_session=lambda _sid: None),
-        send_raw=publish,
-        _do_turn=fake_do_turn,
-        _bao_luot_dai_xong=ignore_async,
-        _resonance_turn_agent=ignore,
-        _session_assistant=lambda *_args: '',
-        _resonance_after_turn=ignore,
-        _record_quality_shadow=ignore,
-        _CHAT_RUNTIME=rt,
-        tien_trinh_nen=types.SimpleNamespace(bo_tag=ignore),
-        _CONTEXT_RUNTIME=types.SimpleNamespace(
-            finish=ignore, note_error=ignore, start_turn=lambda *_args: None
+    names = {
+        'asyncio': asyncio,
+        'sys': sys,
+        'time': time,
+        'uuid': uuid,
+        'nghe_sua': nghe_sua,
+        'localefmt': localefmt,
+        'turn_context': turn_context,
+        'luot_dang_chay': luot_dang_chay,
+        'steer_inbox': steer_inbox,
+        'WEB_CHAT_PREFIX': 'web:',
+        '_CHAT_RUNTIME': rt,
+        '_do_turn': engine,
+        'send_raw': to_page,
+        '_brain_root': lambda root: root,
+        '_session_assistant': lambda *_a: '',
+        '_engine_outcome_pop': lambda *_a: {},
+        '_bao_luot_dai_xong': nothing_async,
+        'cfgmod': Stub(read_settings=lambda: {'recall': {'enabled': False}}),
+        'store': Stub(get_session=lambda _sid: None),
+        'tien_trinh_nen': Stub(bo_tag=nothing),
+        '_CONTEXT_RUNTIME': Stub(finish=nothing, note_error=nothing, start_turn=lambda *_a: None),
+        'context_runtime': Stub(
+            bind_trace=nothing, reset_trace=nothing, event_fields=lambda *_a: {}
         ),
-        context_runtime=types.SimpleNamespace(
-            bind_trace=ignore, reset_trace=ignore, event_fields=lambda *_args: {}
-        ),
-        _engine_outcome_reset=ignore,
-        _engine_outcome_exception=ignore,
-        _engine_outcome_turn=ignore,
-        _engine_outcome_pop=lambda *_args: {},
-    )
-    return load_main_functions(namespace, 'main-turn', 'run_turn', '_start_steer_turn')
+    }
+    for hook in (
+        '_resonance_turn_agent',
+        '_resonance_after_turn',
+        '_record_quality_shadow',
+        '_engine_outcome_reset',
+        '_engine_outcome_exception',
+        '_engine_outcome_turn',
+    ):
+        names[hook] = nothing
+    return lift(names, 'main-turn', 'run_turn', '_start_steer_turn')
 
 
-async def _start_turn(namespace, rt, sid, text):
+def gated_turns(rt):
+    """Turn functions whose first engine call blocks on the returned event."""
+    calls = []
+    hold_first = asyncio.Event()
+    return turn_namespace(rt, calls, {1: hold_first}), calls, hold_first
+
+
+async def open_turn(ns, rt, sid, text):
     tag = f'chat:{sid[:12]}:{uuid.uuid4().hex[:8]}'
-    task = asyncio.create_task(
-        namespace['run_turn'](sid, text, 'brain', tag, None, user_mid=1, user_text=text)
-    )
+    coro = ns['run_turn'](sid, text, 'brain', tag, None, user_mid=1, user_text=text)
+    task = asyncio.create_task(coro)
     rt.register_job(sid, task, tag)
-    await asyncio.sleep(0.05)  # the turn has opened its inbox and is waiting in the engine
+    await asyncio.sleep(0.05)  # long enough for the turn to open its inbox and sit in the engine
     return task
 
 
-async def _settle(rt, sid):
-    """Wait past the steer waiter's 0.5 s poll, then until every turn it started is over."""
+async def drain(rt, sid):
+    """Outwait the steer waiter's 0.5 s poll, then every turn it went on to start."""
     await asyncio.sleep(0.8)
-    while rt.get_job(sid):
-        await rt.get_job(sid).task
+    while job := rt.get_job(sid):
+        await job.task
         await asyncio.sleep(0.05)
 
 
-def queue_extra_steer(namespace, rt, sid, client_id):
-    """A message past the pending cap waits on its own: no steer id, named by its client id."""
-    return asyncio.create_task(
-        namespace['_start_steer_turn'](
-            sid, ['one more'], 'brain', [], after=rt.get_job(sid), client_ids=[client_id]
-        )
-    )
+def lone_steer(ns, rt, sid, client_id):
+    """A message beyond the pending cap queues alone: it has no steer id, only a client id."""
+    starter = ns['_start_steer_turn']
+    coro = starter(sid, ['one more'], 'brain', [], after=rt.get_job(sid), client_ids=[client_id])
+    return asyncio.create_task(coro)
 
 
-# ---- 1. Stop during a turn: typed messages do not run and the page is told ----
-async def _stop_drops_typed_messages():
-    with _Runtime() as runtime:
-        engine_calls, gates = [], {1: asyncio.Event()}
-        namespace = _turn_namespace(runtime.rt, engine_calls, gates)
+# Part 1: Stop mid-turn; typed messages are dropped and the page is told.
+async def stop_drops_typed():
+    with WebChat() as chat:
+        ns, calls, first_gate = gated_turns(chat.rt)
         sid = 'sid-stop-typed'
-        turn = await _start_turn(namespace, runtime.rt, sid, 'make the video')
-        subtitles = steer_inbox.INBOX.put(sid, 'also add subtitles')
-        send_to_lan = steer_inbox.INBOX.put(sid, 'and send it to Lan')
-        overflow = queue_extra_steer(namespace, runtime.rt, sid, 'bs11-x')
-        stopped = await main.stop({'session_id': sid})
+        turn = await open_turn(ns, chat.rt, sid, 'make the video')
+        first = INBOX.put(sid, 'also add subtitles')
+        second = INBOX.put(sid, 'and send it to Lan')
+        extra = lone_steer(ns, chat.rt, sid, 'bs11-x')
+        reply = await main.stop({'session_id': sid})
         await turn
-        await _settle(runtime.rt, sid)
-        await overflow
-        dropped = runtime.of('steer_dropped')
+        await drain(chat.rt, sid)
+        await extra
+        dropped = chat.of('steer_dropped')
+        saw_system = any(event.get('type') == 'system' for event in chat.events)
         check(
             'Stop: the stopped turn reports it was stopped and ends',
-            any(event.get('type') == 'system' for event in runtime.events)
-            and runtime.of('turn_done')
-            and stopped['cancelled'] == 1,
-            runtime.events,
+            saw_system and chat.of('turn_done') and reply['cancelled'] == 1,
+            chat.events,
         )
-        check(
-            'Stop: messages typed meanwhile start no turn of their own',
-            engine_calls == ['make the video'] and not runtime.of('steer_turn'),
-            engine_calls,
-        )
+        no_new_turn = calls == ['make the video'] and not chat.of('steer_turn')
+        check('Stop: messages typed meanwhile start no turn of their own', no_new_turn, calls)
+        wanted_ids = [first['id'], second['id']]
+        by_steer = any(e.get('ids') == wanted_ids and e.get('session_id') == sid for e in dropped)
+        by_client = any(e.get('client_ids') == ['bs11-x'] for e in dropped)
         check(
             'Stop: the page is told which messages will not run (steer ids and the client id)',
-            any(
-                event.get('ids') == [subtitles['id'], send_to_lan['id']]
-                and event.get('session_id') == sid
-                for event in dropped
-            )
-            and any(event.get('client_ids') == ['bs11-x'] for event in dropped),
+            by_steer and by_client,
             dropped,
         )
-        check(
-            'Stop: the engine of the stopped turn is killed by its tag',
-            len(runtime.killed) == 1 and str(runtime.killed[0]).startswith(f'chat:{sid[:12]}:'),
-            runtime.killed,
-        )
-        # A voice barge-in or a dictated message mid-turn is stopCurrent() followed by a new
-        # message, so the chat must be free (no self-started turn refusing it as "still answering").
-        check(
-            'Stop: the chat is free for what the person says next', runtime.rt.get_job(sid) is None
-        )
+        one_kill = len(chat.kills) == 1 and str(chat.kills[0]).startswith(f'chat:{sid[:12]}:')
+        check('Stop: the engine of the stopped turn is killed by its tag', one_kill, chat.kills)
+        # Voice barge-in and dictation mid-turn are stopCurrent() plus a new message, so nothing
+        # may still hold the chat (a self-started turn would refuse it as "still answering").
+        check('Stop: the chat is free for what the person says next', chat.rt.get_job(sid) is None)
 
 
-# ---- 2. A normal finish still runs the typed messages ----
-async def _finish_runs_typed_messages():
-    with _Runtime() as runtime:
-        engine_calls, gates = [], {1: asyncio.Event()}
-        namespace = _turn_namespace(runtime.rt, engine_calls, gates)
+# Part 2: a turn that ends normally still runs the typed messages.
+async def finish_runs_typed():
+    with WebChat() as chat:
+        ns, calls, first_gate = gated_turns(chat.rt)
         sid = 'sid-finish-typed'
-        turn = await _start_turn(namespace, runtime.rt, sid, 'make the video')
-        subtitles = steer_inbox.INBOX.put(sid, 'also add subtitles')
-        overflow = queue_extra_steer(namespace, runtime.rt, sid, 'bs11-y')
-        gates[1].set()
+        turn = await open_turn(ns, chat.rt, sid, 'make the video')
+        queued = INBOX.put(sid, 'also add subtitles')
+        extra = lone_steer(ns, chat.rt, sid, 'bs11-y')
+        first_gate.set()
         await turn
-        await _settle(runtime.rt, sid)
-        await overflow
-        await _settle(runtime.rt, sid)
-        # Two waiters (the turn's leftovers and the one queued alone) each run once, in no
-        # guaranteed order.
-        follow_on = engine_calls[1:]
+        await drain(chat.rt, sid)
+        await extra
+        await drain(chat.rt, sid)
+        # Two waiters run once each (leftovers of the turn, and the lone one) in either order.
+        later_calls = calls[1:]
+
+        def runs_of(fragment):
+            return sum(fragment in call for call in later_calls)
+
         check(
             'finish: the typed messages run as turns of their own',
-            len(engine_calls) == 3
-            and sum('also add subtitles' in call for call in follow_on) == 1
-            and sum('one more' in call for call in follow_on) == 1,
-            engine_calls,
+            len(calls) == 3 and runs_of('also add subtitles') == 1 and runs_of('one more') == 1,
+            calls,
         )
+        announced = any(e.get('ids') == [queued['id']] for e in chat.of('steer_turn'))
         check(
             'finish: the page hears it is being worked on, nothing is dropped',
-            any(event.get('ids') == [subtitles['id']] for event in runtime.of('steer_turn'))
-            and not runtime.of('steer_dropped'),
-            runtime.events,
+            announced and not chat.of('steer_dropped'),
+            chat.events,
         )
 
 
-asyncio.run(_stop_drops_typed_messages())
-asyncio.run(_finish_runs_typed_messages())
+asyncio.run(stop_drops_typed())
+asyncio.run(finish_runs_typed())
 
 
-# ---- 3. Follow-ups: the stopped turn's go, an earlier turn's stay ----
-def _job(job_id, chat, started, then):
-    return {
-        'id': job_id,
-        'pgid': 990000 + len(tien_trinh_nen._VIEC),
-        'chat_id': chat,
-        'trang_thai': 'run',
-        'noi_tiep': True,
-        'sau_khi_xong': then,
-        'bat_dau': started,
-        'mo_ta': job_id,
-    }
+# Part 3: follow-ups of the stopped turn go, those of an earlier turn stay.
+def put_job(job_id, chat_id, started, then, **changes):
+    record = dict(
+        id=job_id,
+        pgid=990000 + len(bg._VIEC),
+        chat_id=chat_id,
+        trang_thai='run',
+        noi_tiep=True,
+        sau_khi_xong=then,
+        bat_dau=started,
+        mo_ta=job_id,
+    )
+    record.update(changes)
+    bg._VIEC[job_id] = record
 
 
-def add_job(job_id, chat, started, then, **overrides):
-    job = _job(job_id, chat, started, then)
-    job.update(overrides)
-    tien_trinh_nen._VIEC[job_id] = job
-
-
-async def _stop_followups():
-    with tien_trinh_nen._KHOA:
-        tien_trinh_nen._LOI_DAN.clear()
-        tien_trinh_nen._VIEC.clear()
+async def stop_followups():
+    with bg._KHOA:
+        bg._LOI_DAN.clear()
+        bg._VIEC.clear()
     sid = 'sid-followups'
-    web_chat = f'web:{sid}'
-    with _Runtime() as runtime:
-        add_job('j-earlier', web_chat, time.time() - 120, 'add audio and send')
-        turn = runtime.hold(sid, 't2')
-        turn_started = runtime.rt.get_job(sid).started
-        add_job('j-this', web_chat, turn_started + 0.01, 'upload it')
-        add_job('j-other', 'web:sid-other', turn_started + 0.01, 'keep mine')
-        add_job('j-done', web_chat, turn_started + 0.01, 'already done', trang_thai='xong')
-        tien_trinh_nen.dat_loi_dan(web_chat, 'then send the summary')
-        tien_trinh_nen.dat_loi_dan('web:sid-other', 'other chat')
+    mine, theirs = f'web:{sid}', 'web:sid-other'
+    with WebChat() as chat:
+        put_job('j-earlier', mine, time.time() - 120, 'add audio and send')
+        turn = chat.busy(sid, 't2')
+        just_after = chat.rt.get_job(sid).started + 0.01
+        put_job('j-this', mine, just_after, 'upload it')
+        put_job('j-other', theirs, just_after, 'keep mine')
+        put_job('j-done', mine, just_after, 'already done', trang_thai='xong')
+        bg.dat_loi_dan(mine, 'then send the summary')
+        bg.dat_loi_dan(theirs, 'other chat')
         await main.stop({'session_id': sid})
-        await wait_for_cancelled(turn)
-    with tien_trinh_nen._KHOA:
-        tien_trinh_nen._VIEC.clear()
-    tien_trinh_nen._nap()  # what was dropped must be dropped on disk too
-    jobs = tien_trinh_nen._VIEC
+        await settled(turn)
+    with bg._KHOA:
+        bg._VIEC.clear()
+    bg._nap()  # reload from disk: a dropped follow-up must be gone there as well
+    jobs = bg._VIEC
     check(
         "Stop: the chat's pending naota_job op=then instruction is gone",
-        tien_trinh_nen._lay_loi_dan(web_chat) == '',
+        bg._lay_loi_dan(mine) == '',
     )
-    check(
-        "Stop: another chat's pending instruction stays",
-        tien_trinh_nen._lay_loi_dan('web:sid-other') == 'other chat',
-    )
-    this_turn = jobs['j-this']
+    check("Stop: another chat's pending instruction stays", bg._lay_loi_dan(theirs) == 'other chat')
+    current = jobs['j-this']
     check(
         'Stop: a job started during the stopped turn keeps running but drops its follow-up',
-        this_turn['trang_thai'] == 'run'
-        and not this_turn['noi_tiep']
-        and this_turn['sau_khi_xong'] == '',
+        current['trang_thai'] == 'run'
+        and not current['noi_tiep']
+        and current['sau_khi_xong'] == '',
     )
+    older = jobs['j-earlier']
     check(
         'Stop: a job started in an earlier turn keeps its follow-up',
-        jobs['j-earlier']['noi_tiep'] and jobs['j-earlier']['sau_khi_xong'] == 'add audio and send',
+        older['noi_tiep'] and older['sau_khi_xong'] == 'add audio and send',
     )
+    untouched = (jobs['j-other']['sau_khi_xong'], jobs['j-done']['sau_khi_xong'])
     check(
         "Stop: another chat's job and a finished job are untouched",
-        jobs['j-other']['sau_khi_xong'] == 'keep mine'
-        and jobs['j-done']['sau_khi_xong'] == 'already done',
+        untouched == ('keep mine', 'already done'),
     )
-    # /stop with no turn running: only the pending instruction can go, no job qualifies.
-    tien_trinh_nen.dat_loi_dan('web:sid-idle', 'x')
-    add_job('j-idle', 'web:sid-idle', time.time(), 'keep')
-    removed = tien_trinh_nen.drop_stopped_followups('web:sid-idle', since=None)
+    # /stop while idle: only the pending instruction can go, since no job is inside a turn.
+    idle = 'web:sid-idle'
+    bg.dat_loi_dan(idle, 'x')
+    put_job('j-idle', idle, time.time(), 'keep')
+    count = bg.drop_stopped_followups(idle, since=None)
     check(
         'Stop with no running turn: the pending instruction only',
-        removed == 1 and tien_trinh_nen._VIEC['j-idle']['sau_khi_xong'] == 'keep',
+        count == 1 and bg._VIEC['j-idle']['sau_khi_xong'] == 'keep',
     )
-    check('empty chat id is a no-op', tien_trinh_nen.drop_stopped_followups('', since=0) == 0)
+    check('empty chat id is a no-op', bg.drop_stopped_followups('', since=0) == 0)
 
 
-asyncio.run(_stop_followups())
+asyncio.run(stop_followups())
 
 
-# ---- 4. A GitHub fix round and an earlier job's waiting follow-up are untouched ----
-async def _waiters_untouched():
+def followup_namespace(rt, run_turn, **more):
+    """Globals for lifting the self-opened turn starters out of main.py."""
+    base = {
+        'asyncio': QuickAsyncio,
+        'uuid': uuid,
+        '_CHAT_RUNTIME': rt,
+        '_DO_SAU_NOI_TIEP': {},
+        'run_turn': run_turn,
+        '_CONTEXT_RUNTIME': Stub(start_turn=lambda *_a: None),
+        'push_to_chat': nothing_async,
+    }
+    base.update(more)
+    return base
+
+
+# Part 4: a GitHub fix round and an older job's waiting follow-up survive Stop.
+async def waiters_untouched():
     sid = 'sid-github-round'
-    with _Runtime() as runtime:
-        opened = []
+    with WebChat() as chat:
+        started = []
 
-        async def fake_run_turn(session, message, *_args, **_kwargs):
-            opened.append(message)
+        async def recording_run_turn(_session, message, *_a, **_k):
+            started.append(message)
 
-        namespace = load_main_functions(
-            dict(
-                asyncio=_FastAsyncio,
-                uuid=uuid,
-                _CHAT_RUNTIME=runtime.rt,
-                _DO_SAU_NOI_TIEP={},
-                run_turn=fake_run_turn,
-                _CONTEXT_RUNTIME=types.SimpleNamespace(start_turn=lambda *_args: None),
-                push_to_chat=ignore_async,
-                store=types.SimpleNamespace(append_message=lambda *_args: None),
-            ),
+        ns = lift(
+            followup_namespace(chat.rt, recording_run_turn, store=Stub(append_message=nothing)),
             'main-followup',
             '_start_followup_turn',
         )
 
         def opener(text, delay, session=sid):
-            return namespace['_start_followup_turn'](session, text, 'brain', delay)
+            return ns['_start_followup_turn'](session, text, 'brain', delay)
 
-        saved_opener = main._NOI_TIEP_WEB.get(sid)
+        previous = main._NOI_TIEP_WEB.get(sid)
         main._NOI_TIEP_WEB[sid] = opener
         try:
-            turn = runtime.hold(sid, 't3')
-            github_opened = await main._github_start_turn(sid, 'GitHub fix round: CI failed')
-            earlier = asyncio.create_task(
+            turn = chat.busy(sid, 't3')
+            github_ok = await main._github_start_turn(sid, 'GitHub fix round: CI failed')
+            pending = asyncio.create_task(
                 opener('Background job done: render. Continue: add audio', 1)
             )
             await asyncio.sleep(0.05)
             await main.stop({'session_id': sid})
-            await wait_for_cancelled(turn)
-            for _ in range(200):
-                if len(opened) == 2:
-                    break
-                await asyncio.sleep(0.02)
-            await earlier
+            await settled(turn)
+            await wait_until(lambda: len(started) == 2, 200, 0.02)
+            await pending
             check(
                 'GitHub fix round: still opens its turn after the stopped one',
-                github_opened and 'GitHub fix round: CI failed' in opened,
-                opened,
+                github_ok and 'GitHub fix round: CI failed' in started,
+                started,
             )
             check(
                 'GitHub fix round: the chat keeps its follow-up opener',
@@ -437,243 +443,203 @@ async def _waiters_untouched():
             )
             check(
                 "an earlier job's follow-up waiting for the chat still runs",
-                any('add audio' in message for message in opened),
-                opened,
+                any('add audio' in text for text in started),
+                started,
             )
         finally:
-            if saved_opener is None:
-                main._NOI_TIEP_WEB.pop(sid, None)
-            else:
-                main._NOI_TIEP_WEB[sid] = saved_opener
+            main._NOI_TIEP_WEB.pop(sid, None)
+            if previous is not None:
+                main._NOI_TIEP_WEB[sid] = previous
 
 
-asyncio.run(_waiters_untouched())
+asyncio.run(waiters_untouched())
 
 
-# ---- 5. The chat's quota re-run is cancelled with the event the page already knows ----
-async def _quota_resume():
-    sid = 'sid-quota'
-    with _Runtime() as runtime:
-        reruns = []
+# Part 5: the chat's quota re-run is cancelled with the event the page already understands.
+async def quota_rerun_cancelled():
+    sid, bystander = 'sid-quota', 'sid-quota-other'
+    registry = limit_resume.REGISTRY
+    with WebChat() as chat:
+        fired = []
 
         async def rerun(attempt):
-            reruns.append(attempt)
+            fired.append(attempt)
 
-        for session in (sid, 'sid-quota-other'):
-            limit_resume.REGISTRY.schedule(
-                session, time.time() + FAR_FUTURE, rerun, auto_default=True
-            )
-        turn = runtime.hold(sid, 't4')
-        await main.stop({'session_id': sid})
-        await main.stop({'session_id': sid})  # the page stops over the socket AND over HTTP
-        await wait_for_cancelled(turn)
-        resume_events = runtime.of('resume')
-        check(
-            "Stop: the chat's quota re-run is cancelled",
-            limit_resume.REGISTRY.get(sid) is None and not reruns,
-        )
-        check(
-            'Stop: the page gets resume/cancelled once, with why',
-            resume_events
-            == [{'type': 'resume', 'session_id': sid, 'state': 'cancelled', 'reason': 'stopped'}],
-            resume_events,
-        )
-        check(
-            "Stop: another chat's re-run stays",
-            limit_resume.REGISTRY.get('sid-quota-other') is not None,
-        )
-        limit_resume.REGISTRY.cancel('sid-quota-other')
+        for session in (sid, bystander):
+            registry.schedule(session, time.time() + LATER, rerun, auto_default=True)
+        turn = chat.busy(sid, 't4')
+        for _ in range(2):  # the page stops over the socket AND over HTTP
+            await main.stop({'session_id': sid})
+        await settled(turn)
+        resumes = chat.of('resume')
+        check("Stop: the chat's quota re-run is cancelled", registry.get(sid) is None and not fired)
+        expected = [dict(type='resume', session_id=sid, state='cancelled', reason='stopped')]
+        check('Stop: the page gets resume/cancelled once, with why', resumes == expected, resumes)
+        check("Stop: another chat's re-run stays", registry.get(bystander) is not None)
+        registry.cancel(bystander)
 
 
-asyncio.run(_quota_resume())
+asyncio.run(quota_rerun_cancelled())
 
 
-# ---- 6. Telegram and Zalo /stop behave as before ----
-class _Bot(bot_gateway.HangLuot):
+# Part 6: Telegram and Zalo /stop work as they always did.
+class ChannelBot(bot_gateway.HangLuot):
+    """Enough of a bot for HangLuot's queue and /stop handling; turns never finish."""
+
     def __init__(self):
-        self.precheck_fn = None
-        self.giau_trang_thai = False
-        self._current = {}
-        self._cho = {}
-        self._stop = False
+        self.__dict__.update(
+            precheck_fn=None, giau_trang_thai=False, _current={}, _cho={}, _stop=False
+        )
         self.sent = []
         self.commands = []
+        self.command_fn = self._command
 
-        async def on_command(cmd, arg, chat, meta):
-            self.commands.append((cmd, chat))
-            return {'reply': 'stopped'}
+    async def _command(self, cmd, _arg, chat, _meta):
+        self.commands.append((cmd, chat))
+        return {'reply': 'stopped'}
 
-        self.command_fn = on_command
-
-    async def _send(self, client, chat, text, markup=None):
+    async def _send(self, _client, _chat, text, markup=None):
         self.sent.append(text)
 
-    async def _handle_turn(self, client, chat, text, meta=None):
+    async def _handle_turn(self, _client, _chat, _text, meta=None):
         await asyncio.Event().wait()
 
 
-async def _channels():
-    bot = _Bot()
+async def channel_stop():
+    bot = ChannelBot()
     bot._chay_luot(None, '42', 'first')
     await asyncio.sleep(0.02)
-    steer_inbox.INBOX.put(bot._steer_sid('42'), 'typed meanwhile')
+    INBOX.put(bot._steer_sid('42'), 'typed meanwhile')
     bot._xep_hang('42', 'queued')
     turn = bot._current['42']
     await bot._dispatch(None, '42', '/stop')
-    await wait_for_cancelled(turn)
+    await settled(turn)
     await asyncio.sleep(0.02)
-    check(
-        'channel /stop: the turn is cancelled, its queue and typed messages dropped, nothing runs after',
+    cleared = (
         turn.cancelled()
         and '42' not in bot._cho
         and not bot._current.get('42')
-        and steer_inbox.INBOX.drop(bot._steer_sid('42')) == []
-        and bot.commands == [('stop', '42')],
+        and INBOX.drop(bot._steer_sid('42')) == []
     )
-    killed = []
+    check(
+        'channel /stop: the turn is cancelled, its queue and typed messages dropped, nothing runs after',
+        cleared and bot.commands == [('stop', '42')],
+    )
 
-    def record_kill(tag=None):
-        killed.append(tag)
+    kills = []
+
+    def note_kill(tag=None):
+        kills.append(tag)
         return 1
 
-    saved_cancel_all = main.cancel_all
-    main.cancel_all = record_kill
-    limit_resume.REGISTRY.schedule(
-        'sid-web-untouched', time.time() + FAR_FUTURE, ignore_async, auto_default=True
-    )
-    tien_trinh_nen.dat_loi_dan('web:sid-web-untouched', 'web follow-up')
+    web_sid = 'sid-web-untouched'
+    limit_resume.REGISTRY.schedule(web_sid, time.time() + LATER, nothing_async, auto_default=True)
+    bg.dat_loi_dan(f'web:{web_sid}', 'web follow-up')
+    real_cancel_all, main.cancel_all = main.cancel_all, note_kill
     try:
-        telegram = await main._tg_command('stop', '', chat='12345')
-        zalo = await main._zalo_command('stop', '', chat='z1')
+        tg_reply = await main._tg_command('stop', '', chat='12345')
+        zalo_reply = await main._zalo_command('stop', '', chat='z1')
     finally:
-        main.cancel_all = saved_cancel_all
+        main.cancel_all = real_cancel_all
     check(
         "Telegram and Zalo /stop kill only their own chat's engine, as before",
-        killed == ['telegram:12345', 'telegram:zalo:z1']
-        and telegram.get('reply')
-        and zalo.get('reply'),
-        (killed, telegram, zalo),
+        kills == ['telegram:12345', 'telegram:zalo:z1']
+        and tg_reply.get('reply')
+        and zalo_reply.get('reply'),
+        (kills, tg_reply, zalo_reply),
     )
+    web_left_alone = limit_resume.REGISTRY.get(web_sid) is not None
     check(
         'Telegram and Zalo /stop leave web chats alone',
-        limit_resume.REGISTRY.get('sid-web-untouched') is not None
-        and tien_trinh_nen._lay_loi_dan('web:sid-web-untouched') == 'web follow-up',
+        web_left_alone and bg._lay_loi_dan(f'web:{web_sid}') == 'web follow-up',
     )
-    limit_resume.REGISTRY.cancel('sid-web-untouched')
+    limit_resume.REGISTRY.cancel(web_sid)
 
 
-asyncio.run(_channels())
+asyncio.run(channel_stop())
 
 
-# ---- 7. Who opened the turn, for self-learning (learn.py starts no batch from a self-opened turn) ----
-async def _who_opened():
-    with _Runtime() as runtime:
-        self_started = {}
+# Part 7: who opened a turn, for self-learning (learn.py ignores turns Naota opened itself).
+async def who_opened():
+    with WebChat() as chat:
+        marks = {}
 
-        async def fake_run_turn(session, message, *_args, **_kwargs):
-            self_started[session] = turn_origin.SELF_STARTED_TURN.get()
+        async def marking_run_turn(session, _message, *_a, **_k):
+            marks[session] = turn_origin.SELF_STARTED_TURN.get()
 
-        namespace = load_main_functions(
-            dict(
-                asyncio=_FastAsyncio,
+        ns = lift(
+            followup_namespace(
+                chat.rt,
+                marking_run_turn,
                 sys=sys,
-                uuid=uuid,
-                _CHAT_RUNTIME=runtime.rt,
-                _DO_SAU_NOI_TIEP={},
-                run_turn=fake_run_turn,
-                _CONTEXT_RUNTIME=types.SimpleNamespace(start_turn=lambda *_args: None),
-                push_to_chat=ignore_async,
-                send_raw=ignore_async,
+                send_raw=nothing_async,
                 steer_inbox=steer_inbox,
-                store=types.SimpleNamespace(
-                    append_message=lambda *_args: None, pop_last_message=lambda *_args: None
-                ),
+                store=Stub(append_message=nothing, pop_last_message=nothing),
             ),
             'main-who-opened',
             '_start_followup_turn',
             '_start_resumed_turn',
             '_start_steer_turn',
         )
-        await namespace['_start_followup_turn']('sid-follow', 'Background job done', 'brain', 1)
-        await namespace['_start_resumed_turn'](
-            'sid-rerun', 'the original message', 'brain', 1, None
-        )
-        # Typed while a self-opened turn runs: the steer turn is created inside that turn's context.
-        token = turn_origin.SELF_STARTED_TURN.set(True)
+        await ns['_start_followup_turn']('sid-follow', 'Background job done', 'brain', 1)
+        await ns['_start_resumed_turn']('sid-rerun', 'the original message', 'brain', 1, None)
+        # A message typed during a self-opened turn: the steer turn is born inside that context.
+        mark = turn_origin.SELF_STARTED_TURN.set(True)
         try:
-            await namespace['_start_steer_turn']('sid-steer', ['ghi nhớ giúp: X'], 'brain', [])
+            await ns['_start_steer_turn']('sid-steer', ['ghi nhớ giúp: X'], 'brain', [])
         finally:
-            turn_origin.SELF_STARTED_TURN.reset(token)
-        for _ in range(100):
-            if len(self_started) == 3:
-                break
-            await asyncio.sleep(0.01)
-        check(
-            'a follow-up after background work is a turn Naota opened',
-            self_started.get('sid-follow') is True,
-            self_started,
-        )
-        check(
-            'a quota or restart re-run is a turn Naota opened',
-            self_started.get('sid-rerun') is True,
-            self_started,
-        )
-        check(
-            'messages typed during such a turn are the owner writing',
-            self_started.get('sid-steer') is False,
-            self_started,
-        )
+            turn_origin.SELF_STARTED_TURN.reset(mark)
+        await wait_until(lambda: len(marks) == 3, 100, 0.01)
+        for label, session, expected in (
+            ('a follow-up after background work is a turn Naota opened', 'sid-follow', True),
+            ('a quota or restart re-run is a turn Naota opened', 'sid-rerun', True),
+            ('messages typed during such a turn are the owner writing', 'sid-steer', False),
+        ):
+            check(label, marks.get(session) is expected, marks)
         check(
             'the mark does not leak to the code that opened the turn',
             turn_origin.SELF_STARTED_TURN.get() is False,
         )
 
 
-asyncio.run(_who_opened())
+asyncio.run(who_opened())
 
 
-# ---- Wiring and hygiene ----
-def is_stop_action_branch(node):
-    """`if action == 'stop':` in the socket handler."""
-    return (
-        isinstance(node, ast.If)
-        and isinstance(node.test, ast.Compare)
-        and getattr(node.test.left, 'id', None) == 'action'
-        and any(
-            isinstance(candidate, ast.Constant) and candidate.value == 'stop'
-            for candidate in node.test.comparators
-        )
-    )
+# Wiring and hygiene of the production code.
+def is_stop_branch(node):
+    """Matches `if action == 'stop':` in the socket handler."""
+    if not (isinstance(node, ast.If) and isinstance(node.test, ast.Compare)):
+        return False
+    if getattr(node.test.left, 'id', None) != 'action':
+        return False
+    return any(isinstance(c, ast.Constant) and c.value == 'stop' for c in node.test.comparators)
 
 
-stop_branch = next(node for node in ast.walk(MAIN_TREE) if is_stop_action_branch(node))
+branch = next(filter(is_stop_branch, ast.walk(MAIN_AST)))
+branch_text = ast.get_source_segment(MAIN_TEXT, branch) or ''
 check(
     "the socket's stop action goes through the same Stop as POST /stop",
-    'await _stop_web_chat(chat_sid)' in (ast.get_source_segment(MAIN_SOURCE, stop_branch) or '')
-    and 'job_tag = await _stop_web_chat(session_id)' in MAIN_SOURCE,
+    'await _stop_web_chat(chat_sid)' in branch_text
+    and 'job_tag = await _stop_web_chat(session_id)' in MAIN_TEXT,
 )
-stop_helper = ast.get_source_segment(MAIN_SOURCE, main_async_def('_stop_web_chat')) or ''
+stop_text = source_of('_stop_web_chat') or ''
 check(
     'Stop leaves _NOI_TIEP_WEB (GitHub fix rounds, follow-up openers) alone',
-    '_NOI_TIEP_WEB' not in stop_helper,
+    '_NOI_TIEP_WEB' not in stop_text,
 )
+runtime_fields = set(vars(chat_runtime.ChatRuntime()))
 check(
-    'no per-session bookkeeping added to the chat runtime',
-    set(vars(chat_runtime.ChatRuntime())) == {'_clients', '_jobs'},
+    'no per-session bookkeeping added to the chat runtime', runtime_fields == {'_clients', '_jobs'}
 )
-new_production_code = (
-    ast.get_source_segment(MAIN_SOURCE, main_async_def('_start_steer_turn')) + stop_helper
-)
+fresh_code = source_of('_start_steer_turn') + stop_text
 check(
     'no test-only guards in the new production code',
-    'hasattr(' not in new_production_code and 'globals()' not in new_production_code,
+    all(marker not in fresh_code for marker in ('hasattr(', 'globals()')),
 )
-for source_name in ('main.py', 'chat_runtime.py', 'tien_trinh_nen.py'):
-    source_text = (SERVER / source_name).read_text(encoding='utf-8')
-    check(
-        f'no long dashes in {source_name}',
-        not any(dash in source_text for dash in '\u2013\u2014'),
-    )
+for module_file in ('main.py', 'chat_runtime.py', 'tien_trinh_nen.py'):
+    body = (SERVER / module_file).read_text(encoding='utf-8')
+    check(f'no long dashes in {module_file}', '\u2013' not in body and '\u2014' not in body)
 
-print(f"\n{'FAIL' if _FAILS else 'PASS'} ({len(_FAILS)} failed)")
-raise SystemExit(1 if _FAILS else 0)
+verdict = 'FAIL' if failures else 'PASS'
+print(f'\n{verdict} ({len(failures)} failed)')
+raise SystemExit(1 if failures else 0)

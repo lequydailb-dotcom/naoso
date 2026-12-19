@@ -1,27 +1,26 @@
-"""Regression: a scheduled background job on Codex gets the Naota hub, or fails for real.
+"""A Codex job that runs on a schedule must either reach the Naota hub or fail loudly.
 
-Canary (one VPS, two read-only scheduled reminders): 4 of 12 runs had no
-`mcp__naota__*` tool. Codex 0.161.0 waits only `mcp_optional_startup_grace_ms` (default 1 s,
-codex-mcp/src/mcp/mod.rs) for an MCP server that is not `required`, then drops that server from
-the turn (codex-mcp/src/connection_manager/tool_catalog.rs). The hub answers `tools/list` in
-about 2 s once its 60 s discovery cache has expired. The model then went through the ChatGPT
-apps (`mcp__codex_apps__*`) or said it could not work, and the reminder still recorded success.
+What went wrong: on one VPS, two read-only reminders on a timer ran twelve times and four of
+those runs saw no `mcp__naota__*` tool at all. Codex 0.161.0 gives an optional MCP server one
+second of grace (`mcp_optional_startup_grace_ms`) and then leaves it out of the turn; after its
+60 s discovery cache runs out the hub needs about two seconds to answer `tools/list`. The model
+fell back to the ChatGPT apps (`mcp__codex_apps__*`) or gave up, and the reminder was still
+stored as a success.
 
-Fix, for the scheduled background lanes only (reminder, loop, Kanban dispatch):
-  - `mcp_servers.naota.required=true`: Codex waits for the hub up to `startup_timeout_sec`, and
-    `codex exec` exits with "required MCP servers failed to initialize" when it cannot start;
-  - `features.apps=false`: no `codex_apps` server, so no route around the hub;
-  - the background engine chain stops on that error instead of handing the prompt to the next
-    engine, which would reach the same hub and run blind;
-  - claude_cli.codex_error_text puts the reason first: Codex's stderr starts with long rmcp log
-    lines, and the chat card keeps 300 characters, reminders.json 400.
-Chat never goes through `_build_codex`; unrestricted workflow Codex agents are built by
-main._workflow_agent_helpers. Restricted workflow steps use workflow_codex with a required
-scoped hub and native tools disabled; unrestricted workflow behavior stays unchanged.
-Every `_build_codex` lane also pins the job's own permission level
-(`mcp_hub.dat_codex_mode`), so the mode checks expect the job's level.
+What this file pins down, for the timed lanes only (reminder, loop, Kanban dispatch):
+  * the hub entry gets `required=true`, so Codex waits up to `startup_timeout_sec` and
+    `codex exec` stops with an initialization error when the hub never comes up;
+  * `features.apps=false` removes `codex_apps`, the detour around the hub;
+  * the background engine chain gives up on that error rather than passing the prompt to the
+    next engine, which would hit the same dead hub and work without tools;
+  * claude_cli.codex_error_text moves the reason to the front, because Codex prints long rmcp
+    log lines first while the chat card shows 300 characters and reminders.json keeps 400.
+Chat turns never use `_build_codex`. Workflow agents without limits are created in
+main._workflow_agent_helpers; limited workflow steps go through workflow_codex, which has its
+own required, scoped hub. Each `_build_codex` lane also sends the job's own level through
+`mcp_hub.dat_codex_mode`, so the header checks below expect that level.
 
-    python tests/run.py codex_background_hub_required      (no network, does not spawn codex)
+    python tests/run.py codex_background_hub_required      (offline, never starts codex)
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -35,172 +34,62 @@ import time
 import tomllib
 from pathlib import Path
 
-# Hard-set, not setdefault: inside the production container NAOTA_STATE_DIR, BRAINS_DIR and HOME
-# point at live data, and this test writes a Codex profile under HOME and a reminders.json.
-_TMP = Path(tempfile.mkdtemp(prefix='naota-codex-bg-hub-'))
-os.environ['NAOTA_STATE_DIR'] = str(_TMP / 'state')
-os.environ['NAOTA_SESSIONS_DB'] = str(_TMP / 'conversations.db')
-os.environ['BRAINS_DIR'] = str(_TMP / 'brains')
-os.environ['HOME'] = str(_TMP / 'home')
-os.environ.pop('NAOTA_CODEX_SANDBOX', None)
-os.environ.pop('CODEX_HOME', None)
-for _d in ('state', 'brains/Brain Default/Naota', 'home'):
-    (_TMP / _d).mkdir(parents=True, exist_ok=True)
+# Overwrite rather than setdefault: in the production container these variables name real
+# data, and this file writes a Codex profile under HOME plus a reminders.json in the brain.
+SANDBOX = Path(tempfile.mkdtemp(prefix='naota-codex-bg-hub-'))
+os.environ['NAOTA_STATE_DIR'] = str(SANDBOX / 'state')
+os.environ['NAOTA_SESSIONS_DB'] = str(SANDBOX / 'conversations.db')
+os.environ['BRAINS_DIR'] = str(SANDBOX / 'brains')
+os.environ['HOME'] = str(SANDBOX / 'home')
+for leftover in ('NAOTA_CODEX_SANDBOX', 'CODEX_HOME'):
+    os.environ.pop(leftover, None)
+for folder in ('state', 'home', 'brains/Brain Default/Naota'):
+    (SANDBOX / folder).mkdir(parents=True, exist_ok=True)
 
-try:
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
+import aux_engine  # noqa: E402
 import claude_cli  # noqa: E402
 import config as cfgmod  # noqa: E402
 import mcp_hub  # noqa: E402
-import aux_engine  # noqa: E402
 import reminders  # noqa: E402
 
-claude_cli.find_codex_cli = lambda: 'codex'  # CI has no codex binary
+# There is no codex binary in CI; the command line is only built, never run.
+claude_cli.find_codex_cli = lambda: 'codex'
 
-fails = []
-
-
-def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{detail}]' if detail and not cond else ''))
-    if not cond:
-        fails.append(name)
+failures = []
 
 
-# Names read with getattr so this file still runs (and turns RED) on a tree without the fix.
-REQ_KEY = getattr(mcp_hub, 'CODEX_REQUIRED_KEY', 'mcp_servers.naota.required')
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{note}')
+    if not passed:
+        failures.append(label)
+
+
+# getattr with a fallback keeps this file runnable on a tree that lacks the fix, where it
+# reports RED instead of crashing on import.
+REQUIRED_KEY = getattr(mcp_hub, 'CODEX_REQUIRED_KEY', 'mcp_servers.naota.required')
 APPS_KEY = getattr(mcp_hub, 'CODEX_APPS_KEY', 'features.apps')
-REQ_FAIL = getattr(claude_cli, 'CODEX_REQUIRED_FAIL', 'required MCP servers failed to initialize')
-HUB_REQ = getattr(mcp_hub, 'dat_codex_hub_bat_buoc', None)
-APPS_OFF = getattr(mcp_hub, 'dat_codex_tat_app', None)
-BRAIN = _TMP / 'brains' / 'Brain Default'
-# the hub sees each job's level (mcp_hub.dat_codex_mode), not the profile's "full".
-want_mode = lambda m: m
+REQUIRED_FAIL = getattr(
+    claude_cli, 'CODEX_REQUIRED_FAIL', 'required MCP servers failed to initialize'
+)
+make_hub_required = getattr(mcp_hub, 'dat_codex_hub_bat_buoc', None)
+turn_apps_off = getattr(mcp_hub, 'dat_codex_tat_app', None)
+
+BRAIN = SANDBOX / 'brains' / 'Brain Default'
+REMINDERS_FILE = BRAIN / 'Naota' / 'reminders.json'
 CODEX_SPEC = {'provider': aux_engine.CODEX, 'model': 'gpt-5.5'}
-
-
-def effective_config(argv):
-    """Replay Codex: load the profile picked by -p, then apply every -c in argv order."""
-    cfg = {}
-    if '-p' in argv:
-        name = argv[argv.index('-p') + 1]
-        cfg = tomllib.loads(
-            (Path.home() / '.codex' / f'{name}.config.toml').read_text(encoding='utf-8')
-        )
-    for i, a in enumerate(argv):
-        if a != '-c' or i + 1 >= argv.index('exec'):
-            continue
-        key, raw = argv[i + 1].split('=', 1)
-        try:
-            val = tomllib.loads(f'v = {raw}')['v']
-        except tomllib.TOMLDecodeError:
-            val = raw
-        cur, path = cfg, key.strip().split('.')
-        for part in path[:-1]:
-            if not isinstance(cur.get(part), dict):
-                cur[part] = {}
-            cur = cur[part]
-        cur[path[-1]] = val
-    return cfg
-
-
-def hub_entry(cfg):
-    return (cfg.get('mcp_servers') or {}).get('naota') or {}
-
-
-def count(argv, key):
-    return sum(1 for a in argv if str(a).startswith(key + '='))
-
-
-def shared_profile():
-    """What main._write_codex_profile does when the hub is on: one shared file, always full."""
-    return mcp_hub.codex_profile('full')
-
-
-class _Engine:
-    """Stand-in for the Claude engine a background lane builds before the router swaps it."""
-
-    def __init__(self, mode=None, tag='reminder'):
-        self.cwd = str(BRAIN)
-        self.tag = tag
-        self.system_prompt = None
-        self.naota_vault = str(BRAIN)
-        self.naota_mode = mode
-        self.model = None
-
-    def is_available(self):
-        return True
-
-
-def set_hub(on):
-    cfgmod.SETTINGS_PATH.write_text(json.dumps({'mcp': {'hub': bool(on)}}), encoding='utf-8')
-
-
-set_hub(True)
-
-# ---- 1. The two overrides: replace, never stack -----------------------------------------------
-check(
-    'helpers dat_codex_hub_bat_buoc / dat_codex_tat_app exist',
-    HUB_REQ is not None and APPS_OFF is not None,
+LEVELS = ('suggest', 'auto', 'full')
+TIMED_TAGS = (
+    'reminder',
+    'loop',
+    'dispatch:t_7a1c:run',
+    'reminder-main',
+    'dispatch:t_7a1c:run-main',
 )
-MODE_OV = mcp_hub.dat_codex_mode([], 'auto')[0]
-extra = ['model_reasoning_effort=high', f'{REQ_KEY}=false', f'{APPS_KEY}=true', MODE_OV]
-if HUB_REQ and APPS_OFF:
-    for _ in range(3):
-        HUB_REQ(extra)
-        APPS_OFF(extra)
-check(
-    'one required override left, and it is true',
-    [x for x in extra if x.startswith(REQ_KEY + '=')] == [f'{REQ_KEY}=true'],
-    extra,
-)
-check(
-    'one apps override left, and it is false',
-    [x for x in extra if x.startswith(APPS_KEY + '=')] == [f'{APPS_KEY}=false'],
-    extra,
-)
-check(
-    'other overrides untouched (model, header override)',
-    'model_reasoning_effort=high' in extra and MODE_OV in extra,
-    extra,
-)
-
-# ---- 2. Scheduled background lanes: hub required, apps off, per-job mode kept (F2) -------------
-BG_TAGS = ('reminder', 'loop', 'dispatch:t_7a1c:run', 'reminder-main', 'dispatch:t_7a1c:run-main')
-for tag in BG_TAGS:
-    for m in ('suggest', 'auto', 'full'):
-        argv = aux_engine._build_codex(
-            CODEX_SPEC, _Engine(tag=tag), m, tag, shared_profile
-        )._build_args()
-        cfg = effective_config(argv)
-        j = hub_entry(cfg)
-        h = j.get('http_headers') or {}
-        check(f'{tag} {m}: hub entry is required', j.get('required') is True, sorted(j))
-        check(
-            f"{tag} {m}: a required hub waits 45 s, longer than the profile's 20 (#1306)",
-            j.get('startup_timeout_sec') == 45,
-        )
-        check(
-            f'{tag} {m}: ChatGPT apps switched off',
-            (cfg.get('features') or {}).get('apps') is False,
-        )
-        check(
-            f"{tag} {m}: hub receives X-Naota-Mode={want_mode(m)} (the job's level)",
-            h.get('X-Naota-Mode') == want_mode(m),
-        )
-        check(
-            f'{tag} {m}: auth still comes from the profile',
-            str(h.get('Authorization', '')).startswith('Bearer '),
-        )
-        check(
-            f'{tag} {m}: exactly one required and one apps override',
-            count(argv, REQ_KEY) == 1 and count(argv, APPS_KEY) == 1,
-        )
-
-# ---- 3. Every other lane is unchanged: no required, apps untouched, mode override as before ----
-for tag in (
+OTHER_TAGS = (
     'workflow',
     'workflow-main',
     'ingest',
@@ -209,89 +98,244 @@ for tag in (
     'learn-gate',
     'aux',
     'chat',
-):
-    argv = aux_engine._build_codex(
-        CODEX_SPEC, _Engine(tag=tag), 'suggest', tag, shared_profile
-    )._build_args()
-    cfg = effective_config(argv)
-    check(f'{tag}: hub not marked required', 'required' not in hub_entry(cfg))
-    check(f'{tag}: apps feature untouched', 'apps' not in (cfg.get('features') or {}))
-    check(
-        f"{tag}: mode header is the job's level ({want_mode('suggest')})",
-        (hub_entry(cfg).get('http_headers') or {}).get('X-Naota-Mode') == want_mode('suggest'),
-    )
-
-# ---- 4. Shared profile (read by chat lanes) never carries the background overrides -------------
-prof = Path.home() / '.codex' / f'{mcp_hub.codex_profile_name()}.config.toml'
-before = prof.read_bytes()
-aux_engine._build_codex(CODEX_SPEC, _Engine(), 'suggest', 'reminder', shared_profile)
-after = tomllib.loads(prof.read_text(encoding='utf-8'))
-check('shared profile: hub not required', 'required' not in after['mcp_servers']['naota'])
-check('shared profile: no features table', 'features' not in after)
-check('shared profile bytes unchanged by a background job', prof.read_bytes() == before)
-
-# ---- 5. No hub profile or hub off: no override, or Codex refuses to start ("invalid transport") -
-for label, writer in (('no profile writer', None), ('writer returned nothing', lambda: None)):
-    argv = aux_engine._build_codex(
-        CODEX_SPEC, _Engine(), 'suggest', 'reminder', writer
-    )._build_args()
-    check(f'{label}: no required override', count(argv, REQ_KEY) == 0, argv)
-    check(f'{label}: no apps override', count(argv, APPS_KEY) == 0, argv)
-set_hub(False)
-argv = aux_engine._build_codex(
-    CODEX_SPEC, _Engine(), 'suggest', 'reminder', lambda: 'naota'
-)._build_args()
-check(
-    'hub off in settings: no required and no apps override',
-    count(argv, REQ_KEY) == 0 and count(argv, APPS_KEY) == 0,
-    argv,
 )
-set_hub(True)
 
-# ---- 6. strip_tools never leaves `required` without a hub entry ---------------------------------
-cc = aux_engine._build_codex(CODEX_SPEC, _Engine(), 'suggest', 'reminder', shared_profile)
-argv = aux_engine.strip_tools(cc, object())._build_args()
-check(
-    'strip_tools: no profile, mcp_servers wiped',
-    '-p' not in argv and 'mcp_servers={}' in argv,
-    argv,
-)
-check('strip_tools: required override removed with the hub', count(argv, REQ_KEY) == 0, argv)
 
-# ---- 7. Through the router a reminder really uses ------------------------------------------------
-for m in ('suggest', 'auto', 'full'):
-    out = aux_engine.swap(
-        _Engine(mode=m),
-        mode=m,
-        tag='reminder',
-        spec=CODEX_SPEC,
-        codex_profile=shared_profile,
-        settings={},
-    )
-    links = out._all() if hasattr(out, '_all') else [out]
-    codex = [e for e in links if isinstance(e, claude_cli.CodexCLI)]
-    cfg = effective_config(codex[0]._build_args()) if codex else {}
+def set_dotted(table, dotted_key, value):
+    *parents, leaf = dotted_key.strip().split('.')
+    for part in parents:
+        if not isinstance(table.get(part), dict):
+            table[part] = {}
+        table = table[part]
+    table[leaf] = value
+
+
+def toml_value(raw):
+    try:
+        return tomllib.loads(f'v = {raw}')['v']
+    except tomllib.TOMLDecodeError:
+        return raw
+
+
+def effective_config(argv):
+    """Rebuild what Codex will see: the `-p` profile first, then each `-c` before `exec`."""
+    config = {}
+    if '-p' in argv:
+        profile = argv[argv.index('-p') + 1]
+        path = Path.home() / '.codex' / f'{profile}.config.toml'
+        config = tomllib.loads(path.read_text(encoding='utf-8'))
+    end = argv.index('exec')
+    for flag, override in zip(argv[: end - 1], argv[1:end]):
+        if flag == '-c':
+            key, raw = override.split('=', 1)
+            set_dotted(config, key, toml_value(raw))
+    return config
+
+
+def hub_of(config):
+    return (config.get('mcp_servers') or {}).get('naota') or {}
+
+
+def hub_mode(config):
+    return (hub_of(config).get('http_headers') or {}).get('X-Naota-Mode')
+
+
+def apps_flag(config):
+    return config.get('features') or {}
+
+
+def occurrences(argv, key):
+    return len([arg for arg in argv if str(arg).startswith(f'{key}=')])
+
+
+def shared_profile():
+    """Mirror of main._write_codex_profile with the hub on: a single shared file at full."""
+    return mcp_hub.codex_profile('full')
+
+
+def set_hub(enabled):
+    cfgmod.SETTINGS_PATH.write_text(json.dumps({'mcp': {'hub': bool(enabled)}}), encoding='utf-8')
+
+
+class LaneEngine:
+    """The Claude engine a background lane creates, which the router then replaces with Codex."""
+
+    def __init__(self, mode=None, tag='reminder'):
+        self.cwd = str(BRAIN)
+        self.naota_vault = str(BRAIN)
+        self.tag = tag
+        self.naota_mode = mode
+        self.system_prompt = None
+        self.model = None
+
+    def is_available(self):
+        return True
+
+
+def build_codex(tag, level='suggest', profile=shared_profile):
+    return aux_engine._build_codex(CODEX_SPEC, LaneEngine(tag=tag), level, tag, profile)
+
+
+def codex_argv(tag, level='suggest', profile=shared_profile):
+    return build_codex(tag, level, profile)._build_args()
+
+
+def check_overrides_replace():
     check(
-        f'swap({m}): Codex link has the hub required and apps off',
-        hub_entry(cfg).get('required') is True and (cfg.get('features') or {}).get('apps') is False,
+        'both helpers (dat_codex_hub_bat_buoc, dat_codex_tat_app) are defined',
+        make_hub_required is not None and turn_apps_off is not None,
+    )
+    level_override = mcp_hub.dat_codex_mode([], 'auto')[0]
+    overrides = [
+        'model_reasoning_effort=high',
+        f'{REQUIRED_KEY}=false',
+        f'{APPS_KEY}=true',
+        level_override,
+    ]
+    if make_hub_required and turn_apps_off:
+        for _round in range(3):
+            make_hub_required(overrides)
+            turn_apps_off(overrides)
+    required = [item for item in overrides if item.startswith(f'{REQUIRED_KEY}=')]
+    apps = [item for item in overrides if item.startswith(f'{APPS_KEY}=')]
+    check(
+        'after three rounds a single required=true remains',
+        required == [f'{REQUIRED_KEY}=true'],
+        overrides,
     )
     check(
-        f'swap({m}): Codex link reaches the hub at {want_mode(m)}',
-        (hub_entry(cfg).get('http_headers') or {}).get('X-Naota-Mode') == want_mode(m),
+        'after three rounds a single apps=false remains', apps == [f'{APPS_KEY}=false'], overrides
     )
-    # every level gets the fallback chain (a link that already used a tool stops it), Codex first.
-    shape_ok = len(links) >= 2 and links[0] is codex[0]
     check(
-        f'swap({m}): chain shape (Codex first, fallback after)',
-        shape_ok,
-        [type(x).__name__ for x in links],
+        'unrelated overrides survive (reasoning effort, level header)',
+        'model_reasoning_effort=high' in overrides and level_override in overrides,
+        overrides,
     )
 
 
-# ---- 8. The chain stops on a required-hub failure, and only on that -----------------------------
-class FakeEngine:
+def check_timed_lanes():
+    for tag in TIMED_TAGS:
+        for level in LEVELS:
+            argv = codex_argv(tag, level)
+            config = effective_config(argv)
+            hub = hub_of(config)
+            headers = hub.get('http_headers') or {}
+            check(
+                f'{tag}/{level}: the hub entry is required',
+                hub.get('required') is True,
+                sorted(hub),
+            )
+            check(
+                f'{tag}/{level}: the required hub may take 45 s, not the profile 20 s (#1306)',
+                hub.get('startup_timeout_sec') == 45,
+            )
+            check(f'{tag}/{level}: ChatGPT apps are off', apps_flag(config).get('apps') is False)
+            check(
+                f'{tag}/{level}: X-Naota-Mode carries the job level {level}',
+                headers.get('X-Naota-Mode') == level,
+            )
+            check(
+                f'{tag}/{level}: the bearer token still comes from the profile',
+                str(headers.get('Authorization', '')).startswith('Bearer '),
+            )
+            check(
+                f'{tag}/{level}: required and apps each appear once in argv',
+                occurrences(argv, REQUIRED_KEY) == 1 and occurrences(argv, APPS_KEY) == 1,
+            )
+
+
+def check_other_lanes():
+    for tag in OTHER_TAGS:
+        config = effective_config(codex_argv(tag))
+        check(f'{tag}: the hub is not required', 'required' not in hub_of(config))
+        check(f'{tag}: the apps feature is left alone', 'apps' not in apps_flag(config))
+        check(f'{tag}: X-Naota-Mode is the job level (suggest)', hub_mode(config) == 'suggest')
+
+
+def check_shared_profile_untouched():
+    profile_file = Path.home() / '.codex' / f'{mcp_hub.codex_profile_name()}.config.toml'
+    original = profile_file.read_bytes()
+    build_codex('reminder')
+    parsed = tomllib.loads(profile_file.read_text(encoding='utf-8'))
+    check(
+        'shared profile: hub entry has no required key',
+        'required' not in parsed['mcp_servers']['naota'],
+    )
+    check('shared profile: there is no features table', 'features' not in parsed)
+    check(
+        'shared profile: a background job leaves the bytes as they were',
+        profile_file.read_bytes() == original,
+    )
+
+
+def check_without_hub():
+    # Without a hub entry the overrides would point at nothing and Codex refuses to start
+    # ("invalid transport"), so none may be added.
+    for label, writer in (('no profile writer', None), ('writer gives back nothing', lambda: None)):
+        argv = codex_argv('reminder', profile=writer)
+        check(f'{label}: required override absent', occurrences(argv, REQUIRED_KEY) == 0, argv)
+        check(f'{label}: apps override absent', occurrences(argv, APPS_KEY) == 0, argv)
+    set_hub(False)
+    argv = codex_argv('reminder', profile=lambda: 'naota')
+    check(
+        'hub switched off in settings: neither override is added',
+        occurrences(argv, REQUIRED_KEY) == 0 and occurrences(argv, APPS_KEY) == 0,
+        argv,
+    )
+    set_hub(True)
+
+
+def check_strip_tools():
+    argv = aux_engine.strip_tools(build_codex('reminder'), object())._build_args()
+    check(
+        'strip_tools: profile dropped and mcp_servers emptied',
+        '-p' not in argv and 'mcp_servers={}' in argv,
+        argv,
+    )
+    check(
+        'strip_tools: the required override goes with the hub',
+        occurrences(argv, REQUIRED_KEY) == 0,
+        argv,
+    )
+
+
+def check_router():
+    for level in LEVELS:
+        routed = aux_engine.swap(
+            LaneEngine(mode=level),
+            mode=level,
+            tag='reminder',
+            spec=CODEX_SPEC,
+            codex_profile=shared_profile,
+            settings={},
+        )
+        links = routed._all() if hasattr(routed, '_all') else [routed]
+        codex_links = [link for link in links if isinstance(link, claude_cli.CodexCLI)]
+        config = effective_config(codex_links[0]._build_args()) if codex_links else {}
+        check(
+            f'router at {level}: the Codex link requires the hub and has apps off',
+            hub_of(config).get('required') is True and apps_flag(config).get('apps') is False,
+        )
+        check(
+            f'router at {level}: the Codex link talks to the hub at {level}',
+            hub_mode(config) == level,
+        )
+        # Each level gets a fallback chain with Codex in front; a link that already ran a tool
+        # stops the chain on its own.
+        check(
+            f'router at {level}: Codex leads and a fallback follows',
+            len(links) >= 2 and links[0] is codex_links[0],
+            [type(link).__name__ for link in links],
+        )
+
+
+class ScriptedEngine:
+    """Engine stub that yields a fixed list of events and counts how often it was queried."""
+
     def __init__(self, events, provider=None):
-        self.events, self.ran, self.session_id = events, 0, None
+        self.events = events
+        self.ran = 0
+        self.session_id = None
         if provider:
             self.provider = provider
 
@@ -301,29 +345,56 @@ class FakeEngine:
     def reset_session(self):
         self.session_id = None
 
+    def events_for_this_run(self):
+        return self.events
+
     async def query(self, prompt):
         self.ran += 1
-        for ev in self.events:
-            yield ev
+        for event in self.events_for_this_run():
+            yield event
 
 
-async def collect(engine, fresh=True):
-    # Each scenario starts with no resting links: a quota error in one scenario puts
-    # that model to rest for 5 minutes, which would reorder the next scenario's chain.
-    if fresh:
+class HubLateOnce(ScriptedEngine):
+    """Hits the required-hub error on its first query and plays `events` after that."""
+
+    def events_for_this_run(self):
+        if self.ran == 1:
+            return [{'type': 'error', 'content': HUB_FAILED}]
+        return self.events
+
+
+def codex_engine(events):
+    return ScriptedEngine(events, provider='openai-oauth')
+
+
+def final(text):
+    return {'type': 'final', 'content': text}
+
+
+def run_chain(*engines, reset_cooldown=True):
+    # A quota error rests that model for five minutes, which would reshuffle the chain of the
+    # next scenario, so each scenario normally starts with nothing resting.
+    if reset_cooldown:
         aux_engine._COOLDOWN.clear()
-    return [ev async for ev in engine.query('lam viec')]
+    chain = aux_engine._FallbackChain(list(engines))
+
+    async def drain():
+        return [event async for event in chain.query('lam viec')]
+
+    return asyncio.run(drain())
 
 
-FB = aux_engine._FallbackChain
-aux_engine.HUB_RETRY_WAIT_S = (
-    0  # the retry of #1306 is exercised below; no real 30 s pause in a test
-)
-FINAL = lambda s: {'type': 'final', 'content': s}
-# The exact stderr codex-cli 0.161.0 printed in the isolated probe of the preflight (hub
-# never answered initialize, startup_timeout_sec = 20), through Naota's own error formatter, as
-# CodexCLI.query does when Codex exits non-zero. The rmcp log line comes first.
-REQ_STDERR = [
+def last_text(events):
+    return str(events[-1].get('content', '')) if events else ''
+
+
+# The retry from #1306 is tested below; a test has no reason to sit through the real 30 s.
+aux_engine.HUB_RETRY_WAIT_S = 0
+
+# Stderr captured from codex-cli 0.161.0 in the isolated preflight probe, where the hub never
+# answered `initialize` within startup_timeout_sec = 20. CodexCLI.query feeds it to the same
+# formatter on a non-zero exit. Note the rmcp log line that comes before the reason.
+HUNG_HUB_STDERR = [
     '2026-10-09T00:20:19.720107Z ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, '
     'when Client(HttpRequest(HttpRequest("http/request failed: error sending request for url '
     '(http://127.0.0.1:19310/hub/mcp)")))',
@@ -332,10 +403,10 @@ REQ_STDERR = [
     'Error: thread/start: thread/start failed: error creating thread: Fatal error: Failed to initialize session: '
     'required MCP servers failed to initialize: naota: timed out handshaking with MCP server after 20s (code -32603)',
 ]
-REQ_ERR = claude_cli.codex_error_text(1, REQ_STDERR)
-# Hub port closed: same probe, the reason line is ~800 characters of transport detail.
-DOWN_STDERR = [
-    REQ_STDERR[0],
+HUB_FAILED = claude_cli.codex_error_text(1, HUNG_HUB_STDERR)
+# Same probe with the hub port closed: the reason line is about 800 characters of transport noise.
+CLOSED_PORT_STDERR = [
+    HUNG_HUB_STDERR[0],
     '2026-10-09T00:19:58.391560Z ERROR codex_core::session: Failed to create session: required MCP servers failed to '
     'initialize: naota: handshaking with MCP server failed: Send message error Transport '
     '[codex_rmcp_client::event_notification_transport::EventNotificationTransport<rmcp::transport::worker::'
@@ -343,337 +414,326 @@ DOWN_STDERR = [
     'http_client_adapter::StreamableHttpClientAdapter>>>] error: Client error: HTTP request failed: http/request '
     'failed: error sending request for url (http://127.0.0.1:19300/hub/mcp), when send initialize request',
 ]
-for label, lines in (
-    ('hub hung (timed out after 20s)', REQ_STDERR),
-    ('hub port closed', DOWN_STDERR),
-):
-    txt = claude_cli.codex_error_text(1, lines)
-    check(
-        f'codex_error_text, {label}: reason within the first 300 characters',
-        REQ_FAIL in txt[:300],
-        txt[:300],
-    )
-    check(
-        f'codex_error_text, {label}: names the hub server and keeps the exit code',
-        'naota:' in txt and '1' in txt,
-    )
-    check(f'codex_error_text, {label}: bounded length', len(txt) < 600, len(txt))
-other = claude_cli.codex_error_text(2, ['Error: unexpected status 401 Unauthorized'])
-check(
-    'codex_error_text, unrelated error: old format kept',
-    other.startswith('Codex lỗi (exit 2):') and '401' in other,
-    other,
-)
 BLIND = 'Không thấy tool google-workspace__search_gmail_messages nên chưa đọc được thư.'
-
-codex = FakeEngine([{'type': 'error', 'content': REQ_ERR}], provider='openai-oauth')
-claude = FakeEngine([FINAL(BLIND)])
-evs = asyncio.run(collect(FB([codex, claude])))
-check(
-    'required hub failed: the chain returns that error',
-    bool(evs) and evs[-1].get('type') == 'error' and REQ_FAIL in evs[-1].get('content', ''),
-    evs,
-)
-check(
-    'required hub failed: next engine NOT run (it would reach the same hub blind)', claude.ran == 0
-)
-check('required hub failed: no final leaks out', all(e.get('type') != 'final' for e in evs))
-check(
-    'required hub failed: the reason is in the first 300 characters (what the chat card keeps)',
-    bool(evs) and REQ_FAIL in str(evs[-1].get('content', ''))[:300],
-    str(evs[-1].get('content', ''))[:300] if evs else '',
-)
-check(
-    "required hub failed: Codex's own line is kept (naota + timed out after 20s)",
-    bool(evs)
-    and 'naota: timed out handshaking with MCP server after 20s' in str(evs[-1].get('content', '')),
-)
-
-# ---- #1306: a late required hub gets ONE more try before the run is given up ----------------------
-check(
-    'a required hub that fails twice ran that link exactly twice (one retry, not a loop)',
-    codex.ran == 2,
-    codex.ran,
-)
-
-
-class LateHubEngine(FakeEngine):
-    """Fails with the required-hub error on the first run, then answers `events`."""
-
-    async def query(self, prompt):
-        self.ran += 1
-        for ev in [{'type': 'error', 'content': REQ_ERR}] if self.ran == 1 else self.events:
-            yield ev
-
-
-late = LateHubEngine([{'type': 'text', 'content': 'xong'}, FINAL('xong')], provider='openai-oauth')
-claude = FakeEngine([FINAL(BLIND)])
-evs = asyncio.run(collect(FB([late, claude])))
-check(
-    'hub late once: the same link runs again and its answer comes out',
-    late.ran == 2
-    and bool(evs)
-    and evs[-1].get('type') == 'final'
-    and evs[-1].get('content') == 'xong',
-    evs,
-)
-check(
-    'hub late once: no error reaches the caller and the next engine never runs',
-    all(e.get('type') != 'error' for e in evs) and claude.ran == 0,
-    evs,
-)
-acted = FakeEngine(
-    [{'type': 'tool_call', 'name': 'zalo_send_message'}, {'type': 'error', 'content': REQ_ERR}],
-    provider='openai-oauth',
-)
-evs = asyncio.run(collect(FB([acted])))
-check(
-    'the hub error AFTER a tool call is never retried (the action could run twice)',
-    acted.ran == 1,
-    acted.ran,
-)
-check(
-    'required timeout override replaces an earlier one instead of stacking',
-    HUB_REQ(['mcp_servers.naota.startup_timeout_sec=20', 'x=1']).count(
-        'mcp_servers.naota.startup_timeout_sec=45'
-    )
-    == 1
-    and 'mcp_servers.naota.startup_timeout_sec=20'
-    not in HUB_REQ(['mcp_servers.naota.startup_timeout_sec=20']),
-)
-
 LIMIT = "You've hit your session limit · resets 4:40am (UTC)"
-claude_het = FakeEngine([{'type': 'error', 'content': LIMIT}], provider='claude')
-codex = FakeEngine([{'type': 'error', 'content': REQ_ERR}], provider='openai-oauth')
-evs = asyncio.run(collect(FB([claude_het, codex])))
-noi = str(evs[-1].get('content', '')) if evs else ''
-check(
-    "Codex as the -main fallback: the earlier link's error (plan limit) is kept, so the queue can "
-    'postpone until the plan reopens',
-    REQ_FAIL in noi[:300] and LIMIT in noi,
-    noi[:400],
-)
-
-codex = FakeEngine(
-    [{'type': 'error', 'content': "Codex: You've hit your usage limit."}], provider='openai-oauth'
-)
-claude = FakeEngine([FINAL('claude cứu')])
-evs = asyncio.run(collect(FB([codex, claude])))
-check(
-    'other Codex errors (quota) still fall back to Claude',
-    evs[-1] == FINAL('claude cứu') and claude.ran == 1,
-)
-codex2 = FakeEngine([FINAL('codex')], provider='openai-oauth')
-claude2 = FakeEngine([FINAL('claude chạy trước')])
-evs = asyncio.run(collect(FB([codex2, claude2]), fresh=False))
-check(
-    'right after that quota error, the next job tries Claude first (Codex is resting)',
-    evs[-1] == FINAL('claude chạy trước') and codex2.ran == 0,
-)
-
-codex = FakeEngine(
-    [{'type': 'tool_call', 'name': 'mcp__naota__naota_run_tool'}, FINAL('xong')],
-    provider='openai-oauth',
-)
-claude = FakeEngine([FINAL('không được chạy')])
-evs = asyncio.run(collect(FB([codex, claude])))
-check(
-    'healthy Codex run: unchanged, Claude never runs', evs[-1] == FINAL('xong') and claude.ran == 0
-)
-
-# ---- 9. End to end at the reminder layer: a missing hub is a FAILED job, not a done one ---------
-REM_FILE = BRAIN / 'Naota' / 'reminders.json'
-sent = []
+HUB_ERROR_EVENT = {'type': 'error', 'content': HUB_FAILED}
 
 
-async def send(chat_id, text, viec=None, web=None):
-    sent.append({'chat_id': chat_id, 'text': text, 'viec': viec})
+def check_error_text():
+    for label, stderr in (
+        ('hub hung, 20 s timeout', HUNG_HUB_STDERR),
+        ('hub port closed', CLOSED_PORT_STDERR),
+    ):
+        text = claude_cli.codex_error_text(1, stderr)
+        check(
+            f'codex_error_text ({label}): the reason sits in the first 300 chars',
+            REQUIRED_FAIL in text[:300],
+            text[:300],
+        )
+        check(
+            f'codex_error_text ({label}): hub server named, exit code kept',
+            'naota:' in text and '1' in text,
+        )
+        check(f'codex_error_text ({label}): output stays short', len(text) < 600, len(text))
+    unrelated = claude_cli.codex_error_text(2, ['Error: unexpected status 401 Unauthorized'])
+    check(
+        'codex_error_text (other error): the old wording is kept',
+        unrelated.startswith('Codex lỗi (exit 2):') and '401' in unrelated,
+        unrelated,
+    )
+
+
+def check_chain_stops_on_dead_hub():
+    codex = codex_engine([HUB_ERROR_EVENT])
+    claude = ScriptedEngine([final(BLIND)])
+    events = run_chain(codex, claude)
+    last = events[-1] if events else {}
+    check(
+        'dead required hub: the chain ends with that error',
+        last.get('type') == 'error' and REQUIRED_FAIL in last.get('content', ''),
+        events,
+    )
+    check(
+        'dead required hub: the next engine is not started (it would run without tools)',
+        claude.ran == 0,
+    )
+    check(
+        'dead required hub: no final answer slips through',
+        not any(e.get('type') == 'final' for e in events),
+    )
+    check(
+        'dead required hub: the chat card (300 chars) shows the reason',
+        REQUIRED_FAIL in last_text(events)[:300],
+        last_text(events)[:300],
+    )
+    check(
+        'dead required hub: the Codex line itself survives (naota, 20s timeout)',
+        'naota: timed out handshaking with MCP server after 20s' in last_text(events),
+    )
+    # #1306: one more attempt for a hub that is only slow, then give up.
+    check(
+        'a hub that fails twice means exactly two runs of that link (one retry)',
+        codex.ran == 2,
+        codex.ran,
+    )
+
+
+def check_late_hub_retry():
+    late = HubLateOnce(
+        [{'type': 'text', 'content': 'xong'}, final('xong')], provider='openai-oauth'
+    )
+    claude = ScriptedEngine([final(BLIND)])
+    events = run_chain(late, claude)
+    check(
+        'hub late once: the same link runs a second time and its answer is returned',
+        late.ran == 2
+        and bool(events)
+        and events[-1].get('type') == 'final'
+        and events[-1].get('content') == 'xong',
+        events,
+    )
+    check(
+        'hub late once: caller sees no error and the fallback stays idle',
+        not any(e.get('type') == 'error' for e in events) and claude.ran == 0,
+        events,
+    )
+    acted = codex_engine([{'type': 'tool_call', 'name': 'zalo_send_message'}, HUB_ERROR_EVENT])
+    run_chain(acted)
+    check(
+        'a hub error after a tool call gets no retry (the action might repeat)',
+        acted.ran == 1,
+        acted.ran,
+    )
+    stacked = make_hub_required(['mcp_servers.naota.startup_timeout_sec=20', 'x=1'])
+    replaced = make_hub_required(['mcp_servers.naota.startup_timeout_sec=20'])
+    check(
+        'the 45 s timeout override replaces an older timeout instead of piling up',
+        stacked.count('mcp_servers.naota.startup_timeout_sec=45') == 1
+        and 'mcp_servers.naota.startup_timeout_sec=20' not in replaced,
+    )
+
+
+def check_other_chain_cases():
+    out_of_plan = ScriptedEngine([{'type': 'error', 'content': LIMIT}], provider='claude')
+    events = run_chain(out_of_plan, codex_engine([HUB_ERROR_EVENT]))
+    message = last_text(events)
+    check(
+        'Codex as the -main fallback keeps the earlier plan-limit error, so the queue can wait '
+        'for the plan to reopen',
+        REQUIRED_FAIL in message[:300] and LIMIT in message,
+        message[:400],
+    )
+
+    claude = ScriptedEngine([final('claude cứu')])
+    events = run_chain(
+        codex_engine([{'type': 'error', 'content': "Codex: You've hit your usage limit."}]), claude
+    )
+    check(
+        'a different Codex error (quota) still hands over to Claude',
+        events[-1] == final('claude cứu') and claude.ran == 1,
+    )
+
+    resting_codex = codex_engine([final('codex')])
+    events = run_chain(
+        resting_codex, ScriptedEngine([final('claude chạy trước')]), reset_cooldown=False
+    )
+    check(
+        'just after that quota error the next job starts on Claude (Codex is resting)',
+        events[-1] == final('claude chạy trước') and resting_codex.ran == 0,
+    )
+
+    claude = ScriptedEngine([final('không được chạy')])
+    healthy = codex_engine(
+        [{'type': 'tool_call', 'name': 'mcp__naota__naota_run_tool'}, final('xong')]
+    )
+    events = run_chain(healthy, claude)
+    check(
+        'a healthy Codex run is unchanged and Claude stays idle',
+        events[-1] == final('xong') and claude.ran == 0,
+    )
+
+
+outbox = []
+
+
+async def record_message(chat_id, text, viec=None, web=None):
+    outbox.append({'chat_id': chat_id, 'text': text, 'viec': viec})
     return True, ''
 
 
-def run_fire(chain_engines):
-    aux_engine._COOLDOWN.clear()  # see collect(): every scenario starts with no resting links
-    rem = {
-        'id': 'r_hubreq01',
+def fire_reminder(router, **fields):
+    """Store one due reminder, fire it through RemindersFeature and return the stored row."""
+    aux_engine._COOLDOWN.clear()  # same reason as in run_chain
+    row = {
         'mode': 'task',
-        'text': 'Đọc Gmail qua hub, chỉ đọc.',
-        'label': 'reminder test',
-        'muc_quyen': 'suggest',
-        'cron': '30 */6 * * *',
         'status': 'pending',
         'due_at': time.time() - 5,
         'fired_at': 0,
-        'chat_id': 'web:test',
         'result': '',
         'error': '',
+        **fields,
     }
-    REM_FILE.write_text(json.dumps({'reminders': [rem], 'updated': 0}), encoding='utf-8')
-    sent.clear()
-    feat = reminders.RemindersFeature(
-        reminders.RemindersDeps(
-            brain_root=lambda b: str(BRAIN),
-            atomic_write_text=lambda p, t: Path(p).write_text(t, encoding='utf-8'),
-            send_telegram=send,
-            build_system_prompt=lambda b: '',
-            aux_model=lambda: None,
-            safe_tools=[],
-            readonly_tools=[],
-            scheduler_brains=lambda: ['Brain Default'],
-            aux_swap=lambda cli, mode=None, tag=None: FB(list(chain_engines)),
-        )
+    REMINDERS_FILE.write_text(json.dumps({'reminders': [row], 'updated': 0}), encoding='utf-8')
+    outbox.clear()
+    deps = reminders.RemindersDeps(
+        brain_root=lambda brain: str(BRAIN),
+        atomic_write_text=lambda path, text: Path(path).write_text(text, encoding='utf-8'),
+        send_telegram=record_message,
+        build_system_prompt=lambda brain: '',
+        aux_model=lambda: None,
+        safe_tools=[],
+        readonly_tools=[],
+        scheduler_brains=lambda: ['Brain Default'],
+        aux_swap=router,
     )
-    asyncio.run(feat._fire('Brain Default', dict(rem)))
-    return json.loads(REM_FILE.read_text(encoding='utf-8'))['reminders'][0]
+    asyncio.run(reminders.RemindersFeature(deps)._fire('Brain Default', dict(row)))
+    return json.loads(REMINDERS_FILE.read_text(encoding='utf-8'))['reminders'][0]
 
 
-def run_fire_single(engine):
-    """Same as run_fire, at muc_quyen full: the router hands back the Codex engine itself."""
-    aux_engine._COOLDOWN.clear()  # see collect(): every scenario starts with no resting links
-    rem = {
-        'id': 'r_hubreq02',
-        'mode': 'task',
-        'text': 'Đọc số liệu qua hub.',
-        'label': 'full test',
-        'muc_quyen': 'full',
-        'cron': '0 */6 * * *',
-        'status': 'pending',
-        'due_at': time.time() - 5,
-        'fired_at': 0,
-        'chat_id': '',
-        'result': '',
-        'error': '',
-    }
-    REM_FILE.write_text(json.dumps({'reminders': [rem], 'updated': 0}), encoding='utf-8')
-    sent.clear()
-    feat = reminders.RemindersFeature(
-        reminders.RemindersDeps(
-            brain_root=lambda b: str(BRAIN),
-            atomic_write_text=lambda p, t: Path(p).write_text(t, encoding='utf-8'),
-            send_telegram=send,
-            build_system_prompt=lambda b: '',
-            aux_model=lambda: None,
-            safe_tools=[],
-            readonly_tools=[],
-            scheduler_brains=lambda: ['Brain Default'],
-            aux_swap=lambda cli, mode=None, tag=None: engine,
-        )
+def fire_suggest_reminder(*engines):
+    return fire_reminder(
+        lambda cli, mode=None, tag=None: aux_engine._FallbackChain(list(engines)),
+        id='r_hubreq01',
+        text='Đọc Gmail qua hub, chỉ đọc.',
+        label='reminder test',
+        muc_quyen='suggest',
+        cron='30 */6 * * *',
+        chat_id='web:test',
     )
-    asyncio.run(feat._fire('Brain Default', dict(rem)))
-    return json.loads(REM_FILE.read_text(encoding='utf-8'))['reminders'][0]
 
 
-codex = FakeEngine([{'type': 'error', 'content': REQ_ERR}], provider='openai-oauth')
-claude = FakeEngine([FINAL(BLIND)])
-stored = run_fire([codex, claude])
-check(
-    'reminder: error recorded with the Codex required-hub message',
-    REQ_FAIL in (stored.get('error') or ''),
-    stored.get('error'),
-)
-check(
-    "reminder: no result text (not a blind 'done')",
-    (stored.get('result') or '') == '',
-    stored.get('result'),
-)
-check('reminder: Claude was not asked to run the job blind', claude.ran == 0)
-check(
-    'reminder: chat card status is failed',
-    bool(sent) and (sent[-1]['viec'] or {}).get('status') == 'failed',
-    sent[-1:],
-)
-check(
-    'reminder: message to the owner is a warning',
-    bool(sent) and sent[-1]['text'].startswith('⚠'),
-    sent[-1:],
-)
-check(
-    'reminder: the warning names the reason', bool(sent) and REQ_FAIL in sent[-1]['text'], sent[-1:]
-)
-check(
-    'reminder: cron job stays scheduled for its next run',
-    stored.get('status') == 'pending' and stored.get('due_at', 0) > time.time(),
-)
+def fire_full_reminder(engine):
+    # At level full the router returns the Codex engine by itself, without a chain.
+    return fire_reminder(
+        lambda cli, mode=None, tag=None: engine,
+        id='r_hubreq02',
+        text='Đọc số liệu qua hub.',
+        label='full test',
+        muc_quyen='full',
+        cron='0 */6 * * *',
+        chat_id='',
+    )
 
-# Full level: swap returns the Codex engine alone (no fallback chain), the error must still be readable.
-codex = FakeEngine([{'type': 'error', 'content': REQ_ERR}], provider='openai-oauth')
-stored = run_fire_single(codex)
-check(
-    'reminder at full (no chain): error recorded with the reason',
-    REQ_FAIL in (stored.get('error') or ''),
-    stored.get('error'),
-)
-check(
-    'reminder at full (no chain): card failed and warning names the reason',
-    bool(sent)
-    and (sent[-1]['viec'] or {}).get('status') == 'failed'
-    and REQ_FAIL in sent[-1]['text'],
-    sent[-1:],
-)
 
-codex = FakeEngine(
-    [{'type': 'tool_call', 'name': 'mcp__naota__naota_run_tool'}, FINAL('OK: 3 rows')],
-    provider='openai-oauth',
-)
-claude = FakeEngine([FINAL('không được chạy')])
-stored = run_fire([codex, claude])
-check(
-    'reminder healthy run: result kept, no error, card done',
-    stored.get('result') == 'OK: 3 rows'
-    and not stored.get('error')
-    and bool(sent)
-    and (sent[-1]['viec'] or {}).get('status') == 'done',
-)
+def last_card_status():
+    return (outbox[-1]['viec'] or {}).get('status') if outbox else None
 
-# ---- 10. Scope: only the background router sets these overrides --------------------------------
-SRC = {p.name: p.read_text(encoding='utf-8') for p in SERVER.glob('*.py')}
-users = sorted(
-    n for n, s in SRC.items() if 'dat_codex_hub_bat_buoc(' in s or 'dat_codex_tat_app(' in s
-)
-check(
-    'only hub helpers, background router and restricted workflow builder use the overrides',
-    users == ['aux_engine.py', 'mcp_hub.py', 'workflow_codex.py'],
-    users,
-)
-callers = sorted(n for n, s in SRC.items() if re.search(r'\b_build_codex\(', s))
-# team Work/Help turns build Codex through the same builder (team_engine.build_tools). Their tag
-# ("team-<id>-<turn>") is not a scheduled background lane, so the hub-required and no-app overrides stay off for them.
-check(
-    '_build_codex is only called by the background router and the team Work turn builder',
-    callers == ['aux_engine.py', 'team_engine.py'],
-    callers,
-)
-import aux_engine as _ae  # noqa: E402
 
-check(
-    'a team turn tag is not a scheduled background lane (no hub-required override)',
-    not _ae.la_viec_nen_theo_lich('team-1d2c3b4a-tu_0a1b2c3d')
-    and not _ae.la_viec_nen_theo_lich('team-x-y-main'),
-)
-# The allowlist (reminder, loop, dispatch:*) only works while these lanes keep passing those tags.
-REM_SRC, TASK_SRC, LOOP_SRC = (
-    SRC.get('reminders.py', ''),
-    SRC.get('tasks.py', ''),
-    SRC.get('self_improve.py', ''),
-)
-check(
-    'reminders still route with tag="reminder"',
-    "aux_engine.apply(self.deps, engine, mode=level, tag='reminder')" in REM_SRC,
-)
-check(
-    'Kanban runs still route with tag dispatch:<id>:<suffix>',
-    "tag=f'dispatch:{task[\"id\"]}:" in TASK_SRC
-    and 'aux_engine.apply(self.deps, engine, mode=mode, tag=engine.tag)' in TASK_SRC,
-)
-check(
-    'loops still route with tag="loop"',
-    "tag='loop')" in LOOP_SRC and 'aux_engine.apply(self.deps, cli' in LOOP_SRC,
-)
-check(
-    'unrestricted workflow Codex agents still built directly, without the background overrides',
-    'CodexCLI(cwd=vault_root, tag="workflow"' in SRC.get('main.py', '')
-    and 'CODEX_REQUIRED_KEY' not in SRC.get('main.py', '')
-    and 'dat_codex_tat_app' not in SRC.get('main.py', ''),
-)
+def check_reminder_end_to_end():
+    claude = ScriptedEngine([final(BLIND)])
+    row = fire_suggest_reminder(codex_engine([HUB_ERROR_EVENT]), claude)
+    warning = outbox[-1]['text'] if outbox else ''
+    check(
+        'reminder: the stored error is the required-hub message',
+        REQUIRED_FAIL in (row.get('error') or ''),
+        row.get('error'),
+    )
+    check(
+        'reminder: no result stored (it is not a blind success)',
+        (row.get('result') or '') == '',
+        row.get('result'),
+    )
+    check('reminder: Claude never ran the job without tools', claude.ran == 0)
+    check('reminder: the chat card says failed', last_card_status() == 'failed', outbox[-1:])
+    check('reminder: the owner gets a warning', warning.startswith('⚠'), outbox[-1:])
+    check('reminder: the warning says why', REQUIRED_FAIL in warning, outbox[-1:])
+    check(
+        'reminder: the cron entry is still pending for its next slot',
+        row.get('status') == 'pending' and row.get('due_at', 0) > time.time(),
+    )
 
-print(('RED: ' + str(len(fails))) if fails else 'GREEN: all checks passed')
-sys.exit(1 if fails else 0)
+    row = fire_full_reminder(codex_engine([HUB_ERROR_EVENT]))
+    check(
+        'reminder at full, no chain: the stored error has the reason',
+        REQUIRED_FAIL in (row.get('error') or ''),
+        row.get('error'),
+    )
+    check(
+        'reminder at full, no chain: card failed and the warning says why',
+        last_card_status() == 'failed' and REQUIRED_FAIL in outbox[-1]['text'],
+        outbox[-1:],
+    )
+
+    healthy = codex_engine(
+        [{'type': 'tool_call', 'name': 'mcp__naota__naota_run_tool'}, final('OK: 3 rows')]
+    )
+    row = fire_suggest_reminder(healthy, ScriptedEngine([final('không được chạy')]))
+    check(
+        'reminder, healthy run: result stored, no error, card done',
+        row.get('result') == 'OK: 3 rows' and not row.get('error') and last_card_status() == 'done',
+    )
+
+
+def check_override_scope():
+    sources = {path.name: path.read_text(encoding='utf-8') for path in SERVER.glob('*.py')}
+
+    def source(name):
+        return sources.get(name, '')
+
+    helper_users = sorted(
+        name
+        for name, text in sources.items()
+        if 'dat_codex_hub_bat_buoc(' in text or 'dat_codex_tat_app(' in text
+    )
+    check(
+        'the overrides are used only by the hub, the background router and the limited workflow builder',
+        helper_users == ['aux_engine.py', 'mcp_hub.py', 'workflow_codex.py'],
+        helper_users,
+    )
+    builders = sorted(
+        name for name, text in sources.items() if re.search(r'\b_build_codex\(', text)
+    )
+    # Team Work and Help turns reuse the builder through team_engine.build_tools, but their tag
+    # ("team-<id>-<turn>") is not a timed lane, so neither override applies to them.
+    check(
+        '_build_codex is called only from the background router and the team turn builder',
+        builders == ['aux_engine.py', 'team_engine.py'],
+        builders,
+    )
+    check(
+        'team turn tags do not count as timed background lanes',
+        not aux_engine.la_viec_nen_theo_lich('team-1d2c3b4a-tu_0a1b2c3d')
+        and not aux_engine.la_viec_nen_theo_lich('team-x-y-main'),
+    )
+    # The tag allowlist (reminder, loop, dispatch:*) holds only while each lane keeps sending it.
+    check(
+        'reminders.py routes with tag="reminder"',
+        "aux_engine.apply(self.deps, engine, mode=level, tag='reminder')" in source('reminders.py'),
+    )
+    tasks_source = source('tasks.py')
+    check(
+        'tasks.py routes Kanban runs with tag dispatch:<id>:<suffix>',
+        'tag=f\'dispatch:{task["id"]}:' in tasks_source
+        and 'aux_engine.apply(self.deps, engine, mode=mode, tag=engine.tag)' in tasks_source,
+    )
+    loop_source = source('self_improve.py')
+    check(
+        'self_improve.py routes loops with tag="loop"',
+        "tag='loop')" in loop_source and 'aux_engine.apply(self.deps, cli' in loop_source,
+    )
+    main_source = source('main.py')
+    check(
+        'main.py still builds unrestricted workflow Codex agents itself, with no background override',
+        'CodexCLI(cwd=vault_root, tag="workflow"' in main_source
+        and 'CODEX_REQUIRED_KEY' not in main_source
+        and 'dat_codex_tat_app' not in main_source,
+    )
+
+
+set_hub(True)
+check_overrides_replace()
+check_timed_lanes()
+check_other_lanes()
+check_shared_profile_untouched()
+check_without_hub()
+check_strip_tools()
+check_router()
+check_error_text()
+check_chain_stops_on_dead_hub()
+check_late_hub_retry()
+check_other_chain_cases()
+check_reminder_end_to_end()
+check_override_scope()
+
+print(f'RED: {len(failures)}' if failures else 'GREEN: all checks passed')
+sys.exit(1 if failures else 0)

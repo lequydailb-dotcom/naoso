@@ -1,70 +1,74 @@
-"""Hợp đồng UI cho việc gom Tổng quan/Cài đặt/Cập nhật.
+"""Giữ giao diện sau đợt gộp ba trang Tổng quan, Cài đặt và Cập nhật.
 
-Chạy:
-    .venv/Scripts/python.exe server/test_settings_consolidation.py
+Chạy riêng: python tests/run.py settings_consolidation
+
+Chỉ đọc mã nguồn dashboard (console.js, console.css, style.css, mobile-chat.js), không chạy
+server.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-from pathlib import Path
+from _paths import ROOT  # noqa: E402
 import re
 
-
-CONSOLE = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-CONSOLE_CSS = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
-STYLE = (ROOT / 'dashboard' / 'style.css').read_text(encoding='utf-8')
-MOBILE = (ROOT / 'dashboard' / 'mobile-chat.js').read_text(encoding='utf-8')
-
-fails = []
+DASHBOARD = ROOT / 'dashboard'
 
 
-def check(name: str, condition: bool) -> None:
-    if condition:
-        print(f'PASS: {name}')
-    else:
-        print(f'FAIL: {name}')
-        fails.append(name)
+def source(name):
+    return (DASHBOARD / name).read_text(encoding='utf-8')
 
 
-rail_block = CONSOLE.split('const RAIL_ITEMS = [', 1)[1].split('];', 1)[0]
-# VIEW_META nay dựng từ DANH SÁCH ID (nhãn lấy từ từ điển i18n) chứ không còn là object
-# literal kê từng trang. Thứ test này canh - "không còn trang Tổng quan" - vẫn kiểm được, chỉ
-# là kiểm trên danh sách id thay vì trên khối object.
-meta_block = CONSOLE.split('const VIEW_META = Object.fromEntries(', 1)[1].split(']));', 1)[0]
-router_block = CONSOLE.split('async function renderPage(', 1)[1].split(
-    'function renderStudioPage(', 1
-)[0]
+CONSOLE = source('console.js')
+CONSOLE_CSS = source('console.css')
+STYLE = source('style.css')
+MOBILE = source('mobile-chat.js')
+
+failed = []
+
+
+def check(label, ok):
+    print(f'{"PASS" if ok else "FAIL"}: {label}')
+    if not ok:
+        failed.append(label)
+
+
+def between(text, start, end):
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+rail_items = between(CONSOLE, 'const RAIL_ITEMS = [', '];')
+# VIEW_META giờ được dựng từ một danh sách id (nhãn đọc từ từ điển i18n), không còn là một object
+# viết tay từng trang. Điều cần giữ, không còn trang Tổng quan, vẫn kiểm được trên danh sách id đó.
+view_ids = between(CONSOLE, 'const VIEW_META = Object.fromEntries(', ']));')
+page_router = between(CONSOLE, 'async function renderPage(', 'function renderStudioPage(')
 OVERVIEW = r"""['"]overview['"]"""
 
-check('rail không còn tab Tổng quan', re.search(OVERVIEW, rail_block) is None)
-check('metadata không còn trang Tổng quan', re.search(OVERVIEW, meta_block) is None)
-check('router không còn render Tổng quan', re.search(r'\w+ === ' + OVERVIEW, router_block) is None)
-boot_block = CONSOLE.split('function boot()', 1)[1]
-# Hợp đồng: MỞ APP LÀ VÀO MÀN NAOTA, mọi khổ màn hình. Bản cũ từng cho
-# lite-mode/mobile tự nhảy sang Trò chuyện; dùng thật thì rối hơn (mỗi lần tải lại rơi vào một
-# trang khác) nên bỏ. Trang Tổng quan cũ cũng không còn chỗ nào trỏ tới.
+check('rail không còn tab Tổng quan', not re.search(OVERVIEW, rail_items))
+check('metadata không còn trang Tổng quan', not re.search(OVERVIEW, view_ids))
+check('router không còn render Tổng quan', not re.search(r'\w+ === ' + OVERVIEW, page_router))
+boot_code = CONSOLE.split('function boot()', 1)[1]
+# Mở app là vào màn Naota, ở mọi cỡ màn hình. Từng có bản cho chế độ nhẹ và điện thoại tự chuyển
+# sang Trò chuyện, nhưng dùng thật thì khó theo (mỗi lần tải lại rơi vào một trang khác) nên đã
+# bỏ. Không còn chỗ nào dẫn về trang Tổng quan cũ.
+starts_home = re.search(r"""active: ['"]home['"]""", CONSOLE) is not None
+jumps_to_chat = re.search(r"""navigateTo\(['"]chat['"]\)""", boot_code) is not None
+goes_overview = re.search(r'navigateTo\(' + OVERVIEW + r'\)', CONSOLE) is not None
 check(
     'mở app là vào màn Naota, không tự nhảy trang khác',
-    re.search(r"""active: ['"]home['"]""", CONSOLE) is not None
-    and re.search(r"""navigateTo\(['"]chat['"]\)""", boot_block) is None
-    and re.search(r'navigateTo\(' + OVERVIEW + r'\)', CONSOLE) is None,
+    starts_home and not jumps_to_chat and not goes_overview,
 )
-# Điều cần canh là deep-link CÒN ĐƯỢC XỬ sau khi vào màn Naota, chứ không phải nó gọi đúng
-# hàm nào. Nó gọi openVaultPath: file sửa được thì mở thẳng trình sửa, thư mục mới về
-# trang Tệp tin - trước đó thả tất vào thư mục, nên cùng một file .html bấm ở chat thì sửa được
-# mà mở tab mới lại không.
+# Thứ cần giữ là link #open=... vẫn được xử lý sau khi vào màn Naota, không phải tên hàm nó gọi.
+# Hiện nó gọi openVaultPath: file sửa được thì mở luôn trình sửa, còn thư mục thì sang trang Tệp
+# tin. Trước kia mọi thứ đều rơi vào thư mục, nên cùng một file .html bấm trong chat thì sửa
+# được, mở bằng tab mới thì không.
+DEEP_LINK = (
+    r'const (\w+) = /\^#open=\(\.\+\)\$/\.exec\(\w+\);\s*'
+    r'if \(\1\) openVaultPath\(decodeURIComponent\(\1\[1\]\)\)'
+)
 check(
-    'deep-link file vẫn được ưu tiên sau khi vào Naota',
-    re.search(
-        r'const (\w+) = /\^#open=\(\.\+\)\$/\.exec\(\w+\);\s*'
-        r'if \(\1\) openVaultPath\(decodeURIComponent\(\1\[1\]\)\)',
-        boot_block,
-    )
-    is not None,
+    'deep-link file vẫn được ưu tiên sau khi vào Naota', re.search(DEEP_LINK, boot_code) is not None
 )
-# Soi "wireUpdateManager(el" chứ KHÔNG soi "wireUpdateManager(el)": điều cần canh là trang Cập
-# nhật có gọi bộ máy đó hay không, chứ không phải nó truyền mấy tham số. Khoá cả dấu đóng ngoặc
-# thì thêm một tham số là test đỏ dù hợp đồng thật không đổi - đúng chuyện xảy ra trước đây khi
-# nút "Kiểm tra lại" cần thêm hàm nạp lại danh sách.
+# Tìm "wireUpdateManager(el" mà không kèm dấu đóng ngoặc: cái cần biết là trang Cập nhật có dùng
+# bộ máy đó, không phải số tham số. Nếu khoá cả dấu ")" thì chỉ thêm một tham số là test báo đỏ dù
+# không có gì hỏng, đúng như lần nút "Kiểm tra lại" cần thêm hàm tải lại danh sách.
 check(
     'Cập nhật sở hữu khung kiểm tra phiên bản',
     'id="updVerUpdate"' in CONSOLE and 'wireUpdateManager(el' in CONSOLE,
@@ -81,25 +85,25 @@ check('Cài đặt chung có nhóm gập mở', CONSOLE.count('class="settings-g
 check('Trạng thái hệ thống đã vào Cài đặt', 'class="settings-status-grid"' in CONSOLE)
 check(
     'Cài đặt có lối tắt Models và Kênh',
-    all(f'data-settings-go="{x}"' in CONSOLE for x in ('models', 'channels')),
+    all(f'data-settings-go="{target}"' in CONSOLE for target in ('models', 'channels')),
 )
-# khối này xếp MỘT CỘT. Lưới hai cột cũ làm ô ngắn bị ô dài kéo giãn theo (thẻ giọng
-# nói ~1200px cạnh thẻ ảnh đại diện ~150px) nên để lại mảng trống gần một màn hình.
+# Khối cài đặt nhanh xếp thành một cột. Lưới hai cột cũ làm ô ngắn bị ô dài bên cạnh kéo cao theo
+# (thẻ giọng nói khoảng 1200px đứng cạnh thẻ ảnh đại diện khoảng 150px), để lại một khoảng trống
+# gần bằng cả màn hình.
+two_columns = re.search(r'\.settings-page \.quick-set-body \{[^}]*grid-template-columns', STYLE)
 check(
     'quick settings xếp một cột, không còn lưới hai cột',
-    '.settings-page .quick-set-body' in STYLE
-    and re.search(r'\.settings-page \.quick-set-body \{[^}]*grid-template-columns', STYLE) is None,
+    '.settings-page .quick-set-body' in STYLE and two_columns is None,
 )
-check(
-    'hàng nhãn + ô chọn xoay thành cột ở màn hẹp',
-    re.search(r'@media \(max-width: 700px\) \{\s*\.qs-field \{[^}]*flex-direction: column', STYLE)
-    is not None,
+narrow_stack = re.search(
+    r'@media \(max-width: 700px\) \{\s*\.qs-field \{[^}]*flex-direction: column', STYLE
 )
+check('hàng nhãn + ô chọn xoay thành cột ở màn hẹp', narrow_stack is not None)
 check(
     'mobile không kéo nút cài đặt cũ vào drawer',
     re.search(r'getElementById\(\s*["\']settingsBtn["\']', MOBILE) is None,
 )
 
-if fails:
-    raise SystemExit(f'\nFAIL - test_settings_consolidation: {len(fails)} lỗi')
+if failed:
+    raise SystemExit(f'\nFAIL - test_settings_consolidation: {len(failed)} lỗi')
 print('\nOK - test_settings_consolidation: tất cả pass')

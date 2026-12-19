@@ -1,25 +1,27 @@
-"""Tạo file từ chat phải CHÍNH XÁC: ghi đúng thư mục brain, link bấm là mở, mất mạch thì mồi lại.
+"""Files created from chat must be EXACT: written inside the brain folder, links that open when
+clicked, and a lost session thread that gets re-seeded.
 
-    python tests/run.py tao_file_tu_chat      (KHÔNG mạng, KHÔNG cần đăng nhập Claude)
+    python tests/run.py tao_file_tu_chat      (offline, no Claude sign-in needed)
 
-Ba chuyện tưởng khác nhau đã gặp: hỏi "còn bao nhiêu bài chưa hoàn thiện"
-lần đầu ra 3, lần sau ra 5; đoạn chat ghi rõ đã viết file mà mở thư mục không thấy; link file
-trong chat bấm vào không ra. Điều tra ra CÙNG MỘT GỐC:
+Three problems that looked unrelated: asking "how many posts are unfinished" said 3 the first
+time and 5 the next; the chat clearly said a file was written but the folder did not have it; a
+file link in chat did nothing when clicked. All three had ONE cause:
 
-  Claude Code trong chat là engine DUY NHẤT trong bốn engine chat còn chạy với cwd = GỐC
-  PROJECT (`CLAUDE_CWD`, /app trong Docker) thay vì thư mục brain - Codex, Antigravity, Grok
-  và mọi workflow/loop/lint đều đã cwd=brain. Model ghi "bai-viet/x.md" là rơi vào /app (bay
-  theo lần dựng lại container kế tiếp); link trong chat lại phân giải theo brain nên bấm không
-  ra; "đếm bài" lúc nhìn /app lúc nhìn brain nên lúc 3 lúc 5.
+  Claude Code was the ONLY one of the four chat engines still running with cwd = the PROJECT
+  ROOT (`CLAUDE_CWD`, /app in Docker) instead of the brain folder; Codex, Antigravity, Grok and
+  every workflow/loop/lint already used cwd=brain. A model writing "bai-viet/x.md" landed in
+  /app (gone at the next container rebuild); chat links resolve against the brain, so they
+  failed; and counting posts looked at /app one time and the brain the next, hence 3 then 5.
 
-Sửa cwd kéo theo một cái giá đã ĐO trực tiếp trên binary `claude` 2.1.263: transcript nằm ở
-~/.claude/projects/<cwd đã mã hoá>/, tạo phiên ở thư mục A rồi `--resume` từ B là "No
-conversation found with session ID". Tức mọi phiên cũ resume trượt đúng một lần sau bản này -
-và bản trước thì để cái id chết đó được LƯU LẠI rồi resume tiếp ở lượt sau, hội thoại kẹt vĩnh
-viễn. Nên file này canh cả ba tầng: cwd, chuẩn hoá link, và khôi phục khi mất mạch.
+Moving the cwd has a cost, MEASURED on the `claude` 2.1.263 binary: transcripts live in
+~/.claude/projects/<encoded cwd>/, so a session made in folder A and `--resume`d from B says
+"No conversation found with session ID". Every older session misses its resume exactly once
+after this change, and the previous code then SAVED that dead id and resumed it again next turn,
+stalling the conversation for good. This file therefore guards all three layers: cwd, link
+normalising, and recovery when the thread is lost.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 import os
 import re
 import sys
@@ -32,335 +34,354 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-taofile-')
 import main  # noqa: E402
 import claude_sdk_engine  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them)[:200] + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{str(detail)[:200]}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
 
 
-MAIN = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+SERVER_DIR = ROOT / 'server'
+main_source = (SERVER_DIR / 'main.py').read_text(encoding='utf-8')
 
-# ============================================================
-# 1. Cả hai đường chat Claude Code chạy TRONG thư mục brain
-# ============================================================
-# thêm trang Coding: phiên của trang đó chạy trong REPO chứ không trong brain, nên bốn
-# engine chat không còn nhận thẳng `_brain_root(brain)` mà đi qua `_cwd_luot_chat(row, brain)`.
-# Canary này KHÔNG được nới ra theo: thứ nó canh là "mặc định phải là brain, và
-# không bao giờ là gốc project". Nên bây giờ canh ĐÚNG hai điều đó ở chính cái hàm ấy, cộng
-# việc cả bốn engine đều đi qua nó - chứ không đổi thành một phép so chuỗi lỏng hơn.
+
+def in_main(*snippets):
+    return all(snippet in main_source for snippet in snippets)
+
+
+# ---- 1. both Claude Code chat paths run INSIDE the brain folder ----
+# The Coding page runs its sessions in a REPO rather than the brain, so the four chat engines no
+# longer take `_brain_root(brain)` directly but go through `_cwd_luot_chat(row, brain)`. The
+# canary is not loosened for that: it still guards "the default is the brain, and never the
+# project root", now on that helper itself, plus the fact that all four engines use it.
 check(
     'dashboard: engine Claude dựng cwd qua _cwd_luot_chat',
-    'claude_engine(system_prompt=SYSTEM_PROMPT, cwd=_cwd_luot_chat(t.row, t.brain), tag=t.tag)'
-    in MAIN,
+    in_main(
+        'claude_engine(system_prompt=SYSTEM_PROMPT, cwd=_cwd_luot_chat(t.row, t.brain), tag=t.tag)'
+    ),
 )
-check(
-    'CANARY: _cwd_luot_chat MẶC ĐỊNH vẫn trả gốc brain',
-    re.search(r'def _cwd_luot_chat\(.*?\n    return _brain_root\(brain\)\n', MAIN, re.S)
-    is not None,
+default_is_brain = re.search(
+    r'def _cwd_luot_chat\(.*?\n    return _brain_root\(brain\)\n', main_source, re.S
 )
+check('CANARY: _cwd_luot_chat MẶC ĐỊNH vẫn trả gốc brain', default_is_brain is not None)
 check(
     'CANARY: chỉ phiên của trang Coding mới đổi cwd (suy từ kho, không từ tên kênh)',
-    'coding_store.cwd_cua_phien(sid)' in MAIN,
+    in_main('coding_store.cwd_cua_phien(sid)'),
 )
 check(
     'CANARY: dashboard KHÔNG còn dựng engine chat với cwd=CLAUDE_CWD (gốc project)',
-    'claude_engine(system_prompt=SYSTEM_PROMPT, cwd=CLAUDE_CWD, tag=turn_tag)' not in MAIN,
+    not in_main('claude_engine(system_prompt=SYSTEM_PROMPT, cwd=CLAUDE_CWD, tag=turn_tag)'),
 )
 check(
     'telegram: engine Claude chạy trong brain, và dựng lại khi /brain đổi sang brain khác',
-    'getattr(current_engine, "cwd", None) != root' in MAIN
-    and 'cwd=root, tag=f"telegram:{turn.chat_id}"' in MAIN,
+    in_main(
+        'getattr(current_engine, "cwd", None) != root', 'cwd=root, tag=f"telegram:{turn.chat_id}"'
+    ),
 )
 check(
     'telegram: file vừa ghi được thu theo thư mục brain, không theo gốc project',
-    'cwd=root, exclude=turn.sess["sent"], vault_root=root)' in MAIN and 'return _brain_root(self.brain)' in MAIN,
+    in_main(
+        'cwd=root, exclude=turn.sess["sent"], vault_root=root)', 'return _brain_root(self.brain)'
+    ),
 )
-# Bốn engine chat phải đi CÙNG một đường tính cwd. Bản đầu của trang Coding chỉ đổi Claude và
-# Codex, bỏ quên Grok với Antigravity: chip trên màn hình nói đang làm ở repo mà engine vẫn
-# ngồi trong brain - đúng loại lệch mà chính canary này sinh ra để chặn.
+# All four chat engines must share ONE cwd path. The first Coding page change only moved Claude
+# and Codex and forgot Grok and Antigravity: the chip said "working in the repo" while the
+# engine still sat in the brain, the very mismatch this canary exists to stop.
 check(
     'bốn engine chat cùng tính cwd qua _cwd_luot_chat',
-    'CodexCLI(cwd=_cwd_luot_chat(t.row, t.brain)' in MAIN
-    and 'AntigravityCLI(cwd=_cwd_luot_chat(t.row, t.brain)' in MAIN
-    and 'GrokCLI(cwd=_cwd_luot_chat(t.row, t.brain)' in MAIN,
+    all(
+        f'{engine}(cwd=_cwd_luot_chat(t.row, t.brain)' in main_source
+        for engine in ('CodexCLI', 'AntigravityCLI', 'GrokCLI')
+    ),
 )
-# Hub (MCP, cron, nhắc hẹn) thuộc BỘ NÃO, không thuộc cây mã nguồn đang mở: kể cả khi cwd là
-# repo thì ba hàm gắn hub vẫn phải nhận gốc brain.
+# The hub (MCP, cron, reminders) belongs to the BRAIN, not to the open source tree: even with a
+# repo cwd the three hub hooks still get the brain root.
 check(
     'hub của ba engine CLI vẫn trỏ gốc brain kể cả khi cwd là repo',
-    '_apply_codex_hub(codex, _brain_root(t.brain))' in MAIN
-    and '_apply_grok_hub(grok, _brain_root(t.brain))' in MAIN
-    and '_apply_antigravity_hub(agy, _brain_root(t.brain))' in MAIN,
+    in_main(
+        '_apply_codex_hub(codex, _brain_root(t.brain))',
+        '_apply_grok_hub(grok, _brain_root(t.brain))',
+        '_apply_antigravity_hub(agy, _brain_root(t.brain))',
+    ),
 )
 
-# ============================================================
-# 2. Chuẩn hoá link: hành vi THẬT trên đĩa
-# ============================================================
+# ---- 2. link normalising, checked against real files on disk ----
 brain = Path(tempfile.mkdtemp(prefix='naota-brain-')).resolve()
-(brain / 'bai-viet').mkdir()
-(brain / 'bai-viet' / 'bai-1.txt').write_text('x', encoding='utf-8')
-(brain / '06 - Sources').mkdir()
-(brain / '06 - Sources' / 'ghi chu.md').write_text('y', encoding='utf-8')
-ngoai = Path(tempfile.mkdtemp(prefix='naota-ngoai-')).resolve()
-(ngoai / 'lac.md').write_text('z', encoding='utf-8')
+posts_dir = brain / 'bai-viet'
+posts_dir.mkdir()
+(posts_dir / 'bai-1.txt').write_text('x', encoding='utf-8')
+sources_dir = brain / '06 - Sources'
+sources_dir.mkdir()
+(sources_dir / 'ghi chu.md').write_text('y', encoding='utf-8')
+outside = Path(tempfile.mkdtemp(prefix='naota-ngoai-')).resolve()
+(outside / 'lac.md').write_text('z', encoding='utf-8')
 
 
-def H(t, w=None):
-    return main._chuan_hoa_link_file(str(brain), t, w)
+def normalise(text, written=None):
+    return main._chuan_hoa_link_file(str(brain), text, written)
 
 
-check(
+def expect_normalised(label, text, expected, written=None):
+    result = normalise(text, written)
+    check(label, result == expected, result)
+
+
+expect_normalised(
     'tuyệt đối TRONG brain → tương đối theo gốc brain',
-    H(f'[bài 1]({brain}/bai-viet/bai-1.txt)') == '[bài 1](bai-viet/bai-1.txt)',
-    H(f'[bài 1]({brain}/bai-viet/bai-1.txt)'),
+    f'[bài 1]({brain}/bai-viet/bai-1.txt)',
+    '[bài 1](bai-viet/bai-1.txt)',
 )
-check(
+expect_normalised(
     'tuyệt đối trong backtick → tương đối (khung chat mới biến thành link bấm được)',
-    H(f'Đã lưu `{brain}/bai-viet/bai-1.txt`') == 'Đã lưu `bai-viet/bai-1.txt`',
-    H(f'Đã lưu `{brain}/bai-viet/bai-1.txt`'),
+    f'Đã lưu `{brain}/bai-viet/bai-1.txt`',
+    'Đã lưu `bai-viet/bai-1.txt`',
 )
-check(
+expect_normalised(
     'tuyệt đối TRẦN trong brain → bọc backtick tương đối, giữ dấu câu',
-    H(f'Đã lưu tại {brain}/bai-viet/bai-1.txt.') == 'Đã lưu tại `bai-viet/bai-1.txt`.',
-    H(f'Đã lưu tại {brain}/bai-viet/bai-1.txt.'),
+    f'Đã lưu tại {brain}/bai-viet/bai-1.txt.',
+    'Đã lưu tại `bai-viet/bai-1.txt`.',
 )
-# Đường dẫn ổ đĩa Windows. Trước đó mẫu đường dẫn trần chỉ nhận `/...`, nên trên Windows câu
-# "Đã lưu tại C:\...\bai-1.txt" không bao giờ thành link; còn `C:/...` thì bị cắt lấy `/Users/...` rồi
-# resolve theo ổ của thư mục hiện hành.
-check(
+# Windows drive paths. The bare-path pattern used to accept only `/...`, so on Windows "Đã lưu
+# tại C:\...\bai-1.txt" never became a link, and `C:/...` was cut down to `/Users/...` and then
+# resolved against the drive of the current folder.
+expect_normalised(
     'CANARY: ổ đĩa không có thật không bị cắt đôi thành `C:` + link',
-    H('Xem Q:/khong/co/that.txt nhé') == 'Xem Q:/khong/co/that.txt nhé',
-    H('Xem Q:/khong/co/that.txt nhé'),
+    'Xem Q:/khong/co/that.txt nhé',
+    'Xem Q:/khong/co/that.txt nhé',
 )
 if os.name != 'nt':
+    after_colon = f'tại:{brain}/bai-viet/bai-1.txt'
     check(
         'CANARY: `/...` đứng ngay sau `:` không bị cắt ra làm đường dẫn (trên Windows đó là `C:/...`)',
-        H(f'tại:{brain}/bai-viet/bai-1.txt') == f'tại:{brain}/bai-viet/bai-1.txt',
+        normalise(after_colon) == after_colon,
     )
 else:
-    _sep = chr(92)
-    for _ten, _duong in (
-        ('C:\\...', str(brain) + _sep + 'bai-viet' + _sep + 'bai-1.txt'),
+    backslash = chr(92)
+    windows_forms = (
+        ('C:\\...', backslash.join([str(brain), 'bai-viet', 'bai-1.txt'])),
         ('C:/...', brain.as_posix() + '/bai-viet/bai-1.txt'),
-    ):
-        check(
-            f'Windows: đường dẫn trần {_ten} trong brain → bọc backtick tương đối, giữ dấu câu',
-            H(f'Đã lưu tại {_duong}.') == 'Đã lưu tại `bai-viet/bai-1.txt`.',
-            H(f'Đã lưu tại {_duong}.'),
+    )
+    for form, path in windows_forms:
+        expect_normalised(
+            f'Windows: đường dẫn trần {form} trong brain → bọc backtick tương đối, giữ dấu câu',
+            f'Đã lưu tại {path}.',
+            'Đã lưu tại `bai-viet/bai-1.txt`.',
         )
-check(
+expect_normalised(
     '%20 trong link vault được gỡ (tên thật trên đĩa không có %20)',
-    H('[ghi chú](06%20-%20Sources/ghi%20chu.md)') == '[ghi chú](06 - Sources/ghi chu.md)',
-    H('[ghi chú](06%20-%20Sources/ghi%20chu.md)'),
+    '[ghi chú](06%20-%20Sources/ghi%20chu.md)',
+    '[ghi chú](06 - Sources/ghi chu.md)',
 )
 check(
     'tương đối đúng thì giữ nguyên',
-    H('[bài 1](bai-viet/bai-1.txt)') == '[bài 1](bai-viet/bai-1.txt)',
+    normalise('[bài 1](bai-viet/bai-1.txt)') == '[bài 1](bai-viet/bai-1.txt)',
 )
-_giu = '[a](https://x.vn/b.md) [b](#muc) [c](/files/raw?brain=x&path=y.md) [d](mailto:a@b.vn)'
-check('URL, anchor, /files/raw, mailto không bị đụng', H(_giu) == _giu, H(_giu))
+not_files = '[a](https://x.vn/b.md) [b](#muc) [c](/files/raw?brain=x&path=y.md) [d](mailto:a@b.vn)'
+expect_normalised('URL, anchor, /files/raw, mailto không bị đụng', not_files, not_files)
+outside_link = f'[lạc]({outside}/lac.md)'
 check(
     'CANARY: tuyệt đối NGOÀI brain giữ nguyên (không bịa một đường vào brain)',
-    H(f'[lạc]({ngoai}/lac.md)') == f'[lạc]({ngoai}/lac.md)',
+    normalise(outside_link) == outside_link,
 )
-check(
+just_written = [str(posts_dir / 'bai-1.txt')]
+expect_normalised(
     'sai thư mục nhưng đúng TÊN file vừa ghi trong lượt → trỏ sang file thật',
-    H('[bài](nhap/bai-1.txt)', [str(brain / 'bai-viet' / 'bai-1.txt')])
-    == '[bài](bai-viet/bai-1.txt)',
-    H('[bài](nhap/bai-1.txt)', [str(brain / 'bai-viet' / 'bai-1.txt')]),
+    '[bài](nhap/bai-1.txt)',
+    '[bài](bai-viet/bai-1.txt)',
+    just_written,
 )
 check(
     'sai thư mục mà KHÔNG có file nào trùng tên thì giữ nguyên (đừng đoán)',
-    H('[bài](nhap/bai-9.txt)', [str(brain / 'bai-viet' / 'bai-1.txt')]) == '[bài](nhap/bai-9.txt)',
+    normalise('[bài](nhap/bai-9.txt)', just_written) == '[bài](nhap/bai-9.txt)',
 )
 check(
     'ảnh markdown cũng được chuẩn hoá',
-    H(f'![sơ đồ]({brain}/bai-viet/bai-1.txt)') == '![sơ đồ](bai-viet/bai-1.txt)',
+    normalise(f'![sơ đồ]({brain}/bai-viet/bai-1.txt)') == '![sơ đồ](bai-viet/bai-1.txt)',
 )
-check(
-    'không có gì để đổi thì trả nguyên văn',
-    H('chào anh, hôm nay 3/5 bài xong rồi') == 'chào anh, hôm nay 3/5 bài xong rồi',
-)
-check(
-    'backtick chứa lệnh/tên tool không bị đụng',
-    H('gọi `naota_write_file` rồi `ls -la`') == 'gọi `naota_write_file` rồi `ls -la`',
-)
+for label, text in (
+    ('không có gì để đổi thì trả nguyên văn', 'chào anh, hôm nay 3/5 bài xong rồi'),
+    ('backtick chứa lệnh/tên tool không bị đụng', 'gọi `naota_write_file` rồi `ls -la`'),
+):
+    check(label, normalise(text) == text)
 
 
-# ============================================================
-# 3. Link trỏ vào hư không → nói ra, không im
-# ============================================================
-def K(t):
-    return main._missing_file_links(str(brain), t)
+# ---- 3. links into nothing are reported, not passed over ----
+def missing(text):
+    return main._missing_file_links(str(brain), text)
 
 
 check(
     'link tới file không có trong brain → báo',
-    K('[x](bai-viet/khong-co.txt)') == ['bai-viet/khong-co.txt'],
+    missing('[x](bai-viet/khong-co.txt)') == ['bai-viet/khong-co.txt'],
 )
-check('link đúng → không báo', K('[x](bai-viet/bai-1.txt)') == [])
+check('link đúng → không báo', missing('[x](bai-viet/bai-1.txt)') == [])
+real_outside = missing(f'[x]({outside}/lac.md)')
 check(
     'a real file outside the brain is not reported missing (it exists, the engine did not make it up)',
-    K(f'[x]({ngoai}/lac.md)') == [],
-    K(f'[x]({ngoai}/lac.md)'),
+    real_outside == [],
+    real_outside,
 )
 check(
     'an absolute path outside the brain that does not exist is still reported',
-    K(f'[x]({ngoai}/khong-co.md)') == [f'{ngoai}/khong-co.md'],
+    missing(f'[x]({outside}/khong-co.md)') == [f'{outside}/khong-co.md'],
 )
 check(
     'URL, anchor, link chữ (không phải đường dẫn file) không tính',
-    K('[x](https://a.vn/b.md) [y](#muc) [z](models)') == [],
+    missing('[x](https://a.vn/b.md) [y](#muc) [z](models)') == [],
 )
-check('báo tối đa 5 và không lặp', len(K(' '.join(f'[{i}](k/{i % 3}.md)' for i in range(12)))) == 3)
-_cau = main._missing_file_links_note(['bai-viet/khong-co.txt'])
+many_links = ' '.join(f'[{index}](k/{index % 3}.md)' for index in range(12))
+check('báo tối đa 5 và không lặp', len(missing(many_links)) == 3)
+EM_DASH = '\u2014'
+vietnamese_note = main._missing_file_links_note(['bai-viet/khong-co.txt'])
 check(
     'câu báo kể tên file, chỉ chỗ tự kiểm, không dùng em dash',
-    'bai-viet/khong-co.txt' in _cau and 'Tệp tin' in _cau and '—' not in _cau,
+    'bai-viet/khong-co.txt' in vietnamese_note
+    and 'Tệp tin' in vietnamese_note
+    and EM_DASH not in vietnamese_note,
 )
-_tok = main.localefmt.dat_ngon_ngu_yeu_cau('en')
+language_token = main.localefmt.dat_ngon_ngu_yeu_cau('en')
 try:
-    note_en = main._missing_file_links_note(['bai-viet/khong-co.txt'])
+    english_note = main._missing_file_links_note(['bai-viet/khong-co.txt'])
 finally:
-    main.localefmt.bo_ngon_ngu_yeu_cau(_tok)
+    main.localefmt.bo_ngon_ngu_yeu_cau(language_token)
 check(
     'an English page gets the note in English, with the file and the Files page',
-    '`bai-viet/khong-co.txt`' in note_en
-    and 'Files page' in note_en
-    and 'Tệp tin' not in note_en
-    and '\u2014' not in note_en,
-    note_en,
+    '`bai-viet/khong-co.txt`' in english_note
+    and 'Files page' in english_note
+    and 'Tệp tin' not in english_note
+    and EM_DASH not in english_note,
+    english_note,
 )
 
-# ============================================================
-# 4. File "vừa ghi trong lượt": có thật, trong brain, mtime mới
-# ============================================================
-_t0 = time.time() - 10
-_moi = brain / 'bai-viet' / 'bai-2.txt'
-_moi.write_text('m', encoding='utf-8')
-_cu = brain / 'bai-viet' / 'bai-1.txt'
-os.utime(_cu, (_t0 - 100, _t0 - 100))
-_r = main._files_vua_ghi(
-    str(brain), ['bai-viet/bai-2.txt', str(_cu), str(ngoai / 'lac.md'), 'khong/co.txt'], _t0
-)
+# ---- 4. "written this turn" means: exists, inside the brain, freshly modified ----
+turn_start = time.time() - 10
+fresh_post = posts_dir / 'bai-2.txt'
+fresh_post.write_text('m', encoding='utf-8')
+old_post = posts_dir / 'bai-1.txt'
+os.utime(old_post, (turn_start - 100, turn_start - 100))
+candidates = ['bai-viet/bai-2.txt', str(old_post), str(outside / 'lac.md'), 'khong/co.txt']
+written_now = main._files_vua_ghi(str(brain), candidates, turn_start)
 check(
     'chỉ giữ file có thật + trong brain + vừa đổi; tương đối ghép theo gốc brain',
-    _r == [str(_moi)],
-    _r,
+    written_now == [str(fresh_post)],
+    written_now,
 )
 
-# ============================================================
-# 5. Mất mạch: engine cắm cờ, KHÔNG trả session_id chết; main.py mồi lại
-# ============================================================
+# ---- 5. a lost thread: the engine flags it and returns no dead id; main.py re-seeds ----
 from claude_agent_sdk import ResultMessage  # noqa: E402
 
-_rm = ResultMessage(
-    subtype='error_during_execution',
-    duration_ms=0,
-    duration_api_ms=0,
-    is_error=True,
-    num_turns=0,
-    session_id='id-chet',
-    errors=['No conversation found with session ID: id-chet'],
+
+def result_message(subtype, is_error, turns, session_id, **extra):
+    return ResultMessage(
+        subtype=subtype,
+        duration_ms=0,
+        duration_api_ms=0,
+        is_error=is_error,
+        num_turns=turns,
+        session_id=session_id,
+        **extra,
+    )
+
+
+lost_events, lost_id = claude_sdk_engine.map_message(
+    result_message(
+        'error_during_execution',
+        True,
+        0,
+        'id-chet',
+        errors=['No conversation found with session ID: id-chet'],
+    )
 )
-_evs, _sid = claude_sdk_engine.map_message(_rm)
 check(
     'CANARY: resume trượt → sự kiện error mang cờ resume_failed',
-    any(e.get('resume_failed') for e in _evs if e['type'] == 'error'),
-    _evs,
+    any(event.get('resume_failed') for event in lost_events if event['type'] == 'error'),
+    lost_events,
+)
+finals_without_id = all(
+    event.get('session_id') is None for event in lost_events if event['type'] == 'final'
 )
 check(
     'CANARY: không trả session_id chết cho người gọi lưu lại (lưu là lượt sau kẹt tiếp)',
-    _sid is None and all(e.get('session_id') is None for e in _evs if e['type'] == 'final'),
+    lost_id is None and finals_without_id,
 )
-_rm2 = ResultMessage(
-    subtype='error_during_execution',
-    duration_ms=0,
-    duration_api_ms=0,
-    is_error=True,
-    num_turns=0,
-    session_id='s2',
-    errors=['boom'],
+other_events, other_id = claude_sdk_engine.map_message(
+    result_message('error_during_execution', True, 0, 's2', errors=['boom'])
 )
-_evs2, _sid2 = claude_sdk_engine.map_message(_rm2)
 check(
     'lỗi khác KHÔNG bị nhận nhầm là mất mạch',
-    not any(e.get('resume_failed') for e in _evs2) and _sid2 == 's2',
+    not any(event.get('resume_failed') for event in other_events) and other_id == 's2',
 )
-_rm3 = ResultMessage(
-    subtype='success',
-    duration_ms=0,
-    duration_api_ms=0,
-    is_error=False,
-    num_turns=1,
-    session_id='s3',
-    result='ok',
+ok_events, ok_id = claude_sdk_engine.map_message(
+    result_message('success', False, 1, 's3', result='ok')
 )
-_evs3, _sid3 = claude_sdk_engine.map_message(_rm3)
 check(
     'lượt thường giữ nguyên hợp đồng cũ',
-    _sid3 == 's3' and any(e['type'] == 'final' and e['content'] == 'ok' for e in _evs3),
+    ok_id == 's3'
+    and any(event['type'] == 'final' and event['content'] == 'ok' for event in ok_events),
 )
+engine_source = (SERVER_DIR / 'claude_sdk_engine.py').read_text(encoding='utf-8')
 check(
     'engine: id chết bị bỏ ngay trong vòng đọc sự kiện',
     "elif event.get('resume_failed'):\n                        self.session_id = None"
-    in (ROOT / 'server' / 'claude_sdk_engine.py').read_text(encoding='utf-8'),
+    in engine_source,
 )
 check(
     'dashboard: mất mạch thì mồi lại từ kho phiên (cùng cách Codex)',
-    'lost = await _consume_claude(t, run, prompt' in MAIN and 'Naota đang khôi phục ngữ cảnh' in MAIN,
+    in_main('lost = await _consume_claude(t, run, prompt', 'Naota đang khôi phục ngữ cảnh'),
 )
 check(
     'telegram: mất mạch thì mồi lại',
-    'thread_lost = await _run(prompt)' in MAIN and 'await _run(_engine_seed_prompt(turn, prompt))' in MAIN,
+    in_main('thread_lost = await _run(prompt)', 'await _run(_engine_seed_prompt(turn, prompt))'),
 )
 
-# ============================================================
-# 6. Prompt: dặn ghi file vào TRONG vault, link tương đối, đếm file bằng tool
-# ============================================================
-_agentic = main.main_prompt_rendering.render_agentic_paths(
+# ---- 6. the prompt says: write files INSIDE the vault, link relatively, count with a tool ----
+agentic_block = main.main_prompt_rendering.render_agentic_paths(
     str(brain), brain / 'agents', brain / 'workflows', brain / 'Naota/loops', brain / 'skills'
 )
 check(
     'production nối đúng renderer LỚP AGENTIC dùng chung',
-    'prompt += main_prompt_rendering.render_agentic_paths(' in MAIN,
+    in_main('prompt += main_prompt_rendering.render_agentic_paths('),
 )
 check(
     'LỚP AGENTIC dặn ghi FILE THƯỜNG vào trong vault bằng đường dẫn tuyệt đối',
-    'OTHER FILES (articles, reports, drafts, data): write them INSIDE the vault root' in _agentic,
+    'OTHER FILES (articles, reports, drafts, data): write them INSIDE the vault root'
+    in agentic_block,
 )
 check(
     'LỚP AGENTIC dặn đếm/liệt kê file bằng tool ngay lúc đó (không nhớ lại lượt trước)',
-    'list the folder again with a tool right then' in _agentic,
+    'list the folder again with a tool right then' in agentic_block,
 )
-# Luật này CỐ Ý không nằm trong CLAUDE.md: file đó đã sát trần 33.600 ký tự (test_prompt_budget),
-# còn khối LỚP AGENTIC thì đi cùng mọi engine mỗi lượt và mang đúng đường dẫn gốc brain.
+# On purpose this rule is NOT in CLAUDE.md: that file is close to its 33,600 character ceiling
+# (test_prompt_budget), while the agentic block reaches every engine every turn and carries the
+# actual brain root path.
 check(
     'luật ghi file mang ĐÚNG gốc brain đã render, không phải chữ chung chung',
-    f'ABSOLUTE path `{brain}/<folder>/<file name>`' in _agentic,
+    f'ABSOLUTE path `{brain}/<folder>/<file name>`' in agentic_block,
 )
 check(
     'dashboard: link trỏ vào hư không → đẩy một dòng riêng (cùng cách lời hứa suông)',
-    'await push_to_chat(t.sid, _missing_file_links_note(missing))' in MAIN,
+    in_main('await push_to_chat(t.sid, _missing_file_links_note(missing))'),
 )
 check(
     'telegram: nối dòng đó vào cuối tin',
-    '_append_note(out, _missing_file_links_note(dangling))' in MAIN
-    and 'out["text"] = (out.get("text") or "") + "\\n\\n" + note' in MAIN,
+    in_main(
+        '_append_note(out, _missing_file_links_note(dangling))',
+        'out["text"] = (out.get("text") or "") + "\\n\\n" + note',
+    ),
 )
-# Mọi khung `response` của engine chat đều đi qua bước chuẩn hoá link.
-_so_cho = len(re.findall(r't\.answer = t\.link_files\(t\.answer', MAIN))
-check('bốn engine CLI + engine API đều chuẩn hoá link trước khung response', _so_cho >= 5, _so_cho)
+# Every `response` frame of a chat engine passes through link normalising first.
+normalising_sites = len(re.findall(r't\.answer = t\.link_files\(t\.answer', main_source))
+check(
+    'bốn engine CLI + engine API đều chuẩn hoá link trước khung response',
+    normalising_sites >= 5,
+    normalising_sites,
+)
 
 print('')
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} test HỎNG: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test tao_file_tu_chat đã qua.')

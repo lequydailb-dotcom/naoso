@@ -1,12 +1,12 @@
-"""Ca âm cho bộ chạy pilot achieve (review bộ chạy, P2-1 và P2-2). Không gọi model, không dựng server thật.
+"""Các ca âm cho bộ chạy pilot achieve (review bộ chạy, P2-1 và P2-2). Không gọi model, không dựng server thật.
 
     python tests/run.py resonance_e2e_achieve_harness -v
 
-P2-1: kiểm hỏng ở S4 (sai nguồn góp ý, mất ràng buộc, thiếu lịch) từng chỉ được GHI, luồng vẫn dựng server giai
-đoạn 2. Nay cổng chi phí nằm TRONG ba thao tác tốn lượt (dựng server, gửi tin chat, bấm xác nhận). Test chạy đúng
-các thao tác đó của harness với tiến trình và mạng giả, và soát script bộ chạy không còn đường tắt nào vòng qua cổng.
+P2-1: trước đây kiểm hỏng ở S4 (sai nguồn góp ý, mất ràng buộc, thiếu lịch) chỉ được GHI lại, luồng vẫn dựng server giai
+đoạn 2. Giờ cổng chi phí nằm NGAY TRONG ba thao tác tốn lượt (dựng server, gửi tin chat, bấm xác nhận). Test chạy đúng
+các thao tác đó của harness với tiến trình và mạng giả, rồi soát script bộ chạy để chắc không còn đường tắt vòng qua cổng.
 
-P2-2: tin báo của giai đoạn phải là tin MỚI của đúng loại và revision, có trong đúng phiên kèm biên nhận. Ca âm:
+P2-2: tin báo của một giai đoạn phải là tin MỚI, đúng loại và revision, nằm trong đúng phiên và có biên nhận. Các ca âm:
 không gửi, chỉ có tin cũ của bản đầu, gửi nhầm phiên, có tin mà thiếu biên nhận, chỉ có cờ delivered.
 """
 
@@ -20,13 +20,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 import _e2e_achieve_harness as H  # noqa: E402
 import _e2e_pilot_guard as G  # noqa: E402
 
-_fails = []
+failures = []
+RUNNER = Path(__file__).parent / 'test_resonance_mvp_e2e_achieve.py'
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
 def raises_gate(fn):
@@ -37,7 +38,13 @@ def raises_gate(fn):
     return False
 
 
-class FakeProc:
+def temp_dir(prefix):
+    return Path(tempfile.mkdtemp(prefix=prefix))
+
+
+class IdleProcess:
+    """Tiến trình giả: luôn đang chạy, giết hay chờ đều trả về ngay."""
+
     pid = 0
 
     def poll(self):
@@ -51,315 +58,328 @@ class FakeProc:
 
 
 def harness():
+    """Bộ kiểm và Server của harness với tiến trình giả; trả thêm danh sách trần của từng lần dựng."""
     checks = H.Checks(echo=lambda *_: None)
-    spawned = []
+    ceilings = []
 
-    def popen(*a, **kw):
-        spawned.append(kw['env']['NAOTA_RESONANCE_CALL_CEILING'])
-        return FakeProc()
+    def popen(*args, **kw):
+        ceilings.append(kw['env']['NAOTA_RESONANCE_CALL_CEILING'])
+        return IdleProcess()
 
-    srv = H.Server(
+    server = H.Server(
         root=ROOT,
         port=0,
-        base=Path(tempfile.mkdtemp(prefix='ach-h-')),
+        base=temp_dir('ach-h-'),
         env0={},
         phase_ceiling={1: 1, 2: 2},
         checks=checks,
         popen=popen,
         health=lambda: True,
     )
-    return checks, srv, spawned
+    return checks, server, ceilings
+
+
+def new_ledger(prefix):
+    return G.TurnLedger(temp_dir(prefix) / 't.json', 2)
+
+
+def completed(engine_status='ok'):
+    return {'engine_status': engine_status, 'turn_status': 'completed'}
 
 
 # ═══════════ P2-1: kiểm S4 hỏng thì không dựng giai đoạn 2, không gửi chat, không bấm xác nhận ═══════════
-for case, kind in (
-    ('ý định mới không phải lời góp ý', 'technical'),
-    ('ràng buộc cũ bị mất', 'contract'),
-    ('không có lịch làm lại cho revision mới', 'technical'),
-):
-    checks, srv, spawned = harness()
-    srv.start(1, True, {})
-    srv.kill()
-    checks.check(f'S4 {case}', False, kind)
+def check_phase_two_gate():
+    s4_failures = (
+        ('ý định mới không phải lời góp ý', 'technical'),
+        ('ràng buộc cũ bị mất', 'contract'),
+        ('không có lịch làm lại cho revision mới', 'technical'),
+    )
+    for case, kind in s4_failures:
+        checks, server, ceilings = harness()
+        server.start(1, True, {})
+        server.kill()
+        checks.check(f'S4 {case}', False, kind)
+        check(
+            f'S4 hỏng ({case}): dựng server giai đoạn 2 bị chặn',
+            raises_gate(lambda: server.start(2, False, {})),
+        )
+        check(
+            f'S4 hỏng ({case}): không tiến trình nào được dựng với trần 2',
+            ceilings == ['1'] and len(server.started) == 1,
+        )
+
+    checks, server, ceilings = harness()
+    server.start(1, True, {})
+    server.kill()
+    checks.check('S4 mọi kiểm đạt', True)
+    server.start(2, False, {})
+    check('đối chứng: S4 đạt thì dựng được giai đoạn 2 với trần 2', ceilings == ['1', '2'])
+
+
+def check_chat_gate():
+    # Gửi tin chat: cổng đã đóng thì không giữ chỗ trong sổ và không gửi.
+    checks, _, _ = harness()
+    ledger = new_ledger('ach-l-')
+    sent = []
+
+    def first_turn():
+        sent.append('S1')
+        return ('sid', ['turn_done'], [], 'ok', completed())
+
+    H.chat_turn(checks, ledger, 'S1', first_turn)
+    checks.check('S3 trạng thái giữ sau dựng lại', False)
     check(
-        f'S4 hỏng ({case}): dựng server giai đoạn 2 bị chặn',
-        raises_gate(lambda: srv.start(2, False, {})),
+        'kiểm hỏng trước S4: không gửi tin góp ý',
+        raises_gate(lambda: H.chat_turn(checks, ledger, 'S4', lambda: sent.append('S4')))
+        and sent == ['S1'],
+    )
+    check('kiểm hỏng trước S4: sổ lượt chat không giữ thêm chỗ', ledger.used() == 1)
+
+    # Lượt chat lỗi: vẫn tính vào sổ, không thử lại.
+    checks, _, _ = harness()
+    ledger = new_ledger('ach-l2-')
+
+    def times_out():
+        raise TimeoutError('hết giờ')
+
+    check(
+        'lượt chat lỗi: dừng bằng cổng',
+        raises_gate(lambda: H.chat_turn(checks, ledger, 'S1', times_out)),
     )
     check(
-        f'S4 hỏng ({case}): không tiến trình nào được dựng với trần 2',
-        spawned == ['1'] and len(srv.started) == 1,
+        'lượt chat lỗi: vẫn tính vào sổ, không giữ lại cùng lượt',
+        ledger.used() == 1
+        and ledger.entries()[0]['status'].startswith('error')
+        and not ledger.reserve('S1'),
     )
 
-checks, srv, spawned = harness()
-srv.start(1, True, {})
-srv.kill()
-checks.check('S4 mọi kiểm đạt', True)
-srv.start(2, False, {})
-check('đối chứng: S4 đạt thì dựng được giai đoạn 2 với trần 2', spawned == ['1', '2'])
 
-# Gửi tin chat: cổng đóng thì không giữ chỗ trong sổ và không gửi.
-checks, _, _ = harness()
-ledger = G.TurnLedger(Path(tempfile.mkdtemp(prefix='ach-l-')) / 't.json', 2)
-sent = []
-H.chat_turn(
-    checks,
-    ledger,
-    'S1',
-    lambda: sent.append('S1')
-    or ('sid', ['turn_done'], [], 'ok', {'engine_status': 'ok', 'turn_status': 'completed'}),
-)
-checks.check('S3 trạng thái giữ sau dựng lại', False)
-check(
-    'kiểm hỏng trước S4: không gửi tin góp ý',
-    raises_gate(lambda: H.chat_turn(checks, ledger, 'S4', lambda: sent.append('S4')))
-    and sent == ['S1'],
-)
-check('kiểm hỏng trước S4: sổ lượt chat không giữ thêm chỗ', ledger.used() == 1)
-
-# Lượt chat lỗi: tính vào sổ, không thử lại.
-checks, _, _ = harness()
-ledger2 = G.TurnLedger(Path(tempfile.mkdtemp(prefix='ach-l2-')) / 't.json', 2)
-
-
-def _boom():
-    raise TimeoutError('hết giờ')
-
-
-check(
-    'lượt chat lỗi: dừng bằng cổng', raises_gate(lambda: H.chat_turn(checks, ledger2, 'S1', _boom))
-)
-check(
-    'lượt chat lỗi: vẫn tính vào sổ, không giữ lại cùng lượt',
-    ledger2.used() == 1
-    and ledger2.entries()[0]['status'].startswith('error')
-    and not ledger2.reserve('S1'),
-)
-
-# Pilot lần 4: turn_done một mình không chứng minh bộ não đã chạy. engine_status phải là "ok".
+# Pilot lần 4: một mình turn_done không chứng minh bộ não đã chạy; engine_status phải là "ok".
 OAUTH = (
     'Failed to refresh OAuth token: another Claude Code process is refreshing it or exited mid-refresh. '
     'This is usually transient; retry in a minute'
 )
-for case, done in (
-    (
-        'engine báo lỗi (câu lỗi đi ra như trả lời thường rồi turn_done)',
-        {'engine_status': 'error', 'engine_error': {'source': 'final', 'auth_refresh_race': True}},
-    ),
-    ('không rõ kết cục (hết giờ, bị huỷ, không có final)', {'engine_status': 'unknown'}),
-    ('turn_done thiếu engine_status', {}),
-    (
-        'engine ok nhưng lượt bị huỷ sau final (review sửa pilot 4, P2-2)',
-        {'engine_status': 'ok', 'turn_status': 'cancelled'},
-    ),
-    ('engine ok nhưng thiếu turn_status', {'engine_status': 'ok'}),
-):
-    checks, srv, spawned = harness()
-    lg = G.TurnLedger(Path(tempfile.mkdtemp(prefix='ach-l4-')) / 't.json', 2)
-    caught = {}
 
-    def _go(done=done):
-        try:
-            H.chat_turn(
-                checks,
-                lg,
-                'S1',
-                lambda: ('sid', ['response', 'stream', 'turn_done'], [], OAUTH, done),
-            )
-        except H.GateClosed as e:
-            caught['e'] = e
-            return True
-        return False
 
-    check(f'lần 4: {case}: dừng bằng cổng, không đánh giá định tuyến', _go())
-    check(
-        f'lần 4: {case}: ghi lỗi KỸ THUẬT (không phải kết quả định tuyến)',
-        len(checks.fails) == 1
-        and not checks.contract
-        and 'engine chạy thành công' in checks.fails[0],
+def check_engine_status():
+    unproven = (
+        (
+            'engine báo lỗi (câu lỗi đi ra như trả lời thường rồi turn_done)',
+            {
+                'engine_status': 'error',
+                'engine_error': {'source': 'final', 'auth_refresh_race': True},
+            },
+        ),
+        ('không rõ kết cục (hết giờ, bị huỷ, không có final)', {'engine_status': 'unknown'}),
+        ('turn_done thiếu engine_status', {}),
+        (
+            'engine ok nhưng lượt bị huỷ sau final (review sửa pilot 4, P2-2)',
+            {'engine_status': 'ok', 'turn_status': 'cancelled'},
+        ),
+        ('engine ok nhưng thiếu turn_status', {'engine_status': 'ok'}),
+    )
+    for case, done in unproven:
+        checks, server, _ = harness()
+        ledger = new_ledger('ach-l4-')
+        caught = {}
+
+        def gated(done=done):
+            frames = ['response', 'stream', 'turn_done']
+            try:
+                H.chat_turn(checks, ledger, 'S1', lambda: ('sid', frames, [], OAUTH, done))
+            except H.GateClosed as exc:
+                caught['e'] = exc
+                return True
+            return False
+
+        check(f'lần 4: {case}: dừng bằng cổng, không đánh giá định tuyến', gated())
+        check(
+            f'lần 4: {case}: ghi lỗi KỸ THUẬT (không phải kết quả định tuyến)',
+            len(checks.fails) == 1
+            and not checks.contract
+            and 'engine chạy thành công' in checks.fails[0],
+        )
+        check(
+            f'lần 4: {case}: lượt vẫn tính vào sổ, nhãn lỗi engine hay lượt, không gửi lại',
+            ledger.used() == 1
+            and ledger.entries()[0]['status'].startswith(('engine_', 'turn_'))
+            and not ledger.reserve('S1'),
+        )
+        trace = getattr(caught.get('e'), 'result', (None,) * 4)
+        check(f'lần 4: {case}: trace của lượt hỏng đi kèm để ghi báo cáo', trace[3] == OAUTH)
+        check(
+            f'lần 4: {case}: sau đó không dựng server giai đoạn sau',
+            raises_gate(lambda: server.start(1, False, {})),
+        )
+
+    checks, _, _ = harness()
+    ledger = new_ledger('ach-l4ok-')
+    _result, status = H.chat_turn(
+        checks,
+        ledger,
+        'S1',
+        lambda: ('sid', ['response', 'turn_done'], [], 'trả lời', completed()),
     )
     check(
-        f'lần 4: {case}: lượt vẫn tính vào sổ, nhãn lỗi engine hay lượt, không gửi lại',
-        lg.used() == 1
-        and lg.entries()[0]['status'].startswith(('engine_', 'turn_'))
-        and not lg.reserve('S1'),
+        'lần 4 đối chứng: engine_status ok thì lượt được tính là chạy xong, không lỗi',
+        status == 'done' and not checks.fails,
+    )
+
+
+def check_accept_gate():
+    """Bấm xác nhận: S5 hỏng thì S6 không bấm."""
+    posts = []
+
+    def http(method, path, **kw):
+        posts.append((method, path, kw.get('json', {}).get('criterion_id')))
+        return 200, {}
+
+    view = {'revision': 2, 'artifact_ref': 'sha'}
+    checks, _, _ = harness()
+    checks.check('S5 tin báo bản sửa về đúng phiên', False)
+    check(
+        'S5 hỏng: không bấm Đạt yêu cầu',
+        raises_gate(lambda: H.accept(checks, http, 'g1', view, {'id': 'c2'})) and posts == [],
+    )
+    checks, _, _ = harness()
+    H.accept(checks, http, 'g1', view, {'id': 'c2'})
+    check(
+        'đối chứng: kiểm đều đạt thì bấm đúng tiêu chí, đúng revision',
+        posts == [('POST', '/goals/g1/feedback', 'c2')],
+    )
+
+
+def check_runner_script():
+    """Script bộ chạy: mọi thao tác tốn lượt đều đi qua harness (không còn đường tắt vòng qua cổng)."""
+    src = RUNNER.read_text(encoding='utf-8')
+    all_calls = [node for node in ast.walk(ast.parse(src)) if isinstance(node, ast.Call)]
+
+    def is_srv_start(node):
+        func = node.func
+        return (
+            isinstance(func, ast.Attribute)
+            and func.attr == 'start'
+            and isinstance(func.value, ast.Name)
+            and func.value.id == 'SRV'
+        )
+
+    check(
+        'bộ chạy: SRV.start chỉ gọi ở một chỗ (start_server), không dựng server vòng qua harness',
+        sum(1 for node in all_calls if is_srv_start(node)) == 1,
     )
     check(
-        f'lần 4: {case}: trace của lượt hỏng đi kèm để ghi báo cáo',
-        getattr(caught.get('e'), 'result', (None,) * 4)[3] == OAUTH,
+        'bộ chạy: không tự POST outcome_accepted, chỉ qua H.accept', 'outcome_accepted' not in src
+    )
+    ws_chat_calls = [
+        node for node in all_calls if isinstance(node.func, ast.Name) and node.func.id == '_ws_chat'
+    ]
+    check(
+        'bộ chạy: _ws_chat chỉ gọi bên trong H.chat_turn (một chỗ)',
+        len(ws_chat_calls) == 1 and 'H.chat_turn(CHECKS, TURNS' in src,
     )
     check(
-        f'lần 4: {case}: sau đó không dựng server giai đoạn sau',
-        raises_gate(lambda: srv.start(1, False, {})),
+        'bộ chạy: check của script là Checks của harness (kiểm hỏng đóng cổng)',
+        'check = CHECKS.check' in src,
     )
-checks, _, _ = harness()
-lg = G.TurnLedger(Path(tempfile.mkdtemp(prefix='ach-l4ok-')) / 't.json', 2)
-(_r, _st) = H.chat_turn(
-    checks,
-    lg,
-    'S1',
-    lambda: (
-        'sid',
-        ['response', 'turn_done'],
-        [],
-        'trả lời',
-        {'engine_status': 'ok', 'turn_status': 'completed'},
-    ),
-)
-check(
-    'lần 4 đối chứng: engine_status ok thì lượt được tính là chạy xong, không lỗi',
-    _st == 'done' and not checks.fails,
-)
-
-# Bấm xác nhận: S5 hỏng thì S6 không bấm.
-posts = []
+    check(
+        'lần 4 bộ chạy: kiểm hạn token NGAY TRƯỚC H.chat_turn (hỏng thì dừng ở cổng, không giữ chỗ)',
+        0 < src.index('token_ready(label)') < src.index('H.chat_turn(CHECKS, TURNS')
+        and 'claude_token_gate.han_token()' in src,
+    )
+    check(
+        'lần 4 bộ chạy: khung turn_done (engine_status) được đọc và đưa vào H.chat_turn',
+        'done = {"engine_status": o.get("engine_status")' in src,
+    )
+    check(
+        'bộ chạy: S2, S5, S6 đối chiếu tin báo theo giai đoạn (notice_in_session)',
+        src.count('notice_in_session(sid, g.id, "goal.waiting_human", g.revision)') == 1
+        and src.count('notice_in_session(sid, g.id, "goal.waiting_human", g4.revision)') == 1
+        and src.count('notice_in_session(sid, g.id, "goal.succeeded", v["revision"])') >= 1,
+    )
 
 
-def http(method, path, **kw):
-    posts.append((method, path, kw.get('json', {}).get('criterion_id')))
-    return 200, {}
+check_phase_two_gate()
+check_chat_gate()
+check_engine_status()
+check_accept_gate()
+check_runner_script()
 
 
-checks, _, _ = harness()
-view = {'revision': 2, 'artifact_ref': 'sha'}
-checks.check('S5 tin báo bản sửa về đúng phiên', False)
-check(
-    'S5 hỏng: không bấm Đạt yêu cầu',
-    raises_gate(lambda: H.accept(checks, http, 'g1', view, {'id': 'c2'})) and posts == [],
-)
-checks, _, _ = harness()
-H.accept(checks, http, 'g1', view, {'id': 'c2'})
-check(
-    'đối chứng: kiểm đều đạt thì bấm đúng tiêu chí, đúng revision',
-    posts == [('POST', '/goals/g1/feedback', 'c2')],
-)
+# ═══════════ P2-2: tin báo phải mới, đúng loại, đúng revision, đúng phiên, có biên nhận ═══════════
+def outbox_row(row_id, kind, revision, delivered=True, goal_id='g1'):
+    return {
+        'id': row_id,
+        'goal_id': goal_id,
+        'kind': kind,
+        'revision': revision,
+        'delivered': delivered,
+    }
 
-# Script bộ chạy: mọi thao tác tốn lượt đều đi qua harness (không còn đường tắt vòng qua cổng).
-src = (Path(__file__).parent / 'test_resonance_mvp_e2e_achieve.py').read_text(encoding='utf-8')
-tree = ast.parse(src)
-calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
-srv_start = [
-    n
-    for n in calls
-    if isinstance(n.func, ast.Attribute)
-    and n.func.attr == 'start'
-    and isinstance(n.func.value, ast.Name)
-    and n.func.value.id == 'SRV'
-]
-check(
-    'bộ chạy: SRV.start chỉ gọi ở một chỗ (start_server), không dựng server vòng qua harness',
-    len(srv_start) == 1,
-)
-check('bộ chạy: không tự POST outcome_accepted, chỉ qua H.accept', 'outcome_accepted' not in src)
-ws_calls = [n for n in calls if isinstance(n.func, ast.Name) and n.func.id == '_ws_chat']
-check(
-    'bộ chạy: _ws_chat chỉ gọi bên trong H.chat_turn (một chỗ)',
-    len(ws_calls) == 1 and 'H.chat_turn(CHECKS, TURNS' in src,
-)
-check(
-    'bộ chạy: check của script là Checks của harness (kiểm hỏng đóng cổng)',
-    'check = CHECKS.check' in src,
-)
-check(
-    'lần 4 bộ chạy: kiểm hạn token NGAY TRƯỚC H.chat_turn (hỏng thì dừng ở cổng, không giữ chỗ)',
-    0 < src.index('token_ready(label)') < src.index('H.chat_turn(CHECKS, TURNS')
-    and 'claude_token_gate.han_token()' in src,
-)
-check(
-    'lần 4 bộ chạy: khung turn_done (engine_status) được đọc và đưa vào H.chat_turn',
-    'done = {"engine_status": o.get("engine_status")' in src,
-)
-check(
-    'bộ chạy: S2, S5, S6 đối chiếu tin báo theo giai đoạn (notice_in_session)',
-    src.count('notice_in_session(sid, g.id, "goal.waiting_human", g.revision)') == 1
-    and src.count('notice_in_session(sid, g.id, "goal.waiting_human", g4.revision)') == 1
-    and src.count('notice_in_session(sid, g.id, "goal.succeeded", v["revision"])') >= 1,
-)
 
-# ═══════════ P2-2: tin báo phải là tin mới, đúng loại, đúng revision, đúng phiên, có biên nhận ═══════════
+def notice(outbox_id, goal_id='g1', receipt=True):
+    return {'goal_id': goal_id, 'report': f'outbox:{outbox_id}', 'receipt': receipt}
+
+
 ROWS = [
-    {'id': 1, 'goal_id': 'g1', 'kind': 'goal.waiting_human', 'revision': 1, 'delivered': True},
-    {'id': 2, 'goal_id': 'g1', 'kind': 'goal.revised', 'revision': 2, 'delivered': True},
-    {'id': 3, 'goal_id': 'g1', 'kind': 'goal.waiting_human', 'revision': 2, 'delivered': True},
+    outbox_row(1, 'goal.waiting_human', 1),
+    outbox_row(2, 'goal.revised', 2),
+    outbox_row(3, 'goal.waiting_human', 2),
 ]
-OLD = [{'goal_id': 'g1', 'report': 'outbox:1', 'receipt': True}]
-CARD = [{'goal_id': 'g1', 'report': 'outbox:2', 'receipt': True}]
-NEW = [{'goal_id': 'g1', 'report': 'outbox:3', 'receipt': True}]
-S = H.stage_notice
-check(
-    'đối chứng: tin bản sửa mới, có biên nhận trong phiên: đạt',
-    S(ROWS, OLD + CARD + NEW, 'g1', 'goal.waiting_human', 2)[0],
-)
-check(
-    'chỉ có tin cũ của bản đầu: không đạt',
-    not S(ROWS, OLD + CARD, 'g1', 'goal.waiting_human', 2)[0],
-)
-check(
-    'chỉ có thẻ reframe của revision mới: không đạt',
-    not S(ROWS, CARD, 'g1', 'goal.waiting_human', 2)[0],
-)
-check(
-    'không có tin nào trong phiên: không đạt (không còn all([]) rỗng mà đạt)',
-    not S(ROWS, [], 'g1', 'goal.waiting_human', 2)[0],
-)
-check(
-    'outbox chưa có dòng nào của revision mới (không gửi): không đạt',
-    not S(ROWS[:2], OLD + CARD, 'g1', 'goal.waiting_human', 2)[0],
-)
-check(
-    'outbox delivered nhưng tin nằm ở phiên khác (phiên chủ không có): không đạt',
-    not S(ROWS, OLD, 'g1', 'goal.waiting_human', 2)[0],
-)
-check(
-    'tin có trong phiên nhưng thiếu biên nhận: không đạt',
-    not S(
-        ROWS,
-        [{'goal_id': 'g1', 'report': 'outbox:3', 'receipt': False}],
-        'g1',
-        'goal.waiting_human',
-        2,
-    )[0],
-)
-check(
-    'tin mang khoá đúng nhưng của mục tiêu khác: không đạt',
-    not S(
-        ROWS,
-        [{'goal_id': 'g9', 'report': 'outbox:3', 'receipt': True}],
-        'g1',
-        'goal.waiting_human',
-        2,
-    )[0],
-)
-check(
-    'dòng outbox chưa giao: không đạt',
-    not S([{**ROWS[2], 'delivered': False}], NEW, 'g1', 'goal.waiting_human', 2)[0],
-)
-SUC = ROWS + [
-    {'id': 4, 'goal_id': 'g1', 'kind': 'goal.succeeded', 'revision': 2, 'delivered': True}
-]
-check(
-    'S6: goal.succeeded delivered mà phiên không có tin thành công: không đạt',
-    not S(SUC, OLD + CARD + NEW, 'g1', 'goal.succeeded', 2)[0],
-)
-check(
-    'S6 đối chứng: tin thành công có trong phiên, có biên nhận: đạt',
-    S(
-        SUC,
-        NEW + [{'goal_id': 'g1', 'report': 'outbox:4', 'receipt': True}],
-        'g1',
-        'goal.succeeded',
-        2,
-    )[0],
-)
-check(
-    'chuẩn hoá dòng outbox đọc revision từ payload và cờ đã giao',
-    H.outbox_rows(
-        [(5, 'g1', 'goal.succeeded', '{"revision": 3}', 1.0), (6, 'g1', 'x', 'hỏng', None)]
+OLD = [notice(1)]
+CARD = [notice(2)]
+NEW = [notice(3)]
+
+
+def notice_ok(rows, seen, kind='goal.waiting_human', revision=2):
+    return H.stage_notice(rows, seen, 'g1', kind, revision)[0]
+
+
+def check_stage_notice():
+    check(
+        'đối chứng: tin bản sửa mới, có biên nhận trong phiên: đạt',
+        notice_ok(ROWS, OLD + CARD + NEW),
     )
-    == [
-        {'id': 5, 'goal_id': 'g1', 'kind': 'goal.succeeded', 'revision': 3, 'delivered': True},
-        {'id': 6, 'goal_id': 'g1', 'kind': 'x', 'revision': None, 'delivered': False},
-    ],
-)
+    check('chỉ có tin cũ của bản đầu: không đạt', not notice_ok(ROWS, OLD + CARD))
+    check('chỉ có thẻ reframe của revision mới: không đạt', not notice_ok(ROWS, CARD))
+    check(
+        'không có tin nào trong phiên: không đạt (không còn all([]) rỗng mà đạt)',
+        not notice_ok(ROWS, []),
+    )
+    check(
+        'outbox chưa có dòng nào của revision mới (không gửi): không đạt',
+        not notice_ok(ROWS[:2], OLD + CARD),
+    )
+    check(
+        'outbox delivered nhưng tin nằm ở phiên khác (phiên chủ không có): không đạt',
+        not notice_ok(ROWS, OLD),
+    )
+    check(
+        'tin có trong phiên nhưng thiếu biên nhận: không đạt',
+        not notice_ok(ROWS, [notice(3, receipt=False)]),
+    )
+    check(
+        'tin mang khoá đúng nhưng của mục tiêu khác: không đạt',
+        not notice_ok(ROWS, [notice(3, goal_id='g9')]),
+    )
+    check('dòng outbox chưa giao: không đạt', not notice_ok([{**ROWS[2], 'delivered': False}], NEW))
+    with_success = ROWS + [outbox_row(4, 'goal.succeeded', 2)]
+    check(
+        'S6: goal.succeeded delivered mà phiên không có tin thành công: không đạt',
+        not notice_ok(with_success, OLD + CARD + NEW, 'goal.succeeded'),
+    )
+    check(
+        'S6 đối chứng: tin thành công có trong phiên, có biên nhận: đạt',
+        notice_ok(with_success, NEW + [notice(4)], 'goal.succeeded'),
+    )
+    raw = [(5, 'g1', 'goal.succeeded', '{"revision": 3}', 1.0), (6, 'g1', 'x', 'hỏng', None)]
+    check(
+        'chuẩn hoá dòng outbox đọc revision từ payload và cờ đã giao',
+        H.outbox_rows(raw)
+        == [outbox_row(5, 'goal.succeeded', 3), outbox_row(6, 'x', None, delivered=False)],
+    )
+
+
+check_stage_notice()
 
 # ═══════════ Review mã bàn giao: P2-1 (giữ đầu ra chưa có receipt) và P2-2 (sửa hợp lệ sau tiếp nhận) ═══════════
 import asyncio  # noqa: E402
@@ -369,119 +389,140 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='ach-h-state-')
 import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
-_B = Path(tempfile.mkdtemp(prefix='ach-h-brain-')).resolve()
-(_B / 'Naota').mkdir()
-_ST = RS.GoalStore(Path(tempfile.mkdtemp(prefix='ach-h-db-')) / 'r.sqlite3')
-import _resonance_agent as RA  # noqa: E402  - A1: Cộng hưởng bật theo trợ lý
+BRAIN = temp_dir('ach-h-brain-').resolve()
+(BRAIN / 'Naota').mkdir()
+STORE = RS.GoalStore(temp_dir('ach-h-db-') / 'r.sqlite3')
+import _resonance_agent as RA  # noqa: E402  - A1: Cộng hưởng bật theo từng trợ lý
 
 RA.preapprove()  # A4: chủ dự án cho phép phạm vi ngay sau khi lập (D1); xem _resonance_agent.preapprove
-RA.enable(_ST, _B)
-_P = RS.Principal('agent', 'naota', str(_B))
-_DL = 'Docs/hd.md'
+RA.enable(STORE, BRAIN)
+AGENT = RS.Principal('agent', 'naota', str(BRAIN))
+DELIV = 'Docs/hd.md'
+ASK = 'Em lo giúp anh bản hướng dẫn tới khi anh thấy dùng được. Lưu ở Docs/hd.md.'
+QUOTE = 'Em lo giúp anh bản hướng dẫn'
+T0 = 1_800_000_000.0
 
 
-def _goal(mid, hold=False):
-    return asyncio.run(
-        R.form_goal(
-            R.message_ref('s', mid),
+def agent_ctx():
+    return RA.ctx(STORE.agent(str(BRAIN), RA.SLUG))
+
+
+def make_goal(mid, hold=False):
+    proposal = {
+        'understanding': 'Bản hướng dẫn',
+        'relevant_quote': QUOTE,
+        'mode': 'achieve',
+        'stage': 'delivery',
+        'horizon': {'kind': 'review', 'at_iso': '2027-01-20T09:00:00+07:00'},
+        'criteria': [
             {
-                'principal': _P,
-                'brain_root': str(_B),
-                'session_id': 's',
-                'message_id': mid,
-                'user_text': 'Em lo giúp anh bản hướng dẫn tới khi anh thấy dùng được. Lưu ở Docs/hd.md.',
-                'constraints': [],
-                'budget_calls': 4,
-                'hold_until': (1_800_000_000.0 + 900) if hold else None,
-                'proposal': {
-                    'understanding': 'Bản hướng dẫn',
-                    'relevant_quote': 'Em lo giúp anh bản hướng dẫn',
-                    'mode': 'achieve',
-                    'stage': 'delivery',
-                    'horizon': {'kind': 'review', 'at_iso': '2027-01-20T09:00:00+07:00'},
-                    'criteria': [
-                        {
-                            'description': 'Có mục Lỗi hay gặp',
-                            'evaluator': 'artifact_contract',
-                            'params': {'path': _DL, 'must_contain': ['Lỗi hay gặp']},
-                        },
-                        {'description': 'Anh xác nhận', 'evaluator': 'human_confirmation'},
-                    ],
-                },
-                **RA.ctx(_ST.agent(str(_B), RA.SLUG)),
+                'description': 'Có mục Lỗi hay gặp',
+                'evaluator': 'artifact_contract',
+                'params': {'path': DELIV, 'must_contain': ['Lỗi hay gặp']},
             },
-            R.GoalDeps(engine_factory=lambda s, t: (None, {}), budget=R.CallBudget(0), store=_ST),
-        )
+            {'description': 'Anh xác nhận', 'evaluator': 'human_confirmation'},
+        ],
+    }
+    request = {
+        'principal': AGENT,
+        'brain_root': str(BRAIN),
+        'session_id': 's',
+        'message_id': mid,
+        'user_text': ASK,
+        'constraints': [],
+        'budget_calls': 4,
+        'hold_until': (T0 + 900) if hold else None,
+        'proposal': proposal,
+        **agent_ctx(),
+    }
+    deps = R.GoalDeps(engine_factory=lambda s, t: (None, {}), budget=R.CallBudget(0), store=STORE)
+    return asyncio.run(R.form_goal(R.message_ref('s', mid), request, deps))
+
+
+saved_labels = []
+
+
+def preserver(ok=True):
+    """Hàm lưu giả: ghi nhãn được lưu, trả `ok` như kết quả lưu."""
+
+    def save(src, label):
+        saved_labels.append(label)
+        return {'ok': ok, 'sha256': 'x', 'saved': label}
+
+    return save
+
+
+def start_work(goal):
+    return STORE.begin_action(
+        AGENT,
+        goal.id,
+        goal.revision,
+        'work',
+        lease_until=9e18,
+        now=1.0,
+        intent=RA.pin(STORE, BRAIN),
     )
 
 
-_saved = []
+def check_preserve_outputs():
+    goal = make_goal(1)
+    action = start_work(goal)
+    out_root = Path(goal.output_root)
+    out_root.mkdir(parents=True, exist_ok=True)
+    (out_root / f"{action['id']}.md").write_text(
+        'bản việc nền đã ghi, chưa có receipt', encoding='utf-8'
+    )
+    saved_labels.clear()
+    result, ok = H.preserve_work_outputs(STORE, AGENT, goal.id, DELIV, 'out.json', preserver())
+    item = result['items'][0]
+    check(
+        'P2-1 action đang chạy, chưa receipt, file đã ghi: VẪN được lưu, nhãn unverified, không nâng thành succeeded',
+        ok
+        and item['verified'] is False
+        and item['status'] == 'running'
+        and saved_labels
+        and saved_labels[0].endswith('-unverified'),
+    )
+    check(
+        'P2-1 lưu bản chưa receipt thất bại: không cho dọn sandbox',
+        H.preserve_work_outputs(STORE, AGENT, goal.id, DELIV, 'out.json', preserver(ok=False))[1]
+        is False,
+    )
+    check(
+        'P2-1 thiếu nơi lưu báo cáo: không cho dọn sandbox',
+        H.preserve_work_outputs(STORE, AGENT, goal.id, DELIV, '', preserver())[1] is False,
+    )
+    (out_root / 'le-loi.md').write_text('đầu ra không gắn action nào', encoding='utf-8')
+    saved_labels.clear()
+    result, ok = H.preserve_work_outputs(STORE, AGENT, goal.id, DELIV, 'out.json', preserver())
+    check(
+        'P2-1 file .md lạc trong vùng làm việc cũng được lưu (orphan, unverified)',
+        ok
+        and any(item.get('status') == 'orphan' for item in result['items'])
+        and any('orphan' in label for label in saved_labels),
+    )
+    second = make_goal(2)
+    finished = start_work(second)
+    STORE.finish_action(
+        AGENT,
+        finished['id'],
+        'succeeded',
+        {'output_ref': str(Path(second.output_root) / 'khong-co.md'), 'status': 'succeeded'},
+    )
+    check(
+        'P2-1 đối chứng: action succeeded mà không thấy file thì không cho dọn',
+        H.preserve_work_outputs(STORE, AGENT, second.id, DELIV, 'out.json', preserver())[1]
+        is False,
+    )
 
 
-def _pres(ok=True):
-    def _f(src, label):
-        _saved.append(label)
-        return {'ok': ok, 'sha256': 'x', 'saved': label}
-
-    return _f
-
-
-g = _goal(1)
-act = _ST.begin_action(
-    _P, g.id, g.revision, 'work', lease_until=9e18, now=1.0, intent=RA.pin(_ST, _B)
-)
-Path(g.output_root).mkdir(parents=True, exist_ok=True)
-(Path(g.output_root) / f"{act['id']}.md").write_text(
-    'bản việc nền đã ghi, chưa có receipt', encoding='utf-8'
-)
-_saved.clear()
-res, ok = H.preserve_work_outputs(_ST, _P, g.id, _DL, 'out.json', _pres())
-it = res['items'][0]
-check(
-    'P2-1 action đang chạy, chưa receipt, file đã ghi: VẪN được lưu, nhãn unverified, không nâng thành succeeded',
-    ok
-    and it['verified'] is False
-    and it['status'] == 'running'
-    and _saved
-    and _saved[0].endswith('-unverified'),
-)
-check(
-    'P2-1 lưu bản chưa receipt thất bại: không cho dọn sandbox',
-    H.preserve_work_outputs(_ST, _P, g.id, _DL, 'out.json', _pres(ok=False))[1] is False,
-)
-check(
-    'P2-1 thiếu nơi lưu báo cáo: không cho dọn sandbox',
-    H.preserve_work_outputs(_ST, _P, g.id, _DL, '', _pres())[1] is False,
-)
-(Path(g.output_root) / 'le-loi.md').write_text('đầu ra không gắn action nào', encoding='utf-8')
-_saved.clear()
-res, ok = H.preserve_work_outputs(_ST, _P, g.id, _DL, 'out.json', _pres())
-check(
-    'P2-1 file .md lạc trong vùng làm việc cũng được lưu (orphan, unverified)',
-    ok
-    and any(x.get('status') == 'orphan' for x in res['items'])
-    and any('orphan' in x for x in _saved),
-)
-g2 = _goal(2)
-a2 = _ST.begin_action(
-    _P, g2.id, g2.revision, 'work', lease_until=9e18, now=1.0, intent=RA.pin(_ST, _B)
-)
-_ST.finish_action(
-    _P,
-    a2['id'],
-    'succeeded',
-    {'output_ref': str(Path(g2.output_root) / 'khong-co.md'), 'status': 'succeeded'},
-)
-check(
-    'P2-1 đối chứng: action succeeded mà không thấy file thì không cho dọn',
-    H.preserve_work_outputs(_ST, _P, g2.id, _DL, 'out.json', _pres())[1] is False,
-)
+check_preserve_outputs()
 
 # P2-2: hợp đồng giai đoạn có bản tiếp nhận (lý do sửa đọc từ intent.last_verdict của từng lượt việc nền).
-EXP = {'provider': 'anthropic-cli', 'model': 'sonnet'}
+APPROVED_ENGINE = {'provider': 'anthropic-cli', 'model': 'sonnet'}
 
 
-def _rc(
+def receipt(
     status='succeeded',
     prov='anthropic-cli',
     req_prov='anthropic-cli',
@@ -501,74 +542,87 @@ def _rc(
     }
 
 
-def _a(why, **kw):
-    return {'intent': {'last_verdict': why}, 'receipt': _rc(**kw)}
+def work_turn(why, **kw):
+    return {'intent': {'last_verdict': why}, 'receipt': receipt(**kw)}
 
 
-C = lambda acts, left: H.adoption_contract(acts, left, EXP)  # noqa: E731
-check('P2-2 bản đạt, 0 lượt việc nền: đạt', C([], 1)[0])
-check(
-    'P2-2 việc nền chạy khi bản đã đạt (lý do unknown): bác, làm lại vô ích',
-    not C([_a('unknown')], 1)[0],
-)
-check(
-    'P2-2 bản chưa đạt, việc nền sửa một lượt (lý do not_met) đúng hợp đồng receipt: ĐẠT',
-    C([_a('not_met')], 1)[0],
-)
-check('P2-2 số lượt sửa vượt phần trần còn lại: bác', not C([_a('not_met'), _a('not_met')], 1)[0])
-check(
-    'P2-2 lượt sửa không có receipt succeeded: bác', not C([_a('not_met', status='failed')], 1)[0]
-)
-check('P2-2 một lượt có lý do, một lượt không: bác', not C([_a('not_met'), _a('met')], 2)[0])
-# Vòng 2: nhánh tiếp nhận rồi sửa phải dùng ĐỦ hợp đồng receipt như nhánh không tiếp nhận.
-check('vòng 2 P2-2 lượt sửa sai provider: bác', not C([_a('not_met', prov='unexpected')], 1)[0])
-check(
-    'vòng 2 P2-2 provider thật khớp nhau nhưng khác bản đã duyệt: bác',
-    not C([_a('not_met', prov='grok-cli', req_prov='grok-cli')], 1)[0],
-)
-check('vòng 2 P2-2 lượt sửa sai model: bác', not C([_a('not_met', model='opus')], 1)[0])
-check('vòng 2 P2-2 lượt sửa có gọi công cụ: bác', not C([_a('not_met', tools=1)], 1)[0])
-check(
-    'vòng 2 P2-2 receipt thiếu tool_calls_observed: bác',
-    not C(
-        [
-            {
-                'intent': {'last_verdict': 'not_met'},
-                'receipt': {**_rc(), 'tool_calls_observed': None},
-            }
-        ],
-        1,
-    )[0],
-)
-check(
-    'vòng 2 P2-2 receipt thiếu engine: bác',
-    not C(
-        [
-            {
-                'intent': {'last_verdict': 'not_met'},
-                'receipt': {'status': 'succeeded', 'tool_calls_observed': 0},
-            }
-        ],
-        1,
-    )[0],
-)
-W = H.work_receipt_ok
-check('vòng 2 hàm receipt chung: đối chứng đúng hợp đồng thì đạt', W(_rc(), EXP)[0])
-check(
-    'vòng 2 hàm receipt chung: không có engine đã duyệt để đối chiếu thì không đạt',
-    not W(_rc(), {})[0],
-)
-_src = (Path(__file__).parent / 'test_resonance_mvp_e2e_achieve.py').read_text(encoding='utf-8')
-check(
-    'vòng 2 bộ chạy: S2 và S5 ở nhánh không tiếp nhận cũng dùng H.work_receipt_ok, nhánh tiếp nhận qua adoption_contract',
-    _src.count('H.work_receipt_ok(') == 2
-    and 'H.adoption_contract(acts, ceiling_left, APPROVED.get("aux") or {})' in _src
-    and 'tool_calls_observed") == 0' not in _src,
-)
+def adopted_ok(actions, left):
+    return H.adoption_contract(actions, left, APPROVED_ENGINE)[0]
+
+
+def check_adoption_contract():
+    check('P2-2 bản đạt, 0 lượt việc nền: đạt', adopted_ok([], 1))
+    check(
+        'P2-2 việc nền chạy khi bản đã đạt (lý do unknown): bác, làm lại vô ích',
+        not adopted_ok([work_turn('unknown')], 1),
+    )
+    check(
+        'P2-2 bản chưa đạt, việc nền sửa một lượt (lý do not_met) đúng hợp đồng receipt: ĐẠT',
+        adopted_ok([work_turn('not_met')], 1),
+    )
+    check(
+        'P2-2 số lượt sửa vượt phần trần còn lại: bác',
+        not adopted_ok([work_turn('not_met'), work_turn('not_met')], 1),
+    )
+    check(
+        'P2-2 lượt sửa không có receipt succeeded: bác',
+        not adopted_ok([work_turn('not_met', status='failed')], 1),
+    )
+    check(
+        'P2-2 một lượt có lý do, một lượt không: bác',
+        not adopted_ok([work_turn('not_met'), work_turn('met')], 2),
+    )
+    # Vòng 2: nhánh tiếp nhận rồi sửa phải dùng ĐỦ hợp đồng receipt như nhánh không tiếp nhận.
+    check(
+        'vòng 2 P2-2 lượt sửa sai provider: bác',
+        not adopted_ok([work_turn('not_met', prov='unexpected')], 1),
+    )
+    check(
+        'vòng 2 P2-2 provider thật khớp nhau nhưng khác bản đã duyệt: bác',
+        not adopted_ok([work_turn('not_met', prov='grok-cli', req_prov='grok-cli')], 1),
+    )
+    check(
+        'vòng 2 P2-2 lượt sửa sai model: bác',
+        not adopted_ok([work_turn('not_met', model='opus')], 1),
+    )
+    check(
+        'vòng 2 P2-2 lượt sửa có gọi công cụ: bác',
+        not adopted_ok([work_turn('not_met', tools=1)], 1),
+    )
+    no_tool_count = {**receipt(), 'tool_calls_observed': None}
+    check(
+        'vòng 2 P2-2 receipt thiếu tool_calls_observed: bác',
+        not adopted_ok([{'intent': {'last_verdict': 'not_met'}, 'receipt': no_tool_count}], 1),
+    )
+    no_engine = {'status': 'succeeded', 'tool_calls_observed': 0}
+    check(
+        'vòng 2 P2-2 receipt thiếu engine: bác',
+        not adopted_ok([{'intent': {'last_verdict': 'not_met'}, 'receipt': no_engine}], 1),
+    )
+    check(
+        'vòng 2 hàm receipt chung: đối chứng đúng hợp đồng thì đạt',
+        H.work_receipt_ok(receipt(), APPROVED_ENGINE)[0],
+    )
+    check(
+        'vòng 2 hàm receipt chung: không có engine đã duyệt để đối chiếu thì không đạt',
+        not H.work_receipt_ok(receipt(), {})[0],
+    )
+    src = RUNNER.read_text(encoding='utf-8')
+    check(
+        'vòng 2 bộ chạy: S2 và S5 ở nhánh không tiếp nhận cũng dùng H.work_receipt_ok, nhánh tiếp nhận qua adoption_contract',
+        src.count('H.work_receipt_ok(') == 2
+        and 'H.adoption_contract(acts, ceiling_left, APPROVED.get("aux") or {})' in src
+        and 'tool_calls_observed") == 0' not in src,
+    )
+
+
+check_adoption_contract()
 
 
 # Đúng đường sản phẩm (ca review tái hiện): bản chat BAD được tiếp nhận, việc nền sửa một lượt rồi chờ người dùng.
-class _Eng:
+class FixingEngine:
+    """Engine giả cho lượt sửa: mỗi lần gọi trả một bản đã có mục Lỗi hay gặp; đếm số lần gọi ở mức lớp."""
+
     max_wall_s = None
     queries = 0
 
@@ -576,114 +630,122 @@ class _Eng:
         return True
 
     async def query(self, prompt):
-        _Eng.queries += 1
+        FixingEngine.queries += 1
         yield {'type': 'final', 'content': '# HD\n\n1. Đếm.\n\n## Lỗi hay gặp\n\n- Ký sớm.\n'}
 
 
-class _Ev:
+class MemoryEvidence:
     items = {}
 
     def put(self, goal, aid, text, meta):
-        k = f'ev{len(self.items) + 1}'
-        self.items[k] = {'text': text, 'content_hash': R._sha(text.encode('utf-8'))}
-        return k
+        key = f'ev{len(self.items) + 1}'
+        self.items[key] = {'text': text, 'content_hash': R._sha(text.encode('utf-8'))}
+        return key
 
-    def valid(self, k):
-        return self.items.get(k)
+    def valid(self, key):
+        return self.items.get(key)
 
 
-async def _nt(goal, kind, text, card=''):
+async def silent_notify(goal, kind, text, card=''):
     return True
 
 
-# A4 (D1): lượt LẬP mục tiêu không nhận quyền ghi (đích chờ chủ dự án cho phép SAU ảnh chụp đầu lượt). Bản chat được
-# tiếp nhận ở lượt SỬA kế tiếp, khi phạm vi đã được cho phép trước lúc lượt đó bắt đầu.
-g3c = _goal(3)
-g3, _rel3, _kept3 = R.revise_goal(
-    _ST,
-    _P,
-    g3c.id,
-    g3c.revision,
-    {'understanding': 'Bản hướng dẫn nhận hàng', 'relevant_quote': 'Em lo giúp anh bản hướng dẫn'},
-    {
-        'message_ref': R.message_ref('s', 4),
-        'session_id': 's',
-        'message_id': 4,
-        'user_text': 'Em lo giúp anh bản hướng dẫn tới khi anh thấy dùng được. Lưu ở Docs/hd.md.',
-        'constraints': [],
-        'hold_until': 1_800_000_000.0 + 900,
-        'authority_seq': _ST.authority_seq(),
-        **RA.ctx(_ST.agent(str(_B), RA.SLUG)),
-    },
-)
-_mref = R.message_ref('s', 4)
-(_B / 'Docs').mkdir(exist_ok=True)
-(_B / _DL).write_text('# HD\n\n1. Đếm.\n', encoding='utf-8')
-R.note_turn_event(
-    _mref,
-    str(_B),
-    {
+def check_adopted_chat_draft():
+    # A4 (D1): lượt LẬP mục tiêu không được quyền ghi (đích chờ chủ dự án cho phép SAU ảnh chụp đầu lượt). Bản chat được
+    # tiếp nhận ở lượt SỬA tiếp theo, khi phạm vi đã được cho phép trước lúc lượt đó bắt đầu.
+    first = make_goal(3)
+    goal, _released, _kept = R.revise_goal(
+        STORE,
+        AGENT,
+        first.id,
+        first.revision,
+        {'understanding': 'Bản hướng dẫn nhận hàng', 'relevant_quote': QUOTE},
+        {
+            'message_ref': R.message_ref('s', 4),
+            'session_id': 's',
+            'message_id': 4,
+            'user_text': ASK,
+            'constraints': [],
+            'hold_until': T0 + 900,
+            'authority_seq': STORE.authority_seq(),
+            **agent_ctx(),
+        },
+    )
+    turn_ref = R.message_ref('s', 4)
+    draft = '# HD\n\n1. Đếm.\n'
+    (BRAIN / 'Docs').mkdir(exist_ok=True)
+    (BRAIN / DELIV).write_text(draft, encoding='utf-8')
+    write_call = {
         'type': 'tool_call',
         'name': 'Write',
         'id': 'w1',
-        'input': {'file_path': str(_B / _DL), 'content': '# HD\n\n1. Đếm.\n'},
-    },
-)
-R.note_turn_event(_mref, str(_B), {'type': 'tool_result', 'tool_use_id': 'w1', 'is_error': False})
-_META = {
-    'requested_provider': 'fake',
-    'requested_model': 'fake-1',
-    'provider': 'fake',
-    'model': 'fake-1',
-    'text_only': True,
-}
-_clk = {'t': 1_800_000_000.0}
-_d = R.GoalDeps(
-    engine_factory=lambda s, t: (_Eng(), dict(_META)),
-    budget=R.CallBudget(0),
-    clock=lambda: _clk['t'],
-    store=_ST,
-    principal=_P,
-    brain_root=str(_B),
-    evidence=_Ev(),
-    notify=_nt,
-)
-check(
-    'P2-2 sản phẩm: bản chat chưa đạt được tiếp nhận',
-    R.handoff_after_turn(g3.id, _mref, _d) == 'adopted',
-)
-asyncio.run(R.advance(g3.id, {'kind': 'wake'}, _d))
-# A2 (thiết kế mục 3): bản chat là lượt đầu; lần thức sau bàn giao chỉ hẹn thử lại, tới mốc mới sửa bằng việc nền.
-check('P2-2 A2: lần thức sau bàn giao chưa gọi model', _Eng.queries == 0)
-_clk['t'] += R.HB.POLICY['RETRY_BASE_S']
-asyncio.run(R.advance(g3.id, {'kind': 'wake'}, _d))
-_acts = [x for x in _ST.actions(_P, g3.id) if x['kind'] == 'work' and x['revision'] == g3.revision]
-_ass = [x for x in _ST.assessments(_P, g3.id) if int(x.get('revision') or 0) == g3.revision]
-check(
-    'P2-2 sản phẩm: việc nền sửa đúng một lượt rồi chờ người dùng',
-    _Eng.queries == 1
-    and len(_acts) == 1
-    and (_ST.run_state(_P, g3.id) or {}).get('block_reason') == 'human_confirmation',
-)
-check(
-    'P2-2 hợp đồng bộ chạy CHẤP NHẬN đường sửa hợp lệ này (trước đây bị bác nhầm)',
-    H.adoption_contract(_acts, 1, {'provider': 'fake', 'model': 'fake-1'})[0],
-)
-_bad = [
-    {
-        **a,
-        'receipt': {
-            **a['receipt'],
-            'tool_calls_observed': 1,
-            'engine': {**a['receipt']['engine'], 'provider': 'unexpected'},
-        },
+        'input': {'file_path': str(BRAIN / DELIV), 'content': draft},
     }
-    for a in _acts
-]
-check(
-    'vòng 2 P2-2 cùng đường sản phẩm, receipt sai provider và có công cụ: bộ chạy bác',
-    not H.adoption_contract(_bad, 1, {'provider': 'fake', 'model': 'fake-1'})[0],
-)
+    R.note_turn_event(turn_ref, str(BRAIN), write_call)
+    R.note_turn_event(
+        turn_ref, str(BRAIN), {'type': 'tool_result', 'tool_use_id': 'w1', 'is_error': False}
+    )
+    meta = {
+        'requested_provider': 'fake',
+        'requested_model': 'fake-1',
+        'provider': 'fake',
+        'model': 'fake-1',
+        'text_only': True,
+    }
+    clock = {'t': T0}
+    deps = R.GoalDeps(
+        engine_factory=lambda s, t: (FixingEngine(), dict(meta)),
+        budget=R.CallBudget(0),
+        clock=lambda: clock['t'],
+        store=STORE,
+        principal=AGENT,
+        brain_root=str(BRAIN),
+        evidence=MemoryEvidence(),
+        notify=silent_notify,
+    )
+    check(
+        'P2-2 sản phẩm: bản chat chưa đạt được tiếp nhận',
+        R.handoff_after_turn(goal.id, turn_ref, deps) == 'adopted',
+    )
+    asyncio.run(R.advance(goal.id, {'kind': 'wake'}, deps))
+    # A2 (thiết kế mục 3): bản chat là lượt đầu; lần thức sau bàn giao chỉ hẹn thử lại, tới mốc mới sửa bằng việc nền.
+    check('P2-2 A2: lần thức sau bàn giao chưa gọi model', FixingEngine.queries == 0)
+    clock['t'] += R.HB.POLICY['RETRY_BASE_S']
+    asyncio.run(R.advance(goal.id, {'kind': 'wake'}, deps))
+    works = [
+        a
+        for a in STORE.actions(AGENT, goal.id)
+        if a['kind'] == 'work' and a['revision'] == goal.revision
+    ]
+    check(
+        'P2-2 sản phẩm: việc nền sửa đúng một lượt rồi chờ người dùng',
+        FixingEngine.queries == 1
+        and len(works) == 1
+        and (STORE.run_state(AGENT, goal.id) or {}).get('block_reason') == 'human_confirmation',
+    )
+    fake_engine = {'provider': 'fake', 'model': 'fake-1'}
+    check(
+        'P2-2 hợp đồng bộ chạy CHẤP NHẬN đường sửa hợp lệ này (trước đây bị bác nhầm)',
+        H.adoption_contract(works, 1, fake_engine)[0],
+    )
+    tampered = [
+        {
+            **a,
+            'receipt': {
+                **a['receipt'],
+                'tool_calls_observed': 1,
+                'engine': {**a['receipt']['engine'], 'provider': 'unexpected'},
+            },
+        }
+        for a in works
+    ]
+    check(
+        'vòng 2 P2-2 cùng đường sản phẩm, receipt sai provider và có công cụ: bộ chạy bác',
+        not H.adoption_contract(tampered, 1, fake_engine)[0],
+    )
 
-print(f"\n{'FAIL' if _fails else 'OK'}: {len(_fails)} lỗi")
-raise SystemExit(1 if _fails else 0)
+
+check_adopted_chat_draft()
+
+print(f"\n{'FAIL' if failures else 'OK'}: {len(failures)} lỗi")
+raise SystemExit(1 if failures else 0)

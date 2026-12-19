@@ -1,199 +1,243 @@
-"""Khối ngữ cảnh dashboard tự chèn KHÔNG được lọt ra chỗ người dùng đọc.
+"""Context blocks the dashboard adds on its own must never show where the owner reads.
 
-    python tests/run.py khoi_ngu_canh      (KHÔNG mạng)
+Run with `python tests/run.py khoi_ngu_canh` (offline).
 
-Lỗi đã gặp: hội thoại dài, mở thanh mốc hội thoại ra thì thấy hai chục
-dòng giống hệt nhau, dòng nào cũng bắt đầu bằng "[FILE ĐANG MỞ trong trình sửa của Naota: ..."
-- không nhìn ra câu nào với câu nào. Chỉ mỗi dòng cuối (câu vừa gõ) là đọc được.
+The bug: in a long chat, the conversation marks bar showed twenty identical lines, each one
+starting "[FILE ĐANG MỞ trong trình sửa của Naota: ...", so no message could be told from
+another. Only the last line, the message just typed, was readable.
 
-Đúng cái chi tiết "chỉ dòng cuối đọc được" chỉ thẳng vào nguyên nhân: lúc GÕ, app.js dựng bong
-bóng từ chữ sạch rồi mới chèn khối ngữ cảnh vào bản GỬI ĐI. Nhưng mở lại hội thoại cũ (F5, hoặc
-bấm vào một cuộc trong Lịch sử) thì bong bóng được dựng từ chữ SERVER LƯU - tức bản đã kèm
-khối. Và khối "file đang ghim" được gửi lại MỖI LƯỢT, nên hội thoại càng dài càng nhiều rác.
+That "only the last one" detail points straight at the cause. While typing, app.js builds the
+bubble from the clean text and adds the context block only to the copy it SENDS. Reopening an
+old chat (F5, or a click in History) builds bubbles from the text the SERVER stored, which
+already has the block. The "open file" block is sent again on EVERY turn, so the longer the
+chat, the more clutter.
 
-Hai tầng cùng một lỗi, và tầng thứ hai là lỗi TÁI PHÁT:
+One bug on two layers, and the second is a REPEAT:
 
-1. **Dashboard** - bong bóng, thanh mốc hội thoại, nút gửi lại / sửa câu hỏi (cả ba đọc chung
-   `dataset.text`).
-2. **Server** - tên hội thoại. `title_from_message` đã được vá đúng lỗi này cho
-   khối "File đính kèm", nhưng khối "FILE ĐANG MỞ" ra đời SAU nên đi lọt qua cửa khác. Ghim còn
-   phổ biến hơn đính kèm nhiều vì nó gửi lại mỗi lượt.
+1. **Dashboard**: the bubble, the marks bar and the resend / edit buttons, which all read the
+   same `dataset.text`.
+2. **Server**: the chat title. `title_from_message` had been fixed for exactly this with the
+   "File đính kèm" block, but the "FILE ĐANG MỞ" block came later and slipped through another
+   way. Pinning is far more common than attaching, because it is resent each turn.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import json
 import re
+import shutil
+import subprocess
 import sys
 
 import sessions  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail=''):
+    note = ('  [' + str(detail) + ']') if detail and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + note)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# Nguyên văn hai khối mà app.js chèn (chép rút gọn từ dashboard/app.js).
-GHIM = (
+# The two blocks app.js adds, as it writes them (shortened from dashboard/app.js).
+OPEN_FILE_BLOCK = (
     '[FILE ĐANG MỞ trong trình sửa của Naota: /home/user/brain/Wiki/checkout.md\n'
     'Đây là file người dùng ĐANG LÀM VIỆC TRÊN ĐÓ - coi như đầu vào của cuộc trò chuyện '
     'này. Đọc nó trước khi trả lời.]\n\n'
 )
-DINH_KEM = (
+ATTACHMENT_BLOCK = (
     '[File đính kèm để ĐỌC (đường dẫn):\n- /home/user/brain/sources/bao-gia.pdf\n'
     'Mặc định: chỉ đọc file rồi trả lời, KHÔNG tự lưu đi đâu.]\n\n'
 )
-CAU_TU_DIEN = 'Hãy đọc (các) file trên và phản hồi / tóm tắt nội dung chính.'
-CAU_THAT = 'kiểm tra bên webcake xem liệu có thể là 2 trang checkout không'
+# Built by chat-slash.js when the owner types a "/" command.
+SKILL_BLOCK = (
+    '[SKILL: viet-bai-trang-chu-igaming\n'
+    'Người dùng có nhắc tên skill này trong câu. Dùng nó nếu phù hợp, còn lại cứ làm '
+    'đúng yêu cầu bên dưới.]\n\n'
+)
+AUTO_PROMPT = 'Hãy đọc (các) file trên và phản hồi / tóm tắt nội dung chính.'
+OWNER_QUESTION = 'kiểm tra bên webcake xem liệu có thể là 2 trang checkout không'
+SKILL_REQUEST = (
+    'vậy hãy tạo cho tôi 1 workflow riêng. Skill viet-bai-trang-chu-igaming sẽ là skill chính.'
+)
+APP_JS = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 
 
-# ============================================================
-# 1. Server: tên hội thoại
-# ============================================================
-_t = sessions.title_from_message
-check(
-    'CANARY: ghim file + câu hỏi -> tên là CÂU HỎI, không phải khối ghim',
-    _t(GHIM + CAU_THAT).startswith('kiểm tra bên webcake'),
-    _t(GHIM + CAU_THAT),
-)
-check(
-    'hai khối lồng nhau vẫn bóc hết',
-    _t(GHIM + DINH_KEM + 'tóm tắt giúp anh') == 'tóm tắt giúp anh',
-    _t(GHIM + DINH_KEM + 'tóm tắt giúp anh'),
-)
-# Ca này từng vỡ ở bản sửa đầu: cả hai mẫu đều neo `^`, nên khối ghim đứng trước là mẫu đính
-# kèm trượt, và hội thoại "chỉ gửi file" mất sạch tên thay vì mang tên file.
-check(
-    'CANARY: ghim + chỉ gửi file (không gõ chữ) -> vẫn lấy được TÊN FILE',
-    _t(GHIM + DINH_KEM + CAU_TU_DIEN) == 'bao-gia.pdf',
-    _t(GHIM + DINH_KEM + CAU_TU_DIEN),
-)
-check(
-    'không có khối nào thì giữ nguyên như cũ',
-    _t('doanh thu hôm nay bao nhiêu?') == 'doanh thu hôm nay bao nhiêu?',
-)
-check('chỉ đính kèm (đường cũ) vẫn chạy y như trước', _t(DINH_KEM + 'đọc giúp em') == 'đọc giúp em')
-check('tin rỗng -> tên rỗng, không nổ', _t('') == '')
-for _x in (GHIM, DINH_KEM, GHIM + DINH_KEM):
+def top_level_function(source, header):
+    """The text of one top-level JS function, from `header` up to the next `function`."""
+    body = source[source.index(header) :]
+    return body[: body.index('\nfunction ', 1)]
+
+
+def chat_titles():
+    title = sessions.title_from_message
     check(
-        'CANARY: KHÔNG có tên hội thoại nào bắt đầu bằng dấu ngoặc của khối',
-        not _t(_x + CAU_THAT).startswith('['),
-        _t(_x + CAU_THAT),
+        'CANARY: ghim file + câu hỏi -> tên là CÂU HỎI, không phải khối ghim',
+        title(OPEN_FILE_BLOCK + OWNER_QUESTION).startswith('kiểm tra bên webcake'),
+        title(OPEN_FILE_BLOCK + OWNER_QUESTION),
+    )
+    stacked = OPEN_FILE_BLOCK + ATTACHMENT_BLOCK
+    check(
+        'hai khối lồng nhau vẫn bóc hết',
+        title(stacked + 'tóm tắt giúp anh') == 'tóm tắt giúp anh',
+        title(stacked + 'tóm tắt giúp anh'),
+    )
+    # The first fix broke here: both patterns were anchored with `^`, so with the pin block in
+    # front the attachment pattern missed, and a "just send a file" chat lost its title instead
+    # of being named after the file.
+    check(
+        'CANARY: ghim + chỉ gửi file (không gõ chữ) -> vẫn lấy được TÊN FILE',
+        title(stacked + AUTO_PROMPT) == 'bao-gia.pdf',
+        title(stacked + AUTO_PROMPT),
+    )
+    check(
+        'không có khối nào thì giữ nguyên như cũ',
+        title('doanh thu hôm nay bao nhiêu?') == 'doanh thu hôm nay bao nhiêu?',
+    )
+    check(
+        'chỉ đính kèm (đường cũ) vẫn chạy y như trước',
+        title(ATTACHMENT_BLOCK + 'đọc giúp em') == 'đọc giúp em',
+    )
+    check('tin rỗng -> tên rỗng, không nổ', title('') == '')
+    for prefix in (OPEN_FILE_BLOCK, ATTACHMENT_BLOCK, stacked):
+        titled = title(prefix + OWNER_QUESTION)
+        check(
+            'CANARY: KHÔNG có tên hội thoại nào bắt đầu bằng dấu ngoặc của khối',
+            not titled.startswith('['),
+            titled,
+        )
+
+    sessions_py = (SERVER / 'sessions.py').read_text(encoding='utf-8')
+    check('có mẫu riêng cho khối ghim', '_KHOI_GHIM' in sessions_py)
+    peel = sessions_py.split('def _peel_prefix_blocks')[1][:1600]
+    titler = sessions_py.split('def title_from_message')[1][:1600]
+    check(
+        'CANARY: bóc LẶP chứ không phải count=1 một lần (hai khối lồng nhau)',
+        'for _round in range(4):' in peel and '_peel_prefix_blocks(' in titler,
     )
 
-_src_sessions = (SERVER / 'sessions.py').read_text(encoding='utf-8')
-check('có mẫu riêng cho khối ghim', '_KHOI_GHIM' in _src_sessions)
-check(
-    'CANARY: bóc LẶP chứ không phải count=1 một lần (hai khối lồng nhau)',
-    'for _round in range(4):' in _src_sessions.split('def _peel_prefix_blocks')[1][:1600]
-    and '_peel_prefix_blocks(' in _src_sessions.split('def title_from_message')[1][:1600],
-)
+
+def dashboard_source_contract():
+    check('có hàm gỡ khối ngữ cảnh', 'function chuNguoiGo(' in APP_JS)
+    # Strip at the ONE place that builds an owner bubble. Stripping at each caller means a
+    # fourth caller added later forgets, the very trap the pin block fell into on the server.
+    append = top_level_function(APP_JS, 'function appendUserMessage(')
+    cleaned = re.search(r'(\w+) = chuNguoiGo\(\1\);', append)
+    check(
+        'CANARY: gỡ ngay đầu appendUserMessage - cửa duy nhất dựng bong bóng người dùng',
+        cleaned is not None and cleaned.start() < append.index('dataset.text'),
+    )
+    check(
+        'CANARY: dataset.text cũng sạch - thanh mốc, gửi lại, sửa câu hỏi đều đọc ké nó',
+        cleaned is not None
+        and re.search(r'\w+\.dataset\.text = ' + cleaned.group(1) + r'\b', append) is not None,
+    )
+    # veTinDaLuu rebuilds one stored message and returns its convo entry. Opening a chat and
+    # scrolling up for older messages both use it, so checking it covers both paths.
+    check(
+        'lượt nạp hội thoại cũ ghi bản SẠCH vào convo (localStorage), không để lỗi sống qua F5',
+        re.search(r"(\w+) = chuNguoiGo\(msg\.content \|\| ''\)", APP_JS) is not None
+        and re.search(r"return \{\s*role: 'user',\s*text: cleanText,", APP_JS) is not None
+        and "const cleanText = chuNguoiGo(msg.content || '');" in APP_JS,
+    )
+    check(
+        'nhận cả hai loại khối',
+        '[FILE ĐANG MỞ trong trình sửa của Naota:' in APP_JS
+        and ('"[File đính kèm"' in APP_JS or "'[File đính kèm'" in APP_JS),
+    )
 
 
-# ============================================================
-# 2. Dashboard: bong bóng + thanh mốc + gửi lại
-# ============================================================
-APP = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-
-check('có hàm gỡ khối ngữ cảnh', 'function chuNguoiGo(' in APP)
-# Chặn ở CỬA DUY NHẤT dựng bong bóng người dùng. Gỡ ở từng nơi gọi là chỗ thứ tư sinh sau sẽ
-# không ai nhớ gỡ - đúng cái bẫy mà chính khối ghim này đã rơi vào ở tầng server.
-_ham = APP[APP.index('function appendUserMessage(') :]
-_ham = _ham[: _ham.index('\nfunction ', 1)]  # up to the next top-level function
-_gon = re.search(r'(\w+) = chuNguoiGo\(\1\);', _ham)
-check(
-    'CANARY: gỡ ngay đầu appendUserMessage - cửa duy nhất dựng bong bóng người dùng',
-    _gon is not None and _gon.start() < _ham.index('dataset.text'),
-)
-check(
-    'CANARY: dataset.text cũng sạch - thanh mốc, gửi lại, sửa câu hỏi đều đọc ké nó',
-    _gon is not None and re.search(r'\w+\.dataset\.text = ' + _gon.group(1) + r'\b', _ham) is not None,
-)
-# veTinDaLuu dựng lại MỘT tin đã lưu và trả về mục cho convo; dùng chung cho lượt mở hội
-# thoại lẫn lượt cuộn lên tải tin cũ, nên soi nó là soi cả hai đường.
-check(
-    'lượt nạp hội thoại cũ ghi bản SẠCH vào convo (localStorage), không để lỗi sống qua F5',
-    re.search(r"(\w+) = chuNguoiGo\(msg\.content \|\| ''\)", APP) is not None
-    and re.search(r"return \{\s*role: 'user',\s*text: cleanText,", APP) is not None
-    and "const cleanText = chuNguoiGo(msg.content || '');" in APP,
-)
-check(
-    'nhận cả hai loại khối',
-    '[FILE ĐANG MỞ trong trình sửa của Naota:' in APP
-    and ('"[File đính kèm"' in APP or "'[File đính kèm'" in APP),
-)
-
-# Hành vi THẬT của hàm, chạy bằng node nếu có; không có node thì đọc hợp đồng là đủ.
-import shutil  # noqa: E402
-import subprocess  # noqa: E402
-import json as _json  # noqa: E402
-
-if shutil.which('node'):
-    _i, _j = APP.index('const CONTEXT_BLOCKS'), APP.index('window.NaotaChuNguoiGo')
-    _js = (
-        APP[_i:_j] + '\nconst ca = JSON.parse(process.argv[1]);'
+def strip_with_node(samples):
+    """Run the real chuNguoiGo from app.js over `samples` in node and return its outputs."""
+    start = APP_JS.index('const CONTEXT_BLOCKS')
+    stop = APP_JS.index('window.NaotaChuNguoiGo')
+    script = (
+        APP_JS[start:stop] + '\nconst ca = JSON.parse(process.argv[1]);'
         '\nconsole.log(JSON.stringify(ca.map(chuNguoiGo)));'
     )
-    # Khối SKILL (chat-slash.js dựng khi người dùng gõ lệnh "/"). Lỗi đã gặp: mẫu cũ
-    # nhồi câu của họ vào giữa một câu của máy và server lưu nguyên thế làm tin của NGƯỜI
-    # DÙNG, nên mở lại hội thoại là đọc được một câu mình chưa từng gõ. Nay là khối ngữ cảnh,
-    # và chỗ này canh việc nó ĐƯỢC GỠ RA trước khi vẽ bong bóng.
-    SKILL = (
-        '[SKILL: viet-bai-trang-chu-igaming\n'
-        'Người dùng có nhắc tên skill này trong câu. Dùng nó nếu phù hợp, còn lại cứ làm '
-        'đúng yêu cầu bên dưới.]\n\n'
+    run = subprocess.run(
+        ['node', '-e', script, json.dumps(samples)], capture_output=True, text=True, timeout=30
     )
-    _cau_skill = (
-        'vậy hãy tạo cho tôi 1 workflow riêng. Skill viet-bai-trang-chu-igaming sẽ '
-        'là skill chính.'
+    return json.loads(run.stdout)
+
+
+def stripping_behaviour():
+    # The real function when node is around; without node the source contract above suffices.
+    if not shutil.which('node'):
+        print('bỏ qua  chạy thật bằng node (máy này không có node)')
+        return
+    # The SKILL block: an older template put the owner's words in the middle of a machine
+    # sentence and the server stored the result as the OWNER's message, so a reopened chat
+    # showed a sentence they never typed. It is a context block now, and must be stripped
+    # before the bubble is drawn.
+    (
+        pinned,
+        pinned_and_attached,
+        attached,
+        plain,
+        unclosed,
+        own_brackets,
+        empty,
+        skill,
+        pinned_and_skill,
+    ) = strip_with_node(
+        [
+            OPEN_FILE_BLOCK + OWNER_QUESTION,
+            OPEN_FILE_BLOCK + ATTACHMENT_BLOCK + 'tóm tắt giúp anh',
+            ATTACHMENT_BLOCK + 'đọc giúp em',
+            'chào em',
+            '[FILE ĐANG MỞ trong trình sửa của Naota: a.md chưa đóng khối',
+            '[ghi chú] nhớ mua sữa',
+            '',
+            SKILL_BLOCK + SKILL_REQUEST,
+            OPEN_FILE_BLOCK + SKILL_BLOCK + 'viết tiếp giúp anh',
+        ]
     )
-    _ca = [
-        GHIM + CAU_THAT,
-        GHIM + DINH_KEM + 'tóm tắt giúp anh',
-        DINH_KEM + 'đọc giúp em',
-        'chào em',
-        '[FILE ĐANG MỞ trong trình sửa của Naota: a.md chưa đóng khối',
-        '[ghi chú] nhớ mua sữa',
-        '',
-        SKILL + _cau_skill,
-        GHIM + SKILL + 'viết tiếp giúp anh',
-    ]
-    _ra = _json.loads(
-        subprocess.run(
-            ['node', '-e', _js, _json.dumps(_ca)], capture_output=True, text=True, timeout=30
-        ).stdout
+    check('ghim -> còn đúng câu hỏi', pinned == OWNER_QUESTION, pinned)
+    check(
+        'ghim + đính kèm -> còn đúng câu hỏi',
+        pinned_and_attached == 'tóm tắt giúp anh',
+        pinned_and_attached,
     )
-    check('ghim -> còn đúng câu hỏi', _ra[0] == CAU_THAT, _ra[0])
-    check('ghim + đính kèm -> còn đúng câu hỏi', _ra[1] == 'tóm tắt giúp anh', _ra[1])
-    check('chỉ đính kèm -> còn đúng câu hỏi', _ra[2] == 'đọc giúp em', _ra[2])
-    check('chữ sạch giữ NGUYÊN, không đụng vào', _ra[3] == 'chào em')
-    # Fail-open: khối hỏng thì thà hiện thừa còn hơn cắt mất câu hỏi của người ta.
-    check('CANARY: khối thiếu chỗ kết -> KHÔNG cắt bừa', _ra[4].startswith('[FILE ĐANG MỞ'), _ra[4])
+    check('chỉ đính kèm -> còn đúng câu hỏi', attached == 'đọc giúp em', attached)
+    check('chữ sạch giữ NGUYÊN, không đụng vào', plain == 'chào em')
+    # Fail open: with a broken block, showing too much beats cutting off the owner's question.
+    check(
+        'CANARY: khối thiếu chỗ kết -> KHÔNG cắt bừa',
+        unclosed.startswith('[FILE ĐANG MỞ'),
+        unclosed,
+    )
     check(
         'CANARY: câu người dùng tự gõ mở bằng ngoặc vuông KHÔNG bị đụng',
-        _ra[5] == '[ghi chú] nhớ mua sữa',
-        _ra[5],
+        own_brackets == '[ghi chú] nhớ mua sữa',
+        own_brackets,
     )
-    check('rỗng -> rỗng', _ra[6] == '')
-    check('khối SKILL -> còn đúng câu người dùng gõ', _ra[7] == _cau_skill, _ra[7])
-    check('ghim + SKILL chồng nhau -> vẫn còn đúng câu hỏi', _ra[8] == 'viết tiếp giúp anh', _ra[8])
-else:
-    print('bỏ qua  chạy thật bằng node (máy này không có node)')
+    check('rỗng -> rỗng', empty == '')
+    check('khối SKILL -> còn đúng câu người dùng gõ', skill == SKILL_REQUEST, skill)
+    check(
+        'ghim + SKILL chồng nhau -> vẫn còn đúng câu hỏi',
+        pinned_and_skill == 'viết tiếp giúp anh',
+        pinned_and_skill,
+    )
 
-# Thanh mốc hội thoại đọc dataset.text, nên nó được sửa lây - khoá lại đường đó.
-MARKS = (ROOT / 'dashboard' / 'chat-marks.js').read_text(encoding='utf-8')
-check(
-    'CANARY: thanh mốc vẫn lấy nhãn từ dataset.text (đường được sửa lây)', 'dataset.text' in MARKS
-)
+
+def marks_bar_reads_dataset_text():
+    # The marks bar reads dataset.text, so it was fixed along with it; keep that path in place.
+    marks_js = (ROOT / 'dashboard' / 'chat-marks.js').read_text(encoding='utf-8')
+    check(
+        'CANARY: thanh mốc vẫn lấy nhãn từ dataset.text (đường được sửa lây)',
+        'dataset.text' in marks_js,
+    )
+
+
+chat_titles()
+dashboard_source_contract()
+stripping_behaviour()
+marks_bar_reads_dataset_text()
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} test HỎNG: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test khoi_ngu_canh_lo_ra đã qua.')

@@ -1,19 +1,21 @@
-"""Rà soát trước khi phát hành (team-chat-0142, mục "Rà soát trước khi phát hành").
+"""Kiểm lại trước khi phát hành (team-chat-0142, phần "Rà soát trước khi phát hành").
 
-- Ghim phiên của tab Công việc và huy hiệu việc đọc MỘT lần cho mọi phiên (trước: một kết nối mỗi phiên, 15 giây với 20
-  trợ lý x 150 phiên trên Windows).
-- Việc giao bằng nút Giao việc báo về phiên chưa lưu trữ, ưu tiên phiên đã có tin, đúng mã trợ lý.
-- Trần 10 phút chỉ cho lượt trả lời chat; bước của việc nhóm có trần riêng rộng hơn.
+- Tab Công việc và huy hiệu việc lấy ghim của mọi phiên bằng MỘT lần đọc. Bản cũ mở một kết
+  nối cho từng phiên: 20 trợ lý nhân 150 phiên mất 15 giây trên Windows.
+- Việc giao qua nút Giao việc báo về một phiên chưa lưu trữ, phiên đã có tin được ưu tiên,
+  và phải đúng mã trợ lý.
+- Trần 10 phút chỉ áp cho lượt trả lời chat; bước của việc nhóm có trần riêng, rộng hơn.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
+import sqlite3
 import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-prerelease-0142-')
-TEMP = Path(tempfile.mkdtemp(prefix='naota-prerelease-0142-w-'))
+WORK = Path(tempfile.mkdtemp(prefix='naota-prerelease-0142-w-'))
 
 import agent_jobs  # noqa: E402
 import resonance_store as RS  # noqa: E402
@@ -22,154 +24,176 @@ import task_store  # noqa: E402
 import team_runner as TR  # noqa: E402
 import team_store  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:300]}' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += f'  {str(detail)[:300]}'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-# ───────────── ghim phiên đọc một lần ─────────────
-ss = sessions.SessionStore(TEMP / 'chat.db')
-gs = RS.GoalStore(TEMP / 'resonance.sqlite3')
-B = str(TEMP / 'brain')
-P = RS.Principal('owner', 'owner', B)
-(Path(B) / 'agents').mkdir(parents=True)
-(Path(B) / 'agents' / 'lan.md').write_text('---\nname: Lan\n---\nBạn là Lan.\n', encoding='utf-8')
-key = gs.agent_register(P, 'lan')['agent_key']
-sids = [ss.create_session(brain=B, engine='cli', channel='agent:lan') for _ in range(30)]
-other = sids[3]
-gs.session_agent(B, sids[0], 'lan', 0)  # ghim đúng mã của Lan
-import sqlite3  # noqa: E402
+BRAIN = str(WORK / 'brain')
+CHANNEL = 'agent:lan'
 
-with sqlite3.connect(gs.path) as cx:  # phiên của trợ lý cũ cùng slug (mã khác)
-    cx.execute(
+
+def new_session_store(name):
+    return sessions.SessionStore(WORK / name)
+
+
+def open_session(store, *messages, archived=False):
+    """Create a Lan chat in `store`, add user messages, and optionally archive it."""
+    session = store.create_session(brain=BRAIN, engine='cli', channel=CHANNEL)
+    for text in messages:
+        store.append_message(session, 'user', text)
+    if archived:
+        store.archive(session, True)
+    return session
+
+
+# ---- ghim phiên: đọc một lần cho tất cả ----------------------------------------------------
+chats = new_session_store('chat.db')
+goals = RS.GoalStore(WORK / 'resonance.sqlite3')
+owner = RS.Principal('owner', 'owner', BRAIN)
+agents_dir = Path(BRAIN) / 'agents'
+agents_dir.mkdir(parents=True)
+(agents_dir / 'lan.md').write_text('---\nname: Lan\n---\nBạn là Lan.\n', encoding='utf-8')
+lan_key = goals.agent_register(owner, 'lan')['agent_key']
+lan_sessions = [open_session(chats) for _ in range(30)]
+foreign = lan_sessions[3]
+# Phiên đầu được ghim đúng mã của Lan.
+goals.session_agent(BRAIN, lan_sessions[0], 'lan', 0)
+# Phiên `foreign` thuộc một trợ lý cũ trùng slug nhưng khác mã.
+with sqlite3.connect(goals.path) as connection:
+    connection.execute(
         'INSERT INTO session_agents(session_id,brain_id,agent_key,by,created_at) VALUES(?,?,?,?,?)',
-        (other, B, 'ag_khac', 'host', 1.0),
+        (foreign, BRAIN, 'ag_khac', 'host', 1.0),
     )
-pins = gs.session_pins(sids)
+pins = goals.session_pins(lan_sessions)
 check(
-    'session_pins: một lần đọc ra đúng ghim của từng phiên',
-    pins.get(sids[0]) == key and pins.get(other) == 'ag_khac' and len(pins) == 2,
+    'session_pins đọc một lượt mà vẫn ra đúng ghim của từng phiên',
+    pins.get(lan_sessions[0]) == lan_key and pins.get(foreign) == 'ag_khac' and len(pins) == 2,
     pins,
 )
-calls = {'n': 0}
-orig = gs.session_pin
+
+single_reads = {'n': 0}
+real_session_pin = goals.session_pin
 
 
-def counted(sid):
-    calls['n'] += 1
-    return orig(sid)
+def counting_session_pin(session_id):
+    single_reads['n'] += 1
+    return real_session_pin(session_id)
 
 
-gs.session_pin = counted
-got = agent_jobs._chat_sessions(key, 'lan', [B], ss, gs)
+goals.session_pin = counting_session_pin
+listed = agent_jobs._chat_sessions(lan_key, 'lan', [BRAIN], chats, goals)
 check(
-    'tab Công việc: không đọc ghim từng phiên một, vẫn loại phiên của mã khác',
-    calls['n'] == 0 and len(got) == 29 and other not in got and sids[0] in got,
-    (calls, len(got)),
+    'tab Công việc không đọc ghim lẻ từng phiên, nhưng vẫn bỏ phiên của mã khác',
+    single_reads['n'] == 0
+    and len(listed) == 29
+    and foreign not in listed
+    and lan_sessions[0] in listed,
+    (single_reads, len(listed)),
 )
-gs.session_pin = orig
+goals.session_pin = real_session_pin
 
-# ───────────── phiên nhận báo cáo ─────────────
-ss2 = sessions.SessionStore(TEMP / 'chat2.db')
-empty = ss2.create_session(brain=B, engine='cli', channel='agent:lan')
-old = ss2.create_session(brain=B, engine='cli', channel='agent:lan')
-ss2.append_message(old, 'user', 'chào')
-arch = ss2.create_session(brain=B, engine='cli', channel='agent:lan')
-ss2.append_message(arch, 'user', 'cũ')
-ss2.archive(arch, True)
-pick = agent_jobs.report_session(key, 'lan', [B], ss2, gs)
+
+# ---- chọn phiên nhận báo cáo ---------------------------------------------------------------
+def report_target(store):
+    return agent_jobs.report_session(lan_key, 'lan', [BRAIN], store, goals)
+
+
+mixed = new_session_store('chat2.db')
+open_session(mixed)
+with_messages = open_session(mixed, 'chào')
+open_session(mixed, 'cũ', archived=True)
+picked = report_target(mixed)
 check(
-    'báo cáo việc: phiên chưa lưu trữ đã có tin (không phải phiên trống, không phải phiên lưu trữ)',
-    pick == old,
-    pick,
+    'báo cáo việc về phiên chưa lưu trữ đã có tin (bỏ qua phiên trống và phiên lưu trữ)',
+    picked == with_messages,
+    picked,
 )
-ss3 = sessions.SessionStore(TEMP / 'chat3.db')
-only_empty = ss3.create_session(brain=B, engine='cli', channel='agent:lan')
+empty_only = new_session_store('chat3.db')
+lone_empty = open_session(empty_only)
+check('khi chỉ có phiên trống thì dùng chính phiên đó', report_target(empty_only) == lone_empty)
 check(
-    'chỉ có phiên trống: dùng phiên đó',
-    agent_jobs.report_session(key, 'lan', [B], ss3, gs) == only_empty,
-)
-ss4 = sessions.SessionStore(TEMP / 'chat4.db')
-check(
-    'chưa có phiên nào: None (người gọi mở phiên mới)',
-    agent_jobs.report_session(key, 'lan', [B], ss4, gs) is None,
+    'khi chưa có phiên nào thì trả None (bên gọi tự mở phiên mới)',
+    report_target(new_session_store('chat4.db')) is None,
 )
 
-# ───────────── trần thời gian: lượt chat 10 phút, bước việc nhóm rộng hơn ─────────────
-# every model time cap is off by default (0 = no cap); the env vars still set one.
+# ---- trần thời gian: lượt chat ngắn, bước việc nhóm rộng hơn --------------------------------
+# Mặc định không có trần nào (0 là không giới hạn); biến môi trường vẫn đặt được trần.
 check(
-    'default team caps: none (0) for both the chat turn and the team-job step',
+    'mặc định cả lượt chat lẫn bước việc nhóm đều không có trần (0)',
     TR.TURN_TIMEOUT_S == 0.0 and TR.STEP_TIMEOUT_S == 0.0,
 )
-os.environ['NAOTA_TEAM_TURN_TIMEOUT'], os.environ['NAOTA_TEAM_STEP_TIMEOUT'] = '10', '5000'
+os.environ['NAOTA_TEAM_TURN_TIMEOUT'] = '10'
+os.environ['NAOTA_TEAM_STEP_TIMEOUT'] = '5000'
 check(
-    'a set cap keeps its floor',
+    'trần đặt qua biến môi trường vẫn giữ mức sàn',
     TR._team_cap('NAOTA_TEAM_TURN_TIMEOUT', 30.0) == 30.0
     and TR._team_cap('NAOTA_TEAM_STEP_TIMEOUT', 60.0) == 5000.0,
 )
-os.environ.pop('NAOTA_TEAM_TURN_TIMEOUT')
-os.environ.pop('NAOTA_TEAM_STEP_TIMEOUT')
-seen = {}
+for variable in ('NAOTA_TEAM_TURN_TIMEOUT', 'NAOTA_TEAM_STEP_TIMEOUT'):
+    os.environ.pop(variable)
+
+team_dir = WORK / 'team'
+team_dir.mkdir()
+teams = team_store.TeamStore(team_dir / 'team.sqlite3')
+team_chats = sessions.SessionStore(db_path=team_dir / 'chat.db')
+team_id = team_store.new_team_id()
+team_session = team_chats.create_session(brain=str(team_dir), channel=f'team:{team_id}')
+teams.create_team(str(team_dir), 'T', '', team_session, team_id=team_id)
+teams.add_member(team_id, 'ag_a', 'a')
+teams.set_leader(team_id, 'ag_a')
 
 
-class Probe(TR.TeamRunner):
-    pass
+def slow_engine(team, agent_key, role):
+    """An engine that takes 0.6 s: longer than the chat cap below, well under the step cap."""
 
-
-d = TEMP / 'team'
-d.mkdir()
-tm = team_store.TeamStore(d / 'team.sqlite3')
-ts = task_store.TaskStore(d / 'kanban.sqlite3')
-sst = sessions.SessionStore(db_path=d / 'chat.db')
-tid = team_store.new_team_id()
-sid = sst.create_session(brain=str(d), channel=f'team:{tid}')
-tm.create_team(str(d), 'T', '', sid, team_id=tid)
-tm.add_member(tid, 'ag_a', 'a')
-tm.set_leader(tid, 'ag_a')
-
-
-def slow(team, key_, role):
-    async def run_(req):
-        await req['engine_started']()
+    async def answer(request):
+        await request['engine_started']()
         await asyncio.sleep(0.6)
         return {'text': 'xong'}
 
-    run_.marks_engine = True
-    return 'anthropic-cli', 'haiku', run_
+    answer.marks_engine = True
+    return 'anthropic-cli', 'haiku', answer
 
 
-r = TR.TeamRunner(
-    teams=tm,
-    tasks=ts,
-    sessions=sst,
-    engine_for=slow,
-    agent_info=lambda root, k: {'slug': 'a', 'name': 'A', 'system': 'S'},
-    publish=lambda e: None,
+runner = TR.TeamRunner(
+    teams=teams,
+    tasks=task_store.TaskStore(team_dir / 'kanban.sqlite3'),
+    sessions=team_chats,
+    engine_for=slow_engine,
+    agent_info=lambda root, key: {'slug': 'a', 'name': 'A', 'system': 'S'},
+    publish=lambda event: None,
 )
-r.turn_timeout, r.step_timeout = 0.2, 5
-out = asyncio.run(r._turn(tm.get(tid), 'ag_a', 'leader_reply', 'chào'))
+runner.turn_timeout = 0.2
+runner.step_timeout = 5
+
+
+def take_turn(kind, text):
+    return asyncio.run(runner._turn(teams.get(team_id), 'ag_a', kind, text))
+
+
+reply = take_turn('leader_reply', 'chào')
 check(
-    'lượt trả lời chat dùng trần ngắn: quá hạn thành lỗi timeout',
-    out.get('status') == 'error' and out.get('reason') == 'timeout',
-    out,
+    'lượt trả lời chat bị trần ngắn cắt và báo lỗi timeout',
+    reply.get('status') == 'error' and reply.get('reason') == 'timeout',
+    reply,
 )
-out = asyncio.run(r._turn(tm.get(tid), 'ag_a', 'work', 'làm việc'))
+step = take_turn('work', 'làm việc')
 check(
-    'bước việc nhóm dùng trần riêng (rộng hơn): không bị cắt ở trần chat',
-    out.get('status') != 'error' or out.get('reason') != 'timeout',
-    out,
+    'bước việc nhóm theo trần riêng nên không bị trần chat cắt',
+    step.get('status') != 'error' or step.get('reason') != 'timeout',
+    step,
 )
 
 print()
-if fails:
-    print(f'ĐỎ {len(fails)} mục')
+if failures:
+    print(f'ĐỎ {len(failures)} mục')
     raise SystemExit(1)
 print('XANH')

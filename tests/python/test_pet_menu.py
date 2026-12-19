@@ -1,10 +1,10 @@
-"""The owner adds features to the mascot menu and reorders them (Settings > Mascot > Mascot menu).
+"""Mascot menu editing: the owner adds features and changes their order (Settings > Mascot).
 
     python tests/run.py pet_menu -v
 
-"Chỉ cần thêm và sắp xếp vị trí thôi là ok rồi." A save may add and reorder, never drop an item
-already saved; a save from an older revision is a conflict; a damaged saved value is never written over.
-Runs the real host on a temporary state folder; no model call.
+The owner's words: "Chỉ cần thêm và sắp xếp vị trí thôi là ok rồi." A save may add or move
+items; saving from a stale revision is a conflict; a corrupted stored value is never
+overwritten. The real host runs against a temporary state folder and no model is called.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,242 +19,266 @@ import main  # noqa: E402
 import pet_menu  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:300] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:300] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
 main.cfgmod.gate_active = lambda: False
 client = TestClient(main.app, base_url='http://127.0.0.1')
-D = list(pet_menu.DEFAULT_ITEMS)
+DEFAULTS = list(pet_menu.DEFAULT_ITEMS)
+KEY = pet_menu.SETTINGS_KEY
+settings = main.cfgmod
 
 
-def get():
+def menu():
     return client.get('/pet/menu').json()['menu']
 
 
-def post(items, rev):
-    return client.post('/pet/menu', data={'items': json.dumps(items), 'base_rev': str(rev)})
+def save(items, revision, **extra_fields):
+    form = {'items': json.dumps(items), 'base_rev': str(revision)}
+    form.update(extra_fields)
+    return client.post('/pet/menu', data=form)
 
 
-# ═════ never customised ═════
-m = get()
+def refused_as(response, status, code):
+    return response.status_code == status and response.json()['code'] == code
+
+
+def stored_items():
+    return settings.read_settings()[KEY]['items']
+
+
+def edit_stored(change):
+    """Load the settings, let `change` mutate them in place, and write them back."""
+    current = settings.read_settings()
+    change(current)
+    settings.write_settings(current)
+    return current
+
+
+# ---- a Naota that never saved a menu ------------------------------------------------------
+fresh = menu()
 check(
-    'a Naota that never saved a menu shows the default six',
-    m['state'] == 'default' and m['items'] == D and m['rev'] == 0,
-    m,
+    'with nothing saved the six default items are shown',
+    fresh['state'] == 'default' and fresh['items'] == DEFAULTS and fresh['rev'] == 0,
+    fresh,
 )
 check(
-    'the default is the menu the pet always had, in that order',
-    D == ['chat', 'agent', 'workflow', 'mic', 'pet', 'teams'],
+    'those defaults are the classic pet menu, same order',
+    DEFAULTS == ['chat', 'agent', 'workflow', 'mic', 'pet', 'teams'],
 )
 
-# ═════ add + reorder ═════
-want = ['teams', 'chat', 'agent', 'workflow', 'mic', 'pet', 'tasks']
-r = post(want, 0)
-check('adding a feature and reordering saves', r.status_code == 200 and r.json()['ok'], r.text)
-m = get()
-check('the saved order comes back exactly', m['state'] == 'custom' and m['items'] == want, m)
-check('each save moves the revision on', m['rev'] == 1, m)
-raw = main.cfgmod.read_settings()[pet_menu.SETTINGS_KEY]
+# ---- adding and reordering ---------------------------------------------------------------
+layout = ['teams', 'chat', 'agent', 'workflow', 'mic', 'pet', 'tasks']
+response = save(layout, 0)
 check(
-    'stored as {schemaVersion, rev, items:[{actionId}]}',
-    raw.get('schemaVersion') == 1 and raw['items'][0] == {'actionId': 'teams'},
-    raw,
+    'a save that adds a feature and reorders succeeds',
+    response.status_code == 200 and response.json()['ok'],
+    response.text,
+)
+current = menu()
+check(
+    'reading back gives the same order',
+    current['state'] == 'custom' and current['items'] == layout,
+    current,
+)
+check('the revision goes up with every save', current['rev'] == 1, current)
+stored = settings.read_settings()[KEY]
+check(
+    'the stored shape is {schemaVersion, rev, items:[{actionId}]}',
+    stored.get('schemaVersion') == 1 and stored['items'][0] == {'actionId': 'teams'},
+    stored,
+)
+pet_look = (settings.read_settings().get('dashboard') or {}).get('pet') or {}
+check("the menu is kept apart from dashboard.pet (the pet's appearance)", 'menu' not in pet_look)
+
+# ---- saves that must be refused ------------------------------------------------------------
+response = save(layout + ['tasks'], 1)
+check('a feature cannot appear twice', refused_as(response, 400, 'bad'), response.text)
+response = save(layout + ['javascript:alert(1)'], 1)
+check('an unknown id cannot be added', refused_as(response, 400, 'bad'), response.text)
+response = save(layout + ['made-up'], 1)
+check('nor one that merely looks like a real id', response.status_code == 400, response.text)
+response = client.post('/pet/menu', data={'items': '{nope', 'base_rev': '1'})
+check(
+    'a body that is not a JSON list is rejected',
+    response.status_code == 400 and not response.json()['ok'],
+    response.text,
 )
 check(
-    "the menu lives apart from dashboard.pet (the pet's look)",
-    'menu' not in ((main.cfgmod.read_settings().get('dashboard') or {}).get('pet') or {}),
+    'none of the rejected saves changed the stored menu',
+    menu()['items'] == layout and menu()['rev'] == 1,
 )
 
-# ═════ what a save may not do ═════
-r = post(want + ['tasks'], 1)
+# ---- two windows editing at once -----------------------------------------------------------
+response = save(layout + ['files'], 0)
 check(
-    'the same feature cannot be added twice',
-    r.status_code == 400 and r.json()['code'] == 'bad',
-    r.text,
+    'saving from an outdated revision returns 409 conflict',
+    refused_as(response, 409, 'conflict'),
+    response.text,
 )
-r = post(want + ['javascript:alert(1)'], 1)
 check(
-    'an id the app does not know cannot be added',
-    r.status_code == 400 and r.json()['code'] == 'bad',
-    r.text,
+    'the conflict reply includes the current menu to reload',
+    response.json()['menu']['items'] == layout,
+    response.text,
 )
-r = post(want + ['made-up'], 1)
-check('not even one shaped like a real id', r.status_code == 400, r.text)
-r = client.post('/pet/menu', data={'items': '{nope', 'base_rev': '1'})
-check(
-    'a body that is not a JSON list is refused', r.status_code == 400 and not r.json()['ok'], r.text
-)
-check('none of those refusals touched the saved menu', get()['items'] == want and get()['rev'] == 1)
+check('nothing was overwritten by the conflicting save', menu()['items'] == layout)
 
-# ═════ two windows ═════
-r = post(want + ['files'], 0)
+# ---- removing items, all the way to an empty menu ------------------------------------------
+# Owner: "tắt luôn cả các chức năng mặc định ... tất cả đều là nút X, có thể tắt hết sạch được luôn".
+response = save([item for item in layout if item != 'mic'], 1)
 check(
-    'a save edited from an older revision is a conflict (409)',
-    r.status_code == 409 and r.json()['code'] == 'conflict',
-    r.text,
+    'a default item can be taken out',
+    response.status_code == 200 and 'mic' not in menu()['items'],
+    response.text,
 )
+response = save(['tasks', 'chat'], 2)
 check(
-    'the conflict answer carries the newer menu to reload',
-    r.json()['menu']['items'] == want,
-    r.text,
+    'added items can go too, several in one save',
+    response.status_code == 200 and menu()['items'] == ['tasks', 'chat'],
+    response.text,
 )
-check('the conflict did not overwrite anything', get()['items'] == want)
-
-# ═════ remove anything, down to nothing ═════
-# "tắt luôn cả các chức năng mặc định ... tất cả đều là nút X, có thể tắt hết sạch được luôn".
-r = post([x for x in want if x != 'mic'], 1)
-check('a DEFAULT item can be removed', r.status_code == 200 and 'mic' not in get()['items'], r.text)
-r = post(['tasks', 'chat'], 2)
+response = save([], 3)
 check(
-    'so can an added one, several at once',
-    r.status_code == 200 and get()['items'] == ['tasks', 'chat'],
-    r.text,
+    'the menu can be left completely empty',
+    response.status_code == 200 and menu()['items'] == [] and menu()['state'] == 'custom',
+    response.text,
 )
-r = post([], 3)
+check('an empty menu does not snap back to the six defaults', menu()['items'] == [])
+response = save(['mic', 'chat'], 4)
 check(
-    'the menu can be emptied completely',
-    r.status_code == 200 and get()['items'] == [] and get()['state'] == 'custom',
-    r.text,
-)
-check('an empty menu stays custom, it does not fall back to the default six', get()['items'] == [])
-r = post(['mic', 'chat'], 4)
-check(
-    'a removed default comes back like any feature',
-    r.status_code == 200 and get()['items'] == ['mic', 'chat'],
-    r.text,
+    'a removed default can be added back like any feature',
+    response.status_code == 200 and menu()['items'] == ['mic', 'chat'],
+    response.text,
 )
 
-# ═════ menus saved with "hidden" flags ═════
-cfg = main.cfgmod.read_settings()
-cfg[pet_menu.SETTINGS_KEY]['items'] = [
-    {'actionId': 'chat'},
-    {'actionId': 'mic', 'hidden': True},
-    {'actionId': 'pet'},
-]
-main.cfgmod.write_settings(cfg)
-m = get()
-check(
-    'an item an older save hid now reads as removed (the pet never showed it)',
-    m['items'] == ['chat', 'pet'] and m['hidden'] == [],
-    m,
-)
-r = client.post(
-    '/pet/menu',
-    data={
-        'items': json.dumps(['chat', 'pet', 'files']),
-        'base_rev': str(m['rev']),
-        'hidden': json.dumps(['files']),
-    },
-)
-check(
-    'an older dashboard sending `hidden` gets those left out',
-    r.status_code == 200 and get()['items'] == ['chat', 'pet'],
-    r.text,
-)
-cfg = main.cfgmod.read_settings()
-cfg[pet_menu.SETTINGS_KEY]['items'][0]['hidden'] = 'yes'
-main.cfgmod.write_settings(cfg)
-check(
-    'a hidden flag that is not true/false still marks the stored menu damaged',
-    get()['state'] == 'invalid',
-)
-cfg[pet_menu.SETTINGS_KEY]['items'][0].pop('hidden')
-main.cfgmod.write_settings(cfg)
-check('and fixing it brings the menu back', get()['state'] == 'custom')
 
-# ═════ an id a later Naota removed ═════
-cfg = main.cfgmod.read_settings()
-cfg[pet_menu.SETTINGS_KEY]['items'].insert(1, {'actionId': 'old-feature'})
-main.cfgmod.write_settings(cfg)
-m = get()
-check(
-    'an id this Naota no longer knows is kept, not lost',
-    'old-feature' in m['items'] and m['state'] == 'custom',
-    m,
-)
-r = post(m['items'] + ['models'], m['rev'])
-check(
-    'and a later save may keep it in place',
-    r.status_code == 200 and get()['items'][1] == 'old-feature',
-    r.text,
-)
-r = post([x for x in get()['items'] if x != 'old-feature'], get()['rev'])
-check('or remove it', r.status_code == 200 and 'old-feature' not in get()['items'], r.text)
+# ---- menus written by older builds with "hidden" flags -------------------------------------
+def with_hidden_mic(config):
+    config[KEY]['items'] = [
+        {'actionId': 'chat'},
+        {'actionId': 'mic', 'hidden': True},
+        {'actionId': 'pet'},
+    ]
 
-# ═════ damaged settings ═════
-for bad, why in (
-    ({'schemaVersion': 99, 'rev': 4, 'items': []}, 'newer schema'),
-    ({'schemaVersion': 1, 'rev': 4, 'items': 'chat'}, 'items not a list'),
+
+edit_stored(with_hidden_mic)
+current = menu()
+check(
+    'an item hidden by an older save now counts as removed (the pet never showed it)',
+    current['items'] == ['chat', 'pet'] and current['hidden'] == [],
+    current,
+)
+response = save(['chat', 'pet', 'files'], current['rev'], hidden=json.dumps(['files']))
+check(
+    'an older dashboard that still sends `hidden` has those items dropped',
+    response.status_code == 200 and menu()['items'] == ['chat', 'pet'],
+    response.text,
+)
+config = settings.read_settings()
+config[KEY]['items'][0]['hidden'] = 'yes'
+settings.write_settings(config)
+check(
+    'a hidden flag that is not a boolean marks the stored menu damaged',
+    menu()['state'] == 'invalid',
+)
+config[KEY]['items'][0].pop('hidden')
+settings.write_settings(config)
+check('removing the bad flag makes the menu valid again', menu()['state'] == 'custom')
+
+# ---- an id that a newer Naota dropped ------------------------------------------------------
+edit_stored(lambda config: config[KEY]['items'].insert(1, {'actionId': 'old-feature'}))
+current = menu()
+check(
+    'an id this build does not know is kept rather than lost',
+    'old-feature' in current['items'] and current['state'] == 'custom',
+    current,
+)
+response = save(current['items'] + ['models'], current['rev'])
+check(
+    'a later save can leave it where it is',
+    response.status_code == 200 and menu()['items'][1] == 'old-feature',
+    response.text,
+)
+response = save([item for item in menu()['items'] if item != 'old-feature'], menu()['rev'])
+check(
+    'or take it out',
+    response.status_code == 200 and 'old-feature' not in menu()['items'],
+    response.text,
+)
+
+# ---- damaged stored values -----------------------------------------------------------------
+DAMAGED = (
+    ('newer schema', {'schemaVersion': 99, 'rev': 4, 'items': []}),
+    ('items not a list', {'schemaVersion': 1, 'rev': 4, 'items': 'chat'}),
     (
-        {'schemaVersion': 1, 'rev': 4, 'items': [{'actionId': 'chat'}, {'actionId': 'chat'}]},
         'duplicate',
+        {'schemaVersion': 1, 'rev': 4, 'items': [{'actionId': 'chat'}, {'actionId': 'chat'}]},
     ),
-    ('garbage', 'not an object'),
-):
-    cfg = main.cfgmod.read_settings()
-    cfg[pet_menu.SETTINGS_KEY] = bad
-    main.cfgmod.write_settings(cfg)
-    m = get()
-    check(
-        'damaged (' + why + '): the menu falls back to the default meanwhile',
-        m['state'] == 'invalid' and m['items'] == D,
-        m,
-    )
-    r = post(D + ['files'], m['rev'])
-    check(
-        'damaged (' + why + '): no save goes over it',
-        r.status_code == 409 and r.json()['code'] == 'invalid_saved',
-        r.text,
-    )
-    check(
-        'damaged (' + why + '): the stored value is left as it was',
-        main.cfgmod.read_settings()[pet_menu.SETTINGS_KEY] == bad,
-    )
-
-# ═════ first save over the default ═════
-cfg = main.cfgmod.read_settings()
-cfg.pop(pet_menu.SETTINGS_KEY, None)
-main.cfgmod.write_settings(cfg)
-r = post(['chat', 'agent', 'workflow', 'mic', 'pet'], 0)
-check(
-    'the first save may already drop a default item',
-    r.status_code == 200 and 'teams' not in get()['items'],
-    r.text,
+    ('not an object', 'garbage'),
 )
 
-# ═════ the catalog in the dashboard is the same list ═════
-src = (ROOT / 'dashboard' / 'pet-menu.js').read_text(encoding='utf-8')
-ids = re.findall(
-    r"(?:action|page)\('([a-z]+)', '",
-    src[src.index('var CATALOG = [') : src.index('];', src.index('var CATALOG = ['))],
-)
+
+def store_raw(value):
+    config = settings.read_settings()
+    config[KEY] = value
+    settings.write_settings(config)
+
+
+for reason, broken in DAMAGED:
+    store_raw(broken)
+    current = menu()
+    check(
+        f'damaged ({reason}): the defaults are shown in the meantime',
+        current['state'] == 'invalid' and current['items'] == DEFAULTS,
+        current,
+    )
+    response = save(DEFAULTS + ['files'], current['rev'])
+    check(
+        f'damaged ({reason}): saving over it is refused',
+        refused_as(response, 409, 'invalid_saved'),
+        response.text,
+    )
+    check(
+        f'damaged ({reason}): the stored value is untouched',
+        settings.read_settings()[KEY] == broken,
+    )
+
+# ---- the very first save over the defaults ---------------------------------------------------
+edit_stored(lambda config: config.pop(KEY, None))
+response = save(['chat', 'agent', 'workflow', 'mic', 'pet'], 0)
 check(
-    'pet-menu.js CATALOG lists exactly pet_menu.KNOWN_ACTIONS',
-    ids == list(pet_menu.KNOWN_ACTIONS),
-    (ids, pet_menu.KNOWN_ACTIONS),
+    'the first save can already drop a default item',
+    response.status_code == 200 and 'teams' not in menu()['items'],
+    response.text,
 )
+
+# ---- the dashboard catalog matches the server list --------------------------------------------
+menu_js = (ROOT / 'dashboard' / 'pet-menu.js').read_text(encoding='utf-8')
+catalog_start = menu_js.index('var CATALOG = [')
+catalog_block = menu_js[catalog_start : menu_js.index('];', catalog_start)]
+catalog_ids = re.findall(r"(?:action|page)\('([a-z]+)', '", catalog_block)
 check(
-    'and the same default six',
-    re.search(r"var DEFAULT_ITEMS = \['chat', 'agent', 'workflow', 'mic', 'pet', 'teams'\];", src)
-    is not None,
+    'CATALOG in pet-menu.js equals pet_menu.KNOWN_ACTIONS',
+    catalog_ids == list(pet_menu.KNOWN_ACTIONS),
+    (catalog_ids, pet_menu.KNOWN_ACTIONS),
 )
-for page in pet_menu.KNOWN_ACTIONS:
-    if page in ('agent', 'workflow', 'mic', 'pet', 'chat', 'teams'):
+DEFAULTS_LINE = r"var DEFAULT_ITEMS = \['chat', 'agent', 'workflow', 'mic', 'pet', 'teams'\];"
+check('and it has the same six defaults', re.search(DEFAULTS_LINE, menu_js) is not None)
+NOT_PAGES = ('agent', 'workflow', 'mic', 'pet', 'chat', 'teams')
+ui_targets = (ROOT / 'server' / 'ui_targets.py').read_text(encoding='utf-8')
+for action in pet_menu.KNOWN_ACTIONS:
+    if action in NOT_PAGES:
         continue
-    check(
-        'page ' + page + ' is a real page id of the app',
-        ('"' + page + '"') in (ROOT / 'server' / 'ui_targets.py').read_text(encoding='utf-8'),
-    )
+    check(f'page {action} is a page id the app really has', f'"{action}"' in ui_targets)
 
-print('\nĐỎ: %d' % len(fails) if fails else '\nXANH')
-raise SystemExit(1 if fails else 0)
+print('\nĐỎ: %d' % len(failures) if failures else '\nXANH')
+raise SystemExit(1 if failures else 0)

@@ -1,16 +1,19 @@
-"""An inbox A.I. draft after the chat moved on reads the whole chat; dropping a draft keeps the owner's order.
+"""Inbox A.I. drafts once the chat has moved on, and the order kept when a draft is dropped.
 
     python tests/run.py inbox_draft_follow_up      (no network, fake engine)
 
-Checks:
-  1. The customer's last message was already answered (the owner or the bot wrote after it): the draft turn is the
-     follow-up note, not that old message, and no row is cut out of the history (`message_id` is empty, so
-     `_without_current` keeps every row, the owner's latest message included).
-  2. Same with an order: the follow-up note, then the order note, and the order in the system prompt.
-  3. Unchanged: the customer's last message still waiting gets answered as before; "reply for me" (not a draft)
-     never takes the follow-up path; a chat with only bot messages and no order still has nothing to draft.
-  4. The customer's old photo is not looked at again in a follow-up.
-  5. Dashboard: dropping a draft puts its order back into an empty composer.
+What is covered:
+  1. When the customer's last message already has an answer after it (from the owner or the
+     bot), the draft turn is the follow-up note rather than that old message, and the history
+     loses no row: `message_id` stays empty, so `_without_current` keeps everything, the
+     owner's newest message too.
+  2. The same with an order: follow-up note, then the order note, and the order shows up in
+     the system prompt.
+  3. Old behaviour holds: a customer message still waiting is answered as before, "reply for
+     me" (no draft) never goes the follow-up way, and a chat with only bot messages and no
+     order still has nothing to draft.
+  4. A follow-up does not look at the customer's earlier photo again.
+  5. Dashboard: dropping a draft puts its order back into the composer if that is empty.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,27 +32,26 @@ except Exception:
 import chatbot_runtime  # noqa: E402
 import chatbot_store  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, detail=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(detail)[:400] + ']') if detail != '' and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail != '' and not passed:
+        line += '  [' + str(detail)[:400] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-SENDER = '1000000002'  # fake platform ids, never real people
-ACCOUNT = 'acc-test-2'
-BRAIN = Path(tempfile.mkdtemp(prefix='brain-followup-'))
-calls = []
+CUSTOMER_ID = '1000000002'  # made-up platform ids, no real person behind them
+ACCOUNT_ID = 'acc-test-2'
+BRAIN_DIR = Path(tempfile.mkdtemp(prefix='brain-followup-'))
+engine_turns = []
 
 
-async def _answer(text, meta=None, progress=None, channel='telegram', bot=None, **kw):
-    calls.append(
+async def fake_engine(text, meta=None, progress=None, channel='telegram', bot=None, **kw):
+    engine_turns.append(
         {
             'text': text,
             'meta': dict(meta or {}),
@@ -60,12 +62,20 @@ async def _answer(text, meta=None, progress=None, channel='telegram', bot=None, 
     return {'text': 'Dạ em gửi anh lịch tập tuần này ạ.', 'files': []}
 
 
+def last_turn():
+    return engine_turns[-1] if engine_turns else {}
+
+
+def draft(history, **options):
+    return asyncio.run(chatbot_runtime.manual_answer(chat, history, **options))
+
+
 chatbot_runtime.wire(
-    answer=_answer,
-    brain_root=lambda b: str(BRAIN),
-    read_agent=lambda br, slug: ({'name': 'Trợ lý thử', 'role': 'Trực kênh'}, 'Luật riêng.'),
+    answer=fake_engine,
+    brain_root=lambda brain: str(BRAIN_DIR),
+    read_agent=lambda brain, slug: ({'name': 'Trợ lý thử', 'role': 'Trực kênh'}, 'Luật riêng.'),
 )
-bid, err = chatbot_store.create_bot(
+bot_id, create_error = chatbot_store.create_bot(
     {
         'name': 'Bot thử',
         'agent_slug': 'tro-ly',
@@ -77,154 +87,164 @@ bid, err = chatbot_store.create_bot(
         'xac_nhan_rui_ro': True,
     }
 )
-check('(setup) bot created', bool(bid) and not err, err)
+check('(setup) the bot exists', bool(bot_id) and not create_error, create_error)
 
-conv = {
+chat = {
     'id': 'c-follow',
-    'bot_id': bid,
+    'bot_id': bot_id,
     'channel': 'zalo_personal',
-    'channel_account_id': 'zalo_personal:' + ACCOUNT,
-    'external_chat_id': SENDER,
+    'channel_account_id': 'zalo_personal:' + ACCOUNT_ID,
+    'external_chat_id': CUSTOMER_ID,
     'chat_type': 'private',
     'title': '',
 }
-OLD_Q = 'Dạo này anh khỏe không'
-customer = {
+
+
+def owner_message(text, message_id, created_at):
+    return {
+        'sender_type': 'human',
+        'text': text,
+        'external_message_id': message_id,
+        'created_at': created_at,
+    }
+
+
+OLD_QUESTION = 'Dạo này anh khỏe không'
+customer_question = {
     'sender_type': 'customer',
-    'text': OLD_Q,
-    'sender_id': SENDER,
+    'text': OLD_QUESTION,
+    'sender_id': CUSTOMER_ID,
     'sender_name': 'Khách',
     'external_message_id': 'm1',
     'created_at': 1,
 }
-owner_1 = {
-    'sender_type': 'human',
-    'text': 'Anh khỏe, cảm ơn em',
-    'external_message_id': 'm2',
-    'created_at': 2,
-}
-owner_2 = {
-    'sender_type': 'human',
-    'text': 'Tuần này em có tập không',
-    'external_message_id': 'm3',
-    'created_at': 3,
-}
-moved_on = [customer, owner_1, owner_2]
+owner_reply = owner_message('Anh khỏe, cảm ơn em', 'm2', 2)
+owner_nudge = owner_message('Tuần này em có tập không', 'm3', 3)
+answered_chat = [customer_question, owner_reply, owner_nudge]
 
-# ---- 1. follow-up without an order
-r = asyncio.run(chatbot_runtime.manual_answer(conv, moved_on, draft=True))
-c = calls[-1] if calls else {}
-check('follow-up: a draft comes back', r.get('ok') and not r.get('silent'), r)
+# 1. A follow-up with no order.
+result = draft(answered_chat, draft=True)
+turn = last_turn()
+check('follow-up: a draft is returned', result.get('ok') and not result.get('silent'), result)
 check(
-    'follow-up: the turn is the follow-up note, not the old customer message',
-    c.get('text') == chatbot_runtime._FOLLOW_UP_NOTE and OLD_Q not in c.get('text', ''),
-    c.get('text'),
+    'follow-up: the engine gets the follow-up note, not the old question',
+    turn.get('text') == chatbot_runtime._FOLLOW_UP_NOTE
+    and OLD_QUESTION not in turn.get('text', ''),
+    turn.get('text'),
 )
 check(
-    'follow-up: no message id, so nothing is cut out of the history',
-    c.get('meta', {}).get('message_id') == '',
-    c.get('meta'),
+    'follow-up: the message id is empty, so no history row is removed',
+    turn.get('meta', {}).get('message_id') == '',
+    turn.get('meta'),
 )
-kept = chatbot_runtime._without_current(moved_on, c.get('meta', {}), c.get('text', ''))
-check(
-    "follow-up: the whole chat stays in the history, the owner's latest message last",
-    [x['external_message_id'] for x in kept] == ['m1', 'm2', 'm3'],
-    kept,
+history_left = chatbot_runtime._without_current(
+    answered_chat, turn.get('meta', {}), turn.get('text', '')
 )
 check(
-    'follow-up: still a draft (nothing written to the session store)',
-    c.get('kw', {}).get('ghi_kho') is False,
-    c.get('kw'),
+    "follow-up: the history is the full chat, ending with the owner's newest message",
+    [row['external_message_id'] for row in history_left] == ['m1', 'm2', 'm3'],
+    history_left,
+)
+check(
+    'follow-up: it stays a draft and writes nothing to the session store',
+    turn.get('kw', {}).get('ghi_kho') is False,
+    turn.get('kw'),
 )
 
-# ---- 2. follow-up with an order
+# 2. A follow-up with an order.
 ORDER = 'rủ khách tập thứ 7'
-r = asyncio.run(chatbot_runtime.manual_answer(conv, moved_on, draft=True, instruction=ORDER))
-c = calls[-1]
-note = chatbot_runtime._INSTRUCTION_NOTE.format(lenh=ORDER)
+result = draft(answered_chat, draft=True, instruction=ORDER)
+turn = last_turn()
+order_note = chatbot_runtime._INSTRUCTION_NOTE.format(lenh=ORDER)
 check(
-    'follow-up + order: follow-up note first, the order note last',
-    c['text'] == chatbot_runtime._FOLLOW_UP_NOTE + '\n\n' + note,
-    c['text'],
+    'follow-up with order: follow-up note comes first, order note last',
+    turn['text'] == chatbot_runtime._FOLLOW_UP_NOTE + '\n\n' + order_note,
+    turn['text'],
 )
 check(
-    'follow-up + order: the order is in the system prompt', ORDER in c['prompt'], c['prompt'][-300:]
-)
-
-# ---- 3. unchanged paths
-waiting = [owner_1, customer]
-r = asyncio.run(chatbot_runtime.manual_answer(conv, waiting, draft=True))
-c = calls[-1]
-check(
-    "customer waiting: the turn is the customer's message, as before", c['text'] == OLD_Q, c['text']
-)
-check(
-    'customer waiting: its id is cut out of the history, as before',
-    c['meta'].get('message_id') == 'm1',
-    c['meta'],
-)
-n = len(calls)
-r = asyncio.run(chatbot_runtime.manual_answer(conv, moved_on, draft=False))
-check(
-    'reply-for-me (not a draft) never takes the follow-up path',
-    len(calls) == n + 1 and calls[-1]['text'] == OLD_Q,
-    calls[-1]['text'] if len(calls) > n else r,
-)
-n = len(calls)
-r = asyncio.run(chatbot_runtime.manual_answer(conv, [owner_1], draft=True))
-check(
-    'no customer message and no order: nothing to draft, as before',
-    r.get('code') == 'no_message' and len(calls) == n,
-    r,
-)
-check(
-    '_is_follow_up: an empty bot message does not count',
-    not chatbot_runtime._is_follow_up([customer, {'sender_type': 'ai', 'text': '  '}], customer),
+    'follow-up with order: the system prompt carries the order',
+    ORDER in turn['prompt'],
+    turn['prompt'][-300:],
 )
 
-# ---- 4. the old photo is not looked at again
-photo = {
+# 3. The paths that must not change.
+result = draft([owner_reply, customer_question], draft=True)
+turn = last_turn()
+check(
+    "customer still waiting: the engine gets the customer's message as before",
+    turn['text'] == OLD_QUESTION,
+    turn['text'],
+)
+check(
+    "customer still waiting: that message's id is taken out of the history as before",
+    turn['meta'].get('message_id') == 'm1',
+    turn['meta'],
+)
+turns_before = len(engine_turns)
+result = draft(answered_chat, draft=False)
+check(
+    '"reply for me" without a draft skips the follow-up path',
+    len(engine_turns) == turns_before + 1 and engine_turns[-1]['text'] == OLD_QUESTION,
+    engine_turns[-1]['text'] if len(engine_turns) > turns_before else result,
+)
+turns_before = len(engine_turns)
+result = draft([owner_reply], draft=True)
+check(
+    'no customer message and no order: still nothing to draft',
+    result.get('code') == 'no_message' and len(engine_turns) == turns_before,
+    result,
+)
+blank_bot_line = {'sender_type': 'ai', 'text': '  '}
+check(
+    '_is_follow_up ignores a bot message that is only spaces',
+    not chatbot_runtime._is_follow_up([customer_question, blank_bot_line], customer_question),
+)
+
+# 4. The earlier photo is left alone.
+customer_photo = {
     'sender_type': 'customer',
     'text': '[ảnh]',
     'message_type': 'image',
-    'sender_id': SENDER,
+    'sender_id': CUSTOMER_ID,
     'sender_name': 'Khách',
     'external_message_id': 'p1',
     'created_at': 1,
     'metadata': {'image_url': 'https://example.invalid/a.jpg'},
 }
-r = asyncio.run(chatbot_runtime.manual_answer(conv, [photo, owner_2], draft=True))
-c = calls[-1]
+result = draft([customer_photo, owner_nudge], draft=True)
+turn = last_turn()
 check(
-    'follow-up after a photo: no image in the turn',
-    not c['meta'].get('co_anh')
-    and not c['meta'].get('image_url')
-    and c['text'] == chatbot_runtime._FOLLOW_UP_NOTE,
-    c['meta'],
+    'follow-up after a photo: the turn carries no image',
+    not turn['meta'].get('co_anh')
+    and not turn['meta'].get('image_url')
+    and turn['text'] == chatbot_runtime._FOLLOW_UP_NOTE,
+    turn['meta'],
 )
 
-# ---- 5. dashboard
-js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
-start = js.find('async function dropDraft(conv)')
-body = js[start : js.find('\n\t}\n', start)] if start >= 0 else ''
-check(
-    "dropDraft reads the draft's order before discarding it",
-    'conv.draft' in body
-    and 'instruction' in body
-    and body.find('instruction') < body.find("action: 'discard'"),
-    body,
+# 5. The dashboard side.
+dashboard_js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
+drop_start = dashboard_js.find('async function dropDraft(conv)')
+drop_body = (
+    dashboard_js[drop_start : dashboard_js.find('\n\t}\n', drop_start)] if drop_start >= 0 else ''
 )
 check(
-    'dropDraft puts the order back only into an empty composer',
-    'replyBox()' in body
-    and '!input.value.trim()' in body
-    and 'input.value = instruction' in body,
-    body,
+    'dropDraft reads the order off the draft before throwing it away',
+    'conv.draft' in drop_body
+    and 'instruction' in drop_body
+    and drop_body.find('instruction') < drop_body.find("action: 'discard'"),
+    drop_body,
+)
+check(
+    'dropDraft refills the composer with the order only when it is empty',
+    'replyBox()' in drop_body
+    and '!input.value.trim()' in drop_body
+    and 'input.value = instruction' in drop_body,
+    drop_body,
 )
 
-check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
+check('this file has no em dash', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 
-if fails:
-    print(f'\n{len(fails)} FAIL')
+if failures:
+    print(f'\n{len(failures)} FAIL')
     sys.exit(1)
 print('\nPASS')

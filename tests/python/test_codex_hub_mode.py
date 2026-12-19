@@ -1,107 +1,98 @@
-"""A background Codex job talks to the hub at ITS OWN permission level.
+"""A Codex job in the background reaches the hub with the permission level of that job.
 
-    python tests/run.py codex_hub_mode      (no network, no codex binary needed)
+    python tests/run.py codex_hub_mode      (offline, works without a codex binary)
 
-The shared Codex profile carries `X-Naota-Mode: full`, which is right for chat. Until this change a
-reminder, loop or Kanban job set to suggest or auto that ran on Codex still reached hub tools at
-full through that profile, while Grok and Antigravity already received the job's level. Now
-`aux_engine._build_codex` adds a per-process `-c` override, the same way the brain header is
-pinned.
+Chat is meant to use the shared Codex profile, and that profile sends `X-Naota-Mode: full`.
+Before this fix a reminder, loop or Kanban job configured as suggest or auto still got hub
+tools at full when it ran on Codex, although Grok and Antigravity already passed the job level.
+`aux_engine._build_codex` now adds a `-c` override for that one process, pinned the same way
+as the brain header.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401
 import os
 import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-WORK_DIR = Path(tempfile.mkdtemp(prefix='naota-codex-mode-'))
-STATE_DIR = WORK_DIR / 'state'
-os.environ['NAOTA_STATE_DIR'] = str(STATE_DIR)
-STATE_DIR.mkdir(parents=True, exist_ok=True)
-try:
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-codex-mode-'))
+(SCRATCH / 'state').mkdir(parents=True, exist_ok=True)
+os.environ['NAOTA_STATE_DIR'] = str(SCRATCH / 'state')
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import aux_engine  # noqa: E402
 import config as cfgmod  # noqa: E402
 import mcp_hub  # noqa: E402
 
-# The overrides exist only when the profile's `naota` entry is the hub (hub on, profile written).
-# Otherwise they would form half an entry that Codex refuses to load (see aux_engine._build_codex).
+# Overrides are only added when the `naota` entry of the profile is the hub, meaning the hub is
+# on and the profile exists; anything else would leave Codex a half entry it will not load.
 cfgmod.read_settings = lambda: {'mcp': {'hub': True}}
 
-
-def hub_profile():
-    return 'naota-test'
-
-
+LEVELS = ('suggest', 'auto', 'full')
 failures = []
 
 
-def check(label, passed, actual=''):
-    detail = f'  [{actual}]' if actual and not passed else ''
-    print(('ok   ' if passed else 'FAIL ') + label + detail)
+def check(label, passed, shown=''):
+    tail = f'  [{shown}]' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
     if not passed:
         failures.append(label)
 
 
-def pinned(level):
+def profile_name():
+    return 'naota-test'
+
+
+def expected(level):
     return f'{mcp_hub.CODEX_MODE_KEY}="{level}"'
 
 
-def mode_overrides(extra_config):
-    prefix = mcp_hub.CODEX_MODE_KEY + '='
-    return [item for item in extra_config if str(item).startswith(prefix)]
+def level_flags(config_items):
+    return [item for item in config_items if str(item).startswith(f'{mcp_hub.CODEX_MODE_KEY}=')]
 
 
-def engine_settings(**overrides):
-    fields = dict(
-        cwd=str(WORK_DIR),
+def background_engine(naota_mode='full'):
+    return SimpleNamespace(
+        cwd=str(SCRATCH),
+        naota_vault=str(SCRATCH),
+        naota_mode=naota_mode,
         tag='dispatch:t1',
         system_prompt='',
-        naota_vault=str(WORK_DIR),
-        naota_mode='full',
     )
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
 
 
-for level in ('suggest', 'auto', 'full'):
-    codex = aux_engine._build_codex(
-        {'provider': 'codex', 'model': ''}, engine_settings(), level, 'dispatch:t1', hub_profile
+def build(spec, engine, level, tag):
+    return aux_engine._build_codex(spec, engine, level, tag, profile_name).extra_config
+
+
+for level in LEVELS:
+    flags = level_flags(
+        build({'provider': 'codex', 'model': ''}, background_engine(), level, 'dispatch:t1')
     )
-    found = mode_overrides(codex.extra_config)
-    check(f'CANARY: a {level} job pins X-Naota-Mode={level}', found == [pinned(level)], found)
+    check(f'CANARY: a job at {level} sends X-Naota-Mode={level}', flags == [expected(level)], flags)
 
-codex = aux_engine._build_codex(
-    {'provider': 'codex'}, engine_settings(naota_mode='auto'), None, 'reminder', hub_profile
-)
+config_items = build({'provider': 'codex'}, background_engine(naota_mode='auto'), None, 'reminder')
 check(
-    "no explicit mode: the engine's own naota_mode is used",
-    mode_overrides(codex.extra_config) == [pinned('auto')],
-    codex.extra_config,
+    'with no level given, the naota_mode of the engine decides',
+    level_flags(config_items) == [expected('auto')],
+    config_items,
 )
 
 argv = []
-mcp_hub.dat_codex_mode(argv, 'auto')
-mcp_hub.dat_codex_mode(argv, 'suggest')
-check(
-    'a second call replaces the first (one value in argv)',
-    mode_overrides(argv) == [pinned('suggest')],
-    argv,
-)
+for level in ('auto', 'suggest'):
+    mcp_hub.dat_codex_mode(argv, level)
+check('calling twice keeps only the latest value', level_flags(argv) == [expected('suggest')], argv)
 
 argv = []
 mcp_hub.dat_codex_mode(argv, 'weird')
-check('an unknown level falls back to the strictest', argv == [pinned('suggest')], argv)
+check('a level nobody knows becomes the strictest one', argv == [expected('suggest')], argv)
 
-header_key, _ = argv[0].split('=', 1)
+dotted_key = argv[0].split('=', 1)[0]
 check(
-    'the header name has no quotes (Codex keeps quotes in split keys)',
-    '"' not in header_key.split('.')[-1],
+    'no quotes around the header name (Codex would keep them in a split key)',
+    '"' not in dotted_key.split('.')[-1],
 )
 
 print()

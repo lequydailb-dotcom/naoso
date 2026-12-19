@@ -1,119 +1,120 @@
-"""When several Codex CLIs are installed, NAOTA must pick the newest one.
+"""With more than one Codex CLI on the machine, NAOTA has to run the newest build.
 
     python tests/run.py codex_cli_moi_nhat
 
-The model list comes from the CLI itself, so an outdated binary quietly hides new models.
-Version lookups are faked here, which keeps the test away from any real Codex install.
+Codex itself reports which models exist, so an old binary hides the new ones without any
+error. Every version answer below is invented; no real Codex install is touched.
 """
 
 import _paths  # noqa: F401
+import contextlib
 import os
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import claude_cli as cc  # noqa: E402
 
-_fails = []
-ENV_NAMES = ('APPDATA', 'NAOTA_CODEX_BIN')
+failures = []
 
 
-def check(name, condition) -> None:
-    print(('ok   ' if condition else 'FAIL ') + name)
-    if not condition:
-        _fails.append(name)
+def check(label, passed) -> None:
+    print(f'{"ok   " if passed else "FAIL "}{label}')
+    if not passed:
+        failures.append(label)
 
 
-def touch(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('mock')
+def picks(expected_cli):
+    return cc.find_codex_cli() == str(expected_cli)
 
 
-def restore_env(saved):
-    for name, value in saved.items():
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
+class FakeInstall:
+    """Placeholder CLI files in a temp folder, plus a version table the finder reads from."""
+
+    def __init__(self, root):
+        self.home = root / 'home'
+        self.appdata = root / 'appdata'
+        self.desktop = self.home / '.codex' / '.sandbox-bin' / 'codex.exe'
+        self.npm = self.appdata / 'npm' / 'codex.cmd'
+        self.on_path = self.home / 'path-codex'
+        self.local = self.home / '.local' / 'bin' / 'codex'
+        self.versions = {}
+
+    def create_files(self, windows):
+        files = [self.desktop, self.npm]
+        if not windows:
+            files.extend([self.on_path, self.local])
+        for cli in files:
+            cli.parent.mkdir(parents=True, exist_ok=True)
+            cli.write_text('mock')
+
+    def set_version(self, cli, version):
+        self.versions[str(cli)] = version
 
 
-def windows_cases(fake_versions, desktop_cli, npm_cli):
-    cc.tim_binary = lambda name: None
-    fake_versions[str(desktop_cli)] = (0, 147, 0)
-    fake_versions[str(npm_cli)] = (0, 160, 0)
-    check('newer npm CLI wins over older Desktop CLI', cc.find_codex_cli() == str(npm_cli))
-
-    fake_versions[str(desktop_cli)] = (0, 161, 0)
-    check('newer Desktop CLI wins over npm CLI', cc.find_codex_cli() == str(desktop_cli))
-
-    # No version information at all: the built-in search order decides.
-    fake_versions.clear()
-    check(
-        'unknown versions preserve the prior candidate order',
-        cc.find_codex_cli() == str(desktop_cli),
-    )
-
-    npm_cli.unlink()
-    check('a single installed CLI is selected', cc.find_codex_cli() == str(desktop_cli))
+@contextlib.contextmanager
+def hooked_finder(install):
+    """Point claude_cli at the fake install; patch() puts the real hooks and env back."""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(patch.dict(os.environ, {'APPDATA': str(install.appdata)}))
+        stack.enter_context(patch.object(cc, '_home_dir', lambda: install.home))
+        stack.enter_context(patch.object(cc, '_codex_version', install.versions.get))
+        # The scenarios replace tim_binary themselves; this only restores it afterwards.
+        stack.enter_context(patch.object(cc, 'tim_binary', cc.tim_binary))
+        os.environ.pop('NAOTA_CODEX_BIN', None)
+        yield
 
 
-def posix_cases(fake_versions, home, on_path_cli, local_cli):
-    cc.tim_binary = lambda name: str(on_path_cli)
-    fake_versions[str(on_path_cli)] = (0, 153, 4)
-    fake_versions[str(local_cli)] = (0, 162, 1)
-    check('newer local CLI wins over stale PATH CLI', cc.find_codex_cli() == str(local_cli))
+def run_windows(install):
+    cc.tim_binary = lambda program: None  # nothing on PATH
+    install.set_version(install.desktop, (0, 147, 0))
+    install.set_version(install.npm, (0, 160, 0))
+    check('an npm CLI that is newer beats the older Desktop one', picks(install.npm))
 
-    fake_versions[str(on_path_cli)] = (0, 163, 0)
-    check('newer PATH CLI remains selected', cc.find_codex_cli() == str(on_path_cli))
+    install.set_version(install.desktop, (0, 161, 0))
+    check('a Desktop CLI that is newer beats the npm one', picks(install.desktop))
 
-    fake_versions.clear()
-    check(
-        'unknown POSIX versions preserve PATH precedence',
-        cc.find_codex_cli() == str(on_path_cli),
-    )
+    # When no version can be read, the finder falls back to its usual search order.
+    install.versions.clear()
+    check('unreadable versions keep the old candidate order', picks(install.desktop))
 
-    local_cli.unlink()
-    fake_versions[str(on_path_cli)] = (0, 153, 4)
-    check('PATH CLI works when no local CLI exists', cc.find_codex_cli() == str(on_path_cli))
+    install.npm.unlink()
+    check('the only CLI left installed is the one used', picks(install.desktop))
 
-    # An explicit path from the environment beats every version comparison.
-    pinned_cli = home / 'custom-codex'
-    pinned_cli.write_text('mock')
-    os.environ['NAOTA_CODEX_BIN'] = str(pinned_cli)
-    check('explicit CLI override remains authoritative', cc.find_codex_cli() == str(pinned_cli))
+
+def run_posix(install):
+    cc.tim_binary = lambda name: str(install.on_path)
+    install.set_version(install.on_path, (0, 153, 4))
+    install.set_version(install.local, (0, 162, 1))
+    check('a newer ~/.local CLI beats an outdated one on PATH', picks(install.local))
+
+    install.set_version(install.on_path, (0, 163, 0))
+    check('the PATH CLI stays chosen once it is the newest', picks(install.on_path))
+
+    install.versions.clear()
+    check('unreadable versions on POSIX keep PATH first', picks(install.on_path))
+
+    install.local.unlink()
+    install.set_version(install.on_path, (0, 153, 4))
+    check('with no ~/.local CLI the PATH one is used', picks(install.on_path))
+
+    # A path named in the environment wins whatever the versions say.
+    pinned = install.home / 'custom-codex'
+    pinned.write_text('mock')
+    os.environ['NAOTA_CODEX_BIN'] = str(pinned)
+    check('NAOTA_CODEX_BIN still has the final word', picks(pinned))
 
 
 def main():
+    windows = os.name == 'nt'
     with tempfile.TemporaryDirectory() as workdir:
-        home = Path(workdir) / 'home'
-        appdata = Path(workdir) / 'appdata'
-        desktop_cli = home / '.codex' / '.sandbox-bin' / 'codex.exe'
-        npm_cli = appdata / 'npm' / 'codex.cmd'
-        on_path_cli = home / 'path-codex'
-        local_cli = home / '.local' / 'bin' / 'codex'
-
-        installed = [desktop_cli, npm_cli]
-        if os.name != 'nt':
-            installed += [on_path_cli, local_cli]
-        for cli_path in installed:
-            touch(cli_path)
-
-        real_hooks = (cc._home_dir, cc.tim_binary, cc._codex_version)
-        saved_env = {name: os.environ.get(name) for name in ENV_NAMES}
-        fake_versions = {}
-        cc._home_dir = lambda: home
-        cc._codex_version = lambda path: fake_versions.get(path)
-        os.environ['APPDATA'] = str(appdata)
-        os.environ.pop('NAOTA_CODEX_BIN', None)
-        try:
-            if os.name == 'nt':
-                windows_cases(fake_versions, desktop_cli, npm_cli)
-            else:
-                posix_cases(fake_versions, home, on_path_cli, local_cli)
-        finally:
-            cc._home_dir, cc.tim_binary, cc._codex_version = real_hooks
-            restore_env(saved_env)
-    return 1 if _fails else 0
+        install = FakeInstall(Path(workdir))
+        install.create_files(windows)
+        scenarios = run_windows if windows else run_posix
+        with hooked_finder(install):
+            scenarios(install)
+    return 1 if failures else 0
 
 
 if __name__ == '__main__':

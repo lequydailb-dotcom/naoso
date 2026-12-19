@@ -1,18 +1,19 @@
-"""Long-lived Codex app-server behind ChatGPT Live (server/codex_realtime.py).
+"""ChatGPT Live talks to one long-running Codex app-server (server/codex_realtime.py).
 
     python tests/run.py codex_realtime
 
-No real Codex runs: `popen_factory` builds a fake process speaking JSON-RPC over
-stdin/stdout. Pinned:
-  - start-up sends `initialize` with capabilities.experimentalApi, then `initialized`, and
-    passes features.realtime_conversation on the command line (Codex before 0.159 ships
-    with realtime off);
-  - responses are matched by id, and a JSON-RPC error becomes AppServerError with its text;
-  - requests coming from the server (approvals and so on) are refused at once, so the
-    process never hangs;
-  - notifications are routed to the queue of their threadId; unknown threads are dropped;
-  - when the process dies, a pending request raises, queues get an `_exit` marker, and
-    get_app_server starts a new one.
+Codex never really starts here: `popen_factory` hands back a pretend process that reads and
+writes JSON-RPC lines. What must hold:
+  - at start the client sends `initialize` (with capabilities.experimentalApi) and then
+    `initialized`, and the command line turns on features.realtime_conversation, since Codex
+    older than 0.159 ships with realtime switched off;
+  - each reply is paired with its request by id, and a JSON-RPC error turns into an
+    AppServerError carrying the message;
+  - a request that the server sends to us (an approval, say) is refused straight away so the
+    process is never left waiting;
+  - a notification goes to the queue for its threadId, and one for an unknown thread is lost;
+  - once the process dies, a waiting request raises, each queue receives an `_exit` marker,
+    and get_app_server launches a fresh process.
 """
 
 import _paths  # noqa: F401
@@ -27,241 +28,201 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-codexrt-
 
 import codex_realtime  # noqa: E402
 
-_fails = []
+failed = []
 
-TRANSCRIPT_DELTA = 'thread/realtime/transcript/delta'
-SIGNED_IN = {'model': {'openai_oauth': {'refresh_token': 'r'}}}
-
-
-def check(name, cond) -> None:
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+DELTA_METHOD = 'thread/realtime/transcript/delta'
+CHATGPT_LINKED = {'model': {'openai_oauth': {'refresh_token': 'r'}}}
 
 
-class _StdinPipe:
-    """Decodes each JSON line the client writes and lets the fake process answer it."""
+def check(label, passed) -> None:
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed.append(label)
 
-    def __init__(self, process) -> None:
-        self._process = process
 
-    def write(self, msg) -> None:
-        for line in msg.splitlines():
-            if not line.strip():
-                continue
-            request = json.loads(line)
-            self._process.sent.append(request)
-            for reply in self._process._handler(request) or ():
-                self._process.emit(reply)
+def answer(request):
+    """Replies the pretend Codex gives to one request line."""
+    rid = request.get('id')
+    kind = request.get('method')
+    if kind == 'boom':
+        return [{'id': rid, 'error': {'code': -32600, 'message': 'realtime bị từ chối ở thread'}}]
+    results = {'initialize': {'userAgent': 'fake'}, 'thread/start': {'thread': {'id': 'th-1'}}}
+    return [{'id': rid, 'result': results[kind]}] if kind in results else []
+
+
+class PretendCodex:
+    """Holds both pipe ends: lines written to stdin are recorded and answered on stdout."""
+
+    def __init__(self, argv) -> None:
+        self.argv = argv
+        self.sent = []
+        self.exit_code = None
+        self.outbox = queue.Queue()
+        self.stdin = self
+        self.stdout = self
+
+    # stdin side
+    def write(self, chunk) -> None:
+        for raw in filter(str.strip, chunk.splitlines()):
+            parsed = json.loads(raw)
+            self.sent.append(parsed)
+            for reply in answer(parsed):
+                self.push(reply)
 
     def flush(self) -> None:
         return None
 
-
-class _StdoutPipe:
-    def __init__(self, process) -> None:
-        self._process = process
-
+    # stdout side: an empty string tells the reader the pipe closed
     def readline(self):
-        message = self._process._out.get()
-        return '' if message is None else json.dumps(message) + '\n'
+        item = self.outbox.get()
+        return '' if item is None else json.dumps(item) + '\n'
 
+    def push(self, message) -> None:
+        self.outbox.put(message)
 
-class FakeProc:
-    """Stand-in Codex process; `handler` decides the replies to each request."""
-
-    def __init__(self, argv, handler) -> None:
-        self.argv = argv
-        self._handler = handler
-        self.sent = []
-        self.returncode = None
-        self._out = queue.Queue()
-        self.stdin = _StdinPipe(self)
-        self.stdout = _StdoutPipe(self)
-
-    def emit(self, msg) -> None:
-        self._out.put(msg)
-
+    # process side: the client only ever asks poll() and kill()
     def die(self) -> None:
-        self.returncode = 1
-        self._out.put(None)
+        self.exit_code = 1
+        self.outbox.put(None)
+
+    kill = die
 
     def poll(self):
-        return self.returncode
-
-    def kill(self) -> None:
-        self.die()
-
-    def wait(self, timeout=None):
-        return self.returncode
+        return self.exit_code
 
 
-def default_handler(msg):
-    method = msg.get('method')
-    if method == 'initialize':
-        return [{'id': msg['id'], 'result': {'userAgent': 'fake'}}]
-    if method == 'thread/start':
-        return [{'id': msg['id'], 'result': {'thread': {'id': 'th-1'}}}]
-    if method == 'boom':
-        failure = {'code': -32600, 'message': 'thread không hỗ trợ realtime'}
-        return [{'id': msg['id'], 'error': failure}]
-    return []
+spawned = []
 
 
-launched = []
+def spawn(argv, **_kwargs):
+    proc = PretendCodex(argv)
+    spawned.append(proc)
+    return proc
 
 
-def factory(argv, **kw):
-    process = FakeProc(argv, default_handler)
-    launched.append(process)
-    return process
-
-
-async def app_server_error(awaitable):
-    """Await and return the AppServerError raised, or None if it completed normally."""
+async def raised_by(awaitable):
+    """The AppServerError the awaitable raises, or None when it finishes cleanly."""
+    outcome = None
     try:
         await awaitable
-    except codex_realtime.AppServerError as exc:
-        return exc
-    return None
+    except codex_realtime.AppServerError as err:
+        outcome = err
+    return outcome
 
 
-def delta(thread_id, text, role=None):
-    params = {'threadId': thread_id, 'delta': text}
-    if role:
+def patch(**names) -> None:
+    for attr, value in names.items():
+        setattr(codex_realtime, attr, value)
+
+
+def transcript(thread, piece, role=None):
+    params = {'threadId': thread, 'delta': piece}
+    if role is not None:
         params['role'] = role
-    return {'method': TRANSCRIPT_DELTA, 'params': params}
+    return {'method': DELTA_METHOD, 'params': params}
 
 
-async def main() -> None:
-    server = codex_realtime.AppServer('codex-fake', popen_factory=factory)
-    await server.ensure_started()
-    process = launched[-1]
+async def live_server_checks() -> None:
+    app = codex_realtime.AppServer('codex-fake', popen_factory=spawn)
+    await app.ensure_started()
+    proc = spawned[-1]
 
-    # Start-up handshake.
     check(
-        'dòng lệnh bật cờ realtime và chạy app-server',
-        process.argv[1:] == ['-c', 'features.realtime_conversation=true', 'app-server'],
+        'app-server chạy với cờ bật realtime trên dòng lệnh',
+        proc.argv[1:] == ['-c', 'features.realtime_conversation=true', 'app-server'],
     )
-    first_request = process.sent[0]
+    hello = proc.sent[0]
+    caps = hello['params'].get('capabilities', {})
     check(
-        'initialize có capabilities.experimentalApi',
-        first_request.get('method') == 'initialize'
-        and first_request['params'].get('capabilities', {}).get('experimentalApi') is True,
+        'lệnh đầu là initialize, có experimentalApi',
+        hello.get('method') == 'initialize' and caps.get('experimentalApi') is True,
     )
-    check(
-        'gửi thông báo initialized sau initialize',
-        any(sent.get('method') == 'initialized' and 'id' not in sent for sent in process.sent),
-    )
+    notices = [m for m in proc.sent if m.get('method') == 'initialized' and 'id' not in m]
+    check('sau initialize có thông báo initialized', len(notices) > 0)
 
-    # Request/response matching and error mapping.
-    started = await server.request('thread/start', {'ephemeral': True})
-    check('request trả result khớp id', started.get('thread', {}).get('id') == 'th-1')
-    rpc_error = await app_server_error(server.request('boom', {}))
+    reply = await app.request('thread/start', {'ephemeral': True})
+    check('kết quả trả về đúng theo id', reply.get('thread', {}).get('id') == 'th-1')
+    err = await raised_by(app.request('boom', {}))
     check(
-        'lỗi JSON-RPC thành AppServerError mang câu lỗi',
-        rpc_error is not None and 'realtime' in str(rpc_error),
+        'lỗi JSON-RPC thành AppServerError kèm lời lỗi', err is not None and 'realtime' in str(err)
     )
 
-    # Notification routing by thread.
-    thread_one = server.subscribe('th-1')
-    process.emit(delta('th-1', 'chào', role='user'))
-    process.emit(delta('khac', 'x', role='user'))
-    received = await asyncio.wait_for(thread_one.get(), 2)
-    check('thông báo đúng thread vào đúng hàng đợi', received['params']['delta'] == 'chào')
+    inbox = app.subscribe('th-1')
+    proc.push(transcript('th-1', 'chào', role='user'))
+    proc.push(transcript('khac', 'x', role='user'))
+    got = await asyncio.wait_for(inbox.get(), 2)
+    check('thông báo của th-1 tới đúng hàng đợi', got['params']['delta'] == 'chào')
     await asyncio.sleep(0.06)
-    check('thông báo thread khác không lọt vào', thread_one.empty())
+    check('thông báo của thread khác không lẫn vào', inbox.empty())
 
-    # A server-initiated approval request is answered with an error right away.
-    process.emit(
-        {
-            'id': 99,
-            'method': 'item/commandExecution/requestApproval',
-            'params': {'threadId': 'th-1'},
-        }
-    )
+    approval = {'id': 99, 'method': 'item/commandExecution/requestApproval'}
+    approval['params'] = {'threadId': 'th-1'}
+    proc.push(approval)
     await asyncio.sleep(0.12)
-    replies_to_99 = [sent for sent in process.sent if sent.get('id') == 99]
+    answered = [m for m in proc.sent if m.get('id') == 99]
     check(
-        'yêu cầu duyệt quyền từ server bị từ chối',
-        bool(replies_to_99) and 'error' in replies_to_99[0],
+        'server xin duyệt quyền thì bị từ chối ngay', len(answered) > 0 and 'error' in answered[0]
     )
 
-    server.unsubscribe('th-1')
-    process.emit(delta('th-1', 'y'))
+    app.unsubscribe('th-1')
+    proc.push(transcript('th-1', 'y'))
     await asyncio.sleep(0.06)
-    check('huỷ đăng ký thì không nhận nữa', thread_one.empty())
+    check('bỏ đăng ký rồi thì không nhận thêm', inbox.empty())
 
-    # The process dies while a request is waiting.
-    thread_two = server.subscribe('th-2')
-    waiting = asyncio.ensure_future(server.request('im/lang', {}, timeout=5))
+    second = app.subscribe('th-2')
+    pending = asyncio.ensure_future(app.request('im/lang', {}, timeout=5))
     await asyncio.sleep(0.06)
-    process.die()
-    death_error = await app_server_error(asyncio.wait_for(waiting, 2))
-    check('tiến trình chết thì request đang chờ ném lỗi', death_error is not None)
-    exit_marker = await asyncio.wait_for(thread_two.get(), 2)
-    check('hàng đợi nhận dấu _exit khi tiến trình chết', exit_marker.get('method') == '_exit')
-    check('alive = False sau khi chết', server.alive is False)
+    proc.die()
+    dead_err = await raised_by(asyncio.wait_for(pending, 2))
+    check('process chết thì request đang chờ báo lỗi', dead_err is not None)
+    marker = await asyncio.wait_for(second.get(), 2)
+    check('hàng đợi được dấu _exit khi process chết', marker.get('method') == '_exit')
+    check('process chết thì alive là False', app.alive is False)
 
-    # The shared accessor replaces a dead server and reuses a live one.
-    codex_realtime._SERVER = server
-    codex_realtime._popen_factory = factory
-    codex_realtime._find_cli = lambda: 'codex-fake'
-    replacement = await codex_realtime.get_app_server()
-    check(
-        'get_app_server dựng lại tiến trình mới khi bản cũ chết',
-        replacement is not server and replacement.alive,
-    )
-    check(
-        'get_app_server dùng lại bản đang sống',
-        await codex_realtime.get_app_server() is replacement,
-    )
-    codex_realtime._SERVER = None
-    codex_realtime._find_cli = lambda: None
-    missing_cli = await app_server_error(codex_realtime.get_app_server())
-    check(
-        'không có Codex CLI thì báo lỗi dễ hiểu',
-        missing_cli is not None and 'Codex' in str(missing_cli),
-    )
+    patch(_SERVER=app, _popen_factory=spawn, _find_cli=lambda: 'codex-fake')
+    get_server = codex_realtime.get_app_server
+    fresh = await get_server()
+    check('bản cũ chết thì get_app_server mở process mới', fresh is not app and fresh.alive)
+    again = await get_server()
+    check('bản đang sống thì get_app_server giữ nguyên', again is fresh)
+    patch(_SERVER=None, _find_cli=lambda: None)
+    no_cli = await raised_by(get_server())
+    check('thiếu Codex CLI thì có lỗi dễ đọc', no_cli is not None and 'Codex' in str(no_cli))
 
 
-asyncio.run(main())
+asyncio.run(live_server_checks())
 
-# Availability for the settings page.
-codex_realtime._find_cli = lambda: 'codex-fake'
-usable, reason = codex_realtime.realtime_available(SIGNED_IN)
-check('có Codex và đã nối ChatGPT -> dùng được', usable is True)
-codex_realtime._codex_logged_in = lambda: False
-usable, reason = codex_realtime.realtime_available({'model': {}})
+# What the settings page shows as available.
+patch(_find_cli=lambda: 'codex-fake')
+verdict = codex_realtime.realtime_available(CHATGPT_LINKED)
+check('Codex có sẵn và ChatGPT đã nối thì dùng được', verdict[0] is True)
+patch(_codex_logged_in=lambda: False)
+verdict = codex_realtime.realtime_available({'model': {}})
+check('ChatGPT chưa nối thì không dùng được, lý do no_login', verdict == (False, 'no_login'))
+patch(_find_cli=lambda: None)
+verdict = codex_realtime.realtime_available(CHATGPT_LINKED)
+check('không thấy Codex CLI thì lý do no_cli', verdict[0] is False and verdict[1] == 'no_cli')
+
+# Among several installed CLIs the newest one at 0.153 or later is picked. When only older
+# builds exist the reason is old_cli: OpenAI turned 0.147 away because it sent an extra
+# session.model (measured).
+rt = importlib.reload(codex_realtime)
+builds = {'old.exe': (0, 147, 0), 'mid.exe': (0, 153, 4), 'new.exe': (0, 158, 0)}
+rt._version_of = builds.__getitem__
+rt._candidate_clis = lambda: list(builds)
+check('lấy bản Codex mới nhất đạt yêu cầu', rt._find_cli() == 'new.exe')
+rt._candidate_clis = lambda: ['old.exe']
+picked = rt._find_cli()
 check(
-    'chưa nối ChatGPT -> không dùng được, lý do no_login', usable is False and reason == 'no_login'
+    'chỉ có Codex cũ thì None và lý do old_cli', picked is None and rt._LAST_CLI_REASON == 'old_cli'
 )
-codex_realtime._find_cli = lambda: None
-usable, reason = codex_realtime.realtime_available(SIGNED_IN)
-check('không có Codex CLI -> lý do no_cli', usable is False and reason == 'no_cli')
+usable, why = rt.realtime_available(CHATGPT_LINKED)
+check('realtime_available trả lý do old_cli', usable is False and why == 'old_cli')
+rt._candidate_clis = lambda: []
+picked = rt._find_cli()
+check('không có Codex nào thì lý do no_cli', picked is None and rt._LAST_CLI_REASON == 'no_cli')
 
-# Choosing among installed CLIs: the NEWEST one at 0.153 or above wins; with only older
-# builds the reason is old_cli (0.147 was refused by OpenAI for sending an extra
-# session.model, measured).
-fresh_module = importlib.reload(codex_realtime)
-versions = {'old.exe': (0, 147, 0), 'mid.exe': (0, 153, 4), 'new.exe': (0, 158, 0)}
-fresh_module._candidate_clis = lambda: ['old.exe', 'mid.exe', 'new.exe']
-fresh_module._version_of = lambda path: versions[path]
-check('chọn bản Codex mới nhất đủ điều kiện', fresh_module._find_cli() == 'new.exe')
-fresh_module._candidate_clis = lambda: ['old.exe']
-check(
-    'chỉ có Codex cũ -> None, lý do old_cli',
-    fresh_module._find_cli() is None and fresh_module._LAST_CLI_REASON == 'old_cli',
-)
-usable, reason = fresh_module.realtime_available(SIGNED_IN)
-check('realtime_available báo old_cli', usable is False and reason == 'old_cli')
-fresh_module._candidate_clis = lambda: []
-check(
-    'không có Codex nào -> lý do no_cli',
-    fresh_module._find_cli() is None and fresh_module._LAST_CLI_REASON == 'no_cli',
-)
-
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+if failed:
+    print('\nFAIL:', len(failed), failed)
     raise SystemExit(1)
 print('\nOK - codex realtime app-server')

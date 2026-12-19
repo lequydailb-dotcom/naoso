@@ -1,208 +1,232 @@
-"""Fast mode on the CLI brains: Claude Code through the Agent SDK, and Codex CLI.
+"""Fast mode on the CLI brains: Claude Code (driven through the Agent SDK) and Codex CLI.
 
-python tests/run.py fast_mode_cli
+Run: python tests/run.py fast_mode_cli
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import contextlib
 import json
 import os
-import sys
-import tempfile
+from tempfile import mkdtemp
 
-os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-fastcli-'))
+os.environ.setdefault('NAOTA_STATE_DIR', mkdtemp(prefix='naota-fastcli-'))
+
 import fast_mode  # noqa: E402
 import codex_models  # noqa: E402
-import main as srv  # noqa: E402
+import main  # noqa: E402
 from claude_sdk_engine import ClaudeSDK, map_message  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    tail = f'  [{extra}]' if extra and not cond else ''
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{tail}")
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-class _Cli:
-    def __init__(self, model=''):
-        self.model = model
-        self.extra_config = []
-        self.fast_settings = None
+class FakeRunner:
+    """The three fields _cli_fast and _codex_fast read or write on an engine."""
+
+    def __init__(self, model='', extra_config=()):
+        self.model, self.extra_config, self.fast_settings = model, list(extra_config), None
 
 
-# 1. Claude Code: settings='{"fastMode": true}' only when the bolt is on and the model supports it.
-tok = fast_mode.use(True)
-c = _Cli('claude-opus-5-5')
-srv._cli_fast(c)
-check(
-    'Claude Code + bolt on + Opus 5.5: fastMode setting',
-    json.loads(c.fast_settings or '{}').get('fastMode') is True,
-    c.fast_settings,
-)
-s = _Cli('claude-sonnet-5-5')
-srv._cli_fast(s)
-check(
-    'Claude Code + Sonnet: fastMode false (model does not support it)',
-    json.loads(s.fast_settings).get('fastMode') is False,
-)
-fast_mode.CURRENT.reset(tok)
-o = _Cli('claude-opus-5-5')
-srv._cli_fast(o)
+@contextlib.contextmanager
+def bolt_on():
+    """The user pressed the bolt for this turn."""
+    token = fast_mode.use(True)
+    try:
+        yield
+    finally:
+        fast_mode.CURRENT.reset(token)
+
+
+def fast_flag(settings_json):
+    # settings also carries claudeMdExcludes (see test_token_luot_claude.py), so only read the
+    # fastMode field.
+    return json.loads(settings_json or '{}').get('fastMode')
+
+
+def claude_after(model):
+    runner = FakeRunner(model)
+    main._cli_fast(runner)
+    return runner
+
+
+def codex_after(model, extra_config=()):
+    runner = FakeRunner(model, extra_config)
+    main._codex_fast(runner)
+    return runner
+
+
+# 1. Claude Code: settings '{"fastMode": true}' only with the bolt on AND a model that supports it.
+with bolt_on():
+    opus = claude_after('claude-opus-5-5')
+    check(
+        'Claude Code + bolt on + Opus 5.5: fastMode setting',
+        fast_flag(opus.fast_settings) is True,
+        opus.fast_settings,
+    )
+    check(
+        'Claude Code + Sonnet: fastMode false (model does not support it)',
+        json.loads(claude_after('claude-sonnet-5-5').fast_settings).get('fastMode') is False,
+    )
 check(
     'Claude Code + bolt off: fastMode false, so a persisted /fast cannot bill 2x',
-    json.loads(o.fast_settings).get('fastMode') is False,
+    json.loads(claude_after('claude-opus-5-5').fast_settings).get('fastMode') is False,
 )
 
-e = ClaudeSDK(tag='chat', model='claude-opus-5-5')
-e.fast_settings = fast_mode.claude_sdk_settings('claude-opus-5-5', True)
-opts = e._options()
-# settings also carries claudeMdExcludes (test_token_luot_claude.py), so read the fastMode field.
+
+def sdk_settings(engine):
+    return getattr(engine._options(), 'settings', None)
+
+
+fast_sdk = ClaudeSDK(tag='chat', model='claude-opus-5-5')
+fast_sdk.fast_settings = fast_mode.claude_sdk_settings('claude-opus-5-5', True)
 check(
     'ClaudeAgentOptions carries settings when fast',
-    json.loads(getattr(opts, 'settings', None) or '{}').get('fastMode') is True,
-    getattr(opts, 'settings', None),
+    fast_flag(sdk_settings(fast_sdk)) is True,
+    sdk_settings(fast_sdk),
 )
-e2 = ClaudeSDK(tag='chat', model='claude-opus-5-5')
+untouched_sdk = ClaudeSDK(tag='chat', model='claude-opus-5-5')
 check(
     'background Claude Code runs (never touched by _cli_fast) send fastMode false',
-    json.loads(getattr(e2._options(), 'settings', None) or '{}').get('fastMode') is False,
-    getattr(e2._options(), 'settings', None),
+    fast_flag(sdk_settings(untouched_sdk)) is False,
+    sdk_settings(untouched_sdk),
 )
 
-# The SDK passes Claude Code's init data through; Naota remembers the real Fast mode state.
+# The SDK hands Claude Code's init data through, and Naota keeps the real Fast mode state from it.
 from claude_agent_sdk import SystemMessage  # noqa: E402
 
-map_message(
-    SystemMessage(
-        subtype='init',
-        data={
-            'session_id': 'x',
-            'fast_mode_state': 'cooldown',
-            'fast_mode_disabled_reason': 'rate limit',
-        },
-    )
-)
-st = fast_mode.states().get('anthropic-cli', {})
+init_data = {
+    'session_id': 'x',
+    'fast_mode_state': 'cooldown',
+    'fast_mode_disabled_reason': 'rate limit',
+}
+map_message(SystemMessage(subtype='init', data=init_data))
+reported = fast_mode.states().get('anthropic-cli', {})
 check(
     'Claude Code reported state is remembered for the tooltip',
-    st == {'state': 'cooldown', 'reason': 'rate limit'},
-    st,
+    reported == {'state': 'cooldown', 'reason': 'rate limit'},
+    reported,
 )
 
-# 2. Codex: the model list keeps the service tiers; on asks for priority, off forces default.
-items = codex_models._normalize_items(
-    [
-        {
-            'id': 'gpt-x',
-            'displayName': 'X',
-            'serviceTiers': [{'id': 'priority', 'name': 'Fast'}],
-            'defaultServiceTier': 'priority',
-        },
-        {'id': 'gpt-y', 'displayName': 'Y', 'serviceTiers': []},
-    ]
-)
+# 2. Codex: the model list keeps the service tiers; the bolt asks for priority, off forces default.
+MODEL_LIST = [
+    {
+        'id': 'gpt-x',
+        'displayName': 'X',
+        'serviceTiers': [{'id': 'priority', 'name': 'Fast'}],
+        'defaultServiceTier': 'priority',
+    },
+    {'id': 'gpt-y', 'displayName': 'Y', 'serviceTiers': []},
+]
+items = codex_models._normalize_items(MODEL_LIST)
 check(
     'model list keeps service tier ids',
-    items[0].get('service_tiers') == ['priority'] and items[1].get('service_tiers') == [],
+    [item.get('service_tiers') for item in items[:2]] == [['priority'], []],
     items,
 )
 codex_models._remember_tiers(items)
 check(
     'tiers_for reads the cache',
-    codex_models.tiers_for('gpt-x') == ['priority'] and codex_models.tiers_for('gpt-y') == [],
+    (codex_models.tiers_for('gpt-x'), codex_models.tiers_for('gpt-y')) == (['priority'], []),
 )
 
-tok = fast_mode.use(True)
-cx = _Cli('gpt-x')
-cx.extra_config = ['model_reasoning_effort=medium', 'service_tier="default"']
-srv._codex_fast(cx)
-check(
-    'Codex + bolt on: service_tier priority replaces any earlier tier, keeps the effort',
-    cx.extra_config == ['model_reasoning_effort=medium', 'service_tier="priority"'],
-    cx.extra_config,
-)
-cy = _Cli('gpt-y')
-srv._codex_fast(cy)
-check(
-    'Codex + bolt on + model without a priority tier: nothing',
-    cy.extra_config == [],
-    cy.extra_config,
-)
-fast_mode.CURRENT.reset(tok)
-cz = _Cli('gpt-x')
-srv._codex_fast(cz)
+DEFAULT_TIER = 'service_tier="default"'
+with bolt_on():
+    fast_x = codex_after('gpt-x', ['model_reasoning_effort=medium', DEFAULT_TIER])
+    check(
+        'Codex + bolt on: service_tier priority replaces any earlier tier, keeps the effort',
+        fast_x.extra_config == ['model_reasoning_effort=medium', 'service_tier="priority"'],
+        fast_x.extra_config,
+    )
+    fast_y = codex_after('gpt-y')
+    check(
+        'Codex + bolt on + model without a priority tier: nothing',
+        fast_y.extra_config == [],
+        fast_y.extra_config,
+    )
+normal_x = codex_after('gpt-x')
 check(
     'Codex + bolt off: forces the normal tier',
-    cz.extra_config == ['service_tier="default"'],
-    cz.extra_config,
+    normal_x.extra_config == [DEFAULT_TIER],
+    normal_x.extra_config,
 )
 
-# Background Codex runs (loops, reminders, kanban, team turns) never get the bolt: force the normal
-# tier, or a config.toml with service_tier = "priority" would make every background run fast.
+# Codex in the background (loops, reminders, kanban, team turns) never gets the bolt. It must force
+# the normal tier, or a config.toml saying service_tier = "priority" would run all of them fast.
 import aux_engine  # noqa: E402
 import team_engine  # noqa: E402
-
-
-class _Base:
-    cwd = '.'
-    tag = 'loop'
-    system_prompt = 'x'
-    naota_vault = None
-    naota_mode = 'auto'
-
-
-bg = aux_engine._build_codex({'model': 'gpt-x'}, _Base(), 'auto', 'loop')
-check(
-    'background Codex runs force the normal tier',
-    'service_tier="default"' in bg.extra_config,
-    bg.extra_config,
-)
 from claude_cli import CodexCLI  # noqa: E402
 
-tm = team_engine.codex_text_only(CodexCLI(cwd='.', tag='team', model='gpt-x'))
+
+class LoopJob:
+    """The attributes aux_engine._build_codex reads from a background job."""
+
+    cwd, tag, system_prompt = '.', 'loop', 'x'
+    naota_vault, naota_mode = None, 'auto'
+
+
+background = aux_engine._build_codex({'model': 'gpt-x'}, LoopJob(), 'auto', 'loop')
+check(
+    'background Codex runs force the normal tier',
+    DEFAULT_TIER in background.extra_config,
+    background.extra_config,
+)
+team_turn = team_engine.codex_text_only(CodexCLI(cwd='.', tag='team', model='gpt-x'))
 check(
     'team Codex turns force the normal tier',
-    'service_tier="default"' in tm.extra_config,
-    tm.extra_config,
+    DEFAULT_TIER in team_turn.extra_config,
+    team_turn.extra_config,
 )
 
-# The bolt tooltip reads the remembered states.
+# The tooltip on the bolt reads those remembered states.
 from fastapi.testclient import TestClient  # noqa: E402
 
-_r = TestClient(srv.app, base_url='http://localhost').get('/model/fast-state')
+reply = TestClient(main.app, base_url='http://localhost').get('/model/fast-state')
 check(
     'GET /model/fast-state returns the remembered states',
-    _r.status_code == 200
-    and _r.json().get('states', {}).get('anthropic-cli', {}).get('state') == 'cooldown',
-    _r.text[:200],
+    reply.status_code == 200
+    and reply.json().get('states', {}).get('anthropic-cli', {}).get('state') == 'cooldown',
+    reply.text[:200],
 )
 
-# 3. Wiring: both chat entry points set the per-turn choice next to the thinking level, and call the helpers.
-src = open(os.path.join(SERVER, 'main.py'), encoding='utf-8').read()
+# 3. Wiring: both chat entry points set the per-turn choice right beside the thinking level, and
+# call the helpers.
+with open(os.path.join(SERVER, 'main.py'), encoding='utf-8') as handle:
+    src = handle.read()
+
+
+def uses(*snippets):
+    return sum(map(src.count, snippets))
+
+
 check(
     'dashboard and Telegram turns set fast_mode next to the thinking level',
     # The level comes from _session_reasoning (dashboard) and _bot_turn_reasoning (Telegram, bots).
     't.reasoning = _session_reasoning(t.mcfg,' in src
     and 'reasoning = _bot_turn_reasoning(mcfg, prov, bot, agent)' in src
-    and src.count('fast_mode.use(mcfg.get("fast") is True') + src.count('fast_mode.use(t.mcfg.get("fast") is True') >= 2,
+    and uses('fast_mode.use(mcfg.get("fast") is True', 'fast_mode.use(t.mcfg.get("fast") is True')
+    >= 2,
 )
-check('Codex call sites apply the tier right after the effort', src.count('_codex_fast(runner)') + src.count('_codex_fast(codex)') >= 2)
-check('Claude Code call sites apply fast right after the effort', src.count('_cli_fast(cli)') >= 2)
+check(
+    'Codex call sites apply the tier right after the effort',
+    uses('_codex_fast(runner)', '_codex_fast(codex)') >= 2,
+)
+check('Claude Code call sites apply fast right after the effort', uses('_cli_fast(cli)') >= 2)
 check(
     "customer chatbots do not inherit the owner's bolt",
     'fast_mode.use(mcfg.get("fast") is True and not bot)' in src,
 )
-check('compaction spawned from a turn runs at the normal tier', src.count('fast_mode.normal(') >= 2)
-_wf = src[src.index('def _workflow_agent_helpers') :]
-_wf = _wf[: _wf.index('\ndef ', 10)]
-check('workflow Codex agents force the normal tier', 'service_tier="default"' in _wf)
+check('compaction spawned from a turn runs at the normal tier', uses('fast_mode.normal(') >= 2)
+helpers = src[src.index('def _workflow_agent_helpers') :]
+helpers = helpers[: helpers.index('\ndef ', 10)]
+check('workflow Codex agents force the normal tier', DEFAULT_TIER in helpers)
 
-if fails:
-    print('\nFAIL - test_fast_mode_cli: %d' % len(fails))
-    sys.exit(1)
+if failures:
+    print(f'\nFAIL - test_fast_mode_cli: {len(failures)}')
+    raise SystemExit(1)
 print('\nOK - test_fast_mode_cli: all pass')

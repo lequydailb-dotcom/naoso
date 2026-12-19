@@ -39,288 +39,297 @@ if importlib.util.find_spec('main_prompt_rendering'):
 else:
     R = None
 
-# The old production functions, copied verbatim right before they were split out.
+# Reference behaviour of the prompt builders from just before they moved into
+# main_prompt_rendering. It is kept as text and executed on a copy of main's globals, so it can
+# never start following the new renderer by accident. The output is frozen; the code is written
+# out again here in its own words. The only intended change since the move is #1349: the owner
+# profile is added whether or not include_memory is set.
 LEGACY_SOURCE = r'''
-def _fit_memory_index(mem: str, cap: int = None) -> str:
-    """Ép chỉ mục bộ nhớ xuống dưới trần mà KHÔNG làm mất ký ức nào cho tới phút chót.
+def _or_empty(render, *args):
+    """Call a block builder; a builder that throws contributes nothing."""
+    try:
+        return render(*args)
+    except Exception:
+        return ""
 
-    Hạ dần theo bậc: giữ nguyên -> rút mô tả còn 100 ký tự -> còn 60 -> chỉ còn tiêu đề+link
-    -> (cùng lắm) cắt bớt dòng kèm lời chỉ đường. Rút mô tả KHÔNG mất năng lực nhớ: tiêu đề và
-    đường dẫn file vẫn còn nguyên, chi tiết đầy đủ vẫn nằm trong memory/facts/*.md và đọc được
-    bất cứ lúc nào. Mất hẳn dòng mới là mất trí nhớ, nên đó là bậc CUỐI.
+
+def _fit_memory_index(mem, cap=None):
+    """Squeeze the memory index under `cap`, losing whole entries only as the very last step.
+
+    Steps: as is, then descriptions cut to 100 characters, then 60, then title and link only.
+    Titles and links stay, so every fact is still reachable in memory/facts/. Only when even
+    that is too long are trailing entries dropped, and then their file names are listed.
     """
-    cap = cap or MEMORY_INDEX_MAX
-    if len(mem) <= cap:
+    limit = cap or MEMORY_INDEX_MAX
+    if len(mem) <= limit:
         return mem
-    lines = mem.split("\n")
+    source_lines = mem.split("\n")
 
-    def rebuild(desc_cap):
-        out = []
-        for l in lines:
-            m = _MEM_ITEM_RE.match(l)
-            if not m:
-                out.append(l)
+    def shorten(desc_limit):
+        result = []
+        for line in source_lines:
+            item = _MEM_ITEM_RE.match(line)
+            if item is None:
+                result.append(line)
                 continue
-            head, desc = m.group(1), m.group(2).strip()
-            if not desc:
-                out.append(head)
-            elif desc_cap is None:
-                out.append(head)
-            elif len(desc) <= desc_cap:
-                out.append(f"{head} - {desc}")
+            head = item.group(1)
+            desc = item.group(2).strip()
+            if desc and desc_limit is not None:
+                if len(desc) > desc_limit:
+                    desc = desc[:desc_limit].rstrip() + "…"
+                result.append(head + " - " + desc)
             else:
-                out.append(f"{head} - {desc[:desc_cap].rstrip()}…")
-        return "\n".join(out)
+                result.append(head)
+        return "\n".join(result)
 
-    for desc_cap in (100, 60, None):
-        got = rebuild(desc_cap)
-        if len(got) <= cap:
-            note = ("\n\n> (Descriptions in this index were shortened to fit the context. The full detail of "
-                    "each memory is in its own file under memory/facts/ - read it when needed.)")
-            return got + note
+    for desc_limit in (100, 60, None):
+        candidate = shorten(desc_limit)
+        if len(candidate) <= limit:
+            return candidate + (
+                "\n\n> (Descriptions in this index were shortened to fit the context."
+                " The full detail of each memory is in its own file under memory/facts/"
+                " - read it when needed.)"
+            )
 
-    # Bậc cuối: buộc phải bỏ bớt dòng. Giữ các dòng ĐẦU (ký ức nền tảng ghi sớm nhất) và nói rõ
-    # còn bao nhiêu, kèm đường đọc tiếp - đừng để mất im lặng.
-    # also NAME the hidden memories (file names only, within a small budget). A model
-    # cannot look up a memory it does not know exists: with only a count, "who is Lan?" got "I do
-    # not know" while facts/lan-em-gai.md sat on disk unread.
-    hidden_budget = min(1200, cap // 5)
-    kept, total = [], 0
-    items = 0
-    rebuilt = rebuild(None).split("\n")
-    for l in rebuilt:
-        if total + len(l) + 1 > cap - 300 - hidden_budget:
+    # Entries have to go. Keep the oldest ones at the top, and spend a small budget on naming
+    # the rest: a model cannot open a fact file it has never heard of.
+    names_budget = min(1200, limit // 5)
+    room = limit - 300 - names_budget
+    bare = shorten(None).split("\n")
+    shown = []
+    shown_chars = 0
+    shown_items = 0
+    for line in bare:
+        if shown_chars + len(line) + 1 > room:
             break
-        kept.append(l)
-        total += len(l) + 1
-        if _MEM_ITEM_RE.match(l):
-            items += 1
-    con_lai = sum(1 for l in lines if _MEM_ITEM_RE.match(l)) - items
-    names = []
-    used = 0
-    for l in rebuilt[len(kept):]:
-        m = _MEM_ITEM_RE.match(l)
-        link = re.search(r"\]\(([^)]*)\)", m.group(1)) if m else None
-        if not link:
+        shown.append(line)
+        shown_chars += len(line) + 1
+        if _MEM_ITEM_RE.match(line):
+            shown_items += 1
+    hidden_count = sum(1 for line in source_lines if _MEM_ITEM_RE.match(line)) - shown_items
+
+    hidden_names = []
+    name_chars = 0
+    for line in bare[len(shown):]:
+        item = _MEM_ITEM_RE.match(line)
+        if item is None:
             continue
-        slug = Path(link.group(1).strip()).stem
-        if not slug:
+        link = re.search(r"\]\(([^)]*)\)", item.group(1))
+        if link is None:
             continue
-        if used + len(slug) + 2 > hidden_budget:
-            names.append("…")
+        stem = Path(link.group(1).strip()).stem
+        if not stem:
+            continue
+        if name_chars + len(stem) + 2 > names_budget:
+            hidden_names.append("…")
             break
-        names.append(slug)
-        used += len(slug) + 2
-    ten = (f" Their file names: {', '.join(names)}. For any of them, read memory/facts/<name>.md."
-           if names else "")
-    return "\n".join(kept) + (
-        f"\n\n> (The index is too long, so {con_lai} memories are not listed here.{ten} "
-        "Read memory/MEMORY.md for the full list, and memory/facts/ for the details.)")
-
-def build_system_prompt(brain: str = "brain", include_memory: bool = True,
-                        include_skills: bool = True,
-                        lang: "lang_mod.LangDecision | str | None" = None,
-                        project_id: str = "", session_id: str = "") -> str:
-    """CLAUDE.md + nạp MEMORY.md của vault đang chọn → Naota luôn nhớ ngữ cảnh.
-
-    `project_id`: hội thoại đang nằm trong project nào. Có thì ghép thêm hướng dẫn riêng +
-    danh sách tài liệu của project đó (xem `_project_block`).
-    `session_id`: cuộc trò chuyện đang chạy. Có thì ghép thêm tài liệu & link người dùng tự
-    gắn vào ĐÚNG cuộc đó (xem `_session_block`)."""
-    base = CLAUDE_MD_PATH.read_text(encoding="utf-8") if CLAUDE_MD_PATH.exists() else ""
-    # Chốt ngôn ngữ NGAY đầu hàm: khối NGÔN NGỮ ở cuối cần nó, mà danh sách skill ở giữa cũng
-    # cần (mô tả skill là bề mặt ĐỐI CHIẾU với câu người dùng vừa gõ, nên nó phải cùng thứ
-    # tiếng với câu đó thì định tuyến mới sắc).
-    _lq = lang if isinstance(lang, lang_mod.LangDecision) else None
-    _lma = (_lq.lang if _lq else lang_registry.chuan_hoa(lang or "")) or lang_registry.MAC_DINH
-    idx = _brain_memory_dir(brain) / "MEMORY.md"
-    mem = ""
-    try:
-        if idx.exists():
-            mem = idx.read_text(encoding="utf-8")
-    except Exception:
-        mem = ""
-    # 0.188.0: the person's own profile (every brain) BEFORE the brain's memory, which wins where they differ.
-    # #1349 (the one deliberate change to this oracle since extraction): the profile no longer hangs on
-    # `include_memory`, so it reaches the model at the token-saving levels too.
-    base += memory_control.profile_block()
-    if include_memory and mem.strip():
-        base += "\n\n# === BỘ NHỚ DÀI HẠN (long-term memory, preloaded) ===\n" + _fit_memory_index(mem)
-    if not memory_control.learning_enabled(_brain_memory_dir(brain)):
-        base += memory_control.LEARNING_OFF_NOTE
-    # Ngay sau bộ nhớ, TRƯỚC lớp agentic: hướng dẫn project là luật hành xử, phải đứng cùng
-    # khu với CLAUDE.md và MEMORY.md chứ không lẫn vào khối đường dẫn kỹ thuật bên dưới.
-    if project_id:
-        try:
-            base += _project_block(project_id)
-        except Exception:
-            pass
-    # Ngay sau khối project, vì cùng loại: project là tài liệu của cả NHÓM, cái này là tài
-    # liệu của riêng CUỘC đang chạy - hẹp hơn nên đứng sau, gần câu hỏi hơn.
-    if session_id:
-        try:
-            base += _session_block(session_id)
-        except Exception:
-            pass
-        base += _naota_core_block(session_id)
-    # Đường dẫn lớp Agentic của vault đang làm việc (để Naota tạo agent/workflow/loop qua chat)
-    root = _brain_root(brain)
-    system_sync.ensure_synced(root)   # brain nào cũng có đủ năng lực hệ thống (1 lần/process, rẻ)
-    try:
-        # Mirror skills/ → .claude/skills để fork Claude cwd=brain (workflow/loop/learn/lint) nạp
-        # native được skill viết giữa phiên (rẻ: cổng chữ ký stat-only bỏ qua nếu cây nguồn
-        # không đổi, xem system_sync._mirror_signature - KHÔNG còn so hash nội dung nữa).
-        #
-        # KHÔNG gắn với include_skills. Cờ đó chỉ nói "có chèn khối ROUTER SKILL vào prompt hay
-        # không" - một chuyện về CHỮ. Còn mirror là một tác dụng phụ lên ĐĨA mà Claude Code và
-        # Codex dựa vào để tự tìm skill. Gộp hai chuyện làm một thì bật tiết kiệm token cho
-        # Claude Code là vô hiệu hoá luôn skill native của nó, mà lỗi đó im lặng hoàn toàn.
-        system_sync.mirror_skills(root)
-    except Exception:
-        pass
-    ag, wf = _agents_dir(brain), _workflows_dir(brain)
-    lp = Path(root) / "Naota" / "loops"
-    sk = _skills_dir(brain)
-    base += (
-        "\n\n# === LỚP AGENTIC (agentic layer: the working vault) ===\n"
-        f"Vault root: {root}\n"
-        f"- AGENT: create/edit at `{ag}/<slug>.md`\n"
-        f"- WORKFLOW: create/edit at `{wf}/<slug>.md`\n"
-        f"- LOOP (an endlessly repeating task): create/edit at `{lp}/<slug>.md`\n"
-        f"- SKILL: create/edit at `{sk}/<slug>/SKILL.md` (mirrored to .claude/skills by itself for native Claude)\n"
-        f"- OTHER FILES (articles, reports, drafts, data): write them INSIDE the vault root above with an "
-        f"ABSOLUTE path `{root}/<folder>/<file name>`. NEVER write relative to the working directory "
-        "and never outside the vault: a file outside the vault does not show on the Files page and is "
-        "lost on update. In your answer, link with a path RELATIVE to the vault root "
-        "(e.g. `posts/post-1.txt`), do NOT use the `file://` scheme and do not encode %20 even if the "
-        "harness says otherwise (the chat and Telegram cannot open those), and link ONLY to files "
-        "actually written. When counting or listing "
-        "files (e.g. \"how many posts are left\"), list the folder again with a tool right then; "
-        "do not recall it from an earlier turn.\n"
-        "When the user asks to create/edit an agent, workflow or loop from chat, write the .md file in "
-        "the right format (see 'Creating/editing Agents and Workflows from chat' and 'Orchestration' in "
-        "the system prompt) at the ABSOLUTE PATH above. The Agents, Workflows and Recurring pages pick up "
-        "the new file by themselves."
+        hidden_names.append(stem)
+        name_chars += len(stem) + 2
+    listing = ""
+    if hidden_names:
+        listing = (
+            " Their file names: " + ", ".join(hidden_names)
+            + ". For any of them, read memory/facts/<name>.md."
+        )
+    return "\n".join(shown) + (
+        f"\n\n> (The index is too long, so {hidden_count} memories are not listed here.{listing}"
+        " Read memory/MEMORY.md for the full list, and memory/facts/ for the details.)"
     )
-    # Resonance (M2): chỉ brain đã bật mới có dòng này và mới thấy tool naota_goal. CLAUDE.md đã hết ngân sách
-    # ký tự, và brain chưa bật thì không được dài thêm chữ nào.
-    # Đường tìm tool khác nhau theo engine. Khi engine Claude dựng được server plugin in-process
-    # "naota-plugins", hub bị báo bỏ nhóm plugin (X-Naota-No-Plugins), nên naota_search_tools của hub không
-    # trả về naota_goal; tool đến model qua namespace mcp__naota-plugins__. Claude Code có hoãn nạp nó sau
-    # ToolSearch hay không thì chưa xác minh (lần chạy 1 cho thấy naota_task từng bị hoãn như vậy), nên dòng
-    # dưới chỉ nói "chưa nạp thì tìm". Dòng cũ chỉ nêu naota_search_tools (pilot lần 2).
-    # Ranh giới bốn loại việc chỉ nằm ở dòng này và mô tả naota_goal: cả hai chỉ có trong lượt của agent đã bật.
-    # Mô tả naota_task giữ nguyên để brain tắt tính năng không nhận chỉ dẫn mới (review, P2).
-    # A1: theo agent của LƯỢT (ngữ cảnh lượt do host gắn), không theo công tắc brain cũ; chat thường không có dòng này.
+
+
+def _usage_section(today):
+    """One line on today's measured token use, or nothing when no tokens were counted."""
+    if not (today.get("in") or today.get("out")):
+        return ""
+    cost = f", ~${today.get('cost', 0):.4f}" if today.get("cost") else ""
+    return (
+        "\n\n# === MỨC DÙNG HÔM NAY (today's usage, measured by Naota) ===\n"
+        f"{today.get('in', 0):,} tokens in + {today.get('out', 0):,} tokens out"
+        f" over {today.get('turns', 0)} turns{cost}."
+        " Naota MEASURES these tokens ITSELF; they are NOT the subscription plan's quota"
+        " (most providers do not expose account quotas through the API)."
+        " Per-provider detail is in the 'Usage' panel of the dashboard."
+    )
+
+
+def build_system_prompt(brain="brain", include_memory=True, include_skills=True, lang=None,
+                        project_id="", session_id=""):
+    """Kernel text, owner profile, brain memory, project and session blocks, agentic paths,
+    capabilities, skill router, clock with language, and today's usage, in that order."""
+    prompt = CLAUDE_MD_PATH.read_text(encoding="utf-8") if CLAUDE_MD_PATH.exists() else ""
+    decision = lang if isinstance(lang, lang_mod.LangDecision) else None
+    if decision:
+        language = decision.lang
+    else:
+        language = lang_registry.chuan_hoa(lang or "")
+    language = language or lang_registry.MAC_DINH
+
+    memory_dir = _brain_memory_dir(brain)
+    index_file = memory_dir / "MEMORY.md"
+    memory_text = ""
+    try:
+        if index_file.exists():
+            memory_text = index_file.read_text(encoding="utf-8")
+    except Exception:
+        memory_text = ""
+    prompt += memory_control.profile_block()
+    if include_memory and memory_text.strip():
+        prompt += (
+            "\n\n# === BỘ NHỚ DÀI HẠN (long-term memory, preloaded) ===\n"
+            + _fit_memory_index(memory_text)
+        )
+    if not memory_control.learning_enabled(memory_dir):
+        prompt += memory_control.LEARNING_OFF_NOTE
+    if project_id:
+        prompt += _or_empty(_project_block, project_id)
+    if session_id:
+        prompt += _or_empty(_session_block, session_id)
+        prompt += _naota_core_block(session_id)
+
+    root = _brain_root(brain)
+    system_sync.ensure_synced(root)
+    # Mirroring skills to disk is independent of include_skills, which only decides whether the
+    # router text goes into the prompt.
+    _or_empty(system_sync.mirror_skills, root)
+    agentic_lines = [
+        f"Vault root: {root}",
+        f"- AGENT: create/edit at `{_agents_dir(brain)}/<slug>.md`",
+        f"- WORKFLOW: create/edit at `{_workflows_dir(brain)}/<slug>.md`",
+        "- LOOP (an endlessly repeating task): create/edit at"
+        f" `{Path(root) / 'Naota' / 'loops'}/<slug>.md`",
+        f"- SKILL: create/edit at `{_skills_dir(brain)}/<slug>/SKILL.md`"
+        " (mirrored to .claude/skills by itself for native Claude)",
+        "- OTHER FILES (articles, reports, drafts, data): write them INSIDE the vault root"
+        f" above with an ABSOLUTE path `{root}/<folder>/<file name>`. NEVER write relative to"
+        " the working directory and never outside the vault: a file outside the vault does not"
+        " show on the Files page and is lost on update. In your answer, link with a path"
+        " RELATIVE to the vault root (e.g. `posts/post-1.txt`), do NOT use the `file://` scheme"
+        " and do not encode %20 even if the harness says otherwise (the chat and Telegram cannot"
+        " open those), and link ONLY to files actually written. When counting or listing files"
+        ' (e.g. "how many posts are left"), list the folder again with a tool right then; do'
+        " not recall it from an earlier turn.",
+        "When the user asks to create/edit an agent, workflow or loop from chat, write the .md"
+        " file in the right format (see 'Creating/editing Agents and Workflows from chat' and"
+        " 'Orchestration' in the system prompt) at the ABSOLUTE PATH above. The Agents,"
+        " Workflows and Recurring pages pick up the new file by themselves.",
+    ]
+    prompt += (
+        "\n\n# === LỚP AGENTIC (agentic layer: the working vault) ===\n"
+        + "\n".join(agentic_lines)
+    )
     if _resonance_turn_enabled(root):
-        base += "\n- " + _RESONANCE_GOAL_HINT
-    # Quét cây skill MỘT lần cho cả hai khối dưới. Trước đây _naota_capability_summary
-    # gọi list_skills còn _skill_router_block gọi list_enabled_meta (vốn chỉ là list_skills
-    # lọc lại), nên cả cây skill bị đi và parse YAML HAI lần mỗi lượt chat - đo được 18ms
-    # mỗi lần trên brain 30 skill. Lỗi thì để None và mỗi khối tự quét như cũ.
-    # Quét LUÔN, kể cả khi bỏ khối router. Khối "NĂNG LỰC NAOTA HIỆN CÓ" chỉ ĐẾM skill và
-    # liệt kê tên nhóm (vài chục ký tự), nên nó không phải chỗ tốn token; nhưng đưa cho nó một
-    # danh sách rỗng thì Naota sẽ tự khai là mình không có skill nào - một câu SAI, và sai theo
-    # hướng khiến nó đi tạo lại thứ đã có.
-    try:
-        _skills = skill_router.list_skills(root, _lma)
-    except Exception:
-        _skills = None
-    try:
-        base += _naota_capability_summary(brain, _skills)   # chỉ mục năng lực LIVE (mọi engine biết Naota có gì)
-    except Exception:
-        pass
-    try:
-        if include_skills:
-            base += _skill_router_block(brain, root, _skills)   # ROUTER SKILL đa-engine: list skill + cách gọi
-    except Exception:
-        pass
-    # Đồng hồ. Cùng một dòng với capsule của đường tiết kiệm (context_compiler.dong_ho), để
-    # bật hay tắt tiết kiệm thì Naota vẫn biết bây giờ mấy giờ y như nhau. Model không có
-    # đồng hồ, và tool `naota_now` thì không phải đường nào cũng phát tool.
-    # Khối NGÔN NGỮ + đồng hồ đi CÙNG NHAU và đi CUỐI, sát chỗ model bắt đầu trả lời.
-    # Ngôn ngữ đặt ở cuối vì luật càng gần chỗ sinh chữ thì model càng ít trôi; đồng hồ
-    # đi kèm vì tên thứ trong tuần cũng phải theo ngôn ngữ đó.
-    base += "\n\n# === BÂY GIỜ ===\n" + context_compiler.dong_ho(lang=_lma)
-    base += lang_mod.khoi_ngon_ngu(_lq or lang_mod.LangDecision(_lma, "default", 1.0, True))
-    try:
-        # 1 dòng MỨC DÙNG để Naota TRẢ LỜI được khi user hỏi "token tiêu bao nhiêu" (chi tiết ở panel).
-        _t = usage_store.summary().get("today", {}).get("total", {})
-        if _t.get("in") or _t.get("out"):
-            _c = f", ~${_t.get('cost', 0):.4f}" if _t.get("cost") else ""
-            base += (f"\n\n# === MỨC DÙNG HÔM NAY (today's usage, measured by Naota) ===\n"
-                     f"{_t.get('in', 0):,} tokens in + {_t.get('out', 0):,} tokens out over "
-                     f"{_t.get('turns', 0)} turns{_c}. Naota MEASURES these tokens ITSELF; they are NOT the "
-                     f"subscription plan's quota (most providers do not expose account quotas through the "
-                     f"API). Per-provider detail is in the 'Usage' panel of the dashboard.")
-    except Exception:
-        pass
-    return base
+        prompt += "\n- " + _RESONANCE_GOAL_HINT
 
-def _naota_capability_summary(brain: str, skills=None) -> str:
-    """Bản LIVE gọn (capped) chèn vào system prompt: để engine nào cũng biết Naota có gì.
-    Skill nhiều -> chỉ đếm + nhóm (chi tiết ở Naota/index.md), tránh phình context.
-    skills: cây skill đã quét sẵn, xem _gather_capabilities."""
+    # One scan of the skill tree feeds both blocks below; None lets each block scan for itself.
     try:
-        c = _gather_capabilities(brain, skills)
+        scanned = skill_router.list_skills(root, language)
+    except Exception:
+        scanned = None
+    prompt += _or_empty(_naota_capability_summary, brain, scanned)
+    if include_skills:
+        prompt += _or_empty(_skill_router_block, brain, root, scanned)
+
+    # Language and clock go last, nearest to where the model starts writing.
+    prompt += "\n\n# === BÂY GIỜ ===\n" + context_compiler.dong_ho(lang=language)
+    prompt += lang_mod.khoi_ngon_ngu(
+        decision or lang_mod.LangDecision(language, "default", 1.0, True)
+    )
+    try:
+        prompt += _usage_section(usage_store.summary().get("today", {}).get("total", {}))
+    except Exception:
+        pass
+    return prompt
+
+
+def _naota_capability_summary(brain, skills=None):
+    """Short live list of agents, skill groups, workflows, the latest run, loops and plugins."""
+    try:
+        caps = _gather_capabilities(brain, skills)
     except Exception:
         return ""
-    if not any(c.values()):
+    if not any(caps.values()):
         return ""
-    parts = ["\n\n# === NĂNG LỰC NAOTA HIỆN CÓ (current capabilities: details and triggers in `Naota/index.md`) ==="]
-    if c["agents"]:
-        parts.append("Agents: " + ", ".join(a["name"] for a in c["agents"][:30]))
-    if c["skills"]:
-        groups = sorted({s["group"] for s in c["skills"] if s["enabled"]})
-        parts.append(f"Skills: {sum(1 for s in c['skills'] if s['enabled'])} skills (groups: {', '.join(groups[:12])})")
-    if c["workflows"]:
-        parts.append("Workflows: " + ", ".join(w["name"] for w in c["workflows"][:20] if w["status"] == "active"))
-    _lc = _dong_lan_chay_gan_nhat(brain)
-    if _lc:
-        parts.append(_lc)
-    if c["loops"]:
-        parts.append("Loops: " + ", ".join(f"{l['name']}({'on' if l['enabled'] else 'off'})" for l in c["loops"][:20]))
-    live_plugins = [p for p in c.get("plugins", []) if p.get("loaded")]
-    if live_plugins:
-        tool_names = [t for p in live_plugins for t in p.get("tools", [])]
-        parts.append("Plugins running: " + ", ".join(p["name"] for p in live_plugins[:12])
-                     + (f" (tool: {', '.join(tool_names[:12])})" if tool_names else ""))
-    parts.append("Before creating a new capability, check this index so you do not duplicate one.")
-    return "\n".join(parts)
+    out = [
+        "\n\n# === NĂNG LỰC NAOTA HIỆN CÓ (current capabilities:"
+        " details and triggers in `Naota/index.md`) ==="
+    ]
+    if caps["agents"]:
+        out.append("Agents: " + ", ".join(agent["name"] for agent in caps["agents"][:30]))
+    if caps["skills"]:
+        enabled = [skill for skill in caps["skills"] if skill["enabled"]]
+        group_names = sorted({skill["group"] for skill in enabled})
+        out.append(f"Skills: {len(enabled)} skills (groups: {', '.join(group_names[:12])})")
+    if caps["workflows"]:
+        active = [flow["name"] for flow in caps["workflows"][:20] if flow["status"] == "active"]
+        out.append("Workflows: " + ", ".join(active))
+    last_run = _dong_lan_chay_gan_nhat(brain)
+    if last_run:
+        out.append(last_run)
+    if caps["loops"]:
+        states = [
+            f"{loop['name']}({'on' if loop['enabled'] else 'off'})" for loop in caps["loops"][:20]
+        ]
+        out.append("Loops: " + ", ".join(states))
+    loaded = [plugin for plugin in caps.get("plugins", []) if plugin.get("loaded")]
+    if loaded:
+        tools = [tool for plugin in loaded for tool in plugin.get("tools", [])]
+        line = "Plugins running: " + ", ".join(plugin["name"] for plugin in loaded[:12])
+        if tools:
+            line += f" (tool: {', '.join(tools[:12])})"
+        out.append(line)
+    out.append("Before creating a new capability, check this index so you do not duplicate one.")
+    return "\n".join(out)
 
-def _skill_router_block(brain: str, root: str, skills=None) -> str:
-    """Frozen router : every enabled skill named by slug, by group (fixed order), then how to use them.
-    Descriptions reach the model through the turn's suggestions, not this list."""
-    metas = ([s for s in skills if s.get("enabled")] if skills is not None
-             else skill_router.list_enabled_meta(root))
-    if not metas:
+
+def _skill_router_block(brain, root, skills=None):
+    """Every enabled skill by slug, grouped in a fixed order, then how to load one.
+    Descriptions are left to the per-turn suggestions."""
+    if skills is None:
+        enabled = skill_router.list_enabled_meta(root)
+    else:
+        enabled = [meta for meta in skills if meta.get("enabled")]
+    if not enabled:
         return ""
-    sk_dir = skill_router.skills_base(root, canonical=True)
-    groups = {}
-    for s in sorted(metas, key=lambda s: (str(s.get("group") or "").casefold(), str(s.get("slug") or "").casefold())):
-        groups.setdefault(str(s.get("group") or "").strip() or "General", []).append(str(s.get("slug") or ""))
-    lines = ["\n\n# === SKILL KHẢ DỤNG (skill router: works on EVERY engine) ===",
-             f"{len(metas)} skills, named by group (slug only; descriptions come with the turn's suggestions):"]
-    used, cut = 0, 0
-    for group, slugs in groups.items():
-        shown = []
+    folder = skill_router.skills_base(root, canonical=True)
+
+    def sort_key(meta):
+        return (str(meta.get("group") or "").casefold(), str(meta.get("slug") or "").casefold())
+
+    by_group = {}
+    for meta in sorted(enabled, key=sort_key):
+        label = str(meta.get("group") or "").strip() or "General"
+        by_group.setdefault(label, []).append(str(meta.get("slug") or ""))
+    lines = [
+        "\n\n# === SKILL KHẢ DỤNG (skill router: works on EVERY engine) ===",
+        f"{len(enabled)} skills, named by group"
+        " (slug only; descriptions come with the turn's suggestions):",
+    ]
+    budget = skill_router.SKILL_LIST_CHAR_BUDGET
+    spent = 0
+    skipped = 0
+    for label, slugs in by_group.items():
+        fitting = []
         for slug in slugs:
-            if used + len(slug) + 2 > skill_router.SKILL_LIST_CHAR_BUDGET:
-                cut += 1
+            if spent + len(slug) + 2 > budget:
+                skipped += 1
                 continue
-            shown.append(slug)
-            used += len(slug) + 2
-        if shown:
-            lines.append(f"- {group}: " + ", ".join(shown))
-    if cut:
-        lines.append(f"…(+{cut} more skills not named here; `naota_use_skill(find=...)` finds them)")
+            fitting.append(slug)
+            spent += len(slug) + 2
+        if fitting:
+            lines.append(f"- {label}: " + ", ".join(fitting))
+    if skipped:
+        lines.append(
+            f"…(+{skipped} more skills not named here; `naota_use_skill(find=...)` finds them)"
+        )
     lines.append(
-        "HOW TO USE: a turn may open with \"[Skills that may fit this request...\": the skills Naota ranked best for "
-        "it, with their whole description. When the request MATCHES a skill (there, or by its name here), LOAD it "
-        "and FOLLOW it - call tool `naota_use_skill(name=<slug>)` if the engine has it; otherwise open "
-        f"`{sk_dir}/<slug>/SKILL.md` with a file-reading tool and follow its instructions. To find a skill for a job "
-        "no suggestion covers, `naota_use_skill(find=<what you need>)` searches every skill by its whole description. "
-        "Load one only on a real match, never indiscriminately."
+        'HOW TO USE: a turn may open with "[Skills that may fit this request...": the skills'
+        " Naota ranked best for it, with their whole description. When the request MATCHES a"
+        " skill (there, or by its name here), LOAD it and FOLLOW it - call tool"
+        " `naota_use_skill(name=<slug>)` if the engine has it; otherwise open"
+        f" `{folder}/<slug>/SKILL.md` with a file-reading tool and follow its instructions."
+        " To find a skill for a job no suggestion covers, `naota_use_skill(find=<what you need>)`"
+        " searches every skill by its whole description. Load one only on a real match, never"
+        " indiscriminately."
     )
     return "\n".join(lines)
 '''

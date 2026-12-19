@@ -1,17 +1,22 @@
-"""The owner's own tasks store (Tasks page, tab "Mine").
+"""The owner's own task store (the "Mine" tab of the Tasks page).
 
-Expected:
-  - create/update clean their fields (bad dates, times, repeats and colors are dropped, not stored);
-  - a one-off task is checked and unchecked as a whole; a repeating one per date in done_dates, with who ticked it;
-  - delete returns the task and restore puts it back (undo); move writes the target first, copy gets a new id;
-  - projects are created, renamed, recoloured, pinned and deleted (their tasks stay, without a project);
+What it must do:
+  - create and update clean their fields: bad dates, times, repeats and colours are dropped, never
+    stored;
+  - a one-off task is ticked and unticked as a whole, a repeating one per date in done_dates, with
+    who ticked it;
+  - delete hands the task back and restore puts it back (undo); move writes the target first and
+    copy gets a new id;
+  - projects are created, renamed, recoloured, pinned and deleted (their tasks stay, without a
+    project);
   - the HTTP routes answer through FastAPI.
 
 Run:
     python tests/python/test_my_tasks_0423.py
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+import _paths  # noqa: E402,F401  (puts server/ on sys.path, see tests/python/_paths.py)
+
 import json
 import tempfile
 from pathlib import Path
@@ -21,32 +26,45 @@ from fastapi.testclient import TestClient
 
 import my_tasks  # noqa: E402
 
-fails = []
-roots = {
-    'brain': Path(tempfile.mkdtemp(prefix='naota-my-a-')),
-    'other': Path(tempfile.mkdtemp(prefix='naota-my-b-')),
+failed = []
+BRAINS = {
+    name: Path(tempfile.mkdtemp(prefix=f'naota-my-{tag}-'))
+    for name, tag in (('brain', 'a'), ('other', 'b'))
 }
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(label, passed):
+    print(f'{"ok   " if passed else "FAIL "}{label}')
+    if not passed:
+        failed.append(label)
 
 
-def atomic_write(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-feat = my_tasks.MyTasks(
+store = my_tasks.MyTasks(
     my_tasks.MyTasksDeps(
-        brain_root=lambda b: str(roots.get(b, roots['brain'])), atomic_write_text=atomic_write
+        brain_root=lambda name: str(BRAINS.get(name, BRAINS['brain'])), atomic_write_text=write_file
     )
 )
 
-r = feat.create(
+
+def tasks_in(brain='brain'):
+    return store.load(brain)['tasks']
+
+
+def ids_in(brain='brain'):
+    return [task['id'] for task in tasks_in(brain)]
+
+
+def find(task_id, brain='brain'):
+    return next(task for task in tasks_in(brain) if task['id'] == task_id)
+
+
+created = store.create(
     'brain',
     {
         'title': '  Call Lan about the wholesale order  ',
@@ -56,19 +74,19 @@ r = feat.create(
         'repeat': {'unit': 'fortnight'},
     },
 )
-t = r['task']
-check('create answers ok with an id', r['ok'] and t['id'].startswith('m_'))
-check('title is trimmed', t['title'] == 'Call Lan about the wholesale order')
-check('date and time are kept', t['date'] == '2026-10-30' and t['time'] == '14:00')
-check('an unknown repeat unit is dropped', t['repeat'] is None)
-check('a missing title is refused', not feat.create('brain', {'title': '  '})['ok'])
-bad = feat.create('brain', {'title': 'x', 'date': '30/10/2026', 'time': '25:99'})['task']
-check('bad date and time are dropped', bad['date'] is None and bad['time'] == '')
+call_lan = created['task']
+check('create answers ok with an id', created['ok'] and call_lan['id'].startswith('m_'))
+check('the title is trimmed', call_lan['title'] == 'Call Lan about the wholesale order')
+check('date and time are kept', (call_lan['date'], call_lan['time']) == ('2026-10-30', '14:00'))
+check('an unknown repeat unit is dropped', call_lan['repeat'] is None)
+check('a blank title is refused', not store.create('brain', {'title': '  '})['ok'])
+messy = store.create('brain', {'title': 'x', 'date': '30/10/2026', 'time': '25:99'})['task']
+check('a bad date and time are dropped', messy['date'] is None and messy['time'] == '')
 
-u = feat.update(
+edited = store.update(
     'brain',
     {
-        'id': t['id'],
+        'id': call_lan['id'],
         'time': '15:30',
         'notes': 'bring the price list',
         'subs': [{'t': 'price list'}, {'t': ' '}],
@@ -76,22 +94,19 @@ u = feat.update(
 )
 check(
     'update changes only what is sent',
-    u['ok'] and u['task']['time'] == '15:30' and u['task']['date'] == '2026-10-30',
+    edited['ok'] and (edited['task']['time'], edited['task']['date']) == ('15:30', '2026-10-30'),
 )
-check('empty steps are dropped', [s['t'] for s in u['task']['subs']] == ['price list'])
+check('empty steps are dropped', [step['t'] for step in edited['task']['subs']] == ['price list'])
 check(
-    'update of an unknown id fails', not feat.update('brain', {'id': 'm_nope', 'title': 'y'})['ok']
+    'updating an unknown id fails', not store.update('brain', {'id': 'm_nope', 'title': 'y'})['ok']
 )
 
-c = feat.check('brain', t['id'])
-check(
-    'a one-off task is checked as a whole',
-    c['task']['status'] == 'done' and c['task']['done_at'] > 0,
-)
-c = feat.check('brain', t['id'], done=False)
-check('and unchecked', c['task']['status'] == 'open' and c['task']['done_at'] == 0)
+ticked = store.check('brain', call_lan['id'])['task']
+check('a one-off task is ticked as a whole', ticked['status'] == 'done' and ticked['done_at'] > 0)
+unticked = store.check('brain', call_lan['id'], done=False)['task']
+check('and unticked', (unticked['status'], unticked['done_at']) == ('open', 0))
 
-rep = feat.create(
+reading = store.create(
     'brain',
     {
         'title': 'Read 30 minutes',
@@ -101,99 +116,97 @@ rep = feat.create(
     },
 )['task']
 check(
-    'weekly repeat keeps only real weekdays',
-    rep['repeat'] == {'unit': 'week', 'n': 1, 'days': [2, 4, 6]},
+    'a weekly repeat keeps only real weekdays',
+    reading['repeat'] == {'unit': 'week', 'n': 1, 'days': [2, 4, 6]},
 )
-feat.check('brain', rep['id'], '2026-10-29', 'naota')
-feat.check('brain', rep['id'], '2026-10-27')
-got = feat.load('brain')
-rr = next(x for x in got['tasks'] if x['id'] == rep['id'])
+store.check('brain', reading['id'], '2026-10-29', 'naota')
+store.check('brain', reading['id'], '2026-10-27')
+done_dates = find(reading['id'])['done_dates']
 check(
     'a repeating task records each date and who ticked it',
-    rr['done_dates']['2026-10-29']['by'] == 'naota'
-    and rr['done_dates']['2026-10-27']['by'] == 'me',
+    (done_dates['2026-10-29']['by'], done_dates['2026-10-27']['by']) == ('naota', 'me'),
 )
-check('a repeating task stays open', rr['status'] == 'open')
-feat.check('brain', rep['id'], '2026-10-27', done=False)
+check('a repeating task stays open', find(reading['id'])['status'] == 'open')
+store.check('brain', reading['id'], '2026-10-27', done=False)
 check(
-    'unchecking one date removes only it',
-    list(feat.load('brain')['tasks'][-1]['done_dates']) == ['2026-10-29'],
+    'unticking one date removes only that date',
+    list(tasks_in()[-1]['done_dates']) == ['2026-10-29'],
 )
 
-hb = feat.create('brain', {'title': 'Exercise', 'habit': {'remind': 'time', 'at': '07:00'}})['task']
+habit = store.create('brain', {'title': 'Exercise', 'habit': {'remind': 'time', 'at': '07:00'}})[
+    'task'
+]
 check(
-    'a habit without a repeat repeats every day',
-    hb['repeat'] == {'unit': 'day', 'n': 1} and hb['habit']['at'] == '07:00',
+    'a habit with no repeat repeats every day',
+    habit['repeat'] == {'unit': 'day', 'n': 1} and habit['habit']['at'] == '07:00',
 )
 
-d = feat.delete('brain', t['id'])
-check('delete returns the task', d['ok'] and d['task']['id'] == t['id'])
-check('the task is gone', all(x['id'] != t['id'] for x in feat.load('brain')['tasks']))
-feat.restore('brain', d['task'])
-check(
-    'restore puts it back once',
-    sum(1 for x in feat.load('brain')['tasks'] if x['id'] == t['id']) == 1,
-)
-feat.restore('brain', d['task'])
-check(
-    'restoring twice does not duplicate',
-    sum(1 for x in feat.load('brain')['tasks'] if x['id'] == t['id']) == 1,
-)
+removed = store.delete('brain', call_lan['id'])
+check('delete hands the task back', removed['ok'] and removed['task']['id'] == call_lan['id'])
+check('the task is gone', call_lan['id'] not in ids_in())
+store.restore('brain', removed['task'])
+check('restore puts it back once', ids_in().count(call_lan['id']) == 1)
+store.restore('brain', removed['task'])
+check('restoring twice does not duplicate', ids_in().count(call_lan['id']) == 1)
 
-m = feat.move('brain', 'other', rep['id'], copy=True)
+copied = store.move('brain', 'other', reading['id'], copy=True)
 check(
-    'copy to another brain gets a new id and keeps the source',
-    m['ok']
-    and m['task']['id'] != rep['id']
-    and any(x['id'] == rep['id'] for x in feat.load('brain')['tasks']),
+    'a copy to another brain gets a new id and the source stays',
+    copied['ok'] and copied['task']['id'] != reading['id'] and reading['id'] in ids_in(),
 )
-m = feat.move('brain', 'other', t['id'])
+moved = store.move('brain', 'other', call_lan['id'])
 check(
-    'move to another brain removes it here and drops the project',
-    m['ok']
-    and m['task']['project'] == ''
-    and all(x['id'] != t['id'] for x in feat.load('brain')['tasks'])
-    and any(x['id'] == t['id'] for x in feat.load('other')['tasks']),
+    'a move to another brain removes it here and drops the project',
+    moved['ok']
+    and moved['task']['project'] == ''
+    and call_lan['id'] not in ids_in()
+    and call_lan['id'] in ids_in('other'),
 )
-check('move to the same brain is refused', not feat.move('brain', 'brain', rep['id'])['ok'])
+check('a move to the same brain is refused', not store.move('brain', 'brain', reading['id'])['ok'])
 
-p = feat.project('brain', {'name': 'Wholesale', 'color': '#22C55E'})
-pid = p['project']['id']
-check('project created with a lower-case colour', p['ok'] and p['project']['color'] == '#22c55e')
-p = feat.project('brain', {'id': pid, 'name': 'Wholesale shop', 'color': 'red', 'pinned': True})
+made = store.project('brain', {'name': 'Wholesale', 'color': '#22C55E'})
+project_id = made['project']['id']
 check(
-    'project renamed and pinned, a bad colour ignored',
-    p['project']['name'] == 'Wholesale shop'
-    and p['project']['color'] == '#22c55e'
-    and p['project']['pinned'] is True,
+    'a project is created with a lower-case colour',
+    made['ok'] and made['project']['color'] == '#22c55e',
 )
-feat.update('brain', {'id': rep['id'], 'project': pid})
-pd = feat.project_delete('brain', pid)
+renamed = store.project(
+    'brain', {'id': project_id, 'name': 'Wholesale shop', 'color': 'red', 'pinned': True}
+)['project']
+check(
+    'a project is renamed and pinned, a bad colour ignored',
+    (renamed['name'], renamed['color'], renamed['pinned']) == ('Wholesale shop', '#22c55e', True)
+    and renamed['pinned'] is True,
+)
+store.update('brain', {'id': reading['id'], 'project': project_id})
+dropped = store.project_delete('brain', project_id)
 check(
     'deleting a project keeps its tasks, without the project',
-    pd['ok']
-    and pd['tasks'] == [rep['id']]
-    and next(x for x in feat.load('brain')['tasks'] if x['id'] == rep['id'])['project'] == '',
+    dropped['ok'] and dropped['tasks'] == [reading['id']] and find(reading['id'])['project'] == '',
 )
 
-store = roots['brain'] / 'Naota' / 'my-tasks.json'
+saved_file = BRAINS['brain'] / 'Naota' / 'my-tasks.json'
 check(
     'the store is a JSON file in the brain',
-    json.loads(store.read_text(encoding='utf-8'))['rev'] > 0,
+    json.loads(saved_file.read_text(encoding='utf-8'))['rev'] > 0,
 )
 
 app = FastAPI()
-app.include_router(feat.router)
-cl = TestClient(app)
-r = cl.post('/my-tasks', json={'brain': 'brain', 'title': 'From HTTP', 'date': '2026-11-02'}).json()
-check('POST /my-tasks creates', r['ok'] and r['task']['date'] == '2026-11-02')
-lst = cl.get('/my-tasks', params={'brain': 'brain'}).json()
+app.include_router(store.router)
+http = TestClient(app)
+posted = http.post(
+    '/my-tasks', json={'brain': 'brain', 'title': 'From HTTP', 'date': '2026-11-02'}
+).json()
+check('POST /my-tasks creates', posted['ok'] and posted['task']['date'] == '2026-11-02')
+listing = http.get('/my-tasks', params={'brain': 'brain'}).json()
 check(
     'GET /my-tasks lists tasks and projects',
-    lst['ok'] and any(x['title'] == 'From HTTP' for x in lst['tasks']) and 'projects' in lst,
+    listing['ok']
+    and 'projects' in listing
+    and any(task['title'] == 'From HTTP' for task in listing['tasks']),
 )
-r2 = cl.post('/my-tasks/check', json={'brain': 'brain', 'id': r['task']['id']}).json()
-check('POST /my-tasks/check', r2['ok'] and r2['task']['status'] == 'done')
+done = http.post('/my-tasks/check', json={'brain': 'brain', 'id': posted['task']['id']}).json()
+check('POST /my-tasks/check', done['ok'] and done['task']['status'] == 'done')
 
-print(f'\n{len(fails)} failed' if fails else '\nall passed')
-raise SystemExit(1 if fails else 0)
+print(f'\n{len(failed)} failed' if failed else '\nall passed')
+raise SystemExit(1 if failed else 0)

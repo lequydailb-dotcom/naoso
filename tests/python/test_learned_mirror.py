@@ -1,14 +1,17 @@
-"""Learned-knowledge mirror inside the brain folder (server/learned_mirror.py).
+"""Checks for server/learned_mirror.py: copying learned knowledge into the brain folder.
 
-    python tests/run.py learned_mirror      (no network; uses git for one check when it is installed)
+Run with `python tests/run.py learned_mirror`. Needs no network; one check uses git when the
+machine has it.
 
-What a chatbot's reply-policy judge and the agents learned lives in STATE_DIR SQLite stores keyed by machine-local
-random ids. This test checks that it is mirrored into `<brain>/Naota/learned/`, split by privacy (customer chat text
-only in `*.private.json`, which the GitHub backup never takes), and restored on a "fresh machine" (new STATE_DIR, same
-brain folder, new bot id and new agent key), once only.
+The reply-policy judge of each chatbot and the lessons of each agent are kept in SQLite files
+under STATE_DIR, keyed by random ids that only mean something on this machine. The mirror writes
+them to `<brain>/Naota/learned/` as JSON, keeps anything quoting a customer chat in a separate
+`*.private.json` file (the GitHub backup leaves those out), and on a new machine (empty
+STATE_DIR, same brain folder, a new bot id and a new agent key) reads them back exactly once.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path)
+import hashlib
 import json
 import os
 import shutil
@@ -18,89 +21,110 @@ import sys
 import tempfile
 from pathlib import Path
 
-STATE_A = tempfile.mkdtemp(prefix='naota-lm-a-')
-BRAINS = tempfile.mkdtemp(prefix='naota-lm-brains-')
-os.environ['NAOTA_STATE_DIR'] = STATE_A
-os.environ['BRAINS_DIR'] = BRAINS
-try:
+FIRST_STATE = tempfile.mkdtemp(prefix='naota-lm-a-')
+BRAINS_HOME = tempfile.mkdtemp(prefix='naota-lm-brains-')
+os.environ['NAOTA_STATE_DIR'] = FIRST_STATE
+os.environ['BRAINS_DIR'] = BRAINS_HOME
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
-import config as cfgmod  # noqa: E402
-import chatbot_store  # noqa: E402
-import chatbot_reply_policy_store as rps  # noqa: E402
-import resonance_store  # noqa: E402
-import agent_lessons as AL  # noqa: E402
 import agent_judge_store  # noqa: E402
-import team_store  # noqa: E402
+import agent_lessons  # noqa: E402
+import chatbot_reply_policy_store as policy  # noqa: E402
+import chatbot_store  # noqa: E402
+import config  # noqa: E402
 import git_brain  # noqa: E402
-import learned_mirror as LM  # noqa: E402
+import learned_mirror  # noqa: E402
+import resonance_store  # noqa: E402
+import team_store  # noqa: E402
 
-_fails = []
+failures = []
+
+SHOP = Path(BRAINS_HOME) / 'Shop'
+SHOP.mkdir(parents=True)
+SHOP_ROOT = str(SHOP.resolve())
+MIRROR = SHOP / 'Naota' / 'learned'
+T0 = 1_800_000_000.0
+CUSTOMER_LINE = 'customer asks about shipping price to Hanoi'
+QUIET_LESSON = 'Stay quiet when two customers talk to each other'
+BOT_JSON = MIRROR / 'bots' / 'shop-bot.json'
+BOT_PRIVATE = MIRROR / 'bots' / 'shop-bot.private.json'
+AGENT_JSON = MIRROR / 'agents' / 'sales.json'
+AGENT_PRIVATE = MIRROR / 'agents' / 'sales.private.json'
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += f'  [{detail}]'
+    print(line)
+    if not passed:
+        failures.append(label)
+
+
+def move_to_machine(state_dir):
+    """Repoint the stores at a different STATE_DIR, as if the brain were opened elsewhere."""
+    config.STATE_DIR = Path(state_dir)
+    chatbot_store.STORE_PATH = Path(state_dir) / 'chatbots.json'
+    learned_mirror._cache.clear()
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def text_of(path):
+    return path.read_text(encoding='utf-8')
+
+
+def json_of(path):
+    return json.loads(text_of(path))
+
+
+def new_bot(name='Shop Bot'):
+    bot_id, error = chatbot_store.create_bot(
+        {'name': name, 'agent_slug': 'sales', 'brain': SHOP_ROOT}
     )
-    if not cond:
-        _fails.append(name)
+    assert bot_id, error
+    return bot_id
 
 
-def use_state(d):
-    """Point every store at another STATE_DIR (a different machine)."""
-    cfgmod.STATE_DIR = Path(d)
-    chatbot_store.STORE_PATH = Path(d) / 'chatbots.json'
-    LM._cache.clear()
+def sqlite_files(folder):
+    return sorted(name for name in os.listdir(folder) if name.endswith('.sqlite3'))
 
 
-def sha(p):
-    import hashlib
-
-    return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+def owner_of_shop():
+    return resonance_store.Principal('owner', 'owner', SHOP_ROOT)
 
 
-BRAIN = Path(BRAINS) / 'Shop'
-BRAIN.mkdir(parents=True)
-ROOT_B = str(BRAIN.resolve())
-LEARNED = BRAIN / 'Naota' / 'learned'
-NOW = 1_800_000_000.0
-CHAT_TEXT = 'customer asks about shipping price to Hanoi'
+def teach_agent(store, key, scope, text, kind='method', at=None):
+    extra = {} if at is None else {'at': at}
+    return agent_lessons.add(
+        store, agent_key=key, scope=scope, kind=kind, text=text, source='self', **extra
+    )
 
 
-def make_bot(name='Shop Bot'):
-    bid, err = chatbot_store.create_bot({'name': name, 'agent_slug': 'sales', 'brain': ROOT_B})
-    assert bid, err
-    return bid
-
-
-def stores_in(d):
-    return sorted(n for n in os.listdir(d) if n.endswith('.sqlite3'))
-
-
-# ---- 1. a bot that learned nothing: no file, no store ----
-bot_a = make_bot()
-LM.sync_all()
-check('bot with no learned data: no Naota/learned folder', not LEARNED.exists())
+# Part 1: a bot that has learned nothing leaves no trace on disk.
+first_bot = new_bot()
+learned_mirror.sync_all()
+check('empty bot: the Naota/learned folder is not created', not MIRROR.exists())
 check(
-    'bot with no learned data: no SQLite store created',
-    stores_in(STATE_A) == [],
-    stores_in(STATE_A),
+    'empty bot: sync opens no SQLite store',
+    sqlite_files(FIRST_STATE) == [],
+    sqlite_files(FIRST_STATE),
 )
 check(
-    'bot with no learned data: no mirror state file', not (Path(STATE_A) / LM.STATE_NAME).exists()
+    'empty bot: no mirror state file in STATE_DIR',
+    not (Path(FIRST_STATE) / learned_mirror.STATE_NAME).exists(),
 )
 
-# ---- 2. bot knowledge is split by privacy ----
-rps.set_role_profile(bot_a, 'Sales role written from the Agent text', 'hash1', NOW)
-rps.set_tuning(bot_a, 'threshold', '0.6', NOW)
-rps.add_lesson(bot_a, 'Stay quiet when two customers talk to each other', NOW, source='')
-rps.set_offset(bot_a, 'group-1', 0.9, NOW)  # clamped to 0.25 by the store
-rps.add_case(
-    bot_a,
+# Part 2: what the bot learned is split into a backed-up file and a private one.
+policy.set_role_profile(first_bot, 'Sales role written from the Agent text', 'hash1', T0)
+policy.set_tuning(first_bot, 'threshold', '0.6', T0)
+policy.add_lesson(first_bot, QUIET_LESSON, T0, source='')
+policy.set_offset(first_bot, 'group-1', 0.9, T0)  # the store caps this at 0.25
+policy.add_case(
+    first_bot,
     '',
     'bootstrap example from the agent',
     {'q': 1},
@@ -108,11 +132,13 @@ rps.add_case(
     'role',
     'bootstrap',
     1.0,
-    now=NOW,
+    now=T0,
 )
-rps.add_case(bot_a, 'group-1', CHAT_TEXT, {'q': 1}, 'reply', 'missed', 'auto', 1.0, now=NOW)
-rps.add_case(
-    bot_a,
+policy.add_case(
+    first_bot, 'group-1', CUSTOMER_LINE, {'q': 1}, 'reply', 'missed', 'auto', 1.0, now=T0
+)
+policy.add_case(
+    first_bot,
     'group-1',
     'owner taught: answer price questions',
     {},
@@ -120,265 +146,257 @@ rps.add_case(
     'owner',
     'owner',
     1.5,
-    now=NOW,
+    now=T0,
 )
-rep = LM.sync_all()
-pub_p, priv_p = LEARNED / 'bots' / 'shop-bot.json', LEARNED / 'bots' / 'shop-bot.private.json'
-check('export writes the backed-up bot file', pub_p.is_file(), rep)
-check('export writes the private bot file', priv_p.is_file(), rep)
-pub = json.loads(pub_p.read_text(encoding='utf-8'))
-priv = json.loads(priv_p.read_text(encoding='utf-8'))
+report = learned_mirror.sync_all()
+check('the backed-up bot file is written', BOT_JSON.is_file(), report)
+check('the private bot file is written', BOT_PRIVATE.is_file(), report)
+shared = json_of(BOT_JSON)
+private = json_of(BOT_PRIVATE)
+first_offset = shared['threshold_offsets'][0]
 check(
-    'bot file: role profile, tuning, lessons, offsets',
-    pub['role_profile']['agent_hash'] == 'hash1'
-    and pub['tuning'] == {'threshold': '0.6'}
-    and [x['text'] for x in pub['lessons']] == ['Stay quiet when two customers talk to each other']
-    and pub['threshold_offsets'][0]['chat_id'] == 'group-1'
-    and pub['threshold_offsets'][0]['offset'] == 0.25,
+    'backed-up bot file holds role profile, tuning, lessons and offsets',
+    shared['role_profile']['agent_hash'] == 'hash1'
+    and shared['tuning'] == {'threshold': '0.6'}
+    and [lesson['text'] for lesson in shared['lessons']] == [QUIET_LESSON]
+    and first_offset['chat_id'] == 'group-1'
+    and first_offset['offset'] == 0.25,
 )
 check(
-    'bot file: only the bootstrap case',
-    [c['source'] for c in pub['cases']] == ['bootstrap'],
-    pub['cases'],
+    'backed-up bot file keeps only the bootstrap case',
+    [case['source'] for case in shared['cases']] == ['bootstrap'],
+    shared['cases'],
 )
-check('bot file carries no customer chat text', CHAT_TEXT not in pub_p.read_text(encoding='utf-8'))
+check('backed-up bot file quotes no customer chat', CUSTOMER_LINE not in text_of(BOT_JSON))
 check(
-    'private file: the chat cases (auto and owner), not the bootstrap one',
-    sorted(c['source'] for c in priv['cases']) == ['auto', 'owner']
-    and CHAT_TEXT in [c['text'] for c in priv['cases']],
+    'private bot file holds the chat cases (auto and owner) and not the bootstrap one',
+    sorted(case['source'] for case in private['cases']) == ['auto', 'owner']
+    and CUSTOMER_LINE in [case['text'] for case in private['cases']],
 )
-check('bot file keeps no machine-local bot id', bot_a not in pub_p.read_text(encoding='utf-8'))
+check('backed-up bot file has no machine-local bot id', first_bot not in text_of(BOT_JSON))
 
-# ---- 3. unchanged data: no rewrite ----
-s1, s2 = sha(pub_p), sha(priv_p)
-m1 = pub_p.stat().st_mtime_ns
-rep = LM.sync_all()
-check('unchanged data: nothing written', not rep.get('wrote'), rep)
+# Part 3: a second sync with nothing new must not touch the files.
+shared_digest, private_digest = digest(BOT_JSON), digest(BOT_PRIVATE)
+shared_mtime = BOT_JSON.stat().st_mtime_ns
+report = learned_mirror.sync_all()
+check('nothing new: sync reports no writes', not report.get('wrote'), report)
 check(
-    'unchanged data: files byte-identical',
-    sha(pub_p) == s1 and sha(priv_p) == s2 and pub_p.stat().st_mtime_ns == m1,
+    'nothing new: both files keep their bytes and mtime',
+    digest(BOT_JSON) == shared_digest
+    and digest(BOT_PRIVATE) == private_digest
+    and BOT_JSON.stat().st_mtime_ns == shared_mtime,
 )
 
-# ---- 4. agent knowledge ----
-rs = resonance_store.GoalStore(Path(STATE_A) / 'resonance.sqlite3')
-ts = team_store.TeamStore(Path(STATE_A) / 'team.sqlite3')
-team_a = ts.create_team(ROOT_B, 'Launch', '', 'sess-a')['team_id']
-key_a = rs.agent_register(resonance_store.Principal('owner', 'owner', ROOT_B), 'sales')['agent_key']
-AL.add(
-    rs,
-    agent_key=key_a,
-    scope=f'dm:{key_a}',
-    kind='method',
-    text='Answer in short bullets',
-    source='self',
-    at=NOW,
-)
-gone = AL.add(
-    rs,
-    agent_key=key_a,
-    scope=f'dm:{key_a}',
-    kind='method',
-    text='Use a formal tone',
-    source='self',
-    at=NOW + 1,
-)
-AL.revoke(rs, gone, by='owner', reason='owner disliked it', at=NOW + 2)
-AL.add(
-    rs,
-    agent_key=key_a,
-    scope=f'team:{team_a}',
+# Part 4: what an agent learned, in a direct chat and inside a team.
+goals = resonance_store.GoalStore(Path(FIRST_STATE) / 'resonance.sqlite3')
+teams = team_store.TeamStore(Path(FIRST_STATE) / 'team.sqlite3')
+first_team = teams.create_team(SHOP_ROOT, 'Launch', '', 'sess-a')['team_id']
+first_key = goals.agent_register(owner_of_shop(), 'sales')['agent_key']
+teach_agent(goals, first_key, f'dm:{first_key}', 'Answer in short bullets', at=T0)
+disliked = teach_agent(goals, first_key, f'dm:{first_key}', 'Use a formal tone', at=T0 + 1)
+agent_lessons.revoke(goals, disliked, by='owner', reason='owner disliked it', at=T0 + 2)
+teach_agent(
+    goals,
+    first_key,
+    f'team:{first_team}',
+    'Wait for the leader in Launch',
     kind='collab',
-    text='Wait for the leader in Launch',
-    source='self',
-    at=NOW + 3,
+    at=T0 + 3,
 )
-with rs._Tx(rs) as c:
-    rs._insert_lesson(c, ROOT_B, key_a, 'presentation', 'length', 'full', 'short', 'active', NOW)
-js = agent_judge_store.JudgeStore(Path(STATE_A) / agent_judge_store.STORE_NAME)
-js.upsert_profile(key_a, role_text='Sales helper', eagerness='high', source='owner', now=NOW)
-js.set_offset(key_a, f'dm:{key_a}', 0.1, now=NOW)
-js.add_case(
-    key_a,
-    f'team:{team_a}',
+with goals._Tx(goals) as tx:
+    goals._insert_lesson(
+        tx, SHOP_ROOT, first_key, 'presentation', 'length', 'full', 'short', 'active', T0
+    )
+judges = agent_judge_store.JudgeStore(Path(FIRST_STATE) / agent_judge_store.STORE_NAME)
+judges.upsert_profile(first_key, role_text='Sales helper', eagerness='high', source='owner', now=T0)
+judges.set_offset(first_key, f'dm:{first_key}', 0.1, now=T0)
+judges.add_case(
+    first_key,
+    f'team:{first_team}',
     text_sha='abc123',
     features={'excerpt': 'team chat line'},
     label='speak',
     weight=1.0,
     decision_id=None,
     source='owner',
-    now=NOW,
+    now=T0,
 )
-LM.sync_all()
-apub_p, apriv_p = LEARNED / 'agents' / 'sales.json', LEARNED / 'agents' / 'sales.private.json'
-check('export writes the agent file', apub_p.is_file())
-apub = json.loads(apub_p.read_text(encoding='utf-8'))
-scopes = sorted((x['scope'], x['status']) for x in apub['lessons'])
+learned_mirror.sync_all()
+check('the agent file is written', AGENT_JSON.is_file())
+agent_shared = json_of(AGENT_JSON)
+scope_status = sorted((lesson['scope'], lesson['status']) for lesson in agent_shared['lessons'])
 check(
-    'agent file: dm and team scopes remapped, revoked kept',
-    scopes == [('dm', 'active'), ('dm', 'revoked'), ('team-name:Launch', 'active')],
-    scopes,
+    'agent file: dm and team scopes made portable, the revoked lesson kept',
+    scope_status == [('dm', 'active'), ('dm', 'revoked'), ('team-name:Launch', 'active')],
+    scope_status,
 )
+agent_text = text_of(AGENT_JSON)
 check(
-    'agent file keeps no agent key or team id',
-    key_a not in apub_p.read_text(encoding='utf-8')
-    and team_a not in apub_p.read_text(encoding='utf-8'),
-)
-check(
-    'agent file: presentation and judge profile',
-    apub['presentation'][0]['to_value'] == 'short'
-    and apub['judge']['profile']['eagerness'] == 'high',
+    'agent file has neither the agent key nor the team id',
+    first_key not in agent_text and first_team not in agent_text,
 )
 check(
-    'agent judge cases (chat excerpt) only in the private file',
-    apriv_p.is_file()
-    and 'team chat line' in apriv_p.read_text(encoding='utf-8')
-    and 'team chat line' not in apub_p.read_text(encoding='utf-8'),
+    'agent file: presentation lesson and judge profile',
+    agent_shared['presentation'][0]['to_value'] == 'short'
+    and agent_shared['judge']['profile']['eagerness'] == 'high',
+)
+check(
+    'judge cases quoting team chat go only to the private agent file',
+    AGENT_PRIVATE.is_file()
+    and 'team chat line' in text_of(AGENT_PRIVATE)
+    and 'team chat line' not in text_of(AGENT_JSON),
 )
 
-# ---- 5. two bots with the same slug in one brain: not mirrored ----
-twin1, twin2 = make_bot('Twin'), make_bot('Twin')
-rps.add_lesson(twin1, 'twin lesson', NOW)
-LM.sync_all()
-check('ambiguous bot slug: no file', not (LEARNED / 'bots' / 'twin.json').exists())
-chatbot_store.delete_bot(twin2)
-chatbot_store.delete_bot(twin1)
-pub_before_restore = pub_p.read_bytes()
+# Part 5: two bots sharing one slug in a brain cannot be told apart, so neither is mirrored.
+twin_one = new_bot('Twin')
+twin_two = new_bot('Twin')
+policy.add_lesson(twin_one, 'twin lesson', T0)
+learned_mirror.sync_all()
+check('shared slug: no twin file written', not (MIRROR / 'bots' / 'twin.json').exists())
+for twin in (twin_two, twin_one):
+    chatbot_store.delete_bot(twin)
+shared_bytes_before_move = BOT_JSON.read_bytes()
 
-# ---- 6. a fresh machine: new STATE_DIR, same brain folder ----
-STATE_B = tempfile.mkdtemp(prefix='naota-lm-b-')
-use_state(STATE_B)
-LM.sync_all()
+# Part 6: open the same brain folder on a new machine with an empty STATE_DIR.
+SECOND_STATE = tempfile.mkdtemp(prefix='naota-lm-b-')
+move_to_machine(SECOND_STATE)
+learned_mirror.sync_all()
 check(
-    'fresh machine, nothing local yet: no store created',
-    stores_in(STATE_B) == [],
-    stores_in(STATE_B),
+    'new machine before any bot exists: no store opened',
+    sqlite_files(SECOND_STATE) == [],
+    sqlite_files(SECOND_STATE),
 )
 check(
-    'fresh machine: mirror files left alone',
-    pub_p.read_bytes() == pub_before_restore and priv_p.is_file(),
+    'new machine: the mirror files stay as they were',
+    BOT_JSON.read_bytes() == shared_bytes_before_move and BOT_PRIVATE.is_file(),
 )
-ts_b = team_store.TeamStore(Path(STATE_B) / 'team.sqlite3')
-team_b = ts_b.create_team(ROOT_B, 'Launch', '', 'sess-b')['team_id']
-bot_b = make_bot()  # imports at creation
-check('new bot has a different id', bot_b != bot_a)
+second_teams = team_store.TeamStore(Path(SECOND_STATE) / 'team.sqlite3')
+second_team = second_teams.create_team(SHOP_ROOT, 'Launch', '', 'sess-b')['team_id']
+second_bot = new_bot()  # creating the bot pulls the mirror in
+check('the recreated bot gets a new id', second_bot != first_bot)
 check(
-    'import: lessons',
-    [x['text'] for x in rps.list_lessons(bot_b)]
-    == ['Stay quiet when two customers talk to each other'],
+    'restored: bot lessons',
+    [lesson['text'] for lesson in policy.list_lessons(second_bot)] == [QUIET_LESSON],
 )
-check('import: tuning', rps.get_tuning(bot_b) == {'threshold': '0.6'})
-offs = rps.list_offsets(bot_b)
+check('restored: bot tuning', policy.get_tuning(second_bot) == {'threshold': '0.6'})
+restored_offsets = policy.list_offsets(second_bot)
 check(
-    'import: threshold offset with its age',
-    len(offs) == 1
-    and offs[0]['chat_id'] == 'group-1'
-    and offs[0]['offset'] == 0.25
-    and offs[0]['updated_ts'] == NOW,
-    offs,
+    'restored: the threshold offset keeps its timestamp',
+    len(restored_offsets) == 1
+    and restored_offsets[0]['chat_id'] == 'group-1'
+    and restored_offsets[0]['offset'] == 0.25
+    and restored_offsets[0]['updated_ts'] == T0,
+    restored_offsets,
 )
-check('import: role profile', (rps.get_role_profile(bot_b) or {}).get('agent_hash') == 'hash1')
 check(
-    'import: bootstrap and private cases',
-    rps.count_cases(bot_b, 'bootstrap') == 1
-    and rps.count_cases(bot_b, 'auto') == 1
-    and rps.count_cases(bot_b, 'owner') == 1,
+    'restored: role profile',
+    (policy.get_role_profile(second_bot) or {}).get('agent_hash') == 'hash1',
 )
-rs_b = resonance_store.GoalStore(Path(STATE_B) / 'resonance.sqlite3')
-key_b = rs_b.agent_register(resonance_store.Principal('owner', 'owner', ROOT_B), 'sales')[
-    'agent_key'
-]
-check('new agent key', key_b != key_a)
-rows = AL.lessons(rs_b, key_b, status=None)
-got = sorted((r['scope'], r['status'], r['text']) for r in rows)
 check(
-    'import: agent lessons remapped to the new key and team',
-    got
+    'restored: the bootstrap case plus both private cases',
+    policy.count_cases(second_bot, 'bootstrap') == 1
+    and policy.count_cases(second_bot, 'auto') == 1
+    and policy.count_cases(second_bot, 'owner') == 1,
+)
+second_goals = resonance_store.GoalStore(Path(SECOND_STATE) / 'resonance.sqlite3')
+second_key = second_goals.agent_register(owner_of_shop(), 'sales')['agent_key']
+check('the re-registered agent gets a new key', second_key != first_key)
+second_lessons = agent_lessons.lessons(second_goals, second_key, status=None)
+restored_lessons = sorted(
+    (lesson['scope'], lesson['status'], lesson['text']) for lesson in second_lessons
+)
+check(
+    'restored: agent lessons point at the new key and the new team',
+    restored_lessons
     == [
-        (f'dm:{key_b}', 'active', 'Answer in short bullets'),
-        (f'dm:{key_b}', 'revoked', 'Use a formal tone'),
-        (f'team:{team_b}', 'active', 'Wait for the leader in Launch'),
+        (f'dm:{second_key}', 'active', 'Answer in short bullets'),
+        (f'dm:{second_key}', 'revoked', 'Use a formal tone'),
+        (f'team:{second_team}', 'active', 'Wait for the leader in Launch'),
     ],
-    got,
+    restored_lessons,
 )
-blocked = AL.add(
-    rs_b,
-    agent_key=key_b,
-    scope=f'dm:{key_b}',
-    kind='method',
-    text='Use a formal tone',
-    source='self',
+relearned = teach_agent(second_goals, second_key, f'dm:{second_key}', 'Use a formal tone')
+check(
+    'restored: a revoked lesson still refuses to be learned again',
+    agent_lessons.get(second_goals, relearned)['status'] == 'revoked',
 )
 check(
-    'import: a revoked lesson still blocks re-learning',
-    AL.get(rs_b, blocked)['status'] == 'revoked',
+    'restored: presentation lesson',
+    second_goals.presentation(SHOP_ROOT, second_key) == {'length': 'short'},
 )
-check('import: presentation lesson', rs_b.presentation(ROOT_B, key_b) == {'length': 'short'})
-js_b = agent_judge_store.JudgeStore(Path(STATE_B) / agent_judge_store.STORE_NAME)
+second_judges = agent_judge_store.JudgeStore(Path(SECOND_STATE) / agent_judge_store.STORE_NAME)
+restored_profile = second_judges.profile(second_key)
 check(
-    'import: agent judge profile',
-    js_b.profile(key_b)['eagerness'] == 'high'
-    and js_b.profile(key_b)['role_text'] == 'Sales helper',
-)
-check(
-    'import: agent judge offset',
-    abs(js_b.offsets(key_b, now=NOW).get(f'dm:{key_b}', 0) - 0.1) < 1e-9,
+    'restored: judge profile',
+    restored_profile['eagerness'] == 'high' and restored_profile['role_text'] == 'Sales helper',
 )
 check(
-    'import: agent judge case in the remapped team', len(js_b.cases(key_b, f'team:{team_b}')) == 1
+    'restored: judge offset',
+    abs(second_judges.offsets(second_key, now=T0).get(f'dm:{second_key}', 0) - 0.1) < 1e-9,
+)
+check(
+    'restored: the judge case lands in the new team',
+    len(second_judges.cases(second_key, f'team:{second_team}')) == 1,
 )
 
-# ---- 7. import runs once ----
-with sqlite3.connect(str(rps.db_path())) as con:
-    con.execute('DELETE FROM lessons WHERE bot_id=?', (bot_b,))
-rep = LM.sync_all()
+# Part 7: a restore happens only once per file.
+with sqlite3.connect(str(policy.db_path())) as db:
+    db.execute('DELETE FROM lessons WHERE bot_id=?', (second_bot,))
+report = learned_mirror.sync_all()
 check(
-    'import runs once: an emptied store is not refilled from the same file',
-    not rep.get('imported') and rps.list_lessons(bot_b) == [],
-    rep,
+    'one-time restore: emptying the store does not pull the same file in again',
+    not report.get('imported') and policy.list_lessons(second_bot) == [],
+    report,
 )
-state = json.loads((Path(STATE_B) / LM.STATE_NAME).read_text(encoding='utf-8'))
-check('import recorded in STATE_DIR', any(v.get('imported') for v in state['files'].values()))
-
-# ---- 8. forget and delete reach the mirror ----
-rps.forget(bot_b)
-LM.sync_bot(bot_b, force=True)
-check('forget: private file removed', not priv_p.exists())
-pub = json.loads(pub_p.read_text(encoding='utf-8'))
+mirror_state = json_of(Path(SECOND_STATE) / learned_mirror.STATE_NAME)
 check(
-    'forget: bot file keeps only what forget keeps',
-    pub['lessons'] == []
-    and pub['tuning'] == {}
-    and [c['source'] for c in pub['cases']] == ['bootstrap'],
-)
-chatbot_store.delete_bot(bot_b)
-check('delete bot: bot files removed', not pub_p.exists() and not priv_p.exists())
-AL.revoke(rs_b, [r for r in rows if r['text'] == 'Answer in short bullets'][0]['id'], by='owner')
-LM.sync_all()
-apub = json.loads(apub_p.read_text(encoding='utf-8'))
-check(
-    'agent revoke shows in the next export',
-    {x['text']: x['status'] for x in apub['lessons']}.get('Answer in short bullets') == 'revoked',
+    'the restore is recorded in STATE_DIR',
+    any(entry.get('imported') for entry in mirror_state['files'].values()),
 )
 
-# ---- 9. backup and .gitignore keep private files out ----
+# Part 8: forgetting, deleting and revoking all reach the mirror.
+policy.forget(second_bot)
+learned_mirror.sync_bot(second_bot, force=True)
+check('forget: the private bot file is gone', not BOT_PRIVATE.exists())
+shared = json_of(BOT_JSON)
 check(
-    'backup skips Naota/learned/bots/x.private.json',
-    git_brain._backup_skip('Shop/Naota/learned/bots/x.private.json') is True,
+    'forget: the backed-up bot file keeps only what forget keeps',
+    shared['lessons'] == []
+    and shared['tuning'] == {}
+    and [case['source'] for case in shared['cases']] == ['bootstrap'],
 )
-check(
-    'backup skips Naota/learned/agents/x.private.json',
-    git_brain._backup_skip('Shop/Naota/learned/agents/x.private.json') is True,
+chatbot_store.delete_bot(second_bot)
+check('deleting the bot removes both bot files', not BOT_JSON.exists() and not BOT_PRIVATE.exists())
+bullets_id = next(
+    lesson['id'] for lesson in second_lessons if lesson['text'] == 'Answer in short bullets'
 )
+agent_lessons.revoke(second_goals, bullets_id, by='owner')
+learned_mirror.sync_all()
+status_by_text = {lesson['text']: lesson['status'] for lesson in json_of(AGENT_JSON)['lessons']}
 check(
-    'backup keeps Naota/learned/bots/x.json',
-    git_brain._backup_skip('Shop/Naota/learned/bots/x.json') is False,
+    'a revoked agent lesson shows up in the next export',
+    status_by_text.get('Answer in short bullets') == 'revoked',
 )
+
+# Part 9: the backup filter and the managed .gitignore keep private files out of git.
+BACKUP_CASES = [
+    (
+        'backup skips Naota/learned/bots/x.private.json',
+        'Shop/Naota/learned/bots/x.private.json',
+        True,
+    ),
+    (
+        'backup skips Naota/learned/agents/x.private.json',
+        'Shop/Naota/learned/agents/x.private.json',
+        True,
+    ),
+    ('backup keeps Naota/learned/bots/x.json', 'Shop/Naota/learned/bots/x.json', False),
+    ('backup keeps a .private.json outside Naota/learned', 'Shop/notes/a.private.json', False),
+]
+for label, rel_path, skipped in BACKUP_CASES:
+    check(label, git_brain._backup_skip(rel_path) is skipped)
 check(
-    'backup keeps a .private.json outside Naota/learned',
-    git_brain._backup_skip('Shop/notes/a.private.json') is False,
-)
-check(
-    'managed .gitignore names the private learned files',
+    'the managed .gitignore lists the private learned files',
     'Naota/learned/**/*.private.json' in git_brain._GITIGNORE,
 )
 if shutil.which('git'):
@@ -386,16 +404,17 @@ if shutil.which('git'):
     subprocess.run(['git', 'init', '-q', str(repo)], check=True)
     git_brain._ensure_gitignore_lines(str(repo))
 
-    def ignored(rel):
-        return subprocess.run(['git', '-C', str(repo), 'check-ignore', '-q', rel]).returncode == 0
+    def git_ignores(rel_path):
+        probe = subprocess.run(['git', '-C', str(repo), 'check-ignore', '-q', rel_path])
+        return probe.returncode == 0
 
     check(
         'git ignores Naota/learned/bots/x.private.json',
-        ignored('Naota/learned/bots/x.private.json'),
+        git_ignores('Naota/learned/bots/x.private.json'),
     )
-    check('git keeps Naota/learned/bots/x.json', not ignored('Naota/learned/bots/x.json'))
+    check('git tracks Naota/learned/bots/x.json', not git_ignores('Naota/learned/bots/x.json'))
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if failures:
+    print(f'\n{len(failures)} FAIL')
     sys.exit(1)
 print('\nall ok')

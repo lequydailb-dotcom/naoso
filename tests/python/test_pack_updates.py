@@ -1,14 +1,16 @@
-"""Store packs with a newer version ring the bell.
+"""A newer Store version of an installed pack shows up in the bell.
 
-    python tests/run.py pack_updates      (no network: fake catalog, temporary state)
+    python tests/run.py pack_updates      (offline: a fake catalog and a throwaway state dir)
 
-Plugin packs with a newer version in the store must raise a notice. Guards: only installed
-packs, a real newer number (numeric compare), one notice per new version, a stale catalog never used, the scheduler
-keeps its own rhythm, and the bell item opens the Store.
+When the Store carries a newer version of a plugin pack, the owner gets a notice. Held here:
+only installed packs count; "newer" means a numerically larger version; each new version
+rings once; a stale catalog is never announced; the check keeps its own pace; and the bell
+entry opens the Store.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import json
 import os
 import tempfile
 
@@ -18,139 +20,154 @@ import pack_install  # noqa: E402
 import pack_updates as PU  # noqa: E402
 import packs_store  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:300] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:300] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-STORE = [
+def read(*parts):
+    return ROOT.joinpath(*parts).read_text(encoding='utf-8')
+
+
+CATALOG = [
     {'id': 'naota.zalo', 'name': {'vi': 'Zalo cá nhân', 'en': 'Personal Zalo'}, 'version': '1.4.0'},
     {'id': 'naota.crm', 'name': {'en': 'Customer CRM'}, 'version': '1.10.0'},
     {'id': 'naota.old', 'name': {'en': 'Old'}, 'version': '0.9.0'},
     {'id': 'naota.not-installed', 'name': {'en': 'Other'}, 'version': '2.0.0'},
 ]
-INSTALLED = {
+ON_MACHINE = {
     'naota.zalo': {'version': '1.3.0'},
     'naota.crm': {'version': '1.9.0'},
     'naota.old': {'version': '1.0.0'},
 }
 
-ups = PU.find_updates(STORE, INSTALLED)
-ids = {u['id']: u for u in ups}
+# ---- which packs count as updates ------------------------------------------------------------
+updates = PU.find_updates(CATALOG, ON_MACHINE)
+by_id = {update['id']: update for update in updates}
+zalo = by_id.get('naota.zalo') or {}
 check(
-    'an installed pack with a newer Store version is an update',
-    'naota.zalo' in ids
-    and ids['naota.zalo']['from'] == '1.3.0'
-    and ids['naota.zalo']['to'] == '1.4.0',
-    ups,
+    'installed pack with a higher Store version is reported',
+    'naota.zalo' in by_id and zalo['from'] == '1.3.0' and zalo['to'] == '1.4.0',
+    updates,
 )
-check('versions compare as numbers: 1.10.0 is newer than 1.9.0', 'naota.crm' in ids)
-check('an older Store number is never an update', 'naota.old' not in ids)
-check('a pack that is not installed is not an update', 'naota.not-installed' not in ids)
+check('the comparison is numeric, 1.10.0 beats 1.9.0', 'naota.crm' in by_id)
+check('a lower Store version is not an update', 'naota.old' not in by_id)
+check('a pack that is not on the machine is not an update', 'naota.not-installed' not in by_id)
 
-item = PU.notify(ups)
+# ---- the bell notice ---------------------------------------------------------------------
+notice = PU.notify(updates)
+body = notice['body'] if notice else ''
 check(
-    'one bell notice for all new versions',
-    item and item.get('kind') == 'system' and item.get('channel') == PU.CHANNEL,
-    item,
-)
-check(
-    'it names each pack with old and new version',
-    item and '1.3.0 → 1.4.0' in item['body'] and '1.9.0 → 1.10.0' in item['body'],
-    item and item['body'],
+    'all new versions share one bell notice',
+    notice and notice.get('kind') == 'system' and notice.get('channel') == PU.CHANNEL,
+    notice,
 )
 check(
-    'the notice rings by default (not filed under Filtered)',
-    item and not item.get('filtered') and not item.get('read'),
-    item,
+    'each pack appears with its old and new version',
+    notice and '1.3.0 → 1.4.0' in body and '1.9.0 → 1.10.0' in body,
+    notice and body,
 )
 check(
-    'it says Naota never updates on its own',
-    item and ('không tự cập nhật' in item['body'] or 'never updates on its own' in item['body']),
+    'it rings out of the box instead of landing in Filtered',
+    notice and not notice.get('filtered') and not notice.get('read'),
+    notice,
 )
-check('the same versions do not ring again', PU.notify(ups) is None)
-again = PU.notify([dict(ids['naota.zalo'], to='1.5.0')])
 check(
-    'the next version of a pack rings again', again is not None and '1.5.0' in again['body'], again
+    'it states that Naota does not update by itself',
+    notice and ('không tự cập nhật' in body or 'never updates on its own' in body),
+)
+check('ringing twice for the same versions does not happen', PU.notify(updates) is None)
+next_version = PU.notify([dict(zalo, to='1.5.0')])
+check(
+    'a further version of the same pack rings again',
+    next_version is not None and '1.5.0' in next_version['body'],
+    next_version,
 )
 
-# The scheduler rhythm and the stale-catalog rule.
-CALLS = []
+# ---- pace of the check, and stale catalogs -----------------------------------------------
+catalog_reads = []
+catalog_state = {'stale': False, 'version': '1.6.0'}
 
 
-async def fake_lay(lam_moi=False):
-    CALLS.append(1)
-    return {'ok': True, 'stale': STALE[0], 'packs': [dict(STORE[0], version=VER[0])]}
+async def fake_catalog(lam_moi=False):
+    catalog_reads.append(1)
+    newest = dict(CATALOG[0], version=catalog_state['version'])
+    return {'ok': True, 'stale': catalog_state['stale'], 'packs': [newest]}
 
 
-STALE, VER = [False], ['1.6.0']
-packs_store.lay = fake_lay
+packs_store.lay = fake_catalog
 pack_install.doc_so = lambda: {'naota.zalo': {'version': '1.3.0'}}
-t0 = 1_900_000_000.0
-asyncio.run(PU.on_open(t0))
+opened_at = 1_900_000_000.0
+
+
+def open_dashboard(at):
+    asyncio.run(PU.on_open(at))
+
+
+open_dashboard(opened_at)
 check(
-    'opening the dashboard checks and announces',
-    len(CALLS) == 1 and PU._load().get('naota.zalo') == '1.6.0',
+    'the first dashboard open runs the check and announces',
+    len(catalog_reads) == 1 and PU._load().get('naota.zalo') == '1.6.0',
     PU._load(),
 )
-asyncio.run(PU.on_open(t0 + 60))
-check('opening it again within six hours does nothing', len(CALLS) == 1)
-STALE[0], VER[0] = True, '1.7.0'
-asyncio.run(PU.on_open(t0 + PU.INTERVAL + 5))
+open_dashboard(opened_at + 60)
+check('a second open inside six hours skips the check', len(catalog_reads) == 1)
+catalog_state.update(stale=True, version='1.7.0')
+open_dashboard(opened_at + PU.INTERVAL + 5)
 check(
-    'a stale catalog is read but never announced',
-    len(CALLS) == 2 and PU._load().get('naota.zalo') == '1.6.0',
-    (len(CALLS), PU._load()),
+    'a stale catalog is fetched but not announced',
+    len(catalog_reads) == 2 and PU._load().get('naota.zalo') == '1.6.0',
+    (len(catalog_reads), PU._load()),
 )
 
-# No background scan. Nothing on the scheduler loop; the dashboard opening drives it.
-src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+# ---- wiring: no timer, the dashboard open triggers it, the bell opens the Store --------------
+main_source = read('server', 'main.py')
 check(
-    'no timer runs the Store check any more',
-    'pack_updates.tick' not in src and not hasattr(PU, 'tick'),
+    'no scheduler timer runs the Store check',
+    'pack_updates.tick' not in main_source and not hasattr(PU, 'tick'),
 )
+version_route = main_source[main_source.index('@app.get("/version")') :][:800]
 check(
-    'the check rides on the dashboard opening (/version)',
-    'asyncio.create_task(pack_updates.on_open())' in src[src.index('@app.get("/version")') :][:800],
+    'the check is started by the dashboard open (/version)',
+    'asyncio.create_task(pack_updates.on_open())' in version_route,
 )
-nj = (ROOT / 'dashboard' / 'notifications.js').read_text(encoding='utf-8')
+notifications_js = read('dashboard', 'notifications.js')
 check(
-    'pressing the notice opens the Naota Store on the packs with an update',
-    "item.channel === 'store:updates'" in nj
-    and "window.NaotaPacks.moKho('all', '', '', '', true)" in nj,
+    'clicking the notice opens the Naota Store filtered to packs with an update',
+    "item.channel === 'store:updates'" in notifications_js
+    and "window.NaotaPacks.moKho('all', '', '', '', true)" in notifications_js,
 )
-pj = (ROOT / 'dashboard' / 'packs.js').read_text(encoding='utf-8')
+packs_js = read('dashboard', 'packs.js')
 check(
-    "moKho can open on the 'has an update' group",
-    'function moKho(kind, fromPage, fromLabel, query, onlyUpdates)' in pj
-    and '_openUpdatesNext = !!onlyUpdates' in pj
-    and 'store.group = onlyUpdates ? GROUP_UPDATES : GROUP_ALL' in pj,
-)
-import json  # noqa: E402
-
-vi = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
-en = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
-check('noti.open_store in vi and en', vi.get('noti.open_store') and en.get('noti.open_store'))
-check(
-    'no em dash in the new files',
-    all(
-        chr(0x2014) not in p.read_text(encoding='utf-8')
-        for p in (
-            ROOT / 'server' / 'pack_updates.py',
-            ROOT / 'tests' / 'python' / 'test_pack_updates.py',
-        )
-    ),
+    "moKho knows how to open on the 'has an update' group",
+    'function moKho(kind, fromPage, fromLabel, query, onlyUpdates)' in packs_js
+    and '_openUpdatesNext = !!onlyUpdates' in packs_js
+    and 'store.group = onlyUpdates ? GROUP_UPDATES : GROUP_ALL' in packs_js,
 )
 
-if fails:
-    print(f'\nFAIL - test_pack_updates: {len(fails)}: ' + '; '.join(fails))
+vi_strings = json.loads(read('dashboard', 'i18n', 'vi.json'))
+en_strings = json.loads(read('dashboard', 'i18n', 'en.json'))
+check(
+    'both vi and en define noti.open_store',
+    vi_strings.get('noti.open_store') and en_strings.get('noti.open_store'),
+)
+NEW_FILES = (
+    ROOT / 'server' / 'pack_updates.py',
+    ROOT / 'tests' / 'python' / 'test_pack_updates.py',
+)
+check(
+    'the new files contain no em dash',
+    all(chr(0x2014) not in path.read_text(encoding='utf-8') for path in NEW_FILES),
+)
+
+if failures:
+    print(f'\nFAIL - test_pack_updates: {len(failures)}: ' + '; '.join(failures))
     raise SystemExit(1)
 print('\nOK - test_pack_updates: all pass')

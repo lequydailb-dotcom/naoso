@@ -1,14 +1,16 @@
-"""Switching the OpenAI-compatible base URL must not carry the saved API key to the new host.
+"""Pointing the OpenAI-compatible provider at a new base URL must not send the saved key along.
 
-Sequence exercised: connect to one endpoint with a key, then point at a different endpoint
-with the key box left empty. The stored key belongs to the first host only, so the probe to
-the second host goes out with no real key, and a rejected endpoint is reported as such.
+The scenario: connect to one endpoint with a key, then switch to a different endpoint while the
+key field is left blank. The stored key was given for the first host only, so the probe to the
+second host carries no real key, and an endpoint that refuses the connection is reported as a
+failure without touching the last working settings.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
 import asyncio
 import os
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-oc-connect-')
@@ -20,64 +22,66 @@ FIRST_BASE = 'https://first.example/v1'
 SECOND_BASE = 'https://second.example/v1'
 REJECTED_BASE = 'https://rejected.example/v1'
 
-# Every probe the fake client receives, as (url, Authorization header).
-probes = []
+# What the fake client was asked for: (url, Authorization header), in order.
+seen_probes = []
 
 
-class FakeRequest:
-    def __init__(self, body):
-        self.body = body
-
-    async def json(self):
-        return self.body
+MODEL_LIST = {'data': [{'id': 'test-model'}]}
 
 
-class FakeResponse:
-    def __init__(self, status_code=200):
-        self.status_code = status_code
+def form_request(payload):
+    """The endpoint only awaits request.json(), so that is all the stand-in offers."""
 
-    def json(self):
-        return {'data': [{'id': 'test-model'}]}
+    async def read_payload():
+        return payload
+
+    return SimpleNamespace(json=read_payload)
 
 
 class RecordingClient:
-    """Stands in for httpx.AsyncClient; the 'rejected' host answers 401."""
+    """Replaces httpx.AsyncClient. Any URL on the 'rejected' host gets a 401."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, **_options):
         pass
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *exc_info):
-        pass
+    async def __aexit__(self, *_exc_info):
+        return None
 
     async def get(self, url, headers):
-        probes.append((url, headers.get('Authorization')))
-        return FakeResponse(401 if 'rejected.example' in url else 200)
+        seen_probes.append((url, headers.get('Authorization')))
+        status = 401 if 'rejected.example' in url else 200
+        return SimpleNamespace(status_code=status, json=lambda: MODEL_LIST)
 
 
 async def connect(base, key):
-    return await main.openai_compat_connect(FakeRequest({'base': base, 'key': key}))
+    reply = await main.openai_compat_connect(form_request({'base': base, 'key': key}))
+    return reply['ok']
 
 
-async def run_checks():
+async def scenario():
     with patch('httpx.AsyncClient', RecordingClient):
-        assert (await connect(FIRST_BASE, 'private-key'))['ok']
-        # Same new endpoint twice with an empty key box: neither attempt may reuse the old key.
-        assert (await connect(SECOND_BASE, ''))['ok']
-        assert (await connect(SECOND_BASE, ''))['ok']
-        assert not (await connect(REJECTED_BASE, 'new-key'))['ok']
+        assert await connect(FIRST_BASE, 'private-key')
+        # The new endpoint twice in a row with the key field blank: the old key may not be
+        # reused on either attempt.
+        assert await connect(SECOND_BASE, '')
+        assert await connect(SECOND_BASE, '')
+        assert not await connect(REJECTED_BASE, 'new-key')
 
-    assert probes[0] == ('https://first.example/v1/models', 'Bearer private-key')
-    assert probes[1] == ('https://second.example/v1/models', 'Bearer none'), probes[1]
-    assert probes[2] == ('https://second.example/v1/models', 'Bearer none')
+    first_probe, second_probe, repeat_probe = seen_probes[:3]
+    assert first_probe == ('https://first.example/v1/models', 'Bearer private-key')
+    assert second_probe == ('https://second.example/v1/models', 'Bearer none'), second_probe
+    assert repeat_probe == ('https://second.example/v1/models', 'Bearer none')
 
-    # The failed attempt must not have overwritten the last good settings.
-    saved = cfg.read_settings()['model']
-    assert saved['openai_compat_base'] == 'https://second.example/v1'
-    assert saved['openai_compat_key'] == '', 'Old key remained attached to the new endpoint'
+    # The refused attempt must leave the last working settings in place.
+    model_settings = cfg.read_settings()['model']
+    assert model_settings['openai_compat_base'] == 'https://second.example/v1'
+    assert (
+        model_settings['openai_compat_key'] == ''
+    ), 'Old key remained attached to the new endpoint'
 
 
-asyncio.run(run_checks())
+asyncio.run(scenario())
 print('OK - key stays bound to its original endpoint')

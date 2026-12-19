@@ -1,14 +1,16 @@
-"""An npx connector whose npm cache holds an outdated package list heals itself.
+"""An npx-launched connector recovers on its own when npm's cached version list is out of date.
 
-    python tests/run.py npm_stale_metadata      (offline; a fake MCP server plays the part of npx)
+Run alone, offline:  python tests/run.py npm_stale_metadata
+(a small fake MCP server stands in for npx)
 
-What happened: every zalo_* tool failed with "ETARGET No matching version found for
-zca-js@^2.4.0". The Zalo connector starts `npx -y --prefer-offline <naota-zalo tarball> mcp
-start` with HOME pointing at its own connector home, and that npm cache still had the zca-js
-version list from before 2.4.0 existed. `--prefer-offline` trusts a cached list no matter its
-age, so every start failed and Check simply relaunched the identical command. The repair: a
-start that fails this way flags the next start to use `--prefer-online` (which refreshes the
-list), and the Zalo CLI path retries once on its own.
+The incident: every zalo_* tool failed with "ETARGET No matching version found for
+zca-js@^2.4.0". The Zalo connector runs `npx -y --prefer-offline <naota-zalo tarball> mcp start`
+with HOME set to its private connector home, and the npm cache in there still held the zca-js
+version list from before 2.4.0 was published. `--prefer-offline` believes a cached list however
+old it is, so each start failed the same way and Check just relaunched the same command.
+
+The fix pinned here: a start that fails this way marks the following start to use
+`--prefer-online`, which refreshes the list, and the Zalo CLI path retries once by itself.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,22 +30,28 @@ ETARGET = (
     'npm error notarget In most cases you or one of your dependencies are requesting\n'
 )
 
-# A stand-in for npx: with --prefer-offline it fails exactly like npm on a stale cache;
-# with --prefer-online it completes the MCP handshake and lists one tool.
+# Fake npx. Started with --prefer-offline it fails the way npm does on a stale cache; with
+# --prefer-online it answers the MCP handshake and offers a single tool.
 FAKE_NPX_SOURCE = (
     r"""
 import json
 import sys
+
+
+def reply(request, result):
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+
+
 if "--prefer-online" not in sys.argv:
     sys.stderr.write(%r)
     sys.exit(1)
-for raw in sys.stdin:
-    msg = json.loads(raw)
-    if msg.get("method") == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}}), flush=True)
-    elif msg.get("method") == "tools/list":
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": [{"name": "zalo_ping"}]}}),
-              flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if method == "initialize":
+        reply(request, {"capabilities": {}})
+    elif method == "tools/list":
+        reply(request, {"tools": [{"name": "zalo_ping"}]})
 """
     % ETARGET
 )
@@ -52,130 +60,130 @@ TARBALL_ARGS = ['-y', '--prefer-offline', 'https://x/v1.16.0.tar.gz', 'mcp', 'st
 ZALO_SEND = (['msg', 'send'], ['T1', 'hi'])
 
 
-def test_detects_npm_stale_metadata_only():
-    assert npx_cache.stale_metadata(ETARGET)
-    assert npx_cache.stale_metadata('npm ERR! code ETARGET')
-    assert not npx_cache.stale_metadata("Error: Cannot find module 'ajv'")
-    assert not npx_cache.stale_metadata('')
-    # A stack trace that merely contains the letters "etarget" must not trigger a resend.
-    look_alike = 'TypeError: x is undefined\n    at deleteTarget (msg.js:12)'
+def test_only_npm_stale_metadata_is_recognised():
+    for real_failure in (ETARGET, 'npm ERR! code ETARGET'):
+        assert npx_cache.stale_metadata(real_failure)
+    for unrelated in ("Error: Cannot find module 'ajv'", ''):
+        assert not npx_cache.stale_metadata(unrelated)
+    # "etarget" hidden inside an ordinary word (deleteTarget) must not cause a CLI resend.
+    trace = 'TypeError: x is undefined\n    at deleteTarget (msg.js:12)'
     assert not npx_cache.stale_metadata(
-        look_alike
+        trace
     ), "a word that only contains 'etarget' must not rerun a CLI send"
 
 
-def test_online_args_swaps_only_prefer_offline():
-    expected = ['-y', '--prefer-online', 'https://x/v1.16.0.tar.gz', 'mcp', 'start']
-    assert npx_cache.online_args(TARBALL_ARGS) == expected
+def test_online_args_replaces_just_the_offline_flag():
+    swapped = ['-y', '--prefer-online', 'https://x/v1.16.0.tar.gz', 'mcp', 'start']
+    assert npx_cache.online_args(TARBALL_ARGS) == swapped
     assert npx_cache.online_args(['-y', 'pkg']) == ['-y', 'pkg']
 
 
-def write_fake_npx() -> Path:
-    script = Path(tempfile.mkdtemp(prefix='naota-npm-stale-')) / 'fake_npx.py'
+def fake_npx_script() -> Path:
+    folder = Path(tempfile.mkdtemp(prefix='naota-npm-stale-'))
+    script = folder / 'fake_npx.py'
     script.write_text(FAKE_NPX_SOURCE, encoding='utf-8')
     return script
 
 
-def test_a_failed_start_on_stale_metadata_makes_the_next_one_online():
-    script = write_fake_npx()
+def test_stale_failure_switches_the_following_start_online():
+    script = fake_npx_script()
     argv = [str(script), '-y', '--prefer-offline', 'pkg', 'mcp', 'start']
     pool_key = 'zalo-test-2273'
     npx_cache.online_done(pool_key)
 
-    def new_session():
+    def open_session():
         return mcp_client.McpStdioSession(sys.executable, argv, key=pool_key)
 
-    async def scenario():
-        stale = new_session()
+    async def stale_start_fails():
+        session = open_session()
         try:
-            await stale.ensure_init()
-            raise AssertionError('the stale start must fail')
-        except AssertionError:
-            raise
+            await session.ensure_init()
         except Exception:
-            pass
+            return
         finally:
-            await stale.close()
+            await session.close()
+        raise AssertionError('the stale start must fail')
+
+    async def scenario():
+        await stale_start_fails()
         assert npx_cache.online_pending(
             pool_key
         ), 'the failure is remembered for the next start, not on the session'
 
-        # The pool throws away a session whose handshake failed; the replacement starts online.
-        refreshed = new_session()
+        # The pool drops a session whose handshake failed; the one that replaces it goes online.
+        replacement = open_session()
         try:
-            assert '--prefer-online' in refreshed._argv()
-            tools = await refreshed.list_tools()
-            assert [tool['name'] for tool in tools] == ['zalo_ping']
+            assert '--prefer-online' in replacement._argv()
+            listed = await replacement.list_tools()
+            assert [tool['name'] for tool in listed] == ['zalo_ping']
         finally:
-            await refreshed.close()
+            await replacement.close()
         assert not npx_cache.online_pending(
             pool_key
         ), 'once through, later starts go back to --prefer-offline'
 
-        later = new_session()
-        later_argv = later._argv()
-        assert '--prefer-offline' in later_argv and '--prefer-online' not in later_argv
+        next_argv = open_session()._argv()
+        assert '--prefer-offline' in next_argv and '--prefer-online' not in next_argv
 
     asyncio.run(scenario())
 
 
-def test_check_names_the_stale_cache_for_an_npx_connector():
-    npx_conn = {'command': 'npx', 'args': list(TARBALL_ARGS)}
-    kind, message = connect_health.classify_error(
-        'RuntimeError: process đóng stdout (' + ETARGET + ')', npx_conn
-    )
+def test_check_reports_the_stale_cache_for_npx_only():
+    tarball_connection = {'command': 'npx', 'args': list(TARBALL_ARGS)}
+    closed_stdout = 'RuntimeError: process đóng stdout (' + ETARGET + ')'
+    kind, message = connect_health.classify_error(closed_stdout, tarball_connection)
     assert kind == 'install' and 'npm' in message
 
     kind, _ = connect_health.classify_error(ETARGET, {'command': 'uvx', 'args': ['x']})
     assert kind != 'install', 'only an npx connection can be repaired this way'
 
-    # Pinned version with no --prefer-offline: refreshing the cache cannot help.
-    _, message = connect_health.classify_error(
-        ETARGET, {'command': 'npx', 'args': ['-y', 'some-mcp@9.9.9']}
-    )
+    # A pinned version launched without --prefer-offline: a cache refresh cannot help there.
+    pinned = {'command': 'npx', 'args': ['-y', 'some-mcp@9.9.9']}
+    _, message = connect_health.classify_error(ETARGET, pinned)
     assert (
         'danh sách phiên bản cũ' not in message
     ), 'without --prefer-offline a fresh start changes nothing: the version is really missing'
 
 
-def stub_zalo_cli(monkeypatch, fake_run):
-    """Route zalo_cli through npx and replace the process runner with `fake_run`."""
-    monkeypatch.setattr(zalo_cli, 'direct_command', lambda: None)
-    monkeypatch.setattr(zalo_cli, 'start_install', lambda: None)
-    monkeypatch.setattr(zalo_cli, 'npx_command', lambda: ['npx'])
-    monkeypatch.setattr(zalo_cli, 'run', fake_run)
+def route_zalo_cli_through(monkeypatch, fake_run):
+    """Make zalo_cli launch through npx, with `fake_run` in place of the real process runner."""
+    replacements = {
+        'direct_command': lambda: None,
+        'start_install': lambda: None,
+        'npx_command': lambda: ['npx'],
+        'run': fake_run,
+    }
+    for name, value in replacements.items():
+        monkeypatch.setattr(zalo_cli, name, value)
 
 
-def send_via_cli():
+def send_message():
     return asyncio.run(zalo_cli.run_cli({'home': '/h'}, *ZALO_SEND))
 
 
-def test_zalo_cli_retries_once_online(monkeypatch):
-    launched = []
+def test_zalo_cli_tries_again_online_once(monkeypatch):
+    launches = []
 
     async def fake_run(argv, home, timeout=0):
-        launched.append(list(argv))
+        launches.append(list(argv))
         if '--prefer-online' in argv:
             return 0, '{"ok": true}', ''
         return 1, '', ETARGET
 
-    stub_zalo_cli(monkeypatch, fake_run)
-    ok, data, err = send_via_cli()
+    route_zalo_cli_through(monkeypatch, fake_run)
+    ok, data, err = send_message()
     assert ok and data == {'ok': True}, err
-    assert (
-        len(launched) == 2
-        and '--prefer-offline' in launched[0]
-        and '--prefer-online' in launched[1]
-    )
+    first, second = (launches + [[], []])[:2]
+    assert len(launches) == 2 and '--prefer-offline' in first and '--prefer-online' in second
 
 
-def test_zalo_cli_does_not_retry_other_failures(monkeypatch):
-    launched = []
+def test_zalo_cli_leaves_other_failures_alone(monkeypatch):
+    launches = []
 
     async def fake_run(argv, home, timeout=0):
-        launched.append(list(argv))
+        launches.append(list(argv))
         return 1, '', "Error: Cannot find module 'zca-js'"
 
-    stub_zalo_cli(monkeypatch, fake_run)
-    ok, _, _ = send_via_cli()
-    assert not ok and len(launched) == 1
+    route_zalo_cli_through(monkeypatch, fake_run)
+    ok, _, _ = send_message()
+    assert not ok and len(launches) == 1

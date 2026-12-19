@@ -1,16 +1,18 @@
-"""A reminder or loop made in a partner chat reports to that chat and runs as that assistant.
+"""Jobs created in a partner chat report back to that chat and run as that assistant.
 
-an auto-post job set up in a partner (agent) chat sent its failures to Naota Core. Three
-causes, three fixes:
+The trigger: an auto-post job scheduled from a partner (agent) chat sent its failures to Naota
+Core. There were three separate causes, each fixed:
 
-1. naota_schedule left `chat_id` empty (an agent chat never told the model its `web:<id>`), so reports went to Naota
-   Core. The tool now takes the chat from the turn the host set, and the agent prompt states the id.
-2. The job forgot which assistant made it and ran on the plain Naota prompt. It now carries `agent` and runs as that
-   assistant (prompt, memory, owner rules), its NAOTA_LESSON lines going to the assistant's memory.
-3. The incident desk always posted to Naota Core. A report now names the chat the job came from and the desk's
-   messages go there.
+1. naota_schedule left `chat_id` blank, because an agent chat never gave the model its own
+   `web:<id>`, so reports fell through to Naota Core. The tool now reads the chat from the
+   turn the host bound, and the agent prompt spells the id out.
+2. The job lost track of the assistant that made it and ran on the plain Naota prompt. It now
+   stores `agent` and runs as that assistant (its prompt, memory and owner rules), with
+   NAOTA_LESSON lines going into the assistant's memory.
+3. The incident desk always wrote to Naota Core. Reports now carry the chat the job came from
+   and the desk writes there.
 
-No engine, network or server: fakes record what they receive.
+No engine, no network and no server: fakes simply record what reaches them.
 
     python tests/python/test_partner_jobs_report_home.py
 """
@@ -32,214 +34,191 @@ import reminders  # noqa: E402
 import self_improve  # noqa: E402
 import turn_context  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-def _atomic_write(path, text):
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def write_text_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
 VAULT = tempfile.mkdtemp(prefix='naota-partner-vault-')
+PARTNER_CHAT = 'web:s-partner'
+ASSISTANT = 'dang-bai'
 
 
-def _with_turn(turn, fn):
-    tok = turn_context.bind(turn)
+def inside_turn(turn, action):
+    """Run `action` with `turn` bound as the current turn context."""
+    token = turn_context.bind(turn)
     try:
-        return fn()
+        return action()
     finally:
-        turn_context.reset(tok)
+        turn_context.reset(token)
 
 
-# ── 1. naota_schedule takes the asking chat and the assistant from the host's turn ──
+def origin_during(turn):
+    return inside_turn(turn, lambda: sched._turn_origin(VAULT))
+
+
+def schedule_from_partner(**request):
+    payload = {'op': 'create', **request}
+    return inside_turn(partner_turn, lambda: asyncio.run(sched._do_create(VAULT, payload)))
+
+
+def loop_text(slug):
+    return (Path(VAULT) / 'Naota' / 'loops' / f'{slug}.md').read_text(encoding='utf-8')
+
+
+# ---- 1. naota_schedule reads the asking chat and assistant off the host turn --------------
 partner_turn = turn_context.make(
     'dashboard', chat_id='s-partner', la_chu=True, session_id='s-partner'
 )
-partner_turn['assistant'] = 'dang-bai'  # set by run_turn, like a chatbot turn's bot_id
+# run_turn sets this, the way a chatbot turn gets its bot_id.
+partner_turn['assistant'] = ASSISTANT
 check(
-    "the host's assistant key survives bind/current",
-    _with_turn(partner_turn, lambda: (turn_context.current() or {}).get('assistant')) == 'dang-bai',
+    'bind/current keeps the assistant key the host set',
+    inside_turn(partner_turn, lambda: (turn_context.current() or {}).get('assistant')) == ASSISTANT,
 )
 check(
-    'partner turn -> web:<session> and its assistant',
-    _with_turn(partner_turn, lambda: sched._turn_origin(VAULT)) == ('web:s-partner', 'dang-bai'),
+    'partner turn resolves to web:<session> plus its assistant',
+    origin_during(partner_turn) == (PARTNER_CHAT, ASSISTANT),
 )
+core_turn = turn_context.make('dashboard', session_id='s-core', la_chu=True)
 check(
-    'plain dashboard chat -> its own chat, no assistant',
-    _with_turn(
-        turn_context.make('dashboard', session_id='s-core', la_chu=True),
-        lambda: sched._turn_origin(VAULT),
-    )
-    == ('web:s-core', ''),
+    'plain dashboard chat resolves to itself, no assistant',
+    origin_during(core_turn) == ('web:s-core', ''),
 )
-check(
-    'a Kanban worker turn is not guessed into some chat',
-    _with_turn(
-        turn_context.make('kanban', chat_id='web:s-x', job='kanban:1'),
-        lambda: sched._turn_origin(VAULT),
-    )
-    == ('', ''),
-)
-k = luot_dang_chay.bat_dau('web:s-only', VAULT)
+kanban_turn = turn_context.make('kanban', chat_id='web:s-x', job='kanban:1')
+check('a Kanban worker turn is never mapped onto some chat', origin_during(kanban_turn) == ('', ''))
+running = luot_dang_chay.bat_dau('web:s-only', VAULT)
 try:
     check(
-        'no turn at all: the single running chat of the brain',
+        'with no turn bound, the one chat running in the brain is used',
         sched._turn_origin(VAULT) == ('web:s-only', ''),
     )
 finally:
-    luot_dang_chay.ket_thuc(k)
+    luot_dang_chay.ket_thuc(running)
 
-out = _with_turn(
-    partner_turn,
-    lambda: asyncio.run(
-        sched._do_create(
-            VAULT,
-            {
-                'op': 'create',
-                'name': 'Đăng bài mỗi 2 tiếng',
-                'prompt': 'Đăng một bài video lên trang.',
-                'schedule': '120m',
-            },
-        )
-    ),
+reply = schedule_from_partner(
+    name='Đăng bài mỗi 2 tiếng', prompt='Đăng một bài video lên trang.', schedule='120m'
 )
-loop_file = Path(VAULT) / 'Naota' / 'loops' / 'dang-bai-moi-2-tieng.md'
-text = loop_file.read_text(encoding='utf-8') if loop_file.is_file() else ''
-check('loop from a partner chat reports to that chat', 'owner_chat: "web:s-partner"' in text)
-check('loop from a partner chat names its assistant', 'agent: "dang-bai"' in text)
+loop_path = Path(VAULT) / 'Naota' / 'loops' / 'dang-bai-moi-2-tieng.md'
+loop_body = loop_path.read_text(encoding='utf-8') if loop_path.is_file() else ''
 check(
-    'reply says where the result goes and who runs it', 'web:s-partner' in out and 'dang-bai' in out
+    'a loop made in a partner chat reports to that chat', 'owner_chat: "web:s-partner"' in loop_body
 )
-
-out2 = _with_turn(
-    partner_turn,
-    lambda: asyncio.run(
-        sched._do_create(
-            VAULT,
-            {
-                'op': 'create',
-                'name': 'Báo về Telegram',
-                'prompt': 'x',
-                'schedule': '60m',
-                'chat_id': '12345',
-            },
-        )
-    ),
-)
-t2 = (Path(VAULT) / 'Naota' / 'loops' / 'bao-ve-telegram.md').read_text(encoding='utf-8')
+check('a loop made in a partner chat records its assistant', 'agent: "dang-bai"' in loop_body)
 check(
-    'a chat_id the model passed is kept', 'owner_chat: "12345"' in t2 and 'agent: "dang-bai"' in t2
+    'the reply tells where results go and who runs the job',
+    PARTNER_CHAT in reply and ASSISTANT in reply,
 )
-check("no 'picked the chat' line when the model named it", 'khung chat đang hỏi' not in out2)
 
-sent = []
+explicit_reply = schedule_from_partner(
+    name='Báo về Telegram', prompt='x', schedule='60m', chat_id='12345'
+)
+telegram_loop = loop_text('bao-ve-telegram')
+check(
+    'a chat_id given by the model wins',
+    'owner_chat: "12345"' in telegram_loop and 'agent: "dang-bai"' in telegram_loop,
+)
+check(
+    "the 'picked the chat for you' line is absent when the model chose",
+    'khung chat đang hỏi' not in explicit_reply,
+)
+
+posted_reminders = []
 
 
-async def _fake_post(payload, brain_name=''):
-    sent.append(payload)
+async def capture_reminder(payload, brain_name=''):
+    posted_reminders.append(payload)
     return 'Đã đặt lịch lặp 7:00 mỗi ngày (id r_1).'
 
 
-_real_post = sched._post_reminder
-sched._post_reminder = _fake_post
+original_post = sched._post_reminder
+sched._post_reminder = capture_reminder
 try:
-    _with_turn(
-        partner_turn,
-        lambda: asyncio.run(
-            sched._do_create(
-                VAULT,
-                {
-                    'op': 'create',
-                    'name': 'Đăng poster',
-                    'prompt': 'Đăng poster.',
-                    'schedule': '0 7 * * *',
-                },
-            )
-        ),
-    )
+    schedule_from_partner(name='Đăng poster', prompt='Đăng poster.', schedule='0 7 * * *')
 finally:
-    sched._post_reminder = _real_post
+    sched._post_reminder = original_post
+first_payload = posted_reminders[0] if posted_reminders else {}
 check(
-    'reminder from a partner chat: chat and assistant in the payload',
-    sent and sent[0].get('chat_id') == 'web:s-partner' and sent[0].get('agent') == 'dang-bai',
+    'a reminder from a partner chat sends both chat and assistant',
+    posted_reminders
+    and first_payload.get('chat_id') == PARTNER_CHAT
+    and first_payload.get('agent') == ASSISTANT,
 )
 
-# ── 2. the reminder store keeps the assistant and runs as it ──
+# ---- 2. the reminder store remembers the assistant and runs as it ------------------------
 BRAIN = tempfile.mkdtemp(prefix='naota-partner-brain-')
-agent_prompts, finished = [], []
+prompted_agents = []
+finished_runs = []
 
 
-def _agent_prompt(brain, slug):
-    if slug != 'dang-bai':
+def assistant_prompt(brain, slug):
+    if slug != ASSISTANT:
         raise FileNotFoundError(slug)
-    agent_prompts.append(slug)
+    prompted_agents.append(slug)
     return 'SYS-AGENT dang-bai'
 
 
-def _finish(brain, slug, task, out):
-    finished.append((slug, task))
-    return '\n'.join(x for x in out.splitlines() if not x.startswith('NAOTA_LESSON:'))
+def finish_run(brain, slug, task, output):
+    finished_runs.append((slug, task))
+    kept = [line for line in output.splitlines() if not line.startswith('NAOTA_LESSON:')]
+    return '\n'.join(kept)
 
 
-async def _send(chat_id, text, **kw):
+async def deliver(chat_id, text, **options):
     return True, ''
 
 
-feature = reminders.RemindersFeature(
+reminder_feature = reminders.RemindersFeature(
     reminders.RemindersDeps(
-        brain_root=lambda _b: BRAIN,
-        atomic_write_text=_atomic_write,
-        send_telegram=_send,
-        build_system_prompt=lambda _b: 'SYS-NAOTA',
+        brain_root=lambda _brain: BRAIN,
+        atomic_write_text=write_text_file,
+        send_telegram=deliver,
+        build_system_prompt=lambda _brain: 'SYS-NAOTA',
         aux_model=lambda: None,
         safe_tools=[],
         readonly_tools=[],
         scheduler_brains=lambda: [BRAIN],
-        build_agent_prompt=_agent_prompt,
-        finish_agent_run=_finish,
+        build_agent_prompt=assistant_prompt,
+        finish_agent_run=finish_run,
     )
 )
-rem = feature._create(
-    BRAIN,
-    'Đăng poster',
-    cron='0 7 * * *',
-    mode='task',
-    allow_no_channel=True,
-    chat_id='web:s-partner',
-    agent='dang-bai',
+DAILY = {'cron': '0 7 * * *', 'mode': 'task', 'allow_no_channel': True}
+reminder = reminder_feature._create(
+    BRAIN, 'Đăng poster', chat_id=PARTNER_CHAT, agent=ASSISTANT, **DAILY
 )
-check('reminder stores its assistant', rem.get('agent') == 'dang-bai')
+check('the reminder keeps its assistant', reminder.get('agent') == ASSISTANT)
 check(
-    'view shows the assistant (Tasks page files it there)',
-    feature._view(rem).get('agent') == 'dang-bai',
+    'its view carries the assistant (the Tasks page groups by it)',
+    reminder_feature._view(reminder).get('agent') == ASSISTANT,
 )
-bad = feature._create(
-    BRAIN, 'x', cron='0 7 * * *', mode='task', allow_no_channel=True, agent='../etc/passwd'
-)
-check('a path is never stored as an assistant', 'agent' not in bad)
+path_like = reminder_feature._create(BRAIN, 'x', agent='../etc/passwd', **DAILY)
+check('a path never gets stored as the assistant', 'agent' not in path_like)
 check(
-    'agent_slug keeps a plain slug only',
+    'agent_slug lets only a plain slug through',
     reminders.agent_slug('viet-email') == 'viet-email'
     and reminders.agent_slug('a/b') == ''
     and reminders.agent_slug('..') == '',
 )
 
-seen = []
+engine_prompts = []
 
 
-class FakeCli:
+class RecordingEngine:
     max_wall_s = 0
     model = None
 
-    def __init__(self, system_prompt='', **kw):
-        seen.append(system_prompt)
+    def __init__(self, system_prompt='', **options):
+        engine_prompts.append(system_prompt)
 
     def is_available(self):
         return True
@@ -248,43 +227,52 @@ class FakeCli:
         yield {'type': 'final', 'content': 'Đã đăng poster.\nNAOTA_LESSON: luôn kèm hashtag'}
 
 
-_real_engine = reminders.claude_engine
-reminders.claude_engine = FakeCli
+def run_reminder_task(prompt, **extra):
+    return asyncio.run(reminder_feature._run_task(BRAIN, prompt, 'full', **extra))
+
+
+original_engine = reminders.claude_engine
+reminders.claude_engine = RecordingEngine
 try:
-    body, err = asyncio.run(feature._run_task(BRAIN, 'Đăng poster.', 'full', agent='dang-bai'))
-    check("run as the assistant: its prompt, not Naota's", seen[-1] == 'SYS-AGENT dang-bai')
-    check('lesson lines stripped from the posted result', body == 'Đã đăng poster.' and finished)
-    body2, _ = asyncio.run(feature._run_task(BRAIN, 'Đăng poster.', 'full', agent='da-xoa'))
+    result, _error = run_reminder_task('Đăng poster.', agent=ASSISTANT)
     check(
-        'assistant gone -> plain Naota, job still runs',
-        seen[-1] == 'SYS-NAOTA' and 'NAOTA_LESSON' in body2,
+        "it runs with the assistant prompt, not Naota's", engine_prompts[-1] == 'SYS-AGENT dang-bai'
     )
-    asyncio.run(feature._run_task(BRAIN, 'Nhắc gọi khách.', 'full'))
-    check('no assistant -> plain Naota as before', seen[-1] == 'SYS-NAOTA')
+    check(
+        'lesson lines are removed from the posted result',
+        result == 'Đã đăng poster.' and finished_runs,
+    )
+    result_gone, _ = run_reminder_task('Đăng poster.', agent='da-xoa')
+    check(
+        'a deleted assistant falls back to plain Naota and the job still runs',
+        engine_prompts[-1] == 'SYS-NAOTA' and 'NAOTA_LESSON' in result_gone,
+    )
+    run_reminder_task('Nhắc gọi khách.')
+    check('no assistant means plain Naota, unchanged', engine_prompts[-1] == 'SYS-NAOTA')
 finally:
-    reminders.claude_engine = _real_engine
+    reminders.claude_engine = original_engine
 
-hooked = []
-feature.deps.incident_hook = lambda *a, **kw: hooked.append(kw)
+incident_calls = []
+reminder_feature.deps.incident_hook = lambda *args, **fields: incident_calls.append(fields)
 
 
-async def _fail(*a, **kw):
+async def explode(*args, **options):
     return '', 'engine exploded'
 
 
-feature._run_task = _fail
-asyncio.run(feature._fire(BRAIN, dict(rem)))
+reminder_feature._run_task = explode
+asyncio.run(reminder_feature._fire(BRAIN, dict(reminder)))
 check(
-    'a failed reminder tells the incident desk its chat',
-    hooked and hooked[-1].get('chat') == 'web:s-partner',
+    'a failing reminder gives the incident desk its chat',
+    incident_calls and incident_calls[-1].get('chat') == PARTNER_CHAT,
 )
 
-# ── 3. loops keep and use the assistant ──
+# ---- 3. loops keep the assistant and use it -----------------------------------------------
 LOOP_BRAIN = tempfile.mkdtemp(prefix='naota-partner-loops-')
-loop_prompts = []
+loop_system_prompts = []
 
 
-class FakeLoopCli:
+class LoopEngine:
     max_wall_s = 0
 
     def is_available(self):
@@ -294,122 +282,127 @@ class FakeLoopCli:
         yield {'type': 'final', 'content': 'Đã đăng 1 video.\nNAOTA_LESSON: giờ vàng là 20h'}
 
 
-lfeat = self_improve.LoopFeature(
+loop_feature = self_improve.LoopFeature(
     self_improve.LoopDeps(
-        build_system_prompt=lambda b: 'SYS-NAOTA',
-        brain_root=lambda b: LOOP_BRAIN,
+        build_system_prompt=lambda brain: 'SYS-NAOTA',
+        brain_root=lambda brain: LOOP_BRAIN,
         aux_model=lambda: None,
-        atomic_write_text=_atomic_write,
+        atomic_write_text=write_text_file,
         project_root=Path('.'),
         state_dir=Path(os.environ['NAOTA_STATE_DIR']),
         safe_tools=['Read'],
         readonly_tools=['Read'],
-        build_agent_prompt=_agent_prompt,
-        finish_agent_run=_finish,
+        build_agent_prompt=assistant_prompt,
+        finish_agent_run=finish_run,
     )
 )
 
 
-def _make_cli(loop, cwd, sysprompt, **kw):
-    loop_prompts.append(sysprompt)
-    return FakeLoopCli()
+def make_loop_engine(loop, cwd, system_prompt, **options):
+    loop_system_prompts.append(system_prompt)
+    return LoopEngine()
 
 
-lfeat._make_cli = _make_cli
-d = Path(LOOP_BRAIN) / 'Naota' / 'loops'
-d.mkdir(parents=True, exist_ok=True)
-(d / 'video.md').write_text(
-    '---\nname: Video\ngoal: custom\nmode: suggest\nenabled: false\nagent: dang-bai\n'
-    'owner_chat: web:s-partner\n---\nĐăng một video.\n',
+loop_feature._make_cli = make_loop_engine
+loops_dir = Path(LOOP_BRAIN) / 'Naota' / 'loops'
+loops_dir.mkdir(parents=True, exist_ok=True)
+LOOP_HEAD = '---\nname: {name}\ngoal: custom\nmode: suggest\nenabled: false\nagent: {agent}\n'
+(loops_dir / 'video.md').write_text(
+    LOOP_HEAD.format(name='Video', agent=ASSISTANT)
+    + 'owner_chat: web:s-partner\n---\nĐăng một video.\n',
     encoding='utf-8',
 )
-(d / 'la.md').write_text(
-    '---\nname: La\ngoal: custom\nmode: suggest\nenabled: false\nagent: ../x\n---\nx\n',
-    encoding='utf-8',
+(loops_dir / 'la.md').write_text(
+    LOOP_HEAD.format(name='La', agent='../x') + '---\nx\n', encoding='utf-8'
 )
-lp = lfeat.get_loop('brain', 'video')
-check("loop file's assistant is read", lp and lp.get('agent') == 'dang-bai')
+video_loop = loop_feature.get_loop('brain', 'video')
+check('the assistant in a loop file is read', video_loop and video_loop.get('agent') == ASSISTANT)
 check(
-    'a path in a loop file is not an assistant',
-    (lfeat.get_loop('brain', 'la') or {}).get('agent') == '',
+    'a path in a loop file is not taken as an assistant',
+    (loop_feature.get_loop('brain', 'la') or {}).get('agent') == '',
 )
-lfeat.toggle('brain', 'video')
+loop_feature.toggle('brain', 'video')
 check(
-    'toggling keeps the assistant',
-    'agent: dang-bai' in (d / 'video.md').read_text(encoding='utf-8'),
+    'toggling the loop leaves the assistant in place',
+    'agent: dang-bai' in (loops_dir / 'video.md').read_text(encoding='utf-8'),
 )
-r = asyncio.run(lfeat.run_cycle('brain', 'video', 'manual'))
-check('loop round runs as the assistant', loop_prompts and loop_prompts[-1] == 'SYS-AGENT dang-bai')
-check("loop round's lesson line is stripped", 'NAOTA_LESSON' not in str(r.get('summary') or ''))
-
-# ── 4. the incident desk posts to the chat the job came from ──
-posts = []
-
-
-async def post_with_chat(brain, text, chat=''):
-    posts.append((brain, chat, text))
-
-
-async def post_old(brain, text):
-    posts.append((brain, '<old>', text))
-
-
-_desk_dir, _old_dir = (
-    Path(tempfile.mkdtemp(prefix='naota-inc-')),
-    Path(tempfile.mkdtemp(prefix='naota-inc-')),
+cycle = asyncio.run(loop_feature.run_cycle('brain', 'video', 'manual'))
+check(
+    'a loop round runs with the assistant prompt',
+    loop_system_prompts and loop_system_prompts[-1] == 'SYS-AGENT dang-bai',
 )
-desk = idk.IncidentDesk(
-    idk.IncidentDeps(state_dir=lambda: _desk_dir, post=post_with_chat, ask=None)
+check(
+    'the lesson line is removed from the loop round',
+    'NAOTA_LESSON' not in str(cycle.get('summary') or ''),
 )
 
-
-async def _desk_run(d, **kw):
-    d.report('reminder', kw.pop('ref'), brain='b', **kw)
-    await d.wait_idle()
+# ---- 4. the incident desk writes to the chat the job came from ---------------------------
+desk_posts = []
 
 
+async def post_to_chat(brain, text, chat=''):
+    desk_posts.append((brain, chat, text))
+
+
+async def post_without_chat(brain, text):
+    desk_posts.append((brain, '<old>', text))
+
+
+def new_desk(post):
+    folder = Path(tempfile.mkdtemp(prefix='naota-inc-'))
+    return idk.IncidentDesk(idk.IncidentDeps(state_dir=lambda: folder, post=post, ask=None))
+
+
+async def file_report(target_desk, ref, **fields):
+    target_desk.report('reminder', ref, brain='b', **fields)
+    await target_desk.wait_idle()
+
+
+desk = new_desk(post_to_chat)
 asyncio.run(
-    _desk_run(desk, ref='r_1', title='Đăng poster', error='api key invalid', chat='web:s-partner')
+    file_report(desk, 'r_1', title='Đăng poster', error='api key invalid', chat=PARTNER_CHAT)
 )
-check("incident notice goes to the job's chat", posts and posts[-1][1] == 'web:s-partner')
-asyncio.run(_desk_run(desk, ref='r_2', title='Nhắc', error='api key invalid'))
-check('no chat -> empty chat (the host routes it to Naota Core)', posts[-1][1] == '')
+check('the incident notice lands in the job chat', desk_posts and desk_posts[-1][1] == PARTNER_CHAT)
+asyncio.run(file_report(desk, 'r_2', title='Nhắc', error='api key invalid'))
+check('without a chat the chat is empty (the host sends it to Naota Core)', desk_posts[-1][1] == '')
 check(
-    'the incident keeps its chat on the list',
-    any(i.get('ref') == 'r_1' and i.get('chat') == 'web:s-partner' for i in desk.list('b')),
+    'the incident list remembers the chat',
+    any(item.get('ref') == 'r_1' and item.get('chat') == PARTNER_CHAT for item in desk.list('b')),
 )
-old = idk.IncidentDesk(idk.IncidentDeps(state_dir=lambda: _old_dir, post=post_old, ask=None))
-asyncio.run(_desk_run(old, ref='r_3', title='x', error='api key invalid', chat='web:s-partner'))
-check('a post that takes no chat still gets the notice', posts[-1][1] == '<old>')
-
-# ── 5. host wiring, read from the source (importing main is slow and needs every dependency) ──
-main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-check('agent chat prompt states its web:<id>', 'This chat is `web:{conv_sid}`' in main_src)
+legacy_desk = new_desk(post_without_chat)
+asyncio.run(file_report(legacy_desk, 'r_3', title='x', error='api key invalid', chat=PARTNER_CHAT))
 check(
-    'dashboard turn stamps the assistant of the session',
-    'identity["assistant"] = _session_assistant(conv_sid, brain, store.get_session)' in main_src,
-)
-check(
-    "incident post routes to the job's chat",
-    'await _notify_owner(chat, text, source="incident", kind="report"' in main_src,
-)
-check(
-    'reminders and loops get the assistant prompt',
-    main_src.count('build_agent_prompt=_background_agent_prompt') == 2,
-)
-tasks_src = (SERVER / 'tasks.py').read_text(encoding='utf-8')
-check(
-    'a blocked Kanban job tells the desk its chat',
-    "chat=str(task.get('chat_id') or '')" in tasks_src,
-)
-js = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
-check(
-    'Tasks page files reminders and loops under their assistant',
-    'if (agent && known[agent]) return agent;' in js
-    and "whoOf(`l:${loop.slug}`, '', loop.agent)" in js,
+    'a post function with no chat argument still receives the notice', desk_posts[-1][1] == '<old>'
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAILED')
+# ---- 5. host wiring, checked in the source (importing main is slow and pulls in everything) ----
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+check('the agent chat prompt states its web:<id>', 'This chat is `web:{conv_sid}`' in main_source)
+check(
+    'a dashboard turn is stamped with the session assistant',
+    'identity["assistant"] = _session_assistant(conv_sid, brain, store.get_session)' in main_source,
+)
+check(
+    'incident posts are routed to the job chat',
+    'await _notify_owner(chat, text, source="incident", kind="report"' in main_source,
+)
+check(
+    'both reminders and loops receive the assistant prompt builder',
+    main_source.count('build_agent_prompt=_background_agent_prompt') == 2,
+)
+tasks_source = (SERVER / 'tasks.py').read_text(encoding='utf-8')
+check(
+    'a blocked Kanban job passes its chat to the desk',
+    "chat=str(task.get('chat_id') or '')" in tasks_source,
+)
+tasks_js = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
+check(
+    'the Tasks page groups reminders and loops under their assistant',
+    'if (agent && known[agent]) return agent;' in tasks_js
+    and "whoOf(`l:${loop.slug}`, '', loop.agent)" in tasks_js,
+)
+
+if failures:
+    print(f'\n{len(failures)} FAILED')
     sys.exit(1)
 print('\nall passed')

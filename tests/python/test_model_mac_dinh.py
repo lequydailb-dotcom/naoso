@@ -1,13 +1,15 @@
-"""Model "mặc định" phải ghi rõ là model nào (không được chỉ ghi "mặc định" mà không nói là model nào).
+"""A "default" model must always say WHICH model it is, never a bare "default".
 
     python tests/run.py model_mac_dinh
 
-Trang Models và chip model ở khung chat ghi "mặc định (tên model)" khi server biết thẻ đó chạy model gì lúc
-chưa chọn riêng. Tên lấy từ ĐÚNG chỗ engine dùng khi model để trống, nên test này giữ hai thứ khớp nhau:
-bảng `engine.DEFAULT_MODELS` và các giá trị dự phòng viết trong hàm engine.
+When the server knows what a card runs with no model picked, the Models page and the chat model
+chip show "mặc định (model name)". That name has to come from the very place the engine falls back
+to when the model is empty, so this test keeps the two in step: the `engine.DEFAULT_MODELS` table
+and the fallback values written inside the engine functions.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT, SERVER  # noqa: E402
+
 import json
 import os
 import re
@@ -20,130 +22,146 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-macdinh-
 import engine  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, them=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{them}]' if not cond and them else ''))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{note}')
+    if not passed:
+        failed.append(label)
 
 
-SRC = (SERVER / 'engine.py').read_text(encoding='utf-8')
+ENGINE_TEXT = (SERVER / 'engine.py').read_text(encoding='utf-8')
+# These providers fall back to a named constant rather than a quoted literal.
+CONSTANT_FALLBACK = {'groq': 'GROQ_DEFAULT_MODEL', 'deepseek': 'DEEPSEEK_DEFAULT_MODEL'}
+# Codex HTTP paths fall back to these, though no Models card shows them.
+CODEX_ONLY = {'gpt-5.5', 'gpt-5-codex'}
 
-# ---- 1. bảng mặc định khớp với giá trị dự phòng của engine ----
-for prov, name in engine.DEFAULT_MODELS.items():
-    lit = {'groq': 'GROQ_DEFAULT_MODEL', 'deepseek': 'DEEPSEEK_DEFAULT_MODEL'}.get(prov)
+
+def fallback_spellings(provider, model):
+    constant = CONSTANT_FALLBACK.get(provider)
+    if constant:
+        return [f'model or {constant}']
     # engine.py may quote the literal either way.
-    pats = [f'model or {lit}'] if lit else [f'model or "{name}"', f"model or '{name}'"]
+    return [f'model or {quote}{model}{quote}' for quote in ('"', "'")]
+
+
+# Part 1: the defaults table agrees with the engine's own fallbacks.
+for provider, model in engine.DEFAULT_MODELS.items():
+    spellings = fallback_spellings(provider, model)
     check(
-        f"{prov}: engine chạy đúng '{name}' khi model để trống",
-        any(pat in SRC for pat in pats),
-        pats[0],
+        f"{provider}: engine chạy đúng '{model}' khi model để trống",
+        any(spelling in ENGINE_TEXT for spelling in spellings),
+        spellings[0],
     )
-fallbacks = set(re.findall(r'model or (["\'])([^"\']+)\1', SRC))
-fallbacks = {value for _q, value in fallbacks}
-known = set(engine.DEFAULT_MODELS.values()) | {
-    'gpt-5.5',
-    'gpt-5-codex',
-}  # Codex HTTP paths, not a Models card
+written = {value for _quote, value in re.findall(r'model or (["\'])([^"\']+)\1', ENGINE_TEXT)}
+allowed = set(engine.DEFAULT_MODELS.values()) | CODEX_ONLY
 check(
-    'engine không có giá trị dự phòng nào nằm ngoài bảng',
-    fallbacks <= known,
-    str(sorted(fallbacks - known)),
+    'the engine has no fallback value outside the table',
+    written <= allowed,
+    str(sorted(written - allowed)),
 )
 
-# ---- 2. tên mặc định từng thẻ ----
-home = Path(tempfile.mkdtemp(prefix='naota-macdinh-home-'))
-os.environ['HOME'] = str(home)
-for v in ('CODEX_HOME', 'GROK_HOME', 'CLAUDE_CONFIG_DIR'):
-    os.environ.pop(v, None)
-_old_read = main.cfgmod.read_settings
+# Part 2: the default name of each card.
+fake_home = Path(tempfile.mkdtemp(prefix='naota-macdinh-home-'))
+os.environ['HOME'] = str(fake_home)
+for variable in ('CODEX_HOME', 'GROK_HOME', 'CLAUDE_CONFIG_DIR'):
+    os.environ.pop(variable, None)
+
+
+def default_name(settings, provider):
+    return main._default_model_name(settings, provider)
+
+
+real_read_settings = main.cfgmod.read_settings
 main.cfgmod.read_settings = lambda: {
     'model': {'catalog': {'openai-oauth': ['gpt-5.6-luna', 'gpt-5.6']}}
 }
 try:
+    check('Groq: the default model name', default_name({}, 'groq') == engine.GROQ_DEFAULT_MODEL)
     check(
-        'Groq: tên model mặc định',
-        main._default_model_name({}, 'groq') == engine.GROQ_DEFAULT_MODEL,
-    )
-    check(
-        'OpenRouter theo model đã đặt ở cài đặt cũ',
-        main._default_model_name({'openrouter_model': 'x/y'}, 'openrouter') == 'x/y',
+        'OpenRouter follows the model set in the old settings',
+        default_name({'openrouter_model': 'x/y'}, 'openrouter') == 'x/y',
     )
     check(
-        'ChatGPT: model Naota truyền cho Codex khi để trống',
-        main._default_model_name({}, 'openai-oauth') == 'gpt-5.6-luna',
+        'ChatGPT: the model Naota hands Codex when none is set',
+        default_name({}, 'openai-oauth') == 'gpt-5.6-luna',
     )
     check(
-        'Claude Code: model Claude đã đặt',
-        main._default_model_name({'claude_model': 'opus'}, 'anthropic-cli') == 'opus',
+        'Claude Code: the Claude model that was set',
+        default_name({'claude_model': 'opus'}, 'anthropic-cli') == 'opus',
     )
-    (home / '.claude').mkdir()
-    (home / '.claude' / 'settings.json').write_text(
-        json.dumps({'model': 'sonnet'}), encoding='utf-8'
-    )
+    claude_dir = fake_home / '.claude'
+    claude_dir.mkdir()
+    (claude_dir / 'settings.json').write_text(json.dumps({'model': 'sonnet'}), encoding='utf-8')
     check(
         'Claude Code: chưa đặt thì đọc settings.json của Claude',
-        main._default_model_name({}, 'anthropic-cli') == 'sonnet',
+        default_name({}, 'anthropic-cli') == 'sonnet',
     )
-    (home / '.grok').mkdir()
-    (home / '.grok' / 'config.toml').write_text('[models]\ndefault = "grok-5"\n', encoding='utf-8')
+    grok_dir = fake_home / '.grok'
+    grok_dir.mkdir()
+    (grok_dir / 'config.toml').write_text('[models]\ndefault = "grok-5"\n', encoding='utf-8')
+    check('Grok: đọc models.default trong config.toml', default_name({}, 'grok-cli') == 'grok-5')
     check(
-        'Grok: đọc models.default trong config.toml',
-        main._default_model_name({}, 'grok-cli') == 'grok-5',
+        "a provider whose default cannot be known stays empty (the page shows a bare 'mặc định')",
+        default_name({}, 'antigravity-cli') == '',
     )
+    cards = [{'id': 'groq', 'configured': True}, {'id': 'antigravity-cli', 'configured': True}]
+    defaults = main._routing_view({}, cards).get('defaults', {})
     check(
-        "nhà không biết được model mặc định thì để trống (trang ghi 'mặc định' trơn)",
-        main._default_model_name({}, 'antigravity-cli') == '',
-    )
-    view = main._routing_view(
-        {}, [{'id': 'groq', 'configured': True}, {'id': 'antigravity-cli', 'configured': True}]
-    )
-    check(
-        'trang Models nhận bảng tên mặc định',
-        view.get('defaults', {}).get('groq') == engine.GROQ_DEFAULT_MODEL
-        and 'antigravity-cli' not in view.get('defaults', {}),
+        'the Models page receives the table of default names',
+        defaults.get('groq') == engine.GROQ_DEFAULT_MODEL and 'antigravity-cli' not in defaults,
     )
 finally:
-    main.cfgmod.read_settings = _old_read
+    main.cfgmod.read_settings = real_read_settings
 
-# ---- 3. giao diện ----
-D = lambda f: (ROOT / 'dashboard' / f).read_text(encoding='utf-8')  # noqa: E731
-JS, MP = D('console.js'), D('model-picker.js')
-VI, EN = json.loads(D('i18n/vi.json')), json.loads(D('i18n/en.json'))
+
+# Part 3: the dashboard.
+def dashboard(name):
+    return (ROOT / 'dashboard' / name).read_text(encoding='utf-8')
+
+
+CONSOLE = dashboard('console.js')
+PICKER = dashboard('model-picker.js')
+VI = json.loads(dashboard('i18n/vi.json'))
+EN = json.loads(dashboard('i18n/en.json'))
+
+plain_default_calls = re.findall(r't\([\'"]models\.mp_default[\'"]\)', CONSOLE)
 check(
-    'trang Models ghi tên model mặc định ở chip, danh sách và thẻ việc nền',
-    'MODEL_DEFAULTS = R.defaults || {};' in JS
-    and JS.count('defName(') >= 7
-    # the plain "default" text is reached only through defName, never as a bare fallback
-    and len(re.findall(r't\([\'"]models\.mp_default[\'"]\)', JS)) == 1
-    and re.search(r't\([\'"]models\.mp_default[\'"]\)\)', JS) is None,
+    'the Models page names the default model on the chip, the list and the background job card',
+    'MODEL_DEFAULTS = R.defaults || {};' in CONSOLE
+    and CONSOLE.count('defName(') >= 7
+    # the bare "default" text is only reached through defName, never as a loose fallback
+    and len(plain_default_calls) == 1
+    and re.search(r't\([\'"]models\.mp_default[\'"]\)\)', CONSOLE) is None,
 )
 check(
-    'chip khung chat gọi tên model mặc định khi biết',
-    'settings.defaults[choice.provider]' in MP and 'defaultModelText(choice.provider)' in MP,
+    'the chat chip names the default model when it is known',
+    all(
+        part in PICKER
+        for part in ('settings.defaults[choice.provider]', 'defaultModelText(choice.provider)')
+    ),
+)
+PLAN_CLI_DEFAULT = r'PLAN_CLI\.indexOf\(\w+\) >= 0\s*\?\s*t\([\'"]models\.mp_default_cli[\'"]\)'
+check(
+    'a plan card with no model says the CLI picks one by plan',
+    re.search(PLAN_CLI_DEFAULT, CONSOLE) is not None
+    and all(bool(table.get('models.mp_default_cli')) for table in (VI, EN)),
 )
 check(
-    'thẻ gói chưa đặt model nói rõ CLI tự chọn theo gói',
-    re.search(r'PLAN_CLI\.indexOf\(\w+\) >= 0\s*\?\s*t\([\'"]models\.mp_default_cli[\'"]\)', JS)
-    is not None
-    and bool(VI.get('models.mp_default_cli'))
-    and bool(EN.get('models.mp_default_cli')),
+    "the text 'mặc định ({m})' exists in both languages",
+    (VI.get('models.mp_default_is'), EN.get('models.mp_default_is'))
+    == ('mặc định ({m})', 'default ({m})'),
 )
+account_hint = VI.get('models.pacct_label_ph', '')
 check(
-    "có chữ 'mặc định ({m})' cả hai thứ tiếng",
-    VI.get('models.mp_default_is') == 'mặc định ({m})'
-    and EN.get('models.mp_default_is') == 'default ({m})',
-)
-check(
-    "gợi ý tên tài khoản là tên gói, không phải 'Gói của vợ'",
-    'Gói Pro 2' in VI.get('models.pacct_label_ph', '')
-    and 'vợ' not in VI.get('models.pacct_label_ph', ''),
+    "the account name hint is a plan name, not 'Gói của vợ'",
+    'Gói Pro 2' in account_hint and 'vợ' not in account_hint,
 )
 
 print()
-if _fails:
-    print('FAILED: ' + ', '.join(_fails))
+if failed:
+    print('FAILED: ' + ', '.join(failed))
     sys.exit(1)
 print('All passed')

@@ -1,20 +1,22 @@
-"""Forgot the current password: reset-auth clears it, the Account page points at the right way back.
+"""Lost password recovery: reset-auth wipes it and the Account page shows the right way back in.
 
-    python tests/run.py reset_auth      (no network, nothing is launched)
+    python tests/run.py reset_auth      (offline, launches nothing)
 
-Owner request 2026-11-20: under "Change password" on the Account page, a "Forgot your current password?" link. On a
-Windows or Mac install used from that computer it opens the folder with the reset file selected; on a VPS it shows
-the steps. The reset clears the password for good ("coi như mất mật khẩu kia luôn") and the owner sets a new one.
+Asked for by the owner on 2026-11-20: a "Forgot your current password?" link under "Change
+password" on the Account page. On a Windows or Mac install opened from that same computer it
+reveals the reset file in its folder; on a VPS it lists the steps instead. The reset drops the
+password for good ("coi như mất mật khẩu kia luôn") and the owner picks a new one.
 
-Pinned here:
-1. tools/reset_auth.py empties `auth` (password and 2FA) but keeps setup_done and every other setting, so the
-   first-run wizard (which would ask for the AI brain again) does not come back.
-2. It removes NAOTA_ADMIN_PASSWORD / NAOTA_ADMIN_USER from .env: install.sh writes them on macOS, and leaving them
-   would bring the old password back at the next start (provision_admin_from_env).
-3. It never writes over a settings.json it could not read.
-4. GET /auth/reset-help offers the button only to a browser on this machine; POST /auth/reset-help/open only REVEALS
-   the script (never runs it) and refuses tunnels and other machines.
-5. Both launchers call the tool, and the .command is executable.
+What this file holds in place:
+1. tools/reset_auth.py empties `auth` (password and 2FA) yet keeps setup_done and every other
+   setting, so the first-run wizard, which would ask for the AI brain again, stays away.
+2. It strips NAOTA_ADMIN_PASSWORD / NAOTA_ADMIN_USER out of .env. install.sh puts them there on
+   macOS, and provision_admin_from_env would restore the old password on the next start.
+3. A settings.json it cannot parse is never overwritten.
+4. GET /auth/reset-help offers the button only to a browser on this machine; POST
+   /auth/reset-help/open only REVEALS the script, never runs it, and turns away tunnels and
+   other machines.
+5. Both launchers call the tool, and the .command file carries the executable bit.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -26,25 +28,28 @@ import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-resetauth-')
-os.environ.pop('NAOTA_ADMIN_PASSWORD', None)
-os.environ.pop('NAOTA_ADMIN_USER', None)
+for admin_var in ('NAOTA_ADMIN_PASSWORD', 'NAOTA_ADMIN_USER'):
+    os.environ.pop(admin_var, None)
 
 sys.path.insert(0, str(ROOT / 'tools'))
 import reset_auth  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not extra else '  ' + str(extra)))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    tail = f'  {detail}' if detail and not passed else ''
+    print(f"{'ok  ' if passed else 'FAIL'} {label}{tail}")
+    if not passed:
+        failed.append(label)
 
 
-# ---- 1-3. the tool ----
-state = Path(tempfile.mkdtemp(prefix='naota-reset-state-'))
-settings = state / 'settings.json'
-before = {
+# ---- 1-3. the command-line tool --------------------------------------------------------------
+
+state_dir = Path(tempfile.mkdtemp(prefix='naota-reset-state-'))
+settings_file = state_dir / 'settings.json'
+env_file = state_dir / '.env'
+original_settings = {
     'setup_done': True,
     'workspace_name': 'Shop',
     'model': {'engine': 'codex'},
@@ -56,142 +61,165 @@ before = {
         'env_applied': {'hash': 'x'},
     },
 }
-settings.write_text(json.dumps(before), encoding='utf-8')
-env = state / '.env'
-env.write_text(
-    'ANTHROPIC_API_KEY="k"\nNAOTA_ADMIN_USER="admin"\nexport NAOTA_ADMIN_PASSWORD="old pass"\n'
-    'NAOTA_ADMIN_PASSWORD_HINT=keep\n',
-    encoding='utf-8',
+env_lines = [
+    'ANTHROPIC_API_KEY="k"',
+    'NAOTA_ADMIN_USER="admin"',
+    'export NAOTA_ADMIN_PASSWORD="old pass"',
+    'NAOTA_ADMIN_PASSWORD_HINT=keep',
+]
+settings_file.write_text(json.dumps(original_settings), encoding='utf-8')
+env_file.write_text('\n'.join(env_lines) + '\n', encoding='utf-8')
+
+
+def run_tool(*extra):
+    return reset_auth.main(['--state-dir', str(state_dir), *extra])
+
+
+exit_code = run_tool('--env-file', str(env_file))
+reset_settings = json.loads(settings_file.read_text(encoding='utf-8'))
+check('the tool exits with 0', exit_code == 0, exit_code)
+check(
+    'auth is now empty: no password, username or 2FA',
+    reset_settings.get('auth') == {},
+    reset_settings.get('auth'),
+)
+check(
+    'setup_done and the other settings survive',
+    reset_settings.get('setup_done') is True
+    and reset_settings.get('workspace_name') == 'Shop'
+    and reset_settings.get('model') == {'engine': 'codex'},
+)
+env_now = env_file.read_text(encoding='utf-8')
+env_without_hint = env_now.replace('NAOTA_ADMIN_PASSWORD_HINT=', '')
+check(
+    'the admin lines are gone from .env, the export form too',
+    'NAOTA_ADMIN_PASSWORD=' not in env_without_hint and 'NAOTA_ADMIN_USER' not in env_now,
+    env_now,
+)
+check(
+    'every other .env line stays',
+    'ANTHROPIC_API_KEY="k"' in env_now and 'NAOTA_ADMIN_PASSWORD_HINT=keep' in env_now,
+)
+leftovers = [entry for entry in state_dir.iterdir() if entry.name.endswith('.tmp')]
+check('no .tmp file is left over', not leftovers)
+
+settings_file.write_text('{not json', encoding='utf-8')
+exit_code = run_tool('--env-file', str(env_file))
+check(
+    'broken settings.json: exit 1 and the file is untouched',
+    exit_code == 1 and settings_file.read_text(encoding='utf-8') == '{not json',
+)
+check(
+    'no settings.json at all: exit 1',
+    reset_auth.main(['--state-dir', str(state_dir / 'nope')]) == 1,
 )
 
-rc = reset_auth.main(['--state-dir', str(state), '--env-file', str(env)])
-after = json.loads(settings.read_text(encoding='utf-8'))
-check('tool exits 0', rc == 0, rc)
-check(
-    'auth block is empty (password, username and 2FA gone)',
-    after.get('auth') == {},
-    after.get('auth'),
-)
-check(
-    'setup_done and other settings are kept',
-    after.get('setup_done') is True
-    and after.get('workspace_name') == 'Shop'
-    and after.get('model') == {'engine': 'codex'},
-)
-env_after = env.read_text(encoding='utf-8')
-check(
-    'admin lines removed from .env, export form included',
-    'NAOTA_ADMIN_PASSWORD=' not in env_after.replace('NAOTA_ADMIN_PASSWORD_HINT=', '')
-    and 'NAOTA_ADMIN_USER' not in env_after,
-    env_after,
-)
-check(
-    'other .env lines are kept',
-    'ANTHROPIC_API_KEY="k"' in env_after and 'NAOTA_ADMIN_PASSWORD_HINT=keep' in env_after,
-)
-check('no temp file left behind', not [p for p in state.iterdir() if p.name.endswith('.tmp')])
-
-settings.write_text('{not json', encoding='utf-8')
-rc = reset_auth.main(['--state-dir', str(state), '--env-file', str(env)])
-check(
-    'unreadable settings.json: exits 1 and is left as it was',
-    rc == 1 and settings.read_text(encoding='utf-8') == '{not json',
-)
-check('missing settings.json: exits 1', reset_auth.main(['--state-dir', str(state / 'nope')]) == 1)
-
-# The real loader agrees: an emptied account means no login and no admin to restore.
+# Cross-check with Naota's own loader: an emptied account means no login and nothing to restore.
 import config as c  # noqa: E402
 
-c.SETTINGS_PATH.write_text(json.dumps(clear := reset_auth.clear_auth(before)), encoding='utf-8')
-check("Naota reads the cleared file as 'no password yet'", not c.auth_enabled(c.read_settings()))
-check('and still as an installed machine (no first-run wizard)', c._da_cai_dat(clear))
-check('no env left -> nothing re-provisioned at boot', c.provision_admin_from_env() == '')
+cleared = reset_auth.clear_auth(original_settings)
+c.SETTINGS_PATH.write_text(json.dumps(cleared), encoding='utf-8')
+check(
+    "Naota treats the cleared file as 'no password set yet'", not c.auth_enabled(c.read_settings())
+)
+check('yet still as an installed machine (no first-run wizard)', c._da_cai_dat(cleared))
+check('with no env vars nothing is re-created at boot', c.provision_admin_from_env() == '')
 
-# ---- 4. the endpoints ----
+# ---- 4. the HTTP endpoints -------------------------------------------------------------------
+
 import local_open  # noqa: E402
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-launched = []
-local_open.launch = lambda action, target: launched.append((action, target))
+launch_log = []
+local_open.launch = lambda action, target: launch_log.append((action, target))
 local_open.can_launch = lambda: True
 main.cfgmod.gate_active = lambda: False
 check(
-    'state dir outside <repo>/server: the script would miss it, so no button',
+    'a state dir outside <repo>/server is out of the script reach, so no button',
     main._reset_script('windows') is None and main._reset_script('linux') is None,
 )
+reset_script = ROOT / 'reset-auth.bat'
 main._reset_kind = lambda: 'windows'
-script = ROOT / 'reset-auth.bat'
-main._reset_script = lambda kind: script if kind == 'windows' else None
+main._reset_script = lambda kind: reset_script if kind == 'windows' else None
 
-local = TestClient(main.app, base_url='http://127.0.0.1:7777', client=('127.0.0.1', 50000))
-remote = TestClient(main.app, base_url='http://127.0.0.1:7777', client=('203.0.113.9', 50000))
+APP_URL = 'http://127.0.0.1:7777'
+same_machine = TestClient(main.app, base_url=APP_URL, client=('127.0.0.1', 50000))
+elsewhere = TestClient(main.app, base_url=APP_URL, client=('203.0.113.9', 50000))
 
-r = local.get('/auth/reset-help')
-check(
-    'this computer: the button is offered',
-    r.status_code == 200
-    and r.json().get('can_open') is True
-    and r.json().get('file') == 'reset-auth.bat',
-    r.text,
-)
-r = remote.get('/auth/reset-help')
-check(
-    'another machine: steps only',
-    r.status_code == 200 and r.json().get('can_open') is False,
-    r.text,
-)
-r = local.get('/auth/reset-help', headers={'cf-connecting-ip': '198.51.100.7'})
-check('through a tunnel: steps only', r.json().get('can_open') is False, r.text)
 
-r = local.post('/auth/reset-help/open')
+def help_info(client, **headers):
+    return client.get('/auth/reset-help', headers=headers)
+
+
+resp = help_info(same_machine)
 check(
-    'open REVEALS the script, never runs it',
-    r.status_code == 200 and launched[-1] == ('reveal', script),
-    r.text,
+    'on this computer the button is offered',
+    resp.status_code == 200
+    and resp.json().get('can_open') is True
+    and resp.json().get('file') == 'reset-auth.bat',
+    resp.text,
 )
-n = len(launched)
+resp = help_info(elsewhere)
+check(
+    'from another machine only the steps are shown',
+    resp.status_code == 200 and resp.json().get('can_open') is False,
+    resp.text,
+)
+resp = help_info(same_machine, **{'cf-connecting-ip': '198.51.100.7'})
+check('through a tunnel only the steps are shown', resp.json().get('can_open') is False, resp.text)
+
+resp = same_machine.post('/auth/reset-help/open')
+check(
+    'open reveals the script and does not run it',
+    resp.status_code == 200 and launch_log[-1] == ('reveal', reset_script),
+    resp.text,
+)
+launches_so_far = len(launch_log)
 check(
     'open from another machine: 403',
-    remote.post('/auth/reset-help/open').status_code == 403 and len(launched) == n,
+    elsewhere.post('/auth/reset-help/open').status_code == 403
+    and len(launch_log) == launches_so_far,
 )
+tunnelled = same_machine.post('/auth/reset-help/open', headers={'x-forwarded-for': '198.51.100.7'})
 check(
     'open through a tunnel: 403',
-    local.post('/auth/reset-help/open', headers={'x-forwarded-for': '198.51.100.7'}).status_code
-    == 403
-    and len(launched) == n,
+    tunnelled.status_code == 403 and len(launch_log) == launches_so_far,
 )
 main._reset_kind = lambda: 'docker'
-r = local.get('/auth/reset-help')
+resp = help_info(same_machine)
 check(
-    'docker: kind reported, no button',
-    r.json().get('kind') == 'docker' and r.json().get('can_open') is False,
-    r.text,
+    'docker: the kind is reported, no button',
+    resp.json().get('kind') == 'docker' and resp.json().get('can_open') is False,
+    resp.text,
 )
 check(
-    'docker: open refused',
-    local.post('/auth/reset-help/open').status_code == 404 and len(launched) == n,
+    'docker: open is refused',
+    same_machine.post('/auth/reset-help/open').status_code == 404
+    and len(launch_log) == launches_so_far,
 )
 
-# ---- 5. the launchers ----
-bat = (ROOT / 'reset-auth.bat').read_bytes()
-check('reset-auth.bat runs tools\\reset_auth.py', b'tools\\reset_auth.py' in bat)
-check('reset-auth.bat keeps CRLF', b'\r\n' in bat and b'\n' not in bat.replace(b'\r\n', b''))
-cmd = ROOT / 'reset-auth.command'
+# ---- 5. the two launchers --------------------------------------------------------------------
+
+bat_bytes = (ROOT / 'reset-auth.bat').read_bytes()
+check('reset-auth.bat calls tools\\reset_auth.py', b'tools\\reset_auth.py' in bat_bytes)
+lone_newlines = bat_bytes.replace(b'\r\n', b'')
+check('reset-auth.bat still uses CRLF', b'\r\n' in bat_bytes and b'\n' not in lone_newlines)
+mac_launcher = ROOT / 'reset-auth.command'
 check(
-    'reset-auth.command runs tools/reset_auth.py',
-    'tools/reset_auth.py' in cmd.read_text(encoding='utf-8'),
+    'reset-auth.command calls tools/reset_auth.py',
+    'tools/reset_auth.py' in mac_launcher.read_text(encoding='utf-8'),
 )
-mode = subprocess.run(
+index_entry = subprocess.run(
     ['git', 'ls-files', '-s', 'reset-auth.command'], cwd=ROOT, capture_output=True, text=True
 ).stdout
 check(
-    'reset-auth.command is executable in git (Finder runs it on double click)',
-    mode.startswith('100755'),
-    mode,
+    'reset-auth.command is marked executable in git (Finder runs it on double click)',
+    index_entry.startswith('100755'),
+    index_entry,
 )
 
-if _fails:
-    print(f'\nFAIL {len(_fails)}: ' + ', '.join(_fails))
+if failed:
+    print(f'\nFAIL {len(failed)}: ' + ', '.join(failed))
     sys.exit(1)
 print('\nOK - test_reset_auth: all pass')

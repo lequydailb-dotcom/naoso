@@ -1,14 +1,17 @@
-"""Tasks page stats: what Naota did next to what the owner did, over any date range.
+"""Stats on the Tasks page: Naota's work beside the owner's, for any span of days.
 
-Expected:
-  - Kanban jobs count from their events (done, asked the owner, stopped, retried), with the assistant that ran them;
-  - loops count from the markdown run log, a run starting "Lỗi:" counts as failed;
-  - reminders and page watches count from work_log (one line per run), plus the last run of a reminder fired before
-    the log existed, never twice;
-  - the owner's side counts one-off tasks done, repeating ticks (habits apart), and appointments that are over;
-  - Naota's share, time given back (minutes per kind, editable), the previous period of the same length, 8 weeks,
-    the 84-day map, habits' 30-day rate, projects, tasks moved twice or more and ideas Naota could take over;
-  - moving a one-off task to a later day counts a move; "Give to Naota" counts a hand-off.
+What this pins down:
+  - Kanban jobs are counted from their event trail (finished, question for the owner, stopped,
+    retried) together with the assistant that ran each one;
+  - loop runs come from the markdown run log, and a run whose text opens with "Lỗi:" is a failure;
+  - reminders and page watches come from work_log, one line per run; a reminder that fired before
+    that log existed is counted from its last run, and nothing is counted twice;
+  - the owner's column counts one-off tasks done, ticks on repeating tasks (habits kept apart) and
+    appointments already over;
+  - also checked: Naota's share, minutes given back (per kind, editable), the previous span of equal
+    length, 8 weeks, the 84-day map, 30-day habit rate, tasks moved two times or more, and ideas
+    for work Naota could take over;
+  - pushing a one-off task to a later day is a move, and "Give to Naota" is a hand-off.
 
 Run:
     python tests/python/test_task_stats_0428.py
@@ -29,238 +32,222 @@ import task_stats  # noqa: E402
 import work_log  # noqa: E402
 from task_store import TaskStore  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, info=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not info else f'  [{info}]'))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-TZ = timezone(timedelta(hours=7))
-now = time.time()
-today = datetime.now(TZ).date()
-d = lambda n: (today + timedelta(days=n)).isoformat()  # noqa: E731
-brain = Path(tempfile.mkdtemp(prefix='naota-stats-'))
-root = str(brain.resolve())
+VN = timezone(timedelta(hours=7))
+WORKER = 'w1'
+started = time.time()
+this_day = datetime.now(VN).date()
+vault = Path(tempfile.mkdtemp(prefix='naota-stats-'))
+vault_key = str(vault.resolve())
 
 
-def atomic_write(path, text):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(text, encoding='utf-8')
+def day(offset):
+    return (this_day + timedelta(days=offset)).isoformat()
 
 
-mt = my_tasks.MyTasks(
+def write_file(target, content):
+    destination = Path(target)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_text(content, encoding='utf-8')
+
+
+owner = my_tasks.MyTasks(
     my_tasks.MyTasksDeps(
-        brain_root=lambda b: str(brain), atomic_write_text=atomic_write, tz=lambda: TZ
+        brain_root=lambda _b: str(vault), atomic_write_text=write_file, tz=lambda: VN
     )
 )
-store = TaskStore(Path(tempfile.mkdtemp(prefix='naota-stats-kb-')) / 'kanban.sqlite3')
+kanban = TaskStore(Path(tempfile.mkdtemp(prefix='naota-stats-kb-')) / 'kanban.sqlite3')
 
-# ---- Naota: Kanban ----
-a = store.enqueue(root, 'Tổng hợp đơn hôm qua', 'x', status='ready')
-store.claim(a, 'w1')
-store.complete(
-    a, 'w1', 'xong', metadata={'run_seconds': 120, 'agent': {'slug': 'kho', 'name': 'Trợ lý Kho'}}
-)
-b = store.enqueue(root, 'Viết bài đăng', 'x', status='ready')
-store.claim(b, 'w1')
-store.ask(b, 'w1', 'Bài dài bao nhiêu chữ?')
-c = store.enqueue(root, 'Đồng bộ kho', 'x', status='ready')
-store.claim(c, 'w1')
-store.block(c, 'w1', 'transient', 'mạng chậm', transient=True)
-store.claim(c, 'w1')
-store.complete(c, 'w1', 'xong', metadata={'run_seconds': 60})
-e = store.enqueue(root, 'Gửi báo giá', 'x', status='ready')
-store.claim(e, 'w1')
-store.block(e, 'w1', 'error', 'hỏng hẳn')
-other = store.enqueue(
-    str(Path(tempfile.mkdtemp()).resolve()), 'Việc brain khác', 'x', status='ready'
-)
-store.claim(other, 'w1')
-store.complete(other, 'w1', 'xong')
 
-# ---- Naota: loops (markdown log, local time) ----
-ld = brain / 'Naota' / 'loop-log'
-ld.mkdir(parents=True)
-hm = datetime.now(TZ) - timedelta(minutes=5)
-(ld / f'{hm.date().isoformat()}.md').write_text(
-    f'\n## [{hm:%Y-%m-%d %H:%M}] soi-don · loop (custom/full) - scheduled\nĐã soi 12 đơn.\n'
-    f'\n## [{hm:%Y-%m-%d %H:%M}] soi-don · loop (custom/full) - scheduled\nLỗi: hết hạn mức\n',
-    encoding='utf-8',
-)
+def take(title, brain_key=vault_key):
+    """Queue a ready job and let the worker pick it up at once."""
+    job = kanban.enqueue(brain_key, title, 'x', status='ready')
+    kanban.claim(job, WORKER)
+    return job
 
-# ---- Naota: reminders and watches ----
-work_log.append(
-    str(brain), 'reminder', 'r_1', 'Báo cáo POS', 'ok', seconds=40, mode='task', ts=now - 60
-)
-work_log.append(str(brain), 'reminder', 'r_2', 'Nhắc gọi khách', 'ok', mode='notify', ts=now - 50)
-work_log.append(str(brain), 'reminder', 'r_1', 'Báo cáo POS', 'retry', mode='task', ts=now - 70)
-work_log.append(str(brain), 'watch', 'w_1', 'Giá đối thủ', 'ok', ts=now - 30)
-(brain / 'Naota' / 'reminders.json').write_text(
-    json.dumps(
-        {
-            'reminders': [
-                {
-                    'id': 'r_1',
-                    'mode': 'task',
-                    'fired_at': now - 60,
-                    'label': 'Báo cáo POS',
-                },  # same run as the log line
-                {
-                    'id': 'r_old',
-                    'mode': 'task',
-                    'fired_at': now - 3600,
-                    'label': 'Bản tin cũ',
-                },  # before the log: last run
-            ]
-        }
-    ),
-    encoding='utf-8',
-)
 
-# ---- the owner ----
-r = mt.create('brain', {'title': 'Gọi chị Lan', 'date': d(-1)})
-tid = r['task']['id']
-mt.check('brain', tid, '', 'me', True)  # done, a day late
-r2 = mt.create('brain', {'title': 'Dọn kho', 'date': d(0)})
-mt.update('brain', {'id': r2['task']['id'], 'date': d(1)})
-mt.update('brain', {'id': r2['task']['id'], 'date': d(2)})  # moved twice
-mt.update('brain', {'id': r2['task']['id'], 'date': d(1)})  # moved back: not a move
-habit = mt.create(
+# Naota, Kanban side: one done by a named assistant, one waiting on the owner, one that retried
+# itself and then finished, one that broke for good, and one that belongs to some other brain.
+job = take('Tổng hợp đơn hôm qua')
+agent_meta = {'slug': 'kho', 'name': 'Trợ lý Kho'}
+kanban.complete(job, WORKER, 'xong', metadata={'run_seconds': 120, 'agent': agent_meta})
+kanban.ask(take('Viết bài đăng'), WORKER, 'Bài dài bao nhiêu chữ?')
+job = take('Đồng bộ kho')
+kanban.block(job, WORKER, 'transient', 'mạng chậm', transient=True)
+kanban.claim(job, WORKER)
+kanban.complete(job, WORKER, 'xong', metadata={'run_seconds': 60})
+kanban.block(take('Gửi báo giá'), WORKER, 'error', 'hỏng hẳn')
+kanban.complete(take('Việc brain khác', str(Path(tempfile.mkdtemp()).resolve())), WORKER, 'xong')
+
+# Naota, loops: the run log is markdown written in local time.
+loop_dir = vault / 'Naota' / 'loop-log'
+loop_dir.mkdir(parents=True)
+stamp = datetime.now(VN) - timedelta(minutes=5)
+heading = f'## [{stamp:%Y-%m-%d %H:%M}] soi-don · loop (custom/full) - scheduled'
+log_text = ''.join(f'\n{heading}\n{line}\n' for line in ('Đã soi 12 đơn.', 'Lỗi: hết hạn mức'))
+(loop_dir / f'{stamp.date().isoformat()}.md').write_text(log_text, encoding='utf-8')
+
+# Naota, reminders and page watches.
+for kind, ident, label, outcome, extra, ago in (
+    ('reminder', 'r_1', 'Báo cáo POS', 'ok', {'seconds': 40, 'mode': 'task'}, 60),
+    ('reminder', 'r_2', 'Nhắc gọi khách', 'ok', {'mode': 'notify'}, 50),
+    ('reminder', 'r_1', 'Báo cáo POS', 'retry', {'mode': 'task'}, 70),
+    ('watch', 'w_1', 'Giá đối thủ', 'ok', {}, 30),
+):
+    work_log.append(str(vault), kind, ident, label, outcome, ts=started - ago, **extra)
+stored_reminders = [
+    # r_1 is the same run the work log already holds.
+    dict(id='r_1', mode='task', fired_at=started - 60, label='Báo cáo POS'),
+    # r_old fired before the log existed, so its last run is what counts.
+    dict(id='r_old', mode='task', fired_at=started - 3600, label='Bản tin cũ'),
+]
+reminder_file = vault / 'Naota' / 'reminders.json'
+reminder_file.write_text(json.dumps({'reminders': stored_reminders}), encoding='utf-8')
+
+# The owner's own work.
+late_call = owner.create('brain', {'title': 'Gọi chị Lan', 'date': day(-1)})['task']['id']
+owner.check('brain', late_call, '', 'me', True)  # ticked one day after it was due
+shuffled = owner.create('brain', {'title': 'Dọn kho', 'date': day(0)})['task']['id']
+for offset in (1, 2, 1):  # two pushes later, then one back that is not a move
+    owner.update('brain', {'id': shuffled, 'date': day(offset)})
+reading = owner.create(
     'brain',
-    {
-        'title': 'Đọc sách',
-        'date': d(-3),
-        'repeat': {'unit': 'day', 'n': 1},
-        'habit': {'start': d(-3)},
-    },
-)
-for n in (-3, -2, -1, 0):
-    mt.check('brain', habit['task']['id'], d(n), 'naota' if n == 0 else 'me', True)
-chore = mt.create(
-    'brain', {'title': 'Chốt sổ quỹ', 'date': d(-10), 'repeat': {'unit': 'day', 'n': 1}}
-)
-for n in (-6, -5, -4):
-    mt.check('brain', chore['task']['id'], d(n), 'me', True)
-mt.create('brain', {'title': 'Họp', 'kind': 'appt', 'date': d(-1), 'time': '09:00', 'end': '10:00'})
-gone = mt.create('brain', {'title': 'Viết báo giá đại lý', 'date': d(0)})
-mt.delete('brain', gone['task']['id'], handoff=True)
-check(
-    'moving a one-off task later counts a move, moving it back does not',
-    next(x for x in mt.load('brain')['tasks'] if x['id'] == r2['task']['id']).get('moves') == 2,
-)
+    dict(title='Đọc sách', date=day(-3), repeat={'unit': 'day', 'n': 1}, habit={'start': day(-3)}),
+)['task']['id']
+for offset in range(-3, 1):
+    owner.check('brain', reading, day(offset), 'me' if offset else 'naota', True)
+ledger_spec = dict(title='Chốt sổ quỹ', date=day(-10), repeat={'unit': 'day', 'n': 1})
+ledger = owner.create('brain', ledger_spec)['task']['id']
+for offset in range(-6, -3):
+    owner.check('brain', ledger, day(offset), 'me', True)
+meeting = dict(title='Họp', kind='appt', date=day(-1), time='09:00', end='10:00')
+owner.create('brain', meeting)
+given = owner.create('brain', {'title': 'Viết báo giá đại lý', 'date': day(0)})['task']['id']
+owner.delete('brain', given, handoff=True)
+moved = [t for t in owner.load('brain')['tasks'] if t['id'] == shuffled][0]
+check('moving a one-off task later counts a move, moving it back does not', moved.get('moves') == 2)
 
-feat = task_stats.TaskStats(
+stats = task_stats.TaskStats(
     task_stats.TaskStatsDeps(
-        brain_root=lambda b: str(brain),
-        my_tasks=lambda: mt,
-        task_store=lambda: store,
-        tz=lambda: TZ,
-        agent_names=lambda b: {'kho': 'Trợ lý Kho'},
+        brain_root=lambda _b: str(vault),
+        my_tasks=lambda: owner,
+        task_store=lambda: kanban,
+        tz=lambda: VN,
+        agent_names=lambda _b: {'kho': 'Trợ lý Kho'},
     )
 )
-s = feat.compute('brain', d(-6), d(0))
-ai, me = s['ai'], s['me']
-rel = ai['rel']
+report = stats.compute('brain', day(-6), day(0))
+naota, mine = report['ai'], report['me']
+kinds_seen, health = naota['by_kind'], naota['rel']
+
 check(
     'Kanban: two jobs done, one question to the owner, one failure, one self-retry',
-    rel['ask'] == 1 and rel['fail'] >= 1 and rel['retry'] >= 2,
-    rel,
+    health['ask'] == 1 and health['fail'] >= 1 and health['retry'] >= 2,
+    health,
 )
-check("another brain's job is not counted", ai['by_kind']['kanban']['n'] == 2, ai['by_kind'])
+check("another brain's job is not counted", kinds_seen['kanban']['n'] == 2, kinds_seen)
+loop_ok = kinds_seen['loop']['n'] == 1
+check('loops: one run done, the run starting with Lỗi counts as failed', loop_ok)
+reminders_ok = kinds_seen['reminder']['n'] == 2 and kinds_seen['notify']['n'] == 1
 check(
-    'loops: one run done, the run starting with Lỗi counts as failed',
-    ai['by_kind']['loop']['n'] == 1,
+    'reminders: the logged run counts once, the old one by its last run', reminders_ok, kinds_seen
 )
-check(
-    'reminders: the logged run counts once, the old one by its last run',
-    ai['by_kind']['reminder']['n'] == 2 and ai['by_kind']['notify']['n'] == 1,
-    ai['by_kind'],
-)
-check('page watches count their alerts', ai['by_kind']['watch']['n'] == 1)
-check('Naota done = everything that finished well', ai['done'] == 2 + 1 + 2 + 1 + 1, ai['done'])
+check('page watches count their alerts', kinds_seen['watch']['n'] == 1)
+finished = sum((2, 1, 2, 1, 1))  # kanban, loop, reminder, notify, watch
+check('Naota done = everything that finished well', naota['done'] == finished, naota['done'])
+expected_minutes = 20 * 2 + 5 + 10 * 2 + 2 + 3
 check(
     'time given back follows the minutes per kind',
-    ai['saved'] == 2 * 20 + 5 + 2 * 10 + 2 + 3,
-    ai['saved'],
+    naota['saved'] == expected_minutes,
+    naota['saved'],
 )
-ag = {x['key']: x for x in ai['agents']}
+helpers = {entry['key']: entry for entry in naota['agents']}
+named = helpers['kho']['name'] == 'Trợ lý Kho' and helpers['kho']['n'] == 1
 check(
     'the assistant that ran a job is named, the rest is Naota Core',
-    ag['kho']['name'] == 'Trợ lý Kho' and ag['kho']['n'] == 1 and ag['core']['n'] == ai['done'] - 1,
-    ag,
+    named and helpers['core']['n'] == naota['done'] - 1,
+    helpers,
 )
-check(
-    'average run time from the jobs that report it',
-    ai['avg_seconds'] in (40, 73),
-    ai['avg_seconds'],
-)
+average = naota['avg_seconds']
+check('average run time from the jobs that report it', average in (40, 73), average)
+owner_total = 1 + 4 + 3 + 1  # task, habit ticks, chore ticks, appointment
 check(
     'owner: one task, four habit ticks, three chore ticks, one appointment',
-    me['done'] == 1 + 4 + 3 + 1,
-    me['done'],
+    mine['done'] == owner_total,
+    mine['done'],
 )
-check("a tick Naota made on the owner's word is counted apart", me['naota_ticks'] == 1)
-check(
-    'on time: the task done a day late is late', me['on_time'] is not None and me['on_time'] < 100
-)
-check("Naota's share", ai['share'] == round(100 * ai['done'] / (ai['done'] + me['done'])))
-check('hand-offs are counted', ai['handoffs'] == 1)
-check(
-    'the map covers 84 days ending on the last day',
-    len(me['heat']) == 84 and me['heat'][-1]['d'] == d(0),
-)
+check("a tick Naota made on the owner's word is counted apart", mine['naota_ticks'] == 1)
+punctual = mine['on_time']
+check('on time: the task done a day late is late', punctual is not None and punctual < 100)
+share = round(naota['done'] * 100 / (naota['done'] + mine['done']))
+check("Naota's share", naota['share'] == share)
+check('hand-offs are counted', naota['handoffs'] == 1)
+heat = mine['heat']
+check('the map covers 84 days ending on the last day', len(heat) == 84 and heat[-1]['d'] == day(0))
+weeks = report['weeks']
+latest_week = weeks[-1]
 check(
     '8 weeks, the last one ending on the last day',
-    len(s['weeks']) == 8 and s['weeks'][-1]['to'] == d(0) and s['weeks'][-1]['ai'] == ai['done'],
-    s['weeks'][-1],
+    len(weeks) == 8 and latest_week['to'] == day(0) and latest_week['ai'] == naota['done'],
+    latest_week,
 )
-h = s['me']['habits'][0]
+first_habit = report['me']['habits'][0]
+habit_ok = first_habit['title'] == 'Đọc sách' and first_habit['rate'] == 100
 check(
     'habit rate over 30 days counts scheduled days only',
-    h['title'] == 'Đọc sách' and h['rate'] == 100 and h['sched'] == 4,
-    h,
+    habit_ok and first_habit['sched'] == 4,
+    first_habit,
 )
-check('tasks moved twice or more', [x['title'] for x in me['delayed']] == ['Dọn kho'])
-kinds = {(i['kind'], i['title']) for i in s['ideas']}
+check('tasks moved twice or more', [t['title'] for t in mine['delayed']] == ['Dọn kho'])
+suggestions = {(idea['kind'], idea['title']) for idea in report['ideas']}
+wanted = {('moved', 'Dọn kho'), ('repeat', 'Chốt sổ quỹ')}
 check(
     'ideas: the task you keep moving and the chore you do by hand',
-    ('moved', 'Dọn kho') in kinds and ('repeat', 'Chốt sổ quỹ') in kinds,
-    kinds,
+    wanted <= suggestions,
+    suggestions,
 )
+before = report['prev']
 check(
     'the previous period has the same length',
-    s['prev']['to'] == d(-7) and s['prev']['from'] == d(-13),
+    before['to'] == day(-7) and before['from'] == day(-13),
 )
-check(
-    'nothing from before shows up in the previous period',
-    s['ai']['prev_done'] == 0 and s['me']['prev_done'] == 0,
-)
+quiet_before = report['ai']['prev_done'] == 0 and report['me']['prev_done'] == 0
+check('nothing from before shows up in the previous period', quiet_before)
 
-app = FastAPI()
-app.include_router(feat.router)
-cl = TestClient(app)
-res = cl.post(
-    '/tasks/stats/minutes',
-    json={'brain': 'brain', 'minutes': {'kanban': 45, 'loop': 'bad', 'nope': 3}},
-).json()
+site = FastAPI()
+site.include_router(stats.router)
+http = TestClient(site)
+new_minutes = {'kanban': 45, 'loop': 'bad', 'nope': 3}
+saved = http.post('/tasks/stats/minutes', json={'brain': 'brain', 'minutes': new_minutes}).json()
+table = saved['minutes']
 check(
     'minutes per kind can be changed, bad values ignored',
-    res['minutes']['kanban'] == 45 and res['minutes']['loop'] == 5 and 'nope' not in res['minutes'],
+    table['kanban'] == 45 and table['loop'] == 5 and 'nope' not in table,
 )
-got = cl.get('/tasks/stats', params={'brain': 'brain', 'from': d(-6), 'to': d(0)}).json()
+query = {'brain': 'brain', 'from': day(-6), 'to': day(0)}
+fresh = http.get('/tasks/stats', params=query).json()
+fresh_ai = fresh.get('ai', {})
 check(
     'GET /tasks/stats uses the new minutes and adds the running total',
-    got['ok']
-    and got['ai']['saved'] == 2 * 45 + 5 + 2 * 10 + 2 + 3
-    and got['ai']['saved_total'] >= got['ai']['saved'],
-    got.get('ai', {}).get('saved'),
+    bool(fresh['ok'])
+    and fresh['ai']['saved'] == 45 * 2 + 5 + 10 * 2 + 2 + 3
+    and fresh['ai']['saved_total'] >= fresh['ai']['saved'],
+    fresh_ai.get('saved'),
 )
-got = cl.get('/tasks/stats', params={'brain': 'brain'}).json()
-check('no dates: the last 7 days', got['range']['days'] == 7 and got['range']['to'] == d(0))
-check('the tasks store keeps its tasks after saving minutes', len(mt.load('brain')['tasks']) == 5)
+span = http.get('/tasks/stats', params={'brain': 'brain'}).json()['range']
+check('no dates: the last 7 days', span['days'] == 7 and span['to'] == day(0))
+check(
+    'the tasks store keeps its tasks after saving minutes', len(owner.load('brain')['tasks']) == 5
+)
 
-print(f'\n{len(fails)} failed' if fails else '\nall passed')
-raise SystemExit(1 if fails else 0)
+print('\nall passed' if not failures else f'\n{len(failures)} failed')
+raise SystemExit(1 if failures else 0)

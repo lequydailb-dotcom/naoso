@@ -1,26 +1,25 @@
-"""An old Codex chat whose local rollout is gone must be rebuilt from history, not fail forever.
+"""A Codex chat whose rollout file is missing gets rebuilt from history instead of failing on.
 
-    python tests/run.py codex_mat_rollout      (offline, fake Codex)
+    python tests/run.py codex_mat_rollout      (offline, stand-in Codex)
 
-Seen after moving to another machine or VPS: an existing Codex chat kept failing with
+Reported after a move to a new machine or VPS: an old Codex chat failed on every turn with
 
     thread/resume failed: no rollout found for thread id <id> (code -32600)
 
-while a fresh chat on the same model worked. Two gaps, both as the issue described:
-  1. `_looks_like_codex_resume_error` returned False for that wording (it looked for
-     "not found" and "failed to resume", the message says "no rollout found" and
-     "resume failed").
-  2. An error that only appears on stderr (Codex exits before printing any JSON event)
-     became a plain `error` without `resume_failed`, so the caller never rebuilt the
-     context from the SQLite history.
+although a brand new chat on the same model was fine. The issue named two gaps:
+  1. `_looks_like_codex_resume_error` said no to that text, because it searched for
+     "not found" and "failed to resume" while Codex writes "no rollout found" and
+     "resume failed";
+  2. when the error only reached stderr (Codex quit before any JSON event) it turned into an
+     ordinary `error` with no `resume_failed`, so nobody rebuilt the context from SQLite.
 
-Pinned, following the cases the issue proposed:
-  - the issue's message, whether on stderr or in a JSON event, gets `resume_failed`;
-  - only when this turn really resumes an existing thread, never on a new chat;
-  - login, quota, network and model errors are not treated as a lost rollout, which
-    would only cause a pointless retry.
-  Rebuilding exactly once is the caller's job (`_consume_codex`, `_nuot_codex`): the
-  rebuilt turn has no old thread, so it cannot loop.
+Following the cases listed in the issue, this file pins that:
+  * the issue text, on stderr or inside a JSON event, is flagged `resume_failed`;
+  * the flag is set only when the turn resumes an existing thread, never for a new chat;
+  * login, quota, network and model failures are not mistaken for a lost rollout, which would
+    only buy a useless retry.
+  Rebuilding once belongs to the callers (`_consume_codex`, `_nuot_codex`); a rebuilt turn has
+  no old thread to resume, so it cannot loop.
 """
 
 import _paths  # noqa: F401
@@ -29,19 +28,17 @@ import json
 import sys
 import tempfile
 
-from claude_cli import CodexCLI, _looks_like_codex_resume_error
+from claude_cli import CodexCLI, _looks_like_codex_resume_error as is_lost_rollout
 
-try:
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
-_fails = []
+failures = []
 
-ISSUE = 'thread/resume failed: no rollout found for thread id 0199-abc (code -32600)'
-OLD_THREAD = '0199-abc'
-# Failures that only look similar; none of them means the rollout is missing.
-NOT_A_LOST_ROLLOUT = (
+THREAD = '0199-abc'
+LOST_ROLLOUT = f'thread/resume failed: no rollout found for thread id {THREAD} (code -32600)'
+# Errors that read a bit alike, none of which means the rollout is gone.
+LOOKALIKES = (
     'Authentication token expired',
     '401 Unauthorized: please log in again before resuming the thread',
     "You've hit your usage limit. Try again later (session 3)",
@@ -51,27 +48,26 @@ NOT_A_LOST_ROLLOUT = (
 )
 
 
-def check(name, cond, detail='') -> None:
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, shown='') -> None:
+    tail = '' if passed else f'  [{shown!r}]'
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-def fake_codex_source(stderr_text, stdout_events):
-    """Python source for a Codex stand-in: print some JSON events, write stderr, exit 1."""
-    body = ['import json, sys']
-    for event in stdout_events:
-        body.append(f'print(json.dumps({json.dumps(event)}), flush=True)')
-    body.append(f'sys.stderr.write({json.dumps(stderr_text + chr(10))})')
-    body.append('sys.exit(1)')
-    return '\n'.join(body)
+def failing_codex(stderr_text, events):
+    """Source for a child that prints `events` as JSON, writes stderr and exits with 1."""
+    lines = ['import json, sys']
+    lines += [f'print(json.dumps({json.dumps(event)}), flush=True)' for event in events]
+    lines += [f'sys.stderr.write({json.dumps(stderr_text + chr(10))})', 'sys.exit(1)']
+    return '\n'.join(lines)
 
 
-def error_frames(stderr_text, session_id, stdout_events=()):
-    source = fake_codex_source(stderr_text, stdout_events)
+def errors_from_turn(stderr_text, resume_thread, events=()):
+    source = failing_codex(stderr_text, events)
     cli = CodexCLI(cwd=tempfile.gettempdir())
-    cli.session_id = session_id
     cli.cli_path = sys.executable
+    cli.session_id = resume_thread
     cli._build_args = lambda: [sys.executable, '-c', source]
 
     async def collect():
@@ -80,50 +76,49 @@ def error_frames(stderr_text, session_id, stdout_events=()):
     return [frame for frame in asyncio.run(collect()) if frame.get('type') == 'error']
 
 
-# Part 1: the message classifier on its own.
-check('câu lỗi của issue là mất rollout', _looks_like_codex_resume_error(ISSUE))
-check('mẫu cũ vẫn nhận', _looks_like_codex_resume_error('Failed to resume: thread not found'))
-for other_error in NOT_A_LOST_ROLLOUT:
-    check(
-        f'không coi là mất rollout: {other_error[:50]!r}',
-        not _looks_like_codex_resume_error(other_error),
-    )
+def any_flagged(frames):
+    return any(frame.get('resume_failed') for frame in frames)
 
-# Part 2: through CodexCLI with a fake process.
-frames = error_frames(ISSUE, OLD_THREAD)
+
+# The text classifier by itself.
+check('the issue text counts as a lost rollout', is_lost_rollout(LOST_ROLLOUT))
 check(
-    'stderr-only: lỗi mất rollout gắn resume_failed',
+    'the older wording is still recognised', is_lost_rollout('Failed to resume: thread not found')
+)
+for lookalike in LOOKALIKES:
+    check(f'not a lost rollout: {lookalike[:50]!r}', not is_lost_rollout(lookalike))
+
+# Through CodexCLI and a real child process.
+frames = errors_from_turn(LOST_ROLLOUT, THREAD)
+check(
+    'stderr only: the lost rollout is flagged resume_failed',
     len(frames) == 1 and frames[0].get('resume_failed') is True,
     frames,
 )
 check(
-    'stderr-only: vẫn giữ câu lỗi gốc để chẩn đoán',
+    'stderr only: the original text stays for diagnosis',
     bool(frames) and 'no rollout found' in frames[0]['content'],
 )
 
-frames = error_frames(ISSUE, None)
+frames = errors_from_turn(LOST_ROLLOUT, None)
 check(
-    'chat mới (không resume) thì không gắn cờ',
+    'a new chat that resumes nothing is not flagged',
     len(frames) == 1 and not frames[0].get('resume_failed'),
     frames,
 )
 
-frames = error_frames('Error: 401 Unauthorized. Please log in.', OLD_THREAD)
+frames = errors_from_turn('Error: 401 Unauthorized. Please log in.', THREAD)
 check(
-    'stderr-only: lỗi đăng nhập không gắn cờ',
-    len(frames) >= 1 and not any(frame.get('resume_failed') for frame in frames),
+    'stderr only: a login failure is not flagged',
+    len(frames) >= 1 and not any_flagged(frames),
     frames,
 )
 
-frames = error_frames('', OLD_THREAD, stdout_events=[{'type': 'error', 'message': ISSUE}])
-check(
-    'sự kiện JSON: lỗi mất rollout gắn resume_failed',
-    any(frame.get('resume_failed') for frame in frames),
-    frames,
-)
+frames = errors_from_turn('', THREAD, events=[{'type': 'error', 'message': LOST_ROLLOUT}])
+check('JSON event: the lost rollout is flagged resume_failed', any_flagged(frames), frames)
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả xanh.')

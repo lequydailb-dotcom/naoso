@@ -1,11 +1,12 @@
-"""Resonance A5: API của chủ dự án cho đội làm và review (thiết kế mục 4.2, 11, 12).
+"""Resonance A5: the owner-facing API for the maker/reviewer team (design sections 4.2, 11, 12).
 
     python tests/run.py resonance_a5_api -v
 
-Đi qua CHÍNH các route thật (`resonance_api.register`, `register_agents`, `register_a5`) trên một app FastAPI riêng với
-kho SQLite thật và engine giả; không gọi model thật. Kiểm: chọn và bỏ chọn người review theo slug (lưu theo mã bền),
-từ chối trợ lý chưa bật hay chính nó, dòng `reviewer` trong danh sách trợ lý, khối `team` của goal view, lệnh
-`team_detach` của chủ dự án.
+Uses the REAL routes (`resonance_api.register`, `register_agents`, `register_a5`) mounted on a
+private FastAPI app, with a real SQLite store and a fake engine; no real model call. Covered:
+picking and clearing a reviewer by slug (stored by durable key), refusing an assistant that is
+off or is itself, the `reviewer` field in the assistant list, the `team` block of the goal view,
+and the owner's `team_detach` command.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -20,121 +21,128 @@ os.environ.pop('NAOTA_RESONANCE_CALL_CEILING', None)
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 import resonance_api as RAPI  # noqa: E402
-import resonance_store as RS  # noqa: E402
+import resonance_store as RS  # noqa: E402,F401
 import _resonance_agent as RA  # noqa: E402
 import _resonance_team as T  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, detail=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + ('' if cond or not detail else f'  [{str(detail)[:300]}]')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    tail = f'  [{str(detail)[:300]}]' if detail and not passed else ''
+    print(f"{'ok  ' if passed else 'FAIL'} {label}{tail}")
+    if not passed:
+        failed.append(label)
 
 
-t = T.Team(
-    _STATE, 'resonance', pair=False
-)  # kho mặc định: route mở RS.GoalStore() khi kiểm "_store_exists"
-RA.enable(t.store, t.brain, 'tat')
-RA.disable(t.store, t.brain, 'tat')
+# The default store name matters: the routes open RS.GoalStore() when they check "_store_exists".
+team = T.Team(_STATE, 'resonance', pair=False)
+RA.enable(team.store, team.brain, 'tat')
+RA.disable(team.store, team.brain, 'tat')
 
 
 def _metas(root):
-    d = Path(root) / 'agents'
+    agent_files = sorted((Path(root) / 'agents').glob('*.md'))
     return [
-        {'slug': f.stem, 'name': f.stem, 'provider': 'anthropic-cli'}
-        for f in sorted(d.glob('*.md'))
+        {'slug': path.stem, 'name': path.stem, 'provider': 'anthropic-cli'} for path in agent_files
     ]
 
 
 def _file(root, slug):
-    f = Path(root) / 'agents' / f'{slug}.md'
-    return f if f.is_file() else None
+    path = Path(root) / 'agents' / f'{slug}.md'
+    return path if path.is_file() else None
 
 
 deps = RAPI.ResonanceApiDeps(
-    store=lambda: t.store,
-    brain_key=lambda b: t.brain,
-    engine_factory=lambda s, tag: (None, {}),
+    store=lambda: team.store,
+    brain_key=lambda brain: team.brain,
+    engine_factory=lambda spec, tag: (None, {}),
     session_store=lambda: None,
     agents_meta=_metas,
     agent_file=_file,
 )
 app = FastAPI()
-RAPI.register(app, deps)
-RAPI.register_agents(app, deps)
-RAPI.register_a5(app, deps)
-C = TestClient(app)
+for register in (RAPI.register, RAPI.register_agents, RAPI.register_a5):
+    register(app, deps)
+client = TestClient(app)
+QUERY = {'brain': 'x'}
 
 
 def row(slug):
-    return next(
-        a
-        for a in C.get('/resonance/agents', params={'brain': 'x'}).json()['agents']
-        if a['slug'] == slug
+    listing = client.get('/resonance/agents', params=QUERY).json()['agents']
+    return next(entry for entry in listing if entry['slug'] == slug)
+
+
+def pick_reviewer(reviewer_slug):
+    return client.post(
+        '/resonance/agents/reviewer',
+        params=QUERY,
+        json={'slug': T.MAKER, 'reviewer_slug': reviewer_slug},
     )
 
 
-check('chưa chọn: reviewer của trợ lý là None', row(T.MAKER)['reviewer'] is None)
-# bỏ người review cố định. Route còn để dashboard cũ nhận câu trả lời rõ: chọn người là 410, không lưu gì.
-r = C.post(
-    '/resonance/agents/reviewer',
-    params={'brain': 'x'},
-    json={'slug': T.MAKER, 'reviewer_slug': T.REVIEWER},
-)
+check('nothing picked yet: the assistant reviewer is None', row(T.MAKER)['reviewer'] is None)
+# The fixed reviewer was removed. The route stays so an old dashboard gets a clear answer:
+# picking someone is 410 and nothing is stored.
+resp = pick_reviewer(T.REVIEWER)
 check(
-    'chọn người review bị từ chối 410, cặp không được tạo',
-    r.status_code == 410
-    and r.json().get('removed')
+    'picking a reviewer is refused with 410 and no pair is created',
+    resp.status_code == 410
+    and resp.json().get('removed')
     and row(T.MAKER)['reviewer'] is None
-    and t.store.team_pair(t.brain, t.maker['agent_key']) is None,
-    r.text,
+    and team.store.team_pair(team.brain, team.maker['agent_key']) is None,
+    resp.text,
 )
-r = C.post(
-    '/resonance/agents/reviewer', params={'brain': 'x'}, json={'slug': T.MAKER, 'reviewer_slug': ''}
-)
+resp = pick_reviewer('')
 check(
-    'bỏ chọn là thành công, không làm gì', r.status_code == 200 and r.json().get('removed'), r.text
+    'clearing the pick succeeds and does nothing',
+    resp.status_code == 200 and resp.json().get('removed'),
+    resp.text,
 )
 
-# Mục tiêu CŨ có đội (dựng thẳng qua kho như trước đây): thẻ vẫn hiện đội, lượt, vòng để lịch sử review không mất.
-t.store.team_pair_set(t.owner, t.maker['agent_key'], t.reviewer['agent_key'])
-g = t.create()
-t.wake(g)
-v = C.get(f'/goals/{g.id}', params={'brain': 'x'}).json()['goal']
-tm = v.get('team') or {}
+# An OLD goal that already has a team (built straight in the store the old way): the card still
+# shows the team, the call counts and the rounds so the review history is kept.
+team.store.team_pair_set(team.owner, team.maker['agent_key'], team.reviewer['agent_key'])
+goal = team.create()
+team.wake(goal)
+view = client.get(f'/goals/{goal.id}', params=QUERY).json()['goal']
+team_block = view.get('team') or {}
 check(
-    'goal view có khối team: hai vai theo slug hiện tại, lượt theo vai, vòng, trạng thái chờ review',
-    tm.get('maker', {}).get('slug') == T.MAKER
-    and tm.get('reviewer', {}).get('slug') == T.REVIEWER
-    and tm.get('calls') == {'maker': {'cap': 4, 'used': 1}, 'reviewer': {'cap': 4, 'used': 0}}
-    and tm.get('max_rounds') == 2
-    and v.get('block_reason') == 'review_pending',
-    tm,
+    'the goal view has a team block: both roles by current slug, calls per role, rounds, review pending',
+    team_block.get('maker', {}).get('slug') == T.MAKER
+    and team_block.get('reviewer', {}).get('slug') == T.REVIEWER
+    and team_block.get('calls')
+    == {'maker': {'cap': 4, 'used': 1}, 'reviewer': {'cap': 4, 'used': 0}}
+    and team_block.get('max_rounds') == 2
+    and view.get('block_reason') == 'review_pending',
+    team_block,
 )
-check('goal view không chứa tag', 'tags' not in tm and 'tag' not in str(tm.get('reviewer')))
-
-r = C.post(f'/goals/{g.id}/commands', params={'brain': 'x'}, json={'command': 'team_detach'})
 check(
-    'lệnh team_detach của chủ dự án: tách đội, goal view nói đã tách',
-    r.status_code == 200
-    and r.json().get('status') == 'team_detached'
-    and r.json()['goal']['team']['status'] == 'detached',
-    r.text,
-)
-r = C.post(f'/goals/{g.id}/commands', params={'brain': 'x'}, json={'command': 'team_detach'})
-check(
-    'tách lần hai: không làm gì, báo no_team',
-    r.status_code == 200 and r.json().get('status') == 'no_team',
-    r.text,
+    'the goal view carries no tags',
+    'tags' not in team_block and 'tag' not in str(team_block.get('reviewer')),
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+
+def detach():
+    return client.post(f'/goals/{goal.id}/commands', params=QUERY, json={'command': 'team_detach'})
+
+
+resp = detach()
+check(
+    "the owner's team_detach splits the team and the goal view says detached",
+    resp.status_code == 200
+    and resp.json().get('status') == 'team_detached'
+    and resp.json()['goal']['team']['status'] == 'detached',
+    resp.text,
+)
+resp = detach()
+check(
+    'detaching again does nothing and answers no_team',
+    resp.status_code == 200 and resp.json().get('status') == 'no_team',
+    resp.text,
+)
+
+if failed:
+    print(f'\n{len(failed)} FAIL:', failed)
     raise SystemExit(1)
 print('\nOK')

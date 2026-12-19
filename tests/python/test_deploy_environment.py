@@ -1,22 +1,21 @@
-"""Deploy contract: the Environment form only asks the installer for what they must decide.
+"""Deploy contract: the Environment form asks the installer only what they really have to decide.
 
 Run: python tests/run.py deploy_environment
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
-from pathlib import Path
 import re
 import sys
 
 import yaml
 
 
-FAIL = []
+failures = []
 
-HOSTINGER_FILE = 'docker-compose.hostinger.yml'
-VPS_FILE = 'docker-compose.yml'
+HOSTINGER_COMPOSE = 'docker-compose.hostinger.yml'
+VPS_COMPOSE = 'docker-compose.yml'
 
-# Variables the image sets for itself; a compose file must never surface them again.
+# The image sets these itself; no compose file may expose them again.
 IMAGE_INTERNALS = {
     'BRAIN_PATH',
     'BRAINS_DIR',
@@ -36,116 +35,118 @@ IMAGE_DEFAULTS = (
     'OBSIDIAN_VAULT_PATH=/data/vault',
     'CLAUDE_CWD=/app',
 )
+ADMIN_FIELDS = {'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'}
 
 
-def check(label, cond) -> None:
-    print(('PASS' if cond else 'FAIL') + ': ' + label)
-    if not cond:
-        FAIL.append(label)
+def check(label, passed) -> None:
+    print(('PASS' if passed else 'FAIL') + ': ' + label)
+    if not passed:
+        failures.append(label)
 
 
-def repo_text(name):
-    return (ROOT / name).read_text(encoding='utf-8')
+def read_repo(rel_path):
+    return (ROOT / rel_path).read_text(encoding='utf-8')
 
 
-def naota_service(name):
-    return yaml.safe_load(repo_text(name))['services']['naota']
+def app_service(compose_file):
+    return yaml.safe_load(read_repo(compose_file))['services']['naota']
 
 
-def env_keys(service):
+def environment_names(service):
     return set((service.get('environment') or {}).keys())
 
 
-# --- Hostinger template --------------------------------------------------------------
-# The thing that costs the installer a form field is a `${...}` reference, not an env key.
-# WATCHTOWER_TOKEN sits in the app's environment (the app reads it to call Watchtower) but
-# its value is hard-coded, so Docker Manager shows no input box for it.
-hostinger = naota_service(HOSTINGER_FILE)
-hostinger_env = env_keys(hostinger)
-hostinger_src = repo_text(HOSTINGER_FILE)
+# Hostinger template.
+# What costs the installer a form field is a `${...}` reference, not an environment key.
+# WATCHTOWER_TOKEN is in the app's environment (the app uses it to call Watchtower), but its value
+# is fixed in the file, so Docker Manager shows no input for it.
+hostinger = app_service(HOSTINGER_COMPOSE)
+hostinger_names = environment_names(hostinger)
+hostinger_text = read_repo(HOSTINGER_COMPOSE)
 check(
-    'Hostinger chỉ hiện ba trường nhập có ý nghĩa',
-    hostinger_env
-    == {'DOMAIN_NAME', 'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD', 'WATCHTOWER_TOKEN'},
+    'Hostinger shows only the three meaningful input fields',
+    hostinger_names == {'DOMAIN_NAME', 'WATCHTOWER_TOKEN'} | ADMIN_FIELDS,
 )
 check(
-    'CANARY: token Watchtower đóng cứng, không thành một ô nhập nữa',
-    '${WATCHTOWER_TOKEN' not in hostinger_src,
+    'CANARY: the Watchtower token is fixed and no longer an input box',
+    '${WATCHTOWER_TOKEN' not in hostinger_text,
 )
+start_command = ' '.join(hostinger.get('command') or [])
 check(
-    'biến target Hostinger được giấu khỏi form Environment',
-    'NAOTA_DEPLOY_TARGET=hostinger' in ' '.join(hostinger.get('command') or []),
+    'the Hostinger target variable is kept off the Environment form',
+    'NAOTA_DEPLOY_TARGET=hostinger' in start_command,
 )
-check('Hostinger không lộ biến kỹ thuật', not (hostinger_env & IMAGE_INTERNALS))
+check('Hostinger exposes no technical variable', not (hostinger_names & IMAGE_INTERNALS))
 check(
-    'Hostinger không tạo thêm trường COMPOSE_PROJECT_NAME',
-    '${COMPOSE_PROJECT_NAME' not in hostinger_src,
+    'Hostinger adds no COMPOSE_PROJECT_NAME field',
+    '${COMPOSE_PROJECT_NAME' not in hostinger_text,
 )
 
-# Two knobs make it possible to run several Naota copies on one VPS: NAOTA_NAME (container
-# plus Traefik router/service name) and NAOTA_HOST_PORT (host port). The app never reads
-# them, so they are absent from `environment`, yet their `${...}` makes Docker Manager show
-# a box. That cost is accepted on purpose and kept minimal: Traefik and Docker name these
-# machine-wide, so they cannot be derived from the other fields. Both have defaults, so the
-# first install can leave them empty and behaves exactly as before.
-multi_install_knobs = {'NAOTA_NAME', 'NAOTA_HOST_PORT'}
-# A third knob arrived with the watchtower service: NAOTA_AUTO_UPDATE, which lives in the
-# watchtower environment rather than the app's. Unlike the token it is a real choice for
-# the installer (restart automatically on a new release or press the button), the same
-# kind of decision as the three main fields. Every box has to earn its place.
-auto_update_knobs = {'NAOTA_AUTO_UPDATE'}
-referenced_vars = set(re.findall(r'\$\{([A-Z0-9_]+)', hostinger_src))
+# Running several Naota copies on one VPS needs two knobs: NAOTA_NAME (container plus Traefik
+# router/service name) and NAOTA_HOST_PORT (port on the host). The app never reads them, so they
+# are not in `environment`, yet their `${...}` makes Docker Manager draw a box. That price is paid
+# on purpose and kept small: Traefik and Docker name these per machine, so nothing else can derive
+# them. Both have defaults, so a first install can leave them empty and behaves as before.
+MULTI_COPY_KNOBS = {'NAOTA_NAME', 'NAOTA_HOST_PORT'}
+# The watchtower service brought a third knob, NAOTA_AUTO_UPDATE, in watchtower's environment
+# rather than the app's. Unlike the token it is a genuine choice (restart on each new release, or
+# press the button), the same kind of decision as the three main fields. Each box must earn its
+# place.
+AUTO_UPDATE_KNOB = {'NAOTA_AUTO_UPDATE'}
+referenced = set(re.findall(r'\$\{([A-Z0-9_]+)', hostinger_text))
+expected_references = (hostinger_names - {'WATCHTOWER_TOKEN'}) | MULTI_COPY_KNOBS | AUTO_UPDATE_KNOB
 check(
-    'Hostinger chỉ tham chiếu ba biến nhập liệu + hai núm cài nhiều bản + núm tự cập nhật',
-    referenced_vars
-    == (hostinger_env - {'WATCHTOWER_TOKEN'}) | multi_install_knobs | auto_update_knobs,
+    'Hostinger references only the three inputs, the two multi-copy knobs and the auto-update knob',
+    referenced == expected_references,
 )
 check(
-    'NAOTA_AUTO_UPDATE có mặc định TẮT → bỏ trống là hành vi cũ, không ai bị tự restart bất ngờ',
-    '${NAOTA_AUTO_UPDATE:-false}' in hostinger_src,
+    'NAOTA_AUTO_UPDATE defaults to OFF, so leaving it empty keeps the old behaviour (no surprise restarts)',
+    '${NAOTA_AUTO_UPDATE:-false}' in hostinger_text,
 )
-for knob, default in (('NAOTA_NAME', 'naota'), ('NAOTA_HOST_PORT', '7777')):
+for knob, fallback in (('NAOTA_NAME', 'naota'), ('NAOTA_HOST_PORT', '7777')):
     check(
-        f'{knob} có mặc định ({default}) → cài bản đầu bỏ trống vẫn chạy y như trước',
-        f'${{{knob}:-{default}}}' in hostinger_src,
+        f'{knob} has a default ({fallback}), so a first install left empty runs as before',
+        '${' + knob + ':-' + fallback + '}' in hostinger_text,
     )
 
-# --- Plain VPS compose -----------------------------------------------------------------
-# This block once held only WATCHTOWER_TOKEN, which left compose users no way to preset the
-# admin: they always had to read the setup code from `docker compose logs naota`. The admin
-# pair is user input of the same kind as the Hostinger fields, so it belongs here.
-vps_env = env_keys(naota_service(VPS_FILE))
-vps_src = repo_text(VPS_FILE)
+# Plain VPS compose.
+# This block once held nothing but WATCHTOWER_TOKEN, so compose users could not preset the admin
+# and always had to fish the setup code out of `docker compose logs naota`. The admin pair is user
+# input just like the Hostinger fields, so it belongs here.
+vps_names = environment_names(app_service(VPS_COMPOSE))
+vps_text = read_repo(VPS_COMPOSE)
 check(
-    'VPS production giữ token Watchtower + hai trường tài khoản quản trị',
-    vps_env == {'WATCHTOWER_TOKEN', 'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'},
+    'production VPS keeps the Watchtower token plus the two admin account fields',
+    vps_names == {'WATCHTOWER_TOKEN'} | ADMIN_FIELDS,
 )
-check('VPS production vẫn không lặp lại biến kỹ thuật của image', not (vps_env & IMAGE_INTERNALS))
 check(
-    'và hai trường admin đọc từ .env cạnh compose, có mặc định rỗng',
-    '${NAOTA_ADMIN_USER:-}' in vps_src and '${NAOTA_ADMIN_PASSWORD:-}' in vps_src,
+    "production VPS still does not repeat the image's technical variables",
+    not (vps_names & IMAGE_INTERNALS),
+)
+check(
+    'and the two admin fields come from the .env beside compose, defaulting to empty',
+    '${NAOTA_ADMIN_USER:-}' in vps_text and '${NAOTA_ADMIN_PASSWORD:-}' in vps_text,
 )
 
-# --- Build compose and image -------------------------------------------------------------
+# Build compose and the image.
 check(
-    'compose build không lặp mặc định Docker image',
-    not naota_service('docker-compose.build.yml').get('environment'),
+    "the build compose does not repeat the Docker image's defaults",
+    not app_service('docker-compose.build.yml').get('environment'),
 )
-dockerfile = repo_text('Dockerfile')
+dockerfile = read_repo('Dockerfile')
 for default_line in IMAGE_DEFAULTS:
-    check('Docker image vẫn có mặc định ' + default_line, default_line in dockerfile)
+    check('the Docker image still sets ' + default_line, default_line in dockerfile)
 
-# --- Documentation -------------------------------------------------------------------------
-docs = '\n'.join(
-    repo_text(name) for name in ('docs/i18n/vi/README.md', 'DEPLOY.md', 'docs/16-cau-hinh-env.md')
-)
+# Documentation.
+DOC_FILES = ('docs/i18n/vi/README.md', 'DEPLOY.md', 'docs/16-cau-hinh-env.md')
+docs = '\n'.join(read_repo(rel_path) for rel_path in DOC_FILES)
 check(
-    'tài liệu nói rõ ba trường Hostinger',
+    'the docs spell out the three Hostinger fields',
     all(name in docs for name in ('DOMAIN_NAME', 'NAOTA_ADMIN_USER', 'NAOTA_ADMIN_PASSWORD'))
     and 'chỉ còn 3 trường' in docs,
 )
 
-if FAIL:
-    print('\nFAILED:', ', '.join(FAIL))
+if failures:
+    print('\nFAILED:', ', '.join(failures))
     sys.exit(1)
-print('\nOK - test_deploy_environment: tất cả pass')
+print('\nOK - test_deploy_environment: all passed')

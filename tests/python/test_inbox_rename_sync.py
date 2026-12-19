@@ -1,23 +1,26 @@
-"""Two-way chat names between the inbox and the platform.
+"""Chat names kept in step both ways between the inbox and the platform.
 
     python tests/run.py inbox_rename_sync      (no network)
 
-A name changed on Zalo comes back to Naota, a name changed in Naota goes to Zalo, and the inbox has a
-rename button for every chat platform that allows it. Guarded:
+Renaming on Zalo shows up in Naota, renaming in Naota is sent to Zalo, and the inbox offers a
+rename button wherever the platform supports one. This file pins down:
 
-  1. The store keeps the channel's own name apart from the shown one (`channel_title`, `channel_name`): a rename made in
-     Naota survives the channel repeating its old name and the owner's own replies echoing the shown title; a NEW name
-     from the channel (a rename made over there) replaces it. An old store is seeded so nothing flips on upgrade.
-  2. Group names read in bulk (the Zalo thread list) and Zalo friend aliases follow the same rule.
-  3. The channel registry says which chats each platform can rename: Zalo groups (name) and friends (alias), Telegram
-     groups (title); everything else in Naota only.
-  4. The rename route renames on the platform first, keeps the name in Naota even when the platform refuses, and says why.
-  5. Zalo: the alias list is parsed, and the quiet beat that reads it never spins the read loop.
+  1. The store holds the channel's own name next to the displayed one (`channel_title`,
+     `channel_name`). A Naota rename survives the channel repeating its old name and the
+     owner's replies echoing the displayed title, while a genuinely NEW name from the channel
+     (renamed over there) wins. Older stores are seeded so nothing changes on upgrade.
+  2. Bulk group names (the Zalo thread list) and Zalo friend aliases obey the same rule.
+  3. The channel registry knows what each platform can rename: Zalo groups (name) and friends
+     (alias), Telegram groups (title); anything else is renamed in Naota only.
+  4. The rename route tries the platform first, always keeps the name in Naota even if the
+     platform refuses, and passes the reason on.
+  5. Zalo: the alias list parses, and the quiet beat that reads it never spins the read loop.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import os
+import pathlib
 import sqlite3
 import tempfile
 
@@ -26,25 +29,21 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-rename-')
 import conversations  # noqa: E402
 import channels  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  [{str(extra)[:300]}]' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += f'  [{str(detail)[:300]}]'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-def run(c):
-    return asyncio.run(c)
-
-
-def ev(chat, **kw):
-    base = {
+def incoming(chat, **overrides):
+    """Store one Zalo group message from Lan, with any field overridden."""
+    event = {
         'channel': 'zalo_personal',
         'account_id': 'zalo-1',
         'external_chat_id': chat,
@@ -54,59 +53,81 @@ def ev(chat, **kw):
         'sender_name': 'Lan',
         'text': 'hi',
     }
-    base.update(kw)
-    return conversations.ghi_su_kien(base)
+    event.update(overrides)
+    return conversations.ghi_su_kien(event)
 
 
-def conv(cid):
-    return conversations.chi_tiet(cid)
+def from_person(chat, name, text='hi'):
+    return incoming(chat, chat_type='private', sender_id=chat, sender_name=name, text=text)
 
 
-# ---- 0. An old store gets the new columns seeded with what it shows ----
-old_db = conversations.DB_PATH
+def row(conversation_id):
+    return conversations.chi_tiet(conversation_id)
+
+
+def title(conversation_id):
+    return row(conversation_id)['title']
+
+
+def rename(conversation_id, name, **pushed):
+    return conversations.rename_conversation(conversation_id, name, **pushed)
+
+
+def sync_titles(names):
+    return conversations.sync_group_titles('zalo_personal', 'zalo-1', names)
+
+
+def sync_aliases(aliases):
+    return conversations.sync_aliases('zalo_personal', 'zalo-1', aliases)
+
+
+# 0. Upgrading an older store seeds the new columns with what it already shows.
+store_path = conversations.DB_PATH
 conversations.close()
-old_db.parent.mkdir(parents=True, exist_ok=True)
-raw = sqlite3.connect(str(old_db))
-raw.executescript(conversations._SCHEMA)
-raw.execute(
+store_path.parent.mkdir(parents=True, exist_ok=True)
+legacy = sqlite3.connect(str(store_path))
+legacy.executescript(conversations._SCHEMA)
+legacy.execute(
     'INSERT INTO channel_accounts(id, channel, external_account_id, created_at, updated_at)'
     " VALUES('zalo_personal:zalo-1','zalo_personal','zalo-1',1,1)"
 )
-raw.execute(
+legacy.execute(
     'INSERT INTO customers(channel_account_id, external_user_id, name, created_at, updated_at)'
     " VALUES('zalo_personal:zalo-1','old-u','Old Person',1,1)"
 )
-raw.execute(
+legacy.execute(
     'INSERT INTO conversations(channel_account_id, external_chat_id, chat_type, title, created_at, updated_at)'
     " VALUES('zalo_personal:zalo-1','old-g','group','Old Group',1,1)"
 )
-raw.commit()
-raw.close()
-db = conversations._conn()
-r = db.execute(
+legacy.commit()
+legacy.close()
+upgraded = conversations._conn()
+old_group = upgraded.execute(
     "SELECT title, channel_title FROM conversations WHERE external_chat_id='old-g'"
 ).fetchone()
-k = db.execute("SELECT name, channel_name FROM customers WHERE external_user_id='old-u'").fetchone()
+old_person = upgraded.execute(
+    "SELECT name, channel_name FROM customers WHERE external_user_id='old-u'"
+).fetchone()
 check(
-    'upgrade: channel_title and channel_name start as what is shown',
-    r['channel_title'] == 'Old Group' and k['channel_name'] == 'Old Person',
-    (dict(r), dict(k)),
+    'after the upgrade channel_title and channel_name equal the displayed names',
+    old_group['channel_title'] == 'Old Group' and old_person['channel_name'] == 'Old Person',
+    (dict(old_group), dict(old_person)),
 )
 
-# ---- 1. Groups: the last rename wins, wherever it was made ----
-g = ev('g1', chat_title='Nhóm A')['conversation_id']
+# 1. Groups: whichever rename happened last wins.
+group = incoming('g1', chat_title='Nhóm A')['conversation_id']
 check(
-    "a new group takes the channel's name",
-    conv(g)['title'] == 'Nhóm A' and conv(g)['channel_title'] == 'Nhóm A',
+    "a new group starts with the channel's name",
+    title(group) == 'Nhóm A' and row(group)['channel_title'] == 'Nhóm A',
 )
-conversations.rename_conversation(g, 'Khách sỉ')
-ev('g1', chat_title='Nhóm A', text='again')
+rename(group, 'Khách sỉ')
+incoming('g1', chat_title='Nhóm A', text='again')
 check(
-    'renamed in Naota only: the channel repeating its old name does not undo it',
-    conv(g)['title'] == 'Khách sỉ',
-    conv(g)['title'],
+    'a Naota-only rename survives the channel repeating its old name',
+    title(group) == 'Khách sỉ',
+    title(group),
 )
-ev(
+incoming(
     'g1',
     chat_title='Khách sỉ',
     sender_type='human',
@@ -115,228 +136,228 @@ ev(
     text='owner reply',
 )
 check(
-    "the owner's reply echoing the shown title is no rename either",
-    conv(g)['title'] == 'Khách sỉ' and conv(g)['channel_title'] == 'Nhóm A',
-    (conv(g)['title'], conv(g)['channel_title']),
+    'an owner reply that echoes the displayed title is not a rename',
+    title(group) == 'Khách sỉ' and row(group)['channel_title'] == 'Nhóm A',
+    (title(group), row(group)['channel_title']),
 )
-ev('g1', chat_title='Nhóm B', text='renamed on Zalo')
+incoming('g1', chat_title='Nhóm B', text='renamed on Zalo')
 check(
-    'renamed on the platform: the new name comes back to Naota',
-    conv(g)['title'] == 'Nhóm B' and conv(g)['channel_title'] == 'Nhóm B',
-    conv(g)['title'],
+    'a rename on the platform reaches Naota',
+    title(group) == 'Nhóm B' and row(group)['channel_title'] == 'Nhóm B',
+    title(group),
 )
-conversations.rename_conversation(g, 'Nhóm C', channel_title='Nhóm C')
-ev('g1', chat_title='Nhóm C', text='after a pushed rename')
+rename(group, 'Nhóm C', channel_title='Nhóm C')
+incoming('g1', chat_title='Nhóm C', text='after a pushed rename')
 check(
-    'renamed in Naota AND on the platform: both sides agree',
-    conv(g)['title'] == 'Nhóm C' and conv(g)['channel_title'] == 'Nhóm C',
+    'renamed in Naota and on the platform at once: both sides match',
+    title(group) == 'Nhóm C' and row(group)['channel_title'] == 'Nhóm C',
 )
-check(
-    'an empty name is refused',
-    conversations.rename_conversation(g, '  ') is False and conv(g)['title'] == 'Nhóm C',
-)
-check('no such conversation', conversations.rename_conversation(999999, 'X') is False)
+check('a blank name is refused', rename(group, '  ') is False and title(group) == 'Nhóm C')
+check('an unknown conversation cannot be renamed', rename(999999, 'X') is False)
 
-# ---- 2. A person: the chat title and the customer's name move together ----
-p = ev('u9', chat_type='private', sender_id='u9', sender_name='Lan Nguyen')['conversation_id']
+# 2. A person: chat title and customer name change together.
+person = from_person('u9', 'Lan Nguyen')['conversation_id']
 check(
-    'a private chat is named after the person',
-    conv(p)['title'] == 'Lan Nguyen' and conv(p)['customer_name'] == 'Lan Nguyen',
+    "a private chat takes the person's name",
+    title(person) == 'Lan Nguyen' and row(person)['customer_name'] == 'Lan Nguyen',
 )
-conversations.rename_conversation(p, 'Chị Lan VIP')
-check('renaming a private chat renames its customer', conv(p)['customer_name'] == 'Chị Lan VIP')
-ev('u9', chat_type='private', sender_id='u9', sender_name='Lan Nguyen', text='next')
+rename(person, 'Chị Lan VIP')
 check(
-    "her next message (same display name) keeps the owner's name",
-    conv(p)['title'] == 'Chị Lan VIP' and conv(p)['customer_name'] == 'Chị Lan VIP',
-    (conv(p)['title'], conv(p)['customer_name']),
+    'renaming a private chat renames the customer too',
+    row(person)['customer_name'] == 'Chị Lan VIP',
 )
-ev('u9', chat_type='private', sender_id='u9', sender_name='Lan Shop', text='she renamed herself')
+from_person('u9', 'Lan Nguyen', text='next')
 check(
-    'she changes her own name on the platform: Naota follows',
-    conv(p)['title'] == 'Lan Shop' and conv(p)['customer_name'] == 'Lan Shop',
-    (conv(p)['title'], conv(p)['customer_name']),
+    "her next message under the same display name keeps the owner's choice",
+    title(person) == 'Chị Lan VIP' and row(person)['customer_name'] == 'Chị Lan VIP',
+    (title(person), row(person)['customer_name']),
 )
-
-# ---- 3. Group names read in bulk ----
-conversations.rename_conversation(g, 'Đổi trong Naota')
-changed = conversations.sync_group_titles(
-    'zalo_personal', 'zalo-1', {'g1': 'Nhóm C', 'nope': 'X', 'old-g': '?'}
-)
+from_person('u9', 'Lan Shop', text='she renamed herself')
 check(
-    "bulk: the list repeating the platform's name changes nothing",
-    changed == [] and conv(g)['title'] == 'Đổi trong Naota',
-    (changed, conv(g)['title']),
-)
-changed = conversations.sync_group_titles('zalo_personal', 'zalo-1', {'g1': 'Đổi trên Zalo'})
-check(
-    'bulk: a new name renames the group',
-    changed == [g]
-    and conv(g)['title'] == 'Đổi trên Zalo'
-    and conv(g)['channel_title'] == 'Đổi trên Zalo',
-)
-check(
-    'bulk: a private chat is never renamed by the group list',
-    conversations.sync_group_titles('zalo_personal', 'zalo-1', {'u9': 'Whatever'}) == []
-    and conv(p)['title'] == 'Lan Shop',
+    'when she renames herself on the platform, Naota follows',
+    title(person) == 'Lan Shop' and row(person)['customer_name'] == 'Lan Shop',
+    (title(person), row(person)['customer_name']),
 )
 
-# ---- 4. Zalo friend aliases ----
-q = ev('u7', chat_type='private', sender_id='u7', sender_name='Lan')['conversation_id']
-changed = conversations.sync_aliases('zalo_personal', 'zalo-1', {'u7': 'Anh Lan kho'})
+# 3. Group names read in bulk.
+rename(group, 'Đổi trong Naota')
+renamed = sync_titles({'g1': 'Nhóm C', 'nope': 'X', 'old-g': '?'})
 check(
-    'alias set on Zalo: the chat and the customer take it',
-    q in changed
-    and conv(q)['title'] == 'Anh Lan kho'
-    and conv(q)['customer_name'] == 'Anh Lan kho'
-    and conv(q)['metadata'].get('channel_alias') == 'Anh Lan kho',
+    "bulk: a list repeating the platform's own name changes nothing",
+    renamed == [] and title(group) == 'Đổi trong Naota',
+    (renamed, title(group)),
 )
-ev('u7', chat_type='private', sender_id='u7', sender_name='Lan', text='hello')
-check('his messages (own display name) keep the alias', conv(q)['title'] == 'Anh Lan kho')
-conversations.rename_conversation(q, 'Lan (Naota)')
+renamed = sync_titles({'g1': 'Đổi trên Zalo'})
 check(
-    'same alias list again: a rename made in Naota meanwhile stays',
-    conversations.sync_aliases('zalo_personal', 'zalo-1', {'u7': 'Anh Lan kho'}) == []
-    and conv(q)['title'] == 'Lan (Naota)',
+    'bulk: a different name renames the group',
+    renamed == [group]
+    and title(group) == 'Đổi trên Zalo'
+    and row(group)['channel_title'] == 'Đổi trên Zalo',
 )
-conversations.sync_aliases('zalo_personal', 'zalo-1', {'u7': 'Lan giao hàng'})
-check('alias changed on Zalo: it comes back to Naota', conv(q)['title'] == 'Lan giao hàng')
-conversations.sync_aliases('zalo_personal', 'zalo-1', {})
 check(
-    'alias removed on Zalo: back to the name his messages carry',
-    conv(q)['title'] == 'Lan'
-    and conv(q)['customer_name'] == 'Lan'
-    and 'channel_alias' not in conv(q)['metadata'],
-    conv(q)['title'],
-)
-conversations.rename_conversation(q, 'Lan mới', alias='Lan mới')
-check(
-    'a rename pushed as an alias is remembered, so the next list does not undo it',
-    conversations.sync_aliases('zalo_personal', 'zalo-1', {'u7': 'Lan mới'}) == []
-    and conv(q)['title'] == 'Lan mới',
+    'bulk: the group list never renames a private chat',
+    sync_titles({'u9': 'Whatever'}) == [] and title(person) == 'Lan Shop',
 )
 
-# ---- 5. Which platforms can rename what ----
+# 4. Zalo friend aliases.
+friend = from_person('u7', 'Lan')['conversation_id']
+renamed = sync_aliases({'u7': 'Anh Lan kho'})
 check(
-    'Zalo personal: groups by name, people by alias',
-    channels.rename_kind('zalo_personal', 'group') == 'title'
-    and channels.rename_kind('zalo_personal', 'private') == 'alias',
+    'an alias set on Zalo becomes the chat title and the customer name',
+    friend in renamed
+    and title(friend) == 'Anh Lan kho'
+    and row(friend)['customer_name'] == 'Anh Lan kho'
+    and row(friend)['metadata'].get('channel_alias') == 'Anh Lan kho',
+)
+from_person('u7', 'Lan', text='hello')
+check('his own messages under his display name keep the alias', title(friend) == 'Anh Lan kho')
+rename(friend, 'Lan (Naota)')
+check(
+    'the same alias list again leaves a Naota rename from in between alone',
+    sync_aliases({'u7': 'Anh Lan kho'}) == [] and title(friend) == 'Lan (Naota)',
+)
+sync_aliases({'u7': 'Lan giao hàng'})
+check('a changed alias on Zalo comes back into Naota', title(friend) == 'Lan giao hàng')
+sync_aliases({})
+check(
+    'with the alias removed on Zalo the chat goes back to his message name',
+    title(friend) == 'Lan'
+    and row(friend)['customer_name'] == 'Lan'
+    and 'channel_alias' not in row(friend)['metadata'],
+    title(friend),
+)
+rename(friend, 'Lan mới', alias='Lan mới')
+check(
+    'an alias pushed with the rename is remembered so the next list keeps it',
+    sync_aliases({'u7': 'Lan mới'}) == [] and title(friend) == 'Lan mới',
+)
+
+# 5. What each platform can rename.
+rename_kind = channels.rename_kind
+check(
+    'Zalo personal renames groups by name and people by alias',
+    rename_kind('zalo_personal', 'group') == 'title'
+    and rename_kind('zalo_personal', 'private') == 'alias',
 )
 check(
-    'Telegram: groups only',
-    channels.rename_kind('telegram', 'group') == 'title'
-    and channels.rename_kind('telegram', 'private') == '',
+    'Telegram renames groups only',
+    rename_kind('telegram', 'group') == 'title' and rename_kind('telegram', 'private') == '',
 )
+naota_only_channels = ('messenger', 'zalo_oa', 'zalo', 'slack', 'whatsapp')
 check(
-    'Messenger, Zalo OA, Zalo Bot, Slack, WhatsApp: Naota only',
+    'Messenger, Zalo OA, Zalo Bot, Slack and WhatsApp rename in Naota only',
     all(
-        channels.rename_kind(ch, t) == ''
-        for ch in ('messenger', 'zalo_oa', 'zalo', 'slack', 'whatsapp')
-        for t in ('group', 'private')
+        rename_kind(channel, chat_type) == ''
+        for channel in naota_only_channels
+        for chat_type in ('group', 'private')
     ),
 )
 check(
-    'the inbox row says how it renames',
-    conv(g)['rename_remote'] == 'title' and conv(q)['rename_remote'] == 'alias',
+    'the inbox row tells how it would rename',
+    row(group)['rename_remote'] == 'title' and row(friend)['rename_remote'] == 'alias',
 )
 
-# ---- 6. The route: platform first, Naota always ----
+# 6. The route: platform first, Naota no matter what.
 try:
-    import routes.conversations as rc
-except Exception as e:  # noqa: BLE001
-    rc = None
-    check('routes.conversations imports', False, e)
-if rc:
-    calls = []
-    real = channels.rename
+    import routes.conversations as conversation_routes
+except Exception as error:  # noqa: BLE001
+    conversation_routes = None
+    check('routes.conversations imports', False, error)
+if conversation_routes:
+    pushed = []
+    original_rename = channels.rename
 
-    async def fake_ok(kenh, tk, chat_id, name, chat_type='private'):
-        calls.append((kenh, tk.get('id'), chat_id, name, chat_type))
+    def rename_via_route(conversation_id, name):
+        return asyncio.run(conversation_routes.rename_conversation(conversation_id, name))
+
+    async def platform_accepts(kenh, tk, chat_id, name, chat_type='private'):
+        pushed.append((kenh, tk.get('id'), chat_id, name, chat_type))
         return True, ''
 
-    async def fake_no(kenh, tk, chat_id, name, chat_type='private'):
+    async def platform_refuses(kenh, tk, chat_id, name, chat_type='private'):
         return False, 'not a friend'
 
-    channels.rename = fake_ok
+    channels.rename = platform_accepts
     try:
-        r = run(rc.rename_conversation(g, '  Nhóm   mới  '))
+        reply = rename_via_route(group, '  Nhóm   mới  ')
         check(
-            "route: group renamed on Zalo, spaces tidied, the platform's name remembered",
-            r['ok']
-            and r['remote']
-            and r['kind'] == 'title'
-            and calls[-1] == ('zalo_personal', 'zalo-1', 'g1', 'Nhóm mới', 'group')
-            and conv(g)['title'] == 'Nhóm mới'
-            and conv(g)['channel_title'] == 'Nhóm mới',
-            (r, calls),
+            'route: the group is renamed on Zalo, spacing cleaned, the platform name stored',
+            reply['ok']
+            and reply['remote']
+            and reply['kind'] == 'title'
+            and pushed[-1] == ('zalo_personal', 'zalo-1', 'g1', 'Nhóm mới', 'group')
+            and title(group) == 'Nhóm mới'
+            and row(group)['channel_title'] == 'Nhóm mới',
+            (reply, pushed),
         )
-        n = len(calls)
-        r = run(rc.rename_conversation(g, 'Nhóm mới'))
+        pushes_so_far = len(pushed)
+        reply = rename_via_route(group, 'Nhóm mới')
         check(
-            'route: the same name asks nothing of the platform',
-            r['ok'] and r.get('unchanged') and len(calls) == n,
+            'route: an unchanged name sends nothing to the platform',
+            reply['ok'] and reply.get('unchanged') and len(pushed) == pushes_so_far,
         )
-        r = run(rc.rename_conversation(q, 'Lan VIP'))
+        reply = rename_via_route(friend, 'Lan VIP')
         check(
-            'route: a Zalo friend gets an alias',
-            r['remote']
-            and r['kind'] == 'alias'
-            and conv(q)['metadata'].get('channel_alias') == 'Lan VIP',
+            'route: a Zalo friend is renamed through an alias',
+            reply['remote']
+            and reply['kind'] == 'alias'
+            and row(friend)['metadata'].get('channel_alias') == 'Lan VIP',
         )
-        channels.rename = fake_no
-        r = run(rc.rename_conversation(p, 'Chị Lan'))
+        channels.rename = platform_refuses
+        reply = rename_via_route(person, 'Chị Lan')
         check(
-            'route: the platform refuses, Naota keeps the name and says why',
-            r['ok']
-            and not r['remote']
-            and 'not a friend' in r['warning']
-            and conv(p)['title'] == 'Chị Lan'
-            and 'channel_alias' not in conv(p)['metadata'],
-            r,
+            'route: on a platform refusal Naota keeps the new name and reports why',
+            reply['ok']
+            and not reply['remote']
+            and 'not a friend' in reply['warning']
+            and title(person) == 'Chị Lan'
+            and 'channel_alias' not in row(person)['metadata'],
+            reply,
         )
-        m = ev(
+        messenger_chat = incoming(
             'fb1',
             channel='messenger',
             account_id='page',
             chat_type='private',
             sender_id='fb1',
             sender_name='An',
-        )
-        called = []
+        )['conversation_id']
+        unexpected_pushes = []
 
-        async def never(*a, **kw):
-            called.append(a)
+        async def must_not_be_called(*args, **kwargs):
+            unexpected_pushes.append(args)
             return True, ''
 
-        channels.rename = never
-        r = run(rc.rename_conversation(m['conversation_id'], 'Anh An'))
+        channels.rename = must_not_be_called
+        reply = rename_via_route(messenger_chat, 'Anh An')
         check(
-            'route: Messenger renames in Naota only, the platform is never asked',
-            r['ok']
-            and not r['remote']
-            and not r['warning']
-            and not called
-            and conv(m['conversation_id'])['title'] == 'Anh An',
-            r,
+            'route: Messenger renames inside Naota and never asks the platform',
+            reply['ok']
+            and not reply['remote']
+            and not reply['warning']
+            and not unexpected_pushes
+            and title(messenger_chat) == 'Anh An',
+            reply,
+        )
+        too_long = 'x' * (conversations.MAX_TEN + 1)
+        check(
+            'route: blank names and over-long names are refused',
+            rename_via_route(group, ' ')['code'] == 'empty'
+            and rename_via_route(group, too_long)['code'] == 'too_long',
         )
         check(
-            'route: empty and too long names are refused',
-            run(rc.rename_conversation(g, ' '))['code'] == 'empty'
-            and run(rc.rename_conversation(g, 'x' * (conversations.MAX_TEN + 1)))['code']
-            == 'too_long',
-        )
-        check(
-            'route: unknown conversation',
-            run(rc.rename_conversation(424242, 'x'))['code'] == 'not_found',
+            'route: an unknown conversation gives not_found',
+            rename_via_route(424242, 'x')['code'] == 'not_found',
         )
     finally:
-        channels.rename = real
+        channels.rename = original_rename
 
-# ---- 7. Telegram explains a refusal ----
-import channels.telegram as tg  # noqa: E402
+# 7. Telegram puts a refusal into words.
+import channels.telegram as telegram_channel  # noqa: E402
+import httpx  # noqa: E402
 
 
-class _Resp:
+class RefusedResponse:
     status_code = 400
     content = b'x'
 
@@ -344,179 +365,191 @@ class _Resp:
         return {'ok': False, 'description': 'Bad Request: not enough rights to change chat title'}
 
 
-class _Client:
-    def __init__(self, *a, **kw):
-        self.sent = None
+class RecordingClient:
+    """Stands in for httpx.AsyncClient and keeps the last request on the class."""
+
+    last = None
+
+    def __init__(self, *args, **kwargs):
+        pass
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    async def __aexit__(self, *exc_info):
         return False
 
     async def post(self, url, json=None):
-        _Client.last = (url, json)
-        return _Resp()
+        RecordingClient.last = (url, json)
+        return RefusedResponse()
 
 
-import httpx  # noqa: E402
-
-real_client = httpx.AsyncClient
-httpx.AsyncClient = _Client
+original_client = httpx.AsyncClient
+httpx.AsyncClient = RecordingClient
 try:
-    ok, err = run(tg.rename({'token': '123:abc'}, '-100', 'Tên mới', 'group'))
-finally:
-    httpx.AsyncClient = real_client
-check(
-    'Telegram: setChatTitle with the new title',
-    _Client.last[0].endswith('/setChatTitle')
-    and _Client.last[1] == {'chat_id': '-100', 'title': 'Tên mới'},
-    _Client.last,
-)
-check(
-    'Telegram: not an admin is said plainly', not ok and ('admin' in err or 'quản trị' in err), err
-)
-
-# ---- 8. Zalo: alias list and the quiet beat ----
-import zalo_personal_channel as zc  # noqa: E402
-
-check(
-    'alias page parsed, empty rows dropped',
-    zc.parse_alias_page(
-        {'items': [{'userId': '1', 'alias': 'A'}, {'userId': '2', 'alias': ''}, {'x': 1}]}
+    renamed_ok, refusal = asyncio.run(
+        telegram_channel.rename({'token': '123:abc'}, '-100', 'Tên mới', 'group')
     )
-    == [('1', 'A')]
-    and zc.parse_alias_page(None) == [],
-)
-zc._TT['zalo-1'] = {'ten': {'g1': {'name': 'Cũ', 'type': 'group'}}, 'aliases': {}}
-zc.note_thread_name('zalo-1', 'g1', 'Mới')
-zc.note_alias('zalo-1', 'u7', 'Lan')
+finally:
+    httpx.AsyncClient = original_client
+sent_url, sent_body = RecordingClient.last
 check(
-    "after a rename the reader's own tables carry the new name at once",
-    zc._TT['zalo-1']['ten']['g1'] == {'name': 'Mới', 'type': 'group'}
-    and zc._TT['zalo-1']['aliases']['u7'] == 'Lan',
+    'Telegram calls setChatTitle with the new title',
+    sent_url.endswith('/setChatTitle') and sent_body == {'chat_id': '-100', 'title': 'Tên mới'},
+    RecordingClient.last,
 )
-zc._TT.clear()
+check(
+    'Telegram says plainly when the bot is not an admin',
+    not renamed_ok and ('admin' in refusal or 'quản trị' in refusal),
+    refusal,
+)
 
-real_push = zc.push_active
-zc.push_active = lambda cid: True
+# 8. Zalo: the alias list and its quiet beat.
+import zalo_personal_channel as zalo  # noqa: E402
+
+alias_page = {'items': [{'userId': '1', 'alias': 'A'}, {'userId': '2', 'alias': ''}, {'x': 1}]}
+check(
+    'an alias page parses and drops empty rows',
+    zalo.parse_alias_page(alias_page) == [('1', 'A')] and zalo.parse_alias_page(None) == [],
+)
+zalo._TT['zalo-1'] = {'ten': {'g1': {'name': 'Cũ', 'type': 'group'}}, 'aliases': {}}
+zalo.note_thread_name('zalo-1', 'g1', 'Mới')
+zalo.note_alias('zalo-1', 'u7', 'Lan')
+reader_state = zalo._TT['zalo-1']
+check(
+    "right after a rename the reader's tables already hold the new name",
+    reader_state['ten']['g1'] == {'name': 'Mới', 'type': 'group'}
+    and reader_state['aliases']['u7'] == 'Lan',
+)
+zalo._TT.clear()
+
+original_push_active = zalo.push_active
+zalo.push_active = lambda conn_id: True
 try:
     now = 1000.0
-    zc._TT['c1'] = {'alias_due': now - 50, 'doc_toi': now + 18}
-    w = zc._loop_wait([{'id': 'c1'}], {'c1'}, now=now)
+    accounts = [{'id': 'c1'}]
+    zalo._TT['c1'] = {'alias_due': now - 50, 'doc_toi': now + 18}
+    wait = zalo._loop_wait(accounts, {'c1'}, now=now)
     check(
-        "a due alias beat waits for the account's next turn, never spins the loop",
-        w is not None and w >= 17,
-        w,
+        "an overdue alias beat waits for the account's next read, it never spins",
+        wait is not None and wait >= 17,
+        wait,
     )
-    zc._TT['c1'] = {'alias_due': now + 600}
+    zalo._TT['c1'] = {'alias_due': now + 600}
     check(
-        'a pushing account with nothing else to do still wakes for the alias beat',
-        abs(zc._loop_wait([{'id': 'c1'}], {'c1'}, now=now) - 600) < 1,
+        'an idle pushing account still wakes up for the alias beat',
+        abs(zalo._loop_wait(accounts, {'c1'}, now=now) - 600) < 1,
     )
-    zc._TT['c1'] = {}
+    zalo._TT['c1'] = {}
     check(
-        'before the first beat: sleep until woken, as before',
-        zc._loop_wait([{'id': 'c1'}], {'c1'}, now=now) is None,
+        'before any beat is due it sleeps until woken, as it used to',
+        zalo._loop_wait(accounts, {'c1'}, now=now) is None,
     )
 finally:
-    zc.push_active = real_push
-    zc._TT.clear()
+    zalo.push_active = original_push_active
+    zalo._TT.clear()
 
-seen = {}
+synced = {}
 
 
-async def fake_read(conn):
+async def aliases_found(conn):
     return {'u7': 'Alias X'}
 
 
-real_read, real_sync = zc.read_aliases, conversations.sync_aliases
-zc.read_aliases = fake_read
-conversations.sync_aliases = lambda ch, acc, al: seen.update({'args': (ch, acc, al)}) or []
+async def aliases_unreadable(conn):
+    return None
+
+
+def remember_sync(channel, account, aliases):
+    synced['args'] = (channel, account, aliases)
+    return []
+
+
+original_read_aliases = zalo.read_aliases
+original_sync_aliases = conversations.sync_aliases
+zalo.read_aliases = aliases_found
+conversations.sync_aliases = remember_sync
+zalo_account = {'id': 'zalo-1', 'label': 'Z'}
 try:
-    tt = {}
-    run(zc._alias_turn({'id': 'zalo-1', 'label': 'Z'}, tt, now=5000.0))
-    first = dict(seen)
-    seen.clear()
-    run(zc._alias_turn({'id': 'zalo-1', 'label': 'Z'}, tt, now=5100.0))
+    beat_state = {}
+    asyncio.run(zalo._alias_turn(zalo_account, beat_state, now=5000.0))
+    first_sync = dict(synced)
+    synced.clear()
+    asyncio.run(zalo._alias_turn(zalo_account, beat_state, now=5100.0))
     check(
-        'alias beat: reads, syncs, then waits ALIAS_TTL',
-        first.get('args') == ('zalo_personal', 'zalo-1', {'u7': 'Alias X'})
-        and tt['alias_due'] == 5000.0 + zc.ALIAS_TTL
-        and not seen,
-        (first, tt),
+        'the alias beat reads, syncs, and then waits ALIAS_TTL',
+        first_sync.get('args') == ('zalo_personal', 'zalo-1', {'u7': 'Alias X'})
+        and beat_state['alias_due'] == 5000.0 + zalo.ALIAS_TTL
+        and not synced,
+        (first_sync, beat_state),
     )
-
-    async def broken(conn):
-        return None
-
-    zc.read_aliases = broken
-    tt = {}
-    run(zc._alias_turn({'id': 'zalo-1', 'label': 'Z'}, tt, now=7000.0))
+    zalo.read_aliases = aliases_unreadable
+    beat_state = {}
+    asyncio.run(zalo._alias_turn(zalo_account, beat_state, now=7000.0))
     check(
-        'alias beat: a failed read syncs nothing (never a partial list) and retries later',
-        not seen and tt['alias_due'] == 7000.0 + zc.ALIAS_RETRY,
+        'a failed read syncs nothing (never half a list) and tries again later',
+        not synced and beat_state['alias_due'] == 7000.0 + zalo.ALIAS_RETRY,
     )
 finally:
-    zc.read_aliases, conversations.sync_aliases = real_read, real_sync
+    zalo.read_aliases = original_read_aliases
+    conversations.sync_aliases = original_sync_aliases
 
 
-async def _started():
-    tt = {'alias_due': 0}
-    calls = []
+async def start_beat_twice():
+    beat_state = {'alias_due': 0}
+    started_at = []
 
-    async def slow(conn, tt2, now=None):
-        calls.append(now)
+    async def slow_turn(conn, state, now=None):
+        started_at.append(now)
         await asyncio.sleep(0.2)
 
-    real_turn = zc._alias_turn
-    zc._alias_turn = slow
+    original_turn = zalo._alias_turn
+    zalo._alias_turn = slow_turn
     try:
-        t0 = asyncio.get_running_loop().time()
-        zc._start_alias_turn({'id': 'z'}, tt, now=10.0)
-        zc._start_alias_turn({'id': 'z'}, tt, now=11.0)  # still running: not started twice
-        quick = asyncio.get_running_loop().time() - t0 < 0.1
-        await tt['alias_task']
-        return quick, calls
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        zalo._start_alias_turn({'id': 'z'}, beat_state, now=10.0)
+        zalo._start_alias_turn({'id': 'z'}, beat_state, now=11.0)  # first one still busy
+        returned_fast = loop.time() - began < 0.1
+        await beat_state['alias_task']
+        return returned_fast, started_at
     finally:
-        zc._alias_turn = real_turn
+        zalo._alias_turn = original_turn
 
 
-quick, started = run(_started())
+returned_fast, started_at = asyncio.run(start_beat_twice())
 check(
-    'alias beat runs beside the read loop, never twice at once',
-    quick and started == [10.0],
-    (quick, started),
+    'the alias beat runs alongside the read loop and never overlaps itself',
+    returned_fast and started_at == [10.0],
+    (returned_fast, started_at),
 )
-fresh = {}
-zc._start_alias_turn({'id': 'z'}, fresh, now=100.0)
+new_account_state = {}
+zalo._start_alias_turn({'id': 'z'}, new_account_state, now=100.0)
 check(
-    "an account's first alias read waits ALIAS_FIRST seconds (naota-zalo is still starting)",
-    fresh.get('alias_due') == 100.0 + zc.ALIAS_FIRST and 'alias_task' not in fresh,
-    fresh,
+    'a new account waits ALIAS_FIRST seconds before its first alias read (naota-zalo still booting)',
+    new_account_state.get('alias_due') == 100.0 + zalo.ALIAS_FIRST
+    and 'alias_task' not in new_account_state,
+    new_account_state,
 )
 
-# ---- 9. No em or en dash in what this change wrote ----
-import pathlib  # noqa: E402
-
-bad = [
-    f
-    for f in (
-        'server/conversations.py',
-        'server/channels/__init__.py',
-        'server/channels/telegram.py',
-        'server/channels/zalo_personal.py',
-        'tests/python/test_inbox_rename_sync.py',
-    )
-    if any(
-        ch in (pathlib.Path(ROOT) / f).read_text(encoding='utf-8')
-        for ch in (chr(0x2014), chr(0x2013))
-    )
+# 9. No em or en dash in the files this change touched.
+touched_files = (
+    'server/conversations.py',
+    'server/channels/__init__.py',
+    'server/channels/telegram.py',
+    'server/channels/zalo_personal.py',
+    'tests/python/test_inbox_rename_sync.py',
+)
+long_dashes = (chr(0x2014), chr(0x2013))
+with_dash = [
+    name
+    for name in touched_files
+    if any(dash in (pathlib.Path(ROOT) / name).read_text(encoding='utf-8') for dash in long_dashes)
 ]
-check('no em or en dash in the touched files', not bad, bad)
+check('the touched files contain no em or en dash', not with_dash, with_dash)
 
 conversations.close()
-if fails:
-    print(f'\nFAILED {len(fails)}: ' + ' | '.join(fails))
+if failures:
+    print(f'\nFAILED {len(failures)}: ' + ' | '.join(failures))
     raise SystemExit(1)
 print('\nOK - test_inbox_rename_sync: all pass')

@@ -1,11 +1,13 @@
-"""nút ghim ở mọi danh sách hội thoại.
+"""Nút ghim có mặt ở mọi danh sách hội thoại.
 
-    python tests/run.py ghim_hoi_thoai      (KHÔNG mạng)
+    python tests/run.py ghim_hoi_thoai      (KHÔNG cần mạng)
 
-Yêu cầu: thêm nút ghim ở tất cả các màn có lịch sử hội thoại, kể cả trong phần tìm và chọn hội thoại. Danh sách hội thoại thường đã có ghim từ trước, còn thiếu hai chỗ:
-  1. Kết quả TÌM của cột Lịch sử (trang Trò chuyện, lịch sử của trợ lý / Naota Core, trang Coding: cùng một cột
-     `sessions-ui.js`) không có nút ghim, và server không trả trạng thái ghim của kết quả.
-  2. Hòm thư bot (trang Hội thoại) chưa có ghim ở đâu cả.
+Yêu cầu: màn nào có lịch sử hội thoại cũng phải ghim được, kể cả lúc tìm và chọn hội thoại. Danh
+sách hội thoại thường đã ghim được từ trước, chỉ còn hai chỗ thiếu:
+  1. Kết quả TÌM ở cột Lịch sử (trang Trò chuyện, lịch sử của trợ lý / Naota Core và trang Coding
+     đều dùng chung cột `sessions-ui.js`) không có nút ghim, và server cũng không gửi kèm trạng
+     thái ghim của từng kết quả.
+  2. Hòm thư bot (trang Hội thoại) hoàn toàn chưa có ghim.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -16,11 +18,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-ghim-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['NAOTA_SESSIONS_DB'] = str(Path(_STATE) / 'sessions.db')
-os.environ['BRAINS_DIR'] = str(Path(_STATE) / 'brains')
-os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
+STATE = Path(tempfile.mkdtemp(prefix='naota-ghim-'))
+os.environ.update(
+    {
+        'NAOTA_STATE_DIR': str(STATE),
+        'NAOTA_SESSIONS_DB': str(STATE / 'sessions.db'),
+        'BRAINS_DIR': str(STATE / 'brains'),
+        'NAOTA_ALLOWED_HOSTS': 'testserver',
+    }
+)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
@@ -29,195 +35,224 @@ except Exception:
 import conversations  # noqa: E402
 import sessions  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, detail=''):
+    extra = f'  [{detail}]' if detail and not cond else ''
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{extra}")
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-if _STATE not in str(conversations.DB_PATH):
+def dashboard(name):
+    return (ROOT / 'dashboard' / name).read_text(encoding='utf-8')
+
+
+if str(STATE) not in str(conversations.DB_PATH):
     print(f'FAIL kho hòm thư không nằm trong thư mục tạm: {conversations.DB_PATH}. DỪNG.')
     sys.exit(1)
 
-# ---- 1. Kết quả tìm hội thoại mang trạng thái ghim, cuộc đã ghim đứng trước ----
-st = sessions.SessionStore(os.environ['NAOTA_SESSIONS_DB'])
-cu = st.create_session(title='Đăng ký sở hữu trí tuệ')
-st.append_message(cu, 'user', 'hỏi về sở hữu trí tuệ')
-moi = st.create_session(title='Zoom sở khoa học')
-st.append_message(moi, 'user', 'sở khoa học công nghệ tỉnh')
-for fts in (True, False):
-    st._fts_enabled = fts
-    kq = st.search('sở', brain='brain')
-    nhan = 'FTS' if fts else 'LIKE'
-    check(f'[{nhan}] mỗi kết quả có trường pinned', kq and all('pinned' in h for h in kq), kq)
-    check(f'[{nhan}] chưa ghim: pinned = 0', all(not h['pinned'] for h in kq), kq)
-st.set_pinned(cu, True)
-for fts in (True, False):
-    st._fts_enabled = fts
-    kq = st.search('sở', brain='brain')
-    nhan = 'FTS' if fts else 'LIKE'
+
+# === 1. Tìm hội thoại: mỗi kết quả có trạng thái ghim, cuộc đã ghim xếp trước ===
+store = sessions.SessionStore(os.environ['NAOTA_SESSIONS_DB'])
+older = store.create_session(title='Đăng ký sở hữu trí tuệ')
+store.append_message(older, 'user', 'hỏi về sở hữu trí tuệ')
+newer = store.create_session(title='Zoom sở khoa học')
+store.append_message(newer, 'user', 'sở khoa học công nghệ tỉnh')
+
+
+def each_search_mode():
+    """Chạy cùng một câu tìm qua cả hai đường: FTS và LIKE."""
+    for use_fts in (True, False):
+        store._fts_enabled = use_fts
+        yield ('FTS' if use_fts else 'LIKE'), store.search('sở', brain='brain')
+
+
+for mode, hits in each_search_mode():
     check(
-        f'[{nhan}] cuộc đã ghim đứng đầu kết quả tìm',
-        kq and kq[0]['session_id'] == cu and kq[0]['pinned'] == 1,
-        [(h['session_id'] == cu, h['pinned']) for h in kq],
+        f'[{mode}] kết quả nào cũng có trường pinned',
+        hits and all('pinned' in h for h in hits),
+        hits,
+    )
+    check(f'[{mode}] khi chưa ghim thì pinned = 0', all(not h['pinned'] for h in hits), hits)
+
+store.set_pinned(older, True)
+for mode, hits in each_search_mode():
+    check(
+        f'[{mode}] cuộc đã ghim nằm đầu kết quả tìm',
+        hits and hits[0]['session_id'] == older and hits[0]['pinned'] == 1,
+        [(h['session_id'] == older, h['pinned']) for h in hits],
     )
     check(
-        f'[{nhan}] cuộc chưa ghim vẫn có trong kết quả',
-        any(h['session_id'] == moi and not h['pinned'] for h in kq),
+        f'[{mode}] cuộc chưa ghim vẫn còn trong kết quả',
+        any(h['session_id'] == newer and not h['pinned'] for h in hits),
     )
 
-ui = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
-tim = ui[ui.index('function searchRowHtml(hit)') : ui.index('async function deleteChat(chat)')]
-# pinning a search hit goes through the row's "..." menu, like every list row.
+side_ui = dashboard('sessions-ui.js')
+search_ui = side_ui[
+    side_ui.index('function searchRowHtml(hit)') : side_ui.index('async function deleteChat(chat)')
+]
+# Ghim một kết quả tìm đi qua menu "..." của hàng, giống mọi hàng trong danh sách.
 check(
-    'kết quả tìm có nút ... mở menu của hàng',
-    'moreButtonHtml(),' in tim
-    and 'mountRow(htmlToNode(searchRowHtml(hit)), chat,' in tim
-    and 'toggleRowMenu(rowEl, chat, false);' in tim,
-)
-check(
-    'hàng kết quả đã ghim có dấu ghim như danh sách',
-    "hit.pinned && 'ghim'" in tim and 'hit.pinned &&\n\t\t\t\t`<span class="ci-pin"' in tim,
-)
-check(
-    'mở menu không mở hội thoại',
-    'evt.stopPropagation();\n\t\t\ttoggleRowMenu(rowEl, chat, false);\n\t\t} else' in tim,
-)
-check(
-    'ghim từ kết quả tìm thì tìm lại đúng câu đó',
-    'timKiem: query' in tim
-    and "const chat = hitAsChat(hit, query);" in tim
-    and 'pin: (chat) => flipChatPin(chat, chat.timKiem),' in ui
-    and 'if (query) searchChats(query);\n\t\telse reloadHistory();' in ui,
-)
-check(
-    'cả trang Trò chuyện, lịch sử trợ lý và Coding cùng dùng cột này',
+    'hàng kết quả tìm có nút ... để mở menu',
     all(
-        'NaotaChatSide.mount(' in (ROOT / 'dashboard' / f).read_text(encoding='utf-8')
-        for f in ('console.js', 'workspace.js', 'coding.js')
+        piece in search_ui
+        for piece in (
+            'moreButtonHtml(),',
+            'mountRow(htmlToNode(searchRowHtml(hit)), chat,',
+            'toggleRowMenu(rowEl, chat, false);',
+        )
+    ),
+)
+check(
+    'kết quả đã ghim hiện dấu ghim như trong danh sách',
+    "hit.pinned && 'ghim'" in search_ui
+    and 'hit.pinned &&\n\t\t\t\t`<span class="ci-pin"' in search_ui,
+)
+check(
+    'mở menu thì hội thoại không bị mở theo',
+    'evt.stopPropagation();\n\t\t\ttoggleRowMenu(rowEl, chat, false);\n\t\t} else' in search_ui,
+)
+check(
+    'ghim từ kết quả tìm xong thì tìm lại đúng câu cũ',
+    'timKiem: query' in search_ui
+    and 'const chat = hitAsChat(hit, query);' in search_ui
+    and 'pin: (chat) => flipChatPin(chat, chat.timKiem),' in side_ui
+    and 'if (query) searchChats(query);\n\t\telse reloadHistory();' in side_ui,
+)
+check(
+    'trang Trò chuyện, lịch sử trợ lý và Coding đều dùng chung cột này',
+    all(
+        'NaotaChatSide.mount(' in dashboard(f) for f in ('console.js', 'workspace.js', 'coding.js')
     ),
 )
 
-# ---- 2. Hòm thư bot: kho cũ được thêm cột pinned ----
-_cu = Path(_STATE) / 'kho-cu.db'
-db = sqlite3.connect(str(_cu))
-db.executescript(conversations._SCHEMA)
-db.execute(
+
+# === 2. Hòm thư bot: kho đời cũ được bổ sung cột pinned ===
+legacy_db = STATE / 'kho-cu.db'
+raw = sqlite3.connect(str(legacy_db))
+raw.executescript(conversations._SCHEMA)
+raw.execute(
     'INSERT INTO conversations(channel_account_id, external_chat_id, title, created_at, updated_at)'
     " VALUES('x:1','c1','Cũ',1,1)"
 )
-db.commit()
-db.close()
-_goc = conversations.DB_PATH
-conversations.DB_PATH = _cu
+raw.commit()
+raw.close()
+real_db = conversations.DB_PATH
+conversations.DB_PATH = legacy_db
 try:
-    cot = {
-        r[1] for r in conversations._conn().execute('PRAGMA table_info(conversations)').fetchall()
-    }
-    giu = conversations._conn().execute('SELECT title, pinned FROM conversations').fetchone()
-    check('kho cũ có thêm cột pinned', 'pinned' in cot, cot)
+    conn = conversations._conn()
+    columns = {row[1] for row in conn.execute('PRAGMA table_info(conversations)').fetchall()}
+    kept = conversations._conn().execute('SELECT title, pinned FROM conversations').fetchone()
+    check('kho cũ đã có thêm cột pinned', 'pinned' in columns, columns)
     check(
-        'dữ liệu cũ còn nguyên, chưa ghim',
-        giu and giu['title'] == 'Cũ' and giu['pinned'] == 0,
-        giu and dict(giu),
+        'dữ liệu cũ giữ nguyên và chưa ghim',
+        kept and kept['title'] == 'Cũ' and kept['pinned'] == 0,
+        kept and dict(kept),
     )
 finally:
     conversations.close()
-    conversations.DB_PATH = _goc
+    conversations.DB_PATH = real_db
 
 
-# ---- 3. Hòm thư bot: ghim đưa cuộc chat lên đầu ----
-def tin(chat, text, ten):
-    return conversations.ghi_su_kien(
-        {
-            'channel': 'zalo_personal',
-            'account_id': 'zp1',
-            'account_name': 'Nick',
-            'external_chat_id': chat,
-            'chat_type': 'private',
-            'sender_type': 'customer',
-            'sender_id': chat,
-            'sender_name': ten,
-            'text': text,
-        }
-    )
+# === 3. Hòm thư bot: cuộc chat được ghim nhảy lên đầu ===
+def incoming(chat_id, text, sender):
+    event = {
+        'channel': 'zalo_personal',
+        'account_id': 'zp1',
+        'account_name': 'Nick',
+        'external_chat_id': chat_id,
+        'chat_type': 'private',
+        'sender_type': 'customer',
+        'sender_id': chat_id,
+        'sender_name': sender,
+        'text': text,
+    }
+    return conversations.ghi_su_kien(event)['conversation_id']
 
 
-a = tin('uid_a', 'tin cũ', 'An')['conversation_id']
-b = tin('uid_b', 'tin mới', 'Bình')['conversation_id']
-check('(chuẩn bị) mới nhất đứng đầu', [x['id'] for x in conversations.danh_sach()][:2] == [b, a])
-truoc = conversations.chi_tiet(a)['updated_at']
-check('ghim được', conversations.dat_ghim(a, True))
-ds = conversations.danh_sach()
-check('cuộc đã ghim lên đầu dù cũ hơn', [x['id'] for x in ds][:2] == [a, b], [x['id'] for x in ds])
-check('hàng danh sách mang pinned', ds[0]['pinned'] == 1 and ds[1]['pinned'] == 0)
+def order(rows=None):
+    return [row['id'] for row in (conversations.danh_sach() if rows is None else rows)]
+
+
+first = incoming('uid_a', 'tin cũ', 'An')
+second = incoming('uid_b', 'tin mới', 'Bình')
+check('(chuẩn bị) cuộc mới nhất đứng đầu', order()[:2] == [second, first])
+stamp = conversations.chi_tiet(first)['updated_at']
+check('ghim thành công', conversations.dat_ghim(first, True))
+listing = conversations.danh_sach()
+check('cuộc đã ghim lên đầu dù cũ hơn', order(listing)[:2] == [first, second], order(listing))
+check('mỗi hàng danh sách có pinned', listing[0]['pinned'] == 1 and listing[1]['pinned'] == 0)
 check(
-    'ghim không đổi giờ cập nhật (không phải tin mới)',
-    conversations.chi_tiet(a)['updated_at'] == truoc,
+    'ghim không làm đổi giờ cập nhật (đây không phải tin mới)',
+    conversations.chi_tiet(first)['updated_at'] == stamp,
 )
-check('ghim cuộc không có: báo không thấy', not conversations.dat_ghim(99999, True))
+check('ghim một cuộc không tồn tại thì báo không thấy', not conversations.dat_ghim(99999, True))
 
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 
-cl = TestClient(main.app)
-r = cl.post(f'/conversations/{a}/pin', data={'pinned': '0'})
-check('endpoint bỏ ghim', r.status_code == 200 and r.json()['conversation']['pinned'] == 0, r.text)
-check(
-    'bỏ ghim thì về lại thứ tự thời gian',
-    [x['id'] for x in conversations.danh_sach()][:2] == [b, a],
-)
-r = cl.post(f'/conversations/{a}/pin', data={'pinned': '1'})
-check('endpoint ghim', r.status_code == 200 and r.json()['conversation']['pinned'] == 1, r.text)
-check(
-    'danh sách qua API cũng xếp cuộc ghim trước',
-    [x['id'] for x in cl.get('/conversations').json()['items']][:1] == [a],
-)
-check(
-    'endpoint với id không có: 404',
-    cl.post('/conversations/99999/pin', data={'pinned': '1'}).status_code == 404,
-)
+api = TestClient(main.app)
 
-js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
+
+def pin_via_api(conv_id, value):
+    return api.post(f'/conversations/{conv_id}/pin', data={'pinned': value})
+
+
+resp = pin_via_api(first, '0')
 check(
-    'hàng hòm thư có nút ghim (span, không lồng button trong button)',
-    '<span class="ht-pin' in js and 'role="button"' in js,
+    'endpoint bỏ ghim chạy được',
+    resp.status_code == 200 and resp.json()['conversation']['pinned'] == 0,
+    resp.text,
+)
+check('bỏ ghim thì thứ tự quay về theo thời gian', order()[:2] == [second, first])
+resp = pin_via_api(first, '1')
+check(
+    'endpoint ghim chạy được',
+    resp.status_code == 200 and resp.json()['conversation']['pinned'] == 1,
+    resp.text,
 )
 check(
-    'bấm ghim gọi đúng endpoint rồi tải lại danh sách',
-    "'/conversations/' + convId + '/pin'" in js
-    and 'load(true);' in js[js.index('async function togglePin') :],
+    'danh sách lấy qua API cũng đặt cuộc ghim lên trước',
+    order(api.get('/conversations').json()['items'])[:1] == [first],
+)
+check('id không tồn tại thì endpoint trả 404', pin_via_api(99999, '1').status_code == 404)
+
+inbox_js = dashboard('conversations.js')
+check(
+    'hàng hòm thư có nút ghim là span (không lồng button trong button)',
+    '<span class="ht-pin' in inbox_js and 'role="button"' in inbox_js,
 )
 check(
-    'bấm ghim không mở cuộc chat',
+    'bấm ghim gọi đúng endpoint rồi nạp lại danh sách',
+    "'/conversations/' + convId + '/pin'" in inbox_js
+    and 'load(true);' in inbox_js[inbox_js.index('async function togglePin') :],
+)
+check(
+    'bấm ghim thì cuộc chat không bị mở ra',
     re.search(
         r"closest\('\.ht-pin'\)\) \{\s*evt\.stopPropagation\(\);\s*togglePin\(row\);\s*return;\s*\}",
-        js,
+        inbox_js,
     )
     is not None,
 )
-css = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
-# Pinning moved into the row's "..." menu; only a PINNED row still draws its pin (click to unpin), so
-# unpinned rows stay clean like Zalo's. The pin no longer hides until hover.
+console_css = dashboard('console.css')
+# Ghim giờ nằm trong menu "..." của hàng. Chỉ hàng ĐÃ ghim mới vẽ dấu ghim (bấm để bỏ ghim), nên
+# hàng chưa ghim gọn như Zalo, và dấu ghim không còn ẩn đi chờ rê chuột.
 check(
-    'only a pinned row draws the pin, always visible',
-    re.search(r"\(conv\.pinned\s*\? '<span class=\"ht-pin on\"", js) is not None
-    and '.ht-pin { flex: none;' in css
-    and '.ht-item:hover .ht-pin' not in css,
+    'only pinned rows draw the pin, and it stays visible',
+    re.search(r"\(conv\.pinned\s*\? '<span class=\"ht-pin on\"", inbox_js) is not None
+    and '.ht-pin { flex: none;' in console_css
+    and '.ht-item:hover .ht-pin' not in console_css,
 )
 check(
-    'the row menu offers pin and unpin',
-    "'/conversations/' + convId + '/pin'" in js[js.index('async function runRowAction') :],
+    'pin and unpin are both in the row menu',
+    "'/conversations/' + convId + '/pin'"
+    in inbox_js[inbox_js.index('async function runRowAction') :],
 )
 
-if _fails:
-    print(f'\nFAIL {len(_fails)}: ' + ', '.join(_fails))
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_ghim_hoi_thoai: all pass')

@@ -1,198 +1,228 @@
-"""Test trần duyệt File Manager. Chạy tay / CI:
+"""Trần duyệt của File Manager. Chạy tay hoặc trên CI:
 
     python tests/run.py files_root
 
-KHÔNG mạng. Phủ: localhost mở tới ổ đĩa (out được ra root), public khoá brain,
-NAOTA_FILES_ROOT override, _safe_path chặn vượt trần, điểm vào mặc định = brain,
-parent=None khi ở trần (ẩn nút Lên).
+KHÔNG cần mạng. Các ca: chạy localhost thì mở tới cả ổ đĩa (đi ra được tới gốc), chạy public thì
+khoá trong brain, biến NAOTA_FILES_ROOT ghi đè được, _safe_path chặn vượt trần, điểm vào mặc định
+là brain, và parent=None khi đứng ở trần (ẩn nút Lên).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import re
 import asyncio
+import contextlib
 import json
 import os
-import sys
+import re
 import tempfile
+import zipfile
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-filestest-'))
 
+import config  # noqa: E402
 import main  # noqa: E402
-import config as cfgmod  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
-    print(('ok  ' if cond else 'FAIL ') + name)
+    print(f"{'ok ' if cond else 'FAIL'} {name}")
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# Brain giả sâu vài cấp để có chỗ "Lên"
-_TMP = Path(tempfile.mkdtemp(prefix='naota-brainroot-')).resolve()
-BRAIN = _TMP / 'brains' / 'My Vault'
+# Một brain giả nằm sâu vài cấp, để có chỗ mà bấm "Lên".
+SANDBOX = Path(tempfile.mkdtemp(prefix='naota-brainroot-')).resolve()
+BRAIN = SANDBOX / 'brains' / 'My Vault'
 (BRAIN / '01 - Daily').mkdir(parents=True)
 (BRAIN / 'note.md').write_text('hi', encoding='utf-8')
 (BRAIN / 'Kế Hoạch Vương.md').write_text(
-    'Mở đầu\nDoanh thu mục tiêu 500 triệu trong quý này.\nKết thúc',
-    encoding='utf-8',
+    'Mở đầu\nDoanh thu mục tiêu 500 triệu trong quý này.\nKết thúc', encoding='utf-8'
 )
-(_TMP / 'ngoai-vault.txt').write_text('data ngoài brain', encoding='utf-8')  # data user cần đọc
-_ANCHOR = Path(BRAIN.anchor)
-
-_orig_brain_root = main._brain_root
-_orig_brains_dir = main.BRAINS_DIR
-main._brain_root = lambda brain: str(BRAIN)
-main.BRAINS_DIR = str(_TMP / 'brains')
+OUTSIDE = SANDBOX / 'ngoai-vault.txt'
+OUTSIDE.write_text('data ngoài brain', encoding='utf-8')  # dữ liệu người dùng cần đọc
+DRIVE = Path(BRAIN.anchor)
 
 
-def _set_env(host=None, files_root=None):
-    for k, v in (('NAOTA_HOST', host), ('NAOTA_FILES_ROOT', files_root)):
-        if v is None:
-            os.environ.pop(k, None)
+def use_env(host=None, files_root=None):
+    """Set (or clear, with None) the two variables the ceiling depends on; login is never forced."""
+    for name, value in (('NAOTA_HOST', host), ('NAOTA_FILES_ROOT', files_root)):
+        if value is None:
+            os.environ.pop(name, None)
         else:
-            os.environ[k] = v
+            os.environ[name] = value
     os.environ.pop('NAOTA_REQUIRE_LOGIN', None)
 
 
-try:
-    # ---- 1. Localhost (mặc định): trần = ổ đĩa, out được ra root ----
-    _set_env(host='127.0.0.1')
-    check('localhost: require_login False', cfgmod.require_login() is False)
-    check('localhost: trần = ổ đĩa chứa brain', main._files_ceiling('brain') == _ANCHOR)
-    rel_ngoai = main._files_rel(_ANCHOR, _TMP / 'ngoai-vault.txt')  # tương đối so với TRẦN (ổ đĩa)
-    p = main._safe_path('brain', rel_ngoai)
-    check('localhost: đọc được file NGOÀI brain (trong ổ đĩa)', p == _TMP / 'ngoai-vault.txt')
-
-    # ---- 2. Public bind: khoá trong brain (fail-closed) ----
-    _set_env(host='0.0.0.0')
-    check('public: require_login True', cfgmod.require_login() is True)
-    check('public: trần = brain', main._files_ceiling('brain') == BRAIN)
+@contextlib.contextmanager
+def patched(owner, name, value):
+    saved = getattr(owner, name)
+    setattr(owner, name, value)
     try:
+        yield
+    finally:
+        setattr(owner, name, saved)
+
+
+def rel(path):
+    """`path` relative to the drive, which is the ceiling on localhost."""
+    return main._files_rel(DRIVE, path)
+
+
+def ceiling():
+    return main._files_ceiling('brain')
+
+
+async def listing(path):
+    return main.files_list(brain='brain', path=path)  # a plain def (runs in the thread pool)
+
+
+async def search(q, mode, **extra):
+    return await main.files_search(brain='brain', q=q, limit=50, mode=mode, **extra)
+
+
+def zip_folder(**params):
+    params.setdefault('path', BRAIN_REL)
+    return asyncio.run(main.files_zip(brain='brain', **params))
+
+
+def has_status(response, code):
+    return hasattr(response, 'status_code') and response.status_code == code
+
+
+def cookies(response):
+    return [value.decode() for key, value in response.raw_headers if key == b'set-cookie']
+
+
+with contextlib.ExitStack() as restore:
+    restore.enter_context(patched(main, '_brain_root', lambda brain: str(BRAIN)))
+    restore.enter_context(patched(main, 'BRAINS_DIR', str(SANDBOX / 'brains')))
+    restore.callback(use_env)
+
+    # 1. Localhost (mặc định): trần là cả ổ đĩa, đi ra tới gốc được.
+    use_env(host='127.0.0.1')
+    check('localhost: require_login False', config.require_login() is False)
+    check('localhost: trần = ổ đĩa chứa brain', ceiling() == DRIVE)
+    check(
+        'localhost: đọc được file NGOÀI brain (trong ổ đĩa)',
+        main._safe_path('brain', rel(OUTSIDE)) == OUTSIDE,
+    )
+
+    # 2. Bind public: khoá trong brain (lỗi thì đóng).
+    use_env(host='0.0.0.0')
+    check('public: require_login True', config.require_login() is True)
+    check('public: trần = brain', ceiling() == BRAIN)
+    escaped = True
+    with contextlib.suppress(ValueError):
         main._safe_path('brain', '../ngoai-vault.txt')
-        check('public: chặn ../ ra ngoài brain', False)
-    except ValueError:
-        check('public: chặn ../ ra ngoài brain', True)
+        escaped = False
+    check('public: chặn ../ ra ngoài brain', escaped)
 
-    # ---- 3. NAOTA_FILES_ROOT override ----
-    _set_env(host='0.0.0.0', files_root='drive')  # public NHƯNG ép mở ổ đĩa
-    check('env=drive: trần = ổ đĩa dù public', main._files_ceiling('brain') == _ANCHOR)
-    _set_env(host='127.0.0.1', files_root='brain')  # localhost NHƯNG ép khoá brain
-    check('env=brain: khoá brain dù localhost', main._files_ceiling('brain') == BRAIN)
-    _set_env(host='127.0.0.1', files_root=str(_TMP))  # đường dẫn cụ thể chứa brain
-    check('env=path cụ thể: trần = path đó', main._files_ceiling('brain') == _TMP)
-    _set_env(host='127.0.0.1', files_root=str(_TMP / 'khong-ton-tai'))  # path sai → fallback
-    check('env=path sai: fallback về brain', main._files_ceiling('brain') == BRAIN)
+    # 3. NAOTA_FILES_ROOT ghi đè, gồm cả một đường dẫn sai thì rơi về brain.
+    for host, files_root, label, expected in (
+        ('0.0.0.0', 'drive', 'env=drive: trần = ổ đĩa dù public', DRIVE),
+        ('127.0.0.1', 'brain', 'env=brain: khoá brain dù localhost', BRAIN),
+        ('127.0.0.1', str(SANDBOX), 'env=path cụ thể: trần = path đó', SANDBOX),
+        ('127.0.0.1', str(SANDBOX / 'khong-ton-tai'), 'env=path sai: fallback về brain', BRAIN),
+    ):
+        use_env(host=host, files_root=files_root)
+        check(label, ceiling() == expected)
 
-    # ---- 4. files_list: điểm vào mặc định = brain, parent/home đúng ----
-    _set_env(host='127.0.0.1')  # trần = ổ đĩa
-
-    async def _list(path_arg):
-        return main.files_list(brain='brain', path=path_arg)  # a plain def (thread pool)
-
-    d0 = asyncio.run(_list(None))  # None = mặc định
+    # 4. files_list: mặc định vào brain, parent và home đúng chỗ.
+    use_env(host='127.0.0.1')  # trần là ổ đĩa
+    start = asyncio.run(listing(None))  # None nghĩa là mặc định
     check(
         'list(None) = BRAIN (không phải ổ đĩa)',
-        d0['path'] == main._files_rel(_ANCHOR, BRAIN)
-        and any(i['name'] == 'note.md' for i in d0['items']),
+        start['path'] == rel(BRAIN) and 'note.md' in {item['name'] for item in start['items']},
     )
-    check('list: home trỏ brain', d0['home'] == main._files_rel(_ANCHOR, BRAIN))
+    check('list: home trỏ brain', start['home'] == rel(BRAIN))
+    check('list: parent brain = thư mục cha (Lên được)', start['parent'] == rel(BRAIN.parent))
+    one_up = asyncio.run(listing(start['parent']))
     check(
-        'list: parent brain = thư mục cha (Lên được)',
-        d0['parent'] == main._files_rel(_ANCHOR, BRAIN.parent),
+        'list: lên 1 cấp thấy folder brain',
+        'My Vault' in {item['name'] for item in one_up['items']},
+    )
+    check(
+        "list(''): ở trần → parent=None (ẩn nút Lên)",
+        asyncio.run(listing(''))['parent'] is None,  # '' là chính trần (ổ đĩa)
     )
 
-    d_up = asyncio.run(_list(d0['parent']))  # Lên 1 cấp
-    check('list: lên 1 cấp thấy folder brain', any(i['name'] == 'My Vault' for i in d_up['items']))
-
-    d_ceil = asyncio.run(_list(''))  # "" = trần (ổ đĩa)
-    check("list(''): ở trần → parent=None (ẩn nút Lên)", d_ceil['parent'] is None)
-
-    # ---- 5. Tìm file: tách rõ chế độ tên / nội dung, vẫn hỗ trợ tiếng Việt không dấu ----
+    # 5. Tìm file: chế độ tên và chế độ nội dung tách bạch, gõ tiếng Việt không dấu vẫn ra.
     (BRAIN / 'Thư mục trống').mkdir()
-    folders = asyncio.run(
-        main.files_search(
-            brain='brain', q='thu muc trong', limit=50, mode='name', include_dirs=True
-        )
-    )
+    folders = asyncio.run(search('thu muc trong', 'name', include_dirs=True))['items']
     check(
         'search folders: tìm được thư mục rỗng bằng tên không dấu',
-        len(folders['items']) == 1 and folders['items'][0]['type'] == 'dir',
+        len(folders) == 1 and folders[0]['type'] == 'dir',
     )
-    files_only = asyncio.run(
-        main.files_search(brain='brain', q='thu muc trong', limit=50, mode='name')
+    check(
+        'search folders: các nơi chỉ tìm file không bị đổi kết quả',
+        asyncio.run(search('thu muc trong', 'name'))['items'] == [],
     )
-    check('search folders: các nơi chỉ tìm file không bị đổi kết quả', files_only['items'] == [])
-
-    async def _search(q, mode):
-        return await main.files_search(brain='brain', q=q, limit=50, mode=mode)
-
-    by_name = asyncio.run(_search('ke hoach vuong', 'name'))
+    by_name = asyncio.run(search('ke hoach vuong', 'name'))['items']
     check(
         'search name: gõ không dấu vẫn tìm đúng tên có dấu',
-        len(by_name['items']) == 1
-        and by_name['items'][0]['name'] == 'Kế Hoạch Vương.md'
-        and by_name['items'][0]['match'] == 'name',
+        len(by_name) == 1
+        and (by_name[0]['name'], by_name[0]['match']) == ('Kế Hoạch Vương.md', 'name'),
     )
-
-    by_content = asyncio.run(_search('500 triệu', 'content'))
+    by_content = asyncio.run(search('500 triệu', 'content'))['items']
     check(
         'search content: tìm đúng nội dung + số dòng',
-        len(by_content['items']) == 1
-        and by_content['items'][0]['match'] == 'content'
-        and by_content['items'][0]['line'] == 2
-        and '500 triệu' in by_content['items'][0]['snippet'],
+        len(by_content) == 1
+        and (by_content[0]['match'], by_content[0]['line']) == ('content', 2)
+        and '500 triệu' in by_content[0]['snippet'],
     )
-
-    content_does_not_match_name = asyncio.run(_search('ke hoach vuong', 'content'))
     check(
-        'search content: không lấy kết quả chỉ khớp tên', content_does_not_match_name['items'] == []
+        'search content: không lấy kết quả chỉ khớp tên',
+        asyncio.run(search('ke hoach vuong', 'content'))['items'] == [],
+    )
+    check(
+        'search name: không quét nội dung',
+        asyncio.run(search('500 triệu', 'name'))['items'] == [],
     )
 
-    name_does_not_match_content = asyncio.run(_search('500 triệu', 'name'))
-    check('search name: không quét nội dung', name_does_not_match_content['items'] == [])
-
-    # Hợp đồng UI: trang Tệp tin có cùng search box/chip như Vault Explorer và gửi đúng mode.
+    # Hợp đồng giao diện: trang Tệp tin có ô tìm và nút chọn giống Vault Explorer, gửi đúng mode.
     console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
     check(
         'UI Tệp tin có ô tìm + nút xoá + hai chế độ',
-        'id="fmSearch"' in console_js
-        and 'id="fmSearchClear"' in console_js
-        and 'id="fmSearchName"' in console_js
-        and 'id="fmSearchContent"' in console_js,
+        all(
+            marker in console_js
+            for marker in (
+                'id="fmSearch"',
+                'id="fmSearchClear"',
+                'id="fmSearchName"',
+                'id="fmSearchContent"',
+            )
+        ),
     )
     check(
         'UI gửi mode thật xuống /files/search',
         '/files/search?brain=${encodeURIComponent(fbrain())}' in console_js
         and '&mode=${findMode}' in console_js,
     )
-    # Chữ trên nút đã vào từ điển i18n: console.js gọi khoá, câu tiếng Việt nằm
-    # trong vi.json. Kiểm CẢ HAI vế (giao diện gọi đúng khoá + khoá mang đúng câu) để gỡ nút
-    # khỏi giao diện hay đổi nội dung khoá đều làm test đỏ.
-    VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+    # Chữ trên nút đã nằm trong từ điển i18n: console.js gọi khoá, còn câu tiếng Việt ở vi.json.
+    # Kiểm cả hai phía (giao diện gọi đúng khoá, khoá mang đúng câu), nên gỡ nút khỏi giao diện
+    # hay đổi chữ trong khoá đều làm test đỏ.
+    vi = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
     check(
         'UI Tệp tin có nút Tải về ở danh sách thường và kết quả tìm kiếm',
         console_js.count('data-act="dl"') >= 2
         and console_js.count('title="${window.t(\'cs.fm_dl_title\')}"') >= 2
-        and VI.get('cs.fm_dl_title') == 'Tải file về máy',
+        and vi.get('cs.fm_dl_title') == 'Tải file về máy',
     )
-    # 2026-11-11: the tree row keeps ONE "..." button; download is a line of the menu it opens (_vtRowMenu), worded
-    # "Download" for a file and "Download folder" for a folder.
+    # From 2026-11-11 a tree row has ONE "..." button. Download is a line in the menu it opens
+    # (_vtRowMenu): "Download" for a file, "Download folder" for a folder.
+    row_menu_download = re.search(
+        r"\{\s*icon: 'download',\s*label: window\.t\(folder \? 'cs\.fm_zip_btn' : 'common\.download'\),\s*"
+        r'run: \(\) => \{\s*if \(folder\) _dlFolder\(relPath, entry\.name\);\s*else _dlFile\(relPath\);\s*\},?\s*\}',
+        console_js,
+    )
     check(
         'UI cây file Naota có nút tải cạnh file và trong editor',
-        re.search(
-            r"\{\s*icon: 'download',\s*label: window\.t\(folder \? 'cs\.fm_zip_btn' : 'common\.download'\),\s*"
-            r'run: \(\) => \{\s*if \(folder\) _dlFolder\(relPath, entry\.name\);\s*else _dlFile\(relPath\);\s*\},?\s*\}',
-            console_js,
-        )
-        and VI.get('common.download') == 'Tải về'
-        and VI.get('cs.fm_zip_btn') == 'Tải thư mục'
+        row_menu_download
+        and (vi.get('common.download'), vi.get('cs.fm_zip_btn')) == ('Tải về', 'Tải thư mục')
         and "'cs.fm_dl_title'" in console_js
         and "mk('⤓ ' + esc(window.t('cs.fm_dl')), window.t('cs.fm_dl_title')" in console_js
-        and VI.get('cs.fm_dl') == 'Tải'
-        and VI.get('cs.fm_dl_title') == 'Tải file về máy',
+        and (vi.get('cs.fm_dl'), vi.get('cs.fm_dl_title')) == ('Tải', 'Tải file về máy'),
     )
     check(
         'UI có nút tải CẢ thư mục (nén .zip): danh sách, thanh công cụ, cây file',
@@ -203,18 +233,18 @@ try:
     check(
         'UI tải bằng thẻ <a download> (không dính chặn popup)',
         'function _dlGo(' in console_js
-        and not re.search(r'window\.open\(rawUrl\(\w+, 1\)', console_js),
+        and re.search(r'window\.open\(rawUrl\(\w+, 1\)', console_js) is None,
     )
 
-    # ---- 6. Tải CẢ thư mục về dạng .zip (/files/zip) ----
-    import zipfile as _zipfile
-
+    # 6. Tải CẢ một thư mục về dưới dạng .zip (/files/zip).
     (BRAIN / '01 - Daily' / '2026-07-30.md').write_text('nhật ký hôm nay', encoding='utf-8')
     (BRAIN / 'attachments').mkdir(exist_ok=True)
-    (BRAIN / 'attachments' / 'anh.png').write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 64)
-    brain_rel = main._files_rel(_ANCHOR, BRAIN)
+    PNG = BRAIN / 'attachments' / 'anh.png'
+    PNG.write_bytes(b'\x89PNG\r\n\x1a\n' + b'0' * 64)
+    BRAIN_REL = rel(BRAIN)
+    TOKEN = 'abc12345'
 
-    probe = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=1))
+    probe = zip_folder(probe=1)
     check(
         'zip probe: đếm đủ file (kể cả trong thư mục con)',
         isinstance(probe, dict)
@@ -222,226 +252,199 @@ try:
         and probe.get('bytes', 0) > 0
         and probe.get('name') == 'My Vault.zip',
     )
-
-    zip_resp = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=0))
+    archive = zip_folder(probe=0)
     check(
         'zip: trả file .zip đặt theo tên thư mục',
-        getattr(zip_resp, 'filename', '') == 'My Vault.zip',
+        getattr(archive, 'filename', '') == 'My Vault.zip',
     )
-    with _zipfile.ZipFile(zip_resp.path) as _z:
-        names = _z.namelist()
-        bad = _z.testzip()
+    with zipfile.ZipFile(archive.path) as packed:
+        names, corrupt = packed.namelist(), packed.testzip()
     check(
         'zip: gói MỌI loại file, không riêng .md',
-        bad is None
-        and 'My Vault/note.md' in names
-        and 'My Vault/attachments/anh.png' in names
-        and 'My Vault/01 - Daily/2026-07-30.md' in names,
+        corrupt is None
+        and {
+            'My Vault/note.md',
+            'My Vault/attachments/anh.png',
+            'My Vault/01 - Daily/2026-07-30.md',
+        }
+        <= set(names),
     )
     check('zip: giữ nguyên cây thư mục', 'My Vault/attachments/' in names)
 
-    # The dashboard shows a "zipping" note until the download starts. A page cannot see that moment, so it
-    # sends a short token and the .zip answers with a cookie named after it (dashboard/folder-download.js).
-    def _cookies(resp):
-        return [v.decode() for k, v in resp.raw_headers if k == b'set-cookie']
-
-    check('zip: không có token thì không đặt cookie nào', _cookies(zip_resp) == [])
-    marked = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=0, t='abc12345'))
-    ck = _cookies(marked)
+    # The dashboard shows a "zipping" note until the download begins. A page cannot see that
+    # moment, so it sends a short token and the .zip replies with a cookie named after it
+    # (dashboard/folder-download.js).
+    check('zip: không có token thì không đặt cookie nào', cookies(archive) == [])
+    marker = cookies(zip_folder(probe=0, t=TOKEN))
     check(
         'zip: có token thì trả cookie đánh dấu mang đúng tên token, trang đọc được, tự hết hạn',
-        len(ck) == 1
-        and ck[0].startswith('jvdl_abc12345=1;')
-        and 'Max-Age=60' in ck[0]
-        and 'Path=/' in ck[0]
-        and 'httponly' not in ck[0].lower(),
+        len(marker) == 1
+        and marker[0].startswith('jvdl_abc12345=1;')
+        and all(part in marker[0] for part in ('Max-Age=60', 'Path=/'))
+        and 'httponly' not in marker[0].lower(),
     )
-    for bad in ('ab', 'ABC12345', 'abc;x=1', 'a' * 17, 'abc 123', '../../etc'):
-        odd = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=0, t=bad))
-        check(f'zip: token lạ ({bad[:10]!r}) thì không đặt cookie', _cookies(odd) == [])
-    probed = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=1, t='abc12345'))
+    for odd_token in ('ab', 'ABC12345', 'abc;x=1', 'a' * 17, 'abc 123', '../../etc'):
+        check(
+            f'zip: token lạ ({odd_token[:10]!r}) thì không đặt cookie',
+            cookies(zip_folder(probe=0, t=odd_token)) == [],
+        )
+    measured = zip_folder(probe=1, t=TOKEN)
     check(
         'zip probe: lần đo không đặt cookie (chưa có gì để tải)',
-        isinstance(probed, dict) and probed.get('ok') is True,
+        isinstance(measured, dict) and measured.get('ok') is True,
     )
 
-    # The note shows a real percentage. While a .zip is built the server counts the raw bytes it has put
-    # in under the download's token, and the page reads that count (/files/zip?progress=1).
-    idle = asyncio.run(main.files_zip(brain='brain', path=brain_rel, progress=1, t='abc12345'))
+    # The note shows a real percentage. While the .zip is being built the server counts the raw
+    # bytes added under the download's token, and the page reads that count (/files/zip?progress=1).
+    def progress():
+        return zip_folder(progress=1, t=TOKEN)
+
     check(
-        'zip progress: không có lượt nén nào mang token đó thì done là null', idle == {'done': None}
+        'zip progress: không có lượt nén nào mang token đó thì done là null',
+        progress() == {'done': None},
     )
-    _real_add, _seen = main._zip_add, []
+    real_add, seen = main._zip_add, []
 
-    def _spy_add(zf, p, arcname, tick=None):
-        _real_add(zf, p, arcname, tick)
-        _seen.append(
-            asyncio.run(main.files_zip(brain='brain', path=brain_rel, progress=1, t='abc12345'))[
-                'done'
-            ]
-        )
+    def add_and_peek(zf, p, arcname, tick=None):
+        real_add(zf, p, arcname, tick)
+        seen.append(progress()['done'])
 
-    main._zip_add = _spy_add
-    try:
-        counted = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=0, t='abc12345'))
-        _n_with = len(_seen)
-        plain = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=0))
-    finally:
-        main._zip_add = _real_add
+    with patched(main, '_zip_add', add_and_peek):
+        counted = zip_folder(probe=0, t=TOKEN)
+        with_token = len(seen)
+        untracked = zip_folder(probe=0)
+    tracked = seen[:with_token]
     check(
         'zip progress: đang nén thì số byte tăng dần theo từng file và kết thúc đúng bằng tổng đã đo',
-        _n_with == probe['files']
-        and _seen[:_n_with] == sorted(_seen[:_n_with])
-        and _seen[0] > 0
-        and _seen[_n_with - 1] == probe['bytes'],
+        with_token == probe['files']
+        and tracked == sorted(tracked)
+        and tracked[0] > 0
+        and tracked[-1] == probe['bytes'],
     )
     check(
         'zip progress: lượt nén không có token thì không đếm gì',
-        _seen[_n_with:] == [None] * probe['files'],
+        seen[with_token:] == [None] * probe['files'],
     )
     check('zip progress: nén xong thì xoá số đếm, không để rác trong bộ nhớ', main._ZIP_DONE == {})
-    with _zipfile.ZipFile(counted.path) as _z:
+    with zipfile.ZipFile(counted.path) as packed:
         check(
             'zip: gói có đếm tiến độ vẫn đủ file, đúng nội dung',
-            _z.testzip() is None
-            and _z.namelist() == names
-            and _z.read('My Vault/attachments/anh.png')
-            == (BRAIN / 'attachments' / 'anh.png').read_bytes()
-            and _z.read('My Vault/01 - Daily/2026-07-30.md').decode('utf-8') == 'nhật ký hôm nay',
+            packed.testzip() is None
+            and packed.namelist() == names
+            and packed.read('My Vault/attachments/anh.png') == PNG.read_bytes()
+            and packed.read('My Vault/01 - Daily/2026-07-30.md').decode('utf-8')
+            == 'nhật ký hôm nay',
         )
 
-    def _boom(zf, p, arcname, tick=None):
+    def disk_vanishes(zf, p, arcname, tick=None):
         tick(1)
-        raise RuntimeError(
-            'disk gone'
-        )  # an OSError only skips that one file, this stops the whole zip
+        # An OSError only skips that one file; this one stops the whole zip.
+        raise RuntimeError('disk gone')
 
-    main._zip_add = _boom
-    try:
-        broken = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=0, t='abc12345'))
-    finally:
-        main._zip_add = _real_add
+    with patched(main, '_zip_add', disk_vanishes):
+        broken = zip_folder(probe=0, t=TOKEN)
     check(
         'zip progress: nén hỏng giữa chừng thì báo lỗi và cũng xoá số đếm',
         getattr(broken, 'status_code', 0) == 500 and main._ZIP_DONE == {},
     )
-    odd_ask = asyncio.run(
-        main.files_zip(brain='brain', path='../../etc', progress=1, t='../../etc')
-    )
     check(
         'zip progress: hỏi bằng token lạ chỉ nhận null, không đụng tới thư mục nào',
-        odd_ask == {'done': None},
+        zip_folder(path='../../etc', progress=1, t='../../etc') == {'done': None},
     )
-    # One big file is read in 1 MB pieces, so the percentage moves inside it too. The entry is the one zf.write makes.
-    with tempfile.TemporaryDirectory() as _td:
-        _big = Path(_td) / 'big.bin'
-        _big.write_bytes(os.urandom(1024) * 2560)  # 2.5 MB
-        _ticks = []
-        with _zipfile.ZipFile(
-            Path(_td) / 'a.zip', 'w', _zipfile.ZIP_DEFLATED, compresslevel=6
-        ) as _za:
-            main._zip_add(_za, _big, 'd/big.bin', _ticks.append)
-        with _zipfile.ZipFile(
-            Path(_td) / 'b.zip', 'w', _zipfile.ZIP_DEFLATED, compresslevel=6
-        ) as _zb:
-            _zb.write(_big, 'd/big.bin')
+
+    # A big file is read in 1 MB pieces, so the percentage also moves inside it. The entry has to
+    # be the same one zf.write would make.
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch = Path(scratch)
+        big = scratch / 'big.bin'
+        big.write_bytes(os.urandom(1024) * 2560)  # 2.5 MB
+
+        def deflated(name):
+            return zipfile.ZipFile(scratch / name, 'w', zipfile.ZIP_DEFLATED, compresslevel=6)
+
+        ticks = []
+        with deflated('a.zip') as chunked:
+            main._zip_add(chunked, big, 'd/big.bin', ticks.append)
+        with deflated('b.zip') as plain_write:
+            plain_write.write(big, 'd/big.bin')
+        MB = 1048576
         check(
             'zip: file lớn được đọc từng khúc 1 MB, cộng lại đúng kích thước file',
-            _ticks == [1048576, 1048576, 2560 * 1024 - 2 * 1048576],
+            ticks == [MB, MB, 2560 * 1024 - 2 * MB],
         )
+
+        def entry_fields(info):
+            return (
+                info.date_time,
+                info.external_attr,
+                info.compress_type,
+                info.file_size,
+                info.CRC,
+                info.compress_size,
+            )
+
         with (
-            _zipfile.ZipFile(Path(_td) / 'a.zip') as _za,
-            _zipfile.ZipFile(Path(_td) / 'b.zip') as _zb,
+            zipfile.ZipFile(scratch / 'a.zip') as chunked,
+            zipfile.ZipFile(scratch / 'b.zip') as plain_write,
         ):
-            _ia, _ib = _za.getinfo('d/big.bin'), _zb.getinfo('d/big.bin')
             check(
                 'zip: mục ghi theo khúc giống hệt mục zf.write tạo ra (nội dung, giờ, quyền, kiểu nén, cỡ nén)',
-                _za.read('d/big.bin') == _big.read_bytes()
-                and (
-                    _ia.date_time,
-                    _ia.external_attr,
-                    _ia.compress_type,
-                    _ia.file_size,
-                    _ia.CRC,
-                    _ia.compress_size,
-                )
-                == (
-                    _ib.date_time,
-                    _ib.external_attr,
-                    _ib.compress_type,
-                    _ib.file_size,
-                    _ib.CRC,
-                    _ib.compress_size,
-                ),
+                chunked.read('d/big.bin') == big.read_bytes()
+                and entry_fields(chunked.getinfo('d/big.bin'))
+                == entry_fields(plain_write.getinfo('d/big.bin')),
             )
-        with _zipfile.ZipFile(
-            Path(_td) / 'c.zip', 'w', _zipfile.ZIP_DEFLATED, compresslevel=6
-        ) as _zc:
-            main._zip_add(_zc, _big, 'big.bin')
+        with deflated('c.zip') as silent:
+            main._zip_add(silent, big, 'big.bin')
             check(
                 'zip: không có ai nghe tiến độ thì vẫn ghi bình thường',
-                _zc.namelist() == ['big.bin'],
+                silent.namelist() == ['big.bin'],
             )
 
-    dl_dir = asyncio.run(main.files_download(brain='brain', path=brain_rel))
+    folder_download = asyncio.run(main.files_download(brain='brain', path=BRAIN_REL))
     check(
         'download trỏ vào thư mục → tự nén .zip (không 404 nữa)',
-        getattr(dl_dir, 'filename', '') == 'My Vault.zip',
+        getattr(folder_download, 'filename', '') == 'My Vault.zip',
     )
-
-    _old_max = main._ZIP_MAX_FILES
-    main._ZIP_MAX_FILES = 1  # ép vượt trần để kiểm chứng đường dừng sớm
-    try:
-        too_big = asyncio.run(main.files_zip(brain='brain', path=brain_rel, probe=1))
+    with patched(main, '_ZIP_MAX_FILES', 1):  # vượt trần có chủ ý, để đi đúng đường dừng sớm
         check(
             'zip: vượt trần an toàn → 413 chứ không nén nửa vời',
-            hasattr(too_big, 'status_code') and too_big.status_code == 413,
+            has_status(zip_folder(probe=1), 413),
         )
-    finally:
-        main._ZIP_MAX_FILES = _old_max
-
-    not_dir = asyncio.run(main.files_zip(brain='brain', path=brain_rel + '/note.md', probe=0))
     check(
         "zip: trỏ vào file lẻ → 404 'Không phải thư mục'",
-        hasattr(not_dir, 'status_code') and not_dir.status_code == 404,
+        has_status(zip_folder(path=BRAIN_REL + '/note.md', probe=0), 404),
     )
 
-    # ---- 7. Link export cũ /brains/<tên>/<path> vẫn mở được ----
+    # 7. Link export kiểu cũ /brains/<tên>/<path> vẫn mở được.
     (BRAIN / 'exports').mkdir(exist_ok=True)
     (BRAIN / 'exports' / 'bao-cao.html').write_text('<h1>OK</h1>', encoding='utf-8')
-    compat = asyncio.run(
-        main.brain_file_compat(brain_name='My Vault', path='exports/bao-cao.html', dl=0)
-    )
+
+    def old_link(brain_name):
+        return asyncio.run(
+            main.brain_file_compat(brain_name=brain_name, path='exports/bao-cao.html', dl=0)
+        )
+
     check(
         'link export cũ /brains/<brain>/... ánh xạ đúng file',
-        Path(getattr(compat, 'path', '')).resolve() == BRAIN / 'exports' / 'bao-cao.html',
-    )
-    missing_brain = asyncio.run(
-        main.brain_file_compat(brain_name='Brain Không Có', path='exports/bao-cao.html', dl=0)
+        Path(getattr(old_link('My Vault'), 'path', '')).resolve()
+        == BRAIN / 'exports' / 'bao-cao.html',
     )
     check(
         'link /brains không được rơi nhầm sang brain mặc định',
-        hasattr(missing_brain, 'status_code') and missing_brain.status_code == 404,
+        has_status(old_link('Brain Không Có'), 404),
     )
 
-    for _tmp_resp in (zip_resp, dl_dir, counted, plain):
-        try:
-            os.unlink(_tmp_resp.path)
-        except OSError:
-            pass
+    for leftover in (archive, folder_download, counted, untracked):
+        with contextlib.suppress(OSError):
+            os.unlink(leftover.path)
 
-    # ---- 8. Xoá: chặn xoá brain root lẫn trần ----
-    async def _del(path_arg):
-        return await main.files_delete(brain='brain', path=path_arg)
+    # 8. Xoá: không cho xoá gốc brain, cũng không cho xoá trần.
+    check(
+        'không xoá được brain root',
+        has_status(asyncio.run(main.files_delete(brain='brain', path=rel(BRAIN))), 400),
+    )
 
-    r = asyncio.run(_del(main._files_rel(_ANCHOR, BRAIN)))
-    check('không xoá được brain root', hasattr(r, 'status_code') and r.status_code == 400)
-finally:
-    main._brain_root = _orig_brain_root
-    main.BRAINS_DIR = _orig_brains_dir
-    _set_env()
-
-if _fails:
-    print(f'\nFAIL - {len(_fails)} test: {_fails}')
-    sys.exit(1)
+if failures:
+    print(f'\nFAIL - {len(failures)} test: {failures}')
+    raise SystemExit(1)
 print('\nOK - test_files_root: tất cả pass')

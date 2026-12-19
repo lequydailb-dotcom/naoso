@@ -1,21 +1,20 @@
-"""A reminder or Kanban job running on a Codex background brain must call the hub WITH its
-turn key.
+"""Scheduled work on a Codex background brain must reach the hub carrying its turn key.
 
     python tests/run.py codex_bg_turn_key
 
-The bug: `aux_engine._build_codex` never enabled `hub_turn`, so the Codex process behind a
-scheduled job reached the hub without `X-Naota-Turn`. The hub then bound nobody, and
-`naota_team` op=dispatch refused with "không rõ ai đang giao việc (lượt không có danh tính)".
-A 5 a.m. reminder to "wake the marketing team" failed that check and the team never ran.
+Why it matters: `aux_engine._build_codex` used to leave `hub_turn` off, so the Codex process
+behind a reminder or Kanban job called the hub with no `X-Naota-Turn` header. The hub could not
+tell who was calling, and `naota_team` op=dispatch answered "không rõ ai đang giao việc (lượt
+không có danh tính)". A 5 a.m. reminder meant to wake the marketing team was refused that way
+and the team never started.
 
-Checked without a model or network:
-  1. hub on + hub profile: the background Codex carries the key of the bound reminder turn,
-     and that key resolves to a turn the team dispatch check accepts (kenh=reminder and
-     kenh=kanban)
-  2. hub off: no override (the profile has no hub entry, so an override would leave a
-     broken half-entry)
-  3. no profile: no override
-  4. no bound turn: no override, so a job nobody scheduled still cannot dispatch
+Covered here, offline and with no model:
+  1. hub on with a profile: the Codex argv holds the key of the bound reminder or kanban turn,
+     and the turn behind that key passes the team dispatch check;
+  2. hub off: nothing is added, since the profile has no hub entry and a lone header override
+     would leave Codex with a broken half entry;
+  3. no profile: nothing is added;
+  4. no bound turn: nothing is added, so a job that nobody scheduled still cannot dispatch.
 """
 
 import _paths  # noqa: F401
@@ -31,47 +30,48 @@ import config as cfgmod  # noqa: E402
 import team_dispatch  # noqa: E402
 import turn_context  # noqa: E402
 
-fails = []
+failures = []
 
-TURN_PREFIX = turn_context.CODEX_HEADER_KEY + '='
-HUB_ENTRY_PREFIX = 'mcp_servers.naota.'
+TURN_KEY_FLAG = f'{turn_context.CODEX_HEADER_KEY}='
+HUB_OVERRIDE = 'mcp_servers.naota.'
+LEVEL_HEADER = 'mcp_servers.naota.http_headers.X-Naota-Mode='
 
 
-def check(name, cond, extra='') -> None:
-    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
-    print(('ok   ' if cond else 'FAIL ') + name + detail)
-    if not cond:
-        fails.append(name)
+def check(label, passed, shown='') -> None:
+    tail = f'  {str(shown)[:400]}' if shown and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
 class _ReminderEngine:
-    """The Claude engine a reminder creates before the Codex swap; only what
-    `_build_codex` reads."""
+    """Just the attributes `_build_codex` reads from the Claude engine a reminder starts with."""
 
     cwd = tempfile.mkdtemp(prefix='naota-codex-bg-cwd-')
-    tag = 'reminder:r_test'
-    system_prompt = 'x'
     naota_vault = cwd
     naota_mode = 'full'
+    tag = 'reminder:r_test'
+    system_prompt = 'x'
 
 
-def _overrides_starting(engine, prefix):
+def overrides(engine, prefix):
     return [arg for arg in engine._build_args() if str(arg).startswith(prefix)]
 
 
-def _turn_overrides(engine):
-    return _overrides_starting(engine, TURN_PREFIX)
+def turn_overrides(engine):
+    return overrides(engine, TURN_KEY_FLAG)
 
 
-def _build(hub=True, profile='naota-test'):
-    profile_getter = (lambda: profile) if profile else None
-    with patch.object(cfgmod, 'read_settings', lambda: {'mcp': {'hub': hub}}):
+def build_background_codex(hub=True, profile='naota-test'):
+    settings = {'mcp': {'hub': hub}}
+    profile_writer = (lambda: profile) if profile else None
+    with patch.object(cfgmod, 'read_settings', lambda: settings):
         return aux_engine._build_codex(
             {'provider': aux_engine.CODEX, 'model': ''},
             _ReminderEngine(),
             'full',
             _ReminderEngine.tag,
-            profile_getter,
+            profile_writer,
         )
 
 
@@ -84,60 +84,62 @@ def bound_turn(kenh, **details):
         turn_context.reset(token)
 
 
-def dispatch_verdict(turn):
-    """True when the team dispatch check lets this caller through, else the refusal text."""
+def dispatch_answer(turn):
+    """True when the team dispatch check admits this turn, otherwise the refusal it raised."""
     try:
         team_dispatch.check_caller(turn)
-    except team_dispatch.DispatchError as err:
-        return str(err)
+    except team_dispatch.DispatchError as refusal:
+        return str(refusal)
     return True
 
 
-# 1. Hub on with a profile, for both kinds of scheduled work.
-for kenh in ('reminder', 'kanban'):
-    engine = _build()
-    check(f'1 {kenh}: hub on + profile -> hub_turn on', engine.hub_turn is True)
-    with bound_turn(kenh, chat_id='web:s1', job=f'{kenh}:x'):
-        turn_args = _turn_overrides(engine)
-        check(f'1 {kenh}: one turn override on the argv', len(turn_args) == 1, turn_args)
-        turn_key = turn_args[0].split('=', 1)[1].strip('"') if turn_args else ''
-        resolved = turn_context.resolve_key(turn_key)
-        check(
-            f"1 {kenh}: the key resolves to this job's turn",
-            (resolved or {}).get('kenh') == kenh,
-            resolved,
-        )
-        verdict = dispatch_verdict(resolved)
-        check(f'1 {kenh}: team dispatch accepts the scheduled job', verdict is True, verdict)
+def key_from(flag):
+    return flag.split('=', 1)[1].strip('"')
 
-# 2. Hub off.
-engine = _build(hub=False)
+
+def check_scheduled_job(kenh):
+    engine = build_background_codex()
+    check(f'1 {kenh}: hub on with a profile turns hub_turn on', engine.hub_turn is True)
+    with bound_turn(kenh, chat_id='web:s1', job=f'{kenh}:x'):
+        flags = turn_overrides(engine)
+        check(f'1 {kenh}: argv carries exactly one turn key', len(flags) == 1, flags)
+        turn = turn_context.resolve_key(key_from(flags[0]) if flags else '')
+        check(
+            f'1 {kenh}: the key leads back to this job turn', (turn or {}).get('kenh') == kenh, turn
+        )
+        answer = dispatch_answer(turn)
+        check(f'1 {kenh}: team dispatch lets the scheduled job through', answer is True, answer)
+
+
+for kenh in ('reminder', 'kanban'):
+    check_scheduled_job(kenh)
+
+hub_off = build_background_codex(hub=False)
 with bound_turn('reminder', job='reminder:x'):
-    check('2 hub off -> hub_turn off', engine.hub_turn is False)
-    check('2 hub off -> no override', not _turn_overrides(engine))
-    # Brain and level overrides alone would form a `naota` entry with headers but no url,
-    # and Codex then rejects the entire config.
-    stray_entries = _overrides_starting(engine, HUB_ENTRY_PREFIX)
+    check('2 hub off: hub_turn stays off', hub_off.hub_turn is False)
+    check('2 hub off: no turn key in argv', not turn_overrides(hub_off))
+    # Brain and level headers without a url would make a `naota` entry Codex cannot load,
+    # and then it throws away the whole config.
+    leftovers = overrides(hub_off, HUB_OVERRIDE)
     check(
-        '2 hub off -> no mcp_servers.naota override at all (no half entry)',
-        not stray_entries,
-        stray_entries,
+        '2 hub off: not a single mcp_servers.naota override (no half entry)',
+        not leftovers,
+        leftovers,
     )
 
-# 3. No hub profile.
-stray_entries = _overrides_starting(_build(profile=None), HUB_ENTRY_PREFIX)
-check('3 no profile -> no mcp_servers.naota override at all', not stray_entries, stray_entries)
+leftovers = overrides(build_background_codex(profile=None), HUB_OVERRIDE)
+check('3 no profile: not a single mcp_servers.naota override', not leftovers, leftovers)
 check(
-    '1 hub on -> brain and level overrides still set',
-    bool(_overrides_starting(_build(), 'mcp_servers.naota.http_headers.X-Naota-Mode=')),
+    '1 hub on: the brain and level headers are still there',
+    bool(overrides(build_background_codex(), LEVEL_HEADER)),
 )
-engine = _build(profile=None)
+no_profile = build_background_codex(profile=None)
 with bound_turn('reminder', job='reminder:x'):
-    check('3 no profile -> no override', not _turn_overrides(engine))
+    check('3 no profile: no turn key in argv', not turn_overrides(no_profile))
 
-# 4. Nothing bound: no key to send, and an anonymous caller is still turned away.
-check('4 no bound turn -> no override', not _turn_overrides(_build()))
-check('4 no turn -> dispatch still refused', dispatch_verdict(None) is not True)
+# Nobody bound a turn: there is no key to send, and an anonymous caller is still refused.
+check('4 no bound turn: no turn key in argv', not turn_overrides(build_background_codex()))
+check('4 no turn at all: dispatch is still refused', dispatch_answer(None) is not True)
 
-print('PASS' if not fails else f'FAIL {len(fails)}')
-raise SystemExit(1 if fails else 0)
+print(f'FAIL {len(failures)}' if failures else 'PASS')
+raise SystemExit(1 if failures else 0)

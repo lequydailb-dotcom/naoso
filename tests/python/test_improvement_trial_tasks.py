@@ -1,7 +1,8 @@
-"""The process-owned trial supervisor, run against real trial storage and the real runner.
+"""TrialTasks, the in-process trial supervisor, over real trial storage and the real runner.
 
-No native engine process is started and no model is queried: the runner fixture supplies a fake
-adapter, so these tests only exercise who owns a dispatch and how start, cancel and close interact.
+The runner fixture brings a fake adapter, so no native engine starts and no model is asked
+anything. What is under test is ownership of a dispatch: how start, cancel and close behave
+when they overlap.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -16,316 +17,344 @@ from unittest.mock import patch
 import improvement_store as IM
 import test_improvement_trial_runner as fixtures
 
-if importlib.util.find_spec('improvement_trial_tasks'):
-    import improvement_trial_tasks as runtime
-else:
-    runtime = None
+runtime = (
+    importlib.import_module('improvement_trial_tasks')
+    if importlib.util.find_spec('improvement_trial_tasks')
+    else None
+)
 
 SHUTDOWN_INCOMPLETE = 'trial_shutdown_incomplete'
 STORAGE_DOWN = 'synthetic storage unavailable'
+FIRST_START = 'supervisor-start-0001'
 
 
-async def _poll(condition, attempts, delay):
-    """Re-check `condition` until it holds or the attempts run out; report whether it held."""
-    for _ in range(attempts):
+async def eventually(condition, *, tries, pause):
+    """Poll `condition` up to `tries` times, `pause` seconds apart; return its final value."""
+    for _ in range(tries):
         if condition():
             return True
-        await asyncio.sleep(delay)
+        await asyncio.sleep(pause)
     return condition()
 
 
-def _paused_after(original):
-    """Wrap a blocking storage call so it finishes its work, then parks until released.
+class ParkAfter:
+    """Wrap a blocking storage call so its work commits, then the thread waits for `release`.
 
-    Returns the wrapper plus two events: `entered` fires once the real call has committed,
-    `release` lets the parked thread return its result.
+    `committed` is set once the real call has returned, before the wrapper hands back its result.
     """
-    entered = threading.Event()
-    release = threading.Event()
 
-    def wrapper(*args, **kwargs):
-        result = original(*args, **kwargs)
-        entered.set()
-        release.wait(10)
-        return result
+    def __init__(self, call):
+        self.call = call
+        self.committed = threading.Event()
+        self.release = threading.Event()
 
-    return wrapper, entered, release
+    def __call__(self, *args, **kwargs):
+        outcome = self.call(*args, **kwargs)
+        self.committed.set()
+        self.release.wait(10)
+        return outcome
 
 
-def _offline(*args, **kwargs):
+def storage_offline(*args, **kwargs):
     raise OSError(STORAGE_DOWN)
 
 
 class TrialJobTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.assertIsNotNone(runtime, 'Process-owned trial task supervisor is missing')
-        self.runner_case = fixtures.TrialRunnerTests()
-        self.runner_case.setUp()
-        self.addCleanup(self.runner_case.doCleanups)
-        self.store_case = self.runner_case.f
-        self.trials = self.store_case.trials
-        self.owner = self.store_case.owner
-        self.request = copy.deepcopy(self.store_case.request)
-        self.trial_id = self.runner_case.trial['trial_id']
-        self.tasks = runtime.TrialTasks(self.trials, self.runner_case.runner())
-        # Tests that leave the supervisor broken on purpose flip this so teardown expects the error.
+        runner_fx = fixtures.TrialRunnerTests()
+        runner_fx.setUp()
+        self.addCleanup(runner_fx.doCleanups)
+        self.runner_fx = runner_fx
+        self.store_fx = runner_fx.f
+        self.trials = self.store_fx.trials
+        self.owner = self.store_fx.owner
+        self.request = copy.deepcopy(self.store_fx.request)
+        self.trial_id = runner_fx.trial['trial_id']
+        self.supervisor = runtime.TrialTasks(self.trials, runner_fx.runner())
+        # A test that breaks the supervisor on purpose sets this so teardown expects the error.
         self.expect_failed_close = False
-        self.addAsyncCleanup(self._close_tasks)
+        self.addAsyncCleanup(self.close_at_teardown)
 
-    async def _close_tasks(self):
-        if self.expect_failed_close:
-            with self.assertRaisesRegex(RuntimeError, SHUTDOWN_INCOMPLETE):
-                await self.tasks.close()
-        else:
-            await self.tasks.close()
+    async def close_at_teardown(self):
+        if not self.expect_failed_close:
+            await self.supervisor.close()
+            return
+        with self.assertRaisesRegex(RuntimeError, SHUTDOWN_INCOMPLETE):
+            await self.supervisor.close()
 
-    async def _start(self, event_key='supervisor-start-0001'):
-        return await self.tasks.start(self.owner, self.request, event_key=event_key)
+    # helpers
 
-    async def _start_hanging_runner(self):
-        """Start a trial whose adapter never finishes, and wait until it has acknowledged."""
-        self.runner_case.hang = True
-        record = await self._start()
-        await asyncio.wait_for(self.runner_case.acked.wait(), 10)
+    async def begin(self, event_key=FIRST_START):
+        return await self.supervisor.start(self.owner, self.request, event_key=event_key)
+
+    def start_in_background(self):
+        return asyncio.create_task(self.begin())
+
+    async def start_hanging(self):
+        """Start a trial whose adapter never returns and wait for its acknowledgement."""
+        self.runner_fx.hang = True
+        record = await self.begin()
+        await asyncio.wait_for(self.runner_fx.acked.wait(), 10)
         return record
 
-    async def _cancel(self, principal, generation, event_key):
-        return await self.tasks.cancel(
+    async def cancel(self, principal, generation, event_key):
+        return await self.supervisor.cancel(
             principal, self.trial_id, expected_generation=generation, event_key=event_key
         )
 
-    def _stored(self):
+    async def wait_for(self, event):
+        self.assertTrue(await asyncio.to_thread(event.wait, 10))
+
+    def stored(self):
         return self.trials.get(self.owner, self.trial_id)
 
-    def _ledger_status(self):
-        return self.runner_case.call()['status']
+    def generation(self):
+        return self.stored()['generation']
 
-    async def _wait_for_terminal_record(self):
-        await asyncio.wait_for(self.runner_case.closed.wait(), 10)
-        # The adapter closes before cleanup and the last evaluation run in its finally block,
-        # so the stored status may lag a little behind the closed event.
+    def ledger_call(self):
+        return self.runner_fx.call()
+
+    def ledger_status(self):
+        return self.ledger_call()['status']
+
+    def worker_closed(self):
+        return self.runner_fx.closed.is_set()
+
+    def adapter_count(self):
+        return len(self.runner_fx.adapters)
+
+    async def wait_until_settled(self):
+        await asyncio.wait_for(self.runner_fx.closed.wait(), 10)
+        # The adapter closes before cleanup and the final evaluation finish in a finally block,
+        # so the stored status can trail the closed event by a moment.
         for _ in range(1000):
-            record = await asyncio.to_thread(self.trials.get, self.owner, self.trial_id)
-            if record['status'] in runtime.TERMINAL:
-                return record
+            row = await asyncio.to_thread(self.trials.get, self.owner, self.trial_id)
+            if row['status'] in runtime.TERMINAL:
+                return row
             await asyncio.sleep(0.005)
         self.fail('Owned trial did not settle')
 
-    async def test_start_returns_after_reservation_and_keeps_exactly_one_owned_runner(self):
-        first = await self._start_hanging_runner()
-        repeat = await self._start('supervisor-start-0002')
+    async def assert_close_reports_incomplete(self):
+        with self.assertRaisesRegex(RuntimeError, SHUTDOWN_INCOMPLETE):
+            await self.supervisor.close()
+
+    # starting
+
+    async def test_a_repeat_start_joins_the_single_owned_runner(self):
+        first = await self.start_hanging()
+        repeat = await self.begin('supervisor-start-0002')
         self.assertEqual(first['trial_id'], repeat['trial_id'])
-        self.assertEqual(len(self.runner_case.adapters), 1)
-        self.assertEqual(len(self.store_case.ledger.rows()), 1)
-        generation = self._stored()['generation']
-        result = await self._cancel(self.owner, generation, 'supervisor-cancel-0001')
-        self.assertEqual(result['status'], 'cancelled')
-        self.assertTrue(self.runner_case.closed.is_set())
-        self.assertEqual(self._ledger_status(), 'interrupted')
+        self.assertEqual(self.adapter_count(), 1)
+        self.assertEqual(len(self.store_fx.ledger.rows()), 1)
+        cancelled = await self.cancel(self.owner, self.generation(), 'supervisor-cancel-0001')
+        self.assertEqual(cancelled['status'], 'cancelled')
+        self.assertTrue(self.worker_closed())
+        self.assertEqual(self.ledger_status(), 'interrupted')
 
-    async def test_completed_replay_never_dispatches_another_runner(self):
-        await self._start()
-        settled = await self._wait_for_terminal_record()
-        self.assertEqual(settled['status'], 'completed')
-        replay = await self._start()
-        self.assertEqual(replay['status'], 'completed')
-        self.assertEqual(len(self.runner_case.adapters), 1)
+    async def test_replaying_a_completed_trial_dispatches_nothing_new(self):
+        await self.begin()
+        self.assertEqual((await self.wait_until_settled())['status'], 'completed')
+        self.assertEqual((await self.begin())['status'], 'completed')
+        self.assertEqual(self.adapter_count(), 1)
 
-    async def test_cancel_commits_before_worker_cancellation_and_preserves_known_usage(self):
-        await self._start_hanging_runner()
-        # The ACK is the only packet ahead of the usage packet. Wait for the adapter to reach its
-        # real blocking point so a self-driven trace rejection cannot race the checks below.
-        await _poll(lambda: 'observe:3' in self.runner_case.log, 1000, 0.01)
-        self.assertIn('observe:3', self.runner_case.log)
+    async def test_cancelling_the_caller_mid_reservation_keeps_the_dispatch(self):
+        parked = ParkAfter(self.trials.reserve)
+        with patch.object(self.trials, 'reserve', side_effect=parked):
+            pending = self.start_in_background()
+            await self.wait_for(parked.committed)
+            pending.cancel()
+            await asyncio.sleep(0.02)
+            self.assertFalse(pending.done(), 'Committed reservation thread was abandoned')
+            pending.cancel()
+            parked.release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await pending
+        self.assertEqual((await self.wait_until_settled())['status'], 'completed')
+        self.assertEqual(self.adapter_count(), 1)
 
-        real_cancel = self.trials.cancel
-        cancel_statuses = []
+    async def test_a_claim_held_by_another_host_is_never_resumed(self):
+        foreign = self.trials.claim(self.owner, self.trial_id, expected_generation=1)
+        self.assertEqual(foreign['status'], 'reserved')
+        # The row still reads reserved, but some other host owns the claim.
+        await self.begin()
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.runner_fx.adapters, [])
+        self.assertIsNone(self.ledger_call()['engine_at'])
+        self.assertEqual(self.ledger_status(), 'reserved')
 
-        def cancel_while_worker_alive(*args, **kwargs):
-            self.assertFalse(self.runner_case.closed.is_set())
-            result = real_cancel(*args, **kwargs)
-            cancel_statuses.append(result['status'])
-            self.assertFalse(self.runner_case.closed.is_set())
-            return result
+    async def test_an_uncommitted_bad_start_leaves_close_clean(self):
+        stale = dict.fromkeys(self.request['target_generations'], 999)
+        stale_request = dict(self.request, target_generations=stale)
+        with self.assertRaises(IM.ConflictError):
+            await self.supervisor.start(
+                self.owner, stale_request, event_key='supervisor-stale-start'
+            )
+        await self.supervisor.close()
 
-        generation = self._stored()['generation']
-        with patch.object(self.trials, 'cancel', side_effect=cancel_while_worker_alive):
-            await self._cancel(self.owner, generation, 'supervisor-ordered-cancel')
-        self.assertEqual(cancel_statuses, ['cancelled'])
-        self.assertTrue(self.runner_case.closed.is_set())
-        self.assertEqual(self._ledger_status(), 'interrupted')
-        self.assertIsNotNone(self.runner_case.call()['engine_at'])
+    async def test_a_failed_read_after_reservation_refunds_the_trial(self):
+        with (
+            patch.object(self.trials, 'get', side_effect=OSError('synthetic read unavailable')),
+            self.assertRaises(OSError),
+        ):
+            await self.begin()
+        self.assertEqual(self.stored()['status'], 'not_run')
+        self.assertEqual(self.ledger_status(), 'refunded')
+        await self.supervisor.close()
 
-    async def test_stale_or_cross_brain_cancel_cannot_stop_owned_worker(self):
-        await self._start_hanging_runner()
-        # One owner with a stale generation, one foreign brain with a plausible one.
-        bad_callers = ((self.owner, 999), (self.store_case.other, 1))
-        for principal, generation in bad_callers:
+    # cancelling
+
+    async def test_cancel_is_committed_while_the_worker_still_runs(self):
+        await self.start_hanging()
+        # Only the ACK precedes the usage packet. Wait until the adapter sits at its real blocking
+        # point so a trace rejection it drives itself cannot race the assertions below.
+        await eventually(lambda: 'observe:3' in self.runner_fx.log, tries=1000, pause=0.01)
+        self.assertIn('observe:3', self.runner_fx.log)
+
+        genuine_cancel = self.trials.cancel
+        committed_statuses = []
+
+        def cancel_with_worker_alive(*args, **kwargs):
+            self.assertFalse(self.worker_closed())
+            row = genuine_cancel(*args, **kwargs)
+            committed_statuses.append(row['status'])
+            self.assertFalse(self.worker_closed())
+            return row
+
+        generation = self.generation()
+        with patch.object(self.trials, 'cancel', side_effect=cancel_with_worker_alive):
+            await self.cancel(self.owner, generation, 'supervisor-ordered-cancel')
+        self.assertEqual(committed_statuses, ['cancelled'])
+        self.assertTrue(self.worker_closed())
+        self.assertEqual(self.ledger_status(), 'interrupted')
+        self.assertIsNotNone(self.ledger_call()['engine_at'])
+
+    async def test_stale_or_foreign_cancel_leaves_the_worker_running(self):
+        await self.start_hanging()
+        # The owner with an outdated generation, and another brain with a believable one.
+        for principal, generation in ((self.owner, 999), (self.store_fx.other, 1)):
             with (
                 self.subTest(principal=principal),
                 self.assertRaises((IM.ConflictError, PermissionError)),
             ):
-                await self._cancel(principal, generation, 'supervisor-invalid-cancel')
-        self.assertFalse(self.runner_case.closed.is_set())
+                await self.cancel(principal, generation, 'supervisor-invalid-cancel')
+        self.assertFalse(self.worker_closed())
 
-    async def test_caller_cancel_during_committing_reservation_retains_dispatch_ownership(self):
-        slow_reserve, reserved, release = _paused_after(self.trials.reserve)
-        with patch.object(self.trials, 'reserve', side_effect=slow_reserve):
-            start_task = asyncio.create_task(self._start())
-            self.assertTrue(await asyncio.to_thread(reserved.wait, 10))
-            start_task.cancel()
-            await asyncio.sleep(0.02)
-            self.assertFalse(start_task.done(), 'Committed reservation thread was abandoned')
-            start_task.cancel()
-            release.set()
-            with self.assertRaises(asyncio.CancelledError):
-                await start_task
-        settled = await self._wait_for_terminal_record()
-        self.assertEqual(settled['status'], 'completed')
-        self.assertEqual(len(self.runner_case.adapters), 1)
+    # shutting down
 
-    async def test_shutdown_drains_committing_start_and_refunds_before_dispatch(self):
-        slow_reserve, reserved, release = _paused_after(self.trials.reserve)
-        with patch.object(self.trials, 'reserve', side_effect=slow_reserve):
-            start_task = asyncio.create_task(self._start())
-            self.assertTrue(await asyncio.to_thread(reserved.wait, 10))
-            close_task = asyncio.create_task(self.tasks.close())
-            await asyncio.sleep(0.02)
-            self.assertFalse(close_task.done())
-            release.set()
-            await start_task
-            await close_task
-        self.assertIn(self._stored()['status'], {'cancelled', 'not_run'})
-        self.assertIsNone(self.runner_case.call()['engine_at'])
-        self.assertEqual(self._ledger_status(), 'refunded')
-        self.assertEqual(self.runner_case.adapters, [])
-
-    async def test_shutdown_revokes_then_waits_for_real_runner_cleanup_and_is_idempotent(self):
-        await self._start_hanging_runner()
-        await self.tasks.close()
-        self.assertTrue(self.runner_case.closed.is_set())
-        self.assertEqual(self._ledger_status(), 'interrupted')
-        await self.tasks.close()
+    async def test_close_revokes_waits_for_cleanup_and_can_repeat(self):
+        await self.start_hanging()
+        await self.supervisor.close()
+        self.assertTrue(self.worker_closed())
+        self.assertEqual(self.ledger_status(), 'interrupted')
+        await self.supervisor.close()
         with self.assertRaises(RuntimeError):
-            await self._start('supervisor-after-close')
-        self.assertEqual(len(self.store_case.ledger.rows()), 1)
+            await self.begin('supervisor-after-close')
+        self.assertEqual(len(self.store_fx.ledger.rows()), 1)
 
-    async def test_cancelling_shutdown_does_not_abandon_active_cleanup(self):
-        await self._start_hanging_runner()
-        slow_abort, aborted, release = _paused_after(self.trials.abort)
-        with patch.object(self.trials, 'abort', side_effect=slow_abort):
-            close_task = asyncio.create_task(self.tasks.close())
-            self.assertTrue(await asyncio.to_thread(aborted.wait, 10))
-            close_task.cancel()
-            close_task.cancel()
+    async def test_close_drains_a_committing_start_and_refunds_it(self):
+        parked = ParkAfter(self.trials.reserve)
+        with patch.object(self.trials, 'reserve', side_effect=parked):
+            pending = self.start_in_background()
+            await self.wait_for(parked.committed)
+            shutdown = asyncio.create_task(self.supervisor.close())
             await asyncio.sleep(0.02)
-            self.assertFalse(close_task.done())
-            release.set()
+            self.assertFalse(shutdown.done())
+            parked.release.set()
+            await pending
+            await shutdown
+        self.assertIn(self.stored()['status'], {'cancelled', 'not_run'})
+        self.assertIsNone(self.ledger_call()['engine_at'])
+        self.assertEqual(self.ledger_status(), 'refunded')
+        self.assertEqual(self.runner_fx.adapters, [])
+
+    async def test_cancelling_close_does_not_abandon_running_cleanup(self):
+        await self.start_hanging()
+        parked = ParkAfter(self.trials.abort)
+        with patch.object(self.trials, 'abort', side_effect=parked):
+            shutdown = asyncio.create_task(self.supervisor.close())
+            await self.wait_for(parked.committed)
+            shutdown.cancel()
+            shutdown.cancel()
+            await asyncio.sleep(0.02)
+            self.assertFalse(shutdown.done())
+            parked.release.set()
             with self.assertRaises(asyncio.CancelledError):
-                await close_task
-        self.assertTrue(self.runner_case.closed.is_set())
-        await self.tasks.close()
+                await shutdown
+        self.assertTrue(self.worker_closed())
+        await self.supervisor.close()
 
-    async def test_start_and_status_never_resume_a_claim_from_another_host(self):
-        foreign_claim = self.trials.claim(self.owner, self.trial_id, expected_generation=1)
-        self.assertEqual(foreign_claim['status'], 'reserved')
-        # The status still says reserved, yet a different host already holds the claim.
-        await self._start()
-        await asyncio.sleep(0.05)
-        self.assertEqual(self.runner_case.adapters, [])
-        self.assertIsNone(self.runner_case.call()['engine_at'])
-        self.assertEqual(self._ledger_status(), 'reserved')
+    async def test_close_before_the_local_claim_leaves_a_foreign_reservation_alone(self):
+        foreign = self.trials.claim(self.owner, self.trial_id, expected_generation=1)
+        entered, proceed = asyncio.Event(), asyncio.Event()
+        genuine_run = self.supervisor.runner.run
 
-    async def test_shutdown_before_local_claim_cannot_cancel_a_foreign_owned_reservation(self):
-        foreign_claim = self.trials.claim(self.owner, self.trial_id, expected_generation=1)
-        run_entered = asyncio.Event()
-        release_run = asyncio.Event()
-        real_run = self.tasks.runner.run
+        async def run_when_allowed(*args, **kwargs):
+            entered.set()
+            await proceed.wait()
+            return await genuine_run(*args, **kwargs)
 
-        async def delayed_run(*args, **kwargs):
-            run_entered.set()
-            await release_run.wait()
-            return await real_run(*args, **kwargs)
+        with patch.object(self.supervisor.runner, 'run', side_effect=run_when_allowed):
+            await self.begin()
+            await asyncio.wait_for(entered.wait(), 10)
+            await self.supervisor.close()
+        row = self.stored()
+        self.assertEqual(row['generation'], foreign['generation'])
+        self.assertEqual(row['status'], 'reserved')
+        self.assertEqual(self.ledger_status(), 'reserved')
 
-        with patch.object(self.tasks.runner, 'run', side_effect=delayed_run):
-            await self._start()
-            await asyncio.wait_for(run_entered.wait(), 10)
-            await self.tasks.close()
-        record = self._stored()
-        self.assertEqual(record['generation'], foreign_claim['generation'])
-        self.assertEqual(record['status'], 'reserved')
-        self.assertEqual(self._ledger_status(), 'reserved')
+    # cleanup failures must stay visible
 
-    async def test_shutdown_cannot_hide_failed_cleanup_of_a_committed_start(self):
-        slow_reserve, reserved, release = _paused_after(self.trials.reserve)
+    async def test_failed_cleanup_of_a_committed_start_keeps_close_failing(self):
+        parked = ParkAfter(self.trials.reserve)
         with (
-            patch.object(self.trials, 'reserve', side_effect=slow_reserve),
-            patch.object(self.trials, 'cancel', side_effect=_offline),
-            patch.object(self.trials, 'reject_unclaimed', side_effect=_offline),
+            patch.object(self.trials, 'reserve', side_effect=parked),
+            patch.object(self.trials, 'cancel', side_effect=storage_offline),
+            patch.object(self.trials, 'reject_unclaimed', side_effect=storage_offline),
         ):
-            start_task = asyncio.create_task(self._start())
-            self.assertTrue(await asyncio.to_thread(reserved.wait, 10))
-            close_task = asyncio.create_task(self.tasks.close())
+            pending = self.start_in_background()
+            await self.wait_for(parked.committed)
+            shutdown = asyncio.create_task(self.supervisor.close())
             await asyncio.sleep(0.02)
-            release.set()
+            parked.release.set()
             with self.assertRaises(OSError):
-                await start_task
+                await pending
             with self.assertRaisesRegex(RuntimeError, SHUTDOWN_INCOMPLETE):
-                await close_task
-        # Once a close has failed, every later close must keep reporting it; the source teardown
-        # is never silently certified.
-        with self.assertRaisesRegex(RuntimeError, SHUTDOWN_INCOMPLETE):
-            await self.tasks.close()
+                await shutdown
+        # After one failed close, later closes have to keep failing rather than certify teardown.
+        await self.assert_close_reports_incomplete()
         self.expect_failed_close = True
 
-    async def test_failed_completed_task_cannot_hide_unsettled_cleanup_from_shutdown(self):
+    async def test_failed_run_with_unsettled_cleanup_makes_close_fail(self):
         run_failed = asyncio.Event()
 
-        async def failing_run(*args, **kwargs):
+        async def fail_before_claim(*args, **kwargs):
             run_failed.set()
             raise ValueError('synthetic preclaim failure')
 
         with (
-            patch.object(self.tasks.runner, 'run', side_effect=failing_run),
+            patch.object(self.supervisor.runner, 'run', side_effect=fail_before_claim),
             patch.object(self.trials, 'reject_unclaimed', side_effect=OSError(STORAGE_DOWN)),
         ):
-            await self._start()
+            await self.begin()
             await asyncio.wait_for(run_failed.wait(), 10)
-            await _poll(lambda: self.tasks._cleanup_failed, 100, 0.01)
-            with self.assertRaisesRegex(RuntimeError, SHUTDOWN_INCOMPLETE):
-                await self.tasks.close()
+            await eventually(lambda: self.supervisor._cleanup_failed, tries=100, pause=0.01)
+            await self.assert_close_reports_incomplete()
         self.expect_failed_close = True
 
-    async def test_uncommitted_invalid_start_does_not_turn_clean_shutdown_into_failure(self):
-        stale_generations = {key: 999 for key in self.request['target_generations']}
-        stale_request = {**self.request, 'target_generations': stale_generations}
-        with self.assertRaises(IM.ConflictError):
-            await self.tasks.start(self.owner, stale_request, event_key='supervisor-stale-start')
-        await self.tasks.close()
+    async def test_failed_abort_of_our_own_claim_is_not_written_off_as_foreign(self):
+        self.runner_fx.supported = False
+        abort_tried = threading.Event()
 
-    async def test_post_reservation_read_failure_refunds_instead_of_losing_dispatch_ownership(self):
-        unreadable = OSError('synthetic read unavailable')
-        with patch.object(self.trials, 'get', side_effect=unreadable):
-            with self.assertRaises(OSError):
-                await self._start()
-        self.assertEqual(self._stored()['status'], 'not_run')
-        self.assertEqual(self._ledger_status(), 'refunded')
-        await self.tasks.close()
-
-    async def test_owned_claim_abort_error_cannot_be_discarded_as_a_foreign_lease(self):
-        self.runner_case.supported = False
-        abort_attempted = threading.Event()
-
-        def failing_abort(*args, **kwargs):
-            abort_attempted.set()
+        def abort_unavailable(*args, **kwargs):
+            abort_tried.set()
             raise OSError('synthetic owned abort unavailable')
 
-        with patch.object(self.trials, 'abort', side_effect=failing_abort):
-            await self._start()
-            self.assertTrue(await asyncio.to_thread(abort_attempted.wait, 10))
-            await _poll(lambda: not self.tasks._tasks, 100, 0.01)
-            with self.assertRaisesRegex(RuntimeError, SHUTDOWN_INCOMPLETE):
-                await self.tasks.close()
+        with patch.object(self.trials, 'abort', side_effect=abort_unavailable):
+            await self.begin()
+            await self.wait_for(abort_tried)
+            await eventually(lambda: not self.supervisor._tasks, tries=100, pause=0.01)
+            await self.assert_close_reports_incomplete()
         self.expect_failed_close = True
 
 

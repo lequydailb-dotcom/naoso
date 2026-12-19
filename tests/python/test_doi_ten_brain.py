@@ -1,184 +1,202 @@
-"""đổi tên bộ não mà không gãy liên kết.
+"""Đổi tên bộ não mà không làm gãy liên kết nào.
 
-    python tests/run.py doi_ten_brain      (KHÔNG mạng)
+Chạy: python tests/run.py doi_ten_brain   (không dùng mạng)
 
-Vấn đề: brain không đổi tên được vì tên bị gắn cứng. Naota nhận diện một bộ não bằng
-THƯ MỤC ("brain" = Brain Default, còn lại `path:<thư mục>`), và địa chỉ đó nằm khắp nơi: trình duyệt, bot, nhắc việc,
-vòng lặp, việc nền, sao lưu git, link `/brains/<thư mục>/...` trong note. Đổi tên thư mục là cắt hết. Nên đổi tên chỉ đổi
-TÊN HIỂN THỊ, lưu trong chính bộ não (`Naota/brain.json`), thư mục giữ nguyên.
+Vì sao trước đây không đổi tên được: Naota nhận ra một bộ não qua THƯ MỤC của nó ("brain" là
+Brain Default, các bộ não khác là `path:<thư mục>`), và địa chỉ ấy có mặt khắp nơi: trình duyệt,
+bot, nhắc việc, vòng lặp, việc nền, sao lưu git, cả link `/brains/<thư mục>/...` trong ghi chú.
+Đổi tên thư mục là đứt hết. Vì vậy đổi tên chỉ đổi TÊN HIỂN THỊ, cất ngay trong bộ não
+(`Naota/brain.json`), còn thư mục vẫn giữ nguyên.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import contextlib
+import json
 import os
 import re
 import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-doiten-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['BRAINS_DIR'] = str(Path(_STATE) / 'brains')
-os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
-try:
+STATE = Path(tempfile.mkdtemp(prefix='naota-doiten-'))
+BRAINS_DIR = STATE / 'brains'
+os.environ.update(
+    NAOTA_STATE_DIR=str(STATE), BRAINS_DIR=str(BRAINS_DIR), NAOTA_ALLOWED_HOSTS='testserver'
+)
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
-import brain_label as bl  # noqa: E402
+import brain_label  # noqa: E402
 import git_brain  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, extra=''):
+    tail = f'  [{extra}]' if extra and not cond else ''
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{tail}")
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ---- 1. Module ----
-d = Path(tempfile.mkdtemp(prefix='brain-')) / 'Brain Default'
-d.mkdir()
-check('chưa đặt tên: hiện tên thư mục', bl.display(d) == 'Brain Default' and bl.read(d) == '')
-check('đặt tên: trả tên mới', bl.write(d, '  Shopmau   Kho  ') == 'Shopmau Kho')
-check('tên nằm TRONG brain, ở Naota/brain.json', (d / 'Naota' / 'brain.json').is_file())
-check('đọc lại đúng tên', bl.display(d) == 'Shopmau Kho')
-check('thư mục không đổi', d.is_dir() and d.name == 'Brain Default')
-check('file tên được sao lưu git như chữ', git_brain.la_file_chu('Brain Default/Naota/brain.json'))
+def dashboard(name):
+    return ROOT.joinpath('dashboard', name).read_text(encoding='utf-8')
+
+
+# 1. Module brain_label, làm việc thẳng trên một thư mục.
+folder = Path(tempfile.mkdtemp(prefix='brain-')) / 'Brain Default'
+folder.mkdir()
+label_file = folder / 'Naota' / 'brain.json'
+check(
+    'chưa đặt tên: hiện tên thư mục',
+    (brain_label.display(folder), brain_label.read(folder)) == ('Brain Default', ''),
+)
+check('đặt tên: trả tên mới', brain_label.write(folder, '  Shopmau   Kho  ') == 'Shopmau Kho')
+check('tên nằm TRONG brain, ở Naota/brain.json', label_file.is_file())
+check('đọc lại đúng tên', brain_label.display(folder) == 'Shopmau Kho')
+check('thư mục không đổi', folder.is_dir() and folder.name == 'Brain Default')
+check(
+    'file tên được sao lưu git như chữ',
+    git_brain.la_file_chu('Brain Default/Naota/brain.json'),
+)
+long_name = 'a\nb' + 'x' * 100
 check(
     'tên quá dài bị cắt, xuống dòng bị gộp',
-    bl.clean('a\nb' + 'x' * 100) == ('a b' + 'x' * 100)[:60],
+    brain_label.clean(long_name) == long_name.replace('\n', ' ')[:60],
 )
 check(
     'để trống: về tên thư mục và dọn file',
-    bl.write(d, '') == 'Brain Default' and not (d / 'Naota' / 'brain.json').exists(),
+    brain_label.write(folder, '') == 'Brain Default' and not label_file.exists(),
 )
-(d / 'Naota').mkdir(exist_ok=True)
-(d / 'Naota' / 'brain.json').write_text('{"khac": 1}', encoding='utf-8')
-bl.write(d, 'Tên mới')
-check(
-    'giữ các khoá khác trong file',
-    '"khac": 1' in (d / 'Naota' / 'brain.json').read_text(encoding='utf-8'),
-)
-(d / 'Naota' / 'brain.json').write_text('hỏng{', encoding='utf-8')
-check('file hỏng: không vỡ, dùng tên thư mục', bl.display(d) == 'Brain Default')
+label_file.parent.mkdir(exist_ok=True)
+label_file.write_text('{"khac": 1}', encoding='utf-8')
+brain_label.write(folder, 'Tên mới')
+check('giữ các khoá khác trong file', '"khac": 1' in label_file.read_text(encoding='utf-8'))
+label_file.write_text('hỏng{', encoding='utf-8')
+check('file hỏng: không vỡ, dùng tên thư mục', brain_label.display(folder) == 'Brain Default')
 
-# ---- 2. Endpoint ----
+# 2. Qua các endpoint thật của server.
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
+import mcp_hub  # noqa: E402
 
-cl = TestClient(main.app)
-r = cl.get('/brains').json()
-mac_dinh = [b for b in r['brains'] if b['is_default']][0]
+client = TestClient(main.app)
+
+
+def default_brain():
+    return next(row for row in client.get('/brains').json()['brains'] if row['is_default'])
+
+
+def relabel(brain, label):
+    return client.post('/brains/label', data={'brain': brain, 'label': label})
+
+
+row = default_brain()
 check(
     'danh sách brain có label (mặc định = tên thư mục)',
-    mac_dinh['label'] == mac_dinh['name'] == 'Brain Default',
-    mac_dinh,
+    row['label'] == row['name'] == 'Brain Default',
+    row,
 )
-
-r = cl.post('/brains/label', data={'brain': 'brain', 'label': 'Kho Shopmau'}).json()
+answer = relabel('brain', 'Kho Shopmau').json()
 check(
     'đổi tên được Brain mặc định',
-    r.get('ok') and r['label'] == 'Kho Shopmau' and r['folder'] == 'Brain Default',
-    r,
+    answer.get('ok') and (answer['label'], answer['folder']) == ('Kho Shopmau', 'Brain Default'),
+    answer,
 )
-b = [x for x in cl.get('/brains').json()['brains'] if x['is_default']][0]
+row = default_brain()
 check(
     'danh sách hiện tên mới, thư mục và đường dẫn giữ nguyên',
-    b['label'] == 'Kho Shopmau'
-    and b['name'] == 'Brain Default'
-    and b['path'].endswith('Brain Default'),
-    b,
+    (row['label'], row['name']) == ('Kho Shopmau', 'Brain Default')
+    and row['path'].endswith('Brain Default'),
+    row,
 )
 check('brain mặc định vẫn là thư mục cũ', Path(main._brain_root('brain')).name == 'Brain Default')
 
-v = cl.get('/viec/all').json()
-ten_viec = [x.get('name') for x in (v.get('brains') or []) if x.get('is_default')]
-check('trang Việc hiện tên mới của brain', ten_viec == ['Kho Shopmau'], (ten_viec, list(v)[:6]))
-import mcp_hub  # noqa: E402
-
+tasks_page = client.get('/viec/all').json()
+shown = [item.get('name') for item in tasks_page.get('brains') or [] if item.get('is_default')]
+check('trang Việc hiện tên mới của brain', shown == ['Kho Shopmau'], (shown, list(tasks_page)[:6]))
 check(
     'ghi chú brain trong kết quả tool dùng tên mới',
     mcp_hub._ten_hien_brain(main._brain_root('brain')) == 'Kho Shopmau',
 )
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
+main_src = SERVER.joinpath('main.py').read_text(encoding='utf-8')
 check(
     'Telegram /brain khớp cả tên mới lẫn tên thư mục',
-    'return [name.lower() for name in (entry.get("label") or "", entry["name"]) if name]' in src,
+    'return [name.lower() for name in (entry.get("label") or "", entry["name"]) if name]'
+    in main_src,
 )
 check(
     'không còn chỗ hiện tên brain bằng Path(_brain_root(...)).name',
-    'Path(_brain_root(brain)).name' not in src
-    and 'Path(_brain_root(sess["brain"])).name' not in src,
+    not any(
+        old in main_src
+        for old in ('Path(_brain_root(brain)).name', 'Path(_brain_root(sess["brain"])).name')
+    ),
 )
 
-cl.post('/brains/new', data={'name': 'Marketing'})
-r = cl.post('/brains/label', data={'brain': 'Marketing', 'label': 'kho shopmau'})
+client.post('/brains/new', data={'name': 'Marketing'})
+clash = relabel('Marketing', 'kho shopmau')
 check(
-    'trùng tên một brain khác (không phân biệt hoa thường): từ chối', r.status_code == 409, r.text
+    'trùng tên một brain khác (không phân biệt hoa thường): từ chối',
+    clash.status_code == 409,
+    clash.text,
 )
-p_mkt = str(Path(os.environ['BRAINS_DIR']) / 'Marketing')
-r = cl.post('/brains/label', data={'brain': 'path:' + p_mkt, 'label': 'Nhóm MKT'}).json()
-check('đổi tên brain thường bằng địa chỉ path:', r.get('ok') and r['label'] == 'Nhóm MKT', r)
+marketing = BRAINS_DIR / 'Marketing'
+answer = relabel(f'path:{marketing}', 'Nhóm MKT').json()
+check(
+    'đổi tên brain thường bằng địa chỉ path:',
+    answer.get('ok') and answer['label'] == 'Nhóm MKT',
+    answer,
+)
 check(
     'thư mục brain thường không đổi',
-    Path(p_mkt).is_dir() and not (Path(p_mkt).parent / 'Nhóm MKT').exists(),
+    marketing.is_dir() and not marketing.with_name('Nhóm MKT').exists(),
 )
-r = cl.post('/brains/label', data={'brain': 'path:' + tempfile.gettempdir(), 'label': 'x'})
-check('thư mục ngoài BRAINS_DIR: không cho đặt tên', r.status_code == 404)
-r = cl.post('/brains/label', data={'brain': 'Marketing', 'label': ''}).json()
-check('để trống: về tên thư mục', r.get('ok') and r['label'] == 'Marketing', r)
-r = cl.post('/brains/delete', data={'name': 'Marketing', 'confirm': 'Marketing'}).json()
-check('xoá vẫn theo tên THƯ MỤC như cũ', r.get('ok'), r)
+outside = relabel(f'path:{tempfile.gettempdir()}', 'x')
+check('thư mục ngoài BRAINS_DIR: không cho đặt tên', outside.status_code == 404)
+answer = relabel('Marketing', '').json()
+check('để trống: về tên thư mục', answer.get('ok') and answer['label'] == 'Marketing', answer)
+answer = client.post('/brains/delete', data={'name': 'Marketing', 'confirm': 'Marketing'}).json()
+check('xoá vẫn theo tên THƯ MỤC như cũ', answer.get('ok'), answer)
 
-# ---- 3. Giao diện ----
-js = (ROOT / 'dashboard' / 'brains-ui.js').read_text(encoding='utf-8')
-check('ô chọn brain hiện label', 'const shown = brain.label || brain.name;' in js)
-lenh = (ROOT / 'dashboard' / 'chat-lenh.js').read_text(encoding='utf-8')
+# 3. Giao diện.
+brains_ui = dashboard('brains-ui.js')
+check('ô chọn brain hiện label', 'const shown = brain.label || brain.name;' in brains_ui)
+chat_commands = dashboard('chat-lenh.js')
+old_name_fallback = (
+    r'if \(!match\.hit && match\.nhieu\.length === 0\) \{\s*'
+    r'match = khopTen\(brains, arg, function \(b\) \{\s*return b\.name;'
+)
 check(
     'lệnh /brain trong chat nhận cả tên thư mục cũ',
-    re.search(
-        r'if \(!match\.hit && match\.nhieu\.length === 0\) \{\s*'
-        r'match = khopTen\(brains, arg, function \(b\) \{\s*return b\.name;',
-        lenh,
-    )
-    is not None,
+    bool(re.search(old_name_fallback, chat_commands)),
 )
-cs = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-# trang Việc cũ rời console.js; trang Nhiệm vụ (tasks.js) chọn brain để chuyển, sao chép việc.
-nv = (ROOT / 'dashboard' / 'tasks.js').read_text(encoding='utf-8')
+console = dashboard('console.js')
+# Trang Việc cũ đã rời console.js; giờ trang Nhiệm vụ (tasks.js) có ô chọn brain để chuyển và sao
+# chép việc.
+tasks_js = dashboard('tasks.js')
+settings_pickers = re.findall(r'name: (\w+)\.label \|\| \1\.name,\s*path: \1\.path', console)
 check(
     'các ô chọn brain ở Cài đặt và trang Nhiệm vụ hiện label',
-    len(re.findall(r'name: (\w+)\.label \|\| \1\.name,\s*path: \1\.path', cs)) == 1
-    and re.search(r'name: x\.label \|\| x\.name,\s*path: x\.path', nv) is not None,
+    len(settings_pickers) == 1
+    and bool(re.search(r'name: x\.label \|\| x\.name,\s*path: x\.path', tasks_js)),
 )
-# rename moved from a button beside the picker onto each brain's row inside the picker panel.
+# Renaming moved off the button next to the picker and onto each brain's row in the picker panel.
 check(
     'đổi tên gọi đúng endpoint với địa chỉ của chính dòng đó',
-    "post('/brains/label', { brain: value" in js,
+    "post('/brains/label', { brain: value" in brains_ui,
 )
-bp = (ROOT / 'dashboard' / 'brain-picker.js').read_text(encoding='utf-8')
+picker = dashboard('brain-picker.js')
 check(
     'mỗi dòng trong khung chọn não có nút Đổi tên',
-    "actBtn('rename', 'pencil'" in bp and 'api.rename(form.value, form.text)' in bp,
+    "actBtn('rename', 'pencil'" in picker and 'api.rename(form.value, form.text)' in picker,
 )
-import json  # noqa: E402
 
+TEXT_KEYS = ('bpick.rename', 'bpick.rename_hint', 'brains.rename_failed', 'bpick.net_err')
 for lang in ('vi', 'en'):
-    dd = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
-    check(
-        f'{lang}: đủ chữ',
-        all(
-            dd.get(k)
-            for k in ('bpick.rename', 'bpick.rename_hint', 'brains.rename_failed', 'bpick.net_err')
-        ),
-    )
+    strings = json.loads(dashboard(f'i18n/{lang}.json'))
+    check(f'{lang}: đủ chữ', all(map(strings.get, TEXT_KEYS)))
 
-if _fails:
-    print(f'\nFAIL {len(_fails)}: ' + ', '.join(_fails))
-    sys.exit(1)
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + ', '.join(failures))
+    raise SystemExit(1)
 print('\nOK - test_doi_ten_brain: all pass')

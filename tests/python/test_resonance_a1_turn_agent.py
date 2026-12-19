@@ -1,14 +1,18 @@
-"""Resonance A1: host gắn agent của phiên vào ngữ cảnh lượt (`turn_context`), không lấy từ lời model.
+"""Resonance A1: the host, not the model's words, puts the session's agent into the turn context
+(`turn_context`).
 
     python tests/run.py resonance_a1_turn_agent -v
 
-Kiểm ba tầng, không gọi model:
-1. `turn_context.make` có thêm `session_id`, `message_id`, `agent`; bản đọc ra là bản sao sâu một bậc.
-2. `main._resonance_turn_agent` phân giải từ dòng phiên đã lưu và sổ đăng ký: chat thường, agent chưa đăng
-   ký, phiên của brain khác, phiên quy trình đều ra None; file agent mất thì sổ chuyển `missing`; chưa có kho
-   thì không tạo kho chỉ để đọc.
-3. Thân THẬT của `run_turn` (trích từ main.py) với kho phiên thật: `_do_turn` giả đọc `turn_context.current()`
-   như tool sẽ đọc. Hai lượt của hai agent chạy xen nhau thì mỗi lượt chỉ thấy agent của mình.
+Three layers, no model calls:
+1. `turn_context.make` now carries `session_id`, `message_id` and `agent`; what callers read back
+   is a copy one level deep.
+2. `main._resonance_turn_agent` resolves from the stored session row and the registry: a plain
+   chat, an unregistered agent, a session from another brain and a workflow session all give
+   None; a vanished agent file moves the registry entry to `missing`; with no store yet, reading
+   does not create one.
+3. The REAL body of `run_turn` (pulled out of main.py) on a real session store, with a fake
+   `_do_turn` reading `turn_context.current()` the way a tool would. Two agents' turns running
+   side by side each see only their own agent.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -31,320 +35,369 @@ import localefmt  # noqa: E402
 import nghe_sua  # noqa: E402
 import resonance_store as RS  # noqa: E402
 import sessions  # noqa: E402
+import steer_inbox  # noqa: E402
 import turn_context  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, info=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or info is None else f'  ({info})'))
-    if not cond:
-        _fails.append(name)
+def check(label, passed, info=None):
+    tail = f'  ({info})' if not passed and info is not None else ''
+    print(f"{'ok  ' if passed else 'FAIL'} {label}{tail}")
+    if not passed:
+        failed.append(label)
 
 
-# ───────────────────────────── 1. turn_context ─────────────────────────────
-t = turn_context.make('dashboard', chat_id='s1', la_chu=True)
+# ---- 1. turn_context -------------------------------------------------------------------------
+
+ctx = turn_context.make('dashboard', chat_id='s1', la_chu=True)
 check(
-    'make: khoá mới có mặc định rỗng',
-    t['session_id'] == '' and t['message_id'] == 0 and t['agent'] is None,
+    'make: the new keys default to empty',
+    ctx['session_id'] == '' and ctx['message_id'] == 0 and ctx['agent'] is None,
 )
 check(
-    'make: khoá cũ giữ nguyên',
-    t['kenh'] == 'dashboard' and t['la_chu'] is True and t['chat_id'] == 's1',
+    'make: the existing keys are unchanged',
+    ctx['kenh'] == 'dashboard' and ctx['la_chu'] is True and ctx['chat_id'] == 's1',
 )
-t = turn_context.make(
+ctx = turn_context.make(
     'dashboard',
     session_id=' s1 ',
     message_id='7',
     agent={'key': 'ag_x', 'slug': 'viet-bai', 'config_version': 3, 'la': 'rác'},
 )
 check(
-    'make: chuẩn hoá phiên, id tin và agent (bỏ khoá lạ)',
-    t['session_id'] == 's1'
-    and t['message_id'] == 7
-    and t['agent'] == {'key': 'ag_x', 'slug': 'viet-bai', 'config_version': 3},
-    t,
+    'make: session, message id and agent are normalised (unknown keys dropped)',
+    ctx['session_id'] == 's1'
+    and ctx['message_id'] == 7
+    and ctx['agent'] == {'key': 'ag_x', 'slug': 'viet-bai', 'config_version': 3},
+    ctx,
 )
 check(
-    'make: agent không có key thì là None',
+    'make: an agent without a key becomes None',
     turn_context.make('x', agent={'slug': 'a'})['agent'] is None,
 )
-check('make: id tin hỏng thì 0', turn_context.make('x', message_id='abc')['message_id'] == 0)
-tok = turn_context.bind(t)
-cur = turn_context.current()
-cur['agent']['key'] = 'ag_gia'
 check(
-    'current(): sửa agent của bản đọc không đổi lượt',
+    'make: a malformed message id becomes 0',
+    turn_context.make('x', message_id='abc')['message_id'] == 0,
+)
+binding = turn_context.bind(ctx)
+snapshot = turn_context.current()
+snapshot['agent']['key'] = 'ag_gia'
+check(
+    'current(): editing the agent in a read copy leaves the turn alone',
     turn_context.current()['agent']['key'] == 'ag_x',
 )
-key = turn_context.issue_key()
-r1 = turn_context.resolve_key(key)
-r1['agent']['config_version'] = 99
+turn_key = turn_context.issue_key()
+resolved = turn_context.resolve_key(turn_key)
+resolved['agent']['config_version'] = 99
 check(
-    'resolve_key(): bản sao sâu, không sửa được bản trong bảng khoá',
-    turn_context.resolve_key(key)['agent']['config_version'] == 3,
+    'resolve_key(): a deep copy, the key table entry cannot be edited',
+    turn_context.resolve_key(turn_key)['agent']['config_version'] == 3,
 )
-turn_context.reset(tok)
+turn_context.reset(binding)
 check(
-    'hết lượt: khoá chết', turn_context.resolve_key(key) is None and turn_context.current() is None
+    'after the turn the key is dead',
+    turn_context.resolve_key(turn_key) is None and turn_context.current() is None,
 )
 
-# ───────────────────────────── 2. _resonance_turn_agent ─────────────────────────────
+# ---- 2. _resonance_turn_agent ----------------------------------------------------------------
+
 BRAIN = str(Path(tempfile.mkdtemp(prefix='brain-a1t-')).resolve())
 OTHER = str(Path(tempfile.mkdtemp(prefix='brain-a1t-b-')).resolve())
-(Path(BRAIN) / 'agents').mkdir()
-for s in ('viet-bai', 'kiem-tra', 'chua-dk'):
-    (Path(BRAIN) / 'agents' / f'{s}.md').write_text(
-        f'---\nname: {s}\n---\nAgent {s}\n', encoding='utf-8'
+agents_dir = Path(BRAIN) / 'agents'
+agents_dir.mkdir()
+for slug in ('viet-bai', 'kiem-tra', 'chua-dk'):
+    (agents_dir / f'{slug}.md').write_text(
+        f'---\nname: {slug}\n---\nAgent {slug}\n', encoding='utf-8'
     )
 DB = Path(_STATE) / 'resonance.sqlite3'
 
 
 def row(channel, brain=BRAIN):
-    # Mỗi ca dùng id phiên riêng: phiên được ghim vào mã agent ở lần phân giải đầu (review, P1-1).
+    # Every case uses its own session id, because the first resolution pins a session to an
+    # agent key (review, P1-1).
     return lambda sid: {'id': sid, 'channel': channel, 'brain': brain, 'created_at': time.time()}
 
 
-check(
-    'chưa có kho: agent None',
-    main._resonance_turn_agent('s1', BRAIN, row('agent:viet-bai')) is None,
-)
-check('chưa có kho: không tạo resonance.sqlite3 chỉ để đọc', not DB.exists())
+def resolve(session_id, channel, brain=BRAIN, turn_brain=BRAIN):
+    return main._resonance_turn_agent(session_id, turn_brain, row(channel, brain=brain))
+
+
+check('no store yet: agent is None', resolve('s1', 'agent:viet-bai') is None)
+check('no store yet: reading does not create resonance.sqlite3', not DB.exists())
 
 OWNER = RS.Principal('owner', 'owner', main._brain_key(BRAIN))
-gs = main._resonance_store()
-A = gs.agent_set_enabled(OWNER, 'viet-bai', True)
-B = gs.agent_set_enabled(OWNER, 'kiem-tra', True)
+registry = main._resonance_store()
+writer = registry.agent_set_enabled(OWNER, 'viet-bai', True)
+checker = registry.agent_set_enabled(OWNER, 'kiem-tra', True)
 
-got = main._resonance_turn_agent('s2', BRAIN, row('agent:viet-bai'))
+found = resolve('s2', 'agent:viet-bai')
+picked = {field: (found or {}).get(field) for field in ('key', 'slug', 'config_version')}
 check(
-    'phiên agent đã đăng ký: đúng mã, slug, version',
-    {k: (got or {}).get(k) for k in ('key', 'slug', 'config_version')}
-    == {'key': A['agent_key'], 'slug': 'viet-bai', 'config_version': A['config_version']},
-    got,
+    'a registered agent session: right key, slug and version',
+    picked
+    == {'key': writer['agent_key'], 'slug': 'viet-bai', 'config_version': writer['config_version']},
+    found,
 )
-# A4: lượt của trợ lý mang thêm ảnh chụp thứ tự quyền (đọc trước khi engine chạy) và provider của bộ não chính.
+# A4: an assistant turn also carries a snapshot of the authority sequence (taken before the
+# engine starts) and the main brain's provider.
 check(
-    'A4: ảnh chụp thứ tự quyền là số nguyên không âm',
-    isinstance((got or {}).get('authority_seq'), int) and got['authority_seq'] >= 0,
-    got,
+    'A4: the authority sequence snapshot is a non-negative int',
+    isinstance((found or {}).get('authority_seq'), int) and found['authority_seq'] >= 0,
+    found,
 )
-check('chat thường: None', main._resonance_turn_agent('s3', BRAIN, row('web')) is None)
+check('a plain chat: None', resolve('s3', 'web') is None)
 check(
-    'phiên không có dòng: None', main._resonance_turn_agent('s4', BRAIN, lambda sid: None) is None
+    'a session with no stored row: None',
+    main._resonance_turn_agent('s4', BRAIN, lambda sid: None) is None,
 )
+check('a workflow session with the same slug: None', resolve('s5', 'workflow:viet-bai') is None)
+check('an agent file that was never registered: None', resolve('s6', 'agent:chua-dk') is None)
 check(
-    'phiên quy trình cùng slug: None',
-    main._resonance_turn_agent('s5', BRAIN, row('workflow:viet-bai')) is None,
-)
-check(
-    'agent có file nhưng chưa đăng ký: None',
-    main._resonance_turn_agent('s6', BRAIN, row('agent:chua-dk')) is None,
-)
-check(
-    'phiên lưu ở brain khác: None',
-    main._resonance_turn_agent('s7', BRAIN, row('agent:viet-bai', brain=OTHER)) is None,
+    'a session stored under another brain: None',
+    resolve('s7', 'agent:viet-bai', brain=OTHER) is None,
 )
 check(
-    'lượt ở brain khác với phiên: None',
-    main._resonance_turn_agent('s8', OTHER, row('agent:viet-bai')) is None,
+    'a turn in a different brain from its session: None',
+    resolve('s8', 'agent:viet-bai', turn_brain=OTHER) is None,
 )
 
 
-def _boom(sid):
+def broken_session_reader(sid):
     raise RuntimeError('kho phiên hỏng')
 
 
 check(
-    'đọc phiên lỗi: None, không làm hỏng lượt',
-    main._resonance_turn_agent('s9', BRAIN, _boom) is None,
+    'the session reader throws: None, and the turn is not broken',
+    main._resonance_turn_agent('s9', BRAIN, broken_session_reader) is None,
 )
-gs.agent_set_enabled(OWNER, 'viet-bai', False)
-off = main._resonance_turn_agent('s10', BRAIN, row('agent:viet-bai'))
+registry.agent_set_enabled(OWNER, 'viet-bai', False)
+switched_off = resolve('s10', 'agent:viet-bai')
 check(
-    'agent đang tắt vẫn có danh tính (cổng ở tool nói lý do), version mới',
-    off is not None and off['config_version'] == A['config_version'] + 1,
-    off,
+    'a switched-off agent still has an identity (the tool gate explains why), with a new version',
+    switched_off is not None and switched_off['config_version'] == writer['config_version'] + 1,
+    switched_off,
 )
-gs.agent_set_enabled(OWNER, 'viet-bai', True)
-(Path(BRAIN) / 'agents' / 'kiem-tra.md').unlink()
+registry.agent_set_enabled(OWNER, 'viet-bai', True)
+checker_file = agents_dir / 'kiem-tra.md'
+checker_file.unlink()
+check('agent file gone: None', resolve('s11', 'agent:kiem-tra') is None)
 check(
-    'file agent mất: None', main._resonance_turn_agent('s11', BRAIN, row('agent:kiem-tra')) is None
+    'agent file gone: the registry marks it missing',
+    registry.agent(main._brain_key(BRAIN), 'kiem-tra')['status'] == 'missing',
 )
+checker_file.write_text('---\nname: kiem-tra\n---\nkhác\n', encoding='utf-8')
 check(
-    'file agent mất: sổ chuyển missing',
-    gs.agent(main._brain_key(BRAIN), 'kiem-tra')['status'] == 'missing',
+    'the file comes back: still None until the project owner confirms',
+    resolve('s12', 'agent:kiem-tra') is None,
 )
-(Path(BRAIN) / 'agents' / 'kiem-tra.md').write_text(
-    '---\nname: kiem-tra\n---\nkhác\n', encoding='utf-8'
-)
+registry.agent_confirm(OWNER, checker['agent_key'], True)
+reconfirmed = resolve('s13', 'agent:kiem-tra')
 check(
-    'file xuất hiện lại: vẫn None tới khi chủ dự án xác nhận',
-    main._resonance_turn_agent('s12', BRAIN, row('agent:kiem-tra')) is None,
+    'confirmed as the same assistant: the key is kept',
+    reconfirmed is not None and reconfirmed['key'] == checker['agent_key'],
+    reconfirmed,
 )
-gs.agent_confirm(OWNER, B['agent_key'], True)
-B2 = main._resonance_turn_agent('s13', BRAIN, row('agent:kiem-tra'))
-check('xác nhận đúng trợ lý cũ: giữ mã', B2 is not None and B2['key'] == B['agent_key'], B2)
 
-# ───────────────────────────── 3. thân thật của run_turn ─────────────────────────────
+# ---- 3. the real body of run_turn ------------------------------------------------------------
+
 session_store = sessions.SessionStore(str(Path(_STATE) / 'sessions.db'))
-SID_A = session_store.create_session(
-    brain=BRAIN, engine='test', model='test', channel='agent:viet-bai'
-)
-SID_B = session_store.create_session(
-    brain=BRAIN, engine='test', model='test', channel='agent:kiem-tra'
-)
-SID_N = session_store.create_session(brain=BRAIN, engine='test', model='test')
-MID_A = session_store.append_message(SID_A, 'user', 'Viết giúp anh bài giới thiệu')
-MID_B = session_store.append_message(SID_B, 'user', 'Kiểm giúp anh bài này')
-MID_N = session_store.append_message(SID_N, 'user', 'Mấy giờ rồi em?')
-
-seen = {}
 
 
-async def _noop(*a, **kw):
+def new_session(channel=None):
+    extra = {'channel': channel} if channel else {}
+    return session_store.create_session(brain=BRAIN, engine='test', model='test', **extra)
+
+
+WRITER_TEXT = 'Viết giúp anh bài giới thiệu'
+CHECKER_TEXT = 'Kiểm giúp anh bài này'
+PLAIN_TEXT = 'Mấy giờ rồi em?'
+SID_A = new_session('agent:viet-bai')
+SID_B = new_session('agent:kiem-tra')
+SID_N = new_session()
+MID_A = session_store.append_message(SID_A, 'user', WRITER_TEXT)
+MID_B = session_store.append_message(SID_B, 'user', CHECKER_TEXT)
+MID_N = session_store.append_message(SID_N, 'user', PLAIN_TEXT)
+
+reads_by_session = {}
+
+
+async def _noop(*args, **kwargs):
     pass
 
 
-async def fake_do_turn(conv_sid, message, *a, user_mid=0, **kw):
-    # Như tool gọi giữa lượt: đọc ngữ cảnh nhiều lần, xen với lượt kia.
+async def fake_do_turn(conv_sid, message, *args, user_mid=0, **kwargs):
+    # Behave like a tool called mid-turn: read the context a few times, yielding to the other
+    # turns in between.
     reads = []
     for _ in range(3):
         reads.append(turn_context.current())
         await asyncio.sleep(0.01)
-    seen[conv_sid] = reads
+    reads_by_session[conv_sid] = reads
     return 'xong'
 
 
-_ns = dict(
-    asyncio=asyncio,
-    sys=sys,
-    time=time,
-    uuid=uuid,
-    nghe_sua=nghe_sua,
-    localefmt=localefmt,
-    turn_context=turn_context,
-    store=session_store,
-    send_raw=_noop,
-    _persist_turn=_noop,
-    _CHAT_RUNTIME=types.SimpleNamespace(finish_job=lambda *a: None),
-    context_runtime=types.SimpleNamespace(
-        bind_trace=lambda *a: None, reset_trace=lambda *a: None, event_fields=lambda *a: {}
+def ignore(*args):
+    return None
+
+
+# Globals that the extracted run_turn body looks up by name.
+run_turn_globals = {
+    'asyncio': asyncio,
+    'sys': sys,
+    'time': time,
+    'uuid': uuid,
+    'nghe_sua': nghe_sua,
+    'localefmt': localefmt,
+    'turn_context': turn_context,
+    'store': session_store,
+    'send_raw': _noop,
+    '_persist_turn': _noop,
+    '_CHAT_RUNTIME': types.SimpleNamespace(finish_job=ignore),
+    'context_runtime': types.SimpleNamespace(
+        bind_trace=ignore, reset_trace=ignore, event_fields=lambda *args: {}
     ),
-    _CONTEXT_RUNTIME=types.SimpleNamespace(finish=lambda *a: None, note_error=lambda *a: None),
-    luot_dang_chay=luot_dang_chay,
-    WEB_CHAT_PREFIX='web:',
-    _brain_root=main._brain_root,
-    _do_turn=fake_do_turn,
-    _resonance_after_turn=lambda *a: None,
-    _record_quality_shadow=lambda *a: None,
-    _resonance_turn_agent=main._resonance_turn_agent,
-    _session_assistant=main._session_assistant,
-    tien_trinh_nen=types.SimpleNamespace(bo_tag=lambda *a: None),
-    steer_inbox=__import__('steer_inbox'),
-    _engine_outcome_reset=lambda *a: None,
-    _engine_outcome_exception=lambda *a: None,
-    _engine_outcome_turn=lambda *a: None,
-    _engine_outcome_pop=lambda *a: {},
+    '_CONTEXT_RUNTIME': types.SimpleNamespace(finish=ignore, note_error=ignore),
+    'luot_dang_chay': luot_dang_chay,
+    'WEB_CHAT_PREFIX': 'web:',
+    '_brain_root': main._brain_root,
+    '_do_turn': fake_do_turn,
+    '_resonance_after_turn': ignore,
+    '_record_quality_shadow': ignore,
+    '_resonance_turn_agent': main._resonance_turn_agent,
+    '_session_assistant': main._session_assistant,
+    'tien_trinh_nen': types.SimpleNamespace(bo_tag=ignore),
+    'steer_inbox': steer_inbox,
+    '_engine_outcome_reset': ignore,
+    '_engine_outcome_exception': ignore,
+    '_engine_outcome_turn': ignore,
+    '_engine_outcome_pop': lambda *args: {},
+}
+main_tree = ast.parse((SERVER / 'main.py').read_text(encoding='utf-8'))
+run_turn_node = next(
+    node
+    for node in ast.walk(main_tree)
+    if isinstance(node, ast.AsyncFunctionDef) and node.name == 'run_turn'
 )
-_tree = ast.parse((SERVER / 'main.py').read_text(encoding='utf-8'))
-_rt = next(
-    n for n in ast.walk(_tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == 'run_turn'
+exec(
+    compile(ast.Module(body=[run_turn_node], type_ignores=[]), 'main-run_turn', 'exec'),
+    run_turn_globals,
 )
-exec(compile(ast.Module(body=[_rt], type_ignores=[]), 'main-run_turn', 'exec'), _ns)
+run_turn = run_turn_globals['run_turn']
 
 
-async def _run():
+async def three_turns_at_once():
     await asyncio.gather(
-        _ns['run_turn'](SID_A, 'Viết giúp anh bài giới thiệu', BRAIN, 'ta', None, user_mid=MID_A),
-        _ns['run_turn'](SID_B, 'Kiểm giúp anh bài này', BRAIN, 'tb', None, user_mid=MID_B),
-        _ns['run_turn'](SID_N, 'Mấy giờ rồi em?', BRAIN, 'tn', None, user_mid=MID_N),
+        run_turn(SID_A, WRITER_TEXT, BRAIN, 'ta', None, user_mid=MID_A),
+        run_turn(SID_B, CHECKER_TEXT, BRAIN, 'tb', None, user_mid=MID_B),
+        run_turn(SID_N, PLAIN_TEXT, BRAIN, 'tn', None, user_mid=MID_N),
     )
 
 
-asyncio.run(_run())
-ra, rb, rn = seen.get(SID_A) or [None], seen.get(SID_B) or [None], seen.get(SID_N) or [None]
+asyncio.run(three_turns_at_once())
+writer_reads = reads_by_session.get(SID_A) or [None]
+checker_reads = reads_by_session.get(SID_B) or [None]
+plain_reads = reads_by_session.get(SID_N) or [None]
 check(
-    'lượt agent A: mọi lần đọc đều là agent A, đúng phiên và id tin',
+    'agent A turn: every read shows agent A with its session and message id',
     all(
-        x
-        and x['agent']
-        and x['agent']['key'] == A['agent_key']
-        and x['session_id'] == SID_A
-        and x['message_id'] == MID_A
-        for x in ra
+        read
+        and read['agent']
+        and read['agent']['key'] == writer['agent_key']
+        and read['session_id'] == SID_A
+        and read['message_id'] == MID_A
+        for read in writer_reads
     ),
-    ra[0],
+    writer_reads[0],
 )
 check(
-    'lượt agent B chạy xen: chỉ thấy agent B',
+    'agent B turn running alongside: sees only agent B',
     all(
-        x and x['agent'] and x['agent']['key'] == B['agent_key'] and x['message_id'] == MID_B
-        for x in rb
+        read
+        and read['agent']
+        and read['agent']['key'] == checker['agent_key']
+        and read['message_id'] == MID_B
+        for read in checker_reads
     ),
-    rb[0],
+    checker_reads[0],
 )
 check(
-    'lượt chat thường chạy xen: agent None, vẫn có phiên và id tin',
+    'plain chat turn running alongside: no agent, but session and message id are there',
     all(
-        x and x['agent'] is None and x['session_id'] == SID_N and x['message_id'] == MID_N
-        for x in rn
+        read
+        and read['agent'] is None
+        and read['session_id'] == SID_N
+        and read['message_id'] == MID_N
+        for read in plain_reads
     ),
-    rn[0],
+    plain_reads[0],
 )
 check(
-    'lượt dashboard vẫn là của chủ dự án',
-    all(x and x['la_chu'] and x['kenh'] == 'dashboard' for x in ra + rn),
+    'dashboard turns still belong to the project owner',
+    all(
+        read and read['la_chu'] and read['kenh'] == 'dashboard'
+        for read in writer_reads + plain_reads
+    ),
 )
-check('hết lượt: không còn ngữ cảnh', turn_context.current() is None)
+check('after the turns no context is left behind', turn_context.current() is None)
 
 
-# ───────────── vòng đời xoá, tạo lại, restart, đổi tên tay trên PHIÊN ĐÃ LƯU (review, P1-1) ─────────────
+# ---- lifecycle on a STORED session: delete, recreate, restart, manual rename (review, P1-1) --
+
+
 def turn_agent(sid, mid):
-    seen.pop(sid, None)
-    asyncio.run(_ns['run_turn'](sid, 'tin', BRAIN, 'tx', None, user_mid=mid))
-    return (seen.get(sid) or [None])[0]['agent']
+    """Run one turn through run_turn and return the agent its first read saw."""
+    reads_by_session.pop(sid, None)
+    asyncio.run(run_turn(sid, 'tin', BRAIN, 'tx', None, user_mid=mid))
+    return (reads_by_session.get(sid) or [None])[0]['agent']
 
 
-AF = Path(BRAIN) / 'agents' / 'viet-bai.md'
-gs.agent_retire(OWNER, 'viet-bai')  # xoá qua host
-AF.unlink()
+writer_file = agents_dir / 'viet-bai.md'
+renamed_file = writer_file.with_name('viet-bai-moi.md')
+registry.agent_retire(OWNER, 'viet-bai')  # deleted through the host
+writer_file.unlink()
 time.sleep(0.01)
-AF.write_text('---\nname: viet-bai\n---\nTrợ lý khác, cùng tên file\n', encoding='utf-8')
-A2 = gs.agent_set_enabled(OWNER, 'viet-bai', True)
-check('tạo lại cùng slug: mã mới', A2['agent_key'] != A['agent_key'])
+writer_file.write_text('---\nname: viet-bai\n---\nTrợ lý khác, cùng tên file\n', encoding='utf-8')
+reborn = registry.agent_set_enabled(OWNER, 'viet-bai', True)
+check('recreated with the same slug: a new key', reborn['agent_key'] != writer['agent_key'])
 check(
-    'phiên cũ của A (đã lưu, đã có lượt) KHÔNG nhận mã mới qua run_turn',
+    "A's old session (stored, with turns) does NOT pick up the new key via run_turn",
     turn_agent(SID_A, MID_A) is None,
 )
-SID_A2 = session_store.create_session(
-    brain=BRAIN, engine='test', model='test', channel='agent:viet-bai'
-)
+SID_A2 = new_session('agent:viet-bai')
 MID_A2 = session_store.append_message(SID_A2, 'user', 'Chào trợ lý mới')
-ag = turn_agent(SID_A2, MID_A2)
-check('phiên mới của trợ lý mới: nhận đúng mã mới', ag and ag['key'] == A2['agent_key'], ag)
-main._RESONANCE_STORE = None  # như khởi động lại: mở kho mới từ đĩa
-check('restart: phiên cũ vẫn không nhận mã mới', turn_agent(SID_A, MID_A) is None)
-ag = turn_agent(SID_A2, MID_A2)
-check('restart: phiên mới vẫn đúng mã mới', ag and ag['key'] == A2['agent_key'], ag)
-AF.rename(AF.with_name('viet-bai-moi.md'))  # đổi tên tay
-check('đổi tên tay: phiên mất danh tính', turn_agent(SID_A2, MID_A2) is None)
+seen_agent = turn_agent(SID_A2, MID_A2)
 check(
-    'đổi tên tay: mã chuyển missing',
-    main._resonance_store().agent_by_key(main._brain_key(BRAIN), A2['agent_key'])['status']
+    "the new assistant's new session gets the new key",
+    seen_agent and seen_agent['key'] == reborn['agent_key'],
+    seen_agent,
+)
+main._RESONANCE_STORE = None  # same as a restart: the store is reopened from disk
+check('after restart the old session still lacks the new key', turn_agent(SID_A, MID_A) is None)
+seen_agent = turn_agent(SID_A2, MID_A2)
+check(
+    'after restart the new session still has the new key',
+    seen_agent and seen_agent['key'] == reborn['agent_key'],
+    seen_agent,
+)
+writer_file.rename(renamed_file)  # renamed by hand
+check('renamed by hand: the session loses its identity', turn_agent(SID_A2, MID_A2) is None)
+check(
+    'renamed by hand: the key goes missing',
+    main._resonance_store().agent_by_key(main._brain_key(BRAIN), reborn['agent_key'])['status']
     == 'missing',
 )
-AF.with_name('viet-bai-moi.md').rename(AF)
-check('đổi tên lại như cũ: vẫn không tự lấy lại quyền', turn_agent(SID_A2, MID_A2) is None)
-main._resonance_store().agent_confirm(OWNER, A2['agent_key'], True)
-ag = turn_agent(SID_A2, MID_A2)
+renamed_file.rename(writer_file)
+check('renamed back: rights are not taken back automatically', turn_agent(SID_A2, MID_A2) is None)
+main._resonance_store().agent_confirm(OWNER, reborn['agent_key'], True)
+seen_agent = turn_agent(SID_A2, MID_A2)
 check(
-    'chủ dự án xác nhận đúng trợ lý: phiên có lại danh tính',
-    ag and ag['key'] == A2['agent_key'],
-    ag,
+    'the owner confirms the assistant: the session has its identity again',
+    seen_agent and seen_agent['key'] == reborn['agent_key'],
+    seen_agent,
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if failed:
+    print(f'\n{len(failed)} FAIL:', failed)
     sys.exit(1)
 print('\nOK')

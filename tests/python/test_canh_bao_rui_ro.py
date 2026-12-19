@@ -1,175 +1,177 @@
-"""Cảnh báo rủi ro của connector phải HIỆN LÚC NGƯỜI DÙNG QUYẾT ĐỊNH, không nằm im trong file.
+"""A connector's risk warning has to SHOW at the moment the user decides, not sit unused in a file.
 
     python tests/run.py canh_bao_rui_ro
 
-Không cần pytest, không chạm mạng.
+No pytest needed, no network.
 
-Bối cảnh: trường `risk` trong mcp-catalog.json trước đây CHỈ được vẽ ở luồng QR (openQrFlow) và ở
-hộp thoại đổi quyền. 15/16 connector có cảnh báo thì không bao giờ hiện cảnh báo lúc bấm Kết nối,
-gồm cả google-keep (token toàn quyền tài khoản Google) và zalo. Test này giữ cho lỗi đó không
-quay lại.
+Background: the `risk` field of mcp-catalog.json used to be drawn ONLY in the QR flow (openQrFlow)
+and in the change-permission dialog. For 15 of the 16 connectors that carry a warning, nothing was
+ever shown when the user pressed Connect, google-keep (a token with full Google account access) and
+zalo among them. This test keeps that bug from coming back.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import json
-import os
 import re
 import sys
-from pathlib import Path
+
+failures = []
 
 
-_fails = []
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+CONSOLE = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
 
 
-js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-
-
-def than_ham(ten):
-    """Cắt thân một hàm JS theo dấu ngoặc nhọn cân bằng."""
-    i = js.index(f'function {ten}(')
-    k = js.index('{', i)
+def function_body(name):
+    """The body of a JS function, from its first `{` to the brace that balances it."""
+    start = CONSOLE.index('{', CONSOLE.index(f'function {name}('))
     depth = 0
-    for m in range(k, len(js)):
-        if js[m] == '{':
-            depth += 1
-        elif js[m] == '}':
-            depth -= 1
-            if depth == 0:
-                return js[k : m + 1]
-    raise AssertionError(f'không cắt được thân hàm {ten}')
+    for pos in range(start, len(CONSOLE)):
+        ch = CONSOLE[pos]
+        if ch not in '{}':
+            continue
+        depth += 1 if ch == '{' else -1
+        if depth == 0:
+            return CONSOLE[start : pos + 1]
+    raise AssertionError(f'không cắt được thân hàm {name}')
 
 
-# ---- cả 3 luồng đấu nối đều phải vẽ cảnh báo ----
-for ten in ('openApikeyFlow', 'openOauthFlow', 'openQrFlow'):
-    than = than_ham(ten)
-    check(f'{ten} có vẽ khối cảnh báo rủi ro (conn-risk)', 'conn-risk' in than)
+def second_param(name):
+    return re.search(rf'function {name}\(\w+, (\w+)', CONSOLE).group(1)
+
+
+def joined_or_pass(items):
+    return ', '.join(items) or 'đạt'
+
+
+# ---- every one of the three connect flows draws the warning ----
+for flow in ('openApikeyFlow', 'openOauthFlow', 'openQrFlow'):
+    body = function_body(flow)
+    check(f'{flow} có vẽ khối cảnh báo rủi ro (conn-risk)', 'conn-risk' in body)
+    # The connector is the second parameter, whatever the function calls it.
+    guard = re.escape(second_param(flow)) + r'\.risk\s*\?'
     check(
-        f'{ten} chỉ vẽ khi connector THẬT SỰ có cảnh báo (không hiện hộp rỗng)',
-        # the connector is the function's 2nd parameter, whatever its name
-        re.search(
-            re.escape(re.search(rf'function {ten}\(\w+, (\w+)', js).group(1)) + r'\.risk\s*\?', than
-        )
-        is not None,
+        f'{flow} chỉ vẽ khi connector THẬT SỰ có cảnh báo (không hiện hộp rỗng)',
+        bool(re.search(guard, body)),
     )
 
-# ---- catalog: mọi connector rủi ro cao phải có cảnh báo ----
-cat = json.loads((ROOT / 'system' / 'mcp-catalog.json').read_text(encoding='utf-8'))
-by_id = {c['id']: c for c in cat['connectors']}
+# ---- the catalog: every high-risk connector declares a warning ----
+catalog = json.loads((ROOT / 'system' / 'mcp-catalog.json').read_text(encoding='utf-8'))
+connectors = catalog['connectors']
+by_id = {entry['id']: entry for entry in connectors}
 
-for cid in ('google-keep', 'zalo'):
-    check(f'{cid} có khai risk', bool((by_id.get(cid) or {}).get('risk')))
 
-# ---- google-keep: mô tả trên THẺ phải nói rõ bán kính thiệt hại ----
-# Người dùng thấy mô tả này TỪ NGOÀI danh sách, trước khi bấm vào. Tên connector là "Google Keep"
-# nên mô tả đúng NĂNG LỰC, nhưng token lại có toàn quyền tài khoản - phải nói ra.
-keep = by_id.get('google-keep') or {}
-mota = keep.get('description', '')
+def tool_meta(entry):
+    return entry.get('tool_meta') or {}
+
+
+for cid in ['google-keep', 'zalo']:
+    check(f'{cid} có khai risk', bool(by_id.get(cid, {}).get('risk')))
+
+# ---- google-keep: the CARD text must spell out how far the damage reaches ----
+# Users read this text from the list, before clicking in. The connector is called "Google Keep" so
+# the text describes what it DOES, yet the token covers the whole account, and that must be said.
+keep = by_id.get('google-keep', {})
+card = keep.get('description', '').lower()
 check(
     'mô tả thẻ google-keep cảnh báo token toàn quyền tài khoản',
-    'toàn quyền' in mota.lower() and 'google' in mota.lower(),
+    'google' in card and 'toàn quyền' in card,
 )
 check(
     'mô tả thẻ nói rõ KHÔNG phải OAuth giới hạn phạm vi',
-    'oauth' in mota.lower() or 'phạm vi' in mota.lower(),
+    any(word in card for word in ('oauth', 'phạm vi')),
 )
 
-# Naota chỉ LÀM được đúng Keep - đây là điểm trấn an, phải giữ đúng.
-tm = keep.get('tool_meta') or {}
-tat_ca = (tm.get('read') or []) + (tm.get('write') or []) + (tm.get('danger') or [])
+# What Naota can actually DO stays limited to Keep: that is the reassurance, it must stay true.
+keep_tools = [t for level in ('read', 'write', 'danger') for t in tool_meta(keep).get(level) or []]
+foreign = [t for t in keep_tools if t.startswith(('gmail', 'drive', 'mail_', 'file_'))]
 check(
     'google-keep vẫn chỉ khai tool Keep, không lan sang Gmail/Drive',
-    tat_ca and not any(t.startswith(('gmail', 'drive', 'mail_', 'file_')) for t in tat_ca),
+    bool(keep_tools) and not foreign,
 )
 
-# ---- LUẬT 1: có tool NGUY HIỂM thì BẮT BUỘC có cảnh báo ----
-# Trước đây, pancake-pos (tạo đơn/giao dịch/công nợ/hoá đơn), botcake (gửi tin cho khách) và
-# webcake-landing (đăng trang công khai) đều có tool nguy hiểm mà không một chữ cảnh báo nào.
-thieu_canh_bao = [
-    c['id']
-    for c in cat['connectors']
-    if (c.get('tool_meta') or {}).get('danger') and not c.get('risk')
+# ---- RULE 1: a connector with DANGER tools must have a warning ----
+# pancake-pos (orders, transactions, debts, invoices), botcake (messages customers) and
+# webcake-landing (publishes public pages) all once had danger tools and not one word of warning.
+unwarned = [e['id'] for e in connectors if tool_meta(e).get('danger') and not e.get('risk')]
+check(
+    'mọi connector có tool nguy hiểm đều có cảnh báo: ' + joined_or_pass(unwarned),
+    unwarned == [],
+)
+
+# ---- RULE 2: sharing data with outsiders is ALWAYS danger level ----
+# Pushing data out to other people differs in KIND from editing things in house, so every
+# connector has to hold the same line. Keep files add_note_collaborator as danger; google-sheets
+# once filed *share* as plain write while defaulting to Draft, so sheets were shareable out of
+# the box.
+SHARING_HINTS = ('share', 'collaborator', 'permissionmember', 'invite')
+misfiled = [
+    f'{e["id"]}:{t}'
+    for e in connectors
+    for t in tool_meta(e).get('write') or []
+    if any(hint in t.lower() for hint in SHARING_HINTS)
 ]
 check(
-    'mọi connector có tool nguy hiểm đều có cảnh báo: ' + (', '.join(thieu_canh_bao) or 'đạt'),
-    not thieu_canh_bao,
+    "tool chia sẻ dữ liệu không được xếp mức 'ghi': " + joined_or_pass(misfiled),
+    misfiled == [],
 )
 
-# ---- LUẬT 2: chia sẻ dữ liệu ra người ngoài LUÔN là mức nguy hiểm ----
-# Đẩy dữ liệu ra người khác khác về CHẤT với sửa nội dung trong nhà, nên phải cùng một chuẩn ở
-# mọi connector. Keep xếp add_note_collaborator là nguy hiểm; google-sheets từng xếp *share* chỉ
-# là ghi, mà nó mặc định ở mức Ghi nháp -> chia sẻ được bảng tính ngay từ mặc định.
-DAU_HIEU_CHIA_SE = ('share', 'collaborator', 'permissionmember', 'invite')
-sai_chuan = []
-for c in cat['connectors']:
-    tm = c.get('tool_meta') or {}
-    for t in tm.get('write') or []:
-        if any(k in t.lower() for k in DAU_HIEU_CHIA_SE):
-            sai_chuan.append(f'{c["id"]}:{t}')
-check(
-    "tool chia sẻ dữ liệu không được xếp mức 'ghi': " + (', '.join(sai_chuan) or 'đạt'),
-    not sai_chuan,
-)
+# ---- RULE 3: a warning must be READABLE, like the instructions ----
+# .conn-risk uses white-space: pre-line as well, so line breaks in the JSON show as written.
+WRAP_AT = 200
+unbroken, overlong = [], []
+for entry in connectors:
+    text = entry.get('risk') or ''
+    if text and '\n' not in text and len(text) > WRAP_AT:
+        unbroken.append(f'{entry["id"]}({len(text)})')
+    if text and max(len(line) for line in text.split('\n')) > WRAP_AT:
+        overlong.append(entry['id'])
+check('cảnh báo dài đều có xuống dòng: ' + joined_or_pass(unbroken), unbroken == [])
+check('không dòng cảnh báo nào quá dài: ' + joined_or_pass(overlong), overlong == [])
 
-# ---- LUẬT 3: cảnh báo phải TRÌNH BÀY được, giống hướng dẫn ----
-# .conn-risk cũng dùng white-space: pre-line nên xuống dòng trong JSON hiện đúng.
-DAI_CAN_NGAT = 200
-khong_ngat, dong_dai = [], []
-for c in cat['connectors']:
-    r = c.get('risk') or ''
-    if not r:
-        continue
-    if len(r) > DAI_CAN_NGAT and '\n' not in r:
-        khong_ngat.append(f'{c["id"]}({len(r)})')
-    if any(len(l) > DAI_CAN_NGAT for l in r.split('\n')):
-        dong_dai.append(c['id'])
-check('cảnh báo dài đều có xuống dòng: ' + (', '.join(khong_ngat) or 'đạt'), not khong_ngat)
-check('không dòng cảnh báo nào quá dài: ' + (', '.join(dong_dai) or 'đạt'), not dong_dai)
-
-# ---- LUẬT 4: cảnh báo không được nói NHẸ hơn thực tế ----
-# google-workspace từng viết mức Ghi nháp "chỉ soạn nháp, tạo lịch, tạo tài liệu" trong khi danh
-# sách ghi có cả *modify* và *move* (sửa tài liệu có sẵn, di chuyển file Drive).
-ws = by_id.get('google-workspace') or {}
-_r = ws.get('risk', '')
-_w = ' '.join((ws.get('tool_meta') or {}).get('write') or [])
-if 'modify' in _w or 'move' in _w:
+# ---- RULE 4: a warning must not sound LIGHTER than reality ----
+# google-workspace once described Draft as "only drafts, creates events, creates documents" while
+# its write list held *modify* and *move* as well (editing existing documents, moving Drive files).
+workspace = by_id.get('google-workspace', {})
+ws_risk = workspace.get('risk', '')
+ws_writes = ' '.join(tool_meta(workspace).get('write') or [])
+if any(verb in ws_writes for verb in ('modify', 'move')):
     check(
         "cảnh báo google-workspace không dùng chữ 'chỉ' để hạ thấp mức Ghi nháp",
-        'chỉ soạn nháp' not in _r,
+        'chỉ soạn nháp' not in ws_risk,
     )
+    mentions = ('sửa tài liệu', 'di chuyển', 'file có sẵn', 'sửa file')
     check(
         'cảnh báo google-workspace có nhắc sửa/di chuyển file có sẵn',
-        any(k in _r.lower() for k in ('sửa tài liệu', 'di chuyển', 'file có sẵn', 'sửa file')),
+        any(m in ws_risk.lower() for m in mentions),
     )
 
-# ---- LUẬT 5: connector mặc định Toàn quyền phải cảnh báo thật đanh ----
-for c in cat['connectors']:
-    if c.get('default_perm') != 'full':
-        continue
-    r = c.get('risk') or ''
+# ---- RULE 5: a connector that defaults to Full access needs a blunt warning ----
+for entry in (e for e in connectors if e.get('default_perm') == 'full'):
+    low = (entry.get('risk') or '').lower()
     check(
-        f'{c["id"]} mặc định Toàn quyền -> cảnh báo phải nói rõ điều đó',
-        'toàn quyền' in r.lower() and ('mặc định' in r.lower() or 'đang bật' in r.lower()),
+        f'{entry["id"]} mặc định Toàn quyền -> cảnh báo phải nói rõ điều đó',
+        'toàn quyền' in low and any(w in low for w in ('mặc định', 'đang bật')),
     )
     check(
-        f'{c["id"]} mặc định Toàn quyền -> phải chỉ cách hạ quyền xuống',
-        any(k in r.lower() for k in ('hạ', 'chỉ đọc', 'ghi nháp')),
+        f'{entry["id"]} mặc định Toàn quyền -> phải chỉ cách hạ quyền xuống',
+        any(w in low for w in ('hạ', 'chỉ đọc', 'ghi nháp')),
     )
 
-# ---- CANARY: chứng minh phép cắt thân hàm có quyền lực thật ----
-_than_qr = than_ham('openQrFlow')
+# ---- CANARY: proves the body cutter really narrows things down ----
+qr_body = function_body('openQrFlow')
 check(
     'CANARY: thân openQrFlow cắt ra phải NGẮN hơn cả file rất nhiều '
     '-> tức đang soi đúng một hàm chứ không phải quét cả console.js',
-    0 < len(_than_qr) < len(js) / 4,
+    0 < len(qr_body) < len(CONSOLE) / 4,
 )
 
-if _fails:
-    print(f'\nFAIL - test_canh_bao_rui_ro: {len(_fails)} lỗi: {_fails}')
+if failures:
+    print(f'\nFAIL - test_canh_bao_rui_ro: {len(failures)} lỗi: {failures}')
     sys.exit(1)
 print('\nOK - test_canh_bao_rui_ro: tất cả pass')

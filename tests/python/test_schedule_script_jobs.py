@@ -1,14 +1,15 @@
-"""Script jobs from chat, the whole last result kept, skipped runs counted.
+"""Script jobs created from chat, full last result on disk, and a count of skipped slots.
 
-    python tests/run.py schedule_script_jobs
+Run alone: python tests/run.py schedule_script_jobs
 
-`naota_schedule` could not create a script job (the model had to call POST /reminders by hand), and a
-run's result was cut to 2,000 characters on disk and silently again before the next run saw it.
-A repeating job that fired late skipped the slots that passed meanwhile and nothing recorded it, so
-"every minute" could quietly turn into every few minutes.
+Before the fix three things went wrong. `naota_schedule` had no way to make a script job, so the
+model posted to /reminders itself. A run's result was trimmed to 2,000 characters when saved and
+trimmed again, without a word, before the following run read it. And a repeating job that woke up
+late jumped over the slots in between without noting it anywhere, so a job meant to run each
+minute could drift to once every few minutes and nobody would know.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT  # noqa: E402
 import asyncio
 import importlib.util
 import os
@@ -19,170 +20,172 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-script-j
 
 import reminders  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    tail = f'  [{detail}]' if detail and not passed else ''
+    print(f'{"ok  " if passed else "FAIL"} {label}{tail}')
+    if not passed:
+        failures.append(label)
 
 
-spec = importlib.util.spec_from_file_location(
-    'naota_schedule_plugin', ROOT / 'system/plugins/naota-schedule/plugin.py'
-)
-sched = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sched)
-
-# ---- 1563.1: naota_schedule creates a script job ----
-sent = []
+def load_schedule_plugin():
+    path = ROOT / 'system/plugins/naota-schedule/plugin.py'
+    loader_spec = importlib.util.spec_from_file_location('naota_schedule_plugin', path)
+    module = importlib.util.module_from_spec(loader_spec)
+    loader_spec.loader.exec_module(module)
+    return module
 
 
-async def fake_post(payload, brain_name=''):
-    sent.append(dict(payload))
+sched = load_schedule_plugin()
+
+# Part 1 (1563.1): the naota_schedule tool builds a script job
+posted = []
+
+
+async def capture_post(payload, brain_name=''):
+    posted.append(dict(payload))
     return 'ok (id fake)'
 
 
-sched._post_reminder = fake_post
+sched._post_reminder = capture_post
 vault = tempfile.mkdtemp(prefix='naota-script-vault-')
 
-out = asyncio.run(
-    sched._do_create(vault, {'name': 'Canh don', 'script': 'check_shop.py', 'schedule': '1m'})
-)
-p = sent[-1] if sent else {}
+
+def create(args):
+    return asyncio.run(sched._do_create(vault, args))
+
+
+reply = create({'name': 'Canh don', 'script': 'check_shop.py', 'schedule': '1m'})
+last = posted[-1] if posted else {}
 check(
     'script job goes to the reminder store as mode script',
-    p.get('mode') == 'script' and p.get('script') == 'check_shop.py',
-    p,
+    last.get('mode') == 'script' and last.get('script') == 'check_shop.py',
+    last,
 )
 check(
     'a one-minute interval repeats every minute (no 5-minute floor for a script)',
-    p.get('repeat_min') == 1 and p.get('delay_min') == 1,
-    p,
+    last.get('repeat_min') == 1 and last.get('delay_min') == 1,
+    last,
 )
-check('no prompt needed for a script job', 'ERROR' not in out, out)
+check('no prompt needed for a script job', 'ERROR' not in reply, reply)
 
-asyncio.run(
-    sched._do_create(vault, {'name': 'Canh don 2', 'script': 'check.sh', 'schedule': 'mỗi 2 tiếng'})
-)
-check("'mỗi 2 tiếng' repeats every 120 minutes", sent[-1].get('repeat_min') == 120, sent[-1])
-asyncio.run(
-    sched._do_create(vault, {'name': 'Bao cao', 'script': 'report.py', 'schedule': '0 7 * * *'})
-)
+create({'name': 'Canh don 2', 'script': 'check.sh', 'schedule': 'mỗi 2 tiếng'})
+check("'mỗi 2 tiếng' repeats every 120 minutes", posted[-1].get('repeat_min') == 120, posted[-1])
+
+create({'name': 'Bao cao', 'script': 'report.py', 'schedule': '0 7 * * *'})
 check(
     'a cron schedule stays a cron',
-    sent[-1].get('cron') == '0 7 * * *' and 'repeat_min' not in sent[-1],
-    sent[-1],
-)
-n_before = len(sent)
-err = asyncio.run(sched._do_create(vault, {'script': 'x.py', 'schedule': '1m'}))
-check(
-    'a script job without a name is refused before reaching the server',
-    err.startswith('ERROR') and len(sent) == n_before,
-    err,
-)
-asyncio.run(
-    sched._do_create(
-        vault, {'name': 'Viec thuong', 'prompt': 'lam gi do', 'schedule': '30 phut nua'}
-    )
-)
-check(
-    'without `script` a job is still a model task',
-    sent[-1].get('mode') == 'task' and 'script' not in sent[-1],
-    sent[-1],
+    posted[-1].get('cron') == '0 7 * * *' and 'repeat_min' not in posted[-1],
+    posted[-1],
 )
 
-# ---- the reminder store, real ----
+count_before = len(posted)
+refusal = create({'script': 'x.py', 'schedule': '1m'})
+check(
+    'a script job without a name is refused before reaching the server',
+    refusal.startswith('ERROR') and len(posted) == count_before,
+    refusal,
+)
+
+create({'name': 'Viec thuong', 'prompt': 'lam gi do', 'schedule': '30 phut nua'})
+check(
+    'without `script` a job is still a model task',
+    posted[-1].get('mode') == 'task' and 'script' not in posted[-1],
+    posted[-1],
+)
+
+# Part 2: the real reminder store, with the script runner and Telegram faked out
 brain = Path(tempfile.mkdtemp(prefix='naota-script-brain-'))
-(brain / 'Naota' / 'scripts').mkdir(parents=True)
-(brain / 'Naota' / 'scripts' / 'check_shop.py').write_text("print('ok')\n", encoding='utf-8')
+scripts_dir = brain / 'Naota' / 'scripts'
+scripts_dir.mkdir(parents=True)
+(scripts_dir / 'check_shop.py').write_text("print('ok')\n", encoding='utf-8')
 
 
 def atomic_write(path, text):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(text, encoding='utf-8')
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
 async def fake_send(chat_id, text):
     return True, ''
 
 
-feature = reminders.RemindersFeature(
-    reminders.RemindersDeps(
-        brain_root=lambda _b: str(brain),
-        atomic_write_text=atomic_write,
-        send_telegram=fake_send,
-        build_system_prompt=lambda _b: '',
-        aux_model=lambda: None,
-        safe_tools=[],
-        readonly_tools=[],
-        scheduler_brains=lambda: [str(brain)],
-    )
+deps = reminders.RemindersDeps(
+    brain_root=lambda _b: str(brain),
+    atomic_write_text=atomic_write,
+    send_telegram=fake_send,
+    build_system_prompt=lambda _b: '',
+    aux_model=lambda: None,
+    safe_tools=[],
+    readonly_tools=[],
+    scheduler_brains=lambda: [str(brain)],
 )
+feature = reminders.RemindersFeature(deps)
 
 LONG = 'x' * 7000
 
 
-async def fake_script(_brain, _script):
+async def long_output(_brain, _script):
     return LONG, '', 0
 
 
-feature._run_script = fake_script
+feature._run_script = long_output
 
 
 def stored(rid):
-    return next(r for r in feature._load(str(brain))['reminders'] if r['id'] == rid)
+    jobs = feature._load(str(brain))['reminders']
+    return next(job for job in jobs if job['id'] == rid)
 
 
-async def main():
-    rem = feature._create(
+async def fire_script_job():
+    job = feature._create(
         str(brain), '', mode='script', script='check_shop.py', repeat_min=1, delay_min=1
     )
     check(
         'the store accepts the script job',
-        rem.get('mode') == 'script' and rem.get('script') == 'check_shop.py',
+        job.get('mode') == 'script' and job.get('script') == 'check_shop.py',
     )
 
-    # 1480: the firing of 10:00 ran at 10:03:30 -> the 10:01, 10:02 and 10:03 slots were skipped.
-    now = reminders._now()
-    slot = now - 210
-    await feature._fire(str(brain), dict(rem, due_at=slot))
-    cur = stored(rem['id'])
+    # 1480: a 10:00 firing that only ran at 10:03:30 jumped over 10:01, 10:02 and 10:03.
+    late_due = reminders._now() - 210
+    await feature._fire(str(brain), dict(job, due_at=late_due))
+    saved = stored(job['id'])
     check(
         'skipped slots are counted on the job',
-        cur.get('missed_last') == 3 and cur.get('missed_total') == 3,
-        cur,
+        saved.get('missed_last') == 3 and saved.get('missed_total') == 3,
+        saved,
     )
-    check('the next run is still set from now', cur['due_at'] > reminders._now())
-    view = feature._view(cur)
-    check('the job view carries the count', view.get('missed_total') == 3)
+    check('the next run is still set from now', saved['due_at'] > reminders._now())
+    check('the job view carries the count', feature._view(saved).get('missed_total') == 3)
 
-    await feature._fire(str(brain), dict(cur, due_at=reminders._now() - 1))
-    cur = stored(rem['id'])
-    check('an on-time run adds nothing', cur.get('missed_total') == 3, cur)
+    await feature._fire(str(brain), dict(saved, due_at=reminders._now() - 1))
+    saved = stored(job['id'])
+    check('an on-time run adds nothing', saved.get('missed_total') == 3, saved)
 
-    # 1563.2: the whole result is kept (up to RESULT_KEEP), not 2,000 characters
-    check(
-        'a 7,000-character result is kept whole',
-        len(cur.get('result') or '') == 7000,
-        len(cur.get('result') or ''),
-    )
+    # 1563.2: up to RESULT_KEEP characters stay on disk, not the old 2,000
+    kept = len(saved.get('result') or '')
+    check('a 7,000-character result is kept whole', kept == 7000, kept)
 
 
-asyncio.run(main())
+asyncio.run(fire_script_job())
 
-prev = reminders.previous_result_text(LONG)
+handed_on = reminders.previous_result_text(LONG)
 check(
     'the next run sees at most PREVIOUS_RESULT_CAP, with a line saying it was cut',
-    prev.startswith('x' * reminders.PREVIOUS_RESULT_CAP) and '5000 more characters' in prev,
+    handed_on.startswith('x' * reminders.PREVIOUS_RESULT_CAP)
+    and '5000 more characters' in handed_on,
 )
 check('a short result is passed as is', reminders.previous_result_text('short') == 'short')
 
-# missed_slots: cron and edge cases
+# Part 3: missed_slots for cron schedules and the corner cases
+DAY = 86400
+start = 1_700_000_000.0
 check(
     'cron: three daily slots skipped over three days late',
-    reminders.missed_slots({'cron': '0 7 * * *'}, 1_700_000_000.0, 1_700_000_000.0 + 3 * 86400 + 60)
-    == 3,
+    reminders.missed_slots({'cron': '0 7 * * *'}, start, start + 3 * DAY + 60) == 3,
 )
 check('one-shot job: nothing skipped', reminders.missed_slots({}, 100.0, 10_000.0) == 0)
 check('no slot: nothing skipped', reminders.missed_slots({'repeat_min': 1}, 0, 10_000.0) == 0)
@@ -192,5 +195,6 @@ check(
 )
 
 print()
-print('FAIL' if fails else 'PASS', f'({len(fails)} failed)')
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failures else 'PASS', f'({len(failures)} failed)')
+if failures:
+    raise SystemExit(1)

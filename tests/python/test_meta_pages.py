@@ -1,922 +1,908 @@
-"""Test connector Facebook Trang (Graph API) BYO app. Chạy tay / CI:
+"""Facebook Pages over the Graph API with the owner's own app (BYO). Run by hand or in CI:
 
     python tests/run.py meta_pages
 
-KHÔNG mạng (giả _get/_post). Phủ: catalog connector hợp lệ (provider meta, scope Trang, guide
-localhost), plugin nạp đủ 5 tool + đúng min_mode (đọc readonly, đăng/trả lời full), gate chưa-kết-
-nối, chọn Trang (1 Trang tự lấy, nhiều Trang bắt chỉ rõ), đăng bài dùng token Trang, trả lời
-bình luận, đọc bình luận suy Trang từ post_id, và fb_pages_list KHÔNG lộ access_token của Trang.
+Offline: the plugin's _get/_post/_post_file/... helpers are swapped for fakes. Covers the bundled
+plugin: every tool is registered with the right min_mode (reads readonly, posting and replying
+full), the not-connected gate, Page selection (a single Page is picked on its own, several need a
+name), posting with the Page token, replies, reading comments with the Page guessed from post_id,
+scheduling, edit/delete, the Messenger card as the only connection, several sign-ins at once, and
+fb_pages_list never leaking a Page access_token.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT  # noqa: E402  (also puts server/ on sys.path, see tests/python/_paths.py)
+
 import asyncio
 import importlib.util
 import json
 import os
 import sys
 import tempfile
+import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-metapages-'))
 
-_fails = []
+PLUGIN_FILE = ROOT / 'system' / 'plugins' / 'meta-pages-graph' / 'plugin.py'
+VN_ZONE = ZoneInfo('Asia/Ho_Chi_Minh')
+
+failed = []
 
 
-def check(n, c):
-    print(('ok  ' if c else 'FAIL ') + n)
-    if not c:
-        _fails.append(n)
+def check(label, passed):
+    print(f'{"ok  " if passed else "FAIL "}{label}')
+    if not passed:
+        failed.append(label)
 
 
-# ---- 1. Connector: đã dọn sang kho ----
-# Khuôn connector `facebook-pages` rời `system/mcp-catalog.json` và giờ sống trong gói
-# `naota.facebook-pages` của repo kho (vuongtex/naota-store). Những assert về HÌNH DẠNG của nó
-# (provider, scope, fields, default_perm, phân loại tool, chữ cảnh báo) đi theo dữ liệu sang đó:
-# `tools/kiem-tra.py` của repo kho chạy đúng các phép kiểm ấy trên mọi Pull Request.
-#
-# Giữ lại ở đây là giả vờ: dữ liệu đổi được trong kho mà KHÔNG cần bản Naota mới, nên một test
-# ở repo này chỉ canh được bản chụp lúc dọn nhà chứ không canh được thứ người dùng thật sự cài.
-# Phần bên dưới - plugin đi kèm - vẫn là mã của app nên vẫn kiểm ở đây.
+def load_plugin(module_name):
+    """A fresh copy of the plugin module, so each section patches its own globals."""
+    spec = importlib.util.spec_from_file_location(module_name, str(PLUGIN_FILE))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-# ---- 2. Plugin nạp + min_mode ----
-spec = importlib.util.spec_from_file_location(
-    'meta_pages_graph_test', str(ROOT / 'system' / 'plugins' / 'meta-pages-graph' / 'plugin.py')
-)
-plug = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plug)
+def says_ok(reply):
+    return '"ok": true' in reply.lower()
 
 
-class _Ctx:
+# The connector template `facebook-pages` moved out of `system/mcp-catalog.json` into the
+# `naota.facebook-pages` pack of the store repo (vuongtex/naota-store), together with the checks on
+# its shape (provider, scopes, fields, default_perm, tool classes, warning text); `tools/kiem-tra.py`
+# there runs them on every Pull Request. A copy here would only guard a snapshot, since the store
+# can change that data without a new Naota release. The plugin below is app code, so it stays here.
+
+
+class Registry:
+    """Collects what the plugin registers, keyed by tool name."""
+
     def __init__(self):
-        self.tools = []
+        self.by_name = {}
 
     def register_tool(
-        self, name, description, handler, schema=None, min_mode='readonly', check_fn=None, **k
+        self, name, description, handler, schema=None, min_mode='readonly', check_fn=None, **extra
     ):
-        self.tools.append(
-            {'name': name, 'handler': handler, 'min_mode': min_mode, 'check_fn': check_fn}
-        )
+        self.by_name[name] = {'handler': handler, 'min_mode': min_mode, 'check_fn': check_fn}
 
 
-ctx = _Ctx()
-plug.register(ctx)
-_real_rupload = (
-    plug._rupload
-)  # later sections swap in fakes; the streaming check below needs the real one
-byname = {t['name']: t for t in ctx.tools}
-check(
-    'plugin: đủ 12 tool',
-    set(byname)
-    == {
-        'fb_pages_list',
-        'fb_page_posts',
-        'fb_page_comments',
-        'fb_page_scheduled',
-        'fb_page_insights',
-        'fb_page_post',
-        'fb_page_photo',
-        'fb_page_album',
-        'fb_page_video',
-        'fb_page_edit',
-        'fb_page_delete',
-        'fb_page_reply',
-    },
+READ_TOOLS = (
+    'fb_pages_list',
+    'fb_page_posts',
+    'fb_page_comments',
+    'fb_page_scheduled',
+    'fb_page_insights',
 )
-check(
-    'plugin: tool đọc = readonly',
-    all(
-        byname[n]['min_mode'] == 'readonly'
-        for n in (
-            'fb_pages_list',
-            'fb_page_posts',
-            'fb_page_comments',
-            'fb_page_scheduled',
-            'fb_page_insights',
-        )
-    ),
-)
-check(
-    'plugin: tool ghi (đăng/ảnh/album/video/sửa/xoá/trả lời) = full',
-    all(
-        byname[n]['min_mode'] == 'full'
-        for n in (
-            'fb_page_post',
-            'fb_page_photo',
-            'fb_page_album',
-            'fb_page_video',
-            'fb_page_edit',
-            'fb_page_delete',
-            'fb_page_reply',
-        )
-    ),
+WRITE_TOOLS = (
+    'fb_page_post',
+    'fb_page_photo',
+    'fb_page_album',
+    'fb_page_video',
+    'fb_page_edit',
+    'fb_page_delete',
+    'fb_page_reply',
 )
 
-# chưa kết nối → _check chặn
-plug._connected_id = lambda: None
-plug._messenger_pages = lambda: []
-check('plugin: _check chặn khi chưa nối Fanpage nào', 'Chưa nối Fanpage' in (plug._check() or ''))
+plugin = load_plugin('meta_pages_graph_test')
+registry = Registry()
+plugin.register(registry)
+# The handler section swaps _rupload for a fake; the streaming check at the end needs this one.
+genuine_rupload = plugin._rupload
+modes = {name: tool['min_mode'] for name, tool in registry.by_name.items()}
+check('the plugin registers all 12 tools', set(modes) == set(READ_TOOLS) | set(WRITE_TOOLS))
+check('read tools are readonly', all(modes[name] == 'readonly' for name in READ_TOOLS))
+check(
+    'write tools (post/photo/album/video/edit/delete/reply) need full',
+    all(modes[name] == 'full' for name in WRITE_TOOLS),
+)
+
+plugin._connected_id = lambda: None
+plugin._messenger_pages = lambda: []
+check(
+    'the gate blocks while no Fanpage is connected', 'Chưa nối Fanpage' in (plugin._check() or '')
+)
 
 
-# ---- 3. Handler (giả token + _get/_post, không mạng) ----
-async def handler_tests():
-    plug._connected_id = lambda: 'cfbp'
+class NoVault:
+    vault_root = None
 
-    async def _fake_token():
+
+async def single_connection_handlers():
+    """One facebook-pages sign-in; every Graph call is answered by fakes."""
+    plugin._connected_id = lambda: 'cfbp'
+
+    async def user_token():
         return 'USERTOK'
 
-    plug._token = _fake_token
+    plugin._token = user_token
 
-    calls = {}
-    pages_data = {
-        'data': [
-            {
-                'id': 'P1',
-                'name': 'Shop A',
-                'category': 'Retail',
-                'access_token': 'PTOKA',
-                'tasks': ['MANAGE', 'CREATE_CONTENT'],
-            }
-        ]
+    last = {}
+    shop_a = {
+        'id': 'P1',
+        'name': 'Shop A',
+        'category': 'Retail',
+        'access_token': 'PTOKA',
+        'tasks': ['MANAGE', 'CREATE_CONTENT'],
     }
+    accounts = {'data': [shop_a]}
 
-    async def _fake_get(path, params, token):
-        calls['get'] = (path, params, token)
+    async def graph_get(path, params, token):
+        last['get'] = (path, params, token)
         if path == 'me/accounts':
-            return pages_data
-        if path.endswith('/feed'):
-            return {'data': [{'id': 'P1_10', 'message': 'hi', 'permalink_url': 'http://x'}]}
+            return accounts
         if path.endswith('/comments'):
             return {'data': [{'id': 'c1', 'message': 'hay qua', 'from': {'name': 'Khach'}}]}
+        if path.endswith('/feed'):
+            return {'data': [{'id': 'P1_10', 'message': 'hi', 'permalink_url': 'http://x'}]}
         return {'data': []}
 
-    async def _fake_post(path, data, token):
-        calls['post'] = (path, data, token)
+    async def graph_post(path, data, token):
+        last['post'] = (path, data, token)
         return {'id': 'NEWID'}
 
-    plug._get = _fake_get
-    plug._post = _fake_post
+    plugin._get = graph_get
+    plugin._post = graph_post
 
-    # fb_pages_list: KHÔNG lộ access_token của Trang
-    r_list = await plug._list({}, None)
-    check('fb_pages_list: có tên Trang', 'Shop A' in r_list)
-    check('fb_pages_list: KHÔNG lộ page access_token', 'PTOKA' not in r_list)
+    def posted(path, **fields):
+        sent_path, sent, sent_token = last['post']
+        same_fields = all(sent.get(key) == value for key, value in fields.items())
+        return sent_path == path and sent_token == 'PTOKA' and same_fields
 
-    # _resolve_page: 1 Trang → tự lấy, dùng token Trang
-    pid, ptok, pname, err = await plug._resolve_page({}, 'USERTOK')
+    listing = await plugin._list({}, None)
+    check('fb_pages_list names the Page', 'Shop A' in listing)
+    check('fb_pages_list never shows the Page access_token', 'PTOKA' not in listing)
+
+    page_id, page_token, _name, problem = await plugin._resolve_page({}, 'USERTOK')
     check(
-        '_resolve_page: 1 Trang tự lấy + token Trang',
-        pid == 'P1' and ptok == 'PTOKA' and err is None,
+        '_resolve_page picks the only Page and its Page token',
+        (page_id, page_token, problem) == ('P1', 'PTOKA', None),
     )
 
-    # fb_page_posts: gọi feed bằng TOKEN TRANG (không phải token cá nhân)
-    await plug._posts({}, None)
+    await plugin._posts({}, None)
     check(
-        'fb_page_posts: dùng token Trang gọi P1/feed',
-        calls['get'][0] == 'P1/feed' and calls['get'][2] == 'PTOKA',
+        'fb_page_posts reads P1/feed with the Page token, not the user token',
+        last['get'][0] == 'P1/feed' and last['get'][2] == 'PTOKA',
     )
 
-    # fb_page_comments: suy Trang từ post_id P1_10, đọc P1_10/comments
-    await plug._comments({'post_id': 'P1_10'}, None)
+    await plugin._comments({'post_id': 'P1_10'}, None)
     check(
-        'fb_page_comments: đọc {post}/comments bằng token Trang',
-        calls['get'][0] == 'P1_10/comments' and calls['get'][2] == 'PTOKA',
-    )
-    r_noid = await plug._comments({}, None)
-    check('fb_page_comments: thiếu post_id → ERROR', r_noid.startswith('ERROR'))
-
-    # fb_page_post: POST P1/feed bằng token Trang, có message
-    r_pub = await plug._publish({'message': 'Xin chao ca nha'}, None)
-    check(
-        'fb_page_post: POST P1/feed + token Trang + message',
-        calls['post'][0] == 'P1/feed'
-        and calls['post'][2] == 'PTOKA'
-        and calls['post'][1].get('message') == 'Xin chao ca nha',
-    )
-    check('fb_page_post: trả ok + post_id', '"ok": true' in r_pub.lower() and 'NEWID' in r_pub)
-    r_pub_empty = await plug._publish({}, None)
-    check('fb_page_post: thiếu message/link → ERROR', r_pub_empty.startswith('ERROR'))
-
-    # fb_page_reply: POST {comment}/comments
-    r_rep = await plug._reply({'comment_id': 'c1', 'message': 'Cam on ban'}, None)
-    check(
-        'fb_page_reply: POST c1/comments + token Trang',
-        calls['post'][0] == 'c1/comments'
-        and calls['post'][2] == 'PTOKA'
-        and calls['post'][1].get('message') == 'Cam on ban',
-    )
-    check('fb_page_reply: trả ok + reply_id', '"ok": true' in r_rep.lower() and 'NEWID' in r_rep)
-    r_rep_nomsg = await plug._reply({'comment_id': 'c1'}, None)
-    check('fb_page_reply: thiếu message → ERROR', r_rep_nomsg.startswith('ERROR'))
-    r_rep_notarget = await plug._reply({'message': 'hi'}, None)
-    check('fb_page_reply: thiếu comment_id/post_id → ERROR', r_rep_notarget.startswith('ERROR'))
-
-    # fb_page_photo: URL → POST {page}/photos với url + caption (không cần vault)
-    class _CtxNoVault:
-        vault_root = None
-
-    r_ph_url = await plug._publish_photo(
-        {'photo': 'https://ex.com/a.jpg', 'message': 'cap'}, _CtxNoVault()
+        'fb_page_comments reads <post>/comments with the Page token',
+        last['get'][0] == 'P1_10/comments' and last['get'][2] == 'PTOKA',
     )
     check(
-        'fb_page_photo(URL): POST P1/photos + url + caption + token Trang',
-        calls['post'][0] == 'P1/photos'
-        and calls['post'][1].get('url') == 'https://ex.com/a.jpg'
-        and calls['post'][1].get('caption') == 'cap'
-        and calls['post'][2] == 'PTOKA',
+        'fb_page_comments without post_id is an ERROR',
+        (await plugin._comments({}, None)).startswith('ERROR'),
     )
-    check('fb_page_photo: trả ok', '"ok": true' in r_ph_url.lower())
-    r_ph_miss = await plug._publish_photo({}, _CtxNoVault())
-    check('fb_page_photo: thiếu photo → ERROR', r_ph_miss.startswith('ERROR'))
 
-    # fb_page_photo: file trong vault → upload multipart (fake _post_file, không mạng)
-    vroot = Path(tempfile.mkdtemp(prefix='naota-fbvault-'))
-    (vroot / 'attachments').mkdir()
-    (vroot / 'attachments' / 'a.jpg').write_bytes(b'img')
+    published = await plugin._publish({'message': 'Xin chao ca nha'}, None)
+    check(
+        'fb_page_post sends the message to P1/feed with the Page token',
+        posted('P1/feed', message='Xin chao ca nha'),
+    )
+    check('fb_page_post answers ok with the post id', says_ok(published) and 'NEWID' in published)
+    check(
+        'fb_page_post with neither message nor link is an ERROR',
+        (await plugin._publish({}, None)).startswith('ERROR'),
+    )
 
-    class _CtxVault:
-        vault_root = str(vroot)
+    replied = await plugin._reply({'comment_id': 'c1', 'message': 'Cam on ban'}, None)
+    check(
+        'fb_page_reply posts to c1/comments with the Page token',
+        posted('c1/comments', message='Cam on ban'),
+    )
+    check('fb_page_reply answers ok with the reply id', says_ok(replied) and 'NEWID' in replied)
+    check(
+        'fb_page_reply without a message is an ERROR',
+        (await plugin._reply({'comment_id': 'c1'}, None)).startswith('ERROR'),
+    )
+    check(
+        'fb_page_reply without comment_id or post_id is an ERROR',
+        (await plugin._reply({'message': 'hi'}, None)).startswith('ERROR'),
+    )
 
-    filecalls = {}
+    # A photo given as a link needs no vault.
+    by_link = await plugin._publish_photo(
+        {'photo': 'https://ex.com/a.jpg', 'message': 'cap'}, NoVault()
+    )
+    check(
+        'fb_page_photo with a link posts url + caption to P1/photos with the Page token',
+        posted('P1/photos', url='https://ex.com/a.jpg', caption='cap'),
+    )
+    check('fb_page_photo answers ok', says_ok(by_link))
+    check(
+        'fb_page_photo without a photo is an ERROR',
+        (await plugin._publish_photo({}, NoVault())).startswith('ERROR'),
+    )
 
-    async def _fake_post_file(pathg, fp, data, token, base=plug.GRAPH, timeout=900):
-        filecalls['args'] = (pathg, str(fp), data, token, base)
+    # A photo given as a vault file goes up as multipart.
+    vault = Path(tempfile.mkdtemp(prefix='naota-fbvault-'))
+    (vault / 'attachments').mkdir()
+    (vault / 'attachments' / 'a.jpg').write_bytes(b'img')
+
+    class InVault:
+        vault_root = str(vault)
+
+    uploads = {}
+
+    async def graph_post_file(path, file_path, data, token, base=plugin.GRAPH, timeout=900):
+        uploads['args'] = (path, str(file_path), data, token, base)
         return {'id': 'PH1', 'post_id': 'P1_PH'}
 
-    plug._post_file = _fake_post_file
-    r_ph_file = await plug._publish_photo({'photo': 'attachments/a.jpg'}, _CtxVault())
+    plugin._post_file = graph_post_file
+    from_file = await plugin._publish_photo({'photo': 'attachments/a.jpg'}, InVault())
+    up_path, up_file, _data, up_token, _base = uploads['args']
     check(
-        'fb_page_photo(file): upload đúng file trong vault + token Trang',
-        filecalls['args'][0] == 'P1/photos'
-        and filecalls['args'][1].endswith('a.jpg')
-        and filecalls['args'][3] == 'PTOKA',
+        'fb_page_photo with a vault file uploads that file with the Page token',
+        up_path == 'P1/photos' and up_file.endswith('a.jpg') and up_token == 'PTOKA',
     )
     check(
-        'fb_page_photo(file): trả ok + photo_id',
-        '"ok": true' in r_ph_file.lower() and 'PH1' in r_ph_file,
+        'fb_page_photo with a file answers ok with the photo id',
+        says_ok(from_file) and 'PH1' in from_file,
     )
-    r_ph_out = await plug._publish_photo({'photo': '../ben-ngoai.jpg'}, _CtxVault())
-    check('fb_page_photo: file NGOÀI vault → ERROR (sandbox)', r_ph_out.startswith('ERROR'))
-    r_ph_novault = await plug._publish_photo({'photo': 'attachments/a.jpg'}, _CtxNoVault())
+    outside = await plugin._publish_photo({'photo': '../ben-ngoai.jpg'}, InVault())
+    check('fb_page_photo refuses a file outside the vault', outside.startswith('ERROR'))
+    nowhere = await plugin._publish_photo({'photo': 'attachments/a.jpg'}, NoVault())
     check(
-        'fb_page_photo: đường dẫn file mà không rõ vault/staging → ERROR',
-        r_ph_novault.startswith('ERROR'),
+        'fb_page_photo with a file path but no vault or staging is an ERROR',
+        nowhere.startswith('ERROR'),
     )
 
-    # File dán vào khung chat rơi vào STATE_DIR/.staging → phải đăng được (vụ thật:
-    # "không xác định được vault đang làm việc" dù ảnh do chính chủ vừa gửi).
-    import config as _cfg
+    # Files pasted into the chat box land in STATE_DIR/.staging and must be postable (a real
+    # report: the owner's own photo was refused because no working vault could be found).
+    import config
 
-    staging = Path(_cfg.STATE_DIR) / '.staging' / 'up_x'
-    staging.mkdir(parents=True, exist_ok=True)
-    (staging / 'demo.jpg').write_bytes(b'img')
-    r_ph_stage_abs = await plug._publish_photo({'photo': str(staging / 'demo.jpg')}, _CtxNoVault())
-    check(
-        'fb_page_photo: đường dẫn TUYỆT ĐỐI trong staging → đăng được',
-        '"ok": true' in r_ph_stage_abs.lower(),
-    )
-    r_ph_stage_rel = await plug._publish_photo({'photo': 'up_x/demo.jpg'}, _CtxNoVault())
-    check(
-        'fb_page_photo: đường dẫn tương đối tính từ staging → đăng được',
-        '"ok": true' in r_ph_stage_rel.lower(),
-    )
-    r_ph_state = await plug._publish_photo(
-        {'photo': str(Path(_cfg.STATE_DIR) / 'settings.json')}, _CtxNoVault()
+    state_dir = Path(config.STATE_DIR)
+    staged = state_dir / '.staging' / 'up_x'
+    staged.mkdir(parents=True, exist_ok=True)
+    (staged / 'demo.jpg').write_bytes(b'img')
+    absolute = await plugin._publish_photo({'photo': str(staged / 'demo.jpg')}, NoVault())
+    check('fb_page_photo posts an absolute path inside staging', says_ok(absolute))
+    relative = await plugin._publish_photo({'photo': 'up_x/demo.jpg'}, NoVault())
+    check('fb_page_photo posts a path relative to staging', says_ok(relative))
+    settings_file = await plugin._publish_photo(
+        {'photo': str(state_dir / 'settings.json')}, NoVault()
     )
     check(
-        'fb_page_photo: file trong STATE_DIR nhưng NGOÀI .staging → ERROR',
-        r_ph_state.startswith('ERROR'),
+        'fb_page_photo refuses a STATE_DIR file outside .staging',
+        settings_file.startswith('ERROR'),
     )
 
-    # fb_page_video: URL → file_url; file trong vault → đi host graph-video
-    r_vd_url = await plug._publish_video(
-        {'video': 'https://ex.com/v.mp4', 'message': 'mo ta', 'title': 'T'}, _CtxNoVault()
+    # Video: a link becomes file_url, a vault file goes to the graph-video host.
+    video_link = await plugin._publish_video(
+        {'video': 'https://ex.com/v.mp4', 'message': 'mo ta', 'title': 'T'}, NoVault()
+    )
+    sent_path, sent, _tok = last['post']
+    check(
+        'fb_page_video with a link posts file_url + description + title to P1/videos',
+        sent_path == 'P1/videos'
+        and (sent.get('file_url'), sent.get('description'), sent.get('title'))
+        == ('https://ex.com/v.mp4', 'mo ta', 'T'),
+    )
+    check('fb_page_video answers ok (Facebook keeps processing it)', says_ok(video_link))
+    (vault / 'clip.mp4').write_bytes(b'vid')
+    await plugin._publish_video({'video': 'clip.mp4'}, InVault())
+    check(
+        'fb_page_video with a file uploads through the graph-video host',
+        uploads['args'][0] == 'P1/videos' and uploads['args'][4] == plugin.GRAPH_VIDEO,
     )
     check(
-        'fb_page_video(URL): POST P1/videos + file_url + description + title',
-        calls['post'][0] == 'P1/videos'
-        and calls['post'][1].get('file_url') == 'https://ex.com/v.mp4'
-        and calls['post'][1].get('description') == 'mo ta'
-        and calls['post'][1].get('title') == 'T',
+        'fb_page_video without a video is an ERROR',
+        (await plugin._publish_video({}, NoVault())).startswith('ERROR'),
     )
-    check('fb_page_video: trả ok kèm ghi chú xử lý nền', '"ok": true' in r_vd_url.lower())
-    (vroot / 'clip.mp4').write_bytes(b'vid')
-    await plug._publish_video({'video': 'clip.mp4'}, _CtxVault())
-    check(
-        'fb_page_video(file): upload qua host graph-video riêng',
-        filecalls['args'][0] == 'P1/videos' and filecalls['args'][4] == plug.GRAPH_VIDEO,
-    )
-    r_vd_miss = await plug._publish_video({}, _CtxNoVault())
-    check('fb_page_video: thiếu video → ERROR', r_vd_miss.startswith('ERROR'))
 
-    # fb_page_video + thumbnail: the cover rides in the same multipart as field `thumb`
-    mpcalls = {}
+    # A cover image rides in the same multipart request, as the field `thumb`.
+    multipart = {}
 
-    async def _fake_multipart(pathg, files, data, token, base=plug.GRAPH, timeout=900):
-        mpcalls['args'] = (
-            pathg,
-            {k: str(v) for k, v in (files or {}).items()},
-            dict(data or {}),
-            token,
-            base,
-        )
+    async def graph_multipart(path, files, data, token, base=plugin.GRAPH, timeout=900):
+        named = {field: str(where) for field, where in (files or {}).items()}
+        multipart['args'] = (path, named, dict(data or {}), token, base)
         return {'id': 'V1'}
 
-    plug._post_multipart = _fake_multipart
-    (vroot / 'bia.jpg').write_bytes(b'jpg')
-    r_th = await plug._publish_video({'video': 'clip.mp4', 'thumbnail': 'bia.jpg'}, _CtxVault())
+    plugin._post_multipart = graph_multipart
+    (vault / 'bia.jpg').write_bytes(b'jpg')
+    with_cover = await plugin._publish_video(
+        {'video': 'clip.mp4', 'thumbnail': 'bia.jpg'}, InVault()
+    )
+    mp_path, mp_files, mp_data, _tok, mp_base = multipart['args']
     check(
         'fb_page_video(file+thumbnail): source + thumb in one upload to graph-video',
-        mpcalls['args'][0] == 'P1/videos'
-        and set(mpcalls['args'][1]) == {'source', 'thumb'}
-        and mpcalls['args'][1]['thumb'].endswith('bia.jpg')
-        and mpcalls['args'][4] == plug.GRAPH_VIDEO
-        and '"thumbnail"' in r_th,
+        mp_path == 'P1/videos'
+        and set(mp_files) == {'source', 'thumb'}
+        and mp_files['thumb'].endswith('bia.jpg')
+        and mp_base == plugin.GRAPH_VIDEO
+        and '"thumbnail"' in with_cover,
     )
-    await plug._publish_video(
-        {'video': 'https://ex.com/v.mp4', 'thumbnail': 'bia.jpg'}, _CtxVault()
+    await plugin._publish_video(
+        {'video': 'https://ex.com/v.mp4', 'thumbnail': 'bia.jpg'}, InVault()
     )
+    _path, mp_files, mp_data, _tok, _base = multipart['args']
     check(
-        'fb_page_video(URL+thumbnail): file_url + thumb file',
-        set(mpcalls['args'][1]) == {'thumb'}
-        and mpcalls['args'][2].get('file_url') == 'https://ex.com/v.mp4',
+        'fb_page_video(URL+thumbnail): file_url plus the thumb file',
+        set(mp_files) == {'thumb'} and mp_data.get('file_url') == 'https://ex.com/v.mp4',
     )
-    r_th_url = await plug._publish_video(
-        {'video': 'clip.mp4', 'thumbnail': 'https://ex.com/a.jpg'}, _CtxVault()
+    cover_link = await plugin._publish_video(
+        {'video': 'clip.mp4', 'thumbnail': 'https://ex.com/a.jpg'}, InVault()
     )
-    check('fb_page_video: thumbnail as a link → ERROR', r_th_url.startswith('ERROR'))
-    (vroot / 'bia.gif').write_bytes(b'gif')
-    r_th_gif = await plug._publish_video({'video': 'clip.mp4', 'thumbnail': 'bia.gif'}, _CtxVault())
-    check('fb_page_video: thumbnail not jpg/png → ERROR', r_th_gif.startswith('ERROR'))
+    check('fb_page_video refuses a cover given as a link', cover_link.startswith('ERROR'))
+    (vault / 'bia.gif').write_bytes(b'gif')
+    cover_gif = await plugin._publish_video(
+        {'video': 'clip.mp4', 'thumbnail': 'bia.gif'}, InVault()
+    )
+    check('fb_page_video refuses a cover that is not jpg/png', cover_gif.startswith('ERROR'))
 
-    # reel=true: start → rupload → thumbnails(is_preferred) → finish PUBLISHED
-    reel_seq = []
+    # reel=true runs start, rupload, thumbnails (is_preferred), then finish as PUBLISHED.
+    reel_calls = []
 
-    async def _fake_post_reel(path, data, token):
-        reel_seq.append(('post', path, dict(data or {})))
-        return (
-            {'video_id': 'R1'} if (data or {}).get('upload_phase') == 'start' else {'success': True}
-        )
-
-    async def _fake_rupload(vid, path, url, token):
-        reel_seq.append(('rupload', vid, str(path)))
+    async def reel_post(path, data, token):
+        fields = dict(data or {})
+        reel_calls.append(('post', path, fields))
+        if fields.get('upload_phase') == 'start':
+            return {'video_id': 'R1'}
         return {'success': True}
 
-    async def _fake_post_file_reel(pathg, fp, data, token, base=plug.GRAPH, timeout=900):
-        reel_seq.append(('file', pathg, dict(data or {})))
+    async def reel_rupload(video_id, path, url, token):
+        reel_calls.append(('rupload', video_id, str(path)))
         return {'success': True}
 
-    plug._post = _fake_post_reel
-    plug._rupload = _fake_rupload
-    plug._post_file = _fake_post_file_reel
-    r_reel = await plug._publish_video(
-        {'video': 'clip.mp4', 'thumbnail': 'bia.jpg', 'reel': True, 'message': 'mo ta'}, _CtxVault()
-    )
-    steps = [(s[0], s[1]) for s in reel_seq]
-    check(
-        'fb_page_video(reel): start → rupload → thumbnails → finish',
-        steps
-        == [
-            ('post', 'P1/video_reels'),
-            ('rupload', 'R1'),
-            ('file', 'R1/thumbnails'),
-            ('post', 'P1/video_reels'),
-        ],
-    )
-    check(
-        'fb_page_video(reel): thumbnail is_preferred + finish PUBLISHED with description',
-        reel_seq[2][2].get('is_preferred') == 'true'
-        and reel_seq[3][2].get('video_state') == 'PUBLISHED'
-        and reel_seq[3][2].get('description') == 'mo ta',
-    )
-    check(
-        'fb_page_video(reel): reports the cover as attached',
-        'đã gắn' in r_reel and '"reel"' in r_reel,
-    )
-    plug._post = _fake_post
-    plug._post_file = _fake_post_file
+    async def reel_post_file(path, file_path, data, token, base=plugin.GRAPH, timeout=900):
+        reel_calls.append(('file', path, dict(data or {})))
+        return {'success': True}
 
-    # fb_page_album: up từng ảnh published=false rồi gom vào MỘT bài /feed
-    seq = []
+    plugin._post, plugin._rupload, plugin._post_file = reel_post, reel_rupload, reel_post_file
+    reel = await plugin._publish_video(
+        {'video': 'clip.mp4', 'thumbnail': 'bia.jpg', 'reel': True, 'message': 'mo ta'}, InVault()
+    )
+    expected_steps = [
+        ('post', 'P1/video_reels'),
+        ('rupload', 'R1'),
+        ('file', 'R1/thumbnails'),
+        ('post', 'P1/video_reels'),
+    ]
+    check(
+        'fb_page_video(reel) goes start, rupload, thumbnails, finish',
+        [(kind, target) for kind, target, _extra in reel_calls] == expected_steps,
+    )
+    cover_fields, finish_fields = reel_calls[2][2], reel_calls[3][2]
+    check(
+        'fb_page_video(reel): preferred cover, then PUBLISHED with the description',
+        cover_fields.get('is_preferred') == 'true'
+        and finish_fields.get('video_state') == 'PUBLISHED'
+        and finish_fields.get('description') == 'mo ta',
+    )
+    check(
+        'fb_page_video(reel) reports the cover as attached', 'đã gắn' in reel and '"reel"' in reel
+    )
+    plugin._post, plugin._post_file = graph_post, graph_post_file
 
-    async def _fake_post_seq(path, data, token):
-        seq.append((path, dict(data or {}), token))
-        return {'id': f'M{len(seq)}'}
+    # Album: each photo goes up with published=false, then ONE /feed post gathers them.
+    sent_log = []
 
-    plug._post = _fake_post_seq
-    r_alb = await plug._publish_album(
-        {'photos': ['https://ex.com/1.jpg', 'attachments/a.jpg'], 'message': 'Bộ ảnh'}, _CtxVault()
-    )
-    check(
-        'fb_page_album: ảnh URL up published=false',
-        seq[0][0] == 'P1/photos'
-        and seq[0][1].get('url') == 'https://ex.com/1.jpg'
-        and seq[0][1].get('published') == 'false',
-    )
-    check(
-        'fb_page_album: ảnh file up qua _post_file với published=false',
-        filecalls['args'][0] == 'P1/photos' and filecalls['args'][2].get('published') == 'false',
-    )
-    feed = seq[-1]
-    check(
-        'fb_page_album: bài cuối POST P1/feed + message + đủ attached_media',
-        feed[0] == 'P1/feed'
-        and feed[1].get('message') == 'Bộ ảnh'
-        and json.loads(feed[1].get('attached_media[0]', '{}')).get('media_fbid') == 'M1'
-        and json.loads(feed[1].get('attached_media[1]', '{}')).get('media_fbid') == 'PH1',
-    )
-    check(
-        'fb_page_album: trả ok + số ảnh', '"ok": true' in r_alb.lower() and '"photos": 2' in r_alb
-    )
-    r_alb_1 = await plug._publish_album({'photos': ['https://ex.com/1.jpg']}, _CtxNoVault())
-    check('fb_page_album: 1 ảnh → ERROR chỉ sang fb_page_photo', r_alb_1.startswith('ERROR'))
-    r_alb_11 = await plug._publish_album(
-        {'photos': [f'https://ex.com/{i}.jpg' for i in range(11)]}, _CtxNoVault()
-    )
-    check(
-        'fb_page_album: 11 ảnh → ERROR trần 10', r_alb_11.startswith('ERROR') and '10' in r_alb_11
-    )
-    seq.clear()
-    await plug._publish_album(
-        {'photos': 'https://ex.com/1.jpg, https://ex.com/2.jpg'}, _CtxNoVault()
-    )
-    check(
-        'fb_page_album: photos dạng chuỗi phẩy vẫn hiểu', len(seq) == 3 and seq[-1][0] == 'P1/feed'
-    )
+    async def logging_post(path, data, token):
+        sent_log.append((path, dict(data or {}), token))
+        return {'id': f'M{len(sent_log)}'}
 
-    # ---- Hẹn giờ: bài nằm trong lịch của Trang, không đăng ngay ----
-    import time as _time
-    from datetime import datetime as _dt
-    from zoneinfo import ZoneInfo as _Z
+    def media_id(fields, slot):
+        return json.loads(fields.get(f'attached_media[{slot}]', '{}')).get('media_fbid')
 
-    plug._owner_tz = lambda: _Z('Asia/Ho_Chi_Minh')
-    future = int(_time.time()) + 3 * 86400
-    seq.clear()
-    r_sp = await plug._publish({'message': 'Sale cuối tuần', 'schedule_at': future}, None)
-    f = seq[-1]
+    plugin._post = logging_post
+    album = await plugin._publish_album(
+        {'photos': ['https://ex.com/1.jpg', 'attachments/a.jpg'], 'message': 'Bộ ảnh'}, InVault()
+    )
+    first_path, first_fields, _tok = sent_log[0]
     check(
-        'hẹn giờ fb_page_post: POST P1/feed published=false + scheduled_publish_time + SCHEDULED',
-        f[0] == 'P1/feed'
-        and f[1].get('published') == 'false'
-        and f[1].get('scheduled_publish_time') == str(future)
-        and f[1].get('unpublished_content_type') == 'SCHEDULED'
-        and f[2] == 'PTOKA',
+        'fb_page_album uploads a linked photo with published=false',
+        first_path == 'P1/photos'
+        and first_fields.get('url') == 'https://ex.com/1.jpg'
+        and first_fields.get('published') == 'false',
     )
     check(
-        'hẹn giờ fb_page_post: trả scheduled + giờ đọc được',
-        '"scheduled": true' in r_sp and '"scheduled_for"' in r_sp and 'fb_page_delete' in r_sp,
+        'fb_page_album uploads a file photo through _post_file with published=false',
+        uploads['args'][0] == 'P1/photos' and uploads['args'][2].get('published') == 'false',
     )
-    seq.clear()
-    await plug._publish({'message': 'Đăng ngay'}, None)
+    feed_path, feed_fields, _tok = sent_log[-1]
     check(
-        'không hẹn giờ: bài đăng ngay, không có trường hẹn giờ',
-        'published' not in seq[-1][1] and 'scheduled_publish_time' not in seq[-1][1],
+        'fb_page_album ends with one P1/feed post carrying the message and every photo',
+        feed_path == 'P1/feed'
+        and feed_fields.get('message') == 'Bộ ảnh'
+        and (media_id(feed_fields, 0), media_id(feed_fields, 1)) == ('M1', 'PH1'),
+    )
+    check(
+        'fb_page_album answers ok with the photo count', says_ok(album) and '"photos": 2' in album
+    )
+    lone = await plugin._publish_album({'photos': ['https://ex.com/1.jpg']}, NoVault())
+    check(
+        'fb_page_album with one photo is an ERROR pointing to fb_page_photo',
+        lone.startswith('ERROR'),
+    )
+    eleven = [f'https://ex.com/{n}.jpg' for n in range(11)]
+    too_many = await plugin._publish_album({'photos': eleven}, NoVault())
+    check(
+        'fb_page_album with 11 photos is an ERROR naming the limit of 10',
+        too_many.startswith('ERROR') and '10' in too_many,
+    )
+    sent_log.clear()
+    await plugin._publish_album({'photos': 'https://ex.com/1.jpg, https://ex.com/2.jpg'}, NoVault())
+    check(
+        'fb_page_album also reads photos as a comma separated string',
+        len(sent_log) == 3 and sent_log[-1][0] == 'P1/feed',
     )
 
-    # Giờ không múi giờ đọc theo múi giờ của chủ
-    naive = _dt.fromtimestamp(future, _Z('Asia/Ho_Chi_Minh')).replace(second=0, microsecond=0)
-    ts, err = plug._parse_schedule({'schedule_at': naive.strftime('%Y-%m-%dT%H:%M')})
+    # Scheduling: the post waits in the Page's own schedule instead of going out now.
+    plugin._owner_tz = lambda: VN_ZONE
+    later = int(time.time()) + 3 * 86400
+    sent_log.clear()
+    scheduled = await plugin._publish({'message': 'Sale cuối tuần', 'schedule_at': later}, None)
+    path, fields, token = sent_log[-1]
     check(
-        'schedule_at ISO không múi giờ = giờ Việt Nam', err is None and ts == int(naive.timestamp())
+        'scheduled fb_page_post: P1/feed with published=false, scheduled_publish_time, SCHEDULED',
+        path == 'P1/feed'
+        and token == 'PTOKA'
+        and fields.get('published') == 'false'
+        and fields.get('scheduled_publish_time') == str(later)
+        and fields.get('unpublished_content_type') == 'SCHEDULED',
     )
-    ts2, _e2 = plug._parse_schedule({'schedule_at': naive.strftime('%Y-%m-%d %H:%M')})
-    check('schedule_at có dấu cách thay T vẫn hiểu', ts2 == ts)
-    ts_ms, _e3 = plug._parse_schedule({'schedule_at': str(future * 1000)})
-    check('schedule_at mili giây quy về giây', ts_ms == future)
-    check('schedule_at rỗng = đăng ngay', plug._parse_schedule({'schedule_at': ''}) == (None, None))
-    _n, e_soon = plug._parse_schedule({'schedule_at': int(_time.time()) + 300})
     check(
-        'schedule_at dưới 10 phút: ERROR nói rõ luật 10 phút',
-        e_soon and e_soon.startswith('ERROR') and '10 phút' in e_soon,
+        'scheduled fb_page_post answers scheduled with a readable time',
+        all(
+            part in scheduled for part in ('"scheduled": true', '"scheduled_for"', 'fb_page_delete')
+        ),
     )
-    _n, e_bad = plug._parse_schedule({'schedule_at': 'thứ hai tuần sau'})
+    sent_log.clear()
+    await plugin._publish({'message': 'Đăng ngay'}, None)
+    now_fields = sent_log[-1][1]
     check(
-        'schedule_at không đọc được: ERROR kèm mẫu',
-        e_bad and e_bad.startswith('ERROR') and '2026-11-25T09:00' in e_bad,
+        'without a schedule the post goes out now, with no schedule fields',
+        'published' not in now_fields and 'scheduled_publish_time' not in now_fields,
     )
-    seq.clear()
-    r_soon = await plug._publish({'message': 'x', 'schedule_at': int(_time.time()) + 60}, None)
-    check('giờ hẹn quá gần: không gọi Facebook', r_soon.startswith('ERROR') and not seq)
 
-    # Album hẹn giờ: ảnh up temporary=true, bài /feed mang trường hẹn giờ
-    seq.clear()
-    filecalls.clear()
-    r_sa = await plug._publish_album(
+    # A time without a zone is read in the owner's zone.
+    wall_clock = datetime.fromtimestamp(later, VN_ZONE).replace(second=0, microsecond=0)
+    stamp, problem = plugin._parse_schedule({'schedule_at': wall_clock.strftime('%Y-%m-%dT%H:%M')})
+    check(
+        'schedule_at in ISO with no zone means Vietnam time',
+        problem is None and stamp == int(wall_clock.timestamp()),
+    )
+    spaced, _problem = plugin._parse_schedule(
+        {'schedule_at': wall_clock.strftime('%Y-%m-%d %H:%M')}
+    )
+    check('schedule_at with a space instead of T is understood', spaced == stamp)
+    from_millis, _problem = plugin._parse_schedule({'schedule_at': str(later * 1000)})
+    check('schedule_at in milliseconds becomes seconds', from_millis == later)
+    check(
+        'an empty schedule_at means post now',
+        plugin._parse_schedule({'schedule_at': ''}) == (None, None),
+    )
+    _stamp, too_soon = plugin._parse_schedule({'schedule_at': int(time.time()) + 300})
+    check(
+        'schedule_at under 10 minutes away is an ERROR stating the 10 minute rule',
+        bool(too_soon) and too_soon.startswith('ERROR') and '10 phút' in too_soon,
+    )
+    _stamp, unreadable = plugin._parse_schedule({'schedule_at': 'thứ hai tuần sau'})
+    check(
+        'an unreadable schedule_at is an ERROR with an example',
+        bool(unreadable) and unreadable.startswith('ERROR') and '2026-11-25T09:00' in unreadable,
+    )
+    sent_log.clear()
+    near = await plugin._publish({'message': 'x', 'schedule_at': int(time.time()) + 60}, None)
+    check('a time too close never reaches Facebook', near.startswith('ERROR') and not sent_log)
+
+    # A scheduled album uploads temporary photos and puts the schedule on the /feed post.
+    sent_log.clear()
+    uploads.clear()
+    scheduled_album = await plugin._publish_album(
         {
             'photos': ['https://ex.com/1.jpg', 'attachments/a.jpg'],
             'message': 'Album',
-            'schedule_at': future,
+            'schedule_at': later,
         },
-        _CtxVault(),
+        InVault(),
     )
+    first_path, first_fields, _tok = sent_log[0]
     check(
-        'hẹn giờ album: ảnh URL up published=false + temporary=true',
-        seq[0][0] == 'P1/photos'
-        and seq[0][1].get('published') == 'false'
-        and seq[0][1].get('temporary') == 'true',
+        'scheduled album: the linked photo goes up published=false + temporary=true',
+        first_path == 'P1/photos'
+        and first_fields.get('published') == 'false'
+        and first_fields.get('temporary') == 'true',
     )
+    file_fields = uploads['args'][2]
     check(
-        'hẹn giờ album: ảnh file up temporary=true',
-        filecalls['args'][2].get('temporary') == 'true'
-        and filecalls['args'][2].get('published') == 'false',
+        'scheduled album: the file photo goes up temporary=true',
+        file_fields.get('temporary') == 'true' and file_fields.get('published') == 'false',
     )
-    f = seq[-1]
+    feed_path, feed_fields, _tok = sent_log[-1]
     check(
-        'hẹn giờ album: một bài /feed, đủ ảnh, có giờ hẹn',
-        f[0] == 'P1/feed'
-        and f[1].get('scheduled_publish_time') == str(future)
-        and json.loads(f[1].get('attached_media[1]', '{}')).get('media_fbid') == 'PH1'
-        and '"photos": 2' in r_sa
-        and '"scheduled": true' in r_sa,
+        'scheduled album: one /feed post with every photo and the time',
+        feed_path == 'P1/feed'
+        and feed_fields.get('scheduled_publish_time') == str(later)
+        and media_id(feed_fields, 1) == 'PH1'
+        and '"photos": 2' in scheduled_album
+        and '"scheduled": true' in scheduled_album,
     )
-    seq.clear()
-    await plug._publish_album(
-        {'photos': ['https://ex.com/1.jpg', 'https://ex.com/2.jpg']}, _CtxNoVault()
+    sent_log.clear()
+    await plugin._publish_album(
+        {'photos': ['https://ex.com/1.jpg', 'https://ex.com/2.jpg']}, NoVault()
     )
-    check('album đăng ngay: ảnh KHÔNG temporary', 'temporary' not in seq[0][1])
+    check('an album posted now does not mark photos temporary', 'temporary' not in sent_log[0][1])
 
-    # Ảnh đơn hẹn giờ: up temporary rồi gom vào MỘT bài /feed (đường Meta ghi trong tài liệu)
-    seq.clear()
-    r_sph = await plug._publish_photo(
-        {'photo': 'https://ex.com/1.jpg', 'message': 'Một ảnh', 'schedule_at': future},
-        _CtxNoVault(),
+    # A scheduled single photo follows Meta's documented route: temporary upload, then one /feed.
+    sent_log.clear()
+    scheduled_photo = await plugin._publish_photo(
+        {'photo': 'https://ex.com/1.jpg', 'message': 'Một ảnh', 'schedule_at': later},
+        NoVault(),
     )
     check(
-        'hẹn giờ fb_page_photo: up temporary rồi /feed có giờ hẹn + caption',
-        len(seq) == 2
-        and seq[0][1].get('temporary') == 'true'
-        and seq[1][0] == 'P1/feed'
-        and seq[1][1].get('message') == 'Một ảnh'
-        and seq[1][1].get('scheduled_publish_time') == str(future)
-        and '"scheduled": true' in r_sph,
+        'scheduled fb_page_photo: temporary upload, then /feed with the time and caption',
+        len(sent_log) == 2
+        and sent_log[0][1].get('temporary') == 'true'
+        and sent_log[1][0] == 'P1/feed'
+        and sent_log[1][1].get('message') == 'Một ảnh'
+        and sent_log[1][1].get('scheduled_publish_time') == str(later)
+        and '"scheduled": true' in scheduled_photo,
     )
 
-    # fb_page_scheduled: đọc lịch chờ, sắp theo giờ đăng, kèm giờ đọc được
-    got = {}
+    # fb_page_scheduled lists waiting posts sorted by publish time, with a readable time.
+    seen = {}
 
-    async def _fake_get_sched(path, params, token):
-        got['call'] = (path, params, token)
+    async def schedule_get(path, params, token):
+        seen['call'] = (path, params, token)
         if path == 'me/accounts':
-            return pages_data
-        return {
-            'data': [
-                {'id': 'P1_B', 'message': 'sau', 'scheduled_publish_time': future + 3600},
-                {'id': 'P1_A', 'message': 'trước', 'scheduled_publish_time': float(future)},
-            ]
-        }
+            return accounts
+        waiting = [
+            {'id': 'P1_B', 'message': 'sau', 'scheduled_publish_time': later + 3600},
+            {'id': 'P1_A', 'message': 'trước', 'scheduled_publish_time': float(later)},
+        ]
+        return {'data': waiting}
 
-    old_get = plug._get
-    plug._get = _fake_get_sched
-    r_sc = await plug._scheduled({}, None)
-    plug._get = old_get
+    plugin._get = schedule_get
+    queue_text = await plugin._scheduled({}, None)
+    plugin._get = graph_get
     check(
-        'fb_page_scheduled: đọc P1/scheduled_posts bằng token Trang',
-        got['call'][0] == 'P1/scheduled_posts' and got['call'][2] == 'PTOKA',
+        'fb_page_scheduled reads P1/scheduled_posts with the Page token',
+        seen['call'][0] == 'P1/scheduled_posts' and seen['call'][2] == 'PTOKA',
     )
-    sc = json.loads(r_sc)
+    queue = json.loads(queue_text)
     check(
-        'fb_page_scheduled: sắp theo giờ đăng, có scheduled_for',
-        [r['id'] for r in sc['data']] == ['P1_A', 'P1_B']
-        and sc['data'][0].get('scheduled_for')
-        and sc['count'] == 2,
+        'fb_page_scheduled sorts by publish time and adds scheduled_for',
+        [row['id'] for row in queue['data']] == ['P1_A', 'P1_B']
+        and queue['data'][0].get('scheduled_for')
+        and queue['count'] == 2,
     )
-    check('fb_page_scheduled: KHÔNG lộ token', 'PTOKA' not in r_sc)
+    check('fb_page_scheduled never shows the token', 'PTOKA' not in queue_text)
 
-    # fb_page_edit: sửa message bài đã đăng, tự suy Trang từ post_id
-    seq.clear()
-    r_ed = await plug._edit_post({'post_id': 'P1_10', 'message': 'Nội dung sửa lại'}, None)
+    # fb_page_edit changes the message of a live post; the Page comes from post_id.
+    sent_log.clear()
+    edited = await plugin._edit_post({'post_id': 'P1_10', 'message': 'Nội dung sửa lại'}, None)
+    path, fields, token = sent_log[-1]
     check(
-        'fb_page_edit: POST {post_id} + message MỚI + token Trang',
-        seq[-1][0] == 'P1_10'
-        and seq[-1][1].get('message') == 'Nội dung sửa lại'
-        and seq[-1][2] == 'PTOKA',
+        'fb_page_edit posts the NEW message to the post id with the Page token',
+        path == 'P1_10' and fields.get('message') == 'Nội dung sửa lại' and token == 'PTOKA',
     )
-    check('fb_page_edit: trả ok', '"ok": true' in r_ed.lower())
-    r_ed_nomsg = await plug._edit_post({'post_id': 'P1_10'}, None)
-    check('fb_page_edit: thiếu message → ERROR', r_ed_nomsg.startswith('ERROR'))
-    r_ed_noid = await plug._edit_post({'message': 'x'}, None)
-    check('fb_page_edit: thiếu post_id → ERROR', r_ed_noid.startswith('ERROR'))
+    check('fb_page_edit answers ok', says_ok(edited))
+    check(
+        'fb_page_edit without a message is an ERROR',
+        (await plugin._edit_post({'post_id': 'P1_10'}, None)).startswith('ERROR'),
+    )
+    check(
+        'fb_page_edit without post_id is an ERROR',
+        (await plugin._edit_post({'message': 'x'}, None)).startswith('ERROR'),
+    )
 
-    # fb_page_delete: DELETE {post_id} bằng token Trang, tự suy Trang từ post_id.
-    # Xoá không hoàn tác được nên phải đọc bài TRƯỚC, và bài không đọc được thì
-    # KHÔNG được gọi DELETE - tránh xoá mù vào id sai.
-    dels = []
+    # fb_page_delete cannot be undone, so the post is read FIRST; a post that cannot be read
+    # must never get a DELETE (no blind delete on a wrong id).
+    deleted = []
 
-    async def _fake_delete(path, token):
-        dels.append((path, token))
+    async def graph_delete(path, token):
+        deleted.append((path, token))
         return {'success': True}
 
-    plug._delete = _fake_delete
-
-    async def _get_with_post(path, params, token):
+    async def get_known_post(path, params, token):
+        if path == 'P1_99':
+            return {'error': {'message': 'Unsupported get request'}}
         if path == 'P1_10':
             return {
                 'id': 'P1_10',
                 'message': 'Bài cũ cần xoá',
                 'created_time': '2026-07-28T01:00:00+0000',
             }
-        if path == 'P1_99':
-            return {'error': {'message': 'Unsupported get request'}}
-        return await _fake_get(path, params, token)
+        return await graph_get(path, params, token)
 
-    plug._get = _get_with_post
-
-    r_del = await plug._delete_post({'post_id': 'P1_10'}, None)
+    plugin._delete = graph_delete
+    plugin._get = get_known_post
+    gone = await plugin._delete_post({'post_id': 'P1_10'}, None)
     check(
-        'fb_page_delete: gọi DELETE đúng post_id + token Trang',
-        dels and dels[-1][0] == 'P1_10' and dels[-1][1] == 'PTOKA',
+        'fb_page_delete sends DELETE for that post_id with the Page token',
+        bool(deleted) and deleted[-1] == ('P1_10', 'PTOKA'),
     )
     check(
-        'fb_page_delete: trả ok + kèm nội dung vừa xoá để đối chiếu',
-        '"ok": true' in r_del.lower() and 'Bài cũ cần xoá' in r_del,
+        'fb_page_delete answers ok and quotes what was deleted',
+        says_ok(gone) and 'Bài cũ cần xoá' in gone,
     )
-    check('fb_page_delete: nói rõ không khôi phục được', 'KHÔNG khôi phục' in r_del)
-
-    n_before = len(dels)
-    r_del_bad = await plug._delete_post({'post_id': 'P1_99'}, None)
+    check('fb_page_delete says it cannot be restored', 'KHÔNG khôi phục' in gone)
+    deletes_so_far = len(deleted)
+    unreadable_post = await plugin._delete_post({'post_id': 'P1_99'}, None)
     check(
-        'fb_page_delete: bài không đọc được → ERROR và KHÔNG gọi DELETE',
-        r_del_bad.startswith('ERROR') and len(dels) == n_before,
+        'fb_page_delete on an unreadable post is an ERROR and sends no DELETE',
+        unreadable_post.startswith('ERROR') and len(deleted) == deletes_so_far,
     )
+    check(
+        'fb_page_delete without post_id is an ERROR',
+        (await plugin._delete_post({}, None)).startswith('ERROR'),
+    )
+    plugin._get = graph_get
 
-    r_del_noid = await plug._delete_post({}, None)
-    check('fb_page_delete: thiếu post_id → ERROR', r_del_noid.startswith('ERROR'))
-    plug._get = _fake_get
-
-    # Nhiều Trang: không chỉ rõ → lỗi kèm danh sách; chỉ rõ tên → chọn đúng
-    pages_data['data'].append(
+    # Several Pages: no name gives an error listing them; a name picks the right one.
+    accounts['data'].append(
         {'id': 'P2', 'name': 'Shop B', 'category': 'Retail', 'access_token': 'PTOKB'}
     )
-    _, _, _, err_multi = await plug._resolve_page({}, 'USERTOK')
+    *_unused, ambiguous = await plugin._resolve_page({}, 'USERTOK')
     check(
-        '_resolve_page: nhiều Trang mà không chỉ rõ → ERROR liệt kê Trang',
-        err_multi
-        and err_multi.startswith('ERROR')
-        and 'Shop A' in err_multi
-        and 'Shop B' in err_multi,
+        '_resolve_page with several Pages and no choice is an ERROR listing them',
+        bool(ambiguous)
+        and ambiguous.startswith('ERROR')
+        and 'Shop A' in ambiguous
+        and 'Shop B' in ambiguous,
     )
-    pid2, ptok2, _, err2 = await plug._resolve_page({'page': 'Shop B'}, 'USERTOK')
-    check('_resolve_page: khớp theo tên Trang', pid2 == 'P2' and ptok2 == 'PTOKB' and err2 is None)
-
-    # format lỗi Graph
+    page_id, page_token, _name, problem = await plugin._resolve_page({'page': 'Shop B'}, 'USERTOK')
     check(
-        '_fmt: lỗi Graph → ERROR message',
-        plug._fmt({'error': {'message': 'boom'}}).startswith('ERROR: Facebook API: boom'),
+        '_resolve_page matches a Page by name',
+        (page_id, page_token, problem) == ('P2', 'PTOKB', None),
     )
 
+    check(
+        '_fmt turns a Graph error into an ERROR line',
+        plugin._fmt({'error': {'message': 'boom'}}).startswith('ERROR: Facebook API: boom'),
+    )
 
-asyncio.run(handler_tests())
+
+asyncio.run(single_connection_handlers())
 
 
-# ---- 4. One connection: no facebook-pages connection -> the Pages of the Messenger card ----
-spec2 = importlib.util.spec_from_file_location(
-    'meta_pages_graph_msc', str(ROOT / 'system' / 'plugins' / 'meta-pages-graph' / 'plugin.py')
-)
-plug2 = importlib.util.module_from_spec(spec2)
-spec2.loader.exec_module(plug2)
+# With no facebook-pages connection, the Pages of the Messenger card are used instead.
+messenger_plugin = load_plugin('meta_pages_graph_msc')
 import channel_accounts  # noqa: E402
 
-aid, _loi = channel_accounts.create_account(
+MESSENGER_PAGE = '1234567890123'
+_account, _err = channel_accounts.create_account(
     {
         'channel': 'messenger',
-        'token': '1234567890123 EAApagetokenmessenger' + 'x' * 40 + ' ' + 'd' * 32,
-        'external_id': '1234567890123',
+        'token': f'{MESSENGER_PAGE} EAApagetokenmessenger{"x" * 40} {"d" * 32}',
+        'external_id': MESSENGER_PAGE,
         'meta': {'bot_name': 'Shop Messenger'},
         'label': 'Shop Messenger',
     }
 )
 
 
-async def messenger_tests():
-    plug2._connected_id = lambda: None
-    check('one connection: _check passes with a Page on the Messenger card', plug2._check() is None)
-    tok = await plug2._token()
-    check('one connection: _token points at the Messenger card', tok == plug2.MESSENGER)
-    pages, err = await plug2._pages(tok)
+async def messenger_card_only():
+    p = messenger_plugin
+    p._connected_id = lambda: None
+    check('one connection: the gate passes with a Page on the Messenger card', p._check() is None)
+    token = await p._token()
+    check('one connection: _token points at the Messenger card', token == p.MESSENGER)
+    pages, problem = await p._pages(token)
+    only = pages[0] if pages and len(pages) == 1 else {}
     check(
         'one connection: the Page comes from the Messenger account, with its Page token',
-        err is None
-        and len(pages) == 1
-        and pages[0]['id'] == '1234567890123'
-        and pages[0]['name'] == 'Shop Messenger'
-        and pages[0]['access_token'].startswith('EAApagetokenmessenger'),
+        problem is None
+        and (only.get('id'), only.get('name')) == (MESSENGER_PAGE, 'Shop Messenger')
+        and only.get('access_token', '').startswith('EAApagetokenmessenger'),
     )
-    calls = {}
 
-    async def _fake_get(path, params, token):
-        calls.setdefault('get', []).append(path)
+    gets, last_post = [], {}
+
+    async def graph_get(path, params, token):
+        gets.append(path)
         return {'data': []}
 
-    async def _fake_post(path, data, token):
-        calls['post'] = (path, data, token)
+    async def graph_post(path, data, token):
+        last_post['call'] = (path, data, token)
         return {'id': 'NEW'}
 
-    plug2._get, plug2._post = _fake_get, _fake_post
-    await plug2._publish({'message': 'Chào cả nhà'}, None)
+    p._get, p._post = graph_get, graph_post
+    await p._publish({'message': 'Chào cả nhà'}, None)
+    path, _data, token = last_post['call']
     check(
-        'one connection: posting uses the Page token, no /me/accounts call',
-        calls['post'][0] == '1234567890123/feed'
-        and calls['post'][2].startswith('EAApagetokenmessenger')
-        and 'me/accounts' not in calls.get('get', []),
+        'one connection: posting uses the Page token and never calls /me/accounts',
+        path == f'{MESSENGER_PAGE}/feed'
+        and token.startswith('EAApagetokenmessenger')
+        and 'me/accounts' not in gets,
     )
-    r = await plug2._list({}, None)
+    listing = await p._list({}, None)
     check(
         'one connection: fb_pages_list shows the Page and never its token',
-        'Shop Messenger' in r and 'EAApagetokenmessenger' not in r,
+        'Shop Messenger' in listing and 'EAApagetokenmessenger' not in listing,
     )
+    denied = p._fmt({'error': {'code': 200, 'message': '(#200) not allowed'}})
     check(
         'one connection: a missing posting permission says how to fix it',
-        'pages_manage_posts'
-        in plug2._fmt({'error': {'code': 200, 'message': '(#200) not allowed'}}),
+        'pages_manage_posts' in denied,
     )
-    # A facebook-pages connection still wins when present.
-    plug2._connected_ids = lambda: ['cfbp']
+
+    # A real facebook-pages connection still takes precedence.
+    p._connected_ids = lambda: ['cfbp']
     import oauth_mcp
 
-    async def _hdr(cid):
+    async def bearer(connection_id):
         return {'Authorization': 'Bearer USERTOK2'}
 
-    orig = oauth_mcp.auth_headers
-    oauth_mcp.auth_headers = _hdr
+    saved = oauth_mcp.auth_headers
+    oauth_mcp.auth_headers = bearer
     try:
         check(
             'one connection: an existing facebook-pages connection still wins',
-            await plug2._token() == 'USERTOK2',
+            await p._token() == 'USERTOK2',
         )
     finally:
-        oauth_mcp.auth_headers = orig
+        oauth_mcp.auth_headers = saved
 
 
-asyncio.run(messenger_tests())
+asyncio.run(messenger_card_only())
 
 
-# ---- 5. Several facebook-pages connections: every enabled sign-in is used, a disabled one never ----
-spec3 = importlib.util.spec_from_file_location(
-    'meta_pages_graph_multi', str(ROOT / 'system' / 'plugins' / 'meta-pages-graph' / 'plugin.py')
-)
-plug3 = importlib.util.module_from_spec(spec3)
-spec3.loader.exec_module(plug3)
+# Several facebook-pages connections: every enabled sign-in is used, a disabled one never.
+multi_plugin = load_plugin('meta_pages_graph_multi')
 
 
-async def multi_connection_tests():
+def pages_reply(*pages):
+    return {'data': [{'id': pid, 'name': name, 'access_token': tok} for pid, name, tok in pages]}
+
+
+async def several_connections():
     import mcp_store
     import oauth_mcp
 
-    conns = [
+    p = multi_plugin
+    connections = [
         {'id': 'A', 'connector_id': 'facebook-pages', 'enabled': True},
         {'id': 'B', 'connector_id': 'facebook-pages', 'enabled': True},
         {'id': 'C', 'connector_id': 'facebook-pages', 'enabled': True},  # never signed in
         {'id': 'X', 'connector_id': 'google-sheets', 'enabled': True},
     ]
     signed_in = {'A', 'B', 'X'}
-    asked = []
+    by_user_token = {
+        'TOKA': pages_reply(('PA', 'Shop A', 'PTOKA'), ('PS', 'Shared', 'PTOKS_A')),
+        'TOKB': pages_reply(('PB', 'Shop B', 'PTOKB'), ('PS', 'Shared', 'PTOKS_B')),
+    }
+    requests = []
 
-    async def _hdr(cid):
-        return {'Authorization': 'Bearer TOK' + cid}
+    async def bearer(connection_id):
+        return {'Authorization': f'Bearer TOK{connection_id}'}
 
-    async def _fake_get(path, params, token):
-        asked.append((path, token))
-        if path == 'me/accounts':
-            if token == 'TOKA':
-                return {
-                    'data': [
-                        {'id': 'PA', 'name': 'Shop A', 'access_token': 'PTOKA'},
-                        {'id': 'PS', 'name': 'Shared', 'access_token': 'PTOKS_A'},
-                    ]
-                }
-            if token == 'TOKB':
-                return {
-                    'data': [
-                        {'id': 'PB', 'name': 'Shop B', 'access_token': 'PTOKB'},
-                        {'id': 'PS', 'name': 'Shared', 'access_token': 'PTOKS_B'},
-                    ]
-                }
-            return {'error': {'message': 'bad token'}}
-        return {'data': [{'id': path, 'message': 'post'}]}
+    async def graph_get(path, params, token):
+        requests.append((path, token))
+        if path != 'me/accounts':
+            return {'data': [{'id': path, 'message': 'post'}]}
+        return by_user_token.get(token, {'error': {'message': 'bad token'}})
 
-    orig = (mcp_store.list_connections, oauth_mcp.status, oauth_mcp.auth_headers)
-    mcp_store.list_connections = lambda: [dict(c) for c in conns]
+    saved = (mcp_store.list_connections, oauth_mcp.status, oauth_mcp.auth_headers)
+    mcp_store.list_connections = lambda: [dict(row) for row in connections]
     oauth_mcp.status = lambda cid: {'connected': cid in signed_in}
-    oauth_mcp.auth_headers = _hdr
-    plug3._get = _fake_get
-    plug3._messenger_pages = lambda: []
+    oauth_mcp.auth_headers = bearer
+    p._get = graph_get
+    p._messenger_pages = lambda: []
     try:
         check(
             'several connections: every enabled, signed-in one is used, in order',
-            plug3._connected_ids() == ['A', 'B'] and plug3._connected_id() == 'A',
+            p._connected_ids() == ['A', 'B'] and p._connected_id() == 'A',
         )
-        tok = await plug3._token()
-        check('several connections: one token per connection', tok == ('TOKA', 'TOKB'))
-        pages, err = await plug3._pages(tok)
+        tokens = await p._token()
+        check('several connections: one token per connection', tokens == ('TOKA', 'TOKB'))
+        pages, problem = await p._pages(tokens)
         check(
             'several connections: the Pages of both sign-ins, a shared Page once',
-            err is None and [p['id'] for p in pages] == ['PA', 'PS', 'PB'],
+            problem is None and [page['id'] for page in pages] == ['PA', 'PS', 'PB'],
         )
-        r = await plug3._list({}, None)
+        listing = await p._list({}, None)
         check(
             'several connections: fb_pages_list shows both and no token',
-            'Shop A' in r and 'Shop B' in r and 'PTOK' not in r and 'TOKA' not in r,
+            'Shop A' in listing
+            and 'Shop B' in listing
+            and 'PTOK' not in listing
+            and 'TOKA' not in listing,
         )
-        asked.clear()
-        r = await plug3._posts({'page_id': 'PB'}, None)
+        requests.clear()
+        feed = await p._posts({'page_id': 'PB'}, None)
         check(
             'several connections: a Page of the SECOND connection is read with its own Page token',
-            ('PB/feed', 'PTOKB') in asked and not r.startswith('ERROR'),
+            ('PB/feed', 'PTOKB') in requests and not feed.startswith('ERROR'),
         )
-        # A turned OFF: its token is never used, and its Pages are gone.
-        conns[0]['enabled'] = False
-        asked.clear()
-        check('a disabled connection is skipped', plug3._connected_ids() == ['B'])
+
+        # Switching A off: its token is never sent and its Pages disappear.
+        connections[0]['enabled'] = False
+        requests.clear()
+        check('a disabled connection is skipped', p._connected_ids() == ['B'])
         check(
             'a disabled connection: the remaining one gives a plain token',
-            await plug3._token() == 'TOKB',
+            await p._token() == 'TOKB',
         )
-        r = await plug3._list({}, None)
+        listing = await p._list({}, None)
         check(
             'a disabled connection: its token is never sent and its Pages are not listed',
-            'Shop B' in r and 'Shop A' not in r and all(t != 'TOKA' for _p, t in asked),
+            'Shop B' in listing
+            and 'Shop A' not in listing
+            and 'TOKA' not in {token for _path, token in requests},
         )
-        # All off: nothing connected (no Messenger card either).
-        conns[1]['enabled'] = False
+
+        # Everything off, and no Messenger card either: nothing is connected.
+        connections[1]['enabled'] = False
         check(
             'every connection disabled: not connected',
-            plug3._connected_id() is None
-            and await plug3._token() is None
-            and 'Chưa nối Fanpage' in (plug3._check() or ''),
+            p._connected_id() is None
+            and await p._token() is None
+            and 'Chưa nối Fanpage' in (p._check() or ''),
         )
-        # One sign-in broken: the other still answers; both broken: the error comes out.
-        conns[0]['enabled'] = conns[1]['enabled'] = True
-        pages, err = await plug3._pages(('TOKBAD', 'TOKB'))
+
+        # One broken sign-in leaves the other's Pages; two broken ones surface the error.
+        connections[0]['enabled'] = connections[1]['enabled'] = True
+        pages, problem = await p._pages(('TOKBAD', 'TOKB'))
         check(
             "one failing sign-in does not hide the other's Pages",
-            err is None and [p['id'] for p in pages] == ['PB', 'PS'],
+            problem is None and [page['id'] for page in pages] == ['PB', 'PS'],
         )
-        pages, err = await plug3._pages(('TOKBAD', 'TOKBAD2'))
+        pages, problem = await p._pages(('TOKBAD', 'TOKBAD2'))
         check(
             'every sign-in failing: the error is reported',
-            pages is None and 'bad token' in str(err),
+            pages is None and 'bad token' in str(problem),
         )
     finally:
-        mcp_store.list_connections, oauth_mcp.status, oauth_mcp.auth_headers = orig
+        mcp_store.list_connections, oauth_mcp.status, oauth_mcp.auth_headers = saved
 
 
-asyncio.run(multi_connection_tests())
+asyncio.run(several_connections())
 
 
-# Reels upload streams the file in pieces (a 1GB video must not sit in memory whole) and declares its size.
-def _check_rupload_streams():
-    import asyncio as _aio
-    import tempfile as _tf
-    import httpx as _httpx
+async def gather(stream):
+    return [piece async for piece in stream]
 
-    seen = {}
 
-    def _handler(request):
-        seen['body'] = request.read()
-        seen['headers'] = dict(request.headers)
-        seen['url'] = str(request.url)
-        return _httpx.Response(200, json={'success': True})
+def rupload_streams_the_file():
+    """A Reel upload reads the file in pieces (a 1GB video must not sit in memory) and sends its size."""
+    import httpx
 
-    real_client = _httpx.AsyncClient
+    captured = {}
 
-    class _Client(real_client):
-        def __init__(self, *a, **k):
-            k['transport'] = _httpx.MockTransport(_handler)
-            super().__init__(*a, **k)
+    def answer(request):
+        captured.update(body=request.read(), headers=dict(request.headers), url=str(request.url))
+        return httpx.Response(200, json={'success': True})
 
-    data = bytes(range(256)) * 9000  # ~2.3MB: more than two pieces
-    with _tf.TemporaryDirectory() as d:
-        fp = Path(d) / 'clip.mp4'
-        fp.write_bytes(data)
-        pieces = _aio.run(_collect(plug._file_chunks(fp)))
-        _httpx.AsyncClient = _Client
+    RealClient = httpx.AsyncClient
+
+    class MockedClient(RealClient):
+        def __init__(self, *args, **kwargs):
+            kwargs['transport'] = httpx.MockTransport(answer)
+            super().__init__(*args, **kwargs)
+
+    payload = bytes(range(256)) * 9000  # about 2.3MB, so more than two pieces
+    with tempfile.TemporaryDirectory() as folder:
+        clip = Path(folder) / 'clip.mp4'
+        clip.write_bytes(payload)
+        pieces = asyncio.run(gather(plugin._file_chunks(clip)))
+        httpx.AsyncClient = MockedClient
         try:
-            out = _aio.run(_real_rupload('R9', fp, '', 'tok'))
+            result = asyncio.run(genuine_rupload('R9', clip, '', 'tok'))
         finally:
-            _httpx.AsyncClient = real_client
+            httpx.AsyncClient = RealClient
     check(
         'rupload: the file is read in pieces, not whole',
-        len(pieces) == 3 and b''.join(pieces) == data,
+        len(pieces) == 3 and b''.join(pieces) == payload,
     )
     check(
         'rupload: the whole file arrives with its size',
-        out.get('success')
-        and seen.get('body') == data
-        and seen['headers'].get('file_size') == str(len(data)),
+        result.get('success')
+        and captured.get('body') == payload
+        and captured['headers'].get('file_size') == str(len(payload)),
     )
+    api_version = plugin.GRAPH.rsplit('/', 1)[-1]
     check(
-        'rupload: same API version as GRAPH',
-        seen.get('url', '').endswith(plug.GRAPH.rsplit('/', 1)[-1] + '/R9'),
+        'rupload: same API version as GRAPH', captured.get('url', '').endswith(f'{api_version}/R9')
     )
 
 
-async def _collect(agen):
-    return [x async for x in agen]
+rupload_streams_the_file()
 
-
-_check_rupload_streams()
-
-if _fails:
-    print(f'\nFAIL - {len(_fails)} test: {_fails}')
+if failed:
+    print(f'\nFAIL - {len(failed)} test: {failed}')
     sys.exit(1)
 print('\nOK - test_meta_pages: tất cả pass')

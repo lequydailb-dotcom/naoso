@@ -1,20 +1,20 @@
-"""Link CHIA SẺ CÔNG KHAI một file trong brain.
+"""Public SHARE links for a single file in the brain.
 
     python tests/run.py share_link
 
-Yêu cầu: trong khung mở file cần một nút Chia sẻ, cho ra đường link mà gửi cho ai
-họ cũng xem được, và xem được BẢN HOÀN THIỆN - .html chạy thật, .md hiện đậm nghiêng với ảnh.
-Mục đích là làm vài ứng dụng nhỏ rồi gửi cho người khác xem ngay.
+What the owner asked for: a Share button in the file viewer that hands out a link anyone can
+open, showing the FINISHED result (.html actually runs, .md shows bold, italics and images), so
+small apps can be passed around straight away.
 
-Đây là mặt tiền CÔNG KHAI đầu tiên của Naota chạm vào file trong brain, nên phần lớn test này
-là test an toàn chứ không phải test tính năng:
+This is the first public door Naota opens onto brain files, so most of what follows guards
+safety rather than features:
 
-  1. "/s/" trong danh sách đường công khai PHẢI có gạch chéo cuối. Hàng rào so bằng
-     `path.startswith`, nên khai "/s" là mở toang /settings, /skills, /sessions, /stt.
-  2. Token phải không đoán được, và thu hồi phải chết hẳn.
-  3. Tài nguyên kèm theo bó trong thư mục chứa file (cộng attachments), không cho đọc cả brain.
-  4. Trang trả về phải mang header cách ly, không thì một file .html do AI viết ra, mở bởi
-     chính chủ lúc đang đăng nhập, sẽ chạy cùng gốc với dashboard.
+  1. The public prefix "/s/" must keep its trailing slash. The auth fence compares with
+     `path.startswith`, so a bare "/s" would also expose /settings, /skills, /sessions, /stt.
+  2. Tokens must be unguessable, and a revoked token must be fully dead.
+  3. Companion files stay inside the shared file's folder (plus attachments), never the brain.
+  4. Pages carry isolation headers, otherwise an AI-written .html opened by the signed-in owner
+     would run on the dashboard's own origin.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,419 +28,382 @@ os.environ['NAOTA_STATE_DIR'] = _STATE
 os.environ['BRAINS_DIR'] = _BRAINS
 
 BRAIN = os.path.join(_BRAINS, 'brain')
+PNG = b'\x89PNG\r\n\x1a\n'
+
+
+def put(rel, content):
+    """Write one fixture file under BRAIN, creating its folder; bytes go in binary mode."""
+    full = os.path.join(BRAIN, *rel.split('/'))
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    if isinstance(content, bytes):
+        with open(full, 'wb') as fh:
+            fh.write(content)
+    else:
+        with open(full, 'w', encoding='utf-8') as fh:
+            fh.write(content)
+
+
 os.makedirs(os.path.join(BRAIN, 'attachments'), exist_ok=True)
 os.makedirs(os.path.join(BRAIN, 'rieng'), exist_ok=True)
-with open(os.path.join(BRAIN, 'ghi-chu.md'), 'w', encoding='utf-8') as f:
-    f.write(
-        '# Tiêu đề\n\nChữ **đậm** và *nghiêng*.\n\n![hình](attachments/a.png)\n\n'
-        '- mục một\n- mục hai\n'
-    )
-with open(os.path.join(BRAIN, 'app.html'), 'w', encoding='utf-8') as f:
-    f.write('<!doctype html><h1>App nhỏ</h1><script>window.CHAY=1</script>')
-with open(os.path.join(BRAIN, 'ghi.txt'), 'w', encoding='utf-8') as f:
-    f.write('dong mot <b>khong phai the</b>\ndong hai')
-with open(os.path.join(BRAIN, 'attachments', 'a.png'), 'wb') as f:
-    f.write(b'\x89PNG\r\n\x1a\n' + b'0' * 40)
-with open(os.path.join(BRAIN, 'rieng', 'kin.md'), 'w', encoding='utf-8') as f:
-    f.write('khong duoc lo')
-with open(os.path.join(BRAIN, 'hang-xom.md'), 'w', encoding='utf-8') as f:
-    f.write('ghi chu khac, cung thu muc')
-# Ghi chú nằm trong THƯ MỤC CON, ảnh nằm ngay cạnh nó. Đây là cách người ta viết note thật
-# (và là chỗ Naota từng hỏng: mọi đường dẫn tương đối bị tính theo GỐC BRAIN).
-os.makedirs(os.path.join(BRAIN, '06 - Sources', 'hinh'), exist_ok=True)
-with open(os.path.join(BRAIN, '06 - Sources', 'bai-viet.md'), 'w', encoding='utf-8') as f:
-    f.write('# Bài\n\n![cạnh note](anh-canh-note.png)\n\n![thư mục con](hinh/trong-hinh.png)\n')
-for _t in ('anh-canh-note.png',):
-    with open(os.path.join(BRAIN, '06 - Sources', _t), 'wb') as f:
-        f.write(b'\x89PNG\r\n\x1a\n' + b'0' * 20)
-with open(os.path.join(BRAIN, '06 - Sources', 'hinh', 'trong-hinh.png'), 'wb') as f:
-    f.write(b'\x89PNG\r\n\x1a\n' + b'0' * 20)
-with open(os.path.join(BRAIN, '06 - Sources', 'ghi-chu-khac.md'), 'w', encoding='utf-8') as f:
-    f.write('khong duoc lo qua link chia se')
-
-os.makedirs(os.path.join(BRAIN, 'assets'), exist_ok=True)
-with open(os.path.join(BRAIN, 'assets', 'style.css'), 'w', encoding='utf-8') as f:
-    f.write('body{color:red}')
+_NOTE_MD = (
+    '# Tiêu đề\n\nChữ **đậm** và *nghiêng*.\n\n![hình](attachments/a.png)\n\n'
+    '- mục một\n- mục hai\n'
+)
+put('ghi-chu.md', _NOTE_MD)
+put('app.html', '<!doctype html><h1>App nhỏ</h1><script>window.CHAY=1</script>')
+put('ghi.txt', 'dong mot <b>khong phai the</b>\ndong hai')
+put('attachments/a.png', PNG + b'0' * 40)
+put('rieng/kin.md', 'khong duoc lo')
+put('hang-xom.md', 'ghi chu khac, cung thu muc')
+# A note living in a SUBFOLDER with its picture right beside it: how real notes are written,
+# and where Naota once broke (every relative path was resolved from the BRAIN ROOT).
+put(
+    '06 - Sources/bai-viet.md',
+    '# Bài\n\n![cạnh note](anh-canh-note.png)\n\n![thư mục con](hinh/trong-hinh.png)\n',
+)
+put('06 - Sources/anh-canh-note.png', PNG + b'0' * 20)
+put('06 - Sources/hinh/trong-hinh.png', PNG + b'0' * 20)
+put('06 - Sources/ghi-chu-khac.md', 'khong duoc lo qua link chia se')
+put('assets/style.css', 'body{color:red}')
 
 from fastapi.testclient import TestClient  # noqa: E402
 import share_render  # noqa: E402
-import share_store  # noqa: E402
+import share_store  # noqa: E402,F401
 import main  # noqa: E402
 
 _fails = []
 
 
 def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
-    if not cond:
-        _fails.append(name)
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + ('' if extra is None else f'  [{extra}]'))
+    _fails.append(name)
 
 
-# base_url localhost: web_security chặn Host lạ khi chưa bật cổng đăng nhập.
+# localhost base_url: web_security rejects unknown Host headers while the sign-in gate is off.
 cl = TestClient(main.app, base_url='http://localhost')
 
 
-# ============ 1. AN TOÀN: đường công khai không được nuốt đường khác ============
-check('"/s/" khai KÈM gạch chéo cuối', '/s/' in main._AUTH_PUBLIC_PREFIX)
-check(
-    'KHÔNG khai "/s" trần (sẽ mở công khai /settings, /skills, /sessions...)',
-    '/s' not in main._AUTH_PUBLIC_PREFIX,
-)
-# Phép thử có quyền lực thật: mô phỏng đúng phép so của hàng rào.
-_nuot = [
-    d
-    for d in ('/settings', '/skills', '/sessions', '/stt', '/share/list', '/share/create')
-    if any(d.startswith(p) for p in main._AUTH_PUBLIC_PREFIX)
-]
-check('không đường nội bộ nào lọt vào diện công khai', not _nuot, ', '.join(_nuot))
+def share(path):
+    """POST /share/create for one brain file and return the decoded JSON."""
+    return cl.post('/share/create', json={'brain': BRAIN, 'path': path}).json()
 
 
-# ============ 2. Tạo link ============
-r = cl.post('/share/create', json={'brain': BRAIN, 'path': 'ghi-chu.md'})
-d = r.json()
-check('tạo được link', r.status_code == 200 and d.get('ok') is True, r.text[:120])
-TOK = d.get('token', '')
+def status(url, **params):
+    return cl.get(url, params=params or None).status_code
+
+
+def asset(token, rel):
+    return status(f'/s/{token}/asset', p=rel)
+
+
+def csp(resp):
+    return resp.headers.get('content-security-policy') or ''
+
+
+# ---- 1. SAFETY: the public prefix must not swallow other routes ----
+public = main._AUTH_PUBLIC_PREFIX
+check('"/s/" khai KÈM gạch chéo cuối', '/s/' in public)
+check('KHÔNG khai "/s" trần (sẽ mở công khai /settings, /skills, /sessions...)', '/s' not in public)
+# The real test: replay exactly the comparison the fence performs.
+internal = ('/settings', '/skills', '/sessions', '/stt', '/share/list', '/share/create')
+leaked = [route for route in internal if any(route.startswith(pre) for pre in public)]
+check('không đường nội bộ nào lọt vào diện công khai', not leaked, ', '.join(leaked))
+
+
+# ---- 2. Creating a link ----
+first = cl.post('/share/create', json={'brain': BRAIN, 'path': 'ghi-chu.md'})
+payload = first.json()
+check('tạo được link', first.status_code == 200 and payload.get('ok') is True, first.text[:120])
+TOK = payload.get('token', '')
 check('token đủ dài để không đoán được', len(TOK) >= 20, f'{len(TOK)} ký tự')
 check(
     'trả ĐƯỜNG DẪN tương đối, không phải URL tuyệt đối dựng từ header Host',
-    d.get('path') == '/s/' + TOK,
-    d.get('path'),
+    payload.get('path') == '/s/' + TOK,
+    payload.get('path'),
 )
 check(
     'bấm Chia sẻ lần hai trả ĐÚNG link cũ, không đẻ link mới',
-    cl.post('/share/create', json={'brain': BRAIN, 'path': 'ghi-chu.md'}).json().get('token')
-    == TOK,
+    share('ghi-chu.md').get('token') == TOK,
 )
-check(
-    '/share/of biết file này đã có link',
-    (
-        cl.get('/share/of', params={'brain': BRAIN, 'path': 'ghi-chu.md'}).json().get('share') or {}
-    ).get('token')
-    == TOK,
-)
+known = cl.get('/share/of', params={'brain': BRAIN, 'path': 'ghi-chu.md'}).json().get('share')
+check('/share/of biết file này đã có link', (known or {}).get('token') == TOK)
 
 
-# ============ 3. Trang .md: BẢN HOÀN THIỆN, không phải mã nguồn ============
-p = cl.get('/s/' + TOK)
-check('mở được trang .md', p.status_code == 200, p.status_code)
-body = p.text
-check('in đậm ra thẻ strong', '<strong>đậm</strong>' in body)
-check('in nghiêng ra thẻ em', '<em>nghiêng</em>' in body)
-check('tiêu đề ra thẻ h1', '<h1>Tiêu đề</h1>' in body)
-check('danh sách ra thẻ ul/li', '<li>mục một</li>' in body)
+# ---- 3. The .md page is the FINISHED view, not the source ----
+page = cl.get('/s/' + TOK)
+check('mở được trang .md', page.status_code == 200, page.status_code)
+html = page.text
+for label, fragment in (
+    ('in đậm ra thẻ strong', '<strong>đậm</strong>'),
+    ('in nghiêng ra thẻ em', '<em>nghiêng</em>'),
+    ('tiêu đề ra thẻ h1', '<h1>Tiêu đề</h1>'),
+    ('danh sách ra thẻ ul/li', '<li>mục một</li>'),
+):
+    check(label, fragment in html)
 check(
     'ảnh trỏ qua chính token đang xem, không phải /files/raw',
-    f'/s/{TOK}/asset?p=attachments' in body and '/files/raw' not in body,
+    f'/s/{TOK}/asset?p=attachments' in html and '/files/raw' not in html,
 )
-check('KHÔNG lộ mã nguồn markdown thô', '**đậm**' not in body)
+check('KHÔNG lộ mã nguồn markdown thô', '**đậm**' not in html)
 check(
     'trang .md cách ly ở mức chặt nhất (không cần script)',
-    p.headers.get('content-security-policy') == share_render.CSP_TINH,
-    p.headers.get('content-security-policy'),
+    page.headers.get('content-security-policy') == share_render.CSP_TINH,
+    page.headers.get('content-security-policy'),
 )
-check('và trang .md thật sự KHÔNG chứa script nào', '<script' not in body.lower())
+check('và trang .md thật sự KHÔNG chứa script nào', '<script' not in html.lower())
 
 
-# ============ 4. Trang .html: chạy thật, nhưng trong hộp cách ly ============
-th = cl.post('/share/create', json={'brain': BRAIN, 'path': 'app.html'}).json()
-h = cl.get('/s/' + th['token'])
-check('mở được trang .html', h.status_code == 200)
-check('giao diện chạy thật, trả nguyên văn HTML người dùng', '<h1>App nhỏ</h1>' in h.text)
-_csp = h.headers.get('content-security-policy') or ''
-check('có sandbox', 'sandbox' in _csp, _csp)
-check('cho chạy script (để app nhỏ hoạt động)', 'allow-scripts' in _csp, _csp)
+# ---- 4. The .html page runs for real, but inside an isolation box ----
+app_page = cl.get('/s/' + share('app.html')['token'])
+policy = csp(app_page)
+check('mở được trang .html', app_page.status_code == 200)
+check('giao diện chạy thật, trả nguyên văn HTML người dùng', '<h1>App nhỏ</h1>' in app_page.text)
+check('có sandbox', 'sandbox' in policy, policy)
+check('cho chạy script (để app nhỏ hoạt động)', 'allow-scripts' in policy, policy)
 check(
     'KHÔNG allow-same-origin - đây là chốt chặn chính, thiếu nó thì sandbox vô nghĩa '
     'và file .html đọc được cookie đăng nhập của người mở',
-    'allow-same-origin' not in _csp,
-    _csp,
+    'allow-same-origin' not in policy,
+    policy,
 )
-check('có nosniff', h.headers.get('x-content-type-options') == 'nosniff')
+check('có nosniff', app_page.headers.get('x-content-type-options') == 'nosniff')
 
 
-# ============ 5. Trang .txt: giữ nguyên văn, không diễn giải thành thẻ ============
-tt = cl.post('/share/create', json={'brain': BRAIN, 'path': 'ghi.txt'}).json()
-t = cl.get('/s/' + tt['token'])
-check('mở được trang .txt', t.status_code == 200)
+# ---- 5. The .txt page stays verbatim, tags are not interpreted ----
+txt_page = cl.get('/s/' + share('ghi.txt')['token'])
+check('mở được trang .txt', txt_page.status_code == 200)
+escaped = '&lt;b&gt;khong phai the&lt;/b&gt;' in txt_page.text
 check(
     '.txt giữ nguyên văn, thẻ trong file bị escape chứ không chạy',
-    '&lt;b&gt;khong phai the&lt;/b&gt;' in t.text and '<b>khong phai the</b>' not in t.text,
+    escaped and '<b>khong phai the</b>' not in txt_page.text,
 )
 
 
-# ============ 6. Tài nguyên kèm theo: đúng phạm vi, không hơn ============
-a = cl.get(f'/s/{TOK}/asset', params={'p': 'attachments/a.png'})
+# ---- 6. Companion files: the right scope and nothing wider ----
+pic = cl.get(f'/s/{TOK}/asset', params={'p': 'attachments/a.png'})
 check(
     'ảnh trong attachments xem được',
-    a.status_code == 200 and 'image' in (a.headers.get('content-type') or ''),
+    pic.status_code == 200 and 'image' in (pic.headers.get('content-type') or ''),
 )
-check(
-    'traversal ra ngoài brain bị chặn',
-    cl.get(f'/s/{TOK}/asset', params={'p': '../../../etc/passwd'}).status_code == 404,
-)
-check(
-    'file ở thư mục KHÁC trong brain không đọc được qua token',
-    cl.get(f'/s/{TOK}/asset', params={'p': 'rieng/kin.md'}).status_code == 404,
-)
-# Luật LOẠI FILE, khoá riêng. Ghi chú .md nằm CÙNG thư mục với file được chia sẻ cũng không
-# được đọc: đây chính là lỗ mà phép thử trên bắt được lúc mới viết xong.
+check('traversal ra ngoài brain bị chặn', asset(TOK, '../../../etc/passwd') == 404)
+check('file ở thư mục KHÁC trong brain không đọc được qua token', asset(TOK, 'rieng/kin.md') == 404)
+# The FILE-TYPE rule is its own lock: a .md note in the SAME folder as the shared file must stay
+# closed too. That is the hole this check caught when the feature was first written.
 check(
     'tài liệu .md nằm cùng thư mục cũng KHÔNG đọc được (luật loại file)',
-    cl.get(f'/s/{TOK}/asset', params={'p': 'hang-xom.md'}).status_code == 404,
+    asset(TOK, 'hang-xom.md') == 404,
 )
 check(
     'nhưng css trong thư mục con thì được (trang .html cần nó)',
-    cl.get(f'/s/{TOK}/asset', params={'p': 'assets/style.css'}).status_code == 200,
+    asset(TOK, 'assets/style.css') == 200,
 )
 
 
-# ============ 7. Thu hồi ============
-check('token bịa ra trả 404', cl.get('/s/khong-he-ton-tai').status_code == 404)
+# ---- 7. Revoking ----
+check('token bịa ra trả 404', status('/s/khong-he-ton-tai') == 404)
 cl.post('/share/revoke', json={'token': TOK})
-check('thu hồi xong link chết hẳn', cl.get('/s/' + TOK).status_code == 404)
-check(
-    'và tài nguyên của nó cũng chết theo',
-    cl.get(f'/s/{TOK}/asset', params={'p': 'attachments/a.png'}).status_code == 404,
-)
+check('thu hồi xong link chết hẳn', status('/s/' + TOK) == 404)
+check('và tài nguyên của nó cũng chết theo', asset(TOK, 'attachments/a.png') == 404)
 
 
-# ============ 8. Bộ dựng markdown: hàm thuần, soi kỹ phần an toàn ============
-md = share_render.md_to_html
+# ---- 8. The markdown renderer: a pure function, probed on its safety edges ----
+ASSET_BASE = '/s/T/asset'
+
+
+def render(src):
+    return share_render.md_to_html(src, ASSET_BASE)
+
+
 check(
     'HTML thô trong .md bị escape, không cho chạy',
-    '&lt;script&gt;' in md('<script>alert(1)</script>', '/s/T/asset'),
+    '&lt;script&gt;' in render('<script>alert(1)</script>'),
 )
-# 2026-11-10: \x00 and \x01 are the renderer's own placeholder marks. Written literally in a note they used to pull a
-# stored fragment into the middle of an attribute value (`alt="a<a href="#/onerror=...`).
-_forged = md('![a\x001\x00b](x.png) [t](#/onerror=alert(1))', '/s/T/asset')
+# 2026-11-10: \x00 and \x01 are the renderer's private placeholder marks. Typed literally into
+# a note they once dragged a stored fragment into an attribute (`alt="a<a href="#/onerror=...`).
+forged = render('![a\x001\x00b](x.png) [t](#/onerror=alert(1))')
+head = forged.split('loading="lazy"')[0]
 check(
     "a note cannot forge the renderer's placeholder marks",
-    'alt="a1b"' in _forged and '<a href' not in _forged.split('loading="lazy"')[0],
-    _forged,
+    'alt="a1b"' in forged and '<a href' not in head,
+    forged,
 )
-check(
-    'no placeholder mark is left in the page',
-    '\x00' not in _forged and '\x01' not in md('\x010\x01\n\n```\na\n```'),
-)
+bare = share_render.md_to_html('\x010\x01\n\n```\na\n```')
+check('no placeholder mark is left in the page', '\x00' not in forged and '\x01' not in bare)
 check(
     'link javascript: bị bỏ, chỉ còn lại chữ',
-    'javascript:' not in md('[bấm](javascript:alert(1))', '/s/T/asset'),
+    'javascript:' not in render('[bấm](javascript:alert(1))'),
 )
 check(
     'link ngoài vẫn đi được và mang rel an toàn',
-    'rel="noopener noreferrer nofollow"' in md('[web](https://vi.dụ)', '/s/T/asset'),
+    'rel="noopener noreferrer nofollow"' in render('[web](https://vi.dụ)'),
 )
+check('ảnh wikilink ![[x.png]] cũng đi qua token', '/s/T/asset?p=a.png' in render('![[a.png]]'))
 check(
-    'ảnh wikilink ![[x.png]] cũng đi qua token',
-    '/s/T/asset?p=a.png' in md('![[a.png]]', '/s/T/asset'),
+    'dấu sao trong khối mã KHÔNG bị hiểu là in nghiêng', '<em>' not in render('```\na * b * c\n```')
 )
-check(
-    'dấu sao trong khối mã KHÔNG bị hiểu là in nghiêng',
-    '<em>' not in md('```\na * b * c\n```', '/s/T/asset'),
-)
-check('bảng dựng ra thẻ table', '<table>' in md('| a | b |\n|---|---|\n| 1 | 2 |', '/s/T/asset'))
+check('bảng dựng ra thẻ table', '<table>' in render('| a | b |\n|---|---|\n| 1 | 2 |'))
 check(
     'frontmatter bị giấu, không đổ ra trang',
-    'type: source' not in md('---\ntype: source\n---\n\nNội dung', '/s/T/asset'),
+    'type: source' not in render('---\ntype: source\n---\n\nNội dung'),
 )
 
 
-# ============ ẢNH TRONG .md: tìm theo THƯ MỤC CỦA NOTE trước ============
-# Yêu cầu: file .md có chèn link ảnh hoặc tham chiếu đến ảnh trong folder thì cũng phải hiển thị ảnh.
+# ---- Pictures inside .md: look in the NOTE'S OWN FOLDER first ----
+# The owner's ask: a .md that embeds or links a picture in some folder must show that picture.
 #
-# Trước bản này `p` được phân giải thẳng từ GỐC BRAIN, nên note ở "06 - Sources/bai-viet.md"
-# viết ![](anh-canh-note.png) là server đi tìm <brain>/anh-canh-note.png, không có, trả 404, và
-# người xem thấy một ô trống. Giờ thử theo thứ tự: thư mục của note, rồi gốc brain, rồi
-# attachments - đúng thứ tự `ungVienAnh` bên dashboard/chat-render.js dùng.
+# Earlier `p` was resolved straight from the BRAIN ROOT, so a note at "06 - Sources/bai-viet.md"
+# writing ![](anh-canh-note.png) sent the server to <brain>/anh-canh-note.png, got 404, and the
+# reader saw an empty box. Now the order is: note folder, brain root, attachments, the same
+# order `ungVienAnh` in dashboard/chat-render.js uses.
+candidates = main._ung_vien_tai_nguyen
+
+got = candidates('06 - Sources/bai-viet.md', 'anh.png')
 check(
     'thứ tự ứng viên: thư mục note trước, rồi gốc brain, rồi attachments',
-    main._ung_vien_tai_nguyen('06 - Sources/bai-viet.md', 'anh.png')
-    == ['06 - Sources/anh.png', 'anh.png', 'attachments/anh.png'],
-    main._ung_vien_tai_nguyen('06 - Sources/bai-viet.md', 'anh.png'),
+    got == ['06 - Sources/anh.png', 'anh.png', 'attachments/anh.png'],
+    got,
 )
-check(
-    '"./" được bỏ, không đẻ ứng viên thừa',
-    main._ung_vien_tai_nguyen('a/note.md', './x.png')[0] == 'a/x.png',
-    main._ung_vien_tai_nguyen('a/note.md', './x.png'),
-)
-check(
-    '".." thu gọn tại chỗ chứ không gửi thẳng xuống đĩa',
-    main._ung_vien_tai_nguyen('a/b/note.md', '../anh.png')[0] == 'a/anh.png',
-    main._ung_vien_tai_nguyen('a/b/note.md', '../anh.png'),
-)
+got = candidates('a/note.md', './x.png')
+check('"./" được bỏ, không đẻ ứng viên thừa', got[0] == 'a/x.png', got)
+got = candidates('a/b/note.md', '../anh.png')
+check('".." thu gọn tại chỗ chứ không gửi thẳng xuống đĩa', got[0] == 'a/anh.png', got)
+got = candidates('a/note.md', '../../../etc/passwd')
 check(
     '".." vượt lên trên gốc brain thì BỎ hẳn ứng viên đó',
-    all(
-        not u.startswith('..')
-        for u in main._ung_vien_tai_nguyen('a/note.md', '../../../etc/passwd')
-    ),
-    main._ung_vien_tai_nguyen('a/note.md', '../../../etc/passwd'),
+    not any(c.startswith('..') for c in got),
+    got,
 )
 
-_r = cl.post('/share/create', json={'brain': BRAIN, 'path': '06 - Sources/bai-viet.md'})
-_tok_sub = _r.json().get('token')
-check('chia sẻ được note nằm trong thư mục con', bool(_tok_sub), _r.text)
-if _tok_sub:
-    _a = cl.get(f'/s/{_tok_sub}/asset', params={'p': 'anh-canh-note.png'})
-    check('ẢNH CẠNH NOTE hiện được (lỗi đã gặp)', _a.status_code == 200, _a.status_code)
-    _b = cl.get(f'/s/{_tok_sub}/asset', params={'p': 'hinh/trong-hinh.png'})
-    check('ảnh trong thư mục con cạnh note cũng hiện được', _b.status_code == 200, _b.status_code)
-    # Thêm ứng viên KHÔNG được nới phạm vi: hai hàng rào cũ vẫn phải chặn đúng như trước.
-    _c = cl.get(f'/s/{_tok_sub}/asset', params={'p': 'ghi-chu-khac.md'})
-    check(
-        'ghi chú khác CÙNG thư mục vẫn KHÔNG đọc được (chặn theo loại file)',
-        _c.status_code == 404,
-        _c.status_code,
-    )
-    _d = cl.get(f'/s/{_tok_sub}/asset', params={'p': 'rieng/kin.md'})
-    check('ghi chú ở thư mục khác vẫn không đọc được', _d.status_code == 404, _d.status_code)
-    _e = cl.get(f'/s/{_tok_sub}/asset', params={'p': '../../../etc/passwd'})
-    check('không vượt được ra ngoài brain', _e.status_code == 404, _e.status_code)
-    # Đường lui về attachments vẫn còn: note ở thư mục con trỏ tới ảnh Naota tự cất.
-    _f = cl.get(f'/s/{_tok_sub}/asset', params={'p': 'a.png'})
-    check(
-        'vẫn lui được về attachments/ khi ảnh không nằm cạnh note',
-        _f.status_code == 200,
-        _f.status_code,
-    )
+sub_resp = cl.post('/share/create', json={'brain': BRAIN, 'path': '06 - Sources/bai-viet.md'})
+sub_tok = sub_resp.json().get('token')
+check('chia sẻ được note nằm trong thư mục con', bool(sub_tok), sub_resp.text)
+if sub_tok:
+    # Each row: label, requested path, expected status. Adding candidates must NOT widen the
+    # scope: both older fences still refuse exactly what they refused before.
+    for label, rel, want in (
+        ('ẢNH CẠNH NOTE hiện được (lỗi đã gặp)', 'anh-canh-note.png', 200),
+        ('ảnh trong thư mục con cạnh note cũng hiện được', 'hinh/trong-hinh.png', 200),
+        (
+            'ghi chú khác CÙNG thư mục vẫn KHÔNG đọc được (chặn theo loại file)',
+            'ghi-chu-khac.md',
+            404,
+        ),
+        ('ghi chú ở thư mục khác vẫn không đọc được', 'rieng/kin.md', 404),
+        ('không vượt được ra ngoài brain', '../../../etc/passwd', 404),
+        # The fallback to attachments survives: a subfolder note pointing at a picture Naota stored.
+        ('vẫn lui được về attachments/ khi ảnh không nằm cạnh note', 'a.png', 200),
+    ):
+        code = asset(sub_tok, rel)
+        check(label, code == want, code)
 
-# ============ APP .html ĐỌC FILE DỮ LIỆU CẠNH NÓ ============
-# Lỗi đã gặp: một số ứng dụng html đọc file dữ liệu mà share xong không thấy hiện dữ liệu.
-# Hai lý do, phải sửa cả hai:
-#   1. Trang mở ở /s/<token> (không gạch cuối) nên fetch("data.json") xin /s/data.json - không
-#      có route nào ở đó. Nay .html chuyển hướng sang /s/<token>/ và có route /s/<token>/<p>.
-#   2. Trang chạy trong sandbox không allow-same-origin -> origin "null", fetch là chéo nguồn,
-#      thiếu Access-Control-Allow-Origin là trình duyệt chặn đọc dù file đã tải về.
-os.makedirs(os.path.join(BRAIN, 'apps', 'bang', 'con'), exist_ok=True)
-with open(os.path.join(BRAIN, 'apps', 'bang', 'index.html'), 'w', encoding='utf-8') as f:
-    f.write("<!doctype html><h1>Bảng</h1><script>fetch('data.json')</script>")
-with open(os.path.join(BRAIN, 'apps', 'bang', 'data.json'), 'w', encoding='utf-8') as f:
-    f.write('{"doanh_thu": 12}')
-with open(os.path.join(BRAIN, 'apps', 'bang', 'con', 'so.csv'), 'w', encoding='utf-8') as f:
-    f.write('a,b\n1,2\n')
-with open(os.path.join(BRAIN, 'apps', 'bang', 'trang2.html'), 'w', encoding='utf-8') as f:
-    f.write('<p>trang phụ</p>')
-with open(os.path.join(BRAIN, 'apps', 'bang', 'ghi-chu.md'), 'w', encoding='utf-8') as f:
-    f.write('ghi chú trong thư mục app')
-with open(os.path.join(BRAIN, 'apps', 'hang-xom.json'), 'w', encoding='utf-8') as f:
-    f.write('{}')
-_ta = cl.post('/share/create', json={'brain': BRAIN, 'path': 'apps/bang/index.html'}).json()
-_tk = _ta.get('token')
-check('chia sẻ được app trong thư mục con', bool(_tk), _ta)
-if _tk:
-    _r0 = cl.get(f'/s/{_tk}', follow_redirects=False)
+# ---- An .html app READS DATA FILES beside it ----
+# Seen in the field: some html apps read a data file, and once shared the data never showed.
+# Two causes, and both need fixing:
+#   1. The page opened at /s/<token> (no trailing slash), so fetch("data.json") asked for
+#      /s/data.json where no route lives. Now .html redirects to /s/<token>/ and a
+#      /s/<token>/<p> route exists.
+#   2. The sandbox has no allow-same-origin, so the origin is "null" and fetch is cross-origin;
+#      without Access-Control-Allow-Origin the browser hides the body even though it downloaded.
+put('apps/bang/index.html', "<!doctype html><h1>Bảng</h1><script>fetch('data.json')</script>")
+put('apps/bang/data.json', '{"doanh_thu": 12}')
+put('apps/bang/con/so.csv', 'a,b\n1,2\n')
+put('apps/bang/trang2.html', '<p>trang phụ</p>')
+put('apps/bang/ghi-chu.md', 'ghi chú trong thư mục app')
+put('apps/hang-xom.json', '{}')
+app_share = share('apps/bang/index.html')
+app_tok = app_share.get('token')
+check('chia sẻ được app trong thư mục con', bool(app_tok), app_share)
+if app_tok:
+    bounce = cl.get(f'/s/{app_tok}', follow_redirects=False)
+    target = bounce.headers.get('location')
     check(
         '/s/<token> của trang .html CHUYỂN HƯỚNG sang địa chỉ có gạch cuối (để đường dẫn '
         'tương đối trong app trỏ đúng)',
-        _r0.status_code in (301, 302, 307, 308)
-        and (_r0.headers.get('location') or '').endswith(f'/s/{_tk}/'),
-        (_r0.status_code, _r0.headers.get('location')),
+        bounce.status_code in (301, 302, 307, 308) and (target or '').endswith(f'/s/{app_tok}/'),
+        (bounce.status_code, target),
     )
-    _r1 = cl.get(f'/s/{_tk}/')
+    landing = cl.get(f'/s/{app_tok}/')
     check(
-        'trang .html mở được ở /s/<token>/', _r1.status_code == 200 and '<h1>Bảng</h1>' in _r1.text
+        'trang .html mở được ở /s/<token>/',
+        landing.status_code == 200 and '<h1>Bảng</h1>' in landing.text,
     )
     check(
         'vẫn trong hộp cách ly sandbox, không allow-same-origin',
-        'sandbox' in (_r1.headers.get('content-security-policy') or '')
-        and 'allow-same-origin' not in (_r1.headers.get('content-security-policy') or ''),
+        'sandbox' in csp(landing) and 'allow-same-origin' not in csp(landing),
     )
-    _d = cl.get(f'/s/{_tk}/data.json')
+    data = cl.get(f'/s/{app_tok}/data.json')
+    kind = data.headers.get('content-type')
     check(
         'data.json cạnh trang ĐỌC ĐƯỢC qua đường dẫn tương đối',
-        _d.status_code == 200 and 'doanh_thu' in _d.text,
-        _d.status_code,
+        data.status_code == 200 and 'doanh_thu' in data.text,
+        data.status_code,
     )
-    check(
-        'kiểu MIME là json',
-        'application/json' in (_d.headers.get('content-type') or ''),
-        _d.headers.get('content-type'),
-    )
+    check('kiểu MIME là json', 'application/json' in (kind or ''), kind)
     check(
         'CANARY: có Access-Control-Allow-Origin: * (trang sandbox có origin null, thiếu là '
         'fetch bị chặn đọc dù file đã tải)',
-        _d.headers.get('access-control-allow-origin') == '*',
+        data.headers.get('access-control-allow-origin') == '*',
     )
-    check(
-        'csv trong thư mục con của app cũng đọc được',
-        cl.get(f'/s/{_tk}/con/so.csv').status_code == 200,
-    )
-    check('trang phụ .html của app mở được', cl.get(f'/s/{_tk}/trang2.html').status_code == 200)
+    check('csv trong thư mục con của app cũng đọc được', status(f'/s/{app_tok}/con/so.csv') == 200)
+    check('trang phụ .html của app mở được', status(f'/s/{app_tok}/trang2.html') == 200)
     check(
         'ghi chú .md trong thư mục RIÊNG của app đọc được (app ghi chú cần nó)',
-        cl.get(f'/s/{_tk}/ghi-chu.md').status_code == 200,
+        status(f'/s/{app_tok}/ghi-chu.md') == 200,
     )
-    check(
-        'KHÔNG leo lên thư mục cha (apps/hang-xom.json)',
-        main._share_sibling(
-            {'brain': BRAIN, 'path': 'apps/bang/index.html', 'token': _tk}, '../hang-xom.json'
-        )
-        is None,
-    )
+
+    record = {'brain': BRAIN, 'path': 'apps/bang/index.html', 'token': app_tok}
+
+    def sibling(rel):
+        return main._share_sibling(record, rel)
+
+    check('KHÔNG leo lên thư mục cha (apps/hang-xom.json)', sibling('../hang-xom.json') is None)
     check(
         'KHÔNG leo ra gốc brain đọc ghi chú khác',
-        main._share_sibling(
-            {'brain': BRAIN, 'path': 'apps/bang/index.html', 'token': _tk}, '../../ghi-chu.md'
-        )
-        is None
-        and cl.get(f'/s/{_tk}/..%2F..%2Fghi-chu.md').status_code == 404,
+        sibling('../../ghi-chu.md') is None and status(f'/s/{app_tok}/..%2F..%2Fghi-chu.md') == 404,
     )
-    check(
-        'thư mục ẩn bị chặn',
-        main._share_sibling(
-            {'brain': BRAIN, 'path': 'apps/bang/index.html', 'token': _tk}, '.git/config'
-        )
-        is None,
-    )
-    check('token bịa thì 404', cl.get('/s/khong-co/data.json').status_code == 404)
-# Trang .html nằm NGAY GỐC BRAIN: tài nguyên trình bày vẫn được, FILE DỮ LIỆU thì không - thư
-# mục chứa nó là cả kho ghi chú, mở ra là một token lẻ đọc được mọi ghi chú.
-_tg = cl.post('/share/create', json={'brain': BRAIN, 'path': 'app.html'}).json().get('token')
-if _tg:
+    check('thư mục ẩn bị chặn', sibling('.git/config') is None)
+    check('token bịa thì 404', status('/s/khong-co/data.json') == 404)
+# An .html page sitting AT THE BRAIN ROOT: styling files are fine, DATA files are not, because
+# its folder is the whole note store and one stray token would read every note.
+root_tok = share('app.html').get('token')
+if root_tok:
     check(
         'app ở gốc brain: css trong thư mục con vẫn được',
-        cl.get(f'/s/{_tg}/assets/style.css').status_code == 200,
+        status(f'/s/{root_tok}/assets/style.css') == 200,
     )
     check(
         'CANARY: app ở gốc brain KHÔNG đọc được ghi chú .md cạnh nó',
-        cl.get(f'/s/{_tg}/hang-xom.md').status_code == 404,
+        status(f'/s/{root_tok}/hang-xom.md') == 404,
     )
     check(
         'CANARY: app ở gốc brain KHÔNG đọc được .json/.txt ở gốc',
-        cl.get(f'/s/{_tg}/ghi.txt').status_code == 404,
+        status(f'/s/{root_tok}/ghi.txt') == 404,
     )
-    check('và không đọc được thư mục riêng tư', cl.get(f'/s/{_tg}/rieng/kin.md').status_code == 404)
-    # 2026-11-10: the sibling route had been left without the private-zone rule of /asset. A page shared from the
-    # brain root has the whole brain as its folder, so its token served inbox/ photos (named by message id) and memory/.
-    for _d, _n in (('inbox', '1234.jpg'), ('memory', 'anh.png'), ('inbox/telegram', 'a.mp3')):
-        os.makedirs(os.path.join(BRAIN, _d), exist_ok=True)
-        with open(os.path.join(BRAIN, _d, _n), 'wb') as _f:
-            _f.write(b'\x89PNG\r\n\x1a\n' + b'0' * 20)
-        check(
-            f'app at the brain root does NOT serve {_d}/{_n}',
-            cl.get(f'/s/{_tg}/{_d}/{_n}').status_code == 404,
-        )
-        check(
-            f'and /asset keeps refusing {_d}/{_n}',
-            cl.get(f'/s/{_tg}/asset', params={'p': f'{_d}/{_n}'}).status_code == 404,
-        )
+    check('và không đọc được thư mục riêng tư', status(f'/s/{root_tok}/rieng/kin.md') == 404)
+    # 2026-11-10: the sibling route had been missing the private-zone rule that /asset has. A
+    # page shared from the brain root owns the whole brain as its folder, so its token served
+    # inbox/ photos (named by message id) and memory/.
+    for zone, name in (('inbox', '1234.jpg'), ('memory', 'anh.png'), ('inbox/telegram', 'a.mp3')):
+        rel = f'{zone}/{name}'
+        put(rel, PNG + b'0' * 20)
+        check(f'app at the brain root does NOT serve {rel}', status(f'/s/{root_tok}/{rel}') == 404)
+        check(f'and /asset keeps refusing {rel}', asset(root_tok, rel) == 404)
     check(
         'an image in attachments/ is still served to it',
-        cl.get(f'/s/{_tg}/attachments/a.png').status_code == 200,
+        status(f'/s/{root_tok}/attachments/a.png') == 200,
     )
-# Link chia sẻ của .md KHÔNG mở đường này: ghi chú lấy ảnh qua /asset với luật riêng.
-_tm = (
-    cl.post('/share/create', json={'brain': BRAIN, 'path': '06 - Sources/bai-viet.md'})
-    .json()
-    .get('token')
-)
-if _tm:
+# A .md share link does NOT open this route: notes fetch pictures through /asset and its rules.
+md_tok = share('06 - Sources/bai-viet.md').get('token')
+if md_tok:
     check(
         'token của .md không phục vụ file cạnh nó qua /s/<token>/<p>',
-        cl.get(f'/s/{_tm}/ghi-chu-khac.md').status_code == 404
-        and cl.get(f'/s/{_tm}/anh-canh-note.png').status_code == 404,
+        status(f'/s/{md_tok}/ghi-chu-khac.md') == 404
+        and status(f'/s/{md_tok}/anh-canh-note.png') == 404,
     )
-    check('/s/<token>/ của .md quay về /s/<token>', cl.get(f'/s/{_tm}/').status_code == 200)
+    check('/s/<token>/ của .md quay về /s/<token>', status(f'/s/{md_tok}/') == 200)
 
 print()
 if _fails:

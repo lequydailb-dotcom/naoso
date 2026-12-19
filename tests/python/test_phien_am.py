@@ -1,17 +1,19 @@
-"""Phiên âm từ tiếng Anh ra âm tiết Việt (phien_am) và hai chỗ dùng nó.
+"""Respelling English words as Vietnamese syllables (phien_am), plus the two places using it.
 
     python tests/run.py phien_am
 
-Vì sao file này tồn tại: quy ước đọc từ tiếng Anh theo kiểu người Việt nói,
-cả câu MỘT giọng đã chọn ("Micro" là "mi cờ rô", "Emma" là "em ma", "GitHub Action" là "ghít
-hắp ác sừn"), thay cho cách ghép hai giọng trước đây (nghe lúc Anh lúc Việt, và chọn giọng
-khác vẫn ra Hoài My). Cùng bộ phiên âm đó giúp chốt kiểm tra câu diễn giải so âm đúng: máy nghe
-chép "GitHub Actions" thành "huyết áp Action", so mặt chữ tiếng Anh thì chặn, so cách đọc thì
-khớp. Không chạm mạng: edge_tts bị thay bằng module giả.
+Why it exists: English words are read the way a Vietnamese speaker says them, with the whole
+sentence in ONE chosen voice ("Micro" becomes "mi cờ rô", "Emma" becomes "em ma", "GitHub
+Action" becomes "ghít hắp ác sừn"). The earlier approach stitched two voices together, which
+swung between English and Vietnamese and still came out as Hoài My whatever was picked. The
+same respelling lets the transcript-rewrite guard compare sounds: speech-to-text heard
+"GitHub Actions" as "huyết áp Action", which a spelling comparison blocks but a sound
+comparison accepts. Offline: edge_tts is replaced by a stub module.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
+import re
 import sys
 import tempfile
 import types
@@ -20,183 +22,208 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-phien-am
 
 import phien_am as P  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-# ---- 1. Đúng mấy ví dụ trong quy ước ----
-check('Micro -> mi cờ rô', P.doc_tu('Micro') == 'mi cờ rô')
-check('Emma -> em ma', P.doc_tu('Emma') == 'em ma')
+HOAI_MY = 'vi-VN-HoaiMyNeural'
+NAM_MINH = 'vi-VN-NamMinhNeural'
+EMMA = 'en-US-EmmaMultilingualNeural'
+ANDREW = 'en-US-AndrewMultilingualNeural'
+GITHUB_VI = 'Mở GitHub Actions nhé'
+GITHUB_SPOKEN = 'Mở ghít hắp ác sừn nhé'
+
+# ---- 1. the examples written in the convention -------------------------------------------
+check('Micro reads mi cờ rô', P.doc_tu('Micro') == 'mi cờ rô')
+check('Emma reads em ma', P.doc_tu('Emma') == 'em ma')
+check('GitHub Actions reads ghít hắp ác sừn', P.doc_viet('Mở GitHub Actions nhé') == GITHUB_SPOKEN)
+
+# ---- 2. CMU dictionary lookup and the syllable rules ---------------------------------------
 check(
-    'GitHub Actions -> ghít hắp ác sừn',
-    P.doc_viet('Mở GitHub Actions nhé') == 'Mở ghít hắp ác sừn nhé',
-)
-
-# ---- 2. Từ điển CMU nạp được, tra được, và luật đổi âm tiết ----
-check(
-    'từ điển CMU nạp được (file data_phien_am/cmudict.txt.gz)',
+    'the CMU dictionary loads (data_phien_am/cmudict.txt.gz)',
     P.tra_cmu('action') == ['AE1', 'K', 'SH', 'AH0', 'N'],
 )
-check('từ không có trong CMU trả None', P.tra_cmu('zzqxv') is None)
-for tu, doc in [
-    ('deploy', 'đi pờ lôi'),
-    ('check', 'chéc'),
-    ('pass', 'pát'),
-    ('quick', 'quých'),
-    ('street', 'sờ trít'),
-    ('network', 'nét uớc'),
-    ('python', 'pai thon'),
-    ('computer', 'cừm piu tờ'),
-    ('customer', 'cắt tờ mờ'),
-    ('discount', 'đít cao'),
-]:
-    check(f'{tu} -> {doc}', P.doc_tu(tu) == doc)
+check('a word missing from CMU gives None', P.tra_cmu('zzqxv') is None)
+SPOKEN_WORDS = {
+    'deploy': 'đi pờ lôi',
+    'check': 'chéc',
+    'pass': 'pát',
+    'quick': 'quých',
+    'street': 'sờ trít',
+    'network': 'nét uớc',
+    'python': 'pai thon',
+    'computer': 'cừm piu tờ',
+    'customer': 'cắt tờ mờ',
+    'discount': 'đít cao',
+}
+for word, spoken in SPOKEN_WORDS.items():
+    check(f'{word} reads {spoken}', P.doc_tu(word) == spoken)
 check(
-    'chữ viết tắt đọc từng chữ cái kiểu Việt',
+    'acronyms are spelled letter by letter the Vietnamese way',
     P.doc_tu('VPS') == 'vi pi ét' and P.doc_tu('MCP') == 'em xi pi',
 )
-check('từ ghép viết hoa giữa tách ra đọc', P.doc_tu('NodeRunner').count(' ') >= 2)
-check('từ lạ vẫn ra chữ, không rỗng, không ném lỗi', bool(P.doc_tu('Zxqtrom')))
+check('a camel-case compound is split before reading', P.doc_tu('NodeRunner').count(' ') >= 2)
+check('an unknown word still yields text, never empty or an error', bool(P.doc_tu('Zxqtrom')))
 check(
-    'âm tiết tắc mang dấu sắc, âm chêm dấu huyền',
+    'stop syllables take the acute tone, inserted ones the grave tone',
     'ác' in P.doc_tu('action') and 'cờ' in P.doc_tu('micro'),
 )
 
-# ---- 3. doc_viet: chỉ đổi từ tiếng Anh, còn lại giữ nguyên ----
-C = 'Em đã chạy lại workflow trên GitHub Actions, build pass rồi, anh có thể deploy lên VPS.'
-out = P.doc_viet(C)
+# ---- 3. doc_viet changes the English words and nothing else ---------------------------------
+MIXED = 'Em đã chạy lại workflow trên GitHub Actions, build pass rồi, anh có thể deploy lên VPS.'
+mixed_spoken = P.doc_viet(MIXED)
+ENGLISH_IN_MIXED = ('workflow', 'GitHub', 'Actions', 'build', 'pass', 'deploy', 'VPS')
 check(
-    'câu trộn: mọi từ tiếng Anh đã được thay',
-    not any(w in out for w in ('workflow', 'GitHub', 'Actions', 'build', 'pass', 'deploy', 'VPS')),
+    'mixed sentence: every English word got replaced',
+    all(word not in mixed_spoken for word in ENGLISH_IN_MIXED),
 )
 check(
-    'câu trộn: giữ nguyên phần tiếng Việt và dấu câu',
-    out.startswith('Em đã chạy lại ')
-    and ', anh có thể ' in out
-    and out.endswith('.')
-    and 'rồi,' in out,
+    'mixed sentence: Vietnamese parts and punctuation are untouched',
+    mixed_spoken.startswith('Em đã chạy lại ')
+    and ', anh có thể ' in mixed_spoken
+    and mixed_spoken.endswith('.')
+    and 'rồi,' in mixed_spoken,
 )
-check(
-    'câu thuần tiếng Anh giữ nguyên (để giọng đọc như tiếng Anh)',
-    P.doc_viet('The build passed on GitHub Actions.') == 'The build passed on GitHub Actions.',
-)
-V = 'Anh cứ nói to lên, em in hoá đơn rồi so sánh nhé, ai cũng được.'
-check('từ tiếng Việt không dấu (to, in, so, ai) không bị phiên âm', P.doc_viet(V) == V)
-check(
-    'số, đường dẫn và khoảng trắng giữ nguyên',
-    P.doc_viet('Giá 12.500 đồng,  xem ở trang chủ nhé') == 'Giá 12.500 đồng,  xem ở trang chủ nhé',
-)
-check('chuỗi rỗng', P.doc_viet('') == '' and P.doc_viet(None) == '')
 
-# ---- 3b. English answers are read in English ----
-# "When the answer is in English, read it in English, not half English half Vietnamese. When the
-# user talks in Vietnamese, Vinglish is fine." Decided over the whole message.
-EMMA, HOAIMY = 'en-US-EmmaMultilingualNeural', 'vi-VN-HoaiMyNeural'
-E = 'Open the Hội thoại page to see your chats.'
-check('an English answer naming a Vietnamese page is English', P.is_english_text(E))
+
+def unchanged(text):
+    return P.doc_viet(text) == text
+
+
 check(
-    'a long English answer is English',
+    'an all-English sentence is left as is (so it is voiced as English)',
+    unchanged('The build passed on GitHub Actions.'),
+)
+PLAIN_VI = 'Anh cứ nói to lên, em in hoá đơn rồi so sánh nhé, ai cũng được.'
+check('unaccented Vietnamese words (to, in, so, ai) are not respelled', unchanged(PLAIN_VI))
+check(
+    'numbers, paths and spacing stay as they were',
+    unchanged('Giá 12.500 đồng,  xem ở trang chủ nhé'),
+)
+check('empty input gives empty output', P.doc_viet('') == '' and P.doc_viet(None) == '')
+
+# ---- 3b. an English answer is voiced in English ----------------------------------------------
+# Owner: an English answer is read in English, not half and half; Vinglish is fine when the
+# user speaks Vietnamese. The decision is taken over the whole message.
+EN_ANSWER = 'Open the Hội thoại page to see your chats.'
+check(
+    'an English answer that names a Vietnamese page counts as English', P.is_english_text(EN_ANSWER)
+)
+check(
+    'a longer English answer counts as English',
     P.is_english_text("Sure, here is the summary of today's sales. Revenue went up ten percent."),
 )
-for v in (
+VIETNAMESE_SAMPLES = (
     'Bật Dark Mode trong Settings nhé anh.',
-    C,
+    MIXED,
     'Naota hỗ trợ Claude Code, ChatGPT, OpenRouter.',
     'Câu "The quick brown fox jumps over the lazy dog" nghĩa là gì?',
     'Anh cứ nói to lên, em in hoá đơn rồi so sánh nhé, do đó ai cũng được.',
-):
-    check(f'Vietnamese stays Vietnamese: {v[:30]!r}', not P.is_english_text(v))
-check(
-    'English answer: text untouched, Hoai My swapped for Emma',
-    P.speech_plan(E, HOAIMY, True) == (E, P.ENGLISH_VOICE),
 )
-check(
-    'English answer: a multilingual voice the owner picked is kept',
-    P.speech_plan(E, 'en-US-AndrewMultilingualNeural', True)
-    == (E, 'en-US-AndrewMultilingualNeural'),
-)
-check(
-    'English answer with no lang hint (older page) is still read in English',
-    P.speech_plan(E, HOAIMY) == (E, P.ENGLISH_VOICE),
-)
-check(
-    'Vietnamese answer keeps Vinglish, read by Hoai My when Emma (female) is picked',
-    P.speech_plan('Mở GitHub Actions nhé', EMMA, False) == ('Mở ghít hắp ác sừn nhé', HOAIMY),
-)
-check(
-    'Vietnamese answer with a male English voice picked: Nam Minh',
-    P.speech_plan('Mở GitHub Actions nhé', 'en-US-AndrewMultilingualNeural', False)[1]
-    == 'vi-VN-NamMinhNeural',
-)
-check(
-    'English answer with Nam Minh picked: a male English voice',
-    P.speech_plan(E, 'vi-VN-NamMinhNeural', True)[1] == 'en-US-AndrewMultilingualNeural',
-)
-check(
-    'no hint: a Vietnamese chunk gets the Vietnamese voice',
-    P.speech_plan('Chào anh, em là Naota nhé.', EMMA)[1] == HOAIMY,
-)
-check(
-    'no hint: French or Japanese is left alone (text and voice)',
-    P.speech_plan('Ça va très bien, merci.', EMMA) == ('Ça va très bien, merci.', EMMA)
-    and P.speech_plan('今日は晴れです。', EMMA) == ('今日は晴れです。', EMMA),
-)
-check(
-    'a voice that is not an Edge name is never swapped',
-    P.speech_plan('Mở GitHub nhé', 'alloy', False)[1] == 'alloy',
-)
-check(
-    'Vietnamese answer: its English-only piece is respelled too',
-    'quick' not in P.speech_plan('The quick brown fox.', EMMA, False)[0],
-)
-import re as _re  # noqa: E402
+for sample in VIETNAMESE_SAMPLES:
+    check(f'Vietnamese is still Vietnamese: {sample[:30]!r}', not P.is_english_text(sample))
 
-_cat = (ROOT / 'dashboard' / 'voice-catalog.js').read_text(encoding='utf-8')
-_known = {k.lower(): g for k, g in _re.findall(r'["\']?([A-Za-z-]+)["\']?:\s*["\']([fmn])["\']', _cat)}
-_html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-_edge = _re.findall(
-    r'value="([^"]+Neural)"',
-    _re.search(r'<select id="voiceSel".*?</select>', _html, _re.S).group(0),
-)
-_wrong = [
-    v
-    for v in _edge
-    if _known.get(v.lower()) in ('f', 'm') and P.voice_gender(v) != _known[v.lower()]
-]
+
+def plan(text, voice, *english_hint):
+    return P.speech_plan(text, voice, *english_hint)
+
+
 check(
-    f'server voice genders agree with voice-catalog.js for every Edge voice offered {_wrong}',
-    bool(_edge) and not _wrong,
+    'English answer: same text, Emma replaces Hoai My',
+    plan(EN_ANSWER, HOAI_MY, True) == (EN_ANSWER, P.ENGLISH_VOICE),
+)
+check(
+    'English answer: an owner-picked multilingual voice is respected',
+    plan(EN_ANSWER, ANDREW, True) == (EN_ANSWER, ANDREW),
+)
+check(
+    'English answer with no language hint (older page) still goes English',
+    plan(EN_ANSWER, HOAI_MY) == (EN_ANSWER, P.ENGLISH_VOICE),
+)
+check(
+    'Vietnamese answer keeps Vinglish and uses Hoai My when Emma (female) is picked',
+    plan(GITHUB_VI, EMMA, False) == (GITHUB_SPOKEN, HOAI_MY),
+)
+check(
+    'Vietnamese answer with a male English voice picked uses Nam Minh',
+    plan(GITHUB_VI, ANDREW, False)[1] == NAM_MINH,
+)
+check(
+    'English answer with Nam Minh picked uses a male English voice',
+    plan(EN_ANSWER, NAM_MINH, True)[1] == ANDREW,
+)
+check(
+    'no hint: a Vietnamese chunk is given the Vietnamese voice',
+    plan('Chào anh, em là Naota nhé.', EMMA)[1] == HOAI_MY,
+)
+FRENCH = 'Ça va très bien, merci.'
+JAPANESE = '今日は晴れです。'
+check(
+    'no hint: French and Japanese keep their text and voice',
+    plan(FRENCH, EMMA) == (FRENCH, EMMA) and plan(JAPANESE, EMMA) == (JAPANESE, EMMA),
+)
+check(
+    'a voice that is not an Edge name is never replaced',
+    plan('Mở GitHub nhé', 'alloy', False)[1] == 'alloy',
+)
+check(
+    'Vietnamese answer: an English-only piece is respelled as well',
+    'quick' not in plan('The quick brown fox.', EMMA, False)[0],
+)
+
+catalog_js = (ROOT / 'dashboard' / 'voice-catalog.js').read_text(encoding='utf-8')
+catalog_gender = {
+    name.lower(): gender
+    for name, gender in re.findall(r'["\']?([A-Za-z-]+)["\']?:\s*["\']([fmn])["\']', catalog_js)
+}
+index_html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
+voice_select = re.search(r'<select id="voiceSel".*?</select>', index_html, re.S).group(0)
+offered_edge = re.findall(r'value="([^"]+Neural)"', voice_select)
+mismatched = []
+for voice in offered_edge:
+    expected = catalog_gender.get(voice.lower())
+    if expected in ('f', 'm') and P.voice_gender(voice) != catalog_gender[voice.lower()]:
+        mismatched.append(voice)
+check(
+    f'server voice genders agree with voice-catalog.js for every Edge voice offered {mismatched}',
+    bool(offered_edge) and not mismatched,
 )
 import voice_note  # noqa: E402
 
 check(
-    'voice note: an English note naming a Vietnamese page is not given Hoai My',
-    not voice_note.pick_voice(E, '', HOAIMY).startswith('vi-'),
+    'voice note: an English note naming a Vietnamese page does not get Hoai My',
+    not voice_note.pick_voice(EN_ANSWER, '', HOAI_MY).startswith('vi-'),
 )
-check('voice note: a Vietnamese note keeps Hoai My', voice_note.pick_voice(C, '', HOAIMY) == HOAIMY)
 check(
-    'no hint, plain English chunk: unchanged as before',
-    P.speech_plan('The build passed.', EMMA) == ('The build passed.', EMMA),
+    'voice note: a Vietnamese note stays with Hoai My',
+    voice_note.pick_voice(MIXED, '', HOAI_MY) == HOAI_MY,
+)
+check(
+    'no hint, plain English chunk: same as before',
+    plan('The build passed.', EMMA) == ('The build passed.', EMMA),
 )
 
-# ---- 4. Chốt kiểm tra câu diễn giải so âm theo cách đọc ----
+# ---- 4. the transcript-rewrite guard compares by sound ----------------------------------------
 import voice_brain as vb  # noqa: E402
 
-NHAN = [
+ACCEPTED_FIXES = (
     ('vẫn không nhận ra huyết áp Action luôn', 'vẫn không nhận ra GitHub Actions luôn'),
     ('anh hỏi về khít half action', 'anh hỏi về GitHub Actions'),
     ('Cho anh hỏi về phía SH Action thì', 'Cho anh hỏi về GitHub Actions thì'),
     ('mở trang mên', 'mở trang main'),
     ('xin chào Naôta', 'xin chào Naota'),
-]
-for cu, moi in NHAN:
-    check(f'nhận câu sửa đúng: {cu!r}', vb.safe_transcript_rewrite(cu, moi) == moi)
-CHAN = [
+)
+for heard, corrected in ACCEPTED_FIXES:
+    check(
+        f'a sound-alike fix is taken: {heard!r}',
+        vb.safe_transcript_rewrite(heard, corrected) == corrected,
+    )
+MEANING_CHANGES = (
     ('trả lời khách đi', 'trở thành khách đi'),
     ('gửi email cho sếp', 'gửi Zalo cho sếp'),
     ('không gửi nữa', 'có gửi nữa'),
@@ -205,76 +232,81 @@ CHAN = [
     ('vâng em hiểu', 'Vân em hiểu'),
     ('bán cho anh', 'ban cho anh'),
     ('nhắn cho khách là mai giao', 'nhắn cho khách là mai giao hàng'),
-]
-for cu, moi in CHAN:
-    check(f'chặn câu sửa sai nghĩa: {cu!r} -> {moi!r}', vb.safe_transcript_rewrite(cu, moi) == cu)
+)
+for heard, corrected in MEANING_CHANGES:
+    check(
+        f'a fix that changes meaning is blocked: {heard!r} -> {corrected!r}',
+        vb.safe_transcript_rewrite(heard, corrected) == heard,
+    )
 
 
-# ---- 5. /tts: Edge nhận câu đã phiên âm, đúng giọng người dùng chọn, gọi một lần ----
-class _FakeCommunicate:
-    goi = []
+# ---- 5. /tts hands Edge the respelled text, in the right voice, in one call ------------------
+class StubCommunicate:
+    calls = []
 
-    def __init__(self, text, voice, rate='+0%', **kw):
-        _FakeCommunicate.goi.append((text, voice))
+    def __init__(self, text, voice, rate='+0%', **options):
+        StubCommunicate.calls.append((text, voice))
 
     async def stream(self):
         yield {'type': 'audio', 'data': b'ID3abc'}
 
 
-fake = types.ModuleType('edge_tts')
-fake.Communicate = _FakeCommunicate
-sys.modules['edge_tts'] = fake
+stub_edge = types.ModuleType('edge_tts')
+stub_edge.Communicate = StubCommunicate
+sys.modules['edge_tts'] = stub_edge
 
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(main.app, base_url='http://127.0.0.1')
-_cfg_goc = main.cfgmod.read_settings
+
+
+def speak(**params):
+    StubCommunicate.calls = []
+    return client.get('/tts', params=params)
+
+
+real_read_settings = main.cfgmod.read_settings
 main.cfgmod.read_settings = lambda: {'voice': {'tts_provider': 'edge'}, 'model': {}}
 try:
-    for giong in ('vi-VN-HoaiMyNeural', 'en-US-AndrewMultilingualNeural'):
-        _FakeCommunicate.goi = []
-        r = client.get('/tts', params={'text': 'Mở GitHub Actions nhé', 'voice': giong})
-        # Vietnamese text: a Vietnamese voice reads it, same gender as the one picked.
+    for picked in (HOAI_MY, ANDREW):
+        response = speak(text=GITHUB_VI, voice=picked)
+        voices_used = [voice for _text, voice in StubCommunicate.calls]
+        # Vietnamese text is read by a Vietnamese voice of the same gender as the pick.
         check(
-            f'/tts {giong}: 200 và gọi Edge MỘT lần, giọng Việt cùng giới',
-            r.status_code == 200
-            and [v for _, v in _FakeCommunicate.goi] == [P.speech_plan('Mở', giong, False)[1]]
-            and _FakeCommunicate.goi[0][1].startswith('vi-'),
+            f'/tts {picked}: 200 và gọi Edge MỘT lần, giọng Việt cùng giới',
+            response.status_code == 200
+            and voices_used == [P.speech_plan('Mở', picked, False)[1]]
+            and StubCommunicate.calls[0][1].startswith('vi-'),
         )
         check(
-            f'/tts {giong}: Edge nhận câu đã phiên âm',
-            _FakeCommunicate.goi and _FakeCommunicate.goi[0][0] == 'Mở ghít hắp ác sừn nhé',
+            f'/tts {picked}: Edge nhận câu đã phiên âm',
+            StubCommunicate.calls and StubCommunicate.calls[0][0] == GITHUB_SPOKEN,
         )
-    _FakeCommunicate.goi = []
-    client.get(
-        '/tts', params={'text': 'The build passed.', 'voice': 'en-US-EmmaMultilingualNeural'}
-    )
+    speak(text='The build passed.', voice=EMMA)
     check(
         '/tts câu thuần tiếng Anh: giữ nguyên chữ',
-        _FakeCommunicate.goi[0][0] == 'The build passed.',
+        StubCommunicate.calls[0][0] == 'The build passed.',
     )
-    _FakeCommunicate.goi = []
-    client.get('/tts', params={'text': E, 'voice': HOAIMY, 'en': '1'})
+    speak(text=EN_ANSWER, voice=HOAI_MY, en='1')
     check(
-        '/tts English answer: unchanged text, read by Emma instead of Hoai My',
-        _FakeCommunicate.goi == [(E, P.ENGLISH_VOICE)],
+        '/tts English answer: text kept, Emma reads it instead of Hoai My',
+        StubCommunicate.calls == [(EN_ANSWER, P.ENGLISH_VOICE)],
     )
 finally:
-    main.cfgmod.read_settings = _cfg_goc
+    main.cfgmod.read_settings = real_read_settings
 
 check(
-    'main.py không còn đường ghép hai giọng',
+    'main.py no longer has the two-voice stitching path',
     'tts_tron_tieng' not in (SERVER / 'main.py').read_text(encoding='utf-8'),
 )
+cmu_license = SERVER / 'data_phien_am' / 'LICENSE-cmudict'
 check(
-    'giấy phép dữ liệu CMU đi kèm file dữ liệu',
-    (SERVER / 'data_phien_am' / 'LICENSE-cmudict').is_file()
-    and 'Carnegie Mellon'
-    in (SERVER / 'data_phien_am' / 'LICENSE-cmudict').read_text(encoding='utf-8'),
+    'the CMU data licence ships next to the data file',
+    cmu_license.is_file() and 'Carnegie Mellon' in cmu_license.read_text(encoding='utf-8'),
 )
 
-if _fails:
-    print('\nFAIL:', len(_fails), _fails)
+if failures:
+    print('\nFAIL:', len(failures), failures)
     raise SystemExit(1)
 print('\nOK - phien_am')

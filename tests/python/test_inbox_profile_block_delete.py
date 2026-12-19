@@ -1,22 +1,26 @@
-"""Inbox row actions that reach the platform: view profile, block, delete.
+"""Inbox row actions that touch the platform: view profile, block, delete, leave.
 
     python tests/run.py inbox_profile_block_delete      (no network: Graph and the Zalo CLI are faked)
 
-Guarded, in order of what would hurt most if it broke:
+Listed by how much damage a regression would do:
 
-  1. Delete never loses a record of something still online: when the platform refuses (a comment Facebook will
-     not delete, a Zalo conversation the CLI cannot delete), nothing is deleted in Naota either.
-  2. A comment thread deletes the TOP-LEVEL comment on its platform; a Zalo chat is deleted on Zalo with the right
-     thread type; a Messenger or Instagram direct message is only removed from Naota (Meta has no delete API).
-  3. Block: Messenger through the Page's block list with the PSID, Zalo through `friend block`; the chat is then
-     taken over so the bot stays quiet and hidden. Every other channel (2026-11-20, owner: "chặn thì ở các kênh
-     luôn") is blocked in Naota only: no platform call, and new messages neither count as unread nor unhide the chat.
-     Unblock lifts the platform block and gives the chat back its reply mode.
-  6. Leave a Zalo group: `group leave` with the group id, then the chat
-     is removed from Naota; a refused leave changes nothing; other chats are refused.
-  4. Profile: Messenger name and picture (no profile link, said in words), Instagram with its instagram.com link,
-     Zalo from `friend info`.
-  5. The table the dashboard reads matches what the server does.
+  1. Deleting never drops Naota's record of something that is still online. If the platform
+     says no (a comment Facebook will not remove, a Zalo conversation the CLI cannot delete),
+     Naota keeps its copy too.
+  2. A comment thread removes its TOP-LEVEL comment on the platform; a Zalo chat is removed on
+     Zalo with the correct thread type; a Messenger or Instagram DM only leaves Naota, since
+     Meta offers no delete API.
+  3. Block: Messenger goes through the Page block list with the PSID, Zalo through
+     `friend block`, and the chat is then taken over so the bot stays silent and hidden. All
+     other channels (2026-11-20, owner: "chặn thì ở các kênh luôn") are blocked inside Naota
+     only: no platform call, and new messages neither raise unread nor unhide the chat.
+     Unblock lifts the platform block and restores the chat's reply mode.
+  4. Profile: Messenger gives name and picture (no profile link, explained in words),
+     Instagram adds its instagram.com link, Zalo reads `friend info`.
+  5. The capability table the dashboard reads agrees with what the server does.
+  6. Leaving a Zalo group runs `group leave` with the group id and then removes the chat from
+     Naota; a refused leave changes nothing; other chats cannot be left.
+  7. A deleted chat stays deleted when old messages are delivered again.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -24,6 +28,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-inbox-pbd-')
 os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
@@ -33,345 +38,376 @@ except Exception:
     pass
 
 import channel_accounts  # noqa: E402
-import conversation_actions as ca  # noqa: E402
+import conversation_actions  # noqa: E402
 import conversations  # noqa: E402
 import zalo_cli  # noqa: E402
-import zalo_personal_channel as zc  # noqa: E402
+import zalo_personal_channel  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail) + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-PAGE = '1234567890123'
-TOKEN = 'EAA' + 't' * 60
-SECRET = 'c' * 32
-GRAPH = []
-CLI = []
-MODE = {'graph': 'ok', 'cli': 'ok'}
+PAGE_ID = '1234567890123'
+PAGE_TOKEN = 'EAA' + 't' * 60
+APP_SECRET = 'c' * 32
+graph_calls = []
+cli_calls = []
+# Flip a value to 'fail' to make that fake platform refuse every request.
+platform_answers = {'graph': 'ok', 'cli': 'ok'}
+
+ZALO_FRIEND_PROFILE = {
+    'displayName': 'Anh Tuấn',
+    'zaloName': 'tuan.z',
+    'avatar': 'https://a/z.jpg',
+    'phoneNumber': '0912345678',
+}
 
 
 async def fake_graph(method, path, token, params=None, client=None):
-    GRAPH.append((method, path, dict(params or {})))
-    if MODE['graph'] == 'fail':
+    params = params or {}
+    graph_calls.append((method, path, dict(params)))
+    if platform_answers['graph'] == 'fail':
         return {'error': {'code': 200, 'message': 'Permissions error'}}
-    if method == 'GET' and 'username' not in (params or {}).get('fields', ''):
-        return {'name': 'Lan Nguyễn', 'profile_pic': 'https://pic/x.jpg'}
     if method == 'GET':
-        return {'name': 'Lan', 'username': 'lan.nguyen', 'profile_pic': 'https://pic/ig.jpg'}
+        if 'username' in params.get('fields', ''):
+            return {'name': 'Lan', 'username': 'lan.nguyen', 'profile_pic': 'https://pic/ig.jpg'}
+        return {'name': 'Lan Nguyễn', 'profile_pic': 'https://pic/x.jpg'}
     if method == 'POST' and path.endswith('/blocked'):
         return {json.loads(params['psid'])[0]: True}
     return {'success': True}
 
 
 async def fake_cli(conn, command, positionals=None, options=None, timeout=0):
-    CLI.append((list(command), list(positionals or []), list(options or [])))
-    if MODE['cli'] == 'fail':
+    cli_calls.append((list(command), list(positionals or []), list(options or [])))
+    if platform_answers['cli'] == 'fail':
         return False, None, 'Zalo từ chối'
     if command == ['friend', 'info']:
-        uid = positionals[0]
-        return (
-            True,
-            {
-                'changed_profiles': {
-                    uid: {
-                        'displayName': 'Anh Tuấn',
-                        'zaloName': 'tuan.z',
-                        'avatar': 'https://a/z.jpg',
-                        'phoneNumber': '0912345678',
-                    }
-                }
-            },
-            '',
-        )
+        return True, {'changed_profiles': {positionals[0]: dict(ZALO_FRIEND_PROFILE)}}, ''
     return True, {}, ''
 
 
-ca._graph = fake_graph
+conversation_actions._graph = fake_graph
 zalo_cli.run_cli = fake_cli
-zc.ket_noi_theo_id = lambda cid: {'id': cid, 'env': {'HOME': '/tmp/zhome'}}
+zalo_personal_channel.ket_noi_theo_id = lambda conn_id: {
+    'id': conn_id,
+    'env': {'HOME': '/tmp/zhome'},
+}
 zalo_cli.home_of = lambda conn: '/tmp/zhome' if conn else ''
 
-aid, err = channel_accounts.create_account(
+page_account, account_error = channel_accounts.create_account(
     {
         'channel': 'messenger',
-        'token': f'{PAGE} {TOKEN} {SECRET}',
-        'external_id': PAGE,
+        'token': f'{PAGE_ID} {PAGE_TOKEN} {APP_SECRET}',
+        'external_id': PAGE_ID,
         'label': 'Shop',
     }
 )
-check('a Messenger account', bool(aid), err)
+check('a Messenger account is set up', bool(page_account), account_error)
 
 
-def conv(channel, account, chat, chat_type='private', name='Lan', text='Chào shop'):
-    return conversations.ghi_su_kien(
-        {
-            'channel': channel,
-            'account_id': account,
-            'external_chat_id': chat,
-            'chat_type': chat_type,
-            'sender_type': 'customer',
-            'sender_id': chat,
-            'sender_name': name,
-            'text': text,
-        }
-    )['conversation_id']
+def open_chat(channel, account, chat, chat_type='private', name='Lan', text='Chào shop'):
+    event = {
+        'channel': channel,
+        'account_id': account,
+        'external_chat_id': chat,
+        'chat_type': chat_type,
+        'sender_type': 'customer',
+        'sender_id': chat,
+        'sender_name': name,
+        'text': text,
+    }
+    return conversations.ghi_su_kien(event)['conversation_id']
 
 
-cl = TestClient(main.app)
+client = TestClient(main.app)
 
-# ============================================================
-# 5. The table
-# ============================================================
-check(
-    'capabilities by kind of chat',
-    ca.capabilities({'channel': 'messenger', 'external_chat_id': '1'}) == ['block', 'profile']
-    and ca.capabilities({'channel': 'messenger', 'external_chat_id': 'ig:1'}) == ['profile']
-    and ca.capabilities({'channel': 'messenger', 'external_chat_id': 'cmt:1'}) == ['delete_remote']
-    and ca.capabilities({'channel': 'messenger', 'external_chat_id': 'igc:1'}) == ['delete_remote']
-    and ca.capabilities({'channel': 'zalo_personal', 'external_chat_id': '5'})
-    == ['block', 'delete_remote', 'profile']
-    and ca.capabilities({'channel': 'zalo_personal', 'external_chat_id': 'g', 'chat_type': 'group'})
-    == ['delete_remote', 'leave']
-    and ca.capabilities({'channel': 'telegram', 'external_chat_id': '5'}) == [],
-)
 
-# ============================================================
-# 4. Profile
-# ============================================================
-dm = conv('messenger', aid, '555')
-r = cl.get(f'/conversations/{dm}/profile').json()
-check(
-    'Messenger profile: name and picture, no link, said in words',
-    r.get('ok')
-    and r['name'] == 'Lan Nguyễn'
-    and r['picture'] == 'https://pic/x.jpg'
-    and not r['url']
-    and r['note']
-    and GRAPH[-1][:2] == ('GET', '555'),
-    (r, GRAPH[-1:]),
+def act(conversation_id, action):
+    return client.post(f'/conversations/{conversation_id}/{action}')
+
+
+def listed_with_external_id(external_id):
+    rows = conversations.danh_sach(limit=200)
+    return [row for row in rows if row.get('external_chat_id') == external_id]
+
+
+def forget_calls():
+    graph_calls.clear()
+    cli_calls.clear()
+
+
+# 5. The capability table.
+capabilities = conversation_actions.capabilities
+expected_capabilities = (
+    ({'channel': 'messenger', 'external_chat_id': '1'}, ['block', 'profile']),
+    ({'channel': 'messenger', 'external_chat_id': 'ig:1'}, ['profile']),
+    ({'channel': 'messenger', 'external_chat_id': 'cmt:1'}, ['delete_remote']),
+    ({'channel': 'messenger', 'external_chat_id': 'igc:1'}, ['delete_remote']),
+    ({'channel': 'zalo_personal', 'external_chat_id': '5'}, ['block', 'delete_remote', 'profile']),
+    (
+        {'channel': 'zalo_personal', 'external_chat_id': 'g', 'chat_type': 'group'},
+        ['delete_remote', 'leave'],
+    ),
+    ({'channel': 'telegram', 'external_chat_id': '5'}, []),
 )
-ig = conv('messenger', aid, 'ig:777')
-r = cl.get(f'/conversations/{ig}/profile').json()
 check(
-    'Instagram profile: the bare id is asked, with an instagram.com link',
-    r.get('ok')
-    and GRAPH[-1][1] == '777'
-    and r['username'] == 'lan.nguyen'
-    and r['url'] == 'https://www.instagram.com/lan.nguyen',
-    (r, GRAPH[-1:]),
-)
-zp = conv('zalo_personal', 'zconn1', '9001', name='Tuấn')
-r = cl.get(f'/conversations/{zp}/profile').json()
-check(
-    'Zalo profile from friend info: name, Zalo name, avatar, phone',
-    r.get('ok')
-    and r['name'] == 'Anh Tuấn'
-    and r['username'] == 'tuan.z'
-    and r['phone'] == '0912345678'
-    and CLI[-1][:2] == (['friend', 'info'], ['9001']),
-    (r, CLI[-1:]),
-)
-tg = conv('telegram', 'tg1', '42')
-check(
-    'a channel without profiles is refused',
-    cl.get(f'/conversations/{tg}/profile').status_code == 400,
+    'each kind of chat gets the right capabilities',
+    all(capabilities(chat) == wanted for chat, wanted in expected_capabilities),
 )
 
-# ============================================================
-# 3. Block
-# ============================================================
-GRAPH.clear()
-r = cl.post(f'/conversations/{dm}/block').json()
+# 4. Profiles.
+messenger_dm = open_chat('messenger', page_account, '555')
+profile = client.get(f'/conversations/{messenger_dm}/profile').json()
 check(
-    "Messenger block: the Page's block list with the PSID",
-    r.get('ok') and GRAPH == [('POST', f'{PAGE}/blocked', {'psid': json.dumps(['555'])})],
-    (r, GRAPH),
+    'Messenger profile: name and picture, no link, an explanation instead',
+    profile.get('ok')
+    and profile['name'] == 'Lan Nguyễn'
+    and profile['picture'] == 'https://pic/x.jpg'
+    and not profile['url']
+    and profile['note']
+    and graph_calls[-1][:2] == ('GET', '555'),
+    (profile, graph_calls[-1:]),
 )
-d = conversations.chi_tiet(dm)
+instagram_dm = open_chat('messenger', page_account, 'ig:777')
+profile = client.get(f'/conversations/{instagram_dm}/profile').json()
 check(
-    'a blocked chat is taken over (the bot stays quiet) and marked',
-    d['mode'] == 'human' and d['metadata'].get('blocked'),
-    d,
+    'Instagram profile: asks for the plain id and links to instagram.com',
+    profile.get('ok')
+    and graph_calls[-1][1] == '777'
+    and profile['username'] == 'lan.nguyen'
+    and profile['url'] == 'https://www.instagram.com/lan.nguyen',
+    (profile, graph_calls[-1:]),
 )
-CLI.clear()
-r = cl.post(f'/conversations/{zp}/block').json()
+zalo_dm = open_chat('zalo_personal', 'zconn1', '9001', name='Tuấn')
+profile = client.get(f'/conversations/{zalo_dm}/profile').json()
 check(
-    'Zalo block: friend block with the user id',
-    r.get('ok') and CLI == [(['friend', 'block'], ['9001'], [])],
-    (r, CLI),
+    'Zalo profile via friend info: name, Zalo name, avatar, phone',
+    profile.get('ok')
+    and profile['name'] == 'Anh Tuấn'
+    and profile['username'] == 'tuan.z'
+    and profile['phone'] == '0912345678'
+    and cli_calls[-1][:2] == (['friend', 'info'], ['9001']),
+    (profile, cli_calls[-1:]),
 )
-d = conversations.chi_tiet(zp)
+telegram_dm = open_chat('telegram', 'tg1', '42')
 check(
-    'a blocked chat is hidden from the inbox', d['hidden'] == 1 and d['metadata'].get('blocked'), d
+    'a channel with no profile support is refused',
+    client.get(f'/conversations/{telegram_dm}/profile').status_code == 400,
 )
-GRAPH.clear()
-CLI.clear()
-for chat in (ig, conv('messenger', aid, 'cmt:1_2'), conv('telegram', 'tg9', '4242')):
-    r = cl.post(f'/conversations/{chat}/block').json()
-    d = conversations.chi_tiet(chat)
+
+# 3. Blocking.
+graph_calls.clear()
+reply = act(messenger_dm, 'block').json()
+check(
+    'Messenger block goes to the Page block list with the PSID',
+    reply.get('ok')
+    and graph_calls == [('POST', f'{PAGE_ID}/blocked', {'psid': json.dumps(['555'])})],
+    (reply, graph_calls),
+)
+chat = conversations.chi_tiet(messenger_dm)
+check(
+    'a blocked chat is taken over (bot silent) and flagged',
+    chat['mode'] == 'human' and chat['metadata'].get('blocked'),
+    chat,
+)
+cli_calls.clear()
+reply = act(zalo_dm, 'block').json()
+check(
+    'Zalo block runs friend block with the user id',
+    reply.get('ok') and cli_calls == [(['friend', 'block'], ['9001'], [])],
+    (reply, cli_calls),
+)
+chat = conversations.chi_tiet(zalo_dm)
+check(
+    'a blocked chat drops out of the inbox',
+    chat['hidden'] == 1 and chat['metadata'].get('blocked'),
+    chat,
+)
+forget_calls()
+local_only = (
+    instagram_dm,
+    open_chat('messenger', page_account, 'cmt:1_2'),
+    open_chat('telegram', 'tg9', '4242'),
+)
+for conversation_id in local_only:
+    reply = act(conversation_id, 'block').json()
+    chat = conversations.chi_tiet(conversation_id)
     check(
-        'no block API (Instagram, comments, Telegram): blocked in Naota only, no platform call',
-        r.get('ok')
-        and r.get('remote') is False
-        and not GRAPH
-        and not CLI
-        and d['mode'] == 'human'
-        and d['metadata'].get('blocked')
-        and d['hidden'] == 1,
-        (r, GRAPH, CLI, d),
+        'without a block API (Instagram, comments, Telegram) the block stays inside Naota',
+        reply.get('ok')
+        and reply.get('remote') is False
+        and not graph_calls
+        and not cli_calls
+        and chat['mode'] == 'human'
+        and chat['metadata'].get('blocked')
+        and chat['hidden'] == 1,
+        (reply, graph_calls, cli_calls, chat),
     )
-tgb = conversations.conversation_id_of('telegram', 'tg9', '4242')
-before = conversations.chi_tiet(tgb)['unread_count']
-conv('telegram', 'tg9', '4242', text='mua không')
-d = conversations.chi_tiet(tgb)
+blocked_telegram = conversations.conversation_id_of('telegram', 'tg9', '4242')
+unread_before = conversations.chi_tiet(blocked_telegram)['unread_count']
+open_chat('telegram', 'tg9', '4242', text='mua không')
+chat = conversations.chi_tiet(blocked_telegram)
 check(
-    'a new message from a blocked chat is stored but stays hidden and unread-free',
-    d['hidden'] == 1 and d['unread_count'] == before and d['last_message'] == 'mua không',
-    d,
+    'a new message in a blocked chat is saved but keeps it hidden and adds no unread',
+    chat['hidden'] == 1
+    and chat['unread_count'] == unread_before
+    and chat['last_message'] == 'mua không',
+    chat,
 )
-botc = conv('telegram', 'tg9', '4343')
-conversations.dat_che_do(botc, 'ai')
-cl.post(f'/conversations/{botc}/block')
-r = cl.post(f'/conversations/{botc}/unblock').json()
-d = conversations.chi_tiet(botc)
+bot_chat = open_chat('telegram', 'tg9', '4343')
+conversations.dat_che_do(bot_chat, 'ai')
+act(bot_chat, 'block')
+reply = act(bot_chat, 'unblock').json()
+chat = conversations.chi_tiet(bot_chat)
 check(
-    'Unblock in Naota: the bot answers again, the chat is back, the mark is gone',
-    r.get('ok') and d['mode'] == 'ai' and d['hidden'] == 0 and not d['metadata'].get('blocked'),
-    (r, d),
+    'unblocking inside Naota brings the bot back, shows the chat and clears the flag',
+    reply.get('ok')
+    and chat['mode'] == 'ai'
+    and chat['hidden'] == 0
+    and not chat['metadata'].get('blocked'),
+    (reply, chat),
 )
-GRAPH.clear()
-r = cl.post(f'/conversations/{dm}/unblock').json()
+graph_calls.clear()
+reply = act(messenger_dm, 'unblock').json()
 check(
-    "Unblock on Messenger: the Page's block list, DELETE with the PSID",
-    r.get('ok') and r.get('remote') and GRAPH == [('DELETE', f'{PAGE}/blocked', {'psid': '555'})],
-    (r, GRAPH),
+    'Messenger unblock sends DELETE to the Page block list with the PSID',
+    reply.get('ok')
+    and reply.get('remote')
+    and graph_calls == [('DELETE', f'{PAGE_ID}/blocked', {'psid': '555'})],
+    (reply, graph_calls),
 )
-CLI.clear()
-r = cl.post(f'/conversations/{zp}/unblock').json()
+cli_calls.clear()
+reply = act(zalo_dm, 'unblock').json()
 check(
-    'Unblock on Zalo: friend unblock with the user id',
-    r.get('ok') and CLI == [(['friend', 'unblock'], ['9001'], [])],
-    (r, CLI),
+    'Zalo unblock runs friend unblock with the user id',
+    reply.get('ok') and cli_calls == [(['friend', 'unblock'], ['9001'], [])],
+    (reply, cli_calls),
 )
-MODE['graph'] = 'fail'
-dm2 = conv('messenger', aid, '556')
-r = cl.post(f'/conversations/{dm2}/block')
+platform_answers['graph'] = 'fail'
+second_dm = open_chat('messenger', page_account, '556')
+response = act(second_dm, 'block')
 check(
-    'a refused block says why and changes nothing',
-    r.status_code == 400
-    and r.json().get('error')
-    and conversations.chi_tiet(dm2)['mode'] != 'human',
-    r.json(),
+    'a block the platform refuses explains itself and leaves the chat alone',
+    response.status_code == 400
+    and response.json().get('error')
+    and conversations.chi_tiet(second_dm)['mode'] != 'human',
+    response.json(),
 )
-MODE['graph'] = 'ok'
+platform_answers['graph'] = 'ok'
 
-# ============================================================
-# 1-2. Delete
-# ============================================================
-fbc = conv('messenger', aid, 'cmt:10_20')
-GRAPH.clear()
-r = cl.post(f'/conversations/{fbc}/delete').json()
+# 1 and 2. Deleting.
+facebook_thread = open_chat('messenger', page_account, 'cmt:10_20')
+graph_calls.clear()
+reply = act(facebook_thread, 'delete').json()
 check(
-    'Facebook comment thread: the top-level comment is deleted on Facebook, then the chat in Naota',
-    r.get('ok')
-    and r.get('remote')
-    and GRAPH == [('DELETE', '10_20', {})]
-    and conversations.chi_tiet(fbc) is None,
-    (r, GRAPH),
+    'Facebook comment thread: top comment removed on Facebook, then the Naota chat',
+    reply.get('ok')
+    and reply.get('remote')
+    and graph_calls == [('DELETE', '10_20', {})]
+    and conversations.chi_tiet(facebook_thread) is None,
+    (reply, graph_calls),
 )
-igc = conv('messenger', aid, 'igc:179')
-GRAPH.clear()
-cl.post(f'/conversations/{igc}/delete')
+instagram_thread = open_chat('messenger', page_account, 'igc:179')
+graph_calls.clear()
+act(instagram_thread, 'delete')
 check(
-    'Instagram comment thread: the comment is deleted on Instagram',
-    GRAPH == [('DELETE', '179', {})],
-    GRAPH,
+    'Instagram comment thread: the comment is removed on Instagram',
+    graph_calls == [('DELETE', '179', {})],
+    graph_calls,
 )
-GRAPH.clear()
-r = cl.post(f'/conversations/{dm2}/delete').json()
+graph_calls.clear()
+reply = act(second_dm, 'delete').json()
 check(
-    'Messenger direct message: removed from Naota only, Meta not called',
-    r.get('ok') and r.get('remote') is False and not GRAPH and conversations.chi_tiet(dm2) is None,
-    (r, GRAPH),
+    'Messenger DM: removed from Naota alone, Meta is never called',
+    reply.get('ok')
+    and reply.get('remote') is False
+    and not graph_calls
+    and conversations.chi_tiet(second_dm) is None,
+    (reply, graph_calls),
 )
-check('its messages are gone too', conversations.tin_nhan(dm2) == [])
-CLI.clear()
-cl.post(f'/conversations/{zp}/delete')
+check('the DM messages are removed as well', conversations.tin_nhan(second_dm) == [])
+cli_calls.clear()
+act(zalo_dm, 'delete')
 check(
     'Zalo one-to-one chat: deleted on Zalo as a user thread',
-    CLI == [(['conv', 'delete'], ['9001'], ['-t', '0'])],
-    CLI,
+    cli_calls == [(['conv', 'delete'], ['9001'], ['-t', '0'])],
+    cli_calls,
 )
-zg = conv('zalo_personal', 'zconn1', 'g77', chat_type='group')
-CLI.clear()
-cl.post(f'/conversations/{zg}/delete')
+zalo_group = open_chat('zalo_personal', 'zconn1', 'g77', chat_type='group')
+cli_calls.clear()
+act(zalo_group, 'delete')
 check(
     'Zalo group: deleted on Zalo as a group thread',
-    CLI == [(['conv', 'delete'], ['g77'], ['-t', '1'])],
-    CLI,
+    cli_calls == [(['conv', 'delete'], ['g77'], ['-t', '1'])],
+    cli_calls,
 )
 
-MODE['graph'] = 'fail'
-fbc2 = conv('messenger', aid, 'cmt:11_21')
-r = cl.post(f'/conversations/{fbc2}/delete')
+platform_answers['graph'] = 'fail'
+kept_thread = open_chat('messenger', page_account, 'cmt:11_21')
+response = act(kept_thread, 'delete')
 check(
-    'Facebook refuses: nothing deleted in Naota either',
-    r.status_code == 400 and conversations.chi_tiet(fbc2) is not None,
-    r.json(),
+    'when Facebook refuses, Naota keeps the chat too',
+    response.status_code == 400 and conversations.chi_tiet(kept_thread) is not None,
+    response.json(),
 )
-MODE['graph'] = 'ok'
-MODE['cli'] = 'fail'
-zp2 = conv('zalo_personal', 'zconn1', '9002')
-r = cl.post(f'/conversations/{zp2}/delete')
+platform_answers['graph'] = 'ok'
+platform_answers['cli'] = 'fail'
+kept_zalo = open_chat('zalo_personal', 'zconn1', '9002')
+response = act(kept_zalo, 'delete')
 check(
-    'Zalo refuses: nothing deleted in Naota either',
-    r.status_code == 400 and conversations.chi_tiet(zp2) is not None,
-    r.json(),
+    'when Zalo refuses, Naota keeps the chat too',
+    response.status_code == 400 and conversations.chi_tiet(kept_zalo) is not None,
+    response.json(),
 )
-MODE['cli'] = 'ok'
-r = cl.post(f'/conversations/{tg}/delete').json()
+platform_answers['cli'] = 'ok'
+reply = act(telegram_dm, 'delete').json()
 check(
-    'any other channel: removed from Naota', r.get('ok') and conversations.chi_tiet(tg) is None, r
+    'any other channel is simply removed from Naota',
+    reply.get('ok') and conversations.chi_tiet(telegram_dm) is None,
+    reply,
 )
 
-# ============================================================
-# 6. Leave a Zalo group
-# ============================================================
-zg2 = conv('zalo_personal', 'zconn1', 'g88', chat_type='group', name='Nhóm khách sỉ')
-MODE['cli'] = 'fail'
-r = cl.post(f'/conversations/{zg2}/leave')
-d = conversations.chi_tiet(zg2)
-check(
-    'Zalo refuses to let the account leave: nothing changes in Naota',
-    r.status_code == 400 and d is not None and not d['metadata'].get('left') and d['hidden'] == 0,
-    (r.json(), d),
+# 6. Leaving a Zalo group.
+wholesale_group = open_chat(
+    'zalo_personal', 'zconn1', 'g88', chat_type='group', name='Nhóm khách sỉ'
 )
-MODE['cli'] = 'ok'
-CLI.clear()
-r = cl.post(f'/conversations/{zg2}/leave').json()
-# Leaving a group also removes its chat from Naota's database (it used to stay, marked and hidden).
+platform_answers['cli'] = 'fail'
+response = act(wholesale_group, 'leave')
+chat = conversations.chi_tiet(wholesale_group)
 check(
-    'Leave group: group leave with the group id, then the chat and its messages are gone from Naota',
-    r.get('ok')
-    and r.get('deleted')
-    and CLI == [(['group', 'leave'], ['g88'], [])]
-    and conversations.chi_tiet(zg2) is None
-    and not conversations.tin_nhan(zg2),
-    (r, CLI),
+    'if Zalo will not let the account leave, Naota changes nothing',
+    response.status_code == 400
+    and chat is not None
+    and not chat['metadata'].get('left')
+    and chat['hidden'] == 0,
+    (response.json(), chat),
 )
-# The "X left the group" notice Zalo posts right after, and any old message handed over again, do not reopen it.
-r2 = conversations.ghi_su_kien(
+platform_answers['cli'] = 'ok'
+cli_calls.clear()
+reply = act(wholesale_group, 'leave').json()
+# Leaving now deletes the chat from Naota (earlier it stayed behind, flagged and hidden).
+check(
+    'leaving runs group leave with the group id and then removes the chat and its messages',
+    reply.get('ok')
+    and reply.get('deleted')
+    and cli_calls == [(['group', 'leave'], ['g88'], [])]
+    and conversations.chi_tiet(wholesale_group) is None
+    and not conversations.tin_nhan(wholesale_group),
+    (reply, cli_calls),
+)
+# Zalo then posts "X left the group"; that notice, or an old message delivered again, must not
+# bring the chat back.
+leave_notice = conversations.ghi_su_kien(
     {
         'channel': 'zalo_personal',
         'account_id': 'zconn1',
@@ -385,23 +421,19 @@ r2 = conversations.ghi_su_kien(
     }
 )
 check(
-    'a left group is not reopened by the notice that follows the leave',
-    r2.get('ok')
-    and r2.get('trung')
-    and r2.get('deleted')
-    and not [c for c in conversations.danh_sach(limit=200) if c.get('external_chat_id') == 'g88'],
-    r2,
+    'the notice that follows a leave does not reopen the group',
+    leave_notice.get('ok')
+    and leave_notice.get('trung')
+    and leave_notice.get('deleted')
+    and not listed_with_external_id('g88'),
+    leave_notice,
 )
-CLI.clear()
+cli_calls.clear()
 
-# ============================================================
-# 7. A deleted chat stays deleted
-# ============================================================
-# The Zalo read loop re-reads its whole buffer after a restart and tells an old message from a new one only by its row
-# in the inbox, which the delete removed: the chat came back a few seconds or a restart later.
-import time as _time  # noqa: E402
-
-old_ev = {
+# 7. A deleted chat stays deleted.
+# After a restart the Zalo reader replays its whole buffer and can only tell old from new by the
+# inbox row, which delete had removed, so the chat used to pop back seconds or a restart later.
+old_message = {
     'channel': 'telegram',
     'account_id': 'tg9',
     'external_chat_id': '7701',
@@ -411,55 +443,58 @@ old_ev = {
     'sender_name': 'Minh',
     'text': 'tin cũ',
     'external_message_id': 'm-old',
-    'created_at': _time.time() - 60,
+    'created_at': time.time() - 60,
 }
-gone = conversations.ghi_su_kien(dict(old_ev))['conversation_id']
+deleted_chat = conversations.ghi_su_kien(dict(old_message))['conversation_id']
 check(
-    'delete it',
-    cl.post(f'/conversations/{gone}/delete').json().get('ok')
-    and conversations.chi_tiet(gone) is None,
+    'the chat is deleted',
+    act(deleted_chat, 'delete').json().get('ok') and conversations.chi_tiet(deleted_chat) is None,
 )
-r2 = conversations.ghi_su_kien(dict(old_ev))
-r3 = conversations.ghi_su_kien(
-    dict(old_ev, external_message_id='m-old-2', created_at=_time.time() - 30)
+replayed = conversations.ghi_su_kien(dict(old_message))
+replayed_later = conversations.ghi_su_kien(
+    dict(old_message, external_message_id='m-old-2', created_at=time.time() - 30)
 )
 check(
-    'its old messages handed over again write nothing and open no conversation',
-    all(x.get('ok') and x.get('trung') and x.get('deleted') for x in (r2, r3))
-    and not [c for c in conversations.danh_sach(limit=200) if c.get('external_chat_id') == '7701'],
-    (r2, r3),
+    'old messages delivered again are dropped and do not reopen it',
+    all(
+        saved.get('ok') and saved.get('trung') and saved.get('deleted')
+        for saved in (replayed, replayed_later)
+    )
+    and not listed_with_external_id('7701'),
+    (replayed, replayed_later),
 )
-r4 = conversations.ghi_su_kien(
-    dict(old_ev, external_message_id='m-new', text='tin mới', created_at=_time.time() + 5)
+fresh = conversations.ghi_su_kien(
+    dict(old_message, external_message_id='m-new', text='tin mới', created_at=time.time() + 5)
 )
-d4 = conversations.chi_tiet(r4.get('conversation_id') or 0) or {}
+fresh_chat = conversations.chi_tiet(fresh.get('conversation_id') or 0) or {}
 check(
-    'a message sent after the delete opens the chat again, with only that message',
-    r4.get('ok')
-    and not r4.get('trung')
-    and d4.get('message_count') == 1
-    and r4['conversation_id'] != gone,
-    (r4, d4),
+    'a message written after the delete starts a new chat holding just that message',
+    fresh.get('ok')
+    and not fresh.get('trung')
+    and fresh_chat.get('message_count') == 1
+    and fresh['conversation_id'] != deleted_chat,
+    (fresh, fresh_chat),
 )
-r5 = conversations.ghi_su_kien(dict(old_ev))
+again = conversations.ghi_su_kien(dict(old_message))
 check(
-    'and from then on the chat is a normal one (the mark is gone)',
-    r5.get('ok') and not r5.get('deleted'),
-    r5,
+    'from then on it behaves like any chat (no deleted flag)',
+    again.get('ok') and not again.get('deleted'),
+    again,
 )
 
-for other in (
-    conv('zalo_personal', 'zconn1', '9003'),
-    conv('telegram', 'tg9', '-1001', chat_type='group'),
-):
+not_groups = (
+    open_chat('zalo_personal', 'zconn1', '9003'),
+    open_chat('telegram', 'tg9', '-1001', chat_type='group'),
+)
+for conversation_id in not_groups:
     check(
-        'only a Zalo group can be left',
-        cl.post(f'/conversations/{other}/leave').status_code == 400 and not CLI,
-        CLI,
+        'leave is only for Zalo groups',
+        act(conversation_id, 'leave').status_code == 400 and not cli_calls,
+        cli_calls,
     )
 
 print()
-if _fails:
-    print(f'ĐỎ: {len(_fails)}: ' + '; '.join(_fails))
+if failures:
+    print(f'ĐỎ: {len(failures)}: ' + '; '.join(failures))
     sys.exit(1)
 print('OK - test_inbox_profile_block_delete: all pass')

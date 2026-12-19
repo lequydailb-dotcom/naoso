@@ -1,15 +1,18 @@
-"""The cold-cache rule: a long subscription thread whose prompt cache expired during a break is re-seeded from the
-saved transcript instead of being re-written whole into the cache.
+"""Cold cache: when a long subscription thread sat idle until its prompt cache expired, Naota
+starts a fresh thread from the saved transcript rather than writing the whole old thread back
+into the cache.
 
     python tests/run.py cold_cache_rotation      (no network, no engine)
 
-Pins:
-1. compaction.cold_cache_rotates fires only when the cache is surely cold AND the fresh thread is at most half the
-   old one, never on broken input, and respects the anti-churn mark of the size rule;
-2. SessionStore.reply_activity reads the newest reply time and the transcript length;
-3. KeepWarm.last_warm moves with a warm ping and not with a cold or failed one, so a kept-warm chat is never cut;
-4. main._cold_cache_decision ties them together and honours NAOTA_COLD_ROTATE=0;
-5. both subscription lanes that resume a native thread (Claude Code, Codex) call it.
+What is pinned:
+1. compaction.cold_cache_rotates says yes only if the cache is certainly cold AND the new thread
+   would be at most half of the old one; bad input never triggers it, and the size rule's
+   anti-churn mark is honoured;
+2. SessionStore.reply_activity gives the latest reply time and the transcript length;
+3. KeepWarm.last_warm advances on a warm ping but not on a cold or failed one, so a chat that
+   is being kept warm is never cut;
+4. main._cold_cache_decision combines these and obeys NAOTA_COLD_ROTATE=0;
+5. both subscription lanes that resume a native thread (Claude Code, Codex) consult it.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -21,15 +24,15 @@ import time
 from pathlib import Path
 
 SCRATCH = Path(tempfile.mkdtemp(prefix='naota-cold-cache-'))
-for key, relative in {
-    'NAOTA_STATE_DIR': 'state',
-    'BRAINS_DIR': 'brains',
-    'OBSIDIAN_VAULT_PATH': 'vault',
-    'BRAIN_PATH': 'brain',
-    'SOURCES_PATH': 'sources',
-    'NAOTA_SESSIONS_DB': 'sessions.sqlite3',
-}.items():
-    os.environ[key] = str(SCRATCH / relative)
+LAYOUT = (
+    ('NAOTA_STATE_DIR', 'state'),
+    ('BRAINS_DIR', 'brains'),
+    ('OBSIDIAN_VAULT_PATH', 'vault'),
+    ('BRAIN_PATH', 'brain'),
+    ('SOURCES_PATH', 'sources'),
+    ('NAOTA_SESSIONS_DB', 'sessions.sqlite3'),
+)
+os.environ.update({var: str(SCRATCH / sub) for var, sub in LAYOUT})
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -40,186 +43,205 @@ import cache_keepwarm  # noqa: E402
 import compaction  # noqa: E402
 from sessions import SessionStore  # noqa: E402
 
-fails = []
+problems = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    shown = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        problems.append(label)
 
 
 HOUR = 3600
-rot = compaction.cold_cache_rotates
+BIG = 400_000
+TRANSCRIPT = 60_000
+rotates = compaction.cold_cache_rotates
 
-# ---- 1. the decision ----
-check('cold, big thread, short transcript: rotate', rot(400_000, 2 * HOUR, 60_000))
-check('warm (inside the hour): keep', not rot(400_000, 50 * 60, 60_000))
-check('exactly the TTL is not yet cold', not rot(400_000, HOUR, 60_000))
-check('small thread: keep (fresh thread would not be half)', not rot(100_000, 3 * HOUR, 20_000))
-check('transcript as big as the thread: keep', not rot(200_000, 3 * HOUR, 300_000))
+# Part 1: the decision itself.
 check(
-    'transcript is capped like bootstrap_prompt, so a huge transcript still fits a huge thread',
-    rot(1_000_000, 3 * HOUR, 5_000_000),
+    'cache nguội, thread lớn, transcript ngắn: tạo thread mới', rotates(BIG, 2 * HOUR, TRANSCRIPT)
 )
-for name, args in {
-    'no context': (0, 3 * HOUR, 60_000),
-    'no idle': (400_000, 0, 60_000),
-    'no transcript': (400_000, 3 * HOUR, 0),
+check('còn ấm (dưới một giờ): giữ', not rotates(BIG, 50 * 60, TRANSCRIPT))
+check('đúng bằng TTL thì chưa tính là nguội', not rotates(BIG, HOUR, TRANSCRIPT))
+check(
+    'thread nhỏ: giữ, vì thread mới không xuống được một nửa',
+    not rotates(100_000, 3 * HOUR, 20_000),
+)
+check('transcript to bằng thread: giữ', not rotates(200_000, 3 * HOUR, 300_000))
+check(
+    'transcript bị cắt giống bootstrap_prompt, nên transcript rất lớn vẫn vừa thread rất lớn',
+    rotates(1_000_000, 3 * HOUR, 5_000_000),
+)
+bad_inputs = {
+    'no context': (0, 3 * HOUR, TRANSCRIPT),
+    'no idle': (BIG, 0, TRANSCRIPT),
+    'no transcript': (BIG, 3 * HOUR, 0),
     'garbage': ('x', None, 'y'),
     'negative': (-5, -5, -5),
-}.items():
-    check(f'broken input keeps the thread: {name}', not rot(*args))
+}
+for case, args in bad_inputs.items():
+    check(f'đầu vào hỏng thì giữ thread: {case}', not rotates(*args))
+cold = (BIG, 3 * HOUR, TRANSCRIPT)
+check('chống xoay liên tục: vừa xoay xong thì giữ', not rotates(*cold, msg_count=21, rotated_at=20))
 check(
-    'anti-churn: just rotated, keep',
-    not rot(400_000, 3 * HOUR, 60_000, msg_count=21, rotated_at=20),
+    'chống xoay liên tục: đã đi đủ xa từ lần trước thì xoay',
+    rotates(*cold, msg_count=30, rotated_at=20),
 )
 check(
-    'anti-churn: enough progress since the last rotation, rotate',
-    rot(400_000, 3 * HOUR, 60_000, msg_count=30, rotated_at=20),
+    'chống xoay liên tục: số đếm không đọc được thì không cản',
+    rotates(*cold, msg_count='?', rotated_at=4),
 )
+five_min = 5 * 60
 check(
-    'anti-churn: unreadable count does not block',
-    rot(400_000, 3 * HOUR, 60_000, msg_count='?', rotated_at=4),
+    'TTL tự đặt được dùng đúng',
+    rotates(BIG, 10 * 60, TRANSCRIPT, ttl_seconds=five_min)
+    and not rotates(BIG, 4 * 60, TRANSCRIPT, ttl_seconds=five_min),
 )
-check(
-    'a custom TTL is used',
-    rot(400_000, 10 * 60, 60_000, ttl_seconds=5 * 60)
-    and not rot(400_000, 4 * 60, 60_000, ttl_seconds=5 * 60),
-)
-saving = compaction.cold_cache_saving(400_000, 60_000)
-check(
-    'saving = thread minus the estimated fresh thread',
-    saving == 400_000 - compaction.COLD_FIXED_TOKENS - 24_000,
-    str(saving),
-)
-check('saving never negative', compaction.cold_cache_saving(10, 60_000) == 0)
+saved = compaction.cold_cache_saving(BIG, TRANSCRIPT)
+expected = BIG - compaction.COLD_FIXED_TOKENS - 24_000
+check('phần tiết kiệm = thread cũ trừ thread mới ước tính', saved == expected, str(saved))
+check('phần tiết kiệm không bao giờ âm', compaction.cold_cache_saving(10, TRANSCRIPT) == 0)
 
-# ---- 2. reply_activity ----
+# Part 2: reply_activity.
 store = SessionStore(db_path=SCRATCH / 'reply-activity.db')
-sid = store.create_session(brain='brain')
-check('empty chat: no reply time, no text', store.reply_activity(sid) == (0.0, 0))
-store.append_message(sid, 'user', 'hello')
-store.append_message(sid, 'assistant', 'hi there')
-last, chars = store.reply_activity(sid)
-check('reply time is the newest assistant message', abs(last - time.time()) < 60, str(last))
+chat = store.create_session(brain='brain')
+check('chat trống: chưa có giờ trả lời, chưa có chữ', store.reply_activity(chat) == (0.0, 0))
+for role, text in (('user', 'hello'), ('assistant', 'hi there')):
+    store.append_message(chat, role, text)
+replied_at, length = store.reply_activity(chat)
+check('giờ trả lời là tin assistant mới nhất', abs(replied_at - time.time()) < 60, str(replied_at))
 check(
-    'transcript chars count user and assistant text',
-    chars == len('hello') + len('hi there'),
-    str(chars),
+    'độ dài transcript gồm chữ của user và assistant',
+    length == len('hello') + len('hi there'),
+    str(length),
 )
 
-# ---- 3. keep-warm ----
-clock = {'t': 1_000_000.0}
+# Part 3: keep-warm.
+now_box = [1_000_000.0]
 
 
-class Eng:
-    def __init__(self, res):
-        self.res = res
+class PingEngine:
+    """Engine whose warm ping always returns the same canned result."""
+
+    def __init__(self, result):
+        self.result = result
 
     async def warm_ping(self):
-        return dict(self.res)
+        return {**self.result}
 
 
-kw = cache_keepwarm.KeepWarm(enabled=lambda: True, now=lambda: clock['t'])
-check('no window: 0', kw.last_warm('nobody') == 0.0)
-kw.note_turn('w', Eng({'ok': True, 'cache_read': 80_000, 'cache_write': 10}), prefix_tokens=80_000)
-check('after a real turn: that turn', kw.last_warm('w') == 1_000_000.0)
-clock['t'] += cache_keepwarm.PING_AFTER_S + 1
-asyncio.run(kw.tick())
-check('a warm ping moves it', kw.last_warm('w') == clock['t'], str(kw.last_warm('w')))
-kw.note_turn('c', Eng({'ok': True, 'cache_read': 0, 'cache_write': 80_000}), prefix_tokens=80_000)
-start_c = clock['t']
-clock['t'] += cache_keepwarm.PING_AFTER_S + 1
-asyncio.run(kw.tick())
-check('a cold ping does not', kw.last_warm('c') == start_c)
-kw.note_turn('f', Eng({'ok': False, 'reason': 'boom'}), prefix_tokens=80_000)
-start_f = clock['t']
-clock['t'] += cache_keepwarm.PING_AFTER_S + 1
-asyncio.run(kw.tick())
-check('a failed ping does not', kw.last_warm('f') == start_f)
+warmer = cache_keepwarm.KeepWarm(enabled=lambda: True, now=lambda: now_box[0])
 
-# ---- 4. main._cold_cache_decision ----
+
+def register(key, ping_result):
+    warmer.note_turn(key, PingEngine(ping_result), prefix_tokens=80_000)
+
+
+def wait_and_tick():
+    now_box[0] += cache_keepwarm.PING_AFTER_S + 1
+    asyncio.run(warmer.tick())
+
+
+check('chưa có cửa sổ thì là 0', warmer.last_warm('nobody') == 0.0)
+register('w', {'ok': True, 'cache_read': 80_000, 'cache_write': 10})
+check('sau một lượt thật: là giờ lượt đó', warmer.last_warm('w') == 1_000_000.0)
+wait_and_tick()
+check('ping ấm thì mốc dời theo', warmer.last_warm('w') == now_box[0], str(warmer.last_warm('w')))
+register('c', {'ok': True, 'cache_read': 0, 'cache_write': 80_000})
+before = now_box[0]
+wait_and_tick()
+check('ping nguội thì mốc không dời', warmer.last_warm('c') == before)
+register('f', {'ok': False, 'reason': 'boom'})
+before = now_box[0]
+wait_and_tick()
+check('ping lỗi thì mốc không dời', warmer.last_warm('f') == before)
+
+# Part 4: main._cold_cache_decision.
 import main  # noqa: E402
 
 
-class FakeStore:
+class CannedStore:
     def __init__(self, last, chars):
-        self.last, self.chars = last, chars
+        self.answer = (last, chars)
 
     def reply_activity(self, _sid):
-        return self.last, self.chars
+        return self.answer
 
 
-now = time.time()
-d = main._cold_cache_decision(FakeStore(now - 3 * HOUR, 60_000), 's', 400_000, {'msg_count': 9})
-check(
-    'decision: cold long thread rotates, with idle minutes and saving',
-    d and d['idle_min'] >= 179 and d['saving'] > 0,
-    str(d),
-)
-check(
-    'decision: recent reply keeps',
-    main._cold_cache_decision(FakeStore(now - 60, 60_000), 's', 400_000, {}) == {},
-)
-check(
-    'decision: no reply yet keeps',
-    main._cold_cache_decision(FakeStore(0, 60_000), 's', 400_000, {}) == {},
-)
-
-
-class Broken:
+class FailingStore:
     def reply_activity(self, _sid):
         raise RuntimeError('db gone')
 
 
-check('decision: a store error keeps', main._cold_cache_decision(Broken(), 's', 400_000, {}) == {})
+now = time.time()
+idle_store = CannedStore(now - 3 * HOUR, TRANSCRIPT)
+decide = main._cold_cache_decision
+
+verdict = decide(idle_store, 's', BIG, {'msg_count': 9})
+check(
+    'quyết định: thread dài nguội thì xoay, kèm số phút nghỉ và phần tiết kiệm',
+    verdict and verdict['idle_min'] >= 179 and verdict['saving'] > 0,
+    str(verdict),
+)
+check(
+    'quyết định: vừa trả lời gần đây thì giữ',
+    decide(CannedStore(now - 60, TRANSCRIPT), 's', BIG, {}) == {},
+)
+check(
+    'quyết định: chưa có câu trả lời nào thì giữ',
+    decide(CannedStore(0, TRANSCRIPT), 's', BIG, {}) == {},
+)
+check('quyết định: kho lỗi thì giữ', decide(FailingStore(), 's', BIG, {}) == {})
+
 main._KEEPWARM.windows['kept'] = cache_keepwarm._Window(
     key='kept', engine=object(), last_real_at=now - 3 * HOUR, last_warm_at=now - 10 * 60
 )
 check(
-    'decision: keep-warm kept it warm, keep',
-    main._cold_cache_decision(FakeStore(now - 3 * HOUR, 60_000), 'kept', 400_000, {}, keepwarm=True)
-    == {},
+    'quyết định: keep-warm đã giữ ấm thì giữ',
+    decide(idle_store, 'kept', BIG, {}, keepwarm=True) == {},
 )
 check(
-    'decision: keep-warm is only asked when the lane has it',
-    bool(
-        main._cold_cache_decision(
-            FakeStore(now - 3 * HOUR, 60_000), 'kept', 400_000, {}, keepwarm=False
-        )
-    ),
+    'quyết định: chỉ hỏi keep-warm khi làn đó có dùng',
+    bool(decide(idle_store, 'kept', BIG, {}, keepwarm=False)),
 )
 main._KEEPWARM.windows.pop('kept', None)
+
 os.environ['NAOTA_COLD_ROTATE'] = '0'
-check(
-    'NAOTA_COLD_ROTATE=0 switches the rule off',
-    main._cold_cache_decision(FakeStore(now - 3 * HOUR, 60_000), 's', 400_000, {}) == {},
-)
-os.environ.pop('NAOTA_COLD_ROTATE', None)
-note = main._cold_cache_note({'idle_min': 130, 'saving': 250_000}, 400_000)
-check('the chat line names the size and the saving', '400,000' in note and '250,000' in note, note)
-check('no em or en dash in the chat line', '\u2014' not in note and '\u2013' not in note)
+check('NAOTA_COLD_ROTATE=0 thì tắt luật này', decide(idle_store, 's', BIG, {}) == {})
+del os.environ['NAOTA_COLD_ROTATE']
 
-# ---- 5. wired into both lanes ----
-src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+chat_line = main._cold_cache_note({'idle_min': 130, 'saving': 250_000}, BIG)
 check(
-    'Claude Code lane asks the rule, with keep-warm',
-    '_cold_cache_rotate(t.ws, t.store, t.sid, t.trace, "claude-code", used, t.row, True)' in src,
+    'dòng báo trong chat ghi cỡ thread và phần tiết kiệm',
+    '400,000' in chat_line and '250,000' in chat_line,
+    chat_line,
 )
 check(
-    'Claude Code lane only uses a measured thread size',
-    'measured = t.row.get("last_context_provider") == "claude-code"' in src
-    and 'and not too_long and measured\n            and await _cold_cache_rotate' in src,
+    'dòng báo không có em dash hay en dash',
+    all(dash not in chat_line for dash in ('\u2014', '\u2013')),
 )
-check(
-    'Codex lane asks the rule with a measured thread size only',
-    'if (thread and measured and not t.thread_full(used)' in src
-    and '_cold_cache_rotate(t.ws, t.store, t.sid, t.trace, "codex", used, t.row)' in src,
-)
-check('the rotation records why it happened', '"reason": "cold_cache"' in src)
 
-if fails:
-    print(f'\nFAIL - {len(fails)} test: {fails}')
+# Part 5: both lanes are wired to it.
+main_source = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+check(
+    'làn Claude Code hỏi luật này, có keep-warm',
+    '_cold_cache_rotate(t.ws, t.store, t.sid, t.trace, "claude-code", used, t.row, True)'
+    in main_source,
+)
+check(
+    'làn Claude Code chỉ dùng cỡ thread đã đo',
+    'measured = t.row.get("last_context_provider") == "claude-code"' in main_source
+    and 'and not too_long and measured\n            and await _cold_cache_rotate' in main_source,
+)
+check(
+    'làn Codex hỏi luật này, cũng chỉ với cỡ thread đã đo',
+    'if (thread and measured and not t.thread_full(used)' in main_source
+    and '_cold_cache_rotate(t.ws, t.store, t.sid, t.trace, "codex", used, t.row)' in main_source,
+)
+check('lần xoay ghi lại lý do', '"reason": "cold_cache"' in main_source)
+
+if problems:
+    print(f'\nFAIL - {len(problems)} test: {problems}')
     sys.exit(1)
 print('\nOK - test_cold_cache_rotation')

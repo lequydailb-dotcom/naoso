@@ -1,36 +1,41 @@
-"""Test Dataview lite + tick task (mdindex / taskcheck). Chạy tay / CI:
+"""Dataview lite and task ticking in notes (mdindex / taskcheck / taskadd).
 
     python tests/run.py dataview_tasks
 
-KHÔNG mạng. Phủ: _md_task_fields bóc ngày + độ ưu tiên kiểu obsidian-tasks,
-_scan_note_md (frontmatter, tag, task, bỏ qua code fence, số dòng theo file gốc),
-/files/mdindex trả chỉ mục, /files/taskcheck lật checkbox đúng dòng + rào expect
-(409 khi file đổi) + tự gắn/gỡ "✅ ngày" cho task kiểu obsidian-tasks.
+NO network. Covered: _md_task_fields reads obsidian-tasks style dates and priorities;
+_scan_note_md returns frontmatter, tags and tasks, skips code fences and reports line numbers of the
+original file; /files/mdindex serves the index; /files/taskcheck flips the right checkbox, guards
+with `expect` (409 when the file changed) and adds or removes the "✅ date" on obsidian-tasks items;
+/files/taskadd appends a new task.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import asyncio
+import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-dvtest-'))
 
 import main  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok  ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-dvbrain-')).resolve()
-BRAIN = _TMP / 'brains' / 'vault'
-(BRAIN / '05 - Việc').mkdir(parents=True)
+WORK_DIR = Path(tempfile.mkdtemp(prefix='naota-dvbrain-')).resolve()
+BRAIN = WORK_DIR / 'brains' / 'vault'
+TASK_DIR = '05 - Việc'
+PROJECT_NOTE = f'{TASK_DIR}/du-an.md'
+(BRAIN / TASK_DIR).mkdir(parents=True)
 main._brain_root = lambda brain: str(BRAIN)
 os.environ['NAOTA_HOST'] = '127.0.0.1'
 os.environ.pop('NAOTA_REQUIRE_LOGIN', None)
@@ -54,217 +59,218 @@ status: doing
 
 Ghi chú #ban-hang cuối trang.
 """
-(BRAIN / '05 - Việc' / 'du-an.md').write_text(NOTE, encoding='utf-8')
+(BRAIN / PROJECT_NOTE).write_text(NOTE, encoding='utf-8')
 (BRAIN / 'note-khac.md').write_text('- [ ] việc lẻ ngoài thư mục', encoding='utf-8')
 
+
+def project_line(number):
+    return (BRAIN / PROJECT_NOTE).read_text(encoding='utf-8').split('\n')[number - 1]
+
+
+def project_text():
+    return (BRAIN / PROJECT_NOTE).read_text(encoding='utf-8')
+
+
+def index(path=None, if_none_match=None):
+    return asyncio.run(main.files_mdindex(brain='brain', path=path, if_none_match=if_none_match))
+
+
+def index_body(path=None, if_none_match=None):
+    return json.loads(index(path, if_none_match).body)
+
+
+def indexed_paths(body):
+    return [entry['path'] for entry in body['files']]
+
+
+def tick(line, checked, expect, path=PROJECT_NOTE):
+    return asyncio.run(
+        main.files_taskcheck(brain='brain', path=path, line=line, checked=checked, expect=expect)
+    )
+
+
+def add_task(text, due='', path=''):
+    return asyncio.run(main.files_taskadd(brain='brain', text=text, due=due, path=path))
+
+
+def status_of(resp):
+    return getattr(resp, 'status_code', 0)
+
+
+# Part 1: _md_task_fields.
+clean_text, fields = main._md_task_fields('Gọi khách A 📅 2026-07-30 ⏫')
+check('fields: the due date is read', fields.get('due') == '2026-07-30')
+check('fields: high priority', fields.get('priority') == 1)
+check('fields: text without the emoji', clean_text == 'Gọi khách A')
+_, plain_fields = main._md_task_fields('Việc thường')
+check(
+    'fields: default priority 3, no due date',
+    plain_fields.get('priority') == 3 and 'due' not in plain_fields,
+)
+
+# Part 2: _scan_note_md.
+frontmatter, tags, tasks = main._scan_note_md(NOTE)
+check(
+    'scan: frontmatter',
+    frontmatter.get('type') == 'project' and frontmatter.get('status') == 'doing',
+)
+check(
+    'scan: frontmatter and inline tags merged',
+    '#duan' in tags and '#q3' in tags and '#ban-hang' in tags,
+)
+check('scan: no tag picked up inside a fence', '#than-phien-gia' not in tags)
+check('scan: all 3 tasks (the fenced one skipped)', len(tasks) == 3)
+check(
+    'scan: a done task carries its done date',
+    tasks[1]['checked'] and tasks[1].get('done') == '2026-07-20',
+)
+note_lines = NOTE.split('\n')
+check(
+    'scan: line numbers match the original file',
+    all(main._MD_TASK_RE.match(note_lines[task['line'] - 1]) for task in tasks),
+)
+
+# Part 3: /files/mdindex. Index, mtime cache, ETag, several folders.
+scan_calls = {'n': 0}
+real_scan = main._scan_note_md
+
+
+def counting_scan(text):
+    scan_calls['n'] += 1
+    return real_scan(text)
+
+
+main._scan_note_md = counting_scan
 try:
-    # ---- 1. _md_task_fields ----
-    txt, f = main._md_task_fields('Gọi khách A 📅 2026-07-30 ⏫')
-    check('fields: bóc due', f.get('due') == '2026-07-30')
-    check('fields: priority cao', f.get('priority') == 1)
-    check('fields: text sạch emoji', txt == 'Gọi khách A')
-    txt2, f2 = main._md_task_fields('Việc thường')
-    check('fields: mặc định priority 3, không due', f2.get('priority') == 3 and 'due' not in f2)
-
-    # ---- 2. _scan_note_md ----
-    fm, tags, tasks = main._scan_note_md(NOTE)
-    check('scan: frontmatter', fm.get('type') == 'project' and fm.get('status') == 'doing')
+    first_resp = index()
+    first = json.loads(first_resp.body)
+    paths = indexed_paths(first)
     check(
-        'scan: tag gộp frontmatter + inline',
-        '#duan' in tags and '#q3' in tags and '#ban-hang' in tags,
+        'mdindex: both notes are listed',
+        f'{TASK_DIR}/du-an.md' in paths and 'note-khac.md' in paths,
     )
-    check('scan: không nhặt tag trong fence', '#than-phien-gia' not in tags)
-    check('scan: đủ 3 task (bỏ task trong fence)', len(tasks) == 3)
+    check('mdindex: the first call parses both files', scan_calls['n'] == 2)
+    etag = first.get('etag')
     check(
-        'scan: task done có ngày done', tasks[1]['checked'] and tasks[1].get('done') == '2026-07-20'
+        'mdindex: an etag in body and header',
+        bool(etag) and first_resp.headers.get('ETag') == etag,
     )
-    lines = NOTE.split('\n')
+
+    scan_calls['n'] = 0
     check(
-        'scan: line đúng file gốc', all(main._MD_TASK_RE.match(lines[t['line'] - 1]) for t in tasks)
+        'mdindex: the second call does NOT parse again (mtime cache)',
+        index_body()['etag'] == etag and scan_calls['n'] == 0,
     )
 
-    # ---- 3. /files/mdindex: chỉ mục + cache mtime tăng dần + ETag + đa thư mục ----
-    import json as _json
-    import time as _time
-
-    def _jbody(r):
-        return _json.loads(r.body)
-
-    calls = {'n': 0}
-    _orig_scan = main._scan_note_md
-
-    def _counting_scan(text):
-        calls['n'] += 1
-        return _orig_scan(text)
-
-    main._scan_note_md = _counting_scan
-    try:
-        r = asyncio.run(main.files_mdindex(brain='brain', path=None, if_none_match=None))
-        d = _jbody(r)
-        paths = [x['path'] for x in d['files']]
-        check('mdindex: thấy cả 2 note', '05 - Việc/du-an.md' in paths and 'note-khac.md' in paths)
-        check('mdindex: lần đầu parse đủ 2 file', calls['n'] == 2)
-        etag = d.get('etag')
-        check('mdindex: có etag (body + header)', bool(etag) and r.headers.get('ETag') == etag)
-
-        calls['n'] = 0
-        r2 = asyncio.run(main.files_mdindex(brain='brain', path=None, if_none_match=None))
-        check(
-            'mdindex: lần 2 KHÔNG parse lại (cache mtime)',
-            calls['n'] == 0 and _jbody(r2)['etag'] == etag,
-        )
-
-        r3 = asyncio.run(main.files_mdindex(brain='brain', path=None, if_none_match=etag))
-        check('mdindex: If-None-Match trúng -> 304 rỗng', r3.status_code == 304)
-
-        calls['n'] = 0
-        p2 = BRAIN / 'note-khac.md'
-        p2.write_text('- [ ] việc lẻ ngoài thư mục\n- [ ] việc mới thêm', encoding='utf-8')
-        os.utime(p2, (_time.time() + 5, _time.time() + 5))  # ép mtime đổi dù fs làm tròn giây
-        r4 = asyncio.run(main.files_mdindex(brain='brain', path=None, if_none_match=etag))
-        d4 = _jbody(r4)
-        check('mdindex: file đổi -> 200 + etag mới', r4.status_code == 200 and d4['etag'] != etag)
-        check('mdindex: chỉ parse lại đúng file đổi', calls['n'] == 1)
-
-        d5 = _jbody(
-            asyncio.run(main.files_mdindex(brain='brain', path=['05 - Việc'], if_none_match=None))
-        )
-        check(
-            'mdindex: lọc theo list thư mục',
-            [x['path'] for x in d5['files']] == ['05 - Việc/du-an.md'],
-        )
-        d6 = _jbody(
-            asyncio.run(main.files_mdindex(brain='brain', path='05 - Việc', if_none_match=None))
-        )
-        check(
-            'mdindex: path chuỗi (tương thích cũ) vẫn chạy',
-            [x['path'] for x in d6['files']] == ['05 - Việc/du-an.md'],
-        )
-        check(
-            'mdindex: path ngoài brain bị chặn',
-            _jbody(
-                asyncio.run(main.files_mdindex(brain='brain', path=['../..'], if_none_match=None))
-            )['files']
-            == [],
-        )
-
-        extra = BRAIN / 'tam.md'
-        extra.write_text('- [ ] tạm', encoding='utf-8')
-        d7 = _jbody(asyncio.run(main.files_mdindex(brain='brain', path=None, if_none_match=None)))
-        check('mdindex: thấy file mới tạo', any(x['path'] == 'tam.md' for x in d7['files']))
-        extra.unlink()
-        d8 = _jbody(asyncio.run(main.files_mdindex(brain='brain', path=None, if_none_match=None)))
-        check(
-            'mdindex: file xoá biến khỏi chỉ mục',
-            not any(x['path'] == 'tam.md' for x in d8['files']),
-        )
-    finally:
-        main._scan_note_md = _orig_scan
-
-    # ---- 4. /files/taskcheck ----
-    t0 = tasks[0]
-    r = asyncio.run(
-        main.files_taskcheck(
-            brain='brain',
-            path='05 - Việc/du-an.md',
-            line=t0['line'],
-            checked=1,
-            expect=t0['raw'].strip(),
-        )
-    )
-    check('taskcheck: tick ok', isinstance(r, dict) and r.get('ok'))
-    body = (BRAIN / '05 - Việc' / 'du-an.md').read_text(encoding='utf-8')
-    line_now = body.split('\n')[t0['line'] - 1]
-    check('taskcheck: dòng thành [x]', '- [x] Gọi khách A' in line_now)
-    check('taskcheck: task obsidian tick xong gắn ✅ ngày', '✅ ' + main._today() in line_now)
-
-    r = asyncio.run(
-        main.files_taskcheck(
-            brain='brain',
-            path='05 - Việc/du-an.md',
-            line=t0['line'],
-            checked=0,
-            expect=line_now.strip(),
-        )
-    )
-    body = (BRAIN / '05 - Việc' / 'du-an.md').read_text(encoding='utf-8')
-    line_now = body.split('\n')[t0['line'] - 1]
-    check('taskcheck: untick gỡ ✅ ngày', '- [ ] Gọi khách A' in line_now and '✅' not in line_now)
-
-    # file đổi (expect lệch) -> 409, KHÔNG ghi
-    r = asyncio.run(
-        main.files_taskcheck(
-            brain='brain',
-            path='05 - Việc/du-an.md',
-            line=t0['line'],
-            checked=1,
-            expect='- [ ] dòng không tồn tại',
-        )
-    )
-    check('taskcheck: expect lệch -> 409', getattr(r, 'status_code', 0) == 409)
-
-    # expect đúng nhưng line lệch (file bị chèn dòng) -> vẫn tìm ra theo nội dung
-    r = asyncio.run(
-        main.files_taskcheck(
-            brain='brain',
-            path='05 - Việc/du-an.md',
-            line=2,
-            checked=1,
-            expect='- [ ] Việc thường không ngày',
-        )
-    )
-    body = (BRAIN / '05 - Việc' / 'du-an.md').read_text(encoding='utf-8')
     check(
-        'taskcheck: line lệch vẫn khớp theo expect',
-        isinstance(r, dict) and r.get('ok') and '- [x] Việc thường không ngày' in body,
+        'mdindex: a matching If-None-Match -> empty 304',
+        index(if_none_match=etag).status_code == 304,
     )
-    check('taskcheck: checklist thường KHÔNG bị gắn ✅', 'Việc thường không ngày ✅' not in body)
 
-    # đường dẫn leo thang -> 400
-    r = asyncio.run(
-        main.files_taskcheck(brain='brain', path='../../ngoai.md', line=1, checked=1, expect='')
+    scan_calls['n'] = 0
+    other_note = BRAIN / 'note-khac.md'
+    other_note.write_text('- [ ] việc lẻ ngoài thư mục\n- [ ] việc mới thêm', encoding='utf-8')
+    later = time.time() + 5
+    os.utime(other_note, (later, later))  # force a new mtime even on a filesystem that rounds
+    changed_resp = index(if_none_match=etag)
+    changed = json.loads(changed_resp.body)
+    check(
+        'mdindex: a changed file -> 200 and a new etag',
+        changed_resp.status_code == 200 and changed['etag'] != etag,
     )
-    check('taskcheck: chặn ../', getattr(r, 'status_code', 0) in (400, 404))
+    check('mdindex: only the changed file is parsed again', scan_calls['n'] == 1)
 
-    # ---- 5. /files/taskadd (nút "+ Việc") ----
-    r = asyncio.run(
-        main.files_taskadd(brain='brain', text='Việc thêm nhanh', due='2026-08-01', path='')
+    check(
+        'mdindex: filtered by a list of folders',
+        indexed_paths(index_body(path=[TASK_DIR])) == [f'{TASK_DIR}/du-an.md'],
     )
     check(
-        'taskadd: mặc định rơi vào Task Inbox trong thư mục Dashboard',
-        isinstance(r, dict)
-        and r.get('ok')
-        and r['path'].endswith('Task Inbox.md')
-        and 'Dashboard' in r['path'],
+        'mdindex: a plain string path (older callers) still works',
+        indexed_paths(index_body(path=TASK_DIR)) == [f'{TASK_DIR}/du-an.md'],
     )
-    inbox = BRAIN / r['path']
-    body = inbox.read_text(encoding='utf-8')
-    # Từ brain mới KHÔNG còn được rải sẵn Task Inbox, nên đường này là chỗ DUY NHẤT
-    # sinh ra nó. File tự tạo phải có đủ phần mở đầu, không phải một file trơ chỉ có task.
+    check('mdindex: a path outside the brain is refused', index_body(path=['../..'])['files'] == [])
+
+    scratch_note = BRAIN / 'tam.md'
+    scratch_note.write_text('- [ ] tạm', encoding='utf-8')
+    check('mdindex: a newly created file appears', 'tam.md' in indexed_paths(index_body()))
+    scratch_note.unlink()
     check(
-        'CANARY: taskadd tự tạo được file kèm phần mở đầu (không còn ai seed sẵn nữa)',
-        body.startswith('# Task Inbox'),
+        'mdindex: a deleted file leaves the index',
+        'tam.md' not in indexed_paths(index_body()),
     )
-    check('taskadd: dòng task đúng + gắn 📅', '- [ ] Việc thêm nhanh 📅 2026-08-01' in body)
-    r2 = asyncio.run(main.files_taskadd(brain='brain', text='Việc 2', due='', path=r['path']))
-    body = inbox.read_text(encoding='utf-8')
-    check(
-        'taskadd: append vào file chỉ định, không có hạn thì không 📅',
-        isinstance(r2, dict) and r2.get('ok') and body.rstrip().endswith('- [ ] Việc 2'),
-    )
-    check(
-        'taskadd: line trả về trỏ đúng dòng (tick được ngay)',
-        body.split('\n')[r2['line'] - 1].strip() == '- [ ] Việc 2',
-    )
-    r3 = asyncio.run(main.files_taskadd(brain='brain', text='x', due='', path='../../ngoai.md'))
-    check('taskadd: chặn ../', getattr(r3, 'status_code', 0) == 400)
-    r4 = asyncio.run(main.files_taskadd(brain='brain', text='   ', due='', path=''))
-    check('taskadd: nội dung trống -> 400', getattr(r4, 'status_code', 0) == 400)
 finally:
-    pass
+    main._scan_note_md = real_scan
+
+# Part 4: /files/taskcheck.
+call_task = tasks[0]
+resp = tick(call_task['line'], 1, call_task['raw'].strip())
+check('taskcheck: tick succeeds', isinstance(resp, dict) and resp.get('ok'))
+ticked_line = project_line(call_task['line'])
+check('taskcheck: the line becomes [x]', '- [x] Gọi khách A' in ticked_line)
+check(
+    'taskcheck: an obsidian task ticked done gets ✅ and the date',
+    '✅ ' + main._today() in ticked_line,
+)
+
+tick(call_task['line'], 0, ticked_line.strip())
+unticked_line = project_line(call_task['line'])
+check(
+    'taskcheck: unticking removes the ✅ date',
+    '- [ ] Gọi khách A' in unticked_line and '✅' not in unticked_line,
+)
+
+# The file changed underneath (expect does not match) -> 409 and nothing is written.
+resp = tick(call_task['line'], 1, '- [ ] dòng không tồn tại')
+check('taskcheck: a stale expect -> 409', status_of(resp) == 409)
+
+# Right expect but the wrong line (lines were inserted) -> found by content anyway.
+resp = tick(2, 1, '- [ ] Việc thường không ngày')
+body = project_text()
+check(
+    'taskcheck: a shifted line still matches by expect',
+    isinstance(resp, dict) and resp.get('ok') and '- [x] Việc thường không ngày' in body,
+)
+check('taskcheck: a plain checklist item gets NO ✅', 'Việc thường không ngày ✅' not in body)
+
+# Climbing out of the brain -> 400.
+resp = tick(1, 1, '', path='../../ngoai.md')
+check('taskcheck: ../ is refused', status_of(resp) in (400, 404))
+
+# Part 5: /files/taskadd (the "+ Việc" button).
+first_add = add_task('Việc thêm nhanh', due='2026-08-01')
+check(
+    'taskadd: by default it lands in Task Inbox inside the Dashboard folder',
+    isinstance(first_add, dict)
+    and first_add.get('ok')
+    and first_add['path'].endswith('Task Inbox.md')
+    and 'Dashboard' in first_add['path'],
+)
+inbox = BRAIN / first_add['path']
+body = inbox.read_text(encoding='utf-8')
+# New brains no longer ship a seeded Task Inbox, so this is the ONLY place it gets created. The
+# file it creates must have its heading, not be a bare list with one task.
+check(
+    'CANARY: taskadd creates the file with its heading (nothing seeds it any more)',
+    body.startswith('# Task Inbox'),
+)
+check('taskadd: the right task line with 📅', '- [ ] Việc thêm nhanh 📅 2026-08-01' in body)
+second_add = add_task('Việc 2', path=first_add['path'])
+body = inbox.read_text(encoding='utf-8')
+check(
+    'taskadd: appended to the given file, no due date means no 📅',
+    isinstance(second_add, dict)
+    and second_add.get('ok')
+    and body.rstrip().endswith('- [ ] Việc 2'),
+)
+check(
+    'taskadd: the returned line points at the new task (tickable at once)',
+    body.split('\n')[second_add['line'] - 1].strip() == '- [ ] Việc 2',
+)
+check('taskadd: ../ is refused', status_of(add_task('x', path='../../ngoai.md')) == 400)
+check('taskadd: blank text -> 400', status_of(add_task('   ')) == 400)
 
 print()
-if _fails:
-    print(f'{len(_fails)} test FAIL: {_fails}')
+if failures:
+    print(f'{len(failures)} test FAIL: {failures}')
     sys.exit(1)
 print('Tất cả test dataview/tasks OK')
