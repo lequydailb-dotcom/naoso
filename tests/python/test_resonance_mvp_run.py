@@ -1,10 +1,10 @@
-"""Resonance M3: thực thi, bằng chứng và lịch nhỏ.
+"""Resonance M3: running a goal, keeping evidence, and the small scheduler.
 
     python tests/run.py resonance_mvp_run -v
 
-Đi qua kho SQLite thật và engine GIẢ (hợp đồng sự kiện của aux_engine), bằng chứng qua một cổng giả có cùng
-hợp đồng với cổng main.py dựng trên EvidenceStore. Không gọi model thật. Tên test theo Task M3 của
-resonance-00-mvp.
+Uses the real SQLite store with a FAKE engine (the aux_engine event contract) and a fake evidence
+gate that honours the same contract as the EvidenceStore gate main.py builds. No real model is
+called. Section names follow Task M3 of resonance-00-mvp.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -16,49 +16,60 @@ import tempfile
 import time
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-resonance-m3-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+state_dir = tempfile.mkdtemp(prefix='naota-resonance-m3-')
+os.environ['NAOTA_STATE_DIR'] = state_dir
 
 import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-BRAIN = str(Path(tempfile.mkdtemp(prefix='brain-m3-')).resolve())
-(Path(BRAIN) / 'Naota').mkdir(parents=True)
-P = RS.Principal('agent', 'naota', BRAIN)
-OWNER = RS.Principal('owner', 'owner', BRAIN)
+brain = str(Path(tempfile.mkdtemp(prefix='brain-m3-')).resolve())
+(Path(brain) / 'Naota').mkdir(parents=True)
+AGENT = RS.Principal('agent', 'naota', brain)
+OWNER = RS.Principal('owner', 'owner', brain)
 store = RS.GoalStore()
-import _resonance_agent as RA  # noqa: E402  - A1: Cộng hưởng bật theo agent, không theo brain
+# A1: Resonance is switched on per agent, not per brain.
+import _resonance_agent as RA  # noqa: E402
 
-RA.preapprove()  # A4: chủ dự án cho phép phạm vi ngay sau khi lập (D1); xem _resonance_agent.preapprove
+# A4 / D1: the owner approves the scope right after the goal is formed; see RA.preapprove.
+RA.preapprove()
 
 
 def switch(on: bool):
-    """Công tắc Cộng hưởng của agent sở hữu các mục tiêu trong test (trước A1 là công tắc brain)."""
-    RA.enable(store, BRAIN) if on else RA.disable(store, BRAIN)
+    """Resonance switch of the agent that owns every goal here (before A1 it was the brain's)."""
+    if on:
+        RA.enable(store, brain)
+    else:
+        RA.disable(store, brain)
 
 
 switch(True)
 
+EM_DASH = '\u2014'
 USER = (
     'Từ danh sách việc sau, viết giúp anh một ghi chú tổng hợp trong Inbox: gọi thợ sửa máy lạnh, '
     'nộp báo cáo quý, mua quà sinh nhật mẹ. Việc nào gấp thì đưa lên đầu.'
 )
+# The model answer deliberately holds an em dash: the host must keep it out of brain files.
 GOOD = (
     '# Việc đang dở\n\n1. Nộp báo cáo quý (gấp)\n2. Gọi thợ sửa máy lạnh\n3. Mua quà sinh nhật mẹ\n'
-    '\nGhi chú tổng hợp từ danh sách anh đưa — xếp việc gấp lên đầu.\n'
+    f'\nGhi chú tổng hợp từ danh sách anh đưa {EM_DASH} xếp việc gấp lên đầu.\n'
 )
+GOOD_PLAIN = GOOD.replace(EM_DASH, '-')
+summary_note = Path(brain) / 'Inbox' / 'viec-dang-do.md'
 
 
 class Clock:
+    """A clock that stays where the test puts it."""
+
     def __init__(self, t=1_800_000_000.0):
         self.t = t
 
@@ -68,7 +79,9 @@ class Clock:
 
 class FakeEngine:
     def __init__(self, text=GOOD, events=None, on_query=None):
-        self.text, self.events, self.on_query = text, events, on_query
+        self.text = text
+        self.events = events
+        self.on_query = on_query
         self.queries = 0
         self.max_wall_s = None
 
@@ -80,30 +93,31 @@ class FakeEngine:
         self.last_prompt = prompt
         if self.on_query:
             self.on_query()
-        for ev in self.events or [
-            {'type': 'final', 'content': self.text, 'tokens_in': 10, 'tokens_out': 20}
-        ]:
-            yield ev
+        answer = {'type': 'final', 'content': self.text, 'tokens_in': 10, 'tokens_out': 20}
+        for event in self.events or [answer]:
+            yield event
 
 
 class FakeEvidence:
-    """Cùng hợp đồng với cổng EvidenceStore trong main.py: put trả id, valid trả nội dung hoặc None."""
+    """Same contract as main.py's EvidenceStore gate: put returns an id, valid returns the item or None."""
 
     def __init__(self):
-        self.items, self.broken, self.fail_put = {}, set(), False
+        self.items = {}
+        self.broken = set()
+        self.fail_put = False
 
     def put(self, goal, action_id, text, metadata):
         if self.fail_put:
             raise RuntimeError('evidence_encryption_unavailable')
-        eid = f'ev_{len(self.items) + 1}'
-        self.items[eid] = {
+        evidence_id = f'ev_{len(self.items) + 1}'
+        self.items[evidence_id] = {
             'text': text,
             'content_hash': hashlib.sha256(text.encode('utf-8')).hexdigest(),
             'goal': goal.id,
             'action': action_id,
             'meta': dict(metadata or {}),
         }
-        return eid
+        return evidence_id
 
     def valid(self, evidence_id):
         if evidence_id in self.broken:
@@ -112,6 +126,8 @@ class FakeEvidence:
 
 
 class Notes:
+    """Records every owner notice instead of sending it."""
+
     def __init__(self):
         self.sent = []
 
@@ -120,389 +136,423 @@ class Notes:
         self.cards = getattr(self, 'cards', []) + [card]
         return True
 
+    def kinds_for(self, goal_id):
+        return [kind for gid, kind, _ in self.sent if gid == goal_id]
 
-def proposal(**kw):
-    p = {
+    def texts_for(self, goal_id):
+        return [(kind, text) for gid, kind, text in self.sent if gid == goal_id]
+
+
+def artifact(description, **params):
+    return {'description': description, 'evaluator': 'artifact_contract', 'params': params}
+
+
+def summary_criteria():
+    return [
+        artifact(
+            'Ghi chú tổng hợp có trong Inbox và có đủ ba việc',
+            path='Inbox/viec-dang-do.md',
+            min_chars=40,
+            must_contain=['báo cáo quý', 'máy lạnh', 'sinh nhật'],
+        )
+    ]
+
+
+def proposal(**overrides):
+    base = {
         'understanding': 'Ghi chú tổng hợp việc đang dở trong Inbox, việc gấp lên đầu',
-        'criteria': [
-            {
-                'description': 'Ghi chú tổng hợp có trong Inbox và có đủ ba việc',
-                'evaluator': 'artifact_contract',
-                'params': {
-                    'path': 'Inbox/viec-dang-do.md',
-                    'min_chars': 40,
-                    'must_contain': ['báo cáo quý', 'máy lạnh', 'sinh nhật'],
-                },
-            }
-        ],
+        'criteria': summary_criteria(),
         'relevant_quote': 'viết giúp anh một ghi chú tổng hợp trong Inbox',
         'horizon': {'kind': 'review', 'at_iso': '2027-01-20T09:00:00+07:00'},
         'stage': 'delivery',
         'mode': 'achieve',
     }
-    p.update(kw)
-    return p
+    return {**base, **overrides}
 
 
-_n = {'mid': 0}
+message_counter = {'mid': 0}
 
 
-def make_goal(budget=4, **kw):
-    _n['mid'] += 1
-    mid = _n['mid']
-    deps0 = R.GoalDeps(
-        engine_factory=lambda s, t: (None, {'blocked': 'không gọi'}),
-        budget=R.CallBudget(0),
-        store=store,
-    )
-    return asyncio.run(
-        R.form_goal(
-            R.message_ref('s3', mid),
-            {
-                'principal': P,
-                'brain_root': BRAIN,
-                'session_id': 's3',
-                'message_id': mid,
-                'user_text': USER,
-                'constraints': [],
-                'budget_calls': budget,
-                'proposal': proposal(**kw),
-                **RA.ctx(store.agent(BRAIN, RA.SLUG)),
-            },
-            deps0,
-        )
-    )
+def no_model(s, t):
+    return None, {'blocked': 'không gọi'}
+
+
+def make_goal(budget=4, **overrides):
+    message_counter['mid'] += 1
+    mid = message_counter['mid']
+    request = {
+        'principal': AGENT,
+        'brain_root': brain,
+        'session_id': 's3',
+        'message_id': mid,
+        'user_text': USER,
+        'constraints': [],
+        'budget_calls': budget,
+        'proposal': proposal(**overrides),
+        **RA.ctx(store.agent(brain, RA.SLUG)),
+    }
+    forming = R.GoalDeps(engine_factory=no_model, budget=R.CallBudget(0), store=store)
+    return asyncio.run(R.form_goal(R.message_ref('s3', mid), request, forming))
+
+
+def fresh_goal(**overrides):
+    """A goal whose summary note does not exist yet."""
+    goal = make_goal(**overrides)
+    summary_note.unlink(missing_ok=True)
+    return goal
 
 
 def make_deps(engine=None, clock=None, factory=None, evidence=None, notes=None):
-    built = {'n': 0}
-    eng = engine or FakeEngine()
+    builds = {'n': 0}
+    chosen = engine or FakeEngine()
 
-    def _factory(system_prompt, tag):
-        built['n'] += 1
-        return eng, {'provider': 'fake', 'model': 'fake-1', 'text_only': True}
+    def build_engine(system_prompt, tag):
+        builds['n'] += 1
+        return chosen, {'provider': 'fake', 'model': 'fake-1', 'text_only': True}
 
     deps = R.GoalDeps(
-        engine_factory=factory or _factory,
+        engine_factory=factory or build_engine,
         budget=R.CallBudget(0),
         clock=clock or Clock(),
         store=store,
-        principal=P,
-        brain_root=BRAIN,
+        principal=AGENT,
+        brain_root=brain,
         evidence=evidence or FakeEvidence(),
         notify=notes or Notes(),
     )
-    return deps, built, eng
+    return deps, builds, chosen
 
 
-def adv(gid, event, deps):
-    return asyncio.run(R.advance(gid, event, deps))
+def advance(goal_id, event, deps):
+    return asyncio.run(R.advance(goal_id, event, deps))
 
 
-def target(g):
-    return Path(BRAIN) / 'Inbox' / 'viec-dang-do.md'
+def start(goal, deps):
+    return advance(goal.id, {'kind': 'start'}, deps)
 
 
-# ═══════════════════════ test_done_is_not_success ═══════════════════════
-g = make_goal(
-    criteria=proposal()['criteria']
+def wake(goal, deps):
+    return advance(goal.id, {'kind': 'wake'}, deps)
+
+
+def status(goal):
+    return store.get(AGENT, goal.id).status
+
+
+def run_state(goal):
+    return store.run_state(AGENT, goal.id)
+
+
+def block_reason(goal):
+    return run_state(goal)['block_reason']
+
+
+def has_wake(goal, kind='work'):
+    return any(w['kind'] == kind for w in store.wakes(AGENT, goal.id))
+
+
+def has_event(goal, kind):
+    return any(e['kind'] == kind for e in store.events(AGENT, goal.id))
+
+
+def rejected(build):
+    try:
+        build()
+    except R.GoalRejected:
+        return True
+    return False
+
+
+def revision_message(mid, text):
+    return {
+        'message_ref': R.message_ref('s3', mid),
+        'session_id': 's3',
+        'message_id': mid,
+        'user_text': text,
+    }
+
+
+def drain(notes):
+    return asyncio.run(R.drain_outbox(store, notes))
+
+
+def tick(at, deps, **kw):
+    return asyncio.run(R.tick(store, at, lambda b: deps, **kw))
+
+
+def pending_output(goal, clock, intent):
+    """An unfinished work action as a crash would leave it: lease expired, started long ago."""
+    return store.begin_action(
+        AGENT,
+        goal.id,
+        goal.revision,
+        'work',
+        lease_until=clock() - 5,
+        now=clock() - 600,
+        intent=intent,
+    )
+
+
+def leave_output_on_disk(goal, action):
+    Path(goal.output_root).mkdir(parents=True, exist_ok=True)
+    out_file = Path(goal.output_root) / f'{action["id"]}.md'
+    out_file.write_text(GOOD_PLAIN, encoding='utf-8', newline='\n')
+
+
+# Section: done_is_not_success
+needs_owner = make_goal(
+    criteria=summary_criteria()
     + [{'description': 'Anh xác nhận ghi chú dùng được', 'evaluator': 'human_confirmation'}]
 )
+check('a new goal gets an immediate work wake', has_wake(needs_owner))
+deps, builds, engine = make_deps()
+verdict = start(needs_owner, deps)
 check(
-    'tạo mục tiêu thì có lịch làm việc ngay (work wake)',
-    any(w['kind'] == 'work' for w in store.wakes(P, g.id)),
+    'done_is_not_success: one engine pass, receipt succeeded',
+    engine.queries == 1
+    and any(a['status'] == 'succeeded' for a in store.actions(AGENT, needs_owner.id)),
 )
-deps, built, eng = make_deps()
-a = adv(g.id, {'kind': 'start'}, deps)
+check('done_is_not_success: the file lands where the criterion says', summary_note.is_file())
 check(
-    'done_is_not_success: một lượt engine, receipt thành công',
-    eng.queries == 1 and any(x['status'] == 'succeeded' for x in store.actions(P, g.id)),
-)
-check('done_is_not_success: sản phẩm được đặt đúng chỗ tiêu chí khai', target(g).is_file())
-check(
-    'done_is_not_success: tiêu chí artifact met, tiêu chí người dùng unknown, tổng thể unknown',
-    [c['verdict'] for c in a.criterion_results] == ['met', 'unknown'] and a.verdict == 'unknown',
-)
-g_now = store.get(P, g.id)
-check('done_is_not_success: lượt chạy xong KHÔNG làm mục tiêu thành công', g_now.status == 'active')
-check(
-    'done_is_not_success: chờ người dùng xác nhận, không hẹn gọi model nữa',
-    store.run_state(P, g.id)['run_state'] == 'waiting'
-    and not any(w['kind'] == 'work' for w in store.wakes(P, g.id)),
+    'done_is_not_success: artifact met, owner criterion unknown, overall unknown',
+    [c['verdict'] for c in verdict.criterion_results] == ['met', 'unknown']
+    and verdict.verdict == 'unknown',
 )
 check(
-    'bằng chứng: đầu ra đi vào kho bằng chứng và gắn với revision',
-    len(store.evidence_for(P, g.id, g.revision)) >= 1
-    and all(e in deps.evidence.items for e in a.evidence_ids),
+    'done_is_not_success: a finished pass does NOT make the goal succeed',
+    status(needs_owner) == 'active',
 )
 check(
-    'em dash không lọt vào file trong brain',
-    '—' not in target(g).read_text(encoding='utf-8')
-    and all('—' not in p.read_text(encoding='utf-8') for p in Path(g.output_root).glob('*.md')),
+    'done_is_not_success: waits for the owner and schedules no further model call',
+    run_state(needs_owner)['run_state'] == 'waiting' and not has_wake(needs_owner),
 )
-a2 = adv(g.id, {'kind': 'wake'}, deps)
 check(
-    'đang chờ người dùng: đánh thức lại cũng không gọi model',
-    eng.queries == 1 and a2.verdict == 'unknown',
+    'evidence: the output goes into the evidence store, tied to the revision',
+    len(store.evidence_for(AGENT, needs_owner.id, needs_owner.revision)) >= 1
+    and all(e in deps.evidence.items for e in verdict.evidence_ids),
+)
+check(
+    'no em dash reaches files in the brain',
+    EM_DASH not in summary_note.read_text(encoding='utf-8')
+    and all(
+        EM_DASH not in p.read_text(encoding='utf-8')
+        for p in Path(needs_owner.output_root).glob('*.md')
+    ),
+)
+again = wake(needs_owner, deps)
+check(
+    'waiting for the owner: waking again still calls no model',
+    engine.queries == 1 and again.verdict == 'unknown',
 )
 
-# Chỉ artifact_contract, đầu ra đạt: thành công, báo một lần.
-g1 = make_goal()
-target(g1).unlink(missing_ok=True)
-deps1, _, eng1 = make_deps(notes=Notes())
-a1 = adv(g1.id, {'kind': 'start'}, deps1)
+# Only artifact_contract and the output passes: success, reported once.
+artifact_only = fresh_goal()
+deps_artifact, _, _ = make_deps(notes=Notes())
+verdict = start(artifact_only, deps_artifact)
 check(
-    'đủ bằng chứng theo mọi tiêu chí: mục tiêu achieve thành công',
-    a1.verdict == 'met' and store.get(P, g1.id).status == 'succeeded',
+    'evidence for every criterion: an achieve goal succeeds',
+    verdict.verdict == 'met' and status(artifact_only) == 'succeeded',
 )
-n_sent = asyncio.run(R.drain_outbox(store, deps1.notify))
-n_again = asyncio.run(R.drain_outbox(store, deps1.notify))
+first_drain = drain(deps_artifact.notify)
+second_drain = drain(deps_artifact.notify)
 check(
-    'báo hoàn thành qua outbox đúng một lần',
-    any(k == 'goal.succeeded' for (_, k, _) in deps1.notify.sent) and n_again == 0 and n_sent >= 1,
+    'the success notice leaves the outbox exactly once',
+    any(kind == 'goal.succeeded' for _, kind, _ in deps_artifact.notify.sent)
+    and second_drain == 0
+    and first_drain >= 1,
 )
-# Đầu ra thiếu ý: not_met, giữ active, hẹn làm lại có giới hạn.
-g_short = make_goal(
+# Output missing an item: not_met, still active, a bounded retry later.
+short_goal = make_goal(
     criteria=[
-        {
-            'description': 'Ghi chú có ba việc',
-            'evaluator': 'artifact_contract',
-            'params': {'path': 'Inbox/ngan.md', 'must_contain': ['máy lạnh', 'báo cáo quý']},
-        }
+        artifact(
+            'Ghi chú có ba việc', path='Inbox/ngan.md', must_contain=['máy lạnh', 'báo cáo quý']
+        )
     ]
 )
-deps_s, _, eng_s = make_deps(engine=FakeEngine(text='# Việc\n\nGọi thợ sửa máy lạnh.\n'))
-a_s = adv(g_short.id, {'kind': 'start'}, deps_s)
+deps_short, _, _ = make_deps(engine=FakeEngine(text='# Việc\n\nGọi thợ sửa máy lạnh.\n'))
+verdict = start(short_goal, deps_short)
 check(
-    'đầu ra thiếu ý: not_met, mục tiêu vẫn active, có lịch làm lại trong tương lai',
-    a_s.verdict == 'not_met'
-    and store.get(P, g_short.id).status == 'active'
+    'output missing an item: not_met, goal still active, a retry wake in the future',
+    verdict.verdict == 'not_met'
+    and status(short_goal) == 'active'
     and any(
-        w['kind'] == 'work' and w['due_at'] > deps_s.clock() for w in store.wakes(P, g_short.id)
+        w['kind'] == 'work' and w['due_at'] > deps_short.clock()
+        for w in store.wakes(AGENT, short_goal.id)
     ),
 )
 
-# ═══════════════════════ test_missing_evidence_unknown ═══════════════════════
-g_m = make_goal(
-    criteria=[
-        {
-            'description': 'Có bản tổng hợp',
-            'evaluator': 'artifact_contract',
-            'params': {'min_chars': 10},
-        }
-    ]
-)
-deps_m, _, _ = make_deps()
-a_m = R.evaluate_artifact(store.get(P, g_m.id), (), deps_m)
+# Section: missing_evidence_unknown
+length_goal = make_goal(criteria=[artifact('Có bản tổng hợp', min_chars=10)])
+deps_eval, _, _ = make_deps()
 check(
-    'missing_evidence_unknown: chưa có bằng chứng nào thì unknown, không phải not_met',
-    a_m.verdict == 'unknown',
+    'missing_evidence_unknown: no evidence at all is unknown, not not_met',
+    R.evaluate_artifact(store.get(AGENT, length_goal.id), (), deps_eval).verdict == 'unknown',
 )
-eid = deps_m.evidence.put(g_m, 'act_x0001', 'Bản tổng hợp đủ dài', {})
-deps_m.evidence.broken.add(eid)
+broken_id = deps_eval.evidence.put(length_goal, 'act_x0001', 'Bản tổng hợp đủ dài', {})
+deps_eval.evidence.broken.add(broken_id)
 check(
-    'missing_evidence_unknown: bằng chứng không đọc lại được (hết hạn, sai hash) thì unknown',
-    R.evaluate_artifact(store.get(P, g_m.id), (eid,), deps_m).verdict == 'unknown',
+    'missing_evidence_unknown: evidence that cannot be read back (expired, bad hash) is unknown',
+    R.evaluate_artifact(store.get(AGENT, length_goal.id), (broken_id,), deps_eval).verdict
+    == 'unknown',
 )
-g_p = make_goal(
-    criteria=[
-        {
-            'description': 'File có mặt',
-            'evaluator': 'artifact_contract',
-            'params': {'path': 'Inbox/khong-co.md'},
-        }
-    ]
-)
+missing_file_goal = make_goal(criteria=[artifact('File có mặt', path='Inbox/khong-co.md')])
 check(
-    'tài nguyên khai rõ đường dẫn mà không tồn tại: not_met (khách quan)',
-    R.evaluate_artifact(store.get(P, g_p.id), (), deps_m).verdict == 'not_met',
+    'a declared path that does not exist: not_met (objective)',
+    R.evaluate_artifact(store.get(AGENT, missing_file_goal.id), (), deps_eval).verdict == 'not_met',
 )
 try:
-    make_goal(
-        criteria=[
-            {
-                'description': 'File ngoài brain',
-                'evaluator': 'artifact_contract',
-                'params': {'path': '../ngoai-brain.md'},
-            }
-        ]
-    )
-    _rej = False
-except R.GoalRejected as _e:
-    _rej = 'path' in str(_e)
-check('đường dẫn ra ngoài brain bị từ chối ngay lúc lập mục tiêu, nói rõ vì sao', _rej)
-g_out = R.GoalRecord(
+    make_goal(criteria=[artifact('File ngoài brain', path='../ngoai-brain.md')])
+    escape_refused = False
+except R.GoalRejected as err:
+    escape_refused = 'path' in str(err)
+check(
+    'a path leaving the brain is refused when the goal is formed, with the reason', escape_refused
+)
+escaping_goal = R.GoalRecord(
     id='g_out',
-    brain_id=BRAIN,
+    brain_id=brain,
     owner='naota',
     revision=1,
-    output_root=BRAIN,
-    criteria=(
-        {
-            'id': 'c1',
-            'description': 'File ngoài brain',
-            'evaluator': 'artifact_contract',
-            'params': {'path': '../ngoai-brain.md'},
-        },
-    ),
+    output_root=brain,
+    criteria=({'id': 'c1', **artifact('File ngoài brain', path='../ngoai-brain.md')},),
 )
 check(
-    'evaluator vẫn tự vệ: khung lỗi lọt tới thì unknown (lỗi evaluator), không đọc ngoài brain',
-    R.evaluate_artifact(g_out, (), deps_m).verdict == 'unknown',
+    'the evaluator still defends itself: a bad frame that slips through is unknown, nothing read',
+    R.evaluate_artifact(escaping_goal, (), deps_eval).verdict == 'unknown',
 )
-# Kiểm cấu trúc params theo evaluator (review M2 giao cho M3).
-for bad_params, label in (
+# Params are validated per evaluator (left by the M2 review for M3).
+BAD_PARAMS = (
     ({'path': 'a.md', 'regex': '.*'}, 'tham số lạ'),
     ({'min_chars': '50'}, 'min_chars chữ'),
     ({'must_contain': ['']}, 'must_contain rỗng'),
     ({'path': 'C:/x.md'}, 'đường dẫn ổ đĩa'),
     ({'must_contain': [str(i) for i in range(11)]}, 'quá 10 mục'),
-):
-    try:
-        R.validate_proposal(
-            proposal(
-                criteria=[
-                    {'description': 'x', 'evaluator': 'artifact_contract', 'params': bad_params}
-                ]
-            ),
-            USER,
-        )
-        _ok = False
-    except R.GoalRejected:
-        _ok = True
-    check(f'params sai cấu trúc bị từ chối: {label}', _ok)
-_fr = R.validate_proposal(
+)
+for bad_params, label in BAD_PARAMS:
+    shaped = proposal(
+        criteria=[{'description': 'x', 'evaluator': 'artifact_contract', 'params': bad_params}]
+    )
+    check(
+        f'malformed params are refused: {label}',
+        rejected(lambda: R.validate_proposal(shaped, USER)),
+    )
+human_only = R.validate_proposal(
     proposal(
         criteria=[{'description': 'x', 'evaluator': 'human_confirmation', 'params': {'bat_ky': 1}}]
     ),
     USER,
 )
-check('human_confirmation không mang params', _fr['criteria'][0]['params'] == {})
-try:
-    R.validate_proposal(
-        proposal(guards=[{'description': 'g', 'evaluator': 'artifact_contract', 'params': {}}]),
-        USER,
-    )
-    _ok = False
-except R.GoalRejected:
-    _ok = True
-check('guard artifact_contract thiếu path bị từ chối', _ok)
-deps_fail, _, eng_fail = make_deps()
-deps_fail.evidence.fail_put = True
-g_ev = make_goal(
-    criteria=[
-        {
-            'description': 'Có bản tổng hợp',
-            'evaluator': 'artifact_contract',
-            'params': {'min_chars': 10},
-        }
-    ]
+check('human_confirmation carries no params', human_only['criteria'][0]['params'] == {})
+pathless_guard = proposal(
+    guards=[{'description': 'g', 'evaluator': 'artifact_contract', 'params': {}}]
 )
-a_ev = adv(g_ev.id, {'kind': 'start'}, deps_fail)
 check(
-    'không lưu được bằng chứng: không xác nhận thành công',
-    a_ev.verdict == 'unknown' and store.get(P, g_ev.id).status == 'active',
+    'an artifact_contract guard without a path is refused',
+    rejected(lambda: R.validate_proposal(pathless_guard, USER)),
+)
+deps_no_store, _, _ = make_deps()
+deps_no_store.evidence.fail_put = True
+unsaved_goal = make_goal(criteria=[artifact('Có bản tổng hợp', min_chars=10)])
+verdict = start(unsaved_goal, deps_no_store)
+check(
+    'evidence that cannot be saved: success is not confirmed',
+    verdict.verdict == 'unknown' and status(unsaved_goal) == 'active',
 )
 
-# ═══════════════════════ test_restart_does_not_repeat_effect ═══════════════════════
-g_r = make_goal()
-target(g_r).unlink(missing_ok=True)
-clock_r = Clock()
-# Lượt việc thật ghi mã và version của agent vào ý định (A1); đầu ra của lượt không mang mã thì không được dùng lại.
-act = store.begin_action(
-    P,
-    g_r.id,
-    g_r.revision,
-    'work',
-    lease_until=clock_r() - 5,
-    now=clock_r() - 600,
-    intent={
-        'agent_key': g_r.agent_key,
-        'agent_config_version': store.agent(BRAIN, RA.SLUG)['config_version'],
+# Section: restart_does_not_repeat_effect
+crashed = fresh_goal()
+restart_clock = Clock()
+# A real work pass records the agent key and version in its intent (A1); output of a pass without
+# them is never reused.
+crashed_action = pending_output(
+    crashed,
+    restart_clock,
+    {
+        'agent_key': crashed.agent_key,
+        'agent_config_version': store.agent(brain, RA.SLUG)['config_version'],
     },
 )
-Path(g_r.output_root).mkdir(parents=True, exist_ok=True)
-(Path(g_r.output_root) / f"{act['id']}.md").write_text(
-    GOOD.replace('—', '-'), encoding='utf-8', newline='\n'
-)
-deps_r, built_r, eng_r = make_deps(clock=clock_r)
-a_r = adv(g_r.id, {'kind': 'wake'}, deps_r)
-rec = store.get_action(P, act['id'])
+leave_output_on_disk(crashed, crashed_action)
+deps_restart, _, engine_restart = make_deps(clock=restart_clock)
+verdict = wake(crashed, deps_restart)
+row = store.get_action(AGENT, crashed_action['id'])
 check(
-    'restart: lượt dở có đầu ra trên đĩa được đối soát thành succeeded, KHÔNG gọi model lại',
-    eng_r.queries == 0
-    and rec['status'] == 'succeeded'
-    and rec['receipt'].get('reconciled') is True,
-)
-check('restart: hạn mức của lượt dở không bị tính hai lần', store.get(P, g_r.id).calls_used == 1)
-check('restart: đánh giá dùng đầu ra đã đối soát', a_r.verdict == 'met')
-g_r2 = make_goal()
-target(g_r2).unlink(missing_ok=True)
-act2 = store.begin_action(
-    P,
-    g_r2.id,
-    g_r2.revision,
-    'work',
-    lease_until=clock_r() - 5,
-    now=clock_r() - 600,
-    intent=RA.pin(store, BRAIN),
-)
-# A5 R1: host thật ghi mốc engine ngay trước lời gọi engine; lượt chết GIỮA lời gọi đã qua mốc này.
-store.mark_engine(P, act2['id'], clock_r() - 600)
-deps_r2, _, eng_r2 = make_deps(clock=clock_r)
-adv(g_r2.id, {'kind': 'wake'}, deps_r2)
-rec2 = store.get_action(P, act2['id'])
-check(
-    'restart: lượt dở không có đầu ra thì ghi interrupted (không đoán là xong), lượt mới dùng id MỚI',
-    rec2['status'] == 'failed'
-    and rec2['receipt'].get('error_code') == 'interrupted'
-    and eng_r2.queries == 1
-    and len(store.actions(P, g_r2.id)) >= 2,
+    'restart: an unfinished pass with output on disk is reconciled to succeeded, NO new model call',
+    engine_restart.queries == 0
+    and row['status'] == 'succeeded'
+    and row['receipt'].get('reconciled') is True,
 )
 check(
-    'restart: cùng một action_id không bao giờ ghi hai lần',
-    len({x['id'] for x in store.actions(P, g_r2.id)}) == len(store.actions(P, g_r2.id)),
+    'restart: the unfinished pass is not charged twice',
+    store.get(AGENT, crashed.id).calls_used == 1,
 )
-# Đăng sản phẩm: chạy lại không ghi đè file người dùng đã sửa.
-g_pub = make_goal()
-target(g_pub).unlink(missing_ok=True)
-deps_pub, _, _ = make_deps()
-adv(g_pub.id, {'kind': 'start'}, deps_pub)
-target(g_pub).write_text('# Bản anh tự sửa\n', encoding='utf-8')
-g_pub2 = make_goal()
-deps_pub2, _, _ = make_deps()
-adv(g_pub2.id, {'kind': 'start'}, deps_pub2)
+check('restart: the verdict uses the reconciled output', verdict.verdict == 'met')
+died_in_call = fresh_goal()
+dead_action = pending_output(died_in_call, restart_clock, RA.pin(store, brain))
+# A5 R1: the host stamps the engine mark right before the engine call; a pass that died DURING the
+# call is already past that mark.
+store.mark_engine(AGENT, dead_action['id'], restart_clock() - 600)
+deps_dead, _, engine_dead = make_deps(clock=restart_clock)
+wake(died_in_call, deps_dead)
+row = store.get_action(AGENT, dead_action['id'])
+dead_actions = store.actions(AGENT, died_in_call.id)
 check(
-    'không ghi đè file người dùng đã sửa (xung đột thì giữ nguyên, ghi sự kiện)',
-    target(g_pub).read_text(encoding='utf-8') == '# Bản anh tự sửa\n'
-    and any(e['kind'] == 'publish_conflict' for e in store.events(P, g_pub2.id)),
+    'restart: no output means interrupted (never guessed done), and the new pass gets a NEW id',
+    row['status'] == 'failed'
+    and row['receipt'].get('error_code') == 'interrupted'
+    and engine_dead.queries == 1
+    and len(dead_actions) >= 2,
 )
-# Câu báo nói đúng nguyên nhân (review pilot lần 3): g_pub2 chưa từng ghi file này nên không được nói "đã sửa sau
-# lần Naota ghi trước".
-_conf = [
-    r
-    for r in store.outbox_pending(200)
-    if r['goal_id'] == g_pub2.id and r['kind'] == 'goal.publish_conflict'
+check(
+    'restart: one action_id is never written twice',
+    len({a['id'] for a in dead_actions}) == len(dead_actions),
+)
+# Publishing again never overwrites a file the owner has edited.
+first_publisher = fresh_goal()
+deps_first, _, _ = make_deps()
+start(first_publisher, deps_first)
+summary_note.write_text('# Bản anh tự sửa\n', encoding='utf-8')
+second_publisher = make_goal()
+deps_second, _, _ = make_deps()
+start(second_publisher, deps_second)
+check(
+    'an owner-edited file is not overwritten (on conflict it is kept and an event recorded)',
+    summary_note.read_text(encoding='utf-8') == '# Bản anh tự sửa\n'
+    and has_event(second_publisher, 'publish_conflict'),
+)
+# The notice names the real cause (third pilot review): second_publisher never wrote this file, so
+# it must not claim the file changed after Naota's last write.
+conflicts = [
+    row
+    for row in store.outbox_pending(200)
+    if row['goal_id'] == second_publisher.id and row['kind'] == 'goal.publish_conflict'
 ]
-_t_new = R.notice_text(g_pub2, 'goal.publish_conflict', _conf[0]['payload']) if _conf else ''
-check(
-    'xung đột với file có sẵn (chưa từng ghi): báo file có sẵn, chưa tiếp nhận, bản mới chưa đăng',
-    bool(_conf)
-    and _conf[0]['payload'].get('had_baseline') is False
-    and ('đã có sẵn' in _t_new or 'already existed' in _t_new)
-    and 'lần Naota ghi trước' not in _t_new,
-)
-_t_old = R.notice_text(
-    g_pub2, 'goal.publish_conflict', {'path': 'Inbox/viec-dang-do.md', 'had_baseline': True}
+fresh_conflict = (
+    R.notice_text(second_publisher, 'goal.publish_conflict', conflicts[0]['payload'])
+    if conflicts
+    else ''
 )
 check(
-    'xung đột sau lần đã ghi: mới nói file đã đổi sau lần Naota ghi trước',
-    'lần Naota ghi trước' in _t_old or 'last wrote' in _t_old,
+    'conflict with a pre-existing file (never written): says it existed, not adopted, not published',
+    bool(conflicts)
+    and conflicts[0]['payload'].get('had_baseline') is False
+    and ('đã có sẵn' in fresh_conflict or 'already existed' in fresh_conflict)
+    and 'lần Naota ghi trước' not in fresh_conflict,
 )
-target(g_pub).unlink(missing_ok=True)
+later_conflict = R.notice_text(
+    second_publisher,
+    'goal.publish_conflict',
+    {'path': 'Inbox/viec-dang-do.md', 'had_baseline': True},
+)
+check(
+    'conflict after an earlier write: only then says the file changed since Naota last wrote it',
+    'lần Naota ghi trước' in later_conflict or 'last wrote' in later_conflict,
+)
+summary_note.unlink(missing_ok=True)
 
-# Sản phẩm không được tạo file ở chỗ Naota tự chạy hay tự nạp (loop, agent, skill, plugin, bộ nhớ, CLAUDE.md...).
-for bad in (
+# Outputs may not create files where Naota runs or loads things on its own (loops, agents, skills,
+# plugins, memory, CLAUDE.md and the like).
+FORBIDDEN_TARGETS = (
     'Naota/loops/tu-chay.md',
     'agents/moi.md',
     'Skills/x/SKILL.md',
@@ -512,446 +562,393 @@ for bad in (
     'plugins/p/README.md',
     'workflows/w.md',
     'Inbox/x.py',
-):
-    g_bad = make_goal(
-        criteria=[
-            {'description': 'Có file', 'evaluator': 'artifact_contract', 'params': {'path': bad}}
-        ]
-    )
-    deps_bad, _, _ = make_deps()
-    adv(g_bad.id, {'kind': 'start'}, deps_bad)
+)
+for forbidden in FORBIDDEN_TARGETS:
+    risky = make_goal(criteria=[artifact('Có file', path=forbidden)])
+    deps_risky, _, _ = make_deps()
+    start(risky, deps_risky)
     check(
-        f'không đăng sản phẩm vào {bad}: file không được tạo, ghi sự kiện từ chối',
-        not (Path(BRAIN) / bad).exists()
-        and any(e['kind'] == 'publish_rejected' for e in store.events(P, g_bad.id)),
+        f'no output published to {forbidden}: the file is not created, a refusal is recorded',
+        not (Path(brain) / forbidden).exists() and has_event(risky, 'publish_rejected'),
     )
 
-# ═══════════════════════ test_old_revision_cannot_finish ═══════════════════════
-g_o = make_goal()
-target(g_o).unlink(missing_ok=True)
+# Section: old_revision_cannot_finish
+outdated = fresh_goal()
 
 
-def _revise_mid_run():
+def revise_during_query():
     R.revise_goal(
         store,
-        P,
-        g_o.id,
+        AGENT,
+        outdated.id,
         1,
         {
             'relevant_quote': 'Việc nào gấp thì đưa lên đầu',
             'understanding': 'Ghi chú tổng hợp, việc gấp lên đầu, có ngày hẹn',
         },
-        {
-            'message_ref': R.message_ref('s3', 900),
-            'session_id': 's3',
-            'message_id': 900,
-            'user_text': USER,
-        },
+        revision_message(900, USER),
     )
 
 
-deps_o, _, eng_o = make_deps(engine=FakeEngine(on_query=_revise_mid_run))
-a_o = adv(g_o.id, {'kind': 'start'}, deps_o)
+deps_outdated, _, _ = make_deps(engine=FakeEngine(on_query=revise_during_query))
+verdict = start(outdated, deps_outdated)
 check(
-    'old_revision: revision đổi giữa lượt thì kết quả của revision cũ KHÔNG kết thúc mục tiêu',
-    store.get(P, g_o.id).status == 'active'
-    and store.get(P, g_o.id).revision == 2
-    and a_o.revision == 1,
+    'old_revision: a revision change mid-pass means the old result does NOT finish the goal',
+    status(outdated) == 'active'
+    and store.get(AGENT, outdated.id).revision == 2
+    and verdict.revision == 1,
 )
+check('old_revision: the new revision has a work wake', has_wake(outdated))
 check(
-    'old_revision: có lịch làm việc cho revision mới',
-    any(w['kind'] == 'work' for w in store.wakes(P, g_o.id)),
-)
-check(
-    'old_revision: finish với expected_revision cũ bị từ chối',
-    store.finish(P, g_o.id, 1, 'succeeded') is False and store.get(P, g_o.id).status == 'active',
+    'old_revision: finish with the stale expected_revision is refused',
+    store.finish(AGENT, outdated.id, 1, 'succeeded') is False and status(outdated) == 'active',
 )
 
-# ═══════════════════════ test_pause_and_revoke ═══════════════════════
-g_pz = make_goal()
-store.set_paused(OWNER, g_pz.id, True)
-deps_pz, built_pz, eng_pz = make_deps()
-adv(g_pz.id, {'kind': 'start'}, deps_pz)
+# Section: pause_and_revoke
+paused = make_goal()
+store.set_paused(OWNER, paused.id, True)
+deps_paused, builds_paused, _ = make_deps()
+start(paused, deps_paused)
 check(
-    'pause: mục tiêu người dùng tạm dừng thì không dựng engine, không gọi model',
-    built_pz['n'] == 0 and store.run_state(P, g_pz.id)['run_state'] == 'paused',
+    'pause: an owner-paused goal builds no engine and calls no model',
+    builds_paused['n'] == 0 and run_state(paused)['run_state'] == 'paused',
 )
-store.set_paused(OWNER, g_pz.id, False)
+store.set_paused(OWNER, paused.id, False)
 switch(False)
-adv(g_pz.id, {'kind': 'wake'}, deps_pz)
+wake(paused, deps_paused)
 check(
-    'thu hồi (tắt Cộng hưởng của trợ lý): không gọi model, ghi rõ lý do',
-    built_pz['n'] == 0 and store.run_state(P, g_pz.id)['block_reason'] == 'agent_off',
+    'revoke (assistant Resonance off): no model call, the reason is recorded',
+    builds_paused['n'] == 0 and block_reason(paused) == 'agent_off',
 )
 switch(True)
-g_rv = make_goal()
-target(g_rv).unlink(missing_ok=True)
-deps_rv, _, eng_rv = make_deps(engine=FakeEngine(on_query=lambda: switch(False)))
-adv(g_rv.id, {'kind': 'start'}, deps_rv)
+revoked_mid_pass = fresh_goal()
+deps_revoked, _, _ = make_deps(engine=FakeEngine(on_query=lambda: switch(False)))
+start(revoked_mid_pass, deps_revoked)
 check(
-    'thu hồi giữa lượt: kiểm lại NGAY TRƯỚC tác động, không đăng sản phẩm vào brain',
-    not target(g_rv).exists() and store.run_state(P, g_rv.id)['block_reason'] == 'agent_off',
+    'revoked mid-pass: re-checked RIGHT BEFORE the effect, nothing published to the brain',
+    not summary_note.exists() and block_reason(revoked_mid_pass) == 'agent_off',
 )
 switch(True)
 
-# ═══════════════════════ test_audit_failure_before_effect ═══════════════════════
-g_au = make_goal()
-deps_au, built_au, _ = make_deps()
-_orig = store.begin_action
-store.begin_action = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('sổ hành động hỏng'))
+# Section: audit_failure_before_effect
+unaudited = make_goal()
+deps_audit, builds_audit, _ = make_deps()
+
+
+def broken_ledger(*args, **kwargs):
+    raise RuntimeError('sổ hành động hỏng')
+
+
+real_begin = store.begin_action
+store.begin_action = broken_ledger
 try:
-    a_au = adv(g_au.id, {'kind': 'start'}, deps_au)
+    verdict = start(unaudited, deps_audit)
 finally:
-    store.begin_action = _orig
+    store.begin_action = real_begin
 check(
-    'audit_failure_before_effect: không ghi được ý định hành động thì không dựng engine, không gọi model',
-    built_au['n'] == 0 and a_au.verdict == 'unknown' and store.get(P, g_au.id).calls_used == 0,
+    'audit_failure_before_effect: no intent recorded means no engine built and no model call',
+    builds_audit['n'] == 0
+    and verdict.verdict == 'unknown'
+    and store.get(AGENT, unaudited.id).calls_used == 0,
 )
 
-# ═══════════════════════ test_budget_reserved_before_call ═══════════════════════
-g_b = make_goal(budget=1)
-target(g_b).unlink(missing_ok=True)
-seen_used = {}
-deps_b, built_b, eng_b = make_deps(
+# Section: budget_reserved_before_call
+one_call = fresh_goal(budget=1)
+used_at_query = {}
+deps_budget, _, engine_budget = make_deps(
     engine=FakeEngine(
         text='# Việc\n\nGọi thợ máy lạnh.\n',
-        on_query=lambda: seen_used.setdefault('n', store.get(P, g_b.id).calls_used),
+        on_query=lambda: used_at_query.setdefault('n', store.get(AGENT, one_call.id).calls_used),
     )
 )
-adv(g_b.id, {'kind': 'start'}, deps_b)
+start(one_call, deps_budget)
 check(
-    'budget_reserved_before_call: lượt gọi đã được trừ vào kho TRƯỚC khi engine chạy',
-    seen_used.get('n') == 1,
+    'budget_reserved_before_call: the call is charged in the store BEFORE the engine runs',
+    used_at_query.get('n') == 1,
 )
-adv(g_b.id, {'kind': 'wake'}, deps_b)
+wake(one_call, deps_budget)
 check(
-    'hết hạn mức: không gọi thêm, mục tiêu blocked vì ngân sách',
-    eng_b.queries == 1 and store.run_state(P, g_b.id)['block_reason'] == 'budget',
+    'out of budget: no further call, the goal is blocked on budget',
+    engine_budget.queries == 1 and block_reason(one_call) == 'budget',
 )
-rec_b = [x for x in store.actions(P, g_b.id) if x['status'] == 'succeeded'][0]
+succeeded_row = [a for a in store.actions(AGENT, one_call.id) if a['status'] == 'succeeded'][0]
 check(
-    'usage có thật được ghi; trường không đo được thì vắng, không ghi 0',
-    rec_b['receipt']['usage'] == {'tokens_in': 10, 'tokens_out': 20},
+    'real usage is recorded; unmeasured fields are absent rather than 0',
+    succeeded_row['receipt']['usage'] == {'tokens_in': 10, 'tokens_out': 20},
 )
 
-# ═══════════════════════ test_limit_keeps_checkpoint ═══════════════════════
-g_l = make_goal(budget=4)
-target(g_l).unlink(missing_ok=True)
-clock_l = Clock()
-deps_l, _, eng_l = make_deps(
-    clock=clock_l,
-    engine=FakeEngine(
-        events=[
-            {
-                'type': 'final',
-                'content': "You've hit your limit · resets 9pm",
-                'is_error': True,
-                'subtype': 'error',
-            }
-        ]
-    ),
+# Section: limit_keeps_checkpoint
+limited = fresh_goal(budget=4)
+limit_clock = Clock()
+plan_limit_event = {
+    'type': 'final',
+    'content': "You've hit your limit · resets 9pm",
+    'is_error': True,
+    'subtype': 'error',
+}
+deps_limit, _, engine_limit = make_deps(
+    clock=limit_clock, engine=FakeEngine(events=[plan_limit_event])
 )
-adv(g_l.id, {'kind': 'start'}, deps_l)
-st_l = store.run_state(P, g_l.id)
-# A2: lỗi tạm thời còn trong trần là CHỜ (không gác) tới mốc thử lại; gác chỉ khi lỗi cố định hay hết trần.
+start(limited, deps_limit)
+limit_state = run_state(limited)
+# A2: a transient error inside the ceiling WAITS (no gate) until the retry mark; it gates only on a
+# permanent error or an exhausted ceiling.
 check(
-    'limit: hết lượt gói thì chờ có mã lý do, không retry ngay',
-    st_l['run_state'] == 'waiting'
-    and st_l['block_reason'] == 'engine_result_error'
-    and not any(w['goal_id'] == g_l.id for w in store.due_wakeups(clock_l()))
-    and eng_l.queries == 1,
+    'limit: a used-up plan waits with a reason code and does not retry at once',
+    limit_state['run_state'] == 'waiting'
+    and limit_state['block_reason'] == 'engine_result_error'
+    and not any(w['goal_id'] == limited.id for w in store.due_wakeups(limit_clock()))
+    and engine_limit.queries == 1,
 )
 check(
-    'limit: lượt đã gọi model vẫn tính vào hạn mức (không giả là miễn phí)',
-    store.get(P, g_l.id).calls_used == 1,
+    'limit: a pass that reached the model still counts against the budget (never free)',
+    store.get(AGENT, limited.id).calls_used == 1,
 )
 check(
-    'limit: có lịch thử lại trong tương lai, có giới hạn',
+    'limit: a bounded retry wake in the future',
     any(
-        w['kind'] == 'work' and clock_l() + 600 <= w['due_at'] <= clock_l() + 2 * 86400
-        for w in store.wakes(P, g_l.id)
+        w['kind'] == 'work' and limit_clock() + 600 <= w['due_at'] <= limit_clock() + 2 * 86400
+        for w in store.wakes(AGENT, limited.id)
     ),
 )
 check(
-    'limit: checkpoint giữ nguyên (ý định, receipt lỗi còn trong sổ)',
+    'limit: the checkpoint survives (intent and failed receipt stay in the ledger)',
     any(
-        x['status'] == 'failed' and x['receipt'].get('error_code') == 'engine_result_error'
-        for x in store.actions(P, g_l.id)
+        a['status'] == 'failed' and a['receipt'].get('error_code') == 'engine_result_error'
+        for a in store.actions(AGENT, limited.id)
     ),
 )
 
-# ═══════════════════════ test_no_paid_provider_fallback ═══════════════════════
-g_np = make_goal()
-used_before = store.get(P, g_np.id).calls_used
-calls = {'n': 0}
+# Section: no_paid_provider_fallback
+blocked_engine_goal = make_goal()
+used_before = store.get(AGENT, blocked_engine_goal.id).calls_used
+factory_calls = {'n': 0}
 
 
 def blocked_factory(system_prompt, tag):
-    calls['n'] += 1
+    factory_calls['n'] += 1
     return None, {
         'blocked': 'engine đã chọn không chạy được chỉ chữ; không tự đổi provider',
         'text_only': False,
     }
 
 
-deps_np, _, _ = make_deps(factory=blocked_factory)
-adv(g_np.id, {'kind': 'start'}, deps_np)
+deps_blocked, _, _ = make_deps(factory=blocked_factory)
+start(blocked_engine_goal, deps_blocked)
 check(
-    'no_paid_provider_fallback: engine đã chọn bị chặn thì không có lượt gọi nào, hạn mức trả lại',
-    calls['n'] == 1 and store.get(P, g_np.id).calls_used == used_before,
+    'no_paid_provider_fallback: a blocked chosen engine makes no call and the budget comes back',
+    factory_calls['n'] == 1 and store.get(AGENT, blocked_engine_goal.id).calls_used == used_before,
 )
 check(
-    'no_paid_provider_fallback: blocked engine_blocked, báo người dùng lý do',
-    store.run_state(P, g_np.id)['block_reason'] == 'engine_blocked',
-)
-
-# ═══════════════════════ test_idle_does_not_call_model ═══════════════════════
-clock_i = Clock(4_000_000_000.0)
-for w in store.due_wakeups(clock_i()):
-    store.clear_wake(RS.Principal('agent', 'naota', w['brain_id']), w['goal_id'], w['kind'])
-deps_i, built_i, eng_i = make_deps(clock=clock_i)
-n_i = asyncio.run(R.tick(store, clock_i(), lambda b: deps_i))
-check(
-    'idle_does_not_call_model: không có lịch tới hạn thì tick không dựng engine nào',
-    n_i == 0 and built_i['n'] == 0,
+    'no_paid_provider_fallback: blocked as engine_blocked, the owner is told why',
+    block_reason(blocked_engine_goal) == 'engine_blocked',
 )
 
-# ═══════════════════════ test_guard_wakes_without_worker ═══════════════════════
-keep = Path(BRAIN) / 'Notes' / 'ghi-chu-cu.md'
-keep.parent.mkdir(parents=True, exist_ok=True)
-keep.write_text('ghi chú cũ\n', encoding='utf-8')
-g_g = make_goal(
+# Section: idle_does_not_call_model
+idle_clock = Clock(4_000_000_000.0)
+for due_wake in store.due_wakeups(idle_clock()):
+    wake_owner = RS.Principal('agent', 'naota', due_wake['brain_id'])
+    store.clear_wake(wake_owner, due_wake['goal_id'], due_wake['kind'])
+deps_idle, builds_idle, _ = make_deps(clock=idle_clock)
+handled = tick(idle_clock(), deps_idle)
+check(
+    'idle_does_not_call_model: with nothing due the tick builds no engine',
+    handled == 0 and builds_idle['n'] == 0,
+)
+
+# Section: guard_wakes_without_worker
+kept_note = Path(brain) / 'Notes' / 'ghi-chu-cu.md'
+kept_note.parent.mkdir(parents=True, exist_ok=True)
+kept_note.write_text('ghi chú cũ\n', encoding='utf-8')
+guarded = make_goal(
     guards=[
-        {
-            'description': 'Ghi chú cũ vẫn còn',
-            'evaluator': 'artifact_contract',
-            'params': {'path': 'Notes/ghi-chu-cu.md'},
-        },
+        artifact('Ghi chú cũ vẫn còn', path='Notes/ghi-chu-cu.md'),
         {'description': 'Doanh số không giảm', 'evaluator': 'metric_series', 'params': {}},
     ]
 )
-clock_g = Clock()
-deps_g, built_g, eng_g = make_deps(clock=clock_g)
-store.set_wake(P, g_g.id, 'work', clock_g() + 30 * 86400, 'xa')
-check('guard có lịch quan sát riêng', any(w['kind'] == 'observe' for w in store.wakes(P, g_g.id)))
-store.set_wake(P, g_g.id, 'observe', clock_g() - 1, 'tới hạn')
-keep.unlink()
-asyncio.run(R.tick(store, clock_g(), lambda b: deps_g))
-st_g = store.run_state(P, g_g.id)
-check('guard_wakes_without_worker: guard tới hạn được đọc mà KHÔNG gọi model', built_g['n'] == 0)
+guard_clock = Clock()
+deps_guard, builds_guard, _ = make_deps(clock=guard_clock)
+store.set_wake(AGENT, guarded.id, 'work', guard_clock() + 30 * 86400, 'xa')
+check('guards get their own observe wake', has_wake(guarded, 'observe'))
+store.set_wake(AGENT, guarded.id, 'observe', guard_clock() - 1, 'tới hạn')
+kept_note.unlink()
+tick(guard_clock(), deps_guard)
 check(
-    'guard bị chạm: dừng phạm vi (blocked guard), bỏ lịch làm việc',
-    st_g['block_reason'] == 'guard'
-    and not any(w['kind'] == 'work' for w in store.wakes(P, g_g.id)),
+    'guard_wakes_without_worker: a due guard is read WITHOUT calling the model',
+    builds_guard['n'] == 0,
 )
-ga = store.assessments(P, g_g.id)[-1]
 check(
-    'guard chưa hỗ trợ nguồn: unknown và nói rõ chưa hỗ trợ',
-    any(x['verdict'] == 'unknown' and 'chưa hỗ trợ' in x['reason'] for x in ga['guards'])
-    and any(x['verdict'] == 'triggered' for x in ga['guards']),
+    'tripped guard: the scope stops (blocked on guard) and the work wake is dropped',
+    block_reason(guarded) == 'guard' and not has_wake(guarded),
 )
-adv(g_g.id, {'kind': 'wake'}, deps_g)
+guard_results = store.assessments(AGENT, guarded.id)[-1]['guards']
 check(
-    'guard đã nhảy không tự mở lại khi được đánh thức',
-    built_g['n'] == 0 and store.run_state(P, g_g.id)['block_reason'] == 'guard',
+    'a guard on an unsupported source: unknown, and it says so',
+    any(g['verdict'] == 'unknown' and 'chưa hỗ trợ' in g['reason'] for g in guard_results)
+    and any(g['verdict'] == 'triggered' for g in guard_results),
+)
+wake(guarded, deps_guard)
+check(
+    'a tripped guard does not reopen when woken',
+    builds_guard['n'] == 0 and block_reason(guarded) == 'guard',
 )
 
-# ═══════════════════════ sự kiện tiếp tục: người dùng bổ sung, mục tiêu duy trì làm tiếp ═══════════════════════
-g_c = make_goal(
+# Follow-up event: the owner adds an item and the maintain goal carries on.
+maintained = make_goal(
     mode='maintain',
     horizon={'kind': 'maintain'},
     criteria=[
-        {
-            'description': 'Ghi chú có đủ việc',
-            'evaluator': 'artifact_contract',
-            'params': {'path': 'Inbox/duy-tri.md', 'must_contain': ['báo cáo quý', 'máy lạnh']},
-        }
+        artifact(
+            'Ghi chú có đủ việc',
+            path='Inbox/duy-tri.md',
+            must_contain=['báo cáo quý', 'máy lạnh'],
+        )
     ],
 )
-deps_c, _, eng_c = make_deps()
-a_c1 = adv(g_c.id, {'kind': 'start'}, deps_c)
+deps_maintain, _, engine_maintain = make_deps()
+verdict = start(maintained, deps_maintain)
 check(
-    'maintain: đạt thì không đóng mục tiêu, giữ active và hẹn xem lại',
-    a_c1.verdict == 'met'
-    and store.get(P, g_c.id).status == 'active'
-    and any(w['kind'] == 'work' for w in store.wakes(P, g_c.id)),
+    'maintain: meeting it keeps the goal open, active, with a review wake',
+    verdict.verdict == 'met' and status(maintained) == 'active' and has_wake(maintained),
 )
-_nc = Notes()
-asyncio.run(R.drain_outbox(store, _nc))
-adv(g_c.id, {'kind': 'wake'}, deps_c)
-asyncio.run(R.drain_outbox(store, _nc))
+maintain_notes = Notes()
+drain(maintain_notes)
+wake(maintained, deps_maintain)
+drain(maintain_notes)
 check(
-    'maintain: lần đầu revision đạt thì báo người dùng MỘT lần, kèm link sản phẩm; xem lại sau không báo lặp',
-    [k for (gid, k, _) in _nc.sent if gid == g_c.id] == ['goal.maintained']
-    and any('Inbox/duy-tri.md' in t for (gid, _, t) in _nc.sent if gid == g_c.id)
-    and eng_c.queries == 1,
+    'maintain: the first met revision notifies ONCE with a link; later reviews stay quiet',
+    maintain_notes.kinds_for(maintained.id) == ['goal.maintained']
+    and any('Inbox/duy-tri.md' in text for _, text in maintain_notes.texts_for(maintained.id))
+    and engine_maintain.queries == 1,
 )
-MSG_ADD = 'Thêm việc: gia hạn tên miền trước cuối tháng.'
+ADDED_ITEM = 'Thêm việc: gia hạn tên miền trước cuối tháng.'
 R.revise_goal(
     store,
-    P,
-    g_c.id,
+    AGENT,
+    maintained.id,
     1,
     {
         'relevant_quote': 'gia hạn tên miền',
         'criteria': [
-            {
-                'description': 'Ghi chú có đủ việc',
-                'evaluator': 'artifact_contract',
-                'params': {
-                    'path': 'Inbox/duy-tri.md',
-                    'must_contain': ['báo cáo quý', 'máy lạnh', 'tên miền'],
-                },
-            }
+            artifact(
+                'Ghi chú có đủ việc',
+                path='Inbox/duy-tri.md',
+                must_contain=['báo cáo quý', 'máy lạnh', 'tên miền'],
+            )
         ],
     },
-    {
-        'message_ref': R.message_ref('s3', 950),
-        'session_id': 's3',
-        'message_id': 950,
-        'user_text': MSG_ADD,
-    },
+    revision_message(950, ADDED_ITEM),
 )
-eng_c2 = FakeEngine(text=GOOD + '4. Gia hạn tên miền\n')
-deps_c2, _, _ = make_deps(engine=eng_c2)
-a_c2 = adv(g_c.id, {'kind': 'wake'}, deps_c2)
+extended_engine = FakeEngine(text=GOOD + '4. Gia hạn tên miền\n')
+deps_extended, _, _ = make_deps(engine=extended_engine)
+verdict = wake(maintained, deps_extended)
 check(
-    'tiếp tục sau bổ sung: lời gửi model có CẢ lời gốc lẫn tin bổ sung',
-    'gọi thợ sửa máy lạnh' in eng_c2.last_prompt
-    and 'gia hạn tên miền trước cuối tháng' in eng_c2.last_prompt,
+    'continuing after the addition: the prompt holds BOTH the first request and the addition',
+    'gọi thợ sửa máy lạnh' in extended_engine.last_prompt
+    and 'gia hạn tên miền trước cuối tháng' in extended_engine.last_prompt,
 )
 check(
-    'tiếp tục sau bổ sung: lời gửi model có bản sản phẩm hiện có để sửa tiếp',
-    'Bản hiện có' in eng_c2.last_prompt and 'Nộp báo cáo quý' in eng_c2.last_prompt,
+    'continuing after the addition: the prompt carries the current file to edit further',
+    'Bản hiện có' in extended_engine.last_prompt
+    and 'Nộp báo cáo quý' in extended_engine.last_prompt,
 )
 check(
-    'tiếp tục sau bổ sung: revision mới đạt, file trong brain được cập nhật (cùng mục tiêu ghi trước thì ghi đè được)',
-    a_c2.verdict == 'met'
-    and a_c2.revision == 2
-    and 'tên miền' in (Path(BRAIN) / 'Inbox' / 'duy-tri.md').read_text(encoding='utf-8'),
+    'continuing after the addition: new revision met, brain file updated (same goal may overwrite)',
+    verdict.verdict == 'met'
+    and verdict.revision == 2
+    and 'tên miền' in (Path(brain) / 'Inbox' / 'duy-tri.md').read_text(encoding='utf-8'),
 )
 
-# ═══════════════════════ Review M3: sáu ca tái hiện, giờ là kỳ vọng hành vi ═══════════════════════
-# P1-1: pause GIỮA lượt chặn đăng và kết luận; tiếp tục thì dùng lại đầu ra đã lưu, không gọi model lần hai.
-g_pm = make_goal()
-target(g_pm).unlink(missing_ok=True)
-deps_pm, _, eng_pm = make_deps(
-    engine=FakeEngine(on_query=lambda: store.set_paused(OWNER, g_pm.id, True))
+# M3 review: six reproductions, now expected behaviour.
+# P1-1: a pause DURING a pass blocks publishing and the verdict; resuming reuses the saved output
+# without a second model call.
+paused_mid = fresh_goal()
+deps_pm, _, engine_pm = make_deps(
+    engine=FakeEngine(on_query=lambda: store.set_paused(OWNER, paused_mid.id, True))
 )
-adv(g_pm.id, {'kind': 'start'}, deps_pm)
+start(paused_mid, deps_pm)
 check(
-    'P1-1 pause giữa lượt: không đăng sản phẩm, không kết luận thành công, receipt và lượt đã dùng vẫn giữ',
-    not target(g_pm).exists()
-    and store.get(P, g_pm.id).status == 'active'
-    and store.run_state(P, g_pm.id)['run_state'] == 'paused'
-    and store.get(P, g_pm.id).calls_used == 1
-    and any(x['status'] == 'succeeded' for x in store.actions(P, g_pm.id)),
+    'P1-1 pause mid-pass: nothing published, no success, receipt and used call are kept',
+    not summary_note.exists()
+    and status(paused_mid) == 'active'
+    and run_state(paused_mid)['run_state'] == 'paused'
+    and store.get(AGENT, paused_mid.id).calls_used == 1
+    and any(a['status'] == 'succeeded' for a in store.actions(AGENT, paused_mid.id)),
 )
-store.set_paused(OWNER, g_pm.id, False)
-check('P1-1 tiếp tục: có lịch làm ngay', any(w['kind'] == 'work' for w in store.wakes(P, g_pm.id)))
-eng_pm.on_query = None
-adv(g_pm.id, {'kind': 'wake'}, deps_pm)
+store.set_paused(OWNER, paused_mid.id, False)
+check('P1-1 resume: a work wake right away', has_wake(paused_mid))
+engine_pm.on_query = None
+wake(paused_mid, deps_pm)
 check(
-    'P1-1 tiếp tục: dùng lại đầu ra đã lưu, KHÔNG gọi model lần hai, đăng rồi mới thành công',
-    eng_pm.queries == 1 and target(g_pm).is_file() and store.get(P, g_pm.id).status == 'succeeded',
+    'P1-1 resume: reuses the saved output, NO second model call, publishes before succeeding',
+    engine_pm.queries == 1 and summary_note.is_file() and status(paused_mid) == 'succeeded',
 )
-target(g_pm).unlink(missing_ok=True)
+summary_note.unlink(missing_ok=True)
 
-# P1-2a: guard đổi trong lúc worker chạy.
-keep2 = Path(BRAIN) / 'Notes' / 'giu.md'
-keep2.parent.mkdir(parents=True, exist_ok=True)
-GUARD_KEEP = [
-    {
-        'description': 'Ghi chú giữ lại vẫn còn',
-        'evaluator': 'artifact_contract',
-        'params': {'path': 'Notes/giu.md'},
-    }
-]
-keep2.write_text('giữ\n', encoding='utf-8')
-g_gw = make_goal(guards=GUARD_KEEP)
-target(g_gw).unlink(missing_ok=True)
-deps_gw, _, _ = make_deps(engine=FakeEngine(on_query=lambda: keep2.unlink()))
-a_gw = adv(g_gw.id, {'kind': 'start'}, deps_gw)
+# P1-2a: the guard changes while the worker runs.
+held_note = Path(brain) / 'Notes' / 'giu.md'
+held_note.parent.mkdir(parents=True, exist_ok=True)
+HOLD_GUARD = [artifact('Ghi chú giữ lại vẫn còn', path='Notes/giu.md')]
+held_note.write_text('giữ\n', encoding='utf-8')
+guard_lost = fresh_goal(guards=HOLD_GUARD)
+deps_lost, _, _ = make_deps(engine=FakeEngine(on_query=lambda: held_note.unlink()))
+verdict = start(guard_lost, deps_lost)
 check(
-    'P1-2a guard mất trong lúc worker chạy: không đăng, không thành công, blocked guard, kết quả guard có trong đánh giá',
-    not target(g_gw).exists()
-    and store.get(P, g_gw.id).status == 'active'
-    and store.run_state(P, g_gw.id)['block_reason'] == 'guard'
-    and any(x['verdict'] == 'triggered' for x in a_gw.guards),
+    'P1-2a guard lost while the worker runs: no publish, no success, blocked guard, result recorded',
+    not summary_note.exists()
+    and status(guard_lost) == 'active'
+    and block_reason(guard_lost) == 'guard'
+    and any(g['verdict'] == 'triggered' for g in verdict.guards),
 )
-# P1-2b: khôi phục sau gián đoạn khi guard đã nhảy: chốt receipt nhưng KHÔNG đăng.
-keep2.write_text('giữ\n', encoding='utf-8')
-g_gr = make_goal(guards=GUARD_KEEP)
-target(g_gr).unlink(missing_ok=True)
-act_gr = store.begin_action(
-    P,
-    g_gr.id,
-    g_gr.revision,
-    'work',
-    lease_until=Clock()() - 5,
-    now=Clock()() - 600,
-    intent=RA.pin(store, BRAIN),
-)
-Path(g_gr.output_root).mkdir(parents=True, exist_ok=True)
-(Path(g_gr.output_root) / f"{act_gr['id']}.md").write_text(
-    GOOD.replace('—', '-'), encoding='utf-8', newline='\n'
-)
-keep2.unlink()
-deps_gr, _, eng_gr = make_deps()
-adv(g_gr.id, {'kind': 'wake'}, deps_gr)
+# P1-2b: recovering after an interruption with the guard already tripped: settle the receipt but
+# do NOT publish.
+held_note.write_text('giữ\n', encoding='utf-8')
+recovering = fresh_goal(guards=HOLD_GUARD)
+recovering_action = pending_output(recovering, Clock(), RA.pin(store, brain))
+leave_output_on_disk(recovering, recovering_action)
+held_note.unlink()
+deps_recover, _, engine_recover = make_deps()
+wake(recovering, deps_recover)
 check(
-    'P1-2b khôi phục khi guard đã nhảy: receipt được chốt, sản phẩm KHÔNG đăng, không gọi model',
-    store.get_action(P, act_gr['id'])['status'] == 'succeeded'
-    and not target(g_gr).exists()
-    and eng_gr.queries == 0
-    and store.run_state(P, g_gr.id)['block_reason'] == 'guard',
+    'P1-2b recovery with a tripped guard: receipt settled, NOT published, no model call',
+    store.get_action(AGENT, recovering_action['id'])['status'] == 'succeeded'
+    and not summary_note.exists()
+    and engine_recover.queries == 0
+    and block_reason(recovering) == 'guard',
 )
-# P1-2c: guard nguồn chưa hỗ trợ (unknown) không cho kết luận thành công.
-g_gu = make_goal(
+# P1-2c: a guard on an unsupported source (unknown) forbids a success verdict.
+unknown_guard = fresh_goal(
     guards=[{'description': 'Doanh số không giảm', 'evaluator': 'metric_series', 'params': {}}]
 )
-target(g_gu).unlink(missing_ok=True)
-deps_gu, _, eng_gu = make_deps(notes=Notes())
-adv(g_gu.id, {'kind': 'start'}, deps_gu)
-asyncio.run(R.drain_outbox(store, deps_gu.notify))
+deps_unknown, _, engine_unknown = make_deps(notes=Notes())
+start(unknown_guard, deps_unknown)
+drain(deps_unknown.notify)
 check(
-    'P1-2c guard unknown: không đăng, không thành công, blocked guard_unknown, báo rõ lý do, không gọi model',
-    store.get(P, g_gu.id).status == 'active'
-    and not target(g_gu).exists()
-    and eng_gu.queries == 0
-    and store.run_state(P, g_gu.id)['block_reason'] == 'guard_unknown'
+    'P1-2c unknown guard: no publish, no success, blocked guard_unknown, reason told, no model call',
+    status(unknown_guard) == 'active'
+    and not summary_note.exists()
+    and engine_unknown.queries == 0
+    and block_reason(unknown_guard) == 'guard_unknown'
     and any(
-        k == 'goal.blocked' and 'chưa hỗ trợ' in t
-        for (gid, k, t) in deps_gu.notify.sent
-        if gid == g_gu.id
+        kind == 'goal.blocked' and 'chưa hỗ trợ' in text
+        for kind, text in deps_unknown.notify.texts_for(unknown_guard.id)
     ),
 )
 check(
-    'P1-2c guard unknown: vẫn có lịch kiểm lại bằng code, có giới hạn',
+    'P1-2c unknown guard: still a bounded code re-check wake',
     any(
         w['kind'] == 'work' and w['due_at'] >= Clock()() + R.REVIEW_MIN_S - 1
-        for w in store.wakes(P, g_gu.id)
+        for w in store.wakes(AGENT, unknown_guard.id)
     ),
 )
 
-# P1-3: bản cập nhật không bỏ hay nới guard đang có.
-keep2.write_text('giữ\n', encoding='utf-8')
-g_gk = make_goal(guards=GUARD_KEEP)
-MSG_T = 'Thêm tiêu đề cho ghi chú nhé.'
-for label, upd in (
+# P1-3: an update may not drop or loosen an existing guard.
+held_note.write_text('giữ\n', encoding='utf-8')
+title_goal = make_goal(guards=HOLD_GUARD)
+TITLE_REQUEST = 'Thêm tiêu đề cho ghi chú nhé.'
+LOOSENINGS = (
     ('guards=[]', {'guards': []}),
-    (
-        'đổi path guard',
-        {
-            'guards': [
-                {
-                    'description': 'Ghi chú giữ lại vẫn còn',
-                    'evaluator': 'artifact_contract',
-                    'params': {'path': 'Notes/khac.md'},
-                }
-            ]
-        },
-    ),
+    ('đổi path guard', {'guards': [artifact('Ghi chú giữ lại vẫn còn', path='Notes/khac.md')]}),
     (
         'đổi evaluator guard',
         {
@@ -964,306 +961,290 @@ for label, upd in (
             ]
         },
     ),
-):
-    fr_k = R.validate_proposal(
-        {'relevant_quote': 'Thêm tiêu đề', **upd},
-        MSG_T,
-        prior=store.get(P, g_gk.id),
-        notes=(nk := []),
+)
+for label, update in LOOSENINGS:
+    skipped_notes = []
+    validated = R.validate_proposal(
+        {'relevant_quote': 'Thêm tiêu đề', **update},
+        TITLE_REQUEST,
+        prior=store.get(AGENT, title_goal.id),
+        notes=skipped_notes,
     )
     check(
-        f'P1-3 {label}: guard cũ vẫn giữ nguyên, báo phần chưa áp dụng',
-        fr_k['guards'][0] == dict(store.get(P, g_gk.id).guards[0])
-        and any('guard' in x for x in nk),
+        f'P1-3 {label}: the old guard stays as it was and the skipped part is reported',
+        validated['guards'][0] == dict(store.get(AGENT, title_goal.id).guards[0])
+        and any('guard' in note for note in skipped_notes),
     )
-fr_add = R.validate_proposal(
+with_new_guard = R.validate_proposal(
     {
         'relevant_quote': 'Thêm tiêu đề',
-        'guards': list(store.get(P, g_gk.id).guards)
-        + [
-            {
-                'description': 'Bản nháp vẫn còn',
-                'evaluator': 'artifact_contract',
-                'params': {'path': 'Notes/nhap.md'},
-            }
-        ],
+        'guards': list(store.get(AGENT, title_goal.id).guards)
+        + [artifact('Bản nháp vẫn còn', path='Notes/nhap.md')],
     },
-    MSG_T,
-    prior=store.get(P, g_gk.id),
+    TITLE_REQUEST,
+    prior=store.get(AGENT, title_goal.id),
 )
 check(
-    'P1-3 thêm guard mới vẫn được, guard cũ giữ id',
-    [x['id'] for x in fr_add['guards']] == ['gd1', 'gd2'],
+    'P1-3 adding a new guard is fine and the old one keeps its id',
+    [g['id'] for g in with_new_guard['guards']] == ['gd1', 'gd2'],
 )
-g_gk2, rel_gk, kept_gk = R.revise_goal(
+revised, _released, kept_guards = R.revise_goal(
     store,
-    P,
-    g_gk.id,
+    AGENT,
+    title_goal.id,
     1,
     {'relevant_quote': 'Thêm tiêu đề', 'guards': [], 'understanding': 'Ghi chú có tiêu đề'},
-    {
-        'message_ref': R.message_ref('s3', 960),
-        'session_id': 's3',
-        'message_id': 960,
-        'user_text': MSG_T,
-    },
-)
-check('P1-3 qua revise_goal: revision mới vẫn còn guard', len(g_gk2.guards) == 1 and kept_gk)
-
-# P1-4: nhận lịch rồi chết trước khi advance ghi gì: lịch tự tới hạn lại, không mất việc.
-g_lw = make_goal()
-target(g_lw).unlink(missing_ok=True)
-now_lw = 4_100_000_000.0
-w_lw = [w for w in store.wakes(P, g_lw.id) if w['kind'] == 'work'][0]
-check('P1-4 nhận lịch bằng CAS', store.claim_wake(P, g_lw.id, 'work', w_lw['due_at'], now_lw + 900))
-check(
-    'P1-4 nhận lại cùng lịch lần hai thì không được',
-    not store.claim_wake(P, g_lw.id, 'work', w_lw['due_at'], now_lw + 900),
-)
-for w in store.due_wakeups(now_lw + 5000, limit=500):  # chỉ để lại lịch của mục tiêu đang thử
-    if w['goal_id'] != g_lw.id:
-        store.clear_wake(RS.Principal('agent', 'naota', w['brain_id']), w['goal_id'], w['kind'])
-store2 = RS.GoalStore()  # "khởi động lại": kho mới trên cùng SQLite
-check(
-    'P1-4 sau khởi động lại: chưa tới hạn nhận lại thì chưa chạy',
-    not any(w['goal_id'] == g_lw.id for w in store2.due_wakeups(now_lw + 10)),
-)
-deps_lw, _, eng_lw = make_deps(clock=Clock(now_lw + 901))
-deps_lw.store = store2
-asyncio.run(R.tick(store2, now_lw + 901, lambda b: deps_lw, limit=50))
-check(
-    'P1-4 sau khởi động lại: lịch tự tới hạn lại, mục tiêu được làm, không mất việc',
-    eng_lw.queries == 1 and store2.get(P, g_lw.id).status == 'succeeded',
-)
-g_bz = make_goal()
-target(g_bz).unlink(missing_ok=True)
-store.claim_lease(P, g_bz.id, 'lượt-khác', now_lw + 2000, now_lw)
-deps_bz, _, eng_bz = make_deps(clock=Clock(now_lw + 1000))
-asyncio.run(R.tick(store, now_lw + 1000, lambda b: deps_bz, limit=50))
-check(
-    'P1-4 mục tiêu đang bận (khoá của lượt khác): không chạy, lịch vẫn còn để chạy sau',
-    eng_bz.queries == 0 and any(w['kind'] == 'work' for w in store.wakes(P, g_bz.id)),
-)
-store.release_lease(P, g_bz.id, 'lượt-khác')
-
-# P1-5: đạt bước khám phá không đóng nhu cầu gốc.
-g_dc = make_goal(stage='discovery')
-target(g_dc).unlink(missing_ok=True)
-deps_dc, _, _ = make_deps(notes=Notes())
-a_dc = adv(g_dc.id, {'kind': 'start'}, deps_dc)
-asyncio.run(R.drain_outbox(store, deps_dc.notify))
-check(
-    'P1-5 discovery đạt: mục tiêu gốc vẫn active, chờ xem lại cách hiểu, không phát goal.succeeded',
-    a_dc.verdict == 'met'
-    and store.get(P, g_dc.id).status == 'active'
-    and store.run_state(P, g_dc.id)['block_reason'] == 'discovery_done'
-    and [k for (gid, k, _) in deps_dc.notify.sent if gid == g_dc.id] == ['goal.discovery_done'],
+    revision_message(960, TITLE_REQUEST),
 )
 check(
-    'P1-5 stage không khai mà có cách hiểu cụ thể thì là delivery',
-    R.validate_proposal({k: v for k, v in proposal().items() if k != 'stage'}, USER)['stage']
-    == 'delivery',
+    'P1-3 through revise_goal: the new revision keeps the guard',
+    len(revised.guards) == 1 and kept_guards,
 )
 
-# P2-1: chỉ có tiêu chí người dùng xác nhận thì phải LÀM ra bản để duyệt trước khi chờ.
-g_ho = make_goal(criteria=[{'description': 'Anh duyệt bản mẫu', 'evaluator': 'human_confirmation'}])
-deps_ho, _, eng_ho = make_deps(notes=Notes())
-adv(g_ho.id, {'kind': 'start'}, deps_ho)
-asyncio.run(R.drain_outbox(store, deps_ho.notify))
+# P1-4: a wake claimed and then lost before advance writes anything comes due again by itself.
+claimed = fresh_goal()
+claim_time = 4_100_000_000.0
+claimed_wake = [w for w in store.wakes(AGENT, claimed.id) if w['kind'] == 'work'][0]
 check(
-    'P2-1 chỉ có human_confirmation: làm ra bản mẫu (một lượt) rồi mới chờ người dùng',
-    eng_ho.queries == 1 and store.run_state(P, g_ho.id)['block_reason'] == 'human_confirmation',
+    'P1-4 the wake is claimed with CAS',
+    store.claim_wake(AGENT, claimed.id, 'work', claimed_wake['due_at'], claim_time + 900),
 )
 check(
-    'P2-1 tin chờ duyệt kèm link tới bản mẫu trong brain',
+    'P1-4 claiming the same wake twice fails',
+    not store.claim_wake(AGENT, claimed.id, 'work', claimed_wake['due_at'], claim_time + 900),
+)
+# Leave only the wakes of the goal under test.
+for due_wake in store.due_wakeups(claim_time + 5000, limit=500):
+    if due_wake['goal_id'] != claimed.id:
+        wake_owner = RS.Principal('agent', 'naota', due_wake['brain_id'])
+        store.clear_wake(wake_owner, due_wake['goal_id'], due_wake['kind'])
+# "Restart": a new store over the same SQLite file.
+reopened = RS.GoalStore()
+check(
+    'P1-4 after restart: before the reclaim time nothing runs',
+    not any(w['goal_id'] == claimed.id for w in reopened.due_wakeups(claim_time + 10)),
+)
+deps_reopened, _, engine_reopened = make_deps(clock=Clock(claim_time + 901))
+deps_reopened.store = reopened
+asyncio.run(R.tick(reopened, claim_time + 901, lambda b: deps_reopened, limit=50))
+check(
+    'P1-4 after restart: the wake comes due again, the goal is worked, nothing is lost',
+    engine_reopened.queries == 1 and reopened.get(AGENT, claimed.id).status == 'succeeded',
+)
+busy = fresh_goal()
+store.claim_lease(AGENT, busy.id, 'lượt-khác', claim_time + 2000, claim_time)
+deps_busy, _, engine_busy = make_deps(clock=Clock(claim_time + 1000))
+tick(claim_time + 1000, deps_busy, limit=50)
+check(
+    'P1-4 a busy goal (another pass holds the lease): not run, the wake stays for later',
+    engine_busy.queries == 0 and has_wake(busy),
+)
+store.release_lease(AGENT, busy.id, 'lượt-khác')
+
+# P1-5: meeting a discovery step does not close the original need.
+discovery = fresh_goal(stage='discovery')
+deps_discovery, _, _ = make_deps(notes=Notes())
+verdict = start(discovery, deps_discovery)
+drain(deps_discovery.notify)
+check(
+    'P1-5 discovery met: root goal stays active, awaits review of the understanding, no goal.succeeded',
+    verdict.verdict == 'met'
+    and status(discovery) == 'active'
+    and block_reason(discovery) == 'discovery_done'
+    and deps_discovery.notify.kinds_for(discovery.id) == ['goal.discovery_done'],
+)
+without_stage = {key: value for key, value in proposal().items() if key != 'stage'}
+check(
+    'P1-5 no stage declared but a concrete understanding means delivery',
+    R.validate_proposal(without_stage, USER)['stage'] == 'delivery',
+)
+
+# P2-1: with only an owner-confirmation criterion a draft must be MADE before waiting.
+approval = make_goal(
+    criteria=[{'description': 'Anh duyệt bản mẫu', 'evaluator': 'human_confirmation'}]
+)
+deps_approval, _, engine_approval = make_deps(notes=Notes())
+start(approval, deps_approval)
+drain(deps_approval.notify)
+check(
+    'P2-1 human_confirmation only: one pass makes the draft, then it waits for the owner',
+    engine_approval.queries == 1 and block_reason(approval) == 'human_confirmation',
+)
+check(
+    'P2-1 the waiting notice links to the draft inside the brain',
     any(
-        k == 'goal.waiting_human' and 'Naota/resonance/outputs/' in t
-        for (gid, k, t) in deps_ho.notify.sent
-        if gid == g_ho.id
+        kind == 'goal.waiting_human' and 'Naota/resonance/outputs/' in text
+        for kind, text in deps_approval.notify.texts_for(approval.id)
     ),
 )
 
-# Review M3 vòng 2: chính lần đăng làm guard sai (guard đọc đúng file sản phẩm). Không được đóng thành công.
+# M3 review round 2: the publish itself breaks the guard (the guard reads the very output file).
+# The goal must not close as a success.
 SAMPLE = 'Inbox/sample.md'
+sample_file = Path(brain) / SAMPLE
 
 
-def _sample_goal():
-    g0 = make_goal(
+def sample_goal():
+    """A maintain goal already at revision 2, whose guard asks the file to keep its Sample title."""
+    first = make_goal(
         mode='maintain',
         horizon={'kind': 'maintain'},
-        criteria=[
-            {
-                'description': 'Ghi chú mẫu có tiêu đề',
-                'evaluator': 'artifact_contract',
-                'params': {'path': SAMPLE, 'must_contain': ['Sample']},
-            }
-        ],
+        criteria=[artifact('Ghi chú mẫu có tiêu đề', path=SAMPLE, must_contain=['Sample'])],
     )
-    (Path(BRAIN) / SAMPLE).unlink(missing_ok=True)
-    d0, _, _ = make_deps(engine=FakeEngine(text='# Sample\n\nBản một.\n'))
-    adv(g0.id, {'kind': 'start'}, d0)
-    msg = 'Thêm nội dung REVISION TWO và giữ tiêu đề Sample nhé.'
-    g1, _, _ = R.revise_goal(
+    sample_file.unlink(missing_ok=True)
+    deps_first, _, _ = make_deps(engine=FakeEngine(text='# Sample\n\nBản một.\n'))
+    start(first, deps_first)
+    mid = 970 + message_counter['mid']
+    second, _, _ = R.revise_goal(
         store,
-        P,
-        g0.id,
+        AGENT,
+        first.id,
         1,
         {
             'relevant_quote': 'giữ tiêu đề Sample',
             'criteria': [
-                {
-                    'description': 'Có nội dung revision hai',
-                    'evaluator': 'artifact_contract',
-                    'params': {'path': SAMPLE, 'must_contain': ['REVISION TWO']},
-                }
+                artifact('Có nội dung revision hai', path=SAMPLE, must_contain=['REVISION TWO'])
             ],
-            'guards': [
-                {
-                    'description': 'Tiêu đề Sample còn giữ',
-                    'evaluator': 'artifact_contract',
-                    'params': {'path': SAMPLE, 'must_contain': ['Sample']},
-                }
-            ],
+            'guards': [artifact('Tiêu đề Sample còn giữ', path=SAMPLE, must_contain=['Sample'])],
         },
-        {
-            'message_ref': R.message_ref('s3', 970 + _n['mid']),
-            'session_id': 's3',
-            'message_id': 970 + _n['mid'],
-            'user_text': msg,
-        },
+        revision_message(mid, 'Thêm nội dung REVISION TWO và giữ tiêu đề Sample nhé.'),
     )
-    return g1
+    return second
 
 
-def _guard_now(g):
-    return R.observe_guards(store.get(P, g.id), make_deps()[0])[0]['verdict']
+def guard_verdict(goal):
+    return R.observe_guards(store.get(AGENT, goal.id), make_deps()[0])[0]['verdict']
 
 
-g_sv = _sample_goal()
-clock_sv = Clock()
-deps_sv, _, eng_sv = make_deps(
-    engine=FakeEngine(text='REVISION TWO, quên mất tiêu đề.\n'), notes=Notes(), clock=clock_sv
+LOST_TITLE = 'REVISION TWO, quên mất tiêu đề.\n'
+breaks_guard = sample_goal()
+sample_clock = Clock()
+deps_sample, _, engine_sample = make_deps(
+    engine=FakeEngine(text=LOST_TITLE), notes=Notes(), clock=sample_clock
 )
-a_sv = adv(g_sv.id, {'kind': 'wake'}, deps_sv)
-asyncio.run(R.drain_outbox(store, deps_sv.notify))
+verdict = wake(breaks_guard, deps_sample)
+drain(deps_sample.notify)
 check(
-    'vòng 2: bản mới làm guard sai thì KHÔNG ghi đè bản đang hợp lệ, guard vẫn clear',
-    '# Sample' in (Path(BRAIN) / SAMPLE).read_text(encoding='utf-8')
-    and _guard_now(g_sv) == 'clear'
-    and any(e['kind'] == 'publish_blocked_by_guard' for e in store.events(P, g_sv.id)),
+    'round 2: a new draft that breaks the guard does NOT overwrite the valid file, guard stays clear',
+    '# Sample' in sample_file.read_text(encoding='utf-8')
+    and guard_verdict(breaks_guard) == 'clear'
+    and has_event(breaks_guard, 'publish_blocked_by_guard'),
 )
+sample_sent = deps_sample.notify.sent
 check(
-    'vòng 2: không kết luận đạt, không báo maintained cho revision mới, hẹn làm lại có phản hồi',
-    a_sv.verdict == 'not_met'
-    and store.get(P, g_sv.id).status == 'active'
+    'round 2: not met, no maintained notice for the new revision, a retry with feedback',
+    verdict.verdict == 'not_met'
+    and status(breaks_guard) == 'active'
     and not any(
-        k == 'goal.maintained' and gid == g_sv.id and 'REVISION' in t
-        for (gid, k, t) in deps_sv.notify.sent
+        kind == 'goal.maintained' and gid == breaks_guard.id and 'REVISION' in text
+        for gid, kind, text in sample_sent
     )
-    and [k for (gid, k, _) in deps_sv.notify.sent if gid == g_sv.id].count('goal.maintained') <= 1
+    and deps_sample.notify.kinds_for(breaks_guard.id).count('goal.maintained') <= 1
     and any(
-        r.get('evaluator') == 'guard' and r['verdict'] == 'not_met' for r in a_sv.criterion_results
+        r.get('evaluator') == 'guard' and r['verdict'] == 'not_met'
+        for r in verdict.criterion_results
     ),
 )
 check(
-    'vòng 2: guard trong assessment là kết quả SAU khi đăng',
-    all(x['verdict'] == 'clear' for x in a_sv.guards) and a_sv.guards,
+    'round 2: the guard in the assessment is the result AFTER publishing',
+    all(g['verdict'] == 'clear' for g in verdict.guards) and verdict.guards,
 )
-eng_sv.text = '# Sample\n\nREVISION TWO đã thêm.\n'
-q_sv = eng_sv.queries
-adv(g_sv.id, {'kind': 'wake'}, deps_sv)
-check('vòng 2 A2: thức lại trước mốc thử lại thì không gọi model', eng_sv.queries == q_sv)
-clock_sv.t += R.HB.POLICY['RETRY_BASE_S']
-a_sv2 = adv(g_sv.id, {'kind': 'wake'}, deps_sv)
+engine_sample.text = '# Sample\n\nREVISION TWO đã thêm.\n'
+queries_before = engine_sample.queries
+wake(breaks_guard, deps_sample)
 check(
-    'vòng 2: lượt sau có phản hồi về guard, bản giữ đúng điều kiện thì đăng và đạt',
-    'Tiêu đề Sample còn giữ' in eng_sv.last_prompt
-    and a_sv2.verdict == 'met'
-    and 'REVISION TWO' in (Path(BRAIN) / SAMPLE).read_text(encoding='utf-8')
-    and _guard_now(g_sv) == 'clear',
+    'round 2 A2: waking before the retry mark calls no model',
+    engine_sample.queries == queries_before,
 )
-# Đường dùng lại đầu ra sau pause.
-g_sp = _sample_goal()
-deps_sp, _, eng_sp = make_deps(
-    engine=FakeEngine(
-        text='REVISION TWO, quên mất tiêu đề.\n',
-        on_query=lambda: store.set_paused(OWNER, g_sp.id, True),
-    )
-)
-adv(g_sp.id, {'kind': 'wake'}, deps_sp)
-store.set_paused(OWNER, g_sp.id, False)
-eng_sp.on_query = None
-eng_sp.text = '# Sample\n\nREVISION TWO bản sửa.\n'
-q_before = eng_sp.queries
-a_sp = adv(g_sp.id, {'kind': 'wake'}, deps_sp)
+sample_clock.t += R.HB.POLICY['RETRY_BASE_S']
+verdict = wake(breaks_guard, deps_sample)
 check(
-    'vòng 2 (resume): đầu ra đã lưu làm guard sai thì không đăng, guard vẫn clear, không đóng sai',
-    _guard_now(g_sp) == 'clear'
-    and store.get(P, g_sp.id).status == 'active'
-    and any(e['kind'] == 'publish_blocked_by_guard' for e in store.events(P, g_sp.id)),
-)
-check(
-    'vòng 2 (resume): lượt đó làm lại có phản hồi về guard rồi đạt',
-    eng_sp.queries == q_before + 1 and a_sp.verdict == 'met',
-)
-# Đối chứng: resume với đầu ra hợp lệ vẫn không tốn thêm lượt model.
-g_ok = _sample_goal()
-deps_ok, _, eng_ok = make_deps(
-    engine=FakeEngine(
-        text='# Sample\n\nREVISION TWO ổn.\n',
-        on_query=lambda: store.set_paused(OWNER, g_ok.id, True),
-    )
-)
-adv(g_ok.id, {'kind': 'wake'}, deps_ok)
-store.set_paused(OWNER, g_ok.id, False)
-eng_ok.on_query = None
-q_ok = eng_ok.queries
-a_ok = adv(g_ok.id, {'kind': 'wake'}, deps_ok)
-check(
-    'vòng 2 (resume, bản hợp lệ): đăng và đạt mà không gọi thêm model',
-    eng_ok.queries == q_ok and a_ok.verdict == 'met',
+    'round 2: the next pass gets guard feedback, a draft that keeps it is published and met',
+    'Tiêu đề Sample còn giữ' in engine_sample.last_prompt
+    and verdict.verdict == 'met'
+    and 'REVISION TWO' in sample_file.read_text(encoding='utf-8')
+    and guard_verdict(breaks_guard) == 'clear',
 )
 
-# ═══════════════════════ test_no_source_uses_bounded_review (A2: heartbeat.v1) ═══════════════════════
-# MVP dùng next_wake; A2 thay bằng chính sách có phiên bản. Giữ nguyên ý của ca cũ: không nguồn sự kiện thì chỉ xem
-# lại có giới hạn, không thăm dò dày; reaction không đổi tần suất; nguồn sự kiện chưa có adapter cũng chỉ xem lại.
-now = 1_800_000_000.0
-HB = R.HB
-due, code = HB.check_due(
-    now, HB.next_interval(0, False, HB.POLICY['REVIEW_MIN_S'], HB.POLICY['REVIEW_MAX_S']), {}
+
+def paused_then_resumed(first_text, resume_text):
+    """Run one pass that gets paused mid-query, unpause, and return what the resume needs."""
+    goal = sample_goal()
+    engine = FakeEngine(text=first_text, on_query=lambda: store.set_paused(OWNER, goal.id, True))
+    deps, _, _ = make_deps(engine=engine)
+    wake(goal, deps)
+    store.set_paused(OWNER, goal.id, False)
+    engine.on_query = None
+    if resume_text is not None:
+        engine.text = resume_text
+    return goal, deps, engine
+
+
+# The reuse-after-pause path.
+resumed_bad, deps_resumed, engine_resumed = paused_then_resumed(
+    LOST_TITLE, '# Sample\n\nREVISION TWO bản sửa.\n'
+)
+queries_before = engine_resumed.queries
+verdict = wake(resumed_bad, deps_resumed)
+check(
+    'round 2 (resume): a saved output that breaks the guard is not published, no false close',
+    guard_verdict(resumed_bad) == 'clear'
+    and status(resumed_bad) == 'active'
+    and has_event(resumed_bad, 'publish_blocked_by_guard'),
 )
 check(
-    'no_source_uses_bounded_review: không có nguồn sự kiện thì lần xem lại có giới hạn, không thăm dò dày',
+    'round 2 (resume): that pass is redone with guard feedback and then met',
+    engine_resumed.queries == queries_before + 1 and verdict.verdict == 'met',
+)
+# Control case: resuming with a valid output costs no extra model call.
+resumed_ok, deps_resumed_ok, engine_resumed_ok = paused_then_resumed(
+    '# Sample\n\nREVISION TWO ổn.\n', None
+)
+queries_before = engine_resumed_ok.queries
+verdict = wake(resumed_ok, deps_resumed_ok)
+check(
+    'round 2 (resume, valid draft): published and met with no extra model call',
+    engine_resumed_ok.queries == queries_before and verdict.verdict == 'met',
+)
+
+# Section: no_source_uses_bounded_review (A2, heartbeat.v1)
+# The MVP used next_wake; A2 replaced it with a versioned policy. The old intent stands: without an
+# event source there is only a bounded review, never dense polling; reactions do not change the
+# pace; an event source without an adapter also just gets reviews.
+now = 1_800_000_000.0
+HB = R.HB
+review_min = HB.POLICY['REVIEW_MIN_S']
+review_max = HB.POLICY['REVIEW_MAX_S']
+due, code = HB.check_due(now, HB.next_interval(0, False, review_min, review_max), {})
+check(
+    'no_source_uses_bounded_review: no event source means a bounded review, no dense polling',
     code == 'review' and due == now + R.REVIEW_MIN_S,
 )
 check(
-    'xem lại không đổi thì giãn dần, có trần',
-    HB.next_interval(R.REVIEW_MIN_S, False, HB.POLICY['REVIEW_MIN_S'], HB.POLICY['REVIEW_MAX_S'])
-    == 2 * R.REVIEW_MIN_S
-    and HB.next_interval(
-        HB.POLICY['REVIEW_MAX_S'], False, HB.POLICY['REVIEW_MIN_S'], HB.POLICY['REVIEW_MAX_S']
-    )
-    == HB.POLICY['REVIEW_MAX_S'],
+    'unchanged reviews back off, up to a ceiling',
+    HB.next_interval(R.REVIEW_MIN_S, False, review_min, review_max) == 2 * R.REVIEW_MIN_S
+    and HB.next_interval(review_max, False, review_min, review_max) == review_max,
 )
-g_us = make_goal(mode='maintain', horizon={'kind': 'maintain'})
-clock_us = Clock()
-deps_us, built_us, _ = make_deps(clock=clock_us)
-asyncio.run(R.advance(g_us.id, {'kind': 'user_schedule', 'at': clock_us() + 3 * 86400}, deps_us))
+scheduled = make_goal(mode='maintain', horizon={'kind': 'maintain'})
+schedule_clock = Clock()
+deps_schedule, _, _ = make_deps(clock=schedule_clock)
+review_at = schedule_clock() + 3 * 86400
+advance(scheduled.id, {'kind': 'user_schedule', 'at': review_at}, deps_schedule)
 check(
-    'chỉ dẫn hẹn lần xem lại là sự kiện có giờ đủ điều kiện riêng',
+    'an owner instruction to review at a time is a timed event that qualifies on its own',
     any(
-        r['code'] == 'user_schedule' and r['due_at'] == clock_us() + 3 * 86400
-        for r in store.reasons(P, g_us.id)
+        r['code'] == 'user_schedule' and r['due_at'] == review_at
+        for r in store.reasons(AGENT, scheduled.id)
     ),
 )
-asyncio.run(R.advance(g_us.id, {'kind': 'reaction', 'value': 'like'}, deps_us))
+advance(scheduled.id, {'kind': 'reaction', 'value': 'like'}, deps_schedule)
 check(
-    'reaction không sửa tần suất, không ghi lý do',
-    not any(r['code'] == 'reaction' for r in store.reasons(P, g_us.id)),
+    'a reaction changes no pace and records no reason',
+    not any(r['code'] == 'reaction' for r in store.reasons(AGENT, scheduled.id)),
 )
-check('lý do lạ thuộc lớp chỉ kiểm', HB.classify('event_adapter_x') == HB.CHECK)
+check('an unknown reason falls in the check-only class', HB.classify('event_adapter_x') == HB.CHECK)
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if failures:
+    print(f'\n{len(failures)} FAIL:', failures)
     sys.exit(1)
 print('\nOK')

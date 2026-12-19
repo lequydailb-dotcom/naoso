@@ -1,11 +1,11 @@
-"""The chat socket answers in the language of the page that opened it.
+"""Notes written by the chat socket follow the language of the page that opened the socket.
 
     python tests/run.py chat_socket_language
 
-An HTTP middleware (`_ngon_ngu_thiet_bi`) picks each request's interface language from the
-`naota_lang` cookie, but FastAPI never runs HTTP middleware for a WebSocket. Every line the
-chat socket produced on its own (missing-file note, empty-promise note, "Stopped this
-turn", errors) therefore followed the machine's ui_lang: Vietnamese on an English page.
+For plain HTTP, the middleware `_ngon_ngu_thiet_bi` reads the `naota_lang` cookie and sets the
+interface language per request. FastAPI does not run HTTP middleware on a WebSocket, so the text
+the chat socket made up itself (missing-file note, empty-promise note, "Stopped this turn",
+errors) used the machine-wide ui_lang instead, and an English page got Vietnamese.
 """
 
 import _paths  # noqa: F401
@@ -13,56 +13,62 @@ import os
 import tempfile
 from pathlib import Path
 
-state = tempfile.mkdtemp(prefix='naota-ws-lang-')
-os.environ['NAOTA_STATE_DIR'] = state
-os.environ['BRAINS_DIR'] = str(Path(state) / 'brains')
-os.environ['NAOTA_SESSIONS_DB'] = str(Path(state) / 'sessions.db')
+STATE_DIR = Path(tempfile.mkdtemp(prefix='naota-ws-lang-'))
+os.environ['NAOTA_STATE_DIR'] = str(STATE_DIR)
+os.environ['BRAINS_DIR'] = str(STATE_DIR / 'brains')
+os.environ['NAOTA_SESSIONS_DB'] = str(STATE_DIR / 'sessions.db')
 
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 ENGLISH_PAGE = {'naota_lang': 'en'}
 VIETNAMESE_PAGE = {'naota_lang': 'vi'}
+NO_COOKIE = {}
+# Loopback is what lets the connection through the WebSocket origin check.
+SOCKET_URL = 'ws://127.0.0.1/ws'
 
 
-def _socket_language(monkeypatch, cookies: dict, ui_lang: str) -> dict:
-    """Open /ws with the given cookies on a machine set to `ui_lang`; report what it used."""
-    observed = {}
+def language_inside_socket(monkeypatch, cookies, machine_lang):
+    """Connect to /ws with `cookies` while the machine is set to `machine_lang`.
 
-    async def probe_socket(ws) -> None:
-        observed['lang'] = main.localefmt.ngon_ngu_giao_dien()
-        observed['note'] = main._missing_file_links_note(['notes/missing.md'])
+    The real socket handler is swapped for one that records the language in force and a sample
+    note, then sends one frame so the client knows it may close.
+    """
+    captured = {}
+
+    async def recording_handler(ws) -> None:
+        captured['lang'] = main.localefmt.ngon_ngu_giao_dien()
+        captured['note'] = main._missing_file_links_note(['notes/missing.md'])
         await ws.send_text('{}')
 
-    monkeypatch.setattr(main, '_chat_socket', probe_socket)
+    monkeypatch.setattr(main, '_chat_socket', recording_handler)
     monkeypatch.setattr(main.cfgmod, 'gate_active', lambda: False)
-    monkeypatch.setattr(main.localefmt, '_cau_hinh', lambda: {'ui_lang': ui_lang})
-    client = TestClient(main.app)
-    for name, value in cookies.items():
-        client.cookies.set(name, value)
-    # A loopback host gets past the WebSocket origin guard.
-    with client.websocket_connect('ws://127.0.0.1/ws') as ws:
-        ws.receive_text()
-    return observed
+    monkeypatch.setattr(main.localefmt, '_cau_hinh', lambda: {'ui_lang': machine_lang})
+    browser = TestClient(main.app)
+    for cookie_name, cookie_value in cookies.items():
+        browser.cookies.set(cookie_name, cookie_value)
+    with browser.websocket_connect(SOCKET_URL) as socket:
+        socket.receive_text()
+    return captured
 
 
 def test_an_english_page_gets_english_on_a_vietnamese_machine(monkeypatch) -> None:
-    observed = _socket_language(monkeypatch, ENGLISH_PAGE, 'vi')
-    assert observed['lang'] == 'en'
-    assert 'Files page' in observed['note'] and 'Tệp tin' not in observed['note']
+    captured = language_inside_socket(monkeypatch, ENGLISH_PAGE, 'vi')
+    assert captured['lang'] == 'en'
+    assert 'Files page' in captured['note'] and 'Tệp tin' not in captured['note']
 
 
 def test_a_vietnamese_page_gets_vietnamese_on_an_english_machine(monkeypatch) -> None:
-    observed = _socket_language(monkeypatch, VIETNAMESE_PAGE, 'en')
-    assert observed['lang'] == 'vi' and 'Tệp tin' in observed['note']
+    captured = language_inside_socket(monkeypatch, VIETNAMESE_PAGE, 'en')
+    assert captured['lang'] == 'vi' and 'Tệp tin' in captured['note']
 
 
 def test_no_cookie_follows_the_machine(monkeypatch) -> None:
-    assert _socket_language(monkeypatch, {}, 'en')['lang'] == 'en'
-    assert _socket_language(monkeypatch, {}, 'vi')['lang'] == 'vi'
+    assert language_inside_socket(monkeypatch, NO_COOKIE, 'en')['lang'] == 'en'
+    assert language_inside_socket(monkeypatch, NO_COOKIE, 'vi')['lang'] == 'vi'
 
 
 def test_the_language_does_not_leak_past_the_socket(monkeypatch) -> None:
-    _socket_language(monkeypatch, ENGLISH_PAGE, 'vi')
-    # Once the socket is closed, the per-request override must be cleared again.
+    language_inside_socket(monkeypatch, ENGLISH_PAGE, 'vi')
+    # With the socket closed, the per-request language must be back to "not set".
     assert main.localefmt._UI_YEU_CAU.get() == ''

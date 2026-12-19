@@ -1,16 +1,20 @@
-"""Cài trên Windows hoặc macOS là Naota tự chạy cùng máy và tự mở trình duyệt.
+"""Installing on Windows or macOS makes Naota start with the computer and open the browser.
 
     python tests/run.py tu_mo_cung_may
 
-Yêu cầu: mặc định cài Naota trên Windows hoặc macOS thì cài khởi động cùng trình duyệt.
-Trước bản này tự khởi động phải bật tay (naota-autostart.bat install, ./bin/naota-autostart.sh install, hoặc nút
-trong dashboard) và khi bật thì chỉ chạy NỀN, mở máy lên không thấy Naota đâu. Checks:
-  1. Windows: start-naota.vbs có chế độ /open (chờ /health có giới hạn, mở cửa sổ app, không có Edge/Chrome thì
-     trình duyệt mặc định); không /open thì vẫn chạy ngầm như cũ (nút Cập nhật gọi kiểu đó, không được bật tab).
-  2. Windows: lệnh của dashboard và của naota-autostart.ps1 là MỘT chuỗi, lệnh cũ không /open không bị báo
-     "đường dẫn cũ"; install.ps1 và setup.bat bật tự khởi động mặc định, có cách tắt.
-  3. macOS: naota-autostart.sh viết thêm agent mở trình duyệt (chạy một lần, không KeepAlive); install.sh trên
-     Darwin dùng nó thay cho nohup. Chạy thật script với launchctl giả, đọc plist bằng plistlib.
+The owner wanted a default install on Windows or macOS to start with the machine and show itself
+in the browser. Before this, autostart had to be switched on by hand (naota-autostart.bat
+install, ./bin/naota-autostart.sh install, or the dashboard button), and even then it only ran
+in the BACKGROUND, so after boot there was no sign of Naota. What is checked:
+  1. Windows: start-naota.vbs has an /open mode that waits for /health a bounded number of times
+     and opens an app window, or the default browser when neither Edge nor Chrome exists.
+     Without /open it still runs hidden, which is how the Update button calls it (no new tab).
+  2. Windows: the dashboard and naota-autostart.ps1 write ONE identical command, the older
+     command without /open is not flagged as a stale path, and install.ps1 and setup.bat turn
+     autostart on by default with a way to opt out.
+  3. macOS: naota-autostart.sh also writes a run-once agent (no KeepAlive) that opens the
+     browser, and install.sh uses it on Darwin instead of nohup. The script really runs against
+     a fake launchctl and the plists are read back with plistlib.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,173 +33,194 @@ try:
 except Exception:
     pass
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failed_labels.append(label)
 
 
-def doc(p):
-    return (ROOT / p).read_bytes().decode('utf-8').replace('\r\n', '\n')
+def repo_text(relative):
+    """A repo file as text with Windows line endings folded to \\n."""
+    return (ROOT / relative).read_bytes().decode('utf-8').replace('\r\n', '\n')
 
 
-# ---- 1. start-naota.vbs /open ----
-vbs = doc('start-naota.vbs')
-i_run = vbs.find('server\\main.py')
-i_open = vbs.find('If LCase(WScript.Arguments(0)) = "/open" Then MoDashboard')
-check('vbs: /open chỉ chạy SAU khi đã bật server', 0 < i_run < i_open, (i_run, i_open))
-check(
+def ascii_only(text):
+    return all(ord(char) < 128 for char in text)
+
+
+# Part 1: start-naota.vbs and its /open mode.
+vbs = repo_text('start-naota.vbs')
+server_start = vbs.find('server\\main.py')
+open_branch = vbs.find('If LCase(WScript.Arguments(0)) = "/open" Then MoDashboard')
+expect(
+    'vbs: /open chỉ chạy SAU khi đã bật server',
+    0 < server_start < open_branch,
+    (server_start, open_branch),
+)
+expect(
     'vbs: chờ /health có giới hạn (60 lần, mỗi lần 1 giây)',
     'For i = 1 To 60' in vbs and '"/health"' in vbs,
 )
-check('vbs: tôn trọng NAOTA_PORT', '%NAOTA_PORT%' in vbs)
-check(
+expect('vbs: tôn trọng NAOTA_PORT', '%NAOTA_PORT%' in vbs)
+expect(
     'vbs: mở dạng cửa sổ app như NAOTA.bat',
-    '--app=' in vbs and 'msedge.exe' in vbs and 'chrome.exe' in vbs,
+    all(piece in vbs for piece in ('--app=', 'msedge.exe', 'chrome.exe')),
 )
-check('vbs: không có Edge/Chrome thì mở trình duyệt mặc định', 'sh.Run url, 1, False' in vbs)
-check(
+expect('vbs: không có Edge/Chrome thì mở trình duyệt mặc định', 'sh.Run url, 1, False' in vbs)
+expect(
     'vbs: phần mới chỉ dùng ASCII (wscript đọc file theo ANSI)',
-    all(ord(c) < 128 for c in vbs[vbs.find("' 0.306.0") :]),
+    ascii_only(vbs[vbs.find("' 0.306.0") :]),
 )
-up = (ROOT / 'server' / 'updater.py').read_text(encoding='utf-8')
-check(
+updater_py = (ROOT / 'server' / 'updater.py').read_text(encoding='utf-8')
+expect(
     'nút Cập nhật vẫn gọi vbs KHÔNG /open (cập nhật không được bật thêm cửa sổ)',
-    "str(ROOT / 'start-naota.vbs')]" in up and '/open' not in up,
+    "str(ROOT / 'start-naota.vbs')]" in updater_py and '/open' not in updater_py,
 )
 
-# ---- 2. Windows: một chuỗi lệnh, cài là bật ----
+# Part 2: Windows writes one command everywhere, and installing switches autostart on.
 import main  # noqa: E402
 
-cmd = main._autostart_command()
-check(
+autostart = main._autostart_command()
+expect(
     'dashboard: lệnh có /open',
-    cmd.endswith('start-naota.vbs" /open') and cmd.startswith('wscript.exe //nologo '),
-    cmd,
+    autostart.startswith('wscript.exe //nologo ') and autostart.endswith('start-naota.vbs" /open'),
+    autostart,
 )
-check(
-    'dashboard: lệnh cũ là đúng lệnh trước đây', main._autostart_legacy_command() + ' /open' == cmd
+expect(
+    'dashboard: lệnh cũ là đúng lệnh trước đây',
+    main._autostart_legacy_command() + ' /open' == autostart,
 )
-src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-check(
+main_py = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+expect(
     'lệnh cũ không bị báo đường dẫn cũ (vẫn chạy được, chỉ chưa mở trình duyệt)',
-    'known = (expected, _autostart_legacy_command())' in src
-    and 'command.strip() not in known' in src,
+    'known = (expected, _autostart_legacy_command())' in main_py
+    and 'command.strip() not in known' in main_py,
 )
-ps1 = doc('naota-autostart.ps1')
-check(
+autostart_ps1 = repo_text('naota-autostart.ps1')
+expect(
     'naota-autostart.ps1 ghi đúng chuỗi của dashboard',
-    '$cmd = "wscript.exe //nologo `"$vbs`" /open"' in ps1 and '$Name = "Naota"' in ps1,
+    '$cmd = "wscript.exe //nologo `"$vbs`" /open"' in autostart_ps1
+    and '$Name = "Naota"' in autostart_ps1,
 )
-check(
+expect(
     'naota-autostart.ps1 gỡ cờ chặn của Task Manager như nút trong dashboard',
-    'StartupApproved' in ps1 and '-band 1' in ps1,
+    'StartupApproved' in autostart_ps1 and '-band 1' in autostart_ps1,
 )
-check(
-    'naota-autostart.ps1 dọn shortcut kiểu cũ (tránh hai bản giành cổng)', 'Remove-Item $Lnk' in ps1
+expect(
+    'naota-autostart.ps1 dọn shortcut kiểu cũ (tránh hai bản giành cổng)',
+    'Remove-Item $Lnk' in autostart_ps1,
 )
-check('naota-autostart.ps1 chỉ dùng ASCII', all(ord(c) < 128 for c in ps1))
-inst = doc('install.ps1')
-check(
+expect('naota-autostart.ps1 chỉ dùng ASCII', ascii_only(autostart_ps1))
+install_ps1 = repo_text('install.ps1')
+expect(
     'install.ps1: bật tự khởi động mặc định, tắt bằng -NoAutostart',
-    '[switch]$NoAutostart' in inst
-    and 'if (-not $NoAutostart)' in inst
-    and 'naota-autostart.ps1' in inst,
+    all(
+        piece in install_ps1
+        for piece in ('[switch]$NoAutostart', 'if (-not $NoAutostart)', 'naota-autostart.ps1')
+    ),
 )
-check('install.ps1: cài xong mở luôn dashboard (/open)', '"//nologo `"$vbs`" /open"' in inst)
-check('install.ps1 vẫn ASCII', all(ord(c) < 128 for c in inst))
-bat = doc('setup.bat')
-check(
+expect(
+    'install.ps1: cài xong mở luôn dashboard (/open)', '"//nologo `"$vbs`" /open"' in install_ps1
+)
+expect('install.ps1 vẫn ASCII', ascii_only(install_ps1))
+setup_bat = repo_text('setup.bat')
+expect(
     'setup.bat: bật tự khởi động, NAOTA_NO_AUTOSTART=1 để bỏ',
-    'if not "%NAOTA_NO_AUTOSTART%"=="1"' in bat and 'naota-autostart.ps1" install' in bat,
+    'if not "%NAOTA_NO_AUTOSTART%"=="1"' in setup_bat
+    and 'naota-autostart.ps1" install' in setup_bat,
 )
-check(
+expect(
     'setup.bat bật trước khi chạy server ở cửa sổ',
-    bat.find('naota-autostart.ps1') < bat.find('python main.py'),
+    setup_bat.find('naota-autostart.ps1') < setup_bat.find('python main.py'),
 )
 
-# ---- 3. macOS ----
-SH = shutil.which('bash')
-if SH:
-    t = Path(tempfile.mkdtemp(prefix='tumo-mac-'))
-    app = t / 'app'
-    (app / 'bin').mkdir(parents=True)
-    (app / '.venv' / 'bin').mkdir(parents=True)
-    (t / 'fake').mkdir()
-    shutil.copy(ROOT / 'bin' / 'naota-autostart.sh', app / 'bin' / 'naota-autostart.sh')
-    (app / '.venv' / 'bin' / 'python').write_text('#!/bin/sh\n')
-    (app / '.venv' / 'bin' / 'python').chmod(0o755)
-    (t / 'fake' / 'launchctl').write_text(f'#!/bin/sh\necho "$@" >> {t}/lc.log\n')
-    (t / 'fake' / 'launchctl').chmod(0o755)
+# Part 3: macOS, by running the real script in a sandbox HOME with a fake launchctl.
+BASH = shutil.which('bash')
+if BASH:
+    sandbox = Path(tempfile.mkdtemp(prefix='tumo-mac-'))
+    install_dir = sandbox / 'app'
+    fake_bin = sandbox / 'fake'
+    venv_python = install_dir / '.venv' / 'bin' / 'python'
+    for folder in (install_dir / 'bin', venv_python.parent, fake_bin):
+        folder.mkdir(parents=True)
+    script = install_dir / 'bin' / 'naota-autostart.sh'
+    shutil.copy(ROOT / 'bin' / 'naota-autostart.sh', script)
+    venv_python.write_text('#!/bin/sh\n')
+    venv_python.chmod(0o755)
+    launchctl = fake_bin / 'launchctl'
+    launchctl.write_text(f'#!/bin/sh\necho "$@" >> {sandbox}/lc.log\n')
+    launchctl.chmod(0o755)
 
-    def chay(action, **env):
-        e = dict(os.environ, HOME=str(t), PATH=f'{t}/fake:' + os.environ.get('PATH', ''), **env)
+    def run_script(action, **extra_env):
+        env = dict(
+            os.environ,
+            HOME=str(sandbox),
+            PATH=f'{sandbox}/fake:' + os.environ.get('PATH', ''),
+            **extra_env,
+        )
         return subprocess.run(
-            [SH, str(app / 'bin' / 'naota-autostart.sh'), action],
-            env=e,
-            capture_output=True,
-            text=True,
-            timeout=30,
+            [BASH, str(script), action], env=env, capture_output=True, text=True, timeout=30
         )
 
-    r = chay('install', NAOTA_PORT='7790')
-    la = t / 'Library' / 'LaunchAgents'
-    srv = plistlib.loads((la / 'com.naota.os.plist').read_bytes())
-    op = plistlib.loads((la / 'com.naota.os.open.plist').read_bytes())
-    check(
+    run_script('install', NAOTA_PORT='7790')
+    agents_dir = sandbox / 'Library' / 'LaunchAgents'
+    server_agent = plistlib.loads((agents_dir / 'com.naota.os.plist').read_bytes())
+    opener_agent = plistlib.loads((agents_dir / 'com.naota.os.open.plist').read_bytes())
+    expect(
         'mac: agent server giữ nhãn com.naota.os (updater/watchdog nhận diện)',
-        srv['Label'] == 'com.naota.os' and srv['KeepAlive'] is True,
+        server_agent['Label'] == 'com.naota.os' and server_agent['KeepAlive'] is True,
     )
-    check(
+    expect(
         'mac: agent mở trình duyệt chạy một lần mỗi lần đăng nhập, KHÔNG KeepAlive',
-        op['Label'] == 'com.naota.os.open'
-        and op.get('RunAtLoad') is True
-        and 'KeepAlive' not in op,
+        opener_agent['Label'] == 'com.naota.os.open'
+        and opener_agent.get('RunAtLoad') is True
+        and 'KeepAlive' not in opener_agent,
     )
-    body = op['ProgramArguments'][2]
-    check(
+    opener_shell = opener_agent['ProgramArguments'][2]
+    expect(
         'mac: chờ /health có giới hạn rồi mở đúng cổng',
-        'seq 1 60' in body
-        and 'http://127.0.0.1:7790/health && break' in body
-        and body.endswith('open http://127.0.0.1:7790'),
-        body,
+        'seq 1 60' in opener_shell
+        and 'http://127.0.0.1:7790/health && break' in opener_shell
+        and opener_shell.endswith('open http://127.0.0.1:7790'),
+        opener_shell,
     )
-    sh_ok = subprocess.run(['sh', '-n', '-c', body]).returncode == 0
-    check('mac: lệnh trong plist là shell hợp lệ', sh_ok)
-    lc = (t / 'lc.log').read_text()
-    check(
+    parses = subprocess.run(['sh', '-n', '-c', opener_shell]).returncode == 0
+    expect('mac: lệnh trong plist là shell hợp lệ', parses)
+    launchctl_log = (sandbox / 'lc.log').read_text()
+    expect(
         'mac: nạp cả hai agent (nạp agent mở là trình duyệt mở luôn sau khi cài)',
-        f'load {la}/com.naota.os.plist' in lc and f'load {la}/com.naota.os.open.plist' in lc,
-        lc,
+        f'load {agents_dir}/com.naota.os.plist' in launchctl_log
+        and f'load {agents_dir}/com.naota.os.open.plist' in launchctl_log,
+        launchctl_log,
     )
-    chay('install', NAOTA_AUTOSTART_OPEN='0')
-    check(
+    run_script('install', NAOTA_AUTOSTART_OPEN='0')
+    expect(
         'mac: NAOTA_AUTOSTART_OPEN=0 chỉ chạy nền',
-        (la / 'com.naota.os.plist').exists() and not (la / 'com.naota.os.open.plist').exists(),
+        (agents_dir / 'com.naota.os.plist').exists()
+        and not (agents_dir / 'com.naota.os.open.plist').exists(),
     )
-    chay('install')
-    chay('uninstall')
-    check('mac: uninstall gỡ cả hai', not list(la.glob('*.plist')))
+    run_script('install')
+    run_script('uninstall')
+    expect('mac: uninstall gỡ cả hai', not list(agents_dir.glob('*.plist')))
 else:
     print('skip mac script run (no bash)')
 
-ish = doc('install.sh')
-i_mac = ish.find('if [ "$(uname -s)" = "Darwin" ]')
-i_sysd = ish.find('command -v systemctl')
-check('install.sh: macOS đi LaunchAgent trước nhánh systemd/nohup', 0 < i_mac < i_sysd)
-check(
+install_sh = repo_text('install.sh')
+darwin_branch = install_sh.find('if [ "$(uname -s)" = "Darwin" ]')
+systemd_branch = install_sh.find('command -v systemctl')
+expect(
+    'install.sh: macOS đi LaunchAgent trước nhánh systemd/nohup', 0 < darwin_branch < systemd_branch
+)
+expect(
     'install.sh: có cách bỏ (NAOTA_NO_AUTOSTART=1), bản thứ hai (NAOTA_NAME) không đè nhãn',
-    '"${NAOTA_NO_AUTOSTART:-0}" != "1"' in ish and '[ -z "${NAOTA_NAME:-}" ]' in ish,
+    '"${NAOTA_NO_AUTOSTART:-0}" != "1"' in install_sh and '[ -z "${NAOTA_NAME:-}" ]' in install_sh,
 )
 
-for f in (
+DASH_FREE_FILES = (
     'start-naota.vbs',
     'naota-autostart.ps1',
     'install.ps1',
@@ -203,11 +228,12 @@ for f in (
     'bin/naota-autostart.sh',
     'install.sh',
     'tests/python/test_tu_mo_cung_may.py',
-):
-    s = doc(f)
-    check('no em or en dash in ' + f, chr(0x2014) not in s and chr(0x2013) not in s)
+)
+for relative in DASH_FREE_FILES:
+    text = repo_text(relative)
+    expect('no em or en dash in ' + relative, chr(0x2014) not in text and chr(0x2013) not in text)
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if failed_labels:
+    print(f'\n{len(failed_labels)} FAIL')
     sys.exit(1)
 print('\nPASS')

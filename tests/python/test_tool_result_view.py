@@ -1,5 +1,8 @@
-"""A result_view trims what a tool returns, but never at the cost of permission checks, error
-text, paging information or the source receipt."""
+"""Checks for result_view, the option that lets a model ask for a slice of a tool's JSON reply.
+
+Trimming is welcome, but it must run after the normal permission check, and it must never
+swallow an error, the paging numbers or the receipt that says where the rows came from.
+"""
 
 from _paths import SERVER  # noqa: F401  - puts server/ on sys.path
 import asyncio
@@ -9,95 +12,104 @@ import unittest
 from tool_result_view import project_result
 
 
-def _task_list(count):
-    """A tool reply shaped like a real list API: success flag, request id and fat rows."""
-    rows = [
-        {'id': n, 'title': f'Task {n}', 'body': 'X' * 1000, 'url': f'https://example.test/{n}'}
-        for n in range(count)
-    ]
+def _list_reply(row_count):
+    """Build a reply like a real list endpoint: a success flag, a request id and heavy rows."""
+    rows = []
+    for index in range(row_count):
+        rows.append(
+            {
+                'id': index,
+                'title': f'Task {index}',
+                'body': 'X' * 1000,
+                'url': f'https://example.test/{index}',
+            }
+        )
     return json.dumps({'successful': True, 'request_id': 'r1', 'data': rows})
 
 
-class ResultViewTests(unittest.TestCase):
-    def test_gateway_executes_guarded_route_once_before_projection(self):
+def _first_page(reply):
+    return project_result(reply, {'pointer': '/data', 'limit': 1})
+
+
+class ProjectResultTests(unittest.TestCase):
+    def test_view_runs_after_the_permission_gate_and_only_once(self):
         import mcp_hub
 
-        seen_args = []
+        calls = []
+        reader_reply = '{"success":true,"data":[{"id":1,"body":"large"},{"id":2}]}'
 
-        async def guarded_reader(args):
-            seen_args.append(args)
-            return '{"success":true,"data":[{"id":1,"body":"large"},{"id":2}]}'
+        async def reader(args):
+            calls.append(args)
+            return reader_reply
 
-        allowed = {'source_read': {'call': guarded_reader}}
-        _, routes = mcp_hub._lazy_tools_and_route([], [], [], allowed, 5)
-        run_tool = routes['naota_run_tool']['call']
-
-        trimmed = asyncio.run(
-            run_tool(
-                {
-                    'name': 'source_read',
-                    'args': {'owner': 'fixture'},
-                    'result_view': {'pointer': '/data', 'limit': 1},
-                }
-            )
+        _, route_table = mcp_hub._lazy_tools_and_route(
+            [], [], [], {'source_read': {'call': reader}}, 5
         )
-        self.assertEqual(seen_args, [{'owner': 'fixture'}])
-        self.assertEqual(json.loads(trimmed)['data'], [{'id': 1, 'body': 'large'}])
+        gateway = route_table['naota_run_tool']['call']
 
-        # A tool outside the allowed set is refused, and asking for a view does not sneak it in.
-        refused = asyncio.run(run_tool({'name': 'not_authorized', 'result_view': {'limit': 1}}))
-        self.assertTrue(refused.startswith('ERROR:'))
-        self.assertEqual(len(seen_args), 1)
+        request = {
+            'name': 'source_read',
+            'args': {'owner': 'fixture'},
+            'result_view': {'pointer': '/data', 'limit': 1},
+        }
+        sliced = asyncio.run(gateway(request))
+        self.assertEqual(calls, [{'owner': 'fixture'}])
+        self.assertEqual(json.loads(sliced)['data'], [{'id': 1, 'body': 'large'}])
 
-    def test_large_list_has_explicit_page_fields_sources_and_receipt(self):
-        full = _task_list(500)
-        view = {'pointer': '/data', 'fields': ['title'], 'limit': 3}
-        projected = project_result(full, view, tool_name='read_tasks')
-        parsed = json.loads(projected)
+        # Asking for a view of a tool the model may not call still gets a refusal, and the
+        # permitted reader is not called a second time behind the scenes.
+        denied = asyncio.run(gateway({'name': 'not_authorized', 'result_view': {'limit': 1}}))
+        self.assertTrue(denied.startswith('ERROR:'))
+        self.assertEqual(len(calls), 1)
 
-        self.assertLess(len(projected), len(full) // 20)
-        self.assertEqual(parsed['result_view']['total_items'], 500)
-        self.assertEqual(parsed['result_view']['next_offset'], 3)
-        self.assertEqual(parsed['source_metadata'][0]['request_id'], 'r1')
-        # id and url survive the field filter: they are what lets the model cite the row.
-        self.assertEqual(
-            parsed['data'][0], {'id': 0, 'title': 'Task 0', 'url': 'https://example.test/0'}
+    def test_big_list_is_paged_filtered_and_keeps_its_receipt(self):
+        reply = _list_reply(500)
+        page = project_result(
+            reply, {'pointer': '/data', 'fields': ['title'], 'limit': 3}, tool_name='read_tasks'
         )
+        body = json.loads(page)
 
-        last_page = json.loads(
-            project_result(full, {'pointer': '/data', 'offset': 499, 'limit': 3})
-        )
-        self.assertEqual(len(last_page['data']), 1)
-        self.assertIsNone(last_page['result_view']['next_offset'])
+        self.assertLess(len(page), len(reply) // 20)
+        self.assertEqual(body['result_view']['total_items'], 500)
+        self.assertEqual(body['result_view']['next_offset'], 3)
+        self.assertEqual(body['source_metadata'][0]['request_id'], 'r1')
+        # The field filter asked for title only, yet id and url stay so the row can be cited.
+        expected_row = {'id': 0, 'title': 'Task 0', 'url': 'https://example.test/0'}
+        self.assertEqual(body['data'][0], expected_row)
 
-    def test_errors_and_execution_failure_remain_verbatim(self):
-        failing_replies = [
+        tail = json.loads(project_result(reply, {'pointer': '/data', 'offset': 499, 'limit': 3}))
+        self.assertEqual(len(tail['data']), 1)
+        self.assertIsNone(tail['result_view']['next_offset'])
+
+    def test_any_failure_comes_back_untouched(self):
+        partial = {'data': [{'error': 'partial failure'}]}
+        for reply in (
             'ERROR: denied',
             json.dumps({'successful': False, 'data': []}),
-            json.dumps({'data': [{'error': 'partial failure'}]}),
+            json.dumps(partial),
             json.dumps({'data': {'status_code': 403}}),
-        ]
-        for reply in failing_replies:
-            self.assertEqual(project_result(reply, {'pointer': '/data', 'limit': 1}), reply)
+        ):
+            self.assertEqual(_first_page(reply), reply)
 
-    def test_default_invalid_views_and_non_json_do_not_lose_data(self):
-        small_reply = '{"data":[1,2,3]}'
-        unusable_views = [
+    def test_views_that_cannot_apply_return_the_reply_as_is(self):
+        reply = '{"data":[1,2,3]}'
+        unusable = (
             None,
             {},
             {'pointer': '/missing'},
             {'limit': 0},
             {'limit': 300},
             {'fields': 'title'},
-        ]
-        for view in unusable_views:
-            self.assertEqual(project_result(small_reply, view), small_reply)
-        self.assertEqual(project_result('native text output', {'limit': 2}), 'native text output')
+        )
+        for view in unusable:
+            self.assertEqual(project_result(reply, view), reply)
+        plain_text = 'native text output'
+        self.assertEqual(project_result(plain_text, {'limit': 2}), plain_text)
 
-    def test_json_pointer_escaping_and_scalar_result(self):
-        # ~1 stands for "/" and ~0 for "~" inside a JSON pointer.
-        nested = '{"a/b":{"~key":42}}'
-        self.assertEqual(json.loads(project_result(nested, {'pointer': '/a~1b/~0key'}))['data'], 42)
+    def test_pointer_unescapes_slash_and_tilde_and_returns_a_scalar(self):
+        # In a JSON pointer "~1" means "/" and "~0" means "~".
+        reply = '{"a/b":{"~key":42}}'
+        self.assertEqual(json.loads(project_result(reply, {'pointer': '/a~1b/~0key'}))['data'], 42)
 
 
 if __name__ == '__main__':

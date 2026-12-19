@@ -1,30 +1,32 @@
-"""Tự khởi động cùng Windows: bật rồi mà không chạy thì phải NÓI RA vì sao.
+"""Start with Windows: when it is switched on but nothing starts, Naota has to SAY why.
 
-    python tests/run.py autostart      (KHÔNG mạng, không đụng registry thật)
+    python tests/run.py autostart      (offline, never touches the real registry)
 
-Sau khi mở máy, trình duyệt: `localhost:7777` trả
-ERR_CONNECTION_REFUSED, kèm "hình như chức năng mở Naota cùng máy startup đang không hoạt động".
+The report that started this: after booting, `localhost:7777` gave ERR_CONNECTION_REFUSED and the
+owner wrote that opening Naota at startup seemed to have stopped working.
 
-Cả tính năng này nằm gọn trong một dòng registry `HKCU\\...\\Run` trỏ `wscript start-naota.vbs`.
-Dashboard đọc đúng dòng đó rồi kết luận "Bật". Vấn đề: dòng đó CÒN NGUYÊN trong ít nhất ba
-cảnh mà lúc đăng nhập vẫn không có gì chạy, và không cảnh nào để lại lỗi ở đâu:
+The whole feature is one registry value under `HKCU\\...\\Run` that runs
+`wscript start-naota.vbs`. The dashboard used to see that value and print "On". But the value
+survives in at least three situations where nothing runs at sign-in, none of which logs anything:
 
-  1. **Task Manager tắt hộ.** Thẻ Startup không xoá mục trong Run key, nó ghi một cờ 12 byte
-     vào `Explorer\\StartupApproved\\Run` rồi Explorer bỏ qua mục đó. Mấy phần mềm "dọn máy,
-     tăng tốc khởi động" cũng tắt bằng đúng cờ này. Đây là cảnh im lặng nhất trong ba.
-  2. **Thư mục cài đặt đổi chỗ**, lệnh trỏ đường dẫn cũ. Trạng thái đã tính sẵn cờ `stale` từ
-     lâu, nhưng trang Cài đặt bỏ qua nó, nên cùng một máy hỏng mà hai trang nói khác nhau.
-  3. **Mảnh của dây chuyền biến mất** (`start-naota.vbs` hoặc `.venv\\Scripts\\python.exe`).
-     `wscript` không thấy file .vbs thì im, còn `cmd` ghi lỗi vào `naota.log` - một file không
-     ai mở ra xem bao giờ.
+  1. **Task Manager switched it off.** The Startup tab leaves the Run value alone and writes a
+     12-byte flag under `Explorer\\StartupApproved\\Run`, which Explorer then honours. "PC cleaner"
+     and "faster boot" tools use the same flag. This is the quietest of the three.
+  2. **The install folder moved** and the command points at the old path. The status already
+     carried a `stale` flag, but the Settings page ignored it, so two pages disagreed about one
+     broken machine.
+  3. **A link of the chain is gone** (`start-naota.vbs` or `.venv\\Scripts\\python.exe`).
+     `wscript` says nothing when the .vbs is missing, and `cmd` only writes into `naota.log`,
+     which nobody reads.
 
-File này canh phần LOGIC (chạy được trên Linux của CI) và canh việc dashboard thật sự hiện lý
-do ra. Phần đọc/ghi registry chỉ có trên Windows nên không mô phỏng ở đây; đổi lại, mọi quyết
-định đều nằm trong các hàm thuần dưới đây chứ không nhét trong nhánh `winreg`.
+This file covers the LOGIC (it runs on the Linux CI) and that the dashboard really shows the
+reason. Registry access exists only on Windows and is not simulated; instead every decision lives
+in the pure helpers exercised below rather than inside the `winreg` branch.
 """
 
 from _paths import ROOT, SERVER
-import json  # noqa: E402,F401
+import contextlib
+import json
 import os
 import re
 import sys
@@ -33,151 +35,152 @@ from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-autostart-'))
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import main  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-# ============================================================
-# 1. Cờ StartupApproved: đọc theo BIT, không so bằng
-# ============================================================
-def _co(byte_dau):
-    return bytes([byte_dau] + [0] * 11)
+def read(path):
+    return Path(path).read_text(encoding='utf-8')
 
 
-check('cờ 3 = Task Manager đã tắt mục này', main._autostart_bi_chan(_co(3)) is True)
-check('cờ 2 = đang bật', main._autostart_bi_chan(_co(2)) is False)
-# Windows dùng cả 6 cho trạng thái bật, nên so bằng 2 là đọc sai một nửa số máy.
+# ---- 1. The StartupApproved flag is read bit by bit, not compared as a whole ----
+def approval_flag(first_byte):
+    return bytes([first_byte]) + bytes(11)
+
+
+is_blocked = main._autostart_bi_chan
+check('flag 3 means Task Manager disabled the entry', is_blocked(approval_flag(3)) is True)
+check('flag 2 means enabled', is_blocked(approval_flag(2)) is False)
+# Windows also writes 6 for "enabled"; testing for == 2 would misread half the machines.
 check(
-    'CANARY: cờ 6 cũng là đang bật (so bằng 2 là đọc sai)', main._autostart_bi_chan(_co(6)) is False
+    'CANARY: flag 6 is enabled as well (an == 2 test gets it wrong)',
+    is_blocked(approval_flag(6)) is False,
 )
-check('không có cờ = chưa ai tắt', main._autostart_bi_chan(None) is False)
-check('cờ rỗng cũng là chưa ai tắt', main._autostart_bi_chan(b'') is False)
-check('cờ hỏng thì không nổ', main._autostart_bi_chan('linh tinh') is False)
+for label, value in (
+    ('no flag at all: nobody disabled it', None),
+    ('an empty flag: nobody disabled it', b''),
+    ('a garbage flag does not crash', 'linh tinh'),
+):
+    check(label, is_blocked(value) is False)
 
+# ---- 2. Which links of the startup chain are missing ----
+VBS = 'start-naota.vbs'
+VENV_PYTHON = r'.venv\Scripts\python.exe'
+install_dir = Path(tempfile.mkdtemp(prefix='naota-goc-'))
+missing = main._autostart_thieu_gi
+check('an empty folder lacks both links', set(missing(install_dir)) == {VBS, VENV_PYTHON})
 
-# ============================================================
-# 2. Thiếu mảnh nào của dây chuyền khởi động
-# ============================================================
-_tmp = Path(tempfile.mkdtemp(prefix='naota-goc-'))
+(install_dir / VBS).write_text("' bo mo phong", encoding='utf-8')
 check(
-    'thư mục trống -> thiếu cả hai mảnh',
-    set(main._autostart_thieu_gi(_tmp)) == {'start-naota.vbs', r'.venv\Scripts\python.exe'},
+    'with the .vbs in place only the venv python is missing', missing(install_dir) == [VENV_PYTHON]
 )
 
-(_tmp / 'start-naota.vbs').write_text("' bo mo phong", encoding='utf-8')
+scripts_dir = install_dir / '.venv' / 'Scripts'
+scripts_dir.mkdir(parents=True)
+(scripts_dir / 'python.exe').write_text('x', encoding='utf-8')
+check('with both in place nothing is missing', missing(install_dir) == [])
+
+# ---- 3. The reason: one plain sentence, chosen in the RIGHT order ----
+reason_for = main._autostart_ly_do
 check(
-    'có .vbs rồi -> chỉ còn thiếu python của venv',
-    main._autostart_thieu_gi(_tmp) == [r'.venv\Scripts\python.exe'],
+    'nothing to explain while autostart is off',
+    reason_for({'enabled': False, 'blocked': True}) == '',
 )
 
-(_tmp / '.venv' / 'Scripts').mkdir(parents=True)
-(_tmp / '.venv' / 'Scripts' / 'python.exe').write_text('x', encoding='utf-8')
-check('đủ cả hai -> không thiếu gì', main._autostart_thieu_gi(_tmp) == [])
+reason = reason_for({'enabled': True, 'blocked': True})
+check('blocked by Windows: the reason says where', 'Task Manager' in reason)
+check('...and how to undo it', 'bật lại' in reason)
 
-
-# ============================================================
-# 3. Lý do: một câu nói thẳng, và ĐÚNG THỨ TỰ ưu tiên
-# ============================================================
+reason = reason_for({'enabled': True, 'stale': True})
 check(
-    'chưa bật thì không có lý do nào để báo',
-    main._autostart_ly_do({'enabled': False, 'blocked': True}) == '',
+    'an old path: the reason says the folder moved',
+    'đổi chỗ' in reason and 'bật lại' in reason.casefold(),
 )
 
-_ly = main._autostart_ly_do({'enabled': True, 'blocked': True})
-check('bị Windows chặn -> nói rõ chặn ở đâu', 'Task Manager' in _ly)
-check('và chỉ luôn cách gỡ', 'bật lại' in _ly)
+reason = reason_for({'enabled': True, 'missing': [VBS]})
+check('a missing file: the reason names that file', VBS in reason)
+check('...and how to rebuild it', 'setup.bat' in reason)
 
-_ly = main._autostart_ly_do({'enabled': True, 'stale': True})
-check('đường dẫn cũ -> nói rõ là đổi chỗ', 'đổi chỗ' in _ly and 'bật lại' in _ly.casefold())
+healthy = {'enabled': True, 'blocked': False, 'stale': False, 'missing': []}
+check('enabled and healthy: silence, nothing to alarm the user', reason_for(healthy) == '')
 
-_ly = main._autostart_ly_do({'enabled': True, 'missing': ['start-naota.vbs']})
-check('thiếu file -> gọi tên đúng file thiếu', 'start-naota.vbs' in _ly)
-check('và chỉ luôn cách dựng lại', 'setup.bat' in _ly)
-
+# Blocking outranks a stale path: fixing the path while Windows still blocks the entry would
+# leave it dead no matter how often the button is pressed.
+everything_wrong = {'enabled': True, 'blocked': True, 'stale': True, 'missing': [VBS]}
 check(
-    'bật và mọi thứ ổn -> im lặng, không doạ người dùng',
-    main._autostart_ly_do({'enabled': True, 'blocked': False, 'stale': False, 'missing': []}) == '',
+    'several problems at once: the one to fix FIRST is reported',
+    'Task Manager' in reason_for(everything_wrong),
 )
 
-# Chặn thắng stale: gỡ chặn xong mới tới lượt lo đường dẫn, chứ sửa đường dẫn trong khi
-# Windows vẫn chặn thì bấm bao nhiêu lần cũng không chạy.
-_ly = main._autostart_ly_do(
-    {'enabled': True, 'blocked': True, 'stale': True, 'missing': ['start-naota.vbs']}
-)
-check('nhiều lỗi cùng lúc -> báo cái phải sửa TRƯỚC', 'Task Manager' in _ly)
-
-for _st in (
+EM_DASH = '\u2014'
+for status in (
     {'enabled': True, 'blocked': True},
     {'enabled': True, 'stale': True},
     {'enabled': True, 'missing': ['x']},
 ):
-    check(f'lý do không dùng em dash ({list(_st)[-1]})', '—' not in main._autostart_ly_do(_st))
+    problem = list(status)[-1]
+    check(f'the reason has no em dash ({problem})', EM_DASH not in reason_for(status))
 
-
-# ============================================================
-# 4. Bật lại phải THẬT SỰ gỡ được chặn, không chỉ ghi lại Run key
-# ============================================================
-# Ghi lại Run key không đụng gì tới cờ StartupApproved. Thiếu bước gỡ cờ thì nút "Bật tự khởi
-# động" trở thành một cái nút không làm gì: bấm xong thẻ vẫn báo bật, mở máy vẫn không có gì.
-_MAIN_SRC = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+# ---- 4. Turning it back on must really clear the block, not just rewrite the Run value ----
+# Rewriting the Run value leaves the StartupApproved flag as it was. Without clearing the flag the
+# button would do nothing: the card says on, and the next boot still starts nothing.
+main_src = read(Path(SERVER) / 'main.py')
 check(
-    'CANARY: bật lại có gỡ cờ chặn của Task Manager',
-    'StartupApproved' in _MAIN_SRC and '_AUTOSTART_APPROVED_ON' in _MAIN_SRC,
+    'CANARY: re-enabling clears the Task Manager block flag',
+    'StartupApproved' in main_src and '_AUTOSTART_APPROVED_ON' in main_src,
 )
 check(
-    'chỉ lật cờ ĐÃ CÓ, không tự tạo mới (không có cờ vốn đã là bật)',
-    'if _autostart_bi_chan(flag):' in _MAIN_SRC,
+    'only an EXISTING flag is flipped; none is created (no flag already means enabled)',
+    'if _autostart_bi_chan(flag):' in main_src,
 )
 check(
-    'trạng thái trả về kèm đường dẫn log để còn chỗ mà soi',
-    '"log": str(PROJECT_ROOT / "server" / "naota.log")' in _MAIN_SRC,
+    'the status includes the log path so there is somewhere to look',
+    '"log": str(PROJECT_ROOT / "server" / "naota.log")' in main_src,
 )
 
-
-# ============================================================
-# 5. Dashboard phải HIỆN lý do đó ra, ở CẢ HAI trang
-# ============================================================
-# Trang Tổng quan và trang Cài đặt cùng đọc một endpoint. Bản trước trang Cài đặt bỏ qua hẳn cờ
-# `stale`, nên cùng một máy hỏng mà mở hai trang thì đọc được hai câu trả lời khác nhau.
-_JS = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check('CANARY: cả hai trang đều hiện `ly_do`', _JS.count('startup.ly_do') >= 2)
-# Nhãn đã vào từ điển i18n. Kiểm hai vế: console.js gọi khoá ở CẢ HAI trang (Tổng
-# quan và Hệ thống), và cả hai khoá đều còn nói đúng sự thật "bật nhưng không chạy".
-_VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+# ---- 5. The dashboard SHOWS that reason, on BOTH pages ----
+# Overview and Settings read the same endpoint. Settings used to skip the `stale` flag, so the
+# same broken machine got two different answers depending on the page.
+console_js = read(ROOT / 'dashboard' / 'console.js')
+vi_strings = json.loads(read(ROOT / 'dashboard' / 'i18n' / 'vi.json'))
+check('CANARY: both pages display `ly_do`', console_js.count('startup.ly_do') >= 2)
+# The labels live in the i18n dictionary: console.js uses the key on both pages (Overview and
+# System), and both keys still tell the truth, "on but not running".
+broken_label_keys = ('cs.ov_auto_broken', 'cs.st_auto_broken')
 check(
-    'nhãn nói thật khi bật mà không chạy được',
+    'the label is honest when it is on but cannot run',
     all(
-        k in _JS and 'bật nhưng không chạy' in _VI.get(k, '').casefold()
-        for k in ('cs.ov_auto_broken', 'cs.st_auto_broken')
+        key in console_js and 'bật nhưng không chạy' in vi_strings.get(key, '').casefold()
+        for key in broken_label_keys
     ),
 )
-check('dashboard KHÔNG tự dựng lại câu lý do (server là nguồn duy nhất)', 'Task Manager' not in _JS)
-
-# ============================================================
-# 6. Đang "bật nhưng không chạy" thì nút phải là BẬT LẠI, không phải Tắt
-# ============================================================
-# Câu lý do bảo "bấm bật lại để gỡ chặn" mà nút duy nhất trên thẻ ghi "Tắt tự khởi động" thì
-# người dùng phải tự đoán ra hai cú bấm Tắt rồi Bật. Một máy chủ đã đứng đúng cảnh này gần hai
-# tháng (cờ StartupApproved lật từ, phát hiện).
 check(
-    'cả hai thẻ dùng nhãn Bật lại khi hỏng',
-    len(re.findall(r"['\"]cs\.ov_auto_btn_fix['\"]", _JS)) >= 2,
+    'the dashboard does not compose its own reason (the server is the only source)',
+    'Task Manager' not in console_js,
 )
-check('hỏng thì gửi enabled=1 chứ không phải tắt', _JS.count("isOn && !failed ? '0' : '1'") >= 2)
-check('nhãn Bật lại có trong từ điển', 'cs.ov_auto_btn_fix' in _VI)
 
-if _fails:
-    raise SystemExit(f'\nFAIL - test_autostart_windows: {len(_fails)} lỗi')
+# ---- 6. When it is "on but not running" the button says TURN ON AGAIN, not Turn off ----
+# A reason that says "press turn on again" next to a single "Turn off autostart" button leaves
+# people to work out Off-then-On by themselves. One server sat in exactly that state for nearly
+# two months (the StartupApproved flag had flipped on its own).
+fix_label_uses = re.findall(r"['\"]cs\.ov_auto_btn_fix['\"]", console_js)
+check('both cards use the Turn-on-again label when broken', len(fix_label_uses) >= 2)
+check(
+    'a broken entry sends enabled=1 instead of switching off',
+    console_js.count("isOn && !failed ? '0' : '1'") >= 2,
+)
+check('the Turn-on-again label is in the dictionary', 'cs.ov_auto_btn_fix' in vi_strings)
+
+if failures:
+    raise SystemExit(f'\nFAIL - test_autostart_windows: {len(failures)} lỗi')
 print('\nOK - test_autostart_windows: tất cả pass')

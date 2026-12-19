@@ -1,5 +1,5 @@
-"""What earns a buzz on the phone: learning from taps, a daily budget, a digest, a checked "urgent",
-one buzz per chat per 10 minutes, and two push lines that say something.
+"""Which notices may buzz the phone: learning from taps, a daily allowance, a digest, an "urgent"
+that has to give a reason, at most one buzz per chat every 10 minutes, and push lines with content.
 
     python tests/run.py push_policy
 """
@@ -13,231 +13,297 @@ from _paths import ROOT, SERVER  # noqa: E402,F401
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-pushpol-')
 
-import notice_text as NT  # noqa: E402
-import notify_policy as NP  # noqa: E402
-import push_policy as PP  # noqa: E402
-import turn_done_notice as T  # noqa: E402
-
-fails = []
-
-
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        fails.append(name)
-
-
-DAY = 86400
+import notice_text  # noqa: E402
+import notify_policy  # noqa: E402
+import push_policy  # noqa: E402
+import turn_done_notice  # noqa: E402
 import localefmt  # noqa: E402
 
-TZ = localefmt.tz()  # the digest and the day follow the owner's clock, not the server's
+failed_labels = []
 
 
-def at(*a):
-    return datetime(*a, tzinfo=TZ).timestamp()
+def check(name, condition, detail=''):
+    suffix = f'  [{detail}]' if detail and not condition else ''
+    print(('ok   ' if condition else 'FAIL ') + name + suffix)
+    if not condition:
+        failed_labels.append(name)
 
 
-T0 = at(2026, 11, 23, 9, 0)
+ONE_DAY = 86400
+OWNER_TZ = localefmt.tz()  # days and digest slots follow the owner's clock, not the server's
 
-# --- C. budget ---
-PP.reset()
-check('default budget is 8', PP.budget({}) == 8)
-check('budget 0 means no limit', PP.budget({'push': {'daily_budget': 0}}) == 0)
-check('a broken budget falls back', PP.budget({'push': {'daily_budget': 'x'}}) == 8)
-for i in range(8):
-    PP.record_push('job|x', 'bell', now=T0 + i)
-check('8 buzzes spend the day', PP.over_budget('important', {}, now=T0 + 10))
-check('urgent still rings past the budget', not PP.over_budget('urgent', {}, now=T0 + 10))
+
+def owner_time(*parts):
+    return datetime(*parts, tzinfo=OWNER_TZ).timestamp()
+
+
+start = owner_time(2026, 11, 23, 9, 0)
+later = start + 3 * ONE_DAY
+unlimited = {'push': {'daily_budget': 0}}
+
+
+def learned_keys(**options):
+    return [row['key'] for row in push_policy.learn(**options)]
+
+
+# --- Daily allowance ----------------------------------------------------------------------------
+push_policy.reset()
+check('the allowance defaults to 8 a day', push_policy.budget({}) == 8)
+check('an allowance of 0 means unlimited', push_policy.budget(unlimited) == 0)
 check(
-    'no limit never blocks',
-    not PP.over_budget('important', {'push': {'daily_budget': 0}}, now=T0 + 10),
+    'an unreadable allowance falls back to the default',
+    push_policy.budget({'push': {'daily_budget': 'x'}}) == 8,
 )
-check('a new day starts again', not PP.over_budget('important', {}, now=T0 + DAY))
+for offset in range(8):
+    push_policy.record_push('job|x', 'bell', now=start + offset)
+check('eight buzzes use up the day', push_policy.over_budget('important', {}, now=start + 10))
+check(
+    'urgent notices still get through afterwards',
+    not push_policy.over_budget('urgent', {}, now=start + 10),
+)
+check(
+    'with no limit nothing is ever held back',
+    not push_policy.over_budget('important', unlimited, now=start + 10),
+)
+check(
+    'the count starts over the next day',
+    not push_policy.over_budget('important', {}, now=start + ONE_DAY),
+)
 
-# --- chat answers: one buzz per chat per 10 minutes ---
-PP.reset()
-PP.record_push(PP.ANSWER_KEY, 'answer', sid='s1', now=T0)
-check('a second answer within 10 minutes stays quiet', PP.chat_throttled('s1', now=T0 + 300))
-check('another chat is not throttled', not PP.chat_throttled('s2', now=T0 + 300))
-check('after 10 minutes it may ring again', not PP.chat_throttled('s1', now=T0 + 601))
+# --- Chat answers: one buzz per chat per 10 minutes ------------------------------------------
+push_policy.reset()
+push_policy.record_push(push_policy.ANSWER_KEY, 'answer', sid='s1', now=start)
+check(
+    'a second answer inside 10 minutes stays silent',
+    push_policy.chat_throttled('s1', now=start + 300),
+)
+check('a different chat is not held back', not push_policy.chat_throttled('s2', now=start + 300))
+check(
+    'once 10 minutes pass the chat may buzz again',
+    not push_policy.chat_throttled('s1', now=start + 601),
+)
 
-# --- A. learning ---
-PP.reset()
-ids = [
-    PP.record_push('job|daily report', 'bell', label='Daily report', now=T0 + i * 3600)
-    for i in range(5)
+# --- Learning from what the owner ignores ----------------------------------------------------
+push_policy.reset()
+report_ids = [
+    push_policy.record_push(
+        'job|daily report', 'bell', label='Daily report', now=start + hour * 3600
+    )
+    for hour in range(5)
 ]
-check('too early to judge', PP.learn(now=T0 + 5 * 3600) == [])
-cands = PP.learn(now=T0 + 3 * DAY)
+check('it is too soon to draw a conclusion', push_policy.learn(now=start + 5 * 3600) == [])
+candidates = push_policy.learn(now=later)
 check(
-    '5 ignored in a row: mute candidate', [c['key'] for c in cands] == ['job|daily report'], cands
+    'five ignored in a row make it a mute candidate',
+    [row['key'] for row in candidates] == ['job|daily report'],
+    candidates,
 )
-PP.engage(ids[-1], 'open')
-check('opening the last one clears it', PP.learn(now=T0 + 3 * DAY) == [])
-PP.engage(ids[-1], 'close')
-check('a swipe never overwrites a tap', PP.learn(now=T0 + 3 * DAY) == [])
-PP.mark_learned('job|daily report', now=T0 + 3 * DAY)
-check('pushes before a decision do not count again', PP.learn(now=T0 + 3 * DAY) == [])
+push_policy.engage(report_ids[-1], 'open')
+check('opening the latest one removes the candidate', push_policy.learn(now=later) == [])
+push_policy.engage(report_ids[-1], 'close')
+check('a later swipe does not undo a tap', push_policy.learn(now=later) == [])
+push_policy.mark_learned('job|daily report', now=later)
+check('pushes before a decision are not counted twice', push_policy.learn(now=later) == [])
 
-PP.reset()
-for i in range(5):
-    PP.record_push('reminder|meeting', 'bell', label='Meeting', level='urgent', now=T0 + i)
-check('urgent kinds are never learned away', PP.learn(now=T0 + 3 * DAY) == [])
+push_policy.reset()
+for offset in range(5):
+    push_policy.record_push(
+        'reminder|meeting', 'bell', label='Meeting', level='urgent', now=start + offset
+    )
+check('urgent kinds are never muted by learning', push_policy.learn(now=later) == [])
 
-PP.reset()
-ids = [PP.record_push('job|sales', 'bell', label='Sales', now=T0 + i * 60) for i in range(10)]
-PP.engage(ids[0], 'open')
-for n in ids[1:]:
-    PP.engage(n, 'close')
-c = PP.learn(now=T0 + 3 * DAY)
-check('opened 1 of 10: mute candidate', c and c[0]['key'] == 'job|sales', c)
-
-PP.reset()
-for i in range(6):
-    PP.record_push(PP.ANSWER_KEY, 'answer', sid='s1', now=T0 + i * 700)
+push_policy.reset()
+sales_ids = [
+    push_policy.record_push('job|sales', 'bell', label='Sales', now=start + n * 60)
+    for n in range(10)
+]
+push_policy.engage(sales_ids[0], 'open')
+for push_id in sales_ids[1:]:
+    push_policy.engage(push_id, 'close')
+candidates = push_policy.learn(now=later)
 check(
-    'answers read on the computer afterwards are neutral',
-    PP.learn(now=T0 + 3 * DAY, seen=lambda s: s.get('sid') == 's1') == [],
-)
-check(
-    'answers nobody read are learned',
-    [x['key'] for x in PP.learn(now=T0 + 3 * DAY)] == [PP.ANSWER_KEY],
-)
-
-# --- stats ---
-PP.reset()
-a = PP.record_push('job|a', 'bell', label='A', now=T0)
-PP.record_push('job|a', 'bell', label='A', now=T0 + 1)
-PP.record_push('job|a', 'bell', label='A', now=T0 + 2)
-PP.engage(a, 'open')
-st = PP.stats(now=T0 + 10, settings={})
-check(
-    'stats count sent and opened',
-    st['sent'] == 3 and st['opened'] == 1 and st['open_rate'] == 0.33,
-    st,
-)
-check(
-    'stats name the kind opened least',
-    st['least_opened'] and st['least_opened'][0]['label'] == 'A',
-    st,
-)
-check(
-    "stats carry today's budget",
-    st['today'] == 3 and st['budget'] == 8 and st['digest'] is True,
-    st,
+    'one open out of ten makes it a mute candidate',
+    candidates and candidates[0]['key'] == 'job|sales',
+    candidates,
 )
 
-# --- D. digest ---
-PP.reset()
-morning = at(2026, 11, 23, 10, 0)
-noon = at(2026, 11, 23, 11, 31)
-check('no digest before its time', PP.digest_due(now=morning) == '')
-PP.queue_digest('i1', 'job', 'Report A', now=morning)
-PP.queue_digest('i2', 'job', 'Report B', now=morning)
-PP.queue_digest('i2', 'job', 'Report B', now=morning)
-PP.queue_digest('i3', 'suggest', 'Idea', now=morning)
-slot = PP.digest_due(now=noon)
-check('the 11:30 slot is due', slot == '2026-11-23 11:30', slot)
-items = PP.take_digest(slot, now=noon)
-check('the digest holds each notice once', len(items) == 3, items)
-check('a slot is sent once', PP.digest_due(now=noon + 60) == '')
-title, body = PP.digest_text(items)
-check('digest title counts', title.startswith('3 '), title)
-check('digest body names the groups by count', body.startswith(NP.group_name('job') + ' 2'), body)
+push_policy.reset()
+for step in range(6):
+    push_policy.record_push(push_policy.ANSWER_KEY, 'answer', sid='s1', now=start + step * 700)
 check(
-    'digest can be turned off', not PP.digest_on({'push': {'digest': 'off'}}) and PP.digest_on({})
+    'answers read later on the computer count as neither',
+    push_policy.learn(now=later, seen=lambda row: row.get('sid') == 's1') == [],
+)
+check('answers nobody read are learned from', learned_keys(now=later) == [push_policy.ANSWER_KEY])
+
+# --- Statistics -------------------------------------------------------------------------------
+push_policy.reset()
+first_push = push_policy.record_push('job|a', 'bell', label='A', now=start)
+for offset in (1, 2):
+    push_policy.record_push('job|a', 'bell', label='A', now=start + offset)
+push_policy.engage(first_push, 'open')
+stats = push_policy.stats(now=start + 10, settings={})
+check(
+    'stats count pushes sent and opened',
+    stats['sent'] == 3 and stats['opened'] == 1 and stats['open_rate'] == 0.33,
+    stats,
+)
+check(
+    'stats point at the least opened kind',
+    stats['least_opened'] and stats['least_opened'][0]['label'] == 'A',
+    stats,
+)
+check(
+    "stats include today's use of the allowance",
+    stats['today'] == 3 and stats['budget'] == 8 and stats['digest'] is True,
+    stats,
 )
 
-# --- E. urgent needs a reason ---
-PP.reset()
-check('urgent with a valid reason stands', PP.act_check('job|x', True, 'money'))
-check('urgent without a reason is lowered', not PP.act_check('job|y', True, ''))
-check('urgent with an unknown reason is lowered', not PP.act_check('job|y', True, 'important'))
-PP.reset()
+# --- Digest -------------------------------------------------------------------------------------
+push_policy.reset()
+ten_am = owner_time(2026, 11, 23, 10, 0)
+after_slot = owner_time(2026, 11, 23, 11, 31)
+check('nothing is due before the slot', push_policy.digest_due(now=ten_am) == '')
+for notice_id, group, title in (
+    ('i1', 'job', 'Report A'),
+    ('i2', 'job', 'Report B'),
+    ('i2', 'job', 'Report B'),
+    ('i3', 'suggest', 'Idea'),
+):
+    push_policy.queue_digest(notice_id, group, title, now=ten_am)
+slot = push_policy.digest_due(now=after_slot)
+check('the 11:30 slot becomes due', slot == '2026-11-23 11:30', slot)
+digest_items = push_policy.take_digest(slot, now=after_slot)
+check('each notice appears in the digest once', len(digest_items) == 3, digest_items)
+check('a slot is only sent one time', push_policy.digest_due(now=after_slot + 60) == '')
+digest_title, digest_body = push_policy.digest_text(digest_items)
+check('the digest title starts with the count', digest_title.startswith('3 '), digest_title)
+check(
+    'the digest body lists groups with their counts',
+    digest_body.startswith(notify_policy.group_name('job') + ' 2'),
+    digest_body,
+)
+check(
+    'the digest can be switched off',
+    not push_policy.digest_on({'push': {'digest': 'off'}}) and push_policy.digest_on({}),
+)
+
+# --- Urgent has to come with a reason -----------------------------------------------------------
+push_policy.reset()
+check('urgent with a known reason is kept', push_policy.act_check('job|x', True, 'money'))
+check('urgent with no reason is downgraded', not push_policy.act_check('job|y', True, ''))
+check(
+    'urgent with an unknown reason is downgraded',
+    not push_policy.act_check('job|y', True, 'important'),
+)
+push_policy.reset()
 for _ in range(6):
-    PP.act_check('loop|wolf', True, 'error')
+    push_policy.act_check('loop|wolf', True, 'error')
 check(
-    'a job that claims urgent on every run loses it', not PP.act_check('loop|wolf', True, 'error')
+    'a job that cries urgent every run loses the right',
+    not push_policy.act_check('loop|wolf', True, 'error'),
 )
-PP.reset()
-for i in range(7):
-    PP.act_check('loop|calm', False)
-check('a calm job keeps a rare urgent claim', PP.act_check('loop|calm', True, 'customer'))
-meta = NT.split_block(
+push_policy.reset()
+for _ in range(7):
+    push_policy.act_check('loop|calm', False)
+check('a quiet job keeps its rare urgent', push_policy.act_check('loop|calm', True, 'customer'))
+
+
+def notify_meta(answer):
+    return notice_text.split_block(answer)[1]
+
+
+meta = notify_meta(
     'Done <!-- NAOTA_NOTIFY: {"title": "Order cancelled", "line": "Call back", "act": true, "why": "Money"} -->'
-)[1]
+)
 check(
-    'the block carries its reason',
+    'the notify block brings its reason along',
     meta.get('why') == 'money' and meta.get('line') == 'Call back',
     meta,
 )
-meta = NT.split_block(
+meta = notify_meta(
     'Done <!-- NAOTA_NOTIFY: {"title": "x", "line": "", "act": true, "why": "because"} -->'
-)[1]
-check('an unknown reason is dropped', meta.get('why') == '', meta)
+)
+check('a reason outside the list is dropped', meta.get('why') == '', meta)
 check(
-    'the prompt asks for the reason and the next step',
-    '"why"' in NT.PROMPT and 'the one thing the owner should do' in NT.PROMPT,
+    'the prompt requests both the reason and the next step',
+    '"why"' in notice_text.PROMPT and 'the one thing the owner should do' in notice_text.PROMPT,
 )
 
-# --- B. the chat-answer push line ---
-got = T.push_line(
-    '### Kết quả\nEm kiểm tra lại danh sách khách.\nDưới đây là tóm tắt:\n**3 khách** cần gọi lại hôm nay.\n- ý'
+# --- The push line for a chat answer -----------------------------------------------------------
+answer = (
+    '### Kết quả\nEm kiểm tra lại danh sách khách.\nDưới đây là tóm tắt:\n'
+    '**3 khách** cần gọi lại hôm nay.\n- ý'
 )
-check("the answer's first reporting line", got == '3 khách cần gọi lại hôm nay.', got)
-check('a long line is cut', len(T.push_line('x ' * 200)) <= T.PUSH_LINE)
-
-# --- the "answer" group in the bell's filter ---
-check('answer is a group', 'answer' in NP.GROUPS and NP.default_mode('answer') == 'all')
-d = NP.decide('answer', 'important', 'chat answer', record=False)
-check('answers ring by default', d['verdict'] == 'loud', d)
-NP.set_rule('answer', NP.signature('chat answer'), 'mute', set_by='core', label='Chat answers')
+line = turn_done_notice.push_line(answer)
 check(
-    'a learned mute silences answers',
-    NP.decide('answer', 'important', 'chat answer', record=False)['verdict'] == 'quiet',
+    'the push line is the first line that reports a result',
+    line == '3 khách cần gọi lại hôm nay.',
+    line,
 )
 check(
-    'the answer key matches the policy key',
-    PP.ANSWER_KEY == 'answer|' + NP.signature('chat answer'),
+    'an overlong line gets shortened',
+    len(turn_done_notice.push_line('x ' * 200)) <= turn_done_notice.PUSH_LINE,
 )
 
-# --- wiring ---
-main = (SERVER / 'main.py').read_text(encoding='utf-8')
-sw = (ROOT / 'dashboard' / 'sw.js').read_text(encoding='utf-8')
-# The push stats and controls moved with Naota Core's filter settings into bell-panel.js (the bell's list).
-noti = (ROOT / 'dashboard' / 'notifications.js').read_text(encoding='utf-8') + (
-    ROOT / 'dashboard' / 'bell-panel.js'
-).read_text(encoding='utf-8')
+# --- The "answer" group in the bell filter ----------------------------------------------------
 check(
-    'sw reports taps and swipes', '/push/engage' in sw and 'notificationclose' in sw and 'nid' in sw
+    'answer is a known group',
+    'answer' in notify_policy.GROUPS and notify_policy.default_mode('answer') == 'all',
 )
+decision = notify_policy.decide('answer', 'important', 'chat answer', record=False)
+check('answers buzz out of the box', decision['verdict'] == 'loud', decision)
+answer_signature = notify_policy.signature('chat answer')
+notify_policy.set_rule('answer', answer_signature, 'mute', set_by='core', label='Chat answers')
+muted = notify_policy.decide('answer', 'important', 'chat answer', record=False)
+check('a learned mute quiets the answers', muted['verdict'] == 'quiet')
 check(
-    'server takes the reports',
-    '@app.post("/push/engage")' in main and '@app.get("/push/stats")' in main,
-)
-check('budget lowers the verdict', 'why="budget"' in main)
-check('filtered important notices wait for the digest', 'push_policy.queue_digest(' in main)
-check(
-    'chat answers pass the filter and the throttle',
-    'notify_policy.decide("answer"' in main and 'chat_throttled' in main,
-)
-check(
-    'the push body is the next step, not the report cut',
-    'push_body' in main and '(item.get("summary") or item["body"])' not in main,
-)
-check(
-    'chat answers no longer title themselves Naota', 'heading = _chat_push_title(conv_sid)' in main and '"/?mo_phien=" + conv_sid' in main
-)
-check(
-    'the bell shows the week and the controls',
-    '/push/stats' in noti and 'data-push-budget' in noti and 'data-push-digest' in noti,
-)
-check(
-    'settings keep budget and digest',
-    '["daily_budget"] = ' in main and '["digest"] = "off" if' in main,
+    'ANSWER_KEY lines up with the policy key',
+    push_policy.ANSWER_KEY == 'answer|' + answer_signature,
 )
 
-if fails:
-    print(f"\nFAIL - test_push_policy: {len(fails)}: {', '.join(fails)}")
+
+# --- Wiring in the server and the dashboard -----------------------------------------------------
+def dashboard_text(name):
+    return (ROOT / 'dashboard' / name).read_text(encoding='utf-8')
+
+
+main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+worker_src = dashboard_text('sw.js')
+# Push stats and controls now sit with Naota Core's filter settings in bell-panel.js.
+bell_src = dashboard_text('notifications.js') + dashboard_text('bell-panel.js')
+check(
+    'the service worker reports taps and swipes',
+    '/push/engage' in worker_src and 'notificationclose' in worker_src and 'nid' in worker_src,
+)
+check(
+    'the server has routes for those reports',
+    '@app.post("/push/engage")' in main_src and '@app.get("/push/stats")' in main_src,
+)
+check('running out of allowance lowers the verdict', 'why="budget"' in main_src)
+check('held back important notices go to the digest', 'push_policy.queue_digest(' in main_src)
+check(
+    'chat answers go through both the filter and the throttle',
+    'notify_policy.decide("answer"' in main_src and 'chat_throttled' in main_src,
+)
+check(
+    'the push body is the next step, not a cut of the report',
+    'push_body' in main_src and '(item.get("summary") or item["body"])' not in main_src,
+)
+check(
+    'chat answers are not titled Naota any more',
+    'heading = _chat_push_title(conv_sid)' in main_src and '"/?mo_phien=" + conv_sid' in main_src,
+)
+check(
+    'the bell shows the weekly numbers and the controls',
+    '/push/stats' in bell_src and 'data-push-budget' in bell_src and 'data-push-digest' in bell_src,
+)
+check(
+    'settings save the allowance and the digest switch',
+    '["daily_budget"] = ' in main_src and '["digest"] = "off" if' in main_src,
+)
+
+if failed_labels:
+    print(f"\nFAIL - test_push_policy: {len(failed_labels)}: {', '.join(failed_labels)}")
     raise SystemExit(1)
 print('\nOK - test_push_policy: all pass')

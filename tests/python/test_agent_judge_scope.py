@@ -1,10 +1,12 @@
-"""T3 phần J: ngữ cảnh của bộ phán xử tách bạch (thiết kế 2 "không đưa nội dung ngữ cảnh này vào prompt ngữ cảnh
-khác", 7.1 "ca thô chỉ lấy cùng ngữ cảnh"; GOAL 8.1, 12 ca 1).
+"""T3 part J: the judge keeps every context apart (design 2: content from one context never enters
+another context's prompt; design 7.1: raw cases come only from the same context; GOAL 8.1, 12
+case 1).
 
     python tests/run.py agent_judge_scope -v
 
-Cùng một agent ở hai nhóm A, B và chat riêng: ca, độ lệch, quyết định, lịch sử của nhóm A không bao giờ vào prompt hay ngưỡng
-của nhóm B hay chat riêng, và ngược lại.
+One agent sits in two teams, A and B, and also has a private chat with the owner. Cases, offsets,
+decisions and history from team A must never reach the prompt or the threshold of team B or of
+the private chat, and the same holds in the other direction.
 """
 
 import asyncio
@@ -17,122 +19,151 @@ from _judge_world import World, batch, check, finish, keys_in  # noqa: E402
 import agent_judge as AJ  # noqa: E402
 import team_store  # noqa: E402
 
-ROLES = {'lan': 'Điều phối', 'minh': 'Quảng cáo', 'hoa': 'Kho hàng'}
-w = World('scope', roles=ROLES, enabled=('minh',))
-TA, CA = w.team_id, w.ctx
-tid_b = team_store.new_team_id()
-sid_b = w.ss.create_session(brain=str(w.dir), channel=f'team:{tid_b}')
-w.tm.create_team(str(w.dir), 'Đội B', '', sid_b, team_id=tid_b)
-for s in ('lan', 'minh', 'hoa'):
-    w.tm.add_member(tid_b, w.k(s), s)
-w.tm.set_leader(tid_b, w.k('lan'))
-CB = f'team:{tid_b}'
+SECRET = 'BIMATNHOMA'
+TEAM_A_NAME = 'Đội vận hành'
 
-
-def in_team(tid):
-    w.team_id, w.ctx = tid, f'team:{tid}'
-
-
-w.now[0] += 5
-w.jeng.decide = lambda p: batch(
-    **{k: (('speak', 0.9) if k == w.k('minh') else ('silent', 0.1)) for k in keys_in(p)}
+world = World(
+    'scope', roles={'lan': 'Điều phối', 'minh': 'Quảng cáo', 'hoa': 'Kho hàng'}, enabled=('minh',)
 )
-in_team(TA)
-w.send('BIMATNHOMA: mọi người ơi ngân sách ads quý này chốt bao nhiêu?')
-vol = [d for d in w.decisions('minh', 'message') if d['volunteer']][0]
-w.judge.label(vol['id'], 'should_silent', 'owner', at=w.now[0] + 1)
-w.jeng.prompts.clear()
-in_team(tid_b)
-w.send('Mọi người ơi đơn hàng hôm nay ra sao?')
-pb = w.jeng.prompts[-1]
-check('prompt lô nhóm B không chứa ca hay lịch sử của nhóm A', 'BIMATNHOMA' not in pb, pb[:400])
-check('prompt lô nhóm B không nhắc tên nhóm A', 'Đội vận hành' not in pb)
-db = w.js.decisions(w.k('minh'), CB, 50)
+minh = world.k('minh')
+team_a, ctx_a = world.team_id, world.ctx
+dm_ctx = f'dm:{minh}'
+
+
+def open_second_team():
+    """Team B: same three members and the same leader as team A, in its own chat session."""
+    new_id = team_store.new_team_id()
+    chat = world.ss.create_session(brain=str(world.dir), channel=f'team:{new_id}')
+    world.tm.create_team(str(world.dir), 'Đội B', '', chat, team_id=new_id)
+    for slug in ('lan', 'minh', 'hoa'):
+        world.tm.add_member(new_id, world.k(slug), slug)
+    world.tm.set_leader(new_id, world.k('lan'))
+    return new_id
+
+
+def switch_to(team_id):
+    world.team_id = team_id
+    world.ctx = f'team:{team_id}'
+
+
+def only_minh_speaks(prompt):
+    verdicts = {key: ('silent', 0.1) for key in keys_in(prompt)}
+    if minh in verdicts:
+        verdicts[minh] = ('speak', 0.9)
+    return batch(**verdicts)
+
+
+team_b = open_second_team()
+ctx_b = f'team:{team_b}'
+
+# Team A: Minh volunteers on a message carrying the secret, and the owner marks that as wrong.
+world.now[0] += 5
+world.jeng.decide = only_minh_speaks
+switch_to(team_a)
+world.send(SECRET + ': mọi người ơi ngân sách ads quý này chốt bao nhiêu?')
+volunteered = next(d for d in world.decisions('minh', 'message') if d['volunteer'])
+world.judge.label(volunteered['id'], 'should_silent', 'owner', at=world.now[0] + 1)
+
+# Team B: a fresh question must be judged without anything learned in team A.
+world.jeng.prompts.clear()
+switch_to(team_b)
+world.send('Mọi người ơi đơn hàng hôm nay ra sao?')
+team_b_prompt = world.jeng.prompts[-1]
+check(
+    'prompt lô nhóm B không chứa ca hay lịch sử của nhóm A',
+    SECRET not in team_b_prompt,
+    team_b_prompt[:400],
+)
+check('prompt lô nhóm B không nhắc tên nhóm A', TEAM_A_NAME not in team_b_prompt)
+team_b_rows = world.js.decisions(minh, ctx_b, 50)
 check(
     'ngưỡng của Minh ở nhóm B không bị nhãn ở nhóm A làm đổi (0.60)',
-    db and db[0]['threshold'] == 0.6,
-    db,
+    team_b_rows and team_b_rows[0]['threshold'] == 0.6,
+    team_b_rows,
 )
+contexts = world.judge.view(minh)['contexts']
 check(
     'ngưỡng của Minh ở nhóm A đã đổi (0.72)',
-    w.judge.view(w.k('minh'))['contexts']
-    and any(
-        c['context_ref'] == CA and c['threshold'] == 0.72
-        for c in w.judge.view(w.k('minh'))['contexts']
-    ),
+    contexts and any(c['context_ref'] == ctx_a and c['threshold'] == 0.72 for c in contexts),
 )
 check(
     'ca của nhóm A chỉ đọc được trong nhóm A',
-    w.js.cases(w.k('minh'), CB) == [] and len(w.js.cases(w.k('minh'), CA)) == 1,
+    world.js.cases(minh, ctx_b) == [] and len(world.js.cases(minh, ctx_a)) == 1,
 )
 check(
     'quyết định theo ngữ cảnh: lịch sử nhóm B không có quyết định của nhóm A',
-    all(d['context_ref'] == CB for d in w.judge.decisions(w.k('minh'), CB)),
+    all(d['context_ref'] == ctx_b for d in world.judge.decisions(minh, ctx_b)),
 )
 
-# Chat riêng: tin chủ động không thấy gì của nhóm.
-seen = {}
+# Private chat: a proactive draft is judged with the private history only.
+captured = {}
 
 
-async def ask(prompt, purpose, started):
+async def capture_prompt(prompt, purpose, started):
     started()
-    seen['p'] = prompt
+    captured['prompt'] = prompt
     return json.dumps({'verdict': 'silent', 'score': 0.1, 'reason': 'x'})
 
 
-w.judge.history = (
-    lambda ctx: w.runner._judge_history(w.tm.get(ctx.split(':', 1)[1]))
-    if ctx.startswith('team:')
-    else [{'who': 'Chủ', 'text': 'chuyện riêng'}]
-)
+def history_for(context_ref):
+    if not context_ref.startswith('team:'):
+        return [{'who': 'Chủ', 'text': 'chuyện riêng'}]
+    return world.runner._judge_history(world.tm.get(context_ref.split(':', 1)[1]))
+
+
+world.judge.history = history_for
 asyncio.run(
-    w.judge.judge_proactive(
-        agent_key=w.k('minh'),
-        context_ref=f"dm:{w.k('minh')}",
+    world.judge.judge_proactive(
+        agent_key=minh,
+        context_ref=dm_ctx,
         draft='Nháp riêng',
         source_event='scan:dm1',
-        engine=AJ.mark_test_fake(ask),
+        engine=AJ.mark_test_fake(capture_prompt),
     )
 )
+dm_prompt = captured['prompt']
 check(
     'prompt chat riêng không chứa ca/lịch sử của nhóm nào',
-    'BIMATNHOMA' not in seen['p']
-    and 'đơn hàng hôm nay' not in seen['p']
-    and 'chuyện riêng' in seen['p'],
-    seen['p'][:300],
+    SECRET not in dm_prompt and 'đơn hàng hôm nay' not in dm_prompt and 'chuyện riêng' in dm_prompt,
+    dm_prompt[:300],
 )
 check(
     'ngưỡng chat riêng không bị nhãn nhóm làm đổi',
-    w.js.decisions(w.k('minh'), f"dm:{w.k('minh')}", 5)[0]['threshold'] == 0.6,
+    world.js.decisions(minh, dm_ctx, 5)[0]['threshold'] == 0.6,
 )
-w.judge.label(
-    w.js.decisions(w.k('minh'), f"dm:{w.k('minh')}", 5)[0]['id'],
-    'should_speak',
-    'owner',
-    at=w.now[0] + 2,
+label_time = world.now[0] + 2
+world.judge.label(
+    world.js.decisions(minh, dm_ctx, 5)[0]['id'], 'should_speak', 'owner', at=label_time
 )
 check(
     'nhãn ở chat riêng không đổi ngưỡng ở nhóm',
-    w.js.get_offset(w.k('minh'), CB, w.now[0] + 2) == 0.0
-    and abs(w.js.get_offset(w.k('minh'), CA, w.now[0] + 2) - 0.12) < 1e-6,
+    world.js.get_offset(minh, ctx_b, label_time) == 0.0
+    and abs(world.js.get_offset(minh, ctx_a, label_time) - 0.12) < 1e-6,
 )
 
-# Lịch sử nhóm trong prompt chỉ là của đúng phiên nhóm đó.
-in_team(TA)
-hist_a = w.runner._judge_history(w.tm.get(TA))
-hist_b = w.runner._judge_history(w.tm.get(tid_b))
+# The history fed into a team prompt belongs to that team's own session only.
+switch_to(team_a)
+history_a = world.runner._judge_history(world.tm.get(team_a))
+history_b = world.runner._judge_history(world.tm.get(team_b))
+
+
+def mentions_secret(history):
+    return any(SECRET in entry['text'] for entry in history)
+
+
 check(
     'lịch sử phán xử theo nhóm: A có tin A, B không có tin A',
-    any('BIMATNHOMA' in h['text'] for h in hist_a)
-    and not any('BIMATNHOMA' in h['text'] for h in hist_b),
+    mentions_secret(history_a) and not mentions_secret(history_b),
 )
-v = w.judge.view(
-    w.k('minh'),
-    [{'context_ref': CA, 'label': 'Đội vận hành'}, {'context_ref': CB, 'label': 'Đội B'}],
+split_view = world.judge.view(
+    minh,
+    [{'context_ref': ctx_a, 'label': TEAM_A_NAME}, {'context_ref': ctx_b, 'label': 'Đội B'}],
 )
 check(
     'khung nhìn phán xử tách quyết định theo từng ngữ cảnh',
-    all(d['context_ref'] == c['context_ref'] for c in v['contexts'] for d in c['decisions']),
+    all(
+        d['context_ref'] == c['context_ref'] for c in split_view['contexts'] for d in c['decisions']
+    ),
 )
 
 finish()

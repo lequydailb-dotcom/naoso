@@ -1,4 +1,4 @@
-"""Regression tests that use real processes for interrupted Antigravity turns, without a real model."""
+"""Interrupted Antigravity turns, exercised with real child processes but no real model."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -14,311 +14,362 @@ import antigravity_cli as agy_mod
 import claude_cli
 import pytest
 
+SLEEPER = 'import time; time.sleep(30)'
+
+
+def tracked_procs(registry_tag):
+    """Processes in the shared registry whose tag mentions `registry_tag`."""
+    return [proc for proc, tag in claude_cli._ACTIVE_PROCS.items() if registry_tag in tag]
+
+
+def agy_threads_left():
+    return any(
+        thread.name.startswith('naota-agy-') and 'stop-test' in thread.name
+        for thread in threading.enumerate()
+    )
+
 
 @pytest.fixture
-def live_procs(tmp_path):
-    spawned = []
-    original = subprocess.Popen
+def children(tmp_path):
+    """Record every Python child the engine starts, and reap them after the test."""
+    started = []
+    real_popen = subprocess.Popen
 
-    def spawn(*spawn_args, **kwargs):
-        proc = original(*spawn_args, **kwargs)
-        if spawn_args[0][0] == sys.executable:
-            spawned.append(proc)
-        return proc
+    def record(*popen_args, **popen_kwargs):
+        child = real_popen(*popen_args, **popen_kwargs)
+        if popen_args[0][0] == sys.executable:
+            started.append(child)
+        return child
 
-    with patch.object(agy_mod.subprocess, 'Popen', side_effect=spawn):
-        yield spawned
-    for proc in spawned:
-        if proc.poll() is None:
-            claude_cli._kill_tree(proc, grace_s=0.1)
-        proc.wait(timeout=5)
-    limit = time.monotonic() + 3
-    while time.monotonic() < limit and any(
-        t.name.startswith('naota-agy-') and 'stop-test' in t.name for t in threading.enumerate()
-    ):
+    with patch.object(agy_mod.subprocess, 'Popen', side_effect=record):
+        yield started
+    for child in started:
+        if child.poll() is None:
+            claude_cli._kill_tree(child, grace_s=0.1)
+        child.wait(timeout=5)
+    # The reader threads of a stopped turn finish shortly after their process.
+    give_up_at = time.monotonic() + 3
+    while time.monotonic() < give_up_at and agy_threads_left():
         time.sleep(0.02)
 
 
-def build_driver(tmp_path, *, tag='chat:stop-test', code='import time; time.sleep(30)', timeout=10):
-    agy_cli = agy_mod.AntigravityCLI(cwd=str(tmp_path), tag=tag)
-    agy_cli.cli_path = sys.executable
-    agy_cli.timeout = timeout
-    agy_cli._build_args = lambda *a, **kw: [sys.executable, '-u', '-c', code]
-    agy_cli._chon_duong = lambda full: 'argv'
-    return agy_cli
+def make_engine(tmp_path, *, tag='chat:stop-test', code=SLEEPER, timeout=10):
+    """An engine whose `agy` is a Python one-liner running `code`."""
+    engine = agy_mod.AntigravityCLI(cwd=str(tmp_path), tag=tag)
+    engine.cli_path = sys.executable
+    engine.timeout = timeout
+    engine._build_args = lambda *a, **kw: [sys.executable, '-u', '-c', code]
+    engine._chon_duong = lambda full: 'argv'
+    return engine
 
 
-async def wait_until(predicate, timeout=3):
-    limit = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        assert asyncio.get_running_loop().time() < limit, 'Process did not reach the expected state'
+def run_without_flags(scenario):
+    """Run an async scenario with every CLI feature probe answering no."""
+    with patch.object(agy_mod, 'co_co', return_value=False):
+        asyncio.run(scenario())
+
+
+async def poll_until(condition, timeout=3):
+    loop = asyncio.get_running_loop()
+    stop_at = loop.time() + timeout
+    while not condition():
+        assert loop.time() < stop_at, 'Process did not reach the expected state'
         await asyncio.sleep(0.01)
 
 
-async def drain(agy_cli):
-    return [event async for event in agy_cli.query('test prompt')]
+async def all_events(engine):
+    return [event async for event in engine.query('test prompt')]
 
 
-def test_cancel_stops_process_and_next_turn_answers(tmp_path, live_procs):
-    async def run_turn():
-        agy_cli = build_driver(tmp_path)
-        consume_task = asyncio.create_task(drain(agy_cli))
-        await wait_until(lambda: bool(live_procs))
-        consume_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await consume_task
-        await wait_until(lambda: live_procs[0].poll() is not None)
-        assert live_procs[0] not in claude_cli._ACTIVE_PROCS
-        reply = build_driver(tmp_path, code='print("next turn ok", flush=True)')
-        collected = await asyncio.wait_for(drain(reply), 3)
+async def expect_cancelled(task):
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+def test_cancelled_turn_frees_its_process_for_the_next_turn(tmp_path, children):
+    async def scenario():
+        turn = asyncio.create_task(all_events(make_engine(tmp_path)))
+        await poll_until(lambda: bool(children))
+        turn.cancel()
+        await expect_cancelled(turn)
+        await poll_until(lambda: children[0].poll() is not None)
+        assert children[0] not in claude_cli._ACTIVE_PROCS
+
+        follow_up = make_engine(tmp_path, code='print("next turn ok", flush=True)')
+        events = await asyncio.wait_for(all_events(follow_up), 3)
         assert any(
-            e.get('type') == 'final' and e.get('content') == 'next turn ok' for e in collected
+            ev.get('type') == 'final' and ev.get('content') == 'next turn ok' for ev in events
         )
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
+    run_without_flags(scenario)
 
 
-def test_silent_process_has_a_real_deadline_without_retry(tmp_path, live_procs):
-    async def run_turn():
-        agy_cli = build_driver(tmp_path, timeout=0.2)
-        consume_task = asyncio.create_task(drain(agy_cli))
-        done, _ = await asyncio.wait([consume_task], timeout=2)
-        if not done:
-            consume_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await consume_task
+def test_a_silent_agy_still_hits_the_deadline_once(tmp_path, children):
+    async def scenario():
+        turn = asyncio.create_task(all_events(make_engine(tmp_path, timeout=0.2)))
+        finished, _ = await asyncio.wait([turn], timeout=2)
+        if not finished:
+            turn.cancel()
+            await expect_cancelled(turn)
             pytest.fail('Silent stdout bypassed the turn deadline')
-        collected = consume_task.result()
-        assert any(e.get('type') == 'error' for e in collected)
-        assert len(live_procs) == 1, 'An expired turn must not be retried'
-        assert live_procs[0].poll() is not None
+        assert any(ev.get('type') == 'error' for ev in turn.result())
+        assert len(children) == 1, 'An expired turn must not be retried'
+        assert children[0].poll() is not None
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
+    run_without_flags(scenario)
 
 
-def test_stop_registry_only_kills_the_selected_chat(tmp_path, live_procs):
-    async def run_turn():
-        first = asyncio.create_task(drain(build_driver(tmp_path, tag='chat:stop-test:first')))
-        await wait_until(lambda: len(live_procs) == 1)
-        second = asyncio.create_task(drain(build_driver(tmp_path, tag='chat:stop-test:second')))
-        await wait_until(
-            lambda: len(live_procs) == 2
-            and len([p for p, tag in claude_cli._ACTIVE_PROCS.items() if 'stop-test' in tag]) == 2
-        )
+def test_stop_by_tag_leaves_other_chats_running(tmp_path, children):
+    async def scenario():
+        engine_a = make_engine(tmp_path, tag='chat:stop-test:first')
+        turn_a = asyncio.create_task(all_events(engine_a))
+        await poll_until(lambda: len(children) == 1)
+        engine_b = make_engine(tmp_path, tag='chat:stop-test:second')
+        turn_b = asyncio.create_task(all_events(engine_b))
+        await poll_until(lambda: len(children) == 2 and len(tracked_procs('stop-test')) == 2)
+
         assert await asyncio.to_thread(claude_cli.cancel_all, 'chat:stop-test:first') == 1
-        await asyncio.wait_for(first, 3)
-        assert live_procs[0].poll() is not None
-        assert live_procs[1].poll() is None
-        second.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await second
+        await asyncio.wait_for(turn_a, 3)
+        assert children[0].poll() is not None
+        assert children[1].poll() is None
+        turn_b.cancel()
+        await expect_cancelled(turn_b)
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
+    run_without_flags(scenario)
 
 
-def test_cancel_before_spawn_returns_does_not_leave_a_process(tmp_path, live_procs):
-    async def run_turn():
-        entered, release = threading.Event(), threading.Event()
-        tracked_spawn = agy_mod.subprocess.Popen
+def test_cancel_while_popen_is_returning_still_reaps(tmp_path, children):
+    async def scenario():
+        popen_entered = threading.Event()
+        let_popen_return = threading.Event()
+        recording_popen = agy_mod.subprocess.Popen
 
-        def delayed_spawn(*spawn_args, **kwargs):
-            proc = tracked_spawn(*spawn_args, **kwargs)
-            entered.set()
-            assert release.wait(3)
-            return proc
+        def slow_popen(*popen_args, **popen_kwargs):
+            child = recording_popen(*popen_args, **popen_kwargs)
+            popen_entered.set()
+            assert let_popen_return.wait(3)
+            return child
 
-        with patch.object(agy_mod.subprocess, 'Popen', side_effect=delayed_spawn):
-            consume_task = asyncio.create_task(drain(build_driver(tmp_path)))
-            await wait_until(entered.is_set)
-            consume_task.cancel()
+        with patch.object(agy_mod.subprocess, 'Popen', side_effect=slow_popen):
+            turn = asyncio.create_task(all_events(make_engine(tmp_path)))
+            await poll_until(popen_entered.is_set)
+            turn.cancel()
             await asyncio.sleep(0.02)
-            release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await consume_task
-        await wait_until(lambda: live_procs[0].poll() is not None)
-        assert live_procs[0] not in claude_cli._ACTIVE_PROCS
+            let_popen_return.set()
+            await expect_cancelled(turn)
+        await poll_until(lambda: children[0].poll() is not None)
+        assert children[0] not in claude_cli._ACTIVE_PROCS
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
+    run_without_flags(scenario)
 
 
-def test_double_cancel_still_cleans_the_worker(tmp_path, live_procs):
-    async def run_turn():
-        consume_task = asyncio.create_task(drain(build_driver(tmp_path)))
-        await wait_until(lambda: bool(live_procs))
-        consume_task.cancel()
+def test_cancelling_twice_still_reaps_the_worker(tmp_path, children):
+    async def scenario():
+        turn = asyncio.create_task(all_events(make_engine(tmp_path)))
+        await poll_until(lambda: bool(children))
+        turn.cancel()
         await asyncio.sleep(0)
-        consume_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await consume_task
-        await wait_until(lambda: live_procs[0].poll() is not None)
-        await wait_until(lambda: live_procs[0] not in claude_cli._ACTIVE_PROCS)
+        turn.cancel()
+        await expect_cancelled(turn)
+        await poll_until(lambda: children[0].poll() is not None)
+        await poll_until(lambda: children[0] not in claude_cli._ACTIVE_PROCS)
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
+    run_without_flags(scenario)
 
 
-def test_closing_the_event_stream_stops_its_process(tmp_path, live_procs):
-    async def run_turn():
-        agy_cli = build_driver(
-            tmp_path,
-            code='print(\'{"type":"tool_call","name":"probe"}\', flush=True); import time; time.sleep(30)',
-        )
-        collected = agy_cli._mot_luot('test', 'test', 'argv', {})
-        assert (await asyncio.wait_for(anext(collected), 3))['type'] == 'tool_call'
-        await collected.aclose()
-        assert live_procs[0].poll() is not None
-        assert live_procs[0] not in claude_cli._ACTIVE_PROCS
+def test_aclose_on_the_event_stream_kills_the_child(tmp_path, children):
+    probe_then_sleep = (
+        'print(\'{"type":"tool_call","name":"probe"}\', flush=True); import time; time.sleep(30)'
+    )
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
+    async def scenario():
+        engine = make_engine(tmp_path, code=probe_then_sleep)
+        stream = engine._mot_luot('test', 'test', 'argv', {})
+        first_event = await asyncio.wait_for(anext(stream), 3)
+        assert first_event['type'] == 'tool_call'
+        await stream.aclose()
+        assert children[0].poll() is not None
+        assert children[0] not in claude_cli._ACTIVE_PROCS
+
+    run_without_flags(scenario)
 
 
-@pytest.mark.skipif(os.name != 'nt', reason='Checks real Windows process-tree termination')
-def test_cancel_kills_a_real_windows_child(tmp_path, live_procs):
+def _kernel32():
+    """kernel32 with the three calls this test needs typed for 64-bit handles."""
     import ctypes
     from ctypes import wintypes
 
-    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    pid_path = tmp_path / 'child.pid'
-    code = (
-        'import subprocess,sys,time; from pathlib import Path; '
-        "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'],"
-        'creationflags=subprocess.CREATE_NO_WINDOW); '
-        f'Path({str(pid_path)!r}).write_text(str(child.pid)); time.sleep(30)'
-    )
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    signatures = {
+        'OpenProcess': ([wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+        'WaitForSingleObject': ([wintypes.HANDLE, wintypes.DWORD], None),
+        'CloseHandle': ([wintypes.HANDLE], None),
+    }
+    for name, (arg_types, result_type) in signatures.items():
+        function = getattr(kernel, name)
+        function.argtypes = arg_types
+        if result_type is not None:
+            function.restype = result_type
+    return kernel
 
-    async def run_turn():
-        consume_task = asyncio.create_task(drain(build_driver(tmp_path, code=code)))
-        await wait_until(pid_path.exists)
-        child_pid = int(pid_path.read_text())
-        win_handle = k32.OpenProcess(0x00100000, False, child_pid)
-        assert win_handle, 'Could not observe the child process'
+
+@pytest.mark.skipif(os.name != 'nt', reason='Checks real Windows process-tree termination')
+def test_windows_cancel_takes_the_grandchild_down(tmp_path, children):
+    kernel = _kernel32()
+    pid_file = tmp_path / 'child.pid'
+    spawner = (
+        'import subprocess, sys, time\n'
+        'from pathlib import Path\n'
+        f'grandchild = subprocess.Popen([sys.executable, "-c", {SLEEPER!r}], '
+        'creationflags=subprocess.CREATE_NO_WINDOW)\n'
+        f'Path({str(pid_file)!r}).write_text(str(grandchild.pid))\n'
+        'time.sleep(30)\n'
+    )
+    synchronize_access = 0x00100000
+
+    async def scenario():
+        turn = asyncio.create_task(all_events(make_engine(tmp_path, code=spawner)))
+        await poll_until(pid_file.exists)
+        grandchild_pid = int(pid_file.read_text())
+        handle = kernel.OpenProcess(synchronize_access, False, grandchild_pid)
+        assert handle, 'Could not observe the child process'
         try:
-            consume_task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await consume_task
-            assert k32.WaitForSingleObject(win_handle, 3000) == 0, 'The child survived cancellation'
+            turn.cancel()
+            await expect_cancelled(turn)
+            exited = kernel.WaitForSingleObject(handle, 3000) == 0
+            assert exited, 'The child survived cancellation'
         finally:
-            if k32.WaitForSingleObject(win_handle, 0) != 0:
+            if kernel.WaitForSingleObject(handle, 0) != 0:
                 subprocess.run(
-                    ['taskkill', '/F', '/T', '/PID', str(child_pid)],
+                    ['taskkill', '/F', '/T', '/PID', str(grandchild_pid)],
                     capture_output=True,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                     timeout=5,
                 )
-            k32.CloseHandle(win_handle)
+            kernel.CloseHandle(handle)
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
+    run_without_flags(scenario)
 
 
-# The real Stop order: /stop runs cancel_all(tag) before the cancelled turn unwinds. cancel_all
-# signals the whole process group, so a grandchild spawned by the CLI does not outlive Stop.
-@pytest.mark.skipif(os.name == 'nt', reason='POSIX process groups')
-def test_stop_order_kills_grandchildren(tmp_path):
-    pid_path = tmp_path / 'grandchild.pid'
-    code = (
-        'import subprocess, sys, time; '
-        "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-        f"open({str(pid_path)!r}, 'w').write(str(c.pid)); time.sleep(60)"
-    )
-    parent_proc = subprocess.Popen([sys.executable, '-c', code], start_new_session=True)
+def _register(proc, tag):
     with claude_cli._PROC_LOCK:
-        claude_cli._ACTIVE_PROCS[parent_proc] = 'chat:grand-test'
+        claude_cli._ACTIVE_PROCS[proc] = tag
+
+
+def _unregister(proc):
+    with claude_cli._PROC_LOCK:
+        claude_cli._ACTIVE_PROCS.pop(proc, None)
+
+
+def _pid_alive(pid):
     try:
-        limit = time.monotonic() + 5
-        while not pid_path.exists() and time.monotonic() < limit:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+# This mirrors the real Stop button: /stop calls cancel_all(tag) before the cancelled turn has
+# unwound. cancel_all signals the whole process group, so whatever the CLI spawned dies with it.
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX process groups')
+def test_stop_reaches_processes_the_cli_spawned(tmp_path):
+    pid_file = tmp_path / 'grandchild.pid'
+    long_sleeper = 'import time; time.sleep(60)'
+    spawner = (
+        'import subprocess, sys, time\n'
+        f'grandchild = subprocess.Popen([sys.executable, "-c", {long_sleeper!r}])\n'
+        f'with open({str(pid_file)!r}, "w") as out:\n'
+        '    out.write(str(grandchild.pid))\n'
+        'time.sleep(60)\n'
+    )
+    leader = subprocess.Popen([sys.executable, '-c', spawner], start_new_session=True)
+    _register(leader, 'chat:grand-test')
+    try:
+        pid_deadline = time.monotonic() + 5
+        while time.monotonic() < pid_deadline and not pid_file.exists():
             time.sleep(0.05)
-        grandchild = int(pid_path.read_text())
+        grandchild_pid = int(pid_file.read_text())
         claude_cli.cancel_all('chat:grand-test')
-        parent_proc.wait(timeout=5)
-        gone = time.monotonic() + 3
-        is_alive = True
-        while time.monotonic() < gone:
-            try:
-                os.kill(grandchild, 0)
-            except OSError:
-                is_alive = False
+        leader.wait(timeout=5)
+        still_running = True
+        death_deadline = time.monotonic() + 3
+        while time.monotonic() < death_deadline:
+            if not _pid_alive(grandchild_pid):
+                still_running = False
                 break
             time.sleep(0.05)
-        assert not is_alive, 'the grandchild survived Stop'
+        assert not still_running, 'the grandchild survived Stop'
     finally:
-        with claude_cli._PROC_LOCK:
-            claude_cli._ACTIVE_PROCS.pop(parent_proc, None)
-        if parent_proc.poll() is None:
-            claude_cli._kill_tree(parent_proc, grace_s=0.1)
+        _unregister(leader)
+        if leader.poll() is None:
+            claude_cli._kill_tree(leader, grace_s=0.1)
 
 
-# A child that did not start its own session shares Naota's process group, so it gets a plain
-# terminate and never a group signal.
+# Without its own session a child sits in Naota's process group; it must be terminated on its
+# own, never through a signal to the group.
 def test_cancel_all_never_signals_a_shared_group(tmp_path):
-    child_proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
-    with claude_cli._PROC_LOCK:
-        claude_cli._ACTIVE_PROCS[child_proc] = 'chat:shared-group-test'
+    member = subprocess.Popen([sys.executable, '-c', SLEEPER])
+    _register(member, 'chat:shared-group-test')
     try:
-        with patch.object(
-            claude_cli.os, 'killpg', side_effect=AssertionError('killpg on a shared group')
-        ):
+        group_kill = AssertionError('killpg on a shared group')
+        with patch.object(claude_cli.os, 'killpg', side_effect=group_kill):
             claude_cli.cancel_all('chat:shared-group-test')
-        child_proc.wait(timeout=5)
+        member.wait(timeout=5)
     finally:
-        with claude_cli._PROC_LOCK:
-            claude_cli._ACTIVE_PROCS.pop(child_proc, None)
+        _unregister(member)
 
 
-# With --print-timeout agy stops itself and prints a partial answer; Naota's own watchdog has to
-# fire later than that.
-def test_watchdog_leaves_room_for_agys_own_print_timeout():
-    src = (SERVER / 'antigravity_cli.py').read_text(encoding='utf-8')
-    assert "own_timeout_slack = 60 if co_co('--print-timeout') else 0" in src
-    assert 'deadline = cap_s + own_timeout_slack if cap_s > 0 else None' in src
-    assert 'stop_requested.wait(deadline)' in src
+# agy given --print-timeout ends the turn itself with a partial answer, so Naota's watchdog must
+# be set to fire after that.
+def test_naota_watchdog_fires_after_agys_print_timeout():
+    source = (SERVER / 'antigravity_cli.py').read_text(encoding='utf-8')
+    slack_rule = "own_timeout_slack = 60 if co_co('--print-timeout') else 0"
+    assert slack_rule in source
+    assert 'deadline = cap_s + own_timeout_slack if cap_s > 0 else None' in source
+    assert 'stop_requested.wait(deadline)' in source
 
 
-# Heavy agy tool work used to be cut at the old 15 minute default. Unset now means no cap, while
-# `suggest` mode does not auto-approve tools and so keeps its safety net.
-def test_no_turn_cap_by_default_for_full_and_auto(monkeypatch):
-    import antigravity_cli
+def _only_print_timeout(*names):
+    return '--print-timeout' in names
 
+
+def _print_timeout_value(argv):
+    return argv[argv.index('--print-timeout') + 1]
+
+
+# The old 15 minute default cut long agy tool runs short. No setting now means no cap, except in
+# `suggest` mode, which does not auto-approve tools and so keeps the safety net.
+def test_full_and_auto_run_uncapped_unless_configured(monkeypatch):
     monkeypatch.delenv('NAOTA_AGY_TIMEOUT', raising=False)
-    monkeypatch.setattr(antigravity_cli, 'co_co', lambda *names: '--print-timeout' in names)
-    agy_cli = antigravity_cli.AntigravityCLI(cwd='.')
-    agy_cli.cli_path = 'agy'
+    monkeypatch.setattr(agy_mod, 'co_co', _only_print_timeout)
+    engine = agy_mod.AntigravityCLI(cwd='.')
+    engine.cli_path = 'agy'
     for mode in ('full', 'auto'):
-        agy_cli.mode = mode
-        assert agy_cli.turn_cap() == 0
-        spawn_args = agy_cli._build_args('hi')
-        assert (
-            spawn_args[spawn_args.index('--print-timeout') + 1]
-            == antigravity_cli.NO_CAP_PRINT_TIMEOUT
-        )
+        engine.mode = mode
+        assert engine.turn_cap() == 0
+        assert _print_timeout_value(engine._build_args('hi')) == agy_mod.NO_CAP_PRINT_TIMEOUT
 
-    agy_cli.mode = 'suggest'
-    assert agy_cli.turn_cap() == antigravity_cli.SUGGEST_MODE_CAP
-    assert '900s' in agy_cli._build_args('hi')
+    engine.mode = 'suggest'
+    assert engine.turn_cap() == agy_mod.SUGGEST_MODE_CAP
+    assert '900s' in engine._build_args('hi')
 
 
-def test_env_cap_still_applies(monkeypatch):
-    import antigravity_cli
+ENV_CAP_CASES = (('1800', 1800.0), ('0', 0.0), ('', 0.0), ('abc', 0.0), ('-5', 0.0))
 
-    monkeypatch.setattr(antigravity_cli, 'co_co', lambda *names: '--print-timeout' in names)
-    for raw, want in (('1800', 1800.0), ('0', 0.0), ('', 0.0), ('abc', 0.0), ('-5', 0.0)):
-        monkeypatch.setenv('NAOTA_AGY_TIMEOUT', raw)
-        agy_cli = antigravity_cli.AntigravityCLI(cwd='.')
-        agy_cli.mode = 'full'
-        assert agy_cli.turn_cap() == want, raw
+
+def test_env_variable_sets_the_cap(monkeypatch):
+    monkeypatch.setattr(agy_mod, 'co_co', _only_print_timeout)
+    for raw_value, expected_cap in ENV_CAP_CASES:
+        monkeypatch.setenv('NAOTA_AGY_TIMEOUT', raw_value)
+        engine = agy_mod.AntigravityCLI(cwd='.')
+        engine.mode = 'full'
+        assert engine.turn_cap() == expected_cap, raw_value
+
     monkeypatch.setenv('NAOTA_AGY_TIMEOUT', '1800')
-    agy_cli = antigravity_cli.AntigravityCLI(cwd='.')
-    agy_cli.cli_path, agy_cli.mode = 'agy', 'suggest'
-    assert '1800s' in agy_cli._build_args('hi')
+    engine = agy_mod.AntigravityCLI(cwd='.')
+    engine.cli_path = 'agy'
+    engine.mode = 'suggest'
+    assert '1800s' in engine._build_args('hi')
 
 
 if __name__ == '__main__':

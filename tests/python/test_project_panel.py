@@ -1,22 +1,22 @@
-"""Project panel: instructions + documents + links attached to a group of conversations.
+"""Project panel: a group of conversations can carry instructions, documents and links.
 
-    python tests/run.py project_panel      (NO network)
+    python tests/run.py project_panel      (no network)
 
-Before this round `projects` was only a LABEL that grouped conversations to reduce clutter - it
-did not change Naota's behaviour at all. Round 1 built the store + API so a project can carry
-content: its own instructions, a list of documents in the brain, a list of links.
+A project used to be nothing more than a label that kept the chat list tidy. This round gave it
+a store and an API, so it now holds its own instructions, a list of brain documents and a list
+of links.
 
-Two decisions worth guarding, because each has a wrong version that looks more reasonable:
+Two design choices are pinned here because the tempting alternative is wrong in both cases:
 
-1. `project_files` has NO `brain` column. The original spec had one. But a project already
-   belongs to exactly one brain (`projects.brain`), and a file path only means something inside
-   that brain. Storing the brain again here would let a project point at another brain's file -
-   breaking exactly the fence `_safe_path` holds, and breaking it through DATA rather than a code
-   bug, so no fence would catch it. The brain always comes from the project.
+1. `project_files` carries no `brain` column. A project lives in exactly one brain
+   (`projects.brain`) and a path is only meaningful inside that brain. A second copy of the
+   brain on each file row would let data point a project at a foreign brain, slipping past the
+   `_safe_path` fence without any code bug for a reviewer to spot. The brain is always read from
+   the project row.
 
-2. Deleting a project only UNLABELS its conversations, but DELETES its files/links outright. That
-   is not inconsistent: a conversation has a life outside the project, while a project's
-   documents mean nothing once the project is gone - leaving them is orphaned garbage.
+2. Removing a project only takes the label off its conversations, yet it drops its files and
+   links for good. Conversations exist on their own; a project's documents have no meaning once
+   the project is gone, so keeping them would only leave orphans behind.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -27,312 +27,332 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-proj-'))
 
 import sessions  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
 def check(name, condition, detail=''):
-    print(
-        ('ok   ' if condition else 'FAIL ')
-        + name
-        + (('  [' + str(detail) + ']') if detail and not condition else '')
-    )
+    marker = 'ok   ' if condition else 'FAIL '
+    suffix = f'  [{detail}]' if detail and not condition else ''
+    print(marker + name + suffix)
     if not condition:
-        _fails.append(name)
+        failed_labels.append(name)
 
 
-st = sessions.SessionStore(os.path.join(tempfile.mkdtemp(prefix='naota-proj-db-'), 's.db'))
+def file_rows(project_id):
+    return store.get_project_full(project_id)['files']
 
-# ============================================================
-# 1. Instructions: save, edit, clear, and TRUNCATE AT SAVE TIME
-# ============================================================
-pid = st.create_project('Green Wood', brain='brain')
-check('a new project has no instructions', not (st.get_project(pid) or {}).get('instructions'))
 
-st.update_project(pid, instructions='Green palette. Avoid blue.')
-check('instructions are saved', st.get_project(pid)['instructions'] == 'Green palette. Avoid blue.')
+def link_rows(project_id):
+    return store.get_project_full(project_id)['links']
 
-st.update_project(pid, name='Green Wood 2')
+
+def file_ids(project_id):
+    return [row['id'] for row in file_rows(project_id)]
+
+
+def count_rows(table, project_id):
+    query = f'SELECT COUNT(*) c FROM {table} WHERE project_id = ?'
+    return store._read(query, (project_id,))[0]['c']
+
+
+def section_of(text, start, end):
+    """The slice of `text` after the first `start`, cut at the next `end`."""
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+store = sessions.SessionStore(os.path.join(tempfile.mkdtemp(prefix='naota-proj-db-'), 's.db'))
+cap = sessions.PROJECT_INSTRUCTIONS_MAX
+palette_note = 'Green palette. Avoid blue.'
+
+# --- Instructions: save, rename, clear, and trim when stored --------------------------------
+project = store.create_project('Green Wood', brain='brain')
 check(
-    'renaming does NOT wipe the instructions (None = leave untouched)',
-    st.get_project(pid)['instructions'] == 'Green palette. Avoid blue.',
+    'fresh project starts with empty instructions',
+    not (store.get_project(project) or {}).get('instructions'),
 )
 
-st.update_project(pid, instructions='')
-check('passing "" CLEARS the instructions', st.get_project(pid)['instructions'] == '')
-
-# Truncate in the STORE, not only when building the prompt: a cap at prompt time alone lets the
-# store grow with every edit, and the user sees their text saved while Naota quietly reads only
-# part of it.
-st.update_project(pid, instructions='x' * (sessions.PROJECT_INSTRUCTIONS_MAX + 500))
+store.update_project(project, instructions=palette_note)
 check(
-    f'instructions are cut to the {sessions.PROJECT_INSTRUCTIONS_MAX} cap at save time',
-    len(st.get_project(pid)['instructions']) == sessions.PROJECT_INSTRUCTIONS_MAX,
-    len(st.get_project(pid)['instructions']),
-)
-st.update_project(pid, instructions='Green palette.')
-
-# ============================================================
-# 2. Documents & links
-# ============================================================
-f1 = st.add_project_file(pid, '05 - Projects/price-list.md')
-check(
-    'add a file, name derived from the path when none is given',
-    st.get_project_full(pid)['files'][0]['name'] == 'price-list.md',
-)
-check(
-    'adding the SAME path again returns the old id, no duplicate row',
-    st.add_project_file(pid, '05 - Projects/price-list.md') == f1
-    and len(st.get_project_full(pid)['files']) == 1,
-)
-check('an empty path is rejected', st.add_project_file(pid, '   ') is None)
-
-f2 = st.add_project_file(pid, '06 - Sources/brief.md', 'Landing brief')
-check(
-    'a custom name is kept',
-    any(f['name'] == 'Landing brief' for f in st.get_project_full(pid)['files']),
+    'saved instructions read back unchanged',
+    store.get_project(project)['instructions'] == palette_note,
 )
 
-l1 = st.add_project_link(pid, 'https://doi-thu-mau.vn', 'Competitor')
-check('add a link', len(st.get_project_full(pid)['links']) == 1)
+store.update_project(project, name='Green Wood 2')
 check(
-    'a duplicate URL does not create a second row',
-    st.add_project_link(pid, 'https://doi-thu-mau.vn') == l1
-    and len(st.get_project_full(pid)['links']) == 1,
+    'a rename leaves the instructions alone (None means untouched)',
+    store.get_project(project)['instructions'] == palette_note,
 )
 
-# Pinning moves to the top - this is the order the user sees, and also the order sent to the
-# prompt.
-st.set_project_file_pinned(pid, f2, True)
-check(
-    'a pinned file jumps to the top of the list',
-    st.get_project_full(pid)['files'][0]['id'] == f2,
-    [f['name'] for f in st.get_project_full(pid)['files']],
-)
-st.set_project_file_pinned(pid, f2, False)
-check(
-    'unpinning goes back to newest-first order', st.get_project_full(pid)['files'][0]['id'] == f2
-)  # f2 was added later, so it stays first
+store.update_project(project, instructions='')
+check('an empty string wipes the instructions', store.get_project(project)['instructions'] == '')
 
-# ============================================================
-# 2b. Identical timestamps: newest-first must not depend on the clock ticking
-# ============================================================
-# Regression: on a fast machine two back-to-back adds can share one time.time() value, and
-# the old ORDER BY (pinned, added_at) left the tie to SQLite, so the older row could come
-# first. Freeze the clock so every row below gets the SAME added_at and check that
-# insertion order (rowid) breaks the tie, for all four project/session asset lists.
+# The cap must apply when writing, not only when the prompt is built. Otherwise the stored text
+# keeps growing and the user believes everything is saved while Naota reads just the start.
+store.update_project(project, instructions='x' * (cap + 500))
+stored_length = len(store.get_project(project)['instructions'])
+check(
+    f'overlong instructions are trimmed to {cap} when stored', stored_length == cap, stored_length
+)
+store.update_project(project, instructions='Green palette.')
+
+# --- Documents and links ---------------------------------------------------------------------
+price_file = store.add_project_file(project, '05 - Projects/price-list.md')
+check(
+    'without a given name the file is named after its path',
+    file_rows(project)[0]['name'] == 'price-list.md',
+)
+check(
+    're-adding a known path hands back the first id and adds no row',
+    store.add_project_file(project, '05 - Projects/price-list.md') == price_file
+    and len(file_rows(project)) == 1,
+)
+check('a blank path is refused', store.add_project_file(project, '   ') is None)
+
+brief_file = store.add_project_file(project, '06 - Sources/brief.md', 'Landing brief')
+check(
+    'an explicit display name survives',
+    any(row['name'] == 'Landing brief' for row in file_rows(project)),
+)
+
+rival_link = store.add_project_link(project, 'https://doi-thu-mau.vn', 'Competitor')
+check('one link is stored', len(link_rows(project)) == 1)
+check(
+    'the same URL twice still yields a single row',
+    store.add_project_link(project, 'https://doi-thu-mau.vn') == rival_link
+    and len(link_rows(project)) == 1,
+)
+
+# A pin lifts a file to the top. The panel shows this order and the prompt uses it too.
+store.set_project_file_pinned(project, brief_file, True)
+check(
+    'pinning moves the file to the head of the list',
+    file_rows(project)[0]['id'] == brief_file,
+    [row['name'] for row in file_rows(project)],
+)
+store.set_project_file_pinned(project, brief_file, False)
+# The brief was added after the price list, so newest-first keeps it on top.
+check('after unpinning the list is newest first again', file_rows(project)[0]['id'] == brief_file)
+
+# --- Equal timestamps: newest first must not rely on the clock moving --------------------------
+# A fast machine can give two adds in a row the very same time.time(). Sorting by
+# (pinned, added_at) alone left that tie to SQLite, which sometimes put the older row first.
+# Every row below is stamped with one frozen time, and insertion order (rowid) has to decide,
+# for the project file and link lists and the session file and link lists alike.
 from unittest import mock  # noqa: E402
 
-pid_tie = st.create_project('Tie project', brain='brain')
-st.get_or_create('s-tie', brain='brain', engine='cli', model='sonnet')
+tie_project = store.create_project('Tie project', brain='brain')
+store.get_or_create('s-tie', brain='brain', engine='cli', model='sonnet')
 with mock.patch.object(sessions.time, 'time', return_value=1_700_000_000.0):
-    tf1 = st.add_project_file(pid_tie, 'a/first.md')
-    tf2 = st.add_project_file(pid_tie, 'a/second.md')
-    tl1 = st.add_project_link(pid_tie, 'https://first.example')
-    tl2 = st.add_project_link(pid_tie, 'https://second.example')
-    sf1 = st.add_session_file('s-tie', 'a/first.md')
-    sf2 = st.add_session_file('s-tie', 'a/second.md')
-    sl1 = st.add_session_link('s-tie', 'https://first.example')
-    sl2 = st.add_session_link('s-tie', 'https://second.example')
-_full_tie = st.get_project_full(pid_tie)
-check(
-    'tie setup: both project files really share one timestamp',
-    len({f['added_at'] for f in _full_tie['files']}) == 1,
-    _full_tie['files'],
-)
-check(
-    'same timestamp: project files still newest first',
-    [f['id'] for f in _full_tie['files']] == [tf2, tf1],
-    [f['name'] for f in _full_tie['files']],
-)
-check(
-    'same timestamp: project links still newest first',
-    [l['id'] for l in _full_tie['links']] == [tl2, tl1],
-    [l['url'] for l in _full_tie['links']],
-)
-check(
-    'same timestamp: session files still newest first',
-    [f['id'] for f in st.list_session_files('s-tie')] == [sf2, sf1],
-)
-check(
-    'same timestamp: session links still newest first',
-    [l['id'] for l in st.list_session_links('s-tie')] == [sl2, sl1],
-)
-st.set_project_file_pinned(pid_tie, tf1, True)
-check(
-    'same timestamp: a pin still wins over the tie-break',
-    [f['id'] for f in st.get_project_full(pid_tie)['files']] == [tf1, tf2],
-)
-st.set_project_file_pinned(pid_tie, tf1, False)
-check(
-    'same timestamp: unpinning goes back to newest first',
-    [f['id'] for f in st.get_project_full(pid_tie)['files']] == [tf2, tf1],
-)
-st.delete_project(pid_tie)
+    first_file = store.add_project_file(tie_project, 'a/first.md')
+    second_file = store.add_project_file(tie_project, 'a/second.md')
+    first_link = store.add_project_link(tie_project, 'https://first.example')
+    second_link = store.add_project_link(tie_project, 'https://second.example')
+    first_chat_file = store.add_session_file('s-tie', 'a/first.md')
+    second_chat_file = store.add_session_file('s-tie', 'a/second.md')
+    first_chat_link = store.add_session_link('s-tie', 'https://first.example')
+    second_chat_link = store.add_session_link('s-tie', 'https://second.example')
 
-# ============================================================
-# 3. No reaching into another project, even with a correctly guessed id
-# ============================================================
-pid2 = st.create_project('Other project', brain='brain')
+tie_view = store.get_project_full(tie_project)
 check(
-    'deleting a file with the right id but the WRONG project does nothing',
-    st.remove_project_file(pid2, f1) is False and len(st.get_project_full(pid)['files']) == 2,
+    'precondition: the two project files carry one and the same timestamp',
+    len({row['added_at'] for row in tie_view['files']}) == 1,
+    tie_view['files'],
 )
-check('same for pinning', st.set_project_file_pinned(pid2, f1, True) is False)
-check('same for links', st.remove_project_link(pid2, l1) is False)
+check(
+    'equal time, project files: the later one is listed first',
+    [row['id'] for row in tie_view['files']] == [second_file, first_file],
+    [row['name'] for row in tie_view['files']],
+)
+check(
+    'equal time, project links: the later one is listed first',
+    [row['id'] for row in tie_view['links']] == [second_link, first_link],
+    [row['url'] for row in tie_view['links']],
+)
+check(
+    'equal time, chat files: the later one is listed first',
+    [row['id'] for row in store.list_session_files('s-tie')] == [second_chat_file, first_chat_file],
+)
+check(
+    'equal time, chat links: the later one is listed first',
+    [row['id'] for row in store.list_session_links('s-tie')] == [second_chat_link, first_chat_link],
+)
+store.set_project_file_pinned(tie_project, first_file, True)
+check(
+    'equal time: a pinned file still beats the tie-break',
+    file_ids(tie_project) == [first_file, second_file],
+)
+store.set_project_file_pinned(tie_project, first_file, False)
+check(
+    'equal time: unpinning restores newest first',
+    file_ids(tie_project) == [second_file, first_file],
+)
+store.delete_project(tie_project)
 
-# ============================================================
-# 4. Left-hand list: COUNTS only, never pulls the instructions along
-# ============================================================
-row = [p for p in st.list_projects('brain') if p['id'] == pid][0]
-check('list_projects counts files', row['file_count'] == 2, row)
-check('list_projects counts links', row['link_count'] == 1, row)
-check('and only says WHETHER there are instructions', row['has_instructions'] == 1, row)
+# --- A guessed id cannot touch another project's rows ---------------------------------------
+other_project = store.create_project('Other project', brain='brain')
 check(
-    'does NOT include the instructions text (the list redraws very often)',
-    'instructions' not in row,
-    list(row.keys()),
-)
-check('nor the file/link lists', 'files' not in row and 'links' not in row)
-
-# ============================================================
-# 5. Deleting a project: conversations UNLABELED, files/links DELETED
-# ============================================================
-st.get_or_create('s-test', brain='brain', engine='cli', model='sonnet')
-st.set_project('s-test', pid)
-st.delete_project(pid)
-check('the project is deleted', st.get_project(pid) is None)
-check('get_project_full of a deleted project returns None', st.get_project_full(pid) is None)
-_left_files = st._read('SELECT COUNT(*) c FROM project_files WHERE project_id = ?', (pid,))[0]['c']
-_left_links = st._read('SELECT COUNT(*) c FROM project_links WHERE project_id = ?', (pid,))[0]['c']
-check("the project's files are deleted with it, no orphaned rows", _left_files == 0, _left_files)
-check('same for links', _left_links == 0, _left_links)
-_conv = st._read("SELECT COUNT(*) c FROM sessions WHERE id = 's-test'")[0]['c']
-check('but the CONVERSATION remains (only unlabeled)', _conv == 1, _conv)
-check('the other project is untouched', st.get_project(pid2) is not None)
-
-# ============================================================
-# 6. Source CANARY: nobody adds a brain column back to project_files
-# ============================================================
-_src = (SERVER / 'sessions.py').read_text(encoding='utf-8')
-_table = _src.split('CREATE TABLE IF NOT EXISTS project_files', 1)[1].split(');', 1)[0]
-check(
-    'CANARY: project_files has NO brain column (the brain comes from the project)',
-    'brain' not in _table,
-    _table,
-)
-_main = (SERVER / 'main.py').read_text(encoding='utf-8')
-_add_route = _main.split('def projects_add_file', 1)[1].split('\n@app.', 1)[0]
-check(
-    'CANARY: the add-file route takes the brain from the PROJECT, not from the client',
-    'project.get("brain")' in _add_route and 'brain: str = Form' not in _add_route,
-    _add_route[:200],
-)
-# 2026-11-12: the fence moved one call down. The three add routes (project, chat, agent) share `_asset_target`, which
-# takes a file or a whole folder; it must still go through `_safe_path` before anything is stored.
-_target_fn = _main.split('def _asset_target', 1)[1].split('\ndef ', 1)[0]
-check(
-    'CANARY: and checks the path with _safe_path before writing the store',
-    '_asset_target(' in _add_route
-    and '_safe_path(' in _target_fn
-    and _add_route.index('_asset_target(') < _add_route.index('add_project_file('),
-    _add_route[:200],
-)
-# ── Uploaded documents must land somewhere DURABLE, not in the cache area ────
-# attachments/ is pruned by media_gc by age (30 days by default) and by a size cap. A project's
-# documents are attached for long-term use, so they must go to Sources.
-_ui = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
-_upload_fn = _ui.split('async function uploadOne', 1)[1].split('\n\tasync function', 1)[0]
-check(
-    'CANARY: project files upload into sources, NOT attachments',
-    "'folder', 'sources'" in _upload_fn and 'attachments' not in _upload_fn,
-    _upload_fn[:300],
-)
-# The SERVER finds the real folder name: a brain may call it "01 - Sources", and the browse
-# root may sit above the brain root. Guessing with a hardcoded string in the frontend creates a
-# second folder and the file goes astray.
-check(
-    'CANARY: the frontend does not guess the folder name, it uses the path the server returns',
-    'uploaded.path' in _upload_fn and 'homeCuaBrain' not in _ui,
-    _upload_fn[:300],
-)
-_up = _main.split('async def files_upload', 1)[1].split('\n@app.', 1)[0]
-check(
-    'the upload route takes a LOGICAL folder name and finds the real folder itself',
-    '_THU_MUC_LOGIC' in _up and '_resolve_subfolder' in _up,
-    _up[:300],
+    'removing a real file id through the wrong project changes nothing',
+    store.remove_project_file(other_project, price_file) is False and len(file_rows(project)) == 2,
 )
 check(
-    'and returns the exact path it used so the caller need not rebuild it',
-    '"path":' in _up and '"dir":' in _up,
-    _up[:300],
+    'pinning through the wrong project is refused too',
+    store.set_project_file_pinned(other_project, price_file, True) is False,
 )
 check(
-    'an unknown folder name is rejected, nothing written at random',
-    'Thư mục không hợp lệ' in _up,
-    _up[:300],
+    'and so is removing a link through it',
+    store.remove_project_link(other_project, rival_link) is False,
 )
 
-# Safety net: even a file that already sat in attachments is no longer pruned once attached to
-# a project. Without this the fix would only save NEW files, and old ones would still vanish
-# silently.
+# --- The sidebar list carries counts only, never the instructions ---------------------------
+summary = next(item for item in store.list_projects('brain') if item['id'] == project)
+check('list_projects reports the file count', summary['file_count'] == 2, summary)
+check('list_projects reports the link count', summary['link_count'] == 1, summary)
+check('it only flags that instructions exist', summary['has_instructions'] == 1, summary)
 check(
-    'CANARY: media_gc receives the project file list to spare',
-    'all_project_file_paths' in _main
+    'the instructions text itself is left out (the sidebar redraws often)',
+    'instructions' not in summary,
+    list(summary.keys()),
+)
+check(
+    'the file and link lists are left out as well',
+    'files' not in summary and 'links' not in summary,
+)
+
+# --- Deleting: chats lose the label, files and links are dropped ----------------------------
+store.get_or_create('s-test', brain='brain', engine='cli', model='sonnet')
+store.set_project('s-test', project)
+store.delete_project(project)
+check('the deleted project is gone', store.get_project(project) is None)
+check('get_project_full on a deleted project gives None', store.get_project_full(project) is None)
+leftover_files = count_rows('project_files', project)
+leftover_links = count_rows('project_links', project)
+check('no file rows outlive their project', leftover_files == 0, leftover_files)
+check('no link rows outlive it either', leftover_links == 0, leftover_links)
+chat_rows = store._read("SELECT COUNT(*) c FROM sessions WHERE id = 's-test'")[0]['c']
+check('the conversation itself stays, just without the label', chat_rows == 1, chat_rows)
+check('the unrelated project is not affected', store.get_project(other_project) is not None)
+
+# --- Source guards: the brain column must never come back -----------------------------------
+sessions_src = (SERVER / 'sessions.py').read_text(encoding='utf-8')
+files_table = section_of(sessions_src, 'CREATE TABLE IF NOT EXISTS project_files', ');')
+check(
+    'GUARD: project_files has no brain column, the project supplies it',
+    'brain' not in files_table,
+    files_table,
+)
+
+main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+add_file_route = section_of(main_src, 'def projects_add_file', '\n@app.')
+check(
+    'GUARD: adding a file reads the brain from the project, never from the request',
+    'project.get("brain")' in add_file_route and 'brain: str = Form' not in add_file_route,
+    add_file_route[:200],
+)
+# Since 2026-11-12 the project, chat and agent add routes share `_asset_target`, which accepts a
+# single file or a whole folder. The path still has to pass `_safe_path` before it is stored.
+asset_target_fn = section_of(main_src, 'def _asset_target', '\ndef ')
+check(
+    'GUARD: the path goes through _safe_path before the store is written',
+    '_asset_target(' in add_file_route
+    and '_safe_path(' in asset_target_fn
+    and add_file_route.index('_asset_target(') < add_file_route.index('add_project_file('),
+    add_file_route[:200],
+)
+
+# Uploads have to land in a lasting folder. media_gc prunes attachments/ by age (30 days by
+# default) and by total size, while project documents are meant to stay, so they go to Sources.
+ui_src = (ROOT / 'dashboard' / 'sessions-ui.js').read_text(encoding='utf-8')
+upload_one_fn = section_of(ui_src, 'async function uploadOne', '\n\tasync function')
+check(
+    'GUARD: project uploads target sources, never attachments',
+    "'folder', 'sources'" in upload_one_fn and 'attachments' not in upload_one_fn,
+    upload_one_fn[:300],
+)
+# Only the server knows the real folder name: one brain says "01 - Sources", and the browse
+# root may sit above the brain. A name hardcoded in the page would make a second folder.
+check(
+    'GUARD: the page takes the folder from the path the server sends back',
+    'uploaded.path' in upload_one_fn and 'homeCuaBrain' not in ui_src,
+    upload_one_fn[:300],
+)
+upload_route = section_of(main_src, 'async def files_upload', '\n@app.')
+check(
+    'the upload route maps a logical folder name to the real folder on disk',
+    '_THU_MUC_LOGIC' in upload_route and '_resolve_subfolder' in upload_route,
+    upload_route[:300],
+)
+check(
+    'it answers with the exact path used, so the caller does not rebuild it',
+    '"path":' in upload_route and '"dir":' in upload_route,
+    upload_route[:300],
+)
+check(
+    'a folder name outside the known set is refused instead of guessed',
+    'Thư mục không hợp lệ' in upload_route,
+    upload_route[:300],
+)
+
+# Files that already sat in attachments before being attached must be spared as well; the fix
+# would otherwise only protect new uploads while older ones still disappear.
+check(
+    'GUARD: media_gc is handed the attached file paths to keep',
+    'all_project_file_paths' in main_src
     and 'giu_path' in (SERVER / 'media_gc.py').read_text(encoding='utf-8'),
 )
-_ses = (SERVER / 'sessions.py').read_text(encoding='utf-8')
 check(
-    'the store returns every file path attached to a project', 'def all_project_file_paths' in _ses
+    'the store can list every path attached to any project',
+    'def all_project_file_paths' in sessions_src,
 )
 
-_link = _main.split('def projects_add_link', 1)[1].split('\n@app.', 1)[0]
-_url_fence = _main.split('def _http_url_refusal', 1)[1].split('\n\n\n', 1)[0]
+add_link_route = section_of(main_src, 'def projects_add_link', '\n@app.')
+url_refusal_fn = section_of(main_src, 'def _http_url_refusal', '\n\n\n')
 check(
-    'CANARY: links accept only http/https',
-    '_http_url_refusal(clean)' in _link and '^https?://' in _url_fence,
-    _link[:200],
+    'GUARD: a link must be http or https',
+    '_http_url_refusal(clean)' in add_link_route and '^https?://' in url_refusal_fn,
+    add_link_route[:200],
 )
 
-# ── One real upload, not just source inspection ──────────────────────────────────────────
-# Inspecting strings only proves the code SAYS the right thing; it does not prove the file
-# lands in the right place. The easiest case to get wrong is a brain that names the folder
-# "01 - Sources": a hardcoded guess creates a second "sources" folder next to it, and the user
-# opens Sources without finding the file they just uploaded.
+# --- A real upload, on top of reading the source --------------------------------------------
+# String checks show what the code claims; only an upload shows where the file ends up. The
+# classic slip is a brain whose folder is "01 - Sources": a guessed name would create a sibling
+# "sources" folder, and the user would not find the file they just sent.
 from fastapi.testclient import TestClient  # noqa: E402
-import main as _mainmod  # noqa: E402
+import main as main_module  # noqa: E402
 
-_brain = tempfile.mkdtemp(prefix='brain-proj-')
-os.makedirs(os.path.join(_brain, '01 - Sources'), exist_ok=True)
-_c = TestClient(_mainmod.app, base_url='http://127.0.0.1')
-_r = _c.post(
+brain_dir = tempfile.mkdtemp(prefix='brain-proj-')
+sources_dir = os.path.join(brain_dir, '01 - Sources')
+os.makedirs(sources_dir, exist_ok=True)
+client = TestClient(main_module.app, base_url='http://127.0.0.1')
+pdf_reply = client.post(
     '/files/upload',
-    data={'brain': _brain, 'folder': 'sources'},
+    data={'brain': brain_dir, 'folder': 'sources'},
     files={'file': ('report.pdf', b'%PDF-1.4 test', 'application/pdf')},
 ).json()
-check('upload returns ok with the path it used', _r.get('ok') and _r.get('path'), _r)
 check(
-    'CANARY: the file lands in the EXISTING Sources folder, no second folder created',
-    sorted(os.listdir(_brain)) == ['01 - Sources'],
-    sorted(os.listdir(_brain)),
+    'the upload succeeds and reports the path it wrote',
+    pdf_reply.get('ok') and pdf_reply.get('path'),
+    pdf_reply,
 )
 check(
-    'and the file really is in there',
-    os.listdir(os.path.join(_brain, '01 - Sources')) == ['report.pdf'],
+    'GUARD: the existing Sources folder is reused, no sibling folder appears',
+    sorted(os.listdir(brain_dir)) == ['01 - Sources'],
+    sorted(os.listdir(brain_dir)),
 )
-check('the returned path points at that folder', '01 - Sources/report.pdf' in _r.get('path', ''))
-_r2 = _c.post(
+check('the uploaded file is actually inside it', os.listdir(sources_dir) == ['report.pdf'])
+check('the reported path names that folder', '01 - Sources/report.pdf' in pdf_reply.get('path', ''))
+bad_folder_reply = client.post(
     '/files/upload',
-    data={'brain': _brain, 'folder': 'misc'},
+    data={'brain': brain_dir, 'folder': 'misc'},
     files={'file': ('x.txt', b'x', 'text/plain')},
 )
 check(
-    'an unknown folder name is blocked with 400, nothing written to the brain',
-    _r2.status_code == 400,
-    _r2.text,
+    'an unknown folder name gets a 400 and the brain stays untouched',
+    bad_folder_reply.status_code == 400,
+    bad_folder_reply.text,
 )
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)}: ' + '; '.join(_fails))
+if failed_labels:
+    print(f'FAIL {len(failed_labels)}: ' + '; '.join(failed_labels))
     raise SystemExit(1)
 print('ALL PASS')

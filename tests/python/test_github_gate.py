@@ -1,15 +1,14 @@
-"""GitHub from chat, phase G2: the quality gate that runs before any push (spec section 7).
+"""Phase G2 of GitHub from chat: the quality gate in front of every push (spec section 7).
 
-    python tests/run.py github_gate      (no network; needs git and bash)
+Run with `python tests/run.py github_gate`. No network, but git and bash must be installed.
 
-Acceptance criteria checked here:
-  5. If a local check fails nothing is pushed (`ok` is False and names the failing command).
-  6. A diff holding a token is stopped before the commit, and the report never echoes it.
-  7. A diff that adds `@pytest.mark.skip` or touches a workflow is flagged, which halts
-     auto-merge.
-Also: repo rules reach every engine (trimmed, with their paths), CI commands are lifted from
-the workflows minus the steps that must never run on the owner's machine, a missing tool counts
-as "skipped" rather than "passed", and lockfiles do not count toward the 400-line diff limit.
+Acceptance criteria covered:
+  5. A failing local check blocks the push: `ok` is False and the failing command is named.
+  6. A diff carrying a token is stopped before the commit, and the report never prints the token.
+  7. A diff adding `@pytest.mark.skip` or touching a workflow is flagged, so auto-merge halts.
+Besides that: repo rules go to every engine (trimmed, paths included); CI commands are taken from
+the workflows minus steps that must never run on the owner's machine; a tool that is not
+installed is "skipped", never "passed"; lockfiles stay out of the 400 line diff limit.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -56,128 +55,106 @@ def make_repo(files):
     return folder
 
 
-def one_file_diff(path, hunk_lines):
-    """Smallest unified diff touching one file, enough for the scanners."""
-    return f'diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n' + hunk_lines
+def one_file_diff(path, hunk_lines, change='edit'):
+    """Smallest unified diff touching one file, enough for the scanners.
+
+    `change` is 'edit' (both sides exist), 'add' (new file) or 'delete' (file removed)."""
+    old_side = '/dev/null' if change == 'add' else f'a/{path}'
+    new_side = '/dev/null' if change == 'delete' else f'b/{path}'
+    mode_line = {'add': 'new file mode 100644\n', 'delete': 'deleted file mode 100644\n'}
+    header = f'diff --git a/{path} b/{path}\n' + mode_line.get(change, '')
+    return header + f'--- {old_side}\n+++ {new_side}\n' + hunk_lines
 
 
 def run_lines(workflow, **host):
     return [command['run'] for command in gate.commands_from_workflow(workflow, **host)]
 
 
-CI_WORKFLOW = """
-name: CI
-on: [push, pull_request]
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install system deps
-        run: sudo apt-get install -y ffmpeg
-      - name: Install
-        run: npm ci
-      - name: Lint
-        run: npm run lint
-      - name: Test
-        run: |
-          npm test
-          echo done
-      - name: Matrix thing
-        run: echo ${{ matrix.os }}
-      - name: Deploy
-        if: github.ref == 'refs/heads/main'
-        run: ./deploy.sh
-      - name: Publish
-        run: npm publish
-"""
+def _yaml_step(step):
+    """One `- key: value` workflow step; a run with several lines becomes a `|` block."""
+    rows = []
+    for key, value in step.items():
+        lead = '      - ' if not rows else '        '
+        if '\n' in value:
+            body = ''.join(f'          {line}\n' for line in value.split('\n'))
+            rows.append(f'{lead}{key}: |\n{body}')
+        else:
+            rows.append(f'{lead}{key}: {value}\n')
+    return ''.join(rows)
 
-# A job for another OS cannot pass on this machine: a macos-latest install smoke test once hung
-# on a Linux VPS and held back the push of a README edit. Such jobs are left to real CI runners.
-MULTI_OS_WORKFLOW = """on: [push, pull_request]
-jobs:
-  linux:
-    runs-on: ubuntu-latest
-    steps:
-      - run: make test
-  mac:
-    runs-on: macos-latest
-    steps:
-      - run: bash packaging/macos/bootstrap.sh
-  win:
-    runs-on: [self-hosted, windows-2022]
-    steps:
-      - run: ./build.ps1
-  mixed:
-    runs-on: ubuntu-latest
-    steps:
-      - shell: pwsh
-        run: Get-ChildItem
-      - run: echo linux-step
-  matrix:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [macos-14, windows-latest]
-    steps:
-      - run: echo matrix-step
-  anywhere:
-    runs-on: self-hosted
-    steps:
-      - run: echo unknown-runner
-"""
+
+def workflow_yaml(jobs, preamble=''):
+    """A GitHub Actions workflow triggered on push and pull_request.
+
+    `jobs` maps a job name to (runs-on value, extra job lines, list of step dicts)."""
+    text = preamble + 'on: [push, pull_request]\njobs:\n'
+    for job, (runs_on, extra, steps) in jobs.items():
+        text += f'  {job}:\n    runs-on: {runs_on}\n' + extra + '    steps:\n'
+        text += ''.join(_yaml_step(step) for step in steps)
+    return text
+
+
+CI_WORKFLOW = workflow_yaml(
+    {
+        'test': (
+            'ubuntu-latest',
+            '',
+            [
+                {'uses': 'actions/checkout@v4'},
+                {'name': 'Install system deps', 'run': 'sudo apt-get install -y ffmpeg'},
+                {'name': 'Install', 'run': 'npm ci'},
+                {'name': 'Lint', 'run': 'npm run lint'},
+                {'name': 'Test', 'run': 'npm test\necho done'},
+                {'name': 'Matrix thing', 'run': 'echo ${{ matrix.os }}'},
+                {'name': 'Deploy', 'if': "github.ref == 'refs/heads/main'", 'run': './deploy.sh'},
+                {'name': 'Publish', 'run': 'npm publish'},
+            ],
+        )
+    },
+    preamble='\nname: CI\n',
+)
+
+# A job meant for another OS cannot pass here: once a macos-latest install smoke test hung on a
+# Linux VPS and held up pushing a README edit. Those jobs belong to real CI runners.
+MULTI_OS_WORKFLOW = workflow_yaml(
+    {
+        'linux': ('ubuntu-latest', '', [{'run': 'make test'}]),
+        'mac': ('macos-latest', '', [{'run': 'bash packaging/macos/bootstrap.sh'}]),
+        'win': ('[self-hosted, windows-2022]', '', [{'run': './build.ps1'}]),
+        'mixed': (
+            'ubuntu-latest',
+            '',
+            [{'shell': 'pwsh', 'run': 'Get-ChildItem'}, {'run': 'echo linux-step'}],
+        ),
+        'matrix': (
+            '${{ matrix.os }}',
+            '    strategy:\n      matrix:\n        os: [macos-14, windows-latest]\n',
+            [{'run': 'echo matrix-step'}],
+        ),
+        'anywhere': ('self-hosted', '', [{'run': 'echo unknown-runner'}]),
+    }
+)
 
 FAKE_TOKEN = 'ghp_' + 'A1b2C3d4' * 5
 
-SECRET_DIFF = f"""diff --git a/config.py b/config.py
---- a/config.py
-+++ b/config.py
-@@ -1,0 +2,1 @@
-+TOKEN = "{FAKE_TOKEN}"
-diff --git a/.env b/.env
-new file mode 100644
---- /dev/null
-+++ b/.env
-@@ -0,0 +1 @@
-+X=1
-diff --git a/.env.example b/.env.example
-new file mode 100644
---- /dev/null
-+++ b/.env.example
-@@ -0,0 +1 @@
-+X=
-"""
+SECRET_DIFF = (
+    one_file_diff('config.py', f'@@ -1,0 +2,1 @@\n+TOKEN = "{FAKE_TOKEN}"\n')
+    + one_file_diff('.env', '@@ -0,0 +1 @@\n+X=1\n', change='add')
+    + one_file_diff('.env.example', '@@ -0,0 +1 @@\n+X=\n', change='add')
+)
 
-CHEAT_DIFF = """diff --git a/tests/test_x.py b/tests/test_x.py
---- a/tests/test_x.py
-+++ b/tests/test_x.py
-@@ -1,2 +1,3 @@
-+@pytest.mark.skip(reason="flaky")
- def test_a():
--def test_b():
-diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
---- a/.github/workflows/ci.yml
-+++ b/.github/workflows/ci.yml
-@@ -3 +3 @@
--      run: pytest
-+      run: pytest || true
-diff --git a/tests/test_old.py b/tests/test_old.py
-deleted file mode 100644
---- a/tests/test_old.py
-+++ /dev/null
-@@ -1 +0,0 @@
--def test_old(): pass
-diff --git a/setup.cfg b/setup.cfg
---- a/setup.cfg
-+++ b/setup.cfg
-@@ -1 +1 @@
-+fail_under = 10
-diff --git a/web/app.ts b/web/app.ts
---- a/web/app.ts
-+++ b/web/app.ts
-@@ -0,0 +1 @@
-+// @ts-nocheck
-"""
+CHEAT_DIFF = (
+    one_file_diff(
+        'tests/test_x.py',
+        '@@ -1,2 +1,3 @@\n+@pytest.mark.skip(reason="flaky")\n def test_a():\n-def test_b():\n',
+    )
+    + one_file_diff(
+        '.github/workflows/ci.yml', '@@ -3 +3 @@\n-      run: pytest\n+      run: pytest || true\n'
+    )
+    + one_file_diff('tests/test_old.py', '@@ -1 +0,0 @@\n-def test_old(): pass\n', change='delete')
+    + one_file_diff('setup.cfg', '@@ -1 +1 @@\n+fail_under = 10\n')
+    + one_file_diff('web/app.ts', '@@ -0,0 +1 @@\n+// @ts-nocheck\n')
+)
 
 # Each kind the cheat scanner must raise for CHEAT_DIFF, with the label printed for it.
 EXPECTED_CHEATS = (
@@ -405,7 +382,8 @@ check_diff_size()
 check_gate_end_to_end()
 
 print()
-if _failures:
+if not _failures:
+    print('TẤT CẢ PASS')
+else:
     print(f'FAIL {len(_failures)} test: ' + ', '.join(_failures))
     sys.exit(1)
-print('TẤT CẢ PASS')

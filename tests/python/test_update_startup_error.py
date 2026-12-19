@@ -1,14 +1,15 @@
-"""A rolled-back update says WHY the new version did not start.
+"""When an update is rolled back, the owner is told WHY the new version failed to start.
 
     python tests/run.py update_startup_error
 
-No pytest, no network, no real git, pip or server: every command is a fake, as in test_update_lui_hong.
+No pytest, no network, no real git, pip or server: every command is faked, the same way
+test_update_lui_hong does it.
 
-A new version once died at startup on Python 3.15 (TypeError in accept_guard). The updater rolled back, the
-old version's start rotated (Windows) or appended to (nohup, launchd) the same naota.log, and the screen said only
-"the new version failed". The user had to run the new version by hand in another folder to see the error. Now the
-updater reads the failed start's output before rolling back, keeps its last lines in update.log and puts the error
-line on the screen.
+The case behind it: a new version crashed at startup on Python 3.15 (a TypeError in accept_guard).
+The updater rolled back, the old version's start then rotated naota.log (Windows) or appended to
+it (nohup, launchd), and the screen only said "the new version failed", so the owner had to run
+the new version by hand in another folder to see the error. Now the updater reads what the failed
+start printed before rolling back, keeps the tail of it in update.log and shows the error line.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,23 +20,20 @@ from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-startup-error-')
 
-import update_state as us  # noqa: E402
+import update_state  # noqa: E402
 import updater  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, detail=''):
+    trailer = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + trailer)
+    if not passed:
+        failed_labels.append(label)
 
 
-PY315 = """INFO:     Started server process [4242]
+PY315_CRASH = """INFO:     Started server process [4242]
 Traceback (most recent call last):
   File "C:\\\\Naota\\\\server\\\\main.py", line 30101, in <module>
     uvicorn.run(app, host=host, port=port)
@@ -44,218 +42,232 @@ Traceback (most recent call last):
     ~~~~~~~~~~~~~~~~~~~~~~~~~^
 TypeError: _start_serving() got an unexpected keyword argument 'context'
 """
-OLD_LOG = ''.join(f'INFO:     old line {i}\n' for i in range(200)) + (
-    'Traceback (most recent call last):\n  File "x.py", line 1\nValueError: an old error from last week\n'
+CRASH_CAUSE = "TypeError: _start_serving() got an unexpected keyword argument 'context'"
+OLD_VERSION_RUNNING = 'INFO:     Uvicorn running on http://127.0.0.1:7777\n'
+STALE_LOG = ''.join(f'INFO:     old line {i}\n' for i in range(200))
+STALE_LOG += 'Traceback (most recent call last):\n  File "x.py", line 1\n'
+STALE_LOG += 'ValueError: an old error from last week\n'
+UPDATER_ARGS = [
+    'updater.py',
+    '--old-sha',
+    'old1234567890abcdef',
+    '--old-version',
+    '0.645.4',
+    '--target',
+    '9.9.9',
+    '--port',
+    '7777',
+    '--systemd-worker',
+]
+PATCHED_NAMES = (
+    'run',
+    'poll_health',
+    'start_server',
+    'stop_server',
+    'service_mode',
+    'read_current_version',
+    'git_dirty',
+    'pip_install',
+    '_server_log_files',
+    '_read_journal',
 )
 
 
-class FakeResult:
+class CommandResult:
     def __init__(self, rc=0, out='', err=''):
-        self.returncode, self.stdout, self.stderr = rc, out, err
+        self.returncode = rc
+        self.stdout = out
+        self.stderr = err
 
 
-def update_that_fails(log_file, on_start, *, mode='nohup', journal=''):
-    """Replay an update whose new version never answers /health and whose old version comes back.
+def replay_failed_update(log_file, on_start, *, mode='nohup', journal=''):
+    """Run updater.main() for an update whose new version never answers /health.
 
-    `on_start(n)` is called at each server start (1 = the new version, 2 = the old one after the rollback) and does to
-    `log_file` what that platform's start does."""
-    saved = (
-        updater.run,
-        updater.poll_health,
-        updater.start_server,
-        updater.stop_server,
-        updater.service_mode,
-        updater.read_current_version,
-        updater.git_dirty,
-        updater.pip_install,
-        updater._server_log_files,
-        updater._read_journal,
-        sys.argv,
-    )
-    starts, health = {'n': 0}, {'n': 0}
+    `on_start(number)` runs at each server start (1 is the new version, 2 is the old one after
+    the rollback) and does to `log_file` whatever that platform's start does. Returns the exit
+    code, the saved update state and the text of update.log.
+    """
+    start_count = 0
+    health_count = 0
 
-    def fake_run(cmd):
+    def run_command(cmd):
         if cmd[:2] == ['git', 'rev-parse'] and cmd[-1] == 'HEAD':
-            return FakeResult(0, 'old1234567890')
-        return FakeResult(0, '')
+            return CommandResult(0, 'old1234567890')
+        return CommandResult(0, '')
 
-    def fake_start(*_a, **_k):
-        starts['n'] += 1
-        on_start(starts['n'])
+    def start_server(*_args, **_kwargs):
+        nonlocal start_count
+        start_count += 1
+        on_start(start_count)
 
-    def fake_health(*_a, **_k):
-        health['n'] += 1
-        return health['n'] > 1  # the new version never answers, the old one does
+    def poll_health(*_args, **_kwargs):
+        nonlocal health_count
+        health_count += 1
+        return health_count > 1  # only the old version, started second, ever answers
 
-    (us.STATE_DIR / 'update.log').write_text('', encoding='utf-8')
+    fakes = {
+        'run': run_command,
+        'poll_health': poll_health,
+        'start_server': start_server,
+        'stop_server': lambda *args, **kwargs: None,
+        'service_mode': lambda *args, **kwargs: mode,
+        'read_current_version': lambda: '9.9.9',
+        'git_dirty': lambda: False,
+        'pip_install': lambda: CommandResult(0),
+        '_server_log_files': lambda: [log_file],
+        '_read_journal': lambda since: journal,
+    }
+    update_log = update_state.STATE_DIR / 'update.log'
+    update_log.write_text('', encoding='utf-8')
+    originals = {name: getattr(updater, name) for name in PATCHED_NAMES}
+    original_argv = sys.argv
     try:
-        updater.run = fake_run
-        updater.poll_health = fake_health
-        updater.start_server = fake_start
-        updater.stop_server = lambda *a, **k: None
-        updater.service_mode = lambda *a, **k: mode
-        updater.read_current_version = lambda: '9.9.9'
-        updater.git_dirty = lambda: False
-        updater.pip_install = lambda: FakeResult(0)
-        updater._server_log_files = lambda: [log_file]
-        updater._read_journal = lambda since: journal
-        sys.argv = [
-            'updater.py',
-            '--old-sha',
-            'old1234567890abcdef',
-            '--old-version',
-            '0.645.4',
-            '--target',
-            '9.9.9',
-            '--port',
-            '7777',
-            '--systemd-worker',
-        ]
-        code = updater.main()
+        for name in PATCHED_NAMES:
+            setattr(updater, name, fakes[name])
+        sys.argv = list(UPDATER_ARGS)
+        exit_code = updater.main()
     finally:
-        (
-            updater.run,
-            updater.poll_health,
-            updater.start_server,
-            updater.stop_server,
-            updater.service_mode,
-            updater.read_current_version,
-            updater.git_dirty,
-            updater.pip_install,
-            updater._server_log_files,
-            updater._read_journal,
-            sys.argv,
-        ) = saved
-    return code, us.read_state(), (us.STATE_DIR / 'update.log').read_text(encoding='utf-8')
+        for name, value in originals.items():
+            setattr(updater, name, value)
+        sys.argv = original_argv
+    return exit_code, update_state.read_state(), update_log.read_text(encoding='utf-8')
 
 
-def fresh_log(text):
-    d = Path(tempfile.mkdtemp(prefix='naota-log-'))
-    f = d / 'naota.log'
-    f.write_text(text, encoding='utf-8')
-    return f
+def log_holding(text):
+    log_file = Path(tempfile.mkdtemp(prefix='naota-log-')) / 'naota.log'
+    log_file.write_text(text, encoding='utf-8')
+    return log_file
 
 
-# ---- 1. Windows: start-naota.vbs moves naota.log aside and starts a new one at every start ----
-log1 = fresh_log(OLD_LOG)
+def append_to(log_file, text):
+    with open(log_file, 'a', encoding='utf-8') as handle:
+        handle.write(text)
 
 
-def windows_start(n):
-    rotated = log1.with_name(f'naota-{n}.log')
-    log1.replace(rotated)
-    log1.write_text(
-        PY315 if n == 1 else 'INFO:     Uvicorn running on http://127.0.0.1:7777\n',
-        encoding='utf-8',
-    )
+# Case 1, Windows: start-naota.vbs moves naota.log aside and opens a fresh one on every start.
+windows_log = log_holding(STALE_LOG)
 
 
-code, st, ulog = update_that_fails(log1, windows_start, mode='windows')
-cause = "TypeError: _start_serving() got an unexpected keyword argument 'context'"
-check(
+def windows_start(number):
+    windows_log.replace(windows_log.with_name(f'naota-{number}.log'))
+    windows_log.write_text(PY315_CRASH if number == 1 else OLD_VERSION_RUNNING, encoding='utf-8')
+
+
+exit_code, saved, update_log_text = replay_failed_update(windows_log, windows_start, mode='windows')
+expect(
     'the rollback still succeeds',
-    code == 0 and st.get('result') == 'rolled_back',
-    (code, st.get('result')),
+    exit_code == 0 and saved.get('result') == 'rolled_back',
+    (exit_code, saved.get('result')),
 )
-check('the error line of the failed start is kept', st.get('cause') == cause, st.get('cause'))
-check('and shown in the result', cause in (st.get('error') or ''), st.get('error'))
-check(
+expect(
+    'the error line of the failed start is kept',
+    saved.get('cause') == CRASH_CAUSE,
+    saved.get('cause'),
+)
+expect('and shown in the result', CRASH_CAUSE in (saved.get('error') or ''), saved.get('error'))
+expect(
     "update.log keeps the failed start's traceback",
-    'Traceback (most recent call last)' in ulog and cause in ulog,
+    'Traceback (most recent call last)' in update_log_text and CRASH_CAUSE in update_log_text,
 )
-check("not last week's error from the rotated log", 'an old error from last week' not in ulog)
+expect(
+    "not last week's error from the rotated log",
+    'an old error from last week' not in update_log_text,
+)
 
-# ---- 2. nohup / launchd: both starts append to the same naota.log ----
-log2 = fresh_log(OLD_LOG)
-
-
-def append_start(n):
-    with open(log2, 'a', encoding='utf-8') as f:
-        f.write(PY315 if n == 1 else 'INFO:     Uvicorn running on http://127.0.0.1:7777\n')
-
-
-code, st, ulog = update_that_fails(log2, append_start)
-check(
+# Case 2, nohup or launchd: both starts append to one naota.log.
+shared_log = log_holding(STALE_LOG)
+exit_code, saved, update_log_text = replay_failed_update(
+    shared_log,
+    lambda number: append_to(shared_log, PY315_CRASH if number == 1 else OLD_VERSION_RUNNING),
+)
+expect(
     "an appended log yields the new start's error, not an older one",
-    st.get('cause') == cause,
-    st.get('cause'),
+    saved.get('cause') == CRASH_CAUSE,
+    saved.get('cause'),
 )
 
-# ---- 3. No traceback: uvicorn's own error line ----
-log3 = fresh_log('')
+# Case 3, no traceback at all: uvicorn's own error line is the cause.
+busy_port_log = log_holding('')
+PORT_IN_USE = (
+    'INFO:     Started server process [7]\n'
+    'ERROR:    [Errno 98] error while attempting to bind on address '
+    "('127.0.0.1', 7777): address already in use\n"
+    'INFO:     Waiting for application shutdown.\n'
+)
 
 
-def port_taken(n):
-    if n == 1:
-        with open(log3, 'a', encoding='utf-8') as f:
-            f.write(
-                'INFO:     Started server process [7]\nERROR:    [Errno 98] error while attempting to bind on address '
-                "('127.0.0.1', 7777): address already in use\nINFO:     Waiting for application shutdown.\n"
-            )
+def port_already_taken(number):
+    if number == 1:
+        append_to(busy_port_log, PORT_IN_USE)
 
 
-code, st, ulog = update_that_fails(log3, port_taken)
-check(
+exit_code, saved, update_log_text = replay_failed_update(busy_port_log, port_already_taken)
+expect(
     'without a traceback the last error line is used',
-    '[Errno 98]' in (st.get('cause') or ''),
-    st.get('cause'),
+    '[Errno 98]' in (saved.get('cause') or ''),
+    saved.get('cause'),
 )
 
-# ---- 4. systemd: the server logs to the journal ----
-log4 = fresh_log('')
-code, st, ulog = update_that_fails(log4, lambda n: None, mode='systemd', journal=PY315)
-check("a systemd service's error comes from the journal", st.get('cause') == cause, st.get('cause'))
+# Case 4, systemd: the server writes to the journal instead of a file.
+exit_code, saved, update_log_text = replay_failed_update(
+    log_holding(''), lambda number: None, mode='systemd', journal=PY315_CRASH
+)
+expect(
+    "a systemd service's error comes from the journal",
+    saved.get('cause') == CRASH_CAUSE,
+    saved.get('cause'),
+)
 
-# ---- 5. Nothing written: the old message, no invented cause ----
-log5 = fresh_log(OLD_LOG)
-code, st, ulog = update_that_fails(log5, lambda n: None)
-check('nothing new in the log means no cause', not st.get('cause'), st.get('cause'))
-check(
+# Case 5, the failed start wrote nothing: keep the old message and invent no cause.
+exit_code, saved, update_log_text = replay_failed_update(
+    log_holding(STALE_LOG), lambda number: None
+)
+expect('nothing new in the log means no cause', not saved.get('cause'), saved.get('cause'))
+PLAIN_ROLLBACK = (
+    'Bản mới lỗi, đã tự quay về bản cũ.',
+    'The new version failed, so Naota rolled back to the old one.',
+)
+expect(
     'and the plain rolled-back message',
-    (st.get('error') or '')
-    in (
-        'Bản mới lỗi, đã tự quay về bản cũ.',
-        'The new version failed, so Naota rolled back to the old one.',
-    ),
-    st.get('error'),
+    (saved.get('error') or '') in PLAIN_ROLLBACK,
+    saved.get('error'),
 )
-check(
+expect(
     'update.log says the new version wrote nothing',
-    'wrote nothing' in ulog or 'không ghi gì' in ulog,
+    'wrote nothing' in update_log_text or 'không ghi gì' in update_log_text,
 )
 
-# ---- 6. The error line picker on its own ----
-check(
-    'ANSI colours are stripped',
-    updater.startup_error(
-        '\x1b[31mERROR\x1b[0m:    Traceback (most recent call last):\n'
-        '  File "a", line 1\nKeyError: \'x\'\n'
-    )
-    == "KeyError: 'x'",
+# Case 6, the error-line picker by itself.
+colored = '\x1b[31mERROR\x1b[0m:    Traceback (most recent call last):\n  File "a", line 1\nKeyError: \'x\'\n'
+expect('ANSI colours are stripped', updater.startup_error(colored) == "KeyError: 'x'")
+chained = (
+    'Traceback (most recent call last):\n  x\nOSError: first\n\n'
+    'During handling of the above exception, another exception occurred:\n\n'
+    'Traceback (most recent call last):\n  y\nRuntimeError: second\n'
 )
-check(
+expect(
     'a chained traceback reports the last exception',
-    updater.startup_error(
-        'Traceback (most recent call last):\n  x\nOSError: first\n\nDuring handling of the above '
-        'exception, another exception occurred:\n\nTraceback (most recent call last):\n  y\n'
-        'RuntimeError: second\n'
-    )
-    == 'RuntimeError: second',
+    updater.startup_error(chained) == 'RuntimeError: second',
 )
-check(
+expect(
     'plain INFO lines are not an error',
     updater.startup_error('INFO:     Started\nINFO:     Waiting\n') == '',
 )
 
-# ---- 7. The update screen shows it ----
-js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check(
+# Case 7, the update screen shows the cause.
+console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+expect(
     'both update screens append the cause to the rolled-back line',
-    js.count('_updCause(status.state)') == 2,
+    console_js.count('_updCause(status.state)') == 2,
 )
 for lang in ('vi', 'en'):
-    d = (ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8')
-    check(f'{lang}.json has cs.upd_rb_cause', '"cs.upd_rb_cause"' in d)
+    dictionary = (ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8')
+    expect(f'{lang}.json has cs.upd_rb_cause', '"cs.upd_rb_cause"' in dictionary)
 
 print()
-print(f'RED {len(_fails)}: ' + '; '.join(_fails) if _fails else 'GREEN: all passed')
-sys.exit(1 if _fails else 0)
+print(
+    f'RED {len(failed_labels)}: ' + '; '.join(failed_labels)
+    if failed_labels
+    else 'GREEN: all passed'
+)
+sys.exit(1 if failed_labels else 0)

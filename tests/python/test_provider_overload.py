@@ -1,11 +1,11 @@
-"""A model overloaded on the provider's side reads as such, and Naota waits long enough between tries.
+"""When the provider's model is overloaded the chat says so plainly, and retries are spaced out.
 
     python tests/run.py provider_overload      (no network)
 
-Seen in practice: a chat pinned to Gemini 3.8 Flash showed a raw block
-`Gemini 503: [{"error": {"code": 503, "message": "This model is currently experiencing high demand...` after three
-tries spent in a few seconds. The fault is Google's (the model was overloaded), but the owner could not tell that, nor
-what to do next.
+What happened: a chat fixed on Gemini 3.8 Flash printed the raw text
+`Gemini 503: [{"error": {"code": 503, "message": "This model is currently experiencing high demand...` once three
+retries had burned through a few seconds. Google was at fault (its model was overloaded), yet the owner had no way to
+see that or to know what to try next.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -17,115 +17,126 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-overload-')
 
 import engine  # noqa: E402
 
-fails = []
+failed_labels = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:300] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(name, condition, detail=''):
+    marker = 'ok   ' if condition else 'FAIL '
+    suffix = f'  [{str(detail)[:300]}]' if detail and not condition else ''
+    print(marker + name + suffix)
+    if not condition:
+        failed_labels.append(name)
 
 
+# Gemini wraps its error object in a JSON list; the body below is what it really sent.
 GEMINI_503 = (
     '[{\n  "error": {\n    "code": 503,\n    "message": "This model is currently experiencing high demand. '
     'Spikes in demand are usually temporary. Please try again later.",\n    "status": "UNAVAILABLE"\n  }\n}\n]'
 )
+anthropic_overload = '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+read_message = engine.provider_message
+
+# --- Pulling the human sentence out of each provider's error body ----------------------------
 check(
-    "Gemini's list-wrapped JSON gives its sentence",
-    engine.provider_message(GEMINI_503).startswith(
-        'This model is currently experiencing high demand'
-    ),
+    'the sentence is found inside the list Gemini wraps around its JSON',
+    read_message(GEMINI_503).startswith('This model is currently experiencing high demand'),
 )
 check(
-    'OpenAI/Anthropic shape error.message',
-    engine.provider_message(
-        '{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
-    )
-    == 'Overloaded (overloaded_error)',
+    'the error.message layout of OpenAI and Anthropic is understood',
+    read_message(anthropic_overload) == 'Overloaded (overloaded_error)',
 )
-check('a bare message key', engine.provider_message('{"message":"Bad key"}') == 'Bad key')
+check('a top level message key is read as is', read_message('{"message":"Bad key"}') == 'Bad key')
 check(
-    'plain text and broken JSON pass through',
-    engine.provider_message('upstream timeout') == 'upstream timeout'
-    and engine.provider_message('{not json') == '{not json',
+    'plain text and malformed JSON come back unchanged',
+    read_message('upstream timeout') == 'upstream timeout'
+    and read_message('{not json') == '{not json',
 )
 
-ev = engine.ev_loi_http('Gemini', 503, GEMINI_503)
+event = engine.ev_loi_http('Gemini', 503, GEMINI_503)
+chat_line = event['content']
 check(
-    "the chat line is the sentence plus Google's code, not the JSON block",
-    ev['content'].startswith('Gemini 503: This model is currently')
-    and ev['content'].endswith('(UNAVAILABLE)')
-    and '{' not in ev['content'],
-    ev['content'],
+    "the chat shows the sentence and Google's status code instead of the JSON",
+    chat_line.startswith('Gemini 503: This model is currently')
+    and chat_line.endswith('(UNAVAILABLE)')
+    and '{' not in chat_line,
+    chat_line,
 )
-check('still marked for a retry', ev.get('tam_thoi') and ev.get('ma') == 503)
+check(
+    'the event is still flagged as worth retrying', event.get('tam_thoi') and event.get('ma') == 503
+)
 
-WAITS = []
-engine._jittered_backoff = lambda attempt, **kw: (WAITS.append(kw), 0.001)[1]
-
-
-def run(make):
-    async def go():
-        return [e async for e in engine.thu_lai_khi_tam_thoi(make, so_lan=3, nhan='Gemini')]
-
-    return asyncio.run(go())
+# --- The retry loop: count, spacing and the last word ----------------------------------------
+backoff_calls = []
 
 
-CALLS = []
+def record_backoff(attempt, **options):
+    backoff_calls.append(options)
+    return 0.001
 
 
-async def always_503():
-    CALLS.append(1)
+engine._jittered_backoff = record_backoff
+
+
+def collect(make_stream):
+    async def drain():
+        stream = engine.thu_lai_khi_tam_thoi(make_stream, so_lan=3, nhan='Gemini')
+        return [item async for item in stream]
+
+    return asyncio.run(drain())
+
+
+attempts = []
+
+
+async def keeps_overloading():
+    attempts.append(1)
     yield engine.ev_loi_http('Gemini', 503, GEMINI_503)
 
 
-out = run(always_503)
-last = out[-1] if out else {}
+events = collect(keeps_overloading)
+final = events[-1] if events else {}
+final_text = final.get('content', '')
 check(
-    'three tries, then one final error',
-    len(CALLS) == 3 and len(out) == 1 and last.get('type') == 'error',
-    (CALLS, out),
+    'three attempts, then a single closing error',
+    len(attempts) == 3 and len(events) == 1 and final.get('type') == 'error',
+    (attempts, events),
 )
 check(
-    'an overload waits seconds between tries, not one',
-    all(w.get('base') == 4.0 for w in WAITS),
-    WAITS,
+    'between attempts an overload backs off by seconds, not one',
+    all(options.get('base') == 4.0 for options in backoff_calls),
+    backoff_calls,
 )
+names_provider = (
+    'quá tải phía nhà cung cấp' in final_text or 'overloaded on the provider' in final_text
+)
+suggests_switch = 'chip model' in final_text or 'model chip' in final_text
 check(
-    "the final line says it is the provider's overload and what to do",
-    (
-        'quá tải phía nhà cung cấp' in last.get('content', '')
-        or 'overloaded on the provider' in last.get('content', '')
-    )
-    and ('chip model' in last.get('content', '') or 'model chip' in last.get('content', '')),
-    last.get('content'),
+    'the closing line blames the provider overload and suggests the next step',
+    names_provider and suggests_switch,
+    final.get('content'),
 )
-check('and keeps the try count', '3' in last.get('content', ''))
+check('it also mentions how many attempts were made', '3' in final_text)
 
-WAITS.clear()
+backoff_calls.clear()
 
 
-async def bad_request():
+async def rejects_key():
     yield engine.ev_loi_http('Gemini', 400, '{"error":{"message":"API key not valid"}}')
 
 
-out = run(bad_request)
+events = collect(rejects_key)
 check(
-    'a real error is not retried and not called an overload',
-    not WAITS
-    and len(out) == 1
-    and 'quá tải' not in out[0]['content']
-    and 'overloaded' not in out[0]['content']
-    and out[0]['content'] == 'Gemini 400: API key not valid',
-    out,
+    'a genuine client error gets no retry and no overload wording',
+    not backoff_calls
+    and len(events) == 1
+    and 'quá tải' not in events[0]['content']
+    and 'overloaded' not in events[0]['content']
+    and events[0]['content'] == 'Gemini 400: API key not valid',
+    events,
 )
 
-check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
-if fails:
-    print(f'\nFAIL - test_provider_overload: {len(fails)}: ' + '; '.join(fails))
+check('this file contains no long dash', chr(0x2014) not in open(__file__, encoding='utf-8').read())
+if failed_labels:
+    print(f'\nFAIL - test_provider_overload: {len(failed_labels)}: ' + '; '.join(failed_labels))
     raise SystemExit(1)
 print('\nOK - test_provider_overload: all pass')

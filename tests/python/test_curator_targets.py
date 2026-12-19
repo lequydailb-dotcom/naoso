@@ -1,27 +1,26 @@
-"""Test: curator chỉ chạy trên brain CÒN DÙNG. Chạy tay / CI:
+"""Curator only works on brains that are still in use.
 
-    python tests/run.py curator_targets
+Run by hand or in CI with `python tests/run.py curator_targets`.
 
-Bối cảnh: danh sách learn_config['brains'] chỉ NỐI THÊM (mỗi lần chat một brain mới là
-append, không bao giờ bớt - learn.py enqueue). Mỗi vòng curator chạy LINT Wiki, tức một
-phiên agent đầy đủ, cho TỪNG brain trong danh sách. Đo thực tế: tháng 7 curator chạy 22
-lần hết 97M token trên 4 brain, trong đó 1 brain là đường dẫn không tồn tại và 2 brain
-người dùng đã bỏ gần 3 tuần.
+Why: learn_config['brains'] only ever grows. Every chat in a new brain appends it (see the
+enqueue in learn.py) and nothing removes it. Each curator round then runs a full Wiki LINT agent
+session per listed brain. One real July: 22 curator rounds burned 97M tokens over 4 brains, one of
+which was a path that no longer existed and two of which the owner had left alone for three weeks.
 
-Bẫy đã tránh: KHÔNG đo độ mới bằng mtime thư mục brain, vì chính curator ghi
-Naota/learn-log mỗi vòng - lấy mtime thư mục thì brain nào cũng "vừa hoạt động" và
-curator tự nuôi lý do chạy tiếp mãi. Chỉ đọc Memory/conversations (dấu vết người thật).
+The trap to avoid: brain folder mtime is NOT a usage signal, because the curator itself writes
+Naota/learn-log every round. Judging by folder mtime makes every brain look busy and the curator
+keeps justifying its own runs. Only Memory/conversations (left by a real person) counts.
 
-Phủ:
-- Bỏ brain có thư mục không tồn tại.
-- Bỏ brain im lặng quá stale_days.
-- Giữ brain vừa trò chuyện.
-- learn-log mới KHÔNG cứu được brain đã nguội (chốt đúng cái bẫy trên).
-- stale_days = 0 thì tắt lọc theo thời gian (vẫn bỏ brain không tồn tại).
-- Lý do bỏ qua được nêu rõ để in ra log.
+What is pinned here:
+- a brain whose folder is gone is dropped;
+- a brain silent for longer than stale_days is dropped;
+- a brain chatted in just now is kept;
+- a fresh learn-log does NOT revive a cold brain (the trap above);
+- stale_days = 0 turns the age filter off (missing folders are still dropped);
+- every skip comes with a reason that can be logged.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import os
 import re
 import sys
@@ -34,89 +33,96 @@ os.environ['NAOTA_STATE_DIR'] = _TMP
 
 import learn  # noqa: E402
 
-fails = []
+DAY = 86400
+BRAINS_DIR = Path(_TMP) / 'brains'
+failed = []
 
 
-def check(name, cond):
-    print(('  OK   ' if cond else '  FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(label, passed):
+    print(('  OK   ' if passed else '  FAIL ') + label)
+    if not passed:
+        failed.append(label)
 
 
-ROOT = Path(_TMP) / 'brains'
+def _touch_aged(folder, filename, text, age_days):
+    """Write one file under `folder` and push its mtime `age_days` into the past."""
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / filename
+    target.write_text(text, encoding='utf-8')
+    stamp = time.time() - age_days * DAY
+    os.utime(target, (stamp, stamp))
 
 
-def make_brain(name, conv_days_ago=None, learnlog_days_ago=None):
-    """Dựng brain giả. conv_days_ago=None → không có Memory/conversations."""
-    root = ROOT / name
-    (root / 'Naota').mkdir(parents=True, exist_ok=True)
-    if conv_days_ago is not None:
-        d = root / 'Memory' / 'conversations'
-        d.mkdir(parents=True, exist_ok=True)
-        f = d / '2026-07-01.md'
-        f.write_text('chat', encoding='utf-8')
-        t = time.time() - conv_days_ago * 86400
-        os.utime(f, (t, t))
-    if learnlog_days_ago is not None:
-        d = root / 'Naota' / 'learn-log'
-        d.mkdir(parents=True, exist_ok=True)
-        f = d / '2026-07-25.md'
-        f.write_text('curator ghi', encoding='utf-8')
-        t = time.time() - learnlog_days_ago * 86400
-        os.utime(f, (t, t))
-    return str(root)
+def fake_brain(name, chat_age=None, log_age=None):
+    """Build a fake brain folder. chat_age=None leaves out Memory/conversations entirely."""
+    brain = BRAINS_DIR / name
+    (brain / 'Naota').mkdir(parents=True, exist_ok=True)
+    traces = (
+        (chat_age, brain / 'Memory' / 'conversations', '2026-07-01.md', 'chat'),
+        (log_age, brain / 'Naota' / 'learn-log', '2026-07-25.md', 'curator ghi'),
+    )
+    for age, folder, filename, text in traces:
+        if age is not None:
+            _touch_aged(folder, filename, text, age)
+    return str(brain)
 
 
-b_active = make_brain('active', conv_days_ago=0)
-b_stale = make_brain('stale', conv_days_ago=21)
-# Brain nguội NHƯNG có learn-log mới tinh do chính curator vừa ghi - không được cứu nó.
-b_stale_freshlog = make_brain('stale-freshlog', conv_days_ago=30, learnlog_days_ago=0)
-b_missing = str(ROOT / 'khong-ton-tai')
+def _feature():
+    """A LearnFeature wired to stubs; brain_root hands the absolute path straight back."""
+    stubs = learn.LearnDeps(
+        build_system_prompt=lambda brain: 'SYS',
+        brain_root=lambda brain: brain,
+        brain_memory_dir=lambda brain: Path(brain) / 'Memory',
+        resolve_subfolder=lambda *a: 'Wiki',
+        aux_model=lambda: None,
+        atomic_write_text=lambda p, t: Path(p).write_text(t, encoding='utf-8'),
+        sessions_store=None,
+        state_dir=Path(_TMP),
+        readonly_tools=['Read', 'Glob', 'Grep'],
+    )
+    return learn.LearnFeature(stubs)
 
-deps = learn.LearnDeps(
-    build_system_prompt=lambda brain: 'SYS',
-    brain_root=lambda brain: brain,  # test truyền thẳng đường dẫn tuyệt đối
-    brain_memory_dir=lambda brain: Path(brain) / 'Memory',
-    resolve_subfolder=lambda *a: 'Wiki',
-    aux_model=lambda: None,
-    atomic_write_text=lambda p, t: Path(p).write_text(t, encoding='utf-8'),
-    sessions_store=None,
-    state_dir=Path(_TMP),
-    readonly_tools=['Read', 'Glob', 'Grep'],
-)
-feat = learn.LearnFeature(deps)
 
-cfg = {'brains': [b_active, b_stale, b_stale_freshlog, b_missing], 'curator': {'stale_days': 14}}
-run, skip = feat._curator_targets(cfg)
+def _targets(feature, brains, stale_days):
+    return feature._curator_targets({'brains': brains, 'curator': {'stale_days': stale_days}})
 
-check('giu brain vua tro chuyen', b_active in run)
-check('bo brain im lang 21 ngay', b_stale not in run)
-check('bo brain co thu muc khong ton tai', b_missing not in run)
-check('learn-log moi KHONG cuu duoc brain da nguoi', b_stale_freshlog not in run)
-check('chi con dung 1 brain duoc chay', len(run) == 1)
-check('neu ro ly do bo qua (3 muc)', len(skip) == 3)
-check("ly do 'khong con' cho brain thieu", any('không còn' in s for s in skip))
-check("ly do 'im lang' cho brain nguoi", any('im lặng' in s for s in skip))
 
-# stale_days = 0 → tắt lọc theo thời gian, nhưng brain không tồn tại vẫn bị bỏ
-run0, skip0 = feat._curator_targets(
-    {'brains': [b_active, b_stale, b_missing], 'curator': {'stale_days': 0}}
-)
-check('stale_days=0: giu ca brain nguoi', b_stale in run0 and b_active in run0)
-check('stale_days=0: van bo brain khong ton tai', b_missing not in run0)
+active = fake_brain('active', chat_age=0)
+cold = fake_brain('stale', chat_age=21)
+# Cold brain whose learn-log the curator itself just touched: it must stay cold.
+cold_with_new_log = fake_brain('stale-freshlog', chat_age=30, log_age=0)
+gone = str(BRAINS_DIR / 'khong-ton-tai')
 
-# Không có Memory/conversations (brain mới tinh, chưa chat lần nào) → không bị coi là nguội
-b_new = make_brain('brand-new')
-run1, _ = feat._curator_targets({'brains': [b_new], 'curator': {'stale_days': 14}})
-check('brain chua co conversations thi khong bi loai oan', b_new in run1)
+curator = _feature()
 
-# Cấu hình mặc định phải khai stale_days, và curator_tick phải đi qua bộ lọc này
-src = SERVER.joinpath('learn.py').read_text(encoding='utf-8')
-check('config mac dinh co stale_days', re.search(r'["\']stale_days["\']: 14', src) is not None)
-check('curator_tick dung bo loc', 'self._curator_targets(conf)' in src)
+picked, skipped = _targets(curator, [active, cold, cold_with_new_log, gone], 14)
+check('keeps the brain chatted in today', active in picked)
+check('drops the brain silent for 21 days', cold not in picked)
+check('drops the brain whose folder is gone', gone not in picked)
+check('a fresh learn-log does NOT revive a cold brain', cold_with_new_log not in picked)
+check('exactly one brain is left to run', len(picked) == 1)
+check('every skip has a reason (3 of them)', len(skipped) == 3)
+check("the missing brain is reported as 'không còn'", any('không còn' in s for s in skipped))
+check("the cold brain is reported as 'im lặng'", any('im lặng' in s for s in skipped))
+
+# With stale_days = 0 age no longer matters, yet a folder that is gone is still skipped.
+picked_no_age, _ = _targets(curator, [active, cold, gone], 0)
+check('stale_days=0 keeps the cold brain too', cold in picked_no_age and active in picked_no_age)
+check('stale_days=0 still drops the missing folder', gone not in picked_no_age)
+
+# A brand new brain has never been chatted in, so it has no conversations yet: not cold.
+fresh = fake_brain('brand-new')
+picked_fresh, _ = _targets(curator, [fresh], 14)
+check('a brain with no conversations yet is not dropped by mistake', fresh in picked_fresh)
+
+# The shipped defaults must declare stale_days and curator_tick must use this filter.
+learn_source = SERVER.joinpath('learn.py').read_text(encoding='utf-8')
+has_default = re.search(r'["\']stale_days["\']: 14', learn_source) is not None
+check('default config declares stale_days', has_default)
+check('curator_tick goes through the filter', 'self._curator_targets(conf)' in learn_source)
 
 print()
-if fails:
-    print(f'FAILED {len(fails)}: ' + '; '.join(fails))
+if failed:
+    print(f'FAILED {len(failed)}: ' + '; '.join(failed))
     sys.exit(1)
 print('PASS - tat ca')

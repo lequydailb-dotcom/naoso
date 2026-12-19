@@ -1,12 +1,16 @@
-"""Hòm thư tải dần: tin nhắn theo con trỏ trước/sau và danh sách theo trang.
+"""Hòm thư tải từng phần: tin nhắn lấy theo con trỏ trước/sau, danh sách hội thoại lấy theo trang.
 
     python tests/run.py hoi_thoai_tai_dan      (KHÔNG mạng)
 
-Vì sao: khung tin tải 200 tin mỗi 5 giây rồi vẽ lại toàn bộ khiến máy nặng, và danh sách chỉ lấy đúng 60 dòng. Phía server cần:
-  1. `GET /conversations/{id}/messages?limit=N` lấy N tin MỚI NHẤT, cũ trước mới sau, kèm `has_more` (còn tin cũ hơn không).
-  2. `?before=<id>` lấy các tin cũ hơn id đó, liền mạch với trang trước (không sót, không trùng) cho tới khi `has_more` hết.
-  3. `?after=<id>` chỉ lấy tin MỚI hơn id đó (nhịp 5 giây), rỗng thì vẫn trả đủ `conversation` và `bot_silence`.
-  4. Trang thứ hai của danh sách (`offset > 0`) chỉ trả các dòng, không tính lại số đếm và bộ lọc.
+Lý do: khung tin cứ 5 giây lại kéo 200 tin và vẽ lại hết nên máy ì, còn danh sách thì dừng ở 60 dòng.
+Server phải làm được:
+  1. `GET /conversations/{id}/messages?limit=N` trả N tin MỚI NHẤT theo thứ tự cũ -> mới, có cờ
+     `has_more` cho biết còn tin cũ hơn hay không.
+  2. `?before=<id>` trả phần cũ hơn id đó, nối khít với trang trước (không hụt, không lặp) cho tới
+     khi `has_more` tắt.
+  3. `?after=<id>` chỉ trả tin MỚI hơn id đó (nhịp 5 giây); không có gì mới vẫn trả đủ
+     `conversation` và `bot_silence`.
+  4. Danh sách từ trang hai (`offset > 0`) chỉ trả các dòng, không đếm lại số liệu và bộ lọc.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -15,8 +19,7 @@ import sys
 import tempfile
 import time
 
-_STATE = tempfile.mkdtemp(prefix='naota-taidan-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-taidan-')
 os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -30,178 +33,190 @@ import main  # noqa: E402
 fails = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def expect(label, passed, shown=''):
+    tail = '  [' + str(shown) + ']' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        fails.append(label)
 
 
 NOW = time.time()
 
 
-def ghi(chat, i, khach=True, typ='group'):
-    r = conversations.ghi_su_kien(
-        {
-            'channel': 'zalo_personal',
-            'account_id': 'zp1',
-            'account_name': 'Nick',
-            'bot_id': '',
-            'external_chat_id': chat,
-            'chat_type': typ,
-            'chat_title': 'Nhóm ' + chat if typ == 'group' else '',
-            'sender_type': 'customer' if khach else 'ai',
-            'sender_id': 'u1' if khach else '',
-            'sender_name': 'Lan' if khach else 'Bot',
-            'text': f'tin {i}',
-            'external_message_id': f'{chat}-{i}',
-            'created_at': NOW - 1000 + i,
-        }
-    )
-    return r['conversation_id']
+def store(chat, n, from_customer=True, kind='group'):
+    """Save message `tin n` in `chat` and return the conversation id."""
+    event = {
+        'channel': 'zalo_personal',
+        'account_id': 'zp1',
+        'account_name': 'Nick',
+        'bot_id': '',
+        'external_chat_id': chat,
+        'chat_type': kind,
+        'chat_title': 'Nhóm ' + chat if kind == 'group' else '',
+        'sender_type': 'customer' if from_customer else 'ai',
+        'sender_id': 'u1' if from_customer else '',
+        'sender_name': 'Lan' if from_customer else 'Bot',
+        'text': f'tin {n}',
+        'external_message_id': f'{chat}-{n}',
+        'created_at': NOW - 1000 + n,
+    }
+    return conversations.ghi_su_kien(event)['conversation_id']
 
 
-CID = 0
-for i in range(1, 101):
-    CID = ghi('dai', i)
+long_chat = 0
+for n in range(1, 101):
+    long_chat = store('dai', n)
 for k in range(1, 8):
-    ghi(f'c{k}', 1, typ='private')
+    store(f'c{k}', 1, kind='private')
 
-cl = TestClient(main.app)
-
-
-def tin(**qs):
-    d = cl.get(f'/conversations/{CID}/messages', params=qs).json()
-    return d, [m['text'] for m in d['messages']], [m['id'] for m in d['messages']]
+client = TestClient(main.app)
 
 
-# ---------------------------------------------------------------- 1. trang mới nhất
-d, text, ids = tin(limit=40)
-check(
+def page(**query):
+    """(body, texts, ids) of one messages request on the long chat."""
+    body = client.get(f'/conversations/{long_chat}/messages', params=query).json()
+    rows = body['messages']
+    return body, [row['text'] for row in rows], [row['id'] for row in rows]
+
+
+def conversation_list(**query):
+    return client.get('/conversations', params=query).json()
+
+
+# 1. Newest page first.
+body, texts, ids = page(limit=40)
+expect(
     'mặc định lấy tin MỚI NHẤT, cũ trước mới sau',
-    text[0] == 'tin 61' and text[-1] == 'tin 100' and ids == sorted(ids),
-    (text[0], text[-1]),
+    texts[0] == 'tin 61' and texts[-1] == 'tin 100' and ids == sorted(ids),
+    (texts[0], texts[-1]),
 )
-check('has_more: còn tin cũ hơn', d['has_more'] is True)
-check(
+expect('has_more: còn tin cũ hơn', body['has_more'] is True)
+expect(
     'vẫn trả conversation, bot_silence và bot_running như cũ',
-    'conversation' in d and 'bot_silence' in d and 'bot_running' in d,
+    all(key in body for key in ('conversation', 'bot_silence', 'bot_running')),
 )
 
-# ---------------------------------------------------------------- 2. kéo lùi, liền mạch
-tat_ca = list(text)
-truoc = ids[0]
-vong = 0
+# 2. Walk backwards page by page; the pages must join without gaps.
+collected = list(texts)
+cursor = ids[0]
+older_pages = 0
 while True:
-    d, t2, i2 = tin(limit=40, before=truoc)
-    vong += 1
-    if not t2:
+    body, older_texts, older_ids = page(limit=40, before=cursor)
+    older_pages += 1
+    if not older_texts:
         break
-    check(f'trang cũ {vong}: toàn tin CŨ hơn con trỏ', all(x < truoc for x in i2))
-    tat_ca = t2 + tat_ca
-    truoc = i2[0]
-    if not d['has_more']:
+    expect(
+        f'trang cũ {older_pages}: toàn tin CŨ hơn con trỏ',
+        all(item < cursor for item in older_ids),
+    )
+    collected[:0] = older_texts
+    cursor = older_ids[0]
+    if not body['has_more']:
         break
-check(
+expect(
     'kéo lùi qua 3 trang thì đủ 100 tin, không sót không trùng, đúng thứ tự',
-    tat_ca == [f'tin {i}' for i in range(1, 101)],
-    (len(tat_ca), tat_ca[:3]),
+    collected == ['tin ' + str(n) for n in range(1, 101)],
+    (len(collected), collected[:3]),
 )
-check(
+expect(
     'trang cuối cùng báo hết tin cũ (has_more sai) và không lặp vô hạn',
-    d['has_more'] is False and vong == 2,
-    vong,
+    body['has_more'] is False and older_pages == 2,
+    older_pages,
 )
-d, t3, _ = tin(limit=40, before=1)
-check('con trỏ trước tin đầu tiên thì rỗng và has_more sai', t3 == [] and d['has_more'] is False)
+body, before_first, _ = page(limit=40, before=1)
+expect(
+    'con trỏ trước tin đầu tiên thì rỗng và has_more sai',
+    before_first == [] and body['has_more'] is False,
+)
 
-# ---------------------------------------------------------------- 3. nhịp chỉ hỏi tin mới
-_, _, ids_moi_nhat = tin(limit=40)
-cuoi = ids_moi_nhat[-1]
-d, t4, _ = tin(after=cuoi, limit=200)
-check(
-    'CANARY: không có tin mới thì `after` trả rỗng nhưng VẪN đủ conversation (khung còn cập nhật chế độ, lý do bot im)',
-    t4 == [] and d['conversation']['id'] == CID and 'bot_silence' in d and 'bot_running' in d,
+# 3. The 5-second poll only asks for what is new.
+newest_id = page(limit=40)[2][-1]
+body, nothing_new, _ = page(after=newest_id, limit=200)
+expect(
+    'CANARY: không có tin mới thì `after` trả rỗng nhưng VẪN đủ conversation '
+    '(khung còn cập nhật chế độ, lý do bot im)',
+    nothing_new == []
+    and body['conversation']['id'] == long_chat
+    and 'bot_silence' in body
+    and 'bot_running' in body,
 )
-ghi('dai', 101)
-ghi('dai', 102, khach=False)
-d, t5, i5 = tin(after=cuoi, limit=200)
-check(
+store('dai', 101)
+store('dai', 102, from_customer=False)
+body, new_texts, new_ids = page(after=newest_id, limit=200)
+expect(
     '`after` chỉ trả các tin MỚI hơn con trỏ, cũ trước mới sau',
-    t5 == ['tin 101', 'tin 102'] and i5 == sorted(i5) and all(x > cuoi for x in i5),
-    t5,
+    new_texts == ['tin 101', 'tin 102']
+    and new_ids == sorted(new_ids)
+    and all(item > newest_id for item in new_ids),
+    new_texts,
 )
-check('`after` không mang has_more (đây không phải trang lùi)', d['has_more'] is False)
-d, t6, _ = tin(after=i5[-1], limit=200)
-check('đã theo kịp thì lại rỗng', t6 == [])
-d, t7, _ = tin(after=cuoi, limit=1)
-check('`after` tôn trọng limit và trả tin ngay SAU con trỏ trước', t7 == ['tin 101'], t7)
+expect('`after` không mang has_more (đây không phải trang lùi)', body['has_more'] is False)
+expect('đã theo kịp thì lại rỗng', page(after=new_ids[-1], limit=200)[1] == [])
+just_one = page(after=newest_id, limit=1)[1]
+expect(
+    '`after` tôn trọng limit và trả tin ngay SAU con trỏ trước', just_one == ['tin 101'], just_one
+)
 
-# ---------------------------------------------------------------- 4. danh sách theo trang
-p1 = cl.get('/conversations', params={'limit': 3}).json()
-check(
+# 4. The conversation list in pages.
+first_page = conversation_list(limit=3)
+expect(
     'trang đầu có đủ số đếm, bộ lọc, danh sách bot',
-    set(('items', 'stats', 'facets', 'bots', 'channels')) <= set(p1),
-    sorted(p1),
+    {'items', 'stats', 'facets', 'bots', 'channels'} <= set(first_page),
+    sorted(first_page),
 )
-p2 = cl.get('/conversations', params={'limit': 3, 'offset': 3}).json()
-check(
+second_page = conversation_list(limit=3, offset=3)
+expect(
     'CANARY: trang thứ hai (offset > 0) chỉ trả các dòng, không tính lại số đếm',
-    set(p2) == {'ok', 'items'},
-    sorted(p2),
+    set(second_page) == {'ok', 'items'},
+    sorted(second_page),
 )
-check(
+expect(
     'các dòng của trang hai vẫn đủ trường để vẽ (tên bot, cần trả lời)',
-    all('bot_name' in x and 'need_reply' in x for x in p2['items']),
+    all('bot_name' in row and 'need_reply' in row for row in second_page['items']),
 )
-tat = cl.get('/conversations', params={'limit': 50}).json()['items']
-ghep = (
-    p1['items']
-    + p2['items']
-    + cl.get('/conversations', params={'limit': 3, 'offset': 6}).json()['items']
+full_list = conversation_list(limit=50)['items']
+stitched = (
+    first_page['items'] + second_page['items'] + conversation_list(limit=3, offset=6)['items']
 )
-check(
+stitched_ids = [row['id'] for row in stitched]
+full_ids = [row['id'] for row in full_list]
+expect(
     'ghép các trang lại thì đúng danh sách đầy đủ, không sót không trùng',
-    [x['id'] for x in ghep] == [x['id'] for x in tat][: len(ghep)] and len(tat) == 8,
-    ([x['id'] for x in ghep], [x['id'] for x in tat]),
+    stitched_ids == full_ids[: len(stitched)] and len(full_list) == 8,
+    (stitched_ids, full_ids),
 )
-check(
-    'offset quá cuối thì rỗng',
-    cl.get('/conversations', params={'limit': 3, 'offset': 50}).json()['items'] == [],
-)
+expect('offset quá cuối thì rỗng', conversation_list(limit=3, offset=50)['items'] == [])
 
-# ---------------------------------------------------------------- 5. mở hội thoại một lượt
-# Opening a chat used to wait for POST /read before asking for its messages; `read=1` does both in one request.
-truoc_doc = conversations.chi_tiet(CID)['unread_count']
-d = cl.get(f'/conversations/{CID}/messages', params={'limit': 40, 'read': 1}).json()
-check('có tin chưa đọc trước khi mở (dữ liệu thử đúng)', truoc_doc > 0, truoc_doc)
-check(
+# 5. Opening a chat in a single request. It used to wait for POST /read before fetching messages;
+# `read=1` now does both at once.
+unread_before = conversations.chi_tiet(long_chat)['unread_count']
+opened = client.get(f'/conversations/{long_chat}/messages', params={'limit': 40, 'read': 1}).json()
+expect('có tin chưa đọc trước khi mở (dữ liệu thử đúng)', unread_before > 0, unread_before)
+expect(
     'read=1 đánh dấu đã đọc TRƯỚC khi trả, nên trạng thái trả về đã là đã đọc',
-    d['conversation']['unread_count'] == 0 and conversations.chi_tiet(CID)['unread_count'] == 0,
-    d['conversation']['unread_count'],
+    opened['conversation']['unread_count'] == 0
+    and conversations.chi_tiet(long_chat)['unread_count'] == 0,
+    opened['conversation']['unread_count'],
 )
-check(
+expect(
     'read=1 vẫn trả đúng 40 tin mới nhất',
-    [m['text'] for m in d['messages']][-1] == 'tin 102' and len(d['messages']) == 40,
+    opened['messages'][-1]['text'] == 'tin 102' and len(opened['messages']) == 40,
 )
-ghi('dai', 103)
-d0 = cl.get(f'/conversations/{CID}/messages', params={'after': i5[-1]}).json()
-check(
+store('dai', 103)
+client.get(f'/conversations/{long_chat}/messages', params={'after': new_ids[-1]})
+unread_after_poll = conversations.chi_tiet(long_chat)['unread_count']
+expect(
     'không có read thì không đụng số chưa đọc (nhịp 5 giây giữ nguyên hành vi cũ)',
-    conversations.chi_tiet(CID)['unread_count'] == 1,
-    conversations.chi_tiet(CID)['unread_count'],
+    unread_after_poll == 1,
+    unread_after_poll,
 )
-check(
+expect(
     'read=1 với hội thoại không có thì 404',
-    cl.get('/conversations/999999/messages', params={'read': 1}).status_code == 404,
+    client.get('/conversations/999999/messages', params={'read': 1}).status_code == 404,
 )
 
-check(
-    'không dùng em dash trong file này', chr(0x2014) not in open(__file__, encoding='utf-8').read()
-)
+with open(__file__, encoding='utf-8') as own_source:
+    expect('không dùng em dash trong file này', chr(0x2014) not in own_source.read())
 
 if fails:
     print('\nFAIL - test_hoi_thoai_tai_dan: ' + str(len(fails)) + ' lỗi: ' + ', '.join(fails))

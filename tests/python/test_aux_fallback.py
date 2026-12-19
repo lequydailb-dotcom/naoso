@@ -1,29 +1,33 @@
-"""Test router việc nền (_FallbackChain): engine phụ chết lúc CHẠY → Claude → OpenRouter
-free mạnh nhất (ca thật: Codex hết quota ChatGPT làm nhắc hẹn chết, chỉ báo ⚠ về Telegram).
-Chạy:  python tests/run.py aux_fallback    (KHÔNG mạng)."""
+"""The background router (_FallbackChain): a helper engine that dies WHILE RUNNING hands over to
+Claude, then to the strongest free OpenRouter model. The real case: Codex ran out of ChatGPT quota,
+reminders died, and the only sign was a warning on Telegram.
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
-import os, sys, tempfile, asyncio
+Run:  python tests/run.py aux_fallback    (offline)."""
+
+import _paths  # noqa: F401  (adds server/ to sys.path, see tests/python/_paths.py)
+import asyncio
+import os
+import sys
+import tempfile
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-auxfb-test-')
 
-_fails = []
-
-
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
-
-
 import aux_engine  # noqa: E402
 
+failed = []
 
-class FakeEngine:
-    """Engine giả theo hợp đồng ClaudeSDK: query() sinh dict sự kiện."""
+
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed.append(label)
+
+
+class ScriptedEngine:
+    """Follows the ClaudeSDK contract: query() yields event dicts."""
 
     def __init__(self, events=None, available=True, raise_exc=None, provider=None):
-        self.events = events or []
+        self.events = list(events or [])
         self.available = available
         self.raise_exc = raise_exc
         self.ran = 0
@@ -37,237 +41,281 @@ class FakeEngine:
     def reset_session(self):
         self.session_id = None
 
-    async def query(self, prompt):
+    async def query(self, _prompt):
         self.ran += 1
         if self.raise_exc:
             raise self.raise_exc
-        for ev in self.events:
-            yield ev
+        for event in self.events:
+            yield event
 
 
-async def collect(engine, prompt='lam viec'):
-    return [ev async for ev in engine.query(prompt)]
+def final(text):
+    return {'type': 'final', 'content': text}
 
 
-FB = aux_engine._FallbackChain
-run = asyncio.run
-FINAL = lambda s: {'type': 'final', 'content': s}
-ERR = lambda s: {'type': 'error', 'content': s}
+def error(text):
+    return {'type': 'error', 'content': text}
 
-# --- mắt 1 chạy ngon → không đụng các mắt sau ---
-codex = FakeEngine([{'type': 'tool_call', 'name': 'x'}, FINAL('xong')])
-claude = FakeEngine([FINAL('claude day')])
-evs = run(collect(FB([codex, claude])))
-check('mắt 1 ok: trả đúng sự kiện của nó', evs[-1] == FINAL('xong'))
-check('mắt 1 ok: KHÔNG chạy mắt sau', claude.ran == 0)
 
-# --- mắt 1 hết quota (ca Codex) → mắt 2 cứu ---
-codex = FakeEngine([ERR("Codex: You've hit your usage limit.")])
-claude = FakeEngine([FINAL('claude cứu')])
-evs = run(collect(FB([codex, claude])))
-check('hết quota: final đến từ Claude', evs[-1]['content'] == 'claude cứu')
+TOOL_CALL = {'type': 'tool_call', 'name': 'y'}
+
+
+def run_links(*links):
+    chain = aux_engine._FallbackChain(list(links))
+
+    async def drain():
+        return [event async for event in chain.query('lam viec')]
+
+    return asyncio.run(drain())
+
+
+def is_chain(engine):
+    return type(engine).__name__ == '_FallbackChain'
+
+
+# ---- the first link works: later links are never touched ----
+first = ScriptedEngine([{'type': 'tool_call', 'name': 'x'}, final('xong')])
+spare = ScriptedEngine([final('claude day')])
+events = run_links(first, spare)
+check('first link fine: its own events come back', events[-1] == final('xong'))
+check('first link fine: the next link does NOT run', spare.ran == 0)
+
+# ---- the first link is out of quota (the Codex case): the second one saves the job ----
+spare = ScriptedEngine([final('claude cứu')])
+events = run_links(ScriptedEngine([error("Codex: You've hit your usage limit.")]), spare)
+check('out of quota: the final comes from Claude', events[-1]['content'] == 'claude cứu')
 check(
-    'hết quota: error của mắt chết KHÔNG lọt ra ngoài', all(e.get('type') != 'error' for e in evs)
+    "out of quota: the dead link's error does NOT leak out",
+    all(event.get('type') != 'error' for event in events),
 )
-check('hết quota: Claude chạy đúng 1 lần', claude.ran == 1)
+check('out of quota: Claude runs exactly once', spare.ran == 1)
 
-# --- CHUỖI 3 MẮT: phụ chết + Claude cũng chết → OpenRouter free cứu ---
-codex = FakeEngine([ERR('quota het')])
-claude = FakeEngine(raise_exc=RuntimeError('claude cung het han muc'))
-orfree = FakeEngine([FINAL('free model cuu ca lang')], provider='openrouter')
-evs = run(collect(FB([codex, claude, orfree])))
+# ---- THREE links: helper dead, Claude dead too, free OpenRouter saves it ----
+helper = ScriptedEngine([error('quota het')])
+claude = ScriptedEngine(raise_exc=RuntimeError('claude cung het han muc'))
+free_model = ScriptedEngine([final('free model cuu ca lang')], provider='openrouter')
+events = run_links(helper, claude, free_model)
 check(
-    'chuỗi 3 mắt: hai mắt đầu chết, OpenRouter free cứu',
-    evs[-1]['content'] == 'free model cuu ca lang',
+    'three links: the first two die and free OpenRouter answers',
+    events[-1]['content'] == 'free model cuu ca lang',
 )
-check('chuỗi 3 mắt: cả 3 đều được thử', codex.ran == 1 and claude.ran == 1 and orfree.ran == 1)
-
-# --- mắt câm (không final) / unavailable đều coi là chết ---
-evs = run(collect(FB([FakeEngine([]), FakeEngine([FINAL('co final')])])))
-check('mắt câm: mắt sau cứu', evs[-1]['content'] == 'co final')
-# (spec 2.7): a link that already called a tool and then broke stops the chain. Running the prompt again on
-# another engine could send the message twice, so the next link must NOT run and the caller gets the error.
-after_tool = FakeEngine([FINAL('khong duoc chay')])
-evs = run(collect(FB([FakeEngine([{'type': 'tool_call', 'name': 'y'}]), after_tool])))
 check(
-    'hỏng sau khi gọi công cụ: dừng chuỗi, không chạy mắt sau',
-    after_tool.ran == 0 and evs[-1]['type'] == 'error',
+    'three links: each one is tried',
+    helper.ran == 1 and claude.ran == 1 and free_model.ran == 1,
 )
-evs = run(
-    collect(FB([FakeEngine([{'type': 'tool_call', 'name': 'y'}, ERR('quota het')]), after_tool]))
-)
-check('gọi công cụ rồi mới hết quota: vẫn dừng', after_tool.ran == 0 and evs[-1]['type'] == 'error')
 
-# --- Claude Code ends a failed turn with a FINAL flagged is_error (out of usage, API 429). That final is the
-# provider's error, not a result: the chain must try the next link, and never pass it on as a success. ---
-CLAUDE_ERR = {
+# ---- a silent link (no final) or an unavailable one counts as dead ----
+events = run_links(ScriptedEngine([]), ScriptedEngine([final('co final')]))
+check('silent link: the next one answers', events[-1]['content'] == 'co final')
+# (spec 2.7) A link that already called a tool and then broke ends the chain: replaying the prompt
+# elsewhere could send the same message twice, so the next link must NOT run and the caller gets
+# the error instead.
+must_not_run = ScriptedEngine([final('khong duoc chay')])
+events = run_links(ScriptedEngine([TOOL_CALL]), must_not_run)
+check(
+    'broken after a tool call: the chain stops, the next link stays idle',
+    must_not_run.ran == 0 and events[-1]['type'] == 'error',
+)
+events = run_links(ScriptedEngine([TOOL_CALL, error('quota het')]), must_not_run)
+check(
+    'a tool call, then out of quota: still stops',
+    must_not_run.ran == 0 and events[-1]['type'] == 'error',
+)
+
+# ---- Claude Code closes a failed turn with a FINAL marked is_error (out of usage, API 429). That
+# final is the provider's error, not a result: try the next link and never report it as success.
+CLAUDE_REFUSAL = {
     'type': 'final',
     'content': "You're out of extra usage · resets 3pm (UTC)",
     'is_error': True,
     'subtype': 'success',
 }
-rescue = FakeEngine([FINAL('next link did it')])
-evs = run(collect(FB([FakeEngine([CLAUDE_ERR]), rescue])))
-check('is_error final: next link runs', rescue.ran == 1 and evs[-1] == FINAL('next link did it'))
-check('is_error final: never passed on', all(not e.get('is_error') for e in evs))
-evs = run(collect(FB([FakeEngine([CLAUDE_ERR])])))
+rescue = ScriptedEngine([final('next link did it')])
+events = run_links(ScriptedEngine([CLAUDE_REFUSAL]), rescue)
 check(
-    'is_error final, no link left: caller gets an error carrying the provider text',
-    evs[-1]['type'] == 'error' and 'out of extra usage' in evs[-1]['content'],
+    'is_error final: the next link runs',
+    rescue.ran == 1 and events[-1] == final('next link did it'),
 )
-after_tool = FakeEngine([FINAL('khong duoc chay')])
-evs = run(collect(FB([FakeEngine([{'type': 'tool_call', 'name': 'y'}, CLAUDE_ERR]), after_tool])))
+check('is_error final: never passed on', all(not event.get('is_error') for event in events))
+events = run_links(ScriptedEngine([CLAUDE_REFUSAL]))
 check(
-    'is_error final after a tool call: chain stops with the error',
-    after_tool.ran == 0
-    and evs[-1]['type'] == 'error'
-    and 'out of extra usage' in evs[-1]['content'],
+    'is_error final with no link left: the caller gets an error with the provider text',
+    events[-1]['type'] == 'error' and 'out of extra usage' in events[-1]['content'],
 )
-silent = FakeEngine(available=False)
-evs = run(collect(FB([silent, FakeEngine([FINAL('truc tiep')])])))
+must_not_run = ScriptedEngine([final('khong duoc chay')])
+events = run_links(ScriptedEngine([TOOL_CALL, CLAUDE_REFUSAL]), must_not_run)
 check(
-    'mắt unavailable: nhảy thẳng mắt sau, không chạy mắt chết',
-    evs[-1]['content'] == 'truc tiep' and silent.ran == 0,
+    'is_error final after a tool call: the chain stops with the error',
+    must_not_run.ran == 0
+    and events[-1]['type'] == 'error'
+    and 'out of extra usage' in events[-1]['content'],
+)
+offline = ScriptedEngine(available=False)
+events = run_links(offline, ScriptedEngine([final('truc tiep')]))
+check(
+    'unavailable link: skipped straight away, never run',
+    events[-1]['content'] == 'truc tiep' and offline.ran == 0,
 )
 
-# --- cả chuỗi chết → trả error thật (không nuốt) ---
-evs = run(collect(FB([FakeEngine([ERR('quota')]), FakeEngine(available=False)])))
-check('cả chuỗi chết: lộ error để nơi gọi báo user', evs[-1]['type'] == 'error')
-
-# --- final "Not logged in" (Claude CLI chưa đăng nhập) = mắt CHẾT, không phải kết quả ---
-# Ca thật: máy chỉ đăng nhập Gemini, việc nền mặc định Claude → learn vòng nào cũng
-# nhận final "Not logged in · Please run /login" và tưởng đó là manifest.
-dead = FakeEngine([FINAL('Not logged in · Please run /login')])
-backup = FakeEngine([FINAL('nao chinh cuu')])
-evs = run(collect(FB([dead, backup])))
-check('final mất đăng nhập: mắt sau cứu', evs[-1]['content'] == 'nao chinh cuu')
+# ---- every link dead: the real error comes out instead of being swallowed ----
+events = run_links(ScriptedEngine([error('quota')]), ScriptedEngine(available=False))
 check(
-    'final mất đăng nhập: KHÔNG lọt ra ngoài',
-    all('Not logged in' not in (e.get('content') or '') for e in evs),
+    'whole chain dead: the error is surfaced for the caller to report',
+    events[-1]['type'] == 'error',
 )
-long_final = 'x' * 500 + ' please run /login'
-evs = run(
-    collect(FB([FakeEngine([FINAL(long_final)]), FakeEngine([FINAL('khong duoc dung toi')])]))
+
+# ---- a "Not logged in" final (Claude CLI never signed in) is a DEAD link, not a result ----
+# The real case: a machine signed in to Gemini only, background work defaulting to Claude, and
+# every learn pass reading "Not logged in · Please run /login" as if it were the manifest.
+backup = ScriptedEngine([final('nao chinh cuu')])
+events = run_links(ScriptedEngine([final('Not logged in · Please run /login')]), backup)
+check('signed-out final: the next link answers', events[-1]['content'] == 'nao chinh cuu')
+check(
+    'signed-out final: it does NOT leak out',
+    all('Not logged in' not in (event.get('content') or '') for event in events),
 )
-check('final DÀI nhắc chữ login vẫn là nội dung thật', evs[-1]['content'] == long_final)
-evs = run(collect(FB([FakeEngine([FINAL('Invalid API key · Please run /login')])])))
-check('cả chuỗi mất đăng nhập → lộ error', evs[-1]['type'] == 'error')
+long_answer = 'x' * 500 + ' please run /login'
+events = run_links(
+    ScriptedEngine([final(long_answer)]), ScriptedEngine([final('khong duoc dung toi')])
+)
+check(
+    'a LONG final that mentions login is still real content', events[-1]['content'] == long_answer
+)
+events = run_links(ScriptedEngine([final('Invalid API key · Please run /login')]))
+check('every link signed out: the error is surfaced', events[-1]['type'] == 'error')
 
-# --- hợp đồng attr: gán → MỌI mắt, đọc → mắt đầu; is_available OR cả chuỗi ---
-a, b, c = FakeEngine(), FakeEngine(), FakeEngine()
-w = FB([a, b, c])
-w.max_wall_s = 300
-check('gán attr đặt cho MỌI mắt', a.max_wall_s == b.max_wall_s == c.max_wall_s == 300)
-a.tag = 'reminder'
-check('đọc attr lấy từ mắt đầu', w.tag == 'reminder')
-a.available = b.available = False
-check('is_available = OR cả chuỗi', w.is_available() is True)
-c.available = False
-check('cả chuỗi tắt → is_available False', w.is_available() is False)
+# ---- attribute contract: writes go to EVERY link, reads come from the first; available if any ----
+head, middle, tail = ScriptedEngine(), ScriptedEngine(), ScriptedEngine()
+chain = aux_engine._FallbackChain([head, middle, tail])
+chain.max_wall_s = 300
+check(
+    'setting an attribute reaches EVERY link',
+    head.max_wall_s == middle.max_wall_s == tail.max_wall_s == 300,
+)
+head.tag = 'reminder'
+check('reading an attribute uses the first link', chain.tag == 'reminder')
+head.available = False
+middle.available = False
+check('is_available is true if any link is', chain.is_available() is True)
+tail.available = False
+check('every link off: is_available is False', chain.is_available() is False)
 
-# --- chấm điểm model free OpenRouter: họ mạnh thắng, cùng họ thì to thắng ---
+# ---- ranking free OpenRouter models: a stronger family wins, then the bigger size ----
 score = aux_engine._score_free_model
 check(
-    'deepseek-r1 > llama cùng cỡ',
+    'deepseek-r1 outranks a llama of similar size',
     score('deepseek/deepseek-r1:free') > score('meta-llama/llama-3.1-8b:free'),
 )
 check(
-    'cùng họ: 70b > 8b',
+    'same family: 70b outranks 8b',
     score('meta-llama/llama-3.3-70b:free') > score('meta-llama/llama-3.1-8b:free'),
 )
-check('id lạ không nổ, điểm thấp nhất', score('ai21/jamba-x:free') <= score('qwen/qwen3-32b:free'))
+check(
+    'an unknown id does not crash and ranks lowest',
+    score('ai21/jamba-x:free') <= score('qwen/qwen3-32b:free'),
+)
 
-# --- pick_openrouter_free: dùng cache khi còn hạn (không gọi mạng trong test) ---
+# ---- pick_openrouter_free reuses a fresh cache (no network in the test) ----
 aux_engine._OR_FREE_CACHE.update(ts=aux_engine.time.time(), model='test/model-cache:free')
+picked = asyncio.run(aux_engine.pick_openrouter_free('k'))
+check('a cache that has not expired is used', picked == 'test/model-cache:free')
+
+# ---- swap() builds the chain the settings call for ----
+WITH_OR_KEY = {'model': {'openrouter_key': 'sk-or-test', 'auxiliary': {}}}
+WITHOUT_KEYS = {'model': {'auxiliary': {}}}
+CLAUDE_DEFAULT = {'provider': 'anthropic-cli', 'model': ''}
+
+
+def chain_links(engine):
+    return engine._all()
+
+
+swapped = aux_engine.swap(
+    ScriptedEngine(), spec={'provider': 'openrouter', 'model': 'x/y'}, settings=WITH_OR_KEY
+)
+check('an API provider gives a fallback chain', is_chain(swapped))
+plain = ScriptedEngine()
 check(
-    'pick dùng cache còn hạn', run(aux_engine.pick_openrouter_free('k')) == 'test/model-cache:free'
+    'Claude without an OpenRouter key: the engine comes back unwrapped',
+    aux_engine.swap(plain, spec=CLAUDE_DEFAULT, settings=WITHOUT_KEYS) is plain,
+)
+swapped = aux_engine.swap(ScriptedEngine(), spec=CLAUDE_DEFAULT, settings=WITH_OR_KEY)
+check(
+    'Claude with an OpenRouter key: wrapped as [Claude, free OpenRouter]',
+    is_chain(swapped)
+    and len(chain_links(swapped)) == 2
+    and getattr(chain_links(swapped)[1], 'provider', '') == 'openrouter',
+)
+swapped = aux_engine.swap(
+    ScriptedEngine(), spec={'provider': 'openrouter', 'model': ''}, settings=WITH_OR_KEY
+)
+check(
+    'helper is openrouter with no model: the free link is not added twice',
+    is_chain(swapped) and len(chain_links(swapped)) == 2,
 )
 
-# --- swap() ghép chuỗi đúng theo cấu hình ---
-S_KEY = {'model': {'openrouter_key': 'sk-or-test', 'auxiliary': {}}}
-S_NOKEY = {'model': {'auxiliary': {}}}
-out = aux_engine.swap(FakeEngine(), spec={'provider': 'openrouter', 'model': 'x/y'}, settings=S_KEY)
-check('swap provider API → chuỗi fallback', type(out).__name__ == '_FallbackChain')
-base = FakeEngine()
-check(
-    'swap Claude KHÔNG key OpenRouter → trả nguyên engine, không bọc',
-    aux_engine.swap(base, spec={'provider': 'anthropic-cli', 'model': ''}, settings=S_NOKEY)
-    is base,
-)
-out = aux_engine.swap(FakeEngine(), spec={'provider': 'anthropic-cli', 'model': ''}, settings=S_KEY)
-check(
-    'swap Claude CÓ key OpenRouter → bọc chuỗi [Claude, OR-free]',
-    type(out).__name__ == '_FallbackChain'
-    and len(out._all()) == 2
-    and getattr(out._all()[1], 'provider', '') == 'openrouter',
-)
-out = aux_engine.swap(FakeEngine(), spec={'provider': 'openrouter', 'model': ''}, settings=S_KEY)
-check(
-    'phụ = openrouter model trống → không nhân đôi mắt or-free',
-    type(out).__name__ == '_FallbackChain' and len(out._all()) == 2,
-)
-
-# --- bộ não CHÍNH làm mắt dự phòng khi việc nền mặc định Claude (máy chỉ đăng nhập Gemini) ---
-S_MAIN_GEMINI = {
+# ---- the MAIN brain is the backup when background work defaults to Claude (Gemini-only box) ----
+MAIN_GEMINI = {
     'model': {
         'gemini_api_key': 'g-key',
         'auxiliary': {},
         'main': {'provider': 'gemini', 'model': 'gemini-2.5-flash-lite'},
     }
 }
-out = aux_engine.swap(
-    FakeEngine(), spec={'provider': 'anthropic-cli', 'model': ''}, settings=S_MAIN_GEMINI
+swapped = aux_engine.swap(ScriptedEngine(), spec=CLAUDE_DEFAULT, settings=MAIN_GEMINI)
+backup_link = (
+    chain_links(swapped)[1] if is_chain(swapped) and len(chain_links(swapped)) > 1 else None
 )
 check(
-    'aux mặc định Claude + main Gemini → chuỗi [Claude, não chính Gemini]',
-    type(out).__name__ == '_FallbackChain'
-    and len(out._all()) == 2
-    and getattr(out._all()[1], 'provider', '') == 'gemini'
-    and getattr(out._all()[1], 'model', '') == 'gemini-2.5-flash-lite',
+    'default Claude helper plus a Gemini main: chain is [Claude, main Gemini]',
+    is_chain(swapped)
+    and len(chain_links(swapped)) == 2
+    and getattr(backup_link, 'provider', '') == 'gemini'
+    and getattr(backup_link, 'model', '') == 'gemini-2.5-flash-lite',
 )
 check(
-    'main_spec đọc đúng bộ não chính',
-    aux_engine.main_spec(S_MAIN_GEMINI) == {'provider': 'gemini', 'model': 'gemini-2.5-flash-lite'},
+    'main_spec reads the main brain',
+    aux_engine.main_spec(MAIN_GEMINI) == {'provider': 'gemini', 'model': 'gemini-2.5-flash-lite'},
 )
-# main = Claude (mặc định) → không thêm mắt nào, hành vi cũ giữ nguyên (đã test ở trên).
-# main TRÙNG provider phụ → không nhân đôi mắt.
-S_BOTH_GEMINI = {
+# A Claude main (the default) adds nothing, which the cases above already cover. A main on the
+# helper's own provider must not be added a second time.
+BOTH_GEMINI = {
     'model': {
         'gemini_api_key': 'g-key',
         'auxiliary': {'provider': 'gemini', 'model': 'm1'},
         'main': {'provider': 'gemini', 'model': 'm2'},
     }
 }
-out = aux_engine.swap(FakeEngine(), settings=S_BOTH_GEMINI)
+swapped = aux_engine.swap(ScriptedEngine(), settings=BOTH_GEMINI)
 check(
-    'main trùng provider phụ → chuỗi chỉ [Gemini, Claude], không nhân đôi',
-    type(out).__name__ == '_FallbackChain' and len(out._all()) == 2,
+    'main on the same provider as the helper: just [Gemini, Claude], no duplicate',
+    is_chain(swapped) and len(chain_links(swapped)) == 2,
 )
-# main = provider không có builder nền (antigravity-cli) → bỏ qua êm, không nổ.
-S_MAIN_AGY = {'model': {'auxiliary': {}, 'main': {'provider': 'antigravity-cli', 'model': 'x'}}}
-base_agy = FakeEngine()
+# A main provider with no background builder (antigravity-cli) is skipped quietly.
+MAIN_ANTIGRAVITY = {
+    'model': {'auxiliary': {}, 'main': {'provider': 'antigravity-cli', 'model': 'x'}}
+}
+claude_only = ScriptedEngine()
 check(
-    'main không có builder nền → giữ nguyên engine Claude',
-    aux_engine.swap(base_agy, spec={'provider': 'anthropic-cli', 'model': ''}, settings=S_MAIN_AGY)
-    is base_agy,
+    'a main without a background builder leaves the Claude engine as it is',
+    aux_engine.swap(claude_only, spec=CLAUDE_DEFAULT, settings=MAIN_ANTIGRAVITY) is claude_only,
 )
 
-# --- final_loi_dang_nhap: nhận đúng mẫu, không nghi oan ---
-check('bắt câu Not logged in', aux_engine.final_loi_dang_nhap('Not logged in · Please run /login'))
+# ---- final_loi_dang_nhap spots the real patterns and nothing else ----
+signed_out = aux_engine.final_loi_dang_nhap
+check('catches Not logged in', signed_out('Not logged in · Please run /login'))
 check(
-    'bắt câu OAuth hết hạn',
-    aux_engine.final_loi_dang_nhap(
-        'Failed to authenticate: OAuth session expired and could not be refreshed'
-    ),
+    'catches an expired OAuth session',
+    signed_out('Failed to authenticate: OAuth session expired and could not be refreshed'),
 )
-check('final rỗng không phải lỗi auth', not aux_engine.final_loi_dang_nhap(''))
+check('an empty final is not a sign-in error', not signed_out(''))
 check(
-    'nội dung dài không bị nghi oan',
-    not aux_engine.final_loi_dang_nhap('bao cao ' * 100 + 'please run /login'),
+    'long content is not mistaken for one',
+    not signed_out('bao cao ' * 100 + 'please run /login'),
 )
 
 print()
-if _fails:
-    print(f'FAIL {len(_fails)} test: ' + ', '.join(_fails))
+if failed:
+    print(f'FAIL {len(failed)} test: ' + ', '.join(failed))
     sys.exit(1)
 print('TẤT CẢ PASS')

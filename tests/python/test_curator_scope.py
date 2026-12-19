@@ -1,24 +1,24 @@
-"""Test: curator chỉ soi phần wiki THẬT SỰ đổi, không quét lại cả kho mỗi vòng.
+"""Curator looks only at the wiki notes that really changed instead of rereading the whole wiki.
 
-    python tests/run.py curator_scope
+Run by hand or in CI with `python tests/run.py curator_scope`.
 
-Bối cảnh (đo trên brain thật "My Second Brain"): curator quét lại toàn bộ wiki mỗi vòng như
-chưa từng thấy, nên chi phí bám theo ĐỘ LỚN brain chứ không theo lượng thay đổi. Đầu tháng 7
-tốn 2,46M/vòng, cuối tháng 7 tốn 5,22M/vòng - gấp đôi trong ba tuần - dù số lượt chỉ tăng 16%
-(37 -> 43): ngữ cảnh mỗi lượt phình ra vì vòng nào cũng đọc lại cả kho. Trong khi thực tế
-7/14 ngày gần nhất wiki KHÔNG đổi note nào, ngày có đổi cũng chỉ 2-7 note trên 174.
+Measured on a real brain ("My Second Brain"): every curator round reread the full wiki as if it
+had never seen it, so the cost followed the SIZE of the brain, not how much had changed. Early
+July a round cost 2.46M tokens, late July 5.22M, double in three weeks, while the number of turns
+only went up 16% (37 to 43): each turn carried a bigger context because each round reread it all.
+Meanwhile on 7 of the last 14 days no wiki note changed, and busy days touched 2 to 7 of 174 notes.
 
-Phủ:
-- Lần đầu (chưa có mốc) -> quét toàn bộ.
-- Không đổi gì -> BỎ HẲN vòng (không spawn agent).
-- Có note đổi -> chỉ soi đúng những note đó.
-- Xoá/đổi tên note -> quét toàn bộ (wikilink gãy không thấy được qua mtime).
-- Đến hẹn thì vẫn quét toàn bộ (vấn đề liên-trang tích tụ dần).
-- Bỏ qua vòng thì GIỮ mốc cũ - nếu dời mốc, thay đổi trước đó bị nuốt vĩnh viễn.
-- Wiki rỗng -> bỏ qua, không spawn.
+Pinned here:
+- no baseline yet: full scan;
+- nothing changed: the round is SKIPPED (no agent is spawned);
+- some notes changed: only those notes are inspected;
+- a note deleted or renamed: full scan (a broken wikilink does not show up in mtimes);
+- the periodic full scan still happens when due (cross page problems pile up slowly);
+- a skipped round KEEPS the old baseline, otherwise earlier edits would be swallowed for good;
+- an empty wiki: skip, no agent.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
 import os
 import re
 import sys
@@ -31,13 +31,14 @@ os.environ['NAOTA_STATE_DIR'] = _TMP
 
 import learn  # noqa: E402
 
-fails = []
+DAY = 86400
+failed = []
 
 
-def check(name, cond):
-    print(('  OK   ' if cond else '  FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(label, passed):
+    print(('  OK   ' if passed else '  FAIL ') + label)
+    if not passed:
+        failed.append(label)
 
 
 BRAIN = str(Path(_TMP) / 'brain')
@@ -45,122 +46,130 @@ WIKI = Path(BRAIN) / 'Wiki'
 WIKI.mkdir(parents=True, exist_ok=True)
 
 
-def note(name, days_ago=0):
-    f = WIKI / name
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text('noi dung', encoding='utf-8')
-    t = time.time() - days_ago * 86400
-    os.utime(f, (t, t))
-    return f
+def write_note(rel, age_days=0):
+    """Create or overwrite a wiki note and date its mtime `age_days` back."""
+    target = WIKI / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('noi dung', encoding='utf-8')
+    stamp = time.time() - age_days * DAY
+    os.utime(target, (stamp, stamp))
+    return target
 
 
-deps = learn.LearnDeps(
-    build_system_prompt=lambda b: 'SYS',
-    brain_root=lambda b: b,
-    brain_memory_dir=lambda b: Path(b) / 'Memory',
-    resolve_subfolder=lambda root, pat, default: str(Path(root) / 'Wiki'),
-    aux_model=lambda: None,
-    atomic_write_text=lambda p, t: Path(p).write_text(t, encoding='utf-8'),
-    sessions_store=None,
-    state_dir=Path(_TMP),
-    readonly_tools=['Read', 'Glob', 'Grep'],
-)
-feat = learn.LearnFeature(deps)
+def _feature():
+    stubs = learn.LearnDeps(
+        build_system_prompt=lambda b: 'SYS',
+        brain_root=lambda b: b,
+        brain_memory_dir=lambda b: Path(b) / 'Memory',
+        resolve_subfolder=lambda root, pat, default: str(Path(root) / 'Wiki'),
+        aux_model=lambda: None,
+        atomic_write_text=lambda p, t: Path(p).write_text(t, encoding='utf-8'),
+        sessions_store=None,
+        state_dir=Path(_TMP),
+        readonly_tools=['Read', 'Glob', 'Grep'],
+    )
+    return learn.LearnFeature(stubs)
 
-note('a.md', days_ago=10)
-note('b.md', days_ago=10)
-note('sub/c.md', days_ago=10)
 
-# ---- 1. lần đầu: chưa có mốc -> quét toàn bộ ----
-cfg = {'curator': {'full_every_days': 30, 'state': {}}}
-s = feat._curator_scope(cfg, BRAIN)
-check('lan dau -> quet toan bo', s['mode'] == 'full')
-check('lan dau: neu ro ly do', 'lần đầu' in s['reason'])
+curator = _feature()
+config = {'curator': {'full_every_days': 30, 'state': {}}}
+marks = config['curator']['state']
 
-# ghi lại mốc như run_curator làm sau một vòng full
-now = time.time()
-cfg['curator']['state'][BRAIN] = {'last_scan': now, 'last_full': now, 'sig': s['sig'], 'n': s['n']}
 
-# ---- 2. không đổi gì -> bỏ hẳn vòng ----
-s2 = feat._curator_scope(cfg, BRAIN)
-check('khong doi gi -> BO HAN vong', s2['mode'] == 'skip')
-check('khong doi: neu ro ly do', 'không đổi' in s2['reason'])
+def scope(brain=BRAIN):
+    return curator._curator_scope(config, brain)
 
-# ---- 3. sửa 1 note -> chỉ soi note đó ----
+
+def baseline_from_disk(last_full):
+    """Record the wiki as it is on disk now, the way run_curator does after a full round."""
+    files, signature = curator._wiki_scan(BRAIN)
+    marks[BRAIN] = {
+        'last_scan': time.time(),
+        'last_full': last_full,
+        'sig': signature,
+        'n': len(files),
+    }
+
+
+for rel in ('a.md', 'b.md', 'sub/c.md'):
+    write_note(rel, age_days=10)
+
+# 1. No baseline at all yet: everything gets scanned.
+first = scope()
+check('first round scans everything', first['mode'] == 'full')
+check('first round says why', 'lần đầu' in first['reason'])
+
+# Store the baseline exactly as run_curator would after that full round.
+started = time.time()
+marks[BRAIN] = {'last_scan': started, 'last_full': started, 'sig': first['sig'], 'n': first['n']}
+
+# 2. Nothing touched since: the whole round is dropped.
+idle = scope()
+check('nothing changed: round SKIPPED', idle['mode'] == 'skip')
+check('idle round says why', 'không đổi' in idle['reason'])
+
+# 3. One note edited: only that one is looked at.
 time.sleep(0.02)
-note('b.md')
-s3 = feat._curator_scope(cfg, BRAIN)
-check('co note doi -> chi soi phan doi', s3['mode'] == 'incremental')
-check('dung 1 note trong danh sach', s3['changed'] == ['b.md'])
-check('neu ro bao nhieu tren bao nhieu', '1/3' in s3['reason'])
+write_note('b.md')
+one_edit = scope()
+check('an edited note gives an incremental round', one_edit['mode'] == 'incremental')
+check('the list holds exactly that note', one_edit['changed'] == ['b.md'])
+check('the reason gives changed out of total', '1/3' in one_edit['reason'])
 
-# note mới cũng phải bị bắt
+# A newly created note has to be caught as well.
 time.sleep(0.02)
-note('moi.md')
-s4 = feat._curator_scope(cfg, BRAIN)
-check('note MOI cung bi bat', sorted(s4['changed']) == ['b.md', 'moi.md'])
-check('them note KHONG bi ep quet toan bo (viec thuong ngay)', s4['mode'] == 'incremental')
+write_note('moi.md')
+with_new = scope()
+check('a NEW note is caught too', sorted(with_new['changed']) == ['b.md', 'moi.md'])
+check('adding notes does NOT force a full scan (daily work)', with_new['mode'] == 'incremental')
 
-# ---- 4. xoá note -> quét toàn bộ (wikilink gãy) ----
-cfg['curator']['state'][BRAIN]['sig'] = s4['sig']  # coi như vòng trước đã ghi nhận
-cfg['curator']['state'][BRAIN]['n'] = s4['n']
-cfg['curator']['state'][BRAIN]['last_scan'] = time.time()
+# 4. Deleting a note forces a full scan because links to it may now be broken.
+marks[BRAIN].update(sig=with_new['sig'], n=with_new['n'], last_scan=time.time())
 (WIKI / 'moi.md').unlink()
-s5 = feat._curator_scope(cfg, BRAIN)
-check('xoa note -> quet toan bo', s5['mode'] == 'full')
-check('xoa note: neu ro vi wikilink', 'xoá' in s5['reason'] or 'đổi tên' in s5['reason'])
+after_delete = scope()
+check('deleting a note forces a full scan', after_delete['mode'] == 'full')
+check(
+    'the delete reason mentions links',
+    'xoá' in after_delete['reason'] or 'đổi tên' in after_delete['reason'],
+)
 
-# đổi tên cũng vậy (mtime của các file còn lại không đổi)
-files, sig_now = feat._wiki_scan(BRAIN)
-cfg['curator']['state'][BRAIN] = {
-    'last_scan': time.time(),
-    'last_full': time.time(),
-    'sig': sig_now,
-    'n': len(files),
-}
+# Renaming behaves the same: the remaining files keep their mtimes.
+baseline_from_disk(last_full=time.time())
 os.rename(WIKI / 'a.md', WIKI / 'a-doi-ten.md')
-check('doi ten -> quet toan bo', feat._curator_scope(cfg, BRAIN)['mode'] == 'full')
+check('renaming a note forces a full scan', scope()['mode'] == 'full')
 
-# ---- 5. đến hẹn thì vẫn quét toàn bộ ----
-files, sig_now = feat._wiki_scan(BRAIN)
-old = time.time() - 31 * 86400
-cfg['curator']['state'][BRAIN] = {
-    'last_scan': time.time(),
-    'last_full': old,
-    'sig': sig_now,
-    'n': len(files),
-}
-s6 = feat._curator_scope(cfg, BRAIN)
-check('den hen -> quet toan bo du khong doi gi', s6['mode'] == 'full')
-check('den hen: neu ro ly do', 'toàn bộ' in s6['reason'])
-# tắt được bằng full_every_days=0
-cfg['curator']['full_every_days'] = 0
-check(
-    'full_every_days=0 -> khong ep quet toan bo', feat._curator_scope(cfg, BRAIN)['mode'] == 'skip'
+# 5. When the periodic full scan is due it runs even with no change.
+baseline_from_disk(last_full=time.time() - 31 * DAY)
+overdue = scope()
+check('an overdue full scan runs although nothing changed', overdue['mode'] == 'full')
+check('the overdue reason says so', 'toàn bộ' in overdue['reason'])
+# full_every_days=0 switches the periodic scan off.
+config['curator']['full_every_days'] = 0
+check('full_every_days=0 stops forcing full scans', scope()['mode'] == 'skip')
+config['curator']['full_every_days'] = 30
+
+# 6. An empty wiki is skipped.
+empty_brain = str(Path(_TMP) / 'brain-rong')
+(Path(empty_brain) / 'Wiki').mkdir(parents=True, exist_ok=True)
+check('an empty wiki is skipped', scope(empty_brain)['mode'] == 'skip')
+
+# 7. The trap: a skipped round must leave the baseline where it was. If a skip also moved
+# last_scan to now, notes edited before it and not yet inspected would fall out of the window
+# and never be linted, without any trace.
+learn_source = SERVER.joinpath('learn.py').read_text(encoding='utf-8')
+moves_mark_only_on_scan = re.search(
+    r"if not skipped:\n(?:\s*#[^\n]*\n)*\s*mark\['last_scan'\]", learn_source
 )
-cfg['curator']['full_every_days'] = 30
-
-# ---- 6. wiki rỗng -> bỏ qua ----
-empty = str(Path(_TMP) / 'brain-rong')
-(Path(empty) / 'Wiki').mkdir(parents=True, exist_ok=True)
-check('wiki rong -> bo qua', feat._curator_scope(cfg, empty)['mode'] == 'skip')
-
-# ---- 7. BẪY: bỏ qua vòng thì phải GIỮ mốc cũ ----
-# Nếu vòng "skip" cũng dời last_scan lên hiện tại, note sửa TRƯỚC đó mà chưa kịp soi sẽ rơi ra
-# khỏi cửa sổ vĩnh viễn - im lặng mất, không bao giờ được lint.
-src = SERVER.joinpath('learn.py').read_text(encoding='utf-8')
-check(
-    'run_curator chi doi moc khi THAT SU quet',
-    re.search(r"if not skipped:\n(?:\s*#[^\n]*\n)*\s*mark\['last_scan'\]", src) is not None,
-)
-check('run_curator co goi _curator_scope', 'scope = self._curator_scope(conf, brain)' in src)
-check('prompt quet-phan-doi co dan danh sach note', 'NOTE MỚI ĐỔI:' in src)
-check('prompt quet-phan-doi cam quet ca wiki', 'KHÔNG quét lại cả wiki' in src)
-check('config mac dinh co full_every_days', re.search(r'["\']full_every_days["\']: 30', src) is not None)
-check('run_curator luu ca so luong note', "mark['n'] = scope.get('n', 0)" in src)
+check('run_curator moves the baseline only after a real scan', moves_mark_only_on_scan is not None)
+check('run_curator asks _curator_scope', 'scope = self._curator_scope(conf, brain)' in learn_source)
+check('the incremental prompt lists the notes', 'NOTE MỚI ĐỔI:' in learn_source)
+check('the incremental prompt forbids a full reread', 'KHÔNG quét lại cả wiki' in learn_source)
+default_full_days = re.search(r'["\']full_every_days["\']: 30', learn_source)
+check('default config has full_every_days', default_full_days is not None)
+check('run_curator stores the note count', "mark['n'] = scope.get('n', 0)" in learn_source)
 
 print()
-if fails:
-    print(f'FAILED {len(fails)}: ' + '; '.join(fails))
+if failed:
+    print(f'FAILED {len(failed)}: ' + '; '.join(failed))
     sys.exit(1)
 print('PASS - tat ca')

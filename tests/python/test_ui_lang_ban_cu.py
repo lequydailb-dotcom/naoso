@@ -1,6 +1,6 @@
 """Interface language after an upgrade: a fresh install follows the browser, an old one stays Vietnamese.
 
-    python tests/run.py ui_lang_ban_cu
+    python tests/run.py ui_lang_ban_cu      (no network)
 
 `locale.ui_lang` defaults to "" (nothing picked yet) so the dashboard can guess from the
 browser and store the result. The catch: installs older than the locale block have a
@@ -8,7 +8,7 @@ settings.json without that key. Reading "" there would quietly switch a Vietname
 browser happens to be in English over to the English interface.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: F401  - puts server/ on sys.path
 import json
 import os
 import sys
@@ -17,9 +17,9 @@ from pathlib import Path
 
 state_dir = Path(tempfile.mkdtemp(prefix='naota-uilang-'))
 os.environ['NAOTA_STATE_DIR'] = str(state_dir)
-import config as cfgmod  # noqa: E402
+import config  # noqa: E402
 
-cfgmod.SETTINGS_PATH = state_dir / 'settings.json'
+config.SETTINGS_PATH = state_dir / 'settings.json'
 failures = []
 
 
@@ -31,17 +31,16 @@ def check(label, passed):
 
 def stored_ui_lang():
     """Drop the settings cache and read locale.ui_lang the way the server would."""
-    cfgmod._SETTINGS_CACHE['sig'] = None
-    return (cfgmod.read_settings().get('locale') or {}).get('ui_lang')
+    config._SETTINGS_CACHE['sig'] = None
+    return (config.read_settings().get('locale') or {}).get('ui_lang')
 
 
 def ui_lang_for(settings_on_disk):
     """Put `settings_on_disk` in place (None means no file at all) and read the language."""
-    path = cfgmod.SETTINGS_PATH
-    if settings_on_disk is None:
-        path.unlink(missing_ok=True)
-    else:
-        path.write_text(json.dumps(settings_on_disk), encoding='utf-8')
+    if settings_on_disk is not None:
+        config.SETTINGS_PATH.write_text(json.dumps(settings_on_disk), encoding='utf-8')
+        return stored_ui_lang()
+    config.SETTINGS_PATH.unlink(missing_ok=True)
     return stored_ui_lang()
 
 
@@ -66,7 +65,8 @@ for label, on_disk, expected in CASES:
 # Saving through write_settings must not turn an inferred value into something else, and the
 # very first save on a fresh install has to keep the "nothing picked" state.
 ui_lang_for(None)
-cfgmod.write_settings(cfgmod.read_settings())
+fresh_settings = config.read_settings()
+config.write_settings(fresh_settings)
 check('máy mới ghi settings lần đầu -> ui_lang vẫn rỗng', stored_ui_lang() == '')
 
 print()

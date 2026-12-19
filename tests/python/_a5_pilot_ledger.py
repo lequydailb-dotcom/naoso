@@ -1,25 +1,28 @@
-"""Shared helpers of the A5 pilot runner: the per-role call ledger, matching call outcomes against
-the host's own error rules, the final verdict, evidence preservation and the pre-run source check.
-Used by `_a5_pilot_server.py`, `test_resonance_a5_pilot.py` and `test_resonance_a5_pilot_gate.py`.
+"""Building blocks of the A5 pilot runner.
 
-The ledger is one JSON file {"run_id", "caps": {"maker", "reviewer", "total"}, "calls": [...],
-"events": [...]}, written with fsync and then os.replace. Every engine call of a background job
-(one engine build for one make or review turn) RESERVES its slot in the ledger BEFORE the engine
-is built. The outcome follows the host's rules (`GoalDeps._ask`): an `error` frame, a `final`
-with `is_error` or `dua_token`, a tool call in a text-only turn, empty or oversized output, a
-login-error notice, an exception, a cancel, a missing end frame, plus the final verdict of `_ask`
-itself. `ok` is only provisional: a later error lowers it and nothing ever raises an error back
-to `ok`. Every outcome other than `ok`, and every reserved call without an outcome, CLOSES the
-ledger (it still counts as a call). A ledger that cannot be read or has a wrong shape grants no
-call and is NOT overwritten. A refused attempt is logged as a `refused` event, not as a call."""
+Shared by `_a5_pilot_server.py`, `test_resonance_a5_pilot.py` and `test_resonance_a5_pilot_gate.py`:
+the per-role call ledger, the mapping of a call's frames onto the host's own error rules, the
+acceptance verdict, evidence preservation and the source check that runs before anything else.
+
+The ledger is a single JSON document {"run_id", "caps": {"maker", "reviewer", "total"},
+"calls": [...], "events": [...]} that is rewritten through fsync plus os.replace. Each engine use
+by a background job (one engine build for one make or review turn) books its row BEFORE the engine
+exists. The row's outcome follows the rules of `GoalDeps._ask`: an `error` frame; a `final` that
+carries `is_error` or `dua_token`; a tool call during a text-only turn; empty or oversized text; a
+sign-in failure notice; an exception; a cancel; a stream with no end frame; and `_ask`'s own final
+verdict. An `ok` is provisional: a later error replaces it, while nothing turns an error back into
+`ok`. Any outcome but `ok`, or a booked row that never got an outcome, CLOSES the ledger (the row
+still counts). A ledger that is unreadable or malformed grants nothing and is left untouched. A
+refused booking goes into `events` as `refused`; it is not a call.
+"""
 
 import asyncio
+import contextlib
 import contextvars
 import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import time
@@ -30,170 +33,194 @@ _STATUS_RE = re.compile(r'^[a-z][a-z_]{0,39}$')
 
 CURRENT_CALL = contextvars.ContextVar('a5_pilot_call', default=0)
 
+_CAP_KEYS = ('maker', 'reviewer', 'total')
 
-# Per-role call ledger persisted to disk, so the pilot can prove after the fact how many
-# model calls each role really made and how each one ended.
+
+def _failure_text(error: BaseException) -> str:
+    return f'{type(error).__name__}: {str(error)[:200]}'
+
+
+def _valid_status(status) -> bool:
+    return bool(_STATUS_RE.match(str(status)))
+
+
+def _caps_ok(caps) -> bool:
+    return isinstance(caps, dict) and all(
+        type(caps.get(key)) is int and caps[key] >= 0 for key in _CAP_KEYS
+    )
+
+
+def _call_ok(position: int, row) -> bool:
+    return (
+        isinstance(row, dict)
+        and row.get('n') == position
+        and row.get('role') in ROLES
+        and isinstance(row.get('status'), str)
+        and _valid_status(row['status'])
+    )
+
+
 class RoleLedger:
+    """On-disk record of every model call per role, so the pilot can show afterwards exactly how
+    many calls each role made and how each of them ended."""
+
     def __init__(self, path, phase_caps: dict):
         self.path = Path(path)
         self.phase_caps = dict(phase_caps or {})
 
     def write(self, ledger_doc: dict) -> None:
-        tmp_path = self.path.with_suffix(self.path.suffix + '.tmp')
-        with open(tmp_path, 'w', encoding='utf-8', newline='\n') as handle:
-            handle.write(json.dumps(ledger_doc, ensure_ascii=False, indent=1))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, self.path)
+        staging = self.path.with_suffix(self.path.suffix + '.tmp')
+        with open(staging, 'w', encoding='utf-8', newline='\n') as out:
+            out.write(json.dumps(ledger_doc, ensure_ascii=False, indent=1))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(staging, self.path)
 
     def load(self) -> tuple:
+        """(document, '') when the ledger is sound, otherwise (None, reason)."""
         try:
-            ledger_doc = json.loads(self.path.read_text(encoding='utf-8'))
-        except (OSError, ValueError) as e:
-            return None, f'ledger_unreadable: {type(e).__name__}'
-        call_list = ledger_doc.get('calls') if isinstance(ledger_doc, dict) else None
-        caps = ledger_doc.get('caps') if isinstance(ledger_doc, dict) else None
-        if (
-            not isinstance(call_list, list)
-            or not isinstance(caps, dict)
-            or not isinstance(ledger_doc.get('events'), list)
-            or not all(
-                type(caps.get(k)) is int and caps[k] >= 0 for k in ('maker', 'reviewer', 'total')
-            )
-        ):
+            doc = json.loads(self.path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as error:
+            return None, f'ledger_unreadable: {type(error).__name__}'
+        if not isinstance(doc, dict):
             return None, 'ledger_bad_shape'
-        for idx, call in enumerate(call_list, 1):
-            if (
-                not isinstance(call, dict)
-                or call.get('n') != idx
-                or call.get('role') not in ROLES
-                or not isinstance(call.get('status'), str)
-                or not _STATUS_RE.match(call['status'])
-            ):
-                return None, f'ledger_bad_call_{idx}'
-        return ledger_doc, ''
+        rows = doc.get('calls')
+        if not isinstance(rows, list) or not _caps_ok(doc.get('caps')):
+            return None, 'ledger_bad_shape'
+        if not isinstance(doc.get('events'), list):
+            return None, 'ledger_bad_shape'
+        for position, row in enumerate(rows, 1):
+            if not _call_ok(position, row):
+                return None, f'ledger_bad_call_{position}'
+        return doc, ''
 
     def event(self, ledger_doc: dict, kind: str, **kw) -> None:
-        ledger_doc['events'].append({'kind': kind, 'at': time.time(), 'pid': os.getpid(), **kw})
+        entry = {'kind': kind, 'at': time.time(), 'pid': os.getpid()}
+        entry.update(kw)
+        ledger_doc['events'].append(entry)
 
-    # A slot is booked on disk BEFORE the engine is built; a blocked role gets (0, reason) and
-    # must never reach the real model.
+    def _refusal(self, doc: dict, role: str) -> str:
+        """Why `role` may not book another call right now; '' means it may."""
+        rows = doc['calls']
+        if role not in ROLES:
+            return 'role_other'
+        if any(row['status'] == 'reserved' for row in rows):
+            return 'reserved_without_outcome'
+        first_bad = next((row['status'] for row in rows if row['status'] != 'ok'), None)
+        if first_bad is not None:
+            return 'halted_after_' + first_bad
+        used = sum(1 for row in rows if row['role'] == role)
+        limits = (int(self.phase_caps.get(role, 0)), int(doc['caps'].get(role, 0)))
+        if any(used >= limit for limit in limits):
+            return f'cap_{role}'
+        if len(rows) >= int(doc['caps']['total']):
+            return 'cap_total'
+        return ''
+
     def reserve(self, role: str) -> tuple:
-        ledger_doc, problem = self.load()
+        """Book a row on disk before any engine is built. A refused role gets (0, reason) and
+        must not go anywhere near the real model."""
+        doc, problem = self.load()
         if problem:
             return 0, problem
-        why = ''
-        if role not in ROLES:
-            why = 'role_other'
-        elif any(call['status'] == 'reserved' for call in ledger_doc['calls']):
-            why = 'reserved_without_outcome'
-        elif any(call['status'] != 'ok' for call in ledger_doc['calls']):
-            why = 'halted_after_' + next(
-                call['status'] for call in ledger_doc['calls'] if call['status'] != 'ok'
-            )
-        else:
-            used = sum(1 for call in ledger_doc['calls'] if call['role'] == role)
-            if used >= int(self.phase_caps.get(role, 0)) or used >= int(
-                ledger_doc['caps'].get(role, 0)
-            ):
-                why = f'cap_{role}'
-            elif len(ledger_doc['calls']) >= int(ledger_doc['caps']['total']):
-                why = 'cap_total'
-        if why:
-            self.event(ledger_doc, 'refused', role=role, why=why, phase_caps=self.phase_caps)
-            self.write(ledger_doc)
-            return 0, why
-        call_no = len(ledger_doc['calls']) + 1
-        ledger_doc['calls'].append(
-            {
-                'n': call_no,
-                'role': role,
-                'status': 'reserved',
-                'at': time.time(),
-                'pid': os.getpid(),
-            }
-        )
-        self.write(ledger_doc)
-        return call_no, ''
+        refusal = self._refusal(doc, role)
+        if refusal:
+            self.event(doc, 'refused', role=role, why=refusal, phase_caps=self.phase_caps)
+            self.write(doc)
+            return 0, refusal
+        number = len(doc['calls']) + 1
+        row = {'n': number, 'role': role, 'status': 'reserved'}
+        row.update(at=time.time(), pid=os.getpid())
+        doc['calls'].append(row)
+        self.write(doc)
+        return number, ''
 
-    # Closing a call twice must change nothing, otherwise a late cleanup could overwrite the outcome.
-    def settle(self, call_no: int, status: str, **kw) -> None:
-        ledger_doc, problem = self.load()
-        if problem or not _STATUS_RE.match(str(status)) or status == 'reserved':
-            return
-        dirty = False
-        for call in ledger_doc['calls']:
-            if call['n'] == call_no and call['status'] == 'reserved':
-                call.update(status=status, settled_at=time.time(), **kw)
-                dirty = True
-        if dirty:
-            self.write(ledger_doc)
-
-    # Errors outrank an earlier success: the first error is kept, and an error is never upgraded
-    # back to ok or swapped for a different error.
-    def mark_bad(self, call_no: int, status: str, **kw) -> None:
-        if status in ('ok', 'reserved') or not _STATUS_RE.match(str(status)):
-            return
-        ledger_doc, problem = self.load()
+    def _update_rows(self, call_no: int, accepts, status: str, kw: dict) -> None:
+        doc, problem = self.load()
         if problem:
             return
-        dirty = False
-        for call in ledger_doc['calls']:
-            if call['n'] == call_no and call['status'] in ('reserved', 'ok'):
-                if call['status'] == 'ok':
-                    kw = {**kw, 'downgraded_from': 'ok'}
-                call.update(status=status, settled_at=time.time(), **kw)
-                dirty = True
-        if dirty:
-            self.write(ledger_doc)
+        touched = False
+        for row in doc['calls']:
+            if row['n'] != call_no or not accepts(row['status']):
+                continue
+            if row['status'] == 'ok':
+                kw = {**kw, 'downgraded_from': 'ok'}
+            row.update(status=status, settled_at=time.time(), **kw)
+            touched = True
+        if touched:
+            self.write(doc)
+
+    def settle(self, call_no: int, status: str, **kw) -> None:
+        """Give a booked row its outcome. Settling twice is a no-op, so a late cleanup can never
+        overwrite the first outcome."""
+        if status == 'reserved' or not _valid_status(status):
+            return
+        self._update_rows(call_no, lambda current: current == 'reserved', status, kw)
+
+    def mark_bad(self, call_no: int, status: str, **kw) -> None:
+        """Record a failure. It replaces a booked or provisional `ok` row; a row that already
+        failed keeps its first error and is never turned back into ok."""
+        if status in ('ok', 'reserved') or not _valid_status(status):
+            return
+        self._update_rows(call_no, lambda current: current in ('reserved', 'ok'), status, kw)
 
     def note(self, call_no: int, **kw) -> None:
-        ledger_doc, problem = self.load()
+        doc, problem = self.load()
         if problem:
             return
-        for call in ledger_doc['calls']:
-            if call['n'] == call_no:
-                call.update(**kw)
-        self.write(ledger_doc)
+        for row in doc['calls']:
+            if row['n'] == call_no:
+                row.update(**kw)
+        self.write(doc)
 
     def tripwire(self, role: str) -> None:
-        ledger_doc, problem = self.load()
-        if not problem:
-            self.event(ledger_doc, 'tripwire', role=role)
-            self.write(ledger_doc)
+        doc, problem = self.load()
+        if problem:
+            return
+        self.event(doc, 'tripwire', role=role)
+        self.write(doc)
 
 
-# Mirrors the host's rule for the final text frame (empty, too long, or a login-failure
-# message counts as an error), so the pilot judges a call the same way production does.
 def host_text_verdict(text: str) -> str:
-    t = str(text or '')
-    if not t.strip():
+    """Judge a final text the way the host does: empty, oversized or a sign-in failure notice is
+    an error, so the pilot and production agree on what failed."""
+    body = str(text or '')
+    if not body.strip():
         return 'empty_output'
-    try:
-        import resonance as _R
+    with contextlib.suppress(Exception):
+        import resonance
 
-        if len(t) > int(_R.OUTPUT_MAX_CHARS):
+        if len(body) > int(resonance.OUTPUT_MAX_CHARS):
             return 'output_too_large'
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        import aux_engine as _A
+    with contextlib.suppress(Exception):
+        import aux_engine
 
-        if _A.final_loi_dang_nhap(t):
+        if aux_engine.final_loi_dang_nhap(body):
             return 'engine_auth'
-    except Exception:  # noqa: BLE001
-        pass
     return 'ok'
 
 
-# Wraps one call's engine and applies the host's failure rules to every frame it yields.
-# Every outcome counts against the budget; any outcome other than ok closes the ledger.
+def _token_counts(frame: dict) -> dict:
+    return {
+        key: frame.get(key) for key in ('tokens_in', 'tokens_out') if frame.get(key) is not None
+    }
+
+
 class Counted:
+    """Engine wrapper for one booked call that applies the host's failure rules to each frame.
+
+    Every outcome uses up budget, and any outcome other than ok closes the ledger.
+    """
+
     def __init__(self, inner, ledger: RoleLedger, call_no: int, text_verdict=host_text_verdict):
-        object.__setattr__(self, 'inner', inner)
-        object.__setattr__(self, 'ledger', ledger)
-        object.__setattr__(self, 'n', call_no)
-        object.__setattr__(self, 'text_verdict', text_verdict)
+        # Our own attributes bypass __setattr__, which forwards everything else to the engine.
+        for name, value in (
+            ('inner', inner),
+            ('ledger', ledger),
+            ('n', call_no),
+            ('text_verdict', text_verdict),
+        ):
+            object.__setattr__(self, name, value)
 
     def __getattr__(self, k):
         return getattr(self.inner, k)
@@ -201,141 +228,133 @@ class Counted:
     def __setattr__(self, k, new_value):
         setattr(self.inner, k, new_value)
 
-    async def query(self, prompt):
-        state = {'seen': False, 'tools': 0, 'ok': False, 'at_yield': False}
+    def _judge_final(self, frame: dict, tool_calls: int):
+        """Failure status for a `final` frame, or None when it settles the call as ok."""
+        if frame.get('dua_token'):
+            return ('engine_session_race', {})
+        if frame.get('is_error'):
+            return ('engine_result_error', {'subtype': str(frame.get('subtype') or '')[:60]})
+        if tool_calls:
+            return ('tool_call_in_text_only', {})
+        verdict = self.text_verdict(frame.get('content') or '')
+        return None if verdict == 'ok' else (verdict, {})
 
-        def fail(status, **kw):
-            self.ledger.mark_bad(self.n, status, **kw)
-            state['seen'] = True
+    async def query(self, prompt):
+        tool_calls = 0
+        concluded = False  # an outcome (good or bad) is already on the ledger
+        suspended = False  # we are paused at our own `yield`, handing a frame to the caller
+
+        def fail(status, **details):
+            nonlocal concluded
+            self.ledger.mark_bad(self.n, status, **details)
+            concluded = True
 
         try:
-            async for stream_event in self.inner.query(prompt):
-                t = stream_event.get('type') if isinstance(stream_event, dict) else None
-                if t == 'tool_call':
-                    state['tools'] += 1
+            async for frame in self.inner.query(prompt):
+                kind = frame.get('type') if isinstance(frame, dict) else None
+                if kind == 'tool_call':
+                    tool_calls += 1
                     fail('tool_call_in_text_only')
-                elif t == 'error':
-                    fail('engine_error', error=str(stream_event.get('content') or '')[:300])
-                elif t == 'final':
-                    if stream_event.get('dua_token'):
-                        fail('engine_session_race')
-                    elif stream_event.get('is_error'):
-                        fail(
-                            'engine_result_error',
-                            subtype=str(stream_event.get('subtype') or '')[:60],
-                        )
-                    elif state['tools']:
-                        fail('tool_call_in_text_only')
+                elif kind == 'error':
+                    fail('engine_error', error=str(frame.get('content') or '')[:300])
+                elif kind == 'final':
+                    problem = self._judge_final(frame, tool_calls)
+                    if problem is None:
+                        self.ledger.settle(self.n, 'ok', **_token_counts(frame))
+                        concluded = True
                     else:
-                        new_value = self.text_verdict(stream_event.get('content') or '')
-                        if new_value == 'ok':
-                            self.ledger.settle(
-                                self.n,
-                                'ok',
-                                **{
-                                    k: stream_event.get(k)
-                                    for k in ('tokens_in', 'tokens_out')
-                                    if stream_event.get(k) is not None
-                                },
-                            )
-                            state['seen'] = state['ok'] = True
-                        else:
-                            fail(new_value)
-                state['at_yield'] = True
-                yield stream_event
-                state['at_yield'] = False
-        except (asyncio.CancelledError, GeneratorExit) as e:
-            if state['at_yield'] and state['seen']:
-                raise
-            if state['at_yield']:
-                fail('no_final')
-            else:
-                fail('cancelled' if isinstance(e, asyncio.CancelledError) else 'no_final')
+                        fail(problem[0], **problem[1])
+                suspended = True
+                yield frame
+                suspended = False
+        except (asyncio.CancelledError, GeneratorExit) as stop:
+            # Closed while the caller held a frame after an outcome was known: nothing to add.
+            if not (suspended and concluded):
+                cancelled = isinstance(stop, asyncio.CancelledError) and not suspended
+                fail('cancelled' if cancelled else 'no_final')
             raise
-        except Exception as e:  # noqa: BLE001
-            fail('exception', error=f'{type(e).__name__}: {str(e)[:200]}')
+        except Exception as error:  # noqa: BLE001
+            fail('exception', error=_failure_text(error))
             raise
-        if not state['seen']:
+        if not concluded:
             fail('no_final')
 
 
-# Reserve first, build second: a blocked role must not call real_factory at all.
 def wrap_factory(real_factory, ledger: RoleLedger, role_of, text_verdict=host_text_verdict):
+    """Engine factory that books the ledger first and builds second, so a refused role never
+    reaches `real_factory`."""
+
     def factory(system_prompt, tag='resonance'):
-        role = role_of(system_prompt)
-        call_no, why = ledger.reserve(role)
+        call_no, refusal = ledger.reserve(role_of(system_prompt))
         if not call_no:
-            return None, {'blocked': f'pilot_ledger:{why}'}
+            return None, {'blocked': f'pilot_ledger:{refusal}'}
         CURRENT_CALL.set(call_no)
         try:
-            engine_obj, info = real_factory(system_prompt, tag)
-        except Exception as e:  # noqa: BLE001
-            ledger.mark_bad(call_no, 'not_built', error=f'{type(e).__name__}: {str(e)[:200]}')
+            engine, info = real_factory(system_prompt, tag)
+        except Exception as error:  # noqa: BLE001
+            ledger.mark_bad(call_no, 'not_built', error=_failure_text(error))
             raise
-        if engine_obj is None:
-            ledger.mark_bad(
-                call_no,
-                'not_built',
-                info={k: str(new_value)[:200] for k, new_value in (info or {}).items()},
-            )
+        details = info or {}
+        if engine is None:
+            trimmed = {key: str(value)[:200] for key, value in details.items()}
+            ledger.mark_bad(call_no, 'not_built', info=trimmed)
             return None, info
-        ledger.note(
-            call_no,
-            engine={k: (info or {}).get(k) for k in ('provider', 'model') if (info or {}).get(k)},
-        )
-        return Counted(engine_obj, ledger, call_no, text_verdict), info
+        identity = {key: details.get(key) for key in ('provider', 'model') if details.get(key)}
+        ledger.note(call_no, engine=identity)
+        return Counted(engine, ledger, call_no, text_verdict), info
 
     return factory
 
 
-# Second layer: the host's final verdict can still be a failure after the engine looked fine,
-# and that must downgrade the ledger row of the call that was just built.
+def _host_status(code: str) -> str:
+    return 'host_' + re.sub(r'[^a-z_]', '_', code.lower())[:34]
+
+
 def wrap_ask(orig_ask, ledger: RoleLedger):
+    """Second layer on `GoalDeps._ask`: the host may still call a turn failed after the engine
+    looked fine, and then the row of the call that was just built must go down too."""
+
+    def lower(status, **details):
+        call_no = CURRENT_CALL.get()
+        if call_no:
+            ledger.mark_bad(call_no, status, **details)
+
     async def ask(self, system_prompt, prompt):
-        call_token = CURRENT_CALL.set(0)
+        scope = CURRENT_CALL.set(0)
         try:
             try:
                 reply = await orig_ask(self, system_prompt, prompt)
             except asyncio.CancelledError:
-                call_no = CURRENT_CALL.get()
-                if call_no:
-                    ledger.mark_bad(call_no, 'cancelled')
+                lower('cancelled')
                 raise
-            except Exception as e:  # noqa: BLE001
-                call_no = CURRENT_CALL.get()
-                if call_no:
-                    ledger.mark_bad(
-                        call_no, 'exception', error=f'{type(e).__name__}: {str(e)[:200]}'
-                    )
+            except Exception as error:  # noqa: BLE001
+                lower('exception', error=_failure_text(error))
                 raise
-            call_no = CURRENT_CALL.get()
             code = str(getattr(reply, 'error_code', '') or '')
-            if call_no and getattr(reply, 'called', False) and code:
-                ledger.mark_bad(
-                    call_no, 'host_' + re.sub(r'[^a-z_]', '_', code.lower())[:34], host_error=code
-                )
+            if code and getattr(reply, 'called', False):
+                lower(_host_status(code), host_error=code)
             return reply
         finally:
-            CURRENT_CALL.reset(call_token)
+            CURRENT_CALL.reset(scope)
 
     return ask
 
 
 def ledger_counts(ledger_doc: dict) -> dict:
-    call_list = ledger_doc['calls']
+    rows = ledger_doc['calls']
+    events = ledger_doc['events']
+    failed = [row for row in rows if row['status'] != 'ok']
     return {
-        'maker': sum(1 for call in call_list if call['role'] == 'maker'),
-        'reviewer': sum(1 for call in call_list if call['role'] == 'reviewer'),
-        'total': len(call_list),
-        'not_ok': [call['status'] for call in call_list if call['status'] != 'ok'],
-        'not_ok_roles': [call['role'] for call in call_list if call['status'] != 'ok'],
-        'refused': [e.get('why') for e in ledger_doc['events'] if e.get('kind') == 'refused'],
-        'tripwire': sum(1 for e in ledger_doc['events'] if e.get('kind') == 'tripwire'),
+        'maker': sum(row['role'] == 'maker' for row in rows),
+        'reviewer': sum(row['role'] == 'reviewer' for row in rows),
+        'total': len(rows),
+        'not_ok': [row['status'] for row in failed],
+        'not_ok_roles': [row['role'] for row in failed],
+        'refused': [item.get('why') for item in events if item.get('kind') == 'refused'],
+        'tripwire': sum(item.get('kind') == 'tripwire' for item in events),
     }
 
 
-# Which branch actually happened, read from the store and the ledger rather than forced by the
-# runner; equivalent signals (host refunds a call, engine blocked) map to the same branch.
 def classify(
     status: str,
     verdicts: list,
@@ -344,128 +363,126 @@ def classify(
     block_reason: str = '',
     reviewer_failed: bool = False,
 ) -> str:
-    if any(w != 'succeeded' for w in work[:1]):
+    """Name the branch that really happened, from what the store and the ledger show (the runner
+    does not force it). Equivalent signals, like the host refunding a call or the engine being
+    blocked, land on the same branch."""
+    first_work = work[0] if work else None
+    if first_work is not None and first_work != 'succeeded':
         return 'maker_error'
     if reviewer_failed:
         return 'reviewer_error'
-    if status == 'succeeded' and verdicts == ['pass']:
-        return 'pass_first'
-    if status == 'succeeded' and verdicts == ['needs_changes', 'pass']:
-        return 'one_fix_then_pass'
-    if verdicts[:2] == ['needs_changes', 'needs_changes'] and (
-        any(str(r).startswith('cap_') for r in refused)
-        or block_reason in ('budget', 'engine_blocked')
+    if status == 'succeeded':
+        if verdicts == ['pass']:
+            return 'pass_first'
+        if verdicts == ['needs_changes', 'pass']:
+            return 'one_fix_then_pass'
+    if verdicts[:2] == ['needs_changes', 'needs_changes'] and _stopped_by_cap(
+        refused, block_reason
     ):
         return 'pilot_cap_after_two_reviews'
-    if verdicts and verdicts[-1] == 'unknown':
-        return 'review_unknown'
-    if not verdicts and work and work[0] == 'succeeded':
-        return 'maker_not_met'
-    if not verdicts:
-        return 'no_review'
-    return 'other'
+    if verdicts:
+        return 'review_unknown' if verdicts[-1] == 'unknown' else 'other'
+    return 'maker_not_met' if first_work == 'succeeded' else 'no_review'
 
 
+def _stopped_by_cap(refused: list, block_reason: str) -> bool:
+    if any(str(reason).startswith('cap_') for reason in refused):
+        return True
+    return block_reason in ('budget', 'engine_blocked')
+
+
+_OPEN = {'goal': 'active', 'result': 'business_incomplete'}
+_DONE = {'goal': 'succeeded', 'result': 'pending_content_review'}
 BRANCH_RULES = {
-    'pass_first': {'calls': (1, 1), 'goal': 'succeeded', 'result': 'pending_content_review'},
-    'one_fix_then_pass': {'calls': (2, 2), 'goal': 'succeeded', 'result': 'pending_content_review'},
-    'pilot_cap_after_two_reviews': {
-        'calls': (2, 2),
-        'goal': 'active',
-        'result': 'business_incomplete',
-    },
-    'review_unknown': {'calls': (1, 1), 'goal': 'active', 'result': 'business_incomplete'},
-    'maker_not_met': {'calls': (1, 0), 'goal': 'active', 'result': 'business_incomplete'},
+    'pass_first': {'calls': (1, 1), **_DONE},
+    'one_fix_then_pass': {'calls': (2, 2), **_DONE},
+    'pilot_cap_after_two_reviews': {'calls': (2, 2), **_OPEN},
+    'review_unknown': {'calls': (1, 1), **_OPEN},
+    'maker_not_met': {'calls': (1, 0), **_OPEN},
 }
 EXIT_CODES = {'pending_content_review': 0, 'business_incomplete': 2}
 
 
-# Verdict comes only from end evidence, with the same rule for real and dry runs. A missing
-# field means "not accepted" (fail closed), never an inferred pass.
-def decide_acceptance(run_report: dict, fails: list, mode: str) -> tuple:
-    why = []
-    started = bool(run_report.get('phase_B_started'))
-    if run_report.get('stopped') and not started:
-        return 'stopped', [str(run_report['stopped'])]
-    if fails:
-        why.append(f'{len(fails)} kiểm hỏng')
-    if run_report.get('stopped'):
-        why.append('dừng sau khi việc nền đã bắt đầu: ' + str(run_report['stopped']))
-    stop = (run_report.get('phase_B') or {}).get('stop')
-    if stop not in ('goal_succeeded', 'quiet', 'goal_paused'):
-        why.append(f'giai đoạn việc nền dừng bất thường ({stop})')
-    if run_report.get('ledger_status') != 'verified':
-        why.append(f"sổ ở lần đọc cuối không xác minh được ({run_report.get('ledger_status')})")
-    lc = run_report.get('ledger_final_counts') or {}
-    if not lc:
-        why.append('không có số lượt cuối của sổ')
-    if lc.get('not_ok'):
-        why.append(f"lượt kết cục khác ok: {lc['not_ok']}")
-    if lc.get('tripwire'):
-        why.append('chạm bẫy engine')
-    if run_report.get('engine_turns_status') != 'verified':
-        why.append(
-            f"sổ lượt engine của server không xác minh được ({run_report.get('engine_turns_status')})"
+def _saved_ok(saved: list, role: str) -> int:
+    return sum(1 for item in saved if item.get('role') == role and item.get('ok') is True)
+
+
+def _branch_problems(run_report: dict, rule: dict, final_counts: dict) -> list:
+    """Ways the end evidence disagrees with what the claimed branch requires."""
+    problems = []
+    makers, reviewers = rule['calls']
+    ledger_pair = (final_counts.get('maker'), final_counts.get('reviewer'))
+    if ledger_pair != (makers, reviewers):
+        problems.append(
+            f'sổ ({ledger_pair[0]}, {ledger_pair[1]}) khác số của nhánh ({makers}, {reviewers})'
         )
-    rs = run_report.get('restart') or {}
-    if rs.get('ok') is not True:
-        why.append('dựng lại chưa kiểm hay có lượt mới')
+    store = run_report.get('store_B') or {}
+    team = store.get('team_calls') or {}
+    store_pair = ((team.get('maker') or {}).get('used'), (team.get('reviewer') or {}).get('used'))
+    if store_pair != (makers, reviewers):
+        problems.append('sổ vai của kho khác số của nhánh')
+    if (store.get('goal') or {}).get('status') != rule['goal']:
+        problems.append(f'trạng thái mục tiêu khác của nhánh ({rule["goal"]})')
+    saved = run_report.get('saved') or []
+    if _saved_ok(saved, 'maker') != makers:
+        problems.append('thiếu đầu ra đã lưu của lượt làm')
+    if _saved_ok(saved, 'reviewer') != reviewers:
+        problems.append('thiếu đầu ra đã lưu của lượt review')
+    if any(item.get('ok') is not True for item in saved):
+        problems.append('có bằng chứng lưu lỗi')
+    if rule['goal'] == 'succeeded' and not _saved_ok(saved, 'deliverable'):
+        problems.append('thiếu file đích đã lưu')
+    hashes = run_report.get('snapshot_hash_ok')
+    hashes_good = (
+        isinstance(hashes, list)
+        and len(hashes) == reviewers
+        and all(flag is True for flag in hashes)
+    )
+    if reviewers and not hashes_good:
+        problems.append('ảnh chụp review chưa băm lại đúng cho mọi lượt review')
+    return problems
+
+
+def decide_acceptance(run_report: dict, fails: list, mode: str) -> tuple:
+    """Verdict from the end evidence only, identical for real and dry runs. Any missing field
+    counts as "not accepted": the check fails closed and never guesses a pass."""
+    stopped = run_report.get('stopped')
+    if stopped and not run_report.get('phase_B_started'):
+        return 'stopped', [str(run_report['stopped'])]
+    reasons = []
+    if fails:
+        reasons.append(f'{len(fails)} kiểm hỏng')
+    if stopped:
+        reasons.append('dừng sau khi việc nền đã bắt đầu: ' + str(stopped))
+    phase_stop = (run_report.get('phase_B') or {}).get('stop')
+    if phase_stop not in ('goal_succeeded', 'quiet', 'goal_paused'):
+        reasons.append(f'giai đoạn việc nền dừng bất thường ({phase_stop})')
+    ledger_status = run_report.get('ledger_status')
+    if ledger_status != 'verified':
+        reasons.append(f'sổ ở lần đọc cuối không xác minh được ({ledger_status})')
+    final_counts = run_report.get('ledger_final_counts') or {}
+    if not final_counts:
+        reasons.append('không có số lượt cuối của sổ')
+    if final_counts.get('not_ok'):
+        reasons.append(f'lượt kết cục khác ok: {final_counts["not_ok"]}')
+    if final_counts.get('tripwire'):
+        reasons.append('chạm bẫy engine')
+    turns_status = run_report.get('engine_turns_status')
+    if turns_status != 'verified':
+        reasons.append(f'sổ lượt engine của server không xác minh được ({turns_status})')
+    if (run_report.get('restart') or {}).get('ok') is not True:
+        reasons.append('dựng lại chưa kiểm hay có lượt mới')
     if (run_report.get('preserve') or {}).get('ok') is not True:
-        why.append('bảo toàn bằng chứng lỗi')
+        reasons.append('bảo toàn bằng chứng lỗi')
     branch = run_report.get('branch')
-    branch_rule = BRANCH_RULES.get(branch)
-    if branch_rule is None:
-        why.append(f'nhánh {branch} không phải kết cục hợp lệ')
+    rule = BRANCH_RULES.get(branch)
+    if rule is None:
+        reasons.append(f'nhánh {branch} không phải kết cục hợp lệ')
     else:
-        maker_calls, reviewer_calls = branch_rule['calls']
-        if (lc.get('maker'), lc.get('reviewer')) != (maker_calls, reviewer_calls):
-            why.append(
-                f"sổ ({lc.get('maker')}, {lc.get('reviewer')}) khác số của nhánh ({maker_calls}, {reviewer_calls})"
-            )
-        tc = (run_report.get('store_B') or {}).get('team_calls') or {}
-        if ((tc.get('maker') or {}).get('used'), (tc.get('reviewer') or {}).get('used')) != (
-            maker_calls,
-            reviewer_calls,
-        ):
-            why.append('sổ vai của kho khác số của nhánh')
-        if ((run_report.get('store_B') or {}).get('goal') or {}).get('status') != branch_rule[
-            'goal'
-        ]:
-            why.append(f"trạng thái mục tiêu khác của nhánh ({branch_rule['goal']})")
-        written = run_report.get('saved') or []
-        if (
-            sum(
-                1
-                for path_text in written
-                if path_text.get('role') == 'maker' and path_text.get('ok') is True
-            )
-            != maker_calls
-        ):
-            why.append('thiếu đầu ra đã lưu của lượt làm')
-        if (
-            sum(
-                1
-                for path_text in written
-                if path_text.get('role') == 'reviewer' and path_text.get('ok') is True
-            )
-            != reviewer_calls
-        ):
-            why.append('thiếu đầu ra đã lưu của lượt review')
-        if any(path_text.get('ok') is not True for path_text in written):
-            why.append('có bằng chứng lưu lỗi')
-        if branch_rule['goal'] == 'succeeded' and not any(
-            path_text.get('role') == 'deliverable' and path_text.get('ok') is True
-            for path_text in written
-        ):
-            why.append('thiếu file đích đã lưu')
-        snap = run_report.get('snapshot_hash_ok')
-        if reviewer_calls and not (
-            isinstance(snap, list) and len(snap) == reviewer_calls and all(x is True for x in snap)
-        ):
-            why.append('ảnh chụp review chưa băm lại đúng cho mọi lượt review')
-    if why:
-        return 'technical_failed', why
-    return branch_rule['result'], []
+        reasons.extend(_branch_problems(run_report, rule, final_counts))
+    if reasons:
+        return 'technical_failed', reasons
+    return rule['result'], []
 
 
 _SECRET_RE = re.compile(
@@ -475,8 +492,8 @@ _SECRET_RE = re.compile(
 )
 
 
-# Keys and tokens must not leak from sandbox logs into the evidence folder.
 def redact(text: str) -> str:
+    """Blank out keys and tokens so sandbox logs can be copied into the evidence folder."""
     return _SECRET_RE.sub('<redacted>', str(text or ''))
 
 
@@ -484,125 +501,139 @@ def _sha_bytes(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
-# Long-path form on Windows so deep evidence folders do not hit the 260 character limit.
 def _xp(p) -> str:
-    path_text = os.path.abspath(str(p))
-    if os.name == 'nt' and not path_text.startswith('\\\\?\\'):
-        return '\\\\?\\' + path_text
-    return path_text
+    """Absolute path, in the \\\\?\\ long form on Windows so deep evidence trees stay usable."""
+    absolute = os.path.abspath(str(p))
+    long_prefix = '\\\\?\\'
+    if os.name == 'nt' and not absolute.startswith(long_prefix):
+        absolute = long_prefix + absolute
+    return absolute
 
 
-# Copy the evidence needed for review into a NEW folder, never overwriting anything. `fault`
-# lets tests simulate a copy failure for a given item.
-def preserve_sandbox(src_root: Path, dest_root: Path, required=(), fault=None) -> dict:
+def _fresh_folder(parent: Path) -> Path:
+    """`parent/sandbox`, or the first `sandbox-N` (N from 2) that does not exist yet."""
+    candidate = parent / 'sandbox'
+    suffix = 2
+    while os.path.exists(_xp(candidate)):
+        candidate = parent / f'sandbox-{suffix}'
+        suffix += 1
+    return candidate
+
+
+def _create_exclusive(target, data: bytes) -> None:
+    os.makedirs(_xp(Path(target).parent), exist_ok=True)
+    with open(_xp(target), 'xb') as out:
+        out.write(data)
+
+
+def _digest(data: bytes) -> dict:
+    return {'sha256': _sha_bytes(data), 'bytes': len(data)}
+
+
+def _sqlite_snapshot(source: Path) -> bytes:
+    """Bytes of a consistent read-only backup of `source`. The backup goes through a short temp
+    file because SQLite does not accept the long-path form."""
     import tempfile
 
-    src_root, dest_root = Path(src_root), Path(dest_root)
-    dest = dest_root / 'sandbox'
-    idx = 2
-    while os.path.exists(_xp(dest)):
-        dest = dest_root / f'sandbox-{idx}'
-        idx += 1
-    results = []
+    handle, scratch = tempfile.mkstemp(prefix='a5bk-', suffix='.sqlite3')
+    os.close(handle)
+    try:
+        reader = sqlite3.connect(Path(source).resolve().as_uri() + '?mode=ro', uri=True)
+        try:
+            writer = sqlite3.connect(scratch)
+            try:
+                reader.backup(writer)
+            finally:
+                writer.close()
+        finally:
+            reader.close()
+        return Path(scratch).read_bytes()
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(scratch)
 
-    def rec(name, src, fn):
-        it = {'name': name, 'ok': False}
+
+def preserve_sandbox(src_root: Path, dest_root: Path, required=(), fault=None) -> dict:
+    """Copy the evidence a reviewer needs into a NEW folder; nothing is ever overwritten.
+
+    `fault(name)` returning true makes the copy of that item fail, for the tests.
+    """
+    src_root = Path(src_root)
+    dest = _fresh_folder(Path(dest_root))
+    records = []
+
+    def attempt(name, source, copy):
+        entry = {'name': name, 'ok': False}
         try:
             if fault and fault(name):
                 raise OSError(f'lỗi giả lập khi chép {name}')
-            if not os.path.exists(_xp(src)):
-                it.update(
-                    missing=True,
-                    ok=name not in required,
-                    error='' if name not in required else 'thiếu',
-                )
+            if os.path.exists(_xp(source)):
+                entry.update(ok=True, **(copy() or {}))
             else:
-                out = fn()
-                it.update(ok=True, **(out or {}))
-        except Exception as e:  # noqa: BLE001
-            it['error'] = f'{type(e).__name__}: {str(e)[:200]}'
-        results.append(it)
+                needed = name in required
+                entry.update(missing=True, ok=not needed, error='thiếu' if needed else '')
+        except Exception as error:  # noqa: BLE001
+            entry['error'] = _failure_text(error)
+        records.append(entry)
 
-    def write_new(d, data: bytes):
-        os.makedirs(_xp(Path(d).parent), exist_ok=True)
-        with open(_xp(d), 'xb') as handle:
-            handle.write(data)
+    def copy_database(name):
+        source = src_root / 'state' / name
 
-    # SQLite cannot use the long-path form, so back up to a short temp file and copy the bytes.
-    def sqlite_copy(name):
-        src = src_root / 'state' / name
+        def run():
+            data = _sqlite_snapshot(source)
+            _create_exclusive(dest / 'state' / name, data)
+            return _digest(data)
 
-        def fn():
-            fd, tmp_path = tempfile.mkstemp(prefix='a5bk-', suffix='.sqlite3')
-            os.close(fd)
-            try:
-                path_text = sqlite3.connect(Path(src).resolve().as_uri() + '?mode=ro', uri=True)
-                try:
-                    t = sqlite3.connect(tmp_path)
-                    try:
-                        path_text.backup(t)
-                    finally:
-                        t.close()
-                finally:
-                    path_text.close()
-                data = Path(tmp_path).read_bytes()
-            finally:
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            write_new(dest / 'state' / name, data)
-            return {'sha256': _sha_bytes(data), 'bytes': len(data)}
+        attempt(name, source, run)
 
-        rec(name, src, fn)
-
-    def file_copy(name, src, d, transform=None):
-        def fn():
-            with open(_xp(src), 'rb') as handle:
-                data = handle.read()
+    def copy_file(name, source, target, transform=None):
+        def run():
+            with open(_xp(source), 'rb') as stream:
+                data = stream.read()
             if transform:
                 data = transform(data.decode('utf-8', errors='replace')).encode('utf-8')
-            write_new(d, data)
-            return {'sha256': _sha_bytes(data), 'bytes': len(data)}
+            _create_exclusive(target, data)
+            return _digest(data)
 
-        rec(name, src, fn)
+        attempt(name, source, run)
 
     os.makedirs(_xp(dest), exist_ok=False)
+    state = src_root / 'state'
     for name in ('resonance.sqlite3', 'conversations.db'):
-        sqlite_copy(name)
+        copy_database(name)
     for name in ('usage.json', 'usage-events.jsonl', 'settings.json'):
-        file_copy(name, src_root / 'state' / name, dest / 'state' / name)
+        copy_file(name, state / name, dest / 'state' / name)
     for log in sorted(src_root.glob('server-*.log')):
-        file_copy(log.name, log, dest / 'logs' / log.name, transform=redact)
-    if (src_root / 'dry-script.json').exists():
-        file_copy('dry-script.json', src_root / 'dry-script.json', dest / 'dry-script.json')
+        copy_file(log.name, log, dest / 'logs' / log.name, transform=redact)
+    script = src_root / 'dry-script.json'
+    if script.exists():
+        copy_file('dry-script.json', script, dest / 'dry-script.json')
     brains = src_root / 'brains'
     if brains.exists():
-        for p in sorted(brains.rglob('*')):
-            if p.is_file():
-                rel = p.relative_to(src_root).as_posix()
-                file_copy(rel, p, dest / rel)
+        for found in sorted(brains.rglob('*')):
+            if found.is_file():
+                relative = found.relative_to(src_root).as_posix()
+                copy_file(relative, found, dest / relative)
+    seen = {entry['name'] for entry in records}
     for name in required:
-        if not any(it['name'] == name for it in results):
-            results.append({'name': name, 'ok': False, 'missing': True, 'error': 'thiếu'})
-    return {'ok': all(it['ok'] for it in results), 'dest': str(dest), 'items': results}
+        if name not in seen:
+            seen.add(name)
+            records.append({'name': name, 'ok': False, 'missing': True, 'error': 'thiếu'})
+    return {'ok': all(entry['ok'] for entry in records), 'dest': str(dest), 'items': records}
 
 
-# Only a real, fully technical pass with preserved evidence and a report folder outside the
-# sandbox may be cleaned up; in every other case keep it for post-mortem.
 def may_delete_sandbox(
     mode: str, acceptance: str, preserve: dict, src_root: Path, out_dir: Path
 ) -> bool:
+    """A sandbox may go only after a non-real, technically clean pass whose evidence was saved and
+    whose report folder lives outside it. Anything else is kept for a post-mortem."""
     try:
-        inside = Path(out_dir).resolve().is_relative_to(Path(src_root).resolve())
+        report_inside = Path(out_dir).resolve().is_relative_to(Path(src_root).resolve())
     except Exception:  # noqa: BLE001
-        inside = True
-    return (
-        mode != 'real'
-        and acceptance == 'pending_content_review'
-        and (preserve or {}).get('ok') is True
-        and not inside
-    )
+        report_inside = True
+    if report_inside or mode == 'real':
+        return False
+    return acceptance == 'pending_content_review' and (preserve or {}).get('ok') is True
 
 
 DRY_FAULTS = {
@@ -612,13 +643,37 @@ DRY_FAULTS = {
 }
 
 
-# Dry-run only: injects a write failure in the finishing phase for the named scenario.
 def dry_fault(mode: str, scen: str):
-    return DRY_FAULTS.get(scen) if mode == 'dry' else None
+    """Which finishing write to break for scenario `scen`; dry runs only."""
+    if mode != 'dry':
+        return None
+    return DRY_FAULTS.get(scen)
 
 
-# Writes the final record and settles the verdict by whether the write succeeded, so a report
-# that could not be saved cannot be reported as a pass.
+_SUMMARY_KEYS = (
+    'mode',
+    'scenario',
+    'acceptance',
+    'branch',
+    'model_turns',
+    'ledger_status',
+    'engine_turns_logged',
+    'engine_turns_status',
+    'sandbox_kept',
+    'report_saved',
+)
+
+
+def _recovery_note(run_report: dict, src_root: Path, pres: dict) -> str:
+    reasons = '; '.join(run_report.get('acceptance_why') or []) or '-'
+    return (
+        f'sandbox: {src_root}\n'
+        f'bản sao bằng chứng: {pres.get("dest") or "(không có)"}\n'
+        f'kết luận: {run_report.get("acceptance")}\n'
+        f'lý do: {reasons}\n'
+    )
+
+
 def finalize_record(
     run_report: dict,
     mode: str,
@@ -630,127 +685,108 @@ def finalize_record(
     lc,
     fault=None,
 ) -> bool:
-    import sys as _sys
+    """Write the final record. The verdict depends on that write: a report that could not be
+    report_written can never come out as a pass. Returns True when the sandbox may be deleted."""
+    import sys
 
-    src_root, out_dir = Path(src_root), Path(out_dir)
-    report = out_dir / f"a5-pilot-{mode}-{scen or 'main'}.json"
-    recovery = out_dir / 'a5-pilot-recovery.txt'
-    retain = not delete
-    errors = []
+    src_root = Path(src_root)
+    out_dir = Path(out_dir)
+    report_path = out_dir / f'a5-pilot-{mode}-{scen or "main"}.json'
+    recovery_path = out_dir / 'a5-pilot-recovery.txt'
+    retain_sandbox = not delete
+    write_errors = []
 
-    def write(path, text, kind):
+    def put(path, text, kind):
         if fault == kind:
             raise PermissionError(f'lỗi giả lập khi ghi {path.name}')
         path.write_text(text, encoding='utf-8', newline='\n')
 
-    def downgrade(step, e):
-        message = f'không ghi được {step}: {type(e).__name__}: {str(e)[:200]}'
-        if message not in errors:
-            errors.append(message)
+    def record_failure(step, error):
+        message = f'không ghi được {step}: {_failure_text(error)}'
+        if message not in write_errors:
+            write_errors.append(message)
+        earlier = [why for why in (run_report.get('acceptance_why') or []) if why != message]
         run_report['acceptance'] = 'technical_failed'
-        run_report['acceptance_why'] = [
-            w for w in (run_report.get('acceptance_why') or []) if w != message
-        ] + [message]
-        run_report['record_errors'] = list(errors)
+        run_report['acceptance_why'] = earlier + [message]
+        run_report['record_errors'] = list(write_errors)
 
-    def report_text():
-        txt = json.dumps(run_report, ensure_ascii=True, indent=2) + '\n'
-        for secret in (str(src_root), str(Path.home())):
-            txt = txt.replace(json.dumps(secret)[1:-1], '<path>')
-        return txt
+    def report_body():
+        body = json.dumps(run_report, ensure_ascii=True, indent=2) + '\n'
+        for private in (str(src_root), str(Path.home())):
+            body = body.replace(json.dumps(private)[1:-1], '<path>')
+        return body
 
-    written = False
-    for _attempt in range(2):
-        run_report['sandbox_kept'] = retain
-        if retain:
+    report_written = False
+    for _round in range(2):
+        run_report['sandbox_kept'] = retain_sandbox
+        if retain_sandbox:
             try:
-                write(
-                    recovery,
-                    f"sandbox: {src_root}\nbản sao bằng chứng: {pres.get('dest') or '(không có)'}\n"
-                    f"kết luận: {run_report.get('acceptance')}\nlý do: "
-                    f"{'; '.join(run_report.get('acceptance_why') or []) or '-'}\n",
-                    'recovery',
-                )
-            except Exception as e:  # noqa: BLE001
-                downgrade('file đường khôi phục', e)
+                put(recovery_path, _recovery_note(run_report, src_root, pres), 'recovery')
+            except Exception as error:  # noqa: BLE001
+                record_failure('file đường khôi phục', error)
         run_report['report_saved'] = True
         try:
-            write(report, report_text(), 'report')
-            written = True
-            break
-        except Exception as e:  # noqa: BLE001
+            put(report_path, report_body(), 'report')
+        except Exception as error:  # noqa: BLE001
             run_report['report_saved'] = False
-            downgrade('báo cáo cuối', e)
-            retain = True
-    run_report['sandbox_kept'] = retain
-    run_report['report_saved'] = written
-    if errors:
-        line = (
-            'KHÔNG GHI ĐƯỢC HỒ SƠ CUỐI: '
-            + '; '.join(errors)
-            + f" | kết luận: {run_report['acceptance']} | "
-            f"sandbox giữ tại: {src_root}"
+            record_failure('báo cáo cuối', error)
+            retain_sandbox = True
+        else:
+            report_written = True
+            break
+    run_report['sandbox_kept'] = retain_sandbox
+    run_report['report_saved'] = report_written
+    if write_errors:
+        alarm = (
+            f'KHÔNG GHI ĐƯỢC HỒ SƠ CUỐI: {"; ".join(write_errors)}'
+            f' | kết luận: {run_report["acceptance"]} | sandbox giữ tại: {src_root}'
         )
-        print(line)
-        print(line, file=_sys.stderr)
-    if retain:
+        print(alarm)
+        print(alarm, file=sys.stderr)
+    if retain_sandbox:
         print('A5_PILOT_KEPT ' + str(src_root))
+    summary = {key: run_report.get(key) for key in _SUMMARY_KEYS}
     print(
-        'A5_PILOT '
-        + json.dumps(
-            {
-                k: run_report.get(k)
-                for k in (
-                    'mode',
-                    'scenario',
-                    'acceptance',
-                    'branch',
-                    'model_turns',
-                    'ledger_status',
-                    'engine_turns_logged',
-                    'engine_turns_status',
-                    'sandbox_kept',
-                    'report_saved',
-                )
-            },
-            ensure_ascii=False,
+        ' '.join(
+            (
+                'A5_PILOT',
+                json.dumps(summary, ensure_ascii=False),
+                'PRESERVE',
+                json.dumps((pres or {}).get('ok')),
+                'LEDGER',
+                json.dumps(lc, ensure_ascii=False),
+            )
         )
-        + ' PRESERVE '
-        + json.dumps((pres or {}).get('ok'))
-        + ' LEDGER '
-        + json.dumps(lc, ensure_ascii=False)
     )
-    return not retain
+    return not retain_sandbox
 
 
-# Runs before any model call can happen: HEAD must be the approved SHA and the tree fully clean,
-# otherwise the evidence would not describe the code that was approved.
+def _git(root: Path, args: list, timeout: int):
+    return subprocess.run(
+        ['git', *args], cwd=str(root), capture_output=True, text=True, timeout=timeout
+    )
+
+
 def preflight_source(root: Path, approved_sha: str) -> dict:
+    """Run before any model call is possible. HEAD has to be the approved commit and the tree has
+    to be clean, or the evidence would not describe the code that was signed off."""
     out = {'ok': False, 'approved': approved_sha or '', 'head': '', 'dirty': None, 'why': ''}
     try:
-        out['head'] = subprocess.run(
-            ['git', 'rev-parse', 'HEAD'], cwd=str(root), capture_output=True, text=True, timeout=20
-        ).stdout.strip()
-        por = subprocess.run(
-            ['git', 'status', '--porcelain'],
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if por.returncode != 0:
+        out['head'] = _git(root, ['rev-parse', 'HEAD'], 20).stdout.strip()
+        status = _git(root, ['status', '--porcelain'], 60)
+        if status.returncode != 0:
             raise RuntimeError('git status lỗi')
-        lines = [ln for ln in por.stdout.splitlines() if ln.strip()]
-        out['dirty'] = lines[:50]
-    except Exception as e:  # noqa: BLE001
-        out['why'] = f'không đọc được git: {type(e).__name__}'
+        out['dirty'] = [line for line in status.stdout.splitlines() if line.strip()][:50]
+    except Exception as error:  # noqa: BLE001
+        out['why'] = f'không đọc được git: {type(error).__name__}'
         return out
+    head = out['head']
     if not approved_sha:
         out['why'] = 'thiếu SHA đã duyệt'
-    elif out['head'] != approved_sha:
-        out['why'] = f"HEAD {out['head'][:12]} khác SHA đã duyệt {approved_sha[:12]}"
+    elif head != approved_sha:
+        out['why'] = f'HEAD {head[:12]} khác SHA đã duyệt {approved_sha[:12]}'
     elif out['dirty']:
-        out['why'] = f"cây không sạch ({len(out['dirty'])} mục)"
+        out['why'] = f'cây không sạch ({len(out["dirty"])} mục)'
     else:
         out['ok'] = True
     return out

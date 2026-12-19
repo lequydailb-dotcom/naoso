@@ -1,13 +1,15 @@
-"""bỏ người review cố định (A5) và migration của mục tiêu cũ.
+"""The fixed reviewer (A5) is gone; this checks the migration of goals made before that.
 
     python tests/run.py review_removed_0142
 
-Dựng kho đúng như thời A5 (đội gắn khi tạo), có mục tiêu đang CHỜ REVIEW và mục tiêu đang làm. Bỏ bảng đánh dấu
-migration để giả lập kho đời trước, mở lại bằng mã mới, rồi kiểm:
-- không mục tiêu nào bị tự đánh dấu đạt (kể cả khi thức lại), lịch sử review và lượt giữ nguyên;
-- đội được gỡ có ghi lý do, mục tiêu đang mở tạm dừng chờ chủ quyết, lý do thức của vai review được chốt;
-- có bản sao kho trước khi nâng; mở lại lần hai không đổi gì;
-- mục tiêu mới không còn đội; tab Công việc xếp mục tiêu đã gỡ vào Cần bạn với lý do bằng lời.
+Builds a store the A5 way (a team attached at creation), with one goal WAITING FOR REVIEW and one
+being worked. The migration marker table is dropped so the store looks like an older one, it is
+reopened with the current code, and then:
+- no goal is marked met on its own (not even when woken), review history and call counts stay;
+- teams are detached with a recorded reason, open goals pause for the owner, review-role wake
+  reasons are settled;
+- a copy of the store is taken before upgrading; a second open changes nothing;
+- new goals get no team; the Jobs tab files detached goals under Needs you with a plain reason.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,267 +30,286 @@ fails = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:500]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:500]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
         fails.append(name)
 
 
-STATE = Path(tempfile.mkdtemp(prefix='state-review-removed-'))
-t = T.Team(STATE, 'rr')  # kho thời A5: cặp làm/review, đội gắn khi tạo
-g_wait = t.create()
-t.wake(g_wait)  # người làm nộp bản, mục tiêu chờ review
-g_work = t.create()  # có đội, chưa chạy
-st = t.st(g_wait)
+HOST = 'host:review_removed'
+state_root = Path(tempfile.mkdtemp(prefix='state-review-removed-'))
+# An A5-era store: a maker/reviewer pair, the team attached when the goal is created.
+team = T.Team(state_root, 'rr')
+awaiting_review = team.create()
+# The maker hands in a draft, so this goal now waits for review.
+team.wake(awaiting_review)
+staffed_idle = team.create()
+state = team.st(awaiting_review)
 check(
-    'dựng đúng: một mục tiêu đang chờ review có đội active',
-    st.get('block_reason') == 'review_pending'
-    and t.team(g_wait)['status'] == 'active'
-    and t.team(g_work)['status'] == 'active',
-    st,
+    'setup: one goal waiting for review, both goals have an active team',
+    state.get('block_reason') == 'review_pending'
+    and team.team(awaiting_review)['status'] == 'active'
+    and team.team(staffed_idle)['status'] == 'active',
+    state,
 )
-reviews_before = len(t.reviews(g_wait))
-calls_before = t.calls(g_wait)
-db = Path(t.store.path)
+reviews_before = len(team.reviews(awaiting_review))
+calls_before = team.calls(awaiting_review)
+db_path = Path(team.store.path)
 
-# Thêm các trạng thái còn lại của một mục tiêu có đội (ghi thẳng trạng thái đã lưu như kho thật để lại lúc nâng cấp):
-# đang chờ người làm sửa theo review, đang chạy dở, bị chặn vì lý do KHÔNG thuộc đội, chưa bắt đầu, và đã kết thúc.
-g_changes, g_running, g_blocked, g_failed = t.create(), t.create(), t.create(), t.create()
-g_new = t.create(approve=False)
-with sqlite3.connect(str(db)) as c:
-    c.execute(
-        "UPDATE goals SET run_state='waiting', block_reason='review_changes' WHERE id=?",
-        (g_changes.id,),
-    )
-    c.execute("UPDATE goals SET run_state='running', block_reason='' WHERE id=?", (g_running.id,))
-    c.execute(
-        "UPDATE goals SET run_state='blocked', block_reason='guard_deadline' WHERE id=?",
-        (g_blocked.id,),
-    )
-    c.execute("UPDATE goals SET status='failed', run_state='done' WHERE id=?", (g_failed.id,))
+# The remaining states a staffed goal can be in, written straight into the stored row the way a
+# real store would have left them at upgrade time: waiting for changes after a review, mid-run,
+# blocked for a reason that has nothing to do with the team, not started, and finished.
+needs_changes = team.create()
+mid_run = team.create()
+blocked_elsewhere = team.create()
+already_failed = team.create()
+not_started = team.create(approve=False)
+STATE_ROWS = (
+    ("run_state='waiting', block_reason='review_changes'", needs_changes),
+    ("run_state='running', block_reason=''", mid_run),
+    ("run_state='blocked', block_reason='guard_deadline'", blocked_elsewhere),
+    ("status='failed', run_state='done'", already_failed),
+)
+with sqlite3.connect(str(db_path)) as conn:
+    for assignment, goal in STATE_ROWS:
+        conn.execute(f'UPDATE goals SET {assignment} WHERE id=?', (goal.id,))
 EXTRA = {
-    'đang chờ sửa theo review': g_changes,
-    'đang chạy dở': g_running,
-    'bị chặn ngoài đội': g_blocked,
-    'chưa bắt đầu': g_new,
-    'đã kết thúc (không đạt)': g_failed,
+    'đang chờ sửa theo review': needs_changes,
+    'đang chạy dở': mid_run,
+    'bị chặn ngoài đội': blocked_elsewhere,
+    'chưa bắt đầu': not_started,
+    'đã kết thúc (không đạt)': already_failed,
 }
-ALL = dict(EXTRA, **{'đang chờ review': g_wait, 'có đội chưa chạy': g_work})
+ALL = {**EXTRA, 'đang chờ review': awaiting_review, 'có đội chưa chạy': staffed_idle}
 check(
-    'dựng đúng: mọi mục tiêu thêm vào đều có đội active',
-    all(t.team(g)['status'] == 'active' for g in EXTRA.values()),
-    {k: t.team(g)['status'] for k, g in EXTRA.items()},
+    'setup: every added goal has an active team',
+    all(team.team(goal)['status'] == 'active' for goal in EXTRA.values()),
+    {label: team.team(goal)['status'] for label, goal in EXTRA.items()},
 )
-events_before = {
-    g.id: [(e['id'], e['kind']) for e in t.store.events(t.owner, g.id)] for g in ALL.values()
-}
 
-# Giả lập kho đời trước: chưa có bảng đánh dấu migration.
-with sqlite3.connect(str(db)) as c:
-    c.execute('DROP TABLE review_migrations')
-store = RS.GoalStore(db)
-owner = t.owner
-bak = db.with_name(db.name + RS.REVIEW_REMOVED_BACKUP_SUFFIX)
-with sqlite3.connect(str(bak)) as c:
-    bak_team = c.execute('SELECT status FROM goal_team WHERE goal_id=?', (g_wait.id,)).fetchone()
-    bak_changes = c.execute(
-        'SELECT run_state, block_reason, paused FROM goals WHERE id=?', (g_changes.id,)
+
+def event_keys(st, goal):
+    return [(event['id'], event['kind']) for event in st.events(team.owner, goal.id)]
+
+
+events_before = {goal.id: event_keys(team.store, goal) for goal in ALL.values()}
+
+# Pretend the store predates the migration: drop its marker table.
+with sqlite3.connect(str(db_path)) as conn:
+    conn.execute('DROP TABLE review_migrations')
+store = RS.GoalStore(db_path)
+owner = team.owner
+backup = db_path.with_name(db_path.name + RS.REVIEW_REMOVED_BACKUP_SUFFIX)
+with sqlite3.connect(str(backup)) as conn:
+    backup_team = conn.execute(
+        'SELECT status FROM goal_team WHERE goal_id=?', (awaiting_review.id,)
+    ).fetchone()
+    backup_changes = conn.execute(
+        'SELECT run_state, block_reason, paused FROM goals WHERE id=?', (needs_changes.id,)
     ).fetchone()
 check(
-    'có bản sao kho trước khi nâng, đội trong bản sao vẫn active',
-    bak.is_file() and bak_team == ('active',),
+    'a copy of the store exists from before the upgrade and its team is still active',
+    backup.is_file() and backup_team == ('active',),
 )
 check(
-    'bản sao giữ trạng thái gốc của mục tiêu đang chờ sửa theo review',
-    bak_changes == ('waiting', 'review_changes', 0),
-    bak_changes,
+    'the copy keeps the original state of the goal waiting for changes',
+    backup_changes == ('waiting', 'review_changes', 0),
+    backup_changes,
 )
 
-for g, label in ((g_wait, 'đang chờ review'), (g_work, 'đang làm')):
-    cur = store.get(owner, g.id)
-    team = store.goal_team(owner, g.id)
-    rs = store.run_state(owner, g.id)
+
+def detached_by_host(team_row):
+    return team_row['status'] == 'detached' and team_row['detached_by'] == HOST
+
+
+for goal, label in ((awaiting_review, 'đang chờ review'), (staffed_idle, 'đang làm')):
+    current = store.get(owner, goal.id)
+    team_row = store.goal_team(owner, goal.id)
+    run = store.run_state(owner, goal.id)
     check(
-        f'mục tiêu {label}: vẫn active (không tự đạt), tạm dừng, đội đã gỡ bởi host',
-        cur.status == 'active'
-        and cur.paused
-        and team['status'] == 'detached'
-        and team['detached_by'] == 'host:review_removed',
-        (cur.status, cur.paused, team),
+        f'goal {label}: still active (not met on its own), paused, team detached by the host',
+        current.status == 'active' and current.paused and detached_by_host(team_row),
+        (current.status, current.paused, team_row),
     )
     check(
-        f'mục tiêu {label}: không còn chặn thuộc đội',
-        rs.get('block_reason') not in RS.TEAM_BLOCKS,
-        rs,
+        f'goal {label}: no team block left',
+        run.get('block_reason') not in RS.TEAM_BLOCKS,
+        run,
     )
 
-ev = [e for e in store.events(owner, g_wait.id) if e['kind'] == 'team_detached']
+detach_events = [e for e in store.events(owner, awaiting_review.id) if e['kind'] == 'team_detached']
 check(
-    'sự kiện team_detached ghi lý do và trạng thái trước đó',
-    len(ev) == 1
-    and ev[0]['payload'].get('reason') == 'review_removed'
-    and ev[0]['payload'].get('prev_block') == 'review_pending',
-    ev,
+    'the team_detached event records the reason and the previous state',
+    len(detach_events) == 1
+    and detach_events[0]['payload'].get('reason') == 'review_removed'
+    and detach_events[0]['payload'].get('prev_block') == 'review_pending',
+    detach_events,
 )
+calls_after = store.goal_team(owner, awaiting_review.id)['calls']
 check(
-    'lịch sử review và lượt giữ nguyên',
-    len(store.reviews(owner, g_wait.id, limit=50)) == reviews_before
+    'review history and call counts are untouched',
+    len(store.reviews(owner, awaiting_review.id, limit=50)) == reviews_before
     and (
-        store.goal_team(owner, g_wait.id)['calls'].get('maker', {}).get('used'),
-        store.goal_team(owner, g_wait.id)['calls'].get('reviewer', {}).get('used'),
+        calls_after.get('maker', {}).get('used'),
+        calls_after.get('reviewer', {}).get('used'),
     )
     == calls_before[:2],
 )
-pending = [
-    r for r in store.reasons(owner, g_wait.id, state='pending') if r['code'].startswith('review_')
+review_wakes = [
+    reason
+    for reason in store.reasons(owner, awaiting_review.id, state='pending')
+    if reason['code'].startswith('review_')
 ]
-check('lý do thức của vai review đã chốt', pending == [], pending)
-with sqlite3.connect(str(db)) as c:
-    pair = c.execute(
-        'SELECT enabled, by FROM team_pairs WHERE maker_agent_key=?', (t.maker['agent_key'],)
+check('wake reasons of the review role are settled', review_wakes == [], review_wakes)
+with sqlite3.connect(str(db_path)) as conn:
+    pair_row = conn.execute(
+        'SELECT enabled, by FROM team_pairs WHERE maker_agent_key=?', (team.maker['agent_key'],)
     ).fetchone()
-check('cặp làm/review cũ tắt, dòng vẫn giữ', pair == (0, 'host:review_removed'), pair)
+check('the old maker/reviewer pair is off and its row kept', pair_row == (0, HOST), pair_row)
 
-# Mọi trạng thái còn lại: không mục tiêu nào bị đánh dấu đạt, lịch sử chỉ được thêm (không mất dòng nào).
-for label, g in EXTRA.items():
-    cur = store.get(owner, g.id)
-    team = store.goal_team(owner, g.id)
+# Every other state: no goal marked met, and history only grows (no row lost).
+for label, goal in EXTRA.items():
+    current = store.get(owner, goal.id)
+    team_row = store.goal_team(owner, goal.id)
     check(
-        f'mục tiêu {label}: không tự đạt, đội đã gỡ bởi host',
-        cur.status != 'succeeded'
-        and team['status'] == 'detached'
-        and team['detached_by'] == 'host:review_removed',
-        (cur.status, team),
+        f'goal {label}: not met on its own, team detached by the host',
+        current.status != 'succeeded' and detached_by_host(team_row),
+        (current.status, team_row),
     )
-for label, g in ALL.items():
-    after = [(e['id'], e['kind']) for e in store.events(owner, g.id)]
+for label, goal in ALL.items():
+    now_events = event_keys(store, goal)
     check(
-        f'mục tiêu {label}: lịch sử sự kiện giữ nguyên, chỉ thêm',
-        set(events_before[g.id]) <= set(after),
-        (len(events_before[g.id]), len(after)),
+        f'goal {label}: event history kept, only added to',
+        set(events_before[goal.id]) <= set(now_events),
+        (len(events_before[goal.id]), len(now_events)),
     )
-cur = store.get(owner, g_changes.id)
-rs = store.run_state(owner, g_changes.id)
+current = store.get(owner, needs_changes.id)
+run = store.run_state(owner, needs_changes.id)
 check(
-    'đang chờ sửa theo review (review_changes): tạm dừng, gỡ chặn thuộc đội về ready',
-    cur.status == 'active'
-    and cur.paused
-    and rs.get('block_reason') == ''
-    and rs.get('run_state') == 'ready',
-    rs,
+    'waiting for review changes (review_changes): paused, team block cleared back to ready',
+    current.status == 'active'
+    and current.paused
+    and run.get('block_reason') == ''
+    and run.get('run_state') == 'ready',
+    run,
 )
-cur = store.get(owner, g_running.id)
+current = store.get(owner, mid_run.id)
 check(
-    'đang chạy dở: vẫn active, tạm dừng, không tự kết thúc', cur.status == 'active' and cur.paused
+    'mid-run: still active, paused, not finished on its own',
+    current.status == 'active' and current.paused,
 )
-cur = store.get(owner, g_blocked.id)
-rs = store.run_state(owner, g_blocked.id)
+current = store.get(owner, blocked_elsewhere.id)
+run = store.run_state(owner, blocked_elsewhere.id)
 check(
-    'bị chặn vì lý do ngoài đội: GIỮ NGUYÊN chặn của nó (không bị gỡ), tạm dừng',
-    cur.status == 'active'
-    and cur.paused
-    and rs.get('block_reason') == 'guard_deadline'
-    and rs.get('run_state') == 'blocked',
-    rs,
+    'blocked for a non-team reason: its own block is KEPT (not cleared), paused',
+    current.status == 'active'
+    and current.paused
+    and run.get('block_reason') == 'guard_deadline'
+    and run.get('run_state') == 'blocked',
+    run,
 )
-cur = store.get(owner, g_new.id)
+current = store.get(owner, not_started.id)
 check(
-    'chưa bắt đầu: vẫn active chưa chạy, tạm dừng chờ chủ',
-    cur.status == 'active'
-    and cur.paused
-    and store.run_state(owner, g_new.id).get('run_state') == 'ready',
+    'not started: still active and unrun, paused for the owner',
+    current.status == 'active'
+    and current.paused
+    and store.run_state(owner, not_started.id).get('run_state') == 'ready',
 )
-cur = store.get(owner, g_failed.id)
+current = store.get(owner, already_failed.id)
 check(
-    'đã kết thúc: giữ trạng thái kết thúc, không tạm dừng, không thành đạt',
-    cur.status == 'failed' and not cur.paused,
+    'finished: keeps its final state, not paused, not turned into met',
+    current.status == 'failed' and not current.paused,
 )
-ev_failed = [e for e in store.events(owner, g_failed.id) if e['by'] == 'host:review_removed']
+host_events = [e for e in store.events(owner, already_failed.id) if e['by'] == HOST]
 check(
-    'đã kết thúc: chỉ ghi sự kiện gỡ đội, không ghi tạm dừng',
-    [e['kind'] for e in ev_failed] == ['team_detached'],
-    ev_failed,
-)
-
-# Thức lại: mục tiêu đang dừng không tự kết thúc, không gọi model.
-t.store = store
-q0 = t.work.queries + t.rev.queries
-t.wake(g_wait)
-check(
-    'thức lại sau migration: không tự đạt, không gọi model',
-    store.get(owner, g_wait.id).status == 'active' and t.work.queries + t.rev.queries == q0,
+    'finished: only the team detach is recorded, no pause',
+    [e['kind'] for e in host_events] == ['team_detached'],
+    host_events,
 )
 
-# Mở lại lần hai: không đổi gì.
-n_events = len(store.events(owner, g_wait.id))
-n_all = {g.id: len(store.events(owner, g.id)) for g in ALL.values()}
-store2 = RS.GoalStore(db)
+# Waking again: a paused goal does not finish on its own and calls no model.
+team.store = store
+queries_before = team.work.queries + team.rev.queries
+team.wake(awaiting_review)
 check(
-    'mở lại lần hai: migration không chạy lại',
-    len(store2.events(owner, g_wait.id)) == n_events
-    and sorted(store2.review_removed_goals()) == sorted(g.id for g in ALL.values()),
-)
-check(
-    'mở lại lần hai: không mục tiêu nào có thêm sự kiện, trạng thái giữ nguyên',
-    {g.id: len(store2.events(owner, g.id)) for g in ALL.values()} == n_all
-    and store2.get(owner, g_blocked.id).paused
-    and store2.run_state(owner, g_blocked.id)['block_reason'] == 'guard_deadline',
-)
-mig = [e['kind'] for e in store2.events(owner, g_wait.id) if e['by'] == 'host:review_removed']
-check(
-    'migration ghi đúng hai sự kiện: gỡ đội và tạm dừng',
-    sorted(mig) == ['paused', 'team_detached'],
-    mig,
+    'woken after the migration: not met on its own, no model call',
+    store.get(owner, awaiting_review.id).status == 'active'
+    and team.work.queries + team.rev.queries == queries_before,
 )
 
-# Tab Công việc: mục tiêu đã gỡ nằm ở Cần bạn, lý do bằng lời.
-rows = store2.agent_goal_rows(owner, t.maker['agent_key'])
-jobs = agent_jobs._auto_jobs(t.maker['agent_key'], store2, owner)
-mine = {j['id']: j for j in jobs}
+# A second open changes nothing.
+event_count = len(store.events(owner, awaiting_review.id))
+counts_before = {goal.id: len(store.events(owner, goal.id)) for goal in ALL.values()}
+reopened = RS.GoalStore(db_path)
 check(
-    'tab Công việc: mục tiêu đã gỡ người review ở ngăn Cần bạn, mã lý do review_removed',
-    mine[f'goal:{g_wait.id}']['bucket'] == 'needs_you'
-    and mine[f'goal:{g_wait.id}']['reason_code'] == 'review_removed',
+    'second open: the migration does not run again',
+    len(reopened.events(owner, awaiting_review.id)) == event_count
+    and sorted(reopened.review_removed_goals()) == sorted(goal.id for goal in ALL.values()),
+)
+check(
+    'second open: no goal gains an event and states stay',
+    {goal.id: len(reopened.events(owner, goal.id)) for goal in ALL.values()} == counts_before
+    and reopened.get(owner, blocked_elsewhere.id).paused
+    and reopened.run_state(owner, blocked_elsewhere.id)['block_reason'] == 'guard_deadline',
+)
+migration_kinds = [e['kind'] for e in reopened.events(owner, awaiting_review.id) if e['by'] == HOST]
+check(
+    'the migration wrote exactly two events: team detached and paused',
+    sorted(migration_kinds) == ['paused', 'team_detached'],
+    migration_kinds,
+)
+
+# Jobs tab: detached goals sit under Needs you with a reason in words.
+maker_key = team.maker['agent_key']
+rows = reopened.agent_goal_rows(owner, maker_key)
+cards = {job['id']: job for job in agent_jobs._auto_jobs(maker_key, reopened, owner)}
+waiting_card = cards[f'goal:{awaiting_review.id}']
+check(
+    'Jobs tab: the goal that lost its reviewer is under Needs you with reason code review_removed',
+    waiting_card['bucket'] == 'needs_you' and waiting_card['reason_code'] == 'review_removed',
     rows,
 )
-bj = mine[f'goal:{g_blocked.id}']
+blocked_card = cards[f'goal:{blocked_elsewhere.id}']
 check(
-    'tab Công việc: mục tiêu bị chặn ngoài đội ở Cần bạn, có Tiếp tục kèm revision, Huỷ kèm revision',
-    bj['bucket'] == 'needs_you'
-    and bj['resume'] == {'goal_id': g_blocked.id, 'revision': bj['revision'], 'label': 'resume'}
-    and bj['cancel']['revision'] == bj['revision']
-    and bj['next'] == {'code': 'resume'}
-    and bj['roles'] == ['worker'],
-    bj,
+    'Jobs tab: the non-team blocked goal is under Needs you, with Resume and Cancel carrying the revision',
+    blocked_card['bucket'] == 'needs_you'
+    and blocked_card['resume']
+    == {'goal_id': blocked_elsewhere.id, 'revision': blocked_card['revision'], 'label': 'resume'}
+    and blocked_card['cancel']['revision'] == blocked_card['revision']
+    and blocked_card['next'] == {'code': 'resume'}
+    and blocked_card['roles'] == ['worker'],
+    blocked_card,
 )
 check(
-    'đọc nhẹ trả revision cho mọi mục tiêu',
-    all(isinstance(r.get('revision'), int) for r in rows),
+    'the light read returns a revision for every goal',
+    all(isinstance(row.get('revision'), int) for row in rows),
     rows,
 )
-check('mục tiêu đã kết thúc vẫn hiện ở Đã xong', mine[f'goal:{g_failed.id}']['bucket'] == 'done')
 check(
-    'trần đọc chỉ áp cho mục tiêu đã kết thúc: mục tiêu đang mở luôn đủ',
-    {r['id'] for r in store2.agent_goal_rows(owner, t.maker['agent_key'], 0)}
-    == {g.id for g in ALL.values() if g is not g_failed},
+    'a finished goal still shows under Done', cards[f'goal:{already_failed.id}']['bucket'] == 'done'
 )
 check(
-    'người review cũ không còn thấy mục tiêu ở vai review (đội đã gỡ)',
-    all(r['role'] != 'reviewer' for r in store2.agent_goal_rows(owner, t.reviewer['agent_key'])),
+    'the read cap only applies to finished goals: open goals are always all there',
+    {row['id'] for row in reopened.agent_goal_rows(owner, maker_key, 0)}
+    == {goal.id for goal in ALL.values() if goal is not already_failed},
+)
+check(
+    'the former reviewer no longer sees the goals in a reviewer role (team detached)',
+    all(
+        row['role'] != 'reviewer'
+        for row in reopened.agent_goal_rows(owner, team.reviewer['agent_key'])
+    ),
 )
 
-# Mục tiêu mới: không có đội (cờ test tắt như máy thật).
-t.store = store2
-store2.attach_reviewer_teams = False
-g_new = t.create()
-check('mục tiêu mới không có người review cố định', store2.goal_team(owner, g_new.id) is None)
+# New goals: no team (the test flag is off, as on a real machine).
+team.store = reopened
+reopened.attach_reviewer_teams = False
+fresh = team.create()
+check('a new goal has no fixed reviewer', reopened.goal_team(owner, fresh.id) is None)
 
-# Chủ bấm Tiếp tục: mục tiêu chạy lại theo luật thường (quyết định của chủ, không phải của migration).
-store2.set_paused(owner, g_wait.id, False)
-check('chủ Tiếp tục được', not store2.get(owner, g_wait.id).paused)
+# The owner presses Resume: the goal runs again under normal rules (the owner's call, not the migration's).
+reopened.set_paused(owner, awaiting_review.id, False)
+check('the owner can resume', not reopened.get(owner, awaiting_review.id).paused)
 
 print(('FAIL' if fails else 'PASS') + f' - test_review_removed_0142: {len(fails)} lỗi')
 raise SystemExit(1 if fails else 0)

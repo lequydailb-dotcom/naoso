@@ -1,26 +1,30 @@
-"""durable webhook events (webhook platform M1).
+"""Durable webhook events (webhook platform milestone M1).
 
-    python tests/run.py webhook_store_m1      (no network, no model: every runner is a fake)
+    python tests/run.py webhook_store_m1      (offline and model free: every runner is a fake)
 
-What is proven here, against a real temporary SQLite file and real child processes:
-  1. the 202 comes only after the event AND its idempotency key are committed together; a crash before the
-     commit keeps neither, a crash after it keeps both (and the event still runs after restart);
-  2. concurrent copies of one key, from threads and from separate processes, are accepted exactly once;
-  3. limits (rate, backlog, disk) refuse without storing anything;
-  4. two workers never run the same event; a worker whose lease was taken over cannot write its result (fence);
-  5. a crash after the runner was called leaves the event `unknown`, it is NOT run again by itself, and the owner
-     can retry or resolve it; a lease lost before dispatch runs the event again, once;
-  6. failures before dispatch back off and end `dead`; a deleted or disabled hook makes waiting events `dead`;
-     lowering a hook's level applies to events already waiting;
-  7. the owner notice is resent after a crash between commit and notice, under the same dedup key;
-  8. the event log API paginates, never lists bodies, and retry/resolve work through the routes;
-  9. keys remembered by an older hook stay duplicates; pruning keeps unknown events.
+Proven against a real temporary SQLite file and real child processes:
+  1. the 202 is sent only once the event AND its idempotency key are committed together; a crash
+     before that commit keeps neither, a crash after it keeps both (and the event runs after a
+     restart);
+  2. simultaneous copies of one key, from threads or from separate processes, are accepted once;
+  3. the limits (rate, backlog, disk) refuse without storing anything;
+  4. two workers never run the same event, and a worker whose lease was taken over can no longer
+     write a result (the fence);
+  5. a crash after the runner was called leaves the event `unknown`; it is NOT rerun on its own and
+     the owner can retry or resolve it; a lease lost before dispatch reruns the event, once;
+  6. failures before dispatch back off and end `dead`; deleting or disabling a hook settles its
+     waiting events; lowering a hook's level also applies to events already waiting;
+  7. an owner notice lost to a crash between commit and notice is resent with the same dedup key;
+  8. the event log API pages its results, never lists bodies, and retry and resolve work through
+     the routes;
+  9. keys an older hook remembered stay duplicates, and pruning keeps unknown events.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -39,28 +43,19 @@ except Exception:
 import webhook_store as ws  # noqa: E402
 import webhook_triggers as wt  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    suffix = ''
+    if detail and not passed:
+        suffix = '  [' + str(detail) + ']'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-PY = sys.executable
-
-
-def admit(st):
-    """Spec §4.2: rules run AFTER the commit. A hook without rules: triage only moves the event to the queue."""
-    for r in st.triage_candidates(1000, now=time.time() + 10**6):
-        st.triage_commit(r['id'], {'decision': 'run'}, [])
-
-
+PYTHON = sys.executable
 HOOK = {
     'id': 'wh_test',
     'name': 'Lead',
@@ -71,276 +66,349 @@ HOOK = {
 }
 
 
-def child(code: str, env_extra: dict, state: Path) -> subprocess.CompletedProcess:
-    env = dict(os.environ, NAOTA_STATE_DIR=str(state), PYTHONPATH=str(SERVER), **env_extra)
-    return subprocess.run([PY, '-c', code], env=env, capture_output=True, text=True, timeout=60)
+def fresh_dir(prefix):
+    return Path(tempfile.mkdtemp(prefix=prefix))
 
 
-def rows(db: Path, sql: str, args=()) -> list:
-    import sqlite3
+def admit(store):
+    """Spec section 4.2 runs the rules AFTER the commit. With no rules on the hook, triage only
+    moves each received event into the queue."""
+    for row in store.triage_candidates(1000, now=time.time() + 10**6):
+        store.triage_commit(row['id'], {'decision': 'run'}, [])
 
-    c = sqlite3.connect(str(db))
+
+def child_env(state, extra=None):
+    return dict(os.environ, NAOTA_STATE_DIR=str(state), PYTHONPATH=str(SERVER), **(extra or {}))
+
+
+def run_child(code, extra_env, state):
+    return subprocess.run(
+        [PYTHON, '-c', code],
+        env=child_env(state, extra_env),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def query(db_path, sql, args=()):
+    connection = sqlite3.connect(str(db_path))
     try:
-        return c.execute(sql, args).fetchall()
+        return connection.execute(sql, args).fetchall()
     finally:
-        c.close()
+        connection.close()
 
 
-# ---- 1. ACK only after commit: crash before and after the commit, in a child process ----
-INGEST = (
+def count(db_path, table):
+    return query(db_path, f'SELECT COUNT(*) FROM {table}')[0][0]
+
+
+def scalar(store, sql, args=()):
+    return store._db.execute(sql, args).fetchone()[0]
+
+
+def finish_claimed(store, worker):
+    row = store.claim(worker)
+    store.mark_dispatched(row['id'], row['fence'])
+    store.finish(row['id'], row['fence'], 'done', 'ok')
+    return row
+
+
+# ---- 1. The ACK follows the commit: crashes before and after it, in a child process ----
+INGEST_SCRIPT = (
     'import webhook_store as ws, json, sys, os\n'
     "st = ws.Store(os.path.join(os.environ['NAOTA_STATE_DIR'], 'e.sqlite3'))\n"
     'h = json.loads(sys.argv[1]) if len(sys.argv) > 1 else ' + repr(HOOK) + '\n'
     "code, info = st.ingest(h, b'{\"order\": 1}', 'application/json', 'key-1')\n"
     "print('ACK', code)\n"
 )
-s1 = Path(tempfile.mkdtemp(prefix='wh-crash-'))
-r = child(INGEST, {'NAOTA_WH_CRASH_AT': 'before_commit'}, s1)
+
+crash_early = fresh_dir('wh-crash-')
+outcome = run_child(INGEST_SCRIPT, {'NAOTA_WH_CRASH_AT': 'before_commit'}, crash_early)
 check(
-    'crash before commit: the process dies before answering',
-    r.returncode == 77 and 'ACK' not in r.stdout,
-    r,
+    'crash before the commit: the process dies without answering',
+    outcome.returncode == 77 and 'ACK' not in outcome.stdout,
+    outcome,
 )
-db = s1 / 'e.sqlite3'
+early_db = crash_early / 'e.sqlite3'
 check(
-    'crash before commit: no event and no key were kept',
-    rows(db, 'SELECT COUNT(*) FROM events')[0][0] == 0
-    and rows(db, 'SELECT COUNT(*) FROM dedup')[0][0] == 0,
+    'crash before the commit: neither the event nor the key survived',
+    count(early_db, 'events') == 0 and count(early_db, 'dedup') == 0,
 )
-r = child(INGEST, {}, s1)
+outcome = run_child(INGEST_SCRIPT, {}, crash_early)
 check(
     "the sender's retry after that crash is accepted (202), not a duplicate",
-    'ACK 202' in r.stdout,
-    r.stdout + r.stderr,
+    'ACK 202' in outcome.stdout,
+    outcome.stdout + outcome.stderr,
 )
 
-s2 = Path(tempfile.mkdtemp(prefix='wh-crash-'))
-r = child(INGEST, {'NAOTA_WH_CRASH_AT': 'after_commit'}, s2)
-db2 = s2 / 'e.sqlite3'
+crash_late = fresh_dir('wh-crash-')
+outcome = run_child(INGEST_SCRIPT, {'NAOTA_WH_CRASH_AT': 'after_commit'}, crash_late)
+late_db = crash_late / 'e.sqlite3'
 check(
-    'crash after commit, before the ACK: the event and its key are both stored',
-    r.returncode == 77
-    and rows(db2, 'SELECT status FROM events') == [('received',)]
-    and rows(db2, 'SELECT COUNT(*) FROM dedup')[0][0] == 1,
+    'crash after the commit, before the ACK: event and key are both stored',
+    outcome.returncode == 77
+    and query(late_db, 'SELECT status FROM events') == [('received',)]
+    and count(late_db, 'dedup') == 1,
 )
-r = child(INGEST, {}, s2)
+outcome = run_child(INGEST_SCRIPT, {}, crash_late)
 check(
-    "the sender's retry is then a duplicate pointing at the stored event",
-    'ACK 200' in r.stdout and rows(db2, 'SELECT COUNT(*) FROM events')[0][0] == 1,
-    r.stdout,
+    "the sender's retry then is a duplicate of the stored event",
+    'ACK 200' in outcome.stdout and count(late_db, 'events') == 1,
+    outcome.stdout,
 )
 
-# ---- 2. concurrent duplicates: threads and processes ----
-s3 = Path(tempfile.mkdtemp(prefix='wh-conc-'))
-st3 = ws.Store(s3 / 'e.sqlite3')
-res = []
-ths = [
-    threading.Thread(target=lambda: res.append(st3.ingest(HOOK, b'x', 'text/plain', 'same')[0]))
-    for _ in range(8)
-]
-[t.start() for t in ths]
-[t.join() for t in ths]
-check('8 threads, one key: exactly one 202', sorted(res) == [200] * 7 + [202], res)
-procs = [
+# ---- 2. Simultaneous duplicates, from threads and from processes ----
+race_dir = fresh_dir('wh-conc-')
+race_store = ws.Store(race_dir / 'e.sqlite3')
+thread_codes = []
+
+
+def ingest_same_key():
+    thread_codes.append(race_store.ingest(HOOK, b'x', 'text/plain', 'same')[0])
+
+
+racers = [threading.Thread(target=ingest_same_key) for _ in range(8)]
+for racer in racers:
+    racer.start()
+for racer in racers:
+    racer.join()
+check(
+    '8 threads with one key: a single 202', sorted(thread_codes) == [200] * 7 + [202], thread_codes
+)
+processes = [
     subprocess.Popen(
-        [PY, '-c', INGEST.replace('key-1', 'proc-key')],
-        env=dict(os.environ, NAOTA_STATE_DIR=str(s3), PYTHONPATH=str(SERVER)),
+        [PYTHON, '-c', INGEST_SCRIPT.replace('key-1', 'proc-key')],
+        env=child_env(race_dir),
         stdout=subprocess.PIPE,
         text=True,
     )
     for _ in range(5)
 ]
-outs = [p.communicate(timeout=60)[0] for p in procs]
-codes = sorted(o.strip().split()[-1] for o in outs)
-check('5 processes, one key: exactly one 202', codes == ['200'] * 4 + ['202'], outs)
+outputs = [process.communicate(timeout=60)[0] for process in processes]
+process_codes = sorted(output.strip().split()[-1] for output in outputs)
+check('5 processes with one key: a single 202', process_codes == ['200'] * 4 + ['202'], outputs)
 
-# ---- 3. limits store nothing ----
-s4 = Path(tempfile.mkdtemp(prefix='wh-lim-'))
-st4 = ws.Store(s4 / 'e.sqlite3')
+# ---- 3. A refused request stores nothing ----
+limit_store = ws.Store(fresh_dir('wh-lim-') / 'e.sqlite3')
 now = time.time()
-# Spec §11: ingress is limited per minute (300 by default, with a 10 s burst), no longer 30 per hour.
-HR = dict(HOOK, limits={'per_minute': 30})
-for i in range(30):
-    st4._db.execute(
+# Spec section 11: ingress is limited per minute (300 by default, 10 s burst), not 30 per hour.
+rate_hook = dict(HOOK, limits={'per_minute': 30})
+for number in range(30):
+    limit_store._db.execute(
         "INSERT INTO events(id, hook_id, received_at, body, body_sha, status) VALUES(?,?,?,?,?, 'done')",
-        (f'ev_r{i}', HOOK['id'], now - 30, b'', ''),
+        (f'ev_r{number}', HOOK['id'], now - 30, b'', ''),
     )
-code, info = st4.ingest(HR, b'x', '', 'k-rate', now=now)
+status, info = limit_store.ingest(rate_hook, b'x', '', 'k-rate', now=now)
 check(
     'over the ingress rate: 429 and nothing stored',
-    code == 429
+    status == 429
     and info['reason'] == 'rate'
-    and st4._db.execute('SELECT COUNT(*) FROM dedup').fetchone()[0] == 0,
+    and scalar(limit_store, 'SELECT COUNT(*) FROM dedup') == 0,
 )
-code, _ = st4.ingest(HR, b'x', '', 'k-old', now=now + 61)
-check('a minute later the same hook is accepted again', code == 202)
-code, info = st4.ingest(dict(HOOK, id='wh_burst', limits={'burst': 2}), b'x', '', '', now=now)
-code2, _ = st4.ingest(dict(HOOK, id='wh_burst', limits={'burst': 2}), b'x', '', '', now=now)
-code3, info3 = st4.ingest(dict(HOOK, id='wh_burst', limits={'burst': 2}), b'x', '', '', now=now)
+status, _ = limit_store.ingest(rate_hook, b'x', '', 'k-old', now=now + 61)
+check('one minute later the same hook is accepted again', status == 202)
+burst_hook = dict(HOOK, id='wh_burst', limits={'burst': 2})
+burst_results = [limit_store.ingest(burst_hook, b'x', '', '', now=now) for _ in range(3)]
 check(
     "past the 10 s burst: 429 'burst' with a Retry-After",
-    (code, code2, code3) == (202, 202, 429)
-    and info3['reason'] == 'burst'
-    and info3['retry_after'] > 0,
+    tuple(result[0] for result in burst_results) == (202, 202, 429)
+    and burst_results[2][1]['reason'] == 'burst'
+    and burst_results[2][1]['retry_after'] > 0,
 )
-h2 = dict(HOOK, id='wh_backlog', limits={'backlog': 6})
-for i in range(6):
-    st4.ingest(h2, b'x', '', f'b{i}', now=now - 300 + i)
-code, info = st4.ingest(h2, b'x', '', 'b-over', now=now)
+backlog_hook = dict(HOOK, id='wh_backlog', limits={'backlog': 6})
+for number in range(6):
+    limit_store.ingest(backlog_hook, b'x', '', f'b{number}', now=now - 300 + number)
+status, info = limit_store.ingest(backlog_hook, b'x', '', 'b-over', now=now)
 check(
     "backlog full: 429 'backlog' and the key is not kept",
-    code == 429
+    status == 429
     and info['reason'] == 'backlog'
-    and st4._db.execute("SELECT 1 FROM dedup WHERE idem_key LIKE '%b-over'").fetchone() is None,
+    and limit_store._db.execute("SELECT 1 FROM dedup WHERE idem_key LIKE '%b-over'").fetchone()
+    is None,
 )
-old_cap = ws.DB_MAX_BYTES
+saved_cap = ws.DB_MAX_BYTES
 ws.DB_MAX_BYTES = 1
 try:
-    st4.ingest(dict(HOOK, id='wh_disk'), b'x', '', 'd1')
-    check('store over its disk cap refuses (Busy)', False)
+    limit_store.ingest(dict(HOOK, id='wh_disk'), b'x', '', 'd1')
+    check('a store past its disk cap refuses (Busy)', False)
 except ws.Busy:
     check(
-        'store over its disk cap refuses (Busy) and keeps nothing',
-        st4._db.execute("SELECT COUNT(*) FROM events WHERE hook_id='wh_disk'").fetchone()[0] == 0,
+        'a store past its disk cap refuses (Busy) and keeps nothing',
+        scalar(limit_store, "SELECT COUNT(*) FROM events WHERE hook_id='wh_disk'") == 0,
     )
-ws.DB_MAX_BYTES = old_cap
+ws.DB_MAX_BYTES = saved_cap
 
-# ---- 4. two workers, leases and fencing ----
-s5 = Path(tempfile.mkdtemp(prefix='wh-work-'))
-a = ws.Store(s5 / 'e.sqlite3')
-b = ws.Store(s5 / 'e.sqlite3')
-for i in range(3):
-    a.ingest(dict(HOOK, id=f'wh_h{i}'), b'x', '', f'w{i}')
-admit(a)
-got, lock = [], threading.Lock()
+# ---- 4. Two workers, leases and the fence ----
+worker_dir = fresh_dir('wh-work-')
+store_a = ws.Store(worker_dir / 'e.sqlite3')
+store_b = ws.Store(worker_dir / 'e.sqlite3')
+for number in range(3):
+    store_a.ingest(dict(HOOK, id=f'wh_h{number}'), b'x', '', f'w{number}')
+admit(store_a)
+claimed_ids = []
+claimed_lock = threading.Lock()
 
 
-def worker(st, name):
+def drain_queue(store, worker):
     while True:
-        row = st.claim(name)
+        row = store.claim(worker)
         if row is None:
             return
-        with lock:
-            got.append(row['id'])
-        st.mark_dispatched(row['id'], row['fence'])
-        st.finish(row['id'], row['fence'], 'done', 'ok')
+        with claimed_lock:
+            claimed_ids.append(row['id'])
+        store.mark_dispatched(row['id'], row['fence'])
+        store.finish(row['id'], row['fence'], 'done', 'ok')
 
 
-t1 = threading.Thread(target=worker, args=(a, 'A'))
-t2 = threading.Thread(target=worker, args=(b, 'B'))
-t1.start()
-t2.start()
-t1.join()
-t2.join()
+workers = [
+    threading.Thread(target=drain_queue, args=(store_a, 'A')),
+    threading.Thread(target=drain_queue, args=(store_b, 'B')),
+]
+for thread in workers:
+    thread.start()
+for thread in workers:
+    thread.join()
 check(
-    'two workers: every event claimed exactly once',
-    sorted(got) == sorted(set(got)) and len(got) == 3,
-    got,
+    'two workers: each event claimed exactly once',
+    sorted(claimed_ids) == sorted(set(claimed_ids)) and len(claimed_ids) == 3,
+    claimed_ids,
 )
 
-a.ingest(HOOK, b'x', '', 'fence-1')
-admit(a)
-r1 = a.claim('A')
-ok2 = a.ingest(HOOK, b'y', '', 'fence-2')[0] == 202
-admit(a)
+store_a.ingest(HOOK, b'x', '', 'fence-1')
+admit(store_a)
+first_claim = store_a.claim('A')
+second_accepted = store_a.ingest(HOOK, b'y', '', 'fence-2')[0] == 202
+admit(store_a)
 check(
-    'one event per hook at a time: a second claim waits while the first holds its lease',
-    ok2 and b.claim('B') is None,
+    'one event per hook at a time: a second claim waits while the first lease holds',
+    second_accepted and store_b.claim('B') is None,
 )
-later = time.time() + ws.LEASE_S + 1
-rec = b.recover(now=later)
-check('expired lease before dispatch goes back to the queue', rec['requeued'] == 1)
-r2 = b.claim('B', now=later)
+after_lease = time.time() + ws.LEASE_S + 1
+recovered = store_b.recover(now=after_lease)
+check('a lease that expired before dispatch goes back to the queue', recovered['requeued'] == 1)
+takeover = store_b.claim('B', now=after_lease)
 check(
     'the new owner holds a higher fence',
-    r2 is not None and r2['id'] == r1['id'] and r2['fence'] == r1['fence'] + 1,
+    takeover is not None
+    and takeover['id'] == first_claim['id']
+    and takeover['fence'] == first_claim['fence'] + 1,
 )
-check('the old owner cannot start (dispatch refused)', not a.mark_dispatched(r1['id'], r1['fence']))
-check('the old owner cannot write a result', not a.finish(r1['id'], r1['fence'], 'done', 'stale'))
-check('the old owner cannot renew the lease', not a.heartbeat(r1['id'], r1['fence']))
+stale_id, stale_fence = first_claim['id'], first_claim['fence']
+check(
+    'the old owner cannot start (dispatch refused)',
+    not store_a.mark_dispatched(stale_id, stale_fence),
+)
+check(
+    'the old owner cannot write a result',
+    not store_a.finish(stale_id, stale_fence, 'done', 'stale'),
+)
+check('the old owner cannot renew the lease', not store_a.heartbeat(stale_id, stale_fence))
 check(
     'the new owner finishes normally',
-    b.mark_dispatched(r2['id'], r2['fence'])
-    and b.finish(r2['id'], r2['fence'], 'done', 'fresh')
-    and b.get(r2['id'])['result'] == 'fresh',
+    store_b.mark_dispatched(takeover['id'], takeover['fence'])
+    and store_b.finish(takeover['id'], takeover['fence'], 'done', 'fresh')
+    and store_b.get(takeover['id'])['result'] == 'fresh',
 )
-att = b.get(r2['id'])['attempts']
+attempts = store_b.get(takeover['id'])['attempts']
 check(
-    "attempt log shows the lost lease (with the stale run's late result kept on it) then the success",
-    [x['outcome'] for x in att] == ['late:done', 'done'] and att[0]['late_result'] == 'stale',
-    att,
+    "the attempt log shows the lost lease (keeping the stale run's late result) and then the success",
+    [attempt['outcome'] for attempt in attempts] == ['late:done', 'done']
+    and attempts[0]['late_result'] == 'stale',
+    attempts,
 )
 
-# an exception inside a write must not leave the shared connection in an open transaction (it would lock the file)
-a.ingest(dict(HOOK, id='wh_tx'), b'x', '', 'tx-1')
-admit(a)
-rtx = a.claim('A')
-a.mark_dispatched(rtx['id'], rtx['fence'])
+# A write that raises must not leave the shared connection inside a transaction: the open
+# transaction would keep the file locked for everybody else.
+store_a.ingest(dict(HOOK, id='wh_tx'), b'x', '', 'tx-1')
+admit(store_a)
+dispatched = store_a.claim('A')
+store_a.mark_dispatched(dispatched['id'], dispatched['fence'])
 try:
-    a.requeue_before_dispatch(rtx['id'], rtx['fence'], 'boom')
+    store_a.requeue_before_dispatch(dispatched['id'], dispatched['fence'], 'boom')
     check('requeue after dispatch is refused', False)
 except ValueError:
     pass
-import sqlite3 as _sq
-
-other = _sq.connect(str(s5 / 'e.sqlite3'), timeout=1, isolation_level=None)
+outsider = sqlite3.connect(str(worker_dir / 'e.sqlite3'), timeout=1, isolation_level=None)
 try:
-    other.execute('BEGIN IMMEDIATE')
-    other.execute('ROLLBACK')
-    free = True
-except _sq.OperationalError:
-    free = False
+    outsider.execute('BEGIN IMMEDIATE')
+    outsider.execute('ROLLBACK')
+    file_free = True
+except sqlite3.OperationalError:
+    file_free = False
 check(
     'a refused write rolls back: another process can write right after',
-    free and not a._db.in_transaction,
+    file_free and not store_a._db.in_transaction,
 )
 check(
     'and the refused event is untouched (still running, dispatched)',
-    a.get(rtx['id'])['status'] == 'running' and a.get(rtx['id'])['dispatched_at'] > 0,
+    store_a.get(dispatched['id'])['status'] == 'running'
+    and store_a.get(dispatched['id'])['dispatched_at'] > 0,
 )
 
-# ---- 5..9 through the real feature (host routes, fake runners, fake notifier) ----
-FEAT_STATE = Path(tempfile.mkdtemp(prefix='wh-feat-'))
-sent, calls = [], []
-answer = {'v': ('Đã gọi khách.', '')}
+# ---- 5 to 9: through the real feature (its routes, fake runners, a fake notifier) ----
+FEATURE_STATE = fresh_dir('wh-feat-')
+notices = []
+runner_calls = []
+task_reply = {'v': ('Đã gọi khách.', '')}
 
 
-async def run_task(brain, text, level):
-    calls.append(('task', brain, level, text))
-    return answer['v']
+async def fake_task(brain, text, level):
+    runner_calls.append(('task', brain, level, text))
+    return task_reply['v']
 
 
-async def run_workflow(brain, slug, text, level):
-    calls.append(('wf', brain, level, slug))
+async def fake_workflow(brain, slug, text, level):
+    runner_calls.append(('wf', brain, level, slug))
     return 'xong', '', False
 
 
-async def send(chat_id, text, viec=None, web='', brain='', dedup=''):
-    sent.append({'text': text, 'dedup': dedup, 'status': (viec or {}).get('status')})
+async def fake_send(chat_id, text, viec=None, web='', brain='', dedup=''):
+    notices.append({'text': text, 'dedup': dedup, 'status': (viec or {}).get('status')})
     return True, ''
 
 
-def make_feat():
-    return wt.WebhookFeature(
-        wt.WebhookDeps(
-            state_dir=lambda: FEAT_STATE,
-            run_task=run_task,
-            run_workflow=run_workflow,
-            send=send,
-            base_url=lambda _r: 'https://x',
-            workflow_exists=lambda b, s: True,
-        )
+def build_feature(state=None, base_url='https://x', with_workflow_check=True):
+    target = FEATURE_STATE if state is None else state
+    options = dict(
+        state_dir=lambda: target,
+        run_task=fake_task,
+        run_workflow=fake_workflow,
+        send=fake_send,
+        base_url=lambda _request: base_url,
     )
+    if with_workflow_check:
+        options['workflow_exists'] = lambda brain, slug: True
+    return wt.WebhookFeature(wt.WebhookDeps(**options))
 
 
-async def main():
-    feat = make_feat()
-    h, tok, _ = feat.create(
-        '/b', name='Đơn', target='task', text='Ghi đơn', level='full', chat_id='web:1'
-    )
+def runs_with(marker):
+    return sum(1 for call in runner_calls if marker in call[3])
 
-    # crash after the runner was called, before its result was written: child process
-    code = (
+
+def route_client(feature):
+    """An httpx client on the feature's router in THIS event loop; TestClient would run its own
+    loop and kill the worker the feature starts."""
+    from fastapi import FastAPI
+    import httpx
+
+    app = FastAPI()
+    app.include_router(feature.router)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://t')
+
+
+def stored_hook(feature, hook_id):
+    return feature._find(feature._load(), hook_id)
+
+
+def ingest_for(feature, hook_id, body, content_type, key):
+    return feature.store().ingest(stored_hook(feature, hook_id), body, content_type, key)[1][
+        'event_id'
+    ]
+
+
+def crash_after_dispatch_script(hook_id, token):
+    return (
         'import asyncio, os, json, webhook_triggers as wt\n'
         'from pathlib import Path\n'
         "S = Path(os.environ['NAOTA_STATE_DIR'])\n"
@@ -353,647 +421,666 @@ async def main():
         " base_url=lambda r: ''))\n"
         'async def go():\n'
         '    code, resp = await f.accept('
-        + repr(h['id'])
+        + repr(hook_id)
         + ', '
-        + repr(tok)
+        + repr(token)
         + ", b'{\"o\":1}', 'application/json', 'crash-1')\n"
         "    print('ACK', code, flush=True)\n"
         '    await f.wait_idle()\n'
         'asyncio.run(go())\n'
     )
-    r = child(code, {'NAOTA_WH_CRASH_AT': 'after_dispatch'}, FEAT_STATE)
-    eff = (
-        (FEAT_STATE / 'effects.txt').read_text().count('ran')
-        if (FEAT_STATE / 'effects.txt').exists()
-        else 0
+
+
+async def unknown_after_crash_and_owner_actions():
+    first_feature = build_feature()
+    hook, token, _ = first_feature.create(
+        '/b', name='Đơn', target='task', text='Ghi đơn', level='full', chat_id='web:1'
     )
+
+    # The child crashes after calling the runner and before writing its result.
+    outcome = run_child(
+        crash_after_dispatch_script(hook['id'], token),
+        {'NAOTA_WH_CRASH_AT': 'after_dispatch'},
+        FEATURE_STATE,
+    )
+    effects_file = FEATURE_STATE / 'effects.txt'
+    effects = effects_file.read_text().count('ran') if effects_file.exists() else 0
     check(
         'child: accepted, ran the outside effect once, then died before writing the result',
-        'ACK 202' in r.stdout and r.returncode == 77 and eff == 1,
-        (r.returncode, r.stdout, r.stderr[-300:]),
+        'ACK 202' in outcome.stdout and outcome.returncode == 77 and effects == 1,
+        (outcome.returncode, outcome.stdout, outcome.stderr[-300:]),
     )
-    feat2 = make_feat()
-    st = feat2.store()
-    eid = st._db.execute("SELECT event_id FROM dedup WHERE idem_key='h:crash-1'").fetchone()[0]
+    feature = build_feature()
+    store = feature.store()
+    event_id = scalar(store, "SELECT event_id FROM dedup WHERE idem_key='h:crash-1'")
     check(
-        "after the crash the event is still 'running' with dispatch recorded",
-        st.get(eid)['status'] == 'running' and st.get(eid)['dispatched_at'] > 0,
+        "after the crash the event is still 'running' with its dispatch recorded",
+        store.get(event_id)['status'] == 'running' and store.get(event_id)['dispatched_at'] > 0,
     )
-    rec = st.recover(now=time.time() + ws.LEASE_S + 1)
+    recovered = store.recover(now=time.time() + ws.LEASE_S + 1)
     check(
-        'restart recovery: a dispatched event whose lease expired becomes unknown',
-        rec['unknown'] == 1 and st.get(eid)['status'] == 'unknown',
+        'restart recovery: a dispatched event with an expired lease becomes unknown',
+        recovered['unknown'] == 1 and store.get(event_id)['status'] == 'unknown',
     )
-    n_calls = len(calls)
-    await feat2.sweep()
-    await feat2.wait_idle()
-    check('an unknown event is NOT run again by itself', len(calls) == n_calls)
-    check('the owner is told it is unknown', any(x['status'] == 'unknown' for x in sent))
-    code2, resp2 = await feat2.accept(h['id'], tok, b'{"o":1}', 'application/json', 'crash-1')
+    calls_before = len(runner_calls)
+    await feature.sweep()
+    await feature.wait_idle()
+    check('an unknown event is NOT rerun on its own', len(runner_calls) == calls_before)
     check(
-        "the sender's retry of the same key is a duplicate (no second order)",
-        code2 == 200 and resp2['duplicate'],
+        'the owner is told it is unknown', any(notice['status'] == 'unknown' for notice in notices)
+    )
+    status, reply = await feature.accept(
+        hook['id'], token, b'{"o":1}', 'application/json', 'crash-1'
+    )
+    check(
+        "the sender's retry with the same key is a duplicate (no second order)",
+        status == 200 and reply['duplicate'],
     )
 
-    from fastapi import FastAPI
-    import httpx
-
-    # Same event loop as the feature (not TestClient, whose own loop would kill the worker it starts).
-    app = FastAPI()
-    app.include_router(feat2.router)
-    cl = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://t')
-    r = await cl.post(
+    client = route_client(feature)
+    response = await client.post(
         '/webhooks/events/resolve',
-        json={'id': eid, 'outcome': 'done', 'note': 'checked in the shop'},
+        json={'id': event_id, 'outcome': 'done', 'note': 'checked in the shop'},
     )
     check(
-        'owner resolves the unknown event as done',
-        r.status_code == 200 and st.get(eid)['status'] == 'done',
+        'the owner resolves the unknown event as done',
+        response.status_code == 200 and store.get(event_id)['status'] == 'done',
     )
-    r = await cl.post('/webhooks/events/resolve', json={'id': eid, 'outcome': 'done'})
-    check('resolving twice is refused', r.status_code == 409)
+    response = await client.post(
+        '/webhooks/events/resolve', json={'id': event_id, 'outcome': 'done'}
+    )
+    check('resolving twice is refused', response.status_code == 409)
 
-    # a lease lost BEFORE dispatch: the event runs again, once
-    code3, resp3 = await feat2.accept(h['id'], tok, b'{"o":2}', 'application/json', 'pre-1')
-    await feat2.wait_idle()
-    ev3 = resp3['run_id']
+    # An ordinary event runs once.
+    _, reply = await feature.accept(hook['id'], token, b'{"o":2}', 'application/json', 'pre-1')
+    await feature.wait_idle()
     check(
-        'normal event runs once and is done',
-        st.get(ev3)['status'] == 'done' and sum(1 for c in calls if '"o": 2' in c[3]) == 1,
-    )
-
-    # retry of a failed run is the owner's call; the failed run is not retried alone
-    answer['v'] = ('', 'engine timeout')
-    _, rf = await feat2.accept(h['id'], tok, b'{"o":3}', 'application/json', 'fail-1')
-    await feat2.wait_idle()
-    check(
-        'a run that returned an error is failed, not retried alone',
-        st.get(rf['run_id'])['status'] == 'failed'
-        and sum(1 for c in calls if '"o": 3' in c[3]) == 1,
-    )
-    answer['v'] = ('ổn rồi', '')
-    r = await cl.post('/webhooks/events/retry', json={'id': rf['run_id']})
-    await feat2.wait_idle()
-    check(
-        'owner retry runs it again and it is done',
-        r.status_code == 200
-        and st.get(rf['run_id'])['status'] == 'done'
-        and sum(1 for c in calls if '"o": 3' in c[3]) == 2,
-    )
-    check(
-        'retrying a done event is refused',
-        (await cl.post('/webhooks/events/retry', json={'id': rf['run_id']})).status_code == 409,
+        'an ordinary event runs once and is done',
+        store.get(reply['run_id'])['status'] == 'done' and runs_with('"o": 2') == 1,
     )
 
-    # pre-dispatch failure backs off then ends dead
-    hp = st.ingest(feat2._find(feat2._load(), h['id']), b'{"o":4}', 'application/json', 'pre-fail')[
-        1
-    ]['event_id']
-    admit(st)
-    real_find = feat2._find_hook
-    boom = {'n': 0}
+    # Retrying a failed run is up to the owner; it is never retried on its own.
+    task_reply['v'] = ('', 'engine timeout')
+    _, failed = await feature.accept(hook['id'], token, b'{"o":3}', 'application/json', 'fail-1')
+    await feature.wait_idle()
+    check(
+        'a run that returned an error is failed and not retried on its own',
+        store.get(failed['run_id'])['status'] == 'failed' and runs_with('"o": 3') == 1,
+    )
+    task_reply['v'] = ('ổn rồi', '')
+    response = await client.post('/webhooks/events/retry', json={'id': failed['run_id']})
+    await feature.wait_idle()
+    check(
+        'an owner retry runs it again and it is done',
+        response.status_code == 200
+        and store.get(failed['run_id'])['status'] == 'done'
+        and runs_with('"o": 3') == 2,
+    )
+    response = await client.post('/webhooks/events/retry', json={'id': failed['run_id']})
+    check('retrying a done event is refused', response.status_code == 409)
 
-    def bad_find(hid):
-        boom['n'] += 1
+    # A failure before dispatch backs off and ends dead.
+    doomed = ingest_for(feature, hook['id'], b'{"o":4}', 'application/json', 'pre-fail')
+    admit(store)
+    real_find_hook = feature._find_hook
+    lookups = {'n': 0}
+
+    def failing_find_hook(hook_id):
+        lookups['n'] += 1
         raise OSError('disk read error')
 
-    feat2._find_hook = bad_find
-    t0 = time.time()
-    for i in range(ws.MAX_AUTO_TRIES):
-        row = st.claim(feat2.worker_id, now=t0 + 1000 * (i + 1))
-        await feat2._run_event(st, row, row['id'], row['fence'])
-    feat2._find_hook = real_find
+    feature._find_hook = failing_find_hook
+    start = time.time()
+    for attempt in range(ws.MAX_AUTO_TRIES):
+        row = store.claim(feature.worker_id, now=start + 1000 * (attempt + 1))
+        await feature._run_event(store, row, row['id'], row['fence'])
+    feature._find_hook = real_find_hook
     check(
         'a failure before dispatch backs off and ends dead after MAX_AUTO_TRIES',
-        st.get(hp)['status'] == 'dead'
-        and st.get(hp)['dispatched_at'] == 0
-        and boom['n'] == ws.MAX_AUTO_TRIES,
+        store.get(doomed)['status'] == 'dead'
+        and store.get(doomed)['dispatched_at'] == 0
+        and lookups['n'] == ws.MAX_AUTO_TRIES,
     )
-    check('and the runner was never called for it', not any('"o": 4' in c[3] for c in calls))
+    check(
+        'and the runner was never called for it',
+        not any('"o": 4' in call[3] for call in runner_calls),
+    )
 
-    # permissions of NOW: lowering the level applies to waiting events; disabling makes them dead
-    feat3 = make_feat()
-    h3, tok3, _ = feat3.create('/b', name='Hạ quyền', target='task', text='x', level='full')
-    st3 = feat3.store()
-    e_full = st3.ingest(feat3._find(feat3._load(), h3['id']), b'{"o":5}', 'application/json', 'lv')[
-        1
-    ]['event_id']
-    admit(st3)
-    feat3.update(h3['id'], {'level': 'suggest'})
-    feat3._kick()
-    await feat3.wait_idle()
-    run = [c for c in calls if '"o": 5' in c[3]]
+
+async def permissions_notices_and_event_log():
+    # Permissions are read at run time: a lower level applies to waiting events.
+    feature = build_feature()
+    hook, _, _ = feature.create('/b', name='Hạ quyền', target='task', text='x', level='full')
+    store = feature.store()
+    ingest_for(feature, hook['id'], b'{"o":5}', 'application/json', 'lv')
+    admit(store)
+    feature.update(hook['id'], {'level': 'suggest'})
+    feature._kick()
+    await feature.wait_idle()
+    level_runs = [call for call in runner_calls if '"o": 5' in call[3]]
     check(
         "an event received at 'full' runs at the hook's CURRENT lower level",
-        run and run[-1][2] == 'suggest',
-        run,
+        level_runs and level_runs[-1][2] == 'suggest',
+        level_runs,
     )
-    # Spec §12: two switches. "Stop receiving" refuses NEW requests; an event already accepted (202) still runs.
-    # "Pause processing" keeps receiving and storing; nothing runs until it is resumed.
-    e_off = st3.ingest(feat3._find(feat3._load(), h3['id']), b'{"o":6}', 'application/json', 'off')[
-        1
-    ]['event_id']
-    feat3.update(h3['id'], {'enabled': False})
-    feat3._kick()
-    await feat3.wait_idle()
+    # Spec section 12 has two switches. "Stop receiving" refuses NEW requests while an event
+    # already answered with 202 still runs. "Pause processing" keeps receiving and storing but runs
+    # nothing until resumed.
+    accepted_before_stop = ingest_for(feature, hook['id'], b'{"o":6}', 'application/json', 'off')
+    feature.update(hook['id'], {'enabled': False})
+    feature._kick()
+    await feature.wait_idle()
     check(
-        'an event accepted before the hook stopped receiving still runs (it was promised with a 202)',
-        st3.get(e_off)['status'] == 'done' and any('"o": 6' in c[3] for c in calls),
+        'an event accepted before the hook stopped receiving still runs (a 202 promised it)',
+        store.get(accepted_before_stop)['status'] == 'done'
+        and any('"o": 6' in call[3] for call in runner_calls),
     )
-    feat3.update(h3['id'], {'enabled': True})
-    feat3.pause(h3['id'], True)
-    e_pause = st3.ingest(
-        feat3._find(feat3._load(), h3['id']), b'{"o":61}', 'application/json', 'pz'
-    )[1]['event_id']
-    feat3._kick()
-    await feat3.wait_idle()
+    feature.update(hook['id'], {'enabled': True})
+    feature.pause(hook['id'], True)
+    while_paused = ingest_for(feature, hook['id'], b'{"o":61}', 'application/json', 'pz')
+    feature._kick()
+    await feature.wait_idle()
     check(
-        'a paused hook still stores events, and does not run them',
-        st3.get(e_pause)['status'] == 'received' and not any('"o": 61' in c[3] for c in calls),
+        'a paused hook still stores events without running them',
+        store.get(while_paused)['status'] == 'received'
+        and not any('"o": 61' in call[3] for call in runner_calls),
     )
-    feat3.pause(h3['id'], False)
-    await feat3.wait_idle()
-    check('resuming runs what waited', st3.get(e_pause)['status'] == 'done')
-    e_del = st3.ingest(feat3._find(feat3._load(), h3['id']), b'{"o":7}', 'application/json', 'del')[
-        1
-    ]['event_id']
-    st3._db.execute('UPDATE events SET next_at=? WHERE id=?', (time.time() + 3600, e_del))
-    feat3.delete(h3['id'])
+    feature.pause(hook['id'], False)
+    await feature.wait_idle()
+    check('resuming runs what was waiting', store.get(while_paused)['status'] == 'done')
+    before_delete = ingest_for(feature, hook['id'], b'{"o":7}', 'application/json', 'del')
+    store._db.execute('UPDATE events SET next_at=? WHERE id=?', (time.time() + 3600, before_delete))
+    feature.delete(hook['id'])
     check(
-        'deleting a hook cancels its waiting events (retention then removes them) and drops its keys',
-        st3.get(e_del)['status'] == 'cancelled'
-        and st3._db.execute('SELECT COUNT(*) FROM dedup WHERE hook_id=?', (h3['id'],)).fetchone()[0]
-        == 0,
+        'deleting a hook cancels its waiting events (retention removes them later) and drops its keys',
+        store.get(before_delete)['status'] == 'cancelled'
+        and scalar(store, 'SELECT COUNT(*) FROM dedup WHERE hook_id=?', (hook['id'],)) == 0,
     )
 
-    # notice lost to a crash between commit and notice is resent with the same dedup key
-    h4, tok4, _ = feat3.create('/b', name='Báo lại', target='task', text='x', chat_id='web:9')
-    e4 = st3.ingest(feat3._find(feat3._load(), h4['id']), b'{"o":8}', '', 'nt')[1]['event_id']
-    admit(st3)
-    row = st3.claim('X')
-    st3.mark_dispatched(row['id'], row['fence'])
-    st3.finish(row['id'], row['fence'], 'done', 'kết quả 8')
-    await feat3.sweep()
-    mine = [x for x in sent if x['dedup'] == f"wh:{h4['id']}:{e4}:{row['fence']}"]
+    # A notice lost between the commit and sending it goes out at the next sweep, same dedup key.
+    notice_hook, _, _ = feature.create(
+        '/b', name='Báo lại', target='task', text='x', chat_id='web:9'
+    )
+    notice_event = ingest_for(feature, notice_hook['id'], b'{"o":8}', '', 'nt')
+    admit(store)
+    row = store.claim('X')
+    store.mark_dispatched(row['id'], row['fence'])
+    store.finish(row['id'], row['fence'], 'done', 'kết quả 8')
+    await feature.sweep()
+    dedup_key = f"wh:{notice_hook['id']}:{notice_event}:{row['fence']}"
+    resent = [notice for notice in notices if notice['dedup'] == dedup_key]
     check(
         'a finished event whose notice never went out is notified at the next sweep, with its own dedup key',
-        len(mine) == 1 and 'kết quả 8' in mine[0]['text'],
-        mine,
+        len(resent) == 1 and 'kết quả 8' in resent[0]['text'],
+        resent,
     )
-    await feat3.sweep()
-    check(
-        'and only once',
-        len([x for x in sent if x['dedup'] == f"wh:{h4['id']}:{e4}:{row['fence']}"]) == 1,
-    )
+    await feature.sweep()
+    check('and only once', len([notice for notice in notices if notice['dedup'] == dedup_key]) == 1)
 
-    # event log API: pagination, no bodies
-    # 25 finished events (straight into the store: the hook's own rate and backlog limits would refuse them)
-    for i in range(25):
-        st3._db.execute(
+    # Event log API: pages and no bodies. The 25 finished events go straight into the store, as the
+    # hook's own rate and backlog limits would refuse them.
+    for number in range(25):
+        store._db.execute(
             'INSERT INTO events(id, hook_id, received_at, content_type, body, body_sha, status,'
             " finished_at, notified_at) VALUES(?,?,?,?,?,?, 'done', ?, ?)",
             (
-                f'ev_pg{i:02d}',
-                h4['id'],
-                time.time() - 100 + i,
+                f'ev_pg{number:02d}',
+                notice_hook['id'],
+                time.time() - 100 + number,
                 'application/json',
-                json.dumps({'secret': f's{i}'}).encode(),
+                json.dumps({'secret': f's{number}'}).encode(),
                 '',
                 time.time(),
                 time.time(),
             ),
         )
-    app3 = FastAPI()
-    app3.include_router(feat3.router)
-    c3 = httpx.AsyncClient(transport=httpx.ASGITransport(app=app3), base_url='http://t')
-    p1 = (await c3.get('/webhooks/events', params={'hook': h4['id'], 'limit': 10})).json()
-    p2 = (
-        await c3.get(
-            '/webhooks/events', params={'hook': h4['id'], 'limit': 10, 'before': p1['next']}
-        )
-    ).json()
-    ids1, ids2 = [x['id'] for x in p1['items']], [x['id'] for x in p2['items']]
+    client = route_client(feature)
+
+    async def event_page(**extra):
+        params = {'hook': notice_hook['id'], 'limit': 10, **extra}
+        return (await client.get('/webhooks/events', params=params)).json()
+
+    first_page = await event_page()
+    second_page = await event_page(before=first_page['next'])
+    first_ids = [item['id'] for item in first_page['items']]
+    second_ids = [item['id'] for item in second_page['items']]
     check(
         'event log: pages of 10, newest first, no overlap, cursor to the next page',
-        len(ids1) == 10 and len(ids2) == 10 and not set(ids1) & set(ids2) and p1['next'],
+        len(first_ids) == 10
+        and len(second_ids) == 10
+        and not set(first_ids) & set(second_ids)
+        and first_page['next'],
     )
     check(
-        'event log never lists bodies',
-        'secret' not in json.dumps(p1) and all('body' not in x for x in p1['items']),
+        'the event log never lists bodies',
+        'secret' not in json.dumps(first_page)
+        and all('body' not in item for item in first_page['items']),
     )
-    one = (
-        await c3.get('/webhooks/events/' + next(i for i in ids1 + ids2 if i.startswith('ev_pg')))
-    ).json()
+    sample_id = next(
+        event_id for event_id in first_ids + second_ids if event_id.startswith('ev_pg')
+    )
+    detail = (await client.get('/webhooks/events/' + sample_id)).json()
+    shown = detail['event']
     check(
         'event detail shows the payload MASKED by default, with the attempts and a timeline',
-        one['ok']
-        and '"s1' not in one['event']['payload']
-        and '••••' in one['event']['payload']
-        and one['event']['masked']
-        and 'attempts' in one['event']
-        and one['event']['timeline']
-        and 'hook_snapshot' not in one['event'],
+        detail['ok']
+        and '"s1' not in shown['payload']
+        and '••••' in shown['payload']
+        and shown['masked']
+        and 'attempts' in shown
+        and shown['timeline']
+        and 'hook_snapshot' not in shown,
     )
-    eid_pg = one['event']['id']
-    rawv = (await c3.get('/webhooks/events/' + eid_pg, params={'raw': 1})).json()
+    raw_view = (await client.get('/webhooks/events/' + shown['id'], params={'raw': 1})).json()
     check(
         'raw=1 shows it as received and is recorded in the audit log',
-        '"secret": "s' in rawv['event']['payload']
-        and any(a['action'] == 'view_raw' and a['event_id'] == eid_pg for a in st3.audit_rows()),
+        '"secret": "s' in raw_view['event']['payload']
+        and any(
+            entry['action'] == 'view_raw' and entry['event_id'] == shown['id']
+            for entry in store.audit_rows()
+        ),
     )
-    await feat3.wait_idle()
+    await feature.wait_idle()
 
-    # restart: queued events stored by a previous process run after the new one starts
-    s_r = Path(tempfile.mkdtemp(prefix='wh-restart-'))
-    f_a = wt.WebhookFeature(
-        wt.WebhookDeps(
-            state_dir=lambda: s_r,
-            run_task=run_task,
-            run_workflow=run_workflow,
-            send=send,
-            base_url=lambda _r: '',
-        )
-    )
-    hr, tr, _ = f_a.create('/b', name='Khởi động lại', target='task', text='x')
-    eq = f_a.store().ingest(f_a._find(f_a._load(), hr['id']), b'{"o":9}', '', 'rs')[1]['event_id']
-    admit(f_a.store())
-    f_a.store().close()
-    f_b = wt.WebhookFeature(
-        wt.WebhookDeps(
-            state_dir=lambda: s_r,
-            run_task=run_task,
-            run_workflow=run_workflow,
-            send=send,
-            base_url=lambda _r: '',
-        )
-    )
-    await f_b.sweep()
-    await f_b.wait_idle()
+
+async def restart_legacy_and_pruning():
+    # Events queued by an earlier process run once a new one starts.
+    restart_dir = fresh_dir('wh-restart-')
+    before_restart = build_feature(restart_dir, base_url='', with_workflow_check=False)
+    hook, _, _ = before_restart.create('/b', name='Khởi động lại', target='task', text='x')
+    queued = ingest_for(before_restart, hook['id'], b'{"o":9}', '', 'rs')
+    admit(before_restart.store())
+    before_restart.store().close()
+    after_restart = build_feature(restart_dir, base_url='', with_workflow_check=False)
+    await after_restart.sweep()
+    await after_restart.wait_idle()
     check(
         'an event stored before a restart runs after it',
-        f_b.store().get(eq)['status'] == 'done' and sum(1 for c in calls if '"o": 9' in c[3]) == 1,
+        after_restart.store().get(queued)['status'] == 'done' and runs_with('"o": 9') == 1,
     )
 
-    # legacy keys from webhooks.json stay duplicates
-    s_l = Path(tempfile.mkdtemp(prefix='wh-legacy-'))
-    (s_l / 'webhooks.json').write_text(
-        json.dumps(
-            {
-                'hooks': [
-                    {
-                        'id': 'wh_old',
-                        'name': 'cũ',
-                        'brain': '/b',
-                        'target': 'task',
-                        'text': 'x',
-                        'level': 'full',
-                        'enabled': True,
-                        'token_hash': wt.hash_token('t0k'),
-                        'seen_keys': ['old-1', 'old-2'],
-                    }
-                ]
-            }
-        ),
-        encoding='utf-8',
+    # Keys stored in the old webhooks.json stay duplicates.
+    legacy_dir = fresh_dir('wh-legacy-')
+    legacy_hook = {
+        'id': 'wh_old',
+        'name': 'cũ',
+        'brain': '/b',
+        'target': 'task',
+        'text': 'x',
+        'level': 'full',
+        'enabled': True,
+        'token_hash': wt.hash_token('t0k'),
+        'seen_keys': ['old-1', 'old-2'],
+    }
+    (legacy_dir / 'webhooks.json').write_text(
+        json.dumps({'hooks': [legacy_hook]}), encoding='utf-8'
     )
-    f_l = wt.WebhookFeature(
-        wt.WebhookDeps(
-            state_dir=lambda: s_l,
-            run_task=run_task,
-            run_workflow=run_workflow,
-            send=send,
-            base_url=lambda _r: '',
-        )
-    )
-    c_old, r_old = await f_l.accept('wh_old', 't0k', b'{}', 'application/json', 'old-1')
+    legacy = build_feature(legacy_dir, base_url='', with_workflow_check=False)
+    status, reply = await legacy.accept('wh_old', 't0k', b'{}', 'application/json', 'old-1')
     check(
         'a key remembered before the upgrade is still a duplicate',
-        c_old == 200 and r_old['duplicate'],
+        status == 200 and reply['duplicate'],
     )
-    # Spec §13: webhooks.json is migrated into the store, snapshotted first, then moved aside so an older build
-    # never runs a stale copy beside this one (the rollback tool writes it back from the store).
+    # Spec section 13: webhooks.json moves into the store, after a snapshot, and is then set aside so
+    # an older build never runs a stale copy next to this one (the rollback tool rewrites it).
+    migrated = legacy_dir / 'webhooks.json.migrated'
     check(
         'the migration snapshots webhooks.json and moves it aside',
-        not (s_l / 'webhooks.json').exists()
-        and (s_l / 'webhooks.json.migrated').exists()
-        and any(p.name.startswith('webhooks.json.pre-triggers-') for p in s_l.iterdir())
-        and 'old-1' in (s_l / 'webhooks.json.migrated').read_text(encoding='utf-8'),
+        not (legacy_dir / 'webhooks.json').exists()
+        and migrated.exists()
+        and any(
+            entry.name.startswith('webhooks.json.pre-triggers-') for entry in legacy_dir.iterdir()
+        )
+        and 'old-1' in migrated.read_text(encoding='utf-8'),
     )
-    await f_l.wait_idle()
+    await legacy.wait_idle()
 
-    # pruning keeps unknown events
-    stp = f_l.store()
-    stp._db.execute(
+    # Pruning never drops unknown events.
+    store = legacy.store()
+    store._db.execute(
         'INSERT INTO events(id, hook_id, received_at, body, body_sha, status, finished_at) VALUES'
         " ('ev_oldd','wh_old',1,x'','', 'done', 1), ('ev_oldu','wh_old',1,x'','', 'unknown', 1)"
     )
-    stp.prune()
+    store.prune()
     check(
-        'pruning drops old finished events but keeps unknown ones until resolved',
-        stp.get('ev_oldd') is None and stp.get('ev_oldu') is not None,
+        'pruning drops old finished events but keeps unknown ones until they are resolved',
+        store.get('ev_oldd') is None and store.get('ev_oldu') is not None,
     )
-    check('schema version recorded', stp.schema_version() == ws.SCHEMA_VERSION)
+    check('the schema version is recorded', store.schema_version() == ws.SCHEMA_VERSION)
 
 
-asyncio.run(main())
+async def through_the_feature():
+    await unknown_after_crash_and_owner_actions()
+    await permissions_notices_and_event_log()
+    await restart_legacy_and_pruning()
 
 
-# ---- review fixes (independent review of M1, P1/P2) ----
-async def review():
-    # P1-1: the size cap measures live data; pruning or eviction frees room at once, the store never locks up
-    sc = Path(tempfile.mkdtemp(prefix='wh-cap-'))
-    stc = ws.Store(sc / 'e.sqlite3')
-    old = ws.DB_MAX_BYTES
-    ws.DB_MAX_BYTES = 2 * 1024 * 1024
-    try:
-        big = b'x' * 32 * 1024
-        for i in range(40):
-            hid = f'wh_c{i}'
-            stc.ingest(dict(HOOK, id=hid), big, '', f'c{i}')
-            admit(stc)
-            r = stc.claim('W')
-            stc.mark_dispatched(r['id'], r['fence'])
-            stc.finish(r['id'], r['fence'], 'done', 'ok')
-        code, _ = stc.ingest(dict(HOOK, id='wh_after'), big, '', 'after')
+asyncio.run(through_the_feature())
+
+
+# ---- Fixes from the independent review of M1 (P1, P2, P3 items) ----
+def capped(limit):
+    """Context helper: run a block with ws.DB_MAX_BYTES lowered, restoring it afterwards."""
+
+    class Cap:
+        def __enter__(self):
+            self.saved = ws.DB_MAX_BYTES
+            ws.DB_MAX_BYTES = limit
+
+        def __exit__(self, *exc):
+            ws.DB_MAX_BYTES = self.saved
+            return False
+
+    return Cap()
+
+
+def review_store_fixes():
+    # P1-1: the cap measures live data, so pruning or eviction frees room at once and the store
+    # never locks up.
+    cap_store = ws.Store(fresh_dir('wh-cap-') / 'e.sqlite3')
+    with capped(2 * 1024 * 1024):
+        payload = b'x' * 32 * 1024
+        for number in range(40):
+            cap_store.ingest(dict(HOOK, id=f'wh_c{number}'), payload, '', f'c{number}')
+            admit(cap_store)
+            finish_claimed(cap_store, 'W')
+        status, _ = cap_store.ingest(dict(HOOK, id='wh_after'), payload, '', 'after')
         check(
             'P1-1: past the cap, finished events are evicted and a new event is still accepted',
-            code == 202,
-            stc.size_bytes(),
+            status == 202,
+            cap_store.size_bytes(),
         )
-        check('P1-1: live size stays under the cap', stc.size_bytes() <= ws.DB_MAX_BYTES)
-        for i in range(ws.BACKLOG_MAX):
-            pass
-        # only waiting events left and no room: refuse, never drop them
-        stc._db.execute("UPDATE events SET status='queued', next_at=1e12")
+        check('P1-1: the live size stays under the cap', cap_store.size_bytes() <= ws.DB_MAX_BYTES)
+        # With only waiting events left and no room, the store refuses instead of dropping them.
+        cap_store._db.execute("UPDATE events SET status='queued', next_at=1e12")
         refused = False
         try:
-            for i in range(200):
-                stc.ingest(dict(HOOK, id=f'wh_q{i}'), big, '', f'q{i}')
+            for number in range(200):
+                cap_store.ingest(dict(HOOK, id=f'wh_q{number}'), payload, '', f'q{number}')
         except ws.Busy:
             refused = True
         check(
             'P1-1: when only waiting events fill the store it refuses (503) instead of dropping them',
-            refused
-            and stc._db.execute("SELECT COUNT(*) FROM events WHERE status='queued'").fetchone()[0]
-            > 40,
+            refused and scalar(cap_store, "SELECT COUNT(*) FROM events WHERE status='queued'") > 40,
         )
-    finally:
-        ws.DB_MAX_BYTES = old
 
-    # P3-b: eviction never removes a finished event whose notice has not gone out
-    sce = Path(tempfile.mkdtemp(prefix='wh-cap2-'))
-    ste = ws.Store(sce / 'e.sqlite3')
-    old2 = ws.DB_MAX_BYTES
-    ws.DB_MAX_BYTES = 2 * 1024 * 1024
-    try:
-        for i in range(20):
-            ste._db.execute(
-                'INSERT INTO events(id, hook_id, received_at, body, body_sha, status, finished_at,'
-                " notified_at) VALUES(?,?,?,?,?, 'failed', 1, 0)",
-                (f'ev_un{i}', 'wh_u', i, b'x' * 40000, ''),
+    # P3-b: eviction keeps finished events whose notice has not gone out.
+    evict_store = ws.Store(fresh_dir('wh-cap2-') / 'e.sqlite3')
+    with capped(2 * 1024 * 1024):
+        insert = (
+            'INSERT INTO events(id, hook_id, received_at, body, body_sha, status, finished_at,'
+            ' notified_at) VALUES(?,?,?,?,?, ?, 1, ?)'
+        )
+        for number in range(20):
+            evict_store._db.execute(
+                insert, (f'ev_un{number}', 'wh_u', number, b'x' * 40000, '', 'failed', 0)
             )
-        for i in range(40):
-            ste._db.execute(
-                'INSERT INTO events(id, hook_id, received_at, body, body_sha, status, finished_at,'
-                " notified_at) VALUES(?,?,?,?,?, 'done', 1, 1)",
-                (f'ev_ok{i}', 'wh_u', 100 + i, b'x' * 40000, ''),
+        for number in range(40):
+            evict_store._db.execute(
+                insert, (f'ev_ok{number}', 'wh_u', 100 + number, b'x' * 40000, '', 'done', 1)
             )
-        ste.make_room()
-        left = ste._db.execute(
-            "SELECT COUNT(*) FROM events WHERE id LIKE 'ev_un%' AND length(body)>0"
-        ).fetchone()[0]
+        evict_store.make_room()
+        untold_left = scalar(
+            evict_store, "SELECT COUNT(*) FROM events WHERE id LIKE 'ev_un%' AND length(body)>0"
+        )
         check(
             'P3-b: eviction keeps every failed event the owner was not yet told about (with its body)',
-            left == 20,
+            untold_left == 20,
         )
-    finally:
-        ws.DB_MAX_BYTES = old2
 
-    # P3-c: a heartbeat that comes after the lease time, with nobody else on the event, keeps the run
-    shb = Path(tempfile.mkdtemp(prefix='wh-hb-'))
-    sth = ws.Store(shb / 'e.sqlite3')
-    eh = sth.ingest(HOOK, b'x', '', 'hb')[1]['event_id']
-    admit(sth)
-    rh = sth.claim('W')
-    sth.mark_dispatched(eh, rh['fence'])
+    # P3-c: a late heartbeat on an event nobody else took keeps the run alive.
+    beat_store = ws.Store(fresh_dir('wh-hb-') / 'e.sqlite3')
+    beat_event = beat_store.ingest(HOOK, b'x', '', 'hb')[1]['event_id']
+    admit(beat_store)
+    beat_row = beat_store.claim('W')
+    beat_store.mark_dispatched(beat_event, beat_row['fence'])
     check(
         'P3-c: a late heartbeat on an event still ours renews it',
-        sth.heartbeat(eh, rh['fence'], now=time.time() + ws.LEASE_S + 5),
+        beat_store.heartbeat(beat_event, beat_row['fence'], now=time.time() + ws.LEASE_S + 5),
     )
-    # P3-e: finishing an attempt resets the notice mark (a stale mark from the previous attempt cannot hide it)
-    sth._db.execute('UPDATE events SET notified_at=123 WHERE id=?', (eh,))
-    sth.finish(eh, rh['fence'], 'done', 'ok')
+    # P3-e: finishing an attempt clears the notice mark, so an old mark cannot hide the new result.
+    beat_store._db.execute('UPDATE events SET notified_at=123 WHERE id=?', (beat_event,))
+    beat_store.finish(beat_event, beat_row['fence'], 'done', 'ok')
     check(
         'P3-e: finish resets notified_at, so the new result is notified',
-        sth.get(eh)['notified_at'] == 0,
+        beat_store.get(beat_event)['notified_at'] == 0,
     )
 
-    # P2-4: the database and its -wal/-shm are private
-    sp = Path(tempfile.mkdtemp(prefix='wh-perm-'))
-    old_mask = os.umask(0o022)
+    # P2-4: the database, -wal and -shm are private files.
+    private_dir = fresh_dir('wh-perm-')
+    saved_mask = os.umask(0o022)
     try:
-        stp = ws.Store(sp / 'e.sqlite3')
-        stp.ingest(HOOK, b'{"secret":"1"}', '', 'p')
-        modes = {f.name: oct(f.stat().st_mode & 0o777) for f in sp.iterdir()}
+        private_store = ws.Store(private_dir / 'e.sqlite3')
+        private_store.ingest(HOOK, b'{"secret":"1"}', '', 'p')
+        modes = {entry.name: oct(entry.stat().st_mode & 0o777) for entry in private_dir.iterdir()}
     finally:
-        os.umask(old_mask)
+        os.umask(saved_mask)
     check(
         'P2-4: database, -wal and -shm are all 0600',
-        modes and all(m == '0o600' for m in modes.values()),
+        modes and all(mode == '0o600' for mode in modes.values()),
         modes,
     )
 
-    # P3: recover() does not requeue forever an event that keeps dying before dispatch
-    sr = Path(tempfile.mkdtemp(prefix='wh-rec-'))
-    str_ = ws.Store(sr / 'e.sqlite3')
-    eid = str_.ingest(HOOK, b'x', '', 'rec')[1]['event_id']
-    admit(str_)
-    t = time.time()
-    for i in range(ws.MAX_AUTO_TRIES):
-        str_.claim('W', now=t + i * 1000)
-        str_.recover(now=t + i * 1000 + ws.LEASE_S + 1)
+    # P3: recover() must not requeue forever an event that keeps dying before dispatch.
+    loop_store = ws.Store(fresh_dir('wh-rec-') / 'e.sqlite3')
+    looping = loop_store.ingest(HOOK, b'x', '', 'rec')[1]['event_id']
+    admit(loop_store)
+    start = time.time()
+    for attempt in range(ws.MAX_AUTO_TRIES):
+        loop_store.claim('W', now=start + attempt * 1000)
+        loop_store.recover(now=start + attempt * 1000 + ws.LEASE_S + 1)
     check(
         'an event lost before dispatch MAX_AUTO_TRIES times ends dead, not in an endless loop',
-        str_.get(eid)['status'] == 'dead',
+        loop_store.get(looping)['status'] == 'dead',
     )
-    ok, _ = str_.retry(eid)
-    r = str_.claim('W', now=t + 99999)
-    check('owner retry of a dead event starts again from try 1', ok and r and r['tries'] == 1)
+    retried, _ = loop_store.retry(looping)
+    restarted = loop_store.claim('W', now=start + 99999)
+    check(
+        'an owner retry of a dead event starts again from try 1',
+        retried and restarted and restarted['tries'] == 1,
+    )
 
-    # a stale lease cannot start the run even before recover() has looked at it
-    eid2 = str_.ingest(dict(HOOK, id='wh_stale'), b'x', '', 'st')[1]['event_id']
-    admit(str_)
-    r2 = str_.claim('W')
+    # A stale lease cannot start the run, even before recover() looked at it.
+    stale_event = loop_store.ingest(dict(HOOK, id='wh_stale'), b'x', '', 'st')[1]['event_id']
+    admit(loop_store)
+    stale_row = loop_store.claim('W')
     check(
         'mark_dispatched on an expired (not yet recovered) lease is refused',
-        not str_.mark_dispatched(eid2, r2['fence'], now=time.time() + ws.LEASE_S + 5),
+        not loop_store.mark_dispatched(
+            stale_event, stale_row['fence'], now=time.time() + ws.LEASE_S + 5
+        ),
     )
 
-    # dedup keys outlive pruned events
-    str_._db.execute(
-        "UPDATE events SET status='done', finished_at=1, received_at=1 WHERE id=?", (eid2,)
+    # Dedup keys outlive pruned events.
+    loop_store._db.execute(
+        "UPDATE events SET status='done', finished_at=1, received_at=1 WHERE id=?", (stale_event,)
     )
-    str_.prune()
+    loop_store.prune()
     check(
-        'a key is still a duplicate after its event was pruned (keys kept by age)',
-        str_.get(eid2) is None and str_.ingest(dict(HOOK, id='wh_stale'), b'x', '', 'st')[0] == 200,
+        'a key is still a duplicate after its event was pruned (keys are kept by age)',
+        loop_store.get(stale_event) is None
+        and loop_store.ingest(dict(HOOK, id='wh_stale'), b'x', '', 'st')[0] == 200,
     )
 
-    # through the feature: retry notice, head-of-line, lost wake, heartbeat errors, notice failure
-    fs = Path(tempfile.mkdtemp(prefix='wh-rf-'))
-    got, started = [], {}
-    gate = {'slow': asyncio.Event()}
-    ans = {'v': ('', 'boom')}
 
-    async def rt(brain, text, level):
+def fixed_clock(value):
+    return lambda: value
+
+
+async def review_feature_fixes():
+    # Retry notice, head-of-line blocking, a lost wake-up, heartbeat errors, a failing notice.
+    review_dir = fresh_dir('wh-rf-')
+    delivered = []
+    started = {}
+    release = {'slow': asyncio.Event()}
+    reply = {'v': ('', 'boom')}
+
+    async def task_runner(brain, text, level):
         if '"slow"' in text:
             started['slow'] = time.monotonic()
-            await gate['slow'].wait()
+            await release['slow'].wait()
             return 'slow done', ''
         if '"fast"' in text:
             started['fast'] = time.monotonic()
-        return ans['v']
+        return reply['v']
 
-    async def nwf(*a, **k):
+    async def no_workflow(*args, **kwargs):
         return '', '', False
 
-    async def snd(chat_id, text, viec=None, web='', brain='', dedup=''):
-        got.append({'text': text, 'dedup': dedup})
-        return (False, 'telegram down') if 'DOWN' in text else (True, '')
+    async def notifier(chat_id, text, viec=None, web='', brain='', dedup=''):
+        delivered.append({'text': text, 'dedup': dedup})
+        if 'DOWN' in text:
+            return False, 'telegram down'
+        return True, ''
 
-    f = wt.WebhookFeature(
+    feature = wt.WebhookFeature(
         wt.WebhookDeps(
-            state_dir=lambda: fs, run_task=rt, run_workflow=nwf, send=snd, base_url=lambda _r: ''
+            state_dir=lambda: review_dir,
+            run_task=task_runner,
+            run_workflow=no_workflow,
+            send=notifier,
+            base_url=lambda _request: '',
         )
     )
-    ha, ta, _ = f.create('/b', name='A', target='task', text='x', chat_id='web:1')
-    hb, tb, _ = f.create('/b', name='B', target='task', text='x', chat_id='web:1')
-    # P1-2: the result of a Retry reaches the owner (new attempt, new dedup key)
-    _, r1 = await f.accept(ha['id'], ta, b'{"k":1}', 'application/json', 'r1')
-    await f.wait_idle()
-    ans['v'] = ('order created #42', '')
-    ok, _ = f.store().retry(r1['run_id'])
-    f._kick()
-    await f.wait_idle()
-    texts = [g['text'] for g in got]
+    hook_a, token_a, _ = feature.create('/b', name='A', target='task', text='x', chat_id='web:1')
+    hook_b, token_b, _ = feature.create('/b', name='B', target='task', text='x', chat_id='web:1')
+
+    async def send_event(hook, token, body, key):
+        return await feature.accept(hook['id'], token, body, 'application/json', key)
+
+    # P1-2: the owner hears the result of a Retry (a new attempt with a new dedup key).
+    _, failed = await send_event(hook_a, token_a, b'{"k":1}', 'r1')
+    await feature.wait_idle()
+    reply['v'] = ('order created #42', '')
+    feature.store().retry(failed['run_id'])
+    feature._kick()
+    await feature.wait_idle()
+    texts = [entry['text'] for entry in delivered]
     check(
         "P1-2: after a failed run and an owner Retry, the owner is told the retry's result",
-        any('could not run' in x or 'chưa chạy được' in x for x in texts)
-        and any('order created #42' in x for x in texts),
+        any('could not run' in text or 'chưa chạy được' in text for text in texts)
+        and any('order created #42' in text for text in texts),
         texts,
     )
     check(
         'P1-2: the two notices carry different dedup keys',
-        len({g['dedup'] for g in got}) == len(got),
+        len({entry['dedup'] for entry in delivered}) == len(delivered),
     )
 
-    # P2-1: one long run does not delay another hook
-    t0 = time.monotonic()
-    await f.accept(ha['id'], ta, b'{"slow":1}', 'application/json', 'slow')
+    # P2-1: one long run does not hold up another hook.
+    clock_start = time.monotonic()
+    await send_event(hook_a, token_a, b'{"slow":1}', 'slow')
     await asyncio.sleep(0.2)
-    await f.accept(hb['id'], tb, b'{"fast":1}', 'application/json', 'fast')
+    await send_event(hook_b, token_b, b'{"fast":1}', 'fast')
     for _ in range(50):
         if 'fast' in started:
             break
         await asyncio.sleep(0.02)
     check(
         "P2-1: hook B starts while hook A's long run is still going",
-        'fast' in started and 'slow' in started and started['fast'] - t0 < 1.0,
+        'fast' in started and 'slow' in started and started['fast'] - clock_start < 1.0,
         started,
     )
-    gate['slow'].set()
-    await f.wait_idle()
+    release['slow'].set()
+    await feature.wait_idle()
 
-    # P2-2: a kick that lands while a claim is in flight is not lost
-    real_claim = f.store().claim
-    hit = {'n': 0}
+    # P2-2: a kick arriving during an in-flight claim is not lost.
+    real_claim = feature.store().claim
+    claims = {'n': 0}
 
-    def slow_claim(worker, now=None, avoid=None):
-        hit['n'] += 1
-        if hit['n'] == 1:
+    def empty_then_real_claim(worker, now=None, avoid=None):
+        claims['n'] += 1
+        if claims['n'] == 1:
             time.sleep(0.4)
-            return None  # nothing yet...
+            return None  # the queue looks empty this time...
         return real_claim(worker, now, avoid)
 
-    f.store().claim = slow_claim
-    f._kick()
-    await asyncio.sleep(0.1)  # ...the event arrives during that claim
-    _, rw = await f.accept(hb['id'], tb, b'{"k":"wake"}', 'application/json', 'wake')
+    feature.store().claim = empty_then_real_claim
+    feature._kick()
+    await asyncio.sleep(0.1)  # ...and the event lands while that claim is running
+    _, woken = await send_event(hook_b, token_b, b'{"k":"wake"}', 'wake')
     for _ in range(100):
-        if f.store().get(rw['run_id'])['status'] not in ('received', 'queued', 'running'):
+        if feature.store().get(woken['run_id'])['status'] not in ('received', 'queued', 'running'):
             break
         await asyncio.sleep(0.02)
-    f.store().claim = real_claim
+    feature.store().claim = real_claim
     check(
         'P2-2: an event accepted during an empty claim still runs at once (no 30 s wait for the sweep)',
-        f.store().get(rw['run_id'])['status'] == 'done',
+        feature.store().get(woken['run_id'])['status'] == 'done',
     )
 
-    # P2-3: a heartbeat error does not kill the lease keeping; a refused finish keeps the run's result
-    real_hb = f.store().heartbeat
-    calls = {'n': 0}
+    # P2-3: one heartbeat error does not end lease keeping; the run's result is kept.
+    real_heartbeat = feature.store().heartbeat
+    beats = {'n': 0}
 
-    def flaky_hb(eid, fence, now=None):
-        calls['n'] += 1
-        if calls['n'] == 1:
-            raise __import__('sqlite3').OperationalError('database is locked')
-        return real_hb(eid, fence, now)
+    def heartbeat_failing_once(event_id, fence, now=None):
+        beats['n'] += 1
+        if beats['n'] == 1:
+            raise sqlite3.OperationalError('database is locked')
+        return real_heartbeat(event_id, fence, now)
 
-    f.store().heartbeat = flaky_hb
-    old_hb = ws.HEARTBEAT_S
+    feature.store().heartbeat = heartbeat_failing_once
+    saved_interval = ws.HEARTBEAT_S
     ws.HEARTBEAT_S = 0.05
-    gate['slow'] = asyncio.Event()
-    _, rs = await f.accept(ha['id'], ta, b'{"slow":2}', 'application/json', 'slow2')
+    release['slow'] = asyncio.Event()
+    _, long_run = await send_event(hook_a, token_a, b'{"slow":2}', 'slow2')
     await asyncio.sleep(0.3)
-    check('P2-3: the heartbeat goes on after a failed renewal', calls['n'] >= 2, calls)
-    gate['slow'].set()
-    await f.wait_idle()
-    ws.HEARTBEAT_S = old_hb
-    f.store().heartbeat = real_hb
+    check('P2-3: the heartbeat goes on after a failed renewal', beats['n'] >= 2, beats)
+    release['slow'].set()
+    await feature.wait_idle()
+    ws.HEARTBEAT_S = saved_interval
+    feature.store().heartbeat = real_heartbeat
     check(
-        'P2-3: and the long run finishes as done', f.store().get(rs['run_id'])['status'] == 'done'
+        'P2-3: and the long run finishes as done',
+        feature.store().get(long_run['run_id'])['status'] == 'done',
     )
 
-    # notice delivery failure is retried at the sweep, at most NOTIFY_TRIES times
-    ans['v'] = ('DOWN result', '')
-    _, rd = await f.accept(hb['id'], tb, b'{"k":"down"}', 'application/json', 'down')
-    await f.wait_idle()
-    # The notice waits in the durable outbox and is tried again with a growing delay (fake clock here).
-    t_n = time.time()
-    for i in range(ws.NOTIFY_TRIES + 2):
-        f.clock = (lambda v: (lambda: v))(t_n + 4000 * (i + 1))
-        await f.sweep()
-    f.clock = time.time
-    n_down = sum(1 for g in got if 'DOWN' in g['text'])
-    rows_n = [n for n in f.store().notifications(event_id=rd['run_id'])]
+    # A notice the channel refuses waits in the durable outbox and is retried with a growing
+    # delay (the clock is faked), at most NOTIFY_TRIES times.
+    reply['v'] = ('DOWN result', '')
+    _, refused = await send_event(hook_b, token_b, b'{"k":"down"}', 'down')
+    await feature.wait_idle()
+    base_time = time.time()
+    for step in range(ws.NOTIFY_TRIES + 2):
+        feature.clock = fixed_clock(base_time + 4000 * (step + 1))
+        await feature.sweep()
+    feature.clock = time.time
+    down_attempts = sum(1 for entry in delivered if 'DOWN' in entry['text'])
+    outbox = list(feature.store().notifications(event_id=refused['run_id']))
     check(
         'a notice the channel refused is tried again, but only NOTIFY_TRIES times, then kept as failed',
-        n_down == ws.NOTIFY_TRIES and rows_n and rows_n[0]['status'] == 'failed',
-        (n_down, rows_n),
+        down_attempts == ws.NOTIFY_TRIES and outbox and outbox[0]['status'] == 'failed',
+        (down_attempts, outbox),
     )
-    await f.wait_idle()
+    await feature.wait_idle()
 
-    # API: the event detail keeps no worker host/pid, list results are short
-    ev = f.store().get(r1['run_id'])
+    # The event detail keeps no worker host or pid.
+    detail = feature.store().get(failed['run_id'])
     check(
         'event detail does not carry the worker host:pid',
-        all('worker' not in a for a in ev['attempts']),
+        all('worker' not in attempt for attempt in detail['attempts']),
     )
 
 
-asyncio.run(review())
+async def review_fixes():
+    review_store_fixes()
+    await review_feature_fixes()
 
-src = (SERVER / 'webhook_triggers.py').read_text(encoding='utf-8') + (
+
+asyncio.run(review_fixes())
+
+core_source = (SERVER / 'webhook_triggers.py').read_text(encoding='utf-8') + (
     SERVER / 'webhook_store.py'
 ).read_text(encoding='utf-8')
 check(
     'no model is called by the webhook core (no engine imports)',
     not any(
-        x in src for x in ('aux_engine', 'claude_cli', '_reply_policy_sandbox_engine', 'anthropic')
+        name in core_source
+        for name in ('aux_engine', 'claude_cli', '_reply_policy_sandbox_engine', 'anthropic')
     ),
 )
 
-if fails:
-    print(f'\nFAIL {len(fails)}: ' + ', '.join(fails))
+if failures:
+    print(f'\nFAIL {len(failures)}: ' + ', '.join(failures))
     sys.exit(1)
 print('\nOK - test_webhook_store_m1: all pass')

@@ -1,11 +1,12 @@
-"""Ảnh và file khách gửi trong Hộp thư bot: đường `/conversations/{id}/media`.
+"""Ảnh và file khách gửi vào Hộp thư bot, phát qua `/conversations/{id}/media`.
 
     python tests/run.py hoi_thoai_media
 
-Vì sao: khách gửi ảnh thì Hộp thư chỉ hiện "image https://...jpg"; muốn ảnh hiện thẳng, file bấm tải về.
-Kênh bot (Telegram, Zalo Bot, Slack, WhatsApp...) tải file khách về brain của bot và ghi đường dẫn vào tin, nên giao diện
-cần một đường phát file đó. Đường này đọc đĩa theo một tham số người gọi đưa vào, nên test chủ yếu là test an toàn:
-chỉ file nằm THẬT trong inbox/ hoặc attachments/ của brain của CHÍNH hội thoại đó.
+Trước đây khách gửi ảnh thì Hộp thư chỉ ghi "image https://...jpg"; nay ảnh hiện ngay, file bấm là
+tải. Các kênh bot (Telegram, Zalo Bot, Slack, WhatsApp...) lưu file của khách vào brain của bot và
+ghi đường dẫn vào tin, nên giao diện cần một đường để lấy file ra. Đường đó đọc đĩa theo tham số do
+người gọi đưa, vì vậy phần lớn bài này là kiểm an toàn: chỉ phát file THẬT SỰ nằm trong inbox/ hoặc
+attachments/ của brain thuộc ĐÚNG hội thoại đang mở.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -13,31 +14,31 @@ import os
 import sys
 import tempfile
 
-_STATE = tempfile.mkdtemp(prefix='naota-ht-media-')
-_BRAINS = tempfile.mkdtemp(prefix='naota-ht-media-brains-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['BRAINS_DIR'] = _BRAINS
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-ht-media-')
+BRAINS_DIR = tempfile.mkdtemp(prefix='naota-ht-media-brains-')
+os.environ['BRAINS_DIR'] = BRAINS_DIR
 
-BRAIN = os.path.join(_BRAINS, 'brain')
-KHAC = os.path.join(_BRAINS, 'khac')
-for d in (
-    os.path.join(BRAIN, 'inbox', 'khach'),
-    os.path.join(BRAIN, 'attachments'),
-    os.path.join(KHAC, 'inbox', 'khach'),
-):
-    os.makedirs(d, exist_ok=True)
-ANH = os.path.join(BRAIN, 'inbox', 'khach', 'tg_anh.jpg')
-FILE = os.path.join(BRAIN, 'inbox', 'khach', 'bao-gia.xlsx')
-GHI_CHU = os.path.join(BRAIN, 'bi-mat.md')
-CUA_BRAIN_KHAC = os.path.join(KHAC, 'inbox', 'khach', 'cua-nguoi-khac.jpg')
-for f, b in (
-    (ANH, b'\xff\xd8\xff' + b'0' * 40),
-    (FILE, b'PK' + b'0' * 40),
-    (GHI_CHU, b'khong duoc lo'),
-    (CUA_BRAIN_KHAC, b'\xff\xd8\xff' + b'1' * 40),
-):
-    with open(f, 'wb') as fh:
-        fh.write(b)
+OWN_BRAIN = os.path.join(BRAINS_DIR, 'brain')
+OTHER_BRAIN = os.path.join(BRAINS_DIR, 'khac')
+OWN_INBOX = os.path.join(OWN_BRAIN, 'inbox', 'khach')
+OTHER_INBOX = os.path.join(OTHER_BRAIN, 'inbox', 'khach')
+for folder in (OWN_INBOX, os.path.join(OWN_BRAIN, 'attachments'), OTHER_INBOX):
+    os.makedirs(folder, exist_ok=True)
+
+JPEG_MAGIC = b'\xff\xd8\xff'
+PHOTO = os.path.join(OWN_INBOX, 'tg_anh.jpg')
+SPREADSHEET = os.path.join(OWN_INBOX, 'bao-gia.xlsx')
+PRIVATE_NOTE = os.path.join(OWN_BRAIN, 'bi-mat.md')
+FOREIGN_PHOTO = os.path.join(OTHER_INBOX, 'cua-nguoi-khac.jpg')
+SAMPLE_FILES = {
+    PHOTO: JPEG_MAGIC + b'0' * 40,
+    SPREADSHEET: b'PK' + b'0' * 40,
+    PRIVATE_NOTE: b'khong duoc lo',
+    FOREIGN_PHOTO: JPEG_MAGIC + b'1' * 40,
+}
+for path, payload in SAMPLE_FILES.items():
+    with open(path, 'wb') as handle:
+        handle.write(payload)
 
 from fastapi.testclient import TestClient  # noqa: E402
 import chatbot_store  # noqa: E402
@@ -49,85 +50,95 @@ try:
 except Exception:
     pass
 
-_fails = []
+failed = []
 
 
-def check(name, cond, extra=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra is None else f'  [{extra}]'))
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, shown=None):
+    tail = '' if passed or shown is None else f'  [{shown}]'
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failed.append(label)
 
 
-cl = TestClient(main.app, base_url='http://localhost')
-bid, loi = chatbot_store.create_bot(
-    {'name': 'Bot Áo', 'agent_slug': 'cskh', 'brain': BRAIN, 'token': '1:x'}
+client = TestClient(main.app, base_url='http://localhost')
+bot_id, create_error = chatbot_store.create_bot(
+    {'name': 'Bot Áo', 'agent_slug': 'cskh', 'brain': OWN_BRAIN, 'token': '1:x'}
 )
-check('tạo được bot', bool(bid) and not loi, loi)
-r = conversations.ghi_su_kien(
+expect('tạo được bot', bool(bot_id) and not create_error, create_error)
+written = conversations.ghi_su_kien(
     {
         'channel': 'telegram',
         'account_id': '1',
         'account_name': 'Bot Áo',
-        'bot_id': bid,
+        'bot_id': bot_id,
         'external_chat_id': '777',
         'chat_type': 'private',
         'sender_type': 'customer',
         'sender_id': '777',
         'sender_name': 'Lan',
         'message_type': 'image',
-        'text': f'[Người dùng gửi ảnh qua Telegram, đã tải về: {ANH}]\nÁo này size M còn không?',
+        'text': f'[Người dùng gửi ảnh qua Telegram, đã tải về: {PHOTO}]\nÁo này size M còn không?',
     }
 )
-CID = r.get('conversation_id')
-check('ghi được tin ảnh', r.get('ok') and CID, r)
+conversation_id = written.get('conversation_id')
+expect('ghi được tin ảnh', written.get('ok') and conversation_id, written)
 
 
-def lay(p, **kw):
-    return cl.get(f'/conversations/{CID}/media', params=dict(p=p, **kw))
+def fetch(path, **query):
+    query['p'] = path
+    return client.get(f'/conversations/{conversation_id}/media', params=query)
 
 
-g = lay(ANH)
-check(
+def disposition(response):
+    return response.headers.get('content-disposition') or ''
+
+
+photo = fetch(PHOTO)
+expect(
     'ảnh khách gửi xem được ngay (inline)',
-    g.status_code == 200 and g.headers.get('content-disposition') == 'inline',
-    (g.status_code, g.headers.get('content-disposition')),
+    photo.status_code == 200 and photo.headers.get('content-disposition') == 'inline',
+    (photo.status_code, photo.headers.get('content-disposition')),
 )
-check('đúng nội dung ảnh', g.content.startswith(b'\xff\xd8\xff'))
-g = lay(FILE)
-check(
+expect('đúng nội dung ảnh', photo.content.startswith(JPEG_MAGIC))
+sheet = fetch(SPREADSHEET)
+expect(
     'file khách gửi tải về (attachment)',
-    g.status_code == 200 and 'attachment' in (g.headers.get('content-disposition') or ''),
-    g.headers.get('content-disposition'),
+    sheet.status_code == 200 and 'attachment' in disposition(sheet),
+    sheet.headers.get('content-disposition'),
 )
-check(
-    'ảnh với dl=1 cũng tải về',
-    'attachment' in (lay(ANH, dl=1).headers.get('content-disposition') or ''),
-)
+expect('ảnh với dl=1 cũng tải về', 'attachment' in disposition(fetch(PHOTO, dl=1)))
 
-check('CANARY: ghi chú ngoài inbox/attachments KHÔNG đọc được', lay(GHI_CHU).status_code == 404)
-check(
-    'CANARY: leo thư mục bằng .. không được',
-    lay(os.path.join(BRAIN, 'inbox', 'khach', '..', '..', 'bi-mat.md')).status_code == 404,
-)
-check('CANARY: file trong brain KHÁC không đọc được', lay(CUA_BRAIN_KHAC).status_code == 404)
-check('CANARY: file hệ thống không đọc được', lay('/etc/passwd').status_code == 404)
-check(
+# Everything below must answer 404.
+escape_attempts = [
+    ('CANARY: ghi chú ngoài inbox/attachments KHÔNG đọc được', PRIVATE_NOTE),
+    (
+        'CANARY: leo thư mục bằng .. không được',
+        os.path.join(OWN_INBOX, '..', '..', 'bi-mat.md'),
+    ),
+    ('CANARY: file trong brain KHÁC không đọc được', FOREIGN_PHOTO),
+    ('CANARY: file hệ thống không đọc được', '/etc/passwd'),
+]
+for label, path in escape_attempts:
+    expect(label, fetch(path).status_code == 404)
+expect(
     'hội thoại không tồn tại: 404',
-    cl.get('/conversations/999999/media', params={'p': ANH}).status_code == 404,
+    client.get('/conversations/999999/media', params={'p': PHOTO}).status_code == 404,
 )
 
-# Liên kết tượng trưng trong inbox trỏ ra ngoài: resolve trước khi so nên cũng bị chặn.
-lien_ket = os.path.join(BRAIN, 'inbox', 'khach', 'lien-ket.md')
+# A symlink inside the inbox pointing outside: the path is resolved before the check, so it fails.
+link_path = os.path.join(OWN_INBOX, 'lien-ket.md')
 try:
-    os.symlink(GHI_CHU, lien_ket)
-    check(
-        'CANARY: symlink trong inbox trỏ ra ngoài không đọc được', lay(lien_ket).status_code == 404
-    )
+    os.symlink(PRIVATE_NOTE, link_path)
 except (OSError, NotImplementedError):
     print('bỏ qua: máy không tạo được symlink')
+else:
+    expect(
+        'CANARY: symlink trong inbox trỏ ra ngoài không đọc được',
+        fetch(link_path).status_code == 404,
+    )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failed:
+    print(f'ĐỎ {len(failed)} mục: ' + ', '.join(failed))
     sys.exit(1)
 print('Tất cả xanh.')

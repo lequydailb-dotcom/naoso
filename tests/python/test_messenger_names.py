@@ -1,19 +1,20 @@
-"""Messenger sender names: a failed name lookup no longer leaves a person shown as a bare id.
+"""Messenger sender names: a failed name lookup must not leave a customer shown as a bare id.
 
-    python tests/run.py messenger_names      (no network: Graph is faked)
+    python tests/run.py messenger_names      (offline: Graph is faked)
 
-Guarded, in order of what would hurt most if it broke:
+What is checked, worst breakage first:
 
-  1. The User Profile API refused (Meta error) or giving no name: the name comes from the participants of the Page's
-     conversation with that person, read with the Page token and appsecret_proof. One full turn hands that name to
-     the bot as `user_name`.
-  2. Both lookups fail: the name is empty, one log line carries Meta's error code and message but never the token,
-     Graph is not asked again on every message during the cool-down, and it is asked again after it.
-  3. A name found is cached; Instagram never takes the Messenger-only conversations path.
-  4. A name or conversation title already stored is never wiped by a later message that came without a name.
+  1. When the User Profile API refuses (a Meta error) or returns no name, the name is taken from
+     the participants of the Page's conversation with that person, read with the Page token and
+     appsecret_proof. A complete turn passes that name to the bot as `user_name`.
+  2. When both lookups fail the name stays empty, one log line carries Meta's error code and
+     message (never the token), Graph is left alone during the cool-down and asked again after.
+  3. Found names are cached; Instagram never uses the Messenger-only conversations route.
+  4. A later message without a name never erases a stored name or conversation title.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path, private temp folder)
+
 import asyncio
 import contextlib
 import io
@@ -32,330 +33,334 @@ import httpx  # noqa: E402
 
 import messenger_bot  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, ok, detail=''):
-    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f'  [{detail}]'))
-    if not ok:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    print(f'{"ok   " if passed else "FAIL "}{label}{"" if passed else f"  [{detail}]"}')
+    if not passed:
+        failures.append(label)
 
 
-def run(coro):
-    return asyncio.run(coro)
+PAGE_ID = '1234567890123'
+APP_SECRET = 'b' * 32
+PAGE_TOKEN = 'EAA' + 'n' * 60
+CUSTOMER = '24000000000555'
+PROOF = messenger_bot.appsecret_proof(PAGE_TOKEN, APP_SECRET)
+PARTICIPANT_NAME = 'Trần Thị Mai'
 
 
-PAGE = '1234567890123'
-SECRET = 'b' * 32
-TOKEN = 'EAA' + 'n' * 60
-PSID = '24000000000555'
-PROOF = messenger_bot.appsecret_proof(TOKEN, SECRET)
+def graph_error(status, error):
+    return httpx.Response(status, json={'error': error})
 
 
 class FakeGraph:
-    """`profile`: "name" / "error" / "empty"; `conversations`: "name" / "error" / "other"."""
+    """Answers the two name lookups.
+
+    profile: 'name' | 'error' | 'empty'    conversations: 'name' | 'error' | 'other'
+    """
 
     def __init__(self, profile='error', conversations='name'):
-        self.profile, self.conversations = profile, conversations
+        self.profile = profile
+        self.conversations = conversations
         self.calls = []
 
-    def __call__(self, req: httpx.Request):
-        p = req.url.path.split('/', 2)[-1]
-        q = dict(req.url.params)
-        self.calls.append((p, q))
-        if q.get('access_token') != TOKEN or q.get('appsecret_proof') != PROOF:
-            return httpx.Response(400, json={'error': {'code': 190, 'message': 'bad token'}})
-        if p == PSID:
-            if self.profile == 'name':
-                return httpx.Response(
-                    200, json={'first_name': 'Lan', 'last_name': 'Nguyễn', 'id': PSID}
-                )
-            if self.profile == 'empty':
-                return httpx.Response(200, json={'id': PSID})
-            return httpx.Response(
-                400,
-                json={
-                    'error': {
-                        'code': 10,
-                        'message': '(#10) Requires business_asset_user_profile_access',
-                        'error_subcode': 2018218,
-                    }
-                },
-            )
-        if p == f'{PAGE}/conversations':
-            if q.get('user_id') != PSID or q.get('fields') != 'participants':
-                return httpx.Response(400, json={'error': {'code': 100, 'message': 'bad query'}})
-            if self.conversations == 'error':
-                return httpx.Response(
-                    403, json={'error': {'code': 200, 'message': ' Missing permission'}}
-                )
-            people = [{'name': 'Shop Áo', 'id': PAGE}]
-            if self.conversations == 'name':
-                people.append({'name': 'Trần Thị Mai', 'email': f'{PSID}@facebook.com', 'id': PSID})
-            return httpx.Response(
-                200, json={'data': [{'id': 't_1', 'participants': {'data': people}}]}
-            )
-        return httpx.Response(404, json={'error': {'message': 'unexpected ' + p}})
+    def paths(self):
+        return [path for path, _ in self.calls]
+
+    def __call__(self, request: httpx.Request):
+        path = request.url.path.split('/', 2)[-1]
+        params = dict(request.url.params)
+        self.calls.append((path, params))
+        if params.get('access_token') != PAGE_TOKEN or params.get('appsecret_proof') != PROOF:
+            return graph_error(400, {'code': 190, 'message': 'bad token'})
+        if path == CUSTOMER:
+            return self.profile_reply()
+        if path == f'{PAGE_ID}/conversations':
+            return self.conversations_reply(params)
+        return httpx.Response(404, json={'error': {'message': 'unexpected ' + path}})
+
+    def profile_reply(self):
+        if self.profile == 'name':
+            body = {'first_name': 'Lan', 'last_name': 'Nguyễn', 'id': CUSTOMER}
+            return httpx.Response(200, json=body)
+        if self.profile == 'empty':
+            return httpx.Response(200, json={'id': CUSTOMER})
+        return graph_error(
+            400,
+            {
+                'code': 10,
+                'message': '(#10) Requires business_asset_user_profile_access',
+                'error_subcode': 2018218,
+            },
+        )
+
+    def conversations_reply(self, params):
+        if params.get('user_id') != CUSTOMER or params.get('fields') != 'participants':
+            return graph_error(400, {'code': 100, 'message': 'bad query'})
+        if self.conversations == 'error':
+            return graph_error(403, {'code': 200, 'message': ' Missing permission'})
+        members = [{'name': 'Shop Áo', 'id': PAGE_ID}]
+        if self.conversations == 'name':
+            customer = {
+                'name': PARTICIPANT_NAME,
+                'email': f'{CUSTOMER}@facebook.com',
+                'id': CUSTOMER,
+            }
+            members.append(customer)
+        thread = {'id': 't_1', 'participants': {'data': members}}
+        return httpx.Response(200, json={'data': [thread]})
 
 
-def make_bot(answer=None):
-    async def _answer(text, meta, progress):
+def page_bot(answer=None):
+    async def say_yes(text, meta, progress):
         return {'text': 'Dạ'}
 
-    return messenger_bot.MessengerBot(
-        {'page_id': PAGE, 'access_token': TOKEN, 'app_secret': SECRET},
-        '',
-        answer or _answer,
-        giau_trang_thai=True,
-    )
+    settings = {'page_id': PAGE_ID, 'access_token': PAGE_TOKEN, 'app_secret': APP_SECRET}
+    return messenger_bot.MessengerBot(settings, '', answer or say_yes, giau_trang_thai=True)
 
 
-async def lookup(bot, g, psid=PSID, instagram=False):
-    async with httpx.AsyncClient(transport=httpx.MockTransport(g)) as c:
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            name = await (bot._name_of(c, psid, True) if instagram else bot._name_of(c, psid))
-    return name, err.getvalue()
+def look_up(bot, graph, psid=CUSTOMER, instagram=False):
+    """Run one name lookup; returns (name, what it wrote to stderr)."""
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(graph)) as client:
+            captured = io.StringIO()
+            with contextlib.redirect_stderr(captured):
+                if instagram:
+                    found = await bot._name_of(client, psid, True)
+                else:
+                    found = await bot._name_of(client, psid)
+        return found, captured.getvalue()
+
+    return asyncio.run(go())
 
 
-# ============================================================
-# 1. Profile refused -> the conversation's participants
-# ============================================================
-bot, g = make_bot(), FakeGraph(profile='error', conversations='name')
-name, log = run(lookup(bot, g))
+# 1. The profile is refused, so the conversation participants are used
+
+bot, graph = page_bot(), FakeGraph(profile='error', conversations='name')
+name, stderr_text = look_up(bot, graph)
 check(
-    "profile refused: the name comes from the Page conversation's participants",
-    name == 'Trần Thị Mai',
-    (name, g.calls),
+    "refused profile: the name comes from the participants of the Page's conversation",
+    name == PARTICIPANT_NAME,
+    (name, graph.calls),
 )
-check('the participant picked is the sender, not the Page', name != 'Shop Áo')
+check('the participant chosen is the customer, not the Page', name != 'Shop Áo')
 check(
-    'both reads carry the Page token with appsecret_proof',
-    [c[0] for c in g.calls] == [PSID, f'{PAGE}/conversations']
-    and all(c[1].get('appsecret_proof') == PROOF for c in g.calls),
-    g.calls,
+    'both reads use the Page token together with appsecret_proof',
+    graph.paths() == [CUSTOMER, f'{PAGE_ID}/conversations']
+    and all(params.get('appsecret_proof') == PROOF for _, params in graph.calls),
+    graph.calls,
 )
-check('a name found writes no failure line', 'no display name' not in log, log)
-n = len(g.calls)
-name, _ = run(lookup(bot, g))
+check('a found name leaves no failure line', 'no display name' not in stderr_text, stderr_text)
+calls_so_far = len(graph.calls)
+name, _ = look_up(bot, graph)
 check(
-    'a name found is cached: no second Graph call',
-    name == 'Trần Thị Mai' and len(g.calls) == n,
-    g.calls[n:],
-)
-
-bot, g = make_bot(), FakeGraph(profile='empty', conversations='name')
-name, _ = run(lookup(bot, g))
-check(
-    'profile answers without a name: the participants still give one',
-    name == 'Trần Thị Mai',
-    (name, g.calls),
+    'a found name is cached, Graph is not called again',
+    name == PARTICIPANT_NAME and len(graph.calls) == calls_so_far,
+    graph.calls[calls_so_far:],
 )
 
-bot, g = make_bot(), FakeGraph(profile='name')
-name, _ = run(lookup(bot, g))
+bot, graph = page_bot(), FakeGraph(profile='empty', conversations='name')
+name, _ = look_up(bot, graph)
 check(
-    'profile with a name: used as before, no conversations call',
-    name == 'Lan Nguyễn' and [c[0] for c in g.calls] == [PSID],
-    (name, g.calls),
+    'a profile reply without a name still gets one from the participants',
+    name == PARTICIPANT_NAME,
+    (name, graph.calls),
+)
+
+bot, graph = page_bot(), FakeGraph(profile='name')
+name, _ = look_up(bot, graph)
+check(
+    'a profile with a name is used as before, with no conversations call',
+    name == 'Lan Nguyễn' and graph.paths() == [CUSTOMER],
+    (name, graph.calls),
 )
 
 
-async def _turn():
-    seen = {}
+async def one_full_turn():
+    captured = {}
 
     async def answer(text, meta, progress):
-        seen['meta'] = dict(meta)
+        captured['meta'] = dict(meta)
         return {'text': 'Dạ'}
 
-    bot, g = make_bot(answer), FakeGraph(profile='error', conversations='name')
+    bot, graph = page_bot(answer), FakeGraph(profile='error', conversations='name')
 
-    async def fake_post(client, path, payload):
+    async def no_send(client, path, payload):
         return {'ok': True}
 
-    bot._post_json = fake_post
-    bot._client = httpx.AsyncClient(transport=httpx.MockTransport(g))
+    bot._post_json = no_send
+    bot._client = httpx.AsyncClient(transport=httpx.MockTransport(graph))
+    event = {
+        'sender': {'id': CUSTOMER},
+        'recipient': {'id': PAGE_ID},
+        'message': {'mid': 'mid.n1', 'text': 'Còn hàng không?'},
+    }
     with contextlib.redirect_stderr(io.StringIO()):
-        await bot._on_event(
-            {
-                'sender': {'id': PSID},
-                'recipient': {'id': PAGE},
-                'message': {'mid': 'mid.n1', 'text': 'Còn hàng không?'},
-            }
-        )
-        for task in list(bot._current.values()):
-            await task
+        await bot._on_event(event)
+        for pending in list(bot._current.values()):
+            await pending
         await asyncio.sleep(0)
     await bot._client.aclose()
-    return seen.get('meta') or {}
+    return captured.get('meta') or {}
 
 
-meta = run(_turn())
+turn_meta = asyncio.run(one_full_turn())
 check(
-    'a full turn hands the participant name to the bot as user_name',
-    meta.get('user_name') == 'Trần Thị Mai' and meta.get('chat_id') == PSID,
-    meta,
+    'a complete turn passes the participant name to the bot as user_name',
+    turn_meta.get('user_name') == PARTICIPANT_NAME and turn_meta.get('chat_id') == CUSTOMER,
+    turn_meta,
 )
 
 
-# ============================================================
-# 2. Both fail: logged with Meta's code, cool-down, retried after it
-# ============================================================
-bot, g = make_bot(), FakeGraph(profile='error', conversations='error')
-name, log = run(lookup(bot, g))
-check('both lookups fail: empty name', name == '', name)
+# 2. Both lookups fail: logged with Meta's code, then a cool-down, then a retry
+
+bot, graph = page_bot(), FakeGraph(profile='error', conversations='error')
+name, stderr_text = look_up(bot, graph)
+check('both lookups failing gives an empty name', name == '', name)
 check(
-    "the log line names Meta's code and message for each lookup",
-    '10/2018218' in log
-    and 'business_asset_user_profile_access' in log
-    and '200' in log
-    and 'Missing permission' in log,
-    log,
+    "the log line gives Meta's code and message for each lookup",
+    '10/2018218' in stderr_text
+    and 'business_asset_user_profile_access' in stderr_text
+    and '200' in stderr_text
+    and 'Missing permission' in stderr_text,
+    stderr_text,
 )
 check(
-    'the log never carries the token or the app secret',
-    TOKEN not in log and SECRET not in log and PROOF not in log,
-    log,
+    'the log never holds the token or the app secret',
+    all(secret not in stderr_text for secret in (PAGE_TOKEN, APP_SECRET, PROOF)),
+    stderr_text,
 )
-n = len(g.calls)
-name, log2 = run(lookup(bot, g))
+calls_so_far = len(graph.calls)
+name, second_log = look_up(bot, graph)
 check(
-    'within the cool-down Graph is not asked again',
-    name == '' and len(g.calls) == n and not log2,
-    g.calls[n:],
+    'during the cool-down Graph is not asked again',
+    name == '' and len(graph.calls) == calls_so_far and not second_log,
+    graph.calls[calls_so_far:],
 )
 check(
-    'the cool-down is about ten minutes',
+    'the cool-down lasts about ten minutes',
     540 <= messenger_bot.NAME_RETRY_S <= 900,
     messenger_bot.NAME_RETRY_S,
 )
-bot._name_retry[PSID] -= messenger_bot.NAME_RETRY_S + 1
-g.conversations = 'name'
-name, _ = run(lookup(bot, g))
+bot._name_retry[CUSTOMER] -= messenger_bot.NAME_RETRY_S + 1  # pretend the wait is over
+graph.conversations = 'name'
+name, _ = look_up(bot, graph)
 check(
-    'after the cool-down the name is looked up again and found',
-    name == 'Trần Thị Mai' and len(g.calls) > n,
-    (name, g.calls[n:]),
+    'once the cool-down is over the name is looked up again and found',
+    name == PARTICIPANT_NAME and len(graph.calls) > calls_so_far,
+    (name, graph.calls[calls_so_far:]),
 )
-check('a found name clears the cool-down', PSID not in bot._name_retry, bot._name_retry)
+check('finding the name clears the cool-down', CUSTOMER not in bot._name_retry, bot._name_retry)
 
 
-def _explode(req):
-    raise httpx.ConnectError(f'boom {req.url}')
+def network_down(request):
+    raise httpx.ConnectError(f'boom {request.url}')
 
 
-bot = make_bot()
-name, log = run(lookup(bot, _explode))
+name, stderr_text = look_up(page_bot(), network_down)
 check(
-    'a network error: empty name, logged by type only (the URL holds the token)',
-    name == '' and 'ConnectError' in log and TOKEN not in log and PROOF not in log,
-    log,
+    'a network error: empty name, logged by error type only (the URL contains the token)',
+    name == ''
+    and 'ConnectError' in stderr_text
+    and PAGE_TOKEN not in stderr_text
+    and PROOF not in stderr_text,
+    stderr_text,
 )
 
 
-# ============================================================
-# 3. Instagram keeps its own path
-# ============================================================
-bot, g = make_bot(), FakeGraph(profile='error', conversations='name')
-name, log = run(lookup(bot, g, instagram=True))
+# 3. Instagram has its own route
+
+bot, graph = page_bot(), FakeGraph(profile='error', conversations='name')
+name, stderr_text = look_up(bot, graph, instagram=True)
 check(
-    'Instagram: no Messenger conversations lookup',
-    name == '' and [c[0] for c in g.calls] == [PSID],
-    g.calls,
+    'Instagram never asks the Messenger conversations route',
+    name == '' and graph.paths() == [CUSTOMER],
+    graph.calls,
 )
-check('Instagram failure is logged too', '10/2018218' in log, log)
+check('an Instagram failure is logged as well', '10/2018218' in stderr_text, stderr_text)
+one_participant = {'data': [{'participants': {'data': [{'id': '1', 'name': 'X'}]}}]}
 check(
-    'pure helpers: profile and participant names',
+    'the pure helpers build profile and participant names',
     messenger_bot.profile_name({'username': 'shop.vn'}) == '@shop.vn'
     and messenger_bot.profile_name({'first_name': 'A', 'last_name': 'B'}) == 'A B'
     and messenger_bot.profile_name(None) == ''
-    and messenger_bot.participant_name(
-        {'data': [{'participants': {'data': [{'id': '1', 'name': 'X'}]}}]}, '1'
-    )
-    == 'X'
+    and messenger_bot.participant_name(one_participant, '1') == 'X'
     and messenger_bot.participant_name({'data': []}, '1') == ''
     and messenger_bot.participant_name(None, '1') == '',
 )
 
 
-# ============================================================
-# 4. An empty name never wipes a stored one
-# ============================================================
+# 4. A message without a name never erases a stored one
+
 import chatbot_runtime  # noqa: E402
 import conversations  # noqa: E402
 
-cfg = {'id': 'bot_names', 'name': 'Bot', 'channel': 'messenger', 'accounts': []}
-base = {
+bot_config = {'id': 'bot_names', 'name': 'Bot', 'channel': 'messenger', 'accounts': []}
+message_meta = {
     'platform': 'messenger',
-    'chat_id': PSID,
+    'chat_id': CUSTOMER,
     'chat_type': 'private',
     'chat_title': '',
-    'user_id': PSID,
+    'user_id': CUSTOMER,
     'account_id': 'acc_names',
 }
-chatbot_runtime.record_customer_message(
-    cfg, dict(base, user_name='Trần Thị Mai', username='Trần Thị Mai', message_id='w1'), 'Chào shop'
-)
-chatbot_runtime.record_customer_message(
-    cfg, dict(base, user_name='', username='', message_id='w2'), 'Còn size M không?'
-)
-cid = conversations.conversation_id_of('messenger', 'acc_names', PSID)
-c = conversations.chi_tiet(cid) or {}
+
+
+def record(text, **changes):
+    chatbot_runtime.record_customer_message(bot_config, dict(message_meta, **changes), text)
+
+
+def stored_chat(psid):
+    return (
+        conversations.chi_tiet(conversations.conversation_id_of('messenger', 'acc_names', psid))
+        or {}
+    )
+
+
+record('Chào shop', user_name=PARTICIPANT_NAME, username=PARTICIPANT_NAME, message_id='w1')
+record('Còn size M không?', user_name='', username='', message_id='w2')
+kept = stored_chat(CUSTOMER)
 check(
-    'a later message without a name keeps the conversation title and the customer name',
-    c.get('title') == 'Trần Thị Mai'
-    and c.get('customer_name') == 'Trần Thị Mai'
-    and c.get('message_count') == 2,
-    c,
+    'a later nameless message keeps the conversation title and the customer name',
+    kept.get('title') == PARTICIPANT_NAME
+    and kept.get('customer_name') == PARTICIPANT_NAME
+    and kept.get('message_count') == 2,
+    kept,
 )
 
-chatbot_runtime.record_customer_message(
-    cfg,
-    dict(
-        base,
-        chat_id='24000000000777',
-        user_id='24000000000777',
-        user_name='',
-        username='',
-        message_id='w3',
-    ),
-    'Hi',
-)
-cid2 = conversations.conversation_id_of('messenger', 'acc_names', '24000000000777')
-chatbot_runtime.record_customer_message(
-    cfg,
-    dict(
-        base,
-        chat_id='24000000000777',
-        user_id='24000000000777',
-        user_name='Mai',
-        username='Mai',
-        message_id='w4',
-    ),
+LATE_NAMED = '24000000000777'
+record('Hi', chat_id=LATE_NAMED, user_id=LATE_NAMED, user_name='', username='', message_id='w3')
+record(
     'Shop ơi',
+    chat_id=LATE_NAMED,
+    user_id=LATE_NAMED,
+    user_name='Mai',
+    username='Mai',
+    message_id='w4',
 )
-c2 = conversations.chi_tiet(cid2) or {}
+filled = stored_chat(LATE_NAMED)
 check(
-    'a name found later fills a conversation that started nameless',
-    c2.get('title') == 'Mai' and c2.get('customer_name') == 'Mai',
-    c2,
+    'a name that shows up later fills a conversation that began without one',
+    filled.get('title') == 'Mai' and filled.get('customer_name') == 'Mai',
+    filled,
 )
 
-chatbot_runtime._ghi_nhom_cho(
-    'bot_names', {'chat_id': PSID, 'chat_type': 'private', 'user_name': 'Trần Thị Mai'}
+for shown_name in (PARTICIPANT_NAME, ''):
+    waiting_meta = {'chat_id': CUSTOMER, 'chat_type': 'private', 'user_name': shown_name}
+    chatbot_runtime._ghi_nhom_cho('bot_names', waiting_meta)
+waiting = next(
+    (entry for entry in chatbot_runtime.nhom_cho('bot_names') if entry['chat_id'] == CUSTOMER), {}
 )
-chatbot_runtime._ghi_nhom_cho(
-    'bot_names', {'chat_id': PSID, 'chat_type': 'private', 'user_name': ''}
-)
-row = next((x for x in chatbot_runtime.nhom_cho('bot_names') if x['chat_id'] == PSID), {})
 check(
-    'the waiting list keeps the name too',
-    row.get('ten') == 'Trần Thị Mai' and row.get('lan') == 2,
-    row,
+    'the waiting list keeps the name as well',
+    waiting.get('ten') == PARTICIPANT_NAME and waiting.get('lan') == 2,
+    waiting,
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAILED: ' + '; '.join(_fails))
+if failures:
+    print(f'{len(failures)} FAILED: ' + '; '.join(failures))
     sys.exit(1)
 print('OK - test_messenger_names: all pass')

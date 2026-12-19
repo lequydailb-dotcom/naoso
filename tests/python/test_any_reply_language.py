@@ -1,75 +1,98 @@
-"""Naota works in ANY language, not only Vietnamese and English.
+"""Naota answers in whatever language the person writes, not just Vietnamese or English.
 
-    python tests/run.py any_reply_language      (no network)
+Run offline with:  python tests/run.py any_reply_language
 
-Owner, 2026-11-15: "switch to any language and Naota must work and talk in that language, like Claude
-or ChatGPT", "let the model handle the language", and "the language setting only sets the interface".
-So the model follows whoever writes; nothing in Settings or on a bot names a reply language. Fixed:
+The owner's rule (15/11/2026): the language setting only changes the interface; the model itself
+follows the language of whoever is talking, the way Claude or ChatGPT do. What this file pins down:
 
-1. Kanban tasks, reminders, loops and learning built their prompt with no language, which NAMED
-   Vietnamese, so every background report of an English or Japanese owner came in Vietnamese;
-2. the "Naota replies in" picker (Settings) and the bot language picker are gone; a pin saved before
-   moves into the person's profile, where the model reads it, and the key goes back to "auto";
-3. where a language still has to be named (a voice call, "answer in Japanese" in the message), any of
-   35 languages is named properly instead of falling back to Vietnamese (`lang_registry.get`);
-4. a reply in Japanese, Korean or Thai was read aloud by the Vietnamese voice the owner picked.
+1. background work (Kanban tasks, reminders, loops, learning) no longer builds a prompt that names
+   Vietnamese, so an English or Japanese owner gets background reports in their own language;
+2. the reply-language pickers in Settings and on the bot form are gone; an old saved pin is moved
+   once into the person's profile (which the model reads) and the setting returns to "auto";
+3. when a language must still be named (a voice call, an explicit request), each of the ~35 known
+   languages is named correctly via `lang_registry.get` instead of defaulting to Vietnamese;
+4. Japanese, Korean or Thai replies are no longer read out by the owner's Vietnamese voice.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT, SERVER  # noqa: E402
+import contextlib
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-SCRATCH = Path(tempfile.mkdtemp(prefix='naota-any-lang-'))
-for key, relative in {
-    'NAOTA_STATE_DIR': 'state',
-    'BRAINS_DIR': 'brains',
-    'OBSIDIAN_VAULT_PATH': 'vault',
-    'BRAIN_PATH': 'brain',
-    'SOURCES_PATH': 'sources',
-    'NAOTA_SESSIONS_DB': 'sessions.sqlite3',
-}.items():
-    os.environ[key] = str(SCRATCH / relative)
+SANDBOX = Path(tempfile.mkdtemp(prefix='naota-any-lang-'))
+SANDBOX_LAYOUT = (
+    ('NAOTA_STATE_DIR', 'state'),
+    ('BRAINS_DIR', 'brains'),
+    ('OBSIDIAN_VAULT_PATH', 'vault'),
+    ('BRAIN_PATH', 'brain'),
+    ('SOURCES_PATH', 'sources'),
+    ('NAOTA_SESSIONS_DB', 'sessions.sqlite3'),
+)
+for env_name, sub_path in SANDBOX_LAYOUT:
+    os.environ[env_name] = str(SANDBOX / sub_path)
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import chatbot_runtime  # noqa: E402
-import config as cfgmod  # noqa: E402
+import config  # noqa: E402
 import context_compiler  # noqa: E402
 import lang  # noqa: E402
-import lang_registry as R  # noqa: E402
+import lang_registry  # noqa: E402
 import main  # noqa: E402
 import memory_control  # noqa: E402
-import phien_am as P  # noqa: E402
+import phien_am  # noqa: E402
 
-fails = []
-
-
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if (extra and not cond) else ''))
-    if not cond:
-        fails.append(name)
+failed_checks = []
 
 
-# ---- 1. the catalog ----
-codes = R.reply_codes()
-check('at least 30 nameable reply languages', len(codes) >= 30, len(codes))
-check('vi and en are reply languages too', 'vi' in codes and 'en' in codes)
-for code in codes:
-    info = R.reply_info(code)
-    check(f'{code}: has names and a nudge', bool(info.english and info.native and info.nudge))
+def check(label, passed, detail=''):
+    if passed:
+        print('ok   ' + label)
+        return
+    print('FAIL ' + label + (f'  [{detail}]' if detail else ''))
+    failed_checks.append(label)
+
+
+def repo_text(*parts):
+    return ROOT.joinpath(*parts).read_text(encoding='utf-8')
+
+
+def pin_reply_lang(code):
+    """Store a reply-language pin the way an older Settings page would have."""
+    settings = config.read_settings()
+    settings.setdefault('locale', {})['reply_lang'] = code
+    config.write_settings(settings)
+
+
+EM_DASH = '\u2014'
+EN_DASH = '\u2013'
+SALES_QUESTION_VI = 'cho anh xem doanh thu tháng này'
+SALES_QUESTION_JA = '今日の売上はいくらですか'
+JA_NUDGE = '日本語で答えてください。'
+
+# Part 1: the language catalog itself.
+known_codes = lang_registry.reply_codes()
+check('the catalog names 30 or more reply languages', len(known_codes) >= 30, len(known_codes))
+check('Vietnamese and English are in the catalog', 'vi' in known_codes and 'en' in known_codes)
+for code in known_codes:
+    entry = lang_registry.reply_info(code)
     check(
-        f'{code}: no em or en dash', '—' not in info.nudge + info.native and '–' not in info.nudge
+        f'{code}: English name, native name and nudge are all filled in',
+        bool(entry.english and entry.native and entry.nudge),
+    )
+    check(
+        f'{code}: nudge and native name contain no long dashes',
+        EM_DASH not in entry.nudge + entry.native and EN_DASH not in entry.nudge,
     )
 check(
-    'Edge locale for the voice list',
-    R.reply_info('ja').edge == 'ja-JP' and R.reply_info('vi').edge == 'vi-VN',
+    'each language carries its Edge voice locale',
+    lang_registry.reply_info('ja').edge == 'ja-JP'
+    and lang_registry.reply_info('vi').edge == 'vi-VN',
 )
-for raw, want in (
+CODE_NORMALISATION = (
     ('ja-JP', 'ja'),
     ('ZH_hant', 'zh-tw'),
     ('zh-HK', 'zh-tw'),
@@ -81,13 +104,21 @@ for raw, want in (
     ('xx', ''),
     ('', ''),
     ('auto', ''),
-):
-    check(f'reply_code({raw!r}) == {want!r}', R.reply_code(raw) == want, R.reply_code(raw))
-check('an unknown code still falls back to the default language', R.get('xx').code == R.MAC_DINH)
-check('a reply-only language reads its clock in English, not Vietnamese', R.get('ja').code == 'en')
+)
+for given, expected in CODE_NORMALISATION:
+    normalised = lang_registry.reply_code(given)
+    check(f'reply_code({given!r}) == {expected!r}', normalised == expected, normalised)
+check(
+    'get() on an unknown code returns the default language',
+    lang_registry.get('xx').code == lang_registry.MAC_DINH,
+)
+check(
+    'a language with no clock wording of its own borrows English, not Vietnamese',
+    lang_registry.get('ja').code == 'en',
+)
 
-# ---- 2. asking for a language in the chat: the model handles it, the server pins nothing ----
-for text in (
+# Part 2: "answer in X" inside a message is left to the model; the server pins nothing.
+LANGUAGE_REQUESTS = (
     'tiếng Nhật nhé',
     'Japanese please',
     'nói tiếng Hàn đi em',
@@ -96,161 +127,184 @@ for text in (
     'French pls',
     'trả lời bằng tiếng Pháp',
     'viết caption bằng tiếng Nhật',
-):
-    d = lang.resolve(turn_text=text)
+)
+for request in LANGUAGE_REQUESTS:
+    decision = lang.resolve(turn_text=request)
     check(
-        f'followed by the model, not pinned: {text}', d.theo_nguoi_dung and d.capsule_lang == '', d
+        f'left to the model, no pin: {request}',
+        decision.theo_nguoi_dung and decision.capsule_lang == '',
+        decision,
     )
 
-# ---- 3. every pin names the right language ----
-for kw in ({'channel_default': 'ja'}, {'brain_pin': 'ja'}):
-    d = lang.resolve(turn_text='cho anh xem doanh thu tháng này', **kw)
-    check(f'{list(kw)[0]}=ja pins Japanese', d.lang == 'ja' and not d.theo_nguoi_dung, d)
-d = lang.resolve(
-    turn_text='cho anh xem doanh thu tháng này',
-    channel_default=lang.call_language('今日の売上はいくらですか', ''),
+# Part 3: wherever a pin does exist, it names the right language.
+for pin_source in ('channel_default', 'brain_pin'):
+    decision = lang.resolve(turn_text=SALES_QUESTION_VI, **{pin_source: 'ja'})
+    check(
+        f'{pin_source}=ja pins Japanese',
+        decision.lang == 'ja' and not decision.theo_nguoi_dung,
+        decision,
+    )
+call_decision = lang.resolve(
+    turn_text=SALES_QUESTION_VI,
+    channel_default=lang.call_language(SALES_QUESTION_JA, ''),
 )
-block = lang.khoi_ngon_ngu(d)
+language_block = lang.khoi_ngon_ngu(call_decision)
 check(
-    'a call in Japanese names Japanese with its native name',
-    'Reply language: Japanese (日本語, ja), the language of this channel or call.' in block,
-    block,
+    'a Japanese call names Japanese together with its native name',
+    'Reply language: Japanese (日本語, ja), the language of this channel or call.'
+    in language_block,
+    language_block,
 )
-check('block ends with the nudge in Japanese', block.rstrip().endswith('日本語で答えてください。'))
-check('no Vietnamese pin hides behind a Japanese one', 'Vietnamese' not in block.split('\n')[3])
+check('the block closes with the Japanese nudge', language_block.rstrip().endswith(JA_NUDGE))
 check(
-    'capsule sentence names Japanese',
-    'Japanese (ja)' in context_compiler._cau_ngon_ngu('ja')
-    and '日本語で答えてください。' in context_compiler._cau_ngon_ngu('ja'),
+    'no Vietnamese pin is hiding under the Japanese one',
+    'Vietnamese' not in language_block.split('\n')[3],
 )
-auto = lang.resolve(turn_text='今日の売上はいくらですか')
+capsule_ja = context_compiler._cau_ngon_ngu('ja')
 check(
-    'a Japanese message is followed by the model, nothing named for it',
-    auto.theo_nguoi_dung and auto.capsule_lang == '',
-    auto,
+    'the capsule sentence names Japanese', 'Japanese (ja)' in capsule_ja and JA_NUDGE in capsule_ja
 )
+plain_japanese = lang.resolve(turn_text=SALES_QUESTION_JA)
 check(
-    'a voice call in Japanese pins Japanese',
-    lang.call_language('今日の売上はいくらですか', 'ja-JP') == 'ja',
+    'a message written in Japanese is followed by the model without a named pin',
+    plain_japanese.theo_nguoi_dung and plain_japanese.capsule_lang == '',
+    plain_japanese,
 )
 check(
-    'a call recognised as Korean with no text pins Korean', lang.call_language('', 'ko-KR') == 'ko'
+    'a Japanese voice call pins Japanese',
+    lang.call_language(SALES_QUESTION_JA, 'ja-JP') == 'ja',
+)
+check(
+    'a call heard as Korean, with no transcript, pins Korean',
+    lang.call_language('', 'ko-KR') == 'ko',
 )
 
-# ---- 4. Settings set the interface only; bots follow their customer ----
-SRC = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
-CONSOLE = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-BOTS = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
+# Part 4: Settings only change the interface, and bots follow their customer.
+main_src = (Path(SERVER) / 'main.py').read_text(encoding='utf-8')
+console_js = repo_text('dashboard', 'console.js')
+chatbots_js = repo_text('dashboard', 'chatbots.js')
 check(
-    'no reply-language picker in Settings',
-    'vpReplyLang' not in CONSOLE and 'reply_lang:' not in CONSOLE,
+    'Settings has no reply-language picker',
+    'vpReplyLang' not in console_js and 'reply_lang:' not in console_js,
 )
-check('no language picker on the bot form', 'cbNgonNgu' not in BOTS and 'ngon_ngu:' not in BOTS)
-check('the server sends no reply-language list', 'reply_lang_list' not in SRC)
-check('a cached page that still sends a pin cannot store it', 'locale["reply_lang"] = "auto"' in SRC)
 check(
-    'no turn reads a reply language from Settings',
-    'reply_pref=_lc.get("reply_lang")' not in SRC and '_lc_kenh.get("reply_lang")' not in SRC,
+    'the bot form has no language picker',
+    'cbNgonNgu' not in chatbots_js and 'ngon_ngu:' not in chatbots_js,
 )
-check("no turn reads a bot's language pin", '(bot or {}).get("ngon_ngu")' not in SRC)
-bot_prompt = chatbot_runtime.build_bot_prompt({'name': 'Shop', 'ngon_ngu': 'ja'})
+check('the server no longer ships a reply-language list', 'reply_lang_list' not in main_src)
 check(
-    'an older bot record pinned to Japanese now follows its customer',
-    'ngôn ngữ khách đang nhắn' in bot_prompt and '日本語' not in bot_prompt,
-    bot_prompt[-200:],
+    'a stale page posting a pin gets it reset to auto',
+    'locale["reply_lang"] = "auto"' in main_src,
+)
+check(
+    'no chat turn takes its reply language from Settings',
+    'reply_pref=_lc.get("reply_lang")' not in main_src
+    and '_lc_kenh.get("reply_lang")' not in main_src,
+)
+check('no chat turn reads a pin from the bot record', '(bot or {}).get("ngon_ngu")' not in main_src)
+legacy_bot_prompt = chatbot_runtime.build_bot_prompt({'name': 'Shop', 'ngon_ngu': 'ja'})
+check(
+    'an old bot record pinned to Japanese now follows the customer instead',
+    'ngôn ngữ khách đang nhắn' in legacy_bot_prompt and '日本語' not in legacy_bot_prompt,
+    legacy_bot_prompt[-200:],
 )
 
-# A pin saved before moves into the profile, once, and the key goes back to "auto".
+# An old pin is moved into the profile exactly once, and the setting goes back to "auto".
 memory_control.write_profile('Call me Mai.')
-cfg = cfgmod.read_settings()
-cfg.setdefault('locale', {})['reply_lang'] = 'en'
-cfgmod.write_settings(cfg)
-check('migration moves an English pin', main.migrate_reply_lang_to_profile() == 'en')
-prof = memory_control.read_profile()
+pin_reply_lang('en')
+check('the migration picks up an English pin', main.migrate_reply_lang_to_profile() == 'en')
+profile_after = memory_control.read_profile()
 check(
-    '...into the profile, after what the person wrote',
-    prof.startswith('Call me Mai.')
-    and 'Always reply to me in English, whatever language I write in.' in prof,
-    prof,
+    '...appends it to the profile after the text already there',
+    profile_after.startswith('Call me Mai.')
+    and 'Always reply to me in English, whatever language I write in.' in profile_after,
+    profile_after,
 )
 check(
-    '...and the setting is back to auto',
-    (cfgmod.read_settings().get('locale') or {}).get('reply_lang') == 'auto',
+    '...and resets the setting to auto',
+    (config.read_settings().get('locale') or {}).get('reply_lang') == 'auto',
 )
 check(
-    'running it again changes nothing',
-    main.migrate_reply_lang_to_profile() == '' and memory_control.read_profile() == prof,
+    'a second migration run is a no-op',
+    main.migrate_reply_lang_to_profile() == '' and memory_control.read_profile() == profile_after,
 )
-cfg = cfgmod.read_settings()
-cfg['locale']['reply_lang'] = 'ja'
-cfgmod.write_settings(cfg)
+pin_reply_lang('ja')
 main.migrate_reply_lang_to_profile()
 check(
-    'a Japanese pin is written with its English name',
+    'a Japanese pin lands in the profile under its English name',
     'Always reply to me in Japanese' in memory_control.read_profile(),
 )
 check(
-    'the profile is read every turn',
+    'the system prompt includes the profile on every turn',
     'Always reply to me in Japanese' in main.build_system_prompt('brain'),
 )
 memory_control.write_profile('')
-check('startup runs the migration', 'await asyncio.to_thread(migrate_reply_lang_to_profile)' in SRC)
-
-# ---- 5. background work ----
 check(
-    'all four background features use the language-aware prompt',
-    SRC.count('build_system_prompt=_background_system_prompt') == 4
-    and 'build_system_prompt=build_system_prompt' not in SRC,
-)
-bg = main._background_lang_decision()
-check("background work follows the task's own language", bg.theo_nguoi_dung, bg)
-check(
-    '...and the prompt says so instead of pinning Vietnamese',
-    "language of the user's latest message" in main._background_system_prompt('brain')
-    and 'Reply language:' not in main._background_system_prompt('brain'),
+    'the server runs the migration at startup',
+    'await asyncio.to_thread(migrate_reply_lang_to_profile)' in main_src,
 )
 
-# ---- 6. the voice can read it ----
-HOAIMY, NAMMINH, EMMA = 'vi-VN-HoaiMyNeural', 'vi-VN-NamMinhNeural', 'en-US-EmmaMultilingualNeural'
+# Part 5: background work.
 check(
-    'Japanese with a Vietnamese voice: Nanami',
-    P.speech_plan('今日は晴れです。', HOAIMY)[1] == 'ja-JP-NanamiNeural',
+    'the four background features all build the language-aware prompt',
+    main_src.count('build_system_prompt=_background_system_prompt') == 4
+    and 'build_system_prompt=build_system_prompt' not in main_src,
 )
+background_decision = main._background_lang_decision()
 check(
-    '...with a male Vietnamese voice: Keita',
-    P.speech_plan('今日は晴れです。', NAMMINH)[1] == 'ja-JP-KeitaNeural',
+    'background work follows the language of the task itself',
+    background_decision.theo_nguoi_dung,
+    background_decision,
 )
-check('Korean: SunHi', P.speech_plan('안녕하세요 반갑습니다', HOAIMY)[1] == 'ko-KR-SunHiNeural')
-check('Thai: Premwadee', P.speech_plan('สวัสดีครับ ยินดีต้อนรับ', HOAIMY)[1] == 'th-TH-PremwadeeNeural')
-check('Chinese: Xiaoxiao', P.speech_plan('你好，今天天气很好', HOAIMY)[1] == 'zh-CN-XiaoxiaoNeural')
+background_prompt = main._background_system_prompt('brain')
 check(
-    'Russian: Svetlana',
-    P.speech_plan('Привет, как дела у тебя', HOAIMY)[1] == 'ru-RU-SvetlanaNeural',
+    '...and its prompt says so rather than pinning Vietnamese',
+    "language of the user's latest message" in background_prompt
+    and 'Reply language:' not in background_prompt,
 )
-check(
-    'French with a Vietnamese voice: the multilingual voice',
-    P.speech_plan('Ça va très bien, merci.', HOAIMY)[1] == EMMA,
+
+# Part 6: the read-aloud voice matches the language of the reply.
+HOAI_MY = 'vi-VN-HoaiMyNeural'
+NAM_MINH = 'vi-VN-NamMinhNeural'
+EMMA_MULTI = 'en-US-EmmaMultilingualNeural'
+JA_SENTENCE = '今日は晴れです。'
+FR_SENTENCE = 'Ça va très bien, merci.'
+
+
+def chosen_voice(text, picked_voice):
+    return phien_am.speech_plan(text, picked_voice)[1]
+
+
+SWAPPED_VOICES = (
+    ('Japanese on the female Vietnamese voice: Nanami', JA_SENTENCE, HOAI_MY, 'ja-JP-NanamiNeural'),
+    ('...on the male Vietnamese voice: Keita', JA_SENTENCE, NAM_MINH, 'ja-JP-KeitaNeural'),
+    ('Korean: SunHi', '안녕하세요 반갑습니다', HOAI_MY, 'ko-KR-SunHiNeural'),
+    ('Thai: Premwadee', 'สวัสดีครับ ยินดีต้อนรับ', HOAI_MY, 'th-TH-PremwadeeNeural'),
+    ('Chinese: Xiaoxiao', '你好，今天天气很好', HOAI_MY, 'zh-CN-XiaoxiaoNeural'),
+    ('Russian: Svetlana', 'Привет, как дела у тебя', HOAI_MY, 'ru-RU-SvetlanaNeural'),
+    ('French on a Vietnamese voice: the multilingual voice', FR_SENTENCE, HOAI_MY, EMMA_MULTI),
 )
+for label, text, picked_voice, expected_voice in SWAPPED_VOICES:
+    check(label, chosen_voice(text, picked_voice) == expected_voice)
 check(
-    'a multilingual voice is kept for any language',
-    P.speech_plan('今日は晴れです。', EMMA)[1] == EMMA
-    and P.speech_plan('Ça va très bien, merci.', EMMA)[1] == EMMA,
+    'a multilingual voice stays for every language',
+    chosen_voice(JA_SENTENCE, EMMA_MULTI) == EMMA_MULTI
+    and chosen_voice(FR_SENTENCE, EMMA_MULTI) == EMMA_MULTI,
 )
-check(
-    'a voice picked for that language is kept',
-    P.speech_plan('Ça va très bien, merci.', 'fr-FR-DeniseNeural')[1] == 'fr-FR-DeniseNeural',
+KEPT_VOICES = (
+    ('a voice already in the reply language is kept', FR_SENTENCE, 'fr-FR-DeniseNeural'),
+    ('a voice outside Edge is never replaced', 'Hola, ¿cómo estás hoy?', 'alloy'),
 )
+for label, text, picked_voice in KEPT_VOICES:
+    check(label, chosen_voice(text, picked_voice) == picked_voice)
 check(
-    'a non-Edge voice is never swapped',
-    P.speech_plan('Hola, ¿cómo estás hoy?', 'alloy')[1] == 'alloy',
-)
-check(
-    'the text of another language is never respelled',
-    P.speech_plan('今日は晴れです。', HOAIMY)[0] == '今日は晴れです。',
+    'text in another language is passed through unchanged',
+    phien_am.speech_plan(JA_SENTENCE, HOAI_MY)[0] == JA_SENTENCE,
 )
 
 print()
-if fails:
-    print(f'FAIL: {len(fails)} check(s)')
+if not failed_checks:
+    print('All checks passed.')
+else:
+    print(f'FAIL: {len(failed_checks)} check(s)')
     sys.exit(1)
-print('All checks passed.')

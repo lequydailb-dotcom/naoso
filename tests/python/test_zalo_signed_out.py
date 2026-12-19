@@ -1,17 +1,19 @@
-"""A personal Zalo account whose session Zalo turned down: say so, and let the card sign it in again.
+"""A personal Zalo account that Zalo signed out: say it plainly and let the card sign it in again.
 
-    python tests/run.py zalo_signed_out      (no network)
+    python tests/run.py zalo_signed_out      (offline)
 
-Field report: the Test button answered "Could not connect (RuntimeError: process closed stdout ([mcp] ...
-Failed to start MCP server: Not logged in. Run: naota-zalo login)). Check the key/URL or try again." naota-zalo starts
-by signing in with the session saved in its folder and, when Zalo refuses it, only says "Not logged in". There is no
-key or URL to check, the card's Reconnect opened a key form with no field, and scanning the same account again from
-Add was turned away as "already connected". Checks:
-  1. the health check and the Test button name the real cause, split by whether a session was saved at all;
-  2. other connectors and other errors are classified as before;
-  3. a sign-in can target a saved Zalo connection, and an unknown one is refused before any CLI starts;
-  4. the pool can restart a session after the tool call it is running instead of killing that call;
-  5. the card's Reconnect (and "sign in again" in its menu) opens the QR for THAT connection.
+From the field: the Test button said "Could not connect (RuntimeError: process closed stdout
+([mcp] ... Failed to start MCP server: Not logged in. Run: naota-zalo login)). Check the key/URL
+or try again." naota-zalo signs in with the session stored in its folder and, when Zalo rejects
+that session, only prints "Not logged in". There is no key or URL to check; the card's Reconnect
+opened a key form without any field, and scanning the same account again from Add was refused as
+"already connected". This file checks that:
+  1. the health check and the Test button name the real cause, depending on whether any session
+     was ever saved;
+  2. other connectors and other errors keep the class they had;
+  3. a sign-in can aim at a saved Zalo connection, and an unknown one is refused before a CLI runs;
+  4. the pool can restart a session after its running tool call instead of killing the call;
+  5. Reconnect on the card (and "sign in again" in its menu) opens the QR for THAT connection.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -34,230 +36,263 @@ import mcp_hub  # noqa: E402
 import mcp_store  # noqa: E402
 import zalo_login  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    suffix = ''
+    if detail and not passed:
+        suffix = '  [' + str(detail) + ']'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
-RAW = (
-    'RuntimeError: process đóng stdout ([mcp] Config loaded: {"maxMessagesPerPoll":20} | [mcp] Thread name cache '
-    'init failed (non-fatal): Not logged in. Run: naota-zalo login | [mcp] Failed to start MCP server: Not logged '
-    'in. Run: naota-zalo login)'
+def read_repo(*parts):
+    with open(os.path.join(*parts), encoding='utf-8') as handle:
+        return handle.read()
+
+
+def code_block(source, start_marker, end_marker):
+    """The text from `start_marker` up to the next `end_marker`."""
+    tail = source[source.index(start_marker) :]
+    return tail[: tail.index(end_marker)]
+
+
+# What the Test button used to show, word for word.
+CLI_ERROR = (
+    'RuntimeError: process đóng stdout ([mcp] Config loaded: {"maxMessagesPerPoll":20} | [mcp] '
+    'Thread name cache init failed (non-fatal): Not logged in. Run: naota-zalo login | [mcp] '
+    'Failed to start MCP server: Not logged in. Run: naota-zalo login)'
 )
 
-base = tempfile.mkdtemp(prefix='zalo-out-homes-')
-saved_home, empty_home = os.path.join(base, 'saved'), os.path.join(base, 'empty')
-os.makedirs(os.path.join(saved_home, '.zalo-agent-cli', 'credentials'))
-open(os.path.join(saved_home, '.zalo-agent-cli', 'credentials', 'cred_111.json'), 'w').close()
-os.makedirs(empty_home)
-saved_conn = {'id': 'z1', 'connector_id': 'zalo', 'label': 'Shop', 'env': {'HOME': saved_home}}
+homes_root = tempfile.mkdtemp(prefix='zalo-out-homes-')
+home_with_session = os.path.join(homes_root, 'saved')
+home_without_session = os.path.join(homes_root, 'empty')
+credentials_dir = os.path.join(home_with_session, '.zalo-agent-cli', 'credentials')
+os.makedirs(credentials_dir)
+open(os.path.join(credentials_dir, 'cred_111.json'), 'w').close()
+os.makedirs(home_without_session)
+# One connection names its folder through env HOME, the other through config.home_dir.
+saved_conn = {
+    'id': 'z1',
+    'connector_id': 'zalo',
+    'label': 'Shop',
+    'env': {'HOME': home_with_session},
+}
 empty_conn = {
     'id': 'z2',
     'connector_id': 'zalo',
     'label': 'Shop 2',
-    'config': {'home_dir': empty_home},
+    'config': {'home_dir': home_without_session},
 }
 
-# ---- 1. the cause, in words ----------------------------------------------------------------------------
-kind, msg = connect_health.classify_error(RAW, saved_conn)
+# ---- 1. The cause, said in words ----
+error_kind, error_text = connect_health.classify_error(CLI_ERROR, saved_conn)
 check(
-    'saved session turned down: a sign-in problem, so the card offers Reconnect',
-    kind == 'auth',
-    kind,
+    'a rejected saved session is a sign-in problem, so the card offers Reconnect',
+    error_kind == 'auth',
+    error_kind,
 )
 check(
-    'saved session turned down: says Zalo signed it out and to scan again',
-    msg == connect_health.ZALO_SIGNED_OUT,
-    msg,
+    'a rejected saved session: Zalo signed it out, scan again',
+    error_text == connect_health.ZALO_SIGNED_OUT,
+    error_text,
 )
-kind, msg = connect_health.classify_error(RAW, empty_conn)
+error_kind, error_text = connect_health.classify_error(CLI_ERROR, empty_conn)
 check(
-    'no session in the folder: says so (folder read from config.home_dir too)',
-    kind == 'auth' and msg == connect_health.ZALO_NO_SESSION,
-    (kind, msg),
+    'no session in the folder says exactly that (folder taken from config.home_dir too)',
+    error_kind == 'auth' and error_text == connect_health.ZALO_NO_SESSION,
+    (error_kind, error_text),
 )
-for vi in (connect_health.ZALO_SIGNED_OUT, connect_health.ZALO_NO_SESSION):
+for vietnamese in (connect_health.ZALO_SIGNED_OUT, connect_health.ZALO_NO_SESSION):
+    english = connect_health._EN.get(vietnamese)
     check(
-        'message has an English version', vi in connect_health._EN and connect_health._EN[vi] != vi
+        'the message has an English version',
+        vietnamese in connect_health._EN and english != vietnamese,
     )
+    lowered = vietnamese.lower()
     check(
-        'message never sends the owner to a key or URL',
-        'key' not in vi.lower() and 'url' not in vi.lower(),
+        'the message never points the owner at a key or a URL',
+        'key' not in lowered and 'url' not in lowered,
     )
-    check(
-        'no em dash or en dash',
-        '\u2014' not in vi + connect_health._EN[vi] and '\u2013' not in vi + connect_health._EN[vi],
-    )
-localefmt_lang = localefmt.chu
+    both = vietnamese + connect_health._EN[vietnamese]
+    check('no em dash or en dash in either language', '\u2014' not in both and '\u2013' not in both)
+
+original_chu = localefmt.chu
 try:
     localefmt.chu = lambda vi, en: en
     check(
-        'shown() picks the interface language',
+        'shown() follows the interface language',
         connect_health.shown(connect_health.ZALO_SIGNED_OUT)
         == connect_health._EN[connect_health.ZALO_SIGNED_OUT],
     )
 finally:
-    localefmt.chu = localefmt_lang
+    localefmt.chu = original_chu
 
-# ---- 2. nothing else changes ---------------------------------------------------------------------------
-kind, _ = connect_health.classify_error(RAW, {'id': 'g', 'connector_id': 'github'})
-check(
-    'the same words from another connector are not read as Zalo',
-    kind != 'auth' or _ != connect_health.ZALO_SIGNED_OUT,
+# ---- 2. Everything else keeps its class ----
+other_kind, other_text = connect_health.classify_error(
+    CLI_ERROR, {'id': 'g', 'connector_id': 'github'}
 )
 check(
-    'another Zalo error keeps its own class',
+    'the same words from another connector are not taken for Zalo',
+    other_kind != 'auth' or other_text != connect_health.ZALO_SIGNED_OUT,
+)
+check(
+    'a different Zalo error keeps its own class',
     connect_health.classify_error('ConnectError: timed out', saved_conn)[0] == 'net',
 )
 
 
-async def _test_button():
-    real_resolved, real_list = mcp_store.resolved, mcp_client.pool.list_tools
+async def press_test_button():
+    """Run validate_connection with a pool whose tool listing fails like the signed out CLI."""
+    kept_resolved = mcp_store.resolved
+    kept_list_tools = mcp_client.pool.list_tools
+    stdio_conn = dict(
+        saved_conn,
+        transport='stdio',
+        command='npx',
+        args=['-y', 'naota-zalo', 'mcp', 'start'],
+        headers={},
+    )
 
-    async def fail(spec, fresh=False):
-        raise RuntimeError(RAW[len('RuntimeError: ') :])
+    async def list_tools_fails(spec, fresh=False):
+        raise RuntimeError(CLI_ERROR[len('RuntimeError: ') :])
 
-    mcp_store.resolved = lambda enabled_only=True: [
-        dict(
-            saved_conn,
-            transport='stdio',
-            command='npx',
-            args=['-y', 'naota-zalo', 'mcp', 'start'],
-            headers={},
-        )
-    ]
-    mcp_client.pool.list_tools = fail
+    mcp_store.resolved = lambda enabled_only=True: [stdio_conn]
+    mcp_client.pool.list_tools = list_tools_fails
     try:
         return await mcp_hub.validate_connection('z1')
     finally:
-        mcp_store.resolved, mcp_client.pool.list_tools = real_resolved, real_list
+        mcp_store.resolved = kept_resolved
+        mcp_client.pool.list_tools = kept_list_tools
 
 
-res = asyncio.run(_test_button())
+test_result = asyncio.run(press_test_button())
 check(
-    "Test button: names the sign-out instead of 'check the key/URL'",
-    not res['ok'] and res['error'] == connect_health.shown(connect_health.ZALO_SIGNED_OUT),
-    res,
+    "the Test button names the sign-out instead of 'check the key/URL'",
+    not test_result['ok']
+    and test_result['error'] == connect_health.shown(connect_health.ZALO_SIGNED_OUT),
+    test_result,
 )
 
-# ---- 3. a sign-in for a saved connection ---------------------------------------------------------------
-real_resolved = mcp_store.resolved
+# ---- 3. Signing in again for a saved connection ----
+kept_resolved = mcp_store.resolved
 mcp_store.resolved = lambda enabled_only=True: [saved_conn]
 try:
-    r = zalo_login.start(conn_id='nope')
+    reply = zalo_login.start(conn_id='nope')
     check(
-        'unknown connection: refused before any CLI starts',
-        not r.get('ok') and not zalo_login._sessions,
-        r,
+        'an unknown connection is refused before any CLI starts',
+        not reply.get('ok') and not zalo_login._sessions,
+        reply,
     )
     check(
-        'the connection is looked up among Zalo ones only',
+        'only Zalo connections are searched',
         zalo_login._connection('z1') == saved_conn and zalo_login._connection('g') is None,
     )
 finally:
-    mcp_store.resolved = real_resolved
-src = open(os.path.join(SERVER, 'main.py'), encoding='utf-8').read()
+    mcp_store.resolved = kept_resolved
 check(
-    'the start endpoint passes the connection on',
-    'conn_id=_blank_to_none(data.get("conn_id"))' in src,
+    'the start endpoint forwards the connection id',
+    'conn_id=_blank_to_none(data.get("conn_id"))' in read_repo(SERVER, 'main.py'),
 )
 
-# ---- 4. restart after the running call -----------------------------------------------------------------
-pool = mcp_client.SessionPool()
 
-
-class Obj:
+# ---- 4. Restarting after the running call ----
+class ClosableSession:
     async def close(self):
         pass
 
 
-pool._sessions['busy'] = {'obj': Obj(), 'hash': 1, 'last': 0, 'ban': 1}
+def session_entry(**extra):
+    entry = {'obj': ClosableSession(), 'hash': 1, 'last': 0}
+    entry.update(extra)
+    return entry
+
+
+pool = mcp_client.SessionPool()
+pool._sessions['busy'] = session_entry(ban=1)
 pool.invalidate('busy', defer_if_starting=True, defer_if_busy=True)
 check(
-    'a session mid tool call is only marked, not killed',
+    'a session in the middle of a tool call is only marked, not killed',
     'busy' in pool._sessions and pool._sessions['busy']['stale'],
 )
-pool._sessions['idle'] = {'obj': Obj(), 'hash': 1, 'last': 0}
+pool._sessions['idle'] = session_entry()
 pool.invalidate('idle', defer_if_starting=True, defer_if_busy=True)
-check('an idle session is closed at once', 'idle' not in pool._sessions)
-pool._sessions['busy2'] = {'obj': Obj(), 'hash': 1, 'last': 0, 'ban': 1}
+check('an idle session is closed right away', 'idle' not in pool._sessions)
+pool._sessions['busy2'] = session_entry(ban=1)
 pool.invalidate('busy2')
-check('without the flag invalidate behaves as before', 'busy2' not in pool._sessions)
+check('without the flags invalidate works as it always did', 'busy2' not in pool._sessions)
 
-# The renewal and the status poll both refresh the hub afterwards (`invalidate_cache`). A stale session is not "the
-# same spec" any more, so the hub used to close it there, mid call, undoing the deferral above.
-real_pool, closed = mcp_client.pool, []
-saved_store = (mcp_store.list_connections, mcp_store.resolved)
-mcp_client.pool = hub_pool = mcp_client.SessionPool()
-hub_pool._close_later = lambda obj: closed.append(obj)
-mcp_store.list_connections = lambda *a, **k: [{'id': 'z1'}, {'id': 'z2'}]
-mcp_store.resolved = lambda *a, **k: []
+# Both the renewal and the status poll refresh the hub afterwards (`invalidate_cache`). A marked
+# session no longer has "the same spec", so the hub used to close it right there, mid call, and
+# undo the deferral checked above.
+kept_pool = mcp_client.pool
+kept_store = (mcp_store.list_connections, mcp_store.resolved)
+closed_sessions = []
+hub_pool = mcp_client.SessionPool()
+hub_pool._close_later = closed_sessions.append
+mcp_client.pool = hub_pool
+mcp_store.list_connections = lambda *args, **kwargs: [{'id': 'z1'}, {'id': 'z2'}]
+mcp_store.resolved = lambda *args, **kwargs: []
 try:
-    hub_pool._sessions['z1'] = {'obj': Obj(), 'hash': 1, 'last': 0, 'ban': 1, 'stale': True}
-    hub_pool._sessions['z2'] = {'obj': Obj(), 'hash': 1, 'last': 0}
+    hub_pool._sessions['z1'] = session_entry(ban=1, stale=True)
+    hub_pool._sessions['z2'] = session_entry()
     mcp_hub.invalidate_cache()
     check(
-        'the hub refresh leaves a session mid tool call running (marked)',
-        'z1' in hub_pool._sessions and hub_pool._sessions['z1'].get('stale') and len(closed) == 1,
-        closed,
+        'a hub refresh leaves a marked session running its tool call',
+        'z1' in hub_pool._sessions
+        and hub_pool._sessions['z1'].get('stale')
+        and len(closed_sessions) == 1,
+        closed_sessions,
     )
-    check('the hub refresh still closes an idle session', 'z2' not in hub_pool._sessions)
+    check('a hub refresh still closes an idle session', 'z2' not in hub_pool._sessions)
     hub_pool._sessions['z1']['ban'] = 0
     hub_pool._sweep()
     check(
-        'the marked session closes once its call is over',
-        'z1' not in hub_pool._sessions and len(closed) == 2,
+        'the marked session closes once its call has ended',
+        'z1' not in hub_pool._sessions and len(closed_sessions) == 2,
     )
 finally:
-    mcp_client.pool = real_pool
-    mcp_store.list_connections, mcp_store.resolved = saved_store
+    mcp_client.pool = kept_pool
+    mcp_store.list_connections, mcp_store.resolved = kept_store
 
-# The session file is owner-only even when a crashed earlier run left a readable .tmp next to it.
+# The session file stays owner-only even if an earlier crash left a readable .tmp beside it.
 if os.name == 'posix':
-    d = tempfile.mkdtemp(prefix='naota-zalo-tmp-')
-    cred = os.path.join(d, 'cred_1.json')
-    with open(cred + '.tmp', 'w') as f:
-        f.write('old')
-    os.chmod(cred + '.tmp', 0o644)
-    zalo_login._write_private(cred, '{"cookie": "x"}')
+    cred_path = os.path.join(tempfile.mkdtemp(prefix='naota-zalo-tmp-'), 'cred_1.json')
+    leftover = cred_path + '.tmp'
+    with open(leftover, 'w') as handle:
+        handle.write('old')
+    os.chmod(leftover, 0o644)
+    zalo_login._write_private(cred_path, '{"cookie": "x"}')
+    mode = os.stat(cred_path).st_mode
     check(
-        'a leftover .tmp does not make the session file readable by others',
-        (os.stat(cred).st_mode & 0o777) == 0o600 and not os.path.exists(cred + '.tmp'),
-        oct(os.stat(cred).st_mode),
+        'a leftover .tmp does not leave the session file readable by others',
+        (mode & 0o777) == 0o600 and not os.path.exists(leftover),
+        oct(mode),
     )
 
-# ---- 5. the card -----------------------------------------------------------------------------------------
-js = open(os.path.join(ROOT, 'dashboard', 'console.js'), encoding='utf-8').read()
-fn = js[js.index('function reconnectAccount(') :]
-fn = fn[: fn.index('\n\t}\n')]
+# ---- 5. The card in the dashboard ----
+console_js = read_repo(ROOT, 'dashboard', 'console.js')
+reconnect_fn = code_block(console_js, 'function reconnectAccount(', '\n\t}\n')
 check(
     'Reconnect on a Zalo card opens the QR for that connection',
-    "connector.auth_type === 'qr' && !connector.qr_login" in fn and 'openQrFlow(node, connector, false, conn)' in fn,
+    "connector.auth_type === 'qr' && !connector.qr_login" in reconnect_fn
+    and 'openQrFlow(node, connector, false, conn)' in reconnect_fn,
 )
-qr = js[js.index('function openQrFlow(') :]
-qr = qr[: qr.index('\n\tfunction ')]
-check('the QR dialog sends the connection id', '{ conn_id: retry.id }' in qr)
+qr_fn = code_block(console_js, 'function openQrFlow(', '\n\tfunction ')
+check('the QR dialog sends the connection id', '{ conn_id: retry.id }' in qr_fn)
 check(
     'a renewed connection is not offered its store pack again',
-    'if (!status.renewed) moiGoiDiKem' in qr,
+    'if (!status.renewed) moiGoiDiKem' in qr_fn,
 )
-for lang in ('vi', 'en'):
-    d = json.load(open(os.path.join(ROOT, 'dashboard', 'i18n', f'{lang}.json'), encoding='utf-8'))
-    check(
-        f'{lang}: dialog strings exist',
-        all(d.get(k) for k in ('cs.cn_qr_relogin_head', 'cs.cn_renewed', 'cs.cn_qr_relogin_note')),
-    )
+for language in ('vi', 'en'):
+    strings = json.loads(read_repo(ROOT, 'dashboard', 'i18n', f'{language}.json'))
+    wanted = ('cs.cn_qr_relogin_head', 'cs.cn_renewed', 'cs.cn_qr_relogin_note')
+    check(f'{language}: the dialog strings exist', all(strings.get(key) for key in wanted))
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('all ok')

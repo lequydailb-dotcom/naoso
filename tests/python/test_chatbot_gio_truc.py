@@ -1,16 +1,17 @@
-"""Chatbot active hours (`gio_truc`).
+"""Duty hours for a chatbot (`gio_truc`).
 
     python tests/run.py chatbot_gio_truc      (no network)
 
-The owner wants a customer bot that stays silent at night (e.g. on duty 08:00 to 02:00), with every message the
-bot would have answered still landing in the inbox for whoever is on duty in the morning. What this file guards:
+The owner wants a customer bot to stay quiet at night (say, on duty from 08:00 until 02:00), while
+every message it would have answered still goes into the inbox for the morning shift. Covered:
 
-  1. PARSING. Empty = all day (old records unchanged); HH:MM pairs; a broken value is REJECTED on save, never
-     silently dropped (the form would say "saved" while the bot keeps answering at 3 am).
-  2. THE CLOCK. Same-day ranges, ranges past midnight, the end is exclusive.
-  3. THE GATE. Outside hours `_ly_do_im` says "ngoai_gio_truc", but only after the audience rules, so an unknown
-     group or person still reaches the approval queue with its own code.
-  4. THE INBOX. A message turned away at night is still written to the inbox; the try panel reports the code.
+  1. Parsing. Empty means all day (old records keep working); HH:MM pairs are accepted; a broken
+     value is refused when saving, never quietly dropped (the form would say "saved" and the bot
+     would go on answering at 3 am).
+  2. The clock. Ranges within a day, ranges across midnight, and the end time is exclusive.
+  3. The gate. Off duty, `_ly_do_im` gives "ngoai_gio_truc", but only after the audience rules, so
+     an unknown group or person still reaches the approval queue with its own code.
+  4. The inbox. A message turned away at night is still stored; the try panel shows the code.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -18,10 +19,10 @@ import asyncio
 import os
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 
-_STATE = tempfile.mkdtemp(prefix='naota-giotruc-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+STATE_DIR = tempfile.mkdtemp(prefix='naota-giotruc-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
@@ -32,46 +33,43 @@ import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
 import localefmt  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, more=''):
+    shown = ('  [' + str(more) + ']') if more and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-if _STATE not in str(chatbot_store.STORE_PATH):
+if STATE_DIR not in str(chatbot_store.STORE_PATH):
     print(f'FAIL store is not in the temp folder: {chatbot_store.STORE_PATH}. STOP.')
     sys.exit(1)
 
+parse = chatbot_store.parse_gio_truc
+on_duty = chatbot_store.trong_gio_truc
 
-def luc(h, m=0):
-    return datetime(2026, 10, 13, h, m, tzinfo=localefmt.tz())
+
+def at(hour, minute=0):
+    """A fixed day, in the system timezone, at hour:minute."""
+    return datetime(2026, 10, 13, hour, minute, tzinfo=localefmt.tz())
 
 
-DEM = {'tu': '08:00', 'den': '02:00'}  # the MTM bot: on duty 08:00, off at 02:00
+NIGHT_SHIFT = {'tu': '08:00', 'den': '02:00'}  # the MTM bot: starts at 08:00, stops at 02:00
+DAY_SHIFT = {'tu': '08:00', 'den': '22:00'}
 
-# ============================================================
-# 1. Parsing
-# ============================================================
-for rong in (None, '', '  ', {}, {'tu': '', 'den': ''}, 'null'):
-    check(f'empty value {rong!r} = all day', chatbot_store.parse_gio_truc(rong) == ({}, ''))
-check('dict HH:MM kept', chatbot_store.parse_gio_truc({'tu': '08:00', 'den': '02:00'}) == (DEM, ''))
-check(
-    'JSON string from the form',
-    chatbot_store.parse_gio_truc('{"tu":"08:00","den":"02:00"}') == (DEM, ''),
-)
-check('range text 8:00-2:00 normalised', chatbot_store.parse_gio_truc('8:00-2:00') == (DEM, ''))
+# --- 1. parsing
+for empty in (None, '', '  ', {}, {'tu': '', 'den': ''}, 'null'):
+    check(f'empty value {empty!r} = all day', parse(empty) == ({}, ''))
+check('dict HH:MM kept', parse({'tu': '08:00', 'den': '02:00'}) == (NIGHT_SHIFT, ''))
+check('JSON string from the form', parse('{"tu":"08:00","den":"02:00"}') == (NIGHT_SHIFT, ''))
+check('range text 8:00-2:00 normalised', parse('8:00-2:00') == (NIGHT_SHIFT, ''))
 check(
     "range text with 'đến' and 8h30",
-    chatbot_store.parse_gio_truc('8h30 đến 22h')[0] == {'tu': '08:30', 'den': '22:00'},
+    parse('8h30 đến 22h')[0] == {'tu': '08:30', 'den': '22:00'},
 )
-for hong in (
+for broken in (
     {'tu': '25:00', 'den': '02:00'},
     {'tu': '08:00', 'den': ''},
     {'tu': '08:60', 'den': '09:00'},
@@ -80,94 +78,89 @@ for hong in (
     ['08:00', '02:00'],
     'sang',
 ):
-    g, loi = chatbot_store.parse_gio_truc(hong)
-    check(f'broken value {hong!r} is an error', g is None and bool(loi), (g, loi))
+    hours, problem = parse(broken)
+    check(f'broken value {broken!r} is an error', hours is None and bool(problem), (hours, problem))
 
-# ============================================================
-# 2. The clock
-# ============================================================
-TRONG_NGAY = {'tu': '08:00', 'den': '22:00'}
-for (h, m), mong in {
-    (7, 59): False,
-    (8, 0): True,
-    (12, 0): True,
-    (21, 59): True,
-    (22, 0): False,
-    (23, 0): False,
-}.items():
+# --- 2. the clock
+DAY_EXPECTED = (
+    (7, 59, False),
+    (8, 0, True),
+    (12, 0, True),
+    (21, 59, True),
+    (22, 0, False),
+    (23, 0, False),
+)
+for hour, minute, expected in DAY_EXPECTED:
     check(
-        f'08:00-22:00 at {h:02d}:{m:02d} -> {mong}',
-        chatbot_store.trong_gio_truc(TRONG_NGAY, luc(h, m)) is mong,
+        f'08:00-22:00 at {hour:02d}:{minute:02d} -> {expected}',
+        on_duty(DAY_SHIFT, at(hour, minute)) is expected,
     )
-for (h, m), mong in {
-    (8, 0): True,
-    (15, 0): True,
-    (23, 30): True,
-    (0, 0): True,
-    (1, 59): True,
-    (2, 0): False,
-    (3, 0): False,
-    (5, 0): False,
-    (7, 59): False,
-}.items():
+NIGHT_EXPECTED = (
+    (8, 0, True),
+    (15, 0, True),
+    (23, 30, True),
+    (0, 0, True),
+    (1, 59, True),
+    (2, 0, False),
+    (3, 0, False),
+    (5, 0, False),
+    (7, 59, False),
+)
+for hour, minute, expected in NIGHT_EXPECTED:
     check(
-        f'08:00-02:00 (past midnight) at {h:02d}:{m:02d} -> {mong}',
-        chatbot_store.trong_gio_truc(DEM, luc(h, m)) is mong,
+        f'08:00-02:00 (past midnight) at {hour:02d}:{minute:02d} -> {expected}',
+        on_duty(NIGHT_SHIFT, at(hour, minute)) is expected,
     )
-for rong in (None, {}, ''):
-    check(f'empty {rong!r} = answers at 03:00', chatbot_store.trong_gio_truc(rong, luc(3)) is True)
+for empty in (None, {}, ''):
+    check(f'empty {empty!r} = answers at 03:00', on_duty(empty, at(3)) is True)
 check(
     'CANARY: a stored value that no longer parses = all day, never a silenced bot',
-    chatbot_store.trong_gio_truc({'tu': '99:99', 'den': 'x'}, luc(3)) is True,
+    on_duty({'tu': '99:99', 'den': 'x'}, at(3)) is True,
 )
 
-# ============================================================
-# 2b. The bot's own timezone: empty = the system timezone in Settings
-# ============================================================
-from datetime import timezone, timedelta  # noqa: E402
-
-check(
-    'tz kept and validated',
-    chatbot_store.parse_gio_truc({'tu': '08:00', 'den': '22:00', 'tz': 'Asia/Tokyo'})
-    == ({'tu': '08:00', 'den': '22:00', 'tz': 'Asia/Tokyo'}, ''),
-)
+# --- 2b. a bot's own timezone; empty follows the system timezone from Settings
+TOKYO_DAY = dict(DAY_SHIFT, tz='Asia/Tokyo')
+check('tz kept and validated', parse(TOKYO_DAY) == (TOKYO_DAY, ''))
 check(
     'empty tz = no tz key (follows the system)',
-    chatbot_store.parse_gio_truc('{"tu":"08:00","den":"22:00","tz":""}') == (TRONG_NGAY, ''),
+    parse('{"tu":"08:00","den":"22:00","tz":""}') == (DAY_SHIFT, ''),
 )
-g, loi = chatbot_store.parse_gio_truc({'tu': '08:00', 'den': '22:00', 'tz': 'Mars/Olympus'})
-check('unknown tz is refused on save, never stored and ignored', g is None and bool(loi), (g, loi))
+hours, problem = parse(dict(DAY_SHIFT, tz='Mars/Olympus'))
 check(
-    'tz without hours = all day',
-    chatbot_store.parse_gio_truc({'tu': '', 'den': '', 'tz': 'Asia/Tokyo'}) == ({}, ''),
+    'unknown tz is refused on save, never stored and ignored',
+    hours is None and bool(problem),
+    (hours, problem),
 )
-# 23:30 UTC is 08:30 the next morning in Tokyo (UTC+9): on duty there, while 06:30 in Ho Chi Minh (UTC+7) is not.
-utc = datetime(2026, 10, 13, 23, 30, tzinfo=timezone.utc)
+check('tz without hours = all day', parse({'tu': '', 'den': '', 'tz': 'Asia/Tokyo'}) == ({}, ''))
+# 23:30 UTC is already 08:30 next morning in Tokyo (UTC+9), so on duty there, while it is 06:30 in
+# Ho Chi Minh City (UTC+7), still off duty.
+late_utc = datetime(2026, 10, 13, 23, 30, tzinfo=timezone.utc)
 check(
-    '08:00-22:00 Tokyo at 23:30 UTC (08:30 Tokyo) -> on duty',
-    chatbot_store.trong_gio_truc({'tu': '08:00', 'den': '22:00', 'tz': 'Asia/Tokyo'}, utc) is True,
+    '08:00-22:00 Tokyo at 23:30 UTC (08:30 Tokyo) -> on duty', on_duty(TOKYO_DAY, late_utc) is True
 )
 check(
     '08:00-22:00 Ho Chi Minh at 23:30 UTC (06:30 there) -> off duty',
-    chatbot_store.trong_gio_truc({'tu': '08:00', 'den': '22:00', 'tz': 'Asia/Ho_Chi_Minh'}, utc)
-    is False,
+    on_duty(dict(DAY_SHIFT, tz='Asia/Ho_Chi_Minh'), late_utc) is False,
 )
 check(
     'no tz reads the hours in the system timezone, as before',
-    chatbot_store.trong_gio_truc(TRONG_NGAY, utc)
-    is chatbot_store.trong_gio_truc(TRONG_NGAY, utc.astimezone(localefmt.tz())),
+    on_duty(DAY_SHIFT, late_utc) is on_duty(DAY_SHIFT, late_utc.astimezone(localefmt.tz())),
 )
 check("localefmt.tz_of('') is the system timezone", localefmt.tz_of('') is localefmt.tz())
 
-# ============================================================
-# 3. Store: create, update, whitelist, old records
-# ============================================================
+# --- 3. the store: create, update, the edit whitelist, old records
 check('gio_truc is in the edit whitelist', 'gio_truc' in chatbot_store._PATCHABLE)
 check(
     'CANARY: an old record without the key reads as all day',
     chatbot_store._public({'id': 'x'}).get('gio_truc') == {},
 )
-bid, loi = chatbot_store.create_bot(
+
+
+def stored_hours(bot):
+    return chatbot_store.get_bot(bot)['gio_truc']
+
+
+night_bot, problem = chatbot_store.create_bot(
     {
         'name': 'Trợ lý Zalo MTM',
         'agent_slug': 'tro-ly',
@@ -175,166 +168,181 @@ bid, loi = chatbot_store.create_bot(
         'gio_truc': '{"tu":"08:00","den":"02:00"}',
     }
 )
-check('create with active hours', not loi and chatbot_store.get_bot(bid)['gio_truc'] == DEM, loi)
-b0, loi = chatbot_store.create_bot({'name': 'Ca ngay', 'agent_slug': 'x', 'brain': 'b'})
+check('create with active hours', not problem and stored_hours(night_bot) == NIGHT_SHIFT, problem)
+all_day_bot, problem = chatbot_store.create_bot(
+    {'name': 'Ca ngay', 'agent_slug': 'x', 'brain': 'b'}
+)
 check(
     'create without active hours = all day',
-    not loi and chatbot_store.get_bot(b0)['gio_truc'] == {},
-    loi,
+    not problem and stored_hours(all_day_bot) == {},
+    problem,
 )
-_, loi = chatbot_store.create_bot(
+_, problem = chatbot_store.create_bot(
     {'name': 'Hong', 'agent_slug': 'x', 'brain': 'b', 'gio_truc': '25:00-02:00'}
 )
-check('create with broken hours is refused', bool(loi))
+check('create with broken hours is refused', bool(problem))
 
-ok, err = chatbot_store.update_bot(bid, {'gio_truc': {'tu': '08:00', 'den': ''}, 'name': 'Doi ten'})
-check('update with half a range is refused as a whole', not ok and bool(err), (ok, err))
+saved, problem = chatbot_store.update_bot(
+    night_bot, {'gio_truc': {'tu': '08:00', 'den': ''}, 'name': 'Doi ten'}
+)
+check(
+    'update with half a range is refused as a whole', not saved and bool(problem), (saved, problem)
+)
 check(
     '... and the old hours and name stay',
-    chatbot_store.get_bot(bid)['gio_truc'] == DEM
-    and chatbot_store.get_bot(bid)['name'] == 'Trợ lý Zalo MTM',
+    stored_hours(night_bot) == NIGHT_SHIFT
+    and chatbot_store.get_bot(night_bot)['name'] == 'Trợ lý Zalo MTM',
 )
-ok, err = chatbot_store.update_bot(b0, {'gio_truc': '08:00-02:00'})
-check('update sets hours', ok and chatbot_store.get_bot(b0)['gio_truc'] == DEM, err)
-ok, err = chatbot_store.update_bot(b0, {'gio_truc': ''})
+saved, problem = chatbot_store.update_bot(all_day_bot, {'gio_truc': '08:00-02:00'})
+check('update sets hours', saved and stored_hours(all_day_bot) == NIGHT_SHIFT, problem)
+saved, problem = chatbot_store.update_bot(all_day_bot, {'gio_truc': ''})
 check(
     'update with empty value goes back to all day',
-    ok and chatbot_store.get_bot(b0)['gio_truc'] == {},
-    err,
+    saved and stored_hours(all_day_bot) == {},
+    problem,
 )
-ok, err = chatbot_store.update_bot(
-    b0, {'gio_truc': '{"tu":"08:00","den":"02:00","tz":"Asia/Bangkok"}'}
+saved, problem = chatbot_store.update_bot(
+    all_day_bot, {'gio_truc': '{"tu":"08:00","den":"02:00","tz":"Asia/Bangkok"}'}
 )
 check(
     'update stores the chosen timezone',
-    ok and chatbot_store.get_bot(b0)['gio_truc'] == dict(DEM, tz='Asia/Bangkok'),
-    err,
+    saved and stored_hours(all_day_bot) == dict(NIGHT_SHIFT, tz='Asia/Bangkok'),
+    problem,
 )
-ok, err = chatbot_store.update_bot(b0, {'gio_truc': ''})
-ok, err = chatbot_store.update_bot(b0, {'name': 'Khong dung gio'})
+chatbot_store.update_bot(all_day_bot, {'gio_truc': ''})
+saved, problem = chatbot_store.update_bot(all_day_bot, {'name': 'Khong dung gio'})
 check(
     'a patch without the key leaves hours alone',
-    ok and chatbot_store.get_bot(b0)['gio_truc'] == {},
-    err,
+    saved and stored_hours(all_day_bot) == {},
+    problem,
 )
 
-# ============================================================
-# 4. The gate
-# ============================================================
-cfg = chatbot_store.get_bot(bid)
-rieng = {'chat_type': 'private', 'chat_id': 'p1'}
-check('private message at 10:00 -> answered', chatbot_runtime._ly_do_im(cfg, rieng, luc(10)) == '')
+# --- 4. the gate
+night_cfg = chatbot_store.get_bot(night_bot)
+silence = chatbot_runtime._ly_do_im
+private_chat = {'chat_type': 'private', 'chat_id': 'p1'}
+check('private message at 10:00 -> answered', silence(night_cfg, private_chat, at(10)) == '')
 check(
     'private message at 03:00 -> ngoai_gio_truc',
-    chatbot_runtime._ly_do_im(cfg, rieng, luc(3)) == 'ngoai_gio_truc',
+    silence(night_cfg, private_chat, at(3)) == 'ngoai_gio_truc',
 )
 check(
     'private message at 01:30 (past midnight, still on duty) -> answered',
-    chatbot_runtime._ly_do_im(cfg, rieng, luc(1, 30)) == '',
+    silence(night_cfg, private_chat, at(1, 30)) == '',
 )
 check(
     'bot without hours at 03:00 -> answered',
-    chatbot_runtime._ly_do_im(chatbot_store.get_bot(b0), rieng, luc(3)) == '',
+    silence(chatbot_store.get_bot(all_day_bot), private_chat, at(3)) == '',
 )
-nhom_la = {'chat_type': 'group', 'chat_id': 'g-la', 'mentioned': True}
 check(
     'unknown group at night keeps its own code (approval queue still works)',
-    chatbot_runtime._ly_do_im(cfg, nhom_la, luc(3)) == 'nhom_chua_bat',
+    silence(night_cfg, {'chat_type': 'group', 'chat_id': 'g-la', 'mentioned': True}, at(3))
+    == 'nhom_chua_bat',
 )
-cfg_nhom = dict(cfg, groups=['g1'])
+with_group = dict(night_cfg, groups=['g1'])
 check(
     'allowed group, nobody names the bot, at night -> khong_goi_ten (plain silence)',
-    chatbot_runtime._ly_do_im(cfg_nhom, {'chat_type': 'group', 'chat_id': 'g1'}, luc(3))
-    == 'khong_goi_ten',
+    silence(with_group, {'chat_type': 'group', 'chat_id': 'g1'}, at(3)) == 'khong_goi_ten',
 )
 check(
     'allowed group, bot tagged, at night -> ngoai_gio_truc',
-    chatbot_runtime._ly_do_im(
-        cfg_nhom, {'chat_type': 'group', 'chat_id': 'g1', 'mentioned': True}, luc(3)
-    )
+    silence(with_group, {'chat_type': 'group', 'chat_id': 'g1', 'mentioned': True}, at(3))
     == 'ngoai_gio_truc',
 )
 check(
     '_nen_tra_loi follows the hours (second layer in the answer path)',
-    chatbot_runtime._nen_tra_loi(cfg, rieng) == chatbot_store.trong_gio_truc(DEM),
+    chatbot_runtime._nen_tra_loi(night_cfg, private_chat) == on_duty(NIGHT_SHIFT),
 )
 
 
-# The engine must never be reached at night; wiring one that fails loudly proves it.
-async def _engine_cam(*a, **k):
+# The engine must not be reached at night. Wiring one that blows up proves that it is not.
+async def engine_that_must_not_run(*_args, **_kwargs):
     raise AssertionError('engine called outside active hours')
 
 
 chatbot_runtime.wire(
-    answer=_engine_cam, brain_root=lambda b: _STATE, read_agent=lambda br, slug: ({}, '')
+    answer=engine_that_must_not_run,
+    brain_root=lambda _b: STATE_DIR,
+    read_agent=lambda _brain, _slug: ({}, ''),
 )
 
-# ============================================================
-# 5. Precheck at night: silent, but the message is in the inbox. Try panel reports the code.
-# ============================================================
-_now_that = localefmt.now
-localefmt.now = lambda: luc(3)
+# --- 5. the precheck at night stays silent but stores the message; the try panel shows the code
+real_now = localefmt.now
+localefmt.now = lambda: at(3)
 try:
-    chan = chatbot_runtime._make_precheck_fn(bid)
-    meta = {
+    precheck = chatbot_runtime._make_precheck_fn(night_bot)
+    parent = {
         'chat_type': 'private',
         'chat_id': 'khach-dem',
         'user_id': 'khach-dem',
         'user_name': 'Phụ huynh',
         'message_id': 'm-dem-1',
     }
-    r = chan('Cô ơi lịch học tuần này thế nào ạ?', dict(meta))
-    check('precheck at 03:00 blocks silently ({}: no reply, no fixed sentence)', r == {}, r)
-    aid, kenh = chatbot_runtime._tai_khoan_cua(chatbot_store.get_bot(bid), meta)
-    tin = conversations.tin_gan_day(kenh, aid, 'khach-dem')
+    night_question = 'Cô ơi lịch học tuần này thế nào ạ?'
+    verdict = precheck(night_question, dict(parent))
+    check(
+        'precheck at 03:00 blocks silently ({}: no reply, no fixed sentence)',
+        verdict == {},
+        verdict,
+    )
+    account_id, channel = chatbot_runtime._tai_khoan_cua(chatbot_store.get_bot(night_bot), parent)
+    stored = conversations.tin_gan_day(channel, account_id, 'khach-dem')
     check(
         'the night message is in the inbox for the morning shift',
         any(
-            t.get('sender_type') == 'customer' and 'lịch học' in (t.get('text') or '') for t in tin
+            row.get('sender_type') == 'customer' and 'lịch học' in (row.get('text') or '')
+            for row in stored
         ),
-        tin,
+        stored,
     )
-    chan('Cô ơi lịch học tuần này thế nào ạ?', dict(meta))
+    precheck(night_question, dict(parent))
     check(
         'the same message seen twice is written once',
-        len(conversations.tin_gan_day(kenh, aid, 'khach-dem')) == len(tin),
+        len(conversations.tin_gan_day(channel, account_id, 'khach-dem')) == len(stored),
     )
 
-    ok, err = chatbot_store.update_bot(bid, {'groups': '5551234', 'reply_when': 'auto'})
-    assert ok, err
-    nhom = {'chat_type': 'group', 'chat_id': '5551234', 'user_id': 'u9', 'user_name': 'Phụ huynh B'}
-    akey = chatbot_runtime._tai_khoan_cua(chatbot_store.get_bot(bid), nhom)
-    r = chan('cả nhà ngủ ngon', dict(nhom, message_id='g-1'))
-    check('night, auto mode, group chatter: silent', r == {}, r)
-    check(
-        '... and chatter does NOT flood the inbox',
-        not conversations.tin_gan_day(akey[1], akey[0], '5551234'),
+    saved, problem = chatbot_store.update_bot(
+        night_bot, {'groups': '5551234', 'reply_when': 'auto'}
     )
-    r = chan('@bot cho em hỏi lịch thi', dict(nhom, message_id='g-2', mentioned=True))
-    check('night, group, bot tagged: silent', r == {}, r)
+    assert saved, problem
+    group = {
+        'chat_type': 'group',
+        'chat_id': '5551234',
+        'user_id': 'u9',
+        'user_name': 'Phụ huynh B',
+    }
+    group_account, group_channel = chatbot_runtime._tai_khoan_cua(
+        chatbot_store.get_bot(night_bot), group
+    )
+
+    def group_rows():
+        return conversations.tin_gan_day(group_channel, group_account, '5551234')
+
+    verdict = precheck('cả nhà ngủ ngon', dict(group, message_id='g-1'))
+    check('night, auto mode, group chatter: silent', verdict == {}, verdict)
+    check('... and chatter does NOT flood the inbox', not group_rows())
+    verdict = precheck('@bot cho em hỏi lịch thi', dict(group, message_id='g-2', mentioned=True))
+    check('night, group, bot tagged: silent', verdict == {}, verdict)
     check(
         '... but the tagged question is in the inbox',
-        any(
-            'lịch thi' in (t.get('text') or '')
-            for t in conversations.tin_gan_day(akey[1], akey[0], '5551234')
-        ),
+        any('lịch thi' in (row.get('text') or '') for row in group_rows()),
     )
 
-    r = asyncio.run(chatbot_runtime.try_message(bid, 'Cô ơi cho em hỏi học phí'))
+    tried = asyncio.run(chatbot_runtime.try_message(night_bot, 'Cô ơi cho em hỏi học phí'))
     check(
         'try panel at 03:00 says the gate code ngoai_gio_truc',
-        r.get('ok')
-        and r.get('stage') == 'gate'
-        and r.get('code') == 'ngoai_gio_truc'
-        and not r.get('would_reply')
-        and bool(r.get('reason')),
-        r,
+        tried.get('ok')
+        and tried.get('stage') == 'gate'
+        and tried.get('code') == 'ngoai_gio_truc'
+        and not tried.get('would_reply')
+        and bool(tried.get('reason')),
+        tried,
     )
 finally:
-    localefmt.now = _now_that
+    localefmt.now = real_now
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('ALL PASS')

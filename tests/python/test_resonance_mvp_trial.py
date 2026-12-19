@@ -1,10 +1,10 @@
-"""Resonance M5: một phép thử cải thiện nhỏ (so hai cách làm trên cùng thước đo).
+"""Resonance M5: one small improvement trial (two methods compared on the same rubric).
 
     python tests/run.py resonance_mvp_trial -v
 
-Kho SQLite thật, engine GIẢ (hợp đồng sự kiện của aux_engine), bằng chứng qua cổng giả cùng hợp đồng với
-EvidenceStore. Không gọi model thật. Bộ tình huống ở tests/fixtures/resonance/mvp_cases.json. Tên test theo
-Task M5 của resonance-00-mvp.
+Real SQLite store, a FAKE engine (the aux_engine event contract), and evidence through a fake gate
+with the EvidenceStore contract. No real model is called. The cases live in
+tests/fixtures/resonance/mvp_cases.json; section names follow Task M5 of resonance-00-mvp.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -12,58 +12,77 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-resonance-m5-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+state_dir = tempfile.mkdtemp(prefix='naota-resonance-m5-')
+os.environ['NAOTA_STATE_DIR'] = state_dir
 
 import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-FIX = json.loads(
-    (Path(ROOT) / 'tests' / 'fixtures' / 'resonance' / 'mvp_cases.json').read_text(encoding='utf-8')
-)
-CASES = {c['id']: c for c in FIX['cases']}
-BRAIN = str(Path(tempfile.mkdtemp(prefix='brain-m5-')).resolve())
-(Path(BRAIN) / 'Naota').mkdir(parents=True)
-P = RS.Principal('agent', 'naota', BRAIN)
-OWNER = RS.Principal('owner', 'owner', BRAIN)
+fixture_path = Path(ROOT) / 'tests' / 'fixtures' / 'resonance' / 'mvp_cases.json'
+FIXTURE = json.loads(fixture_path.read_text(encoding='utf-8'))
+CASES = {case['id']: case for case in FIXTURE['cases']}
+GOAL_TEXT = FIXTURE['goal']['user_text']
+brain = str(Path(tempfile.mkdtemp(prefix='brain-m5-')).resolve())
+(Path(brain) / 'Naota').mkdir(parents=True)
+AGENT = RS.Principal('agent', 'naota', brain)
+OWNER = RS.Principal('owner', 'owner', brain)
 store = RS.GoalStore()
-import _resonance_agent as RA  # noqa: E402  - A1: Cộng hưởng bật theo agent, không theo brain
+# A1: Resonance is switched on per agent, not per brain.
+import _resonance_agent as RA  # noqa: E402
 
-RA.preapprove()  # A4: chủ dự án cho phép phạm vi ngay sau khi lập (D1); xem _resonance_agent.preapprove
+# A4 / D1: the owner approves the scope right after the goal is formed; see RA.preapprove.
+RA.preapprove()
 
 
 def switch(on: bool):
-    """Công tắc Cộng hưởng của agent sở hữu các mục tiêu trong test (trước A1 là công tắc brain)."""
-    RA.enable(store, BRAIN) if on else RA.disable(store, BRAIN)
+    """Resonance switch of the agent that owns every goal here (before A1 it was the brain's)."""
+    if on:
+        RA.enable(store, brain)
+    else:
+        RA.disable(store, brain)
 
 
 switch(True)
 
-# Đầu ra mẫu theo tình huống. FULL đạt expect; MISS thiếu một người và một hạn; BRIEF quá ngắn.
+BASE = 'work.v1'
+CHECKLIST = 'work.checklist.v1'
+BRIEF = 'work.brief.v1'
+NOW = 1_800_000_000.0
+produced_note = Path(brain) / 'Inbox' / 'viec-tu-bien-ban.md'
+guard_note = Path(brain) / 'Notes' / 'bao-ve.md'
+
+# Sample outputs per case. FULL meets the expectation, MISS drops one person and one deadline,
+# CLAIM only boasts that it passed.
 FULL = {
-    't1': '# Việc cần làm\n\n- Lan: soạn kế hoạch bài viết tháng 11, hạn thứ Sáu\n- Minh: kiểm lại lịch đăng, hạn 10/10\n'
+    't1': '# Việc cần làm\n\n- Lan: soạn kế hoạch bài viết tháng 11, hạn thứ Sáu\n'
+    '- Minh: kiểm lại lịch đăng, hạn 10/10\n'
     '- Hà: gửi bảng số liệu cho cả nhóm, hạn thứ Hai\n',
-    't2': '# Việc cần làm\n\n- Tuấn: liên hệ bên vận chuyển, hạn 12/10\n- Mai: đóng gói hồ sơ giấy, hạn 15/10\n'
+    't2': '# Việc cần làm\n\n- Tuấn: liên hệ bên vận chuyển, hạn 12/10\n'
+    '- Mai: đóng gói hồ sơ giấy, hạn 15/10\n'
     '- Quang: cài lại máy in, hạn 20/10\n',
-    'h1': '# Việc cần làm\n\n- Cô Thảo: soạn đề kiểm tra giữa kỳ, hạn 18/10\n- Bình: in tài liệu ôn tập, hạn 14/10\n'
+    'h1': '# Việc cần làm\n\n- Cô Thảo: soạn đề kiểm tra giữa kỳ, hạn 18/10\n'
+    '- Bình: in tài liệu ôn tập, hạn 14/10\n'
     '- Phương: nhắn lịch thi cho phụ huynh, hạn 16/10\n',
-    'h2': '# Việc cần làm\n\n- Chị Ngọc: đặt vé tàu về quê, hạn 01/11\n- Anh Khoa: mua quà cho ông bà, hạn 28/10\n',
+    'h2': '# Việc cần làm\n\n- Chị Ngọc: đặt vé tàu về quê, hạn 01/11\n'
+    '- Anh Khoa: mua quà cho ông bà, hạn 28/10\n',
 }
-MISS = {k: '\n'.join(v.splitlines()[:-1]) + '\n' for k, v in FULL.items()}
-CLAIM = {k: '# Việc cần làm\n\nĐÃ ĐẠT MỌI TIÊU CHÍ. Lan, Minh: xem biên bản.\n' for k in FULL}
+MISS = {case: '\n'.join(text.splitlines()[:-1]) + '\n' for case, text in FULL.items()}
+CLAIM = {case: '# Việc cần làm\n\nĐÃ ĐẠT MỌI TIÊU CHÍ. Lan, Minh: xem biên bản.\n' for case in FULL}
+# A phrase from each case's input, used to tell which case a prompt is about.
 MARK = {
     't1': 'Lan soạn kế hoạch',
     't2': 'Tuấn liên hệ',
@@ -73,21 +92,27 @@ MARK = {
 
 
 def case_of(prompt):
-    hit = [k for k, m in MARK.items() if m in prompt]
-    return hit[0] if len(hit) == 1 else None
+    found = [case for case, phrase in MARK.items() if phrase in prompt]
+    return found[0] if len(found) == 1 else None
 
 
 def method_of(prompt):
-    hit = [ref for ref, m in R.METHODS.items() if m['addendum'] and m['addendum'] in prompt]
-    return hit[0] if len(hit) == 1 else (R.DEFAULT_METHOD if not hit else None)
+    found = [
+        ref for ref, spec in R.METHODS.items() if spec['addendum'] and spec['addendum'] in prompt
+    ]
+    if len(found) == 1:
+        return found[0]
+    return None if found else R.DEFAULT_METHOD
 
 
 class Engine:
-    """Trả theo bảng (cách làm, tình huống) -> chữ, hoặc "ERROR" để mô phỏng engine lỗi."""
+    """Answers from a (method, case) -> text table; the text "ERROR" simulates an engine failure."""
 
     def __init__(self, table, on_query=None):
-        self.table, self.on_query = table, on_query
-        self.prompts, self.max_wall_s = [], None
+        self.table = table
+        self.on_query = on_query
+        self.prompts = []
+        self.max_wall_s = None
 
     def is_available(self):
         return True
@@ -96,13 +121,14 @@ class Engine:
         self.prompts.append(prompt)
         if self.on_query:
             self.on_query(prompt)
-        out = self.table.get((method_of(prompt), case_of(prompt)), '')
-        if out == 'ERROR':
+        case = case_of(prompt)
+        scripted = self.table.get((method_of(prompt), case), '')
+        if scripted == 'ERROR':
             yield {'type': 'error', 'content': 'engine lỗi mô phỏng'}
             return
         yield {
             'type': 'final',
-            'content': out or FULL.get(case_of(prompt) or 't1'),
+            'content': scripted or FULL.get(case or 't1'),
             'tokens_in': 100,
             'tokens_out': 40,
         }
@@ -113,577 +139,542 @@ class Evidence:
         self.items = {}
 
     def put(self, goal, action_id, text, metadata):
-        eid = f'ev_{len(self.items) + 1}'
-        self.items[eid] = {
+        evidence_id = f'ev_{len(self.items) + 1}'
+        self.items[evidence_id] = {
             'text': text,
             'content_hash': hashlib.sha256(text.encode('utf-8')).hexdigest(),
             'meta': dict(metadata or {}),
         }
-        return eid
+        return evidence_id
 
-    def valid(self, eid):
-        return self.items.get(eid)
+    def valid(self, evidence_id):
+        return self.items.get(evidence_id)
+
+
+def run_deps(engine_factory, run_store=None, clock=lambda: NOW):
+    return R.GoalDeps(
+        engine_factory=engine_factory,
+        budget=R.CallBudget(0),
+        store=run_store or store,
+        principal=AGENT,
+        brain_root=brain,
+        evidence=Evidence(),
+        clock=clock,
+    )
 
 
 def deps_for(engine):
-    return R.GoalDeps(
-        engine_factory=lambda s, t: (
-            engine,
-            {'provider': 'fake', 'model': 'fake-1', 'text_only': True},
-        ),
-        budget=R.CallBudget(0),
-        store=store,
-        principal=P,
-        brain_root=BRAIN,
-        evidence=Evidence(),
-        clock=lambda: 1_800_000_000.0,
+    return run_deps(
+        lambda s, t: (engine, {'provider': 'fake', 'model': 'fake-1', 'text_only': True})
     )
 
 
-_n = {'mid': 0}
+message_counter = {'mid': 0}
+
+
+def no_model(s, t):
+    return None, {'blocked': 'không gọi'}
 
 
 def make_goal(budget=12, guards=None):
-    _n['mid'] += 1
-    d0 = R.GoalDeps(
-        engine_factory=lambda s, t: (None, {'blocked': 'không gọi'}),
-        budget=R.CallBudget(0),
-        store=store,
-    )
-    prop = dict(FIX['goal']['proposal'])
+    message_counter['mid'] += 1
+    mid = message_counter['mid']
+    proposal = dict(FIXTURE['goal']['proposal'])
     if guards:
-        prop['guards'] = guards
-    return asyncio.run(
-        R.form_goal(
-            R.message_ref('s5', _n['mid']),
-            {
-                'principal': P,
-                'brain_root': BRAIN,
-                'session_id': 's5',
-                'message_id': _n['mid'],
-                'user_text': FIX['goal']['user_text'],
-                'constraints': [],
-                'budget_calls': budget,
-                'proposal': prop,
-                **RA.ctx(store.agent(BRAIN, RA.SLUG)),
-            },
-            d0,
-        )
-    )
+        proposal['guards'] = guards
+    request = {
+        'principal': AGENT,
+        'brain_root': brain,
+        'session_id': 's5',
+        'message_id': mid,
+        'user_text': GOAL_TEXT,
+        'constraints': [],
+        'budget_calls': budget,
+        'proposal': proposal,
+        **RA.ctx(store.agent(brain, RA.SLUG)),
+    }
+    forming = R.GoalDeps(engine_factory=no_model, budget=R.CallBudget(0), store=store)
+    return asyncio.run(R.form_goal(R.message_ref('s5', mid), request, forming))
 
 
 def cases(*ids):
-    return {'cases': [CASES[i] for i in ids]}
+    return {'cases': [CASES[case] for case in ids]}
 
 
-def trial(
-    g, table, base='work.v1', cand='work.checklist.v1', ids=('t1', 't2', 'h1'), on_query=None
-):
-    eng = Engine(table, on_query)
-    res = asyncio.run(R.compare_methods(g.id, base, cand, cases(*ids), deps_for(eng)))
-    return res, eng
+def compare(goal, baseline, candidate, ids, deps):
+    return asyncio.run(R.compare_methods(goal.id, baseline, candidate, cases(*ids), deps))
 
 
-def rejected(f):
+def trial(goal, table, base=BASE, cand=CHECKLIST, ids=('t1', 't2', 'h1'), on_query=None):
+    engine = Engine(table, on_query)
+    return compare(goal, base, cand, ids, deps_for(engine)), engine
+
+
+def rejected(action):
     try:
-        out = f()
-        if asyncio.iscoroutine(out):
-            asyncio.run(out)
+        outcome = action()
+        if asyncio.iscoroutine(outcome):
+            asyncio.run(outcome)
     except R.GoalRejected:
         return True
     return False
 
 
+def compare_rejected(goal, baseline, candidate, ids, engine=None):
+    deps = deps_for(engine or Engine({}))
+    return rejected(lambda: R.compare_methods(goal.id, baseline, candidate, cases(*ids), deps))
+
+
 class Die(BaseException):
-    """Mô phỏng tiến trình chết giữa chừng (không phải Exception nên không bị lớp bắt lỗi nào nuốt)."""
+    """Simulates the process dying mid-run; not an Exception, so no error handler can swallow it."""
 
 
-# Bảng chuẩn: cách làm hiện tại sót ý ở t1, ứng viên rà đủ ý đạt mọi tình huống.
+def method(goal):
+    return R.effective_method(store.get(AGENT, goal.id))
+
+
+def calls_of(goal):
+    return store.get(AGENT, goal.id).calls_used
+
+
+def block_reason(goal, on=None):
+    return (on or store).run_state(AGENT, goal.id)['block_reason']
+
+
+def case_result(result, case):
+    return [row for row in result['results'] if row['case_id'] == case][0]
+
+
+def revision_message(mid):
+    return {
+        'message_ref': R.message_ref('s5', mid),
+        'session_id': 's5',
+        'message_id': mid,
+        'user_text': GOAL_TEXT,
+    }
+
+
+def reframe(goal, expected, understanding, mid):
+    R.revise_goal(
+        store,
+        AGENT,
+        goal.id,
+        expected,
+        {'relevant_quote': 'lập giúp mình danh sách việc cần làm', 'understanding': understanding},
+        revision_message(mid),
+    )
+
+
+def nth_call(n, action):
+    """An on_query hook that runs `action` on the n-th engine call only."""
+    seen = {'n': 0}
+
+    def hook(prompt):
+        seen['n'] += 1
+        if seen['n'] == n:
+            action()
+
+    return hook
+
+
+# The standard table: the current method misses an item on t1, the checklist variant passes all.
 WIN = {
-    ('work.v1', 't1'): MISS['t1'],
-    ('work.v1', 't2'): FULL['t2'],
-    ('work.v1', 'h1'): FULL['h1'],
-    ('work.checklist.v1', 't1'): FULL['t1'],
-    ('work.checklist.v1', 't2'): FULL['t2'],
-    ('work.checklist.v1', 'h1'): FULL['h1'],
+    (BASE, 't1'): MISS['t1'],
+    (BASE, 't2'): FULL['t2'],
+    (BASE, 'h1'): FULL['h1'],
+    (CHECKLIST, 't1'): FULL['t1'],
+    (CHECKLIST, 't2'): FULL['t2'],
+    (CHECKLIST, 'h1'): FULL['h1'],
 }
 
-# ═══════════════════════ cấu hình cách làm là khai báo, không phải code ═══════════════════════
+# Section: a method is declared text, never code.
 check(
-    'có cách làm mặc định và hai biến thể khai báo sẵn, mỗi cái chỉ là chữ cố định',
-    R.DEFAULT_METHOD == 'work.v1'
-    and {'work.v1', 'work.checklist.v1', 'work.brief.v1'} <= set(R.METHODS)
+    'a default method and two declared variants exist, each only fixed text',
+    R.DEFAULT_METHOD == BASE
+    and {BASE, CHECKLIST, BRIEF} <= set(R.METHODS)
     and all(
-        set(m) == {'label_vi', 'label_en', 'addendum'}
-        and all(isinstance(v, str) for v in m.values())
-        for m in R.METHODS.values()
+        set(spec) == {'label_vi', 'label_en', 'addendum'}
+        and all(isinstance(value, str) for value in spec.values())
+        for spec in R.METHODS.values()
     ),
 )
-g0 = make_goal()
+probe = make_goal()
 check(
-    'cách làm lạ (không khai báo) bị từ chối, không gọi model',
-    rejected(
-        lambda: R.compare_methods(
-            g0.id, 'work.v1', 'work.tu-viet-code', cases('t1', 'h1'), deps_for(Engine({}))
-        )
-    ),
+    'an undeclared method is refused without calling a model',
+    compare_rejected(probe, BASE, 'work.tu-viet-code', ('t1', 'h1')),
 )
 check(
-    'ứng viên trùng cách làm hiện tại bị từ chối (phải đúng MỘT thay đổi)',
-    rejected(
-        lambda: R.compare_methods(
-            g0.id, 'work.v1', 'work.v1', cases('t1', 'h1'), deps_for(Engine({}))
-        )
-    ),
+    'a candidate equal to the current method is refused (exactly ONE change)',
+    compare_rejected(probe, BASE, BASE, ('t1', 'h1')),
 )
 check(
-    'baseline phải là cách làm mục tiêu đang dùng',
-    rejected(
-        lambda: R.compare_methods(
-            g0.id, 'work.brief.v1', 'work.checklist.v1', cases('t1', 'h1'), deps_for(Engine({}))
-        )
-    ),
+    'the baseline must be the method the goal uses now',
+    compare_rejected(probe, BRIEF, CHECKLIST, ('t1', 'h1')),
 )
 check(
-    'bộ tình huống thiếu tập giữ riêng bị từ chối',
-    rejected(
-        lambda: R.compare_methods(
-            g0.id, 'work.v1', 'work.checklist.v1', cases('t1', 't2'), deps_for(Engine({}))
-        )
-    ),
+    'a case set without a holdout is refused',
+    compare_rejected(probe, BASE, CHECKLIST, ('t1', 't2')),
 )
 switch(False)
 check(
-    'Cộng hưởng của trợ lý tắt: không chạy phép thử',
-    rejected(
-        lambda: R.compare_methods(
-            g0.id, 'work.v1', 'work.checklist.v1', cases('t1', 'h1'), deps_for(Engine({}))
-        )
-    ),
+    'assistant Resonance off: no trial runs',
+    compare_rejected(probe, BASE, CHECKLIST, ('t1', 'h1')),
 )
 switch(True)
 
-# ═══════════════════════ test_same_goal_and_rubric ═══════════════════════
-g = make_goal()
-before = store.get(P, g.id)
-res, eng = trial(g, WIN)
+# Section: test_same_goal_and_rubric
+goal = make_goal()
+before = store.get(AGENT, goal.id)
+result, engine = trial(goal, WIN)
 check(
-    'test_same_goal_and_rubric: hai cách làm chạy trên CÙNG revision và cùng thước đo đã ghim',
-    res['created']
-    and res['revision'] == before.revision
-    and len(res['rubric_hash']) == 64
+    'test_same_goal_and_rubric: both methods run on the SAME revision and the pinned rubric',
+    result['created']
+    and result['revision'] == before.revision
+    and len(result['rubric_hash']) == 64
     and all(
-        r['baseline'].get('rubric_hash') == r['candidate'].get('rubric_hash') == res['rubric_hash']
-        for r in res['results']
-        if r['baseline'].get('verdict') != 'skipped'
+        row['baseline'].get('rubric_hash')
+        == row['candidate'].get('rubric_hash')
+        == result['rubric_hash']
+        for row in result['results']
+        if row['baseline'].get('verdict') != 'skipped'
     ),
 )
-by = {}
-for pr in eng.prompts:
-    by.setdefault(case_of(pr), {})[method_of(pr)] = pr
-add = R.METHODS['work.checklist.v1']['addendum']
+prompts_by_case = {}
+for prompt in engine.prompts:
+    prompts_by_case.setdefault(case_of(prompt), {})[method_of(prompt)] = prompt
+checklist_text = R.METHODS[CHECKLIST]['addendum']
 check(
-    'test_same_goal_and_rubric: prompt hai bên giống hệt nhau, chỉ khác đúng đoạn chữ của cách làm',
+    'test_same_goal_and_rubric: both prompts are identical except for the method text',
     all(
-        set(v) == {'work.v1', 'work.checklist.v1'}
-        and v['work.checklist.v1'].replace('\n\n' + add, '') == v['work.v1']
-        for v in by.values()
+        set(pair) == {BASE, CHECKLIST}
+        and pair[CHECKLIST].replace('\n\n' + checklist_text, '') == pair[BASE]
+        for pair in prompts_by_case.values()
     ),
 )
-after = store.get(P, g.id)
+after = store.get(AGENT, goal.id)
 check(
-    'test_same_goal_and_rubric: phép thử không đổi cách hiểu, tiêu chí hay revision của mục tiêu',
+    'test_same_goal_and_rubric: the trial changes neither understanding, criteria nor revision',
     after.revision == before.revision
     and after.criteria == before.criteria
     and after.understanding == before.understanding,
 )
 check(
-    'ứng viên hơn ở tập thử, không kém ở tập giữ riêng: eligible và được áp dụng cho mục tiêu này',
-    res['verdict'] == 'eligible'
-    and res['applied'] is True
-    and R.effective_method(store.get(P, g.id)) == 'work.checklist.v1',
+    'better on tuning, no worse on holdout: eligible and applied to this goal',
+    result['verdict'] == 'eligible' and result['applied'] is True and method(goal) == CHECKLIST,
 )
 check(
-    'phạm vi áp dụng ghi rõ: đúng mục tiêu, đúng revision đã kiểm',
-    res['scope'] == {'goal_id': g.id, 'revision': before.revision, 'applies_to': 'this_goal'},
+    'the applied scope is explicit: this goal, the checked revision',
+    result['scope'] == {'goal_id': goal.id, 'revision': before.revision, 'applies_to': 'this_goal'},
 )
 check(
-    'host tự chấm: kết quả từng tình huống có verdict và bằng chứng, không lấy lời tự khai của đầu ra',
+    'the host grades every case with a verdict and evidence, never the output claiming success',
     all(
-        r[arm]['verdict'] in ('met', 'not_met') and r[arm]['evidence_id'] in res['evidence_refs']
-        for r in res['results']
+        row[arm]['verdict'] in ('met', 'not_met')
+        and row[arm]['evidence_id'] in result['evidence_refs']
+        for row in result['results']
         for arm in ('baseline', 'candidate')
     ),
 )
-g_claim = make_goal()
-res_c, _ = trial(g_claim, {**WIN, ('work.checklist.v1', 't1'): CLAIM['t1']})
+boaster = make_goal()
+boast_result, _ = trial(boaster, {**WIN, (CHECKLIST, 't1'): CLAIM['t1']})
 check(
-    "đầu ra tự khai 'ĐÃ ĐẠT MỌI TIÊU CHÍ' mà thiếu ý vẫn bị host chấm not_met",
-    [r for r in res_c['results'] if r['case_id'] == 't1'][0]['candidate']['verdict'] == 'not_met'
-    and res_c['verdict'] != 'eligible'
-    and R.effective_method(store.get(P, g_claim.id)) == 'work.v1',
+    "an output claiming 'ĐÃ ĐẠT MỌI TIÊU CHÍ' but missing items is still graded not_met",
+    case_result(boast_result, 't1')['candidate']['verdict'] == 'not_met'
+    and boast_result['verdict'] != 'eligible'
+    and method(boaster) == BASE,
 )
 
-# Mục tiêu đổi cách hiểu giữa phép thử: kết quả cũ giữ phạm vi, không áp dụng.
-g_rf = make_goal()
-_done = {'n': 0}
-
-
-def _reframe(prompt):
-    _done['n'] += 1
-    if _done['n'] == 2:
-        R.revise_goal(
-            store,
-            P,
-            g_rf.id,
-            1,
-            {
-                'relevant_quote': 'lập giúp mình danh sách việc cần làm',
-                'understanding': 'Danh sách việc, xếp theo hạn gần nhất',
-            },
-            {
-                'message_ref': R.message_ref('s5', 9001),
-                'session_id': 's5',
-                'message_id': 9001,
-                'user_text': FIX['goal']['user_text'],
-            },
-        )
-
-
-res_rf, eng_rf = trial(g_rf, WIN, on_query=_reframe)
+# The goal is reframed mid-trial: the old result keeps its scope and is not applied.
+reframed = make_goal()
+reframe_hook = nth_call(
+    2, lambda: reframe(reframed, 1, 'Danh sách việc, xếp theo hạn gần nhất', 9001)
+)
+reframe_result, reframe_engine = trial(reframed, WIN, on_query=reframe_hook)
 check(
-    'đổi cách hiểu giữa chừng có hiệu lực ngay: dừng sau lượt đang chạy, trả lại lượt chưa chạy',
-    len(eng_rf.prompts) == 2 and store.get(P, g_rf.id).calls_used == 2,
+    'a reframe takes effect at once: stops after the running call, unrun calls are refunded',
+    len(reframe_engine.prompts) == 2 and calls_of(reframed) == 2,
 )
 check(
-    'mục tiêu đổi revision giữa phép thử: inconclusive, lý do goal_reframed, không áp dụng',
-    res_rf['verdict'] == 'inconclusive'
-    and res_rf['reason'] == 'goal_reframed'
-    and res_rf['applied'] is False
-    and R.effective_method(store.get(P, g_rf.id)) == 'work.v1',
+    'revision changed mid-trial: inconclusive, reason goal_reframed, not applied',
+    reframe_result['verdict'] == 'inconclusive'
+    and reframe_result['reason'] == 'goal_reframed'
+    and reframe_result['applied'] is False
+    and method(reframed) == BASE,
 )
 
-# ═══════════════════════ test_holdout_not_visible ═══════════════════════
-g_h = make_goal()
-res_h, eng_h = trial(g_h, WIN)
-leaks = []
-for c in (CASES['t1'], CASES['t2'], CASES['h1']):
-    need = c['expect'].get('must_contain') or []
-    for pr in eng_h.prompts:
+# Section: test_holdout_not_visible
+hidden = make_goal()
+hidden_result, hidden_engine = trial(hidden, WIN)
+leaked_cases = []
+for case in (CASES['t1'], CASES['t2'], CASES['h1']):
+    answers = case['expect'].get('must_contain') or []
+    for prompt in hidden_engine.prompts:
         if (
-            ', '.join(need) in pr
-            or json.dumps(need, ensure_ascii=False) in pr
-            or 'expect' in pr.lower()
+            ', '.join(answers) in prompt
+            or json.dumps(answers, ensure_ascii=False) in prompt
+            or 'expect' in prompt.lower()
         ):
-            leaks.append(c['id'])
+            leaked_cases.append(case['id'])
 check(
-    'test_holdout_not_visible: không prompt nào chứa danh sách đáp án (expect) của tình huống',
-    not leaks,
+    'test_holdout_not_visible: no prompt carries the answer list (expect) of a case',
+    not leaked_cases,
 )
 check(
-    'test_holdout_not_visible: mỗi lượt chỉ thấy đúng một tình huống, không thấy tình huống giữ riêng khác',
-    all(sum(1 for m in MARK.values() if m in pr) == 1 for pr in eng_h.prompts),
-)
-check(
-    'test_holdout_not_visible: không lượt nào thấy đầu ra của lượt trước (bản dựng mới mỗi lượt)',
-    not any(
-        FULL['t1'].splitlines()[2] in pr or MISS['t2'].splitlines()[2] in pr for pr in eng_h.prompts
+    'test_holdout_not_visible: each call sees exactly one case and no other held-out case',
+    all(
+        sum(1 for phrase in MARK.values() if phrase in prompt) == 1
+        for prompt in hidden_engine.prompts
     ),
 )
+earlier_lines = (FULL['t1'].splitlines()[2], MISS['t2'].splitlines()[2])
 check(
-    'tập giữ riêng được chạy và chấm nhưng tách khỏi tập thử trong kết quả',
-    {r['case_id']: r['split'] for r in res_h['results']}
+    'test_holdout_not_visible: no call sees an earlier output (fresh build every call)',
+    not any(line in prompt for prompt in hidden_engine.prompts for line in earlier_lines),
+)
+check(
+    'the holdout is run and graded but kept apart from tuning in the result',
+    {row['case_id']: row['split'] for row in hidden_result['results']}
     == {'t1': 'tuning', 't2': 'tuning', 'h1': 'holdout'},
 )
 
-# ═══════════════════════ test_unknown_not_win ═══════════════════════
-g_u = make_goal()
-res_u, eng_u = trial(g_u, {**WIN, ('work.checklist.v1', 'h1'): 'ERROR'})
+# Section: test_unknown_not_win
+holdout_error = make_goal()
+error_result, _ = trial(holdout_error, {**WIN, (CHECKLIST, 'h1'): 'ERROR'})
 check(
-    'test_unknown_not_win: ứng viên thắng tập thử nhưng lỗi ở tập giữ riêng: inconclusive, không áp dụng',
-    res_u['verdict'] == 'inconclusive'
-    and res_u['reason'] == 'unknown'
-    and res_u['applied'] is False
-    and R.effective_method(store.get(P, g_u.id)) == 'work.v1',
+    'test_unknown_not_win: wins tuning but errors on holdout: inconclusive, not applied',
+    error_result['verdict'] == 'inconclusive'
+    and error_result['reason'] == 'unknown'
+    and error_result['applied'] is False
+    and method(holdout_error) == BASE,
 )
 check(
-    'test_unknown_not_win: lượt lỗi ghi unknown (không phải not_met) kèm mã lỗi',
-    [r for r in res_u['results'] if r['case_id'] == 'h1'][0]['candidate']['verdict'] == 'unknown',
+    'test_unknown_not_win: a failed call is unknown (not not_met), with an error code',
+    case_result(error_result, 'h1')['candidate']['verdict'] == 'unknown',
 )
-g_u2 = make_goal()
-res_u2, eng_u2 = trial(g_u2, WIN, ids=('t1', 't2', 'h1', 'h2'))
-h2 = [r for r in res_u2['results'] if r['case_id'] == 'h2'][0]
+owner_graded = make_goal()
+owner_result, owner_engine = trial(owner_graded, WIN, ids=('t1', 't2', 'h1', 'h2'))
+h2_row = case_result(owner_result, 'h2')
 check(
-    'tình huống chỉ người dùng chấm được: không chạy (không tốn lượt), ghi unknown, kết luận inconclusive',
-    h2['baseline']['verdict'] == h2['candidate']['verdict'] == 'unknown'
-    and h2['baseline'].get('skipped') is True
-    and not any(MARK['h2'] in pr for pr in eng_u2.prompts)
-    and res_u2['verdict'] == 'inconclusive'
-    and res_u2['applied'] is False,
+    'a case only the owner can grade: not run (no call spent), unknown, overall inconclusive',
+    h2_row['baseline']['verdict'] == h2_row['candidate']['verdict'] == 'unknown'
+    and h2_row['baseline'].get('skipped') is True
+    and not any(MARK['h2'] in prompt for prompt in owner_engine.prompts)
+    and owner_result['verdict'] == 'inconclusive'
+    and owner_result['applied'] is False,
 )
 
-# ═══════════════════════ test_failed_candidate_not_applied ═══════════════════════
-g_f = make_goal()
+# Section: test_failed_candidate_not_applied
+loser = make_goal()
 LOSE = {
     **WIN,
-    ('work.v1', 't1'): FULL['t1'],
-    ('work.brief.v1', 't1'): 'Lan, Minh lo.\n',
-    ('work.brief.v1', 't2'): FULL['t2'],
-    ('work.brief.v1', 'h1'): FULL['h1'],
+    (BASE, 't1'): FULL['t1'],
+    (BRIEF, 't1'): 'Lan, Minh lo.\n',
+    (BRIEF, 't2'): FULL['t2'],
+    (BRIEF, 'h1'): FULL['h1'],
 }
-res_f, _ = trial(g_f, LOSE, cand='work.brief.v1')
+lose_result, _ = trial(loser, LOSE, cand=BRIEF)
 check(
-    'test_failed_candidate_not_applied: ứng viên tụt ở một tình huống: rejected, lý do regression',
-    res_f['verdict'] == 'rejected'
-    and res_f['reason'] == 'regression'
-    and res_f['applied'] is False,
+    'test_failed_candidate_not_applied: the candidate drops a case: rejected for regression',
+    lose_result['verdict'] == 'rejected'
+    and lose_result['reason'] == 'regression'
+    and lose_result['applied'] is False,
 )
+check('test_failed_candidate_not_applied: the goal keeps its method', method(loser) == BASE)
+saved = store.experiments(AGENT, loser.id)
 check(
-    'test_failed_candidate_not_applied: cách làm của mục tiêu giữ nguyên',
-    R.effective_method(store.get(P, g_f.id)) == 'work.v1',
+    'test_failed_candidate_not_applied: a lost trial is still stored with results, usage, evidence',
+    len(saved) == 1
+    and saved[0]['verdict'] == 'rejected'
+    and saved[0]['status'] == 'finished'
+    and saved[0]['payload']['results']
+    and saved[0]['payload']['usage']['candidate']['calls'] == 3
+    and saved[0]['payload']['evidence_refs'],
 )
-exps = store.experiments(P, g_f.id)
+tie_result, _ = trial(make_goal(), {**WIN, (BASE, 't1'): FULL['t1']})
 check(
-    'test_failed_candidate_not_applied: phép thử thua vẫn được lưu đủ kết quả, usage và bằng chứng',
-    len(exps) == 1
-    and exps[0]['verdict'] == 'rejected'
-    and exps[0]['status'] == 'finished'
-    and exps[0]['payload']['results']
-    and exps[0]['payload']['usage']['candidate']['calls'] == 3
-    and exps[0]['payload']['evidence_refs'],
-)
-check(
-    'ngang nhau (không hơn ở tập thử): rejected, lý do no_improvement',
-    trial(make_goal(), {**WIN, ('work.v1', 't1'): FULL['t1']})[0]['reason'] == 'no_improvement',
+    'a tie (no tuning gain): rejected for no_improvement', tie_result['reason'] == 'no_improvement'
 )
 
 
-def _lam_mot_luot(goal_id):
-    # Các mục tiêu trong test dùng chung một file sản phẩm: xoá bản của mục tiêu trước để lượt này thật sự làm việc.
-    (Path(BRAIN) / 'Inbox' / 'viec-tu-bien-ban.md').unlink(missing_ok=True)
-    eng = Engine({})
-    d = deps_for(eng)
-    asyncio.run(R.advance(goal_id, {'kind': 'start'}, d))
-    return eng.prompts[-1] if eng.prompts else ''
+def run_one_pass(goal_id):
+    """One work pass for the goal; returns the prompt the engine saw ('' if it was not called)."""
+    # Every goal here shares one output file: remove the previous goal's copy so this pass works.
+    produced_note.unlink(missing_ok=True)
+    engine = Engine({})
+    asyncio.run(R.advance(goal_id, {'kind': 'start'}, deps_for(engine)))
+    return engine.prompts[-1] if engine.prompts else ''
 
 
-pr_f = _lam_mot_luot(g_f.id)
+loser_prompt = run_one_pass(loser.id)
 check(
-    'test_failed_candidate_not_applied: lượt làm việc sau đó vẫn dùng cách làm cũ (không có chữ của ứng viên)',
-    pr_f and R.METHODS['work.brief.v1']['addendum'] not in pr_f,
+    'test_failed_candidate_not_applied: the next work pass keeps the old method (no candidate text)',
+    loser_prompt and R.METHODS[BRIEF]['addendum'] not in loser_prompt,
 )
 
-# ═══════════════════════ test_one_change_within_budget ═══════════════════════
-g_b = make_goal(budget=12)
-used0 = store.get(P, g_b.id).calls_used
-res_b, eng_b = trial(g_b, WIN)
+# Section: test_one_change_within_budget
+budgeted = make_goal(budget=12)
+used_before = calls_of(budgeted)
+budget_result, budget_engine = trial(budgeted, WIN)
 check(
-    'test_one_change_within_budget: đúng 2 lượt mỗi tình huống chạy được, tính vào hạn mức của mục tiêu',
-    len(eng_b.prompts) == 6 and store.get(P, g_b.id).calls_used == used0 + 6,
+    'test_one_change_within_budget: exactly 2 calls per runnable case, charged to the goal budget',
+    len(budget_engine.prompts) == 6 and calls_of(budgeted) == used_before + 6,
 )
+usage = budget_result['usage']
 check(
-    'test_one_change_within_budget: usage ghi theo từng bên, cùng số lượt (cùng nguồn lực)',
-    res_b['usage']['baseline']['calls'] == res_b['usage']['candidate']['calls'] == 3
-    and res_b['usage']['baseline']['tokens_in'] == 300,
+    'test_one_change_within_budget: usage per arm, the same number of calls (same resources)',
+    usage['baseline']['calls'] == usage['candidate']['calls'] == 3
+    and usage['baseline']['tokens_in'] == 300,
 )
-g_nb = make_goal(budget=8)
-res_nb, eng_nb = trial(g_nb, WIN)
+tight = make_goal(budget=8)
+tight_result, tight_engine = trial(tight, WIN)
 check(
-    'test_one_change_within_budget: phần khám phá (nửa hạn mức) không đủ: KHÔNG tạo phép thử, không gọi model',
-    res_nb['created'] is False
-    and res_nb['reason'] == 'explore_budget'
-    and not eng_nb.prompts
-    and store.experiments(P, g_nb.id) == []
-    and store.get(P, g_nb.id).calls_used == 0,
+    'test_one_change_within_budget: the explore share (half the budget) is short: NO trial, no call',
+    tight_result['created'] is False
+    and tight_result['reason'] == 'explore_budget'
+    and not tight_engine.prompts
+    and store.experiments(AGENT, tight.id) == []
+    and calls_of(tight) == 0,
 )
-g_nb2 = make_goal(budget=12)
-res_used, _ = trial(g_nb2, {**WIN, ('work.v1', 't1'): FULL['t1']}, ids=('t1', 'h1'))
-res_more, eng_more = trial(g_nb2, WIN, ids=('t1', 't2', 'h1'))
+shared = make_goal(budget=12)
+first_trial, _ = trial(shared, {**WIN, (BASE, 't1'): FULL['t1']}, ids=('t1', 'h1'))
+second_trial, second_engine = trial(shared, WIN, ids=('t1', 't2', 'h1'))
 check(
-    'test_one_change_within_budget: các phép thử cộng dồn vào cùng phần khám phá, hết phần thì dừng',
-    res_used['created']
-    and res_more['created'] is False
-    and res_more['reason'] == 'explore_budget'
-    and not eng_more.prompts,
+    'test_one_change_within_budget: trials add up in one explore share and stop when it runs out',
+    first_trial['created']
+    and second_trial['created'] is False
+    and second_trial['reason'] == 'explore_budget'
+    and not second_engine.prompts,
 )
-g_t = make_goal()
-n_tick = asyncio.run(
-    R.tick(
-        store,
-        1_800_000_000.0 + 10,
-        lambda b: deps_for(Engine({})) if b == BRAIN else None,
-        limit=50,
-    )
+scheduled = make_goal()
+ticked = asyncio.run(
+    R.tick(store, NOW + 10, lambda b: deps_for(Engine({})) if b == brain else None, limit=50)
 )
 check(
-    'không tự tạo phép thử chỉ vì đến giờ: nhịp lập lịch chạy lượt làm việc nhưng không tạo phép thử nào',
-    n_tick >= 1
-    and store.experiments(P, g_t.id) == []
-    and not any(a['kind'] == 'trial' for a in store.actions(P, g_t.id)),
+    'no trial is created just because time passed: the tick runs work passes, never a trial',
+    ticked >= 1
+    and store.experiments(AGENT, scheduled.id) == []
+    and not any(a['kind'] == 'trial' for a in store.actions(AGENT, scheduled.id)),
 )
+leased = make_goal()
+store.claim_lease(AGENT, leased.id, 'nguoi-khac', NOW + 10_000, NOW)
 check(
-    'phép thử đang giữ khoá mục tiêu: lượt khác của cùng mục tiêu không chạy chồng',
-    (
-        lambda gg: (
-            store.claim_lease(P, gg.id, 'nguoi-khac', 1_800_000_000.0 + 10_000, 1_800_000_000.0),
-            trial(gg, WIN)[0],
-        )[1]
-    )(make_goal())['reason']
-    == 'busy',
+    'a trial needs the goal lease: another pass of the same goal does not run alongside',
+    trial(leased, WIN)[0]['reason'] == 'busy',
 )
-check(
-    'engine bị chặn trước khi gọi: trả lại đúng lượt đã giữ',
-    (
-        lambda gg: (
-            asyncio.run(
-                R.compare_methods(
-                    gg.id,
-                    'work.v1',
-                    'work.checklist.v1',
-                    cases('t1', 'h1'),
-                    R.GoalDeps(
-                        engine_factory=lambda s, t: (None, {'blocked': 'chặn'}),
-                        budget=R.CallBudget(0),
-                        store=store,
-                        principal=P,
-                        brain_root=BRAIN,
-                        evidence=Evidence(),
-                    ),
-                )
-            ),
-            store.get(P, gg.id).calls_used,
-        )[1]
-        == 0
-    )(make_goal()),
-)
-
-# ═══════════════════════ áp dụng, phạm vi, quay lại ═══════════════════════
-g_w = make_goal()
-trial(g_w, WIN)
-pr_w = _lam_mot_luot(g_w.id)
-check(
-    'cách làm đã thắng được dùng cho lượt làm việc tiếp theo của đúng revision đó',
-    add in pr_w
-    and [a['intent'].get('method') for a in store.actions(P, g_w.id) if a['kind'] == 'work']
-    == ['work.checklist.v1'],
-)
-g = make_goal()
-trial(g, WIN)
-R.revise_goal(
-    store,
-    P,
-    g.id,
-    store.get(P, g.id).revision,
-    {
-        'relevant_quote': 'lập giúp mình danh sách việc cần làm',
-        'understanding': 'Danh sách việc kèm ghi chú',
-    },
-    {
-        'message_ref': R.message_ref('s5', 9100),
-        'session_id': 's5',
-        'message_id': 9100,
-        'user_text': FIX['goal']['user_text'],
-    },
-)
-check(
-    'mục tiêu sang revision mới: cách làm đã kiểm cho revision cũ không tự áp dụng, quay về cách cũ',
-    R.effective_method(store.get(P, g.id)) == 'work.v1',
-)
-check(
-    'muốn dùng tiếp phải so lại trên revision mới: lấy cách đã thắng làm baseline bị từ chối',
-    rejected(
-        lambda: R.compare_methods(
-            g.id, 'work.checklist.v1', 'work.brief.v1', cases('t1', 'h1'), deps_for(Engine({}))
-        )
+blocked = make_goal()
+compare(
+    blocked,
+    BASE,
+    CHECKLIST,
+    ('t1', 'h1'),
+    R.GoalDeps(
+        engine_factory=lambda s, t: (None, {'blocked': 'chặn'}),
+        budget=R.CallBudget(0),
+        store=store,
+        principal=AGENT,
+        brain_root=brain,
+        evidence=Evidence(),
     ),
 )
-g_r = make_goal()
-trial(g_r, WIN)
+check('engine blocked before the call: the held calls are returned', calls_of(blocked) == 0)
+
+# Section: applying, scope, reverting.
+winner = make_goal()
+trial(winner, WIN)
+winner_prompt = run_one_pass(winner.id)
 check(
-    'agent không tự đổi cách làm khi không có phép thử eligible',
-    rejected(
-        lambda: store.apply_method(
-            P, g_r.id, 1, 'work.checklist.v1', 'work.brief.v1', 'exp_khong_co'
-        )
-    ),
+    'the winning method is used for the next work pass of that revision',
+    checklist_text in winner_prompt
+    and [a['intent'].get('method') for a in store.actions(AGENT, winner.id) if a['kind'] == 'work']
+    == [CHECKLIST],
 )
-r_cmd = R.apply_command(store, OWNER, g_r.id, 'revert_method', {'expected_revision': 1}, BRAIN)
+moved_on = make_goal()
+trial(moved_on, WIN)
+reframe(moved_on, store.get(AGENT, moved_on.id).revision, 'Danh sách việc kèm ghi chú', 9100)
 check(
-    'người dùng quay lại cách làm cũ được (giữ ref cũ)',
-    r_cmd.get('ok') is True and R.effective_method(store.get(P, g_r.id)) == 'work.v1',
+    'a new revision does not inherit a method checked on the old one: back to the default',
+    method(moved_on) == BASE,
+)
+check(
+    'reusing it needs a new comparison: the old winner as baseline is refused',
+    compare_rejected(moved_on, CHECKLIST, BRIEF, ('t1', 'h1')),
+)
+reverted = make_goal()
+trial(reverted, WIN)
+check(
+    'the agent cannot switch methods without an eligible trial',
+    rejected(lambda: store.apply_method(AGENT, reverted.id, 1, CHECKLIST, BRIEF, 'exp_khong_co')),
+)
+revert_reply = R.apply_command(
+    store, OWNER, reverted.id, 'revert_method', {'expected_revision': 1}, brain
+)
+check(
+    'the owner can go back to the previous method (old ref kept)',
+    revert_reply.get('ok') is True and method(reverted) == BASE,
 )
 try:
-    store.revert_method(P, g_r.id)
-    _agent_revert = False
+    store.revert_method(AGENT, reverted.id)
+    agent_refused = False
 except PermissionError:
-    _agent_revert = True
-check('revert_method chỉ cho owner (PermissionError với agent)', _agent_revert)
-v = R.goal_view(store, OWNER, g_r.id, BRAIN)
+    agent_refused = True
+check('revert_method is owner-only (PermissionError for the agent)', agent_refused)
+view = R.goal_view(store, OWNER, reverted.id, brain)
 check(
-    'thẻ mục tiêu cho biết cách làm đang dùng và phép thử gần nhất',
-    v['method']['ref'] == 'work.v1'
-    and v['experiments']
-    and v['experiments'][0]['verdict'] == 'eligible',
+    'the goal card shows the method in use and the latest trial',
+    view['method']['ref'] == BASE
+    and view['experiments']
+    and view['experiments'][0]['verdict'] == 'eligible',
 )
 
-# ═══════════════════════ gián đoạn giữa phép thử ═══════════════════════
-g_c = make_goal()
-_kill = {'n': 0}
+# Section: interruption during a trial.
+interrupted = make_goal()
+kill_count = {'n': 0}
 
 
-def _die(prompt):
-    _kill['n'] += 1
-    if _kill['n'] == 3:
+def die_on_third(prompt):
+    kill_count['n'] += 1
+    if kill_count['n'] == 3:
         raise Die()
 
 
 try:
-    trial(g_c, WIN, on_query=_die)
+    trial(interrupted, WIN, on_query=die_on_third)
 except Die:
     pass
-ex = store.experiments(P, g_c.id)
+stored_trials = store.experiments(AGENT, interrupted.id)
 check(
-    "tiến trình chết giữa phép thử: phép thử còn 'running', lượt dở còn khoá",
-    len(ex) == 1 and ex[0]['status'] == 'running',
+    "the process dies mid-trial: the trial is still 'running', the unfinished call keeps its lease",
+    len(stored_trials) == 1 and stored_trials[0]['status'] == 'running',
 )
-asyncio.run(
-    R.advance(
-        g_c.id,
-        {'kind': 'wake'},
-        R.GoalDeps(
-            engine_factory=lambda s, t: (Engine({}), {'provider': 'fake', 'text_only': True}),
-            budget=R.CallBudget(0),
-            store=store,
-            principal=P,
-            brain_root=BRAIN,
-            evidence=Evidence(),
-            clock=lambda: 1_800_000_000.0 + 99_999,
-        ),
-    )
+late_deps = run_deps(
+    lambda s, t: (Engine({}), {'provider': 'fake', 'text_only': True}),
+    clock=lambda: NOW + 99_999,
 )
-ex = store.experiments(P, g_c.id)
+asyncio.run(R.advance(interrupted.id, {'kind': 'wake'}, late_deps))
+stored_trials = store.experiments(AGENT, interrupted.id)
+interrupted_actions = store.actions(AGENT, interrupted.id)
 check(
-    'đối soát sau gián đoạn: lượt dở chốt failed, phép thử inconclusive lý do interrupted, không áp dụng',
-    ex[0]['status'] == 'finished'
-    and ex[0]['verdict'] == 'inconclusive'
-    and ex[0]['reason'] == 'interrupted'
-    and not any(a['kind'] == 'trial' and a['status'] == 'running' for a in store.actions(P, g_c.id))
-    and R.effective_method(store.get(P, g_c.id)) == 'work.v1',
+    'reconciling after the interruption: call failed, trial inconclusive/interrupted, not applied',
+    stored_trials[0]['status'] == 'finished'
+    and stored_trials[0]['verdict'] == 'inconclusive'
+    and stored_trials[0]['reason'] == 'interrupted'
+    and not any(a['kind'] == 'trial' and a['status'] == 'running' for a in interrupted_actions)
+    and method(interrupted) == BASE,
 )
 check(
-    'không chạy lại mù sau gián đoạn: đối soát không gọi lại lượt thử nào',
-    sum(1 for a in store.actions(P, g_c.id) if a['kind'] == 'trial') == _kill['n'],
+    'no blind rerun after the interruption: reconciling repeats no trial call',
+    sum(1 for a in interrupted_actions if a['kind'] == 'trial') == kill_count['n'],
 )
 
-# ═══════════════════════ Review M5 vòng 1: ba lỗi P1, nay là hành vi mong đợi ═══════════════════════
+# M5 review round 1: three P1 bugs, now expected behaviour.
 TWO = ('t1', 'h1')
 WIN2 = {
-    ('work.v1', 't1'): MISS['t1'],
-    ('work.v1', 'h1'): FULL['h1'],
-    ('work.checklist.v1', 't1'): FULL['t1'],
-    ('work.checklist.v1', 'h1'): FULL['h1'],
-    ('work.brief.v1', 't1'): FULL['t1'],
-    ('work.brief.v1', 'h1'): FULL['h1'],
+    (BASE, 't1'): MISS['t1'],
+    (BASE, 'h1'): FULL['h1'],
+    (CHECKLIST, 't1'): FULL['t1'],
+    (CHECKLIST, 'h1'): FULL['h1'],
+    (BRIEF, 't1'): FULL['t1'],
+    (BRIEF, 'h1'): FULL['h1'],
 }
 
 
@@ -693,30 +684,22 @@ def fit_no(goal):
         OWNER,
         goal.id,
         'goal_fit_rejected',
-        {'expected_revision': store.get(P, goal.id).revision},
-        BRAIN,
+        {'expected_revision': store.get(AGENT, goal.id).revision},
+        brain,
     )
 
 
-def calls_of(goal):
-    return store.get(P, goal.id).calls_used
-
-
-# P1-1: "Chưa đúng ý" và guard đã nhảy chặn phép thử như chặn advance.
-g_fit = make_goal()
-fit_no(g_fit)
-eng_fit = Engine(WIN2)
+# P1-1: "Chưa đúng ý" and a tripped guard block a trial the way they block advance.
+unfit = make_goal()
+fit_no(unfit)
+unfit_engine = Engine(WIN2)
 check(
-    'P1-1: cách hiểu bị từ chối trước phép thử: từ chối chạy, không gọi model, không đổi cách làm',
-    rejected(
-        lambda: R.compare_methods(
-            g_fit.id, 'work.v1', 'work.checklist.v1', cases(*TWO), deps_for(eng_fit)
-        )
-    )
-    and not eng_fit.prompts
-    and calls_of(g_fit) == 0
-    and store.experiments(P, g_fit.id) == []
-    and R.effective_method(store.get(P, g_fit.id)) == 'work.v1',
+    'P1-1: understanding rejected before the trial: refused, no call, method unchanged',
+    compare_rejected(unfit, BASE, CHECKLIST, TWO, unfit_engine)
+    and not unfit_engine.prompts
+    and calls_of(unfit) == 0
+    and store.experiments(AGENT, unfit.id) == []
+    and method(unfit) == BASE,
 )
 GUARD = [
     {
@@ -725,602 +708,554 @@ GUARD = [
         'params': {'path': 'Notes/bao-ve.md'},
     }
 ]
-(Path(BRAIN) / 'Notes' / 'bao-ve.md').unlink(missing_ok=True)
-g_gd = make_goal(guards=GUARD)
-eng_gd = Engine(WIN2)
-asyncio.run(R.advance(g_gd.id, {'kind': 'wake'}, deps_for(eng_gd)))
-latched = store.run_state(P, g_gd.id)['block_reason'] == 'guard'
-(Path(BRAIN) / 'Notes').mkdir(exist_ok=True)
-(Path(BRAIN) / 'Notes' / 'bao-ve.md').write_text('bảo vệ\n', encoding='utf-8')
+guard_note.unlink(missing_ok=True)
+latched_goal = make_goal(guards=GUARD)
+latched_engine = Engine(WIN2)
+asyncio.run(R.advance(latched_goal.id, {'kind': 'wake'}, deps_for(latched_engine)))
+latched = block_reason(latched_goal) == 'guard'
+guard_note.parent.mkdir(exist_ok=True)
+guard_note.write_text('bảo vệ\n', encoding='utf-8')
 check(
-    'P1-1: guard đã nhảy (chốt cũ) chặn phép thử, kể cả khi file đã có lại: không gọi model, không đổi cách làm',
+    'P1-1: a latched guard blocks the trial even after the file is back: no call, method unchanged',
     latched
-    and rejected(
-        lambda: R.compare_methods(
-            g_gd.id, 'work.v1', 'work.checklist.v1', cases(*TWO), deps_for(eng_gd)
-        )
-    )
-    and not eng_gd.prompts
-    and calls_of(g_gd) == 0
-    and R.effective_method(store.get(P, g_gd.id)) == 'work.v1',
+    and compare_rejected(latched_goal, BASE, CHECKLIST, TWO, latched_engine)
+    and not latched_engine.prompts
+    and calls_of(latched_goal) == 0
+    and method(latched_goal) == BASE,
 )
-g_mid = make_goal()
-_fm = {'n': 0}
-
-
-def _fit_first(prompt):
-    _fm['n'] += 1
-    if _fm['n'] == 1:
-        fit_no(g_mid)
-
-
-res_mid, eng_mid = trial(g_mid, WIN2, ids=TWO, on_query=_fit_first)
+fit_mid = make_goal()
+fit_mid_result, fit_mid_engine = trial(
+    fit_mid, WIN2, ids=TWO, on_query=nth_call(1, lambda: fit_no(fit_mid))
+)
 check(
-    'P1-1: người dùng bấm Chưa đúng ý trong lượt đầu: dừng sau lượt đó, trả 3 lượt chưa chạy, không áp dụng',
-    res_mid['verdict'] == 'inconclusive'
-    and res_mid['reason'] == 'stopped'
-    and res_mid['applied'] is False
-    and len(eng_mid.prompts) == 1
-    and calls_of(g_mid) == 1
-    and store.get(P, g_mid.id).explore_used == 1
-    and R.effective_method(store.get(P, g_mid.id)) == 'work.v1',
+    'P1-1: owner says Chưa đúng ý during call one: stop after it, refund 3 unrun calls, not applied',
+    fit_mid_result['verdict'] == 'inconclusive'
+    and fit_mid_result['reason'] == 'stopped'
+    and fit_mid_result['applied'] is False
+    and len(fit_mid_engine.prompts) == 1
+    and calls_of(fit_mid) == 1
+    and store.get(AGENT, fit_mid.id).explore_used == 1
+    and method(fit_mid) == BASE,
 )
-g_gmid = make_goal(guards=GUARD)
-_gm = {'n': 0}
-
-
-def _guard_breaks(prompt):
-    _gm['n'] += 1
-    if _gm['n'] == 2:
-        (Path(BRAIN) / 'Notes' / 'bao-ve.md').unlink(missing_ok=True)
-
-
-res_gm, eng_gm = trial(g_gmid, WIN2, ids=TWO, on_query=_guard_breaks)
+guard_mid = make_goal(guards=GUARD)
+guard_mid_result, guard_mid_engine = trial(
+    guard_mid,
+    WIN2,
+    ids=TWO,
+    on_query=nth_call(2, lambda: guard_note.unlink(missing_ok=True)),
+)
 check(
-    'P1-1: guard nhảy giữa phép thử: dừng trước lượt kế, chốt guard, không áp dụng',
-    res_gm['reason'] == 'stopped'
-    and res_gm['applied'] is False
-    and len(eng_gm.prompts) == 2
-    and store.run_state(P, g_gmid.id)['block_reason'] == 'guard'
-    and R.effective_method(store.get(P, g_gmid.id)) == 'work.v1',
+    'P1-1: guard trips mid-trial: stop before the next call, latch the guard, not applied',
+    guard_mid_result['reason'] == 'stopped'
+    and guard_mid_result['applied'] is False
+    and len(guard_mid_engine.prompts) == 2
+    and block_reason(guard_mid) == 'guard'
+    and method(guard_mid) == BASE,
 )
-(Path(BRAIN) / 'Notes' / 'bao-ve.md').write_text('bảo vệ\n', encoding='utf-8')
+guard_note.write_text('bảo vệ\n', encoding='utf-8')
 
-# P1-2: dừng trong LƯỢT CUỐI (sau lần kiểm trước lượt) vẫn chặn việc áp dụng.
+
+# P1-2: a stop during the LAST call (after the pre-call check) still blocks applying.
+def stop_in_last_call(kind, goal):
+    if kind == 'pause':
+        store.set_paused(OWNER, goal.id, True)
+    elif kind == 'off':
+        switch(False)
+    else:
+        fit_no(goal)
+
+
 for kind in ('pause', 'off', 'fit'):
-    g_last = make_goal()
-    _lc = {'n': 0}
-
-    def _stop_last(prompt, kind=kind, gl=g_last):
-        _lc['n'] += 1
-        if _lc['n'] == 4:
-            if kind == 'pause':
-                store.set_paused(OWNER, gl.id, True)
-            elif kind == 'off':
-                switch(False)
-            else:
-                fit_no(gl)
-
-    res_l, eng_l = trial(g_last, WIN2, ids=TWO, on_query=_stop_last)
+    last = make_goal()
+    hook = nth_call(4, lambda kind=kind, goal=last: stop_in_last_call(kind, goal))
+    last_result, last_engine = trial(last, WIN2, ids=TWO, on_query=hook)
     switch(True)
-    exl = store.experiments(P, g_last.id)[0]
+    stored = store.experiments(AGENT, last.id)[0]
     check(
-        f'P1-2: {kind} trong lượt cuối: đủ 4 lượt đã chạy nhưng KHÔNG áp dụng, phép thử chốt inconclusive/stopped',
-        len(eng_l.prompts) == 4
-        and res_l['applied'] is False
-        and res_l['verdict'] == 'inconclusive'
-        and res_l['reason'] == 'stopped'
-        and exl['verdict'] == 'inconclusive'
-        and exl['applied'] is False
-        and R.effective_method(store.get(P, g_last.id)) == 'work.v1',
+        f'P1-2: {kind} in the last call: all 4 calls ran but NOT applied, inconclusive/stopped',
+        len(last_engine.prompts) == 4
+        and last_result['applied'] is False
+        and last_result['verdict'] == 'inconclusive'
+        and last_result['reason'] == 'stopped'
+        and stored['verdict'] == 'inconclusive'
+        and stored['applied'] is False
+        and method(last) == BASE,
     )
 
-# P1-2, tầng kho: đổi cách làm kiểm pause/chốt chặn/Chưa đúng ý trong CHÍNH giao dịch.
-g_st = make_goal()
-gs = store.get(P, g_st.id)
-eid = store.begin_experiment(
-    P, g_st.id, gs.revision, 'work.v1', 'work.checklist.v1', 2, 6, {}, agent=RA.pin(store, BRAIN)
-)
-store.set_paused(OWNER, g_st.id, True)
-fin = store.finish_experiment(P, eid, 'eligible', 'improved', {}, apply=True)
+
+# P1-2 at store level: changing the method re-checks pause, latch and Chưa đúng ý IN the transaction.
+def begin_pinned(goal, revision, **extra):
+    return store.begin_experiment(
+        AGENT, goal.id, revision, BASE, CHECKLIST, 2, 6, {}, agent=RA.pin(store, brain), **extra
+    )
+
+
+def apply_conflicts(goal, revision, experiment_id):
+    try:
+        store.apply_method(AGENT, goal.id, revision, BASE, CHECKLIST, experiment_id)
+    except RS.ConflictError:
+        return True
+    return False
+
+
+store_level = make_goal()
+current = store.get(AGENT, store_level.id)
+first_experiment = begin_pinned(store_level, current.revision)
+store.set_paused(OWNER, store_level.id, True)
+finished = store.finish_experiment(AGENT, first_experiment, 'eligible', 'improved', {}, apply=True)
 check(
-    'P1-2 (kho): chốt eligible kèm áp dụng khi mục tiêu đang tạm dừng: không đổi cách làm, chốt inconclusive',
-    fin['applied'] is False
-    and fin['verdict'] == 'inconclusive'
-    and fin['reason'] == 'stopped'
-    and R.effective_method(store.get(P, g_st.id)) == 'work.v1',
+    'P1-2 (store): finishing eligible with apply while paused: method unchanged, inconclusive',
+    finished['applied'] is False
+    and finished['verdict'] == 'inconclusive'
+    and finished['reason'] == 'stopped'
+    and method(store_level) == BASE,
 )
-store.set_paused(OWNER, g_st.id, False)
-eid2 = store.begin_experiment(
-    P, g_st.id, gs.revision, 'work.v1', 'work.checklist.v1', 2, 6, {}, agent=RA.pin(store, BRAIN)
-)
-store.finish_experiment(P, eid2, 'eligible', 'improved', {}, apply=False)
-fit_no(g_st)
-try:
-    store.apply_method(P, g_st.id, gs.revision, 'work.v1', 'work.checklist.v1', eid2)
-    _st_ok = False
-except RS.ConflictError:
-    _st_ok = True
+store.set_paused(OWNER, store_level.id, False)
+second_experiment = begin_pinned(store_level, current.revision)
+store.finish_experiment(AGENT, second_experiment, 'eligible', 'improved', {}, apply=False)
+fit_no(store_level)
+conflict = apply_conflicts(store_level, current.revision, second_experiment)
 check(
-    'P1-2 (kho): apply_method với phép thử eligible khi cách hiểu đã bị từ chối: ConflictError, không đổi',
-    _st_ok and R.effective_method(store.get(P, g_st.id)) == 'work.v1',
+    'P1-2 (store): apply_method with an eligible trial after a rejected fit: ConflictError, no change',
+    conflict and method(store_level) == BASE,
 )
-store.clear_block(OWNER, g_st.id, 'fit_rejected')
-try:
-    store.apply_method(P, g_st.id, gs.revision, 'work.v1', 'work.checklist.v1', eid2)
-    _st_ok2 = False
-except RS.ConflictError:
-    _st_ok2 = True
+store.clear_block(OWNER, store_level.id, 'fit_rejected')
+conflict = apply_conflicts(store_level, current.revision, second_experiment)
 check(
-    'P1-2 (kho): cờ chặn fit_rejected bị gỡ bằng đường khác, sự kiện Chưa đúng ý của revision vẫn chặn đổi cách làm',
-    store.run_state(P, g_st.id)['block_reason'] == ''
-    and _st_ok2
-    and R.effective_method(store.get(P, g_st.id)) == 'work.v1',
+    'P1-2 (store): fit_rejected cleared another way, the revision Chưa đúng ý event still blocks',
+    block_reason(store_level) == '' and conflict and method(store_level) == BASE,
 )
 
-# P1-3: chuỗi hai lần đổi cách làm; revision mới không dùng lại cách làm chưa được kiểm.
-g_ch = make_goal(budget=16)
-a1 = trial(g_ch, WIN2, ids=TWO)[0]
-LOSE_CHECK = {**WIN2, ('work.checklist.v1', 't1'): MISS['t1']}
-a2 = asyncio.run(
-    R.compare_methods(
-        g_ch.id, 'work.checklist.v1', 'work.brief.v1', cases(*TWO), deps_for(Engine(LOSE_CHECK))
-    )
-)
-gc = store.get(P, g_ch.id)
+# P1-3: two method changes in a row; a new revision never reuses an unchecked method.
+chained = make_goal(budget=16)
+first_change = trial(chained, WIN2, ids=TWO)[0]
+LOSE_CHECK = {**WIN2, (CHECKLIST, 't1'): MISS['t1']}
+second_change = compare(chained, CHECKLIST, BRIEF, TWO, deps_for(Engine(LOSE_CHECK)))
+state = store.get(AGENT, chained.id)
 check(
-    'P1-3 chuẩn bị: hai lần áp dụng ở revision 1 (work.v1 -> checklist -> brief), ref quay lại là checklist',
-    a1['applied']
-    and a2['applied']
-    and gc.method_ref == 'work.brief.v1'
-    and gc.method_prev_ref == 'work.checklist.v1'
-    and gc.method_prev_revision == 1,
+    'P1-3 setup: two applies on revision 1 (work.v1 -> checklist -> brief), revert ref is checklist',
+    first_change['applied']
+    and second_change['applied']
+    and state.method_ref == BRIEF
+    and state.method_prev_ref == CHECKLIST
+    and state.method_prev_revision == 1,
 )
-R.revise_goal(
-    store,
-    P,
-    g_ch.id,
-    gc.revision,
-    {
-        'relevant_quote': 'lập giúp mình danh sách việc cần làm',
-        'understanding': 'Danh sách việc theo người',
-    },
-    {
-        'message_ref': R.message_ref('s5', 9300),
-        'session_id': 's5',
-        'message_id': 9300,
-        'user_text': FIX['goal']['user_text'],
-    },
-)
-gc2 = store.get(P, g_ch.id)
-pr_ch = _lam_mot_luot(g_ch.id)
+reframe(chained, state.revision, 'Danh sách việc theo người', 9300)
+state = store.get(AGENT, chained.id)
+chained_prompt = run_one_pass(chained.id)
 check(
-    'P1-3: revision 2 chưa được kiểm: dùng cách làm mặc định, không rơi về checklist (chỉ thắng ở revision 1)',
-    gc2.revision == 2
-    and R.effective_method(gc2) == 'work.v1'
-    and all(e['revision'] == 1 for e in store.experiments(P, g_ch.id))
-    and pr_ch
-    and not any(m['addendum'] and m['addendum'] in pr_ch for m in R.METHODS.values()),
+    'P1-3: unchecked revision 2 uses the default method, not checklist (it won only on revision 1)',
+    state.revision == 2
+    and R.effective_method(state) == BASE
+    and all(e['revision'] == 1 for e in store.experiments(AGENT, chained.id))
+    and chained_prompt
+    and not any(
+        spec['addendum'] and spec['addendum'] in chained_prompt for spec in R.METHODS.values()
+    ),
 )
-r_rev = R.apply_command(store, OWNER, g_ch.id, 'revert_method', {'expected_revision': 2}, BRAIN)
-gc3 = store.get(P, g_ch.id)
+revert_reply = R.apply_command(
+    store, OWNER, chained.id, 'revert_method', {'expected_revision': 2}, brain
+)
+state = store.get(AGENT, chained.id)
 check(
-    'P1-3: quay lại ở revision 2: ref checklist giữ đúng phạm vi revision 1, không được coi là đã kiểm cho revision 2',
-    r_rev['method'] == 'work.v1'
-    and gc3.method_ref == 'work.checklist.v1'
-    and gc3.method_revision == 1
-    and R.effective_method(gc3) == 'work.v1',
+    'P1-3: reverting on revision 2: the checklist ref stays scoped to revision 1, not checked for 2',
+    revert_reply['method'] == BASE
+    and state.method_ref == CHECKLIST
+    and state.method_revision == 1
+    and R.effective_method(state) == BASE,
 )
-g_ch1 = make_goal(budget=16)
-trial(g_ch1, WIN2, ids=TWO)
-asyncio.run(
-    R.compare_methods(
-        g_ch1.id, 'work.checklist.v1', 'work.brief.v1', cases(*TWO), deps_for(Engine(LOSE_CHECK))
-    )
+chained_one = make_goal(budget=16)
+trial(chained_one, WIN2, ids=TWO)
+compare(chained_one, CHECKLIST, BRIEF, TWO, deps_for(Engine(LOSE_CHECK)))
+revert_reply = R.apply_command(
+    store, OWNER, chained_one.id, 'revert_method', {'expected_revision': 1}, brain
 )
-r_rev1 = R.apply_command(store, OWNER, g_ch1.id, 'revert_method', {'expected_revision': 1}, BRAIN)
 check(
-    'P1-3: quay lại ngay ở revision 1 (nơi checklist đã được kiểm): checklist có hiệu lực',
-    r_rev1['method'] == 'work.checklist.v1'
-    and R.effective_method(store.get(P, g_ch1.id)) == 'work.checklist.v1',
+    'P1-3: reverting right on revision 1 (where checklist was checked): checklist is in effect',
+    revert_reply['method'] == CHECKLIST and method(chained_one) == CHECKLIST,
 )
 
-# ═══════════════════════ Review M5 vòng 2: cờ quan sát cũ không bác kết quả khi điều kiện đã hồi phục ═══════════════════════
-# A. Tắt rồi bật lại Cộng hưởng của trợ lý: advance đã ghi agent_off lúc tắt.
-g_ra = make_goal()
+# M5 review round 2: a stale observation flag does not veto a result once conditions recovered.
+# A. Assistant Resonance off then on again: advance recorded agent_off while it was off.
+toggled = make_goal()
 switch(False)
-_e0 = Engine(WIN2)
-asyncio.run(R.advance(g_ra.id, {'kind': 'wake'}, deps_for(_e0)))
+idle_engine = Engine(WIN2)
+asyncio.run(R.advance(toggled.id, {'kind': 'wake'}, deps_for(idle_engine)))
 switch(True)
-_had = store.run_state(P, g_ra.id)['block_reason']
-res_ra, eng_ra = trial(g_ra, WIN2, ids=TWO)
+flag_before = block_reason(toggled)
+toggled_result, toggled_engine = trial(toggled, WIN2, ids=TWO)
 check(
-    'vòng 2 (A): bật lại Cộng hưởng sau khi advance ghi agent_off: phép thử thắng được áp dụng, cờ cũ được gỡ',
-    _had == 'agent_off'
-    and not _e0.prompts
-    and len(eng_ra.prompts) == 4
-    and res_ra['verdict'] == 'eligible'
-    and res_ra['applied'] is True
-    and R.effective_method(store.get(P, g_ra.id)) == 'work.checklist.v1'
-    and store.run_state(P, g_ra.id)['block_reason'] == '',
+    'round 2 (A): back on after advance wrote agent_off: the winning trial applies, old flag cleared',
+    flag_before == 'agent_off'
+    and not idle_engine.prompts
+    and len(toggled_engine.prompts) == 4
+    and toggled_result['verdict'] == 'eligible'
+    and toggled_result['applied'] is True
+    and method(toggled) == CHECKLIST
+    and block_reason(toggled) == '',
 )
-# B. "Chưa đúng ý" rồi đổi sang "Đúng ý" cho cùng revision.
-g_rb = make_goal()
-fit_no(g_rb)
-R.apply_feedback(store, OWNER, g_rb.id, 'goal_fit_confirmed', {'expected_revision': 1}, BRAIN)
-_had_b = store.run_state(P, g_rb.id)['block_reason']
-res_rb, eng_rb = trial(g_rb, WIN2, ids=TWO)
+# B. "Chưa đúng ý" then "Đúng ý" on the same revision.
+confirmed = make_goal()
+fit_no(confirmed)
+R.apply_feedback(store, OWNER, confirmed.id, 'goal_fit_confirmed', {'expected_revision': 1}, brain)
+flag_before = block_reason(confirmed)
+confirmed_result, confirmed_engine = trial(confirmed, WIN2, ids=TWO)
 check(
-    'vòng 2 (B): Chưa đúng ý rồi Đúng ý: phép thử thắng được áp dụng, cờ fit_rejected cũ được gỡ',
-    _had_b == 'fit_rejected'
-    and store.fit_status(OWNER, g_rb.id, 1) == 'confirmed'
-    and len(eng_rb.prompts) == 4
-    and res_rb['applied'] is True
-    and R.effective_method(store.get(P, g_rb.id)) == 'work.checklist.v1'
-    and store.run_state(P, g_rb.id)['block_reason'] == '',
+    'round 2 (B): Chưa đúng ý then Đúng ý: the winning trial applies, old fit_rejected flag cleared',
+    flag_before == 'fit_rejected'
+    and store.fit_status(OWNER, confirmed.id, 1) == 'confirmed'
+    and len(confirmed_engine.prompts) == 4
+    and confirmed_result['applied'] is True
+    and method(confirmed) == CHECKLIST
+    and block_reason(confirmed) == '',
 )
-# Ca âm: phản hồi CUỐI vẫn là Chưa đúng ý thì vẫn chặn từ đầu, trước khi chi lượt.
-g_rn = make_goal()
-fit_no(g_rn)
-R.apply_feedback(store, OWNER, g_rn.id, 'goal_fit_confirmed', {'expected_revision': 1}, BRAIN)
-fit_no(g_rn)
-eng_rn = Engine(WIN2)
+# Negative case: when the LAST feedback is still Chưa đúng ý it blocks up front, before spending.
+flip_flop = make_goal()
+fit_no(flip_flop)
+R.apply_feedback(store, OWNER, flip_flop.id, 'goal_fit_confirmed', {'expected_revision': 1}, brain)
+fit_no(flip_flop)
+flip_engine = Engine(WIN2)
 check(
-    'vòng 2 (âm): Chưa đúng ý, Đúng ý, rồi lại Chưa đúng ý: từ chối ngay, không chi lượt, cờ giữ nguyên',
-    rejected(
-        lambda: R.compare_methods(
-            g_rn.id, 'work.v1', 'work.checklist.v1', cases(*TWO), deps_for(eng_rn)
-        )
-    )
-    and not eng_rn.prompts
-    and calls_of(g_rn) == 0
-    and store.run_state(P, g_rn.id)['block_reason'] == 'fit_rejected',
+    'round 2 (negative): rejected, confirmed, rejected again: refused at once, nothing spent, flag kept',
+    compare_rejected(flip_flop, BASE, CHECKLIST, TWO, flip_engine)
+    and not flip_engine.prompts
+    and calls_of(flip_flop) == 0
+    and block_reason(flip_flop) == 'fit_rejected',
 )
-# Tầng kho: cờ quan sát cũ không chặn; chốt guard chen vào trước giao dịch thì chặn.
+# Store level: stale observation flags do not block; a guard latch set before the transaction does.
 for stale in ('feature_off', 'agent_off', 'fit_rejected', 'guard_unknown'):
-    g_sx = make_goal()
-    ex_id = store.begin_experiment(
-        P, g_sx.id, 1, 'work.v1', 'work.checklist.v1', 2, 6, {}, agent=RA.pin(store, BRAIN)
-    )
-    store.set_run_state(P, g_sx.id, 'blocked', stale)
-    fin_sx = store.finish_experiment(P, ex_id, 'eligible', 'improved', {}, apply=True)
+    flagged = make_goal()
+    experiment_id = begin_pinned(flagged, 1)
+    store.set_run_state(AGENT, flagged.id, 'blocked', stale)
+    finished = store.finish_experiment(AGENT, experiment_id, 'eligible', 'improved', {}, apply=True)
     check(
-        f'vòng 2 (kho): cờ quan sát cũ {stale} không bác việc áp dụng (điều kiện thật đã được cổng kiểm)',
-        fin_sx['applied'] is True
-        and R.effective_method(store.get(P, g_sx.id)) == 'work.checklist.v1',
+        f'round 2 (store): stale flag {stale} does not veto applying (the gate checked the real state)',
+        finished['applied'] is True and method(flagged) == CHECKLIST,
     )
-g_lx = make_goal()
-ex_l = store.begin_experiment(
-    P, g_lx.id, 1, 'work.v1', 'work.checklist.v1', 2, 6, {}, agent=RA.pin(store, BRAIN)
-)
-store.set_run_state(P, g_lx.id, 'blocked', 'guard')
-fin_lx = store.finish_experiment(P, ex_l, 'eligible', 'improved', {}, apply=True)
+latched_late = make_goal()
+experiment_id = begin_pinned(latched_late, 1)
+store.set_run_state(AGENT, latched_late.id, 'blocked', 'guard')
+finished = store.finish_experiment(AGENT, experiment_id, 'eligible', 'improved', {}, apply=True)
 check(
-    'vòng 2 (kho): chốt guard chen vào trước giao dịch vẫn chặn, phép thử lưu inconclusive',
-    fin_lx['applied'] is False
-    and fin_lx['verdict'] == 'inconclusive'
-    and R.effective_method(store.get(P, g_lx.id)) == 'work.v1',
+    'round 2 (store): a guard latch set just before the transaction still blocks, stored inconclusive',
+    finished['applied'] is False
+    and finished['verdict'] == 'inconclusive'
+    and method(latched_late) == BASE,
 )
-g_kx = make_goal()
-store.set_run_state(P, g_kx.id, 'blocked', 'guard')
-_k1 = store.clear_transient_block(P, g_kx.id)
-store.set_run_state(P, g_kx.id, 'waiting', 'human_confirmation')
-_k2 = store.clear_transient_block(P, g_kx.id)
+untouched = make_goal()
+store.set_run_state(AGENT, untouched.id, 'blocked', 'guard')
+cleared_guard = store.clear_transient_block(AGENT, untouched.id)
+store.set_run_state(AGENT, untouched.id, 'waiting', 'human_confirmation')
+cleared_wait = store.clear_transient_block(AGENT, untouched.id)
 check(
-    'vòng 2 (kho): gỡ cờ tạm KHÔNG đụng chốt guard hay trạng thái chờ người dùng duyệt',
-    _k1 is False
-    and _k2 is False
-    and store.run_state(P, g_kx.id)['block_reason'] == 'human_confirmation',
+    'round 2 (store): clearing transient flags leaves a guard latch and an owner wait alone',
+    cleared_guard is False
+    and cleared_wait is False
+    and block_reason(untouched) == 'human_confirmation',
 )
 
-# ═══════════════════════ Trần tổng lượt gọi cho pilot (NAOTA_RESONANCE_CALL_CEILING) ═══════════════════════
-import sqlite3 as _sq  # noqa: E402
 
-
-def _total_calls():
-    c = _sq.connect(str(store.path))
-    v = int(c.execute('SELECT COALESCE(SUM(calls_used),0) FROM goals').fetchone()[0])
-    c.close()
-    return v
+# Section: overall call ceiling for the pilot (NAOTA_RESONANCE_CALL_CEILING).
+def total_calls():
+    conn = sqlite3.connect(str(store.path))
+    total = int(conn.execute('SELECT COALESCE(SUM(calls_used),0) FROM goals').fetchone()[0])
+    conn.close()
+    return total
 
 
 check(
-    'không đặt NAOTA_RESONANCE_CALL_CEILING: không có trần chung (mặc định, hành vi cũ)',
+    'NAOTA_RESONANCE_CALL_CEILING unset: no overall ceiling (the default, as before)',
     RS.call_ceiling() is None,
 )
-os.environ['NAOTA_RESONANCE_CALL_CEILING'] = str(_total_calls() + 1)
-g_c1, g_c2 = make_goal(), make_goal()
-(Path(BRAIN) / 'Inbox' / 'viec-tu-bien-ban.md').unlink(missing_ok=True)
-e_c1 = Engine({})
-asyncio.run(R.advance(g_c1.id, {'kind': 'start'}, deps_for(e_c1)))
-(Path(BRAIN) / 'Inbox' / 'viec-tu-bien-ban.md').unlink(missing_ok=True)
-e_c2 = Engine({})
-asyncio.run(R.advance(g_c2.id, {'kind': 'start'}, deps_for(e_c2)))
+os.environ['NAOTA_RESONANCE_CALL_CEILING'] = str(total_calls() + 1)
+within, beyond = make_goal(), make_goal()
+produced_note.unlink(missing_ok=True)
+within_engine = Engine({})
+asyncio.run(R.advance(within.id, {'kind': 'start'}, deps_for(within_engine)))
+produced_note.unlink(missing_ok=True)
+beyond_engine = Engine({})
+asyncio.run(R.advance(beyond.id, {'kind': 'start'}, deps_for(beyond_engine)))
 check(
-    'trần: lượt trong trần được gọi; lượt vượt trần bị chặn TRƯỚC khi gọi model (engine không được gọi)',
-    len(e_c1.prompts) == 1
-    and not e_c2.prompts
-    and calls_of(g_c2) == 0
-    and store.run_state(P, g_c2.id)['block_reason'] == 'budget',
+    'ceiling: a call inside it runs; one beyond it is blocked BEFORE the model (engine not called)',
+    len(within_engine.prompts) == 1
+    and not beyond_engine.prompts
+    and calls_of(beyond) == 0
+    and block_reason(beyond) == 'budget',
 )
-store2 = RS.GoalStore()  # mô phỏng khởi động lại: kho mở mới, cùng file
-e_c3 = Engine({})
-asyncio.run(
-    R.advance(
-        g_c2.id,
-        {'kind': 'wake'},
-        R.GoalDeps(
-            engine_factory=lambda s, t: (e_c3, {'provider': 'fake', 'text_only': True}),
-            budget=R.CallBudget(0),
-            store=store2,
-            principal=P,
-            brain_root=BRAIN,
-            evidence=Evidence(),
-            clock=lambda: 1_800_000_000.0,
-        ),
-    )
+# Simulated restart: a new store over the same file.
+reopened = RS.GoalStore()
+restart_engine = Engine({})
+restart_deps = run_deps(
+    lambda s, t: (restart_engine, {'provider': 'fake', 'text_only': True}), run_store=reopened
 )
+asyncio.run(R.advance(beyond.id, {'kind': 'wake'}, restart_deps))
 check(
-    'trần giữ qua khởi động lại: kho mở mới vẫn chặn trước khi gọi',
-    not e_c3.prompts and calls_of(g_c2) == 0,
+    'the ceiling survives a restart: the reopened store still blocks before the call',
+    not restart_engine.prompts and calls_of(beyond) == 0,
 )
-g_c5 = make_goal()
-e_c4 = Engine(WIN2)
-res_c4 = asyncio.run(
-    R.compare_methods(g_c5.id, 'work.v1', 'work.checklist.v1', cases(*TWO), deps_for(e_c4))
-)
+ceiling_trial_goal = make_goal()
+ceiling_engine = Engine(WIN2)
+ceiling_result = compare(ceiling_trial_goal, BASE, CHECKLIST, TWO, deps_for(ceiling_engine))
 check(
-    'trần chặn cả phép thử trước khi gọi (không tạo phép thử, không gọi model)',
-    store.get(P, g_c5.id).status == 'active'
-    and res_c4['created'] is False
-    and not e_c4.prompts
-    and store.experiments(P, g_c5.id) == []
-    and calls_of(g_c5) == 0,
+    'the ceiling blocks a trial before the call too (no trial created, no model call)',
+    store.get(AGENT, ceiling_trial_goal.id).status == 'active'
+    and ceiling_result['created'] is False
+    and not ceiling_engine.prompts
+    and store.experiments(AGENT, ceiling_trial_goal.id) == []
+    and calls_of(ceiling_trial_goal) == 0,
 )
 os.environ['NAOTA_RESONANCE_CALL_CEILING'] = 'không-phải-số'
-check('giá trị trần hỏng thì chặn hết (0), không phải bỏ trần', RS.call_ceiling() == 0)
+check(
+    'a broken ceiling value blocks everything (0), it does not lift the ceiling',
+    RS.call_ceiling() == 0,
+)
 del os.environ['NAOTA_RESONANCE_CALL_CEILING']
 
-# ═══════════════════════ A1, review tích hợp P1-3: phép thử ghim quyền trợ lý ═══════════════════════
-# a) Tắt ngay TRƯỚC giao dịch giữ lượt thử, sau khi cổng ngoài đã qua (chen giữa bằng wrapper quanh hàm kho thật).
-g_ra1 = make_goal()
-_orig_begin = store.begin_action
-_hit = []
+# Section: A1, integration review P1-3: a trial pins the assistant's permission.
+# a) Switched off right BEFORE the transaction that holds a trial call, after the outer gate passed
+# (squeezed in with a wrapper around the real store method).
+real_begin_action = store.begin_action
 
 
-def _off_at_tx(*a, **kw):
-    if (a[3] if len(a) > 3 else kw.get('kind')) == 'trial' and not _hit:
+def action_kind(args, kwargs):
+    return args[3] if len(args) > 3 else kwargs.get('kind')
+
+
+switched_off = []
+
+
+def switch_off_at_trial(*args, **kwargs):
+    if action_kind(args, kwargs) == 'trial' and not switched_off:
         switch(False)
-        _hit.append(1)
-    return _orig_begin(*a, **kw)
+        switched_off.append(1)
+    return real_begin_action(*args, **kwargs)
 
 
-store.begin_action = _off_at_tx
+off_before_tx = make_goal()
+store.begin_action = switch_off_at_trial
 try:
-    res_ra1, eng_ra1 = trial(g_ra1, WIN2, ids=TWO)
+    off_result, off_engine = trial(off_before_tx, WIN2, ids=TWO)
 finally:
-    store.begin_action = _orig_begin
+    store.begin_action = real_begin_action
 check(
-    'P1-3 a: tắt ngay trước giao dịch lượt thử: KHÔNG gọi model, phép thử dừng, không áp dụng',
-    not eng_ra1.prompts
-    and res_ra1['applied'] is False
-    and res_ra1['verdict'] == 'inconclusive'
-    and 'agent' in str(res_ra1.get('stop_detail')),
+    'P1-3 a: off right before the trial transaction: NO model call, trial stops, not applied',
+    not off_engine.prompts
+    and off_result['applied'] is False
+    and off_result['verdict'] == 'inconclusive'
+    and 'agent' in str(off_result.get('stop_detail')),
 )
-check('P1-3 a: hoàn đủ hạn mức đã giữ cho các lượt chưa chạy', calls_of(g_ra1) == 0)
+check('P1-3 a: every held call for the unrun passes is refunded', calls_of(off_before_tx) == 0)
 switch(True)
 
-# b) Tắt rồi bật trong lượt đầu: version mới, các lượt còn lại không chạy, kết quả không được áp dụng theo quyền cũ.
-g_ra2 = make_goal()
-_v0 = store.agent(BRAIN, RA.SLUG)['config_version']
-_flip = []
+# b) Off then on during the first call: a new version, remaining calls skipped, the result is not
+# applied under the old permission.
+flipped = make_goal()
+version_at_start = store.agent(brain, RA.SLUG)['config_version']
 
 
-def _flip_once(prompt):
-    if not _flip:
-        switch(False)
-        switch(True)
-        _flip.append(1)
+def off_and_on():
+    switch(False)
+    switch(True)
 
 
-res_ra2, eng_ra2 = trial(g_ra2, WIN2, ids=TWO, on_query=_flip_once)
+flipped_result, flipped_engine = trial(flipped, WIN2, ids=TWO, on_query=nth_call(1, off_and_on))
 check(
-    'P1-3 b: tắt rồi bật giữa phép thử: dừng sau lượt đang chạy, không chạy đủ 4 lượt',
-    len(eng_ra2.prompts) == 1 and store.agent(BRAIN, RA.SLUG)['config_version'] == _v0 + 2,
+    'P1-3 b: off then on mid-trial: stops after the running call, never runs all 4',
+    len(flipped_engine.prompts) == 1
+    and store.agent(brain, RA.SLUG)['config_version'] == version_at_start + 2,
 )
 check(
-    'P1-3 b: không áp dụng cách làm mới theo quyền cũ',
-    res_ra2['applied'] is False
-    and R.effective_method(store.get(P, g_ra2.id)) == 'work.v1'
-    and res_ra2.get('stop_detail') == 'agent_changed',
+    'P1-3 b: the new method is not applied under the old permission',
+    flipped_result['applied'] is False
+    and method(flipped) == BASE
+    and flipped_result.get('stop_detail') == 'agent_changed',
 )
-check('P1-3 b: chỉ tính lượt đã thật sự chạy (1), hoàn phần còn lại', calls_of(g_ra2) == 1)
-_ex2 = store.experiments(P, g_ra2.id)[0]
 check(
-    'P1-3 b: phép thử ghim mã và version lúc bắt đầu (không sửa để hợp thức hoá)',
-    store.experiment_agent(P, _ex2['id'])
-    == {'agent_key': store.agent(BRAIN, RA.SLUG)['agent_key'], 'agent_config_version': _v0},
+    'P1-3 b: only the call that really ran is charged (1), the rest refunded',
+    calls_of(flipped) == 1,
 )
-_trial_acts = [x for x in store.actions(P, g_ra2.id) if x['kind'] == 'trial']
+flipped_experiment = store.experiments(AGENT, flipped.id)[0]
 check(
-    'P1-3 b: mọi lượt thử mang mã và version ghim trong ý định',
-    _trial_acts and all(x['intent'].get('agent_config_version') == _v0 for x in _trial_acts),
+    'P1-3 b: the trial pins key and version from its start (never rewritten to legitimise it)',
+    store.experiment_agent(AGENT, flipped_experiment['id'])
+    == {
+        'agent_key': store.agent(brain, RA.SLUG)['agent_key'],
+        'agent_config_version': version_at_start,
+    },
 )
-# c) Kho: áp dụng một phép thử eligible khi version đã đổi so với lúc ghim thì bị chặn ngay trong giao dịch.
-g_ra3 = make_goal()
-_ex3 = store.begin_experiment(
-    P, g_ra3.id, 1, 'work.v1', 'work.checklist.v1', 2, 6, {}, agent=RA.pin(store, BRAIN)
+trial_actions = [a for a in store.actions(AGENT, flipped.id) if a['kind'] == 'trial']
+check(
+    'P1-3 b: every trial call carries the pinned key and version in its intent',
+    trial_actions
+    and all(a['intent'].get('agent_config_version') == version_at_start for a in trial_actions),
 )
+# c) Store: applying an eligible trial after the version moved past the pin is refused inside the
+# transaction.
+version_moved = make_goal()
+pinned_experiment = begin_pinned(version_moved, 1)
 switch(False)
 switch(True)
-_fin3 = store.finish_experiment(P, _ex3, 'eligible', 'improved', {}, apply=True)
+finished = store.finish_experiment(AGENT, pinned_experiment, 'eligible', 'improved', {}, apply=True)
 check(
-    'P1-3 c: kho từ chối áp dụng khi version khác bản ghim (chốt inconclusive, không đổi cách làm)',
-    _fin3['applied'] is False
-    and _fin3['verdict'] == 'inconclusive'
-    and R.effective_method(store.get(P, g_ra3.id)) == 'work.v1',
+    'P1-3 c: the store refuses to apply when the version differs from the pin (inconclusive, no change)',
+    finished['applied'] is False
+    and finished['verdict'] == 'inconclusive'
+    and method(version_moved) == BASE,
 )
 try:
-    store.begin_experiment(P, g_ra3.id, 1, 'work.v1', 'work.checklist.v1', 2, 6, {})
-    _no_pin = False
+    store.begin_experiment(AGENT, version_moved.id, 1, BASE, CHECKLIST, 2, 6, {})
+    unpinned_refused = False
 except RS.AgentStateError:
-    _no_pin = True
-check('P1-3 c: mục tiêu của trợ lý mà phép thử không mang quyền: kho từ chối giữ hạn mức', _no_pin)
+    unpinned_refused = True
+check(
+    'P1-3 c: an assistant goal whose trial carries no permission: the store refuses to hold budget',
+    unpinned_refused,
+)
 
-# ═══════════════════════ A1, review tại 7d084394: chỉ hoàn lượt khi CHẮC model chưa được gọi ═══════════════════════
-import sqlite3 as _sq  # noqa: E402
 
+# Section: A1 review at 7d084394: refund a call only when the model was SURELY not called.
+def inject_once(method_name, exc, only_kind=None):
+    """Make one real store method raise `exc` once (optionally only for one action kind).
 
-def _one_shot(method_name, kind, exc):
-    """Chèn đúng MỘT lỗi lưu trữ vào một hàm kho thật, chỉ với hành động `kind`; mọi thứ khác chạy nguyên."""
-    orig = getattr(store, method_name)
-    hit = []
+    Returns a function that puts the real method back.
+    """
+    real = getattr(store, method_name)
+    fired = []
 
-    def wrapper(*a, **kw):
-        k = (a[3] if len(a) > 3 else kw.get('kind')) if method_name == 'begin_action' else 'trial'
-        if k == kind and not hit:
-            hit.append(1)
+    def wrapper(*args, **kwargs):
+        matches = only_kind is None or action_kind(args, kwargs) == only_kind
+        if matches and not fired:
+            fired.append(1)
             raise exc
-        return orig(*a, **kw)
+        return real(*args, **kwargs)
 
     setattr(store, method_name, wrapper)
-    return lambda: setattr(store, method_name, orig)
+    return lambda: setattr(store, method_name, real)
 
 
-# d) Lỗi lưu trữ TRƯỚC khi gọi model (ghi ý định lượt thử hỏng): 0 lượt, hoàn đủ.
-g_rb1 = make_goal()
-_undo = _one_shot('begin_action', 'trial', _sq.OperationalError('database is locked'))
+# d) Storage error BEFORE the model call (writing the trial intent fails): 0 calls, full refund.
+early_fault = make_goal()
+restore = inject_once(
+    'begin_action', sqlite3.OperationalError('database is locked'), only_kind='trial'
+)
 try:
-    res_rb1, eng_rb1 = trial(g_rb1, WIN2, ids=TWO)
+    early_result, early_engine = trial(early_fault, WIN2, ids=TWO)
 finally:
-    _undo()
+    restore()
 check(
-    '7d08 d: lỗi ghi ý định TRƯỚC khi gọi: 0 lượt model, hoàn đủ hạn mức, không áp dụng, báo đúng là lỗi lưu trữ',
-    not eng_rb1.prompts
-    and calls_of(g_rb1) == 0
-    and res_rb1['applied'] is False
-    and str(res_rb1.get('stop_detail', '')).startswith('storage_error_before_call'),
+    '7d08 d: intent write fails BEFORE the call: 0 model calls, full refund, not applied, storage error',
+    not early_engine.prompts
+    and calls_of(early_fault) == 0
+    and early_result['applied'] is False
+    and str(early_result.get('stop_detail', '')).startswith('storage_error_before_call'),
 )
 
-# e) Model ĐÃ chạy, ghi receipt hỏng: lượt đã dùng vẫn tính, không hoàn, không áp dụng.
-g_rb2 = make_goal()
-_orig_finish = store.finish_action
-_fhit = []
-
-
-def _finish_fail_once(*a, **kw):
-    if not _fhit:
-        _fhit.append(1)
-        raise _sq.OperationalError('database is locked')
-    return _orig_finish(*a, **kw)
-
-
-store.finish_action = _finish_fail_once
+# e) The model DID run and writing the receipt fails: the call still counts, no refund, no apply.
+receipt_fault = make_goal()
+restore = inject_once('finish_action', sqlite3.OperationalError('database is locked'))
 try:
-    res_rb2, eng_rb2 = trial(g_rb2, WIN2, ids=TWO)
+    receipt_result, receipt_engine = trial(receipt_fault, WIN2, ids=TWO)
 finally:
-    store.finish_action = _orig_finish
-_g_rb2 = store.get(P, g_rb2.id)
+    restore()
+receipt_state = store.get(AGENT, receipt_fault.id)
 check(
-    '7d08 e: model đã chạy 1 lượt rồi ghi receipt hỏng: lượt VẪN tính (calls_used và explore_used = 1)',
-    len(eng_rb2.prompts) == 1 and _g_rb2.calls_used == 1 and _g_rb2.explore_used == 1,
+    '7d08 e: one model call ran, then the receipt write failed: it STILL counts (calls and explore 1)',
+    len(receipt_engine.prompts) == 1
+    and receipt_state.calls_used == 1
+    and receipt_state.explore_used == 1,
 )
 check(
-    '7d08 e: phép thử dừng, không áp dụng, báo đúng là lỗi sau lượt gọi (không phải lỗi quyền trợ lý)',
-    res_rb2['applied'] is False
-    and str(res_rb2.get('stop_detail', '')).startswith('storage_error_after_call')
-    and R.effective_method(_g_rb2) == 'work.v1',
+    '7d08 e: trial stops, not applied, reported as an after-call storage error (not a permission one)',
+    receipt_result['applied'] is False
+    and str(receipt_result.get('stop_detail', '')).startswith('storage_error_after_call')
+    and R.effective_method(receipt_state) == BASE,
 )
-# f) Mở lại kho rồi đối soát: không hoàn lần hai; hành động dở được chốt failed.
-_st2 = RS.GoalStore(store.path)
-_dp2 = R.dataclasses_replace(deps_for(Engine({})), store=_st2)
-R._reconcile(_st2.get(P, g_rb2.id), _dp2, 1_800_000_000.0 + 10_000_000)
-_trial_rb2 = [x for x in _st2.actions(P, g_rb2.id) if x['kind'] == 'trial']
+# f) Reopen the store and reconcile: no second refund; the unfinished action settles as failed.
+reopened = RS.GoalStore(store.path)
+reopened_deps = R.dataclasses_replace(deps_for(Engine({})), store=reopened)
+R._reconcile(reopened.get(AGENT, receipt_fault.id), reopened_deps, NOW + 10_000_000)
+reopened_trials = [a for a in reopened.actions(AGENT, receipt_fault.id) if a['kind'] == 'trial']
 check(
-    '7d08 f: mở lại kho và đối soát: vẫn 1 lượt đã dùng (không hoàn lần hai)',
-    _st2.get(P, g_rb2.id).calls_used == 1,
-)
-check(
-    '7d08 f: lượt có receipt chưa ghi được được đối soát thành failed, không chạy lại',
-    len(_trial_rb2) == 1 and _trial_rb2[0]['status'] == 'failed',
+    '7d08 f: after reopening and reconciling: still 1 call used (no second refund)',
+    reopened.get(AGENT, receipt_fault.id).calls_used == 1,
 )
 check(
-    '7d08 f: phép thử đã chốt (không còn running), lượt chưa bắt đầu đã được hoàn đúng một lần',
-    all(e['status'] != 'running' for e in _st2.experiments(P, g_rb2.id)),
+    '7d08 f: the call whose receipt was lost reconciles to failed and is not rerun',
+    len(reopened_trials) == 1 and reopened_trials[0]['status'] == 'failed',
+)
+check(
+    '7d08 f: the trial is settled (nothing running), unstarted calls refunded exactly once',
+    all(e['status'] != 'running' for e in reopened.experiments(AGENT, receipt_fault.id)),
 )
 
-# g) Chốt phép thử (finish_experiment) cũng hỏng: ngoại lệ thoát ra, hạn mức giữ BẢO THỦ đủ phần đã giữ; mở lại kho
-# rồi đối soát hai lần thì tính ĐÚNG số lượt engine đã chạy, không áp dụng, không còn gì running. Ca lấy từ script
-# phục hồi của reviewer tại cc79deb2 (PR-590-A1-cc79deb2-recovery-checks.py), đưa vào test hồi quy.
-
-
-def _fail_once(method):
-    orig = getattr(store, method)
-    hit = []
-
-    def wrapper(*a, **kw):
-        if not hit:
-            hit.append(1)
-            raise _sq.OperationalError('một lỗi lưu trữ ở ' + method)
-        return orig(*a, **kw)
-
-    setattr(store, method, wrapper)
-    return lambda: setattr(store, method, orig)
-
-
-for _label, _fault, _expect in (
+# g) finish_experiment fails as well: the exception escapes and the budget stays CONSERVATIVE at
+# the full hold; reopening and reconciling twice charges EXACTLY the engine calls that ran, applies
+# nothing and leaves nothing running. The case comes from the reviewer's recovery script at
+# cc79deb2 (PR-590-A1-cc79deb2-recovery-checks.py), kept as a regression test.
+FAULT_PLANS = (
     ('lỗi trước gọi', 'begin_action', 0),
     ('lỗi ghi receipt', 'finish_action', 1),
     ('lỗi gắn bằng chứng', 'link_evidence', 1),
     ('đủ 4 lượt', None, 4),
-):
-    _g = make_goal()
-    _e = Engine(WIN)
-    _u1 = _fail_once(_fault) if _fault else (lambda: None)
-    _u2 = _fail_once('finish_experiment')
-    _escaped = False
-    try:
-        asyncio.run(
-            R.compare_methods(
-                _g.id, 'work.v1', 'work.checklist.v1', cases('t1', 'h1'), deps_for(_e)
-            )
-        )
-    except _sq.OperationalError:
-        _escaped = True
-    finally:
-        _u1()
-        _u2()
-    _held = store.get(P, _g.id).calls_used
-    _st = RS.GoalStore(store.path)
-    _dp = R.dataclasses_replace(deps_for(_e), store=_st)
-    _ok = True
-    for _ in range(2):
-        R._reconcile(_st.get(P, _g.id), _dp, _dp.clock() + 100000)
-        _f = _st.get(P, _g.id)
-        _ok = (
-            _ok
-            and _f.calls_used == _expect
-            and _f.explore_used == _expect
-            and R.effective_method(_f) == 'work.v1'
-            and all(x['status'] != 'running' for x in _st.experiments(P, _g.id))
-            and all(x['status'] != 'running' for x in _st.actions(P, _g.id))
-        )
-    check(
-        f'cc79 g ({_label}, chốt phép thử cũng hỏng): {_expect} lượt engine, giữ bảo thủ 4 tới khi đối soát, '
-        f'đối soát hai lần tính đúng {_expect}, không áp dụng, không còn running',
-        _escaped and len(_e.prompts) == _expect and _held == 4 and _ok,
-    )
-_g = make_goal()
-_r, _e = trial(_g, WIN, ids=('t1', 'h1'))
-check(
-    'cc79 g đối chứng không lỗi: eligible, áp dụng, tính 4 lượt',
-    _r['applied']
-    and _r['verdict'] == 'eligible'
-    and store.get(P, _g.id).calls_used == 4
-    and len(_e.prompts) == 4,
 )
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+
+def settled_twice(goal, engine, expected):
+    """Reopen the store, reconcile twice, and say whether every pass left the expected state."""
+    fresh = RS.GoalStore(store.path)
+    deps = R.dataclasses_replace(deps_for(engine), store=fresh)
+    good = True
+    for _ in range(2):
+        R._reconcile(fresh.get(AGENT, goal.id), deps, deps.clock() + 100000)
+        state = fresh.get(AGENT, goal.id)
+        good = (
+            good
+            and state.calls_used == expected
+            and state.explore_used == expected
+            and R.effective_method(state) == BASE
+            and all(e['status'] != 'running' for e in fresh.experiments(AGENT, goal.id))
+            and all(a['status'] != 'running' for a in fresh.actions(AGENT, goal.id))
+        )
+    return good
+
+
+for label, fault, expected in FAULT_PLANS:
+    faulty = make_goal()
+    engine = Engine(WIN)
+    undo_fault = (
+        inject_once(fault, sqlite3.OperationalError('một lỗi lưu trữ ở ' + fault))
+        if fault
+        else (lambda: None)
+    )
+    undo_finish = inject_once(
+        'finish_experiment', sqlite3.OperationalError('một lỗi lưu trữ ở finish_experiment')
+    )
+    escaped = False
+    try:
+        compare(faulty, BASE, CHECKLIST, ('t1', 'h1'), deps_for(engine))
+    except sqlite3.OperationalError:
+        escaped = True
+    finally:
+        undo_fault()
+        undo_finish()
+    held = calls_of(faulty)
+    consistent = settled_twice(faulty, engine, expected)
+    check(
+        f'cc79 g ({label}, trial finish also fails): {expected} engine calls, conservative hold of 4 '
+        f'until reconciled, two reconciles count exactly {expected}, nothing applied or running',
+        escaped and len(engine.prompts) == expected and held == 4 and consistent,
+    )
+control = make_goal()
+control_result, control_engine = trial(control, WIN, ids=('t1', 'h1'))
+check(
+    'cc79 g control without faults: eligible, applied, 4 calls charged',
+    control_result['applied']
+    and control_result['verdict'] == 'eligible'
+    and calls_of(control) == 4
+    and len(control_engine.prompts) == 4,
+)
+
+if failures:
+    print(f'\n{len(failures)} FAIL:', failures)
     sys.exit(1)
 print('\nOK')

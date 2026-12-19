@@ -1,25 +1,25 @@
-"""Groq siết BỐN chiều cùng lúc, và Naota từng gộp cả bốn vào một rọ.
+"""Groq enforces FOUR limits at once, and Naota used to lump all four together.
 
-    python tests/run.py groq_bon_han_muc
+Run with `python tests/run.py groq_bon_han_muc`.
 
-Câu người dùng nhìn thấy trên màn hình:
+The sentence a user actually got on screen:
 
     "groq báo request quá lớn. Naota đã tự rút gọn ngữ cảnh và thử lại một lần nhưng vẫn
      không vừa. Lượt này cần khoảng 0 token, trong khi groq giới hạn 12,000 token mỗi phút."
 
-Ba thứ sai trong đúng một câu đó:
+That one sentence is wrong three times:
 
-  1. "request quá lớn" - chưa chắc. Gói Groq siết token/phút, LƯỢT/phút, token/NGÀY và
-     LƯỢT/ngày; cả bốn đều mở đầu bằng "Rate limit reached". Bản trước lấy đúng cụm đó làm
-     dấu hiệu "vượt kích thước", nên ba chiều kia bị gán nhãn sai.
-  2. "cần khoảng 0 token" - số 0 là vì không đọc được gì từ câu lỗi.
-  3. "12,000 token mỗi phút" - con số này KHÔNG đến từ Groq. Nó lấy từ bảng tra sẵn trong
-     model_limits. Ghép một số đọc-không-ra với một số tra-bảng thành câu nghe như đã hiểu
-     chuyện là kiểu hỏng tệ nhất: vừa sai, vừa che mất bằng chứng để lần ra cái sai.
+  1. "request quá lớn" is a guess. A Groq plan caps tokens per minute, REQUESTS per minute,
+     tokens per DAY and requests per day, and every one of them opens with "Rate limit reached".
+     The old code read that very phrase as "too large", so three of the four got the wrong label.
+  2. "cần khoảng 0 token": the 0 means nothing could be read out of the error.
+  3. "12,000 token mỗi phút": Groq never said that number; it came from the model_limits lookup
+     table. Pairing an unreadable number with a looked up one, in a sentence that sounds like it
+     understood, is the worst kind of failure: wrong, and it hides the evidence of being wrong.
 
-Và hệ quả dây chuyền: đọc không ra số thì shrink_to = 0; shrink_to = 0 thì _shrink_messages
-chỉ bỏ lịch sử rồi trả về, KHÔNG đụng system prompt - đúng chỗ phình. Nên "đã tự rút gọn"
-thực ra gần như không rút gì.
+The knock on effect: no number read means shrink_to = 0, and with shrink_to = 0 _shrink_messages
+only drops history and returns without touching the system prompt, which is the part that grew.
+So "đã tự rút gọn" barely trimmed anything.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -34,280 +34,278 @@ import config as cfg  # noqa: E402
 import limit_learner as ll  # noqa: E402
 import main  # noqa: E402
 
-_fails = []
+MODEL = 'llama-3.3-70b-versatile'
+TPM = 'tokens per minute (TPM)'
+RPM = 'requests per minute (RPM)'
+TPD = 'tokens per day (TPD)'
+RPD = 'requests per day (RPD)'
+failed = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed.append(label)
 
 
-# Nguyên văn bốn khuôn Groq trả về. Chỉ khác nhau đúng cụm chiều siết.
-def _groq(chieu, limit, used, requested, cho='Please try again in 2s.'):
+def rate_limited(dimension, limit, used, requested, retry='Please try again in 2s.'):
+    """Groq's "Rate limit reached" wording, word for word; only the dimension part differs."""
     return (
-        f'Rate limit reached for model `llama-3.3-70b-versatile` in organization '
-        f'`org_01` service tier `on_demand` on {chieu}: Limit {limit}, Used {used}, '
-        f'Requested {requested}. {cho}'
+        f'Rate limit reached for model `{MODEL}` in organization `org_01` service tier '
+        f'`on_demand` on {dimension}: Limit {limit}, Used {used}, Requested {requested}. {retry}'
     )
 
 
-# ============================================================
-# 1. Bốn chiều phải ra bốn kết luận khác nhau
-# ============================================================
-CA = [
-    # (tên, body, kind mong đợi, việc cần làm mong đợi)
-    (
-        'token mỗi phút, lượt này quá to',
-        'Request too large for model `llama-3.3-70b-versatile` in organization `org_01` service '
-        'tier `on_demand` on tokens per minute (TPM): Limit 12000, Requested 21446, please '
-        'reduce your message size and try again.',
-        'tpm',
-        'shrink',
-    ),
+TOO_LARGE_FULL = (
+    f'Request too large for model `{MODEL}` in organization `org_01` service tier `on_demand` '
+    'on tokens per minute (TPM): Limit 12000, Requested 21446, please reduce your message size '
+    'and try again.'
+)
+TOO_LARGE_SHORT = (
+    'Request too large for model `x` on tokens per minute (TPM): Limit 12000, Requested 21446'
+)
+
+
+def learned_budget(settings, model):
+    return acr.AdaptiveContextCanary._learned_quota(settings, 'groq', model)
+
+
+def learn(model, status, body):
+    ll.remember('groq', model, ll.parse_limit_error(status, body))
+
+
+# 1. Each of the four limits leads to its own conclusion
+# (label, error body, expected kind, expected remedy)
+SAMPLES = [
+    ('token mỗi phút, lượt này quá to', TOO_LARGE_FULL, 'tpm', 'shrink'),
     (
         'token mỗi phút, cửa sổ đã đầy',
-        _groq('tokens per minute (TPM)', 12000, 8812, 4701, 'Please try again in 7.5s.'),
+        rate_limited(TPM, 12000, 8812, 4701, 'Please try again in 7.5s.'),
         'tpm',
         'wait',
     ),
-    ('SỐ LƯỢT mỗi phút', _groq('requests per minute (RPM)', 30, 30, 1), 'rpm', 'wait'),
+    ('SỐ LƯỢT mỗi phút', rate_limited(RPM, 30, 30, 1), 'rpm', 'wait'),
     (
         'token mỗi NGÀY',
-        _groq('tokens per day (TPD)', 100000, 100000, 3200, 'Please try again in 6h12m.'),
+        rate_limited(TPD, 100000, 100000, 3200, 'Please try again in 6h12m.'),
         'tpd',
         'wait_long',
     ),
     (
         'SỐ LƯỢT mỗi ngày',
-        _groq('requests per day (RPD)', 14400, 14400, 1, 'Please try again in 3h.'),
+        rate_limited(RPD, 14400, 14400, 1, 'Please try again in 3h.'),
         'rpd',
         'wait_long',
     ),
 ]
-for ten, body, kind, viec in CA:
-    f = ll.parse_limit_error(429, body)
-    check(f'[{ten}] nhận ra được', f is not None)
-    check(f"[{ten}] phân loại là '{kind}'", f is not None and f.kind == kind)
-    check(f"[{ten}] việc cần làm là '{viec}'", f is not None and f.remedy == viec)
+for label, body, kind, remedy in SAMPLES:
+    fact = ll.parse_limit_error(429, body)
+    check(f'[{label}] is recognised', fact is not None)
+    check(f"[{label}] is classified as '{kind}'", fact is not None and fact.kind == kind)
+    check(f"[{label}] remedy is '{remedy}'", fact is not None and fact.remedy == remedy)
 
-# ĐÂY là bản vá cốt lõi: ba chiều không phải token-mỗi-phút KHÔNG được gọi là lỗi kích thước.
-for ten, body, kind, _viec in CA[2:]:
-    f = ll.parse_limit_error(429, body)
+# The heart of the fix: limits other than tokens per minute are NOT a size error.
+for label, body, _kind, _remedy in SAMPLES[2:]:
+    fact = ll.parse_limit_error(429, body)
     check(
-        f'CANARY: [{ten}] KHÔNG bị gán nhãn lỗi kích thước',
-        f is not None and f.kind != 'context' and f.source != 'unparsed_size_error',
+        f'CANARY: [{label}] is NOT labelled a size error',
+        fact is not None and fact.kind != 'context' and fact.source != 'unparsed_size_error',
     )
 
-# ============================================================
-# 2. Hạn mức đếm LƯỢT tuyệt đối không được thành ngân sách token
-# ============================================================
-# "Limit 30" của lượt-mỗi-phút mà đem nhân 0,75 thì thành "co ngữ cảnh xuống 22 token".
-_rpm = ll.parse_limit_error(429, _groq('requests per minute (RPM)', 30, 30, 1))
+# 2. A limit that counts REQUESTS must never turn into a token budget
+# Taking 0.75 of the requests per minute "Limit 30" would mean "shrink the context to 22 tokens".
+per_minute_requests = ll.parse_limit_error(429, rate_limited(RPM, 30, 30, 1))
 check(
-    'CANARY: hạn mức 30 LƯỢT/phút không sinh ra mục tiêu co 22 token', ll.shrink_target(_rpm) == 0
+    'CANARY: 30 REQUESTS per minute does not yield a 22 token shrink target',
+    ll.shrink_target(per_minute_requests) == 0,
 )
-check('và không dùng được làm ngân sách', not _rpm.usable_as_budget)
+check('and cannot serve as a budget', not per_minute_requests.usable_as_budget)
 
-# Hạn mức theo NGÀY đếm token thật, nhưng cũng không phải trần cho MỘT request.
-_tpd = ll.parse_limit_error(429, _groq('tokens per day (TPD)', 100000, 100000, 3200))
-check('hạn mức 100k token/NGÀY vẫn được ghi nhận là đếm token', _tpd.counts_tokens)
+# A DAILY limit does count tokens, yet it is no ceiling for ONE request either.
+per_day_tokens = ll.parse_limit_error(429, rate_limited(TPD, 100000, 100000, 3200))
 check(
-    'CANARY: nhưng KHÔNG dùng làm trần cho một request',
-    not _tpd.usable_as_budget and ll.shrink_target(_tpd) == 0,
+    'a 100k tokens per DAY limit is still recorded as counting tokens', per_day_tokens.counts_tokens
 )
-
-
-# ============================================================
-# 3. Câu nói cho người dùng phải khớp việc cần làm
-# ============================================================
-def _noi(body):
-    f = ll.parse_limit_error(429, body)
-    hit = (
-        {
-            'limit': f.limit,
-            'requested': f.requested,
-            'used': f.used,
-            'kind': f.kind,
-            'remedy': f.remedy,
-            'retry_after': f.retry_after,
-            'raw': f.raw,
-        }
-        if f
-        else {}
-    )
-    return main._limit_autoshrink_message('groq', 'llama-3.3-70b-versatile', hit)
-
-
-_m = _noi(_groq('tokens per day (TPD)', 100000, 100000, 3200, 'Please try again in 6h12m.'))
-check('[ngày] nói rõ là hạn mức theo NGÀY', 'NGÀY' in _m)
-# Đây là chỗ bản trước chỉ sai đường cho người đang bí.
-check('CANARY: [ngày] nói THẲNG rút gọn không giúp gì', 'không giúp gì' in _m)
-check('[ngày] chỉ ra lối ra có thật', 'sang ngày' in _m and 'Models' in _m)
-check('[ngày] KHÔNG bảo Naota đã tự rút gọn', 'đã tự rút gọn' not in _m)
-
-_m = _noi(_groq('requests per minute (RPM)', 30, 30, 1))
-check('[lượt/phút] nói đúng đơn vị là số lượt', 'số lượt mỗi phút' in _m)
 check(
-    '[lượt/phút] bảo chờ chứ không bảo rút gọn',
-    'hỏi lại' in _m and 'Rút gọn câu hỏi không giúp' in _m,
+    'CANARY: but it is NOT used as the ceiling for one request',
+    not per_day_tokens.usable_as_budget and ll.shrink_target(per_day_tokens) == 0,
 )
 
-_m = _noi(
+
+# 3. What the user is told has to match the remedy
+def user_message(body):
+    fact = ll.parse_limit_error(429, body)
+    hit = {}
+    if fact:
+        fields = ('limit', 'requested', 'used', 'kind', 'remedy', 'retry_after', 'raw')
+        hit = {name: getattr(fact, name) for name in fields}
+    return main._limit_autoshrink_message('groq', MODEL, hit)
+
+
+said = user_message(rate_limited(TPD, 100000, 100000, 3200, 'Please try again in 6h12m.'))
+check('[day] says it is a DAILY limit', 'NGÀY' in said)
+# The old build pointed someone already stuck down the wrong road right here.
+check('CANARY: [day] says PLAINLY that shrinking will not help', 'không giúp gì' in said)
+check('[day] names the ways out that really exist', 'sang ngày' in said and 'Models' in said)
+check('[day] does NOT claim Naota already shrank anything', 'đã tự rút gọn' not in said)
+
+said = user_message(rate_limited(RPM, 30, 30, 1))
+check('[requests/min] names the right unit, the number of requests', 'số lượt mỗi phút' in said)
+check(
+    '[requests/min] says to wait, not to shrink',
+    'hỏi lại' in said and 'Rút gọn câu hỏi không giúp' in said,
+)
+
+said = user_message(
     'Request too large for model `x` on tokens per minute (TPM): Limit 12000, '
     'Requested 21446, please reduce your message size and try again.'
 )
-check('[lượt quá to] vẫn giữ đường cũ: đã rút gọn rồi báo', 'đã tự rút gọn' in _m)
+check('[too large] keeps the old route: shrink, then report', 'đã tự rút gọn' in said)
 check(
-    '[lượt quá to] nêu ĐÚNG số Groq nói, không phải số tra bảng', '12,000' in _m and '21,446' in _m
+    "[too large] quotes Groq's OWN numbers, not the lookup table",
+    '12,000' in said and '21,446' in said,
 )
 
-# ============================================================
-# 4. Không hiểu thì phải đưa nguyên văn, KHÔNG bịa một câu cho tròn
-# ============================================================
-_m = _noi('Rate limit reached. Please try again in 12s.')
-check('[không rõ chiều] có nguyên văn lời Groq', 'Rate limit reached' in _m)
-check('[không rõ chiều] vẫn nói được việc cần làm (chờ 12 giây)', '12 giây' in _m)
-# Ba dấu vết của câu sai cũ. Còn cái nào là còn đúng lỗi đó.
-for _xau in ('0 token', 'request quá lớn'):
-    check(f"CANARY: không còn câu bịa '{_xau}'", _xau not in _m.casefold())
+# 4. When the error is not understood, quote it as is instead of inventing a neat sentence
+said = user_message('Rate limit reached. Please try again in 12s.')
+check("[unknown dimension] carries Groq's original words", 'Rate limit reached' in said)
+check('[unknown dimension] still gives the remedy (wait 12 seconds)', '12 giây' in said)
+# Traces of the old wrong sentence: any of them left means the bug is still there.
+for leftover in ('0 token', 'request quá lớn'):
+    check(f"CANARY: the invented phrase '{leftover}' is gone", leftover not in said.casefold())
 
-_m = main._limit_autoshrink_message(
+said = main._limit_autoshrink_message(
     'groq', 'm', {'limit': 0, 'remedy': 'unknown', 'raw': 'Some brand new error text'}
 )
-check('[hoàn toàn lạ] thú nhận là chưa biết phải làm gì', 'chưa biết' in _m)
-check('[hoàn toàn lạ] và vẫn đưa nguyên văn ra', 'Some brand new error text' in _m)
-check('KHÔNG dùng em dash', '—' not in _m)
+check('[completely new] admits it does not know what to do', 'chưa biết' in said)
+check('[completely new] and still shows the original text', 'Some brand new error text' in said)
+check('no em dash is used', '\u2014' not in said)
 
-# ============================================================
-# 5. Không thử lại khi thử lại chắc chắn vô ích
-# ============================================================
-_src = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
-_i = _src.find('if not hit or attempt >= 2:')
-# Cắt tới HẾT vòng thử lại (dòng gọi _shrink_messages), không đếm ký tự bừa: đếm ký tự
-# thì thêm vài dòng là cửa sổ trượt khỏi chỗ cần soi và assertion đỏ vì lý do vô can.
-_khoi = _src[_i : _src.find('messages = _shrink_messages(messages, target)', _i) + 60]
-check('cắt được đúng vòng thử lại', 0 < len(_khoi) < 4000)
+# 5. No retry when a retry certainly cannot help
+main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+loop_start = main_source.find('if not hit or attempt >= 2:')
+# Cut up to the END of the retry loop (the _shrink_messages call) rather than a fixed number of
+# characters: with a fixed count a few new lines slide the window off the code that matters and
+# the assertion goes red for an unrelated reason.
+loop_end = main_source.find('messages = _shrink_messages(messages, target)', loop_start) + 60
+retry_loop = main_source[loop_start:loop_end]
+check('the retry loop was cut out correctly', 0 < len(retry_loop) < 4000)
 check(
-    'CANARY: chỉ thử lại khi việc cần làm là co nhỏ hoặc chờ',
-    'if str(hit.get("remedy") or "") not in ("shrink", "wait"):' in _khoi
-    and _khoi.count('break') >= 3,
+    'CANARY: retries happen only when the remedy is shrink or wait',
+    'if str(hit.get("remedy") or "") not in ("shrink", "wait"):' in retry_loop
+    and retry_loop.count('break') >= 3,
 )
-# Đọc không ra hạn mức lần này thì lấy con số đã HỌC từ lần trước. Đây chính là chỗ trước
-# đây bỏ trống: target 0 làm _shrink_messages chỉ bỏ lịch sử, không đụng system prompt.
+# With no number in this error, fall back to the limit LEARNED earlier. This used to be blank:
+# target 0 made _shrink_messages drop history only and leave the system prompt alone.
 check(
-    'CANARY: không đọc ra số thì dùng hạn mức đã học',
-    'limit_learner.learned_token_limit(t.prov, model)' in _khoi,
+    'CANARY: with no number read, the learned limit is used',
+    'limit_learner.learned_token_limit(t.prov, model)' in retry_loop,
 )
 check(
-    'và không có số nào thì THÔI, không gửi lại y nguyên',
-    'if target <= 0:\n            break' in _khoi,
+    'and with no number at all it STOPS instead of resending the same thing',
+    'if target <= 0:\n            break' in retry_loop,
 )
-check('thông báo nói rõ co xuống bao nhiêu', 'rồi thử lại' in _khoi and '{target:,}' in _khoi)
+check(
+    'the notice says how far it shrank',
+    'rồi thử lại' in retry_loop and '{target:,}' in retry_loop,
+)
 
-# ============================================================
-# 6. Bộ định tuyến tự dùng hạn mức đã học, khỏi chờ ai khai
-# ============================================================
-# Thứ tự cũ bị ngược: fail-closed đòi khai quota trước, nên đúng lúc bị siết lại là đúng lúc
-# phần tiết kiệm ngữ cảnh không chạy. Sau MỘT lần bị từ chối là đã đủ biết.
-_st = {'context_runtime': cfg._DEFAULT['context_runtime']}
+# 6. The router uses a learned limit on its own, without waiting for anyone to declare it
+# The old order was backwards: fail closed demanded a declared quota first, so the context
+# savings were off exactly when the limit bit. ONE refusal is enough to know.
+shipped = {'context_runtime': cfg._DEFAULT['context_runtime']}
 ll.reset()
 check(
-    'chưa gặp lỗi lần nào → chưa có ngân sách (không đoán bừa)',
-    acr.AdaptiveContextCanary._learned_quota(_st, 'groq', 'llama-3.3-70b-versatile') is None,
+    'no error seen yet means no budget (no guessing)',
+    learned_budget(shipped, MODEL) is None,
 )
 
-ll.remember(
-    'groq',
-    'llama-3.3-70b-versatile',
-    ll.parse_limit_error(
-        413,
-        'Request too large for model `x` on tokens per minute (TPM): Limit 12000, '
-        'Requested 21446',
-    ),
-)
-_q = acr.AdaptiveContextCanary._learned_quota(_st, 'groq', 'llama-3.3-70b-versatile')
-check('CANARY: sau MỘT lần bị từ chối là có ngân sách', isinstance(_q, dict))
+learn(MODEL, 413, TOO_LARGE_SHORT)
+budget = learned_budget(shipped, MODEL)
+check('CANARY: ONE refusal is enough to have a budget', isinstance(budget, dict))
 check(
-    'ngân sách thấp hơn hạn mức thật (chừa biên cửa sổ trượt)', _q and 0 < _q['hard_input'] < 12000
+    'the budget sits below the real limit (room for the sliding window)',
+    budget and 0 < budget['hard_input'] < 12000,
 )
-check('có chừa chỗ cho câu trả lời', _q and _q['reserved'] > 0)
-check('ghi rõ nguồn là học được, không giả làm khai tay', _q and _q['id'].startswith('learned:'))
-
-# Hạn mức đếm LƯỢT không được lọt vào đây.
-ll.reset()
-ll.remember('groq', 'm2', ll.parse_limit_error(429, _groq('requests per minute (RPM)', 30, 30, 1)))
+check('room is kept for the answer', budget and budget['reserved'] > 0)
 check(
-    'CANARY: hạn mức đếm LƯỢT không thành ngân sách token',
-    acr.AdaptiveContextCanary._learned_quota(_st, 'groq', 'm2') is None,
-)
-ll.reset()
-ll.remember(
-    'groq', 'm3', ll.parse_limit_error(429, _groq('tokens per day (TPD)', 100000, 100000, 3200))
-)
-check(
-    'CANARY: hạn mức theo NGÀY không thành trần một request',
-    acr.AdaptiveContextCanary._learned_quota(_st, 'groq', 'm3') is None,
+    'it is marked as learned, not passed off as declared by hand',
+    budget and budget['id'].startswith('learned:'),
 )
 
-# Tắt được bằng cấu hình, và khai hỏng thì trả None chứ không nổ giữa lượt chat.
+# Limits that count REQUESTS must not get in here.
 ll.reset()
-ll.remember(
-    'groq',
-    'm4',
-    ll.parse_limit_error(
-        413, 'Request too large on tokens per minute (TPM): Limit 12000, Requested 21446'
-    ),
-)
-_tat = {'context_runtime': {'learned_quota': {'enabled': False}}}
+learn('m2', 429, rate_limited(RPM, 30, 30, 1))
 check(
-    'người vận hành tắt được', acr.AdaptiveContextCanary._learned_quota(_tat, 'groq', 'm4') is None
+    'CANARY: a REQUEST counting limit does not become a token budget',
+    learned_budget(shipped, 'm2') is None,
 )
-for _hong in (
+ll.reset()
+learn('m3', 429, rate_limited(TPD, 100000, 100000, 3200))
+check(
+    'CANARY: a DAILY limit does not become a per request ceiling',
+    learned_budget(shipped, 'm3') is None,
+)
+
+# It can be switched off in config, and a broken setting returns None instead of failing mid chat.
+ll.reset()
+learn('m4', 413, 'Request too large on tokens per minute (TPM): Limit 12000, Requested 21446')
+switched_off = {'context_runtime': {'learned_quota': {'enabled': False}}}
+check('an operator can switch it off', learned_budget(switched_off, 'm4') is None)
+broken_settings = (
     {},
     {'context_runtime': {'learned_quota': {'safety_factor': 'abc'}}},
     {'context_runtime': {'learned_quota': {'reserved_output_tokens': 999999}}},
-):
-    _r = acr.AdaptiveContextCanary._learned_quota(_hong, 'groq', 'm4')
-    check(f'khai hỏng {str(_hong)[:44]} không nổ', _r is None or isinstance(_r, dict))
-
-# NỐI VÀO ĐƯỜNG THẬT. Kiểm hàm chạy đúng là chưa đủ - đúng họ lỗi "code đúng, test xanh, mà
-# không ai gọi" đã lặp lại nhiều lần trong nhánh này. Phải soi chính chỗ dựng ngân sách.
-_src_acr = (ROOT / 'server' / 'adaptive_context_runtime.py').read_text(encoding='utf-8')
-check(
-    'CANARY: _prepare THẬT SỰ gọi tới ngân sách học được',
-    'budget = self._learned_quota(settings, provider, model)' in _src_acr
-    and 'budget = self._pick_budget(conf, provider, model, on_plan)' in _src_acr,
 )
-
-# Và sự kiện lỗi phải MANG THEO việc-cần-làm + nguyên văn qua tới tầng trên. Thiếu hai trường
-# này thì main.py không thể nói thật khi nó không hiểu lỗi, dù limit_learner đã hiểu.
-_src_eng = (ROOT / 'server' / 'engine.py').read_text(encoding='utf-8')
-check(
-    'CANARY: mọi chỗ báo vượt hạn mức đều mang theo remedy + nguyên văn',
-    # one builder makes every limit_exceeded event, and every report goes through it
-    _src_eng.count("'type': 'limit_exceeded'") == 1
-    and all(
-        k in _src_eng[_src_eng.find('def _limit_event(') :][:900]
-        for k in ("'shrink_to': limit_learner.shrink_target(fact)", "'remedy': fact.remedy", "'raw': fact.raw")
+for broken in broken_settings:
+    outcome = learned_budget(broken, 'm4')
+    check(
+        f'broken setting {str(broken)[:44]} does not crash',
+        outcome is None or isinstance(outcome, dict),
     )
-    and _src_eng.count('_limit_event(') + _src_eng.count('_learn_limit(') >= 7,
+
+# WIRED INTO THE REAL PATH. A working function is not enough: "right code, green test, nobody
+# calls it" kept recurring on this branch, so look at the place that builds the budget itself.
+acr_source = (ROOT / 'server' / 'adaptive_context_runtime.py').read_text(encoding='utf-8')
+check(
+    'CANARY: _prepare REALLY reaches the learned budget',
+    'budget = self._learned_quota(settings, provider, model)' in acr_source
+    and 'budget = self._pick_budget(conf, provider, model, on_plan)' in acr_source,
 )
 
-# Khai tay phải THẮNG hạn mức học được: đó là chủ đích rõ ràng của người vận hành.
-_i = _src_acr.find('budget = self._quota(settings, provider, model)')
-_thu_tu = _src_acr[_i : _i + 400]
+# The error event must CARRY the remedy and the original text up to the next layer. Without those
+# two fields main.py cannot tell the truth when it does not understand an error, even though
+# limit_learner did.
+engine_source = (ROOT / 'server' / 'engine.py').read_text(encoding='utf-8')
+event_builder = engine_source[engine_source.find('def _limit_event(') :][:900]
+needed_fields = (
+    "'shrink_to': limit_learner.shrink_target(fact)",
+    "'remedy': fact.remedy",
+    "'raw': fact.raw",
+)
+reports = engine_source.count('_limit_event(') + engine_source.count('_learn_limit(')
 check(
-    'CANARY: khai tay xét TRƯỚC hạn mức học được',
-    _thu_tu.find('self._quota(') < _thu_tu.find('self._learned_quota('),
+    'CANARY: every over limit report carries the remedy and the original text',
+    # A single builder makes every limit_exceeded event and all reports go through it.
+    engine_source.count("'type': 'limit_exceeded'") == 1
+    and all(field in event_builder for field in needed_fields)
+    and reports >= 7,
+)
+
+# A quota declared by hand must WIN over a learned one: that is the operator's explicit intent.
+order_start = acr_source.find('budget = self._quota(settings, provider, model)')
+order_block = acr_source[order_start : order_start + 400]
+check(
+    'CANARY: a hand declared quota is tried BEFORE the learned one',
+    order_block.find('self._quota(') < order_block.find('self._learned_quota('),
 )
 check(
-    'và hạn mức học được xét trước trần gói thuê bao',
-    _thu_tu.find('self._learned_quota(') < _thu_tu.find('self._subscription_quota('),
+    'and the learned one before the subscription ceiling',
+    order_block.find('self._learned_quota(') < order_block.find('self._subscription_quota('),
 )
 
 print()
-if _fails:
-    print(f'THẤT BẠI {len(_fails)}: {_fails}')
+if failed:
+    print(f'THẤT BẠI {len(failed)}: {failed}')
     sys.exit(1)
 print('OK - test_groq_bon_han_muc: tất cả pass')

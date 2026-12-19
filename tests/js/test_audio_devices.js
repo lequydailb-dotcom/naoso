@@ -1,150 +1,163 @@
-/* Mic and speaker of a voice call, picked in Settings > Voice (dashboard/audio-devices.js).
+/* Choosing the microphone and speaker for voice calls in Settings > Voice
+   (dashboard/audio-devices.js).
 
-       node tests/js/test_audio_devices.js      (no microphone, no network)
+   Run: node tests/js/test_audio_devices.js      (needs neither a microphone nor the network)
 
-   Pins: the picked mic goes into getUserMedia as deviceId exact, and a mic that is gone falls back to the default
-   instead of failing the call (a refused permission still fails); the picked speaker reaches setSinkId and a speaker
-   that is gone leaves the default; the lists start with "System default" and show it once the saved device is gone;
-   a browser without setSinkId (Safari, iPhone) gets no speaker list; storage that throws (private window) keeps the
-   defaults; the Live call (voice-live.js) opens the mic and routes sound through this module; the voice card has the
-   two pickers beside their tests, i18n in vi and en, readable sizes. */
+   Covered:
+   - the chosen mic reaches getUserMedia as an exact deviceId; if that mic has disappeared the
+     call opens the default one instead of failing, while a refused permission still fails;
+   - the chosen speaker is passed to setSinkId, and a missing speaker leaves the default in place;
+   - both lists begin with "System default", which becomes selected once the saved device is gone;
+   - browsers without setSinkId (Safari, iPhone) get no speaker list;
+   - storage that throws (private browsing) falls back to the defaults;
+   - the Live call (voice-live.js) opens its mic and routes its sound through this module;
+   - the voice card places both pickers next to their test buttons, has vi and en strings and
+     uses readable sizes. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const root = path.join(__dirname, '..', '..');
-const src = fs.readFileSync(path.join(root, 'dashboard/audio-devices.js'), 'utf8');
-const fails = [];
-function check(name, cond, detail) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') +
-      name +
-      (cond || detail === undefined ? '' : '  [' + JSON.stringify(detail) + ']'),
-  );
-  if (!cond) fails.push(name);
+const REPO = path.join(__dirname, '..', '..');
+const readRepo = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
+const MODULE_SRC = readRepo('dashboard/audio-devices.js');
+
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + JSON.stringify(detail) + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
-const tick = async () => {
+async function flushMicrotasks() {
   for (let i = 0; i < 20; i++) await Promise.resolve();
-};
+}
 
-function storage(init, broken) {
-  const m = new Map(Object.entries(init || {}));
-  if (broken)
-    return {
-      getItem() {
-        throw new Error('denied');
-      },
-      setItem() {
-        throw new Error('denied');
-      },
-      removeItem() {
-        throw new Error('denied');
-      },
+function namedError(name) {
+  const error = new Error(name);
+  error.name = name;
+  return error;
+}
+
+// localStorage stand-in. `broken` makes every call throw, as in a private window.
+function makeStorage(initial, broken) {
+  if (broken) {
+    const deny = () => {
+      throw new Error('denied');
     };
+    return { getItem: deny, setItem: deny, removeItem: deny };
+  }
+  const m = new Map(Object.entries(initial || {}));
   return {
-    getItem: (k) => (m.has(k) ? m.get(k) : null),
-    setItem: (k, v) => m.set(k, String(v)),
-    removeItem: (k) => m.delete(k),
     m,
+    getItem: (key) => (m.has(key) ? m.get(key) : null),
+    setItem: (key, value) => m.set(key, String(value)),
+    removeItem: (key) => m.delete(key),
   };
 }
 
-// A page-less load: only the pure part and getMic/applySpeaker.
-function load(opts = {}) {
-  const box = {
+// Give a sandbox an HTMLMediaElement whose prototype has setSinkId.
+function withSinkSupport(sandbox) {
+  sandbox.HTMLMediaElement = function () {};
+  sandbox.HTMLMediaElement.prototype.setSinkId = function () {};
+}
+
+// Load the module without any page: only the pure helpers plus getMic and applySpeaker are used.
+function loadModule({ saved, broken, navigator, sink } = {}) {
+  const sandbox = {
     window: null,
-    localStorage: storage(opts.saved, opts.broken),
-    navigator: opts.navigator || {},
+    localStorage: makeStorage(saved, broken),
+    navigator: navigator || {},
   };
-  if (opts.sink !== false) box.HTMLMediaElement = function () {};
-  if (opts.sink !== false) box.HTMLMediaElement.prototype.setSinkId = function () {};
-  box.window = box;
-  vm.runInNewContext(src, box);
-  return box.NaotaAudioDevices;
+  if (sink !== false) withSinkSupport(sandbox);
+  sandbox.window = sandbox;
+  vm.runInNewContext(MODULE_SRC, sandbox);
+  return sandbox.NaotaAudioDevices;
 }
 
-function fakeMedia(behaviour) {
+// getUserMedia stand-in: respond(constraints, callNumber) returns a stream, or an Error to reject.
+function fakeMediaDevices(respond) {
   const calls = [];
   return {
     calls,
-    getUserMedia(c) {
-      calls.push(c);
-      const r = behaviour(c, calls.length);
-      return r instanceof Error ? Promise.reject(r) : Promise.resolve(r);
+    getUserMedia(constraints) {
+      calls.push(constraints);
+      const outcome = respond(constraints, calls.length);
+      return outcome instanceof Error ? Promise.reject(outcome) : Promise.resolve(outcome);
     },
   };
 }
-function err(name) {
-  const e = new Error(name);
-  e.name = name;
-  return e;
-}
 
-(async () => {
-  const BASE = {
-    echoCancellation: true,
-    noiseSuppression: true,
-    autoGainControl: true,
-    channelCount: 1,
-  };
+const CALL_OPTIONS = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  channelCount: 1,
+};
 
-  // ---- Microphone ----
-  let D = load({ saved: { 'naota.mic': 'usb-mic' } });
-  let md = fakeMedia(() => 'stream-usb');
+async function partMicrophone() {
+  let devicesApi = loadModule({ saved: { 'naota.mic': 'usb-mic' } });
+  let media = fakeMediaDevices(() => 'stream-usb');
+  const stream = await devicesApi.getMic(CALL_OPTIONS, media);
+  const firstAudio = media.calls[0].audio;
   check(
-    'picked mic goes in as deviceId exact, call options kept',
-    (await D.getMic(BASE, md)) === 'stream-usb' &&
-      md.calls[0].audio.deviceId.exact === 'usb-mic' &&
-      md.calls[0].audio.echoCancellation === true &&
-      md.calls[0].audio.channelCount === 1,
-    md.calls,
+    'the chosen mic is requested as deviceId exact, call options preserved',
+    stream === 'stream-usb' &&
+      firstAudio.deviceId.exact === 'usb-mic' &&
+      firstAudio.echoCancellation === true &&
+      firstAudio.channelCount === 1,
+    media.calls,
   );
-  check("the caller's options object is not changed", !('deviceId' in BASE));
+  check('getMic leaves the options object it was given untouched', !('deviceId' in CALL_OPTIONS));
 
-  md = fakeMedia((c, n) => (n === 1 ? err('OverconstrainedError') : 'stream-default'));
+  media = fakeMediaDevices((c, n) =>
+    n === 1 ? namedError('OverconstrainedError') : 'stream-default',
+  );
   check(
-    'picked mic unplugged: the call opens the default mic',
-    (await D.getMic(BASE, md)) === 'stream-default' &&
-      md.calls.length === 2 &&
-      !md.calls[1].audio.deviceId,
-    md.calls,
+    'chosen mic unplugged: the default mic is opened',
+    (await devicesApi.getMic(CALL_OPTIONS, media)) === 'stream-default' &&
+      media.calls.length === 2 &&
+      !media.calls[1].audio.deviceId,
+    media.calls,
   );
-  md = fakeMedia((c, n) => (n === 1 ? err('NotFoundError') : 'stream-default'));
-  check('picked mic not found: default mic', (await D.getMic(BASE, md)) === 'stream-default');
+  media = fakeMediaDevices((c, n) => (n === 1 ? namedError('NotFoundError') : 'stream-default'));
+  check(
+    'chosen mic not found: falls back to the default',
+    (await devicesApi.getMic(CALL_OPTIONS, media)) === 'stream-default',
+  );
 
-  md = fakeMedia(() => err('NotAllowedError'));
-  let caught = null;
+  media = fakeMediaDevices(() => namedError('NotAllowedError'));
+  let rejection = null;
   try {
-    await D.getMic(BASE, md);
-  } catch (e) {
-    caught = e.name;
+    await devicesApi.getMic(CALL_OPTIONS, media);
+  } catch (err) {
+    rejection = err.name;
   }
   check(
-    'a refused permission still fails (no second prompt)',
-    caught === 'NotAllowedError' && md.calls.length === 1,
-    caught,
+    'permission refused: the error is passed on and no second prompt is made',
+    rejection === 'NotAllowedError' && media.calls.length === 1,
+    rejection,
   );
 
-  D = load();
-  md = fakeMedia(() => 'stream');
-  await D.getMic(BASE, md);
+  devicesApi = loadModule();
+  media = fakeMediaDevices(() => 'stream');
+  await devicesApi.getMic(CALL_OPTIONS, media);
   check(
-    'nothing picked: the default mic, no deviceId',
-    md.calls.length === 1 && !md.calls[0].audio.deviceId,
-    md.calls,
+    'no mic chosen: default mic, no deviceId at all',
+    media.calls.length === 1 && !media.calls[0].audio.deviceId,
+    media.calls,
   );
 
-  D = load({ saved: { 'naota.mic': 'usb-mic' }, broken: true });
-  md = fakeMedia(() => 'stream');
-  await D.getMic(BASE, md);
+  devicesApi = loadModule({ saved: { 'naota.mic': 'usb-mic' }, broken: true });
+  media = fakeMediaDevices(() => 'stream');
+  await devicesApi.getMic(CALL_OPTIONS, media);
   check(
-    'storage that throws (private window): defaults, no error',
-    !md.calls[0].audio.deviceId && D.mic() === '',
+    'throwing storage (private window): defaults used and nothing breaks',
+    !media.calls[0].audio.deviceId && devicesApi.mic() === '',
   );
+}
 
-  // ---- Speaker ----
-  D = load({ saved: { 'naota.speaker': 'headset' } });
-  const el = {
+async function partSpeaker() {
+  let devicesApi = loadModule({ saved: { 'naota.speaker': 'headset' } });
+  const output = {
     sinkId: '',
     setSinkId(id) {
       this.calls = (this.calls || []).concat(id);
@@ -153,329 +166,349 @@ function err(name) {
     },
   };
   check(
-    'picked speaker reaches setSinkId',
-    (await D.applySpeaker(el)) === true && el.sinkId === 'headset',
-    el.calls,
+    'the chosen speaker is passed to setSinkId',
+    (await devicesApi.applySpeaker(output)) === true && output.sinkId === 'headset',
+    output.calls,
   );
-  await D.applySpeaker(el);
-  check('already on it: not set twice', el.calls.length === 1, el.calls);
+  await devicesApi.applySpeaker(output);
+  check(
+    'an element already on that speaker is not set again',
+    output.calls.length === 1,
+    output.calls,
+  );
 
-  const gone = {
+  const vanished = {
     sinkId: 'old',
     setSinkId(id) {
       this.calls = (this.calls || []).concat(id);
-      if (id) return Promise.reject(err('NotFoundError'));
+      if (id) return Promise.reject(namedError('NotFoundError'));
       this.sinkId = '';
       return Promise.resolve();
     },
   };
   check(
-    'picked speaker gone: back to the default, never throws',
-    (await D.applySpeaker(gone)) === false &&
-      gone.sinkId === '' &&
-      gone.calls.join(',') === 'headset,',
-    gone.calls,
+    'chosen speaker missing: returns to the default without throwing',
+    (await devicesApi.applySpeaker(vanished)) === false &&
+      vanished.sinkId === '' &&
+      vanished.calls.join(',') === 'headset,',
+    vanished.calls,
   );
-  const throwsSync = {
+  const explodes = {
     sinkId: '',
     setSinkId() {
       throw new Error('boom');
     },
   };
-  check('a setSinkId that throws is swallowed', (await D.applySpeaker(throwsSync)) === false);
   check(
-    'no setSinkId on the target (Safari): nothing happens',
-    (await D.applySpeaker({})) === false && (await D.applySpeaker(null)) === false,
+    'a setSinkId that throws synchronously is caught',
+    (await devicesApi.applySpeaker(explodes)) === false,
   );
-  D = load();
-  const back = {
+  check(
+    'a target without setSinkId (Safari) is left alone',
+    (await devicesApi.applySpeaker({})) === false &&
+      (await devicesApi.applySpeaker(null)) === false,
+  );
+
+  devicesApi = loadModule();
+  const wasOnHeadset = {
     sinkId: 'headset',
     setSinkId(id) {
       this.sinkId = id;
       return Promise.resolve();
     },
   };
-  await D.applySpeaker(back);
+  await devicesApi.applySpeaker(wasOnHeadset);
   check(
-    'default picked again: the element goes back to the default',
-    back.sinkId === '',
-    back.sinkId,
+    'default chosen again: the element moves back to the default output',
+    wasOnHeadset.sinkId === '',
+    wasOnHeadset.sinkId,
   );
 
-  check('speaker list offered where setSinkId exists', load().canPickSpeaker() === true);
+  check('a speaker list is offered when setSinkId exists', loadModule().canPickSpeaker() === true);
   check(
-    'no speaker list without setSinkId (Safari, iPhone)',
-    load({ sink: false }).canPickSpeaker() === false,
+    'without setSinkId (Safari, iPhone) there is no speaker list',
+    loadModule({ sink: false }).canPickSpeaker() === false,
   );
+  return devicesApi;
+}
 
-  // ---- Lists ----
-  const devices = [
-    { kind: 'audioinput', deviceId: 'default', label: 'Default - Laptop Mic' },
-    { kind: 'audioinput', deviceId: 'communications', label: 'Communications - Headset' },
-    { kind: 'audioinput', deviceId: 'laptop', label: 'Laptop Mic' },
-    { kind: 'audioinput', deviceId: 'usb', label: '' },
-    { kind: 'audiooutput', deviceId: 'spk', label: 'Speakers' },
-    { kind: 'videoinput', deviceId: 'cam', label: 'Camera' },
-  ];
-  let list = D.options(devices, 'audioinput', 'laptop', 'System default', 'Mic');
-  check(
-    'default first, browser aliases and other kinds left out',
-    JSON.stringify(list.map((o) => o.value)) === JSON.stringify(['', 'laptop', 'usb']),
-    list,
-  );
-  check('a device without a name gets a numbered one', list[2].label === 'Mic 2', list[2]);
-  check(
-    'saved device selected',
-    list
-      .filter((o) => o.selected)
-      .map((o) => o.value)
-      .join() === 'laptop',
-  );
-  list = D.options(devices, 'audioinput', 'unplugged', 'System default', 'Mic');
-  check(
-    'saved device gone: the default shows as selected',
-    list
-      .filter((o) => o.selected)
-      .map((o) => o.value)
-      .join() === '',
-  );
-  check(
-    'permission not granted yet: names are missing',
-    D.needsPermission([{ kind: 'audioinput', deviceId: '', label: '' }]) === true &&
-      D.needsPermission([]) === true &&
-      D.needsPermission(devices) === false,
-  );
+const DEVICES = [
+  { kind: 'audioinput', deviceId: 'default', label: 'Default - Laptop Mic' },
+  { kind: 'audioinput', deviceId: 'communications', label: 'Communications - Headset' },
+  { kind: 'audioinput', deviceId: 'laptop', label: 'Laptop Mic' },
+  { kind: 'audioinput', deviceId: 'usb', label: '' },
+  { kind: 'audiooutput', deviceId: 'spk', label: 'Speakers' },
+  { kind: 'videoinput', deviceId: 'cam', label: 'Camera' },
+];
+const selectedValues = (options) =>
+  options
+    .filter((opt) => opt.selected)
+    .map((opt) => opt.value)
+    .join();
 
-  // ---- The picker in a page ----
-  {
-    const els = {},
-      listeners = {};
-    function node(id) {
-      return {
-        id,
-        hidden: false,
-        value: '',
-        children: [],
-        _l: {},
-        get firstChild() {
-          return this.children[0] || null;
-        },
-        removeChild(c) {
-          this.children.splice(this.children.indexOf(c), 1);
-        },
-        appendChild(c) {
-          this.children.push(c);
-          if (c.selected) this.value = c.value;
-        },
-        addEventListener(ev, fn) {
-          this._l[ev] = fn;
-        },
-      };
-    }
-    ['vcMicSel', 'vcSpkSel', 'vcDevHint'].forEach((id) => {
-      els[id] = node(id);
-    });
-    const ls = storage({});
-    const box = {
-      localStorage: ls,
-      t: (k) =>
-        ({
-          'settings.vc_dev_default': 'System default',
-          'settings.vc_dev_mic': 'Mic',
-          'settings.vc_dev_spk': 'Speaker',
-        })[k] || k,
-      navigator: {
-        mediaDevices: {
-          enumerateDevices: async () => devices,
-          addEventListener(ev, fn) {
-            listeners[ev] = fn;
-          },
-        },
-      },
-      document: {
-        readyState: 'complete',
-        getElementById: (id) => els[id] || null,
-        createElement: () => ({}),
-      },
-      addEventListener(ev, fn) {
-        listeners['win:' + ev] = fn;
-      },
-      dispatchEvent(e) {
-        (box.sent = box.sent || []).push(e);
-      },
-      CustomEvent: function (type, init) {
-        this.type = type;
-        this.detail = init && init.detail;
-      },
-    };
-    box.HTMLMediaElement = function () {};
-    box.HTMLMediaElement.prototype.setSinkId = function () {};
-    box.window = box;
-    vm.runInNewContext(src, box);
-    await tick();
-    const mic = els.vcMicSel,
-      spk = els.vcSpkSel;
-    check(
-      'page: mic list filled, default first',
-      mic.children.map((o) => o.label || o.textContent).join('|') ===
-        'System default|Laptop Mic|Mic 2',
-      mic.children.map((o) => o.textContent),
-    );
-    check('page: speaker list shown and filled', !spk.hidden && spk.children.length === 2);
-    check('page: no permission hint once names are known', els.vcDevHint.hidden === true);
-    check(
-      'page: lists follow plugged devices and the dictionary',
-      typeof listeners.devicechange === 'function' &&
-        typeof listeners['win:naota:i18n'] === 'function',
-    );
-    mic.value = 'usb';
-    mic._l.change();
-    spk.value = 'spk';
-    spk._l.change();
-    check(
-      'page: choices remembered in this browser',
-      ls.m.get('naota.mic') === 'usb' && ls.m.get('naota.speaker') === 'spk',
-    );
-    check(
-      'page: a running call hears about the change',
-      (box.sent || []).map((e) => e.type + ':' + e.detail.kind).join() ===
-        'naota:audio-devices:mic,naota:audio-devices:speaker',
-    );
-    mic.value = '';
-    mic._l.change();
-    check('page: back to the default forgets the device', !ls.m.has('naota.mic'));
+function partLists(devicesApi) {
+  let options = devicesApi.options(DEVICES, 'audioinput', 'laptop', 'System default', 'Mic');
+  check(
+    'default comes first; browser aliases and other kinds are dropped',
+    JSON.stringify(options.map((opt) => opt.value)) === JSON.stringify(['', 'laptop', 'usb']),
+    options,
+  );
+  check('an unnamed device gets a numbered label', options[2].label === 'Mic 2', options[2]);
+  check('the saved device is the selected one', selectedValues(options) === 'laptop');
+  options = devicesApi.options(DEVICES, 'audioinput', 'unplugged', 'System default', 'Mic');
+  check('saved device missing: the default is selected', selectedValues(options) === '');
+  check(
+    'needsPermission() is true while labels are still hidden',
+    devicesApi.needsPermission([{ kind: 'audioinput', deviceId: '', label: '' }]) === true &&
+      devicesApi.needsPermission([]) === true &&
+      devicesApi.needsPermission(DEVICES) === false,
+  );
+}
 
-    // Safari: no setSinkId, the speaker list hides; its test button stays (HTML below).
-    const els2 = {};
-    ['vcMicSel', 'vcSpkSel', 'vcDevHint'].forEach((id) => {
-      els2[id] = node(id);
-    });
-    const box2 = Object.assign({}, box, {
-      document: {
-        readyState: 'complete',
-        getElementById: (id) => els2[id] || null,
-        createElement: () => ({}),
-      },
-      navigator: {
-        mediaDevices: {
-          enumerateDevices: async () => [{ kind: 'audioinput', deviceId: '', label: '' }],
+// ===== The pickers on a page =====
+
+function fakeControl(id) {
+  return {
+    id,
+    hidden: false,
+    value: '',
+    children: [],
+    _l: {},
+    get firstChild() {
+      return this.children[0] || null;
+    },
+    removeChild(child) {
+      this.children.splice(this.children.indexOf(child), 1);
+    },
+    appendChild(child) {
+      this.children.push(child);
+      if (child.selected) this.value = child.value;
+    },
+    addEventListener(eventName, handler) {
+      this._l[eventName] = handler;
+    },
+  };
+}
+function fakeControls() {
+  const controls = {};
+  for (const id of ['vcMicSel', 'vcSpkSel', 'vcDevHint']) controls[id] = fakeControl(id);
+  return controls;
+}
+const fakeDocument = (controls) => ({
+  readyState: 'complete',
+  getElementById: (id) => controls[id] || null,
+  createElement: () => ({}),
+});
+const LABELS = {
+  'settings.vc_dev_default': 'System default',
+  'settings.vc_dev_mic': 'Mic',
+  'settings.vc_dev_spk': 'Speaker',
+};
+
+async function partPage() {
+  const controls = fakeControls();
+  const listeners = {};
+  const storage = makeStorage({});
+  const page = {
+    localStorage: storage,
+    t: (key) => LABELS[key] || key,
+    navigator: {
+      mediaDevices: {
+        enumerateDevices: async () => DEVICES,
+        addEventListener(eventName, handler) {
+          listeners[eventName] = handler;
         },
       },
-    });
-    delete box2.HTMLMediaElement;
-    box2.window = box2;
-    vm.runInNewContext(src, box2);
-    await tick();
-    check('page without setSinkId: speaker list hidden', els2.vcSpkSel.hidden === true);
-    check(
-      'page before the mic is allowed: hint shown, only the default listed',
-      els2.vcDevHint.hidden === false && els2.vcMicSel.children.length === 1,
-    );
+    },
+    document: fakeDocument(controls),
+    addEventListener(eventName, handler) {
+      listeners['win:' + eventName] = handler;
+    },
+    dispatchEvent(event) {
+      (page.sent = page.sent || []).push(event);
+    },
+    CustomEvent: function (type, init) {
+      this.type = type;
+      this.detail = init && init.detail;
+    },
+  };
+  withSinkSupport(page);
+  page.window = page;
+  vm.runInNewContext(MODULE_SRC, page);
+  await flushMicrotasks();
+
+  const micSelect = controls.vcMicSel;
+  const speakerSelect = controls.vcSpkSel;
+  check(
+    'page: the mic list is filled with the default first',
+    micSelect.children.map((opt) => opt.label || opt.textContent).join('|') ===
+      'System default|Laptop Mic|Mic 2',
+    micSelect.children.map((opt) => opt.textContent),
+  );
+  check(
+    'page: the speaker list is visible and filled',
+    !speakerSelect.hidden && speakerSelect.children.length === 2,
+  );
+  check('page: no permission hint once labels are known', controls.vcDevHint.hidden === true);
+  check(
+    'page: lists refresh on devicechange and on a dictionary change',
+    typeof listeners.devicechange === 'function' &&
+      typeof listeners['win:naota:i18n'] === 'function',
+  );
+  micSelect.value = 'usb';
+  micSelect._l.change();
+  speakerSelect.value = 'spk';
+  speakerSelect._l.change();
+  check(
+    'page: both choices are saved in this browser',
+    storage.m.get('naota.mic') === 'usb' && storage.m.get('naota.speaker') === 'spk',
+  );
+  const announced = (page.sent || []).map((event) => event.type + ':' + event.detail.kind).join();
+  check(
+    'page: a call in progress is told about each change',
+    announced === 'naota:audio-devices:mic,naota:audio-devices:speaker',
+  );
+  micSelect.value = '';
+  micSelect._l.change();
+  check('page: picking the default again forgets the saved mic', !storage.m.has('naota.mic'));
+
+  // Safari: no setSinkId, so the speaker list hides (its test button stays, see the HTML part).
+  const safariControls = fakeControls();
+  const safari = {
+    ...page,
+    document: fakeDocument(safariControls),
+    navigator: {
+      mediaDevices: {
+        enumerateDevices: async () => [{ kind: 'audioinput', deviceId: '', label: '' }],
+      },
+    },
+  };
+  delete safari.HTMLMediaElement;
+  safari.window = safari;
+  vm.runInNewContext(MODULE_SRC, safari);
+  await flushMicrotasks();
+  check(
+    'page without setSinkId: the speaker list is hidden',
+    safariControls.vcSpkSel.hidden === true,
+  );
+  check(
+    'page before mic permission: hint visible, only the default in the list',
+    safariControls.vcDevHint.hidden === false && safariControls.vcMicSel.children.length === 1,
+  );
+}
+
+// ===== The Live call goes through this module =====
+class FakeAudioContext {
+  constructor() {
+    this.destination = {};
+    this.currentTime = 0;
+    this.sinkId = '';
   }
-
-  // ---- The Live call uses it ----
-  {
-    const live = fs.readFileSync(path.join(root, 'dashboard/voice-live.js'), 'utf8');
-    const seen = { mic: null, sinks: [] };
-    class AudioContext {
-      constructor() {
-        this.destination = {};
-        this.currentTime = 0;
-        this.sinkId = '';
-      }
-      resume() {
-        return Promise.resolve();
-      }
-      suspend() {
-        return Promise.resolve();
-      }
-      close() {
-        return Promise.resolve();
-      }
-      createMediaStreamSource() {
-        return { connect() {}, disconnect() {} };
-      }
-      createScriptProcessor() {
-        return { connect() {}, disconnect() {} };
-      }
-    }
-    class WebSocket {
-      static OPEN = 1;
-      constructor() {
-        this.readyState = 0;
-      }
-      send() {}
-      close() {}
-    }
-    const winListeners = {};
-    const box = {
-      window: {
-        AudioContext,
-        addEventListener(ev, fn) {
-          winListeners[ev] = fn;
-        },
-        NaotaAudioDevices: {
-          getMic(opts) {
-            seen.mic = opts;
-            return new Promise(() => {});
-          },
-          applySpeaker(target) {
-            seen.sinks.push(target);
-            return Promise.resolve(true);
-          },
-        },
-      },
-      navigator: {
-        mediaDevices: {
-          getUserMedia() {
-            seen.direct = true;
-            return new Promise(() => {});
-          },
-        },
-      },
-      location: { protocol: 'http:', host: 'localhost' },
-      WebSocket,
-      Audio: function () {
-        this.setAttribute = () => {};
-      },
-      ArrayBuffer,
-      Int16Array,
-      Float32Array,
-      setTimeout,
-      clearTimeout,
-      setInterval() {
-        return 0;
-      },
-      clearInterval() {},
-    };
-    vm.runInNewContext(live, box);
-    box.window.NaotaVoiceLive.start({});
-    await tick();
-    check(
-      'Live call opens the picked mic with its call options',
-      seen.mic && seen.mic.echoCancellation === true && seen.mic.channelCount === 1 && !seen.direct,
-      seen.mic,
-    );
-    check(
-      'Live call routes its playback context to the picked speaker',
-      seen.sinks.some((s) => s instanceof AudioContext),
-      seen.sinks.length,
-    );
-    box.window.NaotaVoiceLive.unlock();
-    const n = seen.sinks.length;
-    check(
-      "Live call's <audio> element goes to the picked speaker too",
-      seen.sinks.some((s) => s instanceof box.Audio),
-    );
-    winListeners['naota:audio-devices']({ detail: { kind: 'speaker' } });
-    check('a speaker changed mid-call is applied at once', seen.sinks.length > n);
-    box.window.NaotaVoiceLive.stop();
+  resume() {
+    return Promise.resolve();
   }
+  suspend() {
+    return Promise.resolve();
+  }
+  close() {
+    return Promise.resolve();
+  }
+  createMediaStreamSource() {
+    return { connect() {}, disconnect() {} };
+  }
+  createScriptProcessor() {
+    return { connect() {}, disconnect() {} };
+  }
+}
+class FakeSocket {
+  static OPEN = 1;
+  constructor() {
+    this.readyState = 0;
+  }
+  send() {}
+  close() {}
+}
 
-  // ---- Voice card ----
-  const html = fs.readFileSync(path.join(root, 'dashboard/index.html'), 'utf8');
-  const card = html.slice(html.indexOf('id="voiceCard"'), html.indexOf('<!-- THƯƠNG HIỆU.'));
-  for (const id of [
+async function partLiveCall() {
+  const observed = { mic: null, sinks: [] };
+  const windowListeners = {};
+  const sandbox = {
+    window: {
+      AudioContext: FakeAudioContext,
+      addEventListener(eventName, handler) {
+        windowListeners[eventName] = handler;
+      },
+      NaotaAudioDevices: {
+        getMic(options) {
+          observed.mic = options;
+          return new Promise(() => {});
+        },
+        applySpeaker(target) {
+          observed.sinks.push(target);
+          return Promise.resolve(true);
+        },
+      },
+    },
+    navigator: {
+      mediaDevices: {
+        getUserMedia() {
+          observed.direct = true;
+          return new Promise(() => {});
+        },
+      },
+    },
+    location: { protocol: 'http:', host: 'localhost' },
+    WebSocket: FakeSocket,
+    Audio: function () {
+      this.setAttribute = () => {};
+    },
+    ArrayBuffer,
+    Int16Array,
+    Float32Array,
+    setTimeout,
+    clearTimeout,
+    setInterval() {
+      return 0;
+    },
+    clearInterval() {},
+  };
+  vm.runInNewContext(readRepo('dashboard/voice-live.js'), sandbox);
+  const live = sandbox.window.NaotaVoiceLive;
+  live.start({});
+  await flushMicrotasks();
+  const mic = observed.mic;
+  check(
+    'the Live call asks this module for the mic, with its call options',
+    mic && mic.echoCancellation === true && mic.channelCount === 1 && !observed.direct,
+    mic,
+  );
+  check(
+    'the Live call sends its playback context to the chosen speaker',
+    observed.sinks.some((target) => target instanceof FakeAudioContext),
+    observed.sinks.length,
+  );
+  live.unlock();
+  const sinkCountBefore = observed.sinks.length;
+  check(
+    'the Live call <audio> element is routed to the chosen speaker as well',
+    observed.sinks.some((target) => target instanceof sandbox.Audio),
+  );
+  windowListeners['naota:audio-devices']({ detail: { kind: 'speaker' } });
+  check(
+    'changing the speaker during a call takes effect immediately',
+    observed.sinks.length > sinkCountBefore,
+  );
+  live.stop();
+}
+
+// ===== Markup, strings and styles of the voice card =====
+function partVoiceCard() {
+  const indexHtml = readRepo('dashboard/index.html');
+  const card = indexHtml.slice(
+    indexHtml.indexOf('id="voiceCard"'),
+    indexHtml.indexOf('<!-- THƯƠNG HIỆU.'),
+  );
+  const cardIds = [
     'vcMicSel',
     'vcSpkSel',
     'vcDevHint',
@@ -483,50 +516,67 @@ function err(name) {
     'vcSpkTest',
     'vcMicBar',
     'vcMicResult',
-  ])
-    check(`voice card has #${id}`, card.includes(`id="${id}"`));
+  ];
+  for (const id of cardIds) check(`voice card contains #${id}`, card.includes(`id="${id}"`));
   const micRow = card.slice(card.indexOf('for="vcMicSel"'), card.indexOf('id="vcMicTest"'));
   check(
-    'mic list sits beside Test mic, explanation behind (i)',
+    'the mic list is next to Test mic, with its explanation behind (i)',
     micRow.includes('id="vcMicSel"') &&
       micRow.includes('class="info-i"') &&
       micRow.includes('class="info-body" hidden'),
   );
   check(
-    'speaker list sits beside Test speaker, hidden until the page knows it can route sound',
+    'the speaker list is next to Test speaker and hidden until routing is known to work',
     /<select class="js-input" id="vcSpkSel" hidden><\/select>\s*<button[^>]*id="vcSpkTest"/.test(
       card,
     ),
   );
-  check('audio-devices.js is loaded', html.includes('/static/audio-devices.js'));
-  const vi = JSON.parse(fs.readFileSync(path.join(root, 'dashboard/i18n/vi.json'), 'utf8'));
-  const en = JSON.parse(fs.readFileSync(path.join(root, 'dashboard/i18n/en.json'), 'utf8'));
-  for (const k of [
+  check('index.html loads audio-devices.js', indexHtml.includes('/static/audio-devices.js'));
+
+  const dictVi = JSON.parse(readRepo('dashboard/i18n/vi.json'));
+  const dictEn = JSON.parse(readRepo('dashboard/i18n/en.json'));
+  const keys = [
     'settings.vc_dev_mic',
     'settings.vc_dev_spk',
     'settings.vc_dev_default',
     'settings.vc_dev_need_perm',
     'settings.vc_dev_info',
-  ])
-    check(`i18n vi+en has ${k}`, typeof vi[k] === 'string' && typeof en[k] === 'string');
+  ];
+  for (const key of keys) {
+    check(
+      `${key} is a string in both vi and en`,
+      typeof dictVi[key] === 'string' && typeof dictEn[key] === 'string',
+    );
+  }
   check(
-    'no em dash or en dash',
-    !/[\u2013\u2014]/.test(src + vi['settings.vc_dev_info'] + en['settings.vc_dev_info']),
+    'no em dash or en dash in the module or the explanation',
+    !/[\u2013\u2014]/.test(
+      MODULE_SRC + dictVi['settings.vc_dev_info'] + dictEn['settings.vc_dev_info'],
+    ),
   );
-  const css = fs.readFileSync(path.join(root, 'dashboard/console.css'), 'utf8');
+  const consoleCss = readRepo('dashboard/console.css');
   check(
-    'pickers: 16px text, 48px tap targets',
-    /#voiceCard \.vc-dev \.qs-lbl \{ font-size: 16px; \}/.test(css) &&
-      /#voiceCard \.vc-dev \.vc-sub \{ font-size: 16px;/.test(css) &&
-      /min-height: 48px; font-size: 16px;/.test(css),
+    'pickers use 16px text and 48px tap targets',
+    /#voiceCard \.vc-dev \.qs-lbl \{ font-size: 16px; \}/.test(consoleCss) &&
+      /#voiceCard \.vc-dev \.vc-sub \{ font-size: 16px;/.test(consoleCss) &&
+      /min-height: 48px; font-size: 16px;/.test(consoleCss),
   );
+}
 
-  if (fails.length) {
-    console.log('\nFAIL:', fails.length, fails);
+(async () => {
+  await partMicrophone();
+  const defaultsApi = await partSpeaker();
+  partLists(defaultsApi);
+  await partPage();
+  await partLiveCall();
+  partVoiceCard();
+
+  if (failed.length) {
+    console.log('\nFAIL:', failed.length, failed);
     process.exit(1);
   }
   console.log('\nOK - audio devices');
-})().catch((e) => {
-  console.error(e);
+})().catch((err) => {
+  console.error(err);
   process.exit(1);
 });

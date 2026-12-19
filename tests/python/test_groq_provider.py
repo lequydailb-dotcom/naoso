@@ -1,14 +1,15 @@
-"""Regression: provider Groq đấu ĐỦ mọi tầng, không sót chỗ nào.
+"""Regression guard: the Groq provider is wired into EVERY layer, with no spot forgotten.
 
-Thêm một provider phải chạm 7 chỗ rời nhau (PROVIDER_DEFS, config mặc định, danh sách khoá
-bí mật, _api_stream, _api_stream_mcp, aux_engine, KEYFIELD trên giao diện). Sót một chỗ là
-lỗi câm: provider hiện ra ở trang Models nhưng chat thì rơi về nhánh mặc định, hoặc key
-không được mã hoá, hoặc chọn làm model việc nền thì nổ KeyError lúc chạy nền.
+A new provider has to appear in seven separate places: PROVIDER_DEFS, the default config, the
+list of secret keys, _api_stream, _api_stream_mcp, aux_engine and the KEYFIELD table of the UI.
+Missing any one fails silently: the provider shows on the Models page but chat falls through to
+the default branch, or the key is stored unencrypted, or choosing it for background work raises
+KeyError once a background job runs.
 
-Groq dùng endpoint OpenAI-compatible nên đi chung `_openai_compat_stream` / `_cc_tool_loop`
-với OpenAI và Gemini - test này chốt phần ĐẤU DÂY, còn phần vòng lặp chung đã có test riêng.
+Groq speaks the OpenAI compatible API, so it shares `_openai_compat_stream` / `_cc_tool_loop`
+with OpenAI and Gemini. This file pins the WIRING only; the shared loop has its own tests.
 
-Chạy:
+Run it with:
     .venv/Scripts/python.exe tests/python/test_groq_provider.py
 """
 
@@ -17,14 +18,15 @@ import json
 import os
 import re
 
-# vòng tool mặc định gọi model dạng stream. File này thử logic vòng tool trên đường non-stream
-# (giả lập client.post / máy chủ trả JSON), đường đó vẫn là đường lui. Đường stream: test_api_stream_vong.py.
+# Tool loops stream from the model by default. Here the loop is exercised on the non streaming
+# path instead (a fake server answering plain JSON), which still exists as the fallback. The
+# streaming path is covered by test_api_stream_vong.py.
 os.environ['NAOTA_API_STREAM_TOOLS'] = '0'
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-groq-test-'))
 
@@ -33,108 +35,122 @@ import config as cfgmod  # noqa: E402
 import engine  # noqa: E402
 import main  # noqa: E402
 
+MODEL = 'llama-3.3-70b-versatile'
+KEY = 'gsk_test'
 CONSOLE_JS = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-
-fails = []
-
-
-def check(name: str, condition: bool) -> None:
-    print(('PASS: ' if condition else 'FAIL: ') + name)
-    if not condition:
-        fails.append(name)
+failures = []
 
 
-# ─────────── 1. Đấu dây: có mặt ở mọi bảng ───────────
-_defs = {p['id']: p for p in main.PROVIDER_DEFS}
-check('có trong PROVIDER_DEFS', 'groq' in _defs)
-_g = _defs.get('groq') or {}
-check('kind=api (đi đường gọi API thẳng)', _g.get('kind') == 'api')
-check('khai đúng key_field', _g.get('key_field') == 'groq_api_key')
+def check(label: str, passed: bool) -> None:
+    print(('PASS: ' if passed else 'FAIL: ') + label)
+    if not passed:
+        failures.append(label)
+
+
+def user_says(text):
+    return [{'role': 'user', 'content': text}]
+
+
+# 1. Wiring: Groq is present in every table
+by_id = {provider['id']: provider for provider in main.PROVIDER_DEFS}
+check('listed in PROVIDER_DEFS', 'groq' in by_id)
+groq_def = by_id.get('groq') or {}
+check('kind=api (talks to the API directly)', groq_def.get('kind') == 'api')
+check('declares the right key_field', groq_def.get('key_field') == 'groq_api_key')
 check(
-    'có model mặc định để picker không rỗng khi chưa gọi được mạng',
-    len(_g.get('default_models') or []) > 0,
+    'ships default models so the picker is not empty before any network call',
+    len(groq_def.get('default_models') or []) > 0,
 )
 
-check('config có ô groq_api_key', 'groq_api_key' in cfgmod._DEFAULT['model'])
-check('config có catalog groq', 'groq' in cfgmod._DEFAULT['model']['catalog'])
+model_defaults = cfgmod._DEFAULT['model']
+check('config has a groq_api_key slot', 'groq_api_key' in model_defaults)
+check('config has a groq catalog', 'groq' in model_defaults['catalog'])
 check(
-    'khoá Groq nằm trong danh sách MÃ HOÁ (không nằm thì key ghi thẳng plaintext ra đĩa)',
+    'the Groq key is on the ENCRYPTED list (otherwise it lands on disk in plain text)',
     'model.groq_api_key' in cfgmod._SECRET_PATHS,
 )
 
-check('aux_engine coi groq là provider API', 'groq' in aux_engine.API_PROVIDERS)
-check('aux_engine map được key field', aux_engine._KEY_FIELD.get('groq') == 'groq_api_key')
+check('aux_engine treats groq as an API provider', 'groq' in aux_engine.API_PROVIDERS)
+check('aux_engine maps its key field', aux_engine._KEY_FIELD.get('groq') == 'groq_api_key')
 
+key_field_entry = re.search(r'[\'"]groq[\'"]: [\'"]groq_api_key[\'"]', CONSOLE_JS)
+check('the UI knows which key field belongs to groq', key_field_entry is not None)
+
+check('_api_label gives a readable name', main._api_label('groq') == 'Groq')
+picked = {'model': {}}
+main._set_main_model(picked, 'groq', MODEL)
 check(
-    'giao diện biết ô nhập key nào là của groq',
-    re.search(r'[\'"]groq[\'"]: [\'"]groq_api_key[\'"]', CONSOLE_JS) is not None,
+    '_set_main_model writes both engine and main',
+    picked['model']['engine'] == 'groq'
+    and picked['model']['main'] == {'provider': 'groq', 'model': MODEL},
 )
 
-check('_api_label có tên người đọc được', main._api_label('groq') == 'Groq')
-_cfg = {'model': {}}
-main._set_main_model(_cfg, 'groq', 'llama-3.3-70b-versatile')
-check(
-    '_set_main_model ghi đúng engine + main',
-    _cfg['model']['engine'] == 'groq'
-    and _cfg['model']['main'] == {'provider': 'groq', 'model': 'llama-3.3-70b-versatile'},
-)
 
-
-# ─────────── 2. Chạy thật với máy chủ Groq giả lập ───────────
+# 2. A real round trip against a fake Groq server
 SEEN = []
 
+TOOL_CALL_REPLY = {
+    'role': 'assistant',
+    'content': None,
+    'tool_calls': [
+        {
+            'id': 'c1',
+            'type': 'function',
+            'function': {'name': 'naota_connections', 'arguments': '{}'},
+        }
+    ],
+}
+FINAL_REPLY = {'role': 'assistant', 'content': 'Đã gọi tool xong'}
 
-class _Fake(BaseHTTPRequestHandler):
+
+class _FakeGroq(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        SEEN.append({'auth': self.headers.get('Authorization'), 'body': body})
-        has_tools = bool(body.get('tools'))
-        first = has_tools and not any(m.get('role') == 'tool' for m in body['messages'])
-        if body.get('stream'):
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.end_headers()
-            for ch in ('Xin ', 'chào ', 'từ Groq'):
-                self.wfile.write(
-                    b'data: '
-                    + json.dumps({'choices': [{'delta': {'content': ch}}]}).encode()
-                    + b'\n\n'
-                )
-            self.wfile.write(b'data: [DONE]\n\n')
-            return
-        msg = (
-            {
-                'role': 'assistant',
-                'content': None,
-                'tool_calls': [
-                    {
-                        'id': 'c1',
-                        'type': 'function',
-                        'function': {'name': 'naota_connections', 'arguments': '{}'},
-                    }
-                ],
-            }
-            if first
-            else {'role': 'assistant', 'content': 'Đã gọi tool xong'}
-        )
-        out = {
-            'choices': [{'message': msg, 'finish_reason': 'tool_calls' if first else 'stop'}],
-            'usage': {'prompt_tokens': 10, 'completion_tokens': 5},
-        }
-        raw = json.dumps(out).encode()
+    def _stream_greeting(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        for piece in ('Xin ', 'chào ', 'từ Groq'):
+            chunk = {'choices': [{'delta': {'content': piece}}]}
+            self.wfile.write(b'data: ' + json.dumps(chunk).encode() + b'\n\n')
+        self.wfile.write(b'data: [DONE]\n\n')
+
+    def _send_json(self, payload):
+        raw = json.dumps(payload).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        SEEN.append({'auth': self.headers.get('Authorization'), 'body': body})
+        if body.get('stream'):
+            self._stream_greeting()
+            return
+        # Ask for the tool on the first tool round, answer in words once a tool result is in.
+        wants_tool = bool(body.get('tools')) and not any(
+            message.get('role') == 'tool' for message in body['messages']
+        )
+        self._send_json(
+            {
+                'choices': [
+                    {
+                        'message': TOOL_CALL_REPLY if wants_tool else FINAL_REPLY,
+                        'finish_reason': 'tool_calls' if wants_tool else 'stop',
+                    }
+                ],
+                'usage': {'prompt_tokens': 10, 'completion_tokens': 5},
+            }
+        )
 
-_srv = HTTPServer(('127.0.0.1', 0), _Fake)
-threading.Thread(target=_srv.serve_forever, daemon=True).start()
-engine.GROQ_URL = f'http://127.0.0.1:{_srv.server_address[1]}/openai/v1/chat/completions'
+
+fake_server = HTTPServer(('127.0.0.1', 0), _FakeGroq)
+threading.Thread(target=fake_server.serve_forever, daemon=True).start()
+fake_port = fake_server.server_address[1]
+engine.GROQ_URL = f'http://127.0.0.1:{fake_port}/openai/v1/chat/completions'
 
 TOOLS = [
     {
@@ -147,67 +163,65 @@ TOOLS = [
 ]
 
 
-async def _call(_args):
+async def _list_connections(_args):
     return 'Kết nối: POS, Lịch'
 
 
-ROUTE = {'naota_connections': {'call': _call}}
+ROUTE = {'naota_connections': {'call': _list_connections}}
 
 
-async def _run():
-    text = ''
-    async for ev in engine.groq_stream(
-        'gsk_test', 'llama-3.3-70b-versatile', [{'role': 'user', 'content': 'chào'}], 'off'
+async def _round_trips():
+    streamed = ''
+    async for event in engine.groq_stream(KEY, MODEL, user_says('chào'), 'off'):
+        if event['type'] == 'text':
+            streamed += event['content']
+    check(f'plain chat streams text (got {streamed!r})', streamed == 'Xin chào từ Groq')
+
+    event_types = []
+    tools_called = []
+    async for event in engine.groq_chat_with_mcp(
+        KEY, MODEL, user_says('có nguồn nào'), 'off', TOOLS, ROUTE
     ):
-        if ev['type'] == 'text':
-            text += ev['content']
-    check(f'chat thuần stream ra chữ (nhận: {text!r})', text == 'Xin chào từ Groq')
+        event_types.append(event['type'])
+        if event['type'] == 'tool_call':
+            tools_called.append(event.get('name'))
+    check('the MCP tool loop calls the tool', tools_called == ['naota_connections'])
+    check('and answers in text once the tool result is back', 'text' in event_types)
 
-    kinds, called = [], []
-    async for ev in engine.groq_chat_with_mcp(
-        'gsk_test',
-        'llama-3.3-70b-versatile',
-        [{'role': 'user', 'content': 'có nguồn nào'}],
-        'off',
-        TOOLS,
-        ROUTE,
-    ):
-        kinds.append(ev['type'])
-        if ev['type'] == 'tool_call':
-            called.append(ev.get('name'))
-    check('vòng tool MCP gọi được tool', called == ['naota_connections'])
-    check('và trả về chữ sau khi có kết quả tool', 'text' in kinds)
-
-    # reasoning_effort gửi nhầm cho model thường là Groq trả 400 -> phải lọc theo model.
-    for mdl, want in (('llama-3.3-70b-versatile', None), ('qwen3-32b', 'high')):
+    # Groq rejects reasoning_effort with a 400 on ordinary models, so it is sent per model.
+    for model, expected in ((MODEL, None), ('qwen3-32b', 'high')):
         SEEN.clear()
-        async for _ in engine.groq_chat_with_mcp(
-            'gsk_test', mdl, [{'role': 'user', 'content': 'x'}], 'high', TOOLS, ROUTE
-        ):
+        async for _ in engine.groq_chat_with_mcp(KEY, model, user_says('x'), 'high', TOOLS, ROUTE):
             pass
-        got = SEEN[0]['body'].get('reasoning_effort')
-        check(f'reasoning_effort với {mdl} = {want!r} (nhận {got!r})', got == want)
-    check('gửi key bằng header Bearer', SEEN[0]['auth'] == 'Bearer gsk_test')
+        sent = SEEN[0]['body'].get('reasoning_effort')
+        check(f'reasoning_effort for {model} = {expected!r} (got {sent!r})', sent == expected)
+    check('the key travels as a Bearer header', SEEN[0]['auth'] == 'Bearer gsk_test')
 
 
-asyncio.run(_run())
+asyncio.run(_round_trips())
 
-# _api_stream / _api_stream_mcp phải trỏ vào đúng hàm Groq, không rơi về nhánh mặc định
-# (nhánh cuối của _api_stream_goc là anthropic_stream - sót là chat Groq đi gọi Anthropic).
-_gen = main._api_stream_goc('groq', 'k', 'm', [{'role': 'user', 'content': 'x'}], 'off')
-check('_api_stream chọn đúng generator của Groq', _gen.__qualname__.startswith('groq_stream'))
-_gen.aclose() if hasattr(_gen, 'aclose') else None
 
-# Và lượt chat thật phải đi qua lớp thử-lại, không gọi thẳng generator gốc: nhà cung cấp trả
-# 429 một nhịp mà bỏ cuộc ngay là chuyện đã xảy ra thật với bot chuyên trách.
-_boc = main._api_stream('groq', 'k', 'm', [{'role': 'user', 'content': 'x'}], 'off')
+def _close(generator):
+    if hasattr(generator, 'aclose'):
+        generator.aclose()
+
+
+# _api_stream / _api_stream_mcp must reach the Groq function and not the fallback branch (the
+# last branch of _api_stream_goc is anthropic_stream: a miss would send Groq chats to Anthropic).
+raw_stream = main._api_stream_goc('groq', 'k', 'm', user_says('x'), 'off')
+check('_api_stream picks the Groq generator', raw_stream.__qualname__.startswith('groq_stream'))
+_close(raw_stream)
+
+# A real chat turn must also go through the retry layer, not the bare generator: giving up on a
+# single 429 from the provider really happened to a dedicated bot.
+wrapped = main._api_stream('groq', 'k', 'm', user_says('x'), 'off')
 check(
-    '_api_stream bọc lớp thử lại khi gãy tạm thời',
-    _boc.__qualname__.startswith('thu_lai_khi_tam_thoi'),
+    '_api_stream is wrapped in the retry on temporary failure layer',
+    wrapped.__qualname__.startswith('thu_lai_khi_tam_thoi'),
 )
-_boc.aclose() if hasattr(_boc, 'aclose') else None
+_close(wrapped)
 
 
-if fails:
-    raise SystemExit(f'\nFAIL - test_groq_provider: {len(fails)} lỗi')
+if failures:
+    raise SystemExit(f'\nFAIL - test_groq_provider: {len(failures)} lỗi')
 print('\nOK - test_groq_provider: tất cả pass')

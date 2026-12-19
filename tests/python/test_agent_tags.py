@@ -1,1108 +1,1223 @@
-"""Tag của agent: mỗi agent gắn nhiều tag, nhóm cũ thành một tag. Chạy tay / CI:
+"""Agent tags: an agent can carry several tags and the legacy group becomes one tag. Run by hand or CI:
 
     python tests/run.py agent_tags
 
-Hợp đồng: agent-tags. Test HÀNH VI qua HTTP thật của app (TestClient) trên brain tạm:
-chuyển đổi file cũ, thêm/bỏ/đổi tên/xoá tag, client cũ chỉ gửi `group`, hai thao tác đồng thời, lỗi ghi
-giữa chừng, chuẩn hoá Unicode, xuất/nhập gói, và tag không chạm danh tính, phiên hay Cộng hưởng.
+Contract: agent-tags. Behaviour is checked through the app's real HTTP surface (TestClient) on
+throwaway brains: migrating old files, adding, removing, renaming and deleting tags, old clients
+that only send `group`, two concurrent writers, a write failing halfway, Unicode normalisation,
+bundle export and import, and the guarantee that tags never touch identity, sessions or Resonance.
 
-KHÔNG chạm mạng, KHÔNG gọi model. KHÔNG dùng ký tự em dash.
+No network and no model calls. No em dash characters anywhere.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 STATE = tempfile.mkdtemp(prefix='naota-tags-state-')
 os.environ.setdefault('NAOTA_STATE_DIR', STATE)
 
 import agent_tags  # noqa: E402
+import httpx  # noqa: E402
 import main  # noqa: E402
 import share_bundle  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 
+DEFAULT_BODY = 'Bạn là trợ lý. Giữ giọng gần gũi.'
+# "Viết" spelled with combining marks (NFD) instead of the precomposed letter.
+VIET_NFD = 'Vie\u0302\u0301t'
+
 _fails = []
 
 
-def check(ten, dk, them=''):
-    print(
-        ('ok   ' if dk else 'FAIL ')
-        + ten
-        + (('  [' + str(them)[:300] + ']') if them and not dk else '')
-    )
-    if not dk:
-        _fails.append(ten)
+def check(label, passed, detail=''):
+    suffix = '  [' + str(detail)[:300] + ']' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        _fails.append(label)
 
 
 main.cfgmod.gate_active = lambda: False
 client = TestClient(main.app, base_url='http://127.0.0.1')
 
 
-def brain_moi(prefix):
-    b = Path(tempfile.mkdtemp(prefix=prefix))
-    (b / 'agents').mkdir(parents=True)
-    (b / 'workflows').mkdir(parents=True)
-    return b
+def new_brain(prefix):
+    brain = Path(tempfile.mkdtemp(prefix=prefix))
+    for folder in ('agents', 'workflows'):
+        (brain / folder).mkdir(parents=True)
+    return brain
 
 
-B = brain_moi('naota-tags-a-')
-B2 = brain_moi('naota-tags-b-')
+def agent_frontmatter(name, slug, role='x', *, group=None, tags=None, extra=''):
+    lines = ['type: agent', f'name: {name}', f'slug: {slug}', f'role: {role}']
+    if group is not None:
+        lines.append(f'group: {group}')
+    if tags is not None:
+        lines.append('tags:' + ''.join(f'\n- {tag}' for tag in tags) if tags else 'tags: []')
+    return '\n'.join(lines) + '\n' + extra
 
 
-def viet(brain, slug, fm, body='Bạn là trợ lý. Giữ giọng gần gũi.'):
-    (brain / 'agents' / f'{slug}.md').write_text(f'---\n{fm}---\n{body}\n', encoding='utf-8')
+def write_agent(brain, slug, frontmatter, body=DEFAULT_BODY):
+    path = brain / 'agents' / f'{slug}.md'
+    path.write_text(f'---\n{frontmatter}---\n{body}\n', encoding='utf-8')
 
 
-def doc(brain, slug):
+def read_agent(brain, slug):
     return main._read_md(brain / 'agents' / f'{slug}.md')
 
 
-def ds(brain):
+def stored_tags(brain, slug):
+    return read_agent(brain, slug)[0].get('tags')
+
+
+def listed(brain):
     return client.get('/agents', params={'brain': str(brain), 'prompt': '0'}).json()['agents']
 
 
-def mot(brain, slug):
-    return next(a for a in ds(brain) if a['slug'] == slug)
+def listed_agent(brain, slug):
+    return next(agent for agent in listed(brain) if agent['slug'] == slug)
 
 
-def meta(brain, slug, kind='agent', **form):
-    return client.post('/capability/meta', data=dict(form, kind=kind, slug=slug, brain=str(brain)))
+def post_meta(brain, slug, kind='agent', **form):
+    return client.post(
+        '/capability/meta', data={**form, 'kind': kind, 'slug': slug, 'brain': str(brain)}
+    )
 
 
-def J(*x):
-    return json.dumps(list(x), ensure_ascii=False)
+def save_form(brain, **fields):
+    return client.post('/agents', data={'brain': str(brain), **fields})
 
 
-# Cộng hưởng và engine KHÔNG được chạm khi gắn tag: thay bằng bẫy, chạm là ghi lại.
-_cham = []
-main._resonance_store = lambda *a, **k: _cham.append('resonance_store') or (_ for _ in ()).throw(
-    RuntimeError('cham')
-)
-main._resonance_engine = lambda *a, **k: _cham.append('engine') or None
-
-# ============================================================ 1-2. Đọc file cũ, chuyển đổi lặp an toàn
-viet(B, 'mk', 'type: agent\nname: MK\nslug: mk\nrole: tiếp thị\ngroup: Marketing\nmodel: sonnet\n')
-viet(B, 'khong-nhom', 'type: agent\nname: Không nhóm\nslug: khong-nhom\nrole: x\n')
-viet(B, 'chung-that', 'type: agent\nname: Chung thật\nslug: chung-that\nrole: x\ngroup: Chung\n')
-viet(B, 'nhom-rong', "type: agent\nname: Nhóm rỗng\nslug: nhom-rong\nrole: x\ngroup: ''\n")
-
-check(
-    '1 file cũ group: Marketing đọc thành tags [Marketing]', mot(B, 'mk')['tags'] == ['Marketing']
-)
-check('2 file không có group vẫn hiện, chưa gắn tag', mot(B, 'khong-nhom')['tags'] == [])
-check('2 group rỗng: chưa gắn tag', mot(B, 'nhom-rong')['tags'] == [])
-check(
-    '2 group: Chung THẬT thành tag Chung (khác nhãn mặc định)',
-    mot(B, 'chung-that')['tags'] == ['Chung'],
-)
-check(
-    '2 đọc danh sách KHÔNG ghi file (không có khoá tags sau khi tải)', 'tags' not in doc(B, 'mk')[0]
-)
-for _ in range(2):
-    meta(B, 'mk', pinned='1')
-m, body = doc(B, 'mk')
-check(
-    '1 lưu (ghim) hai lần: tags [Marketing] không nhân đôi, gương group đúng',
-    m.get('tags') == ['Marketing'] and m.get('group') == 'Marketing',
-    m,
-)
-check(
-    '1 chuyển đổi giữ nội dung và khoá khác',
-    'Bạn là trợ lý' in body
-    and m.get('model') == 'sonnet'
-    and m.get('role') == 'tiếp thị'
-    and m.get('pinned') is True,
-    m,
-)
-
-# ============================================================ 3-4. Nhiều tag, thêm, bỏ, bỏ hết
-r = meta(B, 'mk', add_tags=J('Viết nội dung'))
-check('4 gắn tag mới giữ tag cũ', r.json().get('tags') == ['Marketing', 'Viết nội dung'], r.text)
-lst = ds(B)
-check(
-    '3 agent nhiều tag xuất hiện MỘT lần trong danh sách', [a['slug'] for a in lst].count('mk') == 1
-)
-check('3 tổng số agent không nhân đôi', len(lst) == 4, len(lst))
-r = meta(B, 'mk', remove_tags=J('marketing'))
-check(
-    '4 bỏ một tag (khác hoa thường) giữ tag còn lại',
-    r.json().get('tags') == ['Viết nội dung'],
-    r.text,
-)
-r = meta(B, 'mk', remove_tags=J('Viết nội dung'))
-m, _ = doc(B, 'mk')
-check('4 bỏ hết: file ghi tags: [] và xoá gương group', m.get('tags') == [] and 'group' not in m, m)
-check('4 bỏ hết rồi tải lại không hồi sinh nhóm cũ', mot(B, 'mk')['tags'] == [])
-main._RESONANCE_STORE = None
-check("4 sau 'khởi động lại' (đọc lại từ đĩa) vẫn rỗng", agent_tags.tags_of(doc(B, 'mk')[0]) == [])
-r = meta(B, 'mk', tags=J('A', 'B', 'a'))
-check('thay cả tập bằng `tags` (bỏ trùng khoá)', r.json().get('tags') == ['A', 'B'], r.text)
-r = meta(B, 'mk', tags='[]')
-check('6 `tags: []` có chủ ý là bỏ hết', r.json().get('tags') == [], r.text)
-
-# ============================================================ 5. Form sửa không gửi tags giữ nguyên tag
-meta(B, 'mk', tags=J('Marketing', 'Viết nội dung'))
-meta(B, 'mk', pinned='1')
-r = client.post(
-    '/agents',
-    data={
-        'brain': str(B),
-        'slug': 'mk',
-        'name': 'MK mới',
-        'role': 'tiếp thị 2',
-        'prompt': 'Prompt mới.',
-        'model': 'opus',
-        'skills': '',
-        'avatar_shape': 'star',
-        'avatar_palette': 'amber',
-    },
-)
-m, body = doc(B, 'mk')
-check('5 form không gửi tags giữ đủ tag', m.get('tags') == ['Marketing', 'Viết nội dung'], m)
-check(
-    '5 form vẫn lưu tên/prompt/model/avatar và giữ ghim',
-    m.get('name') == 'MK mới'
-    and body.strip() == 'Prompt mới.'
-    and m.get('model') == 'opus'
-    and (m.get('avatar') or {}).get('shape') == 'star'
-    and m.get('pinned') is True,
-    m,
-)
-r = client.post('/agents', data={'brain': str(B), 'name': 'Agent mới', 'role': 'x'})
-check(
-    "agent mới không gửi tag: tags: [] (không ghi 'Chung' giả)",
-    doc(B, r.json()['slug'])[0].get('tags') == [] and 'group' not in doc(B, r.json()['slug'])[0],
-)
-
-# ============================================================ 6. Client cũ chỉ gửi group
-r = meta(B, 'mk', group='Sales')
-check(
-    '6 client cũ group-only trên agent nhiều tag: 409, không đổi gì',
-    r.status_code == 409
-    and r.json().get('code') == 'stale_client'
-    and doc(B, 'mk')[0].get('tags') == ['Marketing', 'Viết nội dung'],
-    r.text,
-)
-r = client.post(
-    '/agents', data={'brain': str(B), 'slug': 'mk', 'name': 'MK mới', 'role': 'x', 'group': 'Sales'}
-)
-check(
-    '6 form cũ gửi group trên agent nhiều tag: 409, giữ tag',
-    r.status_code == 409 and doc(B, 'mk')[0].get('tags') == ['Marketing', 'Viết nội dung'],
-    r.text,
-)
-r = meta(B, 'chung-that', group='Sales')
-check(
-    '6 client cũ group-only trên agent một tag: thành đúng một tag',
-    r.json().get('tags') == ['Sales'],
-    r.text,
-)
-r = meta(B, 'chung-that', group='X', add_tags=J('Y'))
-check(
-    '6 gửi cùng group và tags: 400 rõ ràng',
-    r.status_code == 400 and r.json().get('code') == 'group_and_tags',
-    r.text,
-)
-
-# ============================================================ 7. Đổi tên, gộp, xoá tag
-viet(
-    B,
-    'nd',
-    'type: agent\nname: ND\nslug: nd\nrole: x\ntags:\n- Viết nội dung\n- Kỹ thuật\n',
-    'Thân ND.',
-)
-viet(B2, 'mk2', 'type: agent\nname: MK2\nslug: mk2\nrole: x\ntags:\n- Marketing\n', 'Thân MK2.')
-r = client.post(
-    '/agents/tags/rename', data={'brain': str(B), 'from_tag': 'Viết nội dung', 'to_tag': 'Nội dung'}
-)
-j = r.json()
-check(
-    '7 đổi tên: đúng các agent có tag',
-    r.status_code == 200 and sorted(j['changed']) == ['mk', 'nd'] and not j['merged'],
-    r.text,
-)
-check(
-    '7 đổi tên giữ tag khác và vị trí',
-    doc(B, 'nd')[0]['tags'] == ['Nội dung', 'Kỹ thuật']
-    and doc(B, 'mk')[0]['tags'] == ['Marketing', 'Nội dung'],
-)
-check('7 đổi tên giữ nội dung file', doc(B, 'nd')[1] == 'Thân ND.')
-check('7 brain khác không bị chạm', doc(B2, 'mk2')[0]['tags'] == ['Marketing'])
-viet(B, 'kt', 'type: agent\nname: KT\nslug: kt\nrole: x\ntags:\n- Kỹ thuật\n', 'Thân KT.')
-r = client.post(
-    '/agents/tags/rename', data={'brain': str(B), 'from_tag': 'Kỹ thuật', 'to_tag': 'nội DUNG'}
-)
-j = r.json()
-check(
-    '7 đổi tên sang tag đã có: gộp, báo merged, không nhân đôi',
-    j['merged'] and doc(B, 'nd')[0]['tags'] == ['Nội dung'],
-    r.text,
-)
-check(
-    '7 gộp dùng CÁCH VIẾT của tag đã có, kể cả agent chỉ mang tag cũ',
-    j['tag'] == 'Nội dung' and doc(B, 'kt')[0]['tags'] == ['Nội dung'],
-    (j, doc(B, 'kt')[0]),
-)
-r = client.post('/agents/tags/delete', data={'brain': str(B), 'tag': 'nội dung'})
-check(
-    '7 xoá tag chỉ gỡ nhãn, agent còn nguyên',
-    r.json()['ok']
-    and (B / 'agents' / 'nd.md').is_file()
-    and doc(B, 'nd')[0]['tags'] == []
-    and doc(B, 'mk')[0]['tags'] == ['Marketing']
-    and doc(B, 'nd')[1] == 'Thân ND.',
-    r.text,
-)
-check('7 xoá tag ở brain này không chạm brain khác', doc(B2, 'mk2')[0]['tags'] == ['Marketing'])
-
-# ============================================================ 8. Đồng thời và lỗi ghi giữa chừng
-viet(B, 'dua', 'type: agent\nname: Đua\nslug: dua\nrole: x\ntags: []\n')
-loi = []
+def rename_tag(brain, old, new):
+    return client.post(
+        '/agents/tags/rename', data={'brain': str(brain), 'from_tag': old, 'to_tag': new}
+    )
 
 
-def them_nhieu(tien_to):
-    for i in range(10):
-        try:
-            asyncio.run(
-                main.capability_meta(
-                    kind='agent',
-                    slug='dua',
-                    brain=str(B),
-                    pinned=None,
-                    group=None,
-                    tags=None,
-                    add_tags=J(f'{tien_to}{i}'),
-                    remove_tags=None,
+def delete_tag(brain, tag):
+    return client.post('/agents/tags/delete', data={'brain': str(brain), 'tag': tag})
+
+
+def delete_agent(brain, slug):
+    return client.post('/agents/delete', data={'brain': str(brain), 'slug': slug})
+
+
+def as_json(*tags):
+    return json.dumps(list(tags), ensure_ascii=False)
+
+
+def legacy_bundle(name, slug, group):
+    return ('---\n' + agent_frontmatter(name, slug, group=group) + '---\nthân\n').encode('utf-8')
+
+
+def import_into(brain, payload, filename):
+    share_bundle.import_bundle(
+        payload,
+        filename,
+        agents_dir=brain / 'agents',
+        workflows_dir=brain / 'workflows',
+        skills_root=brain / 'skills',
+    )
+
+
+def capability_meta_call(brain, slug, **overrides):
+    """Call the capability_meta route function directly, every form field spelled out."""
+    fields = {
+        'kind': 'agent',
+        'slug': slug,
+        'brain': str(brain),
+        'pinned': None,
+        'group': None,
+        'tags': None,
+        'add_tags': None,
+        'remove_tags': None,
+    }
+    fields.update(overrides)
+    return main.capability_meta(**fields)
+
+
+BRAIN_A = new_brain('naota-tags-a-')
+BRAIN_B = new_brain('naota-tags-b-')
+
+# Resonance and the engine must stay untouched while tags change: both are replaced with traps
+# that remember being hit.
+touched = []
+
+
+def trapped_store(*args, **kwargs):
+    touched.append('resonance_store')
+    raise RuntimeError('cham')
+
+
+def trapped_engine(*args, **kwargs):
+    touched.append('engine')
+
+
+main._resonance_store = trapped_store
+main._resonance_engine = trapped_engine
+
+
+def legacy_files_migrate_safely():
+    """Sections 1-2: old files read correctly and migrating them twice changes nothing more."""
+    write_agent(
+        BRAIN_A,
+        'mk',
+        agent_frontmatter('MK', 'mk', 'tiếp thị', group='Marketing', extra='model: sonnet\n'),
+    )
+    write_agent(BRAIN_A, 'khong-nhom', agent_frontmatter('Không nhóm', 'khong-nhom'))
+    write_agent(BRAIN_A, 'chung-that', agent_frontmatter('Chung thật', 'chung-that', group='Chung'))
+    write_agent(BRAIN_A, 'nhom-rong', agent_frontmatter('Nhóm rỗng', 'nhom-rong', group="''"))
+
+    check(
+        '1 file cũ group: Marketing đọc thành tags [Marketing]',
+        listed_agent(BRAIN_A, 'mk')['tags'] == ['Marketing'],
+    )
+    check(
+        '2 file không có group vẫn hiện, chưa gắn tag',
+        listed_agent(BRAIN_A, 'khong-nhom')['tags'] == [],
+    )
+    check('2 group rỗng: chưa gắn tag', listed_agent(BRAIN_A, 'nhom-rong')['tags'] == [])
+    check(
+        '2 group: Chung THẬT thành tag Chung (khác nhãn mặc định)',
+        listed_agent(BRAIN_A, 'chung-that')['tags'] == ['Chung'],
+    )
+    check(
+        '2 đọc danh sách KHÔNG ghi file (không có khoá tags sau khi tải)',
+        'tags' not in read_agent(BRAIN_A, 'mk')[0],
+    )
+    for _attempt in range(2):
+        post_meta(BRAIN_A, 'mk', pinned='1')
+    meta, body = read_agent(BRAIN_A, 'mk')
+    check(
+        '1 lưu (ghim) hai lần: tags [Marketing] không nhân đôi, gương group đúng',
+        meta.get('tags') == ['Marketing'] and meta.get('group') == 'Marketing',
+        meta,
+    )
+    check(
+        '1 chuyển đổi giữ nội dung và khoá khác',
+        'Bạn là trợ lý' in body
+        and meta.get('model') == 'sonnet'
+        and meta.get('role') == 'tiếp thị'
+        and meta.get('pinned') is True,
+        meta,
+    )
+
+
+def several_tags_add_and_remove():
+    """Sections 3-4: many tags per agent, adding, removing one, removing all."""
+    reply = post_meta(BRAIN_A, 'mk', add_tags=as_json('Viết nội dung'))
+    check(
+        '4 gắn tag mới giữ tag cũ',
+        reply.json().get('tags') == ['Marketing', 'Viết nội dung'],
+        reply.text,
+    )
+    agents = listed(BRAIN_A)
+    check(
+        '3 agent nhiều tag xuất hiện MỘT lần trong danh sách',
+        [agent['slug'] for agent in agents].count('mk') == 1,
+    )
+    check('3 tổng số agent không nhân đôi', len(agents) == 4, len(agents))
+    reply = post_meta(BRAIN_A, 'mk', remove_tags=as_json('marketing'))
+    check(
+        '4 bỏ một tag (khác hoa thường) giữ tag còn lại',
+        reply.json().get('tags') == ['Viết nội dung'],
+        reply.text,
+    )
+    post_meta(BRAIN_A, 'mk', remove_tags=as_json('Viết nội dung'))
+    meta, _ = read_agent(BRAIN_A, 'mk')
+    check(
+        '4 bỏ hết: file ghi tags: [] và xoá gương group',
+        meta.get('tags') == [] and 'group' not in meta,
+        meta,
+    )
+    check('4 bỏ hết rồi tải lại không hồi sinh nhóm cũ', listed_agent(BRAIN_A, 'mk')['tags'] == [])
+    main._RESONANCE_STORE = None
+    check(
+        "4 sau 'khởi động lại' (đọc lại từ đĩa) vẫn rỗng",
+        agent_tags.tags_of(read_agent(BRAIN_A, 'mk')[0]) == [],
+    )
+    reply = post_meta(BRAIN_A, 'mk', tags=as_json('A', 'B', 'a'))
+    check(
+        'thay cả tập bằng `tags` (bỏ trùng khoá)',
+        reply.json().get('tags') == ['A', 'B'],
+        reply.text,
+    )
+    reply = post_meta(BRAIN_A, 'mk', tags='[]')
+    check('6 `tags: []` có chủ ý là bỏ hết', reply.json().get('tags') == [], reply.text)
+
+
+def edit_form_without_tags_keeps_them():
+    """Section 5: the edit form never sends tags, so saving it must leave them alone."""
+    post_meta(BRAIN_A, 'mk', tags=as_json('Marketing', 'Viết nội dung'))
+    post_meta(BRAIN_A, 'mk', pinned='1')
+    save_form(
+        BRAIN_A,
+        slug='mk',
+        name='MK mới',
+        role='tiếp thị 2',
+        prompt='Prompt mới.',
+        model='opus',
+        skills='',
+        avatar_shape='star',
+        avatar_palette='amber',
+    )
+    meta, body = read_agent(BRAIN_A, 'mk')
+    check(
+        '5 form không gửi tags giữ đủ tag', meta.get('tags') == ['Marketing', 'Viết nội dung'], meta
+    )
+    check(
+        '5 form vẫn lưu tên/prompt/model/avatar và giữ ghim',
+        meta.get('name') == 'MK mới'
+        and body.strip() == 'Prompt mới.'
+        and meta.get('model') == 'opus'
+        and (meta.get('avatar') or {}).get('shape') == 'star'
+        and meta.get('pinned') is True,
+        meta,
+    )
+    created = save_form(BRAIN_A, name='Agent mới', role='x')
+    fresh = read_agent(BRAIN_A, created.json()['slug'])[0]
+    check(
+        "agent mới không gửi tag: tags: [] (không ghi 'Chung' giả)",
+        fresh.get('tags') == [] and 'group' not in fresh,
+    )
+
+
+def old_clients_that_only_send_group():
+    """Section 6."""
+    both_tags = ['Marketing', 'Viết nội dung']
+    reply = post_meta(BRAIN_A, 'mk', group='Sales')
+    check(
+        '6 client cũ group-only trên agent nhiều tag: 409, không đổi gì',
+        reply.status_code == 409
+        and reply.json().get('code') == 'stale_client'
+        and stored_tags(BRAIN_A, 'mk') == both_tags,
+        reply.text,
+    )
+    reply = save_form(BRAIN_A, slug='mk', name='MK mới', role='x', group='Sales')
+    check(
+        '6 form cũ gửi group trên agent nhiều tag: 409, giữ tag',
+        reply.status_code == 409 and stored_tags(BRAIN_A, 'mk') == both_tags,
+        reply.text,
+    )
+    reply = post_meta(BRAIN_A, 'chung-that', group='Sales')
+    check(
+        '6 client cũ group-only trên agent một tag: thành đúng một tag',
+        reply.json().get('tags') == ['Sales'],
+        reply.text,
+    )
+    reply = post_meta(BRAIN_A, 'chung-that', group='X', add_tags=as_json('Y'))
+    check(
+        '6 gửi cùng group và tags: 400 rõ ràng',
+        reply.status_code == 400 and reply.json().get('code') == 'group_and_tags',
+        reply.text,
+    )
+
+
+def rename_merge_and_delete_tags():
+    """Section 7."""
+    write_agent(
+        BRAIN_A, 'nd', agent_frontmatter('ND', 'nd', tags=['Viết nội dung', 'Kỹ thuật']), 'Thân ND.'
+    )
+    write_agent(BRAIN_B, 'mk2', agent_frontmatter('MK2', 'mk2', tags=['Marketing']), 'Thân MK2.')
+    reply = rename_tag(BRAIN_A, 'Viết nội dung', 'Nội dung')
+    outcome = reply.json()
+    check(
+        '7 đổi tên: đúng các agent có tag',
+        reply.status_code == 200
+        and sorted(outcome['changed']) == ['mk', 'nd']
+        and not outcome['merged'],
+        reply.text,
+    )
+    check(
+        '7 đổi tên giữ tag khác và vị trí',
+        read_agent(BRAIN_A, 'nd')[0]['tags'] == ['Nội dung', 'Kỹ thuật']
+        and read_agent(BRAIN_A, 'mk')[0]['tags'] == ['Marketing', 'Nội dung'],
+    )
+    check('7 đổi tên giữ nội dung file', read_agent(BRAIN_A, 'nd')[1] == 'Thân ND.')
+    check('7 brain khác không bị chạm', read_agent(BRAIN_B, 'mk2')[0]['tags'] == ['Marketing'])
+    write_agent(BRAIN_A, 'kt', agent_frontmatter('KT', 'kt', tags=['Kỹ thuật']), 'Thân KT.')
+    reply = rename_tag(BRAIN_A, 'Kỹ thuật', 'nội DUNG')
+    outcome = reply.json()
+    check(
+        '7 đổi tên sang tag đã có: gộp, báo merged, không nhân đôi',
+        outcome['merged'] and read_agent(BRAIN_A, 'nd')[0]['tags'] == ['Nội dung'],
+        reply.text,
+    )
+    kt_meta = read_agent(BRAIN_A, 'kt')[0]
+    check(
+        '7 gộp dùng CÁCH VIẾT của tag đã có, kể cả agent chỉ mang tag cũ',
+        outcome['tag'] == 'Nội dung' and kt_meta['tags'] == ['Nội dung'],
+        (outcome, kt_meta),
+    )
+    reply = delete_tag(BRAIN_A, 'nội dung')
+    check(
+        '7 xoá tag chỉ gỡ nhãn, agent còn nguyên',
+        reply.json()['ok']
+        and (BRAIN_A / 'agents' / 'nd.md').is_file()
+        and read_agent(BRAIN_A, 'nd')[0]['tags'] == []
+        and read_agent(BRAIN_A, 'mk')[0]['tags'] == ['Marketing']
+        and read_agent(BRAIN_A, 'nd')[1] == 'Thân ND.',
+        reply.text,
+    )
+    check(
+        '7 xoá tag ở brain này không chạm brain khác',
+        read_agent(BRAIN_B, 'mk2')[0]['tags'] == ['Marketing'],
+    )
+
+
+def concurrent_writers_and_partial_failure():
+    """Section 8."""
+    write_agent(BRAIN_A, 'dua', agent_frontmatter('Đua', 'dua', tags=[]))
+    errors = []
+
+    def add_ten_tags(prefix):
+        for index in range(10):
+            try:
+                asyncio.run(
+                    capability_meta_call(BRAIN_A, 'dua', add_tags=as_json(f'{prefix}{index}'))
                 )
-            )
-        except Exception as e:  # noqa: BLE001
-            loi.append(repr(e))
+            except Exception as error:  # noqa: BLE001
+                errors.append(repr(error))
 
-
-th = [threading.Thread(target=them_nhieu, args=(p,)) for p in ('a', 'b')]
-[x.start() for x in th]
-[x.join() for x in th]
-tg = doc(B, 'dua')[0].get('tags') or []
-check(
-    "8 hai 'tab' thêm tag cùng lúc: không mất tag nào",
-    not loi and set(tg) == {f'a{i}' for i in range(10)} | {f'b{i}' for i in range(10)},
-    (len(tg), loi),
-)
-viet(B, 'loi-a', 'type: agent\nname: LA\nslug: loi-a\nrole: x\ntags:\n- Hỏng\n')
-viet(B, 'loi-b', 'type: agent\nname: LB\nslug: loi-b\nrole: x\ntags:\n- Hỏng\n')
-_goc = main._write_md
-
-
-def _ghi_hong(path, m, body):
-    if Path(path).stem == 'loi-b':
-        raise OSError('đĩa đầy')
-    return _goc(path, m, body)
-
-
-main._write_md = _ghi_hong
-r = client.post('/agents/tags/delete', data={'brain': str(B), 'tag': 'Hỏng'})
-main._write_md = _goc
-j = r.json()
-check(
-    '8 lỗi ghi giữa chừng: không báo thành công, nói rõ đã làm và chưa làm',
-    r.status_code == 500
-    and j['ok'] is False
-    and j['changed'] == ['loi-a']
-    and [f['slug'] for f in j['failed']] == ['loi-b']
-    and j.get('error'),
-    r.text,
-)
-check('8 file lỗi giữ nguyên tag', doc(B, 'loi-b')[0]['tags'] == ['Hỏng'])
-viet(B, 'yaml-hong', 'type: agent\nname: [hỏng\nrole: x\n')
-r = meta(B, 'yaml-hong', add_tags=J('X'))
-check(
-    '8 frontmatter hỏng: từ chối, không xoá sạch khoá',
-    r.status_code == 422
-    and 'name: [hỏng' in (B / 'agents' / 'yaml-hong.md').read_text(encoding='utf-8'),
-    r.text,
-)
-
-# ============================================================ 9. Chuẩn hoá, Unicode, ký tự đặc biệt
-dac_biet = 'a: b # c [d] \'e\' "f" <script>x</script>'
-r = meta(B, 'nd', tags=J('  Viết   nội\tdung ', 'viết nội dung', 'Viet noi dung', dac_biet))
-tg = r.json().get('tags')
-check(
-    '9 gộp khoảng trắng, bỏ trùng hoa thường, giữ dấu (Viết khác Viet)',
-    tg[:2] == ['Viết nội dung', 'Viet noi dung'],
-    tg,
-)
-check(
-    '9 ký tự đặc biệt qua YAML khứ hồi nguyên vẹn',
-    doc(B, 'nd')[0]['tags'][2] == dac_biet and tg[2] == dac_biet,
-)
-nfd = 'Viết'  # "Viết" dạng tổ hợp (NFD)
-meta(B, 'nd', tags=J('Viết'))
-r = meta(B, 'nd', add_tags=J(nfd))
-check('9 NFD và NFC là một tag', r.json().get('tags') == ['Viết'], r.text)
-r = meta(B, 'nd', add_tags=J('x' * 41))
-check(
-    '9 tag quá 40 ký tự: 400 tag_too_long',
-    r.status_code == 400 and r.json().get('code') == 'tag_too_long',
-    r.text,
-)
-r = meta(B, 'nd', add_tags='không-phải-json[')
-check(
-    '9 chuỗi đơn được nhận như một tag',
-    r.status_code == 200 and 'không-phải-json[' in r.json()['tags'],
-    r.text,
-)
-
-# ============================================================ 10. Xuất / nhập
-meta(B, 'mk', tags=J('Marketing', 'Viết nội dung'))
-zipb, _ten = share_bundle.build_bundle(
-    'agent', 'mk', agents_dir=B / 'agents', workflows_dir=B / 'workflows', skills_root=B / 'skills'
-)
-B3 = brain_moi('naota-tags-c-')
-share_bundle.import_bundle(
-    zipb,
-    'goi.zip',
-    agents_dir=B3 / 'agents',
-    workflows_dir=B3 / 'workflows',
-    skills_root=B3 / 'skills',
-)
-check('10 xuất/nhập vòng kín giữ đủ tag', mot(B3, 'mk')['tags'] == ['Marketing', 'Viết nội dung'])
-cu = '---\ntype: agent\nname: Gói cũ\nslug: goi-cu\nrole: x\ngroup: Bán hàng\n---\nthân\n'.encode(
-    'utf-8'
-)
-share_bundle.import_bundle(
-    cu,
-    'goi-cu.md',
-    agents_dir=B3 / 'agents',
-    workflows_dir=B3 / 'workflows',
-    skills_root=B3 / 'skills',
-)
-check('10 nhập gói cũ: group thành đúng một tag', mot(B3, 'goi-cu')['tags'] == ['Bán hàng'])
-meta(B3, 'goi-cu', pinned='1')
-meta(B3, 'goi-cu', pinned='0')
-check(
-    '10 gói cũ chuyển đúng một lần (lưu hai lần không nhân đôi)',
-    doc(B3, 'goi-cu')[0]['tags'] == ['Bán hàng'],
-)
-idx = main._render_naota_index(main._gather_capabilities(str(B)))
-check('chỉ mục ghi tag trên dòng agent', 'tags: Marketing, Viết nội dung' in idx)
-
-# ============================================================ 11-12. Không chạm danh tính, phiên, Cộng hưởng; workflow như cũ
-check('11 gắn/bỏ/đổi tên/xoá tag không chạm Cộng hưởng hay engine', _cham == [], _cham)
-check(
-    '11 không tạo kho Cộng hưởng hay sổ lượt engine',
-    not (Path(STATE) / 'resonance.sqlite3').exists()
-    and not (Path(STATE) / 'usage-events.jsonl').exists(),
-)
-(B / 'workflows' / 'wf.md').write_text(
-    '---\ntype: workflow\nname: WF\nslug: wf\nstatus: active\ngroup: Content\n'
-    'steps: []\n---\nmô tả\n',
-    encoding='utf-8',
-)
-r = meta(B, 'wf', kind='workflow', group='Nội dung')
-check(
-    '12 workflow vẫn chuyển nhóm như cũ',
-    r.json().get('group') == 'Nội dung'
-    and main._read_md(B / 'workflows' / 'wf.md')[0].get('group') == 'Nội dung'
-    and 'tags' not in r.json(),
-    r.text,
-)
-r = meta(B, 'wf', kind='workflow', add_tags=J('X'))
-check(
-    '12 workflow không nhận tag (400)',
-    r.status_code == 400 and r.json().get('code') == 'tags_not_for_kind',
-    r.text,
-)
-
-# ============================================================ Review vòng 1: R1 đến R4
-# R1. Dữ liệu ĐANG CÓ vượt giới hạn tag mới (nhóm cũ dài hơn 40 ký tự, file có hơn 20 tag) không bị cắt hay
-# xoá khi người dùng chỉ ghim, lưu form, nhập gói hay tải lại. Kiểm metadata nguồn trong file, không chỉ HTTP 200.
-B4 = brain_moi('naota-tags-r1-')
-DAI = 'Marketing noi dung cho thi truong quoc te 2026'  # 46 ký tự, hợp lệ
-viet(
-    B4,
-    'dai',
-    f'type: agent\nname: Dài\nslug: dai\nrole: x\ngroup: {DAI}\nmodel: sonnet\n',
-    'Thân dài.',
-)
-viet(
-    B4,
-    'thuong',
-    'type: agent\nname: Thường\nslug: thuong\nrole: x\ngroup: Marketing\n',
-    'Thân thường.',
-)
-check('R1 nhóm cũ dài đọc thành đúng một tag (không bị lọc mất)', mot(B4, 'dai')['tags'] == [DAI])
-r = meta(B4, 'dai', pinned='1')
-m, body = doc(B4, 'dai')
-check(
-    'R1 ghim agent nhóm cũ dài: giữ nguyên tag và gương group trong file',
-    r.status_code == 200
-    and m.get('tags') == [DAI]
-    and m.get('group') == DAI
-    and body == 'Thân dài.',
-    (r.text, m),
-)
-r = client.post(
-    '/agents',
-    data={'brain': str(B4), 'slug': 'dai', 'name': 'Dài 2', 'role': 'y', 'model': 'sonnet'},
-)
-m, _ = doc(B4, 'dai')
-check(
-    'R1 lưu form không gửi tags: giữ nguyên tag dài',
-    r.status_code == 200
-    and m.get('tags') == [DAI]
-    and m.get('group') == DAI
-    and m.get('name') == 'Dài 2',
-    (r.text, m),
-)
-check('R1 tải lại (F5) vẫn đúng tag dài', mot(B4, 'dai')['tags'] == [DAI])
-meta(B4, 'thuong', pinned='1')
-check(
-    'R1 đối chứng: tên thường qua cùng đường vẫn đúng',
-    doc(B4, 'thuong')[0].get('tags') == ['Marketing'],
-)
-r = meta(B4, 'dai', remove_tags=J(DAI))
-check(
-    'R1 bỏ được tag cũ dài (so theo khoá, không áp giới hạn độ dài)',
-    r.status_code == 200 and r.json()['tags'] == [],
-    r.text,
-)
-r = meta(B4, 'dai', add_tags=J(DAI))
-check(
-    'R1 THÊM MỚI tag dài vẫn bị từ chối (giới hạn chỉ cho đầu vào mới)',
-    r.status_code == 400 and r.json().get('code') == 'tag_too_long',
-    r.text,
-)
-viet(B4, 'dai2', f'type: agent\nname: Dài 2\nslug: dai2\nrole: x\ngroup: {DAI}\n', 'Thân.')
-r = client.post(
-    '/agents/tags/rename', data={'brain': str(B4), 'from_tag': DAI, 'to_tag': 'Marketing QT'}
-)
-check(
-    'R1 đổi tên được tag cũ dài sang tên hợp lệ',
-    r.status_code == 200 and doc(B4, 'dai2')[0]['tags'] == ['Marketing QT'],
-    r.text,
-)
-viet(B4, 'dai3', f'type: agent\nname: Dài 3\nslug: dai3\nrole: x\ngroup: {DAI}\n', 'Thân.')
-r = client.post('/agents/tags/delete', data={'brain': str(B4), 'tag': DAI})
-check('R1 xoá được tag cũ dài', r.status_code == 200 and doc(B4, 'dai3')[0]['tags'] == [], r.text)
-B5 = brain_moi('naota-tags-r1-nhap-')
-cu = f'---\ntype: agent\nname: Gói dài\nslug: goi-dai\nrole: x\ngroup: {DAI}\n---\nthân\n'.encode(
-    'utf-8'
-)
-share_bundle.import_bundle(
-    cu,
-    'goi-dai.md',
-    agents_dir=B5 / 'agents',
-    workflows_dir=B5 / 'workflows',
-    skills_root=B5 / 'skills',
-)
-meta(B5, 'goi-dai', pinned='1')
-check(
-    'R1 nhập gói cũ có nhóm dài rồi ghim: giữ đúng tag',
-    doc(B5, 'goi-dai')[0].get('tags') == [DAI] and mot(B5, 'goi-dai')['tags'] == [DAI],
-)
-NHIEU = [f't{i:02d}' for i in range(25)]
-viet(
-    B4,
-    'nhieu',
-    'type: agent\nname: Nhiều\nslug: nhieu\nrole: x\ntags:\n' + ''.join(f'- {x}\n' for x in NHIEU),
-    'Thân.',
-)
-check('R1 file có 25 tag: đọc đủ 25, không cắt', mot(B4, 'nhieu')['tags'] == NHIEU)
-meta(B4, 'nhieu', pinned='1')
-client.post('/agents', data={'brain': str(B4), 'slug': 'nhieu', 'name': 'Nhiều', 'role': 'z'})
-check(
-    'R1 ghim rồi lưu form: file vẫn đủ 25 tag',
-    doc(B4, 'nhieu')[0].get('tags') == NHIEU,
-    doc(B4, 'nhieu')[0].get('tags'),
-)
-r = meta(B4, 'nhieu', add_tags=J('moi'))
-check(
-    'R1 thêm tag thứ 26: từ chối, không đổi file',
-    r.status_code == 400
-    and r.json().get('code') == 'too_many_tags'
-    and doc(B4, 'nhieu')[0].get('tags') == NHIEU,
-    r.text,
-)
-r = meta(B4, 'nhieu', add_tags=J('T05'))
-check(
-    'R1 thêm tag đã có (khác hoa thường) khi đang quá 20: không lỗi, không đổi',
-    r.status_code == 200 and r.json()['tags'] == NHIEU,
-    r.text,
-)
-r = meta(B4, 'nhieu', remove_tags=J('t00'))
-check(
-    'R1 bỏ tag khi đang quá 20 luôn được',
-    r.status_code == 200 and r.json()['tags'] == NHIEU[1:],
-    r.text,
-)
-
-# R2 + R3. Dữ liệu API THẬT đưa vào mã thật của trang Cộng sự và Studio (tests/js/agent_tags_ui_probe.js).
-import subprocess  # noqa: E402
-
-B6 = brain_moi('naota-tags-r3-')
-NFD = 'Viết'
-for slug, tgs in (
-    ('a', ['Straße']),
-    ('b', ['STRASSE']),
-    ('c', ['Viết']),
-    ('d', ['VIẾT']),
-    ('e', ['Viet']),
-    ('f', [NFD]),
-    ('g', ['__proto__', 'constructor', 'Marketing']),
-    ('h', ['constructor']),
-):
-    client.post(
-        '/agents',
-        data={
-            'brain': str(B6),
-            'slug': slug,
-            'name': slug.upper(),
-            'role': 'x',
-            'tags': json.dumps(tgs, ensure_ascii=False),
-        },
-    )
-api = client.get('/agents', params={'brain': str(B6), 'prompt': '0'}).json()
-# .get: chạy được cả trên mã chưa có `tag_keys` (đối chứng head cũ) để các ca sau vẫn chạy; thiếu thì ca này hỏng.
-khoa = {a['slug']: a.get('tag_keys') for a in api['agents']}
-check(
-    'R3 API trả khoá host: Straße và STRASSE cùng khoá casefold',
-    khoa['a'] == khoa['b'] == ['strasse'],
-    khoa,
-)
-check(
-    'R3 API: Viết, VIẾT, Viết dạng NFD cùng khoá; Viet khác',
-    khoa['c'] == khoa['d'] == khoa['f'] and khoa['e'] != khoa['c'],
-    khoa,
-)
-check(
-    'R2 API nhận và trả nguyên tag __proto__, constructor',
-    mot(B6, 'g')['tags'] == ['__proto__', 'constructor', 'Marketing'],
-)
-p = subprocess.run(
-    ['node', str(Path(ROOT) / 'tests' / 'js' / 'agent_tags_ui_probe.js')],
-    input=json.dumps(api),
-    capture_output=True,
-    text=True,
-    encoding='utf-8',
-    timeout=60,
-)
-try:
-    ui = json.loads(p.stdout)
-except ValueError:
-    ui = None
-check(
-    'R2/R3 probe giao diện chạy được trên dữ liệu API',
-    ui is not None,
-    (p.returncode, p.stderr[-400:]),
-)
-if ui:
-    # Kỳ vọng: nhóm agent theo khoá SERVER đã trả.
-    theo_server = {}
-    for a in api['agents']:
-        for k in (
-            agent_tags.tag_key(x) for x in a['tags']
-        ):  # khoá server tính lại từ tên, không cần API trả
-            theo_server.setdefault(k, set()).add(a['slug'])
-    ws = {b.get('key'): b['n'] for b in ui['workspace']['buckets']}
-    st = {b.get('key'): b['n'] for b in ui['studio']['buckets']}
+    writers = [threading.Thread(target=add_ten_tags, args=(prefix,)) for prefix in ('a', 'b')]
+    for writer in writers:
+        writer.start()
+    for writer in writers:
+        writer.join()
+    final_tags = stored_tags(BRAIN_A, 'dua') or []
+    expected = {f'{prefix}{index}' for prefix in 'ab' for index in range(10)}
     check(
-        'R3 Cộng sự đếm đúng theo khoá server (Straße/STRASSE = 2, Viết = 3, Viet = 1)',
-        ws == {k: len(v) for k, v in theo_server.items()},
-        ws,
+        "8 hai 'tab' thêm tag cùng lúc: không mất tag nào",
+        not errors and set(final_tags) == expected,
+        (len(final_tags), errors),
     )
-    check('R3 Studio đếm giống hệt Cộng sự và server', st == ws, st)
+
+    for slug, name in (('loi-a', 'LA'), ('loi-b', 'LB')):
+        write_agent(BRAIN_A, slug, agent_frontmatter(name, slug, tags=['Hỏng']))
+    real_write = main._write_md
+
+    def disk_full_for_b(path, meta, body):
+        if Path(path).stem == 'loi-b':
+            raise OSError('đĩa đầy')
+        return real_write(path, meta, body)
+
+    main._write_md = disk_full_for_b
+    reply = delete_tag(BRAIN_A, 'Hỏng')
+    main._write_md = real_write
+    outcome = reply.json()
     check(
-        'R3 lọc theo khoá ra đúng tập agent của server (Cộng sự và Studio)',
-        all(
-            sorted(theo_server[k])
-            == ui['workspace']['filter'].get(k)
-            == ui['studio']['filter'].get(k)
-            for k in theo_server
-        ),
-        ui['workspace']['filter'],
+        '8 lỗi ghi giữa chừng: không báo thành công, nói rõ đã làm và chưa làm',
+        reply.status_code == 500
+        and outcome['ok'] is False
+        and outcome['changed'] == ['loi-a']
+        and [failure['slug'] for failure in outcome['failed']] == ['loi-b']
+        and outcome.get('error'),
+        reply.text,
+    )
+    check('8 file lỗi giữ nguyên tag', read_agent(BRAIN_A, 'loi-b')[0]['tags'] == ['Hỏng'])
+    write_agent(BRAIN_A, 'yaml-hong', 'type: agent\nname: [hỏng\nrole: x\n')
+    reply = post_meta(BRAIN_A, 'yaml-hong', add_tags=as_json('X'))
+    raw_file = (BRAIN_A / 'agents' / 'yaml-hong.md').read_text(encoding='utf-8')
+    check(
+        '8 frontmatter hỏng: từ chối, không xoá sạch khoá',
+        reply.status_code == 422 and 'name: [hỏng' in raw_file,
+        reply.text,
+    )
+
+
+def normalisation_unicode_and_special_characters():
+    """Section 9."""
+    tricky = 'a: b # c [d] \'e\' "f" <script>x</script>'
+    reply = post_meta(
+        BRAIN_A, 'nd', tags=as_json('  Viết   nội\tdung ', 'viết nội dung', 'Viet noi dung', tricky)
+    )
+    saved = reply.json().get('tags')
+    check(
+        '9 gộp khoảng trắng, bỏ trùng hoa thường, giữ dấu (Viết khác Viet)',
+        saved[:2] == ['Viết nội dung', 'Viet noi dung'],
+        saved,
     )
     check(
-        "R3 lọc theo TÊN 'STRASSE' cũng ra cả hai agent",
-        ui['workspace']['filterByName'].get('STRASSE') == ['a', 'b'],
-        ui['workspace']['filterByName'],
+        '9 ký tự đặc biệt qua YAML khứ hồi nguyên vẹn',
+        read_agent(BRAIN_A, 'nd')[0]['tags'][2] == tricky and saved[2] == tricky,
+    )
+    post_meta(BRAIN_A, 'nd', tags=as_json('Viết'))
+    reply = post_meta(BRAIN_A, 'nd', add_tags=as_json(VIET_NFD))
+    check('9 NFD và NFC là một tag', reply.json().get('tags') == ['Viết'], reply.text)
+    reply = post_meta(BRAIN_A, 'nd', add_tags=as_json('x' * 41))
+    check(
+        '9 tag quá 40 ký tự: 400 tag_too_long',
+        reply.status_code == 400 and reply.json().get('code') == 'tag_too_long',
+        reply.text,
+    )
+    reply = post_meta(BRAIN_A, 'nd', add_tags='không-phải-json[')
+    check(
+        '9 chuỗi đơn được nhận như một tag',
+        reply.status_code == 200 and 'không-phải-json[' in reply.json()['tags'],
+        reply.text,
+    )
+
+
+def export_and_import_bundles():
+    """Section 10, plus the capability index line."""
+    post_meta(BRAIN_A, 'mk', tags=as_json('Marketing', 'Viết nội dung'))
+    archive, _filename = share_bundle.build_bundle(
+        'agent',
+        'mk',
+        agents_dir=BRAIN_A / 'agents',
+        workflows_dir=BRAIN_A / 'workflows',
+        skills_root=BRAIN_A / 'skills',
+    )
+    target = new_brain('naota-tags-c-')
+    import_into(target, archive, 'goi.zip')
+    check(
+        '10 xuất/nhập vòng kín giữ đủ tag',
+        listed_agent(target, 'mk')['tags'] == ['Marketing', 'Viết nội dung'],
+    )
+    import_into(target, legacy_bundle('Gói cũ', 'goi-cu', 'Bán hàng'), 'goi-cu.md')
+    check(
+        '10 nhập gói cũ: group thành đúng một tag',
+        listed_agent(target, 'goi-cu')['tags'] == ['Bán hàng'],
+    )
+    post_meta(target, 'goi-cu', pinned='1')
+    post_meta(target, 'goi-cu', pinned='0')
+    check(
+        '10 gói cũ chuyển đúng một lần (lưu hai lần không nhân đôi)',
+        read_agent(target, 'goi-cu')[0]['tags'] == ['Bán hàng'],
+    )
+    index_text = main._render_naota_index(main._gather_capabilities(str(BRAIN_A)))
+    check('chỉ mục ghi tag trên dòng agent', 'tags: Marketing, Viết nội dung' in index_text)
+
+
+def tags_leave_resonance_alone_and_workflows_unchanged():
+    """Sections 11-12."""
+    check('11 gắn/bỏ/đổi tên/xoá tag không chạm Cộng hưởng hay engine', touched == [], touched)
+    state_dir = Path(STATE)
+    check(
+        '11 không tạo kho Cộng hưởng hay sổ lượt engine',
+        not (state_dir / 'resonance.sqlite3').exists()
+        and not (state_dir / 'usage-events.jsonl').exists(),
+    )
+    workflow = BRAIN_A / 'workflows' / 'wf.md'
+    workflow.write_text(
+        '---\ntype: workflow\nname: WF\nslug: wf\nstatus: active\ngroup: Content\n'
+        'steps: []\n---\nmô tả\n',
+        encoding='utf-8',
+    )
+    reply = post_meta(BRAIN_A, 'wf', kind='workflow', group='Nội dung')
+    check(
+        '12 workflow vẫn chuyển nhóm như cũ',
+        reply.json().get('group') == 'Nội dung'
+        and main._read_md(workflow)[0].get('group') == 'Nội dung'
+        and 'tags' not in reply.json(),
+        reply.text,
+    )
+    reply = post_meta(BRAIN_A, 'wf', kind='workflow', add_tags=as_json('X'))
+    check(
+        '12 workflow không nhận tag (400)',
+        reply.status_code == 400 and reply.json().get('code') == 'tags_not_for_kind',
+        reply.text,
+    )
+
+
+# Review round 1, R1: data that ALREADY exceeds the new limits (a legacy group over 40 characters,
+# a file with more than 20 tags) must survive pinning, form saves, bundle import and reloads. The
+# checks read the metadata stored in the file, not just the HTTP status.
+LONG_GROUP = 'Marketing noi dung cho thi truong quoc te 2026'  # 46 characters, still valid
+MANY_TAGS = [f't{index:02d}' for index in range(25)]
+
+
+def existing_data_over_the_limits_survives():
+    brain = new_brain('naota-tags-r1-')
+    write_agent(
+        brain,
+        'dai',
+        agent_frontmatter('Dài', 'dai', group=LONG_GROUP, extra='model: sonnet\n'),
+        'Thân dài.',
+    )
+    write_agent(
+        brain, 'thuong', agent_frontmatter('Thường', 'thuong', group='Marketing'), 'Thân thường.'
     )
     check(
-        'R2/R3 dấu tick bộ chọn đúng khoá của chính agent (kể cả __proto__, constructor)',
-        ui['workspace']['ticks'] is not None
-        and all(
-            sorted(agent_tags.tag_key(x) for x in a['tags'])
-            == ui['workspace']['ticks'].get(a['slug'])
-            for a in api['agents']
-        ),
-        ui['workspace']['ticks'],
+        'R1 nhóm cũ dài đọc thành đúng một tag (không bị lọc mất)',
+        listed_agent(brain, 'dai')['tags'] == [LONG_GROUP],
+    )
+    reply = post_meta(brain, 'dai', pinned='1')
+    meta, body = read_agent(brain, 'dai')
+    check(
+        'R1 ghim agent nhóm cũ dài: giữ nguyên tag và gương group trong file',
+        reply.status_code == 200
+        and meta.get('tags') == [LONG_GROUP]
+        and meta.get('group') == LONG_GROUP
+        and body == 'Thân dài.',
+        (reply.text, meta),
+    )
+    reply = save_form(brain, slug='dai', name='Dài 2', role='y', model='sonnet')
+    meta, _ = read_agent(brain, 'dai')
+    check(
+        'R1 lưu form không gửi tags: giữ nguyên tag dài',
+        reply.status_code == 200
+        and meta.get('tags') == [LONG_GROUP]
+        and meta.get('group') == LONG_GROUP
+        and meta.get('name') == 'Dài 2',
+        (reply.text, meta),
+    )
+    check('R1 tải lại (F5) vẫn đúng tag dài', listed_agent(brain, 'dai')['tags'] == [LONG_GROUP])
+    post_meta(brain, 'thuong', pinned='1')
+    check(
+        'R1 đối chứng: tên thường qua cùng đường vẫn đúng',
+        stored_tags(brain, 'thuong') == ['Marketing'],
+    )
+    reply = post_meta(brain, 'dai', remove_tags=as_json(LONG_GROUP))
+    check(
+        'R1 bỏ được tag cũ dài (so theo khoá, không áp giới hạn độ dài)',
+        reply.status_code == 200 and reply.json()['tags'] == [],
+        reply.text,
+    )
+    reply = post_meta(brain, 'dai', add_tags=as_json(LONG_GROUP))
+    check(
+        'R1 THÊM MỚI tag dài vẫn bị từ chối (giới hạn chỉ cho đầu vào mới)',
+        reply.status_code == 400 and reply.json().get('code') == 'tag_too_long',
+        reply.text,
+    )
+    write_agent(brain, 'dai2', agent_frontmatter('Dài 2', 'dai2', group=LONG_GROUP), 'Thân.')
+    reply = rename_tag(brain, LONG_GROUP, 'Marketing QT')
+    check(
+        'R1 đổi tên được tag cũ dài sang tên hợp lệ',
+        reply.status_code == 200 and read_agent(brain, 'dai2')[0]['tags'] == ['Marketing QT'],
+        reply.text,
+    )
+    write_agent(brain, 'dai3', agent_frontmatter('Dài 3', 'dai3', group=LONG_GROUP), 'Thân.')
+    reply = delete_tag(brain, LONG_GROUP)
+    check(
+        'R1 xoá được tag cũ dài',
+        reply.status_code == 200 and read_agent(brain, 'dai3')[0]['tags'] == [],
+        reply.text,
+    )
+    imported = new_brain('naota-tags-r1-nhap-')
+    import_into(imported, legacy_bundle('Gói dài', 'goi-dai', LONG_GROUP), 'goi-dai.md')
+    post_meta(imported, 'goi-dai', pinned='1')
+    check(
+        'R1 nhập gói cũ có nhóm dài rồi ghim: giữ đúng tag',
+        stored_tags(imported, 'goi-dai') == [LONG_GROUP]
+        and listed_agent(imported, 'goi-dai')['tags'] == [LONG_GROUP],
+    )
+
+    write_agent(brain, 'nhieu', agent_frontmatter('Nhiều', 'nhieu', tags=MANY_TAGS), 'Thân.')
+    check(
+        'R1 file có 25 tag: đọc đủ 25, không cắt', listed_agent(brain, 'nhieu')['tags'] == MANY_TAGS
+    )
+    post_meta(brain, 'nhieu', pinned='1')
+    save_form(brain, slug='nhieu', name='Nhiều', role='z')
+    check(
+        'R1 ghim rồi lưu form: file vẫn đủ 25 tag',
+        stored_tags(brain, 'nhieu') == MANY_TAGS,
+        stored_tags(brain, 'nhieu'),
+    )
+    reply = post_meta(brain, 'nhieu', add_tags=as_json('moi'))
+    check(
+        'R1 thêm tag thứ 26: từ chối, không đổi file',
+        reply.status_code == 400
+        and reply.json().get('code') == 'too_many_tags'
+        and stored_tags(brain, 'nhieu') == MANY_TAGS,
+        reply.text,
+    )
+    reply = post_meta(brain, 'nhieu', add_tags=as_json('T05'))
+    check(
+        'R1 thêm tag đã có (khác hoa thường) khi đang quá 20: không lỗi, không đổi',
+        reply.status_code == 200 and reply.json()['tags'] == MANY_TAGS,
+        reply.text,
+    )
+    reply = post_meta(brain, 'nhieu', remove_tags=as_json('t00'))
+    check(
+        'R1 bỏ tag khi đang quá 20 luôn được',
+        reply.status_code == 200 and reply.json()['tags'] == MANY_TAGS[1:],
+        reply.text,
+    )
+
+
+def run_ui_probe(api_payload):
+    """Feed the GET /agents payload to tests/js/agent_tags_ui_probe.js and parse what it prints."""
+    probe = subprocess.run(
+        ['node', str(Path(ROOT) / 'tests' / 'js' / 'agent_tags_ui_probe.js')],
+        input=json.dumps(api_payload),
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+        timeout=60,
+    )
+    try:
+        return probe, json.loads(probe.stdout)
+    except ValueError:
+        return probe, None
+
+
+def ui_and_server_agree_on_tag_keys():
+    """R2 + R3: real API data run through the real tag code of the Workspace and Studio pages."""
+    brain = new_brain('naota-tags-r3-')
+    seeded = (
+        ('a', ['Straße']),
+        ('b', ['STRASSE']),
+        ('c', ['Viết']),
+        ('d', ['VIẾT']),
+        ('e', ['Viet']),
+        ('f', [VIET_NFD]),
+        ('g', ['__proto__', 'constructor', 'Marketing']),
+        ('h', ['constructor']),
+    )
+    for slug, tags in seeded:
+        save_form(
+            brain, slug=slug, name=slug.upper(), role='x', tags=json.dumps(tags, ensure_ascii=False)
+        )
+    api = client.get('/agents', params={'brain': str(brain), 'prompt': '0'}).json()
+    # .get keeps this runnable on code without `tag_keys` (the old head used as a control), so the
+    # later cases still run; a missing key only fails this case.
+    keys = {agent['slug']: agent.get('tag_keys') for agent in api['agents']}
+    check(
+        'R3 API trả khoá host: Straße và STRASSE cùng khoá casefold',
+        keys['a'] == keys['b'] == ['strasse'],
+        keys,
     )
     check(
-        'R2 tag __proto__ và constructor được đếm, không làm hỏng prototype',
-        ws.get('__proto__') == 1 and ws.get('constructor') == 2 and ui['prototypeClean'],
-        ws,
+        'R3 API: Viết, VIẾT, Viết dạng NFD cùng khoá; Viet khác',
+        keys['c'] == keys['d'] == keys['f'] and keys['e'] != keys['c'],
+        keys,
     )
-r = meta(B6, 'a', remove_tags=J('STRASSE'))
-check(
-    "R3 server bỏ 'STRASSE' trên agent mang 'Straße' (cùng khoá với giao diện)",
-    r.json().get('tags') == [],
-    r.text,
-)
-r = client.post(
-    '/agents/tags/rename', data={'brain': str(B6), 'from_tag': 'viết', 'to_tag': 'Viết bài'}
-)
-check(
-    'R3 đổi tên theo khoá: Viết, VIẾT, NFD cùng đổi; Viet giữ nguyên',
-    sorted(r.json()['changed']) == ['c', 'd', 'f']
-    and doc(B6, 'e')[0]['tags'] == ['Viet']
-    and r.json().get('tag_key') == agent_tags.tag_key('Viết bài'),
-    r.text,
-)
-
-# R4. I/O của các đường tag chạy ở worker: event loop vẫn phản hồi khi đĩa chậm. Ghi chậm là GIẢ LẬP
-# (sleep trong _write_md), không phải số đo máy thật.
-B7 = brain_moi('naota-tags-r4-')
-for i in range(3):
-    viet(
-        B7,
-        f'cham{i}',
-        f'type: agent\nname: C{i}\nslug: cham{i}\nrole: x\ntags:\n- Chậm\n',
-        f'Thân {i}.',
+    check(
+        'R2 API nhận và trả nguyên tag __proto__, constructor',
+        listed_agent(brain, 'g')['tags'] == ['__proto__', 'constructor', 'Marketing'],
     )
-import time  # noqa: E402
+    probe, ui = run_ui_probe(api)
+    check(
+        'R2/R3 probe giao diện chạy được trên dữ liệu API',
+        ui is not None,
+        (probe.returncode, probe.stderr[-400:]),
+    )
+    if ui:
+        # Expected grouping: agents bucketed by the key the SERVER computes from each tag name,
+        # recomputed here so the API does not need to return it.
+        server_buckets = {}
+        for agent in api['agents']:
+            for key in (agent_tags.tag_key(tag) for tag in agent['tags']):
+                server_buckets.setdefault(key, set()).add(agent['slug'])
+        workspace, studio = ui['workspace'], ui['studio']
+        workspace_counts = {bucket.get('key'): bucket['n'] for bucket in workspace['buckets']}
+        studio_counts = {bucket.get('key'): bucket['n'] for bucket in studio['buckets']}
+        check(
+            'R3 Cộng sự đếm đúng theo khoá server (Straße/STRASSE = 2, Viết = 3, Viet = 1)',
+            workspace_counts == {key: len(slugs) for key, slugs in server_buckets.items()},
+            workspace_counts,
+        )
+        check(
+            'R3 Studio đếm giống hệt Cộng sự và server',
+            studio_counts == workspace_counts,
+            studio_counts,
+        )
+        check(
+            'R3 lọc theo khoá ra đúng tập agent của server (Cộng sự và Studio)',
+            all(
+                sorted(slugs) == workspace['filter'].get(key) == studio['filter'].get(key)
+                for key, slugs in server_buckets.items()
+            ),
+            workspace['filter'],
+        )
+        check(
+            "R3 lọc theo TÊN 'STRASSE' cũng ra cả hai agent",
+            workspace['filterByName'].get('STRASSE') == ['a', 'b'],
+            workspace['filterByName'],
+        )
+        ticks = workspace['ticks']
+        check(
+            'R2/R3 dấu tick bộ chọn đúng khoá của chính agent (kể cả __proto__, constructor)',
+            ticks is not None
+            and all(
+                sorted(agent_tags.tag_key(tag) for tag in agent['tags']) == ticks.get(agent['slug'])
+                for agent in api['agents']
+            ),
+            ticks,
+        )
+        check(
+            'R2 tag __proto__ và constructor được đếm, không làm hỏng prototype',
+            workspace_counts.get('__proto__') == 1
+            and workspace_counts.get('constructor') == 2
+            and ui['prototypeClean'],
+            workspace_counts,
+        )
+    reply = post_meta(brain, 'a', remove_tags=as_json('STRASSE'))
+    check(
+        "R3 server bỏ 'STRASSE' trên agent mang 'Straße' (cùng khoá với giao diện)",
+        reply.json().get('tags') == [],
+        reply.text,
+    )
+    reply = rename_tag(brain, 'viết', 'Viết bài')
+    check(
+        'R3 đổi tên theo khoá: Viết, VIẾT, NFD cùng đổi; Viet giữ nguyên',
+        sorted(reply.json()['changed']) == ['c', 'd', 'f']
+        and read_agent(brain, 'e')[0]['tags'] == ['Viet']
+        and reply.json().get('tag_key') == agent_tags.tag_key('Viết bài'),
+        reply.text,
+    )
 
-_goc2 = main._write_md
 
+class LoopLagMeter:
+    """Wakes every 20 ms and records how late each wake-up was; a blocked loop shows up as lag."""
 
-def _ghi_cham(path, m, body):
-    time.sleep(0.08)
-    return _goc2(path, m, body)
+    def __init__(self):
+        self.lags = []
+        self._stopped = False
+        self._task = None
 
+    def start(self):
+        self._task = asyncio.create_task(self._beat())
 
-async def _do_tre(coro):
-    tre, dung = [], [False]
-
-    async def nhip():
-        while not dung[0]:
-            t0 = time.perf_counter()
+    async def _beat(self):
+        while not self._stopped:
+            started = time.perf_counter()
             await asyncio.sleep(0.02)
-            tre.append(time.perf_counter() - t0 - 0.02)
+            self.lags.append(time.perf_counter() - started - 0.02)
 
-    tk = asyncio.create_task(nhip())
-    # Cho nhịp đo CHẠY TRƯỚC (đang ngủ 20 ms) rồi mới gọi route: route đồng bộ chặn loop thì nhịp đó thức muộn
-    # và bị ghi lại. Không đợi ở đây thì route cũ chạy xong trước khi nhịp bắt đầu, không có mẫu nào.
+    async def stop(self):
+        self._stopped = True
+        await self._task
+
+
+async def measure_lag(coro):
+    meter = LoopLagMeter()
+    meter.start()
+    # Let the meter start its first 20 ms sleep BEFORE the route runs: a synchronous route then
+    # blocks the loop, the meter wakes late and the lag is recorded. Without this pause an old
+    # blocking route would finish before the meter ever ran, leaving no samples.
     await asyncio.sleep(0.005)
     try:
-        kq = await coro
+        result = await coro
     finally:
-        dung[0] = True
-        await tk
-    # Không có mẫu đo nào là phép đo hỏng, không phải "không trễ".
-    return kq, max(tre) if tre else float('inf')
+        await meter.stop()
+    # No samples means the measurement broke, not that there was no lag.
+    return result, max(meter.lags) if meter.lags else float('inf')
 
 
-main._write_md = _ghi_cham
-try:
-    resp, tre = asyncio.run(
-        _do_tre(main.agent_tag_rename(brain=str(B7), from_tag='Chậm', to_tag='Nhanh'))
-    )
-    j = json.loads(resp.body)
-    check(
-        f'R4 đổi tên 3 agent khi mỗi lần ghi chậm 80 ms: event loop trễ tối đa {tre * 1000:.0f} ms (< 60 ms)',
-        tre < 0.06 and sorted(j['changed']) == ['cham0', 'cham1', 'cham2'],
-        (tre, j),
-    )
-    resp, tre = asyncio.run(_do_tre(main.agent_tag_delete(brain=str(B7), tag='Nhanh')))
-    check(
-        f'R4 xoá tag 3 agent khi ghi chậm: event loop trễ tối đa {tre * 1000:.0f} ms (< 60 ms)',
-        tre < 0.06 and json.loads(resp.body)['ok'],
-        tre,
+def save_form_call(brain, slug, role):
+    """Call the save_agent route function directly, the way the edit form does."""
+    return main.save_agent(
+        name=slug.upper(),
+        role=role,
+        skills='',
+        model='',
+        slug=slug,
+        prompt='',
+        brain=str(brain),
+        model_provider='',
+        group=None,
+        avatar_shape=None,
+        avatar_palette=None,
+        avatar_color=None,
+        avatar_eye=None,
+        avatar_eye_color=None,
+        avatar_eye_size=None,
+        tags=None,
     )
 
-    def _cap(slug, **kw):
-        base = dict(
-            kind='agent',
-            slug=slug,
-            brain=str(B7),
-            pinned=None,
-            group=None,
-            tags=None,
-            add_tags=None,
-            remove_tags=None,
+
+def tag_io_runs_off_the_event_loop():
+    """R4: tag routes do their file I/O on a worker so the loop stays responsive on a slow disk.
+    The slow disk is SIMULATED with a sleep inside _write_md, it is not a hardware measurement."""
+    brain = new_brain('naota-tags-r4-')
+    for index in range(3):
+        write_agent(
+            brain,
+            f'cham{index}',
+            agent_frontmatter(f'C{index}', f'cham{index}', tags=['Chậm']),
+            f'Thân {index}.',
         )
-        base.update(kw)
-        return main.capability_meta(**base)
+    real_write = main._write_md
 
-    def _form(slug, role):
-        return main.save_agent(
-            name=slug.upper(),
-            role=role,
-            skills='',
-            model='',
-            slug=slug,
-            prompt='',
-            brain=str(B7),
-            model_provider='',
-            group=None,
-            avatar_shape=None,
-            avatar_palette=None,
-            avatar_color=None,
-            avatar_eye=None,
-            avatar_eye_color=None,
-            avatar_eye_size=None,
-            tags=None,
+    def slow_write(path, meta, body):
+        time.sleep(0.08)
+        return real_write(path, meta, body)
+
+    main._write_md = slow_write
+    try:
+        response, lag = asyncio.run(
+            measure_lag(main.agent_tag_rename(brain=str(brain), from_tag='Chậm', to_tag='Nhanh'))
         )
-
-    async def _xen(form_truoc):
-        a = _form('cham0', 'vai mới') if form_truoc else _cap('cham0', add_tags=J('Xen'))
-        b = _cap('cham0', add_tags=J('Xen')) if form_truoc else _form('cham0', 'vai mới')
-        return await asyncio.gather(a, b)
-
-    for form_truoc in (True, False):
-        meta(B7, 'cham0', tags='[]')
-        asyncio.run(_xen(form_truoc))
-        m, _ = doc(B7, 'cham0')
+        outcome = json.loads(response.body)
         check(
-            f"R4 form lưu xen với thêm tag ({'form trước' if form_truoc else 'tag trước'}): giữ cả vai mới lẫn tag",
-            m.get('tags') == ['Xen'] and m.get('role') == 'vai mới',
-            m,
+            f'R4 đổi tên 3 agent khi mỗi lần ghi chậm 80 ms: event loop trễ tối đa {lag * 1000:.0f} ms (< 60 ms)',
+            lag < 0.06 and sorted(outcome['changed']) == ['cham0', 'cham1', 'cham2'],
+            (lag, outcome),
         )
-    _goc3 = main._write_md
+        response, lag = asyncio.run(
+            measure_lag(main.agent_tag_delete(brain=str(brain), tag='Nhanh'))
+        )
+        check(
+            f'R4 xoá tag 3 agent khi ghi chậm: event loop trễ tối đa {lag * 1000:.0f} ms (< 60 ms)',
+            lag < 0.06 and json.loads(response.body)['ok'],
+            lag,
+        )
 
-    def _ghi_cham_hong(path, m, body):
-        if Path(path).stem == 'cham1':
-            raise OSError('đĩa đầy')
-        return _goc3(path, m, body)
+        async def interleave(form_first):
+            add_tag = capability_meta_call(brain, 'cham0', add_tags=as_json('Xen'))
+            save = save_form_call(brain, 'cham0', 'vai mới')
+            first, second = (save, add_tag) if form_first else (add_tag, save)
+            return await asyncio.gather(first, second)
 
-    for i in range(3):
-        meta(B7, f'cham{i}', tags=J('Lỗi'))
-    main._write_md = _ghi_cham_hong
-    resp, tre = asyncio.run(_do_tre(main.agent_tag_delete(brain=str(B7), tag='Lỗi')))
-    j = json.loads(resp.body)
-    check(
-        'R4 lỗi một phần trên worker vẫn báo đúng đã đổi và chưa đổi',
-        resp.status_code == 500
-        and j['changed'] == ['cham0', 'cham2']
-        and [f['slug'] for f in j['failed']] == ['cham1']
-        and doc(B7, 'cham1')[0]['tags'] == ['Lỗi'],
-        j,
-    )
-finally:
-    main._write_md = _goc2
+        for form_first in (True, False):
+            post_meta(brain, 'cham0', tags='[]')
+            asyncio.run(interleave(form_first))
+            meta, _ = read_agent(brain, 'cham0')
+            order = 'form trước' if form_first else 'tag trước'
+            check(
+                f'R4 form lưu xen với thêm tag ({order}): giữ cả vai mới lẫn tag',
+                meta.get('tags') == ['Xen'] and meta.get('role') == 'vai mới',
+                meta,
+            )
+        slow_writer = main._write_md
 
-# ============================================================ Review vòng 2: R5
-# Xoá agent và mọi thao tác ghi file agent đi tuần tự qua CÙNG một khoá, ở worker. Barrier xác định: giữ worker
-# ghi NGAY TRƯỚC _write_md (đã đọc file, đang giữ khoá), xoá qua API thật, nhả, đợi TẤT CẢ xong rồi mới kiểm
-# đĩa và GET /agents. Chỉ đợi sự kiện (có hạn giờ để không treo), không dùng sleep làm điều kiện đồng bộ.
-import httpx  # noqa: E402
+        def slow_and_full_for_one(path, meta, body):
+            if Path(path).stem == 'cham1':
+                raise OSError('đĩa đầy')
+            return slow_writer(path, meta, body)
 
-B8 = brain_moi('naota-tags-r5-')
-_goc5 = main._write_md
-
-
-def _seed5(slug, tags):
-    viet(
-        B8,
-        slug,
-        f'type: agent\nname: {slug}\nslug: {slug}\nrole: x\ntags:\n'
-        + ''.join(f'- {t}\n' for t in tags),
-    )
-
-
-def _ma(r):
-    return getattr(r, 'status_code', None) or f'{type(r).__name__}: {r}'[:120]
+        for index in range(3):
+            post_meta(brain, f'cham{index}', tags=as_json('Lỗi'))
+        main._write_md = slow_and_full_for_one
+        response, lag = asyncio.run(measure_lag(main.agent_tag_delete(brain=str(brain), tag='Lỗi')))
+        outcome = json.loads(response.body)
+        check(
+            'R4 lỗi một phần trên worker vẫn báo đúng đã đổi và chưa đổi',
+            response.status_code == 500
+            and outcome['changed'] == ['cham0', 'cham2']
+            and [failure['slug'] for failure in outcome['failed']] == ['cham1']
+            and read_agent(brain, 'cham1')[0]['tags'] == ['Lỗi'],
+            outcome,
+        )
+    finally:
+        main._write_md = real_write
 
 
-def _aclient():
+# Review round 2, R5: deleting an agent and every write to an agent file are serialised on the
+# SAME lock, on a worker. The barrier is deterministic: hold the writer right BEFORE _write_md
+# (file already read, lock held), delete through the real API, release, wait for EVERYTHING, and
+# only then inspect the disk and GET /agents. Only events are awaited (with timeouts so nothing
+# hangs); sleeping is never used as a synchronisation condition.
+DELETE_BRAIN = new_brain('naota-tags-r5-')
+
+
+def seed_tagged(slug, tags):
+    write_agent(DELETE_BRAIN, slug, agent_frontmatter(slug, slug, tags=tags))
+
+
+def status_or_error(result):
+    return getattr(result, 'status_code', None) or f'{type(result).__name__}: {result}'[:120]
+
+
+def async_client():
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=main.app), base_url='http://127.0.0.1'
     )
 
 
-async def _danh_sach(ac):
-    return [
-        a['slug']
-        for a in (await ac.get('/agents', params={'brain': str(B8), 'prompt': '0'})).json()[
-            'agents'
-        ]
-    ]
+async def listed_slugs(async_http):
+    reply = await async_http.get('/agents', params={'brain': str(DELETE_BRAIN), 'prompt': '0'})
+    return [agent['slug'] for agent in reply.json()['agents']]
 
 
-async def _giu_ghi_roi_xoa(slug, goi_sua):
-    """Thao tác ghi `goi_sua(ac)` bị giữ ngay trước khi ghi file `slug`; trong lúc đó xoá agent qua API và đo
-    event loop. Trả chi tiết sau khi mọi thao tác đã xong."""
-    target = B8 / 'agents' / f'{slug}.md'
-    vao, nha = threading.Event(), threading.Event()
+def gate_for(target, original):
+    """Wrap `original` so a call on `target` signals `entered` and waits for `release`."""
+    entered, release = threading.Event(), threading.Event()
 
-    def giu(path, m, body):
+    def gated(path, *args, **kwargs):
         if Path(path) == target:
-            vao.set()
-            if not nha.wait(5):
+            entered.set()
+            if not release.wait(5):
                 raise RuntimeError('barrier R5 hết giờ')
-        return _goc5(path, m, body)
+        return original(path, *args, **kwargs)
 
-    tre, dung = [], [False]
+    return gated, entered, release
 
-    async def nhip():
-        while not dung[0]:
-            t0 = time.perf_counter()
-            await asyncio.sleep(0.02)
-            tre.append(time.perf_counter() - t0 - 0.02)
 
-    main._write_md = giu
+async def delete_while_write_is_held(slug, start_write):
+    """Hold the write started by `start_write(client)` just before it writes `slug`, delete the
+    agent through the API meanwhile while measuring the loop, then report once all is done."""
+    target = DELETE_BRAIN / 'agents' / f'{slug}.md'
+    real_write = main._write_md
+    gated, entered, release = gate_for(target, real_write)
+    meter = LoopLagMeter()
+    main._write_md = gated
     try:
-        async with _aclient() as ac:
-            sua = asyncio.create_task(goi_sua(ac))
-            toi_ghi = await asyncio.to_thread(vao.wait, 5)
-            xoa = asyncio.create_task(
-                ac.post('/agents/delete', data={'brain': str(B8), 'slug': slug})
+        async with async_client() as async_http:
+            write_task = asyncio.create_task(start_write(async_http))
+            reached_write = await asyncio.to_thread(entered.wait, 5)
+            delete_task = asyncio.create_task(
+                async_http.post('/agents/delete', data={'brain': str(DELETE_BRAIN), 'slug': slug})
             )
-            tk = asyncio.create_task(nhip())
-            # Trong 300 ms xoá phải ĐỢI khoá (worker kia đang giữ), event loop vẫn chạy nhịp đo.
-            await asyncio.wait({xoa}, timeout=0.3)
-            xoa_xong_khi_giu, con_file_khi_giu = xoa.done(), target.is_file()
-            dung[0] = True
-            await tk
-            nha.set()
-            r_sua, r_xoa = await asyncio.gather(sua, xoa, return_exceptions=True)
-            trong_ds = slug in await _danh_sach(ac)
+            meter.start()
+            # For 300 ms the delete has to WAIT for the lock the other worker holds, while the
+            # loop keeps serving the meter.
+            await asyncio.wait({delete_task}, timeout=0.3)
+            deleted_while_held = delete_task.done()
+            file_while_held = target.is_file()
+            await meter.stop()
+            release.set()
+            write_result, delete_result = await asyncio.gather(
+                write_task, delete_task, return_exceptions=True
+            )
+            still_listed = slug in await listed_slugs(async_http)
     finally:
-        nha.set()
-        main._write_md = _goc5
+        release.set()
+        main._write_md = real_write
+    lags = meter.lags
     return {
-        'toi_ghi': toi_ghi,
-        'sua': _ma(r_sua),
-        'xoa': _ma(r_xoa),
-        'xoa_xong_khi_giu': xoa_xong_khi_giu,
-        'con_file_khi_giu': con_file_khi_giu,
-        'mau': len(tre),
-        'tre_ms': round(max(tre) * 1000) if tre else None,
-        'file_cuoi': target.is_file(),
-        'trong_ds_cuoi': trong_ds,
+        'reached_write': reached_write,
+        'write': status_or_error(write_result),
+        'delete': status_or_error(delete_result),
+        'deleted_while_held': deleted_while_held,
+        'file_while_held': file_while_held,
+        'samples': len(lags),
+        'lag_ms': round(max(lags) * 1000) if lags else None,
+        'file_at_end': target.is_file(),
+        'listed_at_end': still_listed,
     }
 
 
-def _r5_dat(d):
-    # Đạt: thao tác ghi tới khoá trước nên ghi xong rồi xoá mới chạy; xoá không trả trước khi worker nhả; sau
-    # cùng agent vắng cả trên đĩa lẫn API; event loop có đủ mẫu đo và không bị chặn trong lúc xoá đợi khoá.
+def held_write_then_delete_passed(report):
+    # Pass: the write reached the lock first, so it finished before the delete ran; the delete did
+    # not return before the worker let go; afterwards the agent is gone from disk and API; and the
+    # loop produced enough samples without being blocked while the delete waited.
     return (
-        d['toi_ghi']
-        and d['sua'] == 200
-        and d['xoa'] == 200
-        and not d['xoa_xong_khi_giu']
-        and d['con_file_khi_giu']
-        and not d['file_cuoi']
-        and not d['trong_ds_cuoi']
-        and d['mau'] >= 5
-        and d['tre_ms'] is not None
-        and d['tre_ms'] < 60
+        report['reached_write']
+        and report['write'] == 200
+        and report['delete'] == 200
+        and not report['deleted_while_held']
+        and report['file_while_held']
+        and not report['file_at_end']
+        and not report['listed_at_end']
+        and report['samples'] >= 5
+        and report['lag_ms'] is not None
+        and report['lag_ms'] < 60
     )
 
 
-_ca5 = [
-    (
-        'đổi tên tag',
-        'r5-doi-ten',
-        ['Cũ5'],
-        lambda ac: ac.post(
-            '/agents/tags/rename', data={'brain': str(B8), 'from_tag': 'Cũ5', 'to_tag': 'Mới5'}
-        ),
-    ),
+def meta_request(slug, **fields):
+    data = {'kind': 'agent', 'slug': slug, 'brain': str(DELETE_BRAIN), **fields}
+    return lambda async_http: async_http.post('/capability/meta', data=data)
+
+
+def rename_request(old, new):
+    data = {'brain': str(DELETE_BRAIN), 'from_tag': old, 'to_tag': new}
+    return lambda async_http: async_http.post('/agents/tags/rename', data=data)
+
+
+HELD_WRITE_CASES = [
+    ('đổi tên tag', 'r5-doi-ten', ['Cũ5'], rename_request('Cũ5', 'Mới5')),
     (
         'xoá tag',
         'r5-xoa-tag',
         ['Bỏ5'],
-        lambda ac: ac.post('/agents/tags/delete', data={'brain': str(B8), 'tag': 'Bỏ5'}),
+        lambda async_http: async_http.post(
+            '/agents/tags/delete', data={'brain': str(DELETE_BRAIN), 'tag': 'Bỏ5'}
+        ),
     ),
     (
         '/capability/meta thêm tag',
         'r5-meta',
         ['A5'],
-        lambda ac: ac.post(
-            '/capability/meta',
-            data={'kind': 'agent', 'slug': 'r5-meta', 'brain': str(B8), 'add_tags': J('B5')},
-        ),
+        meta_request('r5-meta', add_tags=as_json('B5')),
     ),
-    (
-        '/capability/meta ghim',
-        'r5-ghim',
-        ['A5'],
-        lambda ac: ac.post(
-            '/capability/meta',
-            data={'kind': 'agent', 'slug': 'r5-ghim', 'brain': str(B8), 'pinned': '1'},
-        ),
-    ),
+    ('/capability/meta ghim', 'r5-ghim', ['A5'], meta_request('r5-ghim', pinned='1')),
     (
         'form lưu agent',
         'r5-form',
         ['A5'],
-        lambda ac: ac.post(
-            '/agents', data={'name': 'R5 Form', 'role': 'vai', 'slug': 'r5-form', 'brain': str(B8)}
+        lambda async_http: async_http.post(
+            '/agents',
+            data={'name': 'R5 Form', 'role': 'vai', 'slug': 'r5-form', 'brain': str(DELETE_BRAIN)},
         ),
     ),
     (
         'thêm link tài liệu của agent',
         'r5-link',
         ['A5'],
-        lambda ac: ac.post(
-            '/agents/r5-link/assets/links', data={'url': 'https://example.com/r5', 'brain': str(B8)}
+        lambda async_http: async_http.post(
+            '/agents/r5-link/assets/links',
+            data={'url': 'https://example.com/r5', 'brain': str(DELETE_BRAIN)},
         ),
     ),
 ]
-for ten, slug, tags, goi in _ca5:
-    _seed5(slug, tags)
-    d = asyncio.run(_giu_ghi_roi_xoa(slug, goi))
-    check(
-        f"R5 {ten} đang ghi + xoá agent: xoá đợi khoá, agent vắng trên đĩa và API sau cùng, "
-        f"event loop {d['mau']} mẫu, trễ tối đa {d['tre_ms']} ms",
-        _r5_dat(d),
-        d,
-    )
 
 
-async def _xoa_xong_truoc(slug, goi_sua):
-    """Thao tác ghi đã qua bước tìm file nhưng CHƯA vào khoá; xoá agent qua API chạy trọn trước; rồi mới nhả
-    thao tác ghi. Barrier đặt ở `_sua_meta_agent` (điểm vào khoá)."""
-    target = B8 / 'agents' / f'{slug}.md'
-    goc = main._sua_meta_agent
-    vao, nha = threading.Event(), threading.Event()
-
-    def cho(path, *a, **k):
-        if Path(path) == target:
-            vao.set()
-            if not nha.wait(5):
-                raise RuntimeError('barrier R5 hết giờ')
-        return goc(path, *a, **k)
-
-    main._sua_meta_agent = cho
+async def delete_finishes_before_write_enters_lock(slug, start_write):
+    """The write has located the file but NOT yet taken the lock; the API delete runs to the end
+    first, and only then is the write released. The gate sits on `_sua_meta_agent`, the point
+    where the lock is entered."""
+    target = DELETE_BRAIN / 'agents' / f'{slug}.md'
+    real_edit = main._sua_meta_agent
+    gated, entered, release = gate_for(target, real_edit)
+    main._sua_meta_agent = gated
     try:
-        async with _aclient() as ac:
-            sua = asyncio.create_task(goi_sua(ac))
-            toi = await asyncio.to_thread(vao.wait, 5)
-            r_xoa = await ac.post('/agents/delete', data={'brain': str(B8), 'slug': slug})
-            da_xoa = not target.is_file()
-            nha.set()
-            (r_sua,) = await asyncio.gather(sua, return_exceptions=True)
-            trong_ds = slug in await _danh_sach(ac)
+        async with async_client() as async_http:
+            write_task = asyncio.create_task(start_write(async_http))
+            reached = await asyncio.to_thread(entered.wait, 5)
+            delete_reply = await async_http.post(
+                '/agents/delete', data={'brain': str(DELETE_BRAIN), 'slug': slug}
+            )
+            gone_first = not target.is_file()
+            release.set()
+            (write_result,) = await asyncio.gather(write_task, return_exceptions=True)
+            still_listed = slug in await listed_slugs(async_http)
     finally:
-        nha.set()
-        main._sua_meta_agent = goc
-    j = r_sua.json() if hasattr(r_sua, 'json') else {}
+        release.set()
+        main._sua_meta_agent = real_edit
     return {
-        'toi': toi,
-        'xoa': _ma(r_xoa),
-        'da_xoa_truoc': da_xoa,
-        'sua': _ma(r_sua),
-        'j': j,
-        'file_cuoi': target.is_file(),
-        'trong_ds_cuoi': trong_ds,
+        'reached': reached,
+        'delete': status_or_error(delete_reply),
+        'gone_first': gone_first,
+        'write': status_or_error(write_result),
+        'body': write_result.json() if hasattr(write_result, 'json') else {},
+        'file_at_end': target.is_file(),
+        'listed_at_end': still_listed,
     }
 
 
-_seed5('r5-sau-meta', ['A5'])
-d = asyncio.run(
-    _xoa_xong_truoc(
-        'r5-sau-meta',
-        lambda ac: ac.post(
-            '/capability/meta',
-            data={'kind': 'agent', 'slug': 'r5-sau-meta', 'brain': str(B8), 'add_tags': J('B5')},
-        ),
+def delete_and_writes_share_one_lock():
+    for label, slug, tags, start_write in HELD_WRITE_CASES:
+        seed_tagged(slug, tags)
+        report = asyncio.run(delete_while_write_is_held(slug, start_write))
+        check(
+            f'R5 {label} đang ghi + xoá agent: xoá đợi khoá, agent vắng trên đĩa và API sau cùng, '
+            f'event loop {report["samples"]} mẫu, trễ tối đa {report["lag_ms"]} ms',
+            held_write_then_delete_passed(report),
+            report,
+        )
+
+    seed_tagged('r5-sau-meta', ['A5'])
+    report = asyncio.run(
+        delete_finishes_before_write_enters_lock(
+            'r5-sau-meta', meta_request('r5-sau-meta', add_tags=as_json('B5'))
+        )
     )
-)
-check(
-    'R5 xoá xong trước, /capability/meta cũ tới sau: 404 có kiểm soát, không tạo lại',
-    d['toi']
-    and d['xoa'] == 200
-    and d['da_xoa_truoc']
-    and d['sua'] == 404
-    and not d['file_cuoi']
-    and not d['trong_ds_cuoi'],
-    d,
-)
-_seed5('r5-sau-doi', ['Cũ6'])
-_seed5('r5-ban-doi', ['Cũ6'])
-d = asyncio.run(
-    _xoa_xong_truoc(
-        'r5-sau-doi',
-        lambda ac: ac.post(
-            '/agents/tags/rename', data={'brain': str(B8), 'from_tag': 'Cũ6', 'to_tag': 'Mới6'}
-        ),
+    check(
+        'R5 xoá xong trước, /capability/meta cũ tới sau: 404 có kiểm soát, không tạo lại',
+        report['reached']
+        and report['delete'] == 200
+        and report['gone_first']
+        and report['write'] == 404
+        and not report['file_at_end']
+        and not report['listed_at_end'],
+        report,
     )
-)
-check(
-    'R5 xoá xong giữa lúc đổi tên hàng loạt: agent đã xoá bỏ qua (không đổi, không lỗi), agent khác vẫn đổi',
-    d['toi']
-    and d['xoa'] == 200
-    and d['sua'] == 200
-    and d['j'].get('changed') == ['r5-ban-doi']
-    and d['j'].get('failed') == []
-    and not d['file_cuoi']
-    and not d['trong_ds_cuoi']
-    and doc(B8, 'r5-ban-doi')[0].get('tags') == ['Mới6'],
-    d,
-)
+    seed_tagged('r5-sau-doi', ['Cũ6'])
+    seed_tagged('r5-ban-doi', ['Cũ6'])
+    report = asyncio.run(
+        delete_finishes_before_write_enters_lock('r5-sau-doi', rename_request('Cũ6', 'Mới6'))
+    )
+    check(
+        'R5 xoá xong giữa lúc đổi tên hàng loạt: agent đã xoá bỏ qua (không đổi, không lỗi), agent khác vẫn đổi',
+        report['reached']
+        and report['delete'] == 200
+        and report['write'] == 200
+        and report['body'].get('changed') == ['r5-ban-doi']
+        and report['body'].get('failed') == []
+        and not report['file_at_end']
+        and not report['listed_at_end']
+        and stored_tags(DELETE_BRAIN, 'r5-ban-doi') == ['Mới6'],
+        report,
+    )
 
-# Tuần tự: xoá trước, thao tác cũ tới sau (tab khác còn hiện agent) không tạo lại file.
-_seed5('r5-tuan-tu', ['Cũ7'])
-r = client.post('/agents/delete', data={'brain': str(B8), 'slug': 'r5-tuan-tu'})
-r1 = meta(B8, 'r5-tuan-tu', add_tags=J('X7'))
-r2 = client.post(
-    '/agents/tags/rename', data={'brain': str(B8), 'from_tag': 'Cũ7', 'to_tag': 'Mới7'}
-)
-r3 = client.post('/agents/tags/delete', data={'brain': str(B8), 'tag': 'Cũ7'})
-r4 = client.post(
-    '/agents/r5-tuan-tu/assets/links', data={'url': 'https://example.com/x', 'brain': str(B8)}
-)
-check(
-    'R5 xoá rồi mới sửa tag, đổi tên, xoá tag, thêm link: 404 hay không đổi gì, không tạo lại agent',
-    r.status_code == 200
-    and r1.status_code == 404
-    and r2.json().get('changed') == []
-    and r2.json().get('ok')
-    and r3.json().get('changed') == []
-    and r4.status_code == 404
-    and not (B8 / 'agents' / 'r5-tuan-tu.md').exists()
-    and 'r5-tuan-tu' not in [a['slug'] for a in ds(B8)],
-    [r1.status_code, r2.text, r3.text, r4.status_code],
-)
+    # In sequence: delete first, then a stale action from another tab still showing the agent
+    # arrives; none of them may recreate the file.
+    seed_tagged('r5-tuan-tu', ['Cũ7'])
+    deleted = delete_agent(DELETE_BRAIN, 'r5-tuan-tu')
+    meta_reply = post_meta(DELETE_BRAIN, 'r5-tuan-tu', add_tags=as_json('X7'))
+    rename_reply = rename_tag(DELETE_BRAIN, 'Cũ7', 'Mới7')
+    delete_reply = delete_tag(DELETE_BRAIN, 'Cũ7')
+    link_reply = client.post(
+        '/agents/r5-tuan-tu/assets/links',
+        data={'url': 'https://example.com/x', 'brain': str(DELETE_BRAIN)},
+    )
+    check(
+        'R5 xoá rồi mới sửa tag, đổi tên, xoá tag, thêm link: 404 hay không đổi gì, không tạo lại agent',
+        deleted.status_code == 200
+        and meta_reply.status_code == 404
+        and rename_reply.json().get('changed') == []
+        and rename_reply.json().get('ok')
+        and delete_reply.json().get('changed') == []
+        and link_reply.status_code == 404
+        and not (DELETE_BRAIN / 'agents' / 'r5-tuan-tu.md').exists()
+        and 'r5-tuan-tu' not in [agent['slug'] for agent in listed(DELETE_BRAIN)],
+        [meta_reply.status_code, rename_reply.text, delete_reply.text, link_reply.status_code],
+    )
 
-# Đối chứng: đổi tên rồi xoá tuần tự vẫn xoá đúng; form tạo lại cùng tên sau khi xoá là TẠO MỚI (như main).
-_seed5('r5-doi-chung', ['Cũ8'])
-client.post('/agents/tags/rename', data={'brain': str(B8), 'from_tag': 'Cũ8', 'to_tag': 'Mới8'})
-r = client.post('/agents/delete', data={'brain': str(B8), 'slug': 'r5-doi-chung'})
-check(
-    'R5 đối chứng: đổi tên rồi xoá tuần tự, agent bị xoá',
-    r.status_code == 200 and not (B8 / 'agents' / 'r5-doi-chung.md').exists(),
-)
-r = client.post(
-    '/agents', data={'name': 'R5 Mới', 'role': 'vai mới', 'slug': 'r5-doi-chung', 'brain': str(B8)}
-)
-m, _ = doc(B8, 'r5-doi-chung')
-check(
-    'R5 đối chứng: form lưu sau khi xoá tạo agent mới, không mang tag hay vai cũ',
-    r.status_code == 200 and m.get('tags') == [] and m.get('role') == 'vai mới',
-    m,
-)
+    # Control: rename then delete in sequence still deletes; saving the form under the same slug
+    # afterwards CREATES a new agent (same as main).
+    seed_tagged('r5-doi-chung', ['Cũ8'])
+    rename_tag(DELETE_BRAIN, 'Cũ8', 'Mới8')
+    deleted = delete_agent(DELETE_BRAIN, 'r5-doi-chung')
+    check(
+        'R5 đối chứng: đổi tên rồi xoá tuần tự, agent bị xoá',
+        deleted.status_code == 200 and not (DELETE_BRAIN / 'agents' / 'r5-doi-chung.md').exists(),
+    )
+    recreated = client.post(
+        '/agents',
+        data={
+            'name': 'R5 Mới',
+            'role': 'vai mới',
+            'slug': 'r5-doi-chung',
+            'brain': str(DELETE_BRAIN),
+        },
+    )
+    meta, _ = read_agent(DELETE_BRAIN, 'r5-doi-chung')
+    check(
+        'R5 đối chứng: form lưu sau khi xoá tạo agent mới, không mang tag hay vai cũ',
+        recreated.status_code == 200 and meta.get('tags') == [] and meta.get('role') == 'vai mới',
+        meta,
+    )
 
-# ============================================================ Hàm thuần
-check(
-    'thuần: rename không có tag thì không đổi', agent_tags.rename(['A'], 'B', 'C') == (['A'], False)
-)
-check(
-    'thuần: tags chuỗi đơn trong file đọc thành một tag',
-    agent_tags.tags_of({'tags': 'Marketing'}) == ['Marketing'],
-)
-check('thuần: tags lạ (số) bỏ qua khi đọc', agent_tags.tags_of({'tags': [1, 'A', None]}) == ['A'])
-check('thuần: có tags thì không đọc group', agent_tags.tags_of({'tags': [], 'group': 'Cũ'}) == [])
-try:
-    agent_tags.normalize_tags([f't{i}' for i in range(21)])
-    check('thuần: quá 20 tag bị từ chối', False)
-except agent_tags.TagError as e:
-    check('thuần: quá 20 tag bị từ chối', str(e) == 'too_many_tags')
+
+def pure_helpers():
+    check(
+        'thuần: rename không có tag thì không đổi',
+        agent_tags.rename(['A'], 'B', 'C') == (['A'], False),
+    )
+    check(
+        'thuần: tags chuỗi đơn trong file đọc thành một tag',
+        agent_tags.tags_of({'tags': 'Marketing'}) == ['Marketing'],
+    )
+    check(
+        'thuần: tags lạ (số) bỏ qua khi đọc', agent_tags.tags_of({'tags': [1, 'A', None]}) == ['A']
+    )
+    check(
+        'thuần: có tags thì không đọc group', agent_tags.tags_of({'tags': [], 'group': 'Cũ'}) == []
+    )
+    try:
+        agent_tags.normalize_tags([f't{index}' for index in range(21)])
+    except agent_tags.TagError as error:
+        check('thuần: quá 20 tag bị từ chối', str(error) == 'too_many_tags')
+    else:
+        check('thuần: quá 20 tag bị từ chối', False)
+
+
+legacy_files_migrate_safely()
+several_tags_add_and_remove()
+edit_form_without_tags_keeps_them()
+old_clients_that_only_send_group()
+rename_merge_and_delete_tags()
+concurrent_writers_and_partial_failure()
+normalisation_unicode_and_special_characters()
+export_and_import_bundles()
+tags_leave_resonance_alone_and_workflows_unchanged()
+existing_data_over_the_limits_survives()
+ui_and_server_agree_on_tag_keys()
+tag_io_runs_off_the_event_loop()
+delete_and_writes_share_one_lock()
+pure_helpers()
 
 if _fails:
     print(f'\n{len(_fails)} FAIL:', _fails)

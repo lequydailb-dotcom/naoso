@@ -1,12 +1,12 @@
-"""Dòng "Bot im: lý do" của Hộp thư: GET /conversations/{id}/messages trả `bot_silence` và `bot_name`.
+"""Hộp thư hiện dòng "Bot im: lý do": GET /conversations/{id}/messages trả `bot_silence` và `bot_name`.
 
     python tests/run.py hoi_thoai_bot_im      (KHÔNG mạng)
 
-Người dùng hay thắc mắc vì sao bot im ở một tin. Dữ liệu vốn đã có ở nhật ký bộ phán xử, nhưng phải mở menu mới thấy. Test này canh
-ĐIỀU KIỆN để dòng đó hiện, vì hiện sai chỗ còn tệ hơn không hiện:
-  - chỉ khi cuộc chat ở chế độ AI, tin cuối là của khách, và quyết định gần nhất là `silent` cho đúng tin đó;
-  - không hiện khi bot đã đáp, người thật đang tiếp quản, quyết định là của tin cũ hơn, hay quyết định là `reply`;
-  - kho bộ phán xử chưa có thì không hiện và KHÔNG tạo file; lỗi kho không làm hỏng việc đọc hội thoại.
+Chủ shop hay hỏi vì sao bot không đáp một tin. Lý do đã nằm trong nhật ký bộ phán xử, chỉ là phải
+mở menu mới xem được. Ở đây canh lúc nào dòng đó ĐƯỢC hiện, vì hiện nhầm còn gây hiểu lầm hơn:
+  - cuộc chat đang để AI trực, tin cuối do khách gửi, và quyết định mới nhất là `silent` cho chính tin đó;
+  - bot đã trả lời, người thật đã nhận tiếp, quyết định thuộc tin cũ, hay quyết định là `reply` thì ẩn;
+  - chưa có kho bộ phán xử thì ẩn và KHÔNG sinh file; kho hỏng cũng không làm hỏng việc đọc hội thoại.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -15,8 +15,7 @@ import sys
 import tempfile
 import time
 
-_STATE = tempfile.mkdtemp(prefix='naota-htim-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-htim-')
 os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -27,151 +26,158 @@ import chatbot_reply_policy_store as rps  # noqa: E402
 import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, shown=''):
+    tail = '  [' + str(shown) + ']' if shown and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
+    if not passed:
+        failed.append(label)
 
 
-bot, _ = chatbot_store.create_bot({'name': 'Nhi Mai', 'agent_slug': 'a', 'brain': 'brain'})
+bot_id, _ = chatbot_store.create_bot({'name': 'Nhi Mai', 'agent_slug': 'a', 'brain': 'brain'})
 NOW = time.time()
 
 
-def tin(chat, gui, text, bot_id=None, dt=0):
-    r = conversations.ghi_su_kien(
-        {
-            'channel': 'zalo_personal',
-            'account_id': 'zp1',
-            'bot_id': bot if bot_id is None else bot_id,
-            'external_chat_id': chat,
-            'chat_type': 'group',
-            'chat_title': 'Nhóm ' + chat,
-            'sender_type': gui,
-            'sender_id': 'u' + chat if gui == 'customer' else '',
-            'sender_name': 'Lan',
-            'text': text,
-            'created_at': NOW - dt,
-        }
-    )
-    return r['conversation_id']
+def post(chat, sender, text, bot=None, age=0):
+    """Record one group message `age` seconds ago and return its conversation id."""
+    from_customer = sender == 'customer'
+    event = {
+        'channel': 'zalo_personal',
+        'account_id': 'zp1',
+        'bot_id': bot_id if bot is None else bot,
+        'external_chat_id': chat,
+        'chat_type': 'group',
+        'chat_title': 'Nhóm ' + chat,
+        'sender_type': sender,
+        'sender_id': 'u' + chat if from_customer else '',
+        'sender_name': 'Lan',
+        'text': text,
+        'created_at': NOW - age,
+    }
+    return conversations.ghi_su_kien(event)['conversation_id']
 
 
-def quyet(chat, verdict='silent', code='below_threshold', dt=0, **kw):
-    return rps.log_decision(
-        {
-            'bot_id': bot,
-            'chat_id': chat,
-            'ts': NOW - dt,
-            'text': 'x',
-            'verdict': verdict,
-            'candidate': True,
-            'silence_code': code,
-            'mode': 'on',
-            'score': 0.52,
-            'threshold': 0.6,
-            **kw,
-        },
-        NOW - dt,
+def judge(chat, verdict='silent', code='below_threshold', age=0, **extra):
+    """Write a reply-policy decision for `chat`; a negative age puts it just after the message."""
+    stamp = NOW - age
+    decision = dict(
+        bot_id=bot_id,
+        chat_id=chat,
+        ts=stamp,
+        text='x',
+        verdict=verdict,
+        candidate=True,
+        silence_code=code,
+        mode='on',
+        score=0.52,
+        threshold=0.6,
     )
+    decision.update(extra)
+    return rps.log_decision(decision, stamp)
 
 
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 
-cl = TestClient(main.app)
+client = TestClient(main.app)
 
 
-def doc(cid):
-    return cl.get(f'/conversations/{cid}/messages').json()
+def thread(conversation_id):
+    return client.get(f'/conversations/{conversation_id}/messages').json()
 
 
-c_chua = tin('g0', 'customer', 'hỏi giá')
-check(
+def silence_of(conversation_id):
+    return thread(conversation_id)['bot_silence']
+
+
+untouched = post('g0', 'customer', 'hỏi giá')
+expect(
     'kho bộ phán xử chưa có: không có dòng bot im và KHÔNG tạo file',
-    doc(c_chua)['bot_silence'] is None and not rps.db_path().exists(),
+    silence_of(untouched) is None and not rps.db_path().exists(),
 )
-check('nhưng vẫn trả tên bot', doc(c_chua)['conversation']['bot_name'] == 'Nhi Mai')
+expect('nhưng vẫn trả tên bot', thread(untouched)['conversation']['bot_name'] == 'Nhi Mai')
 
-c1 = tin('g1', 'customer', 'gói tháng bao nhiêu')
-quyet('g1', dt=-1)
-s = doc(c1)['bot_silence']
-check(
+quiet = post('g1', 'customer', 'gói tháng bao nhiêu')
+judge('g1', age=-1)
+line = silence_of(quiet)
+expect(
     'tin khách cuối + quyết định im cho đúng tin đó: có dòng bot im, kèm mã, điểm và ngưỡng',
-    s
-    and s['code'] == 'below_threshold'
-    and abs(s['score'] - 0.52) < 1e-9
-    and abs(s['threshold'] - 0.6) < 1e-9,
-    s,
+    line
+    and line['code'] == 'below_threshold'
+    and abs(line['score'] - 0.52) < 1e-9
+    and abs(line['threshold'] - 0.6) < 1e-9,
+    line,
 )
 
-c2 = tin('g2', 'customer', 'chào')
-quyet('g2', dt=-1)
-tin('g2', 'ai', 'dạ chào chị')
-check('bot đã đáp (tin cuối là của bot): không có dòng bot im', doc(c2)['bot_silence'] is None)
+answered = post('g2', 'customer', 'chào')
+judge('g2', age=-1)
+post('g2', 'ai', 'dạ chào chị')
+expect('bot đã đáp (tin cuối là của bot): không có dòng bot im', silence_of(answered) is None)
 
-c3 = tin('g3', 'customer', 'ai biết đặt lịch')
-quyet('g3', dt=-1)
-conversations.dat_che_do(c3, 'human')
-check(
+taken_over = post('g3', 'customer', 'ai biết đặt lịch')
+judge('g3', age=-1)
+conversations.dat_che_do(taken_over, 'human')
+expect(
     'người thật đang tiếp quản: không có dòng bot im (im là hiển nhiên)',
-    doc(c3)['bot_silence'] is None,
+    silence_of(taken_over) is None,
 )
 
-c4 = tin('g4', 'customer', 'tin mới hơn quyết định', dt=0)
-quyet('g4', dt=300)
-check(
+stale = post('g4', 'customer', 'tin mới hơn quyết định', age=0)
+judge('g4', age=300)
+expect(
     'quyết định cũ hơn tin cuối hơn 60 giây (thuộc tin trước): không hiện',
-    doc(c4)['bot_silence'] is None,
+    silence_of(stale) is None,
 )
 
-c5 = tin('g5', 'customer', 'được gọi tên')
-quyet('g5', verdict='reply', code='', dt=-1)
-check('quyết định là reply: không hiện', doc(c5)['bot_silence'] is None)
+replied = post('g5', 'customer', 'được gọi tên')
+judge('g5', verdict='reply', code='', age=-1)
+expect('quyết định là reply: không hiện', silence_of(replied) is None)
 
-c6 = tin('g6', 'customer', 'không bot trực', bot_id='')
-check(
+botless = post('g6', 'customer', 'không bot trực', bot='')
+expect(
     'cuộc chat không có bot: không hiện',
-    doc(c6)['bot_silence'] is None and doc(c6)['conversation']['bot_name'] == '',
+    silence_of(botless) is None and thread(botless)['conversation']['bot_name'] == '',
 )
 
-c7 = tin('g7', 'customer', 'chuyện phiếm')
-quyet('g7', code='no_signal', dt=-1, score=None, threshold=None)
-s7 = doc(c7)['bot_silence']
-check(
+hard_rule = post('g7', 'customer', 'chuyện phiếm')
+judge('g7', code='no_signal', age=-1, score=None, threshold=None)
+rule_line = silence_of(hard_rule)
+expect(
     'im vì luật cứng (no_signal, không có điểm): vẫn hiện, điểm là null',
-    s7 and s7['code'] == 'no_signal' and s7['score'] is None,
-    s7,
+    rule_line and rule_line['code'] == 'no_signal' and rule_line['score'] is None,
+    rule_line,
 )
 
-c8 = tin('g8', 'customer', 'cuộc chat khác không bị lẫn')
-check('quyết định của cuộc chat khác không lẫn sang', doc(c8)['bot_silence'] is None)
+neighbour = post('g8', 'customer', 'cuộc chat khác không bị lẫn')
+expect('quyết định của cuộc chat khác không lẫn sang', silence_of(neighbour) is None)
 
-# lỗi kho không làm hỏng việc đọc hội thoại
-orig = rps.last_decision
-rps.last_decision = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('kho hỏng'))
-d = doc(c1)
-rps.last_decision = orig
-check(
+
+def broken_store(*args, **kwargs):
+    raise RuntimeError('kho hỏng')
+
+
+# A store that throws must cost only the silence line, never the thread itself.
+real_last_decision = rps.last_decision
+rps.last_decision = broken_store
+try:
+    body = thread(quiet)
+finally:
+    rps.last_decision = real_last_decision
+expect(
     'kho lỗi: hội thoại vẫn đọc được, chỉ mất dòng bot im',
-    d['ok'] and d['bot_silence'] is None and len(d['messages']) == 1,
+    body['ok'] and body['bot_silence'] is None and len(body['messages']) == 1,
 )
 
-# giao diện dùng đúng khoá
-js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
-check(
+page_script = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
+expect(
     'giao diện đọc bot_silence từ server và vẽ dưới tin cuối',
-    'data.bot_silence' in js and 'renderSilenceLine(conv)' in js,
+    'data.bot_silence' in page_script and 'renderSilenceLine(conv)' in page_script,
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failed:
+    print(f'{len(failed)} FAIL')
     sys.exit(1)
 print('ALL PASS')

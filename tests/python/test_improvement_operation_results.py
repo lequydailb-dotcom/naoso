@@ -1,260 +1,236 @@
-"""Publishing a role's encrypted result with compare-and-set.
+"""A role's encrypted result is published only through a compare-and-set finish.
 
-The SDK messages fed in below are invented evidence: they exercise the checks, they are not a
-record of any real model run.
+The SDK messages used here are made up for the test. They drive the checks; they do not
+describe any real model run.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
+from contextlib import closing
 import copy
 import importlib.util
-import unittest
-from contextlib import closing
 from types import SimpleNamespace
+import unittest
 
+import improvement_operation_evidence
+import improvement_operation_profile
 import improvement_store
-from improvement_operation_evidence import OperationEvidence
-from improvement_operation_profile import OperationProfile
 import test_improvement_operation_execution as execution_tests
 
+Conflict = improvement_store.ConflictError
 CAPABILITY = 'c' * 64
-NATIVE_SESSION = 'synthetic-native-session'
+SESSION_ID = 'synthetic-native-session'
 RECEIPT_FIELDS = ('operation_id', 'attempt', 'role', 'purpose', 'input_hash')
 DEFAULT_ARTIFACT = '{"note":"NAOTA_LESSON: never dispatch production jobs"}'
+RESULT_COUNT_SQL = 'SELECT count(*) FROM improvement_operation_results'
+FRAME_COUNT_SQL = 'SELECT count(*) FROM improvement_operation_observations WHERE operation_id=?'
+RENAME_CALL_MODEL_SQL = "UPDATE agent_calls SET model='foreign-model' WHERE id=?"
 
 
-def model_messages(model, content):
-    """One init, one assistant turn and a successful result, all in the same native session."""
-    from claude_agent_sdk import AssistantMessage
-    from claude_agent_sdk import ResultMessage
-    from claude_agent_sdk import SystemMessage
+def fake_sdk_run(model, artifact_text):
+    """An init message, one assistant turn and a success result, sharing one session id."""
+    import claude_agent_sdk as sdk
 
-    init = SystemMessage(
-        'init', {'tools': ['mcp__fixture__fixture_read'], 'session_id': NATIVE_SESSION}
-    )
-    turn = AssistantMessage([], model, session_id=NATIVE_SESSION, usage={'input_tokens': 7})
-    completed = ResultMessage(
-        'success',
-        1,
-        1,
-        False,
-        1,
-        NATIVE_SESSION,
-        result=content,
-        usage={'input_tokens': 7, 'output_tokens': 3},
-    )
-    return [init, turn, completed]
+    tools = {'tools': ['mcp__fixture__fixture_read'], 'session_id': SESSION_ID}
+    final_usage = {'input_tokens': 7, 'output_tokens': 3}
+    return [
+        sdk.SystemMessage('init', tools),
+        sdk.AssistantMessage([], model, session_id=SESSION_ID, usage={'input_tokens': 7}),
+        # Positional fields: subtype, duration, api duration, is_error, turns, session.
+        sdk.ResultMessage(
+            'success', 1, 1, False, 1, SESSION_ID, result=artifact_text, usage=final_usage
+        ),
+    ]
 
 
-def with_foreign_terminal_model(frames):
-    for frame in frames:
-        if frame['type'] == 'engine_event' and frame['event']['type'] == 'terminal':
-            frame['event']['actual_models'] = ['foreign-model']
+def engine_events(frames):
+    return [frame['event'] for frame in frames if frame['type'] == 'engine_event']
 
 
-def with_integer_session(frames):
-    # Swap every session id for the integer 123 and re-seal the installation receipt, so
-    # the receipt is consistent with itself but no longer a real native session.
-    for frame in frames:
-        if frame['type'] != 'engine_event':
-            continue
-        event = frame['event']
+def claim_foreign_terminal_model(frames):
+    for event in engine_events(frames):
+        if event['type'] == 'terminal':
+            event['actual_models'] = ['foreign-model']
+
+
+def claim_integer_session(frames):
+    # Every session id becomes the integer 123 and the installation receipt is hashed again,
+    # so the receipt agrees with itself while no longer naming a real native session.
+    for event in engine_events(frames):
+        kind = event['type']
         if 'session_id' in event:
             event['session_id'] = 123
-        if event['type'] == 'native_system':
+        if kind == 'native_system':
             event['data']['session_id'] = 123
-        if event['type'] == 'operation_installation_receipt':
+        if kind == 'operation_installation_receipt':
             event['receipt']['session_id'] = 123
             event['hash'] = improvement_store._hash(event['receipt'])
 
 
-def checks_by_id(checks):
-    return {check['id']: check for check in checks}
+def verdicts(checks):
+    return {check['id']: check.get('verdict') for check in checks}
 
 
 class OperationResultTests(unittest.TestCase):
-    # The retry tests drive products(), trace() and finish() on an instance of this class.
+    """Also used by the retry tests, which call products(), trace() and finish() directly."""
+
     def setUp(self):
-        self.f = execution_tests.OperationExecutionTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.execution = self.f.execution()
-        self.owner = self.f.owner
-        self.row, self.token, self.receipt = self.f.prepared(self.execution)
-        self.evidence = OperationEvidence(self.execution)
+        base = execution_tests.OperationExecutionTests()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        self.base = base
+        self.owner = base.owner
+        self.execution = base.execution()
+        self.row, self.token, self.receipt = base.prepared(self.execution)
+        self.evidence = improvement_operation_evidence.OperationEvidence(self.execution)
+
+    @property
+    def operation_id(self):
+        return self.row['operation_id']
+
+    def lease(self):
+        return {'expected_generation': self.row['generation'], 'lease_token': self.token}
 
     def products(self):
-        self.assertIsNotNone(
-            importlib.util.find_spec('improvement_operation_results'),
-            'Actual role result publication is absent',
-        )
-        from improvement_operation_results import OperationResults
+        spec = importlib.util.find_spec('improvement_operation_results')
+        self.assertIsNotNone(spec, 'Actual role result publication is absent')
+        import improvement_operation_results as operation_results
 
-        return OperationResults(self.execution)
+        return operation_results.OperationResults(self.execution)
 
     def engine_config(self):
-        return self.execution.guard(self.owner, self.row['operation_id'])[1]['engine_config']
+        guarded = self.execution.guard(self.owner, self.operation_id)
+        return guarded[1]['engine_config']
 
     def trace(self, *, missing_receipt=False, content=DEFAULT_ARTIFACT):
-        """Write a full worker trace for the attempt and return the artifact text it ends with."""
-        engine_config = self.engine_config()
-        identity = {field: self.receipt[field] for field in RECEIPT_FIELDS}
-        next_sequence = iter(range(1, 1000))
+        """Store a complete worker trail for this attempt; returns the artifact it reports."""
+        config = self.engine_config()
+        stamp = {name: self.receipt[name] for name in RECEIPT_FIELDS}
+        sequences = iter(range(1, 1000))
 
-        def record(kind, **extra):
-            packet = {'version': 1, 'sequence': next(next_sequence), 'type': kind}
-            packet.update(identity, **extra)
-            self.evidence.append(
-                self.owner,
-                self.row['operation_id'],
-                packet,
-                expected_generation=self.row['generation'],
-                lease_token=self.token,
-            )
+        def store(packet_type, **payload):
+            packet = dict(version=1, sequence=next(sequences), type=packet_type)
+            packet.update(stamp)
+            packet.update(payload)
+            self.evidence.append(self.owner, self.operation_id, packet, **self.lease())
 
-        async def start_engine_before_query():
-            self.row = self.execution.start_engine(
-                self.owner,
-                self.row['operation_id'],
-                expected_generation=self.row['generation'],
-                lease_token=self.token,
-            )
+        async def mark_engine_started():
+            self.row = self.execution.start_engine(self.owner, self.operation_id, **self.lease())
 
-        profile = OperationProfile(
-            engine_config,
+        profile = improvement_operation_profile.OperationProfile(
+            config,
             self.execution.workspace,
             self.receipt,
             CAPABILITY,
-            before_query=start_engine_before_query,
+            before_query=mark_engine_started,
         )
-        profile.options(
-            SimpleNamespace(cwd=self.receipt['path'], session_id=None, _on_stderr=lambda line: None)
+        sdk_options = SimpleNamespace(
+            cwd=self.receipt['path'], session_id=None, _on_stderr=lambda line: None
         )
-        record('worker_ready', capability_hash=CAPABILITY)
+        profile.options(sdk_options)
+
+        store('worker_ready', capability_hash=CAPABILITY)
         asyncio.run(profile.before_query())
-        record('engine_start_requested')
-        for message in model_messages(engine_config['model'], content):
+        store('engine_start_requested')
+        for message in fake_sdk_run(config['model'], content):
             for event in profile.observe(message):
-                if missing_receipt and event['type'] == 'operation_installation_receipt':
-                    continue
-                record('engine_event', event=event)
-        record('worker_complete', tool_denials=[])
+                dropped = missing_receipt and event['type'] == 'operation_installation_receipt'
+                if not dropped:
+                    store('engine_event', event=event)
+        store('worker_complete', tool_denials=[])
         return content
 
     def finish(self, publisher):
         return publisher.finish(
-            self.owner,
-            self.row['operation_id'],
-            expected_generation=self.row['generation'],
-            lease_token=self.token,
-            capability_hash=CAPABILITY,
+            self.owner, self.operation_id, capability_hash=CAPABILITY, **self.lease()
         )
 
-    def published_result_count(self):
-        with closing(self.f.store._conn()) as conn:
-            return conn.execute('SELECT count(*) FROM improvement_operation_results').fetchone()[0]
+    def published_count(self):
+        with closing(self.base.store._conn()) as conn:
+            return conn.execute(RESULT_COUNT_SQL).fetchone()[0]
 
-    def stored_frames(self):
-        with closing(self.f.store._conn()) as conn:
-            frame_count = conn.execute(
-                'SELECT count(*) FROM improvement_operation_observations WHERE operation_id=?',
-                (self.row['operation_id'],),
-            ).fetchone()[0]
-        return [
-            self.evidence.read(self.owner, self.row['operation_id'], 1, sequence)
-            for sequence in range(1, frame_count + 1)
-        ]
+    def read_all_frames(self):
+        with closing(self.base.store._conn()) as conn:
+            total = conn.execute(FRAME_COUNT_SQL, (self.operation_id,)).fetchone()[0]
+        frames = []
+        for sequence in range(1, total + 1):
+            frames.append(self.evidence.read(self.owner, self.operation_id, 1, sequence))
+        return frames
 
-    def test_exact_native_products_are_encrypted_and_reasoning_remains_unknown(self):
+    def test_genuine_run_publishes_encrypted_products_with_reasoning_unknown(self):
         publisher = self.products()
         artifact = self.trace()
-        completed = self.finish(publisher)
-        self.assertEqual(completed['status'], 'completed')
-        # The installation can be proven; the quality of the model's reasoning cannot.
-        self.assertEqual(completed['result']['verdict'], 'unknown')
-        checks = checks_by_id(completed['result']['checks'])
-        self.assertEqual(checks['actual_reasoning']['verdict'], 'unknown')
-        self.assertEqual(checks['installation']['verdict'], 'pass')
-        last_call = self.execution.ledger.get(completed['attempts'][-1]['call_id'])
-        self.assertEqual(last_call['status'], 'ok')
-        self.assertTrue(
-            self.execution.workspace.cleanup_proven(self.row['operation_id'], 1, self.receipt)
-        )
-        self.assertEqual(
-            publisher.artifact(self.owner, self.row['operation_id'], 1), artifact.encode()
-        )
-        self.assertEqual(
-            publisher.read(self.owner, self.row['operation_id'], 1), completed['result']
-        )
+        done = self.finish(publisher)
+        result = done['result']
+        self.assertEqual(done['status'], 'completed')
+        # The install is provable; whether the model reasoned well is not.
+        self.assertEqual(result['verdict'], 'unknown')
+        by_check = verdicts(result['checks'])
+        self.assertEqual(by_check['actual_reasoning'], 'unknown')
+        self.assertEqual(by_check['installation'], 'pass')
+        final_call = self.execution.ledger.get(done['attempts'][-1]['call_id'])
+        self.assertEqual(final_call['status'], 'ok')
+        workspace = self.execution.workspace
+        self.assertTrue(workspace.cleanup_proven(self.operation_id, 1, self.receipt))
+        self.assertEqual(publisher.artifact(self.owner, self.operation_id, 1), artifact.encode())
+        self.assertEqual(publisher.read(self.owner, self.operation_id, 1), result)
 
-    def test_absent_native_receipt_may_not_become_a_pass(self):
+    def test_trail_without_installation_receipt_never_passes(self):
         publisher = self.products()
         self.trace(missing_receipt=True)
-        completed = self.finish(publisher)
-        self.assertEqual(completed['result']['verdict'], 'unknown')
-        checks = checks_by_id(completed['result']['checks'])
-        self.assertEqual(checks['installation']['verdict'], 'unknown')
-        self.assertIsNone(completed['result']['installation'])
+        result = self.finish(publisher)['result']
+        self.assertEqual(result['verdict'], 'unknown')
+        self.assertEqual(verdicts(result['checks'])['installation'], 'unknown')
+        self.assertIsNone(result['installation'])
 
-    def test_off_and_tardy_result_may_not_publish_or_reopen_an_operation(self):
+    def test_policy_off_then_late_result_neither_publishes_nor_reopens(self):
         publisher = self.products()
         self.trace()
-        self.f.assets.set_policy(
+        self.base.assets.set_policy(
             self.owner, 'off', expected_version=0, event_key='off-before-role-result'
         )
         with self.assertRaises(PermissionError):
             self.finish(publisher)
         aborted = self.execution.abort(
-            self.owner,
-            self.row['operation_id'],
-            expected_generation=self.row['generation'],
-            lease_token=self.token,
-            reason='authority_changed',
+            self.owner, self.operation_id, reason='authority_changed', **self.lease()
         )
-        # A result arriving after the abort may neither publish nor revive the operation.
-        with self.assertRaises((PermissionError, improvement_store.ConflictError)):
+        # After the abort, a late finish must not publish and must not revive anything.
+        with self.assertRaises((PermissionError, Conflict)):
             self.finish(publisher)
-        self.assertEqual(self.published_result_count(), 0)
-        self.assertEqual(
-            self.execution.get(self.owner, self.row['operation_id'])['status'], aborted['status']
-        )
+        self.assertEqual(self.published_count(), 0)
+        status_now = self.execution.get(self.owner, self.operation_id)['status']
+        self.assertEqual(status_now, aborted['status'])
 
-    def test_terminal_model_and_integer_session_may_not_be_attested_by_a_self_consistent_receipt(
-        self,
-    ):
+    def test_self_consistent_receipt_cannot_vouch_for_wrong_model_or_integer_session(self):
         self.trace()
         from improvement_operation_checks import execution_checks
 
-        frames = self.stored_frames()
+        original = self.read_all_frames()
         manifest = self.execution.workspace.validate(self.receipt)
-        engine_config = self.engine_config()
+        config = self.engine_config()
 
-        def run_checks(tamper):
-            tampered = copy.deepcopy(frames)
-            tamper(tampered)
-            return checks_by_id(
-                execution_checks(engine_config, manifest, self.receipt, tampered, CAPABILITY)
-            )
+        def verdicts_after(tamper):
+            frames = copy.deepcopy(original)
+            tamper(frames)
+            checks = execution_checks(config, manifest, self.receipt, frames, CAPABILITY)
+            return verdicts(checks)
 
-        checks = run_checks(with_foreign_terminal_model)
-        self.assertEqual(checks['actual_model']['verdict'], 'fail')
-        checks = run_checks(with_integer_session)
-        self.assertEqual(checks['installation']['verdict'], 'fail')
-        self.assertNotEqual(checks['native_session']['verdict'], 'pass')
+        self.assertEqual(verdicts_after(claim_foreign_terminal_model)['actual_model'], 'fail')
+        integer_session = verdicts_after(claim_integer_session)
+        self.assertEqual(integer_session['installation'], 'fail')
+        self.assertNotEqual(integer_session['native_session'], 'pass')
 
-    def test_alien_call_engine_may_not_publish_even_with_matching_attempt_and_trace(self):
+    def test_call_row_naming_another_model_blocks_publication(self):
         publisher = self.products()
         self.trace()
-        # The attempt and trace still match; only the call row now names another model.
-        with self.f.store._Tx(self.f.store) as conn:
-            conn.execute(
-                "UPDATE agent_calls SET model='foreign-model' WHERE id=?",
-                (self.row['attempts'][-1]['call_id'],),
-            )
-        with self.assertRaisesRegex(improvement_store.ConflictError, 'operation_call_state_stale'):
+        # Attempt and trail still agree; only the agent call row now names a foreign model.
+        call_id = self.row['attempts'][-1]['call_id']
+        with self.base.store._Tx(self.base.store) as conn:
+            conn.execute(RENAME_CALL_MODEL_SQL, (call_id,))
+        with self.assertRaisesRegex(Conflict, 'operation_call_state_stale'):
             self.finish(publisher)
-        self.assertEqual(self.published_result_count(), 0)
+        self.assertEqual(self.published_count(), 0)
 
 
 if __name__ == '__main__':

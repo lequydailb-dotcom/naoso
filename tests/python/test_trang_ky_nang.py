@@ -1,13 +1,13 @@
-"""Trang Kỹ năng: xuất mang đi nơi khác được, nhập từ nơi khác vào đủ.
+"""Skills page: a skill bundle must travel out of NAOTA and back in without losing anything.
 
     python tests/run.py trang_ky_nang      (KHÔNG mạng)
 
-Vấn đề: khi import skill ra chỗ khác thì khó dùng. Hai chiều:
-  1. XUẤT: gói skill phải là cấu trúc chuẩn skills/<slug>/SKILL.md, giải nén vào .claude là
-     Claude Code thấy ngay (nên trang không cần ô chọn định dạng).
-  2. NHẬP: một .zip có NHIỀU thư mục skill cùng cấp (nén nguyên thư mục skills của công cụ
-     khác) trước đây chỉ vào được skill đầu tiên, phần còn lại mất im lặng.
-Kèm: trần mô tả 1.024 ký tự của trang (studio.js) phải bằng trần của router.
+The complaint was that skills were awkward once moved elsewhere. Both directions are covered:
+  1. Export writes the standard layout skills/<slug>/SKILL.md, so unpacking it into .claude is
+     enough for Claude Code to pick the skills up (and the page needs no format picker).
+  2. Import of a .zip holding several sibling skill folders (someone zipped another tool's whole
+     skills folder) used to keep only the first skill and silently drop the rest.
+Also: the 1,024-character description limit in studio.js has to equal the router's limit.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -26,155 +26,178 @@ except Exception:
 import share_bundle  # noqa: E402
 import skill_router  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if extra and not cond else ''))
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_labels.append(label)
 
 
-def zip_of(files: dict) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, 'w') as z:
-        for arc, text in files.items():
-            z.writestr(arc, text)
-    return buf.getvalue()
+def skill_md(title, body=''):
+    return f'---\nname: {title}\ndescription: mô tả {title}\n---\n# {title}\n{body}'
 
 
-def brain(td):
-    ag, wf, sk = Path(td) / 'agents', Path(td) / 'workflows', Path(td) / 'skills'
-    for d in (ag, wf, sk):
-        d.mkdir(parents=True, exist_ok=True)
-    return dict(agents_dir=ag, workflows_dir=wf, skills_root=sk)
+def pack(entries):
+    """Zip a {path inside the archive: text} mapping in memory."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, 'w') as archive:
+        for arcname, text in entries.items():
+            archive.writestr(arcname, text)
+    return buffer.getvalue()
 
 
-def nhap(files, **kw):
-    td = tempfile.mkdtemp(prefix='naota-kynang-')
-    dirs = brain(td)
-    res = share_bundle.import_bundle(zip_of(files), 'goi.zip', **dirs, **kw)
-    return res, dirs['skills_root']
+def empty_brain():
+    """A throwaway brain with the three folders share_bundle reads and writes."""
+    root = Path(tempfile.mkdtemp(prefix='naota-kynang-'))
+    folders = {
+        'agents_dir': root / 'agents',
+        'workflows_dir': root / 'workflows',
+        'skills_root': root / 'skills',
+    }
+    for folder in folders.values():
+        folder.mkdir(parents=True, exist_ok=True)
+    return folders
 
 
-SK = lambda ten, them='': f'---\nname: {ten}\ndescription: mô tả {ten}\n---\n# {ten}\n{them}'
+def import_into_new_brain(entries):
+    folders = empty_brain()
+    result = share_bundle.import_bundle(pack(entries), 'goi.zip', **folders)
+    return result, folders['skills_root']
 
-# ---- 1. Nhiều thư mục skill cùng cấp → nhập ĐỦ ----
-res, sk = nhap(
+
+def seed_skill(skills_root, slug, text):
+    (skills_root / slug).mkdir()
+    (skills_root / slug / 'SKILL.md').write_text(text, encoding='utf-8')
+
+
+# Part 1: three sibling skill folders all arrive, Mac junk does not.
+result, skills = import_into_new_brain(
     {
-        'viet-email/SKILL.md': SK('Viết email'),
-        'viet-email/mau/thu.md': 'mẫu thư',
-        'chot-don/SKILL.md': SK('Chốt đơn'),
-        'tom-tat/SKILL.md': SK('Tóm tắt'),
         '__MACOSX/viet-email/._SKILL.md': 'rác mac',
+        'tom-tat/SKILL.md': skill_md('Tóm tắt'),
+        'chot-don/SKILL.md': skill_md('Chốt đơn'),
+        'viet-email/mau/thu.md': 'mẫu thư',
+        'viet-email/SKILL.md': skill_md('Viết email'),
     }
 )
-check(
+expect(
     'CANARY: gói 3 thư mục skill nhập đủ 3',
-    sorted(res['imported']) == ['skill:chot-don', 'skill:tom-tat', 'skill:viet-email'],
-    res,
+    sorted(result['imported']) == ['skill:chot-don', 'skill:tom-tat', 'skill:viet-email'],
+    result,
 )
-check('không lỗi', not res['errors'], res['errors'])
-check(
-    'file phụ của skill đi theo đúng thư mục',
-    (sk / 'viet-email' / 'mau' / 'thu.md').read_text(encoding='utf-8') == 'mẫu thư',
+expect('không lỗi', not result['errors'], result['errors'])
+attachment = skills / 'viet-email' / 'mau' / 'thu.md'
+expect(
+    'file phụ của skill đi theo đúng thư mục', attachment.read_text(encoding='utf-8') == 'mẫu thư'
 )
-check('rác __MACOSX không thành skill', not any('macosx' in p.name.lower() for p in sk.iterdir()))
+expect(
+    'rác __MACOSX không thành skill',
+    not any('macosx' in entry.name.lower() for entry in skills.iterdir()),
+)
 
-# ---- 2. Nằm trong một thư mục bọc ngoài (nén nguyên thư mục skills) ----
-res, sk = nhap({'skills/a-b/SKILL.md': SK('Alpha'), 'skills/c-d/SKILL.md': SK('Beta')})
-check(
+# Part 2: the skills sit under one wrapping folder, whatever its name.
+result, skills = import_into_new_brain(
+    {'skills/a-b/SKILL.md': skill_md('Alpha'), 'skills/c-d/SKILL.md': skill_md('Beta')}
+)
+both_present = all((skills / slug / 'SKILL.md').is_file() for slug in ('a-b', 'c-d'))
+expect(
     'gói có thư mục skills/ bọc ngoài vẫn nhập đủ',
-    (sk / 'a-b' / 'SKILL.md').is_file() and (sk / 'c-d' / 'SKILL.md').is_file(),
-    sorted(p.name for p in sk.iterdir()),
+    both_present,
+    sorted(entry.name for entry in skills.iterdir()),
 )
-res, sk = nhap({'bo-skill/x/SKILL.md': SK('Xa'), 'bo-skill/y/SKILL.md': SK('Yen')})
-check(
+result, skills = import_into_new_brain(
+    {'bo-skill/x/SKILL.md': skill_md('Xa'), 'bo-skill/y/SKILL.md': skill_md('Yen')}
+)
+expect(
     'thư mục bọc ngoài tên bất kỳ cũng nhập đủ',
-    sorted(res['imported']) == ['skill:xa', 'skill:yen'],
-    res,
+    sorted(result['imported']) == ['skill:xa', 'skill:yen'],
+    result,
 )
 
-# ---- 3. Giữ hành vi cũ ----
-res, sk = nhap({'SKILL.md': SK('Một mình'), 'tham-khao.md': 'phụ'})
-check(
+# Part 3: layouts that already worked keep working.
+result, skills = import_into_new_brain({'SKILL.md': skill_md('Một mình'), 'tham-khao.md': 'phụ'})
+expect(
     'SKILL.md ở gốc gói = MỘT skill, kèm file phụ',
-    res['imported'] == ['skill:mot-minh'] and (sk / 'mot-minh' / 'tham-khao.md').is_file(),
-    res,
+    result['imported'] == ['skill:mot-minh'] and (skills / 'mot-minh' / 'tham-khao.md').is_file(),
+    result,
 )
-res, sk = nhap({'cha/SKILL.md': SK('Cha'), 'cha/vi-du/SKILL.md': SK('Con')})
-check(
+result, skills = import_into_new_brain(
+    {'cha/SKILL.md': skill_md('Cha'), 'cha/vi-du/SKILL.md': skill_md('Con')}
+)
+nested_kept = (skills / 'cha' / 'vi-du' / 'SKILL.md').is_file()
+expect(
     'SKILL.md nằm SÂU hơn thuộc về thư mục cha, không tách thành skill riêng',
-    res['imported'] == ['skill:cha'] and (sk / 'cha' / 'vi-du' / 'SKILL.md').is_file(),
-    res,
+    result['imported'] == ['skill:cha'] and nested_kept,
+    result,
 )
-res, sk = nhap({'a/SKILL.md': 'không frontmatter', 'b/SKILL.md': SK('Bê')})
-check(
+result, skills = import_into_new_brain(
+    {'a/SKILL.md': 'không frontmatter', 'b/SKILL.md': skill_md('Bê')}
+)
+expect(
     "skill không có 'name' lấy tên thư mục, không làm hỏng skill bên cạnh",
-    sorted(res['imported']) == ['skill:a', 'skill:be'],
-    res,
+    sorted(result['imported']) == ['skill:a', 'skill:be'],
+    result,
 )
 
-# ---- 4. Trùng tên: bỏ qua đúng cái trùng, vẫn nhập cái mới ----
-td = tempfile.mkdtemp(prefix='naota-kynang-')
-dirs = brain(td)
-(dirs['skills_root'] / 'viet-email').mkdir()
-(dirs['skills_root'] / 'viet-email' / 'SKILL.md').write_text(
-    SK('Viết email', 'bản cũ'), encoding='utf-8'
+# Part 4: a name clash skips only the clashing skill; the new one still lands.
+folders = empty_brain()
+seed_skill(folders['skills_root'], 'viet-email', skill_md('Viết email', 'bản cũ'))
+incoming = pack(
+    {
+        'viet-email/SKILL.md': skill_md('Viết email', 'bản mới'),
+        'chot-don/SKILL.md': skill_md('Chốt đơn'),
+    }
 )
-res = share_bundle.import_bundle(
-    zip_of(
-        {'viet-email/SKILL.md': SK('Viết email', 'bản mới'), 'chot-don/SKILL.md': SK('Chốt đơn')}
-    ),
-    'g.zip',
-    **dirs,
-)
-check(
+result = share_bundle.import_bundle(incoming, 'g.zip', **folders)
+expect(
     'trùng thì bỏ qua cái trùng, cái mới vẫn vào',
-    res['skipped'] == ['skill:viet-email'] and res['imported'] == ['skill:chot-don'],
-    res,
+    result['skipped'] == ['skill:viet-email'] and result['imported'] == ['skill:chot-don'],
+    result,
 )
-check(
-    'bản cũ không bị ghi đè khi không tick ghi đè',
-    'bản cũ' in (dirs['skills_root'] / 'viet-email' / 'SKILL.md').read_text(encoding='utf-8'),
-)
+kept_text = (folders['skills_root'] / 'viet-email' / 'SKILL.md').read_text(encoding='utf-8')
+expect('bản cũ không bị ghi đè khi không tick ghi đè', 'bản cũ' in kept_text)
 
-# ---- 5. Xuất skill = cấu trúc chuẩn, vòng tròn xuất → nhập ----
-td = tempfile.mkdtemp(prefix='naota-kynang-')
-dirs = brain(td)
-for slug, ten in (('viet-email', 'Viết email'), ('chot-don', 'Chốt đơn')):
-    (dirs['skills_root'] / slug).mkdir()
-    (dirs['skills_root'] / slug / 'SKILL.md').write_text(SK(ten), encoding='utf-8')
-data, fname = share_bundle.build_bundle('skill', ['viet-email', 'chot-don'], **dirs)
-ten_file = set(zipfile.ZipFile(io.BytesIO(data)).namelist())
-check(
+# Part 5: export uses the standard layout, and the export imports cleanly into another brain.
+folders = empty_brain()
+seed_skill(folders['skills_root'], 'viet-email', skill_md('Viết email'))
+seed_skill(folders['skills_root'], 'chot-don', skill_md('Chốt đơn'))
+bundle, _filename = share_bundle.build_bundle('skill', ['viet-email', 'chot-don'], **folders)
+exported = zipfile.ZipFile(io.BytesIO(bundle))
+exported_names = set(exported.namelist())
+expect(
     'gói xuất có cấu trúc chuẩn skills/<slug>/SKILL.md (giải nén vào .claude là dùng được)',
-    {'skills/viet-email/SKILL.md', 'skills/chot-don/SKILL.md'} <= ten_file,
-    ten_file,
+    {'skills/viet-email/SKILL.md', 'skills/chot-don/SKILL.md'} <= exported_names,
+    exported_names,
 )
-res, sk = nhap({k: zipfile.ZipFile(io.BytesIO(data)).read(k).decode('utf-8') for k in ten_file})
-check(
+result, skills = import_into_new_brain(
+    {name: exported.read(name).decode('utf-8') for name in exported_names}
+)
+expect(
     'gói xuất nhập lại vào brain khác đủ cả hai',
-    sorted(res['imported']) == ['skill:chot-don', 'skill:viet-email'],
-    res,
+    sorted(result['imported']) == ['skill:chot-don', 'skill:viet-email'],
+    result,
 )
 
-# ---- 6. Trần mô tả của trang = trần của router ----
-sj = (ROOT / 'dashboard' / 'studio.js').read_text(encoding='utf-8')
-m = re.search(r'const SKILL_DESC_MAX = (\d+);', sj)
-check('studio.js khai trần mô tả', bool(m))
-check(
+# Part 6: the form's description limit matches the router, and the server still enforces it.
+studio_js = (ROOT / 'dashboard' / 'studio.js').read_text(encoding='utf-8')
+limit_match = re.search(r'const SKILL_DESC_MAX = (\d+);', studio_js)
+router_limit = skill_router.SKILL_DESC_MAX
+expect('studio.js khai trần mô tả', bool(limit_match))
+expect(
     'CANARY: trần mô tả ở trang bằng skill_router.SKILL_DESC_MAX',
-    bool(m) and int(m.group(1)) == skill_router.SKILL_DESC_MAX,
-    m and m.group(1),
+    bool(limit_match) and int(limit_match.group(1)) == router_limit,
+    limit_match and limit_match.group(1),
 )
-check(
+expect(
     'server vẫn từ chối mô tả quá trần (form chỉ báo trước, không thay chốt chặn)',
-    skill_router.validate_description('x' * (skill_router.SKILL_DESC_MAX + 1)) is not None
-    and skill_router.validate_description('x' * skill_router.SKILL_DESC_MAX) is None,
+    skill_router.validate_description('x' * (router_limit + 1)) is not None
+    and skill_router.validate_description('x' * router_limit) is None,
 )
 
-if _fails:
-    print(f'\nFAIL {len(_fails)} muc: ' + ', '.join(_fails))
+if failed_labels:
+    print(f'\nFAIL {len(failed_labels)} muc: ' + ', '.join(failed_labels))
     sys.exit(1)
 print('\nOK - test_trang_ky_nang: tat ca pass')

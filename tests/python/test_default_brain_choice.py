@@ -1,6 +1,8 @@
-"""The default brain is a choice: make another brain the default, then the old one can be deleted.
+"""Which brain is the default is the owner's choice, so the original default can be deleted.
 
-Any brain can be the default, so the old default can be deleted. Covers server/default_brain.py, POST /brains/default, GET /brains/ties and what follows the default.
+Pick another brain as the default and the old one becomes an ordinary, deletable brain. Exercises
+server/default_brain.py, POST /brains/default, GET /brains/ties and everything that follows the
+default around.
 
     python tests/run.py default_brain_choice
 """
@@ -14,8 +16,8 @@ import tempfile
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='nt-defbrain-state-'))
-BR = Path(tempfile.mkdtemp(prefix='nt-defbrain-brains-')).resolve()
-os.environ['BRAINS_DIR'] = str(BR)
+BRAINS = Path(tempfile.mkdtemp(prefix='nt-defbrain-brains-')).resolve()
+os.environ['BRAINS_DIR'] = str(BRAINS)
 
 import main  # noqa: E402
 import brain_ident  # noqa: E402
@@ -24,140 +26,156 @@ import git_brain as gb  # noqa: E402
 import mcp_hub  # noqa: E402
 import image_gen  # noqa: E402
 
-_fails = []
+FALLBACK = 'Brain Default'
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-main.BRAINS_DIR = str(BR)
-old = BR / 'Brain Default'
-old.mkdir(parents=True, exist_ok=True)
-(old / 'n.md').write_text('old', encoding='utf-8')
-shop = BR / 'Shop'
-shop.mkdir(parents=True)
-(shop / 'n.md').write_text('shop', encoding='utf-8')
+def payload(response):
+    """Route handlers hand back either a JSONResponse or a plain dict."""
+    return json.loads(response.body) if hasattr(response, 'body') else response
 
 
-def body(r):
-    return json.loads(r.body) if hasattr(r, 'body') else r
+def status(response):
+    return getattr(response, 'status_code', 0)
 
 
-# ---- the module on its own ----
-check('no choice yet: the default is Brain Default', default_brain.folder(BR) == 'Brain Default')
+def run(coroutine):
+    return asyncio.run(coroutine)
+
+
+def brain_with_note(name, text, **mkdir_options):
+    folder = BRAINS / name
+    folder.mkdir(parents=True, **mkdir_options)
+    (folder / 'n.md').write_text(text, encoding='utf-8')
+    return folder
+
+
+def pointer_file():
+    return BRAINS / default_brain.POINTER_FILE
+
+
+main.BRAINS_DIR = str(BRAINS)
+old = brain_with_note(FALLBACK, 'old', exist_ok=True)
+shop = brain_with_note('Shop', 'shop')
+
+# The module by itself
+check('with no choice made the default is Brain Default', default_brain.folder(BRAINS) == FALLBACK)
+tricky_names = ('', '.', '..', '../x', 'a/b', '.hidden', ' pad', 'a\\b')
 check(
-    'valid_folder refuses path tricks and hidden names',
-    not any(
-        default_brain.valid_folder(n)
-        for n in ('', '.', '..', '../x', 'a/b', '.hidden', ' pad', 'a\\b')
-    ),
+    'valid_folder rejects path tricks and hidden names',
+    not any(default_brain.valid_folder(name) for name in tricky_names),
 )
 check(
-    'valid_folder takes a plain name with spaces and accents',
+    'valid_folder accepts a plain name with spaces and accents',
     default_brain.valid_folder('Ngọc Thu Phạm'),
 )
 check(
-    'set_folder refuses a missing folder',
-    default_brain.set_folder(BR, 'Nope') == (False, 'missing'),
+    'set_folder rejects a folder that does not exist',
+    default_brain.set_folder(BRAINS, 'Nope') == (False, 'missing'),
 )
 check(
-    'set_folder refuses a bad name', default_brain.set_folder(BR, '../Shop') == (False, 'invalid')
+    'set_folder rejects a bad name',
+    default_brain.set_folder(BRAINS, '../Shop') == (False, 'invalid'),
 )
-check('a refused choice leaves no file', not default_brain.pointer_path(BR).exists())
-(BR / default_brain.POINTER_FILE).write_text('{not json', encoding='utf-8')
-check(
-    'an unreadable pointer falls back to Brain Default', default_brain.folder(BR) == 'Brain Default'
-)
-(BR / default_brain.POINTER_FILE).write_text(json.dumps({'folder': '../etc'}), encoding='utf-8')
-check(
-    'a pointer with a bad name falls back to Brain Default',
-    default_brain.folder(BR) == 'Brain Default',
-)
-(BR / default_brain.POINTER_FILE).unlink()
+check('a rejected choice writes no file', not default_brain.pointer_path(BRAINS).exists())
+pointer_file().write_text('{not json', encoding='utf-8')
+check('an unreadable pointer means Brain Default', default_brain.folder(BRAINS) == FALLBACK)
+pointer_file().write_text(json.dumps({'folder': '../etc'}), encoding='utf-8')
+check('a pointer holding a bad name means Brain Default', default_brain.folder(BRAINS) == FALLBACK)
+pointer_file().unlink()
 
-# ---- the old default cannot be deleted while it is the default ----
-r = asyncio.run(main.delete_brain(name='Brain Default', confirm='Brain Default'))
-check('deleting the current default is refused', getattr(r, 'status_code', 0) == 400)
-_err = body(r).get('error', '')
-check('the refusal says how to get there', 'mặc định trước' in _err or 'default first' in _err)
-
-# ---- make Shop the default ----
-r = asyncio.run(main.brain_set_default(brain='path:' + str(shop)))
-d = body(r)
-check('POST /brains/default answers ok', d.get('ok') is True and d.get('name') == 'Shop')
-check('it names the previous default', d.get('previous') == 'Brain Default')
-ptr = json.loads((BR / default_brain.POINTER_FILE).read_text(encoding='utf-8'))
-check('the choice is a file at the top of BRAINS_DIR', ptr.get('folder') == 'Shop')
+# While it is still the default, the old default cannot be deleted
+refused = run(main.delete_brain(name=FALLBACK, confirm=FALLBACK))
+check('deleting the current default is refused', status(refused) == 400)
+refusal = payload(refused).get('error', '')
 check(
-    'the pointer is text the GitHub backup carries',
+    'the refusal explains the way forward',
+    'mặc định trước' in refusal or 'default first' in refusal,
+)
+
+# Shop becomes the default
+chosen = payload(run(main.brain_set_default(brain='path:' + str(shop))))
+check('POST /brains/default answers ok', chosen.get('ok') is True and chosen.get('name') == 'Shop')
+check('and reports the previous default', chosen.get('previous') == FALLBACK)
+stored = json.loads(pointer_file().read_text(encoding='utf-8'))
+check('the choice is a file at the top of BRAINS_DIR', stored.get('folder') == 'Shop')
+check(
+    'the pointer is a text file the GitHub backup carries',
     gb.la_file_chu(default_brain.POINTER_FILE) and not gb._backup_skip(default_brain.POINTER_FILE),
 )
 check('_default_brain_dir follows the choice', main._default_brain_dir().resolve() == shop)
-check("the short name 'brain' resolves to Shop", Path(main._brain_root('brain')).resolve() == shop)
+check("the short name 'brain' now means Shop", Path(main._brain_root('brain')).resolve() == shop)
 check(
     'brain_ident agrees',
     brain_ident.same_brain('brain', str(shop)) and not brain_ident.same_brain('brain', str(old)),
 )
 check("the MCP hub's 'brain' is Shop", mcp_hub._brain_tu_phien('brain') == str(shop))
 check(
-    "image generation's fallback vault is Shop", Path(image_gen._default_vault()).resolve() == shop
+    'image generation falls back to Shop as its vault',
+    Path(image_gen._default_vault()).resolve() == shop,
 )
 
-lst = main._list_brains_sync()['brains']
-flags = {b['name']: b['is_default'] for b in lst}
+listed = main._list_brains_sync()['brains']
+default_flags = {entry['name']: entry['is_default'] for entry in listed}
 check(
-    'the brain list marks Shop as the default and only Shop',
-    flags == {'Brain Default': False, 'Shop': True},
+    'the brain list flags Shop, and only Shop, as the default',
+    default_flags == {FALLBACK: False, 'Shop': True},
 )
-check('the pointer file is not listed as a brain', all(not b['name'].startswith('.') for b in lst))
+check(
+    'the pointer file does not show up as a brain',
+    all(not entry['name'].startswith('.') for entry in listed),
+)
 
-r = asyncio.run(main.brain_set_default(brain='Shop'))
-check('making the default the default again is a no-op', body(r).get('unchanged') is True)
-r = asyncio.run(main.brain_set_default(brain='path:/etc'))
-check('a folder outside BRAINS_DIR cannot be the default', getattr(r, 'status_code', 0) == 404)
+again = run(main.brain_set_default(brain='Shop'))
+check('choosing the current default again changes nothing', payload(again).get('unchanged') is True)
+outside = run(main.brain_set_default(brain='path:/etc'))
+check('a folder outside BRAINS_DIR cannot become the default', status(outside) == 404)
 (shop / 'sub').mkdir()
-r = asyncio.run(main.brain_set_default(brain='path:' + str(shop / 'sub')))
-check('a folder nested inside a brain cannot be the default', getattr(r, 'status_code', 0) == 404)
+nested = run(main.brain_set_default(brain='path:' + str(shop / 'sub')))
+check('a folder inside a brain cannot become the default', status(nested) == 404)
 
-# ---- the old default keeps its loops running: the scheduler now needs it registered ----
-known = {str(Path(main._brain_root(b)).resolve()) for b in main.loop_feature.scheduler_brains()}
-check("the old default stays on the loop scheduler's list", str(old) in known)
+# The old default keeps its loops: the scheduler now needs it on its list
+scheduled = {
+    str(Path(main._brain_root(brain)).resolve()) for brain in main.loop_feature.scheduler_brains()
+}
+check("the old default stays on the loop scheduler's list", str(old) in scheduled)
 
-# ---- now the old default deletes like any brain ----
-r = asyncio.run(main.brain_ties(brain='path:' + str(old)))
-d = body(r)
+# Now the old default is deleted like any other brain
+ties = payload(run(main.brain_ties(brain='path:' + str(old))))
 check(
     'GET /brains/ties answers for the old default',
-    d.get('ok') is True and 'bots' in d and 'loops' in d,
+    ties.get('ok') is True and 'bots' in ties and 'loops' in ties,
 )
-r = asyncio.run(main.delete_brain(name='Brain Default', confirm='Brain Default'))
-check('the old default can be deleted now', body(r).get('ok') is True)
-check('it left BRAINS_DIR', not old.exists())
-check('a tombstone spreads the delete', (BR / gb.TOMBSTONE_DIR / 'Brain Default.json').exists())
+deleted = run(main.delete_brain(name=FALLBACK, confirm=FALLBACK))
+check('the old default can be deleted now', payload(deleted).get('ok') is True)
+check('it is gone from BRAINS_DIR', not old.exists())
+check('a tombstone carries the delete', (BRAINS / gb.TOMBSTONE_DIR / 'Brain Default.json').exists())
 main._default_brain_dir()
 main._ensure_default_brain()
-check('nothing brings Brain Default back on the next call or at startup', not old.exists())
-check('the backup no longer protects it', main._default_brain_dir().name == 'Shop')
+check('neither the next call nor startup brings Brain Default back', not old.exists())
+check('the backup no longer shields it', main._default_brain_dir().name == 'Shop')
 
-r = asyncio.run(main.delete_brain(name='Shop', confirm='Shop'))
-check('the new default cannot be deleted', getattr(r, 'status_code', 0) == 400 and shop.is_dir())
+kept = run(main.delete_brain(name='Shop', confirm='Shop'))
+check('the new default cannot be deleted', status(kept) == 400 and shop.is_dir())
 
-# ---- a sync restores the CHOSEN default, not the old one ----
+# A sync restores the CHOSEN default, never the old one
 mirror = Path(tempfile.mkdtemp(prefix='nt-defbrain-mirror-'))
 gb._git(str(mirror), 'init')
-(mirror / 'Brain Default').mkdir()
-(mirror / 'Brain Default' / 'n.md').write_text('old', encoding='utf-8')
-gb._restore_missing_brains(str(BR), str(mirror), {main._default_brain_dir().name})
+(mirror / FALLBACK).mkdir()
+(mirror / FALLBACK / 'n.md').write_text('old', encoding='utf-8')
+gb._restore_missing_brains(str(BRAINS), str(mirror), {main._default_brain_dir().name})
 check('a tombstoned old default is not restored from the backup', not old.exists())
 
-# ---- ties: a bot that answers from a brain is named before a delete ----
-team = BR / 'Team'
+# Ties: before a delete, the bots answering from the brain are named
+team = BRAINS / 'Team'
 team.mkdir()
-_orig = main.chatbot_store.list_bots
-main.chatbot_store.list_bots = lambda: [
+fake_bots = [
     {'id': 'b1', 'name': 'Zalo Shop', 'brain': str(team)},
     {
         'id': 'b2',
@@ -167,17 +185,19 @@ main.chatbot_store.list_bots = lambda: [
     },
     {'id': 'b3', 'name': 'Elsewhere', 'brain': 'brain'},
 ]
+real_list_bots = main.chatbot_store.list_bots
+main.chatbot_store.list_bots = lambda: fake_bots
 try:
-    d = body(asyncio.run(main.brain_ties(brain='Team')))
+    team_ties = payload(run(main.brain_ties(brain='Team')))
 finally:
-    main.chatbot_store.list_bots = _orig
+    main.chatbot_store.list_bots = real_list_bots
 check(
-    'ties list the bots answering from the brain or using its agent',
-    sorted(b['name'] for b in d.get('bots', [])) == ['Uses an agent', 'Zalo Shop'],
+    'ties name the bots that answer from the brain or use its agent',
+    sorted(bot['name'] for bot in team_ties.get('bots', [])) == ['Uses an agent', 'Zalo Shop'],
 )
-r = asyncio.run(main.brain_ties(brain='path:/etc'))
-check('ties refuse a folder outside BRAINS_DIR', getattr(r, 'status_code', 0) == 404)
+outside_ties = run(main.brain_ties(brain='path:/etc'))
+check('ties refuse a folder outside BRAINS_DIR', status(outside_ties) == 404)
 
 print()
-print('ALL PASS' if not _fails else f'{len(_fails)} FAIL: {_fails}')
-sys.exit(1 if _fails else 0)
+print(f'{len(failures)} FAIL: {failures}' if failures else 'ALL PASS')
+sys.exit(1 if failures else 0)

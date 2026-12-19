@@ -1,7 +1,8 @@
-"""Correlating native tool calls with broker observations to prove an immutable asset was read.
+"""Proof that a pinned skill asset was really read by the native engine.
 
-Every record is synthetic: there is no SDK and no model. A read only counts when the native call,
-its result and the broker's own observation line up exactly, inside the one initialised session.
+The correlator gets an event stream: one session init, then for each read a native tool call, its
+tool result and the broker's own observation. Only an exact three-way match inside that single
+session counts as a proof. Everything here is synthetic; no SDK or model runs.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -19,240 +20,244 @@ if importlib.util.find_spec('improvement_skill_asset_proof'):
 else:
     correlate_asset_reads = None
 
-TOOL = 'mcp__skill__skill_asset_read'
-OTHER_TOOL = 'mcp__fixture__fixture_read'
-SESSION = 'session-a'
-ZERO_HASH = '0' * 64
-# Position of each record inside the triple returned by `_read_triple`.
+ASSET_TOOL = 'mcp__skill__skill_asset_read'
+DECOY_TOOL = 'mcp__fixture__fixture_read'
+SESSION_ID = 'session-a'
+BLANK_HASH = '0' * 64
+
+# Index of each event in the list built by `ReadEvidenceTests.one_read`.
 CALL, RESULT, OBSERVATION = 0, 1, 2
 
 
-def _result_text(triple):
-    return triple[RESULT]['content'][0]['text']
+def text_of(read):
+    return read[RESULT]['content'][0]['text']
 
 
-def _set_result_text(triple, text):
-    triple[RESULT]['content'][0]['text'] = text
+def replace_text(read, new_text):
+    read[RESULT]['content'][0]['text'] = new_text
 
 
-def _rename_tool(triple):
-    triple[CALL]['name'] = OTHER_TOOL
+def session_init():
+    return {'type': 'native_system', 'subtype': 'init', 'data': {'session_id': SESSION_ID}}
 
 
-def _alter_arguments(triple):
-    triple[CALL]['input']['view_hash'] = ZERO_HASH
+# Ways to spoil the call or result side of an otherwise valid read.
+def point_call_at_decoy(read):
+    read[CALL]['name'] = DECOY_TOOL
 
 
-def _append_to_result(triple):
-    _set_result_text(triple, _result_text(triple) + ' extra text')
+def change_view_argument(read):
+    read[CALL]['input']['view_hash'] = BLANK_HASH
 
 
-def _truncate_result(triple):
-    _set_result_text(triple, _result_text(triple)[:-3])
+def pad_result_text(read):
+    replace_text(read, text_of(read) + ' extra text')
 
 
-def _forge_observation_id(triple):
-    observation_id = triple[OBSERVATION]['observation']['observation_id']
-    _set_result_text(triple, _result_text(triple).replace(observation_id, ZERO_HASH))
+def cut_result_text(read):
+    replace_text(read, text_of(read)[:-3])
 
 
-CALL_TAMPERING = {
-    'name': _rename_tool,
-    'input': _alter_arguments,
-    'content': _append_to_result,
-    'truncated': _truncate_result,
-    'forged-id': _forge_observation_id,
-}
-FOREIGN_OBSERVATION_FIELDS = (
+def swap_observation_id(read):
+    real_id = read[OBSERVATION]['observation']['observation_id']
+    replace_text(read, text_of(read).replace(real_id, BLANK_HASH))
+
+
+SPOILED_CALLS = (
+    ('name', point_call_at_decoy),
+    ('input', change_view_argument),
+    ('content', pad_result_text),
+    ('truncated', cut_result_text),
+    ('forged-id', swap_observation_id),
+)
+
+# Observation fields that, once changed, describe some other workspace or asset.
+MISMATCHED_OBSERVATION = (
     ('trial_id', 'trial-b'),
     ('attempt', 3),
-    ('input_hash', ZERO_HASH),
+    ('input_hash', BLANK_HASH),
     ('asset_id', 'asset-b'),
-    ('content_hash', ZERO_HASH),
+    ('content_hash', BLANK_HASH),
 )
 
 
-def _corrupt_host_record(observation, field):
-    if field == 'response_hash':
-        observation[field] = ZERO_HASH
+def spoil_host_record(observation, field):
+    """Break one piece of what the broker itself recorded about the read."""
+    if field == 'request':
+        observation['request']['asset_id'] = 'foreign'
     elif field == 'response_text':
-        observation[field] += '\n'
+        observation['response_text'] += '\n'
     else:
-        observation[field]['asset_id'] = 'foreign'
+        observation['response_hash'] = BLANK_HASH
 
 
 class ResourceReadEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(correlate_asset_reads, 'Actual native-read correlation is missing')
         self.manifest = fixtures.manifest()
-        self.workspace = {'trial_id': 'trial-a', 'attempt': 2, 'input_hash': _hash(self.manifest)}
+        self.workspace = dict(trial_id='trial-a', attempt=2, input_hash=_hash(self.manifest))
         self.read_arguments = fixtures.request(self.manifest)
         self.broker = SkillAssetBroker(self.manifest, **self.workspace)
 
-    def _read_triple(self, call_id='native-call-a', session=SESSION):
-        """Perform one real broker read and describe it as call, result and observation events."""
-        response = self.broker.read(self.read_arguments)
-        call = {
-            'type': 'tool_call',
-            'id': call_id,
-            'name': TOOL,
-            'input': dict(self.read_arguments),
-            'session_id': session,
-        }
-        result = {
-            'type': 'tool_result',
-            'id': call_id,
-            'content': [{'type': 'text', 'text': _json(response)}],
-            'is_error': False,
-            'native_is_error': False,
-            'session_id': session,
-        }
-        observation = {
-            'type': 'skill_asset_broker_observation',
-            'observation': self.broker.observations[-1],
-            'session_id': session,
-        }
-        return [call, result, observation]
+    def one_read(self, call_id='native-call-a', session=SESSION_ID):
+        """Do a real broker read and return the [call, result, observation] events for it."""
+        reply = self.broker.read(self.read_arguments)
+        tool_call = dict(type='tool_call', id=call_id, name=ASSET_TOOL, session_id=session)
+        tool_call['input'] = dict(self.read_arguments)
+        tool_result = dict(type='tool_result', id=call_id, session_id=session)
+        tool_result['content'] = [{'type': 'text', 'text': _json(reply)}]
+        tool_result['is_error'] = False
+        tool_result['native_is_error'] = False
+        observed = dict(type='skill_asset_broker_observation', session_id=session)
+        observed['observation'] = self.broker.observations[-1]
+        return [tool_call, tool_result, observed]
 
-    def _stream(self, *groups):
-        """Prefix the events with the single session init record the correlator expects."""
-        init = {'type': 'native_system', 'subtype': 'init', 'data': {'session_id': SESSION}}
-        return [init] + [event for group in groups for event in group]
+    def stream(self, *reads):
+        """Put the session init first and flatten the reads after it."""
+        events = [session_init()]
+        for read in reads:
+            events.extend(read)
+        return events
 
-    def _correlate(self, events):
+    def report(self, events):
         return correlate_asset_reads(self.manifest, self.workspace, events)
 
-    def _verdict(self, events):
-        return self._correlate(events)['verdict']
+    def verdict(self, events):
+        return self.report(events)['verdict']
 
-    def test_exact_native_call_result_and_broker_response_prove_only_a_read(self):
-        report = self._correlate(self._stream(self._read_triple()))
-        self.assertEqual(report['verdict'], 'pass')
-        self.assertEqual(len(report['proofs']), 1)
-        proof = report['proofs'][0]
-        for field in ('trial_id', 'attempt', 'input_hash'):
-            self.assertEqual(proof[field], self.workspace[field])
-        self.assertEqual(proof['tool_use_id'], 'native-call-a')
-        self.assertEqual(proof['session_id'], SESSION)
-        self.assertEqual(proof['content_hash'], self.manifest['assets'][0]['hash'])
-        # The proof is about reading, never about the model having understood the asset.
+    def assertNotPass(self, events):
+        self.assertNotEqual(self.verdict(events), 'pass')
+
+    def assertFails(self, events):
+        self.assertEqual(self.verdict(events), 'fail')
+
+    def test_matching_call_result_and_observation_yield_one_read_proof(self):
+        outcome = self.report(self.stream(self.one_read()))
+        self.assertEqual(outcome['verdict'], 'pass')
+        self.assertEqual(len(outcome['proofs']), 1)
+        (proof,) = outcome['proofs']
+        expected_identity = dict(self.workspace)
+        expected_identity.update(
+            tool_use_id='native-call-a',
+            session_id=SESSION_ID,
+            content_hash=self.manifest['assets'][0]['hash'],
+        )
+        for key, value in expected_identity.items():
+            self.assertEqual(proof[key], value)
+        # A read is all it proves; nothing claims the model took the asset in.
         self.assertNotIn('understood', proof)
 
-    def test_parallel_equal_arguments_join_by_unique_response_not_recording_order(self):
-        read_a, read_b = self._read_triple('call-a'), self._read_triple('call-b')
-        # Swap the results and shuffle the order: matching must follow the response, not position.
-        read_a[RESULT]['content'], read_b[RESULT]['content'] = (
-            read_b[RESULT]['content'],
-            read_a[RESULT]['content'],
-        )
-        interleaved = [
-            read_a[CALL],
-            read_b[CALL],
-            read_a[RESULT],
-            read_b[RESULT],
-            read_b[OBSERVATION],
-            read_a[OBSERVATION],
-        ]
-        report = self._correlate(self._stream(interleaved))
-        self.assertEqual(report['verdict'], 'pass')
-        self.assertEqual({p['tool_use_id'] for p in report['proofs']}, {'call-a', 'call-b'})
-        self.assertEqual(len({p['observation_id'] for p in report['proofs']}), 2)
+    def test_twin_reads_pair_up_by_response_body_not_by_position(self):
+        first = self.one_read('call-a')
+        second = self.one_read('call-b')
+        # Cross the result bodies and scramble the order so position cannot drive the match.
+        first_body = first[RESULT]['content']
+        first[RESULT]['content'] = second[RESULT]['content']
+        second[RESULT]['content'] = first_body
+        scrambled = [first[CALL], second[CALL], first[RESULT], second[RESULT]]
+        scrambled += [second[OBSERVATION], first[OBSERVATION]]
 
-    def test_available_or_broker_success_alone_does_not_prove_native_read(self):
-        triple = self._read_triple()
-        partial_streams = (
-            self._stream(),
-            self._stream([triple[OBSERVATION]]),
-            self._stream(triple[:OBSERVATION]),
+        outcome = self.report(self.stream(scrambled))
+        self.assertEqual(outcome['verdict'], 'pass')
+        call_ids = {proof['tool_use_id'] for proof in outcome['proofs']}
+        self.assertEqual(call_ids, {'call-a', 'call-b'})
+        self.assertEqual(len({proof['observation_id'] for proof in outcome['proofs']}), 2)
+
+    def test_partial_evidence_is_never_a_proof(self):
+        read = self.one_read()
+        incomplete = (
+            self.stream(),
+            self.stream([read[OBSERVATION]]),
+            self.stream(read[:OBSERVATION]),
         )
-        for events in partial_streams:
+        for events in incomplete:
             with self.subTest(events=events):
-                self.assertNotEqual(self._verdict(events), 'pass')
+                self.assertNotPass(events)
 
-    def test_duplicate_native_call_or_result_cannot_pass(self):
-        triple = self._read_triple()
-        for repeated in triple[:OBSERVATION]:
-            with self.subTest(extra=repeated['type']):
-                events = self._stream(triple + [copy.deepcopy(repeated)])
-                self.assertEqual(self._verdict(events), 'fail')
+    def test_repeated_call_or_result_event_fails(self):
+        read = self.one_read()
+        for event in (read[CALL], read[RESULT]):
+            with self.subTest(extra=event['type']):
+                self.assertFails(self.stream(read + [copy.deepcopy(event)]))
 
-    def test_duplicate_broker_observation_or_replayed_response_cannot_pass(self):
-        read_a, read_b = self._read_triple('call-a'), self._read_triple('call-b')
-        doubled_observation = self._stream(read_a + [copy.deepcopy(read_a[OBSERVATION])])
-        self.assertEqual(self._verdict(doubled_observation), 'fail')
-        read_b[RESULT]['content'] = copy.deepcopy(read_a[RESULT]['content'])
-        self.assertNotEqual(self._verdict(self._stream(read_a, read_b)), 'pass')
+    def test_repeated_observation_or_reused_reply_is_rejected(self):
+        first = self.one_read('call-a')
+        second = self.one_read('call-b')
+        self.assertFails(self.stream(first + [copy.deepcopy(first[OBSERVATION])]))
+        second[RESULT]['content'] = copy.deepcopy(first[RESULT]['content'])
+        self.assertNotPass(self.stream(first, second))
 
-    def test_result_without_call_and_call_without_result_do_not_pass(self):
-        triple = self._read_triple()
-        result_only = self._stream(triple[RESULT:])
-        call_only = self._stream([triple[CALL], triple[OBSERVATION]])
-        for events in (result_only, call_only):
-            self.assertNotEqual(self._verdict(events), 'pass')
+    def test_unpaired_call_or_result_is_not_enough(self):
+        read = self.one_read()
+        no_call = self.stream([read[RESULT], read[OBSERVATION]])
+        no_result = self.stream([read[CALL], read[OBSERVATION]])
+        for events in (no_call, no_result):
+            self.assertNotPass(events)
 
-    def test_valid_read_plus_orphan_result_cannot_pass(self):
-        triple = self._read_triple()
-        orphan = copy.deepcopy(triple[RESULT]) | {'id': 'orphan-result'}
-        self.assertNotEqual(self._verdict(self._stream(triple + [orphan])), 'pass')
+    def test_stray_result_spoils_an_otherwise_good_stream(self):
+        read = self.one_read()
+        stray = copy.deepcopy(read[RESULT])
+        stray['id'] = 'orphan-result'
+        self.assertNotPass(self.stream(read + [stray]))
 
-    def test_valid_read_plus_response_replay_through_other_tool_cannot_pass(self):
-        triple = self._read_triple()
-        other_call = copy.deepcopy(triple[CALL]) | {'id': 'fixture-call', 'name': OTHER_TOOL}
-        replayed_result = copy.deepcopy(triple[RESULT]) | {'id': 'fixture-call'}
-        events = self._stream(triple + [other_call, replayed_result])
-        self.assertNotEqual(self._verdict(events), 'pass')
+    def test_reply_echoed_through_a_decoy_tool_is_rejected(self):
+        read = self.one_read()
+        decoy_call = copy.deepcopy(read[CALL])
+        decoy_call.update(id='fixture-call', name=DECOY_TOOL)
+        decoy_result = copy.deepcopy(read[RESULT])
+        decoy_result['id'] = 'fixture-call'
+        self.assertNotPass(self.stream(read + [decoy_call, decoy_result]))
 
-    def test_missing_or_duplicate_init_and_foreign_sessions_do_not_pass(self):
-        triple = self._read_triple()
-        self.assertNotEqual(self._verdict(triple), 'pass')
-        events = self._stream(triple)
-        self.assertEqual(self._verdict(events + [copy.deepcopy(events[0])]), 'fail')
-        for position in (CALL, RESULT, OBSERVATION):
-            foreign = copy.deepcopy(triple)
-            foreign[position]['session_id'] = 'session-foreign'
-            self.assertEqual(self._verdict(self._stream(foreign)), 'fail')
+    def test_session_init_must_appear_once_and_match_every_event(self):
+        read = self.one_read()
+        self.assertNotPass(read)
+        with_init = self.stream(read)
+        self.assertFails(with_init + [session_init()])
+        for index in (CALL, RESULT, OBSERVATION):
+            elsewhere = copy.deepcopy(read)
+            elsewhere[index]['session_id'] = 'session-foreign'
+            self.assertFails(self.stream(elsewhere))
 
-    def test_foreign_view_attempt_input_or_asset_in_host_observation_fails(self):
-        triple = self._read_triple()
-        for field, wrong_value in FOREIGN_OBSERVATION_FIELDS:
-            tampered = copy.deepcopy(triple)
-            tampered[OBSERVATION]['observation'][field] = wrong_value
-            with self.subTest(key=field):
-                self.assertEqual(self._verdict(self._stream(tampered)), 'fail')
-        tampered = copy.deepcopy(triple)
-        tampered[OBSERVATION]['observation']['effective_view']['binding_hash'] = ZERO_HASH
-        self.assertEqual(self._verdict(self._stream(tampered)), 'fail')
+    def test_observation_for_another_workspace_or_asset_fails(self):
+        read = self.one_read()
+        for key, wrong in MISMATCHED_OBSERVATION:
+            altered = copy.deepcopy(read)
+            altered[OBSERVATION]['observation'][key] = wrong
+            with self.subTest(key=key):
+                self.assertFails(self.stream(altered))
+        altered = copy.deepcopy(read)
+        altered[OBSERVATION]['observation']['effective_view']['binding_hash'] = BLANK_HASH
+        self.assertFails(self.stream(altered))
 
-    def test_wrong_call_name_arguments_or_response_content_cannot_pass(self):
-        for change, tamper in CALL_TAMPERING.items():
-            triple = self._read_triple()
-            tamper(triple)
-            with self.subTest(change=change):
-                self.assertNotEqual(self._verdict(self._stream(triple)), 'pass')
+    def test_spoiled_call_or_result_side_is_rejected(self):
+        for label, spoil in SPOILED_CALLS:
+            read = self.one_read()
+            spoil(read)
+            with self.subTest(change=label):
+                self.assertNotPass(self.stream(read))
 
-    def test_native_error_missing_flag_or_wrong_typed_flag_is_not_success(self):
-        # Only a literal False on both flags means success; truthy, missing or mistyped do not.
+    def test_only_literal_false_error_flags_count_as_success(self):
+        # Success needs a literal False on both flags; any other value is treated as an error.
         for flag in (True, None, 0, 'false'):
-            triple = self._read_triple()
-            triple[RESULT]['is_error'] = flag
-            triple[RESULT]['native_is_error'] = flag
+            read = self.one_read()
+            read[RESULT].update(is_error=flag, native_is_error=flag)
             with self.subTest(value=flag):
-                self.assertNotEqual(self._verdict(self._stream(triple)), 'pass')
+                self.assertNotPass(self.stream(read))
 
-    def test_host_response_text_hash_or_request_corruption_fails(self):
+    def test_damaged_broker_record_fails(self):
         for field in ('response_hash', 'response_text', 'request'):
-            triple = self._read_triple()
-            _corrupt_host_record(triple[OBSERVATION]['observation'], field)
+            read = self.one_read()
+            spoil_host_record(read[OBSERVATION]['observation'], field)
             with self.subTest(field=field):
-                self.assertEqual(self._verdict(self._stream(triple)), 'fail')
+                self.assertFails(self.stream(read))
 
-    def test_returned_proofs_do_not_mutate_inputs_or_later_checks(self):
-        events = self._stream(self._read_triple())
-        snapshot = copy.deepcopy(events)
-        report = self._correlate(events)
-        self.assertEqual(events, snapshot)
-        report['proofs'][0]['asset_id'] = 'mutated'
-        self.assertEqual(self._correlate(events)['proofs'][0]['asset_id'], 'asset-a')
+    def test_report_is_detached_from_inputs_and_later_calls(self):
+        events = self.stream(self.one_read())
+        before = copy.deepcopy(events)
+        first_report = self.report(events)
+        self.assertEqual(events, before)
+        first_report['proofs'][0]['asset_id'] = 'mutated'
+        self.assertEqual(self.report(events)['proofs'][0]['asset_id'], 'asset-a')
 
 
 if __name__ == '__main__':

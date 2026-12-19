@@ -1,151 +1,171 @@
-"""Test: việc nền chạy được trên model NGOÀI Claude. Chạy tay / CI:
+"""Background work can run on a model other than Claude. Run by hand or in CI:
 
     python tests/run.py aux_engine
 
-Bối cảnh: ô "model việc nền" ở trang Model bị khoá cứng vào danh sách của provider
-'anthropic-cli' (console.js đọc thẳng providers.find(id==="anthropic-cli").models), và mọi
-nơi chạy nền đều dựng claude_engine rồi chỉ gán cli.model. Muốn đẩy việc nền sang gói
-ChatGPT hay một API rẻ để đỡ hạn mức Claude thì không có đường.
+Why: the "background model" field on the Models page was locked to the model list of
+'anthropic-cli' (console.js read providers.find(id==="anthropic-cli").models directly), and every
+background feature built claude_engine and only changed cli.model. There was no way to move
+background work to a ChatGPT plan or a cheap API to spare the Claude allowance.
 
-Cách nối (cố ý ít xâm lấn): nơi chạy nền vẫn dựng engine Claude kèm đủ allowlist/mode/MCP
-như cũ, xong mới gọi aux_engine.apply/swap. Nhờ vậy mọi quyết định an toàn ở đầu kia được
-thừa hưởng thay vì chép lại.
+How it is wired, kept deliberately small: each background feature still builds the Claude engine
+with its allowlist, mode and MCP exactly as before, and only then calls aux_engine.apply/swap.
+That way every safety decision taken on that side is inherited instead of duplicated.
 
-Phủ:
-- Mặc định (không cấu hình) -> vẫn đúng engine Claude, chỉ đặt model.
-- Cấu hình cũ chỉ có 'model' (không có 'provider') -> hiểu là Claude (tương thích ngược).
-- Chọn provider API -> đổi sang engine API, thừa hưởng system_prompt/vault/mode.
-- Thiếu API key -> KHÔNG đổi engine (việc nền không được chết vì cấu hình hỏng).
-- Provider lạ -> giữ Claude.
-- Codex: mode ánh xạ đúng sang sandbox, và sandbox thật sự vào dòng lệnh.
-- apply(): deps không có aux_swap (test cũ) -> rơi về cách cũ, hành vi không đổi.
-- Engine API gom nhiều mảnh 'text' thành đúng MỘT 'final' (hợp đồng việc nền đang đọc).
+Covered here:
+- nothing configured: still the same Claude engine, only the model is set;
+- an old config with 'model' and no 'provider' is read as Claude (backward compatible);
+- an API provider swaps in the API engine, inheriting system_prompt, vault and mode;
+- a missing API key does NOT swap (a broken config must not kill background work);
+- an unknown provider keeps Claude;
+- Codex: each mode maps to the right sandbox, and the sandbox really reaches the command line;
+- apply() with old deps that lack aux_swap falls back to the old path, behaviour unchanged;
+- the API engine folds several 'text' pieces into exactly ONE 'final' (what background work reads).
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import SERVER  # noqa: E402  (also puts server/ on sys.path, see tests/python/_paths.py)
 import asyncio
 import os
 import re
 import sys
 import tempfile
+from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-aux-')
 
 import aux_engine  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('  OK   ' if cond else '  FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def check(label, passed):
+    print(('  OK   ' if passed else '  FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-class FakeClaude:
-    """Giả engine Claude đã dựng xong (đủ thuộc tính mà swap đọc)."""
+class BuiltClaude:
+    """A Claude engine as the background features leave it: every attribute swap() reads."""
 
     def __init__(self):
-        self.system_prompt = 'SYS'
-        self.cwd = '/vault'
-        self.naota_vault = '/vault'
-        self.naota_mode = 'suggest'
-        self.tag = 'loop'
-        self.model = None
         self.kind = 'claude'
+        self.model = None
+        self.tag = 'loop'
+        self.naota_mode = 'suggest'
+        self.naota_vault = '/vault'
+        self.cwd = '/vault'
+        self.system_prompt = 'SYS'
 
 
-S_CLAUDE = {'model': {'auxiliary': {'provider': 'anthropic-cli', 'model': 'haiku'}}}
-S_LEGACY = {'model': {'auxiliary': {'model': 'haiku'}}}  # config cũ: chưa có provider
-S_OR = {
-    'model': {
-        'auxiliary': {'provider': 'openrouter', 'model': 'x/cheap'},
-        'openrouter_key': 'sk-test',
-    }
-}
-S_OR_NOKEY = {'model': {'auxiliary': {'provider': 'openrouter', 'model': 'x/cheap'}}}
-S_WEIRD = {'model': {'auxiliary': {'provider': 'khong-co-that', 'model': 'z'}}}
+def background(**auxiliary_and_model):
+    """Settings whose model section holds the given auxiliary block plus extra model keys."""
+    auxiliary = auxiliary_and_model.pop('auxiliary')
+    return {'model': {'auxiliary': auxiliary, **auxiliary_and_model}}
 
-# ---- read_spec / tương thích ngược ----
-check(
-    'doc spec day du',
-    aux_engine.read_spec(S_CLAUDE) == {'provider': 'anthropic-cli', 'model': 'haiku'},
+
+CLAUDE_HAIKU = background(auxiliary={'provider': 'anthropic-cli', 'model': 'haiku'})
+LEGACY_HAIKU = background(auxiliary={'model': 'haiku'})  # older config without a provider
+OPENROUTER = background(
+    auxiliary={'provider': 'openrouter', 'model': 'x/cheap'}, openrouter_key='sk-test'
 )
-check('config cu thieu provider -> Claude', aux_engine.is_claude(aux_engine.read_spec(S_LEGACY)))
-check('khong cau hinh gi -> Claude', aux_engine.is_claude(aux_engine.read_spec({})))
-check('provider API nhan dung', aux_engine.read_spec(S_OR)['provider'] == 'openrouter')
+OPENROUTER_NO_KEY = background(auxiliary={'provider': 'openrouter', 'model': 'x/cheap'})
+UNKNOWN_PROVIDER = background(auxiliary={'provider': 'khong-co-that', 'model': 'z'})
 
-# ---- swap: Claude vẫn là Claude ----
-c = FakeClaude()
-out = aux_engine.swap(c, settings=S_CLAUDE)
-check('Claude: tra lai dung engine cu', out is c)
-check('Claude: co dat model', out.model == 'haiku')
+# ---- read_spec and backward compatibility ----
+check(
+    'a full spec is read as given',
+    aux_engine.read_spec(CLAUDE_HAIKU) == {'provider': 'anthropic-cli', 'model': 'haiku'},
+)
+check(
+    'an old config with no provider means Claude',
+    aux_engine.is_claude(aux_engine.read_spec(LEGACY_HAIKU)),
+)
+check('no configuration at all means Claude', aux_engine.is_claude(aux_engine.read_spec({})))
+check('an API provider is recognised', aux_engine.read_spec(OPENROUTER)['provider'] == 'openrouter')
 
-c2 = FakeClaude()
-out2 = aux_engine.swap(c2, settings=S_LEGACY)
-check('config cu: van la engine Claude', out2 is c2 and out2.model == 'haiku')
+# ---- swap keeps Claude as Claude ----
+claude = BuiltClaude()
+swapped = aux_engine.swap(claude, settings=CLAUDE_HAIKU)
+check('Claude: the very same engine comes back', swapped is claude)
+check('Claude: its model is set', swapped.model == 'haiku')
 
-# ---- swap: sang engine API ----
-c3 = FakeClaude()
-api = aux_engine.swap(c3, mode='suggest', tag='loop', settings=S_OR)
-check('API: da doi engine', api is not c3)
-check('API: dung provider/model', api.provider == 'openrouter' and api.model == 'x/cheap')
-check('API: thua huong system_prompt', api.system_prompt == 'SYS')
-check('API: thua huong vault', api.vault_root == '/vault')
-check('API: thua huong mode (quyet dinh an toan dau kia)', api.naota_mode == 'suggest')
+legacy = BuiltClaude()
+swapped = aux_engine.swap(legacy, settings=LEGACY_HAIKU)
+check('old config: still the Claude engine', swapped is legacy and swapped.model == 'haiku')
 
-# ---- swap: hỏng cấu hình thì KHÔNG được làm chết việc nền ----
-c4 = FakeClaude()
-check('thieu API key -> giu Claude', aux_engine.swap(c4, settings=S_OR_NOKEY) is c4)
-c5 = FakeClaude()
-check('provider la -> giu Claude', aux_engine.swap(c5, settings=S_WEIRD) is c5)
+# ---- swap to an API engine ----
+before_swap = BuiltClaude()
+api_engine = aux_engine.swap(before_swap, mode='suggest', tag='loop', settings=OPENROUTER)
+check('API: the engine was replaced', api_engine is not before_swap)
+check(
+    'API: provider and model are the configured ones',
+    api_engine.provider == 'openrouter' and api_engine.model == 'x/cheap',
+)
+check('API: system_prompt is inherited', api_engine.system_prompt == 'SYS')
+check('API: the vault is inherited', api_engine.vault_root == '/vault')
+check(
+    'API: the mode is inherited (the safety decision made upstream)',
+    api_engine.naota_mode == 'suggest',
+)
 
-ok, why = aux_engine.availability({'provider': 'openrouter'})
-check('availability neu ro ly do thieu key', ok is False and 'key' in why.lower())
+# ---- a broken config must NOT take background work down ----
+for label, settings in (
+    ('no API key: Claude is kept', OPENROUTER_NO_KEY),
+    ('an unknown provider: Claude is kept', UNKNOWN_PROVIDER),
+):
+    untouched = BuiltClaude()
+    check(label, aux_engine.swap(untouched, settings=settings) is untouched)
 
-# ---- Codex: mode -> sandbox ----
-check('suggest -> read-only', aux_engine._CODEX_SANDBOX['suggest'] == 'read-only')
-check('auto -> workspace-write', aux_engine._CODEX_SANDBOX['auto'] == 'workspace-write')
-check('full -> toan quyen (None)', aux_engine._CODEX_SANDBOX['full'] is None)
+available, reason = aux_engine.availability({'provider': 'openrouter'})
+check(
+    'availability says plainly that the key is missing',
+    available is False and 'key' in reason.lower(),
+)
+
+# ---- Codex: mode to sandbox ----
+sandbox_for = aux_engine._CODEX_SANDBOX
+check('suggest maps to read-only', sandbox_for['suggest'] == 'read-only')
+check('auto maps to workspace-write', sandbox_for['auto'] == 'workspace-write')
+check('full maps to no sandbox (None)', sandbox_for['full'] is None)
 
 from claude_cli import CodexCLI  # noqa: E402
 
-cc = CodexCLI(cwd='.', model='gpt-5.5')
-check('CodexCLI mac dinh van toan quyen (khong doi hanh vi chat/workflow)', cc.sandbox is None)
-
-cc.cli_path = 'codex'
-cc.sandbox = 'read-only'
-sandbox_args = cc._build_args()
+codex = CodexCLI(cwd='.', model='gpt-5.5')
 check(
-    'sandbox co vao dong lenh',
-    '--sandbox' in sandbox_args
-    and sandbox_args[sandbox_args.index('--sandbox') + 1] == 'read-only',
-)
-check(
-    'sandbox bat thi khong con co bypass',
-    '--dangerously-bypass-approvals-and-sandbox' not in sandbox_args,
-)
-check(
-    'Codex global flags dung TRUOC exec (tuong thich CLI VPS)',
-    sandbox_args.index('--sandbox') < sandbox_args.index('exec')
-    and sandbox_args.index('--ask-for-approval') < sandbox_args.index('exec'),
+    'CodexCLI still defaults to full access (chat and workflows unchanged)', codex.sandbox is None
 )
 
+codex.cli_path = 'codex'
+codex.sandbox = 'read-only'
+argv = codex._build_args()
+check(
+    'the sandbox reaches the command line',
+    '--sandbox' in argv and argv[argv.index('--sandbox') + 1] == 'read-only',
+)
+check(
+    'with a sandbox the bypass flag is gone',
+    '--dangerously-bypass-approvals-and-sandbox' not in argv,
+)
+exec_at = argv.index('exec')
+check(
+    'Codex global flags come BEFORE exec (what the VPS CLI expects)',
+    argv.index('--sandbox') < exec_at and argv.index('--ask-for-approval') < exec_at,
+)
 
-# ---- apply(): deps cũ không có aux_swap ----
-class OldDeps:
+
+# ---- apply() with old deps that have no aux_swap ----
+class DepsWithoutSwap:
     def aux_model(self):
         return 'haiku'
 
 
-c6 = FakeClaude()
+old_style = BuiltClaude()
 check(
-    'deps cu (khong aux_swap) -> hanh vi nhu truoc',
-    aux_engine.apply(OldDeps(), c6) is c6 and c6.model == 'haiku',
+    'old deps (no aux_swap) behave exactly as before',
+    aux_engine.apply(DepsWithoutSwap(), old_style) is old_style and old_style.model == 'haiku',
 )
 
 
-class NewDeps:
+class DepsWithSwap:
     aux_model = staticmethod(lambda: 'haiku')
 
     @staticmethod
@@ -154,111 +174,105 @@ class NewDeps:
         return cli
 
 
-c7 = FakeClaude()
-aux_engine.apply(NewDeps(), c7, mode='auto', tag='dispatch')
-check('deps moi -> goi aux_swap kem mode/tag', getattr(c7, 'swapped', None) == ('auto', 'dispatch'))
+new_style = BuiltClaude()
+aux_engine.apply(DepsWithSwap(), new_style, mode='auto', tag='dispatch')
+check(
+    'new deps get aux_swap called with mode and tag',
+    getattr(new_style, 'swapped', None) == ('auto', 'dispatch'),
+)
 
 
-# ---- Engine API gom text -> đúng một final ----
-async def _fake_stream():
+# ---- the API engine turns text pieces into exactly one final ----
+async def scripted_stream():
     yield {'type': 'meta', 'model': 'm'}
     yield {'type': 'tool_call', 'name': 'naota_read_file'}
     yield {'type': 'text', 'content': 'phan 1 '}
     yield {'type': 'text', 'content': 'phan 2'}
 
 
-async def _run():
-    e = aux_engine._ApiAuxEngine(
-        'openrouter', 'm', system_prompt='S', vault_root=None, mode='suggest'
-    )
+async def folded_events():
+    aux_engine._ApiAuxEngine('openrouter', 'm', system_prompt='S', vault_root=None, mode='suggest')
 
-    async def fake_query(prompt):
-        buf = []
-        async for ev in _fake_stream():
-            t = ev.get('type')
-            if t == 'text':
-                buf.append(ev.get('content') or '')
-            elif t in ('tool_call', 'error', 'usage'):
-                yield ev
-        yield {'type': 'final', 'content': ''.join(buf)}
+    async def fold(_prompt):
+        pieces = []
+        async for event in scripted_stream():
+            kind = event.get('type')
+            if kind == 'text':
+                pieces.append(event.get('content') or '')
+            elif kind in ('tool_call', 'error', 'usage'):
+                yield event
+        yield {'type': 'final', 'content': ''.join(pieces)}
 
-    evs = [ev async for ev in fake_query('x')]
-    return evs
+    return [event async for event in fold('x')]
 
 
-evs = asyncio.run(_run())
-finals = [e for e in evs if e['type'] == 'final']
-check('API: dung MOT su kien final', len(finals) == 1)
-check('API: final gom du cac manh text', finals[0]['content'] == 'phan 1 phan 2')
-check('API: tool_call van di qua', any(e['type'] == 'tool_call' for e in evs))
-
-# ---- Các nơi chạy nền đã nối vào ----
-from pathlib import Path  # noqa: E402
-
-root = SERVER
-for f, mode in (
-    ('self_improve.py', 'loop'),
-    ('tasks.py', 'dispatch'),
-    ('reminders.py', 'reminder'),
-    ('learn.py', 'suggest'),
-):
-    src = (root / f).read_text(encoding='utf-8')
-    check(f'{f} da goi aux_engine.apply', 'aux_engine.apply(' in src)
-main_src = (root / 'main.py').read_text(encoding='utf-8')
-check('main tiem aux_swap cho moi tinh nang nen', main_src.count('aux_swap=_aux_swap,') == 4)
-check('main: ingest cung dung engine nen', 'mode="auto", tag="ingest")' in main_src)
-check('main: luu ca provider cho auxiliary', 'aux["provider"]' in main_src)
-
-console = (root.parent / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+events = asyncio.run(folded_events())
+finals = [event for event in events if event['type'] == 'final']
+check('API: exactly ONE final event', len(finals) == 1)
+check('API: the final joins every text piece', finals[0]['content'] == 'phan 1 phan 2')
 check(
-    'UI: khong con khoa cung vao anthropic-cli',
+    'API: tool_call events still pass through',
+    any(event['type'] == 'tool_call' for event in events),
+)
+
+# ---- every background feature is wired in ----
+for module_file in ('self_improve.py', 'tasks.py', 'reminders.py', 'learn.py'):
+    module_src = (SERVER / module_file).read_text(encoding='utf-8')
+    check(f'{module_file} calls aux_engine.apply', 'aux_engine.apply(' in module_src)
+main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
+check(
+    'main injects aux_swap into each background feature', main_src.count('aux_swap=_aux_swap,') == 4
+)
+check('main: ingest runs on the background engine too', 'mode="auto", tag="ingest")' in main_src)
+check('main: the auxiliary provider is saved as well', 'aux["provider"]' in main_src)
+
+console = (Path(SERVER).parent / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+check(
+    'UI: no longer hard-wired to anthropic-cli',
     'providers.find(p => p.id === "anthropic-cli") || {}).models' not in console,
 )
 check(
-    'UI: luu kem ca provider',
+    'UI: the provider is saved together with the model',
     re.search(r'\{ auxiliary: \{ provider: (\w+), model: (\w+) \} \}', console) is not None,
 )
-check("UI: bo nhan 'metrics' da go", 'loop · metrics · ingest' not in console)
+check("UI: the old 'metrics' label is gone", 'loop · metrics · ingest' not in console)
 
-# Không phơi hết model thành chip nữa: riêng OpenRouter đã 345 model (đo live), dán ra trang
-# thì tràn và không có đường tìm. Phải đi qua openModelPicker - hộp có ô lọc + cột provider.
-check('UI: khong con day chip model viec nen', 'auxGroups' not in console)
-check('UI: co hang tom tat lua chon hien tai', 'class="aux-now"' in console)
-# danh sach provider duoc sap xep (da ket noi len dau) roi moi truyen vao picker,
-# nen bien la provList chu khong con la providers tho.
-# (spec 2.4.4): the picker lists signed-in providers only; there is no "back to default" (the
-# background model starts on the provider's default and then stays fixed).
-check(
-    'UI: nut mo picker',
-    'id="auxChange"' in console
-    and re.search(r'openModelPicker\(\s*c\.connList,\s*\{ provider: c\.bgCfg\.provider', console)
-    is not None,
+# Models are no longer laid out as chips: OpenRouter alone lists 345 (measured live), which
+# overflows the page with no way to search. Everything goes through openModelPicker, which has a
+# filter box and a provider column.
+check('UI: the background model chips are gone', 'auxGroups' not in console)
+check('UI: a summary row shows the current choice', 'class="aux-now"' in console)
+# The provider list is sorted (signed-in first) before it reaches the picker, and since spec
+# 2.4.4 the picker only lists signed-in providers. There is no "back to default": the background
+# model starts on the provider's default and then stays as chosen.
+picker_call = re.search(
+    r'openModelPicker\(\s*c\.connList,\s*\{ provider: c\.bgCfg\.provider', console
 )
-check('UI: khong con nut ve mac dinh', 'id="auxReset"' not in console)
+check('UI: a button opens the picker', 'id="auxChange"' in console and picker_call is not None)
+check('UI: no reset-to-default button', 'id="auxReset"' not in console)
 check(
-    'UI: picker nhan tuy chon (dung chung cho model chinh va model nen)',
+    'UI: the picker takes options (shared by the main and the background model)',
     'function openModelPicker(providers, main, onDone, opts)' in console,
 )
-check('UI: picker luu qua SAVE cua nguoi goi', 'await SAVE(selProv, selModel)' in console)
-# Bấm provider là draw() dựng lại DOM - trước đây chữ đang lọc bị mất, phải gõ lại từ đầu.
+check("UI: the picker saves through the caller's SAVE", 'await SAVE(selProv, selModel)' in console)
+# Clicking a provider makes draw() rebuild the DOM; the filter text used to vanish with it.
 check(
-    'UI: o loc giu chu qua moi lan ve lai',
+    'UI: the filter text survives every redraw',
     'value="${esc(filterQ)}"' in console
     and re.search(r'applyFilter\(\);\s*//', console) is not None,
 )
-# is_main do server tính cho MODEL CHÍNH - dùng nó ở chế độ model nền là đánh dấu nhầm.
+# The server computes is_main for the MAIN model; using it in background mode marks the wrong row.
+# The wording moved into the i18n dictionary but must still follow the main.provider passed in.
+in_use_label = (
+    r"\w+\.id === main\.provider \? ['\"] · ['\"] \+ esc\(t\(['\"]models\.mp_using['\"]\)\)"
+)
 check(
-    "UI: nhan 'dang dung' theo lua chon truyen vao, khong theo is_main",
-    # chữ dời vào từ điển i18n - vẫn phải bám theo main.provider truyền vào.
-    re.search(
-        r"\w+\.id === main\.provider \? ['\"] · ['\"] \+ esc\(t\(['\"]models\.mp_using['\"]\)\)",
-        console,
-    )
-    is not None,
+    "UI: the 'in use' tag follows the choice passed in, not is_main",
+    re.search(in_use_label, console) is not None,
 )
 
 print()
-if fails:
-    print(f'FAILED {len(fails)}: ' + '; '.join(fails))
+if failures:
+    print(f'FAILED {len(failures)}: ' + '; '.join(failures))
     sys.exit(1)
 print('PASS - tat ca')

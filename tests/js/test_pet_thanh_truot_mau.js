@@ -1,290 +1,304 @@
-/* Linh vật: thanh trượt cỡ, màu TỰ CHỌN theo mã màu, và bộ chỉnh dùng chung với
-   avatar trợ lý. Test này NẠP THẬT pet.js và gọi API công khai của nó, không soi chữ.
+/* Linh vật: kích cỡ kéo bằng thanh trượt, màu gõ theo mã, và bộ chỉnh dùng chung với avatar
+   trợ lý. File này chạy THẬT dashboard/pet.js trong một trang giả rồi gọi API công khai của
+   nó (window.NaotaPet), không dò chữ trong mã.
 
        node tests/js/test_pet_thanh_truot_mau.js
 
-   Yêu cầu:
-     - Kích cỡ và Cỡ mắt thành THANH TRƯỢT thay vì mấy nấc cố định.
-     - Bảng màu và màu mắt có thêm ô chọn được MÃ MÀU.
-     - Màu mắt rút gọn còn Trắng, Đen và Tùy chọn.
-   Những gì dễ hỏng LẶNG LẼ và được khoá ở đây:
-     1. Cấu hình cũ ("rat_lon", "to", mắt "nau") phải quy đổi đúng, không rơi về mặc định:
-        người đang dùng không được thấy pet mình đổi dáng sau khi cập nhật.
-     2. Lúc KÉO thanh trượt không được ghi máy chủ mỗi nhịp (vài chục request một lần kéo).
-     3. Màu tự chọn phải qua đúng luật tông tối của bảng màu có sẵn: giữ sắc, không chói.
-     4. Mã màu rác không được lọt vào thuộc tính style.
-
-   KHÔNG dùng ký tự em dash. */
+   Đổi đã làm:
+     - Kích cỡ và Cỡ mắt là thanh trượt, không còn vài nấc cố định.
+     - Bảng màu thân và màu mắt có thêm ô nhập mã màu.
+     - Màu mắt chỉ còn Trắng, Đen và Tùy chọn.
+   Chỗ dễ hỏng mà không ai thấy, được giữ chặt ở đây:
+     1. Cấu hình đời cũ ("rat_lon", "to", mắt "nau") phải đổi sang giá trị mới tương ứng chứ
+        không về mặc định, để pet của người đang dùng không tự đổi dáng sau khi cập nhật.
+     2. Đang kéo thanh trượt thì không gửi máy chủ ở mỗi nhịp kéo.
+     3. Màu tự chọn đi qua cùng luật làm tối như các màu có sẵn: giữ sắc, không chói.
+     4. Mã màu bậy không được lọt vào thuộc tính style hay HTML. */
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.resolve(__dirname, '..', '..');
-const fails = [];
-function check(name, cond, extra) {
-  console.log(
-    (cond ? 'ok   ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  [' + extra + ']'),
-  );
-  if (!cond) fails.push(name);
+
+const REPO = path.resolve(__dirname, '..', '..');
+const PET_SOURCE = fs.readFileSync(path.join(REPO, 'dashboard', 'pet.js'), 'utf8');
+
+const failed = [];
+function check(label, passed, detail) {
+  const suffix = passed || detail === undefined ? '' : '  [' + detail + ']';
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failed.push(label);
 }
 
-function nut() {
+const noop = () => {};
+
+// An element stub that accepts whatever pet.js does to it.
+function fakeElement() {
   return {
     _html: '',
     dataset: {},
     hidden: false,
-    classList: { add() {}, remove() {}, contains: () => false },
+    classList: { add: noop, remove: noop, contains: () => false },
     style: {
-      setProperty(k, v) {
-        this[k] = v;
+      setProperty(name, value) {
+        this[name] = value;
       },
     },
-    setAttribute() {},
-    addEventListener() {},
-    appendChild() {},
-    querySelector: () => nut(),
+    setAttribute: noop,
+    addEventListener: noop,
+    appendChild: noop,
+    querySelector: () => fakeElement(),
     querySelectorAll: () => [],
     getBoundingClientRect: () => ({ width: 72, height: 72, top: 0 }),
     get innerHTML() {
       return this._html;
     },
-    set innerHTML(v) {
-      this._html = String(v);
+    set innerHTML(markup) {
+      this._html = String(markup);
     },
   };
 }
-function napPet(theme) {
-  const goiMang = [];
-  const win = {
-    matchMedia: () => ({ matches: false, addEventListener() {} }),
-    addEventListener() {},
-    dispatchEvent() {},
+
+// Runs pet.js in a fresh fake page and returns its API plus a log of network calls.
+// Every request fails, as if offline, so only the calls themselves are observed.
+function bootPet(theme) {
+  const requests = [];
+  const fakeWindow = {
+    matchMedia: () => ({ matches: false, addEventListener: noop }),
+    addEventListener: noop,
+    dispatchEvent: noop,
     innerWidth: 1280,
     innerHeight: 800,
-    naotaTheme: { isLight: () => theme === 'light', on() {} },
+    naotaTheme: { isLight: () => theme === 'light', on: noop },
   };
-  const doc = {
+  const fakeDocument = {
     readyState: 'complete',
-    addEventListener() {},
+    addEventListener: noop,
     querySelectorAll: () => [],
-    querySelector: () => nut(),
+    querySelector: () => fakeElement(),
     getElementById: () => null,
-    createElement: () => nut(),
-    body: nut(),
+    createElement: () => fakeElement(),
+    body: fakeElement(),
     activeElement: null,
   };
-  const fetch = (url, o) => {
-    goiMang.push([url, o && o.method]);
+  const fakeFetch = (url, options) => {
+    requests.push([url, options && options.method]);
     return Promise.reject(new Error('offline'));
   };
-  new Function(
-    'window',
-    'document',
-    'localStorage',
-    'fetch',
-    'requestAnimationFrame',
-    'cancelAnimationFrame',
-    'performance',
-    'CustomEvent',
-    'FormData',
-    fs.readFileSync(path.join(ROOT, 'dashboard', 'pet.js'), 'utf8'),
-  )(
-    win,
-    doc,
-    { getItem: () => null, setItem() {} },
-    fetch,
-    () => 0,
-    () => {},
-    { now: () => 0 },
-    function () {},
-    function () {
-      this.append = () => {};
+  const globals = {
+    window: fakeWindow,
+    document: fakeDocument,
+    localStorage: { getItem: () => null, setItem: noop },
+    fetch: fakeFetch,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: noop,
+    performance: { now: () => 0 },
+    CustomEvent: function () {},
+    FormData: function () {
+      this.append = noop;
     },
-  );
-  return { P: win.NaotaPet, goiMang };
+  };
+  const names = Object.keys(globals);
+  new Function(...names, PET_SOURCE)(...names.map((name) => globals[name]));
+  return { pet: fakeWindow.NaotaPet, requests };
 }
 
-function hsl(h6) {
-  const r = parseInt(h6.slice(1, 3), 16) / 255,
-    g = parseInt(h6.slice(3, 5), 16) / 255,
-    b = parseInt(h6.slice(5, 7), 16) / 255;
-  const mx = Math.max(r, g, b),
-    mn = Math.min(r, g, b),
-    l = (mx + mn) / 2;
-  if (mx === mn) return { h: 0, s: 0, l };
-  const d = mx - mn,
-    s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
-  const h = mx === r ? (g - b) / d + (g < b ? 6 : 0) : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
-  return { h: h * 60, s, l };
+// '#rrggbb' to hue in degrees, saturation and lightness in 0..1.
+function toHsl(hex) {
+  const [red, green, blue] = [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255);
+  const high = Math.max(red, green, blue);
+  const low = Math.min(red, green, blue);
+  const lightness = (high + low) / 2;
+  if (high === low) return { h: 0, s: 0, l: lightness };
+  const spread = high - low;
+  const saturation = lightness > 0.5 ? spread / (2 - high - low) : spread / (high + low);
+  let hue;
+  if (high === red) hue = (green - blue) / spread + (green < blue ? 6 : 0);
+  else if (high === green) hue = (blue - red) / spread + 2;
+  else hue = (red - green) / spread + 4;
+  return { h: hue * 60, s: saturation, l: lightness };
 }
 
-// ---- 0. Ngôi sao mặc định cũ sang linh vật NAOTA (1.60.0), lựa chọn riêng thì giữ ----
+// ---- 0. Ngôi sao mặc định đời cũ đổi sang linh vật NAOTA (1.60.0); ai tự chọn thì giữ ----
 {
-  const { P } = napPet('light');
-  P.hydrate({ shape: 'star', palette: 'nang' });
-  let c = P.get();
+  const { pet } = bootPet('light');
+  const shapeAfter = (saved) => {
+    pet.hydrate(saved);
+    return pet.get();
+  };
+  let cfg = shapeAfter({ shape: 'star', palette: 'nang' });
   check(
-    'ngôi sao vàng mặc định cũ thành ô vuông vàng NAOTA',
-    c.shape === 'square' && c.palette === 'naota' && c.look === 2,
-    c.shape + ' ' + c.palette,
+    'ngôi sao vàng mặc định đời cũ đổi thành ô vuông vàng NAOTA',
+    cfg.shape === 'square' && cfg.palette === 'naota' && cfg.look === 2,
+    cfg.shape + ' ' + cfg.palette,
   );
-  P.hydrate({ shape: 'star', palette: 'cam' });
-  c = P.get();
+  cfg = shapeAfter({ shape: 'star', palette: 'cam' });
   check(
-    'ngôi sao cam cũ cũng thành ô vuông vàng NAOTA',
-    c.shape === 'square' && c.palette === 'naota',
-    c.shape + ' ' + c.palette,
+    'ngôi sao cam đời cũ cũng đổi thành ô vuông vàng NAOTA',
+    cfg.shape === 'square' && cfg.palette === 'naota',
+    cfg.shape + ' ' + cfg.palette,
   );
-  P.hydrate({ shape: 'star', palette: 'nang', look: 2 });
-  c = P.get();
+  cfg = shapeAfter({ shape: 'star', palette: 'nang', look: 2 });
   check(
-    'đã qua đời 2 mà chọn lại ngôi sao thì giữ ngôi sao',
-    c.shape === 'star' && c.palette === 'nang',
-    c.shape + ' ' + c.palette,
+    'đã ở đời 2 mà vẫn chọn ngôi sao thì để nguyên ngôi sao',
+    cfg.shape === 'star' && cfg.palette === 'nang',
+    cfg.shape + ' ' + cfg.palette,
   );
-  P.hydrate({ shape: 'star', palette: 'ruby' });
-  c = P.get();
+  cfg = shapeAfter({ shape: 'star', palette: 'ruby' });
   check(
-    'ngôi sao màu tự chọn khác thì giữ nguyên',
-    c.shape === 'star' && c.palette === 'ruby',
-    c.shape + ' ' + c.palette,
-  );
-}
-
-// ---- 1. Cấu hình CŨ quy đổi đúng ----
-{
-  const { P } = napPet('dark');
-  P.hydrate({ size: 'rat_lon', eyeSize: 'to', eye: 'nau', palette: 'cam' });
-  const c = P.get();
-  check("cỡ cũ 'rat_lon' quy về đúng 124px", c.size === 124, c.size);
-  check("cỡ mắt cũ 'to' quy về hệ số 1.25", c.eyeSize === 1.25, c.eyeSize);
-  check(
-    'mắt nâu cũ thành ô tự chọn mang đúng mã cũ',
-    c.eye === 'custom' && c.eyeColor === '#5a3a28',
-    c.eye + ' ' + c.eyeColor,
-  );
-  P.hydrate({ size: 'khong-co', eyeSize: 'la', eye: '<script>', palette: 'khong-co' });
-  const d = P.get();
-  check(
-    'giá trị rác rơi về mặc định',
-    d.size === 72 &&
-      d.eyeSize === 1 &&
-      d.eye === 'den' &&
-      d.palette === 'naota' &&
-      d.shape === 'square',
-    JSON.stringify(d),
+    'ngôi sao mang màu khác do người dùng chọn thì để nguyên',
+    cfg.shape === 'star' && cfg.palette === 'ruby',
+    cfg.shape + ' ' + cfg.palette,
   );
 }
 
-// ---- 2. Thanh trượt: kẹp khoảng, và KHÔNG ghi máy chủ lúc đang kéo ----
+// ---- 1. Cấu hình đời cũ đổi sang giá trị mới ----
 {
-  const { P, goiMang } = napPet('dark');
-  const truoc = goiMang.length;
-  P.setCfg({ size: 999 }, true);
-  P.setCfg({ eyeSize: 7 }, true);
+  const { pet } = bootPet('dark');
+  pet.hydrate({ size: 'rat_lon', eyeSize: 'to', eye: 'nau', palette: 'cam' });
+  const legacy = pet.get();
+  check("nấc cỡ cũ 'rat_lon' thành 124px", legacy.size === 124, legacy.size);
+  check("nấc cỡ mắt cũ 'to' thành hệ số 1.25", legacy.eyeSize === 1.25, legacy.eyeSize);
   check(
-    'lúc kéo (tam) không ghi máy chủ',
-    goiMang.length === truoc,
-    goiMang.length - truoc + ' request',
+    'mắt nâu đời cũ thành mắt tự chọn mang đúng mã màu cũ',
+    legacy.eye === 'custom' && legacy.eyeColor === '#5a3a28',
+    legacy.eye + ' ' + legacy.eyeColor,
   );
-  check('cỡ kẹp ở trần 150px', P.get().size === 150, P.get().size);
-  check('cỡ mắt kẹp ở trần 1.5', P.get().eyeSize === 1.5, P.get().eyeSize);
-  P.setCfg({ size: 3, eyeSize: 0.1 });
+  pet.hydrate({ size: 'khong-co', eyeSize: 'la', eye: '<script>', palette: 'khong-co' });
+  const junk = pet.get();
   check(
-    'thả tay (không tam) thì ghi máy chủ',
-    goiMang.some((g) => g[0] === '/settings' && g[1] === 'POST'),
-  );
-  check(
-    'cỡ kẹp ở sàn 44px, mắt ở sàn 0.8',
-    P.get().size === 44 && P.get().eyeSize === 0.8,
-    P.get().size + '/' + P.get().eyeSize,
-  );
-  P.setCfg({ eyeSize: 1.1500000000000001 });
-  check(
-    'cỡ mắt làm tròn 2 chữ số (so khớp với bản máy chủ đọc lại)',
-    P.get().eyeSize === 1.15,
-    P.get().eyeSize,
+    'giá trị không nhận ra thì về mặc định',
+    junk.size === 72 &&
+      junk.eyeSize === 1 &&
+      junk.eye === 'den' &&
+      junk.palette === 'naota' &&
+      junk.shape === 'square',
+    JSON.stringify(junk),
   );
 }
 
-// ---- 3. Màu tự chọn ----
+// ---- 2. Thanh trượt: giữ trong khoảng cho phép, và không gửi máy chủ khi đang kéo ----
 {
-  const { P } = napPet('dark');
-  check('hex chuẩn hoá #abc', P.hex('#ABC') === '#aabbcc' && P.hex('FA4F05') === '#fa4f05');
+  const { pet, requests } = bootPet('dark');
+  const sentBefore = requests.length;
+  // Tham số thứ hai true nghĩa là đang kéo (giá trị tạm).
+  pet.setCfg({ size: 999 }, true);
+  pet.setCfg({ eyeSize: 7 }, true);
   check(
-    'hex rác bị từ chối',
-    P.hex('red') === '' && P.hex('#12345"><script>') === '' && P.hex('') === '',
+    'đang kéo thì chưa gửi gì lên máy chủ',
+    requests.length === sentBefore,
+    requests.length - sentBefore + ' request',
   );
-  P.setCfg({ palette: 'custom', color: '#FA4F05' });
+  check('cỡ thân dừng ở mức cao nhất 150px', pet.get().size === 150, pet.get().size);
+  check('cỡ mắt dừng ở mức cao nhất 1.5', pet.get().eyeSize === 1.5, pet.get().eyeSize);
+  pet.setCfg({ size: 3, eyeSize: 0.1 });
   check(
-    'chọn màu thân tự chọn được giữ',
-    P.get().palette === 'custom' && P.get().color === '#fa4f05',
+    'buông tay thì lưu lên máy chủ',
+    requests.some(([url, method]) => url === '/settings' && method === 'POST'),
   );
-  const toi = P.toneOf('custom', '#fa4f05');
-  const sac = hsl('#fa4f05'),
-    sacToi = hsl(toi[0]);
-  const lech = Math.abs(sac.h - sacToi.h) % 360;
-  check('tông tối của màu tự chọn giữ đúng sắc', Math.min(lech, 360 - lech) <= 8, toi[0]);
   check(
-    'tông tối của màu tự chọn không chói (58-80%)',
-    sacToi.l >= 0.57 && sacToi.l <= 0.8,
-    Math.round(sacToi.l * 100) + '%',
+    'cỡ thân dừng ở mức thấp nhất 44px, mắt ở 0.8',
+    pet.get().size === 44 && pet.get().eyeSize === 0.8,
+    pet.get().size + '/' + pet.get().eyeSize,
   );
-  P.setCfg({ color: 'khong-phai-mau' });
-  check('mã rác không ghi đè mã tốt đang có', /^#[0-9a-f]{6}$/.test(P.get().color), P.get().color);
-  const svg = P.previewSvg('circle', 'custom', {
+  pet.setCfg({ eyeSize: 1.1500000000000001 });
+  check(
+    'cỡ mắt được làm tròn 2 chữ số, khớp với số máy chủ trả về',
+    pet.get().eyeSize === 1.15,
+    pet.get().eyeSize,
+  );
+}
+
+// ---- 3. Màu do người dùng gõ ----
+{
+  const { pet } = bootPet('dark');
+  check(
+    'mã hex được chuẩn hoá, kể cả dạng #abc',
+    pet.hex('#ABC') === '#aabbcc' && pet.hex('FA4F05') === '#fa4f05',
+  );
+  check(
+    'chuỗi không phải mã hex thì bị bỏ',
+    pet.hex('red') === '' && pet.hex('#12345"><script>') === '' && pet.hex('') === '',
+  );
+  pet.setCfg({ palette: 'custom', color: '#FA4F05' });
+  check(
+    'màu thân tự chọn được lưu lại',
+    pet.get().palette === 'custom' && pet.get().color === '#fa4f05',
+  );
+  const darkTone = pet.toneOf('custom', '#fa4f05');
+  const picked = toHsl('#fa4f05');
+  const darkened = toHsl(darkTone[0]);
+  const hueGap = Math.abs(picked.h - darkened.h) % 360;
+  check('bản tối của màu tự chọn giữ nguyên sắc', Math.min(hueGap, 360 - hueGap) <= 8, darkTone[0]);
+  check(
+    'bản tối của màu tự chọn không chói mắt (58-80%)',
+    darkened.l >= 0.57 && darkened.l <= 0.8,
+    Math.round(darkened.l * 100) + '%',
+  );
+  pet.setCfg({ color: 'khong-phai-mau' });
+  check(
+    'mã bậy không đè lên mã đúng đang dùng',
+    /^#[0-9a-f]{6}$/.test(pet.get().color),
+    pet.get().color,
+  );
+  const portrait = pet.previewSvg('circle', 'custom', {
     mau: '#123456',
     mat: 'custom',
     mauMat: '#abcdef',
     coMat: 1.5,
   });
-  check('chân dung vẽ mắt đúng mã tự chọn', (svg.match(/fill="#abcdef"/g) || []).length === 2);
-  check('chân dung vẽ mắt to theo hệ số', /rx="10\.8"/.test(svg));
-  const sang = napPet('light').P;
   check(
-    'giao diện sáng giữ NGUYÊN mã người dùng gõ',
-    /fill="#123456"/.test(sang.previewSvg('circle', 'custom', { mau: '#123456' })),
+    'hình xem trước tô mắt bằng mã tự chọn',
+    (portrait.match(/fill="#abcdef"/g) || []).length === 2,
+  );
+  check('hình xem trước phóng mắt theo hệ số', /rx="10\.8"/.test(portrait));
+  const lightPet = bootPet('light').pet;
+  check(
+    'nền sáng dùng ĐÚNG mã người dùng gõ',
+    /fill="#123456"/.test(lightPet.previewSvg('circle', 'custom', { mau: '#123456' })),
   );
   check(
-    'mắt trắng / đen / tự chọn là đủ ba lựa chọn',
-    Object.keys(P.eyeColors()).join(',') === 'den,trang',
+    'màu mắt có sẵn chỉ còn đen và trắng (thêm ô tự chọn là ba)',
+    Object.keys(pet.eyeColors()).join(',') === 'den,trang',
   );
 }
 
 // ---- 4. Bộ chỉnh dùng chung ----
 {
-  const { P } = napPet('dark');
-  const h = P.editorHtml(
+  const { pet } = bootPet('dark');
+  const mascotEditor = pet.editorHtml(
     { shape: 'star', palette: 'custom', color: '#00ff00', eye: 'trang', eyeSize: 1.3, size: 96 },
     { size: true, vanh: true },
   );
   check(
-    'có thanh trượt cỡ với đúng giá trị',
-    /data-pet-size min="44" max="150" step="2" value="96"/.test(h),
+    'thanh trượt cỡ thân mang đúng khoảng và giá trị',
+    /data-pet-size min="44" max="150" step="2" value="96"/.test(mascotEditor),
   );
   check(
-    'có thanh trượt cỡ mắt với đúng giá trị',
-    /data-pet-eye-size min="0.8" max="1.5" step="0.05" value="1.3"/.test(h),
+    'thanh trượt cỡ mắt mang đúng khoảng và giá trị',
+    /data-pet-eye-size min="0.8" max="1.5" step="0.05" value="1.3"/.test(mascotEditor),
   );
   check(
-    'ô màu thân tự chọn đang được đánh dấu',
-    /data-pet-custom="palette" aria-pressed="true"/.test(h),
+    'ô màu thân tự chọn hiện là đang chọn',
+    /data-pet-custom="palette" aria-pressed="true"/.test(mascotEditor),
   );
-  check('ô gõ mã màu hiện đúng mã đang dùng', /data-pet-color-hex value="#00FF00"/.test(h));
-  check('mắt trắng đang được đánh dấu', /data-pet-eye="trang" aria-pressed="true"/.test(h));
-  const h2 = P.editorHtml({ shape: 'circle', palette: 'amber' }, {});
+  check('ô nhập mã màu hiện mã đang dùng', /data-pet-color-hex value="#00FF00"/.test(mascotEditor));
   check(
-    'avatar trợ lý (không opts.size) không có thanh trượt cỡ thân',
-    !/data-pet-size /.test(h2) && /data-pet-eye-size /.test(h2),
+    'mắt trắng hiện là đang chọn',
+    /data-pet-eye="trang" aria-pressed="true"/.test(mascotEditor),
+  );
+  const avatarEditor = pet.editorHtml({ shape: 'circle', palette: 'amber' }, {});
+  check(
+    'avatar trợ lý (không truyền opts.size) không có thanh trượt cỡ thân',
+    !/data-pet-size /.test(avatarEditor) && /data-pet-eye-size /.test(avatarEditor),
   );
   check(
-    'ô gõ mã màu thân gợi ý đúng màu bảng đang chọn',
-    /data-pet-color-hex value="#F28C28"/.test(h2),
+    'ô nhập mã màu thân gợi ý màu của bảng đang chọn',
+    /data-pet-color-hex value="#F28C28"/.test(avatarEditor),
   );
-  const bom = P.editorHtml(
+  const hostile = pet.editorHtml(
     { shape: 'circle', palette: 'custom', color: '"><img src=x onerror=alert(1)>' },
     {},
   );
-  check('mã màu độc không lọt vào HTML', !/onerror/.test(bom));
+  check('mã màu có mã độc không vào được HTML', !/onerror/.test(hostile));
 }
 
-console.log(fails.length ? '\nFAIL: ' + fails.join(', ') : '\nTat ca OK');
-process.exit(fails.length ? 1 : 0);
+console.log(failed.length ? '\nFAIL: ' + failed.join(', ') : '\nTat ca OK');
+process.exit(failed.length ? 1 : 0);

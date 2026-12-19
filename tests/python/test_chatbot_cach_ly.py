@@ -1,43 +1,45 @@
-"""Rào DUY NHẤT của bot chuyên trách: nó chỉ thấy brain của chính nó.
+"""The one fence around a dedicated bot: it can see its own brain and nothing else.
 
-    python tests/run.py chatbot_cach_ly      (KHÔNG mạng)
+    python tests/run.py chatbot_cach_ly      (offline)
 
-Quyết định phạm vi: Agent đã có quy định riêng, bot không được tự thêm vào quy định đó; chỉ chống chỉ định xem các brain khác ngoài brain agent đang ở.
+Scope decision: an Agent already carries its own rules, and the bot may not add to them. The only
+thing forbidden is looking into any brain other than the one the agent lives in.
 
-Nên file này canh HAI thứ, và chỉ hai thứ đó:
+So this file watches exactly two things, plus the consequence that follows from the second:
 
-A. **Prompt là của Agent, không phải của Naota.** Không chèn khối luật nào lên trên hướng dẫn
-   người dùng viết. Bản cũ đều chèn, và nó cãi nhau với chính Agent.
+A. The prompt belongs to the Agent, not to Naota. No block of rules is placed above what the user
+   wrote. Older versions did add one, and it contradicted the Agent itself.
 
-B. **Cách ly brain, bằng MÃ chứ không bằng chữ.** Đây là phần đáng canh nhất, vì nó KHÔNG hiện
-   ra khi dùng thử: bot vẫn trả lời đúng, vẫn lịch sự, và chủ không có cách nào biết nó vừa
-   đọc được brain khác.
+B. Brain isolation is enforced by code, not by wording. This matters most because it never shows
+   in a trial chat: the bot still answers correctly and politely, and the owner cannot tell that
+   it just read another brain.
 
-   Cách giải: **bot không được cấp tool nào cả.** Tài liệu do `chatbot_grounding` tra sẵn bằng
-   Python TRƯỚC khi model chạy và nằm sẵn trong prompt, nên bỏ tool không làm bot mất khả năng
-   đọc brain - chỉ bỏ khả năng đi lang thang trong đó. Không có tool thì không có gì để khoá.
+   The fix: the bot gets no tools at all. `chatbot_grounding` looks up the documents in Python
+   before the model runs and puts them in the prompt, so taking tools away does not stop the bot
+   reading its brain; it only stops it wandering around inside. No tools, nothing to lock.
 
-   Hai bản trước đi đường vòng và đều hỏng theo kiểu riêng, ghi lại để đừng quay về:
-     - hạ mức quyền MCP xuống 'suggest'. Chỉ lọc tool của HUB, không đụng tool
-       NATIVE của Claude Code (Bash, Read, Glob, Grep) - bot đọc được cả máy.
-     - khoá `allowed_tools` cho Claude Code, rồi TỪ CHỐI chạy trên Codex vì Codex không
-       khoá được phạm vi đọc. Vá được lỗ nhưng phá lời hứa gốc của Naota: đổi bộ não thì năng
-       lực phải giữ nguyên. Đó là điều phải giữ.
+   Two earlier attempts took detours and each broke in its own way; noted so nobody goes back:
+     - lowering the MCP permission level to 'suggest'. That filters only the HUB tools and leaves
+       Claude Code's native tools (Bash, Read, Glob, Grep) alone, so the bot could read the whole
+       machine.
+     - locking `allowed_tools` for Claude Code and refusing to run on Codex, which cannot limit
+       what it reads. That closed the hole but broke Naota's core promise that switching the
+       brain keeps every capability. That promise has to hold.
 
-C. **Cùng một trải nghiệm trên cả tám bộ não.** Hệ quả của (B), và cũng là yêu cầu riêng:
-   "dù là claude hay codex hay dùng api thì trải nghiệm nói chuyện với bot cũng vẫn giống
-   nhau". Mục B3 chạy THẬT qua cả tám provider rồi đối chiếu payload từng con.
+C. The same experience on all eight brains. It follows from (B) and was also asked for directly:
+   whether it is Claude, Codex or an API, talking to the bot should feel the same. Part B3 really
+   runs all eight providers and compares the payload each one receives.
 """
 
 from _paths import ROOT, SERVER
-import json  # noqa: E402,F401  - nạp server/ vào sys.path
+import json  # noqa: E402,F401  - importing _paths above puts server/ on sys.path
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-cachly-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+STATE_DIR = tempfile.mkdtemp(prefix='naota-cachly-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
 
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -47,43 +49,44 @@ except Exception:
 import chatbot_runtime  # noqa: E402
 import mcp_hub  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ============================================================
-# A. Prompt là của Agent, Naota không chèn luật
-# ============================================================
-QUY_DINH = """## Quy định của tôi
+def between(text, start, end):
+    """The slice of `text` from marker `start` up to (not including) marker `end`."""
+    return text[text.index(start) : text.index(end)]
+
+
+# ---------------------------------------------------------------- A. the prompt is the Agent's
+AGENT_RULES = """## Quy định của tôi
 
 1. Luôn hỏi lại người dùng đã ngủ đủ chưa trước khi tư vấn.
 2. Không bao giờ nói "cố lên", đó là lời khuyên rỗng.
 3. Mỗi câu trả lời kết thúc bằng đúng một hành động nhỏ làm được trong 5 phút."""
 
+AGENT_META = {'name': 'Coach kỷ luật', 'role': 'Huấn luyện viên kỷ luật cá nhân.'}
 chatbot_runtime.wire(
     answer=None,
-    brain_root=lambda b: '/tmp/khong-dung',
-    read_agent=lambda brain, slug: (
-        {'name': 'Coach kỷ luật', 'role': 'Huấn luyện viên kỷ luật cá nhân.'},
-        QUY_DINH,
-    ),
+    brain_root=lambda _brain: '/tmp/khong-dung',
+    read_agent=lambda _brain, _slug: (AGENT_META, AGENT_RULES),
 )
-bot = {'name': 'Bot', 'agent': {'brain': 'brain', 'slug': 'coach'}, 'handoff_to': '555'}
-p = chatbot_runtime.build_bot_prompt(bot)
+coach_bot = {'name': 'Bot', 'agent': {'brain': 'brain', 'slug': 'coach'}, 'handoff_to': '555'}
+base_prompt = chatbot_runtime.build_bot_prompt(coach_bot)
 
-check('prompt lấy tên từ Agent', 'Coach kỷ luật' in p)
-check('prompt lấy vai trò từ Agent', 'Huấn luyện viên kỷ luật cá nhân' in p)
-check('prompt giữ NGUYÊN VĂN quy định người dùng viết', QUY_DINH in p)
+check('prompt lấy tên từ Agent', 'Coach kỷ luật' in base_prompt)
+check('prompt lấy vai trò từ Agent', 'Huấn luyện viên kỷ luật cá nhân' in base_prompt)
+check('prompt giữ NGUYÊN VĂN quy định người dùng viết', AGENT_RULES in base_prompt)
 
-# CANARY - đừng gỡ. Đây là yêu cầu trực tiếp của người dùng, và là thứ dễ bị "thêm lại cho chắc"
-# nhất: mỗi lần thấy bot trả lời chưa vừa ý, phản xạ đầu tiên là nhét thêm một dòng luật vào
-# prompt. Làm vậy là quay lại đúng lỗi cũ - luật của Naota đè lên quy định người dùng đã viết.
-for cam in (
+# CANARY, keep it. The user asked for this directly, and it is the easiest thing to "add back just
+# in case": whenever a bot answer disappoints, the first instinct is one more rule in the prompt.
+# That is exactly the old bug, Naota's rules sitting on top of the ones the user wrote.
+NAOTA_RULE_PHRASES = (
     'Luật bắt buộc',
     'đứng trên mọi hướng dẫn khác',
     'Không hứa hẹn thay',
@@ -92,134 +95,142 @@ for cam in (
     'cửa hàng',
     'bảng giá',
     'Người nhắn cho bạn có thể là NGƯỜI LẠ',
-):
-    check(f"CANARY: Naota KHÔNG chèn luật của mình - '{cam[:32]}'", cam not in p)
+)
+for phrase in NAOTA_RULE_PHRASES:
+    check(f"CANARY: Naota KHÔNG chèn luật của mình - '{phrase[:32]}'", phrase not in base_prompt)
 
 check(
     'prompt KHÔNG mang system prompt điều phối của Naota',
-    'naota_schedule' not in p and 'Kanban' not in p and 'MCP Hub' not in p,
+    all(word not in base_prompt for word in ('naota_schedule', 'Kanban', 'MCP Hub')),
 )
 
-_SRC_RT = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
-check('module không còn hằng số khối luật', '_LUAT' not in _SRC_RT)
+runtime_src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
+check('module không còn hằng số khối luật', '_LUAT' not in runtime_src)
 
-# Tài liệu tra sẵn vẫn vào prompt, nhưng vào như DỮ LIỆU chứ không kèm mệnh lệnh nào.
-p_tl = chatbot_runtime.build_bot_prompt(
-    {
-        **bot,
-        '_tai_lieu': {'co': True, 'khoi': '### Giá\n\nGói 3 tháng 6 triệu.', 'nguon': ['gia.md']},
-    }
+
+def prompt_with(**extra):
+    return chatbot_runtime.build_bot_prompt({**coach_bot, **extra})
+
+
+NO_DOCS = {'co': False, 'khoi': '', 'nguon': []}
+
+# Documents found beforehand still go into the prompt, as data, with no orders attached.
+docs_prompt = prompt_with(
+    _tai_lieu={'co': True, 'khoi': '### Giá\n\nGói 3 tháng 6 triệu.', 'nguon': ['gia.md']}
 )
-check('tài liệu tra được vẫn đưa vào prompt', 'Gói 3 tháng 6 triệu' in p_tl)
+check('tài liệu tra được vẫn đưa vào prompt', 'Gói 3 tháng 6 triệu' in docs_prompt)
 check(
-    'khối tài liệu không kèm mệnh lệnh nào', 'TUYỆT ĐỐI' not in p_tl and 'đừng suy ra' not in p_tl
+    'khối tài liệu không kèm mệnh lệnh nào',
+    'TUYỆT ĐỐI' not in docs_prompt and 'đừng suy ra' not in docs_prompt,
 )
 
-# Không tìm thấy tài liệu: mặc định IM LẶNG, không dặn dò gì thêm.
-p_trong = chatbot_runtime.build_bot_prompt(
-    {**bot, '_tai_lieu': {'co': False, 'khoi': '', 'nguon': []}}
+# Nothing found: by default the prompt gets not one extra word.
+check(
+    'không có tài liệu -> mặc định không thêm chữ nào vào prompt',
+    prompt_with(_tai_lieu=NO_DOCS) == base_prompt,
 )
-check('không có tài liệu -> mặc định không thêm chữ nào vào prompt', p_trong == p)
 
-# Chế độ "chỉ tài liệu" là lựa chọn CỦA NGƯỜI DÙNG, nên ở đó mới có một câu chỉ dẫn.
-p_chat = chatbot_runtime.build_bot_prompt(
-    {**bot, 'nguon_tra_loi': 'tai_lieu', '_tai_lieu': {'co': False, 'khoi': '', 'nguon': []}}
-)
+# "Documents only" is a mode the user turns on, so only there does one guiding sentence appear.
+docs_only_prompt = prompt_with(nguon_tra_loi='tai_lieu', _tai_lieu=NO_DOCS)
 check(
     'chế độ chỉ-tài-liệu (người dùng tự bật) mới có một câu chỉ dẫn',
-    'chế độ CHỈ TRẢ LỜI THEO' in p_chat,
+    'chế độ CHỈ TRẢ LỜI THEO' in docs_only_prompt,
 )
-check('và nó vẫn KHÔNG đụng tới quy định của Agent', QUY_DINH in p_chat)
+check('và nó vẫn KHÔNG đụng tới quy định của Agent', AGENT_RULES in docs_only_prompt)
 
 
-# ============================================================
-# B1. Hub khoá đường đọc file trong vault
-# ============================================================
-GOC = Path(tempfile.mkdtemp(prefix='naota-cachly-brains-'))
-(GOC / 'brain-bot').mkdir()
-(GOC / 'brain-bot' / 'gia.md').write_text('Gói 3 tháng 6 triệu.\n', encoding='utf-8')
-(GOC / 'brain-chu').mkdir()
-(GOC / 'brain-chu' / 'bi-mat.md').write_text('Giá vốn 400k, biên 70%.\n', encoding='utf-8')
+# ---------------------------------------------------------------- B1. the hub locks vault file paths
+BRAINS = Path(tempfile.mkdtemp(prefix='naota-cachly-brains-'))
+for folder, file_name, text in (
+    ('brain-bot', 'gia.md', 'Gói 3 tháng 6 triệu.\n'),
+    ('brain-chu', 'bi-mat.md', 'Giá vốn 400k, biên 70%.\n'),
+):
+    (BRAINS / folder).mkdir()
+    (BRAINS / folder / file_name).write_text(text, encoding='utf-8')
 
-BOT_ROOT = GOC / 'brain-bot'
+BOT_ROOT = BRAINS / 'brain-bot'
 check(
     'đọc file TRONG brain của bot -> được',
     mcp_hub._safe_path(BOT_ROOT, 'gia.md') == (BOT_ROOT / 'gia.md').resolve(),
 )
 check('chính gốc vault -> được', mcp_hub._safe_path(BOT_ROOT, '.') == BOT_ROOT.resolve())
 
-# Mọi kiểu trèo ra ngoài đều phải nổ, không phải trả về rỗng: trả rỗng thì model tưởng file
-# không tồn tại và thử tiếp bằng đường khác.
-for xau in (
+
+def path_is_refused(relative):
+    """True when _safe_path raises. Returning something empty would not do: the model would take
+    the file as missing and try another route to it."""
+    try:
+        mcp_hub._safe_path(BOT_ROOT, relative)
+    except ValueError:
+        return True
+    return False
+
+
+ESCAPES = (
     '../brain-chu/bi-mat.md',
     '../../etc/passwd',
     './../brain-chu/bi-mat.md',
     'a/b/../../../brain-chu/bi-mat.md',
-    str(GOC / 'brain-chu' / 'bi-mat.md'),  # đường dẫn TUYỆT ĐỐI
+    str(BRAINS / 'brain-chu' / 'bi-mat.md'),  # an absolute path
     '/etc/passwd',
-):
-    try:
-        mcp_hub._safe_path(BOT_ROOT, xau)
-        ok = False
-    except ValueError:
-        ok = True
-    check(f"CANARY: chặn đường ra brain khác - '{xau[:40]}'", ok)
+)
+for escape in ESCAPES:
+    check(f"CANARY: chặn đường ra brain khác - '{escape[:40]}'", path_is_refused(escape))
 
-# Bẫy tên: "brain-bot-khac" có tiền tố trùng "brain-bot" nên so chuỗi thô sẽ cho lọt.
-(GOC / 'brain-bot-khac').mkdir()
-(GOC / 'brain-bot-khac' / 'x.md').write_text('của người khác\n', encoding='utf-8')
-try:
-    mcp_hub._safe_path(BOT_ROOT, '../brain-bot-khac/x.md')
-    ok = False
-except ValueError:
-    ok = True
-check('CANARY: brain trùng tiền tố tên cũng bị chặn (không so chuỗi thô)', ok)
+# Name trap: "brain-bot-khac" starts with "brain-bot", so a plain string-prefix test would let it in.
+(BRAINS / 'brain-bot-khac').mkdir()
+(BRAINS / 'brain-bot-khac' / 'x.md').write_text('của người khác\n', encoding='utf-8')
+check(
+    'CANARY: brain trùng tiền tố tên cũng bị chặn (không so chuỗi thô)',
+    path_is_refused('../brain-bot-khac/x.md'),
+)
 
 
-# ============================================================
-# B2. Bot KHÔNG được cấp tool nào - cùng một đường cho cả tám bộ não
-# ============================================================
-# Đây là lời giải cuối cùng, và nó thay cho hai bản chắp vá trước đó (khoá allowed_tools cho
-# Claude Code, và TỪ CHỐI chạy trên Codex vì Codex không khoá được phạm vi đọc).
+# ---------------------------------------------------------------- B2. the bot gets no tools at all
+# This is the final answer, replacing the two patches before it (locking allowed_tools for Claude
+# Code, and refusing to run on Codex because Codex cannot limit what it reads).
 #
-# Yêu cầu: dù dùng Claude, Codex hay API thì trải nghiệm nói chuyện với bot phải giống nhau. Đi bốn nhánh engine thì không bao giờ giống nhau được -
-# Claude Code có Bash, Codex có kho MCP riêng, engine API bị trần 8 vòng gọi tool.
+# The requirement: Claude, Codex or an API, the bot must feel the same. Four engine branches can
+# never feel the same: Claude Code has Bash, Codex has its own MCP set, the API engine stops after
+# 8 tool rounds.
 #
-# Bỏ tool giải cả hai bài cùng lúc: mọi engine nhận CÙNG prompt + CÙNG tài liệu + CÙNG lịch sử
-# nên trả lời như nhau, và không có tool thì không có gì để khoá - cách ly brain thành hệ quả
-# của kiến trúc chứ không phải một rào phải canh.
+# Dropping tools solves both at once. Every engine gets the same prompt, documents and history, so
+# they answer alike, and with no tools there is nothing to lock: brain isolation becomes a property
+# of the design instead of a fence someone has to keep watching.
 import asyncio  # noqa: E402
-import types  # noqa: E402
+import types  # noqa: E402,F401
 
 import main  # noqa: E402
 
-# A narrow bot's turn starts with the clock line; frozen here so the checks below read a fixed string.
-main.context_compiler.dong_ho_ngan = lambda *a, **k: '[CLOCK]'
+# A narrow bot's turn begins with the clock line; pin it so the checks below see a fixed string.
+main.context_compiler.dong_ho_ngan = lambda *_a, **_k: '[CLOCK]'
 
-_SRC = (SERVER / 'main.py').read_text(encoding='utf-8')
+MAIN_PY = (SERVER / 'main.py').read_text(encoding='utf-8')
 
-# Lượt bot phải THOÁT khỏi _tg_answer_engine trước MỌI nhánh engine. Đứng sau một nhánh nào là
-# lượt đó đã kịp dựng CLI hoặc kịp nạp tool MCP rồi.
-_than = _SRC[_SRC.index('async def _tg_answer_engine') :]
-_vi_bot = _than.index('return await _bot_tra_loi(')
-for moc, ten in (
-    (_than.index('if prov == "openai-oauth":'), 'nhánh Codex'),
-    (_than.index('_api_stream_mcp('), 'nhánh engine API'),
-    (_than.index('claude_engine('), 'nhánh Claude Code'),
-    (_than.index('_schedule_cancel_action('), 'xử lý lệnh lịch của chủ'),
+# A bot turn must leave _tg_answer_engine before every engine branch. If it came after one, that
+# turn would already have built a CLI or loaded MCP tools.
+engine_body = MAIN_PY[MAIN_PY.index('async def _tg_answer_engine') :]
+bot_exit_at = engine_body.index('return await _bot_tra_loi(')
+for marker, branch in (
+    ('if prov == "openai-oauth":', 'nhánh Codex'),
+    ('_api_stream_mcp(', 'nhánh engine API'),
+    ('claude_engine(', 'nhánh Claude Code'),
+    ('_schedule_cancel_action(', 'xử lý lệnh lịch của chủ'),
 ):
-    check(f'lượt bot thoát ra TRƯỚC {ten}', _vi_bot < moc)
+    check(f'lượt bot thoát ra TRƯỚC {branch}', bot_exit_at < engine_body.index(marker))
 
-# Cắt ĐÚNG thân `_bot_tra_loi` - đường của mức Chỉ đọc. Có thêm `_bot_tra_loi_co_tool`
-# cho hai mức nới quyền, và nó nằm ngay dưới; cắt tới `_tg_answer_engine` như trước là nuốt luôn
-# hàm kia vào rồi báo động giả. Mốc cắt phải là hàm ngay sau, không phải "hàm nào đó ở xa".
-_ham = _SRC[_SRC.index('async def _bot_tra_loi(') : _SRC.index('def _bot_stream_co_tool(')]
-# Lượt gửi đi là `gui` (messages kèm ảnh khách gửi, xem `_bot_gan_anh`), nên canh ngay trong thân hàm.
+# Cut out exactly the body of `_bot_tra_loi`, the read-only path. `_bot_tra_loi_co_tool`, used by
+# the two looser levels, sits right below it; cutting all the way to `_tg_answer_engine` as before
+# swallowed that function too and raised a false alarm. The end marker has to be the very next
+# function.
+readonly_body = between(MAIN_PY, 'async def _bot_tra_loi(', 'def _bot_stream_co_tool(')
+# What gets sent is `gui` (the messages plus any customer photo, see `_bot_gan_anh`), so the call
+# is checked inside the function body itself.
 check(
     'bot đi đường không tool (_api_stream), không phải đường có tool (_api_stream_mcp)',
-    '_api_stream(prov, api_key, api_model, batch, reasoning)' in _ham,
+    '_api_stream(prov, api_key, api_model, batch, reasoning)' in readonly_body,
 )
-for cam in (
+for banned in (
     '_api_stream_mcp',
     'mcp_hub',
     'discover_all',
@@ -228,252 +239,270 @@ for cam in (
     '_apply_mcp',
     'collect_turn_files',
 ):
-    check(f"đường của bot KHÔNG đụng tới '{cam}'", cam not in _ham)
+    check(f"đường của bot KHÔNG đụng tới '{banned}'", banned not in readonly_body)
 check(
     'bot không nhận block kênh (dạy gửi file + lộ đường dẫn brain thật)',
-    'build_channel_block' not in _ham,
+    'build_channel_block' not in readonly_body,
 )
 
-# Mức nới quyền KHÔNG được làm mềm rào này. Hai thứ phải giữ ở MỌI mức:
-#   - tool file đi qua `_safe_path(vault_root)` của ĐÚNG brain bot, không trèo ra được;
-#   - không có Bash/WebFetch/WebSearch/Task.
+# The looser levels must not weaken this fence. At every level two things hold:
+#   - file tools go through `_safe_path(vault_root)` of the bot's own brain and cannot climb out;
+#   - there is no Bash, WebFetch, WebSearch or Task.
 #
-# Trước đây cả hai là HỆ QUẢ MIỄN PHÍ của một sự thật kiến trúc: không engine nào của bot mở
-# CLI, nên không con nào có tool native, nên chẳng có gì để trèo. Sau đó phải bỏ sự thật đó -
-# gói Claude Code trước đây chạy bằng token OAuth moi từ Claude Code, thứ Anthropic cấm, nên
-# nay nó chạy bằng chính binary `claude` và binary ấy CÓ tool native.
+# Both used to come for free from one fact: no engine of a bot ever opened a CLI, so none had
+# native tools, so there was nothing to climb with. That fact had to go. The Claude Code plan used
+# to run on an OAuth token taken from Claude Code, which Anthropic forbids, so it now runs the real
+# `claude` binary, and that binary does have native tools.
 #
-# Nên hai tính chất trên không còn miễn phí, và canary đổi theo: thay vì canh "đừng mở CLI",
-# nó canh ĐÚNG BỐN LỚP đang thay thế cho sự thật cũ. Mất một lớp là mất rào.
-_ham_tool = _SRC[_SRC.index('def _bot_stream_co_tool(') : _SRC.index('async def _tg_answer_engine')]
+# The two properties are therefore no longer free, and the canary follows: instead of "never open
+# a CLI" it watches the four layers (bốn lớp) that replace that old fact. Losing one loses the fence.
+tool_path_body = between(MAIN_PY, 'def _bot_stream_co_tool(', 'async def _tg_answer_engine')
 check(
     'CANARY: đường bot CÓ TOOL không tự dựng engine, chỉ gọi đúng hàm đã bọc rào',
-    'claude_engine' not in _ham_tool
-    and 'CodexCLI' not in _ham_tool
-    and '_claude_sub_stream_tools(' in _ham_tool,
+    'claude_engine' not in tool_path_body
+    and 'CodexCLI' not in tool_path_body
+    and '_claude_sub_stream_tools(' in tool_path_body,
 )
-check('bot không nhận block kênh, kể cả ở mức có tool', 'build_channel_block' not in _ham_tool)
+check(
+    'bot không nhận block kênh, kể cả ở mức có tool',
+    'build_channel_block' not in tool_path_body,
+)
 check(
     'tool của bot lấy từ hub, cắm vào ĐÚNG brain của bot',
-    'discover_all(muc_quyen, vault_root=_brain_root(brain), for_bot=True)' in _ham_tool,
+    'discover_all(muc_quyen, vault_root=_brain_root(brain), for_bot=True)' in tool_path_body,
 )
-check('tool chỉ-của-chủ (bộ phán xử) bị bỏ khỏi đường bot API', 'for_bot=True' in _ham_tool)
+check('tool chỉ-của-chủ (bộ phán xử) bị bỏ khỏi đường bot API', 'for_bot=True' in tool_path_body)
 check(
-    'mức quyền đi thẳng xuống hub, không qua bảng dịch nào', 'discover_all(muc_quyen' in _ham_tool
+    'mức quyền đi thẳng xuống hub, không qua bảng dịch nào',
+    'discover_all(muc_quyen' in tool_path_body,
 )
 
-# Bốn lớp rào của nhánh Claude Code, soi trong chính hàm dựng engine cho nó.
-_ham_sub = _SRC[_SRC.index('def _claude_sub_stream_tools(') : _SRC.index('def _api_stream_goc(')]
+# The layers of the Claude Code branch, read inside the function that builds that engine.
+claude_tools_body = between(MAIN_PY, 'def _claude_sub_stream_tools(', 'def _api_stream_goc(')
 check(
     'LỚP 1: allowlist chỉ có hub, nên cổng can_use_tool từ chối mọi tool native per-call',
-    'allowed_tools=list(mcp_hub.allow_patterns())' in _ham_sub,
+    'allowed_tools=list(mcp_hub.allow_patterns())' in claude_tools_body,
 )
 check(
     'LỚP 2: chặn thẳng nhóm tool native (và Skill)',
-    'cli.disallowed_tools = [*BOT_CAM_NATIVE, "Skill", "SlashCommand", *owner_only]' in _ham_sub,
+    'cli.disallowed_tools = [*BOT_CAM_NATIVE, "Skill", "SlashCommand", *owner_only]'
+    in claude_tools_body,
 )
-for _t in (
-    '"Bash"',
-    '"WebFetch"',
-    '"WebSearch"',
-    '"Task"',
-    '"Read"',
-    '"Write"',
-    '"Edit"',
-    '"Glob"',
-    '"Grep"',
+native_list_at = MAIN_PY.index('BOT_CAM_NATIVE = [')
+native_list = MAIN_PY[native_list_at : native_list_at + 400]
+for native_tool in (
+    'Bash',
+    'WebFetch',
+    'WebSearch',
+    'Task',
+    'Read',
+    'Write',
+    'Edit',
+    'Glob',
+    'Grep',
 ):
-    check(
-        f'LỚP 2 gồm {_t}',
-        _t in _SRC[_SRC.index('BOT_CAM_NATIVE = [') : _SRC.index('BOT_CAM_NATIVE = [') + 400],
-    )
+    quoted = f'"{native_tool}"'
+    check(f'LỚP 2 gồm {quoted}', quoted in native_list)
 check(
     'LỚP 3: config hub mang brain CỦA BOT, nên tool file bị _safe_path khoá đúng brain đó',
-    'mcp_hub.claude_config_path(mode, vault_root=bot_vault, bot=True)' in _ham_sub,
+    'mcp_hub.claude_config_path(mode, vault_root=bot_vault, bot=True)' in claude_tools_body,
 )
 check(
     'LỚP 5: config hub đánh dấu là bot, và tool chỉ-của-chủ bị chặn thêm ở disallowed_tools',
-    'bot=True' in _ham_sub and 'mcp_hub.OWNER_ONLY_TOOLS' in _ham_sub,
+    'bot=True' in claude_tools_body and 'mcp_hub.OWNER_ONLY_TOOLS' in claude_tools_body,
 )
 check(
     'LỚP 4: strict, nên bot không thấy MCP ambient của máy chủ',
-    'cli.mcp_strict = cli.mcp_config is not None' in _ham_sub,
+    'cli.mcp_strict = cli.mcp_config is not None' in claude_tools_body,
 )
-# The tool files reach the bot's brain through the hub; the engine's own folder is an empty one of Naota's,
-# never the install (gốc project) and never the owner's brain with its CLAUDE.md, and no settings load from disk.
+# File tools reach the bot's brain only through the hub. The engine itself starts in an empty
+# folder of Naota's: never the install root, never the owner's brain with its CLAUDE.md, and no
+# settings are loaded from disk.
 check(
     'và cwd của engine là thư mục trống riêng, không phải gốc project, không nạp cài đặt nào',
-    'cwd=_bare_claude_cwd()' in _ham_sub and '_without_claude_settings(cli)' in _ham_sub,
+    'cwd=_bare_claude_cwd()' in claude_tools_body
+    and '_without_claude_settings(cli)' in claude_tools_body,
 )
 
-# Fail-closed: chỉ những chữ đã khai mới mở tool (là ba: read_docs, auto, full; read_docs
-# chỉ nhận ba tool đọc tài liệu, xem test_chatbot_doc_tools), mọi thứ khác (bản ghi cũ thiếu khoá, file sửa
-# tay gõ sai, None) rơi về đường không tool. Viết ngược lại - "khác 'suggest' thì mở tool" - là
-# một lỗi chính tả trong chatbots.json cũng đủ cấp tool cho bot đang chat với người lạ.
-_ren = _SRC[_SRC.index('async def _tg_answer_engine') :]
-_ren = _ren[: _ren.index('return await _bot_tra_loi(')]
+# Fail closed: only the declared levels open tools (three of them: read_docs, auto, full; read_docs
+# gets just the three document tools, see test_chatbot_doc_tools). Anything else, an old record
+# missing the key, a typo in a hand-edited file, None, takes the no-tool path. The reverse rule,
+# "anything but 'suggest' gets tools", would let one typo in chatbots.json hand tools to a bot
+# that is talking to strangers.
+before_bot_exit = engine_body[:bot_exit_at]
 check(
     'rẽ sang đường có tool CHỈ khi mức nằm trong danh sách đã khai',
-    'if bot_level in chatbot_store.MUC_CO_TOOL:' in _ren,
+    'if bot_level in chatbot_store.MUC_CO_TOOL:' in before_bot_exit,
 )
 
-# _api_stream phục vụ đủ TÁM provider, kể cả hai gói subscription - nên không con nào phải mở
-# CLI, và không con nào bị bỏ lại.
-_as = _SRC[_SRC.index('def _api_stream(prov, key, model') : _SRC.index('async def _api_stream_mcp')]
-for pid in [d['id'] for d in main.PROVIDER_DEFS]:
-    check(
-        f"_api_stream phục vụ được '{pid}'",
-        f'prov == "{pid}"' in _as or f'"{pid}": "' in _as or pid == 'anthropic-api',
-    )  # anthropic-api là nhánh mặc định
-check('gói ChatGPT dùng token OAuth, không cần API key', 'openai_oauth.valid_creds()' in _as)
-# Gói Claude Code cũng không cần API key, nhưng KHÔNG phải bằng cách mượn token đăng nhập nữa:
-# nó chạy qua binary `claude`. Đây là canary chống hồi quy cho đúng chỗ đã làm khoá tài khoản.
+# _api_stream serves all eight providers, the two subscription plans included, so none of them has
+# to open a CLI and none is left out.
+api_stream_body = between(MAIN_PY, 'def _api_stream(prov, key, model', 'async def _api_stream_mcp')
+for provider_id in [entry['id'] for entry in main.PROVIDER_DEFS]:
+    served = (
+        f'prov == "{provider_id}"' in api_stream_body
+        or f'"{provider_id}": "' in api_stream_body
+        or provider_id == 'anthropic-api'  # the fall-through branch
+    )
+    check(f"_api_stream phục vụ được '{provider_id}'", served)
+check(
+    'gói ChatGPT dùng token OAuth, không cần API key',
+    'openai_oauth.valid_creds()' in api_stream_body,
+)
+# The Claude Code plan needs no API key either, but no longer by borrowing a login token: it runs
+# through the `claude` binary. This is the regression canary for the exact spot that once got an
+# account locked.
 check(
     'gói Claude Code không cần API key, và không mượn token đăng nhập của ai',
-    '_claude_sub_stream(' in _as and 'claude_models.oauth_token' not in _as,
+    '_claude_sub_stream(' in api_stream_body and 'claude_models.oauth_token' not in api_stream_body,
 )
 
 
-# ============================================================
-# B3. Chạy THẬT: tám bộ não, cùng một đầu vào
-# ============================================================
-# Kiểm bằng hành vi chứ không bằng đọc mã: ghi lại đúng thứ được gửi đi cho từng provider rồi
-# đối chiếu. Đây mới là thứ trả lời được câu hỏi của người dùng.
-_goi = []
+# ---------------------------------------------------------------- B3. a real run on eight brains
+# Checked by behaviour rather than by reading code: record exactly what each provider is sent and
+# compare. That is what actually answers the user's question.
+sent_payloads = []
 
 
-def _stream_gia(prov, key, model, messages, reasoning='off'):
-    _goi.append(
+def recording_stream(prov, key, model, messages, reasoning='off'):
+    sent_payloads.append(
         {
             'prov': prov,
-            'messages': [dict(m) for m in messages],
+            'messages': [dict(message) for message in messages],
             'reasoning': reasoning,
             'bot_turn': main._AGY_BOT_TURN.get(),
         }
     )
 
-    async def _gen():
+    async def chunks():
         yield {'type': 'text', 'content': 'Chào anh chị.'}
         yield {'type': 'usage', 'input': 10, 'output': 5}
 
-    return _gen()
+    return chunks()
 
 
-main._api_stream = _stream_gia
+main._api_stream = recording_stream
 BOT = {
     'id': 'bot_x',
     'name': 'Bot',
     'brain': 'brain-bot',
     'agent': {'brain': 'brain', 'slug': 'coach'},
 }
+PRICE_DOCS = {'co': True, 'khoi': '### Giá\n\n185.000đ', 'nguon': ['gia.md']}
 
 
-def chay(prov, kind, sess=None, hoi='giá bao nhiêu'):
-    return asyncio.run(
-        main._tg_answer_engine(
-            hoi,
-            {'chat_id': '1', 'chat_type': 'private'},
-            None,
-            chat_id='1',
-            sess=sess if sess is not None else {'last': None, 'sent': set()},
-            brain='brain-bot',
-            mcfg={},
-            prov=prov,
-            kind=kind,
-            api_key='k',
-            api_model='m',
-            bot={
-                **BOT,
-                '_tai_lieu': {'co': True, 'khoi': '### Giá\n\n185.000đ', 'nguon': ['gia.md']},
-            },
-        )
+def bot_turn(prov, kind, session=None, question='giá bao nhiêu'):
+    if session is None:
+        session = {'last': None, 'sent': set()}
+    turn = main._tg_answer_engine(
+        question,
+        {'chat_id': '1', 'chat_type': 'private'},
+        None,
+        chat_id='1',
+        sess=session,
+        brain='brain-bot',
+        mcfg={},
+        prov=prov,
+        kind=kind,
+        api_key='k',
+        api_model='m',
+        bot={**BOT, '_tai_lieu': PRICE_DOCS},
     )
+    return asyncio.run(turn)
 
 
-_goi.clear()
-ket = {}
-for prov, kind in [(d['id'], d['kind']) for d in main.PROVIDER_DEFS]:
-    ket[prov] = chay(prov, kind)
+sent_payloads.clear()
+answers = {entry['id']: bot_turn(entry['id'], entry['kind']) for entry in main.PROVIDER_DEFS}
 
 check(
-    'cả tám bộ não đều trả lời được', all(isinstance(v, dict) and v['text'] for v in ket.values())
+    'cả tám bộ não đều trả lời được',
+    all(isinstance(answer, dict) and answer['text'] for answer in answers.values()),
 )
-check('cả tám đều đi qua đúng một đường', len(_goi) == len(main.PROVIDER_DEFS))
-# The turn runs inside the bot's scope, so Antigravity answers in its isolated ACP session
-# (`_antigravity_bot_stream`, test_agy_bot_isolated.py), and the scope ends with the turn.
+check('cả tám đều đi qua đúng một đường', len(sent_payloads) == len(main.PROVIDER_DEFS))
+# Each turn runs inside the bot scope, which makes Antigravity answer in its isolated ACP session
+# (`_antigravity_bot_stream`, see test_agy_bot_isolated.py); the scope closes with the turn.
 check(
     'mọi lượt bot chạy trong phạm vi bot (Antigravity đi phiên cách ly)',
-    all(g['bot_turn'] == {'brain': 'brain-bot', 'tag': 'bot:1'} for g in _goi),
+    all(sent['bot_turn'] == {'brain': 'brain-bot', 'tag': 'bot:1'} for sent in sent_payloads),
 )
 check('và phạm vi đó hết khi lượt bot xong', main._AGY_BOT_TURN.get() is None)
 check(
     'KHÔNG con nào bị từ chối vì engine',
-    not any('chưa chạy được' in v.get('text', '') for v in ket.values() if isinstance(v, dict)),
+    not any(
+        'chưa chạy được' in answer.get('text', '')
+        for answer in answers.values()
+        if isinstance(answer, dict)
+    ),
 )
 
-# Đây là câu trả lời cho "đổi bộ não mà trải nghiệm không đổi": cùng một câu hỏi thì mọi engine
-# nhận y hệt nhau, khác biệt còn lại đúng bằng khác biệt giữa các model.
-_mau = _goi[0]['messages']
-check('CANARY: tám bộ não nhận CÙNG một payload', all(g['messages'] == _mau for g in _goi))
-check('payload có system prompt của Agent', _mau[0]['role'] == 'system')
-check('payload có tài liệu đã tra sẵn', '185.000' in _mau[0]['content'])
-# Sau dòng giờ là nhãn "tin nhắn của khách", rồi mới tới câu hỏi.
+# "Switch the brain and nothing changes": for the same question every engine receives identical
+# input, so what differs is only the model itself.
+reference = sent_payloads[0]['messages']
+check(
+    'CANARY: tám bộ não nhận CÙNG một payload',
+    all(sent['messages'] == reference for sent in sent_payloads),
+)
+check('payload có system prompt của Agent', reference[0]['role'] == 'system')
+check('payload có tài liệu đã tra sẵn', '185.000' in reference[0]['content'])
+# The clock line comes first, then the "customer message" label, then the question.
+expected_question = '[CLOCK]\n' + main.chatbot_runtime.customer_label() + '\ngiá bao nhiêu'
 check(
     'payload có câu hỏi của người dùng (sau dòng giờ và nhãn khách)',
-    _mau[-1]
-    == {
-        'role': 'user',
-        'content': '[CLOCK]\n' + main.chatbot_runtime.customer_label() + '\ngiá bao nhiêu',
-    },
+    reference[-1] == {'role': 'user', 'content': expected_question},
 )
-check('payload KHÔNG kèm tool nào', all('tool' not in str(k).lower() for m in _mau for k in m))
+check(
+    'payload KHÔNG kèm tool nào',
+    all('tool' not in str(key).lower() for message in reference for key in message),
+)
 
-# Nhớ mạch hội thoại, và cắt lịch sử để không phình vô hạn.
-_sess = {'last': None, 'sent': set()}
-_turns = (
-    main.BOT_HISTORY_MAX_MESSAGES // 2 + 10
-)  # more turns than the ceiling holds, so the cut really runs
-for i in range(_turns):
-    chay('openrouter', 'api', _sess, hoi=f'câu {i}')
-check('bot nhớ mạch hội thoại', len(_sess['bot']) > 2)
-check('lịch sử bị cắt, không phình vô hạn', len(_sess['bot']) == main.BOT_HISTORY_MAX_MESSAGES)
+# The bot keeps the thread of the conversation, and the history is trimmed so it cannot grow forever.
+long_session = {'last': None, 'sent': set()}
+# More turns than the ceiling can hold, so the trimming really happens.
+turn_count = main.BOT_HISTORY_MAX_MESSAGES // 2 + 10
+for n in range(turn_count):
+    bot_turn('openrouter', 'api', long_session, question=f'câu {n}')
+check('bot nhớ mạch hội thoại', len(long_session['bot']) > 2)
+check(
+    'lịch sử bị cắt, không phình vô hạn',
+    len(long_session['bot']) == main.BOT_HISTORY_MAX_MESSAGES,
+)
 check(
     'cắt xong vẫn còn câu hỏi gần nhất',
-    _sess['bot'][-2] == {'role': 'user', 'content': f'câu {_turns - 1}'},
+    long_session['bot'][-2] == {'role': 'user', 'content': f'câu {turn_count - 1}'},
 )
 
 
-# Lượt hỏng thì không để câu hỏi treo lơ lửng không có câu trả lời.
-def _stream_hong(prov, key, model, messages, reasoning='off'):
-    async def _gen():
+# A failed turn must not leave the question hanging with no answer.
+def failing_stream(prov, key, model, messages, reasoning='off'):
+    async def chunks():
         yield {'type': 'error', 'content': 'hết quota'}
 
-    return _gen()
+    return chunks()
 
 
-main._api_stream = _stream_hong
-_sess2 = {'last': None, 'sent': set()}
-r = chay('groq', 'api', _sess2)
-check('lượt hỏng trả về chuỗi lỗi', isinstance(r, str) and 'hết quota' in r)
-# A failed private turn hands its RAM history back to the inbox (None = read it again next turn), where
-# the unanswered question is a real customer message; either way no dangling question stays in RAM.
-check('lượt hỏng KHÔNG để câu hỏi treo trong lịch sử', not (_sess2.get('bot') or []))
+main._api_stream = failing_stream
+failed_session = {'last': None, 'sent': set()}
+failed = bot_turn('groq', 'api', failed_session)
+check('lượt hỏng trả về chuỗi lỗi', isinstance(failed, str) and 'hết quota' in failed)
+# A failed private turn gives its in-memory history back to the inbox (None means "read it again
+# next turn"), where the unanswered question is a real customer message. Either way no dangling
+# question stays in memory.
+check('lượt hỏng KHÔNG để câu hỏi treo trong lịch sử', not (failed_session.get('bot') or []))
 
 
-# ============================================================
-# B4. Lượt bot được ghi ĐÚNG đường trên trang Tiết kiệm token
-# ============================================================
-# Yêu cầu: hiển thị đúng chức năng tiết kiệm và siêu tiết kiệm của bot.
+# ---------------------------------------------------------------- B4. the token-saving page labels bot turns
+# Requirement: show the saving and extra-saving behaviour of bots correctly.
 #
-# Đúng là bot không đi Phase 5 (đường tắt) hay Phase 8 (bộ nhớ chọn lọc) - hai tầng đó nằm
-# TRONG websocket_endpoint, tức chỉ chạy cho chat trên dashboard. Nhưng bot cũng KHÔNG CẦN
-# chúng: nó vốn đã nhẹ hơn cả mức Siêu tiết kiệm, vì hai tầng kia sinh ra để gọt đúng những
-# thứ bot chưa bao giờ có (CLAUDE.md, MEMORY.md, đặc tả tool).
+# Bots really do skip Phase 5 (shortcut path) and Phase 8 (selective memory); both live inside
+# websocket_endpoint and only run for dashboard chat. Bots do not need them: they are already
+# lighter than the extra-saving level, since those two phases exist to trim things a bot never
+# carries (CLAUDE.md, MEMORY.md, tool specs).
 #
-# Cái SAI thật nằm ở báo cáo: `pin_execution_path` chỉ nhận một danh sách tên cố định, tên lạ
-# rơi hết về "legacy". Lượt bot không ghim gì nên bị xếp vào "Đầy đủ" - đường ĐẮT NHẤT - trong
-# khi nó là đường RẺ NHẤT hệ thống. Trang đo nói ngược hẳn sự thật.
-import context_runtime  # noqa: E402
+# The real bug was in the report. `pin_execution_path` only accepted a fixed list of names and
+# every other name became "legacy". Bot turns pinned nothing, so they were filed under "Full", the
+# most expensive path, although they are the cheapest in the system. The page said the opposite
+# of the truth.
+import context_runtime  # noqa: E402,F401
 
 check(
     "'bot' là một đường hợp lệ, không rơi về legacy",
@@ -481,40 +510,39 @@ check(
 )
 check(
     'lượt bot tự ghim đường của nó',
-    '_CONTEXT_RUNTIME.pin_execution_path(' in _SRC
-    and '"bot", None, context_runtime.RUNTIME_VERSION' in _SRC,
+    '_CONTEXT_RUNTIME.pin_execution_path(' in MAIN_PY
+    and '"bot", None, context_runtime.RUNTIME_VERSION' in MAIN_PY,
 )
-# Bảng nhãn đường giờ chỉ còn MỘT bản, nằm ở khung chat (app.js): trang Tiết kiệm gộp vào
-# Mức dùng và mang theo bản sao thứ hai của bảng này.
-# Nhãn đã vào từ điển i18n: bảng CONTEXT_PATH_LABELS nay giữ KHOÁ, window.t() giải nghĩa
-# lúc vẽ. Kiểm hai vế để không hở: app.js trỏ đường bot vào đúng khoá, và khoá mang đúng chữ.
-_VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+# The path label table now exists once, in the chat panel (app.js); the saving page was folded
+# into Usage and used to carry a second copy. Labels moved into the i18n dictionary: the table
+# holds keys and window.t() resolves them when drawing. Both halves are checked: app.js points the
+# bot path at the right key, and the key carries the right words.
+vi_words = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
+app_js = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
 check(
     'giao diện có nhãn tiếng Việt cho đường bot',
-    "bot: 'app.ctx_bot'" in (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-    and _VI.get('app.ctx_bot') == 'Bot chuyên trách',
+    "bot: 'app.ctx_bot'" in app_js and vi_words.get('app.ctx_bot') == 'Bot chuyên trách',
 )
 
-# Đo thật: prompt của bot phải nhỏ hơn hẳn capsule của mức Siêu tiết kiệm. Đây là bằng chứng
-# cho câu "bot không cần hai tầng đó", chứ không phải lời khẳng định suông.
+# Measured, not claimed: a bot prompt must be clearly smaller than the extra-saving capsule. That
+# is the evidence that bots do not need those two phases.
 import context_compiler  # noqa: E402
 
-_cc = context_compiler
-_capsule = (
-    _cc.CORE_CONTRACT
+capsule = (
+    context_compiler.CORE_CONTRACT
     + 'Runtime identity: provider=x; model=y. '
-    + _cc.ContextCompiler._channel_contract('dashboard')
-    + _cc.dong_ho()
-    + _cc.ContextCompiler._output_contract_text('dashboard')
+    + context_compiler.ContextCompiler._channel_contract('dashboard')
+    + context_compiler.dong_ho()
+    + context_compiler.ContextCompiler._output_contract_text('dashboard')
 )
-_p_bot = chatbot_runtime.build_bot_prompt(bot)
+bot_prompt = chatbot_runtime.build_bot_prompt(coach_bot)
 check(
-    f'prompt bot ({len(_p_bot)} ký tự) nhỏ hơn capsule Siêu tiết kiệm ({len(_capsule)} ký tự)',
-    len(_p_bot) < len(_capsule),
+    f'prompt bot ({len(bot_prompt)} ký tự) nhỏ hơn capsule Siêu tiết kiệm ({len(capsule)} ký tự)',
+    len(bot_prompt) < len(capsule),
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả xanh.')

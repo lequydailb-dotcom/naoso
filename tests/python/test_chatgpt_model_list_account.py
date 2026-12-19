@@ -1,18 +1,21 @@
-"""The ChatGPT model list comes from the account a Codex run uses now, not always from account 1.
+"""The ChatGPT model list is read from the account a Codex run would use right now, not always from
+account 1.
 
     python tests/run.py chatgpt_model_list_account      (no network, no Codex CLI)
 
-Bug: the Models page showed only 3 GPT models: account 1 (a Free plan) was switched off on the
-ChatGPT card and an extra Plus account was on. Chat turns ran on the Plus account, but `openai_oauth.list_models`
-always asked account 1: it wrote account 1's tokens into the shared ~/.codex and asked Codex app-server there, so the
-picker showed the Free plan's 3 models instead of the Plus plan's 10, and every refresh wrote the 3 back over a 10.
-The Models page picker then kept that old list for good, because it opened on `peek` and asked only when it had none.
+The bug: the Models page offered only 3 GPT models. Account 1 (a Free plan) was switched off on the
+ChatGPT card and an extra Plus account was switched on. Chat turns ran on Plus, but
+`openai_oauth.list_models` always asked account 1: it copied account 1's tokens into the shared
+~/.codex and queried the Codex app-server there, so the picker showed the Free plan's 3 models
+instead of the Plus plan's 10, and every refresh wrote the 3 back over the 10. The picker then kept
+that stale list for good, since it opened from `peek` and only asked when it had nothing.
 
-This rebuilds that scene with fake Codex answers: one list per login folder.
+The scene is rebuilt here with a fake Codex that answers one list per login folder.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import importlib
 import json
 import os
 import re
@@ -20,12 +23,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-_TMP = Path(tempfile.mkdtemp(prefix='naota-gpt-list-'))
-os.environ['NAOTA_STATE_DIR'] = str(_TMP / 'state')
-_FAKE_HOME = _TMP / 'home'
-(_FAKE_HOME / '.codex').mkdir(parents=True, exist_ok=True)
-os.environ['HOME'] = str(_FAKE_HOME)
-os.environ['USERPROFILE'] = str(_FAKE_HOME)
+SCRATCH = Path(tempfile.mkdtemp(prefix='naota-gpt-list-'))
+os.environ['NAOTA_STATE_DIR'] = str(SCRATCH / 'state')
+FAKE_HOME = SCRATCH / 'home'
+(FAKE_HOME / '.codex').mkdir(parents=True, exist_ok=True)
+os.environ['HOME'] = str(FAKE_HOME)
+os.environ['USERPROFILE'] = str(FAKE_HOME)
 os.environ.pop('CODEX_HOME', None)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -33,27 +36,24 @@ except Exception:
     pass
 
 import codex_models  # noqa: E402
-import config as cfgmod  # noqa: E402
+import config  # noqa: E402
 import model_routing  # noqa: E402
 import openai_oauth  # noqa: E402
-import plan_accounts as P  # noqa: E402
+import plan_accounts  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+def check(name, cond, more=''):
+    shown = ('  [' + str(more) + ']') if more and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-GPT = 'openai-oauth'
-FREE = ['gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna']
-PLUS = [
+PROVIDER = 'openai-oauth'
+FREE_MODELS = ['gpt-6-luna', 'gpt-5.6-terra', 'gpt-5.6-luna']
+PLUS_MODELS = [
     'gpt-6.2-sol',
     'gpt-6.2-astra',
     'gpt-6.1-terra',
@@ -66,9 +66,9 @@ PLUS = [
     'gpt-5.6-luna',
 ]
 
-# ---- the scene: account 1 signed in through Naota (Free), one extra account signed in (Plus) ----
-cfg = cfgmod.read_settings()
-cfg['model']['openai_oauth'] = {
+# --- the scene: account 1 signed in through Naota (Free), plus one extra signed-in account (Plus)
+settings = config.read_settings()
+settings['model']['openai_oauth'] = {
     'access_token': 'free-at',
     'refresh_token': 'free-rt',
     'id_token': '',
@@ -76,210 +76,238 @@ cfg['model']['openai_oauth'] = {
     'plan': 'free',
     'expires_at': 9e12,
 }
-P.add(cfg['model'], GPT, 'acc_plus', 'Plus')
-cfgmod.write_settings(cfg)
-PLUS_HOME = P.home(GPT, 'acc_plus')
-(PLUS_HOME / 'auth.json').write_text(
-    json.dumps(
-        {
-            'tokens': {
-                'access_token': 'plus-at',
-                'refresh_token': 'plus-rt',
-                'account_id': 'acct-plus',
-            }
-        }
-    ),
-    encoding='utf-8',
-)
-SHARED_AUTH = _FAKE_HOME / '.codex' / 'auth.json'
+plan_accounts.add(settings['model'], PROVIDER, 'acc_plus', 'Plus')
+config.write_settings(settings)
+PLUS_HOME = plan_accounts.home(PROVIDER, 'acc_plus')
+plus_tokens = {
+    'tokens': {'access_token': 'plus-at', 'refresh_token': 'plus-rt', 'account_id': 'acct-plus'}
+}
+(PLUS_HOME / 'auth.json').write_text(json.dumps(plus_tokens), encoding='utf-8')
+SHARED_AUTH = FAKE_HOME / '.codex' / 'auth.json'
 
-# Codex app-server, faked: each login folder answers with its own plan's list.
-asked_homes = []
+# A fake Codex app-server: every login folder answers with its own plan's list.
+queried_homes = []
 
 
 def fake_codex_list(timeout=20.0, cli_path=None, popen_factory=None, codex_home=None):
-    asked_homes.append(codex_home)
-    ids = PLUS if codex_home == str(PLUS_HOME) else FREE
+    queried_homes.append(codex_home)
+    ids = PLUS_MODELS if codex_home == str(PLUS_HOME) else FREE_MODELS
     return {'models': list(ids), 'items': [], 'default_model': ids[0], 'source': 'codex-app-server'}
 
 
-bridged = []
+bridge_writes = []
+
+
+def record_bridge():
+    bridge_writes.append(1)
+    return True
+
+
 codex_models.list_models = fake_codex_list
-openai_oauth.write_codex_auth = lambda: bridged.append(1) or True
+openai_oauth.write_codex_auth = record_bridge
 
 
-def set_accounts(main_on=True, plus_on=True, order=('main', 'acc_plus')):
-    c = cfgmod.read_settings()
-    on = {'main': main_on, 'acc_plus': plus_on}
-    P.save(c['model'], GPT, [{'id': a, 'label': '', 'enabled': on[a]} for a in order])
-    cfgmod.write_settings(c)
-    return c['model']
+def arrange_accounts(main_on=True, plus_on=True, order=('main', 'acc_plus')):
+    current = config.read_settings()
+    switched_on = {'main': main_on, 'acc_plus': plus_on}
+    plan_accounts.save(
+        current['model'],
+        PROVIDER,
+        [{'id': account, 'label': '', 'enabled': switched_on[account]} for account in order],
+    )
+    config.write_settings(current)
+    return current['model']
 
 
-class _Engine:
+class EngineStub:
     codex_home = None
 
 
-def runs_on(m):
-    """The account a chat turn is pointed at, through the same path the chat uses."""
-    return P.apply(_Engine(), GPT, m)
+def chat_account(model_cfg):
+    """Which account a chat turn is aimed at, through the path chat itself uses."""
+    return plan_accounts.apply(EngineStub(), PROVIDER, model_cfg)
 
 
-# ---- 1. the owner's scene: account 1 (Free) off, Plus on ----
-m = set_accounts(main_on=False, plus_on=True)
-asked_homes.clear()
-bridged.clear()
-got = openai_oauth.list_models()
-check("account 1 switched off: the list is the Plus account's 10 models", got == PLUS, got)
+def fresh():
+    queried_homes.clear()
+    bridge_writes.clear()
+
+
+# --- 1. the owner's scene: account 1 (Free) off, Plus on
+model_cfg = arrange_accounts(main_on=False, plus_on=True)
+fresh()
+listed = openai_oauth.list_models()
 check(
-    "...asked in the Plus account's own login folder", asked_homes == [str(PLUS_HOME)], asked_homes
+    "account 1 switched off: the list is the Plus account's 10 models",
+    listed == PLUS_MODELS,
+    listed,
+)
+check(
+    "...asked in the Plus account's own login folder",
+    queried_homes == [str(PLUS_HOME)],
+    queried_homes,
 )
 check(
     "...without writing account 1's tokens into the shared ~/.codex",
-    bridged == [] and not SHARED_AUTH.exists(),
+    bridge_writes == [] and not SHARED_AUTH.exists(),
 )
 check(
     'the list comes from the same account a chat turn runs on',
-    P.current(m, GPT) == runs_on(m) == 'acc_plus',
-    (P.current(m, GPT), runs_on(m)),
+    plan_accounts.current(model_cfg, PROVIDER) == chat_account(model_cfg) == 'acc_plus',
+    (plan_accounts.current(model_cfg, PROVIDER), chat_account(model_cfg)),
 )
 
-# ---- 2. a refresh asks the same account again; nothing writes the 3 back ----
-again = openai_oauth.list_models()
+# --- 2. a refresh asks the same account again, and nothing writes the 3 back
 check(
     "asking again still gives 10, never falls back to account 1's 3",
-    again == PLUS and len(asked_homes) == 2,
+    openai_oauth.list_models() == PLUS_MODELS and len(queried_homes) == 2,
 )
 
-# ---- 3. one account only, or account 1 first and on: exactly as before ----
-m = set_accounts(main_on=True, plus_on=True)
-asked_homes.clear()
-bridged.clear()
-check('account 1 on and first: its own list, as before', openai_oauth.list_models() == FREE)
+# --- 3. one account only, or account 1 first and on: exactly as before
+model_cfg = arrange_accounts(main_on=True, plus_on=True)
+fresh()
+check('account 1 on and first: its own list, as before', openai_oauth.list_models() == FREE_MODELS)
 check(
     "...asked in account 1's folder after bridging its tokens, as before",
-    asked_homes == [None] and bridged == [1],
+    queried_homes == [None] and bridge_writes == [1],
 )
-check('...and the chat runs there too', runs_on(m) == 'main')
+check('...and the chat runs there too', chat_account(model_cfg) == 'main')
 
-m = set_accounts(main_on=True, plus_on=True, order=('acc_plus', 'main'))
-asked_homes.clear()
+model_cfg = arrange_accounts(main_on=True, plus_on=True, order=('acc_plus', 'main'))
+queried_homes.clear()
 check(
     'Plus moved first: the list follows the order',
-    openai_oauth.list_models() == PLUS and runs_on(m) == 'acc_plus',
+    openai_oauth.list_models() == PLUS_MODELS and chat_account(model_cfg) == 'acc_plus',
 )
 
-# ---- 4. the Plus account rests out of quota: the list follows the account that now answers ----
-m = set_accounts(main_on=True, plus_on=True, order=('acc_plus', 'main'))
-model_routing.mark_rest(GPT, 'acc_plus', seconds=3600)
-asked_homes.clear()
+# --- 4. Plus is resting after running out of quota: the list follows whichever account answers now
+model_cfg = arrange_accounts(main_on=True, plus_on=True, order=('acc_plus', 'main'))
+model_routing.mark_rest(PROVIDER, 'acc_plus', seconds=3600)
+queried_homes.clear()
 check(
     'Plus resting, account 1 on: list and chat both on account 1',
-    openai_oauth.list_models() == FREE and runs_on(m) == 'main' and asked_homes == [None],
+    openai_oauth.list_models() == FREE_MODELS
+    and chat_account(model_cfg) == 'main'
+    and queried_homes == [None],
 )
-model_routing.clear_rest(GPT, 'acc_plus')
+model_routing.clear_rest(PROVIDER, 'acc_plus')
 
-# ---- 5. every account switched off: same answer as the chat (account 1, which reports its own error) ----
-m = set_accounts(main_on=False, plus_on=False)
-check('every account off: listing and chat agree', P.current(m, GPT) == runs_on(m) == 'main')
+# --- 5. every account off: the same answer as chat gives (account 1, which reports its own error)
+model_cfg = arrange_accounts(main_on=False, plus_on=False)
+check(
+    'every account off: listing and chat agree',
+    plan_accounts.current(model_cfg, PROVIDER) == chat_account(model_cfg) == 'main',
+)
 
-# ---- 6. an explicit account is asked as given (image generation asks the account it draws on) ----
-set_accounts(main_on=True, plus_on=True)
-asked_homes.clear()
+# --- 6. an account named explicitly is asked as named (image generation asks the account it draws on)
+arrange_accounts(main_on=True, plus_on=True)
+queried_homes.clear()
 check(
     "account_key='acc_plus' asks that account even when account 1 runs chat",
-    openai_oauth.list_models('acc_plus') == PLUS and asked_homes == [str(PLUS_HOME)],
+    openai_oauth.list_models('acc_plus') == PLUS_MODELS and queried_homes == [str(PLUS_HOME)],
 )
 check(
     "an extra account that is not signed in gives no list (not account 1's)",
     openai_oauth.list_models('acc_gone') is None,
 )
 
-# ---- 7. old Codex CLI without model/list: the backend is asked with the SAME account's token ----
-codex_models.list_models = lambda **kw: None
+# --- 7. an old Codex CLI without model/list: the backend is asked with that SAME account's token
+codex_models.list_models = lambda **_kw: None
 backend_tokens = []
-_orig_backend = openai_oauth._list_models_backend
-_orig_for = openai_oauth.valid_creds_for
-openai_oauth._list_models_backend = lambda creds: (
-    backend_tokens.append((creds or {}).get('access_token')),
-    ['x'],
-)[1]
+real_backend = openai_oauth._list_models_backend
+real_creds_for = openai_oauth.valid_creds_for
+
+
+def recording_backend(creds):
+    backend_tokens.append((creds or {}).get('access_token'))
+    return ['x']
+
+
+openai_oauth._list_models_backend = recording_backend
 openai_oauth.valid_creds_for = lambda key: {'access_token': key + '-at', 'account_id': ''}
-set_accounts(main_on=False, plus_on=True)
+arrange_accounts(main_on=False, plus_on=True)
 openai_oauth.list_models()
 check(
     "fallback path uses the Plus account's token, not account 1's",
     backend_tokens == ['acc_plus-at'],
     backend_tokens,
 )
-openai_oauth._list_models_backend = _orig_backend
-openai_oauth.valid_creds_for = _orig_for
+openai_oauth._list_models_backend = real_backend
+openai_oauth.valid_creds_for = real_creds_for
 codex_models.list_models = fake_codex_list
 
-# ---- 8. codex_models really points the app-server at the folder it is given ----
-import importlib  # noqa: E402
-
-real_cm = importlib.reload(codex_models)
-seen = {}
+# --- 8. codex_models really starts the app-server in the folder it is given
+reloaded = importlib.reload(codex_models)
+spawn_env = {}
 
 
-def _capture(argv, **kw):
-    seen['home'] = (kw.get('env') or {}).get('CODEX_HOME')
+def stop_at_spawn(argv, **kwargs):
+    spawn_env['home'] = (kwargs.get('env') or {}).get('CODEX_HOME')
     raise OSError('stop here')
 
 
-real_cm.list_models(
-    timeout=1, cli_path='codex-fake', popen_factory=_capture, codex_home=str(PLUS_HOME)
+reloaded.list_models(
+    timeout=1, cli_path='codex-fake', popen_factory=stop_at_spawn, codex_home=str(PLUS_HOME)
 )
 check(
     "app-server spawned for an extra account gets that account's CODEX_HOME",
-    seen.get('home') == str(PLUS_HOME),
-    seen,
+    spawn_env.get('home') == str(PLUS_HOME),
+    spawn_env,
 )
-real_cm.list_models(timeout=1, cli_path='codex-fake', popen_factory=_capture)
+reloaded.list_models(timeout=1, cli_path='codex-fake', popen_factory=stop_at_spawn)
 check(
     "without codex_home it keeps account 1's folder, as before",
-    seen.get('home') == str(_FAKE_HOME / '.codex'),
-    seen,
+    spawn_env.get('home') == str(FAKE_HOME / '.codex'),
+    spawn_env,
 )
 codex_models.list_models = fake_codex_list
 openai_oauth.codex_models = codex_models
 
-# ---- 9. /provider/models: a list kept for one account is not handed out for another ----
+# --- 9. /provider/models: a list cached for one account is not served for another
 import main  # noqa: E402
 
-main.openai_oauth.list_models = lambda key=None: list(PLUS if key == 'acc_plus' else FREE)
+main.openai_oauth.list_models = lambda key=None: list(
+    PLUS_MODELS if key == 'acc_plus' else FREE_MODELS
+)
 main._PROV_MODELS_CACHE.clear()
-set_accounts(main_on=True, plus_on=True)
-r1 = asyncio.run(main.provider_models_index(GPT))
-set_accounts(main_on=False, plus_on=True)
-r2 = asyncio.run(main.provider_models_index(GPT))
-check('server list on account 1', r1.get('models') == FREE, r1)
+
+
+def server_list():
+    return asyncio.run(main.provider_models_index(PROVIDER))
+
+
+arrange_accounts(main_on=True, plus_on=True)
+on_account_one = server_list()
+arrange_accounts(main_on=False, plus_on=True)
+after_switch = server_list()
+check('server list on account 1', on_account_one.get('models') == FREE_MODELS, on_account_one)
 check(
     'account 1 switched off: the 10-minute cache does not repeat its 3 models',
-    r2.get('models') == PLUS and not r2.get('cached'),
-    r2,
+    after_switch.get('models') == PLUS_MODELS and not after_switch.get('cached'),
+    after_switch,
 )
-r3 = asyncio.run(main.provider_models_index(GPT))
+repeat = server_list()
 check(
     '...and the Plus list is kept for the Plus account',
-    r3.get('models') == PLUS and r3.get('cached'),
-    r3,
+    repeat.get('models') == PLUS_MODELS and repeat.get('cached'),
+    repeat,
 )
 
-# ---- 10. the Models page picker asks again on every open ----
-console = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-_ml = re.search(r'const (\w+) = window\.NaotaModelList;', console)
-ML = _ml.group(1)
-picker = console[_ml.start() : console.index('Background model: the composer-style')]
+# --- 10. the Models page picker asks again every time it opens
+console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+alias_match = re.search(r'const (\w+) = window\.NaotaModelList;', console_js)
+alias = alias_match.group(1)
+picker_src = console_js[
+    alias_match.start() : console_js.index('Background model: the composer-style')
+]
 check(
     'the Models page picker asks the server on every open (refresh), not only when nothing is cached',
-    ML + '.refresh(pid)' in picker and 'ids == null && ' + ML not in picker,
+    alias + '.refresh(pid)' in picker_src and 'ids == null && ' + alias not in picker_src,
 )
-check('...and says it is loading while it asks', 'loading ? loadingHtml' in picker)
+check('...and says it is loading while it asks', 'loading ? loadingHtml' in picker_src)
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} FAIL: ' + ', '.join(failures))
     sys.exit(1)
 print('All ChatGPT model list account tests passed.')

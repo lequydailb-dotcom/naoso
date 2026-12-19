@@ -1,6 +1,10 @@
-"""Quick-tunnel callback and reachability regressions. No real HTTP or account writes."""
+"""Messenger health plugin and the quick tunnel: which callback it expects, and whether it answers.
+
+Offline: no real HTTP request is made and no account is written.
+"""
 
 from _paths import ROOT
+
 import asyncio
 import importlib.util
 import json
@@ -11,187 +15,197 @@ from unittest.mock import patch
 
 import httpx
 
-spec = importlib.util.spec_from_file_location(
+_plugin_spec = importlib.util.spec_from_file_location(
     'messenger_health_tunnel', ROOT / 'system/plugins/messenger-health/plugin.py'
 )
-health = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(health)
+health = importlib.util.module_from_spec(_plugin_spec)
+_plugin_spec.loader.exec_module(health)
 
-OLD = 'https://old.trycloudflare.com/ext/inbox-receiver/messenger/webhook'
-NEW = 'https://new.trycloudflare.com/ext/inbox-receiver/messenger/webhook'
+STALE_CALLBACK = 'https://old.trycloudflare.com/ext/inbox-receiver/messenger/webhook'
+LIVE_CALLBACK = 'https://new.trycloudflare.com/ext/inbox-receiver/messenger/webhook'
+SECRET_MARK = 'PRIVATE_SENTINEL'
 
 
-class TunnelHealthTests(unittest.TestCase):
+class FakeHttpClient:
+    """Stands in for httpx.AsyncClient; every GET answers `status` or fails to connect."""
+
+    def __init__(self, status, connect_error=False):
+        self.status = status
+        self.connect_error = connect_error
+        self.calls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        pass
+
+    async def get(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self.connect_error:
+            raise httpx.ConnectError(SECRET_MARK)
+        return types.SimpleNamespace(status_code=self.status)
+
+
+def two_stale_accounts():
+    return [
+        {
+            'id': account_id,
+            'channel': 'messenger',
+            'label': account_id,
+            'meta': {'app_id': 'app', 'webhook_url': STALE_CALLBACK},
+        }
+        for account_id in ('a', 'b')
+    ]
+
+
+class QuickTunnelCallbackTests(unittest.TestCase):
     def setUp(self):
-        self.state = {
+        self.tunnel = {
             'enabled': True,
             'mode': 'quick',
             'state': 'running',
             'url': 'https://new.trycloudflare.com',
         }
-        self.remote = types.SimpleNamespace(
-            MANAGER=types.SimpleNamespace(status=lambda: self.state)
+        manager = types.SimpleNamespace(status=lambda: self.tunnel)
+        fake_module = types.SimpleNamespace(MANAGER=manager)
+        swap = patch.dict(sys.modules, {'remote_tunnel': fake_module})
+        swap.start()
+        self.addCleanup(swap.stop)
+
+    def reachable(self, client):
+        return asyncio.run(health._webhook_reachable(client, LIVE_CALLBACK))
+
+    def test_running_tunnel_keeps_the_extension_path(self):
+        self.assertEqual(health._expected_webhook_url(STALE_CALLBACK), LIVE_CALLBACK)
+        self.assertEqual(
+            health._expected_webhook_url(STALE_CALLBACK + '?v=2'), LIVE_CALLBACK + '?v=2'
         )
-        self.modules = patch.dict(sys.modules, {'remote_tunnel': self.remote})
-        self.modules.start()
-        self.addCleanup(self.modules.stop)
 
-    def test_live_tunnel_retains_receive_only_extension(self):
-        self.assertEqual(health._expected_webhook_url(OLD), NEW)
-        self.assertEqual(health._expected_webhook_url(OLD + '?v=2'), NEW + '?v=2')
+    def test_own_domain_callback_stays_as_is(self):
+        own = 'https://owned.example/messenger/webhook'
+        self.assertEqual(health._expected_webhook_url(own), own)
 
-    def test_custom_domain_is_never_replaced(self):
-        url = 'https://owned.example/messenger/webhook'
-        self.assertEqual(health._expected_webhook_url(url), url)
+    def test_tunnel_that_is_off_or_not_quick_is_ignored(self):
+        changes = (('enabled', False), ('mode', 'token'), ('state', 'starting'))
+        for key, replacement in changes:
+            with self.subTest(field=key):
+                original = self.tunnel[key]
+                self.tunnel[key] = replacement
+                self.assertEqual(health._expected_webhook_url(STALE_CALLBACK), STALE_CALLBACK)
+                self.tunnel[key] = original
 
-    def test_inactive_or_nonquick_tunnel_is_not_used(self):
-        for field, value in [('enabled', False), ('mode', 'token'), ('state', 'starting')]:
-            with self.subTest(field=field):
-                before = self.state[field]
-                self.state[field] = value
-                self.assertEqual(health._expected_webhook_url(OLD), OLD)
-                self.state[field] = before
-
-    def test_untrusted_live_urls_are_not_used(self):
-        for url in [
+    def test_suspicious_tunnel_address_is_ignored(self):
+        suspicious = (
             'http://new.trycloudflare.com',
             'https://trycloudflare.com.evil.example',
             'https://u:p@new.trycloudflare.com',
             'https://new.trycloudflare.com:1234',
             'https://new.trycloudflare.com/other',
             'https://new.trycloudflare.com/?secret=1',
-        ]:
-            with self.subTest(url=url):
-                self.state['url'] = url
-                self.assertEqual(health._expected_webhook_url(OLD), OLD)
+        )
+        for address in suspicious:
+            with self.subTest(url=address):
+                self.tunnel['url'] = address
+                self.assertEqual(health._expected_webhook_url(STALE_CALLBACK), STALE_CALLBACK)
 
-    def test_reachability_accepts_unsigned_verification_rejection(self):
+    def test_unsigned_probe_rejection_still_counts_as_reachable(self):
         for status in (200, 400, 403, 405):
-            client = self.client(status)
-            self.assertTrue(asyncio.run(health._webhook_reachable(client, NEW))['ok'])
-            self.assertEqual(client.calls, [(NEW, {'timeout': 8, 'follow_redirects': False})])
+            client = FakeHttpClient(status)
+            self.assertTrue(self.reachable(client)['ok'])
+            expected_call = (LIVE_CALLBACK, {'timeout': 8, 'follow_redirects': False})
+            self.assertEqual(client.calls, [expected_call])
 
-    def test_reachability_rejects_redirect_missing_and_upstream_error(self):
+    def test_redirect_missing_page_and_gateway_errors_are_unreachable(self):
         for status in (302, 404, 502, 503, 530):
-            self.assertFalse(asyncio.run(health._webhook_reachable(self.client(status), NEW))['ok'])
+            self.assertFalse(self.reachable(FakeHttpClient(status))['ok'])
 
-    def test_dns_error_has_no_secret_or_raw_request(self):
-        client = self.client(200, error=True)
-        result = asyncio.run(health._webhook_reachable(client, NEW))
-        self.assertFalse(result['ok'])
-        self.assertNotIn('PRIVATE_SENTINEL', json.dumps(result))
+    def test_connect_error_report_leaks_nothing(self):
+        outcome = self.reachable(FakeHttpClient(200, connect_error=True))
+        self.assertFalse(outcome['ok'])
+        self.assertNotIn(SECRET_MARK, json.dumps(outcome))
 
-    def client(self, status, error=False):
-        class Client:
-            def __init__(self):
-                self.calls = []
+    def run_plugin(self, repair=False, status=403, save_ok=True):
+        """Run the plugin over two Pages whose saved callback points at the stale tunnel."""
+        accounts = two_stale_accounts()
+        saved, repaired, checked = [], [], []
+        self.inbound_calls = []
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                pass
-
-            async def get(self, url, **kwargs):
-                self.calls.append((url, kwargs))
-                if error:
-                    raise httpx.ConnectError('PRIVATE_SENTINEL')
-                return types.SimpleNamespace(status_code=status)
-
-        return Client()
-
-    def run_case(self, repair=False, status=403, save_ok=True):
-        accounts = [
-            {
-                'id': x,
-                'channel': 'messenger',
-                'label': x,
-                'meta': {'app_id': 'app', 'webhook_url': OLD},
-            }
-            for x in ('a', 'b')
-        ]
-        writes = []
-        repairs = []
-        checks = []
-
-        def save(aid, patch):
-            writes.append((aid, patch))
+        def update_account(account_id, change):
+            saved.append((account_id, change))
             return save_ok, ''
 
         async def run_checks(client, page, token, secret, app, url, running):
-            checks.append(url)
-            ok = bool(repairs) or url == OLD
-            return {
-                'ok': ok,
-                'page_name': page,
-                'items': [{'label': 'Webhook', 'ok': ok, 'detail': OLD, 'fix': 'repair'}],
-            }
+            checked.append(url)
+            healthy = bool(repaired) or url == STALE_CALLBACK
+            row = {'label': 'Webhook', 'ok': healthy, 'detail': STALE_CALLBACK, 'fix': 'repair'}
+            return {'ok': healthy, 'page_name': page, 'items': [row]}
 
-        async def repair_fn(client, page, token, app, secret, url, verify):
-            repairs.append(url)
+        async def repair_page(client, page, token, app, secret, url, verify):
+            repaired.append(url)
             return {'errors': []}
 
         async def inbound_check(client, account, page, token, secret, repair=False):
             self.inbound_calls.append((account, repair))
-            return {
-                'item': {'label': 'Inbound', 'ok': True, 'detail': '', 'fix': ''},
-                'missed': [],
-                'caught_up': 0,
-            }
+            row = {'label': 'Inbound', 'ok': True, 'detail': '', 'fix': ''}
+            return {'item': row, 'missed': [], 'caught_up': 0}
 
-        self.inbound_calls = []
-        fakes = {
+        def credentials(token):
+            return {'page_id': token, 'access_token': SECRET_MARK, 'app_secret': SECRET_MARK}
+
+        stand_ins = {
             'channel_accounts': types.SimpleNamespace(
-                list_accounts=lambda **k: accounts, get_token=lambda x: x, update_account=save
+                list_accounts=lambda **filters: accounts,
+                get_token=lambda account_id: account_id,
+                update_account=update_account,
             ),
-            'chatbot_store': types.SimpleNamespace(bots_using_account=lambda x: []),
+            'chatbot_store': types.SimpleNamespace(bots_using_account=lambda account_id: []),
             'config': types.SimpleNamespace(
-                read_settings=lambda: {'messenger': {'verify_token': 'PRIVATE_SENTINEL'}}
+                read_settings=lambda: {'messenger': {'verify_token': SECRET_MARK}}
             ),
             'messenger_bot': types.SimpleNamespace(
-                split_credentials=lambda x: {
-                    'page_id': x,
-                    'access_token': 'PRIVATE_SENTINEL',
-                    'app_secret': 'PRIVATE_SENTINEL',
-                },
-                registered=lambda: {},
+                split_credentials=credentials, registered=lambda: {}
             ),
             'messenger_setup': types.SimpleNamespace(
-                run_checks=run_checks, repair=repair_fn, inbound_check=inbound_check
+                run_checks=run_checks, repair=repair_page, inbound_check=inbound_check
             ),
         }
-        client = self.client(status)
-        with patch.dict(sys.modules, fakes), patch.object(httpx, 'AsyncClient', lambda **k: client):
-            result = json.loads(asyncio.run(health._run({}, repair)))
-        self.assertNotIn('PRIVATE_SENTINEL', json.dumps(result))
-        self.assertEqual(checks, [NEW, NEW])
+        client = FakeHttpClient(status)
+        with patch.dict(sys.modules, stand_ins):
+            with patch.object(httpx, 'AsyncClient', lambda **kwargs: client):
+                report = json.loads(asyncio.run(health._run({}, repair)))
+        self.assertNotIn(SECRET_MARK, json.dumps(report))
+        self.assertEqual(checked, [LIVE_CALLBACK, LIVE_CALLBACK])
         self.assertEqual(
             len(client.calls), 1, 'Shared app callback should be probed once per check'
         )
-        # Every Page also gets the real-delivery row; only Repair files what was missed.
+        # each Page gets the real-delivery row too; only a repair files what was missed
         self.assertEqual(self.inbound_calls, [('a', repair), ('b', repair)])
-        return result, writes, repairs
+        return report, saved, repaired
 
-    def test_readonly_check_detects_stale_callback_without_mutation(self):
-        result, writes, repairs = self.run_case()
-        self.assertTrue(all(p['ok'] is False for p in result['pages']))
-        self.assertEqual(writes, [])
-        self.assertEqual(repairs, [])
+    def test_check_only_flags_stale_callback_and_changes_nothing(self):
+        report, saved, repaired = self.run_plugin()
+        self.assertTrue(all(page['ok'] is False for page in report['pages']))
+        self.assertEqual(saved, [])
+        self.assertEqual(repaired, [])
 
-    def test_explicit_repair_preserves_extension_and_updates_only_callback(self):
-        result, writes, repairs = self.run_case(repair=True)
-        self.assertTrue(all(p['ok'] is True for p in result['pages']))
-        self.assertEqual(repairs, [NEW, NEW])
-        self.assertEqual(writes, [(x, {'meta': {'webhook_url': NEW}}) for x in ('a', 'b')])
+    def test_repair_moves_only_the_callback_and_keeps_extension(self):
+        report, saved, repaired = self.run_plugin(repair=True)
+        self.assertTrue(all(page['ok'] is True for page in report['pages']))
+        self.assertEqual(repaired, [LIVE_CALLBACK, LIVE_CALLBACK])
+        expected = [(account_id, {'meta': {'webhook_url': LIVE_CALLBACK}}) for account_id in 'ab']
+        self.assertEqual(saved, expected)
 
-    def test_unreachable_callback_does_not_persist_a_success(self):
-        result, writes, _ = self.run_case(repair=True, status=530)
-        self.assertTrue(all(p['ok'] is False for p in result['pages']))
-        self.assertEqual(writes, [])
+    def test_unreachable_callback_is_not_saved_as_fixed(self):
+        report, saved, _ = self.run_plugin(repair=True, status=530)
+        self.assertTrue(all(page['ok'] is False for page in report['pages']))
+        self.assertEqual(saved, [])
 
-    def test_save_failure_is_reported(self):
-        result, _, _ = self.run_case(repair=True, save_ok=False)
-        self.assertTrue(all(p['ok'] is False and p['repair_errors'] for p in result['pages']))
+    def test_failed_save_shows_up_in_the_report(self):
+        report, _, _ = self.run_plugin(repair=True, save_ok=False)
+        self.assertTrue(
+            all(page['ok'] is False and page['repair_errors'] for page in report['pages'])
+        )
 
 
 if __name__ == '__main__':

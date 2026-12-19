@@ -1,136 +1,142 @@
-"""Closing the browser tab mid-turn must not cancel the chat turn behind it."""
+"""A chat turn keeps running in the background when the browser tab closes in the middle of it."""
 
 import _paths  # noqa: F401
 import asyncio
 import json
+import sys
 import time
+from types import SimpleNamespace
+
+from fastapi import WebSocketDisconnect
 
 import main
 from chat_runtime import ChatRuntime
-from fastapi import WebSocketDisconnect
 from sessions import SessionStore
-from types import SimpleNamespace
 
 SESSION = 'session-background'
 BACKGROUND_REPLY = 'ket qua nen'
+FAKE_PROVIDER = ('openrouter', 'api', 'test-key', 'test-model')
 
 
-class _DisconnectingWebSocket:
-    """A client that sends a single message and then goes away."""
+class OneShotSocket:
+    """Client that sends exactly one frame and then hangs up."""
 
     cookies: dict = {}
 
-    def __init__(self, payload) -> None:
-        self._unsent = json.dumps(payload)
+    def __init__(self, frame) -> None:
+        self.pending = [json.dumps(frame)]
         self.sent: list = []
+        self.accepted = False
+        self.close_code = None
 
     async def accept(self) -> None:
-        return None
+        self.accepted = True
 
     async def close(self, code=None) -> None:
-        return None
+        self.close_code = code
 
     async def send_text(self, value) -> None:
         self.sent.append(json.loads(value))
 
     async def receive_text(self):
-        message = self._unsent
-        if message is None:
-            raise WebSocketDisconnect()
-        self._unsent = None
-        return message
+        if self.pending:
+            return self.pending.pop()
+        raise WebSocketDisconnect()
 
 
-async def _ignore(*_args, **_kwargs) -> None:
-    pass
+async def ignore(*_args, **_kwargs) -> None:
+    return
 
 
-async def _skip_compaction(*_args, **_kwargs):
+async def no_compaction(*_args, **_kwargs):
     return False
 
 
-async def _slow_single_reply(*_args, **_kwargs):
-    async def reply_stream():
+async def slow_answer(*_args, **_kwargs):
+    async def chunks():
         await asyncio.sleep(0.030)
         yield {'type': 'text', 'content': BACKGROUND_REPLY}
 
-    return reply_stream()
+    return chunks()
 
 
-async def _poll(condition, limit_s=10.0):
-    """Re-check `condition` until it holds or the time limit passes.
+async def eventually(predicate, timeout=10.0):
+    """Keep asking `predicate` until it is true or `timeout` seconds have gone by.
 
-    A fixed sleep used to live here (80 ms for a reply that itself sleeps 30 ms plus a
-    SQLite write). On a loaded CI runner that was too short and the test failed with no
-    bug in the code; it only got noticed once CI started naming the failing test (see
-    test_ci_noi_ro_test_do.py). Polling returns as soon as the work is done, so the long
-    limit costs nothing, and a turn that truly dies still fails after 10 seconds.
+    This used to be a flat 80 ms sleep, for a reply that sleeps 30 ms itself and then writes to
+    SQLite. A busy CI machine needed longer, so the test failed without any bug; that only came
+    to light once CI printed the name of the red test (test_ci_noi_ro_test_do.py). Polling stops
+    the moment the work is done, so the generous limit is free, and a turn that really dies still
+    fails after 10 seconds.
     """
-    deadline = time.monotonic() + limit_s
-    while time.monotonic() < deadline:
-        if condition():
-            return True
+    stop_at = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= stop_at:
+            return predicate()
         await asyncio.sleep(0.010)
-    return condition()
+    return True
+
+
+def install_fakes(monkeypatch, runtime, store) -> None:
+    def nothing(*_args, **_kwargs):
+        return None
+
+    # build_system_prompt is called with a `lang` keyword as well. A stub taking only the brain
+    # would raise TypeError, the turn would quietly die and the test would cover the error path
+    # rather than the one it is about, so the stub accepts extra keywords.
+    def system_prompt(_brain, **_kw):
+        return 'system'
+
+    for target, name, value in (
+        (main, '_CHAT_RUNTIME', runtime),
+        (main, 'get_store', lambda: store),
+        (main, '_chat_provider', lambda _cfg: FAKE_PROVIDER),
+        (main, '_reasoning_level', lambda _cfg: 'off'),
+        (main, 'build_system_prompt', system_prompt),
+        (main, 'claude_engine', lambda **_kwargs: SimpleNamespace(session_id=None)),
+        (main, 'log_conversation', nothing),
+        (main, '_schedule_cancel_action', ignore),
+        (main, '_api_stream_mcp', slow_answer),
+        (main.cfgmod, 'gate_active', lambda: False),
+        (main.cfgmod, 'read_settings', lambda: {'model': {}}),
+        (main.channel_context, 'build_channel_block', lambda *_a, **_k: ''),
+        (main.usage_store, 'record', nothing),
+        (main.compaction, 'maybe_compact', no_compaction),
+        (main.learn_feature, 'enqueue', ignore),
+    ):
+        monkeypatch.setattr(target, name, value)
+
+
+async def close_tab_mid_turn(monkeypatch, tmp_path) -> None:
+    runtime = ChatRuntime()
+    store = SessionStore(tmp_path / 'conversations.db')
+    install_fakes(monkeypatch, runtime, store)
+    frame = {'message': 'lam tiep khi dong tab', 'brain': 'brain', 'session_id': SESSION}
+
+    await main.websocket_endpoint(OneShotSocket(frame))
+
+    # The client has left, but the turn is still on the books and running.
+    assert runtime.get_job(SESSION) is not None
+
+    done = await eventually(
+        lambda: runtime.get_job(SESSION) is None and len(store.get_messages(SESSION)) >= 2
+    )
+    assert done, 'việc nền không chạy xong trong 10 giây'
+
+    rows = store.get_messages(SESSION)
+    assert [row['role'] for row in rows] == ['user', 'assistant']
+    assert rows[-1]['content'] == BACKGROUND_REPLY
+    assert runtime.get_job(SESSION) is None
 
 
 def test_websocket_disconnect_does_not_cancel_turn(monkeypatch, tmp_path) -> None:
-    async def scenario() -> None:
-        runtime = ChatRuntime()
-        store = SessionStore(tmp_path / 'conversations.db')
-        socket = _DisconnectingWebSocket(
-            {'message': 'lam tiep khi dong tab', 'brain': 'brain', 'session_id': SESSION}
-        )
-
-        provider = ('openrouter', 'api', 'test-key', 'test-model')
-        stubs = [
-            (main, '_CHAT_RUNTIME', runtime),
-            (main, 'get_store', lambda: store),
-            (main.cfgmod, 'gate_active', lambda: False),
-            (main.cfgmod, 'read_settings', lambda: {'model': {}}),
-            (main, '_chat_provider', lambda _cfg: provider),
-            (main, '_reasoning_level', lambda _cfg: 'off'),
-            # build_system_prompt now also receives `lang`. A one-argument stub would raise
-            # TypeError, the turn would die silently and the test would exercise the error
-            # path instead of the one it is meant to check; hence `**_kw`.
-            (main, 'build_system_prompt', lambda _brain, **_kw: 'system'),
-            (main.channel_context, 'build_channel_block', lambda *a, **k: ''),
-            (main, 'claude_engine', lambda **_kwargs: SimpleNamespace(session_id=None)),
-            (main, 'log_conversation', lambda *a, **k: None),
-            (main.usage_store, 'record', lambda *a, **k: None),
-            (main, '_schedule_cancel_action', _ignore),
-            (main, '_api_stream_mcp', _slow_single_reply),
-            (main.compaction, 'maybe_compact', _skip_compaction),
-            (main.learn_feature, 'enqueue', _ignore),
-        ]
-        for owner, attribute, replacement in stubs:
-            monkeypatch.setattr(owner, attribute, replacement)
-
-        await main.websocket_endpoint(socket)
-
-        # The socket is gone, yet the turn is still registered and running.
-        assert runtime.get_job(SESSION) is not None
-
-        finished = await _poll(
-            lambda: runtime.get_job(SESSION) is None and len(store.get_messages(SESSION)) >= 2
-        )
-        assert finished, 'việc nền không chạy xong trong 10 giây'
-
-        saved = store.get_messages(SESSION)
-        assert [item['role'] for item in saved] == ['user', 'assistant']
-        assert saved[-1]['content'] == BACKGROUND_REPLY
-        assert runtime.get_job(SESSION) is None
-
-    asyncio.run(scenario())
+    asyncio.run(close_tab_mid_turn(monkeypatch, tmp_path))
 
 
 if __name__ == '__main__':
-    # CI runs every file as a plain script rather than through pytest. Without this block
-    # the file would only define functions and exit 0, a green result with zero assertions
-    # executed. Seven files were once in that state, four of their assertions failing
-    # unnoticed (see CHANGELOG).
-    import sys
-
+    # CI starts each file as a script, not through pytest. Without this block the file would just
+    # define its test and exit 0: green, with not one assert run. Seven files once sat like that,
+    # hiding four failing asserts (see CHANGELOG).
     try:
         import pytest
     except ImportError:

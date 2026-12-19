@@ -1,155 +1,190 @@
-"""ghim một câu trả lời vào mục lục của cuộc chat (nút ghim dưới câu trả lời).
+"""Pinning an answer into the chat's outline (the pin button under each answer).
 
     python tests/run.py message_pins
 
-Qua đường host thật (main.app, TestClient), không gọi model nào. Các ca: ghim / bỏ ghim, lịch sử (`/sessions/{id}` và
-`/sessions/{id}/messages`) mang cờ `pinned`, chỉ câu trả lời mới ghim được, tin hay cuộc không có thì 404, thân sai 400,
-tua lại (xoá tin) và xoá cuộc thì ghim đi theo, ghim của cuộc này không lẫn sang cuộc khác.
+Runs against the real host app through TestClient; no model is called. Covered: pin and unpin,
+the `pinned` flag in both history routes (`/sessions/{id}` and `/sessions/{id}/messages`), only
+answers can be pinned, 404 for an unknown message or chat, 400 for a bad body, pins removed with
+a rewind or a deleted chat, and pins kept apart per chat. Also the `/pins` list the pin bar reads.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path, private temp folder)
+
 import os
 import tempfile
+import time
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-msg-pins-')
 
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-fails = []
+failed = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:300]}' if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  {str(detail)[:300]}' if detail and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{note}')
+    if not passed:
+        failed.append(label)
 
 
-c = TestClient(main.app, base_url='http://127.0.0.1:8080')
+client = TestClient(main.app, base_url='http://127.0.0.1:8080')
 store = main.get_store()
-S1 = store.create_session(brain='brain')
-S2 = store.create_session(brain='brain')
-u1 = store.append_message(S1, 'user', 'Lên kế hoạch tháng 11')
-a1 = store.append_message(S1, 'assistant', '# Kế hoạch tháng 11\n\nTuần 1: ...')
-u2 = store.append_message(S1, 'user', 'Thêm ngân sách')
-a2 = store.append_message(S1, 'assistant', 'Ngân sách 20 triệu')
-b1 = store.append_message(S2, 'assistant', 'Cuộc khác')
+
+plan_chat = store.create_session(brain='brain')
+other_chat = store.create_session(brain='brain')
+plan_question = store.append_message(plan_chat, 'user', 'Lên kế hoạch tháng 11')
+plan_answer = store.append_message(plan_chat, 'assistant', '# Kế hoạch tháng 11\n\nTuần 1: ...')
+budget_question = store.append_message(plan_chat, 'user', 'Thêm ngân sách')
+budget_answer = store.append_message(plan_chat, 'assistant', 'Ngân sách 20 triệu')
+other_answer = store.append_message(other_chat, 'assistant', 'Cuộc khác')
 
 
-def pin(sid, mid, body):
-    return c.post(f'/sessions/{sid}/messages/{mid}/pin', json=body)
+def set_pin(chat, message, body):
+    return client.post(f'/sessions/{chat}/messages/{message}/pin', json=body)
 
 
-def pinned_in(sid):
-    msgs = c.get(f'/sessions/{sid}?limit=50').json().get('messages') or []
-    return {m['id']: m.get('pinned') for m in msgs if m.get('role') == 'assistant'}
+def answer_flags(chat):
+    """{answer id: pinned flag} as the chat history route reports it."""
+    history = client.get(f'/sessions/{chat}?limit=50').json().get('messages') or []
+    return {row['id']: row.get('pinned') for row in history if row.get('role') == 'assistant'}
 
 
-r = pin(S1, a1, {'pinned': True})
-check(
-    'ghim câu trả lời: 200, pinned true',
-    r.status_code == 200 and r.json() == {'ok': True, 'pinned': True},
-    r.text,
-)
-check('lịch sử mang cờ pinned đúng từng câu', pinned_in(S1) == {a1: True, a2: False}, pinned_in(S1))
-page = c.get(f'/sessions/{S1}/messages?limit=50').json().get('messages') or []
-check(
-    'khúc tin cũ (cuộn lên) cũng mang cờ pinned',
-    any(m['id'] == a1 and m.get('pinned') is True for m in page),
-    page,
-)
-check(
-    'ghim lần nữa không nhân đôi',
-    pin(S1, a1, {'pinned': True}).status_code == 200
-    and store.pinned_message_ids(S1, [a1, a2]) == {a1},
-)
-check(
-    'tin người dùng không có cờ pinned',
-    all('pinned' not in m for m in page if m.get('role') == 'user'),
-    page,
-)
+def pin_order(chat):
+    return [row['message_id'] for row in client.get(f'/sessions/{chat}/pins').json()['pins']]
 
-r = pin(S1, a1, {'pinned': False})
-check(
-    'bỏ ghim: 200, pinned false',
-    r.status_code == 200 and r.json()['pinned'] is False and pinned_in(S1)[a1] is False,
-    r.text,
-)
 
-r = pin(S1, u1, {'pinned': True})
-check('câu hỏi không ghim được (409)', r.status_code == 409 and r.json()['ok'] is False, r.text)
-check('tin không có trong cuộc: 404', pin(S1, b1, {'pinned': True}).status_code == 404)
-check('cuộc không có: 404', pin('khong-co', a1, {'pinned': True}).status_code == 404)
-for bad in ({}, {'pinned': 'yes'}, {'pinned': 1}):
-    check(f'thân sai {bad}: 400', pin(S1, a1, bad).status_code == 400)
-check(
-    'thân không phải JSON: 400',
-    c.post(
-        f'/sessions/{S1}/messages/{a1}/pin',
+def pin_and_unpin():
+    reply = set_pin(plan_chat, plan_answer, {'pinned': True})
+    check(
+        'pinning an answer: 200 and pinned true',
+        reply.status_code == 200 and reply.json() == {'ok': True, 'pinned': True},
+        reply.text,
+    )
+    flags = answer_flags(plan_chat)
+    check(
+        'history flags each answer correctly',
+        flags == {plan_answer: True, budget_answer: False},
+        flags,
+    )
+    older_page = client.get(f'/sessions/{plan_chat}/messages?limit=50').json()
+    older_rows = older_page.get('messages') or []
+    check(
+        'the older-messages page (scrolling up) carries the flag too',
+        any(row['id'] == plan_answer and row.get('pinned') is True for row in older_rows),
+        older_rows,
+    )
+    again = set_pin(plan_chat, plan_answer, {'pinned': True})
+    check(
+        'pinning twice does not duplicate',
+        again.status_code == 200
+        and store.pinned_message_ids(plan_chat, [plan_answer, budget_answer]) == {plan_answer},
+    )
+    check(
+        'user messages carry no pinned flag',
+        all('pinned' not in row for row in older_rows if row.get('role') == 'user'),
+        older_rows,
+    )
+
+    reply = set_pin(plan_chat, plan_answer, {'pinned': False})
+    check(
+        'unpinning: 200 and pinned false',
+        reply.status_code == 200
+        and reply.json()['pinned'] is False
+        and answer_flags(plan_chat)[plan_answer] is False,
+        reply.text,
+    )
+
+
+def refused_requests():
+    reply = set_pin(plan_chat, plan_question, {'pinned': True})
+    check(
+        'a question cannot be pinned (409)',
+        reply.status_code == 409 and not reply.json()['ok'],
+        reply.text,
+    )
+    check(
+        'message from another chat: 404',
+        set_pin(plan_chat, other_answer, {'pinned': True}).status_code == 404,
+    )
+    check(
+        'unknown chat: 404', set_pin('khong-co', plan_answer, {'pinned': True}).status_code == 404
+    )
+    for body in ({}, {'pinned': 'yes'}, {'pinned': 1}):
+        check(f'bad body {body}: 400', set_pin(plan_chat, plan_answer, body).status_code == 400)
+    not_json = client.post(
+        f'/sessions/{plan_chat}/messages/{plan_answer}/pin',
         content=b'x',
         headers={'content-type': 'application/json'},
-    ).status_code
-    == 400,
-)
+    )
+    check('a body that is not JSON: 400', not_json.status_code == 400)
 
-pin(S1, a2, {'pinned': True})
-pin(S2, b1, {'pinned': True})
-check(
-    'ghim của cuộc này không lẫn sang cuộc khác',
-    pinned_in(S1) == {a1: False, a2: True} and pinned_in(S2) == {b1: True},
-)
 
-# The pin bar above the chat (chat-pins.js) reads the whole list, newest pin first, and "Move to top".
-import time as _time  # noqa: E402
+def pins_stay_per_chat():
+    set_pin(plan_chat, budget_answer, {'pinned': True})
+    set_pin(other_chat, other_answer, {'pinned': True})
+    check(
+        "one chat's pins never show in another",
+        answer_flags(plan_chat) == {plan_answer: False, budget_answer: True}
+        and answer_flags(other_chat) == {other_answer: True},
+    )
 
-_time.sleep(0.02)
-pin(S1, a1, {'pinned': True})
-lst = c.get(f'/sessions/{S1}/pins').json()
-check(
-    'GET /pins: newest pin first, with role, text and times',
-    [p['message_id'] for p in lst['pins']] == [a1, a2]
-    and lst['pins'][0]['role'] == 'assistant'
-    and lst['pins'][0]['text'].startswith('# Kế hoạch tháng 11')
-    and lst['pins'][0]['pinned_at'] > 0
-    and lst['pins'][0]['ts'] > 0,
-    lst,
-)
-_time.sleep(0.02)
-check(
-    'top=true moves a pinned answer to the front',
-    pin(S1, a2, {'pinned': True, 'top': True}).status_code == 200
-    and [p['message_id'] for p in c.get(f'/sessions/{S1}/pins').json()['pins']] == [a2, a1],
-)
-_time.sleep(0.02)
-pin(S1, a1, {'pinned': True})
-check(
-    'pinning again without top keeps the order',
-    [p['message_id'] for p in c.get(f'/sessions/{S1}/pins').json()['pins']] == [a2, a1],
-)
-check(
-    'GET /pins of another chat lists only its own',
-    [p['message_id'] for p in c.get(f'/sessions/{S2}/pins').json()['pins']] == [b1],
-)
-check('GET /pins of a missing chat: 404', c.get('/sessions/khong-co/pins').status_code == 404)
-pin(S1, a1, {'pinned': False})
 
-store.rewind_from(S1, u2)
-check(
-    'tua lại xoá câu trả lời thì ghim của nó đi theo',
-    store.pinned_message_ids(S1, [a2]) == set()
-    and not store._read('SELECT 1 FROM message_pins WHERE message_id = ?', (a2,)),
-)
-store.delete(S2)
-check(
-    'xoá cuộc thì ghim đi theo',
-    not store._read('SELECT 1 FROM message_pins WHERE session_id = ?', (S2,)),
-)
+def pin_bar_list():
+    # chat-pins.js shows the whole list, newest pin first, and offers "Move to top"
+    time.sleep(0.02)
+    set_pin(plan_chat, plan_answer, {'pinned': True})
+    listing = client.get(f'/sessions/{plan_chat}/pins').json()
+    newest = listing['pins'][0]
+    check(
+        'GET /pins: newest first, with role, text and times',
+        [row['message_id'] for row in listing['pins']] == [plan_answer, budget_answer]
+        and newest['role'] == 'assistant'
+        and newest['text'].startswith('# Kế hoạch tháng 11')
+        and newest['pinned_at'] > 0
+        and newest['ts'] > 0,
+        listing,
+    )
+    time.sleep(0.02)
+    moved = set_pin(plan_chat, budget_answer, {'pinned': True, 'top': True})
+    check(
+        'top=true brings a pinned answer to the front',
+        moved.status_code == 200 and pin_order(plan_chat) == [budget_answer, plan_answer],
+    )
+    time.sleep(0.02)
+    set_pin(plan_chat, plan_answer, {'pinned': True})
+    check(
+        'pinning again without top leaves the order alone',
+        pin_order(plan_chat) == [budget_answer, plan_answer],
+    )
+    check('GET /pins of the other chat lists only its own', pin_order(other_chat) == [other_answer])
+    check(
+        'GET /pins of an unknown chat: 404',
+        client.get('/sessions/khong-co/pins').status_code == 404,
+    )
+    set_pin(plan_chat, plan_answer, {'pinned': False})
+
+
+def pins_follow_deletes():
+    store.rewind_from(plan_chat, budget_question)
+    leftover = store._read('SELECT 1 FROM message_pins WHERE message_id = ?', (budget_answer,))
+    check(
+        'rewinding past an answer drops its pin',
+        store.pinned_message_ids(plan_chat, [budget_answer]) == set() and not leftover,
+    )
+    store.delete(other_chat)
+    leftover = store._read('SELECT 1 FROM message_pins WHERE session_id = ?', (other_chat,))
+    check('deleting a chat drops its pins', not leftover)
+
+
+pin_and_unpin()
+refused_requests()
+pins_stay_per_chat()
+pin_bar_list()
+pins_follow_deletes()
 
 print()
-if fails:
-    raise SystemExit(f'FAIL {len(fails)}: ' + '; '.join(fails[:5]))
+if failed:
+    raise SystemExit(f'FAIL {len(failed)}: ' + '; '.join(failed[:5]))
 print('TẤT CẢ PASS')

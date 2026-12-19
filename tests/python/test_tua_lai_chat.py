@@ -1,16 +1,19 @@
-"""Rewind button under a question in the chat.
+"""The rewind button under a question in the chat, server side.
 
     python tests/run.py tua_lai_chat      (no network)
 
-Behaviour: pressing it deletes that question and everything below it, puts the question back in the
-composer, and the conversation goes on from there. Pinned here (the server half; the button is in chat-acts.js and
-app.js, see tests/js/test_chat_acts.js):
-  1. The store deletes from that user message to the end, nothing before it, and fixes msg_count.
-  2. The endpoint finds the question by its text counted from the end (`nth` for repeated text), also when the stored
-     content carries context blocks or attachment lines; "ok" never matches a later "ok làm đi".
-  3. The engines' native threads are dropped (they still hold the deleted turns), a compaction summary that covers
-     deleted turns is dropped, one that covers only kept turns stays.
-  4. Refused while the chat is answering; an unknown text deletes nothing.
+Pressing rewind removes that question and every message after it, puts the question back in the
+composer, and the chat carries on from there. The button itself lives in chat-acts.js and app.js
+(tests/js/test_chat_acts.js covers it). This file covers:
+  1. the session store deletes from the chosen user message to the end, keeps everything before,
+     and corrects msg_count;
+  2. the endpoint locates the question by its text counted from the end (`nth` for repeats),
+     even when the stored message carries a context block or attachment lines, and a plain
+     "ok" never matches a later "ok làm đi";
+  3. the engines' native threads are dropped since they still remember the removed turns, and a
+     compaction summary is dropped when it covers removed turns but kept when it covers only
+     the kept ones;
+  4. a chat that is still answering refuses, and text that matches nothing deletes nothing.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,81 +31,77 @@ except Exception:
 
 import sessions  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, detail=''):
+    extra = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + extra)
+    if not passed:
+        failed_labels.append(label)
 
 
-def noi_dung(st, sid):
-    return [(m['role'], m['content']) for m in st.get_messages(sid)]
+def transcript(store, session_id):
+    return [(message['role'], message['content']) for message in store.get_messages(session_id)]
 
 
-# ---- 1. The store ----
+def compaction(row):
+    return row.get('compact_count'), row.get('compact_summary')
+
+
+# Part 1: the session store on its own.
 store = sessions.SessionStore(Path(tempfile.mkdtemp(prefix='sess-')) / 's.db')
-sid = store.create_session(brain='brain', engine='cli', title='t', channel='web')
-ids = [
-    store.append_message(sid, r, c)
-    for r, c in (
-        ('user', 'một'),
-        ('assistant', 'đáp một'),
-        ('user', 'hai'),
-        ('assistant', 'đáp hai'),
-        ('user', 'ba'),
-        ('assistant', 'đáp ba'),
-    )
-]
-check(
+session = store.create_session(brain='brain', engine='cli', title='t', channel='web')
+message_ids = []
+for question, answer in (('một', 'đáp một'), ('hai', 'đáp hai'), ('ba', 'đáp ba')):
+    message_ids.append(store.append_message(session, 'user', question))
+    message_ids.append(store.append_message(session, 'assistant', answer))
+expect(
     'a non-user message is not a rewind point',
-    store.rewind_from(sid, ids[1]) == 0 and len(store.get_messages(sid)) == 6,
+    store.rewind_from(session, message_ids[1]) == 0 and len(store.get_messages(session)) == 6,
 )
-check(
+other_session = store.create_session(brain='brain')
+expect(
     "another session's message is not a rewind point",
-    store.rewind_from(store.create_session(brain='brain'), ids[2]) == 0
-    and len(store.get_messages(sid)) == 6,
+    store.rewind_from(other_session, message_ids[2]) == 0 and len(store.get_messages(session)) == 6,
 )
-n = store.rewind_from(sid, ids[2])
-check("rewinding to 'hai' deletes it and everything after", n == 4, n)
-check(
+removed = store.rewind_from(session, message_ids[2])
+expect("rewinding to 'hai' deletes it and everything after", removed == 4, removed)
+expect(
     '...and keeps everything before it',
-    noi_dung(store, sid) == [('user', 'một'), ('assistant', 'đáp một')],
-    noi_dung(store, sid),
+    transcript(store, session) == [('user', 'một'), ('assistant', 'đáp một')],
+    transcript(store, session),
 )
-check(
-    '...msg_count follows',
-    int(store.get_session(sid)['msg_count']) == 2,
-    store.get_session(sid)['msg_count'],
-)
+message_count = store.get_session(session)['msg_count']
+expect('...msg_count follows', int(message_count) == 2, message_count)
 
-# ---- 2-4. The endpoint ----
+# Parts 2 to 4: the HTTP endpoint.
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-cl = TestClient(main.app)
-ms = main.get_store()
+http = TestClient(main.app)
+live_store = main.get_store()
 
 
-def phien(tin, **cot):
-    s = ms.create_session(brain='brain', engine='cli', title='t', channel='web')
-    for r, c in tin:
-        ms.append_message(s, r, c)
-    if cot.get('cli'):
-        ms.set_cli_session_id(s, cot['cli'])
-    if cot.get('codex'):
-        ms.set_codex_thread_id(s, cot['codex'])
-    if cot.get('compact'):
-        ms.set_compact(s, 'tóm tắt', cot['compact'])
-    return s
+def new_chat(messages, cli=None, codex=None, compact=None):
+    """A web chat holding `messages`, optionally with engine threads and a compaction summary."""
+    chat = live_store.create_session(brain='brain', engine='cli', title='t', channel='web')
+    for role, content in messages:
+        live_store.append_message(chat, role, content)
+    if cli:
+        live_store.set_cli_session_id(chat, cli)
+    if codex:
+        live_store.set_codex_thread_id(chat, codex)
+    if compact:
+        live_store.set_compact(chat, 'tóm tắt', compact)
+    return chat
 
 
-HOI = [
+def rewind(chat, **form):
+    return http.post(f'/sessions/{chat}/rewind', data=form)
+
+
+TWO_DRAFTS = [
     ('user', '[FILE ĐANG MỞ trong trình sửa của Naota: notes/a.md]\n\nviết lại đoạn mở bài'),
     ('assistant', 'bản một'),
     ('user', 'ok'),
@@ -112,104 +111,109 @@ HOI = [
     ('user', 'ok'),
     ('assistant', 'xong hai'),
 ]
+WITH_PICTURE = 'gửi kèm ảnh\n\n\U0001f4ce uploads/x.png'
 
-s1 = phien(HOI, cli='mach-claude', codex='mach-codex', compact=6)
-r = cl.post(f'/sessions/{s1}/rewind', data={'text': 'ok', 'nth': '0'})
-check("rewind to the LAST 'ok' answers ok", r.status_code == 200 and r.json().get('ok'), r.text)
-check(
-    '...deletes that question and its answer only',
-    r.json().get('deleted') == 2 and [c for _, c in noi_dung(ms, s1)][-1] == 'bản hai',
-    noi_dung(ms, s1),
+chat = new_chat(TWO_DRAFTS, cli='mach-claude', codex='mach-codex', compact=6)
+response = rewind(chat, text='ok', nth='0')
+expect(
+    "rewind to the LAST 'ok' answers ok",
+    response.status_code == 200 and response.json().get('ok'),
+    response.text,
 )
-row = ms.get_session(s1)
-check(
+remaining = [content for _role, content in transcript(live_store, chat)]
+expect(
+    '...deletes that question and its answer only',
+    response.json().get('deleted') == 2 and remaining[-1] == 'bản hai',
+    transcript(live_store, chat),
+)
+row = live_store.get_session(chat)
+expect(
     '...drops the Claude Code and Codex threads',
     not row.get('cli_session_id') and not row.get('codex_thread_id'),
     (row.get('cli_session_id'), row.get('codex_thread_id')),
 )
-check(
+expect(
     '...a summary covering only kept turns stays',
     int(row.get('compact_count') or 0) == 6 and (row.get('compact_summary') or '') == 'tóm tắt',
-    (row.get('compact_count'), row.get('compact_summary')),
+    compaction(row),
 )
-check('...the context meter goes back to 0', int(row.get('last_input_tokens') or 0) == 0)
+expect('...the context meter goes back to 0', int(row.get('last_input_tokens') or 0) == 0)
 
-s2 = phien(HOI, compact=6)
-r = cl.post(f'/sessions/{s2}/rewind', data={'text': 'viết lại đoạn mở bài', 'nth': '1'})
-check(
+chat = new_chat(TWO_DRAFTS, compact=6)
+response = rewind(chat, text='viết lại đoạn mở bài', nth='1')
+expect(
     'nth=1 finds the EARLIER copy, inside its context block',
-    r.status_code == 200 and r.json().get('deleted') == 8 and noi_dung(ms, s2) == [],
-    (r.text, noi_dung(ms, s2)),
+    response.status_code == 200
+    and response.json().get('deleted') == 8
+    and transcript(live_store, chat) == [],
+    (response.text, transcript(live_store, chat)),
 )
-row = ms.get_session(s2)
-check(
+row = live_store.get_session(chat)
+expect(
     '...a summary covering deleted turns is dropped',
     int(row.get('compact_count') or 0) == 0 and not (row.get('compact_summary') or ''),
-    (row.get('compact_count'), row.get('compact_summary')),
+    compaction(row),
 )
 
-s4 = phien(
+chat = new_chat(
     [
         ('user', 'ok'),
         ('assistant', 'a'),
         ('user', 'ok làm đi'),
         ('assistant', 'b'),
-        ('user', 'gửi kèm ảnh\n\n\U0001f4ce uploads/x.png'),
+        ('user', WITH_PICTURE),
         ('assistant', 'c'),
     ]
 )
-r = cl.post(f'/sessions/{s4}/rewind', data={'text': 'ok'})
-check(
+response = rewind(chat, text='ok')
+expect(
     "'ok' never matches a later 'ok làm đi'",
-    r.status_code == 200 and r.json().get('deleted') == 6 and noi_dung(ms, s4) == [],
-    (r.text, noi_dung(ms, s4)),
+    response.status_code == 200
+    and response.json().get('deleted') == 6
+    and transcript(live_store, chat) == [],
+    (response.text, transcript(live_store, chat)),
 )
-s5 = phien(
-    [
-        ('user', 'a'),
-        ('assistant', 'b'),
-        ('user', 'gửi kèm ảnh\n\n\U0001f4ce uploads/x.png'),
-        ('assistant', 'c'),
-    ]
-)
-r = cl.post(f'/sessions/{s5}/rewind', data={'text': 'gửi kèm ảnh'})
-check(
+chat = new_chat([('user', 'a'), ('assistant', 'b'), ('user', WITH_PICTURE), ('assistant', 'c')])
+response = rewind(chat, text='gửi kèm ảnh')
+expect(
     'a message sent with attachment lines is found by its typed text',
-    r.status_code == 200 and r.json().get('deleted') == 2,
-    r.text,
+    response.status_code == 200 and response.json().get('deleted') == 2,
+    response.text,
 )
 
-s3 = phien(HOI)
-r = cl.post(f'/sessions/{s3}/rewind', data={'text': 'câu chưa từng hỏi'})
-check(
+untouched = new_chat(TWO_DRAFTS)
+response = rewind(untouched, text='câu chưa từng hỏi')
+expect(
     'unknown text: 404 and nothing deleted',
-    r.status_code == 404
-    and r.json().get('ly_do') == 'khong_thay'
-    and len(ms.get_messages(s3)) == 8,
-    r.text,
+    response.status_code == 404
+    and response.json().get('ly_do') == 'khong_thay'
+    and len(live_store.get_messages(untouched)) == 8,
+    response.text,
 )
-r = cl.post(f'/sessions/{s3}/rewind', data={'text': 'bản hai'})
-check(
+response = rewind(untouched, text='bản hai')
+expect(
     "an answer's text is never a rewind point",
-    r.status_code == 404 and len(ms.get_messages(s3)) == 8,
-    r.text,
+    response.status_code == 404 and len(live_store.get_messages(untouched)) == 8,
+    response.text,
 )
-r = cl.post('/sessions/khong-co/rewind', data={'text': 'ok'})
-check('unknown session: 404', r.status_code == 404, r.text)
+response = rewind('khong-co', text='ok')
+expect('unknown session: 404', response.status_code == 404, response.text)
 
-_goc = main._CHAT_RUNTIME.get_job
-main._CHAT_RUNTIME.get_job = lambda s: object() if s == s3 else None
+real_get_job = main._CHAT_RUNTIME.get_job
+main._CHAT_RUNTIME.get_job = lambda sid: object() if sid == untouched else None
 try:
-    r = cl.post(f'/sessions/{s3}/rewind', data={'text': 'ok'})
+    response = rewind(untouched, text='ok')
 finally:
-    main._CHAT_RUNTIME.get_job = _goc
-check(
+    main._CHAT_RUNTIME.get_job = real_get_job
+expect(
     'refused while the chat is answering',
-    r.status_code == 409 and r.json().get('ly_do') == 'dang_chay' and len(ms.get_messages(s3)) == 8,
-    r.text,
+    response.status_code == 409
+    and response.json().get('ly_do') == 'dang_chay'
+    and len(live_store.get_messages(untouched)) == 8,
+    response.text,
 )
 
 print()
-if _fails:
-    raise SystemExit(f'FAIL {len(_fails)}: ' + '; '.join(_fails[:4]))
+if failed_labels:
+    raise SystemExit(f'FAIL {len(failed_labels)}: ' + '; '.join(failed_labels[:4]))
 print('All green.')

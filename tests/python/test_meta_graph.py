@@ -1,45 +1,44 @@
-"""Test connector Meta Ads (Graph API) BYO app. Chạy tay / CI:
+"""Meta Ads over the Graph API with the owner's own app (BYO). Run by hand or in CI:
 
     python tests/run.py meta_graph
 
-KHÔNG mạng (monkeypatch httpx). Phủ: catalog connector hợp lệ, oauth_mcp nhánh Meta
-(authorize không PKCE + redirect localhost + scope, đổi code bằng GET + nâng long-lived,
-_refresh qua fb_exchange_token), plugin nạp + tool readonly + gate chưa-kết-nối + format.
+Offline (httpx is swapped out). Covers the Meta branch of oauth_mcp (authorize without PKCE,
+redirect rewritten to localhost, scopes; the code is exchanged by GET and then upgraded to a
+long-lived token; _refresh goes through fb_exchange_token), and the bundled plugin: it loads,
+every tool is read-only, the not-connected gate works, and Graph errors are formatted.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path (xem tests/python/_paths.py)
+from _paths import ROOT  # noqa: E402  (also puts server/ on sys.path, see tests/python/_paths.py)
+
 import asyncio
 import importlib.util
-import json
 import os
 import sys
 import tempfile
+import time
 import urllib.parse
-from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-metagraph-'))
 
-_fails = []
+failed = []
 
 
-def check(n, c):
-    print(('ok  ' if c else 'FAIL ') + n)
-    if not c:
-        _fails.append(n)
+def check(label, passed):
+    print(f'{"ok  " if passed else "FAIL "}{label}')
+    if not passed:
+        failed.append(label)
 
 
-# ---- 1. Connector: đã dọn sang kho ----
-# Khuôn connector `meta-ads-graph` rời `system/mcp-catalog.json` và giờ sống trong gói
-# `naota.meta-ads-graph` của repo kho (vuongtex/naota-store). Những assert về HÌNH DẠNG của nó
-# (provider, scope, fields, default_perm, phân loại tool, chữ cảnh báo) đi theo dữ liệu sang đó:
-# `tools/kiem-tra.py` của repo kho chạy đúng các phép kiểm ấy trên mọi Pull Request.
-#
-# Giữ lại ở đây là giả vờ: dữ liệu đổi được trong kho mà KHÔNG cần bản Naota mới, nên một test
-# ở repo này chỉ canh được bản chụp lúc dọn nhà chứ không canh được thứ người dùng thật sự cài.
-# Phần bên dưới - plugin đi kèm - vẫn là mã của app nên vẫn kiểm ở đây.
+# The connector template `meta-ads-graph` no longer lives in `system/mcp-catalog.json`: it moved
+# to the `naota.meta-ads-graph` pack of the store repo (vuongtex/naota-store), and the checks on
+# its shape (provider, scopes, fields, default_perm, tool classes, warning text) moved with it;
+# `tools/kiem-tra.py` there runs them on every Pull Request. Keeping copies here would only guard
+# a snapshot, since the store can change the data without a new Naota release. The plugin below
+# is still app code, so it is still checked here.
 
 
-# ---- 2. oauth_mcp nhánh Meta ----
+# oauth_mcp, Meta branch
+
 import oauth_mcp  # noqa: E402
 import secrets_store  # noqa: E402
 
@@ -49,209 +48,206 @@ META_AUTH = {
     'token_url': 'https://graph.facebook.com/v25.0/oauth/access_token',
     'scopes': ['ads_read', 'business_management'],
 }
+CALLBACK = 'http://127.0.0.1:7777/connect/oauth/callback'
+SHORT_TOKEN_REPLY = {'access_token': 'SHORTLIVED', 'token_type': 'bearer', 'expires_in': 3600}
 
 
-class _Resp:
-    def __init__(self, data):
-        self._d = data
+class JsonReply:
+    def __init__(self, payload):
+        self.payload = payload
 
     def json(self):
-        return self._d
+        return self.payload
 
 
-class _FakeClient:
-    def __init__(self, *a, **k):
+class MetaTokenClient:
+    """Stands in for httpx.AsyncClient: GET with fb_exchange_token gives the 60-day token."""
+
+    def __init__(self, *args, **kwargs):
         pass
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    async def __aexit__(self, *exc_info):
         return False
 
     async def get(self, url, params=None):
-        params = params or {}
-        if params.get('grant_type') == 'fb_exchange_token':
-            return _Resp(
-                {'access_token': 'LONGLIVED60D', 'token_type': 'bearer', 'expires_in': 5184000}
-            )
-        return _Resp({'access_token': 'SHORTLIVED', 'token_type': 'bearer', 'expires_in': 3600})
+        if (params or {}).get('grant_type') == 'fb_exchange_token':
+            long_lived = {
+                'access_token': 'LONGLIVED60D',
+                'token_type': 'bearer',
+                'expires_in': 5184000,
+            }
+            return JsonReply(long_lived)
+        return JsonReply(SHORT_TOKEN_REPLY)
 
     async def post(self, url, data=None, headers=None):
-        return _Resp({'access_token': 'should-not-be-used'})
+        return JsonReply({'access_token': 'should-not-be-used'})
 
 
-class _FakeHttpx:
-    AsyncClient = _FakeClient
+class RejectingClient(MetaTokenClient):
+    """Facebook turns the code down."""
+
+    async def get(self, url, params=None):
+        return JsonReply({'error': {'message': "redirect_uri isn't valid"}})
 
 
-async def oauth_tests():
-    orig_conn, orig_secrets, orig_httpx = (
-        oauth_mcp._conn,
-        oauth_mcp.mcp_store.connection_secrets,
-        oauth_mcp.httpx,
-    )
-    oauth_mcp._conn = lambda cid: {'id': cid, 'url': '', 'connector': {'auth': META_AUTH}}
-    oauth_mcp.mcp_store.connection_secrets = lambda cid: {
+class NoLongLivedClient(MetaTokenClient):
+    """The code works, but upgrading to a long-lived token is refused."""
+
+    async def get(self, url, params=None):
+        if (params or {}).get('grant_type') == 'fb_exchange_token':
+            return JsonReply({'error': {'message': 'Error validating client secret.', 'code': 1}})
+        return JsonReply(SHORT_TOKEN_REPLY)
+
+
+def httpx_with(client_class):
+    return type('FakeHttpx', (), {'AsyncClient': client_class})
+
+
+def state_of(started):
+    return urllib.parse.parse_qs(urllib.parse.urlparse(started['url']).query)['state'][0]
+
+
+def stored_token(entry, field='access_token'):
+    return secrets_store.decrypt(entry.get(field, ''))
+
+
+async def check_oauth_flow():
+    saved = (oauth_mcp._conn, oauth_mcp.mcp_store.connection_secrets, oauth_mcp.httpx)
+    oauth_mcp._conn = lambda conn_id: {'id': conn_id, 'url': '', 'connector': {'auth': META_AUTH}}
+    oauth_mcp.mcp_store.connection_secrets = lambda conn_id: {
         'client_id': 'APPID',
         'client_secret': 'SECRET',
     }
-    oauth_mcp.httpx = _FakeHttpx
+    oauth_mcp.httpx = httpx_with(MetaTokenClient)
     try:
-        res = await oauth_mcp.start_auth('cmeta', 'http://127.0.0.1:7777/connect/oauth/callback')
-        check('start_auth: ok + có url', res.get('ok') and res.get('url'))
-        u = urllib.parse.urlparse(res['url'])
-        q = urllib.parse.parse_qs(u.query)
+        started = await oauth_mcp.start_auth('cmeta', CALLBACK)
+        check('start_auth succeeds and returns a URL', started.get('ok') and started.get('url'))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(started['url']).query)
         check(
-            'authorize: redirect ĐỔI 127.0.0.1 → localhost',
-            q['redirect_uri'][0] == 'http://localhost:7777/connect/oauth/callback',
+            'authorize: 127.0.0.1 in the redirect becomes localhost',
+            query['redirect_uri'][0] == 'http://localhost:7777/connect/oauth/callback',
         )
-        check('authorize: KHÔNG có PKCE (code_challenge)', 'code_challenge' not in q)
-        check('authorize: scope dấu cách đúng', q['scope'][0] == 'ads_read business_management')
-        check('authorize: client_id từ secrets BYO', q['client_id'][0] == 'APPID')
-        # Kết nối lại mà thiếu auth_type=rerequest thì Facebook đi đường tắt "Tiếp tục với tên X"
-        # và KHÔNG hiện lại màn chọn Trang / tài khoản quảng cáo - user không thêm được Trang mới.
+        check('authorize: no PKCE code_challenge', 'code_challenge' not in query)
         check(
-            'authorize: có auth_type=rerequest (bắt Facebook hiện lại màn chọn Trang)',
-            q.get('auth_type', [''])[0] == 'rerequest',
+            'authorize: scopes joined by a space',
+            query['scope'][0] == 'ads_read business_management',
         )
-        state = q['state'][0]
-
-        cb = await oauth_mcp.handle_callback(state, 'THE_CODE')
-        check('callback: ok', cb.get('ok'))
-        ent = oauth_mcp._load().get('cmeta') or {}
+        check('authorize: client_id taken from the BYO secrets', query['client_id'][0] == 'APPID')
+        # Without auth_type=rerequest a reconnect takes Facebook's "Continue as X" shortcut and
+        # skips the Page / ad account picker, so a newly added Page can never be granted.
         check(
-            'callback: LƯU token LONG-LIVED (đã nâng qua fb_exchange_token)',
-            secrets_store.decrypt(ent.get('access_token', '')) == 'LONGLIVED60D',
-        )
-        check(
-            'callback: provider=meta + refresh_token rỗng + expires ~60 ngày',
-            ent.get('provider') == 'meta'
-            and not secrets_store.decrypt(ent.get('refresh_token', ''))
-            and ent.get('expires_at', 0) > __import__('time').time() + 5000000,
+            'authorize: auth_type=rerequest forces the Page picker to show again',
+            query.get('auth_type', [''])[0] == 'rerequest',
         )
 
-        # _refresh dùng fb_exchange_token (không refresh_token)
-        ent2 = await oauth_mcp._refresh('cmeta', oauth_mcp._load()['cmeta'])
+        finished = await oauth_mcp.handle_callback(query['state'][0], 'THE_CODE')
+        check('callback succeeds', finished.get('ok'))
+        entry = oauth_mcp._load().get('cmeta') or {}
         check(
-            '_refresh: nhánh meta trả token mới qua fb_exchange_token',
-            ent2 and secrets_store.decrypt(ent2.get('access_token', '')) == 'LONGLIVED60D',
+            'callback stores the LONG-LIVED token from fb_exchange_token',
+            stored_token(entry) == 'LONGLIVED60D',
+        )
+        check(
+            'callback: provider meta, no refresh_token, expiry about 60 days out',
+            entry.get('provider') == 'meta'
+            and not stored_token(entry, 'refresh_token')
+            and entry.get('expires_at', 0) > time.time() + 5000000,
         )
 
-        # callback báo lỗi thân thiện khi Facebook từ chối
-        oauth_mcp.httpx = type(
-            'H',
-            (),
-            {
-                'AsyncClient': type(
-                    'C',
-                    (),
-                    {
-                        '__init__': lambda s, *a, **k: None,
-                        '__aenter__': lambda s: asyncio.sleep(0, s),
-                        '__aexit__': lambda s, *a: asyncio.sleep(0, False),
-                        'get': lambda s, url, params=None: asyncio.sleep(
-                            0, _Resp({'error': {'message': "redirect_uri isn't valid"}})
-                        ),
-                    },
-                )
-            },
-        )
-        r2 = await oauth_mcp.start_auth('cmeta2', 'http://127.0.0.1:7777/connect/oauth/callback')
-        st2 = urllib.parse.parse_qs(urllib.parse.urlparse(r2['url']).query)['state'][0]
-        cb2 = await oauth_mcp.handle_callback(st2, 'BADCODE')
+        # Meta has no refresh_token, so a refresh is another fb_exchange_token
+        refreshed = await oauth_mcp._refresh('cmeta', oauth_mcp._load()['cmeta'])
         check(
-            'callback lỗi: surface message Meta + mẹo localhost',
-            cb2.get('ok') is False
-            and "redirect_uri isn't valid" in cb2['error']
-            and 'localhost' in cb2['error'],
+            '_refresh gets a new token through fb_exchange_token on the meta branch',
+            refreshed and stored_token(refreshed) == 'LONGLIVED60D',
         )
 
-        # The code exchange works but fb_exchange_token is refused. The short-lived token (1-2 h) must not
-        # be stored silently: the sign-in fails with Meta's reason and nothing replaces the stored token.
-        class _NoLongClient(_FakeClient):
-            async def get(self, url, params=None):
-                if (params or {}).get('grant_type') == 'fb_exchange_token':
-                    return _Resp(
-                        {'error': {'message': 'Error validating client secret.', 'code': 1}}
-                    )
-                return _Resp(
-                    {'access_token': 'SHORTLIVED', 'token_type': 'bearer', 'expires_in': 3600}
-                )
-
-        oauth_mcp.httpx = type('H', (), {'AsyncClient': _NoLongClient})
-        r3 = await oauth_mcp.start_auth('cmeta3', 'http://127.0.0.1:7777/connect/oauth/callback')
-        st3 = urllib.parse.parse_qs(urllib.parse.urlparse(r3['url']).query)['state'][0]
-        cb3 = await oauth_mcp.handle_callback(st3, 'THE_CODE')
-        check(
-            "long-lived exchange refused: sign-in fails with Meta's reason",
-            cb3.get('ok') is False and 'Error validating client secret.' in cb3.get('error', ''),
+        oauth_mcp.httpx = httpx_with(RejectingClient)
+        rejected = await oauth_mcp.handle_callback(
+            state_of(await oauth_mcp.start_auth('cmeta2', CALLBACK)), 'BADCODE'
         )
-        ent3 = oauth_mcp._load().get('cmeta3') or {}
         check(
-            'long-lived exchange refused: the short-lived token is not stored',
-            not ent3.get('access_token')
-            or secrets_store.decrypt(ent3['access_token']) != 'SHORTLIVED',
+            "a rejected callback shows Meta's message plus the localhost hint",
+            rejected.get('ok') is False
+            and "redirect_uri isn't valid" in rejected['error']
+            and 'localhost' in rejected['error'],
+        )
+
+        # The code exchange works but the long-lived upgrade fails. Quietly keeping the 1-2 hour
+        # token would break later, so the sign-in fails with Meta's reason and stores nothing.
+        oauth_mcp.httpx = httpx_with(NoLongLivedClient)
+        short_only = await oauth_mcp.handle_callback(
+            state_of(await oauth_mcp.start_auth('cmeta3', CALLBACK)), 'THE_CODE'
+        )
+        check(
+            "long-lived upgrade refused: the sign-in fails with Meta's reason",
+            short_only.get('ok') is False
+            and 'Error validating client secret.' in short_only.get('error', ''),
+        )
+        leftover = oauth_mcp._load().get('cmeta3') or {}
+        check(
+            'long-lived upgrade refused: the short-lived token is not kept',
+            not leftover.get('access_token') or stored_token(leftover) != 'SHORTLIVED',
         )
     finally:
-        oauth_mcp._conn, oauth_mcp.mcp_store.connection_secrets, oauth_mcp.httpx = (
-            orig_conn,
-            orig_secrets,
-            orig_httpx,
-        )
+        oauth_mcp._conn, oauth_mcp.mcp_store.connection_secrets, oauth_mcp.httpx = saved
 
 
-asyncio.run(oauth_tests())
+asyncio.run(check_oauth_flow())
 
 
-# ---- 3. Plugin ----
-spec = importlib.util.spec_from_file_location(
-    'meta_ads_graph_test', str(ROOT / 'system' / 'plugins' / 'meta-ads-graph' / 'plugin.py')
-)
-plug = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plug)
+# The bundled plugin
+
+plugin_file = ROOT / 'system' / 'plugins' / 'meta-ads-graph' / 'plugin.py'
+plugin_spec = importlib.util.spec_from_file_location('meta_ads_graph_test', str(plugin_file))
+plugin = importlib.util.module_from_spec(plugin_spec)
+plugin_spec.loader.exec_module(plugin)
 
 
-class _Ctx:
+class ToolCollector:
     def __init__(self):
         self.tools = []
 
     def register_tool(
-        self, name, description, handler, schema=None, min_mode='readonly', check_fn=None, **k
+        self, name, description, handler, schema=None, min_mode='readonly', check_fn=None, **extra
     ):
         self.tools.append(
             {'name': name, 'handler': handler, 'min_mode': min_mode, 'check_fn': check_fn}
         )
 
 
-ctx = _Ctx()
-plug.register(ctx)
-names = {t['name'] for t in ctx.tools}
+collector = ToolCollector()
+plugin.register(collector)
+registered = {tool['name'] for tool in collector.tools}
 check(
-    'plugin: đủ 4 tool',
-    names == {'meta_ads_accounts', 'meta_ads_insights', 'meta_ads_campaigns', 'meta_ads_get'},
+    'the plugin registers its 4 tools',
+    registered == {'meta_ads_accounts', 'meta_ads_insights', 'meta_ads_campaigns', 'meta_ads_get'},
 )
-check('plugin: mọi tool readonly', all(t['min_mode'] == 'readonly' for t in ctx.tools))
+check(
+    'every plugin tool is read-only',
+    all(tool['min_mode'] == 'readonly' for tool in collector.tools),
+)
 
-# chưa kết nối → _check chặn + handler trả ERROR
-plug._connected_id = lambda: None
-check('plugin: _check chặn khi chưa kết nối', 'Chưa kết nối' in (plug._check() or ''))
+# with nothing connected the gate blocks the tools
+plugin._connected_id = lambda: None
+check('the gate blocks while nothing is connected', 'Chưa kết nối' in (plugin._check() or ''))
 
 
-async def plugin_tests():
-    # giả token + giả _get để test handler không cần mạng
-    plug._connected_id = lambda: 'cmeta'
+async def check_plugin_tools():
+    # a fake token and a fake _get so the handlers run without a network
+    plugin._connected_id = lambda: 'cmeta'
+    last_request = {}
 
-    async def _fake_token():
+    async def fixed_token():
         return 'TOK'
 
-    calls = {}
-
-    async def _fake_get(path, params, token):
-        calls['last'] = (path, params, token)
-        if path == 'me/adaccounts' and (params or {}).get('limit') == 1:
-            return {'data': [{'account_id': '123'}]}
+    async def canned_graph(path, params, token):
+        last_request['call'] = (path, params, token)
         if path == 'me/adaccounts':
+            if (params or {}).get('limit') == 1:
+                return {'data': [{'account_id': '123'}]}
             return {'data': [{'account_id': '123', 'name': 'Shop A', 'currency': 'VND'}]}
         if path.endswith('/insights'):
             return {'data': [{'spend': '50000', 'impressions': '1000'}]}
@@ -259,45 +255,51 @@ async def plugin_tests():
             return {'data': [{'name': 'CD1', 'status': 'ACTIVE'}]}
         return {'data': []}
 
-    plug._token = _fake_token
-    plug._get = _fake_get
+    plugin._token = fixed_token
+    plugin._get = canned_graph
 
-    r_acc = await plug._accounts({}, None)
-    check('tool accounts: trả JSON list', 'Shop A' in r_acc)
-    r_ins = await plug._insights({}, None)
+    def last_path():
+        return last_request['call'][0]
+
+    def last_params():
+        return last_request['call'][1]
+
+    accounts = await plugin._accounts({}, None)
+    check('the accounts tool returns the account list as JSON', 'Shop A' in accounts)
+    insights = await plugin._insights({}, None)
     check(
-        'tool insights: tự lấy account đầu (act_123) + kỳ mặc định last_7d',
-        '50000' in r_ins
-        and calls['last'][0] == 'act_123/insights'
-        and calls['last'][1]['date_preset'] == 'last_7d',
+        'the insights tool picks the first account (act_123) and defaults to last_7d',
+        '50000' in insights
+        and last_path() == 'act_123/insights'
+        and last_params()['date_preset'] == 'last_7d',
     )
-    r_ins2 = await plug._insights(
+    await plugin._insights(
         {'account_id': 'act_999', 'since': '2026-07-01', 'until': '2026-07-10'}, None
     )
     check(
-        'tool insights: time_range khi có since+until',
-        'time_range' in calls['last'][1] and calls['last'][0] == 'act_999/insights',
+        'the insights tool sends time_range when since and until are given',
+        'time_range' in last_params() and last_path() == 'act_999/insights',
     )
-    r_camp = await plug._campaigns({'account_id': '123'}, None)
+    campaigns = await plugin._campaigns({'account_id': '123'}, None)
     check(
-        'tool campaigns: normalize act_ + trả JSON',
-        'CD1' in r_camp and calls['last'][0] == 'act_123/campaigns',
+        'the campaigns tool adds the act_ prefix and returns JSON',
+        'CD1' in campaigns and last_path() == 'act_123/campaigns',
     )
-    r_raw = await plug._raw_get({'path': 'me/businesses'}, None)
-    check('tool get: gọi path tuỳ ý', calls['last'][0] == 'me/businesses')
-    r_raw2 = await plug._raw_get({}, None)
-    check('tool get: thiếu path → ERROR', r_raw2.startswith('ERROR'))
+    await plugin._raw_get({'path': 'me/businesses'}, None)
+    check('the get tool calls whatever path it is given', last_path() == 'me/businesses')
+    no_path = await plugin._raw_get({}, None)
+    check('the get tool without a path answers ERROR', no_path.startswith('ERROR'))
 
-    # format lỗi Graph
+    formatted = plugin._fmt({'error': {'message': 'boom'}})
     check(
-        '_fmt: lỗi Graph → ERROR message',
-        plug._fmt({'error': {'message': 'boom'}}).startswith('ERROR: Facebook API: boom'),
+        '_fmt turns a Graph error into an ERROR message',
+        formatted.startswith('ERROR: Facebook API: boom'),
     )
 
 
-asyncio.run(plugin_tests())
+asyncio.run(check_plugin_tools())
 
-if _fails:
-    print(f'\nFAIL - {len(_fails)} test: {_fails}')
+if failed:
+    print(f'\nFAIL - {len(failed)} test: {failed}')
     sys.exit(1)
 print('\nOK - test_meta_graph: tất cả pass')

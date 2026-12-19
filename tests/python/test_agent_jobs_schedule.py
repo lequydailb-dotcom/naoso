@@ -1,13 +1,14 @@
-"""Reminders and loops that run as an assistant show in that assistant's Jobs tab.
+"""Scheduled work that runs under an assistant's name appears in that assistant's Jobs tab.
 
     python tests/run.py agent_jobs_schedule
 
-A recurring job ("example.com - Viết và đăng bài ngày", hourly 04:00-16:00) ran on the
-Tasks page under the website assistant's name, with its badge and "Đang chạy", while the assistant's own Jobs tab
-("Công việc") listed only finished self-runs. The tab never read the reminder store or the loops. It now has a
-"Việc định kỳ" source with the same views the Tasks page lists, matched on the same `agent` slug.
+The bug: an hourly job ("example.com - Viết và đăng bài ngày", 04:00-16:00) showed on the Tasks
+page as the website assistant, badge and "Đang chạy" included, yet the assistant's own "Công việc"
+tab only listed finished self-runs, because it never looked at reminders or loops. The tab now has
+a "Việc định kỳ" source built from the same entries the Tasks page shows, matched on the same
+`agent` slug.
 
-Through the real route of main with the real reminder store and loop files; no model is called.
+Exercised through main's real route, the real reminder store and real loop files. No model call.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -16,11 +17,12 @@ import tempfile
 from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-agent-jobs-sched-')
-BR = Path(tempfile.mkdtemp(prefix='naota-agent-jobs-sched-brain-')).resolve()
-(BR / 'agents').mkdir()
-for slug, name in (('khoi', 'Khôi - Quản gia website'), ('lan', 'Lan')):
-    (BR / 'agents' / f'{slug}.md').write_text(
-        f'---\nname: {name}\nrole: Thành viên\n---\nBạn là {name}.\n',
+BRAIN_DIR = Path(tempfile.mkdtemp(prefix='naota-agent-jobs-sched-brain-')).resolve()
+AGENTS = {'khoi': 'Khôi - Quản gia website', 'lan': 'Lan'}
+(BRAIN_DIR / 'agents').mkdir()
+for agent_slug, display_name in AGENTS.items():
+    (BRAIN_DIR / 'agents' / f'{agent_slug}.md').write_text(
+        f'---\nname: {display_name}\nrole: Thành viên\n---\nBạn là {display_name}.\n',
         encoding='utf-8',
         newline='\n',
     )
@@ -33,177 +35,207 @@ fails = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:600]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:600]}' if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
         fails.append(name)
 
 
 client = TestClient(main.app, base_url='http://127.0.0.1:8080')
-B = str(BR)
-rems = main.reminders_feature
+brain = str(BRAIN_DIR)
+reminders = main.reminders_feature
 
 
-def jobs(slug, **params):
-    r = client.get(f'/agents/{slug}/jobs', params=dict(params, brain=B))
-    return r.json()
+def jobs_tab(slug, **params):
+    return client.get(f'/agents/{slug}/jobs', params=dict(params, brain=brain)).json()
 
 
-def by_id(j, jid):
-    return next((x for x in j.get('jobs', []) if x['id'] == jid), None)
+def find_job(tab, job_id):
+    for job in tab.get('jobs', []):
+        if job['id'] == job_id:
+            return job
+    return None
 
 
-def make(text, agent, **kw):
-    out = rems._create(B, text, mode='task', allow_no_channel=True, agent=agent, **kw)
-    rem = out.get('reminder') if isinstance(out, dict) and 'reminder' in out else out
-    return rem['id']
+def job_ids(tab):
+    return [job['id'] for job in tab.get('jobs', [])]
 
 
-hourly = make(
-    'Viết và đăng một bài lên example.com',
-    'khoi',
-    cron='0 4-16 * * *',
-    label='example.com - Viết và đăng bài ngày',
+def next_run(card):
+    return card.get('next') or {}
+
+
+def card_dots():
+    return client.get('/agents/jobs/counts', params={'brain': brain}).json()['counts']
+
+
+def add_reminder(text, agent, **options):
+    """Create a task reminder run as `agent` and return its id."""
+    created = reminders._create(
+        brain, text, mode='task', allow_no_channel=True, agent=agent, **options
+    )
+    if isinstance(created, dict) and 'reminder' in created:
+        created = created.get('reminder')
+    return created['id']
+
+
+HOURLY_LABEL = 'example.com - Viết và đăng bài ngày'
+hourly_id = add_reminder(
+    'Viết và đăng một bài lên example.com', 'khoi', cron='0 4-16 * * *', label=HOURLY_LABEL
 )
-naota_only = make('Tóm tắt hộp thư', '', cron='30 7 * * *')
-lan_once = make('Gọi lại cho chị Hoa', 'lan', delay_min=90)
+naota_id = add_reminder('Tóm tắt hộp thư', '', cron='30 7 * * *')
+lan_once_id = add_reminder('Gọi lại cho chị Hoa', 'lan', delay_min=90)
 
-loops = BR / 'Naota' / 'loops'
-loops.mkdir(parents=True)
-(loops / 'kiem-tra-sitemap.md').write_text(
-    '---\nname: Kiểm tra sitemap\nenabled: false\nmode: full\ninterval_min: 120\nagent: khoi\n---\n\nXem sitemap.\n',
-    encoding='utf-8',
-    newline='\n',
+LOOP_SLUG = 'kiem-tra-sitemap'
+LOOP_FILE = (
+    '---\nname: Kiểm tra sitemap\nenabled: false\nmode: full\ninterval_min: 120\nagent: khoi\n'
+    '---\n\nXem sitemap.\n'
 )
+loops_dir = BRAIN_DIR / 'Naota' / 'loops'
+loops_dir.mkdir(parents=True)
+(loops_dir / f'{LOOP_SLUG}.md').write_text(LOOP_FILE, encoding='utf-8', newline='\n')
+HOURLY_REF = f'reminder:{hourly_id}'
+LOOP_REF = f'loop:{LOOP_SLUG}'
 
-# 1. The assistant's tab lists its reminder and its loop, under their own source.
-j = jobs('khoi')
-check('the route answers', j.get('ok') is True, j)
-card = by_id(j, f'reminder:{hourly}')
+# --- 1. The website assistant's tab: its reminder and its loop, under their own source ---
+khoi_tab = jobs_tab('khoi')
+check('the route answers', khoi_tab.get('ok') is True, khoi_tab)
+hourly_card = find_job(khoi_tab, HOURLY_REF)
 check(
     'the recurring job of the website assistant is in its tab',
-    card is not None,
-    [x['id'] for x in j.get('jobs', [])],
+    hourly_card is not None,
+    job_ids(khoi_tab),
 )
-card = card or {}
+hourly_card = hourly_card or {}
 check(
     'under the Scheduled source, waiting for its time, never Done',
-    card.get('source') == 'schedule'
-    and card.get('bucket') == 'waiting'
-    and card.get('kind') == 'schedule',
-    card,
+    hourly_card.get('source') == 'schedule'
+    and hourly_card.get('bucket') == 'waiting'
+    and hourly_card.get('kind') == 'schedule',
+    hourly_card,
 )
-check('titled with its label', card.get('title') == 'example.com - Viết và đăng bài ngày', card)
+check('titled with its label', hourly_card.get('title') == HOURLY_LABEL, hourly_card)
+upcoming = next_run(hourly_card)
 check(
     'says when it runs next',
-    (card.get('next') or {}).get('code') == 'sched_next'
-    and float((card.get('next') or {}).get('at') or 0) > 0,
-    card.get('next'),
+    upcoming.get('code') == 'sched_next' and float(upcoming.get('at') or 0) > 0,
+    hourly_card.get('next'),
 )
 check(
     "says how it repeats, in the Tasks page's words",
-    bool((card.get('repeat') or {}).get('text')),
-    card.get('repeat'),
+    bool((hourly_card.get('repeat') or {}).get('text')),
+    hourly_card.get('repeat'),
 )
 check(
     'Open leads to the Tasks page; no fake cancel or Done button',
-    card.get('open') == {'kind': 'tasks'} and card.get('cancel') is None,
-    card,
+    hourly_card.get('open') == {'kind': 'tasks'} and hourly_card.get('cancel') is None,
+    hourly_card,
 )
-loop = by_id(j, 'loop:kiem-tra-sitemap') or {}
+loop_card = find_job(khoi_tab, LOOP_REF) or {}
 check(
     'a loop running as the assistant is there too, switched off',
-    loop.get('source') == 'schedule'
-    and loop.get('bucket') == 'waiting'
-    and (loop.get('next') or {}).get('code') == 'loop_off'
-    and loop.get('repeat') == {'every_min': 120},
-    loop,
+    loop_card.get('source') == 'schedule'
+    and loop_card.get('bucket') == 'waiting'
+    and next_run(loop_card).get('code') == 'loop_off'
+    and loop_card.get('repeat') == {'every_min': 120},
+    loop_card,
 )
-check('the source has its own count', j['source_counts'].get('schedule') == 2, j['source_counts'])
 check(
-    'filtering by the source keeps only them',
-    {x['source'] for x in jobs('khoi', source='schedule')['jobs']} == {'schedule'},
+    'the source has its own count',
+    khoi_tab['source_counts'].get('schedule') == 2,
+    khoi_tab['source_counts'],
 )
+filtered_sources = {job['source'] for job in jobs_tab('khoi', source='schedule')['jobs']}
+check('filtering by the source keeps only them', filtered_sources == {'schedule'})
 
-# 2. Each assistant sees its own; a job that runs as Naota is in nobody's tab.
-lj = jobs('lan')
+# --- 2. Each assistant sees only its own; Naota's own jobs belong to no tab ---
+lan_tab = jobs_tab('lan')
+lan_once_ref = f'reminder:{lan_once_id}'
 check(
     'another assistant sees only its own reminder',
-    [x['id'] for x in lj['jobs']] == [f'reminder:{lan_once}'],
-    lj['jobs'],
+    job_ids(lan_tab) == [lan_once_ref],
+    lan_tab['jobs'],
 )
 check(
-    'a one-off reminder has no repeat line', by_id(lj, f'reminder:{lan_once}').get('repeat') is None
+    'a one-off reminder has no repeat line', find_job(lan_tab, lan_once_ref).get('repeat') is None
 )
+naota_ref = f'reminder:{naota_id}'
 check(
     "a reminder running as Naota shows in no assistant's tab",
-    not by_id(j, f'reminder:{naota_only}') and not by_id(lj, f'reminder:{naota_only}'),
+    not find_job(khoi_tab, naota_ref) and not find_job(lan_tab, naota_ref),
 )
 
-# 3. Running now: In progress, and the blue dot on the assistant's card. Waiting alone lights no dot.
-counts = client.get('/agents/jobs/counts', params={'brain': B}).json()['counts']
-check('a job waiting for its time puts no dot on the card', 'khoi' not in counts, counts)
-rems._dang_chay.add(hourly)
+# --- 3. A running job is In progress and lights the card's dot; merely waiting does not ---
+dots = card_dots()
+check('a job waiting for its time puts no dot on the card', 'khoi' not in dots, dots)
+reminders._dang_chay.add(hourly_id)
 try:
-    card = by_id(jobs('khoi'), f'reminder:{hourly}') or {}
+    hourly_card = find_job(jobs_tab('khoi'), HOURLY_REF) or {}
     check(
         'while it runs it is In progress',
-        card.get('bucket') == 'running' and card.get('next') is None,
-        card,
+        hourly_card.get('bucket') == 'running' and hourly_card.get('next') is None,
+        hourly_card,
     )
-    counts = client.get('/agents/jobs/counts', params={'brain': B}).json()['counts']
-    check('and the card shows it working', (counts.get('khoi') or {}).get('running') == 1, counts)
+    dots = card_dots()
+    check('and the card shows it working', (dots.get('khoi') or {}).get('running') == 1, dots)
 finally:
-    rems._dang_chay.discard(hourly)
+    reminders._dang_chay.discard(hourly_id)
 
-# 4. Paused, failed, stopped by itself.
-rems.pause(B, hourly, True)
-card = by_id(jobs('khoi'), f'reminder:{hourly}') or {}
-check('a paused reminder says so', (card.get('next') or {}).get('code') == 'sched_paused', card)
-rems.pause(B, hourly, False)
-main.loop_feature.toggle(B, 'kiem-tra-sitemap')
-main.loop_feature._update_state(B, 'kiem-tra-sitemap', auto_paused_reason='3 lần lỗi liên tiếp')
-loop = by_id(jobs('khoi'), 'loop:kiem-tra-sitemap') or {}
+# --- 4. Paused, and a loop that switched itself off after errors ---
+reminders.pause(brain, hourly_id, True)
+hourly_card = find_job(jobs_tab('khoi'), HOURLY_REF) or {}
+check(
+    'a paused reminder says so',
+    next_run(hourly_card).get('code') == 'sched_paused',
+    hourly_card,
+)
+reminders.pause(brain, hourly_id, False)
+loops = main.loop_feature
+loops.toggle(brain, LOOP_SLUG)
+loops._update_state(brain, LOOP_SLUG, auto_paused_reason='3 lần lỗi liên tiếp')
+loop_card = find_job(jobs_tab('khoi'), LOOP_REF) or {}
 check(
     'a loop that stopped itself after errors needs you, with why',
-    loop.get('bucket') == 'needs_you'
-    and (loop.get('next') or {}).get('code') == 'loop_paused'
-    and '3 lần lỗi' in loop.get('last_error', ''),
-    loop,
+    loop_card.get('bucket') == 'needs_you'
+    and next_run(loop_card).get('code') == 'loop_paused'
+    and '3 lần lỗi' in loop_card.get('last_error', ''),
+    loop_card,
 )
 
 
-# 5. Unit: a read error is named, not silent; other sources keep working.
-def boom():
+# --- 5. agent_jobs.collect directly: a broken store is named, other sources go on ---
+def unreadable_schedules():
     raise OSError('reminders.json unreadable')
 
 
-out = agent_jobs.collect('', 'khoi', B, schedules=boom)
+collected = agent_jobs.collect('', 'khoi', brain, schedules=unreadable_schedules)
+schedule_errors = [
+    err
+    for err in collected['errors']
+    if err['source'] == 'schedule' and 'unreadable' in err['error']
+]
 check(
     'a store that cannot be read is reported under its source',
-    [e for e in out['errors'] if e['source'] == 'schedule' and 'unreadable' in e['error']],
-    out['errors'],
+    schedule_errors,
+    collected['errors'],
 )
-out = agent_jobs.collect(
-    '',
-    'khoi',
-    B,
-    schedules={
-        'reminders': [
-            {'id': 'r1', 'agent': 'khoi', 'status': 'pending', 'text': 'x', 'error': 'Timeout'}
-        ],
-        'loops': [],
-    },
+timed_out_reminder = {
+    'id': 'r1',
+    'agent': 'khoi',
+    'status': 'pending',
+    'text': 'x',
+    'error': 'Timeout',
+}
+collected = agent_jobs.collect(
+    '', 'khoi', brain, schedules={'reminders': [timed_out_reminder], 'loops': []}
 )
+first_job = collected['jobs'][0]
 check(
     'a last run that failed is said on the card, the job still waits for its next run',
-    out['jobs'][0]['bucket'] == 'waiting'
-    and out['jobs'][0]['last_error'] == 'Timeout'
-    and not out['jobs'][0]['failed'],
-    out['jobs'],
+    first_job['bucket'] == 'waiting'
+    and first_job['last_error'] == 'Timeout'
+    and not first_job['failed'],
+    collected['jobs'],
 )
 
 if fails:

@@ -1,77 +1,80 @@
-/* Trang Cộng sự không được kẹt nhãn ở dạng mã khoá (`ws.tab_agent`, `sess.new_chat`...).
+/* Nhãn trên trang Cộng sự phải ra chữ, không được dừng ở mã khoá kiểu `ws.tab_agent`.
 
-       node tests/js/test_cong_su_nhan_tho.js
+   Chạy: node tests/js/test_cong_su_nhan_tho.js
 
-   Lỗi đã gặp: "thi thoảng load lại phiên bản mới là các nút trên trang
-   bị mất" - các nút vẫn còn đó nhưng nhãn là `ws.tab_agent`, `ws.tab_workflow`, `ws.files_links`,
-   `sess.new_chat`, `ws.tab_history`, `sess.tab_files`, `ws.tab_settings`.
+   Triệu chứng anh gặp: thỉnh thoảng sau khi tải lại bản mới, các nút trên trang như biến mất.
+   Thật ra nút vẫn ở đó, chỉ là chữ trên nút hiện thành `ws.tab_agent`, `ws.tab_workflow`,
+   `ws.files_links`, `sess.new_chat`, `ws.tab_history`, `sess.tab_files`, `ws.tab_settings`.
 
-   Gốc: console.js khôi phục trang cuối (Trò chuyện hoặc Cộng sự) NGAY lúc khởi động, còn từ điển
-   i18n được nạp bất đồng bộ (i18n/index.js). Từ điển về chậm hơn một nhịp (máy vừa cập nhật, server
-   vừa khởi động lại, mạng chậm) thì workspace.js dựng khung bằng t() trong lúc từ điển còn rỗng, và
-   t() trả về chính cái khoá. Trang Trò chuyện không dính vì nó dùng `data-i18n` + nghe "naota:i18n";
-   workspace.js không có cả hai nên nhãn kẹt mãi, dù phần danh sách vẽ sau (sau khi tải dữ liệu, lúc
-   từ điển đã về) vẫn ra chữ đúng - đó là lý do giao diện trông "nửa Việt nửa mã khoá".
+   Nguyên nhân: lúc mở app, console.js mở lại ngay trang dùng lần trước, trong khi bộ chữ i18n
+   tải sau (i18n/index.js chạy bất đồng bộ). Nếu bộ chữ về trễ (vừa cập nhật, server vừa bật lại,
+   mạng chậm), workspace.js dựng khung khi bộ chữ còn trống, và t() đành trả lại chính mã khoá.
+   Trang Trò chuyện thoát được nhờ `data-i18n` và việc nghe sự kiện "naota:i18n"; workspace.js
+   thiếu cả hai, nên khung giữ mã khoá mãi. Phần danh sách vẽ muộn hơn thì đúng chữ, vì thế trang
+   nhìn nửa chữ thật nửa mã khoá.
 
-   Tái hiện thật: làm chậm /static/i18n/vi.json 1,5 giây rồi mở lại trang Cộng sự; 4,7 giây sau nhãn
-   vẫn là mã khoá.
+   Đã tái hiện: cho /static/i18n/vi.json trả chậm 1,5 giây, mở trang Cộng sự, đợi 4,7 giây mà
+   nhãn vẫn là mã khoá.
 
-   Cách sửa: workspace.js nhớ "khung này dựng khi từ điển chưa sẵn sàng", console.js nghe
-   "naota:i18n" và dựng lại trang Cộng sự đúng một lần khi từ điển về. Dựng lại tại chỗ là đường đã
-   có sẵn (đổi brain cũng gọi renderPage thẳng), nên không thêm đường mới. */
+   Bản sửa: workspace.js ghi lại rằng khung được dựng khi bộ chữ chưa có; console.js nghe
+   "naota:i18n" và dựng lại trang Cộng sự một lần khi bộ chữ về, bằng renderPage như lúc đổi
+   brain, không mở thêm đường dựng nào. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const doc = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const WS = doc('workspace.js'),
-  CON = doc('console.js'),
-  APP = doc('app.js');
+const REPO = path.join(__dirname, '..', '..');
+const readDashboard = (name) => fs.readFileSync(path.join(REPO, 'dashboard', name), 'utf8');
+const WORKSPACE_JS = readDashboard('workspace.js');
+const CONSOLE_JS = readDashboard('console.js');
+const APP_JS = readDashboard('app.js');
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
 
-// ---- 1. workspace.js nhớ khung dựng khi chưa có từ điển (chạy thật, DOM giả) ----
-// Phần tử giả nhận mọi thuộc tính và mọi lời gọi: render() có thể ngã ở giữa vì DOM giả thiếu chỗ
-// này chỗ kia, nhưng cờ phải được đặt TRƯỚC khi nó chạm tới DOM nên test vẫn đo được.
-function phanTuGia() {
-  const p = new Proxy(function () {}, {
-    get: (t, k) =>
-      k === Symbol.toPrimitive
-        ? () => ''
-        : k === 'length'
-          ? 0
-          : k === 'classList'
-            ? { add() {}, remove() {}, toggle() {}, contains: () => false }
-            : p,
+// ===== Phần 1: chạy workspace.js thật trong hộp cát, DOM là đồ giả =====
+
+// Một nút DOM giả chấp nhận mọi thuộc tính và mọi lời gọi. render() có thể vấp giữa chừng vì đồ
+// giả thiếu thứ gì đó; không sao, vì cờ cần đo được đặt trước khi render đụng tới DOM.
+function fakeNode() {
+  const classListStub = { add() {}, remove() {}, toggle() {}, contains: () => false };
+  const node = new Proxy(function () {}, {
+    get(target, key) {
+      if (key === Symbol.toPrimitive) return () => '';
+      if (key === 'length') return 0;
+      if (key === 'classList') return classListStub;
+      return node;
+    },
     set: () => true,
-    apply: () => p,
+    apply: () => node,
   });
-  return p;
+  return node;
 }
-function dungVoi(tuDienSan) {
-  const ctx = {
+
+// Dựng hộp cát, chạy workspace.js trong đó rồi gọi render một lần.
+// windowExtra và documentExtra là phần khác nhau giữa các tình huống.
+function renderWorkspace(windowExtra, documentExtra) {
+  const sandbox = {
     console,
     window: {
-      t: (k) => k,
+      t: (key) => key,
       ic: () => '',
       addEventListener() {},
       removeEventListener() {},
       matchMedia: () => ({ matches: false }),
-      NaotaI18n: { ready: () => tuDienSan },
+      ...windowExtra,
     },
     document: {
       getElementById: () => null,
-      createElement: () => phanTuGia(),
+      createElement: () => fakeNode(),
       body: { classList: { add() {}, remove() {}, toggle() {} } },
       addEventListener() {},
-      removeEventListener() {},
       querySelector: () => null,
       querySelectorAll: () => [],
+      ...documentExtra,
     },
     localStorage: { getItem: () => null, setItem() {} },
     setTimeout,
@@ -87,137 +90,118 @@ function dungVoi(tuDienSan) {
     RegExp,
     Error,
   };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(WS, ctx);
-  const W = ctx.window.NaotaWorkspace;
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(WORKSPACE_JS, sandbox);
+  const workspace = sandbox.window.NaotaWorkspace;
   try {
-    W.render(phanTuGia(), {});
-  } catch (e) {
-    /* DOM giả không đủ để dựng hết, không sao */
+    workspace.render(fakeNode(), {});
+  } catch (err) {
+    // đồ giả không đủ để dựng trọn trang; điều cần đo đã xong trước chỗ vấp
   }
-  return W;
+  return workspace;
 }
-{
-  const W1 = dungVoi(false);
-  check('workspace.js phơi dungKhiChuaCoTuDien()', typeof W1.dungKhiChuaCoTuDien === 'function');
-  check(
-    'dựng lúc từ điển CHƯA về thì ghi nhận (để dựng lại khi từ điển về)',
-    typeof W1.dungKhiChuaCoTuDien === 'function' && W1.dungKhiChuaCoTuDien() === true,
-  );
-  const W2 = dungVoi(true);
-  check(
-    'dựng lúc từ điển đã về thì KHÔNG đòi dựng lại (khỏi dựng lại vô ích mỗi lần vào trang)',
-    typeof W2.dungKhiChuaCoTuDien === 'function' && W2.dungKhiChuaCoTuDien() === false,
-  );
-  // Không có NaotaI18n (trang lỗi tải) thì đừng đòi dựng lại: không bao giờ có sự kiện để gọi.
-  const ctx3 = {
-    console,
-    window: {
-      t: (k) => k,
-      ic: () => '',
-      addEventListener() {},
-      removeEventListener() {},
-      matchMedia: () => ({ matches: false }),
-    },
-    document: {
-      getElementById: () => null,
-      createElement: () => phanTuGia(),
-      body: { classList: { add() {}, remove() {}, toggle() {} } },
-      addEventListener() {},
-      querySelector: () => null,
-      querySelectorAll: () => [],
-    },
-    localStorage: { getItem: () => null, setItem() {} },
-    setTimeout,
-    clearTimeout,
-    Promise,
-    Date,
-    Math,
-    JSON,
-    Object,
-    Array,
-    String,
-    Number,
-    RegExp,
-    Error,
-  };
-  ctx3.globalThis = ctx3;
-  vm.createContext(ctx3);
-  vm.runInContext(WS, ctx3);
-  try {
-    ctx3.window.NaotaWorkspace.render(phanTuGia(), {});
-  } catch (e) {
-    /* như trên */
-  }
-  check(
-    'thiếu NaotaI18n thì không đòi dựng lại',
-    ctx3.window.NaotaWorkspace.dungKhiChuaCoTuDien &&
-      ctx3.window.NaotaWorkspace.dungKhiChuaCoTuDien() === false,
+
+function renderWithDictionary(dictionaryReady) {
+  return renderWorkspace(
+    { NaotaI18n: { ready: () => dictionaryReady } },
+    { removeEventListener() {} },
   );
 }
 
-// ---- 2. console.js dựng lại trang Cộng sự khi từ điển về ----
-const mNghe = /window\.addEventListener\(['"]naota:i18n['"], \(\) => \{/.exec(CON);
-const i = mNghe ? mNghe.index : -1;
-// the listener ends at the first "});" back at its own indentation
-const ind = i === -1 ? '' : CON.slice(CON.lastIndexOf('\n', i) + 1, i);
-const NGHE = i === -1 ? '' : CON.slice(i, CON.indexOf('\n' + ind + '});', i));
-check('tìm thấy bộ nghe naota:i18n của console.js', NGHE.length > 0);
+const earlyRender = renderWithDictionary(false);
 check(
-  'bộ nghe hỏi workspace.js xem khung có dựng khi chưa có từ điển không',
-  /NaotaWorkspace\.dungKhiChuaCoTuDien\(\)/.test(NGHE),
+  'workspace.js có hàm dungKhiChuaCoTuDien()',
+  typeof earlyRender.dungKhiChuaCoTuDien === 'function',
 );
-check('chỉ dựng lại khi đang đứng ở trang Cộng sự', /\.active === ['"]workspace['"]/.test(NGHE));
 check(
-  'dựng lại bằng renderPage (đường tại chỗ đã có, giống lúc đổi brain)',
-  /renderPage\(['"]workspace['"]\)/.test(NGHE),
+  'khung dựng khi bộ chữ chưa về thì được ghi nhận để dựng lại sau',
+  typeof earlyRender.dungKhiChuaCoTuDien === 'function' &&
+    earlyRender.dungKhiChuaCoTuDien() === true,
 );
-// Lỗi ở đây không được làm hỏng phần còn lại của bộ nghe (đổi ô ngôn ngữ, quét nhãn tĩnh).
-const iw = NGHE.indexOf('dungKhiChuaCoTuDien');
+const lateRender = renderWithDictionary(true);
 check(
-  'nằm trong try/catch riêng để không chặn phần quét nhãn tĩnh phía sau',
-  iw !== -1 &&
-    /try \{[^]*dungKhiChuaCoTuDien[^]*\} catch\b/.test(NGHE) &&
-    NGHE.indexOf('applyDom') > iw,
+  'khung dựng khi bộ chữ đã có thì không xin dựng lại (vào trang không tốn công thừa)',
+  typeof lateRender.dungKhiChuaCoTuDien === 'function' &&
+    lateRender.dungKhiChuaCoTuDien() === false,
 );
 
-// ---- 3. Số note/liên kết ở thanh trên (app.graph_stats) cũng không được kẹt ở mã khoá ----
-// Cùng gốc: số liệu đồ thị về trước từ điển thì t() trả về chính khoá. Thấy trong lúc tái hiện.
+// Trang không tải được NaotaI18n thì sự kiện bộ chữ sẽ không bao giờ tới, nên đừng xin dựng lại.
+const noI18n = renderWorkspace({}, {});
 check(
-  'chỉ còn đúng hai chỗ ghi app.graph_stats vào graphStats: drawGraphStats và bộ nghe i18n',
-  (APP.match(/graphStats\.textContent = window\.t\('app\.graph_stats'/g) || []).length === 2,
+  'không có NaotaI18n thì không xin dựng lại',
+  noI18n.dungKhiChuaCoTuDien && noI18n.dungKhiChuaCoTuDien() === false,
+);
+
+// ===== Phần 2: console.js dựng lại trang Cộng sự khi bộ chữ về =====
+
+// Cắt thân bộ nghe "naota:i18n": từ dòng mở tới dòng "});" đầu tiên có cùng thụt lề.
+function listenerBody(source) {
+  const opening = /window\.addEventListener\(['"]naota:i18n['"], \(\) => \{/.exec(source);
+  if (!opening) return '';
+  const start = opening.index;
+  const indent = source.slice(source.lastIndexOf('\n', start) + 1, start);
+  return source.slice(start, source.indexOf('\n' + indent + '});', start));
+}
+const i18nListener = listenerBody(CONSOLE_JS);
+
+check('console.js có bộ nghe naota:i18n', i18nListener.length > 0);
+check(
+  'bộ nghe hỏi workspace.js xem khung có dựng sớm không',
+  /NaotaWorkspace\.dungKhiChuaCoTuDien\(\)/.test(i18nListener),
 );
 check(
-  'drawGraphStats nhớ số cuối',
-  /function drawGraphStats\(num, linkCount\) \{\s*lastGraphStats = \{ n: num, l: linkCount \};/.test(APP),
+  'chỉ dựng lại khi người dùng đang ở trang Cộng sự',
+  /\.active === ['"]workspace['"]/.test(i18nListener),
 );
 check(
-  'cả hai đường cập nhật (tải đồ thị, note mới sinh) đều đi qua drawGraphStats',
-  /drawGraphStats\(statNums\.total_notes, statNums\.total_links\)/.test(APP) &&
-    /drawGraphStats\(str\.nodes, str\.links\)/.test(APP),
+  'dựng lại qua renderPage, đúng đường đổi brain đang dùng',
+  /renderPage\(['"]workspace['"]\)/.test(i18nListener),
+);
+// Lỗi khi dựng lại không được chặn việc còn lại của bộ nghe (đổi ô ngôn ngữ, quét nhãn tĩnh).
+const askAt = i18nListener.indexOf('dungKhiChuaCoTuDien');
+check(
+  'phần dựng lại có try/catch riêng và đứng trước phần quét nhãn tĩnh',
+  askAt !== -1 &&
+    /try \{[^]*dungKhiChuaCoTuDien[^]*\} catch\b/.test(i18nListener) &&
+    i18nListener.indexOf('applyDom') > askAt,
+);
+
+// ===== Phần 3: số note và liên kết trên thanh trên (app.graph_stats) =====
+// Cùng một gốc: số liệu đồ thị về trước bộ chữ thì t() trả mã khoá. Phát hiện khi tái hiện lỗi trên.
+const statsWrites = APP_JS.match(/graphStats\.textContent = window\.t\('app\.graph_stats'/g) || [];
+check(
+  'app.graph_stats chỉ được ghi ở hai chỗ: drawGraphStats và bộ nghe i18n',
+  statsWrites.length === 2,
 );
 check(
-  'nghe naota:i18n để vẽ lại số đã nhớ',
+  'drawGraphStats giữ lại cặp số vừa vẽ',
+  /function drawGraphStats\(num, linkCount\) \{\s*lastGraphStats = \{ n: num, l: linkCount \};/.test(
+    APP_JS,
+  ),
+);
+const viaGraphLoad = /drawGraphStats\(statNums\.total_notes, statNums\.total_links\)/.test(APP_JS);
+const viaNewNote = /drawGraphStats\(str\.nodes, str\.links\)/.test(APP_JS);
+check('tải đồ thị và note mới sinh đều vẽ số qua drawGraphStats', viaGraphLoad && viaNewNote);
+check(
+  'bộ chữ về thì vẽ lại cặp số đã giữ',
   /addEventListener\('naota:i18n', \(\) => \{\s*if \(lastGraphStats\) graphStats\.textContent = window\.t\('app\.graph_stats', lastGraphStats\);/.test(
-    APP,
+    APP_JS,
   ),
 );
 check(
-  'tải đồ thị lỗi thì xoá số đã nhớ (chuỗi lỗi không bị vẽ đè khi từ điển về)',
+  'tải đồ thị hỏng thì bỏ cặp số đã giữ, để dòng báo lỗi không bị ghi đè',
   /catch \(err\) \{\s*lastGraphStats = null;\s*graphStats\.textContent = window\.t\('models\.err'\)/.test(
-    APP,
+    APP_JS,
   ),
 );
 
-// ---- 4. Không dùng em dash (luật CLAUDE.md) ----
-check(
-  'không dùng em dash trong file test này',
-  !fs.readFileSync(__filename, 'utf8').includes(String.fromCharCode(0x2014)),
-);
+// ===== Phần 4: luật CLAUDE.md cấm dấu gạch dài =====
+const ownText = fs.readFileSync(__filename, 'utf8');
+check('file test này không chứa dấu gạch dài', !ownText.includes(String.fromCharCode(0x2014)));
 
-if (fails.length) {
-  console.log('\nĐỎ: ' + fails.length + ': ' + fails.join(' | '));
+if (failed.length) {
+  console.log('\nĐỎ: ' + failed.length + ': ' + failed.join(' | '));
   process.exit(1);
 }
 console.log('\nOK - test_cong_su_nhan_tho: tất cả pass');

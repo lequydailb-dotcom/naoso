@@ -1,7 +1,9 @@
-"""recall puts a few lines from the owner's other chats in front of a turn.
+"""Chat recall: a turn gets a few relevant lines from the owner's other chats placed in front of it.
 
-Run:
     python tests/run.py chat_recall
+
+Only the owner's own chats in the same brain may feed recall. Team rooms, customer chatbot chats,
+other brains and the chat being answered are all left out, and recall must never break a turn.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -11,83 +13,114 @@ from pathlib import Path
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-recall-')
 
-import chat_recall as cr  # noqa: E402
+import chat_recall  # noqa: E402
 import sessions  # noqa: E402
 
-fails = []
+failures = []
+TOPIC = 'landing page nước mắm Phan Thiết'
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
 store = sessions.SessionStore(Path(tempfile.mkdtemp()) / 's.sqlite3')
-old = store.create_session(brain='shop', channel='web', title='Landing nước mắm')
-store.append_message(
-    old, 'user', 'Làm landing page nước mắm Phan Thiết, màu cam, nút đặt hàng Zalo'
-)
-store.append_message(
-    old, 'assistant', 'Đã dựng landing page nước mắm Phan Thiết với nút đặt hàng qua Zalo.'
-)
-team = store.create_session(brain='shop', channel='team:abc', title='Team')
-store.append_message(team, 'user', 'Landing page nước mắm Phan Thiết bản team bí mật')
-bot = store.create_session(brain='shop', channel='chatbot:xyz', title='Khách')
-store.append_message(bot, 'user', 'Khách hỏi landing page nước mắm Phan Thiết giá bao nhiêu')
-other_brain = store.create_session(brain='khac', channel='web', title='Khác')
-store.append_message(other_brain, 'user', 'landing page nước mắm Phan Thiết ở brain khác')
-cur = store.create_session(brain='shop', channel='web', title='Mới')
 
-hits = cr.recall(
-    store, 'làm tiếp landing page nước mắm hôm trước nhé', brain='shop', current_sid=cur
+
+def seed_chat(brain, channel, title, *messages):
+    """Create a session and append (role, text) pairs to it; returns the session id."""
+    session_id = store.create_session(brain=brain, channel=channel, title=title)
+    for role, text in messages:
+        store.append_message(session_id, role, text)
+    return session_id
+
+
+# Created in this order on purpose: the earlier owner chat, then every kind that must be skipped,
+# and last the chat the owner is typing in now.
+earlier = seed_chat(
+    'shop',
+    'web',
+    'Landing nước mắm',
+    ('user', 'Làm landing page nước mắm Phan Thiết, màu cam, nút đặt hàng Zalo'),
+    ('assistant', 'Đã dựng landing page nước mắm Phan Thiết với nút đặt hàng qua Zalo.'),
 )
-check('finds the earlier owner chat', len(hits) == 1 and hits[0]['session_id'] == old)
+team_room = seed_chat(
+    'shop', 'team:abc', 'Team', ('user', 'Landing page nước mắm Phan Thiết bản team bí mật')
+)
+customer_chat = seed_chat(
+    'shop',
+    'chatbot:xyz',
+    'Khách',
+    ('user', 'Khách hỏi landing page nước mắm Phan Thiết giá bao nhiêu'),
+)
+foreign_brain = seed_chat(
+    'khac', 'web', 'Khác', ('user', 'landing page nước mắm Phan Thiết ở brain khác')
+)
+current = seed_chat('shop', 'web', 'Mới')
+
+found = chat_recall.recall(
+    store, 'làm tiếp landing page nước mắm hôm trước nhé', brain='shop', current_sid=current
+)
+found_ids = [hit['session_id'] for hit in found]
+check('finds the earlier owner chat', len(found) == 1 and found_ids[0] == earlier)
 check(
     'team and chatbot chats never feed recall',
-    all(h['session_id'] not in (team, bot) for h in hits),
+    not any(sid in (team_room, customer_chat) for sid in found_ids),
 )
-check('other brain not searched', all(h['session_id'] != other_brain for h in hits))
+check('other brain not searched', foreign_brain not in found_ids)
+
+
+# Asking from inside the earlier chat itself: either nothing comes back, or nothing from that chat.
+def recall_inside_earlier():
+    return chat_recall.recall(store, TOPIC, brain='shop', current_sid=earlier)
+
+
 check(
     'current chat excluded',
-    not cr.recall(store, 'landing page nước mắm Phan Thiết', brain='shop', current_sid=old)
-    or all(
-        h['session_id'] != old
-        for h in cr.recall(store, 'landing page nước mắm Phan Thiết', brain='shop', current_sid=old)
-    ),
+    not recall_inside_earlier()
+    or all(hit['session_id'] != earlier for hit in recall_inside_earlier()),
 )
-check('short message gets nothing', cr.recall(store, 'ok nhé', brain='shop', current_sid=cur) == [])
-b = cr.block(hits)
+check(
+    'short message gets nothing',
+    chat_recall.recall(store, 'ok nhé', brain='shop', current_sid=current) == [],
+)
+
+block = chat_recall.block(found)
 check(
     'block fenced and labelled as data',
-    b.startswith('[' + cr.BLOCK_TITLE) and 'dữ liệu' in b and b.endswith(']\n\n'),
+    block.startswith('[' + chat_recall.BLOCK_TITLE)
+    and 'dữ liệu' in block
+    and block.endswith(']\n\n'),
 )
-check('excerpt markers removed', '>>>' not in b and '<<<' not in b)
-check('empty hits give no block', cr.block([]) == '')
-check(
-    'terms drop stop words and fold marks',
-    'nuoc' in cr.terms('Làm giúp nước mắm') and 'giup' not in cr.terms('Làm giúp nước mắm'),
-)
+check('excerpt markers removed', '>>>' not in block and '<<<' not in block)
+check('empty hits give no block', chat_recall.block([]) == '')
+
+search_terms = chat_recall.terms('Làm giúp nước mắm')
+check('terms drop stop words and fold marks', 'nuoc' in search_terms and 'giup' not in search_terms)
+
+owner_channels = ('', 'agent:lan')
+other_channels = ('team:1', 'chatbot:1', 'zalo:1')
 check(
     'owner channels only',
-    cr.allowed_channel('')
-    and cr.allowed_channel('agent:lan')
-    and not cr.allowed_channel('team:1')
-    and not cr.allowed_channel('chatbot:1')
-    and not cr.allowed_channel('zalo:1'),
+    all(chat_recall.allowed_channel(ch) for ch in owner_channels)
+    and not any(chat_recall.allowed_channel(ch) for ch in other_channels),
 )
 
 
-class Broken:
-    def search(self, *a, **k):
+class LockedStore:
+    """A store whose search always fails, as a locked SQLite file would."""
+
+    def search(self, *_args, **_kwargs):
         raise RuntimeError('db locked')
 
 
 check(
     'a search error never breaks the turn',
-    cr.recall(Broken(), 'landing page nước mắm Phan Thiết', brain='shop') == [],
+    chat_recall.recall(LockedStore(), TOPIC, brain='shop') == [],
 )
 
 print()
-print('FAIL' if fails else 'PASS', f'({len(fails)} failed)')
-raise SystemExit(1 if fails else 0)
+print('FAIL' if failures else 'PASS', f'({len(failures)} failed)')
+raise SystemExit(1 if failures else 0)

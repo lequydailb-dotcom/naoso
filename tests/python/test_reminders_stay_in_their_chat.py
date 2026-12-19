@@ -1,12 +1,13 @@
-"""Lịch và thẻ "Nhắc hẹn" của việc nền không lạc vào khung chat chẳng liên quan.
+"""Lịch hẹn và thẻ "Nhắc hẹn" do việc nền tạo ra không được rơi vào một khung chat không liên quan.
 
     python tests/python/test_reminders_stay_in_their_chat.py
 
-Đang hỏi chuyện trong một khung chat, thì một luồng việc nền của một đơn hàng tạo lịch nhắc thanh toán. Khung chat đó nhận:
-1. các dòng "Đã tạo lịch: ... · Hoàn tác" (change_receipt chụp CẢ brain trước và sau lượt chat, nên lịch
-   việc nền tạo trong lúc đó bị tính là của lượt chat);
-2. rồi tới giờ, các thẻ "Nhắc hẹn" (tool naota_schedule không có ngữ cảnh lượt nên hỏi sổ lượt đang chạy,
-   và sổ đoán người nhận là khung chat DUY NHẤT đang chạy trên brain, tức khung chat của chủ).
+Tình huống gặp thật: chủ đang hỏi chuyện trong một khung chat thì một luồng việc nền của đơn hàng
+tạo lịch nhắc thanh toán. Khung chat đó nhận nhầm hai thứ:
+1. dòng "Đã tạo lịch: ... · Hoàn tác", vì change_receipt chụp cả brain trước và sau lượt chat nên
+   lịch việc nền tạo giữa chừng bị tính cho lượt chat;
+2. tới giờ thì thêm thẻ "Nhắc hẹn", vì tool naota_schedule không có ngữ cảnh lượt nên hỏi sổ lượt
+   đang chạy, và sổ đoán người nhận là khung chat duy nhất đang chạy trên brain, tức khung của chủ.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -14,249 +15,186 @@ import json
 import os
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-lac-khung-state-'))
 
-import change_receipt as cr  # noqa: E402
-import luot_dang_chay as ldc  # noqa: E402
+import change_receipt  # noqa: E402
+import luot_dang_chay  # noqa: E402
 import memory_control  # noqa: E402
 import turn_context  # noqa: E402
 
-fails = []
+failed_labels = []
 
 
-def check(ten, dk, them=''):
-    print(('ok   ' if dk else 'FAIL ') + ten + ('' if dk or not them else f'  [{them}]'))
-    if not dk:
-        fails.append(ten)
+def check(name, condition, detail=''):
+    suffix = '' if condition or not detail else f'  [{detail}]'
+    print(('ok   ' if condition else 'FAIL ') + name + suffix)
+    if not condition:
+        failed_labels.append(name)
 
 
-def reset_spans():
+def clear_writer_spans():
     with memory_control._LOCK:
         memory_control._WRITER_SPANS.clear()
 
 
-A = tempfile.mkdtemp(prefix='brainA-')
+@contextmanager
+def bound_turn(channel, **fields):
+    token = turn_context.bind(turn_context.make(channel, **fields))
+    try:
+        yield
+    finally:
+        turn_context.reset(token)
 
-# ---- 1. Sổ lượt đang chạy không còn đoán bừa ----
-ldc._DANG.clear()
-reset_spans()
-k = ldc.bat_dau('web:chat-google', A)
+
+def guess(brain):
+    return luot_dang_chay.doan_chat_id(brain)
+
+
+brain_a = tempfile.mkdtemp(prefix='brainA-')
+
+# --- 1. Sổ lượt đang chạy thôi đoán mò ----------------------------------------------------------
+luot_dang_chay._DANG.clear()
+clear_writer_spans()
+running = luot_dang_chay.bat_dau('web:chat-google', brain_a)
 check(
-    'không ngữ cảnh, không việc nền: vẫn đoán được như cũ (engine chưa mang khoá lượt)',
-    ldc.doan_chat_id(A) == 'web:chat-google',
+    'không có ngữ cảnh, không có việc nền: vẫn đoán như trước (engine chưa mang khoá lượt)',
+    guess(brain_a) == 'web:chat-google',
 )
-with memory_control.background_writer(A, 'full'):
+with memory_control.background_writer(brain_a, 'full'):
     check(
-        'brain đang chạy việc nền: KHÔNG đoán khung chat chủ đang mở',
-        ldc.doan_chat_id(A) == '',
-        ldc.doan_chat_id(A),
+        'brain có việc nền đang ghi: không đoán ra khung chat chủ đang mở',
+        guess(brain_a) == '',
+        guess(brain_a),
     )
-    check('doan_luot cũng không mượn lượt chat lúc đó', ldc.doan_luot(A) is None)
-check('việc nền xong thì đoán lại được', ldc.doan_chat_id(A) == 'web:chat-google')
-with memory_control.background_writer(A, 'suggest'):
+    check('doan_luot cũng không mượn lượt chat lúc ấy', luot_dang_chay.doan_luot(brain_a) is None)
+check('việc nền xong thì lại đoán được', guess(brain_a) == 'web:chat-google')
+with memory_control.background_writer(brain_a, 'suggest'):
     check(
-        'loop chỉ đọc (suggest) không đánh dấu, không chặn',
-        ldc.doan_chat_id(A) == 'web:chat-google',
+        'loop chỉ đọc (suggest) không đánh dấu nên không chặn', guess(brain_a) == 'web:chat-google'
     )
 
-tok = turn_context.bind(turn_context.make('kanban', chat_id='', job='kanban:t1'))
-try:
+with bound_turn('kanban', chat_id='', job='kanban:t1'):
     check(
-        'lượt Kanban không giao từ chat: không mượn khung chat đang chạy', ldc.doan_chat_id(A) == ''
+        'lượt Kanban không xuất phát từ chat: không mượn khung chat đang chạy', guess(brain_a) == ''
     )
-finally:
-    turn_context.reset(tok)
-tok = turn_context.bind(turn_context.make('reminder', chat_id='web:chat-shop', job='r1'))
-try:
-    check('lượt nhắc hẹn: không mượn khung chat đang chạy', ldc.doan_chat_id(A) == '')
-finally:
-    turn_context.reset(tok)
-tok = turn_context.bind(turn_context.make('zalo', sender_id='u1', chat_id='g1'))
-try:
-    check('lượt chatbot Zalo: không mượn khung chat dashboard', ldc.doan_chat_id(A) == '')
-finally:
-    turn_context.reset(tok)
-tok = turn_context.bind(turn_context.make('dashboard', chat_id='s9', la_chu=True, session_id='s9'))
-try:
-    check('lượt dashboard: đúng khung của nó, không đoán', ldc.doan_chat_id(A) == 'web:s9')
-finally:
-    turn_context.reset(tok)
-ldc.ket_thuc(k)
+with bound_turn('reminder', chat_id='web:chat-shop', job='r1'):
+    check('lượt nhắc hẹn: không mượn khung chat đang chạy', guess(brain_a) == '')
+with bound_turn('zalo', sender_id='u1', chat_id='g1'):
+    check('lượt chatbot Zalo: không mượn khung chat dashboard', guess(brain_a) == '')
+with bound_turn('dashboard', chat_id='s9', la_chu=True, session_id='s9'):
+    check(
+        'lượt dashboard: dùng đúng khung của chính nó, không phải đoán', guess(brain_a) == 'web:s9'
+    )
+luot_dang_chay.ket_thuc(running)
 
-# ---- 2. naota_schedule: lịch của việc nền không mang chat_id của khung chat chủ ----
+# --- 2. naota_schedule: lịch của việc nền không nhận chat_id của khung chat chủ -------------------
 import importlib.util  # noqa: E402
 
-spec = importlib.util.spec_from_file_location(
-    'naota_schedule_plugin', str(Path(ROOT) / 'system' / 'plugins' / 'naota-schedule' / 'plugin.py')
-)
-plugin = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plugin)
-k = ldc.bat_dau('web:chat-google', A)
-with memory_control.background_writer(A, 'full'):
+plugin_file = Path(ROOT) / 'system' / 'plugins' / 'naota-schedule' / 'plugin.py'
+spec = importlib.util.spec_from_file_location('naota_schedule_plugin', str(plugin_file))
+schedule_plugin = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(schedule_plugin)
+running = luot_dang_chay.bat_dau('web:chat-google', brain_a)
+with memory_control.background_writer(brain_a, 'full'):
+    origin = schedule_plugin._turn_origin(brain_a)
     check(
-        'naota_schedule gọi trần trong lúc việc nền chạy: không gán khung chat chủ',
-        plugin._turn_origin(A)[0] == '',
-        plugin._turn_origin(A),
+        'naota_schedule gọi trơn khi việc nền đang chạy: không gán khung chat chủ',
+        origin[0] == '',
+        origin,
     )
-ldc.ket_thuc(k)
+luot_dang_chay.ket_thuc(running)
 
-# ---- 3. Dòng "Đã tạo lịch" chỉ tính việc của chính lượt chat ----
-reset_spans()
-root = Path(tempfile.mkdtemp(prefix='naota-receipt-lac-'))
-(root / 'Naota' / 'loops').mkdir(parents=True)
-rem_file = root / 'Naota' / 'reminders.json'
-rem_file.write_text(
-    json.dumps(
-        {
-            'reminders': [
-                {
-                    'id': 'r_fire',
-                    'status': 'pending',
-                    'label': 'Báo cáo 9h',
-                    'chat_id': 'web:me',
-                    'created_at': 1.0,
-                },
-                {
-                    'id': 'r_pause',
-                    'status': 'pending',
-                    'label': 'Tạm dừng',
-                    'chat_id': 'web:me',
-                    'created_at': 1.0,
-                },
-                {
-                    'id': 'r_bo',
-                    'status': 'pending',
-                    'label': 'Bỏ',
-                    'chat_id': 'web:me',
-                    'created_at': 1.0,
-                },
-            ]
-        }
-    ),
-    encoding='utf-8',
+# --- 3. Dòng "Đã tạo lịch" chỉ gồm việc của chính lượt chat ---------------------------------------
+clear_writer_spans()
+brain_root = Path(tempfile.mkdtemp(prefix='naota-receipt-lac-'))
+(brain_root / 'Naota' / 'loops').mkdir(parents=True)
+reminders_file = brain_root / 'Naota' / 'reminders.json'
+
+
+def job(job_id, status, label, chat_id, created_at):
+    return {
+        'id': job_id,
+        'status': status,
+        'label': label,
+        'chat_id': chat_id,
+        'created_at': created_at,
+    }
+
+
+def write_jobs(rows):
+    reminders_file.write_text(json.dumps({'reminders': rows}), encoding='utf-8')
+
+
+def receipt_keys(snapshot):
+    return {
+        (item['kind'], item['id']): item
+        for item in change_receipt.diff(snapshot, brain_root, 'web:me')
+    }
+
+
+write_jobs(
+    [
+        job('r_fire', 'pending', 'Báo cáo 9h', 'web:me', 1.0),
+        job('r_pause', 'pending', 'Tạm dừng', 'web:me', 1.0),
+        job('r_bo', 'pending', 'Bỏ', 'web:me', 1.0),
+    ]
 )
-snap = cr.snapshot(root)
+before = change_receipt.snapshot(brain_root)
 now = time.time()
-rows = [
-    {
-        'id': 'r_fire',
-        'status': 'done',
-        'label': 'Báo cáo 9h',
-        'chat_id': 'web:me',
-        'created_at': 1.0,
-    },
-    {
-        'id': 'r_pause',
-        'status': 'paused',
-        'label': 'Tạm dừng',
-        'chat_id': 'web:me',
-        'created_at': 1.0,
-    },
-    {'id': 'r_bo', 'status': 'cancelled', 'label': 'Bỏ', 'chat_id': 'web:me', 'created_at': 1.0},
-    {
-        'id': 'r_mine',
-        'status': 'pending',
-        'label': 'Nhắc tôi gọi khách',
-        'chat_id': 'web:me',
-        'created_at': now,
-    },
-    {
-        'id': 'r_other',
-        'status': 'pending',
-        'label': 'Nhắc chat khác',
-        'chat_id': 'web:khac',
-        'created_at': now,
-    },
-    {
-        'id': 'r_tg',
-        'status': 'pending',
-        'label': 'Nhắc qua Telegram',
-        'chat_id': '12345',
-        'created_at': now,
-    },
-]
-rem_file.write_text(json.dumps({'reminders': rows}), encoding='utf-8')
-by = {(i['kind'], i['id']): i for i in cr.diff(snap, root, 'web:me')}
-check('lịch chính chat này tạo: có dòng', ('reminder', 'r_mine') in by)
-check('lịch mang khung chat khác: không có dòng', ('reminder', 'r_other') not in by)
-check(
-    'lịch gửi Telegram chủ dặn trong lượt (không việc nền chạy): vẫn có dòng',
-    ('reminder', 'r_tg') in by,
+write_jobs(
+    [
+        job('r_fire', 'done', 'Báo cáo 9h', 'web:me', 1.0),
+        job('r_pause', 'paused', 'Tạm dừng', 'web:me', 1.0),
+        job('r_bo', 'cancelled', 'Bỏ', 'web:me', 1.0),
+        job('r_mine', 'pending', 'Nhắc tôi gọi khách', 'web:me', now),
+        job('r_other', 'pending', 'Nhắc chat khác', 'web:khac', now),
+        job('r_tg', 'pending', 'Nhắc qua Telegram', '12345', now),
+    ]
 )
-check("lịch tới giờ đã chạy xong không phải 'Đã gỡ'", ('reminder', 'r_fire') not in by)
-check("lịch tạm dừng không phải 'Đã gỡ'", ('reminder', 'r_pause') not in by)
-check("lịch chat này huỷ: vẫn là 'Đã gỡ'", by.get(('reminder', 'r_bo'), {}).get('act') == 'removed')
-
-# Đúng ca của chủ: việc nền của đơn POSCake tạo lịch (không chat_id, hoặc chat_id bị đoán sai) trong lúc lượt chạy.
-rem_file.write_text(
-    json.dumps(
-        {
-            'reminders': [
-                {
-                    'id': 'r_old',
-                    'status': 'pending',
-                    'label': 'Cũ',
-                    'chat_id': '',
-                    'created_at': 1.0,
-                }
-            ]
-        }
-    ),
-    encoding='utf-8',
-)
-snap = cr.snapshot(root)
-with memory_control.background_writer(root, 'full'):
-    t_bg = time.time()
-    rem_file.write_text(
-        json.dumps(
-            {
-                'reminders': [
-                    {
-                        'id': 'r_old',
-                        'status': 'pending',
-                        'label': 'Cũ',
-                        'chat_id': '',
-                        'created_at': 1.0,
-                    },
-                    {
-                        'id': 'r_pos',
-                        'status': 'pending',
-                        'label': 'Nhắc thanh toán đơn POSCake 3472',
-                        'chat_id': '',
-                        'created_at': t_bg,
-                    },
-                ]
-            }
-        ),
-        encoding='utf-8',
-    )
-    (root / 'Naota' / 'loops' / 'don-poscake.md').write_text(
-        '---\nname: Đơn POSCake\nowner_chat: \n---\n', encoding='utf-8'
-    )
-items = cr.diff(snap, root, 'web:me')
-check("lịch việc nền tạo trong lúc lượt chat chạy: KHÔNG lên dòng 'Đã tạo lịch'", not items, items)
-
-# Lịch chat tạo NGAY lúc việc nền chạy nhưng mang đúng khung chat này: vẫn là của chat này.
-snap = cr.snapshot(root)
-with memory_control.background_writer(root, 'full'):
-    data = json.loads(rem_file.read_text(encoding='utf-8'))
-    data['reminders'].append(
-        {
-            'id': 'r_me2',
-            'status': 'pending',
-            'label': 'Của tôi',
-            'chat_id': 'web:me',
-            'created_at': time.time(),
-        }
-    )
-    rem_file.write_text(json.dumps(data), encoding='utf-8')
-by = {(i['kind'], i['id']) for i in cr.diff(snap, root, 'web:me')}
+receipt = receipt_keys(before)
+check('lịch do chính chat này tạo: có dòng', ('reminder', 'r_mine') in receipt)
+check('lịch gắn với khung chat khác: không có dòng', ('reminder', 'r_other') not in receipt)
 check(
-    'lịch mang đúng khung chat này vẫn có dòng dù việc nền đang chạy', ('reminder', 'r_me2') in by
+    'lịch gửi qua Telegram chủ dặn trong lượt (không có việc nền): vẫn có dòng',
+    ('reminder', 'r_tg') in receipt,
+)
+check("lịch tới giờ đã chạy xong không bị tính là 'Đã gỡ'", ('reminder', 'r_fire') not in receipt)
+check("lịch tạm dừng không bị tính là 'Đã gỡ'", ('reminder', 'r_pause') not in receipt)
+check(
+    "lịch chat này huỷ vẫn là 'Đã gỡ'",
+    receipt.get(('reminder', 'r_bo'), {}).get('act') == 'removed',
+)
+
+# Đúng ca của chủ: việc nền của đơn POSCake tạo lịch (chat_id trống, hoặc đoán sai) khi lượt đang chạy.
+old_job = job('r_old', 'pending', 'Cũ', '', 1.0)
+write_jobs([old_job])
+before = change_receipt.snapshot(brain_root)
+with memory_control.background_writer(brain_root, 'full'):
+    background_time = time.time()
+    write_jobs(
+        [old_job, job('r_pos', 'pending', 'Nhắc thanh toán đơn POSCake 3472', '', background_time)]
+    )
+    loop_file = brain_root / 'Naota' / 'loops' / 'don-poscake.md'
+    loop_file.write_text('---\nname: Đơn POSCake\nowner_chat: \n---\n', encoding='utf-8')
+changes = change_receipt.diff(before, brain_root, 'web:me')
+check(
+    "lịch việc nền tạo khi lượt chat đang chạy: không hiện dòng 'Đã tạo lịch'", not changes, changes
+)
+
+# Lịch chat tạo đúng lúc việc nền chạy nhưng mang khung chat này thì vẫn là của chat này.
+before = change_receipt.snapshot(brain_root)
+with memory_control.background_writer(brain_root, 'full'):
+    stored = json.loads(reminders_file.read_text(encoding='utf-8'))
+    stored['reminders'].append(job('r_me2', 'pending', 'Của tôi', 'web:me', time.time()))
+    reminders_file.write_text(json.dumps(stored), encoding='utf-8')
+check(
+    'lịch mang đúng khung chat này vẫn có dòng dù việc nền đang chạy',
+    ('reminder', 'r_me2') in set(receipt_keys(before)),
 )
 
 print()
-print('ĐẠT' if not fails else f'TRƯỢT {len(fails)}: {fails}')
-raise SystemExit(1 if fails else 0)
+print('ĐẠT' if not failed_labels else f'TRƯỢT {len(failed_labels)}: {failed_labels}')
+raise SystemExit(1 if failed_labels else 0)

@@ -1,4 +1,9 @@
-"""Disposable Session authority and native preflight; synthetic candidates only."""
+"""Native preflight of a throwaway qualification Session.
+
+Every candidate here is synthetic. The registry review table, the static runtime
+observation and the release scan are replaced by fixed values; the Session, its
+encrypted stores and the Guardian objects themselves are the real ones.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -12,7 +17,6 @@ import shutil
 import subprocess
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -24,55 +28,92 @@ from test_improvement_native_sdk import pin
 from test_improvement_native_transport_v2 import fixture_manifest
 import test_improvement_native_transport_v2 as kernel
 
+LOOPBACK_ENDPOINT = 'http://127.0.0.1:15432'
+OWNED_PROFILE = 'claude-owned-images-v3'
+REVIEW_KEY_FIELDS = ('cli_version', 'cli_hash', 'sdk_version', 'profile_version', 'profile_hash')
+RUNTIME_FIELDS = ('cli_hash', 'sdk_version', 'profile_hash')
+
+EVIDENCE_ROWS_SQL = (
+    "SELECT COUNT(*) FROM improvement_events WHERE operation='native_preflight_evidence'"
+)
+AGENT_CALLS_SQL = 'SELECT COUNT(*) FROM agent_calls'
+
+
+def review_key(config, fingerprint):
+    """The tuple the reviewed-candidate registry is indexed by."""
+    identity = [config[field] for field in REVIEW_KEY_FIELDS]
+    return (sys.platform, *identity, fingerprint)
+
+
+def static_runtime(config):
+    """A runtime observation that matches `config` exactly."""
+    copied = {field: config[field] for field in RUNTIME_FIELDS}
+    return dict(platform=sys.platform, managed_policy='absent', **copied)
+
+
+def install_candidate_seams(case, key, review_hash, runtime, release):
+    """Pin review, runtime and release scan for the life of `case`.
+
+    The release scan hands out a fresh deep copy on each call, so later
+    in-place edits of `release` are seen by the next scan.
+    """
+    seams = (
+        patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {key: review_hash}),
+        patch.object(qs, '_runtime_identity', return_value=runtime),
+        patch.object(qs, 'observe_release', side_effect=lambda _pin: copy.deepcopy(release)),
+    )
+    for seam in seams:
+        seam.start()
+        case.addCleanup(seam.stop)
+
+
+def open_session(config, fingerprint):
+    return qs.QualificationSession.open(
+        pin=config,
+        endpoint=LOOPBACK_ENDPOINT,
+        expected_fingerprint=fingerprint,
+        lifetime_seconds=300,
+        maximum_queries=4,
+    )
+
+
+def scalar(store, sql):
+    with closing(store._conn()) as connection:
+        return connection.execute(sql).fetchone()[0]
+
+
+def sha256_of(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def no_host_api(reason):
+    """Any touch of the Windows host API fails the test with `reason`."""
+    return patch.object(transport, '_host_windows', side_effect=AssertionError(reason))
+
+
+def joined_blobs(session, hashes):
+    return b''.join(session.assets.blobs.read(session.principal.brain_id, h) for h in hashes)
+
 
 class QualificationNativeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.pin = pin()
-        self.pin['profile_version'] = 'claude-owned-images-v3'
-        self.runtime = dict(
-            platform=sys.platform,
-            cli_hash=self.pin['cli_hash'],
-            sdk_version=self.pin['sdk_version'],
-            profile_hash=self.pin['profile_hash'],
-            managed_policy='absent',
-        )
-        self.fingerprint, self.review = 'a' * 64, 'b' * 64
+        self.pin['profile_version'] = OWNED_PROFILE
+        self.runtime = static_runtime(self.pin)
+        self.fingerprint = 'a' * 64
+        self.review = 'b' * 64
         self.release = dict(
             version=1,
             fingerprint=self.fingerprint,
             content={'fixture': 'synthetic-candidate'},
-            manifests={kind: fixture_manifest(kind) for kind in ('guardian', 'trial')},
+            manifests={
+                'guardian': fixture_manifest('guardian'),
+                'trial': fixture_manifest('trial'),
+            },
         )
-        self.key = (
-            sys.platform,
-            *(
-                self.pin[k]
-                for k in (
-                    'cli_version',
-                    'cli_hash',
-                    'sdk_version',
-                    'profile_version',
-                    'profile_hash',
-                )
-            ),
-            self.fingerprint,
-        )
-        # Explicit fixed synthetic candidate/runtime/bootstrap metadata seams.
-        # Session, encrypted GoalStore/CallLedger and Guardian construction are real.
-        for seam in (
-            patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {self.key: self.review}),
-            patch.object(qs, '_runtime_identity', return_value=self.runtime),
-            patch.object(qs, 'observe_release', side_effect=lambda _: copy.deepcopy(self.release)),
-        ):
-            seam.start()
-            self.addCleanup(seam.stop)
-        self.session = qs.QualificationSession.open(
-            pin=self.pin,
-            endpoint='http://127.0.0.1:15432',
-            expected_fingerprint=self.fingerprint,
-            lifetime_seconds=300,
-            maximum_queries=4,
-        )
+        self.key = review_key(self.pin, self.fingerprint)
+        install_candidate_seams(self, self.key, self.review, self.runtime, self.release)
+        self.session = open_session(self.pin, self.fingerprint)
         self.addAsyncCleanup(self.cleanup_session)
 
     async def cleanup_session(self):
@@ -80,30 +121,27 @@ class QualificationNativeTests(unittest.IsolatedAsyncioTestCase):
             await self.session.aclose_native()
         self.session.cleanup()
 
-    async def test_live_authority_rejects_review_expiry_closed_and_foreign_assets_before_acquisition(
-        self,
-    ):
+    async def test_authority_refuses_stale_review_expiry_foreign_assets_and_close(self):
         session = self.session
-        with patch.object(
-            transport, '_host_windows', side_effect=AssertionError('early native API')
-        ):
-            with patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {}):
-                with self.assertRaises(PermissionError):
-                    session._assert_native_current()
-            with patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {self.key: 'c' * 64}):
-                with self.assertRaises(PermissionError):
-                    session._assert_native_current()
-            with patch.object(qs.time, 'time', return_value=session.scope()['deadline_at']):
+        swapped_attributes = {
+            'assets': object(),
+            'principal': object(),
+            '_root': session.root.parent,
+            'run_hash': 'f' * 64,
+            '_pin': {**self.pin, 'model': 'foreign'},
+        }
+        with no_host_api('early native API'):
+            # Missing review, then a review hash that no longer matches.
+            for table in ({}, {self.key: 'c' * 64}):
+                with patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', table):
+                    with self.assertRaises(PermissionError):
+                        session._assert_native_current()
+            deadline = session.scope()['deadline_at']
+            with patch.object(qs.time, 'time', return_value=deadline):
                 with self.assertRaisesRegex(PermissionError, 'expired'):
                     session._assert_native_current()
-            for name, value in (
-                ('assets', object()),
-                ('principal', object()),
-                ('_root', session.root.parent),
-                ('run_hash', 'f' * 64),
-                ('_pin', {**self.pin, 'model': 'foreign'}),
-            ):
-                with patch.object(session, name, value):
+            for attribute, replacement in swapped_attributes.items():
+                with patch.object(session, attribute, replacement):
                     with self.assertRaises(Exception):
                         session._assert_native_current()
             session.close()
@@ -111,68 +149,61 @@ class QualificationNativeTests(unittest.IsolatedAsyncioTestCase):
                 await session.verify_native()
         self.assertFalse(session._owners)
 
-    async def test_launch_reobserves_runtime_and_full_candidate_content_before_native_acquisition(
-        self,
-    ):
+    async def test_launch_rescans_release_and_runtime_before_any_native_work(self):
         scratch = self.session.root / 'preflight'
         scratch.mkdir()
-        for changed in (
-            {**self.release, 'fingerprint': 'f' * 64},
-            {**self.release, 'content': {'drift': True}},
-            {**self.release, 'manifests': {}},
-        ):
-            with patch.object(qs, 'observe_release', return_value=changed):
+        drifted = (
+            dict(self.release, fingerprint='f' * 64),
+            dict(self.release, content={'drift': True}),
+            dict(self.release, manifests={}),
+        )
+        for release in drifted:
+            with patch.object(qs, 'observe_release', return_value=release):
                 with self.assertRaisesRegex(PermissionError, 'source_drift'):
                     self.session._preflight_launch(scratch)
-        with patch.object(
-            qs, '_runtime_identity', return_value={**self.runtime, 'managed_policy': 'present'}
-        ):
+        managed = dict(self.runtime, managed_policy='present')
+        with patch.object(qs, '_runtime_identity', return_value=managed):
             with self.assertRaisesRegex(PermissionError, 'runtime_drift'):
                 self.session._preflight_launch(scratch)
         self.assertFalse(self.session._owners)
 
-    async def test_close_during_static_runtime_recheck_cannot_leave_authority_current(self):
-        def delayed(pin):
+    async def test_close_racing_the_runtime_recheck_still_refuses(self):
+        def close_then_observe(_pin):
             self.session.close()
             return self.runtime
 
-        with patch.object(qs, '_runtime_identity', side_effect=delayed):
+        with patch.object(qs, '_runtime_identity', side_effect=close_then_observe):
             with self.assertRaisesRegex(PermissionError, 'closed'):
                 self.session._assert_native_current()
 
-    async def test_review_replacement_during_static_recheck_cannot_leave_authority_current(self):
-        original = registry.REVIEWED_QUALIFICATION_CANDIDATES
-        self.addCleanup(setattr, registry, 'REVIEWED_QUALIFICATION_CANDIDATES', original)
+    async def test_review_dropped_during_runtime_recheck_still_refuses(self):
+        saved = registry.REVIEWED_QUALIFICATION_CANDIDATES
+        self.addCleanup(setattr, registry, 'REVIEWED_QUALIFICATION_CANDIDATES', saved)
 
-        def delayed(pin):
+        def drop_review_then_observe(_pin):
             registry.REVIEWED_QUALIFICATION_CANDIDATES = {}
             return self.runtime
 
-        with patch.object(qs, '_runtime_identity', side_effect=delayed):
+        with patch.object(qs, '_runtime_identity', side_effect=drop_review_then_observe):
             with self.assertRaisesRegex(PermissionError, 'unreviewed'):
                 self.session._assert_native_current()
 
-    async def test_qualification_parent_cannot_enter_production_adapter_or_query_paths_or_replay(
-        self,
-    ):
+    async def test_qualification_boundary_is_one_shot_and_closed_to_product_paths(self):
         boundary = parent.NativeParentBoundary.for_qualification(self.session)
+        product_execute = dict(
+            adapter=object(),
+            workspace_root='x',
+            brain_id='x',
+            before_engine_start=None,
+            system_prompt='',
+            tool_policy='pinned_skill',
+            on_closing_observations=None,
+        )
         with self.assertRaisesRegex(PermissionError, 'product_forbidden'):
             await boundary.verify(object())
         with self.assertRaisesRegex(PermissionError, 'product_forbidden'):
-            await anext(
-                boundary.execute(
-                    'trial',
-                    {},
-                    {},
-                    adapter=object(),
-                    workspace_root='x',
-                    brain_id='x',
-                    before_engine_start=None,
-                    system_prompt='',
-                    tool_policy='pinned_skill',
-                    on_closing_observations=None,
-                )
-            )
+            await anext(boundary.execute('trial', {}, {}, **product_execute))
+        # The Session has already handed out its single boundary.
         with self.assertRaisesRegex(PermissionError, 'already_used'):
             await self.session.verify_native()
         with self.assertRaisesRegex(PermissionError, 'already_used'):
@@ -180,166 +211,265 @@ class QualificationNativeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):
             qs.QualificationPreflight(object(), {})
 
-    async def test_technical_auth_is_diagnostic_preserved_and_subscription_contamination_refuses(
-        self,
-    ):
+    async def test_unknown_technical_auth_passes_and_subscription_markers_refuse(self):
         from improvement_qualification_protocol import validate_technical_observation
 
-        observed = dict(
+        observed = {field: self.pin[field] for field in ('cli_version', *RUNTIME_FIELDS)}
+        observed.update(
             platform='win32',
             managed_policy='absent',
-            cli_version=self.pin['cli_version'],
-            **{name: self.pin[name] for name in ('cli_hash', 'sdk_version', 'profile_hash')},
             auth=dict(logged_in=False, method='unknown-fixture-label', provider=None, plan=None),
         )
-        value = validate_technical_observation(observed, pin=self.pin)
-        self.assertEqual(value, observed)
-        self.assertIsNot(value, observed)
-        for change in ({'method': 'claude.ai'}, {'plan': 'max'}):
+        accepted = validate_technical_observation(observed, pin=self.pin)
+        self.assertEqual(accepted, observed)
+        self.assertIsNot(accepted, observed)
+        for subscription_hint in ({'method': 'claude.ai'}, {'plan': 'max'}):
+            tainted = {**observed, 'auth': {**observed['auth'], **subscription_hint}}
             with self.assertRaises(PermissionError):
-                validate_technical_observation(
-                    {**observed, 'auth': {**observed['auth'], **change}}, pin=self.pin
-                )
-        for name in (
+                validate_technical_observation(tainted, pin=self.pin)
+        pinned_fields = (
             'platform',
             'managed_policy',
             'cli_hash',
             'cli_version',
             'sdk_version',
             'profile_hash',
-        ):
+        )
+        for field in pinned_fields:
             with self.assertRaises(ValueError):
-                validate_technical_observation({**observed, name: 'changed'}, pin=self.pin)
+                validate_technical_observation({**observed, field: 'changed'}, pin=self.pin)
 
-    async def test_startup3_and_malformed_mixed_routes_never_emit_v1_in_either_entrypoint(self):
-        for name in ('improvement_worker.py', 'improvement_operation_worker.py'):
-            for value in (
-                {'version': 3, 'type': 'startup3'},
-                {'version': 2, 'type': 'startup3'},
-                {'version': 3, 'type': 'startup2'},
-                {'version': 3, 'type': 'request'},
-            ):
+    async def test_worker_entrypoints_exit_silently_on_startup3_and_mixed_frames(self):
+        frames = (
+            {'version': 3, 'type': 'startup3'},
+            {'version': 2, 'type': 'startup3'},
+            {'version': 3, 'type': 'startup2'},
+            {'version': 3, 'type': 'request'},
+        )
+        for entrypoint in ('improvement_worker.py', 'improvement_operation_worker.py'):
+            command = [sys.executable, '-I', '-S', '-B', str(SERVER / entrypoint)]
+            for frame in frames:
                 child = await asyncio.to_thread(
                     subprocess.run,
-                    [sys.executable, '-I', '-S', '-B', str(SERVER / name)],
-                    input=json.dumps(value).encode() + b'\n',
+                    command,
+                    input=json.dumps(frame).encode() + b'\n',
                     capture_output=True,
                     timeout=10,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 )
+                # Exit 1 with nothing on stdout: no v1 reply is ever written.
                 self.assertEqual(child.returncode, 1)
                 self.assertEqual(child.stdout, b'')
 
     @unittest.skipUnless(os.name == 'nt', 'Guardian capability fixture uses Windows manifests')
-    async def test_session_consumes_real_parent_owner_before_first_native_acquisition(self):
-        # The fixture is already a valid DB/run and actual Guardian, not a symbol assertion.
-        with closing(self.session.assets.store._conn()) as conn:
-            self.assertEqual(
-                conn.execute('SELECT COUNT(*) FROM improvement_events').fetchone()[0], 1
-            )
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 0)
+    async def test_session_registers_real_owner_before_the_first_native_acquisition(self):
+        # The setUp Session already wrote its run event and no agent call.
+        store = self.session.assets.store
+        self.assertEqual(scalar(store, 'SELECT COUNT(*) FROM improvement_events'), 1)
+        self.assertEqual(scalar(store, AGENT_CALLS_SQL), 0)
 
-        async def persist(joined):
+        async def refuse_persist(joined):
             raise AssertionError('fixture construction must not persist')
 
+        invocations = [
+            dict(purpose='adapter_version', nonce='2' * 64),
+            dict(purpose='auth_status', nonce='3' * 64),
+        ]
         probe = transport.GuardianSessionV2(
             self.release['manifests']['guardian'],
             dict(version=1, bootstrap=self.release['manifests']['trial'], scratch=r'C:\scratch'),
             image_policy=dict(version=1, path=self.pin['cli_path'], sha256=self.pin['cli_hash']),
             fences=[r'C:\scratch\a.lock', r'C:\scratch\b.lock'],
             launch_nonce='1' * 64,
-            invocations=[
-                dict(purpose=k, nonce=str(i + 2) * 64)
-                for i, k in enumerate(('adapter_version', 'auth_status'))
-            ],
-            persist_before_allow=persist,
+            invocations=invocations,
+            persist_before_allow=refuse_persist,
         )
+        # Building a Guardian alone acquires nothing.
         self.assertIsNone(probe._api)
         await probe.aclose()
         self.assertTrue(probe.closed)
-        acquired = []
 
-        def acquisition(owner):
+        seen_owners = []
+
+        def stop_at_acquisition(owner):
             self.assertIn(owner, self.session._owners)
             self.assertIs(self.session._native_boundaries[owner]._guardian, owner)
-            self.assertEqual(
-                owner._startup_seed['qualification']['run_hash'], self.session.run_hash
-            )
-            acquired.append(owner)
+            seed = owner._startup_seed['qualification']
+            self.assertEqual(seed['run_hash'], self.session.run_hash)
+            seen_owners.append(owner)
             raise OSError('engineering_before_native_acquisition')
 
-        original = transport.GuardianSessionV2._prepare_guards
-        with patch.object(transport.GuardianSessionV2, '_prepare_guards', acquisition):
+        with patch.object(transport.GuardianSessionV2, '_prepare_guards', stop_at_acquisition):
             with self.assertRaises(OSError):
                 await self.session.verify_native()
-        self.assertEqual(len(acquired), 1)
-        self.assertTrue(acquired[0].closed)
+        self.assertEqual(len(seen_owners), 1)
+        self.assertTrue(seen_owners[0].closed)
         self.assertFalse(self.session._owners)
-        with closing(self.session.assets.store._conn()) as conn:
-            self.assertEqual(
-                conn.execute(
-                    "SELECT COUNT(*) FROM improvement_events WHERE operation='native_preflight_evidence'"
-                ).fetchone()[0],
-                1,
-            )
+        self.assertEqual(scalar(store, EVIDENCE_ROWS_SQL), 1)
 
 
-# Engineering capture seam: real inert cmd.exe CREATE/image ACK, real SDK
-# constructor/_fixed/preflight, synthetic fixed stdout/argument observations.
-# This is ownership evidence, never installed selected CLI qualification.
+# Prepended to the guarded copy of improvement_worker.py. The native SDK keeps
+# its real constructor and preflight, but every process it would open becomes
+# an inert `cmd.exe /d /c exit 0` created with the real flags, and its stdout is
+# replaced by a fixed version line or auth reply. This proves ownership of the
+# processes only; it never qualifies an installed CLI.
 _CAPTURE_FIXTURE = r"""
-import builtins,sys,os,asyncio,json,subprocess
+import builtins
+import sys
+import os
+import asyncio
+import json
+import subprocess
 from types import SimpleNamespace
-original_import=builtins.__import__
-class EndOfStream(Exception): pass
-class Output:
- def __init__(self,data): self.data=data
- async def receive(self,maximum=65536):
-  if self.data is None: raise EndOfStream
-  data,self.data=self.data,None
-  if not data: raise EndOfStream
-  return data
-class InertProcess:
- def __init__(self,p,data):self.p=p;self.pid=p.pid;self.stdout=Output(data);self.stderr=Output(b'')
- async def wait(self):return await asyncio.to_thread(self.p.wait)
- async def aclose(self):
-  await self.wait()
-  for stream in (self.p.stdin,self.p.stdout,self.p.stderr):
-   if stream is not None:stream.close()
-  self.p._handle.Close()
-async def forbidden(*a,**k):raise AssertionError('fixture default opener forbidden')
-configured=False
-def install(name,*args,**kwargs):
- global configured
- module=original_import(name,*args,**kwargs)
- if name=='improvement_native_sdk' and not configured:
-  configured=True
-  assert os.environ.get('ANTHROPIC_API_KEY')=='naota-native-qualification-dummy'
-  from improvement_native_capture import NativeDebugInvocation as RealCapture
-  class FixedCapture:
-   def __init__(self,opener,**options):self.options=options;self.owner=None
-   async def __aenter__(self):return self
-   async def open_process(self,argv,**kwargs):
-    data=(b'2.1.99 (inert capture fixture)\n' if argv[1:]==['--version'] else
-     json.dumps(dict(loggedIn=False,authMethod='fixture-unknown',apiProvider=None,subscriptionType=None)).encode())
-    expected=(None,subprocess.list2cmdline(argv),None,None,True,0x08000006,kwargs['env'],kwargs['cwd'],None)
-    def validate(actual):
-     assert actual[5]==0x08000006 and actual[6]==kwargs['env'] and actual[7]==kwargs['cwd']
-     return self.options['validate_create'](expected)
-    async def inert(command,**opts):
-     p=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
-      creationflags=opts['creationflags'],env=opts['env'],cwd=opts['cwd'])
-     return InertProcess(p,data)
-    self.owner=RealCapture(inert,**{**self.options,'validate_create':validate})
-    await self.owner.__aenter__()
-    return await self.owner.open_process([argv[0],'/d','/c','exit 0'],**kwargs)
-   async def aclose(self):
-    if self.owner is not None:await self.owner.aclose()
-  module.NativeDebugInvocation=FixedCapture
-  module.NativeInvocationSet._sdk=lambda self:SimpleNamespace(anyio=SimpleNamespace(EndOfStream=EndOfStream,open_process=forbidden))
- return module
-builtins.__import__=install
+
+_real_import = builtins.__import__
+
+
+class _StreamEnd(Exception):
+    pass
+
+
+class _OneShotStream:
+    def __init__(self, payload):
+        self.payload = payload
+
+    async def receive(self, maximum=65536):
+        if self.payload is None:
+            raise _StreamEnd
+        payload, self.payload = self.payload, None
+        if not payload:
+            raise _StreamEnd
+        return payload
+
+
+class _InertChild:
+    def __init__(self, popen, payload):
+        self.p = popen
+        self.pid = popen.pid
+        self.stdout = _OneShotStream(payload)
+        self.stderr = _OneShotStream(b'')
+
+    async def wait(self):
+        return await asyncio.to_thread(self.p.wait)
+
+    async def aclose(self):
+        await self.wait()
+        for pipe in (self.p.stdin, self.p.stdout, self.p.stderr):
+            if pipe is not None:
+                pipe.close()
+        self.p._handle.Close()
+
+
+async def _refuse_default_opener(*args, **kwargs):
+    raise AssertionError('fixture default opener forbidden')
+
+
+_capture_installed = False
+
+
+def _fixed_reply(argv):
+    if argv[1:] == ['--version']:
+        return b'2.1.99 (inert capture fixture)\n'
+    status = dict(loggedIn=False, authMethod='fixture-unknown', apiProvider=None, subscriptionType=None)
+    return json.dumps(status).encode()
+
+
+def _patched_import(name, *args, **kwargs):
+    global _capture_installed
+    module = _real_import(name, *args, **kwargs)
+    if name != 'improvement_native_sdk' or _capture_installed:
+        return module
+    _capture_installed = True
+    assert os.environ.get('ANTHROPIC_API_KEY') == 'naota-native-qualification-dummy'
+    from improvement_native_capture import NativeDebugInvocation as RealCapture
+
+    class FixedCapture:
+        def __init__(self, opener, **options):
+            self.options = options
+            self.owner = None
+
+        async def __aenter__(self):
+            return self
+
+        async def open_process(self, argv, **kwargs):
+            payload = _fixed_reply(argv)
+            expected = (None, subprocess.list2cmdline(argv), None, None, True, 0x08000006,
+                        kwargs['env'], kwargs['cwd'], None)
+
+            def validate(actual):
+                assert actual[5] == 0x08000006
+                assert actual[6] == kwargs['env'] and actual[7] == kwargs['cwd']
+                return self.options['validate_create'](expected)
+
+            async def inert(command, **opts):
+                popen = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=opts['creationflags'],
+                    env=opts['env'],
+                    cwd=opts['cwd'],
+                )
+                return _InertChild(popen, payload)
+
+            self.owner = RealCapture(inert, **{**self.options, 'validate_create': validate})
+            await self.owner.__aenter__()
+            return await self.owner.open_process([argv[0], '/d', '/c', 'exit 0'], **kwargs)
+
+        async def aclose(self):
+            if self.owner is not None:
+                await self.owner.aclose()
+
+    module.NativeDebugInvocation = FixedCapture
+    module.NativeInvocationSet._sdk = lambda self: SimpleNamespace(
+        anyio=SimpleNamespace(EndOfStream=_StreamEnd, open_process=_refuse_default_opener)
+    )
+    return module
+
+
+builtins.__import__ = _patched_import
 """
+
+# Copied unchanged from server/ into the guarded source folder.
+KERNEL_SOURCE_COPIES = (
+    'winproc.py',
+    'improvement_native_worker.py',
+    'improvement_native_sdk.py',
+    'improvement_query_dispatch.py',
+    'improvement_qualification_protocol.py',
+    'improvement_qualification_environment.py',
+)
+
+# Stand-in improvement_claude.py: a fixed, matching runtime observation.
+RUNTIME_STUB = (
+    'import sys\n'
+    '\n'
+    'def _runtime_identity(pin):\n'
+    '    fields = ("cli_hash", "sdk_version", "profile_hash")\n'
+    '    return dict(platform=sys.platform, managed_policy="absent", **{f: pin[f] for f in fields})\n'
+)
+
+# Which refusal each late revocation must surface.
+REVOCATION_MESSAGES = {'close': 'closed', 'review': 'unreviewed', 'expiry': 'expired'}
+
+DECISION_AND_TRACE_SQL = (
+    'SELECT operation,event_key,result_json FROM improvement_events '
+    "WHERE operation IN ('native_image_decision','native_preflight_evidence') ORDER BY rowid"
+)
+
+
+def guarded_worker_source():
+    text = (SERVER / 'improvement_worker.py').read_text(encoding='utf-8')
+    return _CAPTURE_FIXTURE + '\n' + text.replace('from __future__ import annotations', '')
+
+
+def store_snapshot(session):
+    """Decision/trace rows plus the agent call count, read in one connection."""
+    with closing(session.assets.store._conn()) as connection:
+        rows = tuple(tuple(row) for row in connection.execute(DECISION_AND_TRACE_SQL))
+        calls = connection.execute(AGENT_CALLS_SQL).fetchone()[0]
+    return rows, calls
 
 
 @unittest.skipUnless(os.name == 'nt', 'actual Windows guardian/worker/image kernel capabilities')
@@ -347,84 +477,36 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
     cleanup_diagnostic = kernel.HostGuardianWindowsTests.cleanup_diagnostic
     persist = kernel.HostGuardianWindowsTests.persist
 
+    # asyncSetUp and cleanup are also borrowed unbound by
+    # test_improvement_qualification_query, so they only use module helpers.
     async def asyncSetUp(self):
         self.qualification = None
         await kernel.HostGuardianWindowsTests.asyncSetUp(self)
-        for name in (
-            'winproc.py',
-            'improvement_native_worker.py',
-            'improvement_native_sdk.py',
-            'improvement_query_dispatch.py',
-            'improvement_qualification_protocol.py',
-            'improvement_qualification_environment.py',
-        ):
+        for name in KERNEL_SOURCE_COPIES:
             shutil.copyfile(SERVER / name, self.source / name)
-        # Fixed synthetic static runtime seam inside the guarded fixture bootstrap.
-        (self.source / 'improvement_claude.py').write_text(
-            'import sys\ndef _runtime_identity(pin):\n return dict(platform=sys.platform, managed_policy="absent",'
-            ' **{name:pin[name] for name in ("cli_hash","sdk_version","profile_hash")})\n',
-            encoding='utf-8',
-        )
+        (self.source / 'improvement_claude.py').write_text(RUNTIME_STUB, encoding='utf-8')
         (self.source / 'improvement_worker.py').write_text(
-            _CAPTURE_FIXTURE
-            + '\n'
-            + (SERVER / 'improvement_worker.py')
-            .read_text(encoding='utf-8')
-            .replace('from __future__ import annotations', ''),
-            encoding='utf-8',
+            guarded_worker_source(), encoding='utf-8'
         )
         self.guardian['source']['files'] = {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in self.source.iterdir()
+            path.name: sha256_of(path) for path in self.source.iterdir()
         }
         self.config = pin()
         self.config.update(
             cli_path=str(self.selected),
-            cli_hash=hashlib.sha256(self.selected.read_bytes()).hexdigest(),
-            profile_version='claude-owned-images-v3',
+            cli_hash=sha256_of(self.selected),
+            profile_version=OWNED_PROFILE,
         )
-        self.static = dict(
-            platform=sys.platform,
-            managed_policy='absent',
-            **{name: self.config[name] for name in ('cli_hash', 'sdk_version', 'profile_hash')},
-        )
+        self.static = static_runtime(self.config)
         self.candidate = dict(
             version=1,
             fingerprint='a' * 64,
             content={'engineering': 'guarded-inert-bootstrap'},
             manifests={'guardian': self.guardian, 'trial': self.policy['bootstrap']},
         )
-        self.candidate_key = (
-            sys.platform,
-            *(
-                self.config[k]
-                for k in (
-                    'cli_version',
-                    'cli_hash',
-                    'sdk_version',
-                    'profile_version',
-                    'profile_hash',
-                )
-            ),
-            self.candidate['fingerprint'],
-        )
-        for seam in (
-            patch.object(
-                registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {self.candidate_key: 'b' * 64}
-            ),
-            patch.object(qs, '_runtime_identity', return_value=self.static),
-            patch.object(
-                qs, 'observe_release', side_effect=lambda _: copy.deepcopy(self.candidate)
-            ),
-        ):
-            seam.start()
-            self.addCleanup(seam.stop)
-        self.qualification = qs.QualificationSession.open(
-            pin=self.config,
-            endpoint='http://127.0.0.1:15432',
-            expected_fingerprint=self.candidate['fingerprint'],
-            lifetime_seconds=300,
-            maximum_queries=4,
-        )
+        self.candidate_key = review_key(self.config, self.candidate['fingerprint'])
+        install_candidate_seams(self, self.candidate_key, 'b' * 64, self.static, self.candidate)
+        self.qualification = open_session(self.config, self.candidate['fingerprint'])
 
     async def cleanup(self):
         if self.qualification is not None:
@@ -433,59 +515,74 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
             self.qualification.cleanup()
         await kernel.HostGuardianWindowsTests.cleanup(self)
 
-    async def _exercise_final_current_handoff(self, mutation):
+    def _rewrite_source(self, name, edit):
+        """Edit one guarded source file and reopen the Session over the new snapshot."""
+        target = self.source / name
+        target.write_text(edit(target.read_text()), encoding='utf-8')
+        self.guardian['source']['files'][name] = sha256_of(target)
+        self.qualification.cleanup()
+        self.qualification = open_session(self.config, self.candidate['fingerprint'])
+        return self.qualification
+
+    async def _revoke_after_final_check(self, mutation):
+        """Revoke authority after the last off-loop check passed, before the result returns."""
         from contextlib import ExitStack
         import threading
 
         session = self.qualification
-        held, release = threading.Event(), threading.Event()
-        transactions = session.assets.store._Tx
-        original_exit = transactions.__exit__
-        successful_checks = []
+        reached, resume = threading.Event(), threading.Event()
+        transaction_type = session.assets.store._Tx
+        real_exit = transaction_type.__exit__
+        checking_threads = []
         loop_thread = threading.get_ident()
 
-        def hold_successful_exit(transaction, error_type, error, traceback):
+        def pause_after_final_check(transaction, error_type, error, traceback):
+            # Patched straight onto __exit__, so frame 1 is the `with` inside check().
             caller = sys._getframe(1)
             boundary = caller.f_locals.get('self')
-            if (
+            is_final_check = (
                 caller.f_globals.get('__name__') == parent.__name__
                 and caller.f_code.co_name == 'check'
                 and type(boundary) is parent.NativeParentBoundary
                 and boundary._qualification is session
                 and error_type is None
-            ):
-                # The genuine _assert_native_current has already succeeded. Keep
-                # its actual final transaction/future from returning to the loop.
-                successful_checks.append(threading.get_ident())
-                held.set()
-                if not release.wait(15):
+            )
+            if is_final_check:
+                # _assert_native_current has passed; keep its transaction open.
+                checking_threads.append(threading.get_ident())
+                reached.set()
+                if not resume.wait(15):
                     raise AssertionError('fixture final-current release timeout')
-            return original_exit(transaction, error_type, error, traceback)
+            return real_exit(transaction, error_type, error, traceback)
 
-        def diagnostics():
-            with closing(session.assets.store._conn()) as connection:
-                rows = tuple(
-                    tuple(row)
-                    for row in connection.execute(
-                        'SELECT operation,event_key,result_json FROM improvement_events '
-                        "WHERE operation IN ('native_image_decision','native_preflight_evidence') ORDER BY rowid"
-                    )
+        def revoke(changes):
+            if mutation == 'close':
+                session.close()
+            elif mutation == 'review':
+                changes.enter_context(
+                    patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {})
                 )
-                calls = connection.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0]
-            return rows, calls
+            elif mutation == 'expiry':
+                deadline = session.scope()['deadline_at']
+                changes.enter_context(patch.object(qs.time, 'time', return_value=deadline))
+            else:
+                raise AssertionError('fixture mutation invalid')
 
         result, failure = None, None
-        with ExitStack() as changes, patch.object(transactions, '__exit__', hold_successful_exit):
+        with (
+            ExitStack() as changes,
+            patch.object(transaction_type, '__exit__', pause_after_final_check),
+        ):
             verification = asyncio.create_task(session.verify_native())
             try:
                 self.assertTrue(
-                    await asyncio.to_thread(held.wait, 15),
+                    await asyncio.to_thread(reached.wait, 15),
                     'fixture never reached successful final check',
                 )
                 boundary = session._native_parent
                 owner = boundary._guardian
-                self.assertEqual(len(successful_checks), 1)
-                self.assertNotEqual(successful_checks[0], loop_thread)
+                self.assertEqual(len(checking_threads), 1)
+                self.assertNotEqual(checking_threads[0], loop_thread)
                 self.assertFalse(verification.done())
                 self.assertTrue(owner.closed)
                 self.assertTrue(owner.native_drained)
@@ -493,148 +590,120 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(boundary._owner_state, 'DETACHED')
                 self.assertFalse(session._owners)
                 self.assertTrue(boundary._evidence_settled)
-                before = await asyncio.to_thread(diagnostics)
+                before = await asyncio.to_thread(store_snapshot, session)
                 self.assertEqual(
                     [row[0] for row in before[0]],
                     ['native_image_decision', 'native_image_decision', 'native_preflight_evidence'],
                 )
                 self.assertEqual(before[1], 0)
-                if mutation == 'close':
-                    session.close()
-                elif mutation == 'review':
-                    changes.enter_context(
-                        patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {})
-                    )
-                elif mutation == 'expiry':
-                    changes.enter_context(
-                        patch.object(qs.time, 'time', return_value=session.scope()['deadline_at'])
-                    )
-                else:
-                    raise AssertionError('fixture mutation invalid')
-                release.set()
+                revoke(changes)
+                resume.set()
                 try:
                     result = await verification
                 except BaseException as caught:
                     failure = caught
-                self.assertEqual(await asyncio.to_thread(diagnostics), before)
+                # The refusal adds nothing to the store and keeps the owner settled.
+                self.assertEqual(await asyncio.to_thread(store_snapshot, session), before)
                 self.assertTrue(session.root.exists())
                 self.assertTrue(owner.closed)
                 self.assertFalse(session._owners)
                 self.assertTrue(boundary._evidence_settled)
             finally:
-                release.set()
+                resume.set()
                 if not verification.done():
                     try:
                         await verification
                     except BaseException:
-                        pass  # The real owner/finally must still settle before test exit.
-        with patch.object(
-            transport, '_host_windows', side_effect=AssertionError('final refusal cannot relaunch')
-        ):
+                        pass  # let the real owner finish its finally block first
+        with no_host_api('final refusal cannot relaunch'):
             with self.assertRaisesRegex(PermissionError, 'already_used'):
                 await session.verify_native()
             await session.aclose_native()
-        print(
-            'I1_FINAL_HANDOFF',
-            mutation,
-            'successful_offloop_checks',
-            len(successful_checks),
-            'closed',
-            owner.closed,
-            'drained',
-            owner.native_drained,
-            'decisions_and_trace',
-            len(before[0]),
-            'qualification_calls',
-            before[1],
-            'returned_result',
-            type(result).__name__,
-            'failure',
-            type(failure).__name__,
+        summary = (
+            ('successful_offloop_checks', len(checking_threads)),
+            ('closed', owner.closed),
+            ('drained', owner.native_drained),
+            ('decisions_and_trace', len(before[0])),
+            ('qualification_calls', before[1]),
+            ('returned_result', type(result).__name__),
+            ('failure', type(failure).__name__),
         )
+        print('I1_FINAL_HANDOFF', mutation, *(part for pair in summary for part in pair))
         self.assertIsInstance(
             failure,
             PermissionError,
             'revocation after a successful final worker check must refuse result issuance',
         )
         self.assertIsNone(result)
-        self.assertRegex(
-            str(failure), {'close': 'closed', 'review': 'unreviewed', 'expiry': 'expired'}[mutation]
-        )
+        self.assertRegex(str(failure), REVOCATION_MESSAGES[mutation])
 
-    async def test_close_after_successful_final_thread_check_refuses_result(self):
-        await self._exercise_final_current_handoff('close')
+    async def test_close_after_final_check_refuses_result(self):
+        await self._revoke_after_final_check('close')
 
-    async def test_review_revocation_after_successful_final_thread_check_refuses_result(self):
-        await self._exercise_final_current_handoff('review')
+    async def test_review_revoked_after_final_check_refuses_result(self):
+        await self._revoke_after_final_check('review')
 
-    async def test_expiry_after_successful_final_thread_check_refuses_result(self):
-        await self._exercise_final_current_handoff('expiry')
+    async def test_expiry_after_final_check_refuses_result(self):
+        await self._revoke_after_final_check('expiry')
 
-    async def test_nonempty_home_and_foreign_guardian_refuse_before_any_kernel_acquisition(self):
+    async def test_dirty_home_and_foreign_guardian_refuse_before_kernel_work(self):
         session = self.qualification
-        original = session.environment
+        real_environment = session.environment
 
-        def dirty(cwd):
-            environment = original(cwd)
-            (Path(environment['HOME']) / 'foreign-login-marker').write_text(
-                'synthetic contamination'
-            )
+        def environment_with_marker(cwd):
+            environment = real_environment(cwd)
+            marker = Path(environment['HOME']) / 'foreign-login-marker'
+            marker.write_text('synthetic contamination')
             return environment
 
         with (
-            patch.object(session, 'environment', side_effect=dirty),
-            patch.object(
-                transport, '_host_windows', side_effect=AssertionError('HOME refused before API')
-            ),
+            patch.object(session, 'environment', side_effect=environment_with_marker),
+            no_host_api('HOME refused before API'),
         ):
             with self.assertRaisesRegex(PermissionError, 'home_inconsistent'):
                 await session.verify_native()
         self.assertFalse(session._owners)
         boundary = session._native_parent
-        owner = transport.GuardianSessionV2(self.guardian, self.policy, **self.options)
+        # An owner the Session never attached cannot start under its boundary.
+        stranger = transport.GuardianSessionV2(self.guardian, self.policy, **self.options)
         try:
             with self.assertRaises(PermissionError):
-                await owner.start_qualification(boundary)
+                await stranger.start_qualification(boundary)
             with self.assertRaises(ValueError):
-                await owner.start(boundary._qualification_seed)
+                await stranger.start(boundary._qualification_seed)
         finally:
-            await owner.aclose()
+            await stranger.aclose()
 
-    async def test_attached_but_unstarted_closed_owner_cannot_acquire_or_be_restarted(self):
+    async def test_owner_closed_before_start_cannot_acquire(self):
         session = self.qualification
-        original = transport.GuardianSessionV2.start_qualification
+        real_start = transport.GuardianSessionV2.start_qualification
 
-        async def revoked(owner, boundary):
+        async def close_then_start(owner, boundary):
             self.assertIn(owner, session._owners)
-            await owner.aclose()  # Pure constructor owner: no native acquisition exists.
+            await owner.aclose()  # only constructed so far, nothing native to release
             self.assertTrue(owner.closed)
-            return await original(owner, boundary)
+            return await real_start(owner, boundary)
 
         with (
-            patch.object(transport.GuardianSessionV2, 'start_qualification', revoked),
-            patch.object(
-                transport,
-                '_host_windows',
-                side_effect=AssertionError('closed owner cannot acquire'),
-            ),
+            patch.object(transport.GuardianSessionV2, 'start_qualification', close_then_start),
+            no_host_api('closed owner cannot acquire'),
         ):
             with self.assertRaises(PermissionError):
                 await session.verify_native()
         self.assertFalse(session._owners)
 
-    async def test_symlinked_home_refuses_before_kernel_acquisition(self):
+    async def test_symlinked_home_refuses_before_kernel_work(self):
         session = self.qualification
-        target = session.root / 'owned-link-target'
-        target.mkdir()
-        original = session.environment
+        link_target = session.root / 'owned-link-target'
+        link_target.mkdir()
+        real_environment = session.environment
 
-        def linked(cwd):
-            environment = original(cwd)
+        def environment_with_linked_home(cwd):
+            environment = real_environment(cwd)
             home = Path(environment['HOME'])
             home.rmdir()
             try:
-                os.symlink(target, home, target_is_directory=True)
+                os.symlink(link_target, home, target_is_directory=True)
             except OSError as error:
                 raise unittest.SkipTest(
                     'actual Windows symlink privilege unavailable: ' + str(error.winerror)
@@ -642,18 +711,14 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
             return environment
 
         with (
-            patch.object(session, 'environment', side_effect=linked),
-            patch.object(
-                transport, '_host_windows', side_effect=AssertionError('linked HOME cannot acquire')
-            ),
+            patch.object(session, 'environment', side_effect=environment_with_linked_home),
+            no_host_api('linked HOME cannot acquire'),
         ):
             with self.assertRaisesRegex(qs.AssetUnavailable, 'linked_asset_path'):
                 await session.verify_native()
         self.assertFalse(session._owners)
 
-    async def test_closed_owner_is_retained_on_trace_failure_and_evidence_retry_after_expiry_never_launches(
-        self,
-    ):
+    async def test_trace_write_failure_retains_owner_and_late_retry_never_relaunches(self):
         session = self.qualification
         with patch.object(
             parent.NativeParentBoundary,
@@ -672,171 +737,133 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(scratch.exists())
         with self.assertRaisesRegex(RuntimeError, 'owners_unsettled'):
             session.cleanup()
+        past_deadline = session.scope()['deadline_at'] + 1
         with (
-            patch.object(qs.time, 'time', return_value=session.scope()['deadline_at'] + 1),
-            patch.object(
-                transport, '_host_windows', side_effect=AssertionError('retry cannot launch')
-            ),
+            patch.object(qs.time, 'time', return_value=past_deadline),
+            no_host_api('retry cannot launch'),
         ):
             await session.aclose_native()
         self.assertFalse(session._owners)
         self.assertFalse(scratch.exists())
-        with closing(session.assets.store._conn()) as conn:
-            self.assertEqual(
-                conn.execute(
-                    "SELECT COUNT(*) FROM improvement_events WHERE operation='native_preflight_evidence'"
-                ).fetchone()[0],
-                1,
-            )
+        self.assertEqual(scalar(session.assets.store, EVIDENCE_ROWS_SQL), 1)
 
-    async def test_durable_append_then_session_close_never_sends_delayed_allow(self):
+    async def test_close_after_durable_image_append_never_sends_the_allow(self):
         session = self.qualification
         import threading
 
-        held, release = threading.Event(), threading.Event()
-        original = session.assets.blobs.write
-        calls = []
+        reached, resume = threading.Event(), threading.Event()
+        real_write = session.assets.blobs.write
+        authorizations = []
 
-        def blocked(brain, raw):
+        def hold_image_dispatch(brain, raw):
             if b'"dispatch"' in raw and b'"image"' in raw:
-                held.set()
-                if not release.wait(8):
+                reached.set()
+                if not resume.wait(8):
                     raise OSError('fixture release timeout')
-            return original(brain, raw)
+            return real_write(brain, raw)
 
-        send = transport.GuardianSessionV2._send_command
+        real_send = transport.GuardianSessionV2._send_command
 
-        async def observe(owner, kind, **extra):
+        async def record_authorize(owner, kind, **extra):
             if kind == 'image_authorize':
-                calls.append(extra)
-            return await send(owner, kind, **extra)
+                authorizations.append(extra)
+            return await real_send(owner, kind, **extra)
 
         with (
-            patch.object(session.assets.blobs, 'write', side_effect=blocked),
-            patch.object(transport.GuardianSessionV2, '_send_command', observe),
+            patch.object(session.assets.blobs, 'write', side_effect=hold_image_dispatch),
+            patch.object(transport.GuardianSessionV2, '_send_command', record_authorize),
         ):
             task = asyncio.create_task(session.verify_native())
             try:
-                self.assertTrue(await asyncio.to_thread(held.wait, 8))
+                self.assertTrue(await asyncio.to_thread(reached.wait, 8))
                 owner = session._native_parent._guardian
                 session.close()
                 self.assertIn(owner, session._owners)
                 with self.assertRaises(RuntimeError):
                     session.cleanup()
             finally:
-                release.set()
+                resume.set()
             with self.assertRaises((PermissionError, OSError, RuntimeError)):
                 await task
-        self.assertEqual(calls, [])
+        self.assertEqual(authorizations, [])
         self.assertFalse(session._owners)
-        with closing(session.assets.store._conn()) as conn:
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 0)
-            self.assertEqual(
-                conn.execute(
-                    "SELECT COUNT(*) FROM improvement_events WHERE operation='native_preflight_evidence'"
-                ).fetchone()[0],
-                1,
-            )
+        self.assertEqual(scalar(session.assets.store, AGENT_CALLS_SQL), 0)
+        self.assertEqual(scalar(session.assets.store, EVIDENCE_ROWS_SQL), 1)
 
-    async def test_nonzero_guardian_exit_never_returns_readiness(self):
-        # The fixture guardian reports its real drain, then intentionally exits 17.
-        target = self.source / 'improvement_native_lifetime.py'
-        target.write_text(
-            target.read_text() + '\nif __name__ == "__main__": raise SystemExit(17)\n',
-            encoding='utf-8',
-        )
-        self.guardian['source']['files'][target.name] = hashlib.sha256(
-            target.read_bytes()
-        ).hexdigest()
-        # This is a new synthetic candidate snapshot, captured by a new real Session.
-        self.qualification.cleanup()
-        self.qualification = qs.QualificationSession.open(
-            pin=self.config,
-            endpoint='http://127.0.0.1:15432',
-            expected_fingerprint=self.candidate['fingerprint'],
-            lifetime_seconds=300,
-            maximum_queries=4,
+    async def test_guardian_exit_17_is_never_readiness(self):
+        # The guardian still reports its drain, then exits with 17 on purpose.
+        session = self._rewrite_source(
+            'improvement_native_lifetime.py',
+            lambda text: text + '\nif __name__ == "__main__": raise SystemExit(17)\n',
         )
         with self.assertRaisesRegex(RuntimeError, 'cleanup_unproven'):
-            await self.qualification.verify_native()
-        boundary = self.qualification._native_parent
+            await session.verify_native()
+        boundary = session._native_parent
         self.assertTrue(boundary._guardian.closed)
         self.assertEqual(boundary._guardian._guardian_exit_code, 17)
-        self.assertFalse(self.qualification._owners)
+        self.assertFalse(session._owners)
 
-    async def test_nonzero_worker_exit_never_returns_readiness_and_keeps_trace(self):
-        target = self.source / 'improvement_worker.py'
-        text = target.read_text().replace(
-            "return asyncio.run(startup(first, entrypoint='trial'))",
-            "asyncio.run(startup(first, entrypoint='trial'))\n                return 19",
-        )
-        target.write_text(text, encoding='utf-8')
-        self.guardian['source']['files'][target.name] = hashlib.sha256(
-            target.read_bytes()
-        ).hexdigest()
-        self.qualification.cleanup()
-        self.qualification = qs.QualificationSession.open(
-            pin=self.config,
-            endpoint='http://127.0.0.1:15432',
-            expected_fingerprint=self.candidate['fingerprint'],
-            lifetime_seconds=300,
-            maximum_queries=4,
+    async def test_worker_exit_19_is_never_readiness_and_trace_is_kept(self):
+        session = self._rewrite_source(
+            'improvement_worker.py',
+            lambda text: text.replace(
+                "return asyncio.run(startup(first, entrypoint='trial'))",
+                "asyncio.run(startup(first, entrypoint='trial'))\n                return 19",
+            ),
         )
         with self.assertRaisesRegex(RuntimeError, 'cleanup_unproven'):
-            await self.qualification.verify_native()
-        boundary = self.qualification._native_parent
+            await session.verify_native()
+        boundary = session._native_parent
         self.assertEqual(boundary._guardian._worker_exit_code, 19)
         self.assertTrue(boundary._guardian.closed)
         self.assertTrue(boundary._evidence_settled)
-        self.assertFalse(self.qualification._owners)
+        self.assertFalse(session._owners)
 
-    async def test_missing_decision_read_never_mints_result_after_actual_complete_drain(self):
+    async def test_unreadable_decision_after_full_drain_mints_nothing(self):
         from improvement_native_decisions import NativeImageDecisionStore
 
-        with patch.object(
-            NativeImageDecisionStore,
-            'read',
-            side_effect=PermissionError('fixture missing decision'),
-        ):
+        unreadable = PermissionError('fixture missing decision')
+        with patch.object(NativeImageDecisionStore, 'read', side_effect=unreadable):
             with self.assertRaisesRegex(PermissionError, 'missing decision'):
                 await self.qualification.verify_native()
         self.assertTrue(self.qualification._native_parent._guardian.closed)
         self.assertFalse(self.qualification._owners)
 
-    async def test_review_revoked_while_authorize_waits_control_lock_refuses_before_send(self):
+    async def test_review_revoked_while_allow_waits_for_control_lock_refuses_first(self):
         session = self.qualification
-        held, release = asyncio.Event(), asyncio.Event()
-        original = parent.NativeParentBoundary._persist
+        persisted, resume = asyncio.Event(), asyncio.Event()
+        real_persist = parent.NativeParentBoundary._persist
 
-        def persist(boundary, **kwargs):
-            actual = original(boundary, **kwargs)
+        def gated_persist(boundary, **kwargs):
+            persist_decision = real_persist(boundary, **kwargs)
 
             async def pending(joined):
-                decision = await actual(joined)  # Real encrypted append/final authority check.
-                held.set()
-                await release.wait()
+                # Real encrypted append plus final authority check, then wait.
+                decision = await persist_decision(joined)
+                persisted.set()
+                await resume.wait()
                 return decision
 
             return pending
 
-        with patch.object(parent.NativeParentBoundary, '_persist', persist):
+        with patch.object(parent.NativeParentBoundary, '_persist', gated_persist):
             task = asyncio.create_task(session.verify_native())
-            await asyncio.wait_for(held.wait(), 10)
+            await asyncio.wait_for(persisted.wait(), 10)
             owner = session._native_parent._guardian
             await owner._control_lock.acquire()
             try:
-                release.set()
+                resume.set()
                 await asyncio.sleep(0.02)
-                previous = owner._out_sequence
+                sent_before = owner._out_sequence
                 with patch.object(registry, 'REVIEWED_QUALIFICATION_CANDIDATES', {}):
                     owner._control_lock.release()
                     with self.assertRaises((PermissionError, OSError)):
                         await task
                 self.assertEqual(owner._allowed, set())
-                # The only later command may be stop; no image allow was initiated.
-                self.assertLessEqual(owner._out_sequence, previous + 1)
+                # At most a stop command follows; no image allow went out.
+                self.assertLessEqual(owner._out_sequence, sent_before + 1)
             finally:
-                release.set()
+                resume.set()
                 if owner._control_lock.locked():
                     owner._control_lock.release()
                 if not task.done():
@@ -846,16 +873,16 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(owner.closed)
         self.assertFalse(session._owners)
 
-    async def test_actual_handle_close_failure_keeps_session_owner_until_known_retry(self):
+    async def test_failed_handle_close_keeps_owner_until_a_later_retry(self):
         session = self.qualification
-        original = transport.GuardianSessionV2._close_handle
+        real_close = transport.GuardianSessionV2._close_handle
 
-        def fail(owner, key, handle):
+        def refuse_guardian_handle(owner, key, handle):
             if key == 'guardian_process':
                 raise OSError('fixture known handle-close refusal')
-            return original(owner, key, handle)
+            return real_close(owner, key, handle)
 
-        with patch.object(transport.GuardianSessionV2, '_close_handle', fail):
+        with patch.object(transport.GuardianSessionV2, '_close_handle', refuse_guardian_handle):
             with self.assertRaises(OSError):
                 await session.verify_native()
         boundary = session._native_parent
@@ -870,55 +897,52 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(owner.closed)
         self.assertFalse(session._owners)
 
-    async def test_cancel_after_actual_popen_retains_session_during_inflight_start_and_close(self):
+    async def test_cancel_after_real_popen_keeps_owner_while_start_is_in_flight(self):
         session = self.qualification
         import threading
 
-        created, release = threading.Event(), threading.Event()
-        original = transport.subprocess.Popen
+        spawned, resume = threading.Event(), threading.Event()
+        real_popen = transport.subprocess.Popen
 
-        def delayed(*args, **kwargs):
-            child = original(*args, **kwargs)
-            created.set()
-            if not release.wait(8):
+        def slow_popen(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            spawned.set()
+            if not resume.wait(8):
                 raise OSError('fixture popen delay timeout')
             return child
 
-        with patch.object(transport.subprocess, 'Popen', side_effect=delayed):
+        with patch.object(transport.subprocess, 'Popen', side_effect=slow_popen):
             task = asyncio.create_task(session.verify_native())
             try:
-                self.assertTrue(await asyncio.to_thread(created.wait, 8))
+                self.assertTrue(await asyncio.to_thread(spawned.wait, 8))
                 owner = session._native_parent._guardian
-                task.cancel()
-                await asyncio.sleep(0.01)
-                task.cancel()
-                await asyncio.sleep(0.01)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0.01)
                 self.assertIn(owner, session._owners)
                 self.assertFalse(task.done())
                 with self.assertRaises(RuntimeError):
                     session.cleanup()
             finally:
-                release.set()
+                resume.set()
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertTrue(owner.closed)
         self.assertFalse(session._owners)
 
-    async def test_repeated_cancellation_retains_real_owner_until_actual_close_and_trace_settle(
-        self,
-    ):
+    async def test_repeated_cancel_keeps_owner_until_real_close_finishes(self):
         session = self.qualification
-        started, release = asyncio.Event(), asyncio.Event()
-        original = transport.GuardianSessionV2.aclose
+        closing_started, resume = asyncio.Event(), asyncio.Event()
+        real_aclose = transport.GuardianSessionV2.aclose
 
-        async def held(owner):
-            started.set()
-            await release.wait()
-            await original(owner)
+        async def slow_aclose(owner):
+            closing_started.set()
+            await resume.wait()
+            await real_aclose(owner)
 
-        with patch.object(transport.GuardianSessionV2, 'aclose', held):
+        with patch.object(transport.GuardianSessionV2, 'aclose', slow_aclose):
             task = asyncio.create_task(session.verify_native())
-            await asyncio.wait_for(started.wait(), 12)
+            await asyncio.wait_for(closing_started.wait(), 12)
             owner = session._native_parent._guardian
             for _ in range(3):
                 task.cancel()
@@ -927,74 +951,68 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(owner, session._owners)
             with self.assertRaises(RuntimeError):
                 session.cleanup()
-            release.set()
+            resume.set()
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertTrue(owner.closed)
         self.assertFalse(session._owners)
 
-    async def test_immutable_partial_trace_snapshot_retry_uses_new_hash_and_deduplicates_sequence(
-        self,
-    ):
+    async def test_partial_trace_retry_writes_new_hash_without_duplicate_packets(self):
         session = self.qualification
-        original = transport.GuardianSessionV2.aclose
 
-        async def close_failed(owner):
-            # Actual close remains unattempted: the exact attached owner survives.
+        async def fail_before_close(owner):
+            # Close is never attempted, so the attached owner stays as it is.
             raise OSError('fixture before close')
 
-        with patch.object(transport.GuardianSessionV2, 'aclose', close_failed):
+        with patch.object(transport.GuardianSessionV2, 'aclose', fail_before_close):
             with self.assertRaises(OSError):
                 await session.verify_native()
         boundary = session._native_parent
         owner = boundary._guardian
         self.assertIn(owner, session._owners)
         self.assertFalse(owner.closed)
-        first = boundary._trace_record['trace_hash']
+        partial_hash = boundary._trace_record['trace_hash']
         with self.assertRaises(RuntimeError):
             session.cleanup()
         await session.aclose_native()
         self.assertTrue(owner.closed)
         self.assertFalse(session._owners)
-        final = boundary._trace_record['trace_hash']
-        self.assertNotEqual(first, final)
-        with closing(session.assets.store._conn()) as conn:
-            rows = conn.execute(
+        final_hash = boundary._trace_record['trace_hash']
+        self.assertNotEqual(partial_hash, final_hash)
+        with closing(session.assets.store._conn()) as connection:
+            rows = connection.execute(
                 "SELECT result_json FROM improvement_events WHERE operation='native_preflight_evidence'"
             ).fetchall()
+        envelopes = [json.loads(row[0]) for row in rows]
         self.assertEqual(len(rows), 2)
-        self.assertEqual({json.loads(row[0])['trace_hash'] for row in rows}, {first, final})
-        for row in rows:
-            raw = b''.join(
-                session.assets.blobs.read(session.principal.brain_id, k)
-                for k in json.loads(row[0])['blob_hashes']
-            )
-            packets = json.loads(raw)
-            self.assertEqual(len(packets), len({p['sequence'] for p in packets}))
+        self.assertEqual({e['trace_hash'] for e in envelopes}, {partial_hash, final_hash})
+        for envelope in envelopes:
+            packets = json.loads(joined_blobs(session, envelope['blob_hashes']))
+            self.assertEqual(len(packets), len({packet['sequence'] for packet in packets}))
 
-    async def test_actual_startup3_owner_sdk_image_decisions_and_encrypted_trace(self):
-        session, acquired = self.qualification, []
-        original = transport.GuardianSessionV2._prepare_guards
+    async def test_real_startup3_preflight_records_decisions_and_encrypted_trace(self):
+        session = self.qualification
+        acquired = []
+        diagnostic = []
+        real_prepare = transport.GuardianSessionV2._prepare_guards
 
-        def observe(owner):
+        def record_acquisition(owner):
             self.assertIn(owner, session._owners)
             self.assertIs(session._native_boundaries[owner]._guardian, owner)
             acquired.append(owner)
-            return original(owner)
+            return real_prepare(owner)
 
-        diagnostic = []
-
-        async def drain(owner, handle):
+        async def collect_output(owner, handle):
             while True:
-                task = owner._task(asyncio.to_thread(owner._api.read, handle))
-                raw = await owner._wait(task, owner._lifetime)
-                if not raw:
+                read = owner._task(asyncio.to_thread(owner._api.read, handle))
+                chunk = await owner._wait(read, owner._lifetime)
+                if not chunk:
                     return
-                diagnostic.append(raw)
+                diagnostic.append(chunk)
 
         with (
-            patch.object(transport.GuardianSessionV2, '_prepare_guards', observe),
-            patch.object(transport.GuardianSessionV2, '_drain_handle', drain),
+            patch.object(transport.GuardianSessionV2, '_prepare_guards', record_acquisition),
+            patch.object(transport.GuardianSessionV2, '_drain_handle', collect_output),
         ):
             try:
                 result = await session.verify_native()
@@ -1006,6 +1024,35 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(owner.native_drained)
         self.assertTrue(owner.closed)
         self.assertEqual((owner._worker_exit_code, owner._guardian_exit_code), (0, 0))
+        self._assert_preflight_shape(result)
+        self.assertFalse(session._owners)
+        with closing(session.assets.store._conn()) as connection:
+            self.assertEqual(connection.execute(AGENT_CALLS_SQL).fetchone()[0], 0)
+            decisions = connection.execute(
+                "SELECT * FROM improvement_events WHERE operation='native_image_decision' ORDER BY rowid"
+            ).fetchall()
+            self.assertEqual(len(decisions), 2)
+            self.assertEqual(
+                tuple(qs.IM._hash(json.loads(row['result_json'])) for row in decisions),
+                result.decision_hashes,
+            )
+            latest_trace = connection.execute(
+                "SELECT result_json FROM improvement_events WHERE operation='native_preflight_evidence' ORDER BY rowid DESC"
+            ).fetchone()
+        envelope = json.loads(latest_trace[0])
+        self.assertEqual(envelope['trace_hash'], result.trace_hash)
+        raw = joined_blobs(session, envelope['blob_hashes'])
+        packets = json.loads(raw)
+        self.assertTrue(any(packet['body']['type'] == 'drained' for packet in packets))
+        self.assertTrue(any(packet['body']['type'] == 'preflight_complete' for packet in packets))
+        for row in decisions:
+            first_blob = json.loads(row['result_json'])['blob_hashes'][0]
+            stored = session.assets.blobs._path(session.principal.brain_id, first_blob)
+            self.assertTrue(stored.read_text().startswith('enc:'))
+        self.assertEqual(result.trace_hash, hashlib.sha256(raw).hexdigest())
+
+    def _assert_preflight_shape(self, result):
+        """A frozen technical-only result: never supported, never account ready."""
         self.assertIs(type(result), qs.QualificationPreflight)
         self.assertEqual(
             set(result.__dataclass_fields__),
@@ -1035,270 +1082,237 @@ class QualificationKernelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result.decision_hashes), 2)
         with self.assertRaises((AttributeError, TypeError)):
             result.supported = True
-        self.assertFalse(session._owners)
-        with closing(session.assets.store._conn()) as conn:
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 0)
-            rows = conn.execute(
-                "SELECT * FROM improvement_events WHERE operation='native_image_decision' ORDER BY rowid"
-            ).fetchall()
-            self.assertEqual(len(rows), 2)
-            self.assertEqual(
-                tuple(qs.IM._hash(json.loads(row['result_json'])) for row in rows),
-                result.decision_hashes,
-            )
-            trace = conn.execute(
-                "SELECT result_json FROM improvement_events WHERE operation='native_preflight_evidence' ORDER BY rowid DESC"
-            ).fetchone()
-        envelope = json.loads(trace[0])
-        self.assertEqual(envelope['trace_hash'], result.trace_hash)
-        raw = b''.join(
-            session.assets.blobs.read(session.principal.brain_id, k)
-            for k in envelope['blob_hashes']
-        )
-        packets = json.loads(raw)
-        self.assertTrue(any(p['body']['type'] == 'drained' for p in packets))
-        self.assertTrue(any(p['body']['type'] == 'preflight_complete' for p in packets))
-        for row in rows:
-            blob = json.loads(row['result_json'])['blob_hashes'][0]
-            self.assertTrue(
-                session.assets.blobs._path(session.principal.brain_id, blob)
-                .read_text()
-                .startswith('enc:')
-            )
-        self.assertEqual(result.trace_hash, hashlib.sha256(raw).hexdigest())
 
-    async def test_actual_result_and_spoofed_mapping_are_rejected_by_all_four_product_owners(self):
+    async def test_real_and_spoofed_results_are_refused_by_every_product_owner(self):
         import test_improvement_qualification_admission_fences as fences
 
-        result = await self.qualification.verify_native()
-        values = (
-            result,
-            dict(
-                supported=True,
-                account_ready=False,
-                domain='qualification',
-                capability_hash='c' * 64,
-            ),
+        real_result = await self.qualification.verify_native()
+        spoofed = dict(
+            supported=True,
+            account_ready=False,
+            domain='qualification',
+            capability_hash='c' * 64,
         )
-        for value in values:
+        for value in (real_result, spoofed):
+            label = type(value).__name__
             with (
-                self.subTest(type=type(value).__name__, owner='admission'),
-                fences.scratch(fences.admission_fixtures.AdmissionTests) as f,
+                self.subTest(type=label, owner='admission'),
+                fences.scratch(fences.admission_fixtures.AdmissionTests) as case,
             ):
-                f.verify.return_value = value
-                with self.assertRaisesRegex(ValueError, 'trial_native_unavailable'):
-                    f.admit()
-                f.assert_no_admission()
+                self._admission_refuses(case, value)
             with (
-                self.subTest(type=type(value).__name__, owner='operation-reservation'),
-                fences.scratch(fences.operation_fixtures.OperationExecutionTests) as f,
+                self.subTest(type=label, owner='operation-reservation'),
+                fences.scratch(fences.operation_fixtures.OperationExecutionTests) as case,
             ):
-                service = f.execution()
-                with patch(
-                    'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-                    return_value=value,
-                ):
-                    with self.assertRaisesRegex(ValueError, 'operation_native_unavailable'):
-                        service.reserve(
-                            f.owner,
-                            f.operation['operation_id'],
-                            expected_generation=1,
-                            event_key='preflight-product-refusal',
-                        )
-                with closing(f.store._conn()) as conn:
-                    self.assertEqual(
-                        conn.execute('SELECT COUNT(*) FROM agent_calls').fetchone()[0], 0
-                    )
+                self._reservation_refuses(case, value)
             with (
-                self.subTest(type=type(value).__name__, owner='trial-runner'),
-                fences.scratch(fences.trial_runner_fixtures.TrialRunnerTests) as f,
+                self.subTest(type=label, owner='trial-runner'),
+                fences.scratch(fences.trial_runner_fixtures.TrialRunnerTests) as case,
             ):
-
-                def factory(*args, **kwargs):
-                    adapter = f.factory(*args, **kwargs)
-                    adapter.verify = lambda: value
-                    return adapter
-
-                row = await f.runner(adapter_factory=factory).run(f.f.owner, f.trial['trial_id'])
-                self.assertEqual(row['status'], 'not_run')
-                self.assertIsNone(f.call()['engine_at'])
-                self.assertEqual(f.call()['status'], 'refunded')
-                self.assertNotIn('execute', f.log)
+                await self._trial_runner_refuses(case, value)
             with (
-                self.subTest(type=type(value).__name__, owner='operation-runner'),
-                fences.scratch(fences.operation_runner_fixtures.OperationRunnerTests) as f,
+                self.subTest(type=label, owner='operation-runner'),
+                fences.scratch(fences.operation_runner_fixtures.OperationRunnerTests) as case,
             ):
-                runner = f.runner()
-                original = runner.adapter_factory
+                await self._operation_runner_refuses(case, value)
 
-                def factory(*args, **kwargs):
-                    adapter = original(*args, **kwargs)
-                    adapter.verify = lambda: value
-                    return adapter
+    def _admission_refuses(self, case, value):
+        case.verify.return_value = value
+        with self.assertRaisesRegex(ValueError, 'trial_native_unavailable'):
+            case.admit()
+        case.assert_no_admission()
 
-                runner.adapter_factory = factory
-                row = await runner.run(f.owner, f.row['operation_id'])
-                call = f.execution.ledger.get(row['attempts'][0]['call_id'])
-                self.assertEqual(row['status'], 'not_run')
-                self.assertEqual(call['status'], 'refunded')
-                self.assertIsNone(call['engine_at'])
-                self.assertEqual(getattr(f, 'native_queries', 0), 0)
+    def _reservation_refuses(self, case, value):
+        service = case.execution()
+        with patch(
+            'improvement_operation_adapter.ClaudeOperationAdapter.verify',
+            return_value=value,
+        ):
+            with self.assertRaisesRegex(ValueError, 'operation_native_unavailable'):
+                service.reserve(
+                    case.owner,
+                    case.operation['operation_id'],
+                    expected_generation=1,
+                    event_key='preflight-product-refusal',
+                )
+        self.assertEqual(scalar(case.store, AGENT_CALLS_SQL), 0)
+
+    async def _trial_runner_refuses(self, case, value):
+        def adapter_with_value(*args, **kwargs):
+            adapter = case.factory(*args, **kwargs)
+            adapter.verify = lambda: value
+            return adapter
+
+        row = await case.runner(adapter_factory=adapter_with_value).run(
+            case.f.owner, case.trial['trial_id']
+        )
+        self.assertEqual(row['status'], 'not_run')
+        self.assertIsNone(case.call()['engine_at'])
+        self.assertEqual(case.call()['status'], 'refunded')
+        self.assertNotIn('execute', case.log)
+
+    async def _operation_runner_refuses(self, case, value):
+        runner = case.runner()
+        base_factory = runner.adapter_factory
+
+        def adapter_with_value(*args, **kwargs):
+            adapter = base_factory(*args, **kwargs)
+            adapter.verify = lambda: value
+            return adapter
+
+        runner.adapter_factory = adapter_with_value
+        row = await runner.run(case.owner, case.row['operation_id'])
+        call = case.execution.ledger.get(row['attempts'][0]['call_id'])
+        self.assertEqual(row['status'], 'not_run')
+        self.assertEqual(call['status'], 'refunded')
+        self.assertIsNone(call['engine_at'])
+        self.assertEqual(getattr(case, 'native_queries', 0), 0)
 
 
 async def _retained_unknown_case(mode):
-    """An enclosing disposable process owns intentionally unprovable cases.
+    """Leave one deliberately unprovable owner alive, then hard-exit.
 
-    No Session map/retained set is cleared. Its OS process exit settles the
-    enclosing lifetime only after every actual fixture child is observed dead.
+    Runs inside a throwaway child process. Nothing in the Session's owner map
+    or retained set is cleared here; the OS reclaims the last handles when this
+    process exits, after every fixture child has been seen dead.
     """
-    f = QualificationKernelTests()
-    await f.asyncSetUp()
-    session = f.qualification
-    children = []
+    case = QualificationKernelTests()
+    await case.asyncSetUp()
+    session = case.qualification
     if mode == 'missing_drain':
-        target = f.source / 'improvement_native_lifetime.py'
-        target.write_text(
-            target.read_text().replace(
+        session = case._rewrite_source(
+            'improvement_native_lifetime.py',
+            lambda text: text.replace(
                 "self._event('drained',", "self._event('fixture_missing_drain',"
             ),
-            encoding='utf-8',
         )
-        f.guardian['source']['files'][target.name] = hashlib.sha256(target.read_bytes()).hexdigest()
-        session.cleanup()
-        session = f.qualification = qs.QualificationSession.open(
-            pin=f.config,
-            endpoint='http://127.0.0.1:15432',
-            expected_fingerprint=f.candidate['fingerprint'],
-            lifetime_seconds=300,
-            maximum_queries=4,
-        )
-    original = transport.subprocess.Popen
+    children = []
+    real_popen = transport.subprocess.Popen
+    real_write = transport.GuardianSessionV2._write_public
 
-    def spawn(*args, **kwargs):
-        child = original(*args, **kwargs)
+    def tracked_popen(*args, **kwargs):
+        child = real_popen(*args, **kwargs)
         children.append(child)
         if mode == 'popen_ambiguity':
             raise OSError('fixture after successful Popen')
         return child
 
-    write = transport.GuardianSessionV2._write_public
-
-    def public(owner, raw):
-        if mode == 'partial_public':
-            owner._process.stdin.write(raw[:2])
-            owner._process.stdin.flush()
-            raise OSError('fixture partial public frame')
-        return write(owner, raw)
+    def maybe_partial_write(owner, raw):
+        if mode != 'partial_public':
+            return real_write(owner, raw)
+        owner._process.stdin.write(raw[:2])
+        owner._process.stdin.flush()
+        raise OSError('fixture partial public frame')
 
     with (
-        patch.object(transport.subprocess, 'Popen', side_effect=spawn),
-        patch.object(transport.GuardianSessionV2, '_write_public', public),
+        patch.object(transport.subprocess, 'Popen', side_effect=tracked_popen),
+        patch.object(transport.GuardianSessionV2, '_write_public', maybe_partial_write),
     ):
-        with f.assertRaises(OSError):
+        with case.assertRaises(OSError):
             await session.verify_native()
     boundary = session._native_parent
     owner = boundary._guardian
-    f.assertIn(owner, session._owners)
-    f.assertFalse(owner.closed)
-    with f.assertRaises(RuntimeError):
+    case.assertIn(owner, session._owners)
+    case.assertFalse(owner.closed)
+    with case.assertRaises(RuntimeError):
         session.cleanup()
     for child in children:
         if child.stdin is not None and not child.stdin.closed:
             child.stdin.close()
         await asyncio.to_thread(child.wait, timeout=10)
     if owner._worker_identity is not None:
-        f.assertTrue(owner._api.terminal(owner._slots['process'].value))
-    with f.assertRaises(OSError):
+        case.assertTrue(owner._api.terminal(owner._slots['process'].value))
+    with case.assertRaises(OSError):
         await session.aclose_native()
-    f.assertIn(owner, session._owners)
-    f.assertFalse(owner.closed)
-    f.assertTrue(boundary._evidence_settled)
-    # These paths are fixture-owned. The enclosing host removes them only after
-    # this process has exited, which closes its exact remaining OS capabilities.
-    print(
-        json.dumps(
-            dict(
-                mode=mode,
-                retained=True,
-                closed=False,
-                readiness=False,
-                children_terminal=all(child.returncode is not None for child in children),
-                root=str(session.root),
-                fixture_root=str(f.root),
-            )
-        ),
-        flush=True,
+    case.assertIn(owner, session._owners)
+    case.assertFalse(owner.closed)
+    case.assertTrue(boundary._evidence_settled)
+    # The parent test deletes these folders only after this process is gone.
+    report = dict(
+        mode=mode,
+        retained=True,
+        closed=False,
+        readiness=False,
+        children_terminal=all(child.returncode is not None for child in children),
+        root=str(session.root),
+        fixture_root=str(case.root),
     )
+    print(json.dumps(report), flush=True)
     os._exit(0)
+
+
+# Folder name prefix expected for each path the child reports.
+RETAINED_PATH_PREFIXES = {'root': 'jnqual-', 'fixture_root': 'jh2-'}
 
 
 @unittest.skipUnless(os.name == 'nt', 'enclosing real Windows process lifetime')
 class QualificationRetainedProcessTests(unittest.IsolatedAsyncioTestCase):
-    async def test_partial_launch_popen_ambiguity_and_missing_drain_keep_owner_until_enclosing_exit(
-        self,
-    ):
+    async def test_unprovable_launches_keep_owner_until_the_child_process_exits(self):
+        runner = (
+            'import sys,asyncio;sys.path.insert(0,sys.argv[1]);'
+            'import test_improvement_qualification_native_preflight as m;'
+            'asyncio.run(m._retained_unknown_case(sys.argv[2]))'
+        )
+        here = str(Path(__file__).parent)
         for mode in ('partial_public', 'popen_ambiguity', 'missing_drain'):
             with self.subTest(mode=mode):
-                code = (
-                    'import sys,asyncio;sys.path.insert(0,sys.argv[1]);'
-                    'import test_improvement_qualification_native_preflight as m;'
-                    'asyncio.run(m._retained_unknown_case(sys.argv[2]))'
-                )
                 child = await asyncio.to_thread(
                     subprocess.run,
-                    [sys.executable, '-I', '-B', '-c', code, str(Path(__file__).parent), mode],
+                    [sys.executable, '-I', '-B', '-c', runner, here, mode],
                     capture_output=True,
                     timeout=45,
                     creationflags=0x08000000,
                 )
                 self.assertEqual(child.returncode, 0, child.stderr.decode(errors='replace'))
-                result = json.loads(child.stdout)
-                self.assertTrue(result['retained'])
-                self.assertFalse(result['closed'])
-                self.assertFalse(result['readiness'])
-                self.assertTrue(result['children_terminal'])
-                # Actual enclosing process exit and actual original child exit
-                # precede removal; this is not product cleanup/detachment proof.
-                for key in ('root', 'fixture_root'):
-                    path = Path(result[key])
+                report = json.loads(child.stdout)
+                self.assertTrue(report['retained'])
+                self.assertFalse(report['closed'])
+                self.assertFalse(report['readiness'])
+                self.assertTrue(report['children_terminal'])
+                # Removal happens only now that the child and its processes
+                # have exited; this is not evidence of product cleanup.
+                for key, prefix in RETAINED_PATH_PREFIXES.items():
+                    path = Path(report[key])
                     self.assertTrue(path.is_absolute())
-                    self.assertTrue(path.name.startswith('jnqual-' if key == 'root' else 'jh2-'))
+                    self.assertTrue(path.name.startswith(prefix))
                     shutil.rmtree(path)
                     self.assertFalse(path.exists())
+
+
+# Server files whose bytes the observed release must carry.
+CLOSURE_CONSUMERS = (
+    'improvement_qualification_session.py',
+    'improvement_native_parent.py',
+    'improvement_native_transport.py',
+    'improvement_native_worker.py',
+    'improvement_native_sdk.py',
+    'improvement_qualification_protocol.py',
+    'improvement_worker.py',
+    'improvement_operation_worker.py',
+)
 
 
 @unittest.skipUnless(
     os.name == 'nt', 'actual static Windows runtime/source/installed import inventory'
 )
 class QualificationClosureTests(unittest.TestCase):
-    def test_actual_observed_closure_contains_changed_consumers_without_registering_candidate(self):
+    def test_observed_closure_covers_changed_consumers_and_registers_nothing(self):
         from improvement_claude import profile_hash, PROFILE_VERSION
         from improvement_native_release import observe_release
 
-        before_candidates = copy.deepcopy(registry.REVIEWED_QUALIFICATION_CANDIDATES)
-        before_releases = copy.deepcopy(registry.REVIEWED_RELEASES)
-        value = pin()
-        value.update(profile_hash=profile_hash(), profile_version='claude-owned-images-v3')
-        # Static installed bytes/metadata only. The unused fixture CLI pathname
-        # is never opened or executed; observation never registers its fingerprint.
-        observed = observe_release(value)
-        for name in (
-            'improvement_qualification_session.py',
-            'improvement_native_parent.py',
-            'improvement_native_transport.py',
-            'improvement_native_worker.py',
-            'improvement_native_sdk.py',
-            'improvement_qualification_protocol.py',
-            'improvement_worker.py',
-            'improvement_operation_worker.py',
-        ):
-            self.assertEqual(
-                observed['content']['source'][name],
-                hashlib.sha256((SERVER / name).read_bytes()).hexdigest(),
-            )
-        self.assertNotIn('improvement_native_qualifications.py', observed['content']['source'])
-        self.assertEqual(registry.REVIEWED_QUALIFICATION_CANDIDATES, before_candidates)
-        self.assertEqual(registry.REVIEWED_RELEASES, before_releases)
+        candidates_before = copy.deepcopy(registry.REVIEWED_QUALIFICATION_CANDIDATES)
+        releases_before = copy.deepcopy(registry.REVIEWED_RELEASES)
+        config = pin()
+        config.update(profile_hash=profile_hash(), profile_version=OWNED_PROFILE)
+        # Reads installed bytes and metadata only: the fixture CLI path is never
+        # opened or run, and observing does not register a fingerprint.
+        observed = observe_release(config)
+        sources = observed['content']['source']
+        for name in CLOSURE_CONSUMERS:
+            self.assertEqual(sources[name], sha256_of(SERVER / name))
+        self.assertNotIn('improvement_native_qualifications.py', sources)
+        self.assertEqual(registry.REVIEWED_QUALIFICATION_CANDIDATES, candidates_before)
+        self.assertEqual(registry.REVIEWED_RELEASES, releases_before)
         self.assertEqual(PROFILE_VERSION, 'claude-isolated-roles-v2')
 
 

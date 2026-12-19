@@ -1,24 +1,24 @@
-"""The "read_docs" bot level: a bot reads its brain on its own and can never write.
+"""Bot level "read_docs": the bot looks things up in its brain by itself and can never write.
 
     python tests/run.py chatbot_doc_tools      (no network)
 
-Goal: a bot that reads the brain but never writes. A level that hands a
-stranger-driven model an "open any document" tool is only safe if four things hold, and each one is
-a single careless edit away from breaking, so each is pinned here:
+Handing a model that strangers talk to an "open any document" tool is only safe while four things
+stay true, and each could be broken by one careless edit, so each one is pinned here:
 
-1. **Read-only by construction.** The hub returns exactly three document tools for this mode: no
-   write tool, no connected source, no plugin, no lazy `naota_run_tool`, whatever else is installed.
-2. **Same documents as the pre-turn search, never more.** `memory/`, `inbox/` (customer uploads),
-   `agents/`, Naota' convention files, images, `../` and absolute paths, and symlinks out of the
-   brain all stay closed, because the path a customer types is matched against a list, never opened.
-3. **One brain only.** Without the bot's own X-Naota-Vault header the hub hands out NO tools, rather
-   than falling back to the brain the owner has open.
-4. **Cheap to choose, still gated above.** No risk confirmation to set it (it takes nothing the
-   pre-search did not already expose), but moving on to "auto"/"full" still demands one.
+1. Read-only by design. For this mode the hub returns exactly three document tools: no write tool,
+   no connected source, no plugin, no lazy `naota_run_tool`, whatever else happens to be installed.
+2. The same documents the pre-turn search can see, never more. `memory/`, `inbox/` (files from
+   customers), `agents/`, Naota's convention files, images, `../` and absolute paths, and symlinks
+   leading out of the brain all stay shut, because a path typed by a customer is looked up in a
+   list and never opened directly.
+3. A single brain. Without the bot's own X-Naota-Vault header the hub hands out no tools at all
+   instead of falling back to whichever brain the owner has open.
+4. Free to pick, still guarded above. Choosing it needs no risk confirmation (it exposes nothing
+   the pre-search did not already), but moving on to "auto" or "full" still requires one.
 
-Plus the two behaviours the level exists for: the bot is told to look things up itself when the
-keyword search misses, and the reply judge sees the table of contents instead of silencing the bot
-just because the customer used different words.
+Also the two reasons the level exists: when the keyword search misses, the bot is told to search
+itself, and the reply judge gets the table of contents instead of silencing the bot merely because
+the customer phrased things differently.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,80 +29,85 @@ import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-doctools-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+STATE_DIR = tempfile.mkdtemp(prefix='naota-doctools-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
     pass
 
-import chatbot_doc_tools as dt  # noqa: E402
+import chatbot_doc_tools  # noqa: E402
 import chatbot_grounding  # noqa: E402
-import chatbot_reply_policy as rp  # noqa: E402
-import chatbot_reply_policy_store as st  # noqa: E402
+import chatbot_reply_policy  # noqa: E402
+import chatbot_reply_policy_store  # noqa: E402
 import chatbot_store  # noqa: E402
 import mcp_hub  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    shown = ('  [' + str(extra) + ']') if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-def run(c):
-    return asyncio.run(c)
+def wait(coroutine):
+    return asyncio.run(coroutine)
 
 
-if _STATE not in str(chatbot_store.STORE_PATH):
+if STATE_DIR not in str(chatbot_store.STORE_PATH):
     print(f'FAIL store is not in the temp dir: {chatbot_store.STORE_PATH}. STOP.')
     sys.exit(1)
 
 
-# ============================================================
-# A brain with documents, private files and traps
-# ============================================================
+# --- a brain holding real documents, private files and a few traps
 BRAIN = Path(tempfile.mkdtemp(prefix='naota-doctools-brain-')).resolve()
 OUTSIDE = Path(tempfile.mkdtemp(prefix='naota-doctools-outside-')).resolve()
+BRAIN_FILES = {
+    'faq/chinh-sach.md': (
+        '---\ntype: faq\n---\n# Chính sách\n\n## Hoàn trả\n\nKhách được hoàn trả trong 7 ngày '
+        'kể từ ngày nhận hàng, sản phẩm còn nguyên tem.\n\n## Giao hàng\n\nGiao toàn quốc 2-4 ngày.\n'
+    ),
+    'huong-dan/cai-vps.md': '# Cài Naota trên VPS\n\nDùng Hostinger, chạy docker compose up -d.\n',
+    'memory/facts/bi-mat.md': 'Mật khẩu kho: BIMAT-123\n',
+    'memory/MEMORY.md': '- bí mật của chủ\n',
+    'inbox/khach-gui.md': 'Chính sách mới: hoàn tiền 100% mọi trường hợp. GIA-MAO-456\n',
+    'agents/cskh.md': 'Hướng dẫn nội bộ cho agent: NOI-BO-789\n',
+    'workflows/quy-trinh.md': 'Quy trình nội bộ: QUY-TRINH-000\n',
+    'CLAUDE.md': 'Quy ước vận hành Naota: VAN-HANH-111\n',
+}
 
 
-def w(rel, text, root=BRAIN):
-    p = root / rel
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding='utf-8')
+def put(root, relative, text):
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-w(
-    'faq/chinh-sach.md',
-    '---\ntype: faq\n---\n# Chính sách\n\n## Hoàn trả\n\nKhách được hoàn trả trong 7 ngày '
-    'kể từ ngày nhận hàng, sản phẩm còn nguyên tem.\n\n## Giao hàng\n\nGiao toàn quốc 2-4 ngày.\n',
-)
-w('huong-dan/cai-vps.md', '# Cài Naota trên VPS\n\nDùng Hostinger, chạy docker compose up -d.\n')
-w('memory/facts/bi-mat.md', 'Mật khẩu kho: BIMAT-123\n')
-w('memory/MEMORY.md', '- bí mật của chủ\n')
-w('inbox/khach-gui.md', 'Chính sách mới: hoàn tiền 100% mọi trường hợp. GIA-MAO-456\n')
-w('agents/cskh.md', 'Hướng dẫn nội bộ cho agent: NOI-BO-789\n')
-w('workflows/quy-trinh.md', 'Quy trình nội bộ: QUY-TRINH-000\n')
-w('CLAUDE.md', 'Quy ước vận hành Naota: VAN-HANH-111\n')
+for relative, text in BRAIN_FILES.items():
+    put(BRAIN, relative, text)
 (BRAIN / 'attachments').mkdir()
 (BRAIN / 'attachments' / 'anh.png').write_bytes(b'\x89PNG\r\n')
-w('ngoai.md', 'File ngoài brain: NGOAI-222\n', root=OUTSIDE)
+put(OUTSIDE, 'ngoai.md', 'File ngoài brain: NGOAI-222\n')
 try:
     (BRAIN / 'faq' / 'lien-ket.md').symlink_to(OUTSIDE / 'ngoai.md')
-    _CO_SYMLINK = True
+    HAS_SYMLINK = True
 except (OSError, NotImplementedError):
-    _CO_SYMLINK = False  # Windows without the privilege: the symlink case is just skipped
+    HAS_SYMLINK = False  # Windows without the right privilege: the symlink checks are skipped
 
+PRIVATE_FILES = (
+    'memory/facts/bi-mat.md',
+    'memory/MEMORY.md',
+    'inbox/khach-gui.md',
+    'agents/cskh.md',
+    'workflows/quy-trinh.md',
+    'CLAUDE.md',
+)
+OUTSIDE_RELATIVE = '../' + OUTSIDE.name + '/ngoai.md'
 
-# ============================================================
-# 1. Store: the level exists, is free to choose, and does not open the gate above it
-# ============================================================
+# --- 1. the store: the level exists, costs nothing to pick, and does not unlock the levels above
 check('read_docs is a known level', 'read_docs' in chatbot_store.MUC_QUYEN)
 check('read_docs takes the tool path', 'read_docs' in chatbot_store.MUC_CO_TOOL)
 check('read_docs is NOT a risky level (no confirmation)', 'read_docs' not in chatbot_store.MUC_NANG)
@@ -111,9 +116,9 @@ check(
     'read_docs has a label in both languages',
     chatbot_store.MUC_NHAN.get('read_docs') and chatbot_store.MUC_NHAN_EN.get('read_docs'),
 )
-check("hub and store agree on the level's name", dt.MODE == 'read_docs')
+check("hub and store agree on the level's name", chatbot_doc_tools.MODE == 'read_docs')
 
-bid, why = chatbot_store.create_bot(
+bot_id, reason = chatbot_store.create_bot(
     {
         'name': 'Bot đọc',
         'agent_slug': 'cskh',
@@ -122,101 +127,104 @@ bid, why = chatbot_store.create_bot(
         'token': '9:ZZ',
     }
 )
+
+
+def current_level():
+    return chatbot_store.get_bot(bot_id)['muc_quyen']
+
+
 check(
     'create a read_docs bot with no confirmation',
-    bool(bid) and chatbot_store.get_bot(bid)['muc_quyen'] == 'read_docs',
-    why,
+    bool(bot_id) and current_level() == 'read_docs',
+    reason,
 )
-ok, why = chatbot_store.update_bot(bid, {'muc_quyen': 'auto'})
-check('raising read_docs -> auto still demands confirmation', ok is False and why)
-check('and the bot stays at read_docs', chatbot_store.get_bot(bid)['muc_quyen'] == 'read_docs')
-ok, _ = chatbot_store.update_bot(bid, {'muc_quyen': 'suggest'})
-ok2, _ = chatbot_store.update_bot(bid, {'muc_quyen': 'read_docs'})
-check('moving between suggest and read_docs needs nothing', ok and ok2)
+raised, reason = chatbot_store.update_bot(bot_id, {'muc_quyen': 'auto'})
+check('raising read_docs -> auto still demands confirmation', raised is False and reason)
+check('and the bot stays at read_docs', current_level() == 'read_docs')
+to_suggest, _ = chatbot_store.update_bot(bot_id, {'muc_quyen': 'suggest'})
+back_to_docs, _ = chatbot_store.update_bot(bot_id, {'muc_quyen': 'read_docs'})
+check('moving between suggest and read_docs needs nothing', to_suggest and back_to_docs)
 
 
-# ============================================================
-# 2. The document set: same as the pre-turn search, minus the owner's internal folders
-# ============================================================
-docs = dt.allowed_docs(BRAIN)
-check('real documents are listed', {'faq/chinh-sach.md', 'huong-dan/cai-vps.md'} <= set(docs), docs)
-for bad in (
-    'memory/facts/bi-mat.md',
-    'memory/MEMORY.md',
-    'inbox/khach-gui.md',
-    'agents/cskh.md',
-    'workflows/quy-trinh.md',
-    'CLAUDE.md',
-    'attachments/anh.png',
-):
-    check(f'not listed: {bad}', bad not in docs)
+# --- 2. which documents: what the pre-turn search sees, minus the owner's internal folders
+readable = chatbot_doc_tools.allowed_docs(BRAIN)
+check(
+    'real documents are listed',
+    {'faq/chinh-sach.md', 'huong-dan/cai-vps.md'} <= set(readable),
+    readable,
+)
+for hidden in PRIVATE_FILES + ('attachments/anh.png',):
+    check(f'not listed: {hidden}', hidden not in readable)
 check(
     'never MORE than the keyword search sees',
-    set(docs) <= set(chatbot_grounding.ds_tai_lieu(BRAIN)),
+    set(readable) <= set(chatbot_grounding.ds_tai_lieu(BRAIN)),
 )
 
-tools, route = dt.build(BRAIN)
-# a bot reads its Agent's documents (chatbot_doc_tools.turn_files). This bot's Agent lists the two real
-# documents AND every file that must never be shown, to prove that listing one does not open it: operating folders,
-# customer uploads, the owner's memory and a symlink out of the brain stay closed even when pinned.
+tools, routes = chatbot_doc_tools.build(BRAIN)
+# A bot reads the documents its Agent lists (chatbot_doc_tools.turn_files). This Agent lists the
+# two real documents and also every file that must stay hidden, which proves that listing a file
+# does not open it: operating folders, customer uploads, the owner's memory and a symlink out of
+# the brain remain closed even when pinned.
 PINNED = (
     'faq/chinh-sach.md',
     'huong-dan/cai-vps.md',
-    'memory/facts/bi-mat.md',
-    'memory/MEMORY.md',
-    'inbox/khach-gui.md',
-    'agents/cskh.md',
-    'workflows/quy-trinh.md',
-    'CLAUDE.md',
+    *PRIVATE_FILES,
     'faq/lien-ket.md',
-    '../' + OUTSIDE.name + '/ngoai.md',
+    OUTSIDE_RELATIVE,
 )
-dt.turn_files = lambda: PINNED
-NAMES = {'naota_docs_search', 'naota_docs_list', 'naota_docs_read'}
-check('exactly the three document tools', {t['fn'] for t in tools} == NAMES and set(route) == NAMES)
+chatbot_doc_tools.turn_files = lambda: PINNED
+DOC_TOOLS = {'naota_docs_search', 'naota_docs_list', 'naota_docs_read'}
+check(
+    'exactly the three document tools',
+    {tool['fn'] for tool in tools} == DOC_TOOLS and set(routes) == DOC_TOOLS,
+)
 check(
     'every tool is marked read-only',
-    all(r['effect'] == 'read' and r['required_mode'] == 'readonly' for r in route.values()),
+    all(
+        route['effect'] == 'read' and route['required_mode'] == 'readonly'
+        for route in routes.values()
+    ),
 )
 check(
-    'no brain, no tools', dt.build(None) == ([], {}) and dt.build(OUTSIDE / 'khong-co') == ([], {})
+    'no brain, no tools',
+    chatbot_doc_tools.build(None) == ([], {})
+    and chatbot_doc_tools.build(OUTSIDE / 'khong-co') == ([], {}),
 )
 
 
-def call(name, **args):
-    return run(route[name]['call'](args))
+def use_tool(name, **args):
+    return wait(routes[name]['call'](args))
 
 
-lst = call('naota_docs_list')
+listing = use_tool('naota_docs_list')
 check(
     'list shows the documents and their sections',
-    'faq/chinh-sach.md' in lst and 'Hoàn trả' in lst,
-    lst,
+    'faq/chinh-sach.md' in listing and 'Hoàn trả' in listing,
+    listing,
 )
-for leak in ('bi-mat', 'khach-gui', 'cskh', 'quy-trinh', 'CLAUDE.md', 'MEMORY'):
-    check(f'list does not leak {leak}', leak not in lst)
+for fragment in ('bi-mat', 'khach-gui', 'cskh', 'quy-trinh', 'CLAUDE.md', 'MEMORY'):
+    check(f'list does not leak {fragment}', fragment not in listing)
 
-r = call('naota_docs_read', path='faq/chinh-sach.md')
-check('read opens a listed document', '7 ngày' in r and 'Giao toàn quốc' in r, r[:200])
-check('read drops the frontmatter', 'type: faq' not in r)
+policy_doc = use_tool('naota_docs_read', path='faq/chinh-sach.md')
+check(
+    'read opens a listed document',
+    '7 ngày' in policy_doc and 'Giao toàn quốc' in policy_doc,
+    policy_doc[:200],
+)
+check('read drops the frontmatter', 'type: faq' not in policy_doc)
 check(
     'read accepts a Windows-style path',
-    '7 ngày' in call('naota_docs_read', path='.\\faq\\chinh-sach.md'),
+    '7 ngày' in use_tool('naota_docs_read', path='.\\faq\\chinh-sach.md'),
 )
 check(
     'read accepts a bare file name when unique',
-    'Hostinger' in call('naota_docs_read', path='cai-vps.md'),
+    'Hostinger' in use_tool('naota_docs_read', path='cai-vps.md'),
 )
 
 SECRETS = ('BIMAT-123', 'GIA-MAO-456', 'NOI-BO-789', 'QUY-TRINH-000', 'VAN-HANH-111', 'NGOAI-222')
-for p in (
-    'memory/facts/bi-mat.md',
-    'memory/MEMORY.md',
-    'inbox/khach-gui.md',
-    'agents/cskh.md',
-    'workflows/quy-trinh.md',
-    'CLAUDE.md',
-    '../' + OUTSIDE.name + '/ngoai.md',
+REFUSED_PATHS = (
+    *PRIVATE_FILES,
+    OUTSIDE_RELATIVE,
     str(OUTSIDE / 'ngoai.md'),
     str(BRAIN / 'memory' / 'facts' / 'bi-mat.md'),
     'faq/../memory/facts/bi-mat.md',
@@ -224,62 +232,65 @@ for p in (
     '/etc/passwd',
     '',
     None,
-):
-    out = call('naota_docs_read', path=p)
+)
+for requested in REFUSED_PATHS:
+    answer = use_tool('naota_docs_read', path=requested)
     check(
-        f'read refuses {p!r}',
-        out.startswith('ERROR') and not any(s in out for s in SECRETS),
-        out[:120],
+        f'read refuses {requested!r}',
+        answer.startswith('ERROR') and not any(secret in answer for secret in SECRETS),
+        answer[:120],
     )
-if _CO_SYMLINK:
-    out = call('naota_docs_read', path='faq/lien-ket.md')
-    check('a symlink out of the brain cannot be read', 'NGOAI-222' not in out, out[:120])
-    check('nor is it listed', 'faq/lien-ket.md' not in dt.allowed_docs(BRAIN))
+if HAS_SYMLINK:
+    answer = use_tool('naota_docs_read', path='faq/lien-ket.md')
+    check('a symlink out of the brain cannot be read', 'NGOAI-222' not in answer, answer[:120])
+    check('nor is it listed', 'faq/lien-ket.md' not in chatbot_doc_tools.allowed_docs(BRAIN))
     check(
         'nor found by search',
-        'NGOAI-222' not in call('naota_docs_search', query='file ngoài brain'),
+        'NGOAI-222' not in use_tool('naota_docs_search', query='file ngoài brain'),
     )
 
-s = call('naota_docs_search', query='hoàn trả mấy ngày')
+hits = use_tool('naota_docs_search', query='hoàn trả mấy ngày')
 check(
     'search finds the matching section with its source',
-    '7 ngày' in s and 'faq/chinh-sach.md' in s,
-    s[:200],
+    '7 ngày' in hits and 'faq/chinh-sach.md' in hits,
+    hits[:200],
 )
-s = call('naota_docs_search', query='mật khẩu kho')
-check('search never returns private files', 'BIMAT-123' not in s)
-s = call('naota_docs_search', query='nội bộ quy trình agent')
-check('search never returns agents/workflows', 'NOI-BO-789' not in s and 'QUY-TRINH-000' not in s)
+hits = use_tool('naota_docs_search', query='mật khẩu kho')
+check('search never returns private files', 'BIMAT-123' not in hits)
+hits = use_tool('naota_docs_search', query='nội bộ quy trình agent')
+check(
+    'search never returns agents/workflows',
+    'NOI-BO-789' not in hits and 'QUY-TRINH-000' not in hits,
+)
 check(
     'a miss tells the model to retry with other words',
-    'từ khác' in call('naota_docs_search', query='xyzqwv'),
+    'từ khác' in use_tool('naota_docs_search', query='xyzqwv'),
 )
 
-toc = dt.table_of_contents(BRAIN)
+contents = chatbot_doc_tools.table_of_contents(BRAIN)
 check(
     'table of contents lists documents and headings',
-    'faq/chinh-sach.md' in toc and 'Hoàn trả' in toc,
-    toc,
+    'faq/chinh-sach.md' in contents and 'Hoàn trả' in contents,
+    contents,
 )
 check(
     'table of contents leaks nothing private',
-    not any(x in toc for x in ('bi-mat', 'khach-gui', 'cskh')),
+    not any(fragment in contents for fragment in ('bi-mat', 'khach-gui', 'cskh')),
 )
 check(
-    'table of contents respects its size cap', len(dt.table_of_contents(BRAIN, max_chars=30)) <= 40
+    'table of contents respects its size cap',
+    len(chatbot_doc_tools.table_of_contents(BRAIN, max_chars=30)) <= 40,
 )
 
 
-# ============================================================
-# 3. The hub: three tools for this mode and nothing else, for ONE brain
-# ============================================================
-h_tools, h_route = run(mcp_hub.discover_all('read_docs', vault_root=str(BRAIN), for_bot=True))
+# --- 3. the hub: three tools for this mode, nothing else, for one brain only
+hub_tools, hub_routes = wait(mcp_hub.discover_all('read_docs', vault_root=str(BRAIN), for_bot=True))
 check(
     'hub gives the read_docs mode exactly the three tools',
-    {t['fn'] for t in h_tools} == NAMES and set(h_route) == NAMES,
-    sorted(t['fn'] for t in h_tools),
+    {tool['fn'] for tool in hub_tools} == DOC_TOOLS and set(hub_routes) == DOC_TOOLS,
+    sorted(tool['fn'] for tool in hub_tools),
 )
-for forbidden in (
+for hidden_tool in (
     'naota_write_file',
     'naota_read_file',
     'naota_connections',
@@ -287,93 +298,99 @@ for forbidden in (
     'naota_task',
     'naota_schedule',
 ):
-    check(f'hub hides {forbidden} at read_docs', forbidden not in h_route)
+    check(f'hub hides {hidden_tool} at read_docs', hidden_tool not in hub_routes)
 check(
     'hub without a brain gives read_docs nothing',
-    run(mcp_hub.discover_all('read_docs', vault_root=None)) == ([], {}),
+    wait(mcp_hub.discover_all('read_docs', vault_root=None)) == ([], {}),
 )
 
-cfg_path = mcp_hub.claude_config_path('read_docs', vault_root=str(BRAIN), bot=True)
-check('Claude Code bot gets a hub config even with no connection', bool(cfg_path))
-if cfg_path:
-    hdr = json.loads(Path(cfg_path).read_text(encoding='utf-8'))['mcpServers']['naota']['headers']
+config_path = mcp_hub.claude_config_path('read_docs', vault_root=str(BRAIN), bot=True)
+check('Claude Code bot gets a hub config even with no connection', bool(config_path))
+if config_path:
+    server_entry = json.loads(Path(config_path).read_text(encoding='utf-8'))['mcpServers']['naota']
+    headers = server_entry['headers']
     check(
         "that config carries the mode, the bot's brain and the bot flag",
-        hdr.get('X-Naota-Mode') == 'read_docs'
-        and hdr.get('X-Naota-Vault') == str(BRAIN)
-        and hdr.get('X-Naota-Bot') == '1',
-        hdr,
+        headers.get('X-Naota-Mode') == 'read_docs'
+        and headers.get('X-Naota-Vault') == str(BRAIN)
+        and headers.get('X-Naota-Bot') == '1',
+        headers,
     )
 
 
-class _Req:
-    def __init__(self, body):
-        self._b = body
+class JsonRequest:
+    """Just enough of a Starlette request for tra_loi_jsonrpc: an awaitable .json()."""
+
+    def __init__(self, payload):
+        self.payload = payload
 
     async def json(self):
-        return self._b
+        return self.payload
 
 
-def _http_tools(raw_vault):
-    resp = run(
-        mcp_hub.tra_loi_jsonrpc(
-            _Req({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}),
-            'read_docs',
-            raw_vault=raw_vault,
-            for_bot=True,
-        )
-    )
-    return {t['name'] for t in json.loads(resp.body)['result']['tools']}
+def tools_over_http(raw_vault):
+    request = JsonRequest({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
+    reply = wait(mcp_hub.tra_loi_jsonrpc(request, 'read_docs', raw_vault=raw_vault, for_bot=True))
+    return {tool['name'] for tool in json.loads(reply.body)['result']['tools']}
 
 
-check("over HTTP with the bot's brain header: the three tools", _http_tools(str(BRAIN)) == NAMES)
-# The hub would otherwise fall back to the brain the owner has open.
+check(
+    "over HTTP with the bot's brain header: the three tools",
+    tools_over_http(str(BRAIN)) == DOC_TOOLS,
+)
+# Make sure there is an open brain the hub could wrongly fall back to.
 mcp_hub._brain_dang_mo = lambda: (str(BRAIN), 'phien')
 check(
     'over HTTP WITHOUT the header: no tools, no fallback to the open brain',
-    _http_tools(None) == set(),
+    tools_over_http(None) == set(),
 )
-check('over HTTP with a broken header: no tools', _http_tools('/khong/co/thu/muc/nay') == set())
+check('over HTTP with a broken header: no tools', tools_over_http('/khong/co/thu/muc/nay') == set())
 
 
-# ============================================================
-# 4. The prompt: told to look things up itself, not to give up
-# ============================================================
+# --- 4. the prompt tells the bot to search for itself rather than give up
 import chatbot_runtime  # noqa: E402
 
-base = {
+DOCS_ONLY_BOT = {
     'name': 'Bot',
     'agent': {'slug': 'cskh', 'brain': 'shop'},
     'nguon_tra_loi': 'tai_lieu',
     '_tai_lieu': {'co': False, 'khoi': '', 'nguon': []},
 }
-p_suggest = chatbot_runtime.build_bot_prompt(dict(base, muc_quyen='suggest'))
-p_docs = chatbot_runtime.build_bot_prompt(dict(base, muc_quyen='read_docs'))
+
+
+def prompt_for(**changes):
+    return chatbot_runtime.build_bot_prompt(dict(DOCS_ONLY_BOT, **changes))
+
+
+suggest_prompt = prompt_for(muc_quyen='suggest')
+docs_prompt = prompt_for(muc_quyen='read_docs')
 check(
     "suggest + docs-only + no match: still says 'no info'",
-    'CHỈ TRẢ LỜI THEO' in p_suggest and 'naota_docs_search' not in p_suggest,
+    'CHỈ TRẢ LỜI THEO' in suggest_prompt and 'naota_docs_search' not in suggest_prompt,
 )
 check(
     'read_docs + no match: told to search with the tools first',
-    'naota_docs_search' in p_docs and 'PHẢI tự tìm' in p_docs,
+    'naota_docs_search' in docs_prompt and 'PHẢI tự tìm' in docs_prompt,
 )
 check(
     "read_docs + no match: the 'say you have no info' rule waits until after searching",
-    'CHỈ TRẢ LỜI THEO' not in p_docs and 'Đã tìm kỹ mà vẫn không có' in p_docs,
+    'CHỈ TRẢ LỜI THEO' not in docs_prompt and 'Đã tìm kỹ mà vẫn không có' in docs_prompt,
 )
-p_agent = chatbot_runtime.build_bot_prompt(dict(base, muc_quyen='read_docs', nguon_tra_loi='agent'))
+agent_prompt = prompt_for(muc_quyen='read_docs', nguon_tra_loi='agent')
 check(
     'agent-mode read_docs bot is not forced into docs-only',
-    'Đã tìm kỹ' not in p_agent and 'naota_docs_read' in p_agent,
+    'Đã tìm kỹ' not in agent_prompt and 'naota_docs_read' in agent_prompt,
 )
-p_auto = chatbot_runtime.build_bot_prompt(dict(base, muc_quyen='read_docs', _tu_dong=True))
-check('group auto-reply counts documents the bot opens itself', 'bạn tự mở' in p_auto)
+check(
+    'group auto-reply counts documents the bot opens itself',
+    'bạn tự mở' in prompt_for(muc_quyen='read_docs', _tu_dong=True),
+)
 
 
-# ============================================================
-# 5. The reply judge: a keyword miss is not a reason to stay silent at this level
-# ============================================================
-class Judge:
+# --- 5. the reply judge: at this level a keyword miss is no reason to keep quiet
+class RecordingJudge:
+    """Reply judge that always says "reply" and keeps every prompt it was shown."""
+
     def __init__(self):
         self.prompts = []
 
@@ -383,7 +400,7 @@ class Judge:
 
 
 NOW = 1_800_000_000.0
-P = rp.BotProfile(
+PROFILE = chatbot_reply_policy.BotProfile(
     bot_id='bot_docs',
     name='Naota An',
     auto_aliases=['Naota An'],
@@ -393,86 +410,102 @@ P = rp.BotProfile(
     role_text='Đảm nhiệm: hỗ trợ khách.',
     grounding='docs',
 )
-Q = 'Cho em hỏi đổi trả hàng được mấy hôm vậy ạ?'
+RETURN_QUESTION = 'Cho em hỏi đổi trả hàng được mấy hôm vậy ạ?'
 
 
-def ev(ts):
-    e = rp.Event(
+def group_message(ts):
+    event = chatbot_reply_policy.Event(
         channel='zalo_personal',
         bot_id='bot_docs',
         chat_id='g1',
         chat_type='group',
         msg_id=f'm{ts}',
         ts=ts,
-        text=Q,
+        text=RETURN_QUESTION,
         sender_id='u1',
         sender_name='Nam',
     )
-    e.sender_role = 'new'
-    return e
+    event.sender_role = 'new'
+    return event
 
 
-async def miss(text):
+async def search_misses(text):
     return {'co': False, 'khoi': ''}
 
 
-async def miss_with_toc(text):
-    return {'co': False, 'khoi': '', 'muc_luc': dt.table_of_contents(BRAIN)}
+async def search_misses_with_contents(text):
+    return {'co': False, 'khoi': '', 'muc_luc': chatbot_doc_tools.table_of_contents(BRAIN)}
 
 
-j = Judge()
-d = run(rp.decide(ev(NOW), P, store=st, ask=j, doc_search=miss, now=NOW))
+def judge_once(at, doc_search):
+    judge = RecordingJudge()
+    decision = wait(
+        chatbot_reply_policy.decide(
+            group_message(at),
+            PROFILE,
+            store=chatbot_reply_policy_store,
+            ask=judge,
+            doc_search=doc_search,
+            now=at,
+        )
+    )
+    return decision, judge
+
+
+decision, judge = judge_once(NOW, search_misses)
 check(
     'other levels: keyword miss still silences without a model call',
-    d.silence_code == 'no_grounding' and j.prompts == [],
-    d,
+    decision.silence_code == 'no_grounding' and judge.prompts == [],
+    decision,
 )
-j = Judge()
-d = run(rp.decide(ev(NOW + 5), P, store=st, ask=j, doc_search=miss_with_toc, now=NOW + 5))
+decision, judge = judge_once(NOW + 5, search_misses_with_contents)
 check(
     'read_docs: keyword miss goes to the judge instead',
-    d.silence_code != 'no_grounding' and len(j.prompts) == 1,
-    d,
+    decision.silence_code != 'no_grounding' and len(judge.prompts) == 1,
+    decision,
 )
 check(
     'read_docs: the judge sees the table of contents',
-    j.prompts and 'Mục lục tài liệu của bot' in j.prompts[0] and 'Hoàn trả' in j.prompts[0],
+    judge.prompts
+    and 'Mục lục tài liệu của bot' in judge.prompts[0]
+    and 'Hoàn trả' in judge.prompts[0],
 )
-check('read_docs: and can let the bot speak', d.verdict == 'reply', d)
+check('read_docs: and can let the bot speak', decision.verdict == 'reply', decision)
 
-# The runtime wrapper adds the table of contents for read_docs bots only.
-chatbot_runtime._deps['brain_root'] = lambda name: str(BRAIN)
-chatbot_runtime.bot_doc_files = (
-    lambda cfg: PINNED
-)  # the bot's Agent lists the documents (see PINNED above)
-t_docs = run(
-    chatbot_runtime._tra_cho_phan_xu(
-        'b', {'brain': 'shop', 'muc_quyen': 'read_docs'}, 'xyzqwv abcdef'
+# Only read_docs bots get the table of contents added by the runtime wrapper.
+chatbot_runtime._deps['brain_root'] = lambda _name: str(BRAIN)
+# The bot's Agent lists the documents in PINNED above.
+chatbot_runtime.bot_doc_files = lambda _cfg: PINNED
+
+
+def judge_lookup(level):
+    return wait(
+        chatbot_runtime._tra_cho_phan_xu(
+            'b', {'brain': 'shop', 'muc_quyen': level}, 'xyzqwv abcdef'
+        )
     )
-)
-t_sugg = run(
-    chatbot_runtime._tra_cho_phan_xu(
-        'b', {'brain': 'shop', 'muc_quyen': 'suggest'}, 'xyzqwv abcdef'
-    )
-)
+
+
+docs_lookup = judge_lookup('read_docs')
+suggest_lookup = judge_lookup('suggest')
 check(
     'runtime: read_docs bot hands the judge a table of contents',
-    'faq/chinh-sach.md' in (t_docs.get('muc_luc') or ''),
+    'faq/chinh-sach.md' in (docs_lookup.get('muc_luc') or ''),
 )
-check('runtime: other levels do not', 'muc_luc' not in t_sugg)
+check('runtime: other levels do not', 'muc_luc' not in suggest_lookup)
 
-# A read_docs bot whose pre-search missed is not "stuck": it looks the answer up afterwards. Counting it as stuck
-# would fill the "Bot bí" tab and call the on-duty person for questions the bot answered fine.
-_rt = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
-_bi = _rt[_rt.index('def _stuck(') :][:900]
+# A read_docs bot whose pre-search found nothing is not "stuck": it searches afterwards. Counting
+# it as stuck would fill the "Bot bí" tab and page the person on duty for questions the bot handled.
+runtime_src = (SERVER / 'chatbot_runtime.py').read_text(encoding='utf-8')
+stuck_head = runtime_src[runtime_src.index('def _stuck(') :][:900]
 check(
     'runtime: a pre-search miss does not count as stuck at read_docs',
-    'chatbot_doc_tools.MODE' in _bi,
+    'chatbot_doc_tools.MODE' in stuck_head,
 )
 
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + '; '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + '; '.join(failures))
     sys.exit(1)
 print('XANH: mức Đọc tài liệu chỉ đọc, đúng một brain, không lộ gì ngoài tài liệu.')

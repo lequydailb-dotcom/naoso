@@ -1,24 +1,27 @@
-"""Per-chat exceptions for a bot (`ngoai_le`).
+"""Per-chat exceptions on a bot (`ngoai_le`).
 
     python tests/run.py chatbot_ngoai_le      (no network; TestClient)
 
-The owner of a personal Zalo nick runs ONE bot that answers ~90 parents at "Read only", and wants the same bot to
-help his mother edit her Word/Excel files in her own chat. Raising the whole bot would hand those tools to every
-stranger who messages the nick. An exception names exactly one private chat and gives it its own level and wait.
-What this file guards:
+The owner of a personal Zalo nick runs ONE bot that answers about 90 parents at "Read only", and
+wants that same bot to help his mother edit her Word and Excel files in her own chat. Raising the
+whole bot would give those tools to every stranger who writes to the nick. An exception names one
+private chat and gives just that chat its own level and wait time. Covered:
 
-  1. PARSING. Empty = none (old records unchanged); a broken list is REJECTED on save, never half-applied.
-  2. THE RISK GATE. An exception that RAISES a chat to "Can write" or "Full power" needs its OWN confirmation
-     (`xac_nhan_ngoai_le`), on the store AND on the route (which answers can_force so the form can ask). The
-     bot-level flag `xac_nhan_rui_ro` never acknowledges an exception. Saving the same list again, or lowering,
-     does not ask.
-  3. THE TURN. `ap_ngoai_le` swaps the level only for that private chat ON THE ACCOUNT the exception names, on a
-     copy; a group with the same id, the same id on another account, and every other chat keep the bot's level.
-     A RAISED chat counts as a chosen person and its prompt says so; a LOWERED one gains nothing.
-  4. END TO END (review of #653): the live turn through `_make_answer_fn` and the inbox "Reply for me" /
-     "Suggest a reply" (`manual_answer`) both hand `_deps["answer"]` the excepted level for that chat and the
-     bot's level for others.
-  5. The known-chats list tags each private chat with its account, so the form picks instead of typing.
+  1. Parsing. Empty means none (old records keep working); a broken list is refused on save and
+     never half applied.
+  2. The risk gate. An exception that RAISES a chat to "Can write" or "Full power" needs its own
+     confirmation (`xac_nhan_ngoai_le`), both in the store and on the route (which replies with
+     can_force so the form can ask). The bot-level flag `xac_nhan_rui_ro` never counts for an
+     exception. Saving the same list again, or lowering, does not ask.
+  3. The turn. `ap_ngoai_le` changes the level only for that private chat ON THE ACCOUNT the
+     exception names, and only on a copy; a group with the same id, the same id on another
+     account and every other chat keep the bot's level. A raised chat counts as a chosen person
+     and its prompt says so; a lowered one gains nothing.
+  4. End to end (review of #653): the live turn through `_make_answer_fn` and the inbox "Reply for
+     me" / "Suggest a reply" (`manual_answer`) both hand `_deps["answer"]` the excepted level for
+     that chat and the bot's level for everyone else.
+  5. The known-chats list tags each private chat with its account, so the form offers a pick
+     instead of a typed id.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,8 +31,8 @@ import os
 import sys
 import tempfile
 
-_STATE = tempfile.mkdtemp(prefix='naota-ngoaile-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+STATE_DIR = tempfile.mkdtemp(prefix='naota-ngoaile-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
 os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -41,37 +44,41 @@ import chatbot_store  # noqa: E402
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
+def check(name, cond, more=''):
+    shown = ('  [' + str(more) + ']') if more and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-if _STATE not in str(chatbot_store.STORE_PATH):
+if STATE_DIR not in str(chatbot_store.STORE_PATH):
     print(f'FAIL store is not in the temp folder: {chatbot_store.STORE_PATH}. STOP.')
     sys.exit(1)
 
-ACC = 'zalo-acc-1'
-ME = {'account_id': ACC, 'chat_id': 'u_me', 'ten': 'Mẹ', 'muc_quyen': 'full', 'cho_giay': 10}
+ZALO_ACC = 'zalo-acc-1'
+TG_ACC = 'tg-acc-1'
+MOTHER = {
+    'account_id': ZALO_ACC,
+    'chat_id': 'u_me',
+    'ten': 'Mẹ',
+    'muc_quyen': 'full',
+    'cho_giay': 10,
+}
+MOTHER_JSON = json.dumps([MOTHER])
+parse = chatbot_store.parse_ngoai_le
 
-# ============================================================
-# 1. Parsing
-# ============================================================
-for rong in (None, '', []):
-    check(f'empty value {rong!r} = no exception', chatbot_store.parse_ngoai_le(rong) == ([], ''))
-ok, loi = chatbot_store.parse_ngoai_le(json.dumps([ME]))
-check('JSON text from the form', not loi and ok == [ME], (ok, loi))
-ok, loi = chatbot_store.parse_ngoai_le(
+# --- 1. parsing
+for empty in (None, '', []):
+    check(f'empty value {empty!r} = no exception', parse(empty) == ([], ''))
+parsed, problem = parse(MOTHER_JSON)
+check('JSON text from the form', not problem and parsed == [MOTHER], (parsed, problem))
+parsed, problem = parse(
     [
         {
-            'account_id': f' {ACC} ',
+            'account_id': f' {ZALO_ACC} ',
             'chat_id': ' u_me ',
             'ten': '  Mẹ   yêu ',
             'muc_quyen': 'AUTO',
@@ -81,54 +88,50 @@ ok, loi = chatbot_store.parse_ngoai_le(
 )
 check(
     'trimmed ids, collapsed label, level lower-cased, empty wait = channel default',
-    ok
+    parsed
     == [
         {
-            'account_id': ACC,
+            'account_id': ZALO_ACC,
             'chat_id': 'u_me',
             'ten': 'Mẹ yêu',
             'muc_quyen': 'auto',
             'cho_giay': None,
         }
     ],
-    (ok, loi),
+    (parsed, problem),
 )
-ok, loi = chatbot_store.parse_ngoai_le([ME, dict(ME, account_id='tg-acc-1')])
+parsed, problem = parse([MOTHER, dict(MOTHER, account_id=TG_ACC)])
 check(
     'the same chat id on two different accounts is two exceptions',
-    ok is not None and len(ok) == 2,
-    (ok, loi),
+    parsed is not None and len(parsed) == 2,
+    (parsed, problem),
 )
-for xau, ly_do in (
+
+
+def entry(**fields):
+    return {'account_id': ZALO_ACC, 'chat_id': 'u_me', 'muc_quyen': 'auto', **fields}
+
+
+REJECTED = (
     (['u_me'], 'not an object'),
-    ([{'account_id': ACC, 'chat_id': '', 'muc_quyen': 'auto'}], 'no id'),
+    ([entry(chat_id='')], 'no id'),
     ([{'chat_id': 'u_me', 'muc_quyen': 'auto'}], 'no channel account (a raw typed id)'),
-    ([{'account_id': 'acc 1', 'chat_id': 'u_me', 'muc_quyen': 'auto'}], 'account with a space'),
-    ([{'account_id': ACC, 'chat_id': 'u me', 'muc_quyen': 'auto'}], 'id with a space'),
-    ([{'account_id': ACC, 'chat_id': 'u_me', 'muc_quyen': 'admin'}], 'unknown level'),
-    (
-        [{'account_id': ACC, 'chat_id': 'u_me', 'muc_quyen': 'auto', 'cho_giay': 61}],
-        'wait over 60 s',
-    ),
-    (
-        [{'account_id': ACC, 'chat_id': 'u_me', 'muc_quyen': 'auto', 'cho_giay': 'abc'}],
-        'wait not a number',
-    ),
-    ([ME, dict(ME, ten='Mẹ 2')], 'same chat on the same account twice'),
-    (
-        [{'account_id': ACC, 'chat_id': f'u{i}', 'muc_quyen': 'suggest'} for i in range(21)],
-        'more than 20',
-    ),
+    ([entry(account_id='acc 1')], 'account with a space'),
+    ([entry(chat_id='u me')], 'id with a space'),
+    ([entry(muc_quyen='admin')], 'unknown level'),
+    ([entry(cho_giay=61)], 'wait over 60 s'),
+    ([entry(cho_giay='abc')], 'wait not a number'),
+    ([MOTHER, dict(MOTHER, ten='Mẹ 2')], 'same chat on the same account twice'),
+    ([entry(chat_id=f'u{n}', muc_quyen='suggest') for n in range(21)], 'more than 20'),
     ('{không phải json', 'broken JSON'),
     ({'chat_id': 'u_me'}, 'not a list'),
-):
-    ok, loi = chatbot_store.parse_ngoai_le(xau)
-    check(f'rejected: {ly_do}', ok is None and loi, (ok, loi))
+)
+for value, why in REJECTED:
+    parsed, problem = parse(value)
+    check(f'rejected: {why}', parsed is None and problem, (parsed, problem))
 
-# ============================================================
-# 2. The risk gate (store): the exception's OWN flag
-# ============================================================
-bid, err = chatbot_store.create_bot(
+# --- 2. the store's risk gate: the exception has its own flag
+reader_bot, problem = chatbot_store.create_bot(
     {
         'name': 'Trợ lý Zalo',
         'agent_slug': 'tro-ly',
@@ -137,175 +140,187 @@ bid, err = chatbot_store.create_bot(
         'people': 'u_ph1',
     }
 )
-check('(setup) a read-only bot that answers chosen people', bid and not err, err)
-check('old records read as no exception', chatbot_store.get_bot(bid)['ngoai_le'] == [])
-ok, loi = chatbot_store.update_bot(bid, {'ngoai_le': json.dumps([ME])})
-check('raising one chat to Full power WITHOUT confirmation is refused', not ok and loi, loi)
-check('and nothing was saved', chatbot_store.get_bot(bid)['ngoai_le'] == [])
-ok, loi = chatbot_store.update_bot(bid, {'ngoai_le': json.dumps([ME]), 'xac_nhan_rui_ro': True})
+check('(setup) a read-only bot that answers chosen people', reader_bot and not problem, problem)
+
+
+def exceptions_of(bot):
+    return chatbot_store.get_bot(bot)['ngoai_le']
+
+
+def save(bot, **patch):
+    return chatbot_store.update_bot(bot, patch)
+
+
+check('old records read as no exception', exceptions_of(reader_bot) == [])
+saved, problem = save(reader_bot, ngoai_le=MOTHER_JSON)
+check(
+    'raising one chat to Full power WITHOUT confirmation is refused', not saved and problem, problem
+)
+check('and nothing was saved', exceptions_of(reader_bot) == [])
+saved, problem = save(reader_bot, ngoai_le=MOTHER_JSON, xac_nhan_rui_ro=True)
 check(
     'CANARY: the BOT-level confirmation does not acknowledge an exception',
-    not ok and loi and chatbot_store.get_bot(bid)['ngoai_le'] == [],
-    loi,
+    not saved and problem and exceptions_of(reader_bot) == [],
+    problem,
 )
-check("the refusal names the exception's own flag", 'xac_nhan_ngoai_le' in str(loi), loi)
-ok, loi = chatbot_store.update_bot(
-    bid,
-    {'ngoai_le': json.dumps([{'chat_id': 'u_me', 'account_id': ACC}]), 'xac_nhan_ngoai_le': True},
+check("the refusal names the exception's own flag", 'xac_nhan_ngoai_le' in str(problem), problem)
+saved, problem = save(
+    reader_bot,
+    ngoai_le=json.dumps([{'chat_id': 'u_me', 'account_id': ZALO_ACC}]),
+    xac_nhan_ngoai_le=True,
 )
-check('a broken list is refused even with the confirmation', not ok and loi, loi)
-ok, loi = chatbot_store.update_bot(bid, {'ngoai_le': json.dumps([ME]), 'xac_nhan_ngoai_le': True})
+check('a broken list is refused even with the confirmation', not saved and problem, problem)
+saved, problem = save(reader_bot, ngoai_le=MOTHER_JSON, xac_nhan_ngoai_le=True)
 check(
     "with the exception's confirmation it is saved",
-    ok and chatbot_store.get_bot(bid)['ngoai_le'] == [ME],
-    loi,
+    saved and exceptions_of(reader_bot) == [MOTHER],
+    problem,
 )
-check('the bot itself stays Read only', chatbot_store.get_bot(bid)['muc_quyen'] == 'suggest')
-ok, loi = chatbot_store.update_bot(bid, {'ngoai_le': json.dumps([ME]), 'name': 'Trợ lý Zalo MTM'})
-check('saving the edit form again with the same exception does not ask again', ok, loi)
-ok, loi = chatbot_store.update_bot(
-    bid, {'ngoai_le': json.dumps([ME, dict(ME, account_id='tg-acc-1')])}
-)
-check('the same chat id raised on ANOTHER account asks again', not ok, loi)
-ok, loi = chatbot_store.update_bot(bid, {'ngoai_le': json.dumps([dict(ME, muc_quyen='auto')])})
+check('the bot itself stays Read only', chatbot_store.get_bot(reader_bot)['muc_quyen'] == 'suggest')
+saved, problem = save(reader_bot, ngoai_le=MOTHER_JSON, name='Trợ lý Zalo MTM')
+check('saving the edit form again with the same exception does not ask again', saved, problem)
+saved, problem = save(reader_bot, ngoai_le=json.dumps([MOTHER, dict(MOTHER, account_id=TG_ACC)]))
+check('the same chat id raised on ANOTHER account asks again', not saved, problem)
+saved, problem = save(reader_bot, ngoai_le=json.dumps([dict(MOTHER, muc_quyen='auto')]))
 check(
     'lowering never asks',
-    ok and chatbot_store.get_bot(bid)['ngoai_le'][0]['muc_quyen'] == 'auto',
-    loi,
+    saved and exceptions_of(reader_bot)[0]['muc_quyen'] == 'auto',
+    problem,
 )
-ok, loi = chatbot_store.update_bot(bid, {'ngoai_le': json.dumps([ME])})
-check('raising it back from Can write to Full power asks again', not ok, loi)
-ok, loi = chatbot_store.update_bot(
-    bid, {'ngoai_le': json.dumps([{'account_id': ACC, 'chat_id': 'u_x', 'muc_quyen': 'read_docs'}])}
+saved, problem = save(reader_bot, ngoai_le=MOTHER_JSON)
+check('raising it back from Can write to Full power asks again', not saved, problem)
+saved, problem = save(
+    reader_bot,
+    ngoai_le=json.dumps([{'account_id': ZALO_ACC, 'chat_id': 'u_x', 'muc_quyen': 'read_docs'}]),
 )
-check('an exception to a level without risk needs no confirmation', ok, loi)
-nid, err = chatbot_store.create_bot(
+check('an exception to a level without risk needs no confirmation', saved, problem)
+second_bot, problem = chatbot_store.create_bot(
     {
         'name': 'Bot hai',
         'agent_slug': 'tro-ly',
         'brain': 'brain',
-        'ngoai_le': json.dumps([ME]),
+        'ngoai_le': MOTHER_JSON,
         'xac_nhan_rui_ro': True,
     }
 )
 check(
     'create: a raising exception with only the bot-level confirmation is refused',
-    not nid and err,
-    err,
+    not second_bot and problem,
+    problem,
 )
 
-# ============================================================
-# 3. The route answers can_force so the form can ask
-# ============================================================
-c = TestClient(main.app)
-r = c.post(f'/chatbots/{bid}/update', data={'ngoai_le': json.dumps([ME])})
-j = r.json()
+# --- 3. the route replies with can_force so the form can ask
+client = TestClient(main.app)
+update_url = f'/chatbots/{reader_bot}/update'
+reply = client.post(update_url, data={'ngoai_le': MOTHER_JSON})
+body = reply.json()
 check(
     'route: 400 with can_force, the level, its risk lines and the flag to resend',
-    r.status_code == 400
-    and j.get('can_force')
-    and j.get('muc_quyen') == 'full'
-    and j.get('canh_bao')
-    and j.get('co') == 'xac_nhan_ngoai_le',
-    j,
+    reply.status_code == 400
+    and body.get('can_force')
+    and body.get('muc_quyen') == 'full'
+    and body.get('canh_bao')
+    and body.get('co') == 'xac_nhan_ngoai_le',
+    body,
 )
-r = c.post(f'/chatbots/{bid}/update', data={'ngoai_le': json.dumps([ME]), 'xac_nhan_rui_ro': '1'})
+reply = client.post(update_url, data={'ngoai_le': MOTHER_JSON, 'xac_nhan_rui_ro': '1'})
 check(
     'CANARY route: the bot-level flag (what the form sends on every save) does not raise a chat',
-    r.status_code == 400
-    and r.json().get('can_force')
-    and chatbot_store.get_bot(bid)['ngoai_le'][0]['chat_id'] == 'u_x',
-    r.text,
+    reply.status_code == 400
+    and reply.json().get('can_force')
+    and exceptions_of(reader_bot)[0]['chat_id'] == 'u_x',
+    reply.text,
 )
-r = c.post(f'/chatbots/{bid}/update', data={'ngoai_le': json.dumps([ME]), 'xac_nhan_ngoai_le': '1'})
+reply = client.post(update_url, data={'ngoai_le': MOTHER_JSON, 'xac_nhan_ngoai_le': '1'})
 check(
     'route: confirmed with its own flag, saved',
-    r.status_code == 200 and chatbot_store.get_bot(bid)['ngoai_le'] == [ME],
-    r.text,
+    reply.status_code == 200 and exceptions_of(reader_bot) == [MOTHER],
+    reply.text,
 )
-r = c.post(f'/chatbots/{bid}/update', data={'ngoai_le': '[1]'})
+reply = client.post(update_url, data={'ngoai_le': '[1]'})
 check(
     'route: a broken list is a plain 400 with the reason',
-    r.status_code == 400 and not r.json().get('can_force'),
-    r.text,
+    reply.status_code == 400 and not reply.json().get('can_force'),
+    reply.text,
 )
-r = c.post(
+reply = client.post(
     '/chatbots',
     data={
         'name': 'Bot ba',
         'agent_slug': 'tro-ly',
         'brain': 'brain',
-        'ngoai_le': json.dumps([ME]),
+        'ngoai_le': MOTHER_JSON,
         'xac_nhan_rui_ro': '1',
     },
 )
 check(
     'route create: asks too, even with the bot-level flag',
-    r.status_code == 400 and r.json().get('can_force'),
-    r.text,
+    reply.status_code == 400 and reply.json().get('can_force'),
+    reply.text,
 )
 
-# ============================================================
-# 4. The turn
-# ============================================================
-cfg = chatbot_store.get_bot(bid)
-rieng = {'chat_id': 'u_me', 'chat_type': 'private', 'account_id': ACC}
-cfg_me = chatbot_store.ap_ngoai_le(cfg, rieng)
+# --- 4. the turn
+apply = chatbot_store.ap_ngoai_le
+base_silence = chatbot_runtime._ly_do_im_co_ban
+reader_cfg = chatbot_store.get_bot(reader_bot)
+mother_chat = {'chat_id': 'u_me', 'chat_type': 'private', 'account_id': ZALO_ACC}
+mother_cfg = apply(reader_cfg, mother_chat)
 check(
     'her private chat runs at Full power',
-    cfg_me['muc_quyen'] == 'full' and cfg_me['_ngoai_le']['ten'] == 'Mẹ',
+    mother_cfg['muc_quyen'] == 'full' and mother_cfg['_ngoai_le']['ten'] == 'Mẹ',
 )
 check(
     'on a COPY: the bot record is untouched',
-    cfg['muc_quyen'] == 'suggest' and '_ngoai_le' not in cfg,
+    reader_cfg['muc_quyen'] == 'suggest' and '_ngoai_le' not in reader_cfg,
 )
 check(
     "applying twice keeps the bot's own level",
-    chatbot_store.ap_ngoai_le(cfg_me, rieng) is cfg_me and cfg_me['_muc_bot'] == 'suggest',
+    apply(mother_cfg, mother_chat) is mother_cfg and mother_cfg['_muc_bot'] == 'suggest',
 )
-check(
-    "another private chat keeps the bot's level",
-    chatbot_store.ap_ngoai_le(cfg, dict(rieng, chat_id='u_ph1')) is cfg,
+UNCHANGED = (
+    ("another private chat keeps the bot's level", dict(mother_chat, chat_id='u_ph1')),
+    ('a GROUP with the same id is never an exception', dict(mother_chat, chat_type='group')),
+    (
+        "CANARY: the same id on ANOTHER account (e.g. the bot's Telegram) is never an exception",
+        dict(mother_chat, account_id=TG_ACC),
+    ),
+    ('a turn with no account is never an exception', {'chat_id': 'u_me', 'chat_type': 'private'}),
+    ('no meta, no exception', None),
 )
-check(
-    'a GROUP with the same id is never an exception',
-    chatbot_store.ap_ngoai_le(cfg, dict(rieng, chat_type='group')) is cfg,
-)
-check(
-    "CANARY: the same id on ANOTHER account (e.g. the bot's Telegram) is never an exception",
-    chatbot_store.ap_ngoai_le(cfg, dict(rieng, account_id='tg-acc-1')) is cfg,
-)
-check(
-    'a turn with no account is never an exception',
-    chatbot_store.ap_ngoai_le(cfg, {'chat_id': 'u_me', 'chat_type': 'private'}) is cfg,
-)
-check('no meta, no exception', chatbot_store.ap_ngoai_le(cfg, None) is cfg)
+for label, meta in UNCHANGED:
+    check(label, apply(reader_cfg, meta) is reader_cfg)
 check(
     "the raised chat counts as a chosen person (audience 'chon')",
-    chatbot_runtime._ly_do_im_co_ban(cfg, rieng) == '',
+    base_silence(reader_cfg, mother_chat) == '',
 )
 check(
     'a stranger is still not chosen',
-    chatbot_runtime._ly_do_im_co_ban(cfg, dict(rieng, chat_id='u_la')) == 'nguoi_chua_chon',
+    base_silence(reader_cfg, dict(mother_chat, chat_id='u_la')) == 'nguoi_chua_chon',
 )
+
+
+def read_agent(_brain, _slug):
+    return {'name': 'Lan', 'role': 'Trợ lý'}, 'Trả lời ngắn.'
+
+
 chatbot_runtime.wire(
-    answer=lambda *a, **k: None,
-    brain_root=lambda b: _STATE,
-    read_agent=lambda br, slug: ({'name': 'Lan', 'role': 'Trợ lý'}, 'Trả lời ngắn.'),
+    answer=lambda *_a, **_k: None, brain_root=lambda _b: STATE_DIR, read_agent=read_agent
 )
-p_me = chatbot_runtime.build_bot_prompt(cfg_me)
+mother_prompt = chatbot_runtime.build_bot_prompt(mother_cfg)
 check(
     'her prompt states the level given to this chat',
-    'QUYỀN CỦA CUỘC CHAT NÀY' in p_me and 'Toàn quyền' in p_me and '"Mẹ"' in p_me,
-    p_me[-300:],
+    'QUYỀN CỦA CUỘC CHAT NÀY' in mother_prompt
+    and 'Toàn quyền' in mother_prompt
+    and '"Mẹ"' in mother_prompt,
+    mother_prompt[-300:],
 )
 check(
     'other prompts say nothing about it',
-    'QUYỀN CỦA CUỘC CHAT NÀY' not in chatbot_runtime.build_bot_prompt(cfg),
+    'QUYỀN CỦA CUỘC CHAT NÀY' not in chatbot_runtime.build_bot_prompt(reader_cfg),
 )
 
-# A LOWERED chat: a Full bot whose owner distrusts one chat and puts it at Read only.
-fid, err = chatbot_store.create_bot(
+# A LOWERED chat: a Full bot whose owner distrusts one chat and drops it to Read only.
+full_bot, problem = chatbot_store.create_bot(
     {
         'name': 'Bot full',
         'agent_slug': 'tro-ly',
@@ -315,36 +330,41 @@ fid, err = chatbot_store.create_bot(
         'audience': 'chon',
         'people': 'u_ph1',
         'ngoai_le': json.dumps(
-            [{'account_id': ACC, 'chat_id': 'u_nghi', 'ten': 'Khách lạ', 'muc_quyen': 'suggest'}]
+            [
+                {
+                    'account_id': ZALO_ACC,
+                    'chat_id': 'u_nghi',
+                    'ten': 'Khách lạ',
+                    'muc_quyen': 'suggest',
+                }
+            ]
         ),
     }
 )
 check(
     '(setup) a Full bot with one chat lowered to Read only, no exception confirmation needed',
-    fid and not err,
-    err,
+    full_bot and not problem,
+    problem,
 )
-fcfg = chatbot_store.get_bot(fid)
-nghi = {'chat_id': 'u_nghi', 'chat_type': 'private', 'account_id': ACC}
-fcfg_nghi = chatbot_store.ap_ngoai_le(fcfg, nghi)
-check('the lowered chat runs at Read only', fcfg_nghi['muc_quyen'] == 'suggest')
+full_cfg = chatbot_store.get_bot(full_bot)
+doubtful_chat = {'chat_id': 'u_nghi', 'chat_type': 'private', 'account_id': ZALO_ACC}
+lowered_cfg = apply(full_cfg, doubtful_chat)
+check('the lowered chat runs at Read only', lowered_cfg['muc_quyen'] == 'suggest')
 check(
     "CANARY: a lowered chat is NOT told 'this is not a stranger'",
-    'QUYỀN CỦA CUỘC CHAT NÀY' not in chatbot_runtime.build_bot_prompt(fcfg_nghi),
+    'QUYỀN CỦA CUỘC CHAT NÀY' not in chatbot_runtime.build_bot_prompt(lowered_cfg),
 )
 check(
     'CANARY: lowering a chat never makes it a chosen person',
-    chatbot_runtime._ly_do_im_co_ban(fcfg, nghi) == 'nguoi_chua_chon',
+    base_silence(full_cfg, doubtful_chat) == 'nguoi_chua_chon',
 )
 
-# ============================================================
-# 5. End to end: the live turn and the inbox path hand the engine the right level
-# ============================================================
-LUOT = []
+# --- 5. end to end: the live turn and the inbox both hand the engine the right level
+engine_calls = []
 
 
-async def _engine(text, meta, progress, *, channel='', bot=None, **kw):
-    LUOT.append(
+async def recording_engine(text, meta, progress, *, channel='', bot=None, **_kw):
+    engine_calls.append(
         {
             'chat': (meta or {}).get('chat_id'),
             'acc': (meta or {}).get('account_id'),
@@ -356,82 +376,80 @@ async def _engine(text, meta, progress, *, channel='', bot=None, **kw):
 
 
 chatbot_runtime.wire(
-    answer=_engine,
-    brain_root=lambda b: _STATE,
-    read_agent=lambda br, slug: ({'name': 'Lan', 'role': 'Trợ lý'}, 'Trả lời ngắn.'),
+    answer=recording_engine, brain_root=lambda _b: STATE_DIR, read_agent=read_agent
 )
-for _b in (bid, fid):
-    ok, loi = chatbot_store.update_bot(_b, {'audience': 'nhom'})
+for bot in (reader_bot, full_bot):
+    saved, problem = save(bot, audience='nhom')
     check(
-        '(setup) the bot answers every private chat, so every test turn reaches the engine', ok, loi
+        '(setup) the bot answers every private chat, so every test turn reaches the engine',
+        saved,
+        problem,
     )
 
 
-async def _e2e():
-    tra = chatbot_runtime._make_answer_fn(bid)
-    for chat, acc in (('u_me', ACC), ('u_ph1', ACC), ('u_me', 'tg-acc-1')):
-        await tra(
-            'Con ơi',
-            {
-                'chat_id': chat,
-                'chat_type': 'private',
-                'account_id': acc,
-                'user_id': chat,
-                'user_name': chat,
-                'message_id': f'm-{chat}-{acc}',
-                'platform': 'zalo_personal',
-            },
-        )
-    tra_f = chatbot_runtime._make_answer_fn(fid)
+def private_meta(chat, account, message_id):
+    return {
+        'chat_id': chat,
+        'chat_type': 'private',
+        'account_id': account,
+        'user_id': chat,
+        'user_name': chat,
+        'message_id': message_id,
+        'platform': 'zalo_personal',
+    }
+
+
+async def live_turns():
+    reader_answer = chatbot_runtime._make_answer_fn(reader_bot)
+    for chat, account in (('u_me', ZALO_ACC), ('u_ph1', ZALO_ACC), ('u_me', TG_ACC)):
+        await reader_answer('Con ơi', private_meta(chat, account, f'm-{chat}-{account}'))
+    full_answer = chatbot_runtime._make_answer_fn(full_bot)
     for chat in ('u_ph1', 'u_nghi'):
-        await tra_f(
-            'Cho hỏi',
-            {
-                'chat_id': chat,
-                'chat_type': 'private',
-                'account_id': ACC,
-                'user_id': chat,
-                'user_name': chat,
-                'message_id': f'm-f-{chat}',
-                'platform': 'zalo_personal',
-            },
-        )
+        await full_answer('Cho hỏi', private_meta(chat, ZALO_ACC, f'm-f-{chat}'))
 
 
-asyncio.run(_e2e())
-by = {(x['chat'], x['acc'], x['muc']) for x in LUOT}
-check('live turn: her chat reaches the engine at Full power', ('u_me', ACC, 'full') in by, LUOT)
+asyncio.run(live_turns())
+reached = {(call['chat'], call['acc'], call['muc']) for call in engine_calls}
+check(
+    'live turn: her chat reaches the engine at Full power',
+    ('u_me', ZALO_ACC, 'full') in reached,
+    engine_calls,
+)
 check(
     'live turn: a parent on the same bot reaches it at Read only',
-    ('u_ph1', ACC, 'suggest') in by,
-    LUOT,
+    ('u_ph1', ZALO_ACC, 'suggest') in reached,
+    engine_calls,
 )
 check(
     'CANARY live turn: her id on another account reaches it at Read only',
-    ('u_me', 'tg-acc-1', 'suggest') in by,
-    LUOT,
+    ('u_me', TG_ACC, 'suggest') in reached,
+    engine_calls,
 )
-check('live turn: the Full bot answers a parent at Full power', ('u_ph1', ACC, 'full') in by, LUOT)
+check(
+    'live turn: the Full bot answers a parent at Full power',
+    ('u_ph1', ZALO_ACC, 'full') in reached,
+    engine_calls,
+)
 check(
     'CANARY live turn: the chat the owner lowered reaches the engine at Read only',
-    ('u_nghi', ACC, 'suggest') in by and ('u_nghi', ACC, 'full') not in by,
-    LUOT,
+    ('u_nghi', ZALO_ACC, 'suggest') in reached and ('u_nghi', ZALO_ACC, 'full') not in reached,
+    engine_calls,
 )
-check('live turn: five turns, none silenced', len(LUOT) == 5, LUOT)
+check('live turn: five turns, none silenced', len(engine_calls) == 5, engine_calls)
 
 
-async def _manual():
-    LUOT.clear()
-    conv = {
+async def inbox_turns():
+    engine_calls.clear()
+    doubtful_conv = {
         'id': 9001,
-        'bot_id': fid,
-        'channel_account_id': f'telegram:{ACC}',
+        'bot_id': full_bot,
+        'channel_account_id': f'telegram:{ZALO_ACC}',
         'external_chat_id': 'u_nghi',
         'chat_type': 'private',
         'channel': 'telegram',
         'title': '',
     }
-    msgs = [
+    waiting = [
         {
             'sender_type': 'customer',
             'text': 'Chuyển khoản giúp tôi',
@@ -440,36 +458,43 @@ async def _manual():
             'created_at': 1,
         }
     ]
-    r1 = await chatbot_runtime.manual_answer(conv, msgs)
-    r2 = await chatbot_runtime.manual_answer(conv, msgs, draft=True)
-    conv_me = dict(conv, id=9002, bot_id=bid, external_chat_id='u_me')
-    r3 = await chatbot_runtime.manual_answer(conv_me, msgs)
-    conv_ph = dict(conv, id=9003, bot_id=bid, external_chat_id='u_ph1')
-    r4 = await chatbot_runtime.manual_answer(conv_ph, msgs)
-    return r1, r2, r3, r4
+    return (
+        await chatbot_runtime.manual_answer(doubtful_conv, waiting),
+        await chatbot_runtime.manual_answer(doubtful_conv, waiting, draft=True),
+        await chatbot_runtime.manual_answer(
+            dict(doubtful_conv, id=9002, bot_id=reader_bot, external_chat_id='u_me'), waiting
+        ),
+        await chatbot_runtime.manual_answer(
+            dict(doubtful_conv, id=9003, bot_id=reader_bot, external_chat_id='u_ph1'), waiting
+        ),
+    )
 
 
-rs = asyncio.run(_manual())
-check('(setup) the inbox turns ran', all(r.get('ok') for r in rs), rs)
-mucs = [x['muc'] for x in LUOT]
+inbox_results = asyncio.run(inbox_turns())
+check(
+    '(setup) the inbox turns ran', all(result.get('ok') for result in inbox_results), inbox_results
+)
+levels = [call['muc'] for call in engine_calls]
 check(
     "CANARY inbox 'Reply for me': the chat the owner lowered runs at Read only, not at the Full bot level",
-    mucs[:1] == ['suggest'],
-    LUOT,
+    levels[:1] == ['suggest'],
+    engine_calls,
 )
-check("CANARY inbox 'Suggest a reply': same", mucs[1:2] == ['suggest'], LUOT)
-check('inbox: a raised chat keeps its raised level there too', mucs[2:3] == ['full'], LUOT)
-check("inbox: every other chat runs at the bot's level", mucs[3:4] == ['suggest'], LUOT)
+check("CANARY inbox 'Suggest a reply': same", levels[1:2] == ['suggest'], engine_calls)
+check(
+    'inbox: a raised chat keeps its raised level there too', levels[2:3] == ['full'], engine_calls
+)
+check("inbox: every other chat runs at the bot's level", levels[3:4] == ['suggest'], engine_calls)
 
-# ============================================================
-# 6. The known-chats list tags each private chat with its account
-# ============================================================
+# --- 6. the known-chats list tags each private chat with its account
 import chatbot_cuoc_chat  # noqa: E402
 import conversations  # noqa: E402
 
-_goc = conversations.cuoc_chat_cua_tai_khoan
-conversations.cuoc_chat_cua_tai_khoan = lambda kenh, aid, q, n, **kwargs: (
-    [
+
+def fake_account_chats(kenh, aid, q, n, **kwargs):
+    if aid != ZALO_ACC:
+        return []
+    return [
         {
             'external_chat_id': 'u_me',
             'chat_type': 'private',
@@ -477,24 +502,23 @@ conversations.cuoc_chat_cua_tai_khoan = lambda kenh, aid, q, n, **kwargs: (
             'last_message_at': 5,
         }
     ]
-    if aid == ACC
-    else []
-)
+
+
+real_account_chats = conversations.cuoc_chat_cua_tai_khoan
+conversations.cuoc_chat_cua_tai_khoan = fake_account_chats
 try:
-    dong = chatbot_cuoc_chat.danh_sach(
-        [{'id': ACC, 'channel': 'zalo_personal'}, {'id': 'tg-acc-1', 'channel': 'telegram'}]
+    known = chatbot_cuoc_chat.danh_sach(
+        [{'id': ZALO_ACC, 'channel': 'zalo_personal'}, {'id': TG_ACC, 'channel': 'telegram'}]
     )
 finally:
-    conversations.cuoc_chat_cua_tai_khoan = _goc
+    conversations.cuoc_chat_cua_tai_khoan = real_account_chats
 check(
     'a known private chat carries the account it lives on, for the exception picker',
-    [(d['id'], d['tk']) for d in dong] == [('u_me', ACC)],
-    dong,
+    [(row['id'], row['tk']) for row in known] == [('u_me', ZALO_ACC)],
+    known,
 )
 
-# ============================================================
-# 7. Zalo Bot: a message without its chat type is not taken as private on trust
-# ============================================================
+# --- 7. Zalo Bot: a message that lacks its chat type is not trusted to be private
 import zalo_bot  # noqa: E402
 
 check(
@@ -509,18 +533,28 @@ check(
     'Zalo Bot: an explicit PRIVATE stays private',
     zalo_bot._chat_type('PRIVATE', 'g-999', '123') == 'private',
 )
-meta_zb = zalo_bot.ZaloBot._build_meta(
-    type('B', (), {'bot_username': '', '_co_nhac_ten': lambda self, m: False})(),
-    {'chat': {'id': 'g-999'}, 'from': {'id': '123'}, 'message_id': 'z1'},
+
+
+class BareZaloBot:
+    """Only what ZaloBot._build_meta reads from self."""
+
+    bot_username = ''
+
+    def _co_nhac_ten(self, _message):
+        return False
+
+
+typeless_meta = zalo_bot.ZaloBot._build_meta(
+    BareZaloBot(), {'chat': {'id': 'g-999'}, 'from': {'id': '123'}, 'message_id': 'z1'}
 )
 check(
     'Zalo Bot: the meta of a typeless group message is a group',
-    meta_zb['chat_type'] == 'group',
-    meta_zb,
+    typeless_meta['chat_type'] == 'group',
+    typeless_meta,
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('Tất cả xanh.')

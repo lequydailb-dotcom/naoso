@@ -1,265 +1,298 @@
-"""Start-up screen, one "Loading..." look everywhere, graph counts only on the graph.
+"""The start-up screen, one shared "Loading..." look, and graph counts only on the graph.
 
-    python tests/run.py boot_splash_loading      (no network; node for the pure helpers)
+    python tests/run.py boot_splash_loading      (no network; node runs the pure helpers)
 
-Goal: a start-up screen until the whole interface is ready (most slow spots after an update sit in the first minute),
-the Partners page's loading effect on every screen that waits, and the "N notes, M links" counts only on the neural
-graph screen."""
+The aim: a start-up screen that stays until the whole interface is ready (after an update most
+slow spots fall in the first minute), the Partners page's loading effect on every screen that
+waits, and the "N notes, M links" counter only on the neural graph screen."""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT, SERVER  # noqa: E402  (also puts server/ on sys.path)
 import json
 import re
 import shutil
 import subprocess
 
-DASH = ROOT / 'dashboard'
+DASHBOARD = ROOT / 'dashboard'
 
 
-def _read(name):
-    return (DASH / name).read_text(encoding='utf-8')
+def dashboard_file(name):
+    return (DASHBOARD / name).read_text(encoding='utf-8')
 
 
-def test_splash_is_in_the_page_from_the_first_paint_and_hides_after_the_first_page():
-    html = _read('index.html')
-    body = html.split('<body>', 1)[1]
-    assert body.index('id="bootSplash"') < body.index(
-        '<div class="hud">'
-    )  # before anything else on screen
-    assert (
-        'data-i18n="boot.starting"' in body
-        and 'id="bootSub" data-i18n="boot.just_started" hidden' in body
-    )
-    assert html.index('/static/i18n/index.js') < html.index('/static/boot-splash.js')
-    con = _read('console.js')
-    assert re.search(
-        r'khoiPhucTrang\(\);\s*\n\s*//[^\n]*\n\s*try \{\s*if \(window\.NaotaBoot\) window\.NaotaBoot\.pageStarted\(\);\s*\}',
-        con,
-    )
-    root = (
-        (SERVER / 'main.py')
-        .read_text(encoding='utf-8')
-        .split('async def root()', 1)[1]
-        .split('\n@app.', 1)[0]
-    )
-    assert '"up": int(time.time() - _PROCESS_STARTED)' in root
+def between(text, start, end):
+    return text.split(start, 1)[1].split(end, 1)[0]
 
 
-def _node_json(expr):
+def css_rule(css, selector):
+    return between(css, f'\n{selector} {{', '}')
+
+
+def dictionary(lang):
+    return json.loads((DASHBOARD / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
+
+
+def run_splash_helpers(*expressions):
+    """Loads boot-splash.js in node as `b`, evaluates the expressions, returns them as a list.
+
+    Returns None when node is not installed, so those checks are skipped on such a machine."""
     node = shutil.which('node')
     if not node:
         return None
-    js = 'const b=require(%s);console.log(JSON.stringify(%s))' % (
-        json.dumps(str(DASH / 'boot-splash.js')),
-        expr,
-    )
-    out = subprocess.run([node, '-e', js], capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0, out.stderr
-    return json.loads(out.stdout)
+    module = json.dumps(str(DASHBOARD / 'boot-splash.js'))
+    script = f'const b=require({module});console.log(JSON.stringify([{",".join(expressions)}]))'
+    finished = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=30)
+    assert finished.returncode == 0, finished.stderr
+    return json.loads(finished.stdout)
 
 
-def test_splash_helpers():
-    got = _node_json(
-        '[b.justStarted({up:30}),b.justStarted({up:500}),'
-        'b.justStarted({}),b.loaderVisible([{getClientRects:()=>[1],closest:()=>null}]),'
-        'b.loaderVisible([{getClientRects:()=>[],closest:()=>null}]),'
-        'b.loaderVisible([{getClientRects:()=>[1],closest:()=>({})}]),b.MAX_MS<=15000,'
-        "b.loaderVisible([{getClientRects:()=>[1],closest:(s)=>s==='[data-boot-skip]'?{}:null}])]"
+def test_the_splash_is_painted_first_and_leaves_after_the_first_page():
+    html = dashboard_file('index.html')
+    body = html.split('<body>', 1)[1]
+    assert body.index('id="bootSplash"') < body.index('<div class="hud">')  # before anything else
+    assert 'data-i18n="boot.starting"' in body
+    assert 'id="bootSub" data-i18n="boot.just_started" hidden' in body
+    assert html.index('/static/i18n/index.js') < html.index('/static/boot-splash.js')
+    page_started = (
+        r'khoiPhucTrang\(\);\s*\n\s*//[^\n]*\n\s*try \{\s*'
+        r'if \(window\.NaotaBoot\) window\.NaotaBoot\.pageStarted\(\);\s*\}'
     )
-    if got is None:
+    assert re.search(page_started, dashboard_file('console.js'))
+    root_route = between(
+        (SERVER / 'main.py').read_text(encoding='utf-8'), 'async def root()', '\n@app.'
+    )
+    assert '"up": int(time.time() - _PROCESS_STARTED)' in root_route
+
+
+def test_the_splash_helpers_decide_correctly():
+    shown = '{getClientRects:()=>[1],closest:()=>null}'
+    hidden = '{getClientRects:()=>[],closest:()=>null}'
+    in_splash = '{getClientRects:()=>[1],closest:()=>({})}'
+    skipped = "{getClientRects:()=>[1],closest:(s)=>s==='[data-boot-skip]'?{}:null}"
+    answers = run_splash_helpers(
+        'b.justStarted({up:30})',
+        'b.justStarted({up:500})',
+        'b.justStarted({})',
+        f'b.loaderVisible([{shown}])',
+        f'b.loaderVisible([{hidden}])',
+        f'b.loaderVisible([{in_splash}])',
+        'b.MAX_MS<=15000',
+        f'b.loaderVisible([{skipped}])',
+    )
+    if answers is None:
         return
-    # just restarted, long up, no info, a visible loader, a hidden one, one inside the splash itself, a cap,
-    # a visible line that is never meant to go away (the end of the endless chat list).
-    assert got == [True, False, False, True, False, False, True, False]
+    # Just restarted, up for long, no info, a visible loader, a hidden one, one inside the splash
+    # itself, the cap, and a visible line never meant to go away (the end of the endless chat list).
+    assert answers == [True, False, False, True, False, False, True, False]
 
 
-def test_a_loader_out_of_sight_does_not_hold_the_splash():
-    """2026-11-12: the endless chat list ends with a "Loading more..." line that sits below the fold of its scrolling
-    list whenever there are more chats than fit. It has a box, so the splash took it for a page still loading and
-    stayed for the whole DATA_MAX_MS on every start (measured: data ready after about 1 s, app shown at 4 s)."""
-    box = '(t,b,l,r)=>({top:t,bottom:b,left:l,right:r,width:r-l,height:b-t})'
-    node = (
-        '(rect,parent)=>({getClientRects:()=>[1],closest:()=>null,getBoundingClientRect:()=>rect,'
-        'parentElement:parent||null})'
-    )
-    got = _node_json(
-        '(()=>{const box=%s,node=%s,env={w:1000,h:800,clips:(el)=>!!el.scrolls};'
+def test_a_loader_out_of_view_does_not_keep_the_splash():
+    """2026-11-12: the endless chat list ends with a "Loading more..." line that sits below the
+    fold of its scrolling list whenever there are more chats than fit. It has a box, so the splash
+    took it for a page still loading and stayed the whole DATA_MAX_MS on every start (measured:
+    data ready after about 1 s, app shown at 4 s)."""
+    setup = (
+        'const box=(t,b,l,r)=>({top:t,bottom:b,left:l,right:r,width:r-l,height:b-t});'
+        'const node=(rect,parent)=>({getClientRects:()=>[1],closest:()=>null,'
+        'getBoundingClientRect:()=>rect,parentElement:parent||null});'
+        'const env={w:1000,h:800,clips:(el)=>!!el.scrolls};'
         'const list={scrolls:true,getBoundingClientRect:()=>box(100,500,0,300),parentElement:null};'
         'const plain={scrolls:false,getBoundingClientRect:()=>box(100,500,0,300),parentElement:null};'
-        'return ['
-        'b.loaderVisible([node(box(200,240,0,300),list)],env),'  # inside the list's window: counts
-        'b.loaderVisible([node(box(900,940,0,300),list)],env),'  # below the fold of the list: not
-        'b.loaderVisible([node(box(40,80,0,300),list)],env),'  # scrolled above the list: not
-        'b.loaderVisible([node(box(600,640,0,300),plain)],env),'  # parent does not clip: counts
-        'b.loaderVisible([node(box(850,890,0,300),null)],env),'  # below the screen: not
-        'b.loaderVisible([node(box(200,240,1200,1400),null)],env),'  # off to the right: not
-        'b.loaderVisible([node(box(900,940,0,300),list),node(box(200,240,0,300),null)],env)'  # one of two
-        ']})()' % (box, node)
     )
-    if got is None:
+    cases = [
+        'node(box(200,240,0,300),list)',  # inside the list's window: counts
+        'node(box(900,940,0,300),list)',  # below the list's fold: does not
+        'node(box(40,80,0,300),list)',  # scrolled above the list: does not
+        'node(box(600,640,0,300),plain)',  # the parent does not clip: counts
+        'node(box(850,890,0,300),null)',  # below the screen: does not
+        'node(box(200,240,1200,1400),null)',  # off to the right: does not
+        'node(box(900,940,0,300),list),node(box(200,240,0,300),null)',  # one of two counts
+    ]
+    calls = ','.join(f'b.loaderVisible([{case}],env)' for case in cases)
+    answers = run_splash_helpers(f'...(()=>{{{setup}return [{calls}]}})()')
+    if answers is None:
         return
-    assert got == [True, False, False, True, False, False, True]
-    # The endless chat list is the case this is for: its last line carries the loader class.
-    assert 'class="cside-more pg-loading"' in _read('sessions-ui.js')
+    assert answers == [True, False, False, True, False, False, True]
+    # The endless chat list is what this is for: its last line carries the loader class.
+    assert 'class="cside-more pg-loading"' in dashboard_file('sessions-ui.js')
 
 
-def test_an_early_splash_never_uncovers_bare_keys():
-    """2026-11-12: now that the splash goes as soon as the first page has its data, the dictionary must be there too,
-    or labels drawn by scripts show as keys. The splash waits for it (same cap), and the background strip, whose first
-    answer can beat the dictionary, draws itself again when the words arrive."""
-    got = _node_json(
-        '[b.wordsReady({NaotaI18n:{ready:()=>false}}),b.wordsReady({NaotaI18n:{ready:()=>true}}),'
-        "b.wordsReady({}),b.wordsReady(null),b.wordsReady({NaotaI18n:{ready(){throw new Error('x')}}})]"
+def test_an_early_splash_never_reveals_bare_keys():
+    """2026-11-12: now that the splash leaves as soon as the first page has its data, the
+    dictionary has to be there too, or labels drawn by scripts show up as keys. The splash waits
+    for it (same cap), and the background strip, whose first answer can arrive before the
+    dictionary, redraws itself once the words are in."""
+    answers = run_splash_helpers(
+        'b.wordsReady({NaotaI18n:{ready:()=>false}})',
+        'b.wordsReady({NaotaI18n:{ready:()=>true}})',
+        'b.wordsReady({})',
+        'b.wordsReady(null)',
+        "b.wordsReady({NaotaI18n:{ready(){throw new Error('x')}}})",
     )
-    if got is None:
+    if answers is None:
         return
-    # not arrived, arrived, no i18n module, no window, a broken module: only the first keeps the splash.
-    assert got == [False, True, True, True, True]
-    splash = _read('boot-splash.js')
-    assert "return loaderVisible(document.querySelectorAll('.pg-loading')) || !wordsReady(window);" in splash
+    # Not there yet, there, no i18n module, no window, a broken module: only the first holds it.
+    assert answers == [False, True, True, True, True]
+    splash = dashboard_file('boot-splash.js')
+    assert (
+        "return loaderVisible(document.querySelectorAll('.pg-loading')) || !wordsReady(window);"
+        in splash
+    )
     assert 'if (busy()) calmSince = 0;' in splash
-    strip = _read('background-strip.js')
-    assert (
+    strip = dashboard_file('background-strip.js')
+    redraw_on_words = (
         "window.addEventListener('naota:i18n', () => {\n\t\tif (lastData) draw(lastData);\n\t});"
-        in strip
     )
-    assert re.search(
-        r'function draw\(answer\) \{\n\s*const box = host\(\);\n\s*if \(!box\) return;\n\s*lastData = answer;',
-        strip,
+    assert redraw_on_words in strip
+    draw_keeps_answer = (
+        r'function draw\(answer\) \{\n\s*const box = host\(\);\n\s*if \(!box\) return;\n\s*'
+        r'lastData = answer;'
     )
+    assert re.search(draw_keeps_answer, strip)
 
 
-def test_splash_goes_soon_after_the_data_and_never_waits_long_for_a_slow_list():
-    """2026-11-12: a slow machine's splash read as "Naota loads slowly". The wait for the first page's data has its
-    own, shorter cap; a healthy page hands over within a tenth of a second of its last loader."""
-    got = _node_json(
-        '[b.shouldHide(5000,0,1000),'  # no page opened yet: stay
-        'b.shouldHide(1000,900,0),'  # a loader is visible: stay
-        'b.shouldHide(1000,900,1000-b.QUIET_MS+1),'  # quiet, but not for long enough
-        'b.shouldHide(1000,900,1000-b.QUIET_MS),'  # quiet long enough: go
-        'b.shouldHide(900+b.DATA_MAX_MS-1,900,0),'  # a slow list, cap not reached
-        'b.shouldHide(900+b.DATA_MAX_MS,900,0),'  # a slow list, cap reached: go
-        'b.DATA_MAX_MS<=5000,b.DATA_MAX_MS<b.MAX_MS,b.QUIET_MS<=100,b.FADE_MS]'
+def test_the_splash_leaves_soon_after_the_data_and_never_waits_long_on_a_slow_list():
+    """2026-11-12: on a slow machine the splash read as "Naota loads slowly". Waiting for the first
+    page's data has its own, shorter cap; a healthy page hands over within a tenth of a second of
+    its last loader."""
+    answers = run_splash_helpers(
+        'b.shouldHide(5000,0,1000)',  # no page opened yet: stay
+        'b.shouldHide(1000,900,0)',  # a loader is visible: stay
+        'b.shouldHide(1000,900,1000-b.QUIET_MS+1)',  # quiet, but not for long enough
+        'b.shouldHide(1000,900,1000-b.QUIET_MS)',  # quiet long enough: go
+        'b.shouldHide(900+b.DATA_MAX_MS-1,900,0)',  # a slow list, cap not reached
+        'b.shouldHide(900+b.DATA_MAX_MS,900,0)',  # a slow list, cap reached: go
+        'b.DATA_MAX_MS<=5000',
+        'b.DATA_MAX_MS<b.MAX_MS',
+        'b.QUIET_MS<=100',
+        'b.FADE_MS',
     )
-    if got is None:
+    if answers is None:
         return
-    assert got[:9] == [False, False, False, True, False, True, True, True, True]
-    # The fade in the stylesheet is the one the script waits for before it removes the splash.
-    rule = _read('console.css').split('\n.boot-splash {', 1)[1].split('}', 1)[0]
-    assert 'transition: opacity .%ds ease;' % (got[9] // 10) in rule
+    assert answers[:9] == [False, False, False, True, False, True, True, True, True]
+    # The stylesheet's fade is the one the script waits out before it removes the splash.
+    fade_ms = answers[9]
+    rule = css_rule(dashboard_file('console.css'), '.boot-splash')
+    assert 'transition: opacity .%ds ease;' % (fade_ms // 10) in rule
 
 
-def test_endless_chat_list_line_does_not_hold_the_splash():
-    """The "Loading more..." line at the end of the chat list stays on screen forever, so the splash waited the
-    full MAX_MS on every reload. It is marked to be skipped."""
-    js = _read('sessions-ui.js')
-    assert '<div class="cside-more pg-loading" data-boot-skip>' in js
-    assert "n.closest('[data-boot-skip]')" in _read('boot-splash.js')
+def test_the_endless_chat_list_line_is_marked_to_be_skipped():
+    """The "Loading more..." line at the end of the chat list never leaves the screen, so the
+    splash waited the full MAX_MS on every reload. It is marked to be skipped."""
+    assert '<div class="cside-more pg-loading" data-boot-skip>' in dashboard_file('sessions-ui.js')
+    assert "n.closest('[data-boot-skip]')" in dashboard_file('boot-splash.js')
 
 
-def test_waiting_screens_share_the_loading_look():
-    con = _read('console.js')
-    assert (
-        'ic("loader", { cls: "ic-xl ic-spin" })}</div><div>${esc(t("common.loading"))}' not in con
-        and "ic('loader', { cls: 'ic-xl ic-spin' })}</div><div>${esc(t('common.loading'))}" not in con
+def test_waiting_screens_share_one_loading_look():
+    console = dashboard_file('console.js')
+    old_double_quoted = (
+        'ic("loader", { cls: "ic-xl ic-spin" })}</div><div>${esc(t("common.loading"))}'
     )
-    assert con.count('<div class="pg-loading pg-page">') >= 9
-    lazy = con.split('const neededGroup = NHOM_TRANG[key];', 1)[1].split(
-        'await window.NaotaNapCham.cho(neededGroup);', 1
-    )[0]
-    assert (
-        'placeholder(' not in lazy and 'pg-loading pg-page' in lazy
-    )  # not "<page> - in development"
-    # A container that keeps living after its data arrives holds the loading line INSIDE it, so no spinner stays.
-    for k in ('lnChat', 'lnReview', 'lnLog'):
-        assert '<div id="%s"><div class="pg-loading">' % k in con
-    assert '<div id="fmList" class="fm-list"><div class="pg-loading">' in con
-    assert '<div class="sk3-md" id="skMd"><div class="pg-loading">' in _read('studio.js')
-    assert '<div class="cb-log-body"><div class="pg-loading">' in _read('chatbots.js')
-    assert '<div class="cb-rp-body"><div class="pg-loading">' in _read('chatbots-reply-policy.js')
-    css = _read('console.css')
-    assert (
-        '.pg-loading::before' in css and '.pg-loading.pg-page {' in css and '.boot-splash {' in css
+    old_single_quoted = (
+        "ic('loader', { cls: 'ic-xl ic-spin' })}</div><div>${esc(t('common.loading'))}"
+    )
+    assert old_double_quoted not in console and old_single_quoted not in console
+    assert console.count('<div class="pg-loading pg-page">') >= 9
+    lazy_load = between(
+        console,
+        'const neededGroup = NHOM_TRANG[key];',
+        'await window.NaotaNapCham.cho(neededGroup);',
+    )
+    # Not "<page> - in development".
+    assert 'placeholder(' not in lazy_load and 'pg-loading pg-page' in lazy_load
+    # A container that lives on after its data arrives holds the loading line INSIDE itself, so no
+    # spinner is left behind.
+    for container in ('lnChat', 'lnReview', 'lnLog'):
+        assert '<div id="%s"><div class="pg-loading">' % container in console
+    assert '<div id="fmList" class="fm-list"><div class="pg-loading">' in console
+    inner_loaders = {
+        'studio.js': '<div class="sk3-md" id="skMd"><div class="pg-loading">',
+        'chatbots.js': '<div class="cb-log-body"><div class="pg-loading">',
+        'chatbots-reply-policy.js': '<div class="cb-rp-body"><div class="pg-loading">',
+    }
+    for name, markup in inner_loaders.items():
+        assert markup in dashboard_file(name), name
+    css = dashboard_file('console.css')
+    for selector in ('.pg-loading::before', '.pg-loading.pg-page {', '.boot-splash {'):
+        assert selector in css, selector
+
+
+def test_graph_counts_appear_only_on_the_graph_screen():
+    assert 'body.in-console .graph-stats { display: none; }' in dashboard_file('style.css')
+    assert "document.body.classList.toggle('in-console', id !== 'home');" in dashboard_file(
+        'console.js'
     )
 
 
-def test_graph_counts_show_only_on_the_graph_screen():
-    assert 'body.in-console .graph-stats { display: none; }' in _read('style.css')
-    assert "document.body.classList.toggle('in-console', id !== 'home');" in _read('console.js')
-
-
-def test_graph_counts_sit_inside_the_graph_not_the_top_bar():
-    """The node / link counter leaves the top bar and shows inside the graph."""
-    html = _read('index.html')
+def test_graph_counts_live_inside_the_graph_not_in_the_top_bar():
+    """The node and link counter moved out of the top bar and into the graph."""
+    html = dashboard_file('index.html')
     assert html.count('id="graphStats"') == 1
-    top_bar = html.split('<header class="hud-top">', 1)[1].split('</header>', 1)[0]
-    assert 'id="graphStats"' not in top_bar
-    center = html.split('<div class="hud-center">', 1)[1].split('<div class="note-editor"', 1)[0]
-    assert '<span class="graph-stats" id="graphStats">' in center
-    css = _read('style.css')
-    rule = css.split('\n.graph-stats {', 1)[1].split('}', 1)[0]
-    assert (
-        'position: absolute;' in rule
-        and 'top: 14px; left: 14px;' in rule
-        and 'pointer-events: none;' in rule
-    )
-    assert (
-        '.hud-center.brain-overlays-hidden .graph-stats {' in css
-    )  # the eye button hides it with the labels
-    assert '.navbar-brain .graph-stats' not in _read('console.css')
+    assert 'id="graphStats"' not in between(html, '<header class="hud-top">', '</header>')
+    graph_area = between(html, '<div class="hud-center">', '<div class="note-editor"')
+    assert '<span class="graph-stats" id="graphStats">' in graph_area
+    css = dashboard_file('style.css')
+    rule = css_rule(css, '.graph-stats')
+    for declaration in ('position: absolute;', 'top: 14px; left: 14px;', 'pointer-events: none;'):
+        assert declaration in rule, declaration
+    # The eye button hides it together with the labels.
+    assert '.hud-center.brain-overlays-hidden .graph-stats {' in css
+    assert '.navbar-brain .graph-stats' not in dashboard_file('console.css')
 
 
-def test_brain_picker_counts_stay_on_one_line():
-    """The counts sit on one line in each picker row, never split in two."""
-    css = _read('style.css')
-    rule = css.split('\n.bp-sub {', 1)[1].split('}', 1)[0]
+def test_brain_picker_counts_never_wrap():
+    """The counts stay on one line in each picker row, never split in two."""
+    css = dashboard_file('style.css')
+    rule = css_rule(css, '.bp-sub')
     assert 'white-space: nowrap;' in rule and 'text-overflow: ellipsis;' in rule
     assert 'flex-wrap: wrap' not in rule and '.bp-sub-part' not in css
-    js = _read('brain-picker.js')
-    assert 'subHtml(' not in js and 'bp-sub-part' not in js
+    picker = dashboard_file('brain-picker.js')
+    assert 'subHtml(' not in picker and 'bp-sub-part' not in picker
 
 
-def test_new_texts_in_both_languages():
+def test_the_new_texts_exist_in_both_languages():
     for lang in ('vi', 'en'):
-        d = json.loads((DASH / 'i18n' / ('%s.json' % lang)).read_text(encoding='utf-8'))
-        assert d.get('boot.starting') and d.get('boot.just_started'), lang
+        words = dictionary(lang)
+        assert words.get('boot.starting') and words.get('boot.just_started'), lang
 
 
-def test_brain_picker_counts_nodes_and_links_only_when_opened(tmp_path, monkeypatch):
-    """The picker shows each brain's node and link counts as its graph shows them, asked when the picker opens."""
-    import graph_builder as G
+def test_brain_picker_counts_nodes_and_links_only_once_opened(tmp_path, monkeypatch):
+    """The picker shows each brain's node and link counts exactly as its graph does, fetched when
+    the picker opens."""
+    import graph_builder
 
     monkeypatch.setenv('NAOTA_STATE_DIR', str(tmp_path / 'state'))
-    b = tmp_path / 'brain'
-    (b / 'notes').mkdir(parents=True)
-    (b / 'notes' / 'A.md').write_text('[[B]] [[C]] [[missing]]', encoding='utf-8')
-    (b / 'notes' / 'B.md').write_text('[[A]]', encoding='utf-8')
-    (b / 'C.md').write_text('alone', encoding='utf-8')
-    (b / '.hidden').mkdir()
-    (b / '.hidden' / 'D.md').write_text('[[A]]', encoding='utf-8')
-    G._COUNTS.clear()
-    got = G.graph_counts([str(b)])
-    stats = G.graph_with_etag([str(b)], include_orphans=True)[1]['stats']
-    assert (
-        got
-        == {'nodes': stats['total_notes'], 'links': stats['total_links'], 'capped': False}
-        == {'nodes': 3, 'links': 2, 'capped': False}
-    )
-    assert G.graph_counts([str(b)], max_files=2)['capped'] is True
-    js = _read('brain-picker.js')
-    show = js.split('function openPanel() {', 1)[1].split('\n\tfunction closePanel()', 1)[0]
-    assert 'requestCounts(select.value);' in show  # asked when the picker opens...
-    before = js.split('function openPanel() {', 1)[0]
-    # ...and nowhere at page load: outside its own body, only the panel's handlers call it
-    assert before.count('requestCounts(') == 1
-    assert "'/graph/counts?'" in js
+    brain = tmp_path / 'brain'
+    notes = brain / 'notes'
+    notes.mkdir(parents=True)
+    (notes / 'A.md').write_text('[[B]] [[C]] [[missing]]', encoding='utf-8')
+    (notes / 'B.md').write_text('[[A]]', encoding='utf-8')
+    (brain / 'C.md').write_text('alone', encoding='utf-8')
+    (brain / '.hidden').mkdir()
+    (brain / '.hidden' / 'D.md').write_text('[[A]]', encoding='utf-8')
+    graph_builder._COUNTS.clear()
+    counted = graph_builder.graph_counts([str(brain)])
+    graph_stats = graph_builder.graph_with_etag([str(brain)], include_orphans=True)[1]['stats']
+    as_graph_shows = {
+        'nodes': graph_stats['total_notes'],
+        'links': graph_stats['total_links'],
+        'capped': False,
+    }
+    assert counted == as_graph_shows == {'nodes': 3, 'links': 2, 'capped': False}
+    assert graph_builder.graph_counts([str(brain)], max_files=2)['capped'] is True
+
+    picker = dashboard_file('brain-picker.js')
+    open_panel = between(picker, 'function openPanel() {', '\n\tfunction closePanel()')
+    assert 'requestCounts(select.value);' in open_panel  # fetched when the picker opens...
+    # ...and never at page load: apart from its own body, only the panel's handlers call it.
+    assert picker.split('function openPanel() {', 1)[0].count('requestCounts(') == 1
+    assert "'/graph/counts?'" in picker
     route = (SERVER / 'routes' / 'graph.py').read_text(encoding='utf-8')
     assert "@routes.get('/graph/counts')" in route
     assert 'await asyncio.to_thread(graph_builder.graph_counts, roots)' in route
     for lang, word in (('vi', 'node'), ('en', 'nodes')):
-        d = json.loads((DASH / 'i18n' / ('%s.json' % lang)).read_text(encoding='utf-8'))
-        assert (
-            word in d['bpick.notes'] and word in d['bpick.graph'] and word in d['app.graph_stats']
-        )
+        words = dictionary(lang)
+        for key in ('bpick.notes', 'bpick.graph', 'app.graph_stats'):
+            assert word in words[key], (lang, key)
 
 
 if __name__ == '__main__':

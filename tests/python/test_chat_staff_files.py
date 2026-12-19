@@ -1,15 +1,18 @@
-"""The bot reads the files in a Zalo OA / Fanpage chat: what a STAFF member sends from the app, and a customer's document.
+"""Files in a Zalo OA or Fanpage chat reach the bot: what staff send from the app, and customer documents.
 
-    python tests/run.py chat_staff_files      (NO network)
+    python tests/run.py chat_staff_files      (offline)
 
-Owner report 18/11/2026: "a staff member sends the customer a photo or a PDF quote in the OA, can the bot read it?" It
-could not. The transports dropped every message the OA/Page sent (`oa_send_*`, Messenger `is_echo`), so the inbox never
-showed it and the bot did not know it existed; and a bot on the default level has no tool, so even a customer's PDF was
-only a server path to it. Now:
-  1. the bot's own sends are remembered, so their echo is skipped (`chat_files.is_own_echo`);
-  2. a staff member's message reaches `event_fn("staff_sent")` with the files downloaded;
-  3. the runtime files it in the inbox as `human`, with what the file says, and the bot's history carries that content;
-  4. a customer's document is replaced by its text in the turn.
+Owner question on 18/11/2026: when a staff member sends the customer a photo or a PDF quote in the
+OA, can the bot read it? It could not. The transports threw away every message sent by the OA or
+Page itself (`oa_send_*`, Messenger `is_echo`), so neither the inbox nor the bot ever saw it. And a
+bot on the default permission level has no tools, so even a PDF from the customer was nothing more
+than a server path to it. What this file now holds:
+  1. Messages the bot sends are remembered, so their echo can be told apart and skipped
+     (`chat_files.is_own_echo`).
+  2. A message from staff is passed to `event_fn("staff_sent")` with its files already downloaded.
+  3. The runtime stores it in the inbox as `human` together with the file's content, and that
+     content shows up in the bot's history.
+  4. Inside a turn, a customer's document is replaced by its text.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -30,61 +33,49 @@ import chat_files  # noqa: E402
 import chatbot_runtime  # noqa: E402
 import conversations  # noqa: E402
 import messenger_bot  # noqa: E402
-import zalo_oa_bot as zo  # noqa: E402
+import zalo_oa_bot  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, more=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(more) + ']') if more and not cond else '')
-    )
+    tail = ('  [' + str(more) + ']') if more and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + tail)
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def run(coro):
-    return asyncio.run(coro)
+def wait_for(coroutine):
+    return asyncio.run(coroutine)
 
 
-ROOT_DIR = Path(tempfile.mkdtemp(prefix='naota-staff-brain-'))
-INBOX = ROOT_DIR / 'inbox' / 'khach'
-INBOX.mkdir(parents=True)
+BRAIN_DIR = Path(tempfile.mkdtemp(prefix='naota-staff-brain-'))
+DOWNLOADS = BRAIN_DIR / 'inbox' / 'khach'
+DOWNLOADS.mkdir(parents=True)
 
 
-def make_docx(path: Path, text: str) -> Path:
-    with zipfile.ZipFile(path, 'w') as z:
-        z.writestr(
-            'word/document.xml',
-            '<w:document><w:body><w:p><w:r><w:t>'
-            + text
-            + '</w:t></w:r></w:p></w:body></w:document>',
-        )
+def write_docx(path: Path, text: str) -> Path:
+    """A minimal .docx: a zip holding one paragraph in word/document.xml."""
+    body = f'<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>'
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('word/document.xml', body)
     return path
 
 
-# ============================================================
-# 1. Echo registry
-# ============================================================
+# --- 1. which messages are the bot's own echo
+PRICE_LINE = 'Dạ chai 500ml giá 85.000đ ạ.'
 chat_files.forget_all()
-chat_files.remember_sent('zalo_oa', 'u1', 'Dạ chai 500ml giá 85.000đ ạ.')
+chat_files.remember_sent('zalo_oa', 'u1', PRICE_LINE)
 check(
     "the bot's text comes back as its own echo",
     chat_files.is_own_echo('zalo_oa', 'u1', 'Dạ chai 500ml  giá 85.000đ ạ.'),
 )
 check(
     "a match is used up: the same words again are a person's",
-    not chat_files.is_own_echo('zalo_oa', 'u1', 'Dạ chai 500ml giá 85.000đ ạ.'),
+    not chat_files.is_own_echo('zalo_oa', 'u1', PRICE_LINE),
 )
-check(
-    'another chat never matches',
-    (
-        chat_files.remember_sent('zalo_oa', 'u1', 'ok'),
-        not chat_files.is_own_echo('zalo_oa', 'u2', 'ok'),
-    )[1],
-)
+chat_files.remember_sent('zalo_oa', 'u1', 'ok')
+check('another chat never matches', not chat_files.is_own_echo('zalo_oa', 'u2', 'ok'))
 chat_files.remember_sent('messenger', 'p1', kind='file')
 check(
     'a file the bot sent matches a file echo, not an image',
@@ -93,251 +84,214 @@ check(
 )
 chat_files.remember_id('zalo_oa', 'mid-9')
 check(
-    'a remembered message id matches', chat_files.is_own_echo('zalo_oa', 'zz', message_id='mid-9')
+    'a remembered message id matches',
+    chat_files.is_own_echo('zalo_oa', 'zz', message_id='mid-9'),
 )
 check(
     'staff words never sent by the bot are not an echo',
     not chat_files.is_own_echo('zalo_oa', 'u1', 'Em gửi anh báo giá'),
 )
 
-# ============================================================
-# 2. Reading files
-# ============================================================
-docx = make_docx(INBOX / 'bao-gia.docx', 'Bao gia: Nuoc mam 500ml 85.000d')
-ok, txt = run(chat_files.read_file(docx))
-check('a Word file is read', ok and '85.000d' in txt, (ok, txt))
-(INBOX / 'ghi-chu.txt').write_text('Phi ship 30k', encoding='utf-8')
-ok, txt = run(chat_files.read_file(INBOX / 'ghi-chu.txt'))
-check('a text file is read', ok and '30k' in txt, (ok, txt))
-img = INBOX / 'anh.jpg'
-img.write_bytes(b'\xff\xd8\xff\xe0fakejpeg')
-ok, txt = run(chat_files.read_file(img))
-check('a photo without eyes says so, never guesses', not ok and txt, (ok, txt))
-seen = {}
+# --- 2. reading each kind of file
+quote_docx = write_docx(DOWNLOADS / 'bao-gia.docx', 'Bao gia: Nuoc mam 500ml 85.000d')
+read_ok, content = wait_for(chat_files.read_file(quote_docx))
+check('a Word file is read', read_ok and '85.000d' in content, (read_ok, content))
+
+note_txt = DOWNLOADS / 'ghi-chu.txt'
+note_txt.write_text('Phi ship 30k', encoding='utf-8')
+read_ok, content = wait_for(chat_files.read_file(note_txt))
+check('a text file is read', read_ok and '30k' in content, (read_ok, content))
+
+photo = DOWNLOADS / 'anh.jpg'
+photo.write_bytes(b'\xff\xd8\xff\xe0fakejpeg')
+read_ok, content = wait_for(chat_files.read_file(photo))
+check('a photo without eyes says so, never guesses', not read_ok and content, (read_ok, content))
+
+vision_calls = {}
 
 
-async def eyes(paths, caption, chat_id):
-    seen['paths'], seen['chat'] = paths, chat_id
+async def borrowed_eyes(paths, caption, chat_id):
+    """Stand-in vision model: always reads the same price list off the picture."""
+    vision_calls['paths'] = paths
+    vision_calls['chat'] = chat_id
     return 'Bảng giá: Nước mắm 500ml 85.000đ', 'test/eyes', ''
 
 
-ok, txt = run(chat_files.read_file(img, eyes, 'u1'))
+read_ok, content = wait_for(chat_files.read_file(photo, borrowed_eyes, 'u1'))
 check(
     'a photo is read by the borrowed eyes',
-    ok and '85.000đ' in txt and seen.get('chat') == 'u1',
-    (ok, txt),
+    read_ok and '85.000đ' in content and vision_calls.get('chat') == 'u1',
+    (read_ok, content),
 )
-(INBOX / 'x.zip').write_bytes(b'PK')
-ok, txt = run(chat_files.read_file(INBOX / 'x.zip'))
-check('an unknown file type is named, not read', not ok and '.zip' in txt, txt)
-big = INBOX / 'big.txt'
-big.write_text('a' * (chat_files.FILE_TEXT_CHARS + 500), encoding='utf-8')
-ok, txt = run(chat_files.read_file(big))
+
+archive_file = DOWNLOADS / 'x.zip'
+archive_file.write_bytes(b'PK')
+read_ok, content = wait_for(chat_files.read_file(archive_file))
+check('an unknown file type is named, not read', not read_ok and '.zip' in content, content)
+
+long_txt = DOWNLOADS / 'big.txt'
+long_txt.write_text('a' * (chat_files.FILE_TEXT_CHARS + 500), encoding='utf-8')
+read_ok, content = wait_for(chat_files.read_file(long_txt))
 check(
     'a long file is cut',
-    ok and len(txt) < chat_files.FILE_TEXT_CHARS + 100 and 'characters cut' in txt,
-    len(txt),
+    read_ok and len(content) < chat_files.FILE_TEXT_CHARS + 100 and 'characters cut' in content,
+    len(content),
 )
 
-# A customer's document is replaced by what it says; photos and files outside the brain are left alone.
-line = f'[Người dùng gửi file qua Zalo OA, đã tải về: {docx}]\nGiá này còn không?'
-out = run(chat_files.inline_documents(line, ROOT_DIR))
+# A customer's document turns into its text. Photos, and files living outside the brain, stay as
+# they are.
+customer_line = f'[Người dùng gửi file qua Zalo OA, đã tải về: {quote_docx}]\nGiá này còn không?'
+inlined = wait_for(chat_files.inline_documents(customer_line, BRAIN_DIR))
 check(
     "a customer's document becomes its text in the turn",
-    '85.000d' in out and str(docx) not in out and 'Giá này còn không?' in out,
-    out,
+    '85.000d' in inlined and str(quote_docx) not in inlined and 'Giá này còn không?' in inlined,
+    inlined,
 )
-outside = Path(tempfile.mkdtemp()) / 'khac.docx'
-make_docx(outside, 'bi mat')
-line2 = f'[Người dùng gửi file qua Zalo OA, đã tải về: {outside}]'
+foreign_docx = write_docx(Path(tempfile.mkdtemp()) / 'khac.docx', 'bi mat')
+foreign_line = f'[Người dùng gửi file qua Zalo OA, đã tải về: {foreign_docx}]'
 check(
     "a file outside the bot's brain is never read",
-    run(chat_files.inline_documents(line2, ROOT_DIR)) == line2,
+    wait_for(chat_files.inline_documents(foreign_line, BRAIN_DIR)) == foreign_line,
 )
-line3 = f'[Người dùng gửi ảnh qua Zalo OA, đã tải về: {img}]'
+photo_line = f'[Người dùng gửi ảnh qua Zalo OA, đã tải về: {photo}]'
 check(
     'photos are left to the vision path',
-    run(chat_files.inline_documents(line3, ROOT_DIR, eyes)) == line3,
+    wait_for(chat_files.inline_documents(photo_line, BRAIN_DIR, borrowed_eyes)) == photo_line,
 )
 
-# ============================================================
-# 3. Zalo OA: oa_send_* -> staff path
-# ============================================================
-OA, USER = '579745863508352884', '2512523625412515'
+# --- 3. Zalo OA: oa_send_* events take the staff path
+OA_ID = '579745863508352884'
+USER_ID = '2512523625412515'
 
 
-def oa_bot():
+def oa_with_recorder():
+    """An OA bot whose downloads are faked; returns it with the list its events land in."""
     events = []
 
-    async def ev_fn(kind, tt):
-        events.append((kind, tt))
+    async def on_event(kind, payload):
+        events.append((kind, payload))
 
-    b = zo.ZaloOABot(
-        '{"oa_id": "%s"}' % OA,
+    async def fake_download(client, url, fallbacks=()):
+        return b'%PDF-1.4 fake', 'application/pdf'
+
+    oa = zalo_oa_bot.ZaloOABot(
+        '{"oa_id": "%s"}' % OA_ID,
         '',
         None,
         giau_trang_thai=True,
         account_id='acc-oa',
-        event_fn=ev_fn,
-        download_dir=str(INBOX),
+        event_fn=on_event,
+        download_dir=str(DOWNLOADS),
     )
+    oa._download = fake_download
+    oa._client = object()
+    return oa, events
 
-    async def dl(client, url, fallbacks=()):
-        return b'%PDF-1.4 fake', 'application/pdf'
 
-    b._download = dl
-    b._client = object()
-    return b, events
+def oa_event(event_name, message):
+    return {
+        'event_name': event_name,
+        'oa_id': OA_ID,
+        'sender': {'id': OA_ID},
+        'recipient': {'id': USER_ID},
+        'message': message,
+    }
 
 
 chat_files.forget_all()
-b, events = oa_bot()
-chat_files.remember_sent(zo.CHANNEL, USER, 'Dạ em chào chị')
-run(
-    b._on_staff(
-        {
-            'event_name': 'oa_send_text',
-            'oa_id': OA,
-            'sender': {'id': OA},
-            'recipient': {'id': USER},
-            'message': {'msg_id': 'o1', 'text': 'Dạ em chào chị'},
-        }
-    )
-)
-check("Zalo OA: the echo of the bot's own text is dropped", events == [], events)
-run(
-    b._on_staff(
-        {
-            'event_name': 'oa_send_file',
-            'oa_id': OA,
-            'sender': {'id': OA},
-            'recipient': {'id': USER},
-            'message': {
-                'msg_id': 'o2',
-                'attachments': [
-                    {
-                        'type': 'file',
-                        'payload': {'url': 'https://f.zalo.me/bao-gia.pdf', 'name': 'bao-gia.pdf'},
-                    }
-                ],
-            },
-        }
-    )
-)
+oa, oa_events = oa_with_recorder()
+chat_files.remember_sent(zalo_oa_bot.CHANNEL, USER_ID, 'Dạ em chào chị')
+wait_for(oa._on_staff(oa_event('oa_send_text', {'msg_id': 'o1', 'text': 'Dạ em chào chị'})))
+check("Zalo OA: the echo of the bot's own text is dropped", oa_events == [], oa_events)
+
+pdf_attachment = {
+    'type': 'file',
+    'payload': {'url': 'https://f.zalo.me/bao-gia.pdf', 'name': 'bao-gia.pdf'},
+}
+wait_for(oa._on_staff(oa_event('oa_send_file', {'msg_id': 'o2', 'attachments': [pdf_attachment]})))
+first_payload = oa_events[0][1] if oa_events else {}
+first_file = (first_payload.get('files') or [{}])[0] if oa_events else {}
 check(
     "Zalo OA: a staff member's PDF reaches the bot, downloaded into the brain",
-    len(events) == 1
-    and events[0][0] == 'staff_sent'
-    and events[0][1]['chat_id'] == USER
-    and events[0][1]['files'][0]['name'] == 'bao-gia.pdf'
-    and Path(events[0][1]['files'][0]['path']).is_file()
-    and events[0][1]['account_id'] == 'acc-oa',
-    events,
+    len(oa_events) == 1
+    and oa_events[0][0] == 'staff_sent'
+    and first_payload['chat_id'] == USER_ID
+    and first_file['name'] == 'bao-gia.pdf'
+    and Path(first_file['path']).is_file()
+    and first_payload['account_id'] == 'acc-oa',
+    oa_events,
 )
-run(
-    b._on_staff(
-        {
-            'event_name': 'oa_send_file',
-            'oa_id': OA,
-            'sender': {'id': OA},
-            'recipient': {'id': USER},
-            'message': {'msg_id': 'o2', 'attachments': []},
-        }
-    )
-)
-check('Zalo OA: a retried event is not filed twice', len(events) == 1, events)
-chat_files.remember_sent(zo.CHANNEL, USER, kind='image')
-run(
-    b._on_staff(
-        {
-            'event_name': 'oa_send_image',
-            'oa_id': OA,
-            'sender': {'id': OA},
-            'recipient': {'id': USER},
-            'message': {
-                'msg_id': 'o3',
-                'text': 'chú thích',
-                'attachments': [{'type': 'image', 'payload': {'url': 'https://f.zalo.me/a.jpg'}}],
-            },
-        }
-    )
-)
-check("Zalo OA: the echo of the bot's own photo is dropped", len(events) == 1, events)
+wait_for(oa._on_staff(oa_event('oa_send_file', {'msg_id': 'o2', 'attachments': []})))
+check('Zalo OA: a retried event is not filed twice', len(oa_events) == 1, oa_events)
+
+chat_files.remember_sent(zalo_oa_bot.CHANNEL, USER_ID, kind='image')
+image_message = {
+    'msg_id': 'o3',
+    'text': 'chú thích',
+    'attachments': [{'type': 'image', 'payload': {'url': 'https://f.zalo.me/a.jpg'}}],
+}
+wait_for(oa._on_staff(oa_event('oa_send_image', image_message)))
+check("Zalo OA: the echo of the bot's own photo is dropped", len(oa_events) == 1, oa_events)
+send_text_event = {
+    'event_name': 'oa_send_text',
+    'sender': {'id': OA_ID},
+    'recipient': {'id': USER_ID},
+}
 check(
     'Zalo OA: the OA of an oa_send_* event is its sender',
-    zo._oa_of({'event_name': 'oa_send_text', 'sender': {'id': OA}, 'recipient': {'id': USER}})
-    == OA,
+    zalo_oa_bot._oa_of(send_text_event) == OA_ID,
 )
 
-# ============================================================
-# 4. Messenger: is_echo -> staff path
-# ============================================================
-PAGE, PSID = '1234567890123', '24987361234567890'
-mev = []
+# --- 4. Messenger: is_echo messages take the staff path
+PAGE_ID = '1234567890123'
+PSID = '24987361234567890'
+page_events = []
 
 
-async def mev_fn(kind, tt):
-    mev.append((kind, tt))
+async def on_page_event(kind, payload):
+    page_events.append((kind, payload))
 
 
-mb = messenger_bot.MessengerBot(
-    {'page_id': PAGE, 'access_token': 'EAA' + 'x' * 60, 'app_secret': 'a' * 32},
-    '',
-    None,
-    giau_trang_thai=True,
-    event_fn=mev_fn,
-    download_dir=str(INBOX),
-)
-
-
-async def mdl(client, url):
+async def fake_page_download(client, url):
     return b'\xff\xd8\xff\xe0jpeg', 'image/jpeg'
 
 
-mb._download = mdl
-mb._client = object()
-run(
-    mb._on_staff(
-        {
-            'sender': {'id': PAGE},
-            'recipient': {'id': PSID},
-            'message': {
-                'mid': 'e1',
-                'is_echo': True,
-                'text': 'Dạ',
-                'metadata': messenger_bot.ECHO_TAG,
-            },
-        }
-    )
+page_bot = messenger_bot.MessengerBot(
+    {'page_id': PAGE_ID, 'access_token': 'EAA' + 'x' * 60, 'app_secret': 'a' * 32},
+    '',
+    None,
+    giau_trang_thai=True,
+    event_fn=on_page_event,
+    download_dir=str(DOWNLOADS),
 )
-check('Messenger: an echo tagged by the bot is dropped', mev == [], mev)
-run(
-    mb._on_staff(
-        {
-            'sender': {'id': PAGE},
-            'recipient': {'id': PSID},
-            'message': {
-                'mid': 'e2',
-                'is_echo': True,
-                'attachments': [
-                    {'type': 'image', 'payload': {'url': 'https://scontent.xx/bang-gia.jpg?x=1'}}
-                ],
-            },
-        }
-    )
-)
+page_bot._download = fake_page_download
+page_bot._client = object()
+
+
+def page_echo(message):
+    return {'sender': {'id': PAGE_ID}, 'recipient': {'id': PSID}, 'message': message}
+
+
+tagged_echo = {'mid': 'e1', 'is_echo': True, 'text': 'Dạ', 'metadata': messenger_bot.ECHO_TAG}
+wait_for(page_bot._on_staff(page_echo(tagged_echo)))
+check('Messenger: an echo tagged by the bot is dropped', page_events == [], page_events)
+staff_photo = {
+    'mid': 'e2',
+    'is_echo': True,
+    'attachments': [{'type': 'image', 'payload': {'url': 'https://scontent.xx/bang-gia.jpg?x=1'}}],
+}
+wait_for(page_bot._on_staff(page_echo(staff_photo)))
+page_file = (page_events[0][1].get('files') or [{}])[0] if page_events else {}
 check(
     "Messenger: a staff member's photo reaches the bot",
-    len(mev) == 1
-    and mev[0][1]['chat_id'] == PSID
-    and mev[0][1]['files'][0]['kind'] == 'image'
-    and mev[0][1]['files'][0]['name'] == 'bang-gia.jpg',
-    mev,
+    len(page_events) == 1
+    and page_events[0][1]['chat_id'] == PSID
+    and page_file['kind'] == 'image'
+    and page_file['name'] == 'bang-gia.jpg',
+    page_events,
 )
 
-# ============================================================
-# 5. Runtime: filed as human with what the file says; the history carries it
-# ============================================================
+# --- 5. the runtime stores staff files as human rows, and the history keeps what they say
 BOT = {
     'id': 'bot_s',
     'name': 'Shop bot',
@@ -345,95 +299,69 @@ BOT = {
     'channel': 'zalo_oa',
     'accounts': [],
 }
-chatbot_runtime.chatbot_store.get_bot = lambda bid: dict(BOT) if bid == 'bot_s' else None
-chatbot_runtime._deps['describe'] = eyes
-pdfless = make_docx(INBOX / 'bao-gia-2.docx', 'Bao gia thang 11: Nuoc mam 1 lit 150.000d')
-conversations.ghi_su_kien(
-    {
-        'channel': 'zalo_oa',
-        'account_id': 'acc-oa',
-        'bot_id': 'bot_s',
-        'external_chat_id': USER,
-        'sender_type': 'customer',
-        'sender_name': 'Lan',
-        'text': 'Cho em xin báo giá',
-        'external_message_id': 'c1',
-    }
-)
-n = run(
-    chatbot_runtime.record_staff_message(
-        'bot_s',
+chatbot_runtime.chatbot_store.get_bot = lambda bot_id: dict(BOT) if bot_id == 'bot_s' else None
+chatbot_runtime._deps['describe'] = borrowed_eyes
+second_quote = write_docx(DOWNLOADS / 'bao-gia-2.docx', 'Bao gia thang 11: Nuoc mam 1 lit 150.000d')
+
+
+def customer_writes(text, message_id):
+    conversations.ghi_su_kien(
         {
-            'chat_id': USER,
+            'channel': 'zalo_oa',
             'account_id': 'acc-oa',
-            'message_id': 'o9',
-            'text': 'Em gửi chị báo giá ạ',
-            'platform': 'zalo_oa',
-            'files': [{'path': str(pdfless), 'kind': 'file', 'name': 'bao-gia-2.docx'}],
-        },
+            'bot_id': 'bot_s',
+            'external_chat_id': USER_ID,
+            'sender_type': 'customer',
+            'sender_name': 'Lan',
+            'text': text,
+            'external_message_id': message_id,
+        }
     )
+
+
+def staff_sends(message_id, files, text=None):
+    event = {'chat_id': USER_ID, 'account_id': 'acc-oa', 'message_id': message_id}
+    if text is not None:
+        event['text'] = text
+    event['platform'] = 'zalo_oa'
+    event['files'] = files
+    return wait_for(chatbot_runtime.record_staff_message('bot_s', event))
+
+
+quote_files = [{'path': str(second_quote), 'kind': 'file', 'name': 'bao-gia-2.docx'}]
+customer_writes('Cho em xin báo giá', 'c1')
+stored = staff_sends('o9', quote_files, 'Em gửi chị báo giá ạ')
+recent = conversations.tin_gan_day('zalo_oa', 'acc-oa', USER_ID, 10)
+human_rows = [row for row in recent if row['sender_type'] == 'human']
+check(
+    'the staff file is one human row in the inbox',
+    stored == 1 and len(human_rows) == 1,
+    (stored, recent),
 )
-rows = conversations.tin_gan_day('zalo_oa', 'acc-oa', USER, 10)
-staff = [r for r in rows if r['sender_type'] == 'human']
-check('the staff file is one human row in the inbox', n == 1 and len(staff) == 1, (n, rows))
 check(
     "the inbox row shows the file and the staff member's words",
-    staff
-    and 'đã tải về:' in staff[0]['text']
-    and 'Em gửi chị báo giá ạ' in staff[0]['text']
-    and staff[0]['message_type'] == 'file',
-    staff,
+    human_rows
+    and 'đã tải về:' in human_rows[0]['text']
+    and 'Em gửi chị báo giá ạ' in human_rows[0]['text']
+    and human_rows[0]['message_type'] == 'file',
+    human_rows,
 )
-again = run(
-    chatbot_runtime.record_staff_message(
-        'bot_s',
-        {
-            'chat_id': USER,
-            'account_id': 'acc-oa',
-            'message_id': 'o9',
-            'text': 'Em gửi chị báo giá ạ',
-            'platform': 'zalo_oa',
-            'files': [{'path': str(pdfless), 'kind': 'file', 'name': 'bao-gia-2.docx'}],
-        },
-    )
+repeat = staff_sends('o9', quote_files, 'Em gửi chị báo giá ạ')
+check('the same message id is not filed twice', repeat == 0, repeat)
+staff_sends('o10', [{'path': str(photo), 'kind': 'image'}])
+customer_writes('Nước mắm 1 lít giá bao nhiêu?', 'c2')
+
+history = chatbot_runtime.private_history(
+    BOT, {'chat_id': USER_ID, 'account_id': 'acc-oa', 'message_id': 'c2'}, 30
 )
-check('the same message id is not filed twice', again == 0, again)
-run(
-    chatbot_runtime.record_staff_message(
-        'bot_s',
-        {
-            'chat_id': USER,
-            'account_id': 'acc-oa',
-            'message_id': 'o10',
-            'platform': 'zalo_oa',
-            'files': [{'path': str(img), 'kind': 'image'}],
-        },
-    )
-)
-conversations.ghi_su_kien(
-    {
-        'channel': 'zalo_oa',
-        'account_id': 'acc-oa',
-        'bot_id': 'bot_s',
-        'external_chat_id': USER,
-        'sender_type': 'customer',
-        'sender_name': 'Lan',
-        'text': 'Nước mắm 1 lít giá bao nhiêu?',
-        'external_message_id': 'c2',
-    }
-)
-h = chatbot_runtime.private_history(
-    BOT, {'chat_id': USER, 'account_id': 'acc-oa', 'message_id': 'c2'}, 30
-)
-said = '\n'.join(x['content'] for x in h if x['role'] == 'assistant')
-check("the bot's history carries what the staff file says", '150.000d' in said, h)
-check("the bot's history carries what the staff photo shows", '85.000đ' in said, h)
-check("no server path reaches the bot's history", str(INBOX) not in said, said)
+bot_side = '\n'.join(turn['content'] for turn in history if turn['role'] == 'assistant')
+check("the bot's history carries what the staff file says", '150.000d' in bot_side, history)
+check("the bot's history carries what the staff photo shows", '85.000đ' in bot_side, history)
+check("no server path reaches the bot's history", str(DOWNLOADS) not in bot_side, bot_side)
 
 print()
-if fails:
-    print(f'{len(fails)} FAILED:')
-    for f in fails:
-        print('  - ' + f)
+if failures:
+    print(f'{len(failures)} FAILED:')
+    print('\n'.join('  - ' + name for name in failures))
     sys.exit(1)
 print('OK - test_chat_staff_files: all pass')

@@ -1,15 +1,19 @@
-"""A customer bot answers on Antigravity CLI, held to the bot's own access on that same model.
+"""Customer bots answer on Antigravity CLI, limited to the bot's own access, on the same model.
 
-    python tests/run.py agy_bot_isolated      (no network)
+Run offline: python tests/run.py agy_bot_isolated
 
-Rule (docs/quy-uoc-dev.md): a permission gap in one brain is closed on that brain; the bot is never
-refused nor moved to another model. `agy` loads the shared HOME MCP config on its own (the owner's hub, the owner's
-servers) and keeps its own file and terminal tools, so a bot turn runs over `agy acp` with:
-- the bot's own hub entry as "naota" (or a server with no tools) and an empty server over every HOME server;
-- permission requests rejected unless they call "naota", `--sandbox`, an empty folder;
-- a tripwire that ends the turn on any native step, with one retry on the same model;
-- no warm process, no resumed thread, no stream-json or one-shot fallback.
-Driven against _fake_agy_acp.py, which follows the protocol measured on agy 1.5.15.
+House rule (docs/quy-uoc-dev.md): when one brain has a permission gap, the fix goes into that
+brain. A bot is never refused and never switched to a different model. Left alone, `agy` reads
+the shared HOME MCP config (with the owner's hub and the owner's servers) and keeps its built-in
+file and terminal tools. A bot turn therefore runs over `agy acp` with:
+- "naota" pointing at the bot's own hub entry (or at a server without tools), and every HOME
+  server shadowed by an empty one;
+- every permission request rejected unless it targets "naota", plus `--sandbox` and an empty
+  working folder;
+- a tripwire that stops the turn at the first native step, with a single retry on the same
+  model;
+- no warm process, no resumed thread, and no stream-json or one-shot fallback.
+The fake agy in _fake_agy_acp.py speaks the protocol as captured from agy 1.5.15.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -24,102 +28,134 @@ from pathlib import Path
 import pytest
 
 import agy_acp
-import antigravity_cli as agy
+import antigravity_cli
 import warm_pool
 
-FAKE_ACP = str(Path(__file__).with_name('_fake_agy_acp.py'))
-FAKE_STREAM = str(Path(__file__).with_name('_fake_agy_stream.py'))
-
-
-@pytest.fixture(autouse=True)
-def env(tmp_path, monkeypatch):
-    monkeypatch.setenv('FAKE_AGY_DIR', str(tmp_path / 'agy'))
-    monkeypatch.setenv('NAOTA_WARM_BUDGET_MB', '4000')
-    monkeypatch.delenv('NAOTA_AGY_MCP_HOME', raising=False)
-    monkeypatch.delenv('NAOTA_AGY_ACP', raising=False)
-    # The owner's HOME config: the owner's hub at full access, and one of the owner's own servers.
-    home = tmp_path / 'home_mcp.json'
-    home.write_text(
-        json.dumps(
-            {
-                'mcpServers': {
-                    'naota': {
-                        'serverUrl': 'http://127.0.0.1:1/hub/mcp',
-                        'headers': {'X-Naota-Mode': 'full'},
-                    },
-                    'gmail': {'command': 'gmail-mcp', 'args': []},
-                }
-            }
-        ),
-        encoding='utf-8',
-    )
-    monkeypatch.setenv('NAOTA_AGY_MCP_CONFIG', str(home))
-    monkeypatch.setattr(
-        agy, 'co_co', lambda *names: any(n in (agy_acp.HELP_MARK, '--input-format') for n in names)
-    )
-    pool = warm_pool.Pool()
-    monkeypatch.setattr(warm_pool, 'POOL', pool)
-    yield pool
-    asyncio.run(pool.close_all())
-
-
+HERE = Path(__file__)
+FAKE_ACP = str(HERE.with_name('_fake_agy_acp.py'))
+FAKE_STREAM = str(HERE.with_name('_fake_agy_stream.py'))
+MODEL = 'gemini-3.8-flash-high'
+ALLOW = {'optionId': 'a1', 'kind': 'allow_once'}
+REJECT = {'optionId': 'r1', 'kind': 'reject_once'}
 BOT_HUB = {
     'serverUrl': 'http://127.0.0.1:2/hub/mcp',
     'headers': {'Authorization': 'Bearer t', 'X-Naota-Mode': 'read_docs', 'X-Naota-Bot': '1'},
 }
 
 
+def acp_and_stream_flags(*names):
+    return any(name in (agy_acp.HELP_MARK, '--input-format') for name in names)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data), encoding='utf-8')
+
+
+def read_jsonl(path):
+    if not path.exists():
+        return []
+    return [json.loads(row) for row in path.read_text(encoding='utf-8').splitlines()]
+
+
+@pytest.fixture(autouse=True)
+def owner_setup(tmp_path, monkeypatch):
+    monkeypatch.setenv('FAKE_AGY_DIR', str(tmp_path / 'agy'))
+    monkeypatch.setenv('NAOTA_WARM_BUDGET_MB', '4000')
+    for name in ('NAOTA_AGY_MCP_HOME', 'NAOTA_AGY_ACP'):
+        monkeypatch.delenv(name, raising=False)
+    # The owner's HOME MCP config: their hub with full access plus one server of their own.
+    owner_config = tmp_path / 'home_mcp.json'
+    owner_hub = {'serverUrl': 'http://127.0.0.1:1/hub/mcp', 'headers': {'X-Naota-Mode': 'full'}}
+    owner_servers = {'naota': owner_hub, 'gmail': {'command': 'gmail-mcp', 'args': []}}
+    write_json(owner_config, {'mcpServers': owner_servers})
+    monkeypatch.setenv('NAOTA_AGY_MCP_CONFIG', str(owner_config))
+    monkeypatch.setattr(antigravity_cli, 'co_co', acp_and_stream_flags)
+    fresh_pool = warm_pool.Pool()
+    monkeypatch.setattr(warm_pool, 'POOL', fresh_pool)
+    yield fresh_pool
+    asyncio.run(fresh_pool.close_all())
+
+
 def bot_cli(tmp_path, *, hub=BOT_HUB, mode='full'):
-    work = tmp_path / 'bot_cwd'
-    work.mkdir(exist_ok=True)
-    cli = agy.AntigravityCLI(
-        cwd=str(work), tag='bot:c1', instructions='BOT ROLE', model='gemini-3.8-flash-high'
+    workdir = tmp_path / 'bot_cwd'
+    workdir.mkdir(exist_ok=True)
+    client = antigravity_cli.AntigravityCLI(
+        cwd=str(workdir), tag='bot:c1', instructions='BOT ROLE', model=MODEL
     )
-    cli.cli_path = sys.executable
-    cli.mode = mode
-    cli.bot_turn = True
-    cli.hub_entry = hub
-    # What the owner's chat would set: a bot turn must ignore all of it.
-    cli.stream_turns = True
-    cli.warm_key = 'owner-chat'
-    cli.session_id = 'some-thread'
-    cli.acp_args = lambda: [sys.executable, '-u', FAKE_ACP]
-    cli.stream_args = lambda cid='': [sys.executable, '-u', FAKE_STREAM]
-    return cli
+    client.cli_path = sys.executable
+    client.mode = mode
+    client.bot_turn = True
+    client.hub_entry = hub
+    # Settings an owner chat would leave behind; a bot turn has to disregard every one of them.
+    client.stream_turns = True
+    client.warm_key = 'owner-chat'
+    client.session_id = 'some-thread'
+    client.acp_args = lambda: [sys.executable, '-u', FAKE_ACP]
+    client.stream_args = lambda cid='': [sys.executable, '-u', FAKE_STREAM]
+    return client
 
 
-def turn(cli, prompt='customer question'):
-    async def go():
-        return [ev async for ev in cli.query(prompt)]
+def drain(stream):
+    async def gather():
+        return [event async for event in stream]
 
-    return asyncio.run(go())
+    return asyncio.run(gather())
+
+
+def turn(client, prompt='customer question'):
+    return drain(client.query(prompt))
 
 
 def servers_sent(tmp_path):
-    p = tmp_path / 'agy' / 'servers.jsonl'
-    return [json.loads(x) for x in p.read_text(encoding='utf-8').splitlines()] if p.exists() else []
+    return read_jsonl(tmp_path / 'agy' / 'servers.jsonl')
 
 
 def received(tmp_path):
-    p = tmp_path / 'agy' / 'received.jsonl'
-    return [json.loads(x) for x in p.read_text(encoding='utf-8').splitlines()] if p.exists() else []
+    return read_jsonl(tmp_path / 'agy' / 'received.jsonl')
 
 
-# ---------------------------------------------------------------- what counts as a "naota" call
+def contents(events, kind):
+    return [event['content'] for event in events if event['type'] == kind]
+
+
+def permission_request(request_id, call_id, name, raw_input=None):
+    tool_call = {'toolCallId': call_id, 'name': name}
+    if raw_input is not None:
+        tool_call['rawInput'] = raw_input
+    return {
+        'jsonrpc': '2.0',
+        'id': request_id,
+        'method': 'session/request_permission',
+        'params': {'toolCall': tool_call, 'options': [ALLOW, REJECT]},
+    }
+
+
+def chosen_outcome(request, *policy):
+    return json.loads(agy_acp.answer_request(request, *policy))['result']['outcome']
+
+
+def tool_call_update(call_id=None, name=None, kind='tool_call', **extra):
+    update = {'sessionUpdate': kind, **extra}
+    if call_id is not None:
+        update['toolCallId'] = call_id
+    if name is not None:
+        update['name'] = name
+    return update
+
+
+# Which tool names count as a call to the "naota" hub.
 def test_hub_call_names():
     servers = ['naota_x', 'gmail', 'naota']
     assert agy_acp.hub_call('mcp_naota_naota_read_file', {}, servers)
-    assert agy_acp.hub_call(
-        'call_mcp_tool', {'ServerName': 'naota', 'ToolName': 'naota_read_file'}, servers
-    )
-    assert not agy_acp.hub_call(
-        'call_mcp_tool', {'ServerName': 'gmail', 'ToolName': 'send'}, servers
-    )
+    via_wrapper = {'ServerName': 'naota', 'ToolName': 'naota_read_file'}
+    assert agy_acp.hub_call('call_mcp_tool', via_wrapper, servers)
+    other_server = {'ServerName': 'gmail', 'ToolName': 'send'}
+    assert not agy_acp.hub_call('call_mcp_tool', other_server, servers)
     assert not agy_acp.hub_call('mcp_gmail_send', {}, servers)
     assert not agy_acp.hub_call(
         'mcp_naota_x_tool', {}, servers
     ), 'a HOME server named naota_x is not the hub'
-    for native in (
+    not_hub = (
         'view_file',
         'run_command',
         'write_to_file',
@@ -127,169 +163,100 @@ def test_hub_call_names():
         'Read file x',
         '',
         'mcp_naota_',
-    ):
-        assert not agy_acp.hub_call(native, {}, servers), native
+    )
+    for name in not_hub:
+        assert not agy_acp.hub_call(name, {}, servers), name
 
 
 def test_tripwire_reads_every_tool_step():
-    st = agy_acp.new_state(['gmail', 'naota'])
-    assert agy_acp.native_step({'sessionUpdate': 'agent_message_chunk'}, st) == ''
+    state = agy_acp.new_state(['gmail', 'naota'])
+
+    def trips(update):
+        return agy_acp.native_step(update, state)
+
+    assert trips({'sessionUpdate': 'agent_message_chunk'}) == ''
+    assert trips(tool_call_update('h1', 'mcp_naota_naota_read_file')) == ''
+    assert 'h1' in state['hub_ids']
+    later = tool_call_update('h1', kind='tool_call_update', status='completed')
+    assert trips(later) == '', 'a later update of a naota step'
+    assert trips(tool_call_update('n1', 'view_file')) == 'view_file'
+    assert trips({'sessionUpdate': 'tool_call'}) == 'tool', 'a step with no name trips too'
     assert (
-        agy_acp.native_step(
-            {'sessionUpdate': 'tool_call', 'toolCallId': 'h1', 'name': 'mcp_naota_naota_read_file'},
-            st,
-        )
-        == ''
-    )
-    assert 'h1' in st['hub_ids']
-    assert (
-        agy_acp.native_step(
-            {'sessionUpdate': 'tool_call_update', 'toolCallId': 'h1', 'status': 'completed'}, st
-        )
-        == ''
-    ), 'a later update of a naota step'
-    assert (
-        agy_acp.native_step(
-            {'sessionUpdate': 'tool_call', 'toolCallId': 'n1', 'name': 'view_file'}, st
-        )
-        == 'view_file'
-    )
-    assert (
-        agy_acp.native_step({'sessionUpdate': 'tool_call'}, st) == 'tool'
-    ), 'a step with no name trips too'
-    assert (
-        agy_acp.native_step(
-            {'sessionUpdate': 'tool_call', 'toolCallId': 'g1', 'name': 'mcp_gmail_send'}, st
-        )
-        == 'mcp_gmail_send'
+        trips(tool_call_update('g1', 'mcp_gmail_send')) == 'mcp_gmail_send'
     ), 'a HOME server the empty one did not cover'
 
 
 def test_permission_policy_of_a_bot_turn():
-    def pick(name, tid='t1', hub_ids=()):
-        msg = {
-            'jsonrpc': '2.0',
-            'id': 7,
-            'method': 'session/request_permission',
-            'params': {
-                'toolCall': {'toolCallId': tid, 'name': name, 'rawInput': {}},
-                'options': [
-                    {'optionId': 'a1', 'kind': 'allow_once'},
-                    {'optionId': 'r1', 'kind': 'reject_once'},
-                ],
-            },
-        }
-        return json.loads(agy_acp.answer_request(msg, agy_acp.BOT_POLICY, hub_ids, ['naota']))[
-            'result'
-        ]['outcome']
+    def bot_answer(name, call_id='t1', hub_ids=()):
+        request = permission_request(7, call_id, name, raw_input={})
+        return chosen_outcome(request, agy_acp.BOT_POLICY, hub_ids, ['naota'])
 
-    assert pick('write_to_file') == {'outcome': 'selected', 'optionId': 'r1'}
-    assert pick('run_command') == {'outcome': 'selected', 'optionId': 'r1'}
-    assert pick('mcp_naota_naota_read_file') == {'outcome': 'selected', 'optionId': 'a1'}
-    assert pick('Calling a tool', tid='t9', hub_ids={'t9'}) == {
-        'outcome': 'selected',
-        'optionId': 'a1',
-    }, 'a step the tripwire already let through as a naota call'
-    # The owner's levels stay as they were.
-    msg = {
-        'jsonrpc': '2.0',
-        'id': 8,
-        'method': 'session/request_permission',
-        'params': {
-            'toolCall': {'toolCallId': 't2', 'name': 'write_to_file'},
-            'options': [
-                {'optionId': 'a1', 'kind': 'allow_once'},
-                {'optionId': 'r1', 'kind': 'reject_once'},
-            ],
-        },
-    }
-    assert json.loads(agy_acp.answer_request(msg, 'full'))['result']['outcome']['optionId'] == 'a1'
+    rejected = {'outcome': 'selected', 'optionId': 'r1'}
+    allowed = {'outcome': 'selected', 'optionId': 'a1'}
+    assert bot_answer('write_to_file') == rejected
+    assert bot_answer('run_command') == rejected
+    assert bot_answer('mcp_naota_naota_read_file') == allowed
     assert (
-        json.loads(agy_acp.answer_request(msg, 'suggest'))['result']['outcome']['optionId'] == 'r1'
-    )
+        bot_answer('Calling a tool', call_id='t9', hub_ids={'t9'}) == allowed
+    ), 'a step the tripwire already let through as a naota call'
+    # Owner turns keep their usual permission levels.
+    owner_request = permission_request(8, 't2', 'write_to_file')
+    assert chosen_outcome(owner_request, 'full')['optionId'] == 'a1'
+    assert chosen_outcome(owner_request, 'suggest')['optionId'] == 'r1'
 
 
-# ---------------------------------------------------------------- MCP servers of a bot session
+# The MCP server list a bot session starts with.
 def test_bot_servers_cover_every_home_server_and_never_the_workspace(tmp_path):
-    cli = bot_cli(tmp_path)
-    (Path(cli.cwd) / '.agents').mkdir()
-    (Path(cli.cwd) / '.agents' / 'mcp_config.json').write_text(
-        json.dumps({'mcpServers': {'shop': {'serverUrl': 'http://x/mcp'}}}), encoding='utf-8'
+    client = bot_cli(tmp_path)
+    workspace_config = Path(client.cwd) / '.agents'
+    workspace_config.mkdir()
+    write_json(
+        workspace_config / 'mcp_config.json',
+        {'mcpServers': {'shop': {'serverUrl': 'http://x/mcp'}}},
     )
-    got = {s['name']: s for s in agy_acp.mcp_servers(cli)}
-    assert set(got) == {'naota', 'gmail'}, 'HOME servers only, no workspace entry'
-    assert got['naota']['type'] == 'http' and got['naota']['url'] == BOT_HUB['serverUrl']
-    assert {'name': 'X-Naota-Bot', 'value': '1'} in got['naota']['headers']
-    assert got['gmail']['command'] == sys.executable and got['gmail']['args'][-1].endswith(
-        'mcp_null_server.py'
-    )
-    cli.hub_entry = None
-    assert agy_acp.mcp_servers(cli)[-1]['args'][-1].endswith(
-        'mcp_null_server.py'
-    ), 'no tools: an empty naota'
+    by_name = {server['name']: server for server in agy_acp.mcp_servers(client)}
+    assert set(by_name) == {'naota', 'gmail'}, 'HOME servers only, no workspace entry'
+    hub = by_name['naota']
+    assert hub['type'] == 'http' and hub['url'] == BOT_HUB['serverUrl']
+    assert {'name': 'X-Naota-Bot', 'value': '1'} in hub['headers']
+    shadow = by_name['gmail']
+    assert shadow['command'] == sys.executable and shadow['args'][-1].endswith('mcp_null_server.py')
+    client.hub_entry = None
+    last_server = agy_acp.mcp_servers(client)[-1]
+    assert last_server['args'][-1].endswith('mcp_null_server.py'), 'no tools: an empty naota'
 
 
 def test_home_servers_are_masked_even_when_naota_does_not_write_home(tmp_path, monkeypatch):
-    """NAOTA_AGY_MCP_HOME=0 only stops Naota writing agy's HOME files: agy still loads them (review of #2431)."""
-    home = tmp_path / 'owner_home'
-    (home / '.gemini' / 'config').mkdir(parents=True)
-    (home / '.gemini' / 'config' / 'mcp_config.json').write_text(
-        json.dumps(
-            {
-                'mcpServers': {
-                    'naota_os': {
-                        'serverUrl': 'http://127.0.0.1:3/mcp',
-                        'headers': {'X-Naota-Mode': 'full'},
-                    }
-                }
-            }
-        ),
-        encoding='utf-8',
-    )
+    """With NAOTA_AGY_MCP_HOME=0 Naota stops writing agy's HOME files, yet agy keeps loading
+    them (review of #2431)."""
+    owner_home = tmp_path / 'owner_home'
+    config_dir = owner_home / '.gemini' / 'config'
+    config_dir.mkdir(parents=True)
+    owner_os = {'serverUrl': 'http://127.0.0.1:3/mcp', 'headers': {'X-Naota-Mode': 'full'}}
+    write_json(config_dir / 'mcp_config.json', {'mcpServers': {'naota_os': owner_os}})
     monkeypatch.setenv('NAOTA_AGY_MCP_HOME', '0')
-    monkeypatch.setenv('HOME', str(home))
-    monkeypatch.delenv('USERPROFILE', raising=False)
-    monkeypatch.delenv('HOMEDRIVE', raising=False)
-    monkeypatch.delenv('HOMEPATH', raising=False)
-    cli = bot_cli(tmp_path)
-    servers = agy_acp.mcp_servers(cli)
-    got = {s['name']: s for s in servers}
-    assert set(got) == {'naota', 'gmail', 'naota_os'}
-    assert got['naota_os']['command'] == sys.executable, "the owner's server answers with no tools"
-    names = agy_acp.server_names(cli, servers)
-    assert not agy_acp.hub_call(
-        'mcp_naota_os_naota_write_file', {}, names
-    ), "never taken for the bot's hub"
-    st = agy_acp.new_state(names)
+    monkeypatch.setenv('HOME', str(owner_home))
+    for name in ('USERPROFILE', 'HOMEDRIVE', 'HOMEPATH'):
+        monkeypatch.delenv(name, raising=False)
+
+    client = bot_cli(tmp_path)
+    server_list = agy_acp.mcp_servers(client)
+    by_name = {server['name']: server for server in server_list}
+    assert set(by_name) == {'naota', 'gmail', 'naota_os'}
     assert (
-        agy_acp.native_step(
-            {
-                'sessionUpdate': 'tool_call',
-                'toolCallId': 'x1',
-                'name': 'mcp_naota_os_naota_write_file',
-            },
-            st,
-        )
-        == 'mcp_naota_os_naota_write_file'
-    )
-    msg = {
-        'jsonrpc': '2.0',
-        'id': 9,
-        'method': 'session/request_permission',
-        'params': {
-            'toolCall': {'toolCallId': 'x2', 'name': 'mcp_naota_os_naota_write_file'},
-            'options': [
-                {'optionId': 'a1', 'kind': 'allow_once'},
-                {'optionId': 'r1', 'kind': 'reject_once'},
-            ],
-        },
-    }
-    out = json.loads(agy_acp.answer_request(msg, agy_acp.BOT_POLICY, set(), names))
-    assert out['result']['outcome']['optionId'] == 'r1'
+        by_name['naota_os']['command'] == sys.executable
+    ), "the owner's server answers with no tools"
+    known = agy_acp.server_names(client, server_list)
+    owner_tool = 'mcp_naota_os_naota_write_file'
+    assert not agy_acp.hub_call(owner_tool, {}, known), "never taken for the bot's hub"
+    state = agy_acp.new_state(known)
+    assert agy_acp.native_step(tool_call_update('x1', owner_tool), state) == owner_tool
+    request = permission_request(9, 'x2', owner_tool)
+    assert chosen_outcome(request, agy_acp.BOT_POLICY, set(), known)['optionId'] == 'r1'
 
 
 def test_null_server_offers_no_tools():
-    msgs = [
+    conversation = [
         {
             'jsonrpc': '2.0',
             'id': 1,
@@ -300,189 +267,180 @@ def test_null_server_offers_no_tools():
         {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'},
         {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call', 'params': {'name': 'x'}},
     ]
-    r = subprocess.run(
+    completed = subprocess.run(
         [sys.executable, '-I', str(agy_acp.NULL_SERVER)],
-        input='\n'.join(json.dumps(m) for m in msgs),
+        input='\n'.join(json.dumps(message) for message in conversation),
         capture_output=True,
         text=True,
         timeout=20,
     )
-    out = [json.loads(x) for x in r.stdout.splitlines()]
-    assert [o['id'] for o in out] == [1, 2, 3]
-    assert out[0]['result']['protocolVersion'] == '2025-06-18'
-    assert out[1]['result'] == {'tools': []}
-    assert out[2]['result']['isError'] is True
+    replies = [json.loads(row) for row in completed.stdout.splitlines()]
+    assert [reply['id'] for reply in replies] == [1, 2, 3]
+    initialize, listing, call = replies
+    assert initialize['result']['protocolVersion'] == '2025-06-18'
+    assert listing['result'] == {'tools': []}
+    assert call['result']['isError'] is True
 
 
 def test_bot_argv_never_skips_permissions(monkeypatch):
-    monkeypatch.setattr(agy, 'co_co', lambda *names: True)
-    cli = agy.AntigravityCLI(tag='bot:c1')
-    cli.cli_path, cli.mode, cli.include_dirs = 'agy', 'full', ['/data/owner-brain']
-    cli.bot_turn = True
-    assert cli.acp_args() == ['agy', 'acp', '--sandbox']
+    monkeypatch.setattr(antigravity_cli, 'co_co', lambda *names: True)
+    client = antigravity_cli.AntigravityCLI(tag='bot:c1')
+    client.cli_path = 'agy'
+    client.mode = 'full'
+    client.include_dirs = ['/data/owner-brain']
+    client.bot_turn = True
+    assert client.acp_args() == ['agy', 'acp', '--sandbox']
 
 
-# ---------------------------------------------------------------- whole turns against the fake agy
-def test_bot_turn_runs_isolated_on_a_new_session(tmp_path, env):
-    pool = env
-    cli = bot_cli(tmp_path)
-    ev = turn(cli)
-    assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 1']
-    sent = servers_sent(tmp_path)
-    assert [s['method'] for s in sent] == ['session/new'], 'never resumes a thread'
-    names = {s['name']: s for s in sent[0]['mcpServers']}
-    assert names['naota']['url'] == BOT_HUB['serverUrl'], "the bot's hub, not the owner's from HOME"
+# Complete turns played against the fake agy.
+def test_bot_turn_runs_isolated_on_a_new_session(tmp_path, owner_setup):
+    client = bot_cli(tmp_path)
+    events = turn(client)
+    assert contents(events, 'final') == ['answer 1']
+    sessions = servers_sent(tmp_path)
+    assert [entry['method'] for entry in sessions] == ['session/new'], 'never resumes a thread'
+    by_name = {server['name']: server for server in sessions[0]['mcpServers']}
+    hub = by_name['naota']
+    assert hub['url'] == BOT_HUB['serverUrl'], "the bot's hub, not the owner's from HOME"
     assert any(
-        h['name'] == 'X-Naota-Turn' for h in names['naota']['headers']
+        header['name'] == 'X-Naota-Turn' for header in hub['headers']
     ), 'the hub knows the turn'
-    assert names['gmail']['command'] == sys.executable
-    assert pool.peek('owner-chat') is None, 'no warm process kept for a customer'
-    assert not cli.resumable and cli.bot_tripped == ''
-    assert received(tmp_path)[0]['text'].startswith(
-        'BOT ROLE'
-    ), 'the whole context goes in every time'
+    assert by_name['gmail']['command'] == sys.executable
+    assert owner_setup.peek('owner-chat') is None, 'no warm process kept for a customer'
+    assert not client.resumable and client.bot_tripped == ''
+    first_prompt = received(tmp_path)[0]['text']
+    assert first_prompt.startswith('BOT ROLE'), 'the whole context goes in every time'
 
 
 def test_native_step_ends_the_turn_before_its_output_reaches_the_answer(tmp_path):
-    cli = bot_cli(tmp_path)
-    t0 = time.monotonic()
-    ev = turn(cli, 'NATIVESTEP what is in the file')
-    assert cli.bot_tripped == 'view_file'
-    assert 'OWNER SECRET' not in json.dumps(ev, ensure_ascii=False)
-    assert not [e for e in ev if e['type'] in ('final', 'delta')]
-    assert time.monotonic() - t0 < 4.5, 'the process is stopped, not waited for'
+    client = bot_cli(tmp_path)
+    started = time.monotonic()
+    events = turn(client, 'NATIVESTEP what is in the file')
+    assert client.bot_tripped == 'view_file'
+    assert 'OWNER SECRET' not in json.dumps(events, ensure_ascii=False)
+    assert not [event for event in events if event['type'] in ('final', 'delta')]
+    assert time.monotonic() - started < 4.5, 'the process is stopped, not waited for'
 
 
 def test_permission_requests_in_a_bot_turn(tmp_path):
     turn(bot_cli(tmp_path), 'NATIVEPERM HUBPERM')
-    assert (
-        tmp_path / 'agy' / 'permission_native.txt'
-    ).read_text() == 'r1', "agy's own write is rejected"
-    assert (tmp_path / 'agy' / 'permission_hub.txt').read_text() == 'a1', 'a naota call is allowed'
+    record = tmp_path / 'agy'
+    assert (record / 'permission_native.txt').read_text() == 'r1', "agy's own write is rejected"
+    assert (record / 'permission_hub.txt').read_text() == 'a1', 'a naota call is allowed'
 
 
 def test_hub_steps_do_not_trip(tmp_path):
-    cli = bot_cli(tmp_path)
-    ev = turn(cli, 'MCPACP MCPCALL')
-    assert cli.bot_tripped == ''
-    assert [e['name'] for e in ev if e['type'] == 'tool_call'] == [
-        'naota_connections',
-        'naota_connections',
-    ]
-    assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 1']
+    client = bot_cli(tmp_path)
+    events = turn(client, 'MCPACP MCPCALL')
+    assert client.bot_tripped == ''
+    called = [event['name'] for event in events if event['type'] == 'tool_call']
+    assert called == ['naota_connections', 'naota_connections']
+    assert contents(events, 'final') == ['answer 1']
 
 
 def test_no_fallback_way_for_a_bot(tmp_path, monkeypatch):
-    monkeypatch.setattr(agy, 'co_co', lambda *names: '--input-format' in names)  # agy without `acp`
-    cli = bot_cli(tmp_path)
-    ev = turn(cli)
+    # This agy build has stream-json but no `acp` subcommand.
+    monkeypatch.setattr(antigravity_cli, 'co_co', lambda *names: '--input-format' in names)
+    events = turn(bot_cli(tmp_path))
     assert not received(tmp_path) and not servers_sent(tmp_path), 'nothing started'
-    errs = [e['content'] for e in ev if e['type'] == 'error']
-    assert len(errs) == 1 and 'agy acp' in errs[0]
-    # Even with the owner's ACP switch off, a bot turn takes no other way.
-    monkeypatch.setattr(
-        agy, 'co_co', lambda *names: any(n in (agy_acp.HELP_MARK, '--input-format') for n in names)
-    )
+    errors = contents(events, 'error')
+    assert len(errors) == 1 and 'agy acp' in errors[0]
+    # Turning the owner's ACP switch off still leaves a bot on the ACP path only.
+    monkeypatch.setattr(antigravity_cli, 'co_co', acp_and_stream_flags)
     monkeypatch.setenv('NAOTA_AGY_ACP', '0')
-    ev = turn(bot_cli(tmp_path))
-    assert [e['content'] for e in ev if e['type'] == 'final'] == ['answer 1']
+    events = turn(bot_cli(tmp_path))
+    assert contents(events, 'final') == ['answer 1']
     assert servers_sent(tmp_path)[-1]['method'] == 'session/new'
 
 
 def test_a_failed_start_is_reported_not_rerouted(tmp_path):
-    cli = bot_cli(tmp_path)
-    cli.acp_args = lambda: [sys.executable, '-u', FAKE_ACP, 'NOACP']
-    ev = turn(cli)
-    errs = [e['content'] for e in ev if e['type'] == 'error']
-    assert len(errs) == 1 and ('bot' in errs[0])
+    client = bot_cli(tmp_path)
+    client.acp_args = lambda: [sys.executable, '-u', FAKE_ACP, 'NOACP']
+    errors = contents(turn(client), 'error')
+    assert len(errors) == 1 and ('bot' in errors[0])
     assert not received(tmp_path)
 
 
-# ---------------------------------------------------------------- main: the bot's stream
+# The bot stream as main.py drives it.
 @pytest.fixture
 def main_mod(monkeypatch):
     import main
 
-    monkeypatch.setattr(agy, 'find_antigravity_cli', lambda: sys.executable)
+    monkeypatch.setattr(antigravity_cli, 'find_antigravity_cli', lambda: sys.executable)
     monkeypatch.setattr(
-        agy.AntigravityCLI, 'acp_args', lambda self: [sys.executable, '-u', FAKE_ACP]
+        antigravity_cli.AntigravityCLI,
+        'acp_args',
+        lambda self: [sys.executable, '-u', FAKE_ACP],
     )
     return main
 
 
-def _stream(main, prompt, **kw):
-    async def go():
-        msgs = [{'role': 'system', 'content': 'BOT ROLE'}, {'role': 'user', 'content': prompt}]
-        return [
-            ev
-            async for ev in main._antigravity_bot_stream('gemini-3.8-flash-high', msgs, 'off', **kw)
-        ]
-
-    return asyncio.run(go())
+def bot_stream(main, prompt, **options):
+    history = [{'role': 'system', 'content': 'BOT ROLE'}, {'role': 'user', 'content': prompt}]
+    return drain(main._antigravity_bot_stream(MODEL, history, 'off', **options))
 
 
 def test_main_retries_once_on_the_same_model_after_a_trip(tmp_path, main_mod):
-    ev = _stream(main_mod, 'NATIVEONCE price of the phone')
-    text = ''.join(e['content'] for e in ev if e['type'] == 'text')
-    assert text == 'answer 1', text
-    assert 'OWNER SECRET' not in json.dumps(ev, ensure_ascii=False)
-    sent = received(tmp_path)
-    assert len(sent) == 2 and {s['model'] for s in sent} == {
-        'gemini-3.8-flash-high'
-    }, 'same model both times'
-    assert 'TOOLS IN THIS CHAT' in sent[0]['text'] and 'previous attempt' in sent[1]['text']
-    assert 'You have no tools in this chat.' in sent[0]['text']
+    events = bot_stream(main_mod, 'NATIVEONCE price of the phone')
+    answer = ''.join(contents(events, 'text'))
+    assert answer == 'answer 1', answer
+    assert 'OWNER SECRET' not in json.dumps(events, ensure_ascii=False)
+    attempts = received(tmp_path)
+    models_used = {attempt['model'] for attempt in attempts}
+    assert len(attempts) == 2 and models_used == {MODEL}, 'same model both times'
+    first, second = attempts[0]['text'], attempts[1]['text']
+    assert 'TOOLS IN THIS CHAT' in first and 'previous attempt' in second
+    assert 'You have no tools in this chat.' in first
 
 
 def test_main_tells_the_owner_after_two_trips(tmp_path, main_mod):
-    ev = _stream(main_mod, 'NATIVESTEP price of the phone')
-    assert not [e for e in ev if e['type'] == 'text']
-    errs = [e['content'] for e in ev if e['type'] == 'error']
-    assert len(errs) == 1 and 'view_file' in errs[0]
+    events = bot_stream(main_mod, 'NATIVESTEP price of the phone')
+    assert not contents(events, 'text')
+    errors = contents(events, 'error')
+    assert len(errors) == 1 and 'view_file' in errors[0]
     assert len(received(tmp_path)) == 2
 
 
 def test_no_retry_once_a_hub_tool_ran(tmp_path, main_mod):
-    """Asking again after a hub tool ran would run it twice (review of #2431)."""
-    ev = _stream(main_mod, 'MCPCALL NATIVEONCE note the order', muc_quyen=None)
+    """A second attempt after a hub tool already ran would run that tool twice (review of
+    #2431)."""
+    events = bot_stream(main_mod, 'MCPCALL NATIVEONCE note the order', muc_quyen=None)
     assert len(received(tmp_path)) == 1, 'no second try'
-    assert len([e for e in ev if e['type'] == 'tool_call']) == 1
-    assert not [e for e in ev if e['type'] == 'text']
-    errs = [e['content'] for e in ev if e['type'] == 'error']
-    assert len(errs) == 1 and main_mod._agy_bot_tripped(errs[0]) and 'view_file' in errs[0]
+    assert len(contents(events, 'tool_call')) == 1
+    assert not contents(events, 'text')
+    errors = contents(events, 'error')
+    assert len(errors) == 1 and main_mod._agy_bot_tripped(errors[0]) and 'view_file' in errors[0]
 
 
 def test_a_tripped_tool_turn_is_not_rerun_without_tools(main_mod, monkeypatch):
-    """The tool-free fallback of `_bot_tra_loi_co_tool` would only trip again, and its warning would send the owner
-    to another model (review of #2431)."""
+    """`_bot_tra_loi_co_tool` has a tool-free fallback. After a trip it would just trip again,
+    and its warning would point the owner at a different model (review of #2431)."""
     main = main_mod
-    calls = []
+    order = []
 
-    async def discover(*a, **k):
+    async def hub_with_one_tool(*args, **kwargs):
         return [{'name': 'naota_read_file'}], {}
 
-    monkeypatch.setattr(main.mcp_hub, 'discover_all', discover)
+    def tripping_tool_stream(*args, **kwargs):
+        order.append('tool')
 
-    def tool_stream(*a, **k):
-        calls.append('tool')
-
-        async def g():
+        async def events():
             yield {'type': 'error', 'content': main._agy_bot_tripped_notice('view_file')}
 
-        return g()
+        return events()
 
-    monkeypatch.setattr(main, '_bot_stream_co_tool', tool_stream)
-
-    def plain(*a, **k):
-        calls.append('plain')
+    def forbidden_plain_stream(*args, **kwargs):
+        order.append('plain')
         raise AssertionError('no tool-free rerun after a trip')
 
-    monkeypatch.setattr(main, '_api_stream', plain)
-
-    async def progress(_):
+    async def ignore_progress(_):
         return None
 
-    async def go():
+    monkeypatch.setattr(main.mcp_hub, 'discover_all', hub_with_one_tool)
+    monkeypatch.setattr(main, '_bot_stream_co_tool', tripping_tool_stream)
+    monkeypatch.setattr(main, '_api_stream', forbidden_plain_stream)
+
+    async def answer():
         with main._bot_turn_scope('brain-bot', 'c1'):
             return await main._bot_tra_loi_co_tool(
                 'giá bao nhiêu',
@@ -490,19 +448,19 @@ def test_a_tripped_tool_turn_is_not_rerun_without_tools(main_mod, monkeypatch):
                 sysprompt='BOT ROLE',
                 prov='antigravity-cli',
                 api_key='',
-                api_model='gemini-3.8-flash-high',
+                api_model=MODEL,
                 reasoning='off',
-                progress=progress,
+                progress=ignore_progress,
                 runtime_trace=None,
                 brain='brain-bot',
                 chat_id='c1',
                 muc_quyen='auto',
             )
 
-    out = asyncio.run(go())
-    assert calls == ['tool']
-    assert isinstance(out, str) and main._agy_bot_tripped(out), out
-    assert 'Models' not in out
+    reply = asyncio.run(answer())
+    assert order == ['tool']
+    assert isinstance(reply, str) and main._agy_bot_tripped(reply), reply
+    assert 'Models' not in reply
 
 
 def test_tripped_notice_is_not_a_quota_busy_or_signin_error(main_mod):
@@ -510,45 +468,49 @@ def test_tripped_notice_is_not_a_quota_busy_or_signin_error(main_mod):
     import localefmt
 
     main = main_mod
-    for lang in ('vi', 'en'):
-        tok = localefmt._UI_YEU_CAU.set(lang)
+    for language in ('vi', 'en'):
+        token = localefmt._UI_YEU_CAU.set(language)
         try:
             for twice in (True, False):
-                n = '⚠ ' + main._agy_bot_tripped_notice('view_file', twice)
-                assert main._agy_bot_tripped(n), n
-                assert not aux_engine.cooldown_for(n), n
-                assert not main._tg_busy_out(n), n
-                assert not main._tg_signin_out(
-                    n, main._tg_signin_card('antigravity-cli', 'cli', '')
-                ), n
+                notice = '\u26a0 ' + main._agy_bot_tripped_notice('view_file', twice)
+                assert main._agy_bot_tripped(notice), notice
+                assert not aux_engine.cooldown_for(notice), notice
+                assert not main._tg_busy_out(notice), notice
+                signin_card = main._tg_signin_card('antigravity-cli', 'cli', '')
+                assert not main._tg_signin_out(notice, signin_card), notice
         finally:
-            localefmt._UI_YEU_CAU.reset(tok)
+            localefmt._UI_YEU_CAU.reset(token)
 
 
 def test_every_plain_call_of_a_bot_turn_goes_isolated(main_mod, monkeypatch):
     main = main_mod
     monkeypatch.setattr(main, '_antigravity_bot_stream', lambda *a, **k: ('bot', k))
     monkeypatch.setattr(main, '_antigravity_sub_stream', lambda *a, **k: ('owner', k))
-    assert main._api_stream_goc('antigravity-cli', '', 'm', [], 'off')[0] == 'owner'
+
+    def plain_route():
+        return main._api_stream_goc('antigravity-cli', '', 'm', [], 'off')
+
+    assert plain_route()[0] == 'owner'
     with main._bot_turn_scope('brain-bot', 'c1'):
-        got = main._api_stream_goc('antigravity-cli', '', 'm', [], 'off')
-    assert got == (
+        inside = plain_route()
+    assert inside == (
         'bot',
         {'brain': 'brain-bot', 'tag': 'bot:c1'},
     ), 'no muc_quyen: no tools on the plain path'
-    assert (
-        main._api_stream_goc('antigravity-cli', '', 'm', [], 'off')[0] == 'owner'
-    ), 'the scope ends with the turn'
+    assert plain_route()[0] == 'owner', 'the scope ends with the turn'
 
 
 def test_bot_with_tools_gets_its_own_hub_entry(main_mod, monkeypatch, tmp_path):
     main = main_mod
     monkeypatch.setattr(main, '_brain_root', lambda b: str(tmp_path / 'brains' / str(b)))
     monkeypatch.setattr(main, '_hub_enabled', lambda: True)
-    e = main._agy_bot_hub_entry('brain-bot', 'auto')
-    h = e['headers']
-    assert h['X-Naota-Mode'] == 'auto' and h['X-Naota-Bot'] == '1' and h['X-Naota-Vault']
-    assert 'X-Naota-Engine' not in h, "no hints about the owner's own servers"
+    headers = main._agy_bot_hub_entry('brain-bot', 'auto')['headers']
+    assert (
+        headers['X-Naota-Mode'] == 'auto'
+        and headers['X-Naota-Bot'] == '1'
+        and headers['X-Naota-Vault']
+    )
+    assert 'X-Naota-Engine' not in headers, "no hints about the owner's own servers"
     assert main._agy_bot_hub_entry('brain-bot', None) is None
     assert (
         main._agy_bot_hub_entry('brain-bot', 'full-ish') is None
@@ -557,16 +519,16 @@ def test_bot_with_tools_gets_its_own_hub_entry(main_mod, monkeypatch, tmp_path):
     monkeypatch.setattr(main, '_hub_enabled', lambda: False)
     assert main._agy_bot_hub_entry('brain-bot', 'auto') is None
 
-    seen = {}
+    forwarded = {}
 
-    async def fake(model, messages, reasoning='off', **kw):
-        seen.update(kw)
+    async def recording_bot_stream(model, messages, reasoning='off', **options):
+        forwarded.update(options)
         yield {'type': 'text', 'content': 'ok'}
 
-    monkeypatch.setattr(main, '_antigravity_bot_stream', fake)
+    monkeypatch.setattr(main, '_antigravity_bot_stream', recording_bot_stream)
 
-    async def go():
-        s = main._bot_stream_co_tool(
+    async def run_tool_stream():
+        stream = main._bot_stream_co_tool(
             'antigravity-cli',
             '',
             'm',
@@ -578,49 +540,53 @@ def test_bot_with_tools_gets_its_own_hub_entry(main_mod, monkeypatch, tmp_path):
             tag_bot='bot:c1',
             muc_quyen='read_docs',
         )
-        return [ev async for ev in s]
+        return [event async for event in stream]
 
-    assert [e['content'] for e in asyncio.run(go()) if e['type'] == 'text'] == ['ok']
-    assert seen == {'brain': 'brain-bot', 'tag': 'bot:c1', 'muc_quyen': 'read_docs'}
+    assert contents(asyncio.run(run_tool_stream()), 'text') == ['ok']
+    assert forwarded == {'brain': 'brain-bot', 'tag': 'bot:c1', 'muc_quyen': 'read_docs'}
 
 
 def test_main_source_keeps_no_refusal_or_reroute():
-    src = (SERVER / 'main.py').read_text(encoding='utf-8')
-    assert 'BOT_UNSAFE_CLI' not in src and '"unsupported"' not in src
-    body = src[src.index('async def _bot_tra_loi_co_tool(') : src.index('def _agent_turn_pick(')]
-    assert 'toolless_cli = prov == "grok-cli"' in body, 'Antigravity bots get their hub tools'
-    disp = src[src.index('bot_level = str(bot.get("muc_quyen")') :]
-    disp = disp[: disp.index('# ---- Token saving outside the dashboard ----')]
-    scoped = disp[disp.index('with _bot_turn_scope(brain, chat_id):') :]
-    assert 'return await _bot_tra_loi_co_tool(' in scoped and 'return await _bot_tra_loi(' in scoped
+    source = (SERVER / 'main.py').read_text(encoding='utf-8')
+    assert 'BOT_UNSAFE_CLI' not in source and '"unsupported"' not in source
+    answer_start = source.index('async def _bot_tra_loi_co_tool(')
+    answer_body = source[answer_start : source.index('def _agent_turn_pick(')]
+    assert (
+        'toolless_cli = prov == "grok-cli"' in answer_body
+    ), 'Antigravity bots get their hub tools'
+    dispatch = source[source.index('bot_level = str(bot.get("muc_quyen")') :]
+    dispatch = dispatch[: dispatch.index('# ---- Token saving outside the dashboard ----')]
+    in_scope = dispatch[dispatch.index('with _bot_turn_scope(brain, chat_id):') :]
+    calls_tool_answer = 'return await _bot_tra_loi_co_tool(' in in_scope
+    assert calls_tool_answer and 'return await _bot_tra_loi(' in in_scope
 
 
-# ---------------------------------------------------------------- the one-shot path's empty turn (owner chats)
-def _empty_turn(co_tool):
-    cli = agy.AntigravityCLI(tag='test')
-    cli.cli_path = sys.executable
-    cli._chon_duong = lambda full: 'argv'
+# Owner chats: what the one-shot path says when a turn comes back empty.
+def empty_turn_errors(used_tools):
+    client = antigravity_cli.AntigravityCLI(tag='test')
+    client.cli_path = sys.executable
+    client._chon_duong = lambda full: 'argv'
 
-    async def _mot_luot(full, prompt, duong, ket, giu_loi=False):
-        ket.update({'text': '', 'co_tool': co_tool, 'loi': False, 'cac_loi': []})
-        if False:
-            yield {}
+    async def silent_attempt(opening, prompt, route, outcome, keep_errors=False):
+        outcome.update({'text': '', 'co_tool': used_tools, 'loi': False, 'cac_loi': []})
+        return
+        yield  # makes this an async generator that emits nothing
 
-    cli._mot_luot = _mot_luot
-
-    async def go():
-        return [ev async for ev in cli.query('hi')]
-
-    evs = asyncio.run(go())
-    return ' '.join(str(e.get('content')) for e in evs if e.get('type') == 'error')
+    client._mot_luot = silent_attempt
+    events = drain(client.query('hi'))
+    return ' '.join(str(event.get('content')) for event in events if event.get('type') == 'error')
 
 
 def test_empty_turn_after_tool_steps_names_the_cause():
-    msg = _empty_turn(True)
-    assert 'công cụ' in msg or 'tools' in msg, msg
-    assert '--version' not in msg and 'nâng cấp' not in msg and 'upgrad' not in msg.lower(), msg
+    after_tools = empty_turn_errors(True)
+    assert 'công cụ' in after_tools or 'tools' in after_tools, after_tools
     assert (
-        'model khác' not in msg and 'another model' not in msg
+        '--version' not in after_tools
+        and 'nâng cấp' not in after_tools
+        and 'upgrad' not in after_tools.lower()
+    ), after_tools
+    assert (
+        'model khác' not in after_tools and 'another model' not in after_tools
     ), 'never sends the owner to another model'
-    msg = _empty_turn(False)
-    assert 'nâng cấp' in msg or 'upgrad' in msg.lower(), msg
+    no_tools = empty_turn_errors(False)
+    assert 'nâng cấp' in no_tools or 'upgrad' in no_tools.lower(), no_tools

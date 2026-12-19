@@ -1,7 +1,8 @@
-"""The profile binding builds a real SDK client on NAOTA's owned transport.
+"""NativeProfileBinding hands out a genuine SDK client wired to NAOTA's own transport.
 
-Capture and process IO are fakes, so no native process or account query runs. The
-binding must record proof that exactly the expected first user message was written.
+Process IO and the capture object are fakes from the SDK fixture, so no CLI starts and no
+account is queried. What is checked is the delivery proof: the binding must record, as hashes
+only, that the very first user message written was exactly the expected wrapped prompt.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
@@ -16,200 +17,219 @@ import unittest
 
 import test_improvement_native_sdk as sdk_fixture
 
-try:
-    profile_module = importlib.import_module('improvement_native_profile')
-except ModuleNotFoundError as error:
-    if error.name != 'improvement_native_profile':
+
+def load_profile_module():
+    """Import improvement_native_profile, or None when that module itself is absent."""
+    try:
+        return importlib.import_module('improvement_native_profile')
+    except ModuleNotFoundError as missing:
+        if missing.name == 'improvement_native_profile':
+            return None
         raise
-    profile_module = None
+
+
+profile_module = load_profile_module()
 
 WRAPPED_PROMPT = 'Exact wrapper \u0111\u1ed1i so\u00e1t\r\n'
-OPERATION_IDENTITY = {
-    'operation_id': 'op-native',
-    'attempt': 1,
-    'role': 'improver',
-    'purpose': 'improve_propose',
-    'input_hash': 'b' * 64,
-}
 DATA_HASH = 'c' * 64
+FOREIGN_HASH = 'd' * 64
+OPERATION_IDENTITY = dict(
+    operation_id='op-native',
+    attempt=1,
+    role='improver',
+    purpose='improve_propose',
+    input_hash='b' * 64,
+)
+HANDLE_KEYS = {'hfile', 'hprocess', 'hthread'}
+AMBIENT_ENV = {'AMBIENT_VALUE': 'must-not-reach-child'}
+RUNS_ONLY_IN_ISOLATED_WINDOWS = os.name == 'nt' and sys.flags.isolated
 
 
 def user_frame(prompt=WRAPPED_PROMPT):
-    """The single JSON line the SDK sends for a user turn."""
-    message = {
-        'type': 'user',
-        'message': {'role': 'user', 'content': prompt},
-        'parent_tool_use_id': None,
-        'session_id': 'default',
-    }
-    return json.dumps(message) + '\n'
+    """Serialise one user turn the same way the SDK puts it on the wire."""
+    turn = dict(
+        type='user',
+        message=dict(role='user', content=prompt),
+        parent_tool_use_id=None,
+        session_id='default',
+    )
+    return json.dumps(turn) + '\n'
 
 
-def last_capture():
+def sha256_of(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def newest_capture():
     return sdk_fixture.Capture.instances[-1]
 
 
 @unittest.skipUnless(
-    os.name == 'nt' and sys.flags.isolated, 'owned SDK transport requires isolated Windows driver'
+    RUNS_ONLY_IN_ISOLATED_WINDOWS, 'owned SDK transport requires isolated Windows driver'
 )
 class NativeProfileTests(unittest.IsolatedAsyncioTestCase):
-    # Borrow the SDK fixture's setup and helpers without inheriting its tests.
-    _sdk_tests = sdk_fixture.NativeSDKTests
-    asyncSetUp = _sdk_tests.asyncSetUp
-    asyncTearDown = _sdk_tests.asyncTearDown
-    preflight = _sdk_tests.preflight
-    options = _sdk_tests.options
-    policy = _sdk_tests.policy
-    connect = _sdk_tests.connect
-
-    def binding(self, **overrides):
-        self.assertIsNotNone(profile_module, 'native profile binding missing')
-        arguments = {
-            'kind': 'operation',
-            'identity': dict(OPERATION_IDENTITY),
-            'data_hash': DATA_HASH,
-            'user_prompt': WRAPPED_PROMPT,
-            'environment': dict(self.env),
-            'query_policy': self.policy(),
-        }
-        arguments.update(overrides)
-        return profile_module.NativeProfileBinding(self.owner, **arguments)
+    # These six helpers are copied from the SDK suite so its own tests are not inherited.
+    # test_improvement_trial_profile5 borrows them, and frame, from this class by name.
+    asyncSetUp = sdk_fixture.NativeSDKTests.asyncSetUp
+    asyncTearDown = sdk_fixture.NativeSDKTests.asyncTearDown
+    preflight = sdk_fixture.NativeSDKTests.preflight
+    options = sdk_fixture.NativeSDKTests.options
+    policy = sdk_fixture.NativeSDKTests.policy
+    connect = sdk_fixture.NativeSDKTests.connect
 
     def frame(self, prompt=WRAPPED_PROMPT):
-        # Other test files borrow this method by name (NativeProfileTests.frame).
         return user_frame(prompt)
 
-    async def connected_binding(self):
-        await self.preflight()
-        binding = self.binding()
-        client = binding.create_client(self.options())
-        await self.connect(client._custom_transport)
-        return binding, client._custom_transport
+    def make_binding(self, **changes):
+        """A binding for the standard operation, with any constructor argument replaced."""
+        self.assertIsNotNone(profile_module, 'native profile binding missing')
+        constructor_args = dict(
+            kind='operation',
+            identity=dict(OPERATION_IDENTITY),
+            data_hash=DATA_HASH,
+            user_prompt=WRAPPED_PROMPT,
+            environment=dict(self.env),
+            query_policy=self.policy(),
+        )
+        constructor_args.update(changes)
+        return profile_module.NativeProfileBinding(self.owner, **constructor_args)
 
-    async def test_actual_sdk_client_uses_owned_transport_without_mutating_initial_options(self):
+    async def binding_with_open_transport(self):
+        """Preflight, create the client, connect it, and return (binding, transport)."""
+        await self.preflight()
+        bound = self.make_binding()
+        owned_transport = bound.create_client(self.options())._custom_transport
+        await self.connect(owned_transport)
+        return bound, owned_transport
+
+    async def delivered_proof(self):
+        bound, owned_transport = await self.binding_with_open_transport()
+        await owned_transport.write(user_frame())
+        return bound, owned_transport, bound.completed_delivery
+
+    async def test_client_is_real_sdk_and_caller_options_stay_untouched(self):
         from claude_agent_sdk import ClaudeSDKClient
 
         await self.preflight()
-        binding = self.binding()
-        caller_options = self.options()
-        caller_options.env = {'AMBIENT_VALUE': 'must-not-reach-child'}
-        client = binding.create_client(caller_options)
-        transport_options = client._custom_transport._options
+        bound = self.make_binding()
+        given_options = self.options()
+        given_options.env = dict(AMBIENT_ENV)
+        sdk_client = bound.create_client(given_options)
+        owned_transport = sdk_client._custom_transport
+        effective = owned_transport._options
 
-        self.assertIs(type(client), ClaudeSDKClient)
-        self.assertIs(client.options, caller_options)
-        # The caller's options object is left exactly as given ...
-        self.assertEqual(caller_options.env, {'AMBIENT_VALUE': 'must-not-reach-child'})
-        # ... while the transport runs on the pinned environment and stdio prompts.
-        self.assertEqual(transport_options.env, self.env)
-        self.assertIsNone(caller_options.permission_prompt_tool_name)
-        self.assertEqual(transport_options.permission_prompt_tool_name, 'stdio')
-        self.assertIsNone(binding.completed_delivery)
+        self.assertIs(type(sdk_client), ClaudeSDKClient)
+        self.assertIs(sdk_client.options, given_options)
+        # What the caller passed in is not rewritten...
+        self.assertEqual(given_options.env, AMBIENT_ENV)
+        # ...but the transport itself uses the pinned environment and stdio permission prompts.
+        self.assertEqual(effective.env, self.env)
+        self.assertIsNone(given_options.permission_prompt_tool_name)
+        self.assertEqual(effective.permission_prompt_tool_name, 'stdio')
+        self.assertIsNone(bound.completed_delivery)
 
-        await self.connect(client._custom_transport)
-        self.assertEqual(last_capture().kwargs['env']['HOME'], self.env['HOME'])
+        await self.connect(owned_transport)
+        self.assertEqual(newest_capture().kwargs['env']['HOME'], self.env['HOME'])
 
-    async def test_completed_exact_initial_write_records_unparsed_hash_and_no_live_handles(self):
-        binding, transport = await self.connected_binding()
-        # A control request is not the user message, so no proof yet.
-        await transport.write('{"type":"control_request"}\n')
-        self.assertIsNone(binding.completed_delivery)
+    async def test_exact_first_user_write_yields_hash_only_proof(self):
+        bound, owned_transport = await self.binding_with_open_transport()
+        # Control traffic is not the user turn, so it earns no proof.
+        await owned_transport.write('{"type":"control_request"}\n')
+        self.assertIsNone(bound.completed_delivery)
 
-        await transport.write(user_frame())
-        proof = binding.completed_delivery
-        expected_frame_hash = hashlib.sha256(user_frame().encode()).hexdigest()
-        self.assertEqual(proof['identity']['operation_id'], 'op-native')
-        self.assertEqual(proof['native_pid'], transport._process.pid)
-        self.assertEqual(proof['native_birth'], 202)
-        self.assertEqual(proof['wire_session_id'], 'default')
-        self.assertEqual(proof['user_frame_hash'], expected_frame_hash)
-        self.assertEqual(proof['dispatch_nonce'], self.channels['query']._nonce)
-        self.assertEqual(proof['coverage']['provider_acceptance'], 'unknown')
-        self.assertFalse({'hfile', 'hprocess', 'hthread'} & proof.keys())
+        await owned_transport.write(user_frame())
+        record = bound.completed_delivery
+        expectations = [
+            (record['identity']['operation_id'], 'op-native'),
+            (record['native_pid'], owned_transport._process.pid),
+            (record['native_birth'], 202),
+            (record['wire_session_id'], 'default'),
+            (record['user_frame_hash'], sha256_of(user_frame())),
+            (record['dispatch_nonce'], self.channels['query']._nonce),
+            (record['coverage']['provider_acceptance'], 'unknown'),
+        ]
+        for actual, wanted in expectations:
+            self.assertEqual(actual, wanted)
+        self.assertFalse(HANDLE_KEYS & record.keys())
 
-        # The proof handed out is a copy and carries only hashes, never the prompt.
-        proof['identity']['attempt'] = 99
-        self.assertEqual(binding.completed_delivery['identity']['attempt'], 1)
-        self.assertNotIn('Exact wrapper', json.dumps(binding.completed_delivery))
+        # Mutating the returned record must not leak back, and the prompt text never appears.
+        record['identity']['attempt'] = 99
+        self.assertEqual(bound.completed_delivery['identity']['attempt'], 1)
+        self.assertNotIn('Exact wrapper', json.dumps(bound.completed_delivery))
 
-    async def test_modified_full_user_wrapper_refuses_delivery_proof_after_real_transport_write(
-        self,
-    ):
-        binding, transport = await self.connected_binding()
+    async def test_altered_wrapper_is_refused_and_closes_the_capture(self):
+        bound, owned_transport = await self.binding_with_open_transport()
         with self.assertRaises(OSError):
-            await transport.write(user_frame('Altered wrapper'))
-        self.assertIsNone(binding.completed_delivery)
-        self.assertTrue(last_capture().closed)
+            await owned_transport.write(user_frame('Altered wrapper'))
+        self.assertIsNone(bound.completed_delivery)
+        self.assertTrue(newest_capture().closed)
 
-    async def test_failed_initial_dispatch_has_no_completed_delivery(self):
-        binding, transport = await self.connected_binding()
-        transport._process.stdin.error = OSError('synthetic send failure')
+    async def test_send_failure_leaves_no_proof(self):
+        bound, owned_transport = await self.binding_with_open_transport()
+        owned_transport._process.stdin.error = OSError('synthetic send failure')
         with self.assertRaises(OSError):
-            await transport.write(user_frame())
-        self.assertIsNone(binding.completed_delivery)
+            await owned_transport.write(user_frame())
+        self.assertIsNone(bound.completed_delivery)
 
-    async def test_single_factory_and_duplicate_user_never_replace_first_write_proof(self):
-        binding, transport = await self.connected_binding()
+    async def test_second_factory_call_and_repeated_user_turn_keep_the_first_proof(self):
+        bound, owned_transport = await self.binding_with_open_transport()
         with self.assertRaises((ValueError, OSError)):
-            binding.create_client(self.options())
-        await transport.write(user_frame())
-        first_proof = binding.completed_delivery
+            bound.create_client(self.options())
+        await owned_transport.write(user_frame())
+        original = bound.completed_delivery
         with self.assertRaises(OSError):
-            await transport.write(user_frame())
-        self.assertEqual(binding.completed_delivery, first_proof)
+            await owned_transport.write(user_frame())
+        self.assertEqual(bound.completed_delivery, original)
 
-    async def test_constructor_binds_exact_runtime_environment_and_query_pins(self):
-        pinned_policy = self.policy()
-        rejected_overrides = (
-            {'kind': 'preflight'},
-            {'environment': {**self.env, 'EXTRA': 'value'}},
-            {'query_policy': {**pinned_policy, 'model': 'foreign'}},
-            {'query_policy': {**pinned_policy, 'reasoning': 'low'}},
-            {'query_policy': {**pinned_policy, 'tool_policy': 'pinned_skill'}},
-            {'identity': {'operation_id': 'other', 'attempt': True, 'input_hash': 'b' * 64}},
-            {'data_hash': 'invalid'},
+    async def test_constructor_rejects_any_argument_off_the_pins(self):
+        policy = self.policy()
+        off_pin = [
+            dict(kind='preflight'),
+            dict(environment=dict(self.env, EXTRA='value')),
+            dict(query_policy=dict(policy, model='foreign')),
+            dict(query_policy=dict(policy, reasoning='low')),
+            dict(query_policy=dict(policy, tool_policy='pinned_skill')),
+            dict(identity=dict(operation_id='other', attempt=True, input_hash='b' * 64)),
+            dict(data_hash='invalid'),
+        ]
+        for changes in off_pin:
+            with self.subTest(fields=list(changes)), self.assertRaises((ValueError, TypeError)):
+                self.make_binding(**changes)
+
+    async def test_validator_accepts_the_proof_and_rejects_each_tampered_copy(self):
+        _bound, _transport, record = await self.delivered_proof()
+        claimed = dict(
+            kind='operation',
+            identity=record['identity'],
+            data_hash=DATA_HASH,
+            user_prompt=WRAPPED_PROMPT,
         )
-        for overrides in rejected_overrides:
-            with self.subTest(fields=list(overrides)), self.assertRaises((ValueError, TypeError)):
-                self.binding(**overrides)
+        validate = profile_module.validate_input_delivery
+        self.assertEqual(validate(record, **claimed), record)
 
-    async def test_static_delivery_validation_rejects_drift_without_claiming_execution_authority(
-        self,
-    ):
-        binding, transport = await self.connected_binding()
-        await transport.write(user_frame())
-        proof = binding.completed_delivery
-        expected = {
-            'kind': 'operation',
-            'identity': proof['identity'],
-            'data_hash': DATA_HASH,
-            'user_prompt': WRAPPED_PROMPT,
-        }
-        self.assertEqual(profile_module.validate_input_delivery(proof, **expected), proof)
-
-        tampered_fields = [
+        replacements = (
             ('native_pid', True),
             ('wire_session_id', 'foreign'),
-            ('user_frame_hash', 'd' * 64),
-            ('user_prompt_hash', 'd' * 64),
-            ('data_hash', 'd' * 64),
+            ('user_frame_hash', FOREIGN_HASH),
+            ('user_prompt_hash', FOREIGN_HASH),
+            ('data_hash', FOREIGN_HASH),
             ('unexpected', 'raw-handle'),
-            ('identity', {**proof['identity'], 'attempt': True}),
-        ]
-        for field, bad_value in tampered_fields:
-            tampered = copy.deepcopy(proof)
-            tampered[field] = bad_value
-            with self.subTest(key=field), self.assertRaises(ValueError):
-                profile_module.validate_input_delivery(tampered, **expected)
+            ('identity', dict(record['identity'], attempt=True)),
+        )
+        for key, value in replacements:
+            forged = copy.deepcopy(record)
+            forged[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate(forged, **claimed)
 
-    async def test_factory_failure_is_one_shot_and_does_not_launch_without_preflight(self):
-        binding = self.binding()
-        # Without preflight the factory fails, and that failure uses up its one chance.
+    async def test_factory_without_preflight_fails_once_and_cannot_retry(self):
+        bound = self.make_binding()
+        # The factory has a single chance; failing for want of preflight spends it.
         with self.assertRaises(OSError):
-            binding.create_client(self.options())
+            bound.create_client(self.options())
         await self.preflight()
         with self.assertRaises((ValueError, OSError)):
-            binding.create_client(self.options())
+            bound.create_client(self.options())
         self.assertEqual(len(sdk_fixture.Capture.instances), 2)
 
 

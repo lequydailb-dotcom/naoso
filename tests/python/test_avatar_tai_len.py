@@ -1,127 +1,133 @@
-"""Ảnh đại diện tự tải lên cho trợ lý và nhóm.
+"""Uploaded avatar pictures for agents and teams.
 
-    python tests/run.py avatar_tai_len      (KHÔNG mạng)
+    python tests/run.py avatar_tai_len      (no network)
 
-Yêu cầu: ngoài avatar mặc định của Naota, thêm lựa chọn tải avatar lên, cho cả agent và nhóm.
-File này canh:
-  1. Kho ảnh chỉ nhận ảnh thật (PNG, JPEG, WEBP, GIF theo byte đầu), không nhận SVG hay HTML đội lốt, có trần dung lượng.
-  2. Tên ảnh do kho đặt, tên lạ không mở được file nào khác (kể cả ../).
-  3. Trợ lý: lưu, giữ qua lần sửa không gửi ảnh, gỡ về hình Naota; hình Naota cũ vẫn còn.
-  4. Nhóm: PATCH gắn và gỡ ảnh, ảnh không có trong kho bị từ chối.
-  5. Route tải lên và đọc ảnh.
+The ask: besides Naota's built-in avatar, allow uploading a picture, for agents and for teams.
+Guarded here:
+  1. The store takes only real images (PNG, JPEG, WEBP, GIF by their first bytes), no SVG or HTML
+     dressed up as one, and has a size cap.
+  2. The store names the file itself; an odd name never opens any other file (../ included).
+  3. Agents: the picture is saved, kept across an edit that sends none, and removed back to the
+     Naota shape, which is still there underneath.
+  4. Teams: PATCH sets and clears the picture; a picture the store does not hold is refused.
+  5. The upload and read routes.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
-import asyncio
+from _paths import ROOT  # noqa: E402  (also puts server/ on sys.path)
+import contextlib
 import io
-import json
 import os
 import sys
 import tempfile
 
-_state = tempfile.mkdtemp(prefix='naota-avatar-up-')
-os.environ['NAOTA_STATE_DIR'] = _state
-os.environ['BRAINS_DIR'] = os.path.join(_state, 'brains')
-os.environ['NAOTA_SESSIONS_DB'] = os.path.join(_state, 'sessions.db')
-try:
+state_dir = tempfile.mkdtemp(prefix='naota-avatar-up-')
+os.environ['NAOTA_STATE_DIR'] = state_dir
+os.environ['BRAINS_DIR'] = os.path.join(state_dir, 'brains')
+os.environ['NAOTA_SESSIONS_DB'] = os.path.join(state_dir, 'sessions.db')
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import avatar_upload  # noqa: E402
 import agent_avatar  # noqa: E402
 
-_fails = []
+failed = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed.append(label)
 
 
-PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 64
-JPG = b'\xff\xd8\xff\xe0' + b'\x00' * 64
-WEBP = b'RIFF\x24\x00\x00\x00WEBPVP8 ' + b'\x00' * 64
-GIF = b'GIF89a' + b'\x00' * 64
+def expect_value_error(label, action, code):
+    try:
+        action()
+    except ValueError as exc:
+        check(label, str(exc) == code, exc)
+    else:
+        check(label, False)
 
-# ---- 1. Nhận diện loại ảnh theo nội dung
+
+PADDING = b'\x00' * 64
+PNG = b'\x89PNG\r\n\x1a\n' + PADDING
+JPG = b'\xff\xd8\xff\xe0' + PADDING
+WEBP = b'RIFF\x24\x00\x00\x00WEBPVP8 ' + PADDING
+GIF = b'GIF89a' + PADDING
+
+# ---- 1. The type comes from the content ----
 check(
-    'nhận PNG/JPEG/WEBP/GIF theo byte đầu',
-    [avatar_upload.loai_anh(x) for x in (PNG, JPG, WEBP, GIF)] == ['png', 'jpg', 'webp', 'gif'],
+    'PNG, JPEG, WEBP and GIF are told apart by their first bytes',
+    [avatar_upload.loai_anh(raw) for raw in (PNG, JPG, WEBP, GIF)] == ['png', 'jpg', 'webp', 'gif'],
 )
+svg_with_script = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
 check(
-    'CANARY: không nhận SVG (có thể chạy script) hay HTML',
-    avatar_upload.loai_anh(
-        b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
-    )
-    == ''
+    'CANARY: SVG (which can run script) and HTML are not images',
+    avatar_upload.loai_anh(svg_with_script) == ''
     and avatar_upload.loai_anh(b'<html><script>') == '',
 )
-for bad, code in (
+oversize_png = b'\x89PNG\r\n\x1a\n' + b'\x00' * (avatar_upload.MAX_BYTES + 1)
+for raw, code in (
     (b'', 'avatar_empty'),
     (b'<svg/>', 'avatar_type'),
-    (b'\x89PNG\r\n\x1a\n' + b'\x00' * (avatar_upload.MAX_BYTES + 1), 'avatar_too_big'),
+    (oversize_png, 'avatar_too_big'),
 ):
-    try:
-        avatar_upload.luu(bad)
-        check('từ chối ' + code, False)
-    except ValueError as e:
-        check('từ chối ' + code, str(e) == code, e)
+    expect_value_error('refused: ' + code, lambda raw=raw: avatar_upload.luu(raw), code)
 
-# ---- 2. Tên do kho đặt
-ten = avatar_upload.luu(PNG)
-check('lưu trả tên băm 20 ký tự + đuôi theo nội dung', len(ten) == 24 and ten.endswith('.png'), ten)
-check('cùng ảnh tải lại là cùng một file', avatar_upload.luu(PNG) == ten)
+# ---- 2. The store picks the name ----
+stored = avatar_upload.luu(PNG)
 check(
-    'ảnh vừa lưu hợp lệ, file có trên đĩa',
-    avatar_upload.hop_le(ten) and avatar_upload.duong_dan(ten).is_file(),
+    'saving returns a 20-character hash plus the extension of the content',
+    len(stored) == 24 and stored.endswith('.png'),
+    stored,
 )
+check('uploading the same picture again gives the same file', avatar_upload.luu(PNG) == stored)
 check(
-    'tên lạ hay đi lùi thư mục không hợp lệ',
-    not any(
-        avatar_upload.hop_le(x)
-        for x in ('../settings.json', 'a' * 20 + '.png', ten.upper(), ten + '/..', None, 5)
-    ),
+    'the saved picture is valid and on disk',
+    avatar_upload.hop_le(stored) and avatar_upload.duong_dan(stored).is_file(),
+)
+odd_names = ('../settings.json', 'a' * 20 + '.png', stored.upper(), stored + '/..', None, 5)
+check(
+    'odd names and directory climbing are invalid',
+    not any(avatar_upload.hop_le(odd) for odd in odd_names),
 )
 
-# ---- 3. Trợ lý
-meta = {'avatar': {'shape': 'star', 'palette': 'jade'}}
-a = agent_avatar.for_save(meta, 'minh', image=ten)
+# ---- 3. Agents ----
+STAR_JADE = {'avatar': {'shape': 'star', 'palette': 'jade'}}
+with_picture = agent_avatar.for_save(STAR_JADE, 'minh', image=stored)
 check(
-    'trợ lý: lưu ảnh mà vẫn giữ hình Naota bên dưới',
-    a.get('image') == ten and a['shape'] == 'star' and a['palette'] == 'jade',
-    a,
+    'agent: the picture is saved and the Naota shape stays underneath',
+    with_picture.get('image') == stored
+    and with_picture['shape'] == 'star'
+    and with_picture['palette'] == 'jade',
+    with_picture,
 )
-check('trợ lý: đọc lại ra ảnh', agent_avatar.for_agent({'avatar': a}, 'minh').get('image') == ten)
 check(
-    'trợ lý: lần sửa không gửi ảnh (None) thì giữ ảnh',
-    agent_avatar.for_save({'avatar': a}, 'minh').get('image') == ten,
+    'agent: reading it back gives the picture',
+    agent_avatar.for_agent({'avatar': with_picture}, 'minh').get('image') == stored,
 )
-b = agent_avatar.for_save({'avatar': a}, 'minh', image='')
 check(
-    'trợ lý: gửi rỗng là gỡ ảnh, về đúng hình Naota cũ',
-    'image' not in b and b['shape'] == 'star',
-    b,
+    'agent: an edit that sends no picture (None) keeps it',
+    agent_avatar.for_save({'avatar': with_picture}, 'minh').get('image') == stored,
 )
-try:
-    agent_avatar.for_save(meta, 'minh', image='../../etc/passwd')
-    check('trợ lý: tên ảnh lạ bị từ chối', False)
-except ValueError as e:
-    check('trợ lý: tên ảnh lạ bị từ chối', str(e) == 'avatar_image')
+cleared = agent_avatar.for_save({'avatar': with_picture}, 'minh', image='')
 check(
-    'trợ lý: frontmatter trỏ ảnh đã mất thì về hình Naota, không vẽ ảnh vỡ',
-    'image'
-    not in agent_avatar.for_agent(
-        {'avatar': {'shape': 'star', 'image': '0' * 20 + '.png'}}, 'minh'
-    ),
+    'agent: an empty value removes the picture and restores the old Naota shape',
+    'image' not in cleared and cleared['shape'] == 'star',
+    cleared,
+)
+expect_value_error(
+    'agent: an odd picture name is refused',
+    lambda: agent_avatar.for_save(STAR_JADE, 'minh', image='../../etc/passwd'),
+    'avatar_image',
+)
+missing_picture = {'avatar': {'shape': 'star', 'image': '0' * 20 + '.png'}}
+check(
+    'agent: frontmatter pointing at a lost picture falls back to the Naota shape, no broken image',
+    'image' not in agent_avatar.for_agent(missing_picture, 'minh'),
 )
 
-# ---- 4 + 5. Route thật trên một app tạm (không khởi động job nền hay engine của app)
+# ---- 4 and 5: the real routes on a bare app (no background jobs or engines) ----
 import main  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -131,104 +137,107 @@ app.post('/avatars/upload')(main.avatar_upload_post)
 app.get('/avatars/{name}')(main.avatar_get)
 app.post('/agents')(main.save_agent)
 app.get('/agents')(main.list_agents)
-c = TestClient(app)
+client = TestClient(app)
 
-r = c.post('/avatars/upload', files={'file': ('x.webp', io.BytesIO(WEBP), 'image/webp')})
-j = r.json()
+
+def upload(filename, raw, content_type):
+    return client.post('/avatars/upload', files={'file': (filename, io.BytesIO(raw), content_type)})
+
+
+uploaded = upload('x.webp', WEBP, 'image/webp')
+upload_body = uploaded.json()
 check(
-    'route tải lên: trả tên ảnh WEBP',
-    r.status_code == 200 and j.get('ok') and j.get('image', '').endswith('.webp'),
-    j,
+    'upload route: returns a WEBP picture name',
+    uploaded.status_code == 200
+    and upload_body.get('ok')
+    and upload_body.get('image', '').endswith('.webp'),
+    upload_body,
 )
-r2 = c.post(
-    '/avatars/upload', files={'file': ('x.png', io.BytesIO(b'<svg onload=alert(1)>'), 'image/png')}
+disguised = upload('x.png', b'<svg onload=alert(1)>', 'image/png')
+check(
+    'upload route: an SVG named .png is refused with 400',
+    disguised.status_code == 400 and disguised.json().get('code') == 'avatar_type',
+    disguised.text,
+)
+served = client.get('/avatars/' + upload_body.get('image', 'x'))
+check(
+    'read route: the right bytes, a long cache and nosniff',
+    served.status_code == 200
+    and served.content == WEBP
+    and 'immutable' in served.headers.get('cache-control', '')
+    and served.headers.get('x-content-type-options') == 'nosniff',
+    served.headers,
 )
 check(
-    'route tải lên: SVG đội tên .png bị từ chối 400',
-    r2.status_code == 400 and r2.json().get('code') == 'avatar_type',
-    r2.text,
-)
-g = c.get('/avatars/' + j.get('image', 'x'))
-check(
-    'route đọc ảnh: trả đúng byte, cache lâu, nosniff',
-    g.status_code == 200
-    and g.content == WEBP
-    and 'immutable' in g.headers.get('cache-control', '')
-    and g.headers.get('x-content-type-options') == 'nosniff',
-    g.headers,
-)
-check(
-    'route đọc ảnh: tên lạ 404',
-    c.get('/avatars/' + 'f' * 20 + '.png').status_code == 404
-    and c.get('/avatars/settings.json').status_code == 404,
+    'read route: odd names are 404',
+    client.get('/avatars/' + 'f' * 20 + '.png').status_code == 404
+    and client.get('/avatars/settings.json').status_code == 404,
 )
 
-s1 = c.post(
+picture = upload_body['image']
+AGENT = {'name': 'Người viết', 'brain': 'brain'}
+created = client.post(
     '/agents',
-    data={
-        'name': 'Người viết',
-        'brain': 'brain',
-        'avatar_shape': 'star',
-        'avatar_palette': 'jade',
-        'avatar_image': j['image'],
-    },
+    data={**AGENT, 'avatar_shape': 'star', 'avatar_palette': 'jade', 'avatar_image': picture},
 )
-slug = s1.json().get('slug')
+agent_slug = created.json().get('slug')
 
 
-def doc():
-    return next(
-        x for x in c.get('/agents', params={'brain': 'brain'}).json()['agents'] if x['slug'] == slug
-    )
+def listed_agent():
+    agents = client.get('/agents', params={'brain': 'brain'}).json()['agents']
+    return next(entry for entry in agents if entry['slug'] == agent_slug)
+
+
+def save_agent(**fields):
+    return client.post('/agents', data={**AGENT, 'slug': agent_slug, **fields})
 
 
 check(
-    'POST /agents: lưu ảnh, danh sách trả ảnh kèm hình Naota',
-    doc()['avatar'].get('image') == j['image'] and doc()['avatar']['shape'] == 'star',
-    doc(),
+    'POST /agents: the picture is saved and listed with the Naota shape',
+    listed_agent()['avatar'].get('image') == picture
+    and listed_agent()['avatar']['shape'] == 'star',
+    listed_agent(),
 )
-c.post('/agents', data={'name': 'Người viết', 'brain': 'brain', 'slug': slug, 'role': 'Đổi vai'})
+save_agent(role='Đổi vai')
 check(
-    'POST /agents: client cũ không gửi avatar_image thì ảnh còn nguyên',
-    doc()['avatar'].get('image') == j['image'],
+    'POST /agents: an older client that sends no avatar_image leaves the picture alone',
+    listed_agent()['avatar'].get('image') == picture,
 )
-c.post(
-    '/agents', data={'name': 'Người viết', 'brain': 'brain', 'slug': slug, 'avatar_image': 'none'}
+save_agent(avatar_image='none')
+check(
+    'POST /agents: none goes back to the Naota shape',
+    'image' not in listed_agent()['avatar'] and listed_agent()['avatar']['shape'] == 'star',
+    listed_agent(),
 )
 check(
-    'POST /agents: gửi none thì về hình Naota',
-    'image' not in doc()['avatar'] and doc()['avatar']['shape'] == 'star',
-    doc(),
-)
-check(
-    'POST /agents: tên ảnh lạ 400',
-    c.post(
-        '/agents',
-        data={'name': 'Người viết', 'brain': 'brain', 'slug': slug, 'avatar_image': 'x.png'},
-    ).status_code
-    == 400,
+    'POST /agents: an odd picture name is 400',
+    save_agent(avatar_image='x.png').status_code == 400,
 )
 
 import team_store  # noqa: E402
 
-ts = team_store.TeamStore()
-t = ts.create_team('brain', 'Ra mắt', '', 'sess-1')
-tid = t['team_id'] if isinstance(t, dict) else t
-check('nhóm mới: chưa có ảnh riêng', (ts.get(tid) or {}).get('avatar_image') == '')
-check('nhóm: gắn ảnh', ts.update(tid, avatar_image=ten).get('avatar_image') == ten)
-check('nhóm: gỡ ảnh', ts.update(tid, avatar_image='').get('avatar_image') == '')
-
-src = open(os.path.join(ROOT, 'server', 'team_api.py'), encoding='utf-8').read()
+teams = team_store.TeamStore()
+created_team = teams.create_team('brain', 'Ra mắt', '', 'sess-1')
+team_id = created_team['team_id'] if isinstance(created_team, dict) else created_team
+check('new team: no picture of its own yet', (teams.get(team_id) or {}).get('avatar_image') == '')
 check(
-    'PATCH /teams: chỉ nhận ảnh có trong kho (hop_le), rỗng là gỡ',
-    'avatar_upload.hop_le(picture)' in src
-    and "_EDITABLE_TEAM_FIELDS = ('name', 'description', 'status', 'avatar_image', 'tags')" in src
-    and 'fields = {key: body[key] for key in _EDITABLE_TEAM_FIELDS if key in body}' in src,
-)  # adds tags
+    'team: set a picture', teams.update(team_id, avatar_image=stored).get('avatar_image') == stored
+)
+check('team: clear the picture', teams.update(team_id, avatar_image='').get('avatar_image') == '')
+
+team_api_source = open(os.path.join(ROOT, 'server', 'team_api.py'), encoding='utf-8').read()
+check(
+    'PATCH /teams: only pictures in the store (hop_le), empty clears it',
+    'avatar_upload.hop_le(picture)' in team_api_source
+    and "_EDITABLE_TEAM_FIELDS = ('name', 'description', 'status', 'avatar_image', 'tags')"
+    in team_api_source
+    and 'fields = {key: body[key] for key in _EDITABLE_TEAM_FIELDS if key in body}'
+    in team_api_source,
+)  # tags is editable too
 check('no em dash', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL: ' + ', '.join(_fails))
+if failed:
+    print(f'{len(failed)} FAIL: ' + ', '.join(failed))
     sys.exit(1)
 print('ALL PASS')

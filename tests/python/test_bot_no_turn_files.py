@@ -1,15 +1,15 @@
-"""A customer bot never sends the files its turn happened to write.
+"""Files a bot turn happens to write never go out to the chat with the bot's reply.
 
-    python tests/run.py bot_no_turn_files      (NO network, fake MCP and CLI)
+    python tests/run.py bot_no_turn_files      (offline: fake Zalo MCP calls and a fake CLI)
 
-A bot turn at "full" (the whole bot, or one private chat raised by a per-chat exception, as the
-owner's own chat with the bot usually is) runs the owner's engine path, which lists every file the
-turn wrote or named (`channel_context.collect_turn_files`) so that the owner's Telegram receives
-them. Before the fix that list reached the Zalo channel: three Zalo bots kept logging "Zalo send
-failed ... (N images)" in the owner's full-level chat because Zalo refused the work log, the agent
-file and the /tmp script that the turn had written. Had the turn written only images (a draft in
-/tmp, a contract preview), they would have gone out, and on a bot at "full" for everyone, to
-customers too."""
+A bot turn at "full" (a whole bot set to full, or a single private chat raised to full by a per-chat
+exception, which is usually the owner's own chat with the bot) runs through the owner's engine path.
+That path collects every file the turn wrote or mentioned (`channel_context.collect_turn_files`) so
+the owner's Telegram can receive them. Before the fix this list also reached Zalo: three Zalo bots
+kept logging "Zalo send failed ... (N images)" in the owner's full chat, because Zalo rejected the
+work log, the agent file and the /tmp script the turn had produced. Had the turn produced only
+pictures (a /tmp draft, a contract preview), they would have been delivered, and for a bot at "full"
+for everyone, delivered to customers as well."""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
@@ -35,299 +35,339 @@ import chatbot_store  # noqa: E402
 import zalo_cli  # noqa: E402
 import zalo_personal_channel as zalo_mod  # noqa: E402
 
-_failures = []
+failed_labels = []
 
 
-def record(name, passed, info=''):
-    print(('ok   ' if passed else 'FAIL ') + name + ('' if passed else f'  [{str(info)[:300]}]'))
+def record(label, passed, info=''):
+    tail = '' if passed else f'  [{str(info)[:300]}]'
+    print(('ok   ' if passed else 'FAIL ') + label + tail)
     if not passed:
-        _failures.append(name)
+        failed_labels.append(label)
 
+
+# ----- files a turn might leave behind -----------------------------------------------------------
 
 BRAIN_DIR = Path(tempfile.mkdtemp(prefix='brain-noturnfiles-')).resolve()
-(BRAIN_DIR / 'attachments').mkdir()
-(BRAIN_DIR / 'agents').mkdir()
-(BRAIN_DIR / 'attachments' / 'a.jpg').write_bytes(b'\xff\xd8\xff' + b'0' * 100)
-(BRAIN_DIR / 'attachments' / 'draft.png').write_bytes(b'\x89PNG' + b'0' * 100)
-(BRAIN_DIR / 'nhat-ky-thao-tac.md').write_text('work log', encoding='utf-8')
-(BRAIN_DIR / 'agents' / 'sales.md').write_text('---\nname: sales\n---\n', encoding='utf-8')
-(BRAIN_DIR / 'contract.doc').write_bytes(b'doc')
 OUTSIDE_DIR = Path(tempfile.mkdtemp(prefix='tmp-noturnfiles-')).resolve()
-(OUTSIDE_DIR / 'script.py').write_text('print(1)', encoding='utf-8')
-(OUTSIDE_DIR / 'preview.jpg').write_bytes(b'\xff\xd8\xff' + b'0' * 100)
-B = str(BRAIN_DIR)
+BRAIN = str(BRAIN_DIR)
+JPEG_BYTES = b'\xff\xd8\xff' + b'0' * 100
+FIXTURE_FILES = {
+    BRAIN_DIR / 'attachments' / 'a.jpg': JPEG_BYTES,
+    BRAIN_DIR / 'attachments' / 'draft.png': b'\x89PNG' + b'0' * 100,
+    BRAIN_DIR / 'nhat-ky-thao-tac.md': 'work log',
+    BRAIN_DIR / 'agents' / 'sales.md': '---\nname: sales\n---\n',
+    BRAIN_DIR / 'contract.doc': b'doc',
+    OUTSIDE_DIR / 'script.py': 'print(1)',
+    OUTSIDE_DIR / 'preview.jpg': JPEG_BYTES,
+}
+for fixture_path, content in FIXTURE_FILES.items():
+    fixture_path.parent.mkdir(exist_ok=True)
+    if isinstance(content, bytes):
+        fixture_path.write_bytes(content)
+    else:
+        fixture_path.write_text(content, encoding='utf-8')
 
 
-def path_at(rel):
-    return str((BRAIN_DIR / rel).resolve())
+def in_brain(relative):
+    return str((BRAIN_DIR / relative).resolve())
 
 
-# What the owner's engine path gathers in the reported turn: brain files, a /tmp script and draft images.
+SAMPLE_IMAGE = in_brain('attachments/a.jpg')
+DRAFT_IMAGES = [in_brain('attachments/draft.png'), str(OUTSIDE_DIR / 'preview.jpg')]
+# The list the owner's engine path built in the reported turn: brain files, a /tmp script, drafts.
 WRITTEN_FILES = [
-    path_at('nhat-ky-thao-tac.md'),
-    path_at('agents/sales.md'),
+    in_brain('nhat-ky-thao-tac.md'),
+    in_brain('agents/sales.md'),
     str(OUTSIDE_DIR / 'script.py'),
-    path_at('contract.doc'),
-    path_at('attachments/draft.png'),
-    str(OUTSIDE_DIR / 'preview.jpg'),
+    in_brain('contract.doc'),
+    DRAFT_IMAGES[0],
+    DRAFT_IMAGES[1],
 ]
+EMBEDDED_REPLY = 'Dạ mẫu đây ạ ![Mẫu A](attachments/a.jpg)'
 
 
-out = {'text': 'Dạ', 'files': list(WRITTEN_FILES), 'canh_bao': 'x'}
-# Part 1: drop_engine_files.
-dropped_files = chatbot_runtime.drop_engine_files(out)
-record('engine files are dropped', dropped_files['files'] == [], dropped_files)
-record(
-    'the rest of the answer is kept',
-    dropped_files['text'] == 'Dạ' and dropped_files['canh_bao'] == 'x',
-    dropped_files,
-)
-record("the engine's dict itself is not mutated", out['files'] == WRITTEN_FILES, out)
-record(
-    'a failed turn (a string) passes unchanged',
-    chatbot_runtime.drop_engine_files('⚠ boom') == '⚠ boom',
-)
-plain = {'text': 'Dạ', 'files': []}
-record(
-    'an answer without files passes unchanged', chatbot_runtime.drop_engine_files(plain) is plain
-)
+# ----- part 1: chatbot_runtime.drop_engine_files -------------------------------------------------
 
 
-# Part 2: the engine core of main.py (source text and `_tg_ket`).
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
-core = src[src.index('async def _tg_answer_engine(') : src.index('async def _tg_help_text(')]
-
-# Four branch functions (Codex, Claude Code, the API engines, and Antigravity CLI with Grok Build) reply through one
-# helper, `_engine_reply`, which is the only place turn files are gathered.
-record(
-    'the engine core gathers turn files in one shared reply helper used by every branch',
-    core.count('collect_turn_files(') == 1 and core.count('return _engine_reply(') == 4,
-    (core.count('collect_turn_files('), core.count('return _engine_reply(')),
-)
-record(
-    'CANARY: it never runs for a full-access bot',
-    'if turn.bot_full:\n        files = []\n    else:\n        files = channel_context.collect_turn_files(' in core,
-)
-
-import main  # noqa: E402
-
-owner = main._tg_ket('Dạ', ['a.jpg'])
-record('owner channel: the files still ride along', owner['files'] == ['a.jpg'], owner)
-customer = main._tg_ket('Dạ', ['a.jpg'], khach=True)
-record('customer bot: `_tg_ket` carries no file at all', customer['files'] == [], customer)
-
-
-# With no gathered file, an image embedded in the text stays there, so `bot_images.pick` can still send it.
-reply = 'Dạ mẫu đây ạ ![Mẫu A](attachments/a.jpg)'
-kept = channel_context.strip_attached_media(channel_context.strip_control_blocks(reply), [], B)
-record(
-    "a full-access bot's reply keeps its embedded image",
-    '![Mẫu A](attachments/a.jpg)' in kept,
-    kept,
-)
-text, picked = bot_images.pick(kept, B)
-record(
-    'and bot_images.pick sends exactly that image',
-    [src_file['path'] for src_file in picked] == [path_at('attachments/a.jpg')],
-    picked,
-)
+def check_drop_engine_files():
+    engine_answer = {'text': 'Dạ', 'files': list(WRITTEN_FILES), 'canh_bao': 'x'}
+    cleaned = chatbot_runtime.drop_engine_files(engine_answer)
+    record('engine files are dropped', cleaned['files'] == [], cleaned)
+    record(
+        'the rest of the answer is kept',
+        cleaned['text'] == 'Dạ' and cleaned['canh_bao'] == 'x',
+        cleaned,
+    )
+    record(
+        "the engine's dict itself is not mutated",
+        engine_answer['files'] == WRITTEN_FILES,
+        engine_answer,
+    )
+    record(
+        'a failed turn (a string) passes unchanged',
+        chatbot_runtime.drop_engine_files('⚠ boom') == '⚠ boom',
+    )
+    no_files = {'text': 'Dạ', 'files': []}
+    record(
+        'an answer without files passes unchanged',
+        chatbot_runtime.drop_engine_files(no_files) is no_files,
+    )
 
 
-# Part 3: end to end on personal Zalo (fake MCP and CLI).
-CONN = {'id': 'zalo-1', 'label': 'Shop', 'connector_id': 'zalo', 'env': {'HOME': '/state/zalo-1'}}
+# ----- part 2: the engine core in main.py --------------------------------------------------------
+
+
+def check_engine_core():
+    source = (SERVER / 'main.py').read_text(encoding='utf-8')
+    start = source.index('async def _tg_answer_engine(')
+    core = source[start : source.index('async def _tg_help_text(')]
+    # Codex, Claude Code, the API engines and Antigravity CLI with Grok Build all answer through
+    # `_engine_reply`, the single place where turn files are collected.
+    collects = core.count('collect_turn_files(')
+    replies = core.count('return _engine_reply(')
+    record(
+        'the engine core gathers turn files in one shared reply helper used by every branch',
+        collects == 1 and replies == 4,
+        (collects, replies),
+    )
+    guarded = (
+        'if turn.bot_full:\n        files = []\n'
+        '    else:\n        files = channel_context.collect_turn_files('
+    )
+    record('CANARY: it never runs for a full-access bot', guarded in core)
+
+    import main
+
+    for_owner = main._tg_ket('Dạ', ['a.jpg'])
+    record('owner channel: the files still ride along', for_owner['files'] == ['a.jpg'], for_owner)
+    for_customer = main._tg_ket('Dạ', ['a.jpg'], khach=True)
+    record(
+        'customer bot: `_tg_ket` carries no file at all', for_customer['files'] == [], for_customer
+    )
+
+
+def check_embedded_image_survives():
+    # With no collected file the image written into the text stays there for bot_images.pick.
+    without_blocks = channel_context.strip_control_blocks(EMBEDDED_REPLY)
+    kept = channel_context.strip_attached_media(without_blocks, [], BRAIN)
+    record(
+        "a full-access bot's reply keeps its embedded image",
+        '![Mẫu A](attachments/a.jpg)' in kept,
+        kept,
+    )
+    _rest, picked = bot_images.pick(kept, BRAIN)
+    record(
+        'and bot_images.pick sends exactly that image',
+        [image['path'] for image in picked] == [SAMPLE_IMAGE],
+        picked,
+    )
+
+
+# ----- part 3: end to end on personal Zalo -------------------------------------------------------
+
+ACCOUNT = {
+    'id': 'zalo-1',
+    'label': 'Shop',
+    'connector_id': 'zalo',
+    'env': {'HOME': '/state/zalo-1'},
+}
 CUSTOMER_ID = '8880001'
 OWNER_ID = 'u_owner'
-SENT_LOG, INBOX_LOG, CLI_LOG, LEVEL_LOG = [], [], [], []
-REPLY_BOX = {'text': '', 'files': []}
+texts_sent = []
+incoming = []
+cli_calls = []
+levels_seen = []
+next_reply = {'text': '', 'files': []}
 
 
-async def _fake_call(conn, tool, args):
+async def fake_mcp(conn, tool, args):
     if tool == 'zalo_send_message':
-        SENT_LOG.append(dict(args))
+        texts_sent.append(dict(args))
         return {'success': True}
     if tool == 'zalo_list_threads':
-        return {
-            'threads': [
-                {'threadId': CUSTOMER_ID, 'name': 'Khách A', 'type': 'user'},
-                {'threadId': OWNER_ID, 'name': 'Chủ shop', 'type': 'user'},
-            ]
-        }
+        threads = [
+            {'threadId': CUSTOMER_ID, 'name': 'Khách A', 'type': 'user'},
+            {'threadId': OWNER_ID, 'name': 'Chủ shop', 'type': 'user'},
+        ]
+        return {'threads': threads}
     if tool == 'zalo_get_messages':
-        msgs = list(INBOX_LOG)
-        INBOX_LOG.clear()
-        return {'messages': msgs, 'nextCursor': 'c' + str(time.time())}
+        batch = list(incoming)
+        incoming.clear()
+        return {'messages': batch, 'nextCursor': 'c' + str(time.time())}
     return {}
 
 
-async def _fake_cli(conn, command, positionals=None, options=None, timeout=120):
-    CLI_LOG.append({'command': list(command), 'pos': list(positionals or [])})
+async def fake_zalo_cli(conn, command, positionals=None, options=None, timeout=120):
+    cli_calls.append({'command': list(command), 'pos': list(positionals or [])})
     return True, {'msgId': 'm1'}, ''
 
 
-async def _engine(text, meta, progress, *, channel='', bot=None):
-    # Mirrors `main._tg_answer_engine` as it behaved before this fix: only a turn at "full" takes the
-    # owner's engine path, which returned the reply plus every file the turn wrote. Lower levels already
-    # returned no file.
+async def engine_before_fix(text, meta, progress, *, channel='', bot=None):
+    # Behaves like `main._tg_answer_engine` did before the fix: only a turn at "full" took the owner's
+    # engine path and came back with every file it wrote; lower levels already returned none.
     level = str((bot or {}).get('muc_quyen') or '')
-    LEVEL_LOG.append(level)
-    return {'text': REPLY_BOX['text'], 'files': list(REPLY_BOX['files']) if level == 'full' else []}
+    levels_seen.append(level)
+    files = list(next_reply['files']) if level == 'full' else []
+    return {'text': next_reply['text'], 'files': files}
 
 
-zalo_mod._ket_noi = lambda: [dict(CONN)]
-zalo_mod._goi = _fake_call
-zalo_mod.CHO_KHACH_IM = 0
-zalo_mod.THU_LAI_TEN_GIAY = 0
-zalo_cli.run_cli = _fake_cli
-chatbot_runtime.wire(
-    answer=_engine,
-    brain_root=lambda b: B,
-    read_agent=lambda br, slug: ({'name': 'Lan', 'role': 'Bán hàng'}, 'Trả lời khách.'),
-)
+def install_fakes():
+    zalo_mod._ket_noi = lambda: [dict(ACCOUNT)]
+    zalo_mod._goi = fake_mcp
+    zalo_mod.CHO_KHACH_IM = 0
+    zalo_mod.THU_LAI_TEN_GIAY = 0
+    zalo_cli.run_cli = fake_zalo_cli
+    chatbot_runtime.wire(
+        answer=engine_before_fix,
+        brain_root=lambda brain: BRAIN,
+        read_agent=lambda brain, slug: ({'name': 'Lan', 'role': 'Bán hàng'}, 'Trả lời khách.'),
+    )
 
-new_bot_id, err = chatbot_store.create_bot(
-    {
-        'name': 'Lan',
-        'agent_slug': 'lan',
-        'brain': 'b',
-        'account_ids': ['zalo-1'],
-        'muc_quyen': 'suggest',
+
+def create_bot():
+    """A read-only bot on the Zalo account whose chat with the owner is raised to full."""
+    bot_id, create_error = chatbot_store.create_bot(
+        {
+            'name': 'Lan',
+            'agent_slug': 'lan',
+            'brain': 'b',
+            'account_ids': ['zalo-1'],
+            'muc_quyen': 'suggest',
+        }
+    )
+    owner_exception = {
+        'account_id': 'zalo-1',
+        'chat_id': OWNER_ID,
+        'ten': 'Chủ shop',
+        'muc_quyen': 'full',
+        'cho_giay': None,
     }
-)
-ok, why = chatbot_store.update_bot(
-    new_bot_id,
-    {
-        'xac_nhan_ngoai_le': True,
-        'ngoai_le': json.dumps(
-            [
-                {
-                    'account_id': 'zalo-1',
-                    'chat_id': OWNER_ID,
-                    'ten': 'Chủ shop',
-                    'muc_quyen': 'full',
-                    'cho_giay': None,
-                }
-            ]
-        ),
-    },
-)
-record(
-    "bot created, read-only, with the owner's chat raised to full",
-    bool(new_bot_id) and not err and ok,
-    (err, why),
-)
+    updated, update_reason = chatbot_store.update_bot(
+        bot_id, {'xac_nhan_ngoai_le': True, 'ngoai_le': json.dumps([owner_exception])}
+    )
+    record(
+        "bot created, read-only, with the owner's chat raised to full",
+        bool(bot_id) and not create_error and updated,
+        (create_error, update_reason),
+    )
+    return bot_id
 
 
-def message(text, mid, who=CUSTOMER_ID):
+def zalo_message(text, message_id, sender=CUSTOMER_ID):
     return {
-        'threadId': who,
-        'from': who,
-        'senderName': 'Khách A' if who == CUSTOMER_ID else 'Chủ shop',
+        'threadId': sender,
+        'from': sender,
+        'senderName': 'Khách A' if sender == CUSTOMER_ID else 'Chủ shop',
         'type': 'text',
         'text': text,
-        'id': mid,
+        'id': message_id,
         'ts': int((time.time() - 2) * 1000),
         'threadType': 0,
     }
 
 
-def clear():
-    SENT_LOG.clear()
-    CLI_LOG.clear()
-    LEVEL_LOG.clear()
-
-
-async def read_once():
-    await zalo_mod.doc_mot_lan(dict(CONN))
-    t0 = time.time()
-    while zalo_mod._VIEC and time.time() - t0 < 6:
+async def deliver(reply_text, reply_files, message_text, message_id, sender=CUSTOMER_ID):
+    """Queue one incoming message, poll Zalo once and wait until the bot has finished replying."""
+    texts_sent.clear()
+    cli_calls.clear()
+    levels_seen.clear()
+    next_reply.update(text=reply_text, files=reply_files)
+    incoming.append(zalo_message(message_text, message_id, sender))
+    await zalo_mod.doc_mot_lan(dict(ACCOUNT))
+    deadline = time.time() + 6
+    while zalo_mod._VIEC and time.time() < deadline:
         await asyncio.sleep(0.02)
     await asyncio.sleep(0.1)
 
 
-def send_errors():
-    return [r for r in chatbot_log.doc(new_bot_id, 50) if 'Gửi Zalo lỗi' in str(r.get('loi') or '')]
+def sent_texts():
+    return [item['text'] for item in texts_sent]
 
 
-async def run():
-    ok, why = chatbot_runtime.start_bot(new_bot_id)
-    record('bot started', ok, why)
+def zalo_send_errors(bot_id):
+    rows = chatbot_log.doc(bot_id, 50)
+    return [row for row in rows if 'Gửi Zalo lỗi' in str(row.get('loi') or '')]
 
-    # The reported turn: the owner's full-level chat, a plain text reply, and an engine list full of working files.
-    REPLY_BOX.update(text='Dạ em ghi xong nhật ký rồi ạ', files=WRITTEN_FILES)
-    INBOX_LOG.append(message('ghi nhật ký giúp em', 'o1', OWNER_ID))
-    await read_once()
+
+async def check_zalo_end_to_end(bot_id):
+    started, start_reason = chatbot_runtime.start_bot(bot_id)
+    record('bot started', started, start_reason)
+
+    # The reported case: the owner's full chat, a text-only reply, a list full of working files.
+    await deliver(
+        'Dạ em ghi xong nhật ký rồi ạ', WRITTEN_FILES, 'ghi nhật ký giúp em', 'o1', OWNER_ID
+    )
     record(
         "(setup) the owner's chat ran at full, through the per-chat exception",
-        LEVEL_LOG == ['full'],
-        LEVEL_LOG,
+        levels_seen == ['full'],
+        levels_seen,
     )
-    record(
-        'the text reply goes out',
-        [msg['text'] for msg in SENT_LOG] == ['Dạ em ghi xong nhật ký rồi ạ'],
-        SENT_LOG,
-    )
-    record('CANARY: no working file is sent (no send-image at all)', CLI_LOG == [], CLI_LOG)
-    record("no 'Gửi Zalo lỗi' line in the bot log", send_errors() == [], send_errors())
+    record('the text reply goes out', sent_texts() == ['Dạ em ghi xong nhật ký rồi ạ'], texts_sent)
+    record('CANARY: no working file is sent (no send-image at all)', cli_calls == [], cli_calls)
+    errors = zalo_send_errors(bot_id)
+    record("no 'Gửi Zalo lỗi' line in the bot log", errors == [], errors)
 
-    # Only images in the list (a draft in the brain, a preview in /tmp): still nothing leaves.
-    clear()
-    REPLY_BOX.update(
-        text='Dạ vâng ạ', files=[path_at('attachments/draft.png'), str(OUTSIDE_DIR / 'preview.jpg')]
-    )
-    INBOX_LOG.append(message('ok em', 'o2', OWNER_ID))
-    await read_once()
-    record('CANARY: draft images the turn wrote are never sent', CLI_LOG == [], CLI_LOG)
-    record(
-        'and the text still goes out', [msg['text'] for msg in SENT_LOG] == ['Dạ vâng ạ'], SENT_LOG
-    )
+    # Nothing but pictures in the list (a draft in the brain, a preview in /tmp): still nothing sent.
+    await deliver('Dạ vâng ạ', DRAFT_IMAGES, 'ok em', 'o2', OWNER_ID)
+    record('CANARY: draft images the turn wrote are never sent', cli_calls == [], cli_calls)
+    record('and the text still goes out', sent_texts() == ['Dạ vâng ạ'], texts_sent)
 
-    # The Agent embeds one image: that image, and only that one, is sent.
-    clear()
-    REPLY_BOX.update(text='Dạ mẫu đây ạ ![Mẫu A](attachments/a.jpg)', files=WRITTEN_FILES)
-    INBOX_LOG.append(message('gửi anh mẫu A', 'o3', OWNER_ID))
-    await read_once()
+    # The Agent writes one image into the reply: exactly that image is sent.
+    await deliver(EMBEDDED_REPLY, WRITTEN_FILES, 'gửi anh mẫu A', 'o3', OWNER_ID)
     record(
         'full level: the embedded image is sent, alone',
-        len(CLI_LOG) == 1 and CLI_LOG[0]['pos'] == [OWNER_ID, path_at('attachments/a.jpg')],
-        CLI_LOG,
+        len(cli_calls) == 1 and cli_calls[0]['pos'] == [OWNER_ID, SAMPLE_IMAGE],
+        cli_calls,
     )
     record(
         'full level: the text goes out without the image syntax',
-        [msg['text'] for msg in SENT_LOG] == ['Dạ mẫu đây ạ'],
-        SENT_LOG,
+        sent_texts() == ['Dạ mẫu đây ạ'],
+        texts_sent,
     )
 
-    # A customer chat (the bot's own read-only level) behaves exactly as before.
-    clear()
-    REPLY_BOX.update(text='Dạ mẫu đây ạ ![Mẫu A](attachments/a.jpg)', files=WRITTEN_FILES)
-    INBOX_LOG.append(message('cho xem mẫu', 'k1'))
-    await read_once()
+    # An ordinary customer chat at the bot's own read-only level works as it always did.
+    await deliver(EMBEDDED_REPLY, WRITTEN_FILES, 'cho xem mẫu', 'k1')
     record(
-        "(setup) the customer chat ran at the bot's own level", LEVEL_LOG == ['suggest'], LEVEL_LOG
+        "(setup) the customer chat ran at the bot's own level",
+        levels_seen == ['suggest'],
+        levels_seen,
     )
     record(
         'customer chat: the embedded image is sent, alone',
-        len(CLI_LOG) == 1 and CLI_LOG[0]['pos'] == [CUSTOMER_ID, path_at('attachments/a.jpg')],
-        CLI_LOG,
+        len(cli_calls) == 1 and cli_calls[0]['pos'] == [CUSTOMER_ID, SAMPLE_IMAGE],
+        cli_calls,
     )
     record(
         'customer chat: the text goes out without the image syntax',
-        [msg['text'] for msg in SENT_LOG] == ['Dạ mẫu đây ạ'],
-        SENT_LOG,
+        sent_texts() == ['Dạ mẫu đây ạ'],
+        texts_sent,
     )
-    chatbot_runtime.stop_bot(new_bot_id)
+    chatbot_runtime.stop_bot(bot_id)
 
 
-asyncio.run(run())
+def check_no_dashes():
+    for checked in (SERVER / 'chatbot_runtime.py', Path(__file__)):
+        content = checked.read_text(encoding='utf-8')
+        record(
+            f'no em or en dash in {checked.name}',
+            chr(0x2014) not in content and chr(0x2013) not in content,
+        )
 
-for src_file in (SERVER / 'chatbot_runtime.py', Path(__file__)):
-    body = src_file.read_text(encoding='utf-8')
-    record(
-        f'no em or en dash in {src_file.name}', chr(0x2014) not in body and chr(0x2013) not in body
-    )
 
-print()
-if _failures:
-    print(f'FAIL - test_bot_no_turn_files: {len(_failures)}: ' + ', '.join(_failures))
-    sys.exit(1)
-print('OK - test_bot_no_turn_files: all pass')
+def main_run():
+    check_drop_engine_files()
+    check_engine_core()
+    check_embedded_image_survives()
+    install_fakes()
+    bot_id = create_bot()
+    asyncio.run(check_zalo_end_to_end(bot_id))
+    check_no_dashes()
+    print()
+    if failed_labels:
+        print(f'FAIL - test_bot_no_turn_files: {len(failed_labels)}: ' + ', '.join(failed_labels))
+        sys.exit(1)
+    print('OK - test_bot_no_turn_files: all pass')
+
+
+if __name__ == '__main__':
+    main_run()

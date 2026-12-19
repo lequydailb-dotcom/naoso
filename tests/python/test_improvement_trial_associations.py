@@ -1,4 +1,12 @@
-"""Atomic owner imports use actual encrypted Host/CaseStore state and synthetic owner files."""
+"""Owner case-set imports bound, once and for good, to one trial context and one contract.
+
+The tests drive the real encrypted Host and CaseStore with made-up owner files. An import must
+commit atomically, never leak the private answers, and refuse to be rebound later.
+
+Other test modules reuse `AssociationTests` as a fixture: keep the attribute names set in setUp
+(f, owner, host, store, refs, binding, contract, saved, cases, service) and the `create` and
+`count` helpers stable.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -10,20 +18,21 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import patch
 
-TEST_ROOT = Path(tempfile.mkdtemp(prefix='as-'))
-for key, name in {
-    'NAOTA_STATE_DIR': 'state',
-    'BRAIN_PATH': 'brain',
-    'BRAINS_DIR': 'brains',
-    'OBSIDIAN_VAULT_PATH': 'vault',
-    'SOURCES_PATH': 'sources',
-    'NAOTA_SESSIONS_DB': 'sessions.sqlite3',
-}.items():
-    os.environ[key] = str(TEST_ROOT / name)
+SANDBOX = Path(tempfile.mkdtemp(prefix='as-'))
+SANDBOX_LAYOUT = (
+    ('NAOTA_STATE_DIR', 'state'),
+    ('BRAIN_PATH', 'brain'),
+    ('BRAINS_DIR', 'brains'),
+    ('OBSIDIAN_VAULT_PATH', 'vault'),
+    ('SOURCES_PATH', 'sources'),
+    ('NAOTA_SESSIONS_DB', 'sessions.sqlite3'),
+)
+for env_name, child in SANDBOX_LAYOUT:
+    os.environ[env_name] = str(SANDBOX / child)
 
 import test_improvement_host_snapshots as fixtures
 import improvement_cases as IC
@@ -36,6 +45,71 @@ if importlib.util.find_spec('improvement_trial_associations'):
 else:
     A = None
 
+EXPERIMENT = 'association-experiment'
+DEFAULT_SEED = 47
+SPLITS = ('tuning', 'qualification', 'regression')
+CASE_SET_EVENT = 'owner_trial_case_set'
+# Nothing that runs a trial or exposes a case may appear just because cases were imported.
+DOWNSTREAM_TABLES = (
+    'improvement_case_exposures',
+    'improvement_qualification',
+    'improvement_qualification_claims',
+    'improvement_trials',
+    'agent_calls',
+    'goals',
+)
+CASE_ROW_TABLES = (
+    'improvement_case_sets',
+    'improvement_cases',
+    'improvement_case_sources',
+    'improvement_case_families',
+)
+
+
+def acceptance_contract():
+    """A two-criterion contract: a JSON shape check plus an owner-confirmed content check."""
+    shape = {
+        'id': 'shape',
+        'category': 'mandatory',
+        'critical': True,
+        'kind': 'json_keys',
+        'description': 'Return a JSON object with value.',
+        'config': {'path': 'answer.json', 'keys': ['value']},
+    }
+    content = {
+        'id': 'content',
+        'category': 'business',
+        'critical': True,
+        'kind': 'owner_confirm',
+        'description': 'Owner confirms the exact value is accurate.',
+        'config': {'path': 'answer.json'},
+    }
+    return {
+        'version': 1,
+        'objective': 'Return the authorized source accurately.',
+        'output': {'kind': 'text', 'path': 'answer.json', 'media_type': 'application/json'},
+        'criteria': [shape, content],
+        'primary_metric': {
+            'criterion_id': 'content',
+            'direction': 'higher',
+            'aggregation': 'all_pass',
+        },
+        'evaluator': dict(EVALUATOR_PIN),
+        'unknown_conditions': ['missing_artifact', 'config_unknown'],
+        'output_hash_policy': 'raw_sha256',
+    }
+
+
+def owner_case(number, snapshot_id, split):
+    return {
+        'id': f'case-{number}',
+        'family_key': f'family-{number}',
+        'split': split,
+        'task': 'Report the selected private fixture.',
+        'snapshot_ids': [snapshot_id],
+        'answer': {'expected': f'private-owner-answer-{number}'},
+    }
+
 
 class AssociationTests(unittest.TestCase):
     def setUp(self):
@@ -43,85 +117,59 @@ class AssociationTests(unittest.TestCase):
         self.f = fixtures.HostSnapshotTests()
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
-        self.owner, self.host, self.store = self.f.owner, self.f.host, self.f.database
-        self.refs = [self.f.ref]
-        for index in (2, 3):
-            path = self.f.path.with_name('source-' + str(index) + '.txt')
-            path.write_bytes(('Private association fixture ' + str(index) + '\r\n').encode())
-            self.refs.append('brain-file:reports/' + path.name)
+        self.owner = self.f.owner
+        self.host = self.f.host
+        self.store = self.f.database
+
+        self.refs = [self.f.ref] + [self.write_extra_source(number) for number in (2, 3)]
         self.host.fixture_observer = BrainFileFixtures({ref: self.f.metadata for ref in self.refs})
-        self.binding = self.host.create(
-            self.owner,
-            'association-experiment',
-            self.f.surface,
-            [self.f.target['target_id']],
-            source_refs=self.refs,
-            event_key='association-host-context',
-        )
+        self.binding = self.open_context(EXPERIMENT, 'association-host-context')
         self.snapshots = [
             self.host.capture_snapshot(
-                self.owner,
-                'association-experiment',
-                ref,
-                event_key='association-snapshot-' + str(index),
+                self.owner, EXPERIMENT, ref, event_key=f'association-snapshot-{number}'
             )
-            for index, ref in enumerate(self.refs)
+            for number, ref in enumerate(self.refs)
         ]
-        self.contract = {
-            'version': 1,
-            'objective': 'Return the authorized source accurately.',
-            'output': {'kind': 'text', 'path': 'answer.json', 'media_type': 'application/json'},
-            'criteria': [
-                {
-                    'id': 'shape',
-                    'category': 'mandatory',
-                    'critical': True,
-                    'kind': 'json_keys',
-                    'description': 'Return a JSON object with value.',
-                    'config': {'path': 'answer.json', 'keys': ['value']},
-                },
-                {
-                    'id': 'content',
-                    'category': 'business',
-                    'critical': True,
-                    'kind': 'owner_confirm',
-                    'description': 'Owner confirms the exact value is accurate.',
-                    'config': {'path': 'answer.json'},
-                },
-            ],
-            'primary_metric': {
-                'criterion_id': 'content',
-                'direction': 'higher',
-                'aggregation': 'all_pass',
-            },
-            'evaluator': dict(EVALUATOR_PIN),
-            'unknown_conditions': ['missing_artifact', 'config_unknown'],
-            'output_hash_policy': 'raw_sha256',
-        }
-        self.saved = self.f.cases.put_contract(
-            self.owner, self.contract, event_key='association-contract'
-        )
+
+        self.contract = acceptance_contract()
+        self.saved = self.store_contract(self.contract, 'association-contract')
         self.cases = [
-            {
-                'id': 'case-' + str(index),
-                'family_key': 'family-' + str(index),
-                'split': split,
-                'task': 'Report the selected private fixture.',
-                'snapshot_ids': [snapshot['snapshot_id']],
-                'answer': {'expected': 'private-owner-answer-' + str(index)},
-            }
-            for index, (snapshot, split) in enumerate(
-                zip(self.snapshots, ('tuning', 'qualification', 'regression'))
-            )
+            owner_case(number, snapshot['snapshot_id'], split)
+            for number, (snapshot, split) in enumerate(zip(self.snapshots, SPLITS))
         ]
         self.service = A.TrialCaseAssociations(self.host)
 
+    # -- fixture helpers (create and count are used by other modules) -------------------
+
+    def write_extra_source(self, number):
+        source = self.f.path.with_name(f'source-{number}.txt')
+        source.write_bytes(f'Private association fixture {number}\r\n'.encode())
+        return 'brain-file:reports/' + source.name
+
+    def open_context(self, experiment, key):
+        return self.host.create(
+            self.owner,
+            experiment,
+            self.f.surface,
+            [self.f.target['target_id']],
+            source_refs=self.refs,
+            event_key=key,
+        )
+
+    def store_contract(self, contract, key):
+        return self.f.cases.put_contract(self.owner, contract, event_key=key)
+
     def create(
-        self, *, event_key='create-owner-association', contract_id=None, cases=None, seed=47
+        self,
+        *,
+        event_key='create-owner-association',
+        contract_id=None,
+        cases=None,
+        seed=DEFAULT_SEED,
     ):
         return self.service.create(
             self.owner,
-            'association-experiment',
+            EXPERIMENT,
             contract_id or self.saved['contract_id'],
             self.cases if cases is None else cases,
             seed,
@@ -131,362 +179,330 @@ class AssociationTests(unittest.TestCase):
     def count(self, table):
         return self.f.count(table)
 
-    def test_real_case_set_and_immutable_scoped_association_commit_without_private_exposure(self):
-        result = self.create()
-        self.assertEqual(result['context_id'], self.binding['context_id'])
-        self.assertEqual(result['contract_id'], self.saved['contract_id'])
-        self.assertEqual(result['contract_hash'], self.saved['manifest_hash'])
-        self.assertEqual(result['counts'], {'tuning': 1, 'qualification': 1, 'regression': 1})
-        self.assertEqual(self.service.get(self.owner, result['case_set_id']), result)
-        with closing(self.store._conn()) as connection:
-            rows = [
-                json.loads(row[0])
-                for row in connection.execute('SELECT case_json FROM improvement_cases')
-            ]
-            self.assertEqual([row['evaluator_refs'] for row in rows], [[], [], []])
-            events = str(
-                connection.execute('SELECT result_json FROM improvement_events').fetchall()
-            )
-        self.assertNotIn('private-owner-answer', json.dumps(result) + events)
-        for table in (
-            'improvement_case_exposures',
-            'improvement_qualification',
-            'improvement_qualification_claims',
-            'improvement_trials',
-            'agent_calls',
-            'goals',
-        ):
+    def cases_with(self, index, **fields):
+        edited = copy.deepcopy(self.cases)
+        edited[index].update(fields)
+        return edited
+
+    def stored_case_rows(self, case_set_id=None):
+        sql = 'SELECT case_json FROM improvement_cases'
+        args = ()
+        if case_set_id is not None:
+            sql += ' WHERE case_set_id=?'
+            args = (case_set_id,)
+        with closing(self.store._conn()) as conn:
+            return [json.loads(row[0]) for row in conn.execute(sql, args)]
+
+    def revoke_context(self, key):
+        self.host.revoke(self.owner, EXPERIMENT, expected_generation=1, event_key=key)
+
+    def assert_no_case_sets(self):
+        self.assertEqual(self.count('improvement_case_sets'), 0)
+
+    # -- tests ---------------------------------------------------------------------------
+
+    def test_import_commits_a_bound_case_set_and_keeps_answers_private(self):
+        made = self.create()
+        self.assertEqual(made['context_id'], self.binding['context_id'])
+        self.assertEqual(made['contract_id'], self.saved['contract_id'])
+        self.assertEqual(made['contract_hash'], self.saved['manifest_hash'])
+        self.assertEqual(made['counts'], {'tuning': 1, 'qualification': 1, 'regression': 1})
+        self.assertEqual(self.service.get(self.owner, made['case_set_id']), made)
+
+        case_rows = self.stored_case_rows()
+        self.assertEqual([row['evaluator_refs'] for row in case_rows], [[], [], []])
+        with closing(self.store._conn()) as conn:
+            event_text = str(conn.execute('SELECT result_json FROM improvement_events').fetchall())
+        self.assertNotIn('private-owner-answer', json.dumps(made) + event_text)
+        for table in DOWNSTREAM_TABLES:
             self.assertEqual(self.count(table), 0)
 
-    def test_same_event_replays_without_reading_answers_or_capturing_again(self):
-        result = self.create()
-        before = self.count('improvement_events')
-        self.host.revoke(
-            self.owner,
-            'association-experiment',
-            expected_generation=1,
-            event_key='revoke-associated-context',
+    def test_replaying_the_same_event_needs_no_recapture_and_no_answer_read(self):
+        made = self.create()
+        events_before = self.count('improvement_events')
+        self.revoke_context('revoke-associated-context')
+        no_recapture = patch.object(
+            self.host,
+            '_snapshot_observe',
+            side_effect=AssertionError('Historical replay cannot recapture'),
         )
-        with (
-            patch.object(
-                self.host,
-                '_snapshot_observe',
-                side_effect=AssertionError('Historical replay cannot recapture'),
-            ),
-            patch.object(
-                IC.CaseStore, 'evaluator_case', side_effect=AssertionError('No private answer read')
-            ),
-        ):
-            self.assertEqual(self.create(), result)
-        self.assertEqual(self.count('improvement_events'), before + 1)
+        no_answer_read = patch.object(
+            IC.CaseStore, 'evaluator_case', side_effect=AssertionError('No private answer read')
+        )
+        with no_recapture, no_answer_read:
+            self.assertEqual(self.create(), made)
+        self.assertEqual(self.count('improvement_events'), events_before + 1)
 
-    def test_existing_unassociated_component_case_set_is_not_adopted(self):
-        component = self.f.cases.put_case_set(
+    def test_a_preexisting_plain_case_set_is_never_adopted(self):
+        legacy = self.f.cases.put_case_set(
             self.owner,
-            [{**case, 'evaluator_refs': []} for case in self.cases],
-            47,
+            [case | {'evaluator_refs': []} for case in self.cases],
+            DEFAULT_SEED,
             event_key='legacy-component-case-set',
         )
         with self.assertRaisesRegex(PermissionError, 'unassociated'):
             self.create()
         with self.assertRaisesRegex(PermissionError, 'unassociated'):
-            self.service.get(self.owner, component['case_set_id'])
+            self.service.get(self.owner, legacy['case_set_id'])
         self.assertEqual(self.count('improvement_case_sets'), 1)
 
-    def test_same_case_set_cannot_be_rebound_to_another_contract(self):
-        original = self.create()
-        contract = copy.deepcopy(self.contract)
-        contract['objective'] = 'Different owner acceptance objective.'
-        saved = self.f.cases.put_contract(
-            self.owner, contract, event_key='other-association-contract'
-        )
+    def test_bound_case_set_refuses_a_second_contract(self):
+        made = self.create()
+        other_contract = copy.deepcopy(self.contract)
+        other_contract['objective'] = 'Different owner acceptance objective.'
+        other = self.store_contract(other_contract, 'other-association-contract')
         with self.assertRaisesRegex(IM.ConflictError, 'association_conflict'):
-            self.create(contract_id=saved['contract_id'], event_key='rebind-case-set-contract')
-        self.assertEqual(self.service.get(self.owner, original['case_set_id']), original)
+            self.create(contract_id=other['contract_id'], event_key='rebind-case-set-contract')
+        self.assertEqual(self.service.get(self.owner, made['case_set_id']), made)
 
-    def test_same_case_set_cannot_be_rebound_to_another_context(self):
-        original = self.create()
-        self.host.create(
-            self.owner,
-            'other-association-context',
-            self.f.surface,
-            [self.f.target['target_id']],
-            source_refs=self.refs,
-            event_key='other-association-context',
-        )
+    def test_bound_case_set_refuses_a_second_context(self):
+        made = self.create()
+        self.open_context('other-association-context', 'other-association-context')
         with self.assertRaisesRegex(IM.ConflictError, 'association_conflict'):
             self.service.create(
                 self.owner,
                 'other-association-context',
                 self.saved['contract_id'],
                 self.cases,
-                47,
+                DEFAULT_SEED,
                 event_key='rebind-case-set-context',
             )
-        self.assertEqual(self.service.get(self.owner, original['case_set_id']), original)
+        self.assertEqual(self.service.get(self.owner, made['case_set_id']), made)
 
-    def test_same_event_payload_change_cannot_create_another_case_set(self):
-        result = self.create()
+    def test_reusing_an_event_key_with_new_payload_is_a_conflict(self):
+        made = self.create()
         with self.assertRaisesRegex(IM.ConflictError, 'event_payload_conflict'):
             self.create(seed=48)
-        changed = copy.deepcopy(self.cases)
-        changed[1]['answer'] = {'expected': 'another private answer'}
+        new_answer = self.cases_with(1, answer={'expected': 'another private answer'})
         with self.assertRaisesRegex(IM.ConflictError, 'event_payload_conflict'):
-            self.create(cases=changed)
-        self.assertEqual(self.service.get(self.owner, result['case_set_id']), result)
+            self.create(cases=new_answer)
+        self.assertEqual(self.service.get(self.owner, made['case_set_id']), made)
         self.assertEqual(self.count('improvement_case_sets'), 1)
 
-    def test_extra_evaluator_refs_cannot_arrive_from_owner_json(self):
-        cases = copy.deepcopy(self.cases)
-        cases[0]['evaluator_refs'] = ['attacker-checker']
+    def test_owner_json_may_not_supply_evaluator_refs(self):
         with self.assertRaises(ValueError):
-            self.create(cases=cases)
-        self.assertEqual(self.count('improvement_case_sets'), 0)
+            self.create(cases=self.cases_with(0, evaluator_refs=['attacker-checker']))
+        self.assert_no_case_sets()
 
-    def test_new_event_same_association_reuses_rows_without_reading_private_answers(self):
-        original = self.create()
+    def test_new_event_for_same_import_reuses_rows_without_touching_answers(self):
+        made = self.create()
         answer_hashes = {IM._hash(case['answer']) for case in self.cases}
-        with (
-            patch.object(self.f.blobs, 'read', wraps=self.f.blobs.read) as reads,
-            patch.object(
-                IC.CaseStore, 'solver_case', side_effect=AssertionError('No solver exposure')
-            ),
-            patch.object(
-                IC.CaseStore,
-                'evaluator_case',
-                side_effect=AssertionError('No private evaluator projection'),
-            ),
-            patch.object(
-                IC.CaseStore,
-                'improver_cases',
-                side_effect=AssertionError('No qualification exposure'),
-            ),
-        ):
-            self.assertEqual(self.create(event_key='same-association-different-event'), original)
-        self.assertFalse(answer_hashes & {call.args[1] for call in reads.call_args_list})
+        blobs = self.f.blobs
+        forbidden = {
+            'solver_case': 'No solver exposure',
+            'evaluator_case': 'No private evaluator projection',
+            'improver_cases': 'No qualification exposure',
+        }
+        with ExitStack() as stack:
+            reads = stack.enter_context(patch.object(blobs, 'read', wraps=blobs.read))
+            for name, message in forbidden.items():
+                stack.enter_context(
+                    patch.object(IC.CaseStore, name, side_effect=AssertionError(message))
+                )
+            self.assertEqual(self.create(event_key='same-association-different-event'), made)
+        read_hashes = {call.args[1] for call in reads.call_args_list}
+        self.assertFalse(answer_hashes & read_hashes)
         self.assertEqual(self.count('improvement_case_sets'), 1)
         self.assertEqual(self.count('improvement_case_exposures'), 0)
         self.assertEqual(self.count('improvement_qualification'), 0)
 
-    def test_event_failure_rolls_back_actual_case_rows_and_association_together(self):
-        original = self.f.assets._event
+    def test_failed_import_event_undoes_every_case_row(self):
+        real_event = self.f.assets._event
 
-        def fail(connection, principal, key, operation, payload, result):
-            if operation == 'owner_trial_case_set':
+        def event_or_fail(conn, principal, key, operation, payload, result):
+            if operation == CASE_SET_EVENT:
                 raise OSError('synthetic association event failure')
-            return original(connection, principal, key, operation, payload, result)
+            return real_event(conn, principal, key, operation, payload, result)
 
-        before = self.count('improvement_events')
-        with patch.object(self.f.assets, '_event', side_effect=fail), self.assertRaises(OSError):
-            self.create()
-        for table in (
-            'improvement_case_sets',
-            'improvement_cases',
-            'improvement_case_sources',
-            'improvement_case_families',
+        events_before = self.count('improvement_events')
+        with (
+            patch.object(self.f.assets, '_event', side_effect=event_or_fail),
+            self.assertRaises(OSError),
         ):
+            self.create()
+        for table in CASE_ROW_TABLES:
             self.assertEqual(self.count(table), 0)
-        self.assertEqual(self.count('improvement_events'), before)
+        self.assertEqual(self.count('improvement_events'), events_before)
+        # With the failure gone the same import goes through.
         self.assertEqual(self.create()['counts']['qualification'], 1)
 
-    def test_qualification_snapshot_wrong_grant_rolls_back_entire_case_set(self):
+    def test_snapshot_under_another_grant_aborts_the_whole_import(self):
         second = self.f.cases.get_snapshot(self.owner, self.snapshots[1]['snapshot_id'])
         raw = self.f.blobs.read(self.owner.brain_id, second['source_hash'])
-        snapshot = self.f.cases.put_snapshot(
+        foreign_manifest = second['manifest'] | {'grant_hash': self.f.binding['grant_hash']}
+        regranted = self.f.cases.put_snapshot(
             self.owner,
-            {**second['manifest'], 'grant_hash': self.f.binding['grant_hash']},
+            foreign_manifest,
             raw,
             raw,
             event_key='different-grant-qualification-snapshot',
         )
-        cases = copy.deepcopy(self.cases)
-        cases[1]['snapshot_ids'] = [snapshot['snapshot_id']]
-        before = self.count('improvement_events')
+        mixed = self.cases_with(1, snapshot_ids=[regranted['snapshot_id']])
+        events_before = self.count('improvement_events')
         with self.assertRaisesRegex(PermissionError, 'grant_mismatch'):
-            self.create(cases=cases)
-        self.assertEqual(self.count('improvement_case_sets'), 0)
-        self.assertEqual(self.count('improvement_events'), before)
+            self.create(cases=mixed)
+        self.assert_no_case_sets()
+        self.assertEqual(self.count('improvement_events'), events_before)
         self.assertEqual(self.count('improvement_qualification'), 0)
 
-    def test_checker_refs_are_host_derived_and_closed_pins_are_required_without_execution(self):
-        contract = copy.deepcopy(self.contract)
+    def test_checker_refs_come_from_the_host_registry_and_are_never_run_on_import(self):
         checker_hash = 'a' * 64
-        contract['criteria'][1].update(
+        checked_contract = copy.deepcopy(self.contract)
+        checked_contract['criteria'][1].update(
             kind='host_checker',
             config={'checker_id': 'trusted-checker', 'version': 'v1', 'hash': checker_hash},
         )
-        saved = self.f.cases.put_contract(
-            self.owner, contract, event_key='trusted-checker-contract'
-        )
+        saved = self.store_contract(checked_contract, 'trusted-checker-contract')
+
+        # Without a registry entry the checker simply does not exist.
         with self.assertRaisesRegex(PermissionError, 'checker_unavailable'):
             self.create(contract_id=saved['contract_id'])
-        checker = {
+
+        registered = {
             'version': 'v1',
             'hash': checker_hash,
             'check': lambda *args: self.fail('No checker execution during import'),
         }
-        for change in (
+
+        def import_with(entry, key):
+            service = A.TrialCaseAssociations(
+                self.host, checker_registry={'trusted-checker': entry}
+            )
+            return service.create(
+                self.owner,
+                EXPERIMENT,
+                saved['contract_id'],
+                self.cases,
+                DEFAULT_SEED,
+                event_key=key,
+            )
+
+        # Any drift from the pinned entry, or an extra caller field, is refused.
+        for drift in (
             {'version': 'v2'},
             {'hash': 'b' * 64},
             {'check': None},
             {'extra': 'caller field'},
         ):
-            service = A.TrialCaseAssociations(
-                self.host, checker_registry={'trusted-checker': {**checker, **change}}
-            )
             with self.assertRaisesRegex(PermissionError, 'checker_unavailable'):
-                service.create(
-                    self.owner,
-                    'association-experiment',
-                    saved['contract_id'],
-                    self.cases,
-                    47,
-                    event_key='wrong-checker-import',
-                )
-        service = A.TrialCaseAssociations(self.host, checker_registry={'trusted-checker': checker})
-        result = service.create(
-            self.owner,
-            'association-experiment',
-            saved['contract_id'],
-            self.cases,
-            47,
-            event_key='trusted-checker-import',
-        )
-        with closing(self.store._conn()) as connection:
-            rows = [
-                json.loads(row[0])
-                for row in connection.execute(
-                    'SELECT case_json FROM improvement_cases WHERE case_set_id=?',
-                    (result['case_set_id'],),
-                )
-            ]
+                import_with(registered | drift, 'wrong-checker-import')
+
+        made = import_with(registered, 'trusted-checker-import')
+        rows = self.stored_case_rows(made['case_set_id'])
         self.assertEqual([row['evaluator_refs'] for row in rows], [['trusted-checker']] * 3)
 
-    def test_noncurrent_evaluator_pin_cannot_become_owner_api_contract(self):
-        contract = copy.deepcopy(self.contract)
-        contract['evaluator']['hash'] = 'f' * 64
-        saved = self.f.cases.put_contract(self.owner, contract, event_key='historical-contract-pin')
+    def test_outdated_evaluator_pin_cannot_back_an_import(self):
+        stale_contract = copy.deepcopy(self.contract)
+        stale_contract['evaluator']['hash'] = 'f' * 64
+        saved = self.store_contract(stale_contract, 'historical-contract-pin')
         with self.assertRaisesRegex(PermissionError, 'evaluator_unavailable'):
             self.create(contract_id=saved['contract_id'])
-        self.assertEqual(self.count('improvement_case_sets'), 0)
+        self.assert_no_case_sets()
 
-    def test_foreign_brain_wrong_contract_and_closed_request_fail_without_case_rows(self):
+    def test_wrong_brain_missing_contract_or_malformed_request_writes_nothing(self):
         with self.assertRaises(PermissionError):
             self.service.create(
                 self.f.other,
-                'association-experiment',
+                EXPERIMENT,
                 self.saved['contract_id'],
                 self.cases,
-                47,
+                DEFAULT_SEED,
                 event_key='foreign-association-create',
             )
         with self.assertRaises(PermissionError):
             self.create(contract_id='missing-contract')
         with self.assertRaises(ValueError):
             self.create(seed=True)
-        cases = copy.deepcopy(self.cases)
-        cases[2]['authority'] = 'complete'
         with self.assertRaises(ValueError):
-            self.create(cases=cases)
-        self.assertEqual(self.count('improvement_case_sets'), 0)
+            self.create(cases=self.cases_with(2, authority='complete'))
+        self.assert_no_case_sets()
 
-    def test_revoked_or_disabled_context_cannot_create_new_association(self):
-        self.host.revoke(
-            self.owner,
-            'association-experiment',
-            expected_generation=1,
-            event_key='revoke-before-import',
-        )
+    def test_revoked_context_refuses_new_imports(self):
+        self.revoke_context('revoke-before-import')
         with self.assertRaisesRegex(PermissionError, 'revoked'):
             self.create()
-        self.assertEqual(self.count('improvement_case_sets'), 0)
+        self.assert_no_case_sets()
 
-    def test_revocation_after_outside_observation_blocks_writer_without_orphan(self):
-        original = self.host._snapshot_observe
+    def test_revocation_landing_mid_import_leaves_no_orphan_rows(self):
+        real_observe = self.host._snapshot_observe
 
-        def revoke(principal, binding):
-            original(principal, binding)
-            self.host.revoke(
-                self.owner,
-                'association-experiment',
-                expected_generation=1,
-                event_key='revoke-during-import',
-            )
+        def observe_then_revoke(principal, binding):
+            real_observe(principal, binding)
+            self.revoke_context('revoke-during-import')
 
         with (
-            patch.object(self.host, '_snapshot_observe', side_effect=revoke),
+            patch.object(self.host, '_snapshot_observe', side_effect=observe_then_revoke),
             self.assertRaisesRegex(PermissionError, 'revoked'),
         ):
             self.create()
-        self.assertEqual(self.count('improvement_case_sets'), 0)
+        self.assert_no_case_sets()
 
-    def test_disabled_policy_cannot_create_new_association(self):
+    def test_policy_switched_off_refuses_new_imports(self):
         self.f.assets.set_policy(
             self.owner, 'off', expected_version=0, event_key='off-before-import'
         )
         with self.assertRaises(PermissionError):
             self.create()
-        self.assertEqual(self.count('improvement_case_sets'), 0)
+        self.assert_no_case_sets()
 
-    def test_source_change_during_answer_blob_publication_rolls_back_association(self):
-        original = self.f.blobs.write
+    def test_source_edited_while_answers_are_encrypted_aborts_the_import(self):
+        real_write = self.f.blobs.write
 
-        def change(brain, raw):
-            result = original(brain, raw)
+        def write_then_edit_source(brain, raw):
+            stored = real_write(brain, raw)
             if b'private-owner-answer' in raw:
                 self.f.path.write_bytes(b'owner edited source while import was being encrypted')
-            return result
+            return stored
 
-        before = self.count('improvement_events')
+        events_before = self.count('improvement_events')
         with (
-            patch.object(self.f.blobs, 'write', side_effect=change),
+            patch.object(self.f.blobs, 'write', side_effect=write_then_edit_source),
             self.assertRaises(IM.ConflictError),
         ):
             self.create()
-        self.assertEqual(self.count('improvement_case_sets'), 0)
-        self.assertEqual(self.count('improvement_events'), before)
+        self.assert_no_case_sets()
+        self.assertEqual(self.count('improvement_events'), events_before)
 
-    def test_concurrent_same_event_has_one_case_set_one_association_and_identical_metadata(self):
+    def test_two_simultaneous_identical_imports_produce_one_case_set(self):
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: self.create(), range(2)))
-        self.assertEqual(results[0], results[1])
+            first, second = pool.map(lambda _: self.create(), range(2))
+        self.assertEqual(first, second)
         self.assertEqual(self.count('improvement_case_sets'), 1)
-        with closing(self.store._conn()) as connection:
-            self.assertEqual(
-                connection.execute(
-                    "SELECT COUNT(*) FROM improvement_events WHERE operation='owner_trial_case_set'"
-                ).fetchone()[0],
-                1,
-            )
+        with closing(self.store._conn()) as conn:
+            event_rows = conn.execute(
+                f"SELECT COUNT(*) FROM improvement_events WHERE operation='{CASE_SET_EVENT}'"
+            ).fetchone()[0]
+            self.assertEqual(event_rows, 1)
+            # The event log is append-only, so its row cannot be removed either.
             with self.assertRaises(sqlite3.IntegrityError):
-                connection.execute(
-                    "DELETE FROM improvement_events WHERE operation='owner_trial_case_set'"
-                )
+                conn.execute(f"DELETE FROM improvement_events WHERE operation='{CASE_SET_EVENT}'")
 
-    def test_cold_and_readonly_metadata_does_not_construct_host_or_migrate(self):
+    def test_metadata_reads_stay_cold_and_never_reach_live_sources(self):
         from resonance_store import GoalStore
 
+        # A brand-new database: reading must refuse without creating the schema.
         cold = GoalStore(self.f.root / 'cold-associations.sqlite3')
         with self.assertRaisesRegex(PermissionError, 'unassociated'):
             A.read_association(
                 IM.ImprovementStore(cold, self.f.blobs), self.owner, 'missing-case-set'
             )
         self.assertEqual(IM._schema_version(cold), 0)
-        result = self.create()
-        assets = IM.read_existing(self.store.path, self.f.blobs)
-        with (
-            patch.object(
-                self.host,
-                '_snapshot_observe',
-                side_effect=AssertionError('Metadata cannot read live sources'),
-            ),
-            patch.object(
-                IC.CaseStore, 'evaluator_case', side_effect=AssertionError('No private answers')
-            ),
-        ):
-            self.assertEqual(A.read_association(assets, self.owner, result['case_set_id']), result)
+
+        made = self.create()
+        readonly_assets = IM.read_existing(self.store.path, self.f.blobs)
+        no_live_read = patch.object(
+            self.host,
+            '_snapshot_observe',
+            side_effect=AssertionError('Metadata cannot read live sources'),
+        )
+        no_answers = patch.object(
+            IC.CaseStore, 'evaluator_case', side_effect=AssertionError('No private answers')
+        )
+        with no_live_read, no_answers:
+            read_back = A.read_association(readonly_assets, self.owner, made['case_set_id'])
+            self.assertEqual(read_back, made)
         with self.assertRaises(PermissionError):
-            A.read_association(assets, self.f.other, result['case_set_id'])
+            A.read_association(readonly_assets, self.f.other, made['case_set_id'])
 
 
 if __name__ == '__main__':

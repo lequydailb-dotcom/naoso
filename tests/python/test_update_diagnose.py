@@ -1,4 +1,7 @@
-"""Human-readable diagnosis for the release fetch/merge updater."""
+"""The updater explains a release fetch or merge in words an owner can act on.
+
+python tests/run.py update_diagnose      (no network)
+"""
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import os
@@ -8,75 +11,80 @@ import tempfile
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-upd-'))
 import updater  # noqa: E402
 
-fails = []
+failed_labels = []
 
 
-def check(name, condition):
-    print(('ok   ' if condition else 'FAIL ') + name)
-    if not condition:
-        fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-message = updater.chan_doan_pull('Already up to date.')
-check(
+def avoids_discarding_work(text):
+    """The advice must never tell the owner to throw away their own branch or commits."""
+    return 'checkout main' not in text and 'reset --hard' not in text
+
+
+explanation = updater.chan_doan_pull('Already up to date.')
+expect(
     'đã mới nhất: nêu đúng nguồn phát hành chính thức',
-    'github.com/vuongtex/naota.git/main' in message,
+    'github.com/vuongtex/naota.git/main' in explanation,
 )
-check('đã mới nhất: hướng dẫn Docker nếu cần', 'Docker' in message)
-check(
-    'không khuyên bỏ nhánh riêng', 'checkout main' not in message and 'reset --hard' not in message
-)
+expect('đã mới nhất: hướng dẫn Docker nếu cần', 'Docker' in explanation)
+expect('không khuyên bỏ nhánh riêng', avoids_discarding_work(explanation))
 
-message = updater.chan_doan_pull("Merge made by the 'ort' strategy.")
-check('merge rồi mà VERSION không tăng: nói rõ phiên bản', 'VERSION' in message)
-for output in ('', None, '   '):
-    check('đầu vào rỗng vẫn có chẩn đoán', bool(updater.chan_doan_pull(output)))
+explanation = updater.chan_doan_pull("Merge made by the 'ort' strategy.")
+expect('merge rồi mà VERSION không tăng: nói rõ phiên bản', 'VERSION' in explanation)
+for empty_output in ('', None, '   '):
+    expect('đầu vào rỗng vẫn có chẩn đoán', bool(updater.chan_doan_pull(empty_output)))
 
-conflict = (
-    'Auto-merging dashboard/app.js\n'
-    'CONFLICT (content): Merge conflict in dashboard/app.js\n'
-    'CONFLICT (content): Merge conflict in dashboard/style.css\n'
-    'Automatic merge failed; fix conflicts and then commit the result.'
+MERGE_CONFLICT = '\n'.join(
+    [
+        'Auto-merging dashboard/app.js',
+        'CONFLICT (content): Merge conflict in dashboard/app.js',
+        'CONFLICT (content): Merge conflict in dashboard/style.css',
+        'Automatic merge failed; fix conflicts and then commit the result.',
+    ]
 )
-message = updater.chan_doan_pull_hong(conflict, nhanh='fix/local', theo_doi='fork/fix/local')
-check('xung đột: gọi tên file', 'dashboard/app.js' in message and 'dashboard/style.css' in message)
-check('xung đột: xác nhận đã hủy merge', 'đã hủy' in message)
-check(
-    'xung đột: không khuyên bỏ commit riêng',
-    'checkout main' not in message and 'reset --hard' not in message,
+explanation = updater.chan_doan_pull_hong(
+    MERGE_CONFLICT, nhanh='fix/local', theo_doi='fork/fix/local'
 )
-message_unsafe = updater.chan_doan_pull_hong(conflict, merge_aborted=False)
-check('hủy merge thất bại: không khẳng định code giữ nguyên', 'Chưa hủy được' in message_unsafe)
+expect(
+    'xung đột: gọi tên file',
+    all(path in explanation for path in ('dashboard/app.js', 'dashboard/style.css')),
+)
+expect('xung đột: xác nhận đã hủy merge', 'đã hủy' in explanation)
+expect('xung đột: không khuyên bỏ commit riêng', avoids_discarding_work(explanation))
+still_merging = updater.chan_doan_pull_hong(MERGE_CONFLICT, merge_aborted=False)
+expect('hủy merge thất bại: không khẳng định code giữ nguyên', 'Chưa hủy được' in still_merging)
 
-check(
+# Known git failures each get their real cause; an unknown one gets no invented cause.
+broken_pull = updater.chan_doan_pull_hong
+expect(
     'mất mạng: báo đúng nguyên nhân',
-    'mạng'
-    in updater.chan_doan_pull_hong('fatal: unable to access: Could not resolve host: github.com'),
+    'mạng' in broken_pull('fatal: unable to access: Could not resolve host: github.com'),
 )
-check(
+expect(
     'GitHub từ chối quyền: báo đúng nguyên nhân',
-    'quyền' in updater.chan_doan_pull_hong('fatal: Authentication failed'),
+    'quyền' in broken_pull('fatal: Authentication failed'),
 )
-check(
+expect(
     'file cục bộ chặn merge: hướng dẫn kiểm tra',
-    'git status'
-    in updater.chan_doan_pull_hong('error: Your local changes would be overwritten by merge'),
+    'git status' in broken_pull('error: Your local changes would be overwritten by merge'),
 )
-check(
-    'lỗi lạ không bịa nguyên nhân',
-    updater.chan_doan_pull_hong('fatal: một lỗi chưa từng gặp') == '',
-)
+expect('lỗi lạ không bịa nguyên nhân', broken_pull('fatal: một lỗi chưa từng gặp') == '')
 
-os.environ['NAOTA_UPDATE_REMOTE'] = 'some-fork'
-os.environ['NAOTA_UPDATE_BRANCH'] = 'stable'
-check(
+# Overrides in the environment must not point the Update button somewhere other than /version.
+overrides = {'NAOTA_UPDATE_REMOTE': 'some-fork', 'NAOTA_UPDATE_BRANCH': 'stable'}
+os.environ.update(overrides)
+expect(
     'nút cập nhật luôn dùng cùng nguồn với /version',
     updater.release_source() == ('https://github.com/vuongtex/naota.git', 'main'),
 )
-os.environ.pop('NAOTA_UPDATE_REMOTE', None)
-os.environ.pop('NAOTA_UPDATE_BRANCH', None)
+for name in overrides:
+    os.environ.pop(name, None)
 
-if fails:
-    print(f'THẤT BẠI {len(fails)}: {fails}')
+if failed_labels:
+    print(f'THẤT BẠI {len(failed_labels)}: {failed_labels}')
     sys.exit(1)
 print('OK - test_update_diagnose: tất cả pass')

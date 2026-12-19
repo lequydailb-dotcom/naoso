@@ -1,234 +1,254 @@
-/* The "Today's note" button on the Vault toolbar, and its Ctrl/Cmd+D shortcut.
+/* Vault toolbar "Today's note" button plus its Ctrl/Cmd+D shortcut.
 
-       node tests/js/test_daily_note_button.js
+   Run: node tests/js/test_daily_note_button.js
 
-   The button finds the Daily Log folder and opens today's note, creating it from a template when
-   it is missing. Three places break SILENTLY, so they are guarded:
+   One click locates the Daily Log folder and opens the note for today, writing it from a template
+   first if it does not exist yet. Each of these can go wrong without any visible error:
 
-     1. Folder name. Real vaults have "01 - Daily Log", "Daily Log" and "Daily" (the server matches
-        them just as flexibly in STANDARD_STRUCTURE). Hard-coding one name creates a second folder
-        right next to the one in use, and each day's note lands in two different places.
-     2. Date. toISOString() is UTC, so in the evening in Vietnam (UTC+7) the note jumps to
-        TOMORROW. The date must come from local time.
-     3. Overwrite. Writing the template again on a second click the same day wipes everything
-        written since morning. */
+     - Which folder. Vaults in the wild call it "01 - Daily Log", "Daily Log" or just "Daily"
+       (STANDARD_STRUCTURE on the server accepts all of them). Picking one fixed name would make a
+       twin folder beside the real one and split the daily notes across both.
+     - Which day. toISOString() works in UTC; in Vietnam (UTC+7) an evening click would open
+       the note for the next day. The date has to be taken from local time.
+     - Overwriting. Writing the template on a second click of the day would erase what the user
+       has typed since morning. */
 const fs = require('fs');
 const path = require('path');
 const vm = require('node:vm');
 
-const ROOT = path.join(__dirname, '..', '..');
-const D = (f) => fs.readFileSync(path.join(ROOT, 'dashboard', f), 'utf8');
-const CON = D('console.js');
-const HTML = D('index.html');
-const VI = JSON.parse(D('i18n/vi.json'));
-const EN = JSON.parse(D('i18n/en.json'));
+const REPO = path.join(__dirname, '..', '..');
+const readDashboard = (rel) => fs.readFileSync(path.join(REPO, 'dashboard', rel), 'utf8');
+const CONSOLE_JS = readDashboard('console.js');
+const INDEX_HTML = readDashboard('index.html');
+const DICT_VI = JSON.parse(readDashboard('i18n/vi.json'));
+const DICT_EN = JSON.parse(readDashboard('i18n/en.json'));
+const STANDARD_FOLDER = '01 - Daily Log';
 
-const fails = [];
-const check = (name, cond) => {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-};
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
 
-// ============================================================
-// 1. Pure functions - run the REAL code from console.js
-// ============================================================
-const start = CON.indexOf('const _VT_DAILY_RE');
-const end = CON.indexOf('let _vtDailyOpening', start);
-check('the daily-note helpers can be pulled out of console.js', start > 0 && end > start);
+// Source text between two markers of console.js (end searched after start).
+function sliceBetween(startMarker, endMarker) {
+  const from = CONSOLE_JS.indexOf(startMarker);
+  const to = CONSOLE_JS.indexOf(endMarker, from);
+  return { from, to, text: CONSOLE_JS.slice(from, to) };
+}
 
-const ctx = { window: { t: (k) => '<' + k + '>' }, LOC: () => 'vi-VN' };
-const src =
-  CON.slice(start, end) + '; ({ _VT_DAILY_RE, _vtTodayDate, _vtDailyFolder, _vtDailyTemplate })';
-const H = vm.runInNewContext(src, ctx);
-
-// --- 1a. Finding the folder ---
-const dir = (n) => ({ name: n, type: 'dir' });
-check('matches a numbered folder', H._vtDailyFolder([dir('01 - Daily Log')]) === '01 - Daily Log');
-check('matches an unnumbered folder', H._vtDailyFolder([dir('Daily Log')]) === 'Daily Log');
-check('matches the short name', H._vtDailyFolder([dir('daily')]) === 'daily');
+// ---------- Part 1: the helper functions, evaluated from the real console.js ----------
+const helperBlock = sliceBetween('const _VT_DAILY_RE', 'let _vtDailyOpening');
 check(
-  'CANARY: a vault without the folder uses the standard name so /files/write creates it',
-  H._vtDailyFolder([dir('wiki'), dir('sources')]) === '01 - Daily Log',
+  'console.js still has the daily-note helper block in one piece',
+  helperBlock.from > 0 && helperBlock.to > helperBlock.from,
 );
-check(
-  'a FILE with the same name is not taken for the folder',
-  H._vtDailyFolder([{ name: 'Daily Log', type: 'file' }]) === '01 - Daily Log',
-);
-check(
-  'look-alike names are not matched by mistake',
-  H._vtDailyFolder([dir('Daily Logs'), dir('My Daily Log')]) === '01 - Daily Log',
-);
-check('an empty or missing list does not blow up', H._vtDailyFolder(null) === '01 - Daily Log');
-
-// --- 1b. The date in LOCAL time, not UTC ---
-// 23:30 on the 11th in UTC+7 is 16:30 the same day in UTC, but 00:30 on the 12th is still the
-// 11th in UTC. The dates below are built in LOCAL time, so the test holds in any CI time zone.
-check(
-  'the date follows local time, zero-padded',
-  H._vtTodayDate(new Date(2026, 8, 5, 23, 30)) === '2026-09-05',
-);
-check(
-  'CANARY: just after midnight does not jump to another day',
-  H._vtTodayDate(new Date(2026, 0, 1, 0, 30)) === '2026-01-01',
-);
-check('no argument means today', /^\d{4}-\d{2}-\d{2}$/.test(H._vtTodayDate()));
-
-// --- 1c. The note template ---
-const tpl = H._vtDailyTemplate('2026-09-11');
-check(
-  'the template has frontmatter type: daily',
-  /^---\ntype: daily\ndate: 2026-09-11\n/.test(tpl),
-);
-check("the template's title is the date", tpl.includes('# 2026-09-11'));
-check('the template has the weekday in the UI locale', /# 2026-09-11 - \S/.test(tpl));
-check('the template has a clickable task line (dataview can pick it up)', tpl.includes('- [ ] '));
-check(
-  "the template's text goes through the dictionary, not hard-coded",
-  tpl.includes('<cs.vt_daily_tasks>') && tpl.includes('<cs.vt_daily_notes>'),
+const helpers = vm.runInNewContext(
+  helperBlock.text + '; ({ _VT_DAILY_RE, _vtTodayDate, _vtDailyFolder, _vtDailyTemplate })',
+  { window: { t: (key) => '<' + key + '>' }, LOC: () => 'vi-VN' },
 );
 
-// ============================================================
-// 2. The button and its wiring
-// ============================================================
-check('the Vault toolbar has the button', HTML.includes('id="vtDaily"'));
+// Folder lookup: [label, directory listing, expected folder].
+const folder = (name) => ({ name, type: 'dir' });
+const FOLDER_CASES = [
+  ['a numbered folder is found', [folder('01 - Daily Log')], '01 - Daily Log'],
+  ['a folder without the number is found', [folder('Daily Log')], 'Daily Log'],
+  ['the short form is found', [folder('daily')], 'daily'],
+  [
+    'CANARY: no daily folder yet means the standard name, so /files/write makes it',
+    [folder('wiki'), folder('sources')],
+    STANDARD_FOLDER,
+  ],
+  [
+    'a file called Daily Log is not mistaken for the folder',
+    [{ name: 'Daily Log', type: 'file' }],
+    STANDARD_FOLDER,
+  ],
+  [
+    'names that only resemble it are not picked',
+    [folder('Daily Logs'), folder('My Daily Log')],
+    STANDARD_FOLDER,
+  ],
+  ['a null listing is handled without throwing', null, STANDARD_FOLDER],
+];
+for (const [label, listing, expected] of FOLDER_CASES) {
+  check(label, helpers._vtDailyFolder(listing) === expected);
+}
+
+// Dates are made with the local-time Date constructor so the result is the same in any CI zone.
+// Example of the trap: 23:30 local in UTC+7 is still the same day in UTC, but 00:30 local on the
+// 12th is the 11th in UTC.
 check(
-  'the button sits next to the new file/folder buttons',
-  HTML.indexOf('id="vtNewFile"') < HTML.indexOf('id="vtDaily"') &&
-    HTML.indexOf('id="vtDaily"') < HTML.indexOf('id="vtRefresh"'),
+  'the day comes from local time and is zero padded',
+  helpers._vtTodayDate(new Date(2026, 8, 5, 23, 30)) === '2026-09-05',
 );
-check('the button has a translatable tooltip', HTML.includes('data-i18n-title="vault.daily"'));
-check('the button is wired in _vtWire', /getElementById\(['"]vtDaily['"]\)/.test(CON));
 check(
-  'clicking the button calls the right function',
-  /dailyBtn\.onclick = \(\) => _vtOpenTodayNote\(\)/.test(CON),
+  'CANARY: half past midnight stays on the same calendar day',
+  helpers._vtTodayDate(new Date(2026, 0, 1, 0, 30)) === '2026-01-01',
+);
+check('called with nothing it returns today', /^\d{4}-\d{2}-\d{2}$/.test(helpers._vtTodayDate()));
+
+const template = helpers._vtDailyTemplate('2026-09-11');
+check(
+  'the template opens with frontmatter type: daily',
+  /^---\ntype: daily\ndate: 2026-09-11\n/.test(template),
+);
+check('the heading of the template is the date', template.includes('# 2026-09-11'));
+check('the heading adds the weekday in the UI language', /# 2026-09-11 - \S/.test(template));
+check('there is a checkbox task line for dataview', template.includes('- [ ] '));
+check(
+  'template wording is taken from the dictionary',
+  template.includes('<cs.vt_daily_tasks>') && template.includes('<cs.vt_daily_notes>'),
 );
 
-// An existing note is only OPENED: /files/read runs first and /files/write sits in the missing branch.
-const body = CON.slice(
-  CON.indexOf('async function _vtOpenTodayNote'),
-  CON.indexOf('function _vtWire()'),
+// ---------- Part 2: the toolbar button and what it calls ----------
+const htmlAt = (id) => INDEX_HTML.indexOf('id="' + id + '"');
+check(
+  'index.html has the vtDaily button on the Vault toolbar',
+  INDEX_HTML.includes('id="vtDaily"'),
 );
 check(
-  'existence is checked with /files/read before writing',
-  body.indexOf('/files/read') > 0 && body.indexOf('/files/read') < body.indexOf('/files/write'),
+  'it is placed after the new-file button and before refresh',
+  htmlAt('vtNewFile') < htmlAt('vtDaily') && htmlAt('vtDaily') < htmlAt('vtRefresh'),
 );
-check('CANARY: an existing note is NOT overwritten', /if \(!exists\) \{/.test(body));
-check('the note is always opened for editing at the end', /openNote\(relPath,/.test(body));
+check('its tooltip is translated', INDEX_HTML.includes('data-i18n-title="vault.daily"'));
+check('_vtWire looks the button up', /getElementById\(['"]vtDaily['"]\)/.test(CONSOLE_JS));
 check(
-  'a write error is reported instead of silently opening an empty file',
-  body.includes('cs.vt_daily_fail') && /return;/.test(body),
+  'a click runs _vtOpenTodayNote',
+  /dailyBtn\.onclick = \(\) => _vtOpenTodayNote\(\)/.test(CONSOLE_JS),
 );
 
+// The opener must read first and only write inside the "missing" branch.
+const opener = sliceBetween('async function _vtOpenTodayNote', 'function _vtWire()').text;
+const readAt = opener.indexOf('/files/read');
 check(
-  'the daily note opens in the current frame, not full screen',
-  /openNote\(relPath, \{[^}]*\}, \{ inPlace: true \}\)/.test(body),
+  '/files/read comes before /files/write',
+  readAt > 0 && readAt < opener.indexOf('/files/write'),
 );
-// every file now opens in the frame; only the maximize button (or opts.full) goes full screen, and
-// `inPlace` still forces the frame even when the editor was left maximized.
+check('CANARY: a note that exists is left as it is', /if \(!exists\) \{/.test(opener));
+check('the note is opened in the editor at the end', /openNote\(relPath,/.test(opener));
 check(
-  'openNote never goes full screen by itself, inPlace forces the frame',
+  'a failed write is reported rather than opening a blank file',
+  opener.includes('cs.vt_daily_fail') && /return;/.test(opener),
+);
+check(
+  'the note opens inside the frame, not maximised',
+  /openNote\(relPath, \{[^}]*\}, \{ inPlace: true \}\)/.test(opener),
+);
+// Files open in the frame by default; only opts.full or the maximise button go full screen, and
+// inPlace pulls the editor back into the frame even if it was left maximised.
+check(
+  'openNote maximises only on request and inPlace always means the frame',
   /if \(options && options\.full\) editor\.classList\.add\(['"]ne-full['"]\);\s*else if \(!wasOpen \|\| \(options && options\.inPlace\)\) editor\.classList\.remove\(['"]ne-full['"]\);/.test(
-    CON,
+    CONSOLE_JS,
   ),
 );
 check(
-  'CANARY: only a 404 creates a new note, other errors do not overwrite',
-  /exists = resp\.status !== 404/.test(body),
+  'CANARY: only a 404 counts as missing, other errors never trigger a write',
+  /exists = resp\.status !== 404/.test(opener),
 );
 
-// ============================================================
-// 2b. The Ctrl/Cmd+D shortcut - run the REAL key handler
-// ============================================================
-const keyStart = CON.indexOf('function _vtDailyKey');
-const keyEnd = CON.indexOf("document.addEventListener('keydown', _vtDailyKey)", keyStart);
-check(
-  'the daily-note key handler is attached at document level',
-  keyStart > 0 && keyEnd > keyStart,
+// ---------- Part 2b: Ctrl/Cmd+D, using the real key handler ----------
+const keyBlock = sliceBetween(
+  'function _vtDailyKey',
+  "document.addEventListener('keydown', _vtDailyKey)",
 );
-let calls = 0;
-const nav = { platform: 'Win32' };
-const K = vm.runInNewContext(CON.slice(keyStart, keyEnd) + '; _vtDailyKey', {
+check(
+  'the key handler exists and is attached to document',
+  keyBlock.from > 0 && keyBlock.to > keyBlock.from,
+);
+
+let openCount = 0;
+const fakeNavigator = { platform: 'Win32' };
+const onKey = vm.runInNewContext(keyBlock.text + '; _vtDailyKey', {
   _vtOpenTodayNote: () => {
-    calls++;
+    openCount++;
   },
-  navigator: nav,
+  navigator: fakeNavigator,
 });
-// A key target inside the note editor / Vault panel, or outside them (chat box, other pages).
-const inEditor = { closest: (sel) => (/#noteEditor/.test(sel) ? {} : null) };
-const outside = { closest: () => null };
-const press = (o) => {
-  let blocked = false;
-  K(
-    Object.assign(
-      {
-        key: 'd',
-        code: 'KeyD',
-        target: inEditor,
-        preventDefault: () => {
-          blocked = true;
-        },
-      },
-      o,
-    ),
-  );
-  return blocked;
-};
-nav.platform = 'Win32';
-calls = 0;
+
+// Key targets: inside the note editor or Vault panel, or anywhere else (chat box, other pages).
+const insideEditor = { closest: (selector) => (/#noteEditor/.test(selector) ? {} : null) };
+const elsewhere = { closest: () => null };
+
+// Send a "d" keydown with the given overrides; returns true if the handler called preventDefault.
+function pressD(overrides) {
+  let prevented = false;
+  const event = {
+    key: 'd',
+    code: 'KeyD',
+    target: insideEditor,
+    preventDefault: () => {
+      prevented = true;
+    },
+  };
+  onKey(Object.assign(event, overrides));
+  return prevented;
+}
+
+// [label, platform, event overrides, should the key be taken, expected opens].
+const KEY_CASES = [
+  ['Ctrl+D opens the note and stops the bookmark dialog', 'Win32', { ctrlKey: true }, true, 1],
+  [
+    'the Vietnamese layout still matches on the key code',
+    'Win32',
+    { ctrlKey: true, key: 'đ' },
+    true,
+    1,
+  ],
+  [
+    'auto-repeat from a held key opens nothing more',
+    'Win32',
+    { ctrlKey: true, repeat: true },
+    true,
+    0,
+  ],
+  ['Ctrl+Shift+D is left to the browser', 'Win32', { ctrlKey: true, shiftKey: true }, false, 0],
+  ['typing a plain d is ignored', 'Win32', {}, false, 0],
+  [
+    'CANARY: Ctrl+D outside the editor and Vault panel still bookmarks',
+    'Win32',
+    { ctrlKey: true, target: elsewhere },
+    false,
+    0,
+  ],
+  [
+    'an event without a target element is ignored',
+    'Win32',
+    { ctrlKey: true, target: null },
+    false,
+    0,
+  ],
+  ['on Windows and Linux, Win+D is not taken', 'Win32', { metaKey: true }, false, 0],
+  ['on a Mac, Cmd+D opens the note', 'MacIntel', { metaKey: true }, true, 1],
+  [
+    'CANARY: on a Mac, Ctrl+D is not taken (Cmd is the modifier there)',
+    'MacIntel',
+    { ctrlKey: true },
+    false,
+    0,
+  ],
+];
+for (const [label, platform, overrides, taken, opens] of KEY_CASES) {
+  fakeNavigator.platform = platform;
+  openCount = 0;
+  const prevented = pressD(overrides);
+  check(label, prevented === taken && openCount === opens);
+}
+fakeNavigator.platform = 'Win32';
 check(
-  'Ctrl+D opens the daily note and blocks the bookmark',
-  press({ ctrlKey: true }) && calls === 1,
-);
-calls = 0;
-check(
-  'a Vietnamese keyboard layout still matches by code',
-  press({ ctrlKey: true, key: 'đ' }) && calls === 1,
-);
-calls = 0;
-check(
-  'holding the key does not keep opening',
-  press({ ctrlKey: true, repeat: true }) && calls === 0,
-);
-calls = 0;
-check('Ctrl+Shift+D is not taken', !press({ ctrlKey: true, shiftKey: true }) && calls === 0);
-calls = 0;
-check('a plain d while typing is not taken', !press({}) && calls === 0);
-calls = 0;
-check(
-  'CANARY: Ctrl+D outside the note editor and Vault panel keeps the browser bookmark',
-  !press({ ctrlKey: true, target: outside }) && calls === 0,
-);
-calls = 0;
-check(
-  'a key event with no element target is ignored',
-  !press({ ctrlKey: true, target: null }) && calls === 0,
-);
-calls = 0;
-check('Windows/Linux: Win+D is not taken', !press({ metaKey: true }) && calls === 0);
-nav.platform = 'MacIntel';
-calls = 0;
-check('Cmd+D (Mac) opens the daily note', press({ metaKey: true }) && calls === 1);
-calls = 0;
-check(
-  'CANARY: Mac: Ctrl+D is left alone (Cmd is the shortcut there)',
-  !press({ ctrlKey: true }) && calls === 0,
-);
-nav.platform = 'Win32';
-check(
-  'the tooltip names the shortcut',
-  /Ctrl\+D/.test(VI['vault.daily']) && /Cmd\+D/.test(EN['vault.daily']),
+  'both tooltips mention the shortcut',
+  /Ctrl\+D/.test(DICT_VI['vault.daily']) && /Cmd\+D/.test(DICT_EN['vault.daily']),
 );
 
-// ============================================================
-// 3. Dictionary
-// ============================================================
-for (const k of ['vault.daily', 'cs.vt_daily_tasks', 'cs.vt_daily_notes', 'cs.vt_daily_fail']) {
-  check(`key ${k} exists in both vi and en`, k in VI && k in EN);
+// ---------- Part 3: dictionary keys ----------
+for (const key of ['vault.daily', 'cs.vt_daily_tasks', 'cs.vt_daily_notes', 'cs.vt_daily_fail']) {
+  check(`${key} is defined in vi and en`, key in DICT_VI && key in DICT_EN);
 }
 
 console.log('');
-if (fails.length) {
-  console.log('RED ' + fails.length + ' checks');
+if (failed.length) {
+  console.log('RED ' + failed.length + ' checks');
   process.exit(1);
 }
 console.log('All green.');

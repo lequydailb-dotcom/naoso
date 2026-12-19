@@ -1,22 +1,24 @@
-"""Đổi mật khẩu / tên đăng nhập của tài khoản quản trị.
+"""Changing the admin account's password or login name.
 
-    python tests/run.py doi_mat_khau      (KHÔNG mạng)
+Run offline with `python tests/run.py doi_mat_khau`.
 
-Lỗi thật (báo): điền tên đăng nhập + mật khẩu mới ở trang Tài khoản, bấm Lưu, và
-không có gì xảy ra. Nguyên nhân: dashboard gọi `/auth/setup` để ĐỔI mật khẩu, mà endpoint đó là
-đường CÔNG KHAI cho lần đầu tạo admin nên nó buộc phải trả 400 "Đã có tài khoản" - đúng như
-thiết kế của nó. Không có endpoint nào cho việc đổi cả.
+The reported bug: on the Account page you typed a new login name and password, pressed Save, and
+nothing happened. The dashboard was calling `/auth/setup` to CHANGE the password, but that route
+is the PUBLIC first run path that creates the admin, so it must answer 400 "Đã có tài khoản" once
+an account exists, exactly as designed. There was simply no route for changing it.
 
-File này canh cái đường mới (`/auth/password`) và bốn thứ dễ làm sai quanh nó:
+This file guards the new route (`/auth/password`) and four easy mistakes around it:
 
-1. **Nuốt mất 2FA.** `cfg["auth"]` chứa cả cấu hình TOTP. Gán đè nguyên cục khi đổi mật khẩu là
-   lặng lẽ tắt xác thực 2 lớp đúng lúc người ta tưởng mình vừa siết bảo mật.
-2. **Phiên cũ sống tiếp.** Đổi mật khẩu mà không hạ phiên cũ thì cái phiên người ta muốn đuổi
-   (máy công ty, trình duyệt người khác) vẫn vào được thêm 30 ngày.
-3. **Tự khoá mình.** Hạ hết phiên mà quên cấp lại cho chính máy đang thao tác thì vừa bấm Lưu
-   xong là văng ra màn đăng nhập.
-4. **Cửa sau qua /settings.** Nhánh `section=password` cũ không đòi mật khẩu hiện tại và nhận
-   cả token API scope `full` - một token rò ra là đổi được mật khẩu chủ máy.
+1. **Losing 2FA.** `cfg["auth"]` also carries the TOTP setup. Overwriting the whole block on a
+   password change quietly turns two factor login off right when the owner thinks they tightened
+   security.
+2. **Old sessions live on.** Without revoking old sessions, the session the owner wanted to kick
+   out (an office PC, someone else's browser) keeps working for another 30 days.
+3. **Locking yourself out.** Revoking every session but forgetting to issue a new one for the
+   machine doing the change throws the owner to the login screen right after Save.
+4. **A back door through /settings.** The old `section=password` branch did not ask for the
+   current password and accepted `full` scope API tokens, so one leaked token could take over the
+   owner's account.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -33,178 +35,187 @@ import config as c  # noqa: E402
 import main  # noqa: E402
 import totp  # noqa: E402
 
-_fails = []
+OLD_PW = 'matkhau123'
+NEW_PW = 'matkhaumoi456'
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-cl = TestClient(main.app)
+client = TestClient(main.app)
 
 
-def P(path, **d):
-    return cl.post(path, data=d)
+def post_form(path, **fields):
+    return client.post(path, data=fields)
 
 
-def dat_tai_khoan(user='admin', pw='matkhau123'):
-    cfg = c.read_settings()
-    cfg['auth'] = {'username': user, **dict(zip(('password_hash', 'salt'), c.hash_password(pw)))}
-    c.write_settings(cfg)
+def change(**fields):
+    return post_form('/auth/password', **fields)
+
+
+def fresh_account(user='admin', password=OLD_PW):
+    """Reset the admin to a known login, drop every session and sign this client back in."""
+    settings = c.read_settings()
+    digest, salt = c.hash_password(password)
+    settings['auth'] = {'username': user, 'password_hash': digest, 'salt': salt}
+    c.write_settings(settings)
     c.clear_sessions()
-    cl.cookies.clear()
-    P('/auth/login', username=user, password=pw)
+    client.cookies.clear()
+    post_form('/auth/login', username=user, password=password)
 
 
-# ============================================================
-# 1. Chính cái lỗi được báo: đổi mật khẩu phải ĂN
-# ============================================================
-dat_tai_khoan()
-_r = P('/auth/password', current_password='matkhau123', username='quanly', password='matkhaumoi456')
-check('đổi mật khẩu + tên đăng nhập -> ok', _r.status_code == 200 and _r.json().get('ok') is True)
-check('mật khẩu MỚI vào được', c.verify_password('matkhaumoi456') is True)
-check('mật khẩu CŨ hết tác dụng', c.verify_password('matkhau123') is False)
-check('tên đăng nhập đã đổi', c.read_settings()['auth']['username'] == 'quanly')
+def between(text, start, end):
+    """The slice of `text` from marker `start` up to marker `end`."""
+    return text[text.index(start) : text.index(end)]
 
-# CANARY của chính lỗi cũ: /auth/setup là đường LẦN ĐẦU, nó PHẢI từ chối khi đã có tài khoản.
-# Đó không phải bug của nó - bug là dashboard gọi nhầm sang đó để đổi.
+
+def read_dashboard(name):
+    return (ROOT / 'dashboard' / name).read_text(encoding='utf-8')
+
+
+# -- 1. The reported bug itself: a change must take effect --
+fresh_account()
+reply = change(current_password=OLD_PW, username='quanly', password=NEW_PW)
 check(
-    'CANARY: /auth/setup vẫn từ chối khi đã có tài khoản (đường lần-đầu, không phải đường đổi)',
-    P('/auth/setup', username='ke_la', password='chiemquyen123').status_code == 400,
+    'password and login name change returns ok',
+    reply.status_code == 200 and reply.json().get('ok') is True,
 )
-check('và không đổi được gì qua đường đó', c.verify_password('chiemquyen123') is False)
+check('the NEW password works', c.verify_password(NEW_PW) is True)
+check('the OLD password no longer works', c.verify_password(OLD_PW) is False)
+check('the login name was changed', c.read_settings()['auth']['username'] == 'quanly')
 
-# ============================================================
-# 2. Đòi mật khẩu hiện tại
-# ============================================================
-dat_tai_khoan()
+# Canary for the old bug: /auth/setup is the first run path and MUST refuse once an account
+# exists. That refusal is correct; the bug was the dashboard calling it to change things.
+setup_reply = post_form('/auth/setup', username='ke_la', password='chiemquyen123')
 check(
-    'sai mật khẩu hiện tại -> 401',
-    P('/auth/password', current_password='sai', password='matkhaumoi456').status_code == 401,
+    'CANARY: /auth/setup still refuses when an account exists (first run only)',
+    setup_reply.status_code == 400,
 )
-check('và mật khẩu KHÔNG đổi', c.verify_password('matkhau123') is True)
-check(
-    'thiếu mật khẩu hiện tại -> 401',
-    P('/auth/password', password='matkhaumoi456').status_code == 401,
-)
-check(
-    'mật khẩu mới quá ngắn -> 400 (cùng rào 8 ký tự với /auth/setup)',
-    P('/auth/password', current_password='matkhau123', password='ngan12').status_code == 400,
-)
-check(
-    'không gửi gì để đổi -> 400',
-    P('/auth/password', current_password='matkhau123').status_code == 400,
-)
-check('sau mấy lần hỏng, mật khẩu vẫn nguyên', c.verify_password('matkhau123') is True)
+check('and nothing was changed through it', c.verify_password('chiemquyen123') is False)
 
-# Đổi MỖI tên đăng nhập (để trống mật khẩu mới) - vẫn phải có mật khẩu hiện tại.
-_r = P('/auth/password', current_password='matkhau123', username='  sepca  ')
-check('đổi mỗi tên đăng nhập -> ok', _r.json().get('ok') is True)
-check('tên được cắt khoảng trắng', c.read_settings()['auth']['username'] == 'sepca')
-check('mật khẩu giữ nguyên khi chỉ đổi tên', c.verify_password('matkhau123') is True)
+# -- 2. The current password is required --
+fresh_account()
+check(
+    'wrong current password gives 401',
+    change(current_password='sai', password=NEW_PW).status_code == 401,
+)
+check('and the password did NOT change', c.verify_password(OLD_PW) is True)
+check('missing current password gives 401', change(password=NEW_PW).status_code == 401)
+check(
+    'a new password under 8 characters gives 400 (same bar as /auth/setup)',
+    change(current_password=OLD_PW, password='ngan12').status_code == 400,
+)
+check('nothing to change gives 400', change(current_password=OLD_PW).status_code == 400)
+check('after all the failed tries the password is untouched', c.verify_password(OLD_PW) is True)
 
-# ============================================================
-# 3. KHÔNG được nuốt 2FA khi đổi mật khẩu
-# ============================================================
-dat_tai_khoan()
-_ma = totp.sinh_ma_khoi_phuc()
-c.totp_set(secret=totp.sinh_secret(), enabled=True, recovery=_ma)
-check('dựng sẵn 2FA đang bật', c.totp_enabled() is True)
-_sec_cu = c.totp_secret()
-P('/auth/password', current_password='matkhau123', password='matkhaumoi456')
-check('CANARY: đổi mật khẩu KHÔNG tắt xác thực 2 lớp', c.totp_enabled() is True)
-check('secret TOTP còn nguyên (app Authenticator không phải quét lại)', c.totp_secret() == _sec_cu)
-check('mã khôi phục còn nguyên', c.totp_recovery_left() == 10)
+# Changing only the login name (new password left blank) still needs the current password.
+reply = change(current_password=OLD_PW, username='  sepca  ')
+check('changing only the login name returns ok', reply.json().get('ok') is True)
+check('the name is stripped of spaces', c.read_settings()['auth']['username'] == 'sepca')
+check('the password stays when only the name changes', c.verify_password(OLD_PW) is True)
+
+# -- 3. A password change must NOT drop 2FA --
+fresh_account()
+c.totp_set(secret=totp.sinh_secret(), enabled=True, recovery=totp.sinh_ma_khoi_phuc())
+check('2FA is switched on for the test', c.totp_enabled() is True)
+secret_before = c.totp_secret()
+change(current_password=OLD_PW, password=NEW_PW)
+check('CANARY: changing the password does NOT switch 2FA off', c.totp_enabled() is True)
+check(
+    'the TOTP secret is unchanged (no new scan in the Authenticator app)',
+    c.totp_secret() == secret_before,
+)
+check('the recovery codes are unchanged', c.totp_recovery_left() == 10)
 c.totp_tat()
 
-# ============================================================
-# 4. Phiên: hạ phiên cũ, giữ phiên đang thao tác
-# ============================================================
-dat_tai_khoan()
-_phien_may_khac = c.new_session()
-check('dựng sẵn một phiên của máy khác', c.valid_session(_phien_may_khac) is True)
-_r = P('/auth/password', current_password='matkhau123', password='matkhaumoi456')
+# -- 4. Sessions: other machines are logged out, this one is kept --
+fresh_account()
+other_machine = c.new_session()
+check('a session for another machine is set up', c.valid_session(other_machine) is True)
+reply = change(current_password=OLD_PW, password=NEW_PW)
 check(
-    'CANARY: phiên của máy KHÁC bị hạ (nếu không, đổi mật khẩu chẳng đuổi được ai)',
-    c.valid_session(_phien_may_khac) is False,
+    "CANARY: the OTHER machine's session is revoked (else a change evicts nobody)",
+    c.valid_session(other_machine) is False,
 )
 check(
-    'máy đang thao tác được cấp phiên MỚI ngay (không tự khoá mình)', 'naota_session' in _r.cookies
+    'the machine doing the change gets a NEW session at once (no self lockout)',
+    'naota_session' in reply.cookies,
 )
 check(
-    'và dùng được luôn, không văng ra màn đăng nhập',
-    cl.get('/auth/status').json().get('authed') is True,
+    'and it works straight away, no bounce to the login screen',
+    client.get('/auth/status').json().get('authed') is True,
 )
 
-# Đổi mỗi tên đăng nhập thì KHÔNG cần hạ phiên - credential vào máy chưa đổi.
-_phien = c.new_session()
-P('/auth/password', current_password='matkhaumoi456', username='admin')
-check('đổi mỗi tên đăng nhập thì không hạ phiên của máy khác', c.valid_session(_phien) is True)
+# A login name change alone keeps sessions: the credential that let them in is the same.
+kept_session = c.new_session()
+change(current_password=NEW_PW, username='admin')
+check("a name only change keeps the other machine's session", c.valid_session(kept_session) is True)
 
-# ============================================================
-# 5. Không có cửa sau: /settings section=password
-# ============================================================
-dat_tai_khoan()
-_r = cl.post(
-    '/settings', data={'section': 'password', 'data': json.dumps({'new_password': 'cuasau123456'})}
-)
-check('CANARY: /settings section=password KHÔNG đổi được mật khẩu nữa', _r.status_code == 400)
+# -- 5. No back door: /settings section=password --
+fresh_account()
+back_door = {'section': 'password', 'data': json.dumps({'new_password': 'cuasau123456'})}
 check(
-    'mật khẩu vẫn là cái cũ',
-    c.verify_password('matkhau123') is True and c.verify_password('cuasau123456') is False,
-)
-
-_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-_khoi_settings = _src[
-    _src.index('def _refuse_password_settings(') : _src.index('_SETTINGS_WRITERS = {')
-]
-check('CANARY: nhánh đó không còn băm mật khẩu nào cả', 'hash_password' not in _khoi_settings)
-
-# Endpoint đổi mật khẩu phải đòi SESSION trình duyệt, không nhận token API - cùng lý do với
-# /auth/tokens và /auth/2fa/*: token rò ra không được phép biến thành chiếm tài khoản.
-_khoi_pw = _src[_src.index('@app.post("/auth/password")') : _src.index('@app.get("/auth/tokens")')]
-check('CANARY: /auth/password đòi session trình duyệt', '_doi_phien_that(request)' in _khoi_pw)
-check(
-    'CANARY: /auth/password KHÔNG nằm trong danh sách miễn đăng nhập',
-    '/auth/password'
-    not in _src[_src.index('_AUTH_PUBLIC_EXACT = ') : _src.index('_AUTH_PUBLIC_EXACT = ') + 400],
-)
-
-# ============================================================
-# 6. Dashboard đã nối đúng đường (cả HAI bề mặt tài khoản)
-# ============================================================
-_console = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-_app = (ROOT / 'dashboard' / 'app.js').read_text(encoding='utf-8')
-_html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-
-check(
-    'trang Tài khoản gọi /auth/password',
-    '"/auth/password"' in _console or "'/auth/password'" in _console,
-)
-check('và có ô nhập mật khẩu hiện tại', 'id="acCur"' in _console)
-check('khối tài khoản trong trang Cài đặt cũng gọi /auth/password', "'/auth/password'" in _app)
-check('index.html có ô mật khẩu hiện tại cho khối đó', 'id="setAuthCur"' in _html)
-
-# Khối #quickSet được NHÚNG sang trang Cài đặt của console mà không đi qua openSettings(), nên
-# _settingsCache rỗng ở đó. Đọc trạng thái từ cache là đi nhầm nhánh "đặt lần đầu" -> 400 câm.
-check(
-    'CANARY: nút Lưu đọc trạng thái TƯƠI, không tin _settingsCache',
-    '_settingsCache && _settingsCache.auth' not in _app
-    and 'settingsSnapshot && settingsSnapshot.auth' not in _app,
+    'CANARY: /settings section=password can no longer change the password',
+    client.post('/settings', data=back_door).status_code == 400,
 )
 check(
-    'console.js gọi hàm đổ trạng thái tài khoản khi mở trang Cài đặt',
-    '__naotaRefreshAuthRow' in _console and '__naotaRefreshAuthRow' in _app,
+    'the password is still the old one',
+    c.verify_password(OLD_PW) is True and c.verify_password('cuasau123456') is False,
 )
 
-# Rào tối thiểu 8 ký tự phải giống nhau ở giao diện và server, nếu không người dùng gõ 5 ký tự
-# rồi ăn lỗi từ server mà chẳng hiểu vì sao.
-check("CANARY: giao diện không còn nói 'tối thiểu 4 ký tự'", 'tối thiểu 4 ký tự' not in _console)
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+refuse_block = between(main_source, 'def _refuse_password_settings(', '_SETTINGS_WRITERS = {')
+check('CANARY: that branch no longer hashes any password', 'hash_password' not in refuse_block)
+
+# The change route has to require a browser SESSION and turn API tokens away, for the same reason
+# as /auth/tokens and /auth/2fa/*: a leaked token must not become an account takeover.
+password_route = between(main_source, '@app.post("/auth/password")', '@app.get("/auth/tokens")')
+check(
+    'CANARY: /auth/password requires a browser session',
+    '_doi_phien_that(request)' in password_route,
+)
+public_start = main_source.index('_AUTH_PUBLIC_EXACT = ')
+public_list = main_source[public_start : public_start + 400]
+check(
+    'CANARY: /auth/password is NOT on the no login list',
+    '/auth/password' not in public_list,
+)
+
+# -- 6. Both account screens in the dashboard call the right route --
+console_js = read_dashboard('console.js')
+app_js = read_dashboard('app.js')
+index_html = read_dashboard('index.html')
+
+check(
+    'the Account page calls /auth/password',
+    '"/auth/password"' in console_js or "'/auth/password'" in console_js,
+)
+check('and has a current password field', 'id="acCur"' in console_js)
+check('the account block in Settings also calls /auth/password', "'/auth/password'" in app_js)
+check('index.html has the current password field for that block', 'id="setAuthCur"' in index_html)
+
+# The #quickSet block is EMBEDDED into the console Settings page without openSettings(), so
+# _settingsCache is empty there. Trusting the cache picks the "first setup" branch: a silent 400.
+check(
+    'CANARY: Save reads FRESH state, not _settingsCache',
+    '_settingsCache && _settingsCache.auth' not in app_js
+    and 'settingsSnapshot && settingsSnapshot.auth' not in app_js,
+)
+check(
+    'console.js refreshes the account row when Settings opens',
+    '__naotaRefreshAuthRow' in console_js and '__naotaRefreshAuthRow' in app_js,
+)
+
+# The 8 character minimum must match between UI and server, or a user types 5 characters and
+# gets a server error with no explanation.
+check("CANARY: the UI no longer says 'tối thiểu 4 ký tự'", 'tối thiểu 4 ký tự' not in console_js)
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} test HỎNG: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test doi_mat_khau đã qua.')

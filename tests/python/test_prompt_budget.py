@@ -1,21 +1,19 @@
-"""Budget guard for the fixed blocks that ride along with every chat turn.
+"""Size limits for the fixed text that is sent along with every chat turn.
 
     python tests/run.py prompt_budget
 
-Why it exists: `CLAUDE.md` grew from 21,479 to 26,505 characters (+23%) during the very
-weeks the adaptive runtime was being built to stop prompt growth, and nobody noticed because
-nothing was watching. Every character added to these blocks is a tax on every turn of every
-model.
+Background: while the adaptive runtime was being written precisely to stop the prompt from
+growing, `CLAUDE.md` went from 21,479 to 26,505 characters (+23%) and nobody saw it, because no
+check was in place. Each extra character here is paid again on every turn, for every model.
 
-The caps are grounded in arithmetic, not taste: Groq's free on_demand tier allows 12,000
-tokens per minute for `llama-3.3-70b-versatile`, and one Naota turn once sent 21,446 tokens,
-so it was rejected before it could answer. That is the problem this whole line of work set
-out to solve.
+The limits come from a calculation rather than preference. Groq's free on_demand tier lets
+`llama-3.3-70b-versatile` take 12,000 tokens per minute, and a single Naota turn once weighed
+21,446 tokens, so Groq turned it away before any answer. Fixing that was the goal of this work.
 
-Three caps, three different jobs:
-  1. `CLAUDE.md` - stop drift on the legacy path that runs today.
-  2. `CORE_CONTRACT` - protect what the compiled path achieved (it is what makes Groq usable).
-  3. Core tool schemas - protect what the lazy tool layer achieved.
+Each of the three limits guards something different:
+  1. `CLAUDE.md` keeps the legacy path, which is the live one today, from drifting upward.
+  2. `CORE_CONTRACT` keeps the gain of the compiled path, the reason Groq is usable at all.
+  3. The core tool schemas keep the gain of the lazy tool layer.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
@@ -26,17 +24,25 @@ import tempfile
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-budget-'))
 
-_failures = []
+failed_labels = []
 
 
 def check(label, passed, note=''):
-    print(('ok   ' if passed else 'FAIL ') + label + (('  ' + note) if note else ''))
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if note:
+        line += '  ' + note
+    print(line)
     if not passed:
-        _failures.append(label)
+        failed_labels.append(label)
+
+
+def within_limit(label, size, limit, note):
+    """One budget line: passes while `size` has not gone past `limit`."""
+    check(label, size <= limit, note)
 
 
 def approx_tokens(chars):
-    """Rough token estimate for mixed Vietnamese and English; good enough to police a cap."""
+    """Crude token count for mixed Vietnamese and English text, precise enough for a limit."""
     return int(chars / 3.5)
 
 
@@ -44,147 +50,143 @@ def json_size(items):
     return sum(len(json.dumps(item, ensure_ascii=False)) for item in items)
 
 
-# ============================================================
-# 1. CLAUDE.md, the system prompt of the legacy path
-# ============================================================
-# This cap is FROZEN. It used to be a number one could raise "with good reason", next to a
-# note saying the next time it is hit, cut content instead of raising it. That note was
-# ignored three times in a row (21,479 -> 26,505 -> 30,016 -> 33,600). Nobody acted in bad
-# faith; editing one number to turn the test green is simply easier than trimming text.
-# A comment is not a barrier.
-#
-# The real barrier is that this value must EQUAL `main.PROMPT_KERNEL_MAX_CHARS`, checked
-# just below. Raising the cap means editing two files and justifying it in both: enough
-# friction to make the editor stop and think.
-#
-# When the cap is hit, move a section OUT of the prompt instead of raising the number:
-# - material only a Claude Code session editing this repo needs goes to `docs/` (that is
-#   how "Dev conventions" left, keeping a one-line pointer and saving over 1,000 chars);
-# - know-how used occasionally rather than every turn goes into a skill under `skills/`,
-#   which the router loads only when it is actually called.
-# Both keep the capability and only change where it lives.
-#
-# Measurement notes. With `cl100k_base`, 33,369 characters came to 6,555 tokens (5.09 chars
-# per token): the English text has more characters yet fewer tokens than the older
-# Vietnamese one (about 8,576 by this file's own ratio, 30,016 / 3.5). `approx_tokens()`
-# is tuned for Vietnamese, so it overstates English by roughly 45%; do not split it into
-# per-language ratios, because it also measures the other sources here and they would no
-# longer be comparable. `cl100k_base` is OpenAI's tokenizer, not Claude's, so it is only
-# good for comparing two versions with the same ruler. To re-measure:
+def percent(part, whole):
+    return part * 100.0 / max(1, whole)
+
+
+# --- 1. CLAUDE.md, the system prompt used by the legacy path --------------------------------
+# This number does not move. It once could be raised "for a good reason", with a comment asking
+# the next person to trim text instead. That comment lost three times running (21,479 -> 26,505
+# -> 30,016 -> 33,600), not out of bad intent: changing one digit is just easier than cutting
+# prose, and a comment stops nobody.
+
+# What does stop people is that the value has to match `main.PROMPT_KERNEL_MAX_CHARS`, checked
+# right below. Raising it now means touching two files and defending it in both, which is
+# enough of a hurdle to make someone pause.
+
+# When the limit is reached, take a section out of the prompt rather than bumping the number:
+# - text that only a Claude Code session working on this repo needs belongs in `docs/` (the
+#   "Dev conventions" section left that way, leaving a one-line pointer and freeing 1,000+ chars);
+# - know-how needed now and then, not on every turn, becomes a skill under `skills/`, which the
+#   router only loads when it is called.
+# Either way nothing is lost; only its location changes.
+
+# About the numbers. Under `cl100k_base`, 33,369 characters were 6,555 tokens (5.09 chars per
+# token), so the English text is longer in characters but shorter in tokens than the earlier
+# Vietnamese one (about 8,576 by this file's own ratio, 30,016 / 3.5). `approx_tokens()` is
+# calibrated on Vietnamese and overcounts English by about 45%. Keep one ratio anyway: it also
+# measures the other sources below, which would otherwise stop being comparable.
+# `cl100k_base` belongs to OpenAI, not Claude, so treat it only as a common ruler between two
+# versions. To measure again:
 #     python -m pip install tiktoken
 #     python -c "import tiktoken; print(len(tiktoken.get_encoding('cl100k_base').encode(
 #         open('CLAUDE.md', encoding='utf-8').read())))"
-# The cap was lowered to 29,200 after four on-demand sections were condensed into pointers
-# to the naota-builder skill (CLAUDE.md 33,591 -> 28,599 chars, measured 12,361 -> about
-# 10,500 Claude tokens).
+# The limit came down to 29,200 once four rarely used sections were reduced to pointers into
+# the naota-builder skill (CLAUDE.md 33,591 -> 28,599 chars, from 12,361 to about 10,500 Claude
+# tokens).
 KERNEL_MAX_CHARS = 29_200
 
 claude_md = (ROOT / 'CLAUDE.md').read_text(encoding='utf-8')
-check(
-    f'CLAUDE.md dưới trần {KERNEL_MAX_CHARS:,} ký tự',
-    len(claude_md) <= KERNEL_MAX_CHARS,
-    f'[hiện {len(claude_md):,} ký tự ~{approx_tokens(len(claude_md)):,} token, '
-    f'còn {KERNEL_MAX_CHARS - len(claude_md):,} ký tự]',
+kernel_size = len(claude_md)
+within_limit(
+    f'CLAUDE.md không vượt {KERNEL_MAX_CHARS:,} ký tự',
+    kernel_size,
+    KERNEL_MAX_CHARS,
+    f'[hiện {kernel_size:,} ký tự ~{approx_tokens(kernel_size):,} token, '
+    f'còn {KERNEL_MAX_CHARS - kernel_size:,} ký tự]',
 )
 
-# "Dev conventions" was moved out of the prompt (it only serves sessions editing this repo,
-# never a Naota user), leaving a pointer in CLAUDE.md. These two canaries keep that pointer
-# honest: deleting or renaming the target without updating CLAUDE.md turns them red.
-DEV_CONVENTIONS = ROOT / 'docs' / 'quy-uoc-dev.md'
-check('CLAUDE.md còn trỏ sang file quy ước dev', 'docs/quy-uoc-dev.md' in claude_md)
+# "Dev conventions" now lives outside the prompt, because it serves repo editors and never a
+# Naota user; CLAUDE.md keeps a pointer to it. These two guards fail as soon as the target is
+# removed or renamed without CLAUDE.md following.
+dev_rules_file = ROOT / 'docs' / 'quy-uoc-dev.md'
+check('CLAUDE.md vẫn có dòng trỏ tới quy ước dev', 'docs/quy-uoc-dev.md' in claude_md)
 check(
-    'file quy ước dev có thật và còn luật đặt xí chỗ số phiên bản',
-    DEV_CONVENTIONS.exists() and 'xí chỗ' in DEV_CONVENTIONS.read_text(encoding='utf-8'),
+    'quy ước dev tồn tại và vẫn giữ luật xí chỗ số phiên bản',
+    dev_rules_file.exists() and 'xí chỗ' in dev_rules_file.read_text(encoding='utf-8'),
 )
 
-# ------------------------------------------------------------
-# 1b. The cap is frozen, and the real total is measured
-# ------------------------------------------------------------
+# --- 1b. The frozen limit, plus a measurement of the real total ------------------------------
 import main  # noqa: E402
 
 check(
-    'trần trong code và trần trong test vẫn khớp nhau',
+    'trần ở main.py bằng đúng trần ở test này',
     main.PROMPT_KERNEL_MAX_CHARS == KERNEL_MAX_CHARS,
-    f'[main.PROMPT_KERNEL_MAX_CHARS={main.PROMPT_KERNEL_MAX_CHARS:,}, '
-    f'test KERNEL_MAX_CHARS={KERNEL_MAX_CHARS:,}]',
+    f'[main.py {main.PROMPT_KERNEL_MAX_CHARS:,}, test {KERNEL_MAX_CHARS:,}]',
 )
 
-# More important than the kernel cap: the TOTAL fixed characters sent with each turn. The
-# kernel is only one of about seven blocks joined into the system prompt, and it used to be
-# the only one anybody watched, so CLAUDE.md was trimmed by hundreds of characters while the
-# channel block quietly took over 7,000. `do_phan_bo_prompt` assembles the real prompt and
-# counts it, so these numbers are measured, not summed estimates.
+# The total matters more than the kernel. The kernel is one of roughly seven blocks that make
+# up the system prompt, and for a long time it was the only one watched: CLAUDE.md shrank by a
+# few hundred characters while the channel block silently passed 7,000. `do_phan_bo_prompt`
+# builds the actual prompt and measures it, so the figures are real, not added-up guesses.
 PROMPT_TOTAL_MAX_CHARS = 50_000
 
-breakdown = main.do_phan_bo_prompt('brain')
-check('đo được bảng phân bổ prompt', 'loi' not in breakdown, str(breakdown.get('loi', '')))
+report = main.do_phan_bo_prompt('brain')
+check('lấy được bảng phân bổ prompt', 'loi' not in report, str(report.get('loi', '')))
 
-if 'loi' not in breakdown:
-    total_chars = breakdown['tong_ky_tu']
-    kernel_chars = breakdown['nhan_ky_tu']
+if 'loi' not in report:
+    total_chars = report['tong_ky_tu']
+    kernel_chars = report['nhan_ky_tu']
     print(
-        f'      {kernel_chars:>7,}  '
-        f'{kernel_chars * 100.0 / max(1, total_chars):>5.1f}%  '
-        f'NHÂN PROMPT (CLAUDE.md)'
+        f'      {kernel_chars:>7,}  {percent(kernel_chars, total_chars):>5.1f}%  NHÂN PROMPT (CLAUDE.md)'
     )
-    for block in breakdown['khoi']:
+    for block in report['khoi']:
         print(f'      {block["ky_tu"]:>7,}  {block["phan_tram"]:>5}%  {block["ten"][:58]}')
 
-    check(
-        f'tổng prompt cố định dưới trần {PROMPT_TOTAL_MAX_CHARS:,} ký tự',
-        total_chars <= PROMPT_TOTAL_MAX_CHARS,
-        f'[hiện {total_chars:,} ký tự ~{breakdown["tong_token_uoc"]:,} token, '
+    within_limit(
+        f'cả prompt cố định không vượt {PROMPT_TOTAL_MAX_CHARS:,} ký tự',
+        total_chars,
+        PROMPT_TOTAL_MAX_CHARS,
+        f'[hiện {total_chars:,} ký tự ~{report["tong_token_uoc"]:,} token, '
         f'còn {PROMPT_TOTAL_MAX_CHARS - total_chars:,} ký tự]',
     )
-    # Self-check of the measurement: a block added with an unexpected heading style would be
-    # silently counted into its neighbour, and only a mismatch in the sum reveals that.
-    summed = kernel_chars + sum(block['ky_tu'] for block in breakdown['khoi'])
+    # The measurement checks itself: a new block with an unusual heading would be folded into
+    # its neighbour without a trace, and only the sum disagreeing exposes it.
+    block_sum = kernel_chars + sum(block['ky_tu'] for block in report['khoi'])
     check(
-        'bảng phân bổ cộng lại đúng bằng tổng (không khối nào rơi mất)',
-        summed == total_chars,
-        f'[cộng {summed:,} vs tổng {total_chars:,}]',
+        'các dòng của bảng cộng lại khớp tổng (không sót khối nào)',
+        block_sum == total_chars,
+        f'[cộng {block_sum:,} vs tổng {total_chars:,}]',
     )
-    # The kernel row must be CLAUDE.md itself, give or take the newline joining the next
-    # block. A bigger gap means the heading split misjudged where the kernel ends.
+    # The kernel row should be CLAUDE.md plus at most the joining newline. A larger gap means
+    # the heading split put the end of the kernel in the wrong place.
     check(
-        "phần 'nhân' trong bảng đúng là CLAUDE.md",
-        abs(kernel_chars - len(claude_md)) <= 4,
-        f'[bảng {kernel_chars:,} vs file {len(claude_md):,}]',
+        'dòng nhân của bảng chính là CLAUDE.md',
+        abs(kernel_chars - kernel_size) <= 4,
+        f'[bảng {kernel_chars:,} vs file {kernel_size:,}]',
     )
 
-# ============================================================
-# 2. CORE_CONTRACT, the compiled path's core prompt (replaces CLAUDE.md under the canary)
-# ============================================================
-# The most important cap in this file: CORE_CONTRACT stands in for CLAUDE.md when
-# context_sources is on, and it is what lets TPM-limited models work at all. If it bloats,
-# the compiled path loses its reason to exist.
+# --- 2. CORE_CONTRACT, which replaces CLAUDE.md on the compiled path -------------------------
+# The key limit of this file. With context_sources on, CORE_CONTRACT takes the place of
+# CLAUDE.md, and it is what lets models with a tight TPM work. A bloated contract would make
+# the compiled path pointless.
 CORE_CONTRACT_MAX_CHARS = 2_000
 
 import context_compiler  # noqa: E402
 
-core_contract = context_compiler.CORE_CONTRACT
-check(
-    f'CORE_CONTRACT dưới trần {CORE_CONTRACT_MAX_CHARS:,} ký tự',
-    len(core_contract) <= CORE_CONTRACT_MAX_CHARS,
-    f'[hiện {len(core_contract):,} ký tự ~{approx_tokens(len(core_contract)):,} token]',
+contract = context_compiler.CORE_CONTRACT
+within_limit(
+    f'CORE_CONTRACT không vượt {CORE_CONTRACT_MAX_CHARS:,} ký tự',
+    len(contract),
+    CORE_CONTRACT_MAX_CHARS,
+    f'[hiện {len(contract):,} ký tự ~{approx_tokens(len(contract)):,} token]',
 )
 
-# Also pin the RATIO, so the rule stays meaningful if CLAUDE.md is slimmed later: the
-# compiled path must be far smaller than the legacy one or turning the canary on saves nothing.
-contract_ratio = len(core_contract) / max(1, len(claude_md))
-check(
-    'đường biên dịch nhỏ hơn legacy ít nhất 10 lần',
-    contract_ratio <= 0.10,
-    f'[CORE_CONTRACT bằng {contract_ratio * 100:.1f}% CLAUDE.md, '
-    f'tiết kiệm {(1 - contract_ratio) * 100:.0f}%]',
+# A ratio as well, so the rule still bites if CLAUDE.md gets slimmer later: the compiled path
+# must stay much smaller than the legacy one, or switching the canary on would save nothing.
+size_ratio = len(contract) / max(1, kernel_size)
+within_limit(
+    'đường biên dịch nhẹ hơn đường cũ từ 10 lần trở lên',
+    size_ratio,
+    0.10,
+    f'[CORE_CONTRACT bằng {size_ratio * 100:.1f}% CLAUDE.md, '
+    f'tiết kiệm {(1 - size_ratio) * 100:.0f}%]',
 )
 
-# ============================================================
-# 3. Tool schemas shown up front, after the lazy layer
-# ============================================================
-# Before the lazy layer, 26 tools weighing about 17,000 characters went into every request.
-# This cap keeps the core group from creeping back, whether by adding to CORE_TOOL_FNS or by
-# a core tool's description growing with how many things the user plugs in.
+# --- 3. Tool schemas shown up front once the lazy layer applies -------------------------------
+# Without the lazy layer every request carried 26 tools, roughly 17,000 characters. This limit
+# stops the core group from growing back, either through new CORE_TOOL_FNS entries or through
+# a core tool description that grows with the number of things a user connects.
 CORE_TOOLS_MAX_CHARS = 3_000
 
 import mcp_hub  # noqa: E402
@@ -192,59 +194,57 @@ import config  # noqa: E402
 
 
 def make_vault_with_skills(count=30):
-    """A vault with `count` skills carrying long descriptions, like a real brain does."""
+    """Build a vault holding `count` skills with long descriptions, as a real brain would."""
     vault = tempfile.mkdtemp(prefix='naota-budget-vault-')
-    os.makedirs(os.path.join(vault, 'skills'), exist_ok=True)
-    description = 'mô tả skill dài để giống thật ' * 4
-    for number in range(count):
-        skill_dir = os.path.join(vault, 'skills', f'skill-{number:02d}')
-        os.makedirs(skill_dir, exist_ok=True)
-        with open(os.path.join(skill_dir, 'SKILL.md'), 'w', encoding='utf-8') as handle:
-            handle.write(
-                f'---\nname: skill {number:02d}\ndescription: '
-                + description
-                + '\ngroup: Test\n---\nnội dung\n'
-            )
+    skills_root = os.path.join(vault, 'skills')
+    os.makedirs(skills_root, exist_ok=True)
+    long_text = 'mô tả skill dài để giống thật ' * 4
+    for index in range(count):
+        folder = os.path.join(skills_root, f'skill-{index:02d}')
+        os.makedirs(folder, exist_ok=True)
+        front_matter = f'---\nname: skill {index:02d}\ndescription: {long_text}\ngroup: Test\n---\n'
+        with open(os.path.join(folder, 'SKILL.md'), 'w', encoding='utf-8') as handle:
+            handle.write(front_matter + 'nội dung\n')
     return vault
 
 
-all_tools, tool_routes = mcp_hub._builtin_tools('full', make_vault_with_skills())
-eager_chars = json_size(all_tools)
+every_tool, tool_routes = mcp_hub._builtin_tools('full', make_vault_with_skills())
+eager_chars = json_size(every_tool)
 
 config.read_settings = lambda: {'mcp': {'lazy_tools': True}}  # type: ignore[assignment]
-lazy_tools, _ = mcp_hub._apply_lazy(all_tools, tool_routes)
-lazy_chars = json_size(lazy_tools)
+shown_tools, _ = mcp_hub._apply_lazy(every_tool, tool_routes)
+lazy_chars = json_size(shown_tools)
 
-check(
-    f'schema tool hiện thẳng dưới trần {CORE_TOOLS_MAX_CHARS:,} ký tự',
-    lazy_chars <= CORE_TOOLS_MAX_CHARS,
-    f'[hiện {lazy_chars:,} ký tự ~{approx_tokens(lazy_chars):,} token, {len(lazy_tools)} tool]',
+within_limit(
+    f'schema tool gửi ngay không vượt {CORE_TOOLS_MAX_CHARS:,} ký tự',
+    lazy_chars,
+    CORE_TOOLS_MAX_CHARS,
+    f'[hiện {lazy_chars:,} ký tự ~{approx_tokens(lazy_chars):,} token, {len(shown_tools)} tool]',
 )
 check(
-    'tầng lazy thật sự cắt được phần phình theo số skill',
+    'tầng lazy cắt được phần lớn lên theo số skill',
     lazy_chars < eager_chars,
     f'[{eager_chars:,} → {lazy_chars:,} ký tự, '
     f'giảm {(1 - lazy_chars / max(1, eager_chars)) * 100:.0f}%]',
 )
 
-# ============================================================
-# 4. The compiled path's fixed cost fits the tightest model
-# ============================================================
-# The point of the whole exercise: the compiled path's fixed blocks together must sit well
-# under Groq's free-tier limit and still leave room for the question, history and answer.
+# --- 4. The compiled path's fixed cost fits the strictest model -------------------------------
+# What all of this is for: the fixed blocks of the compiled path together must stay far below
+# Groq's free limit, leaving space for the question, the history and the reply.
 GROQ_FREE_TPM = 12_000
-COMPILED_FIXED_MAX_TOKENS = 3_000  # leaves over 9,000 tokens for the conversation itself
+COMPILED_FIXED_MAX_TOKENS = 3_000  # so more than 9,000 tokens remain for the conversation
 
-compiled_fixed_tokens = approx_tokens(len(core_contract) + lazy_chars)
-check(
-    f'chi phí cố định đường biên dịch dưới {COMPILED_FIXED_MAX_TOKENS:,} token',
-    compiled_fixed_tokens <= COMPILED_FIXED_MAX_TOKENS,
-    f'[hiện ~{compiled_fixed_tokens:,} token, còn ~{GROQ_FREE_TPM - compiled_fixed_tokens:,} '
-    f'token dưới hạn mức Groq miễn phí {GROQ_FREE_TPM:,} TPM]',
+fixed_tokens = approx_tokens(len(contract) + lazy_chars)
+within_limit(
+    f'phần cố định của đường biên dịch không vượt {COMPILED_FIXED_MAX_TOKENS:,} token',
+    fixed_tokens,
+    COMPILED_FIXED_MAX_TOKENS,
+    f'[hiện ~{fixed_tokens:,} token, còn ~{GROQ_FREE_TPM - fixed_tokens:,} '
+    f'token so với hạn mức Groq miễn phí {GROQ_FREE_TPM:,} TPM]',
 )
 
 print()
-if _failures:
-    print(f'THẤT BẠI {len(_failures)}: {_failures}')
+if failed_labels:
+    print(f'THẤT BẠI {len(failed_labels)}: {failed_labels}')
     sys.exit(1)
 print('OK - test_prompt_budget: tất cả pass')

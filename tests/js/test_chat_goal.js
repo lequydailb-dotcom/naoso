@@ -1,410 +1,455 @@
-/* Thanh mục tiêu và vòng đời của /goal: dashboard/chat-goal.js + phần /goal của chat-lenh.js. Chạy:
+/* Lệnh /goal: thanh mục tiêu (dashboard/chat-goal.js) và vòng đời mục tiêu (phần /goal trong
+ * dashboard/chat-lenh.js).
  *
  *     node tests/js/test_chat_goal.js
  *
- * Ghi nhận: một mục tiêu thì hiện thanh để bám theo, dừng hay xoá một chạm; nhiều mục tiêu thì có số
- * ở đầu, bấm xổ danh sách. Kiểm:
- *   1. hàm thuần: đồng hồ (tạm dừng thì đứng), định dạng giờ, chọn mục tiêu đứng trên thanh, kho localStorage;
- *   2. HTML của thanh: một mục tiêu không có ô số, hai mục tiêu có, nút đúng trạng thái, escape chữ của người dùng;
- *   3. vòng đời với khung chat giả: đặt mục tiêu ở chat mới, vòng tiếp, rời chat thì CHỜ (không tắt), quay lại thì
- *      chạy tiếp, bấm Dừng thì tạm dừng, chạy tiếp, gõ chen ngang, xoá, đạt mục tiêu, trần vòng sau tải lại trang.
+ * Cách hiển thị: có một mục tiêu thì thanh hiện mục tiêu đó kèm nút dừng và xoá; có từ hai mục
+ * tiêu trở lên thì đầu thanh có ô đếm, bấm vào mới xổ danh sách. Bốn phần kiểm:
+ *   1. Hàm thuần: đồng hồ (đứng yên khi tạm dừng), cách viết giờ, chọn mục tiêu đứng trên thanh,
+ *      lưu và đọc lại từ localStorage.
+ *   2. HTML của thanh: ô đếm chỉ có khi từ hai mục tiêu, nút theo đúng trạng thái, chữ người dùng
+ *      được escape.
+ *   3. Vòng đời trên một khung chat giả: đặt ở chat mới, vòng kế, rời chat thì mục tiêu chờ chứ
+ *      không tắt, quay lại thì đi tiếp, bấm Dừng, chạy tiếp, gõ chen giữa chừng, xoá, đạt mục tiêu,
+ *      trần số vòng sau khi tải lại trang.
+ *   4. Chỗ nối trong app.js, index.html, console.js.
  */
 const fs = require('fs');
 const path = require('path');
 
-const ROOT = path.resolve(__dirname, '../..');
-let fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+const REPO = path.resolve(__dirname, '../..');
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
 
-const G = require('../../dashboard/chat-goal.js');
+const Goals = require('../../dashboard/chat-goal.js');
 
-// ---- 1. hàm thuần ----
-check(
-  'giờ: 3h 39m 9s như thanh của Codex',
-  G.dinhDangThoiGian((3 * 3600 + 39 * 60 + 9) * 1000) === '3h 39m 9s',
-);
-check(
-  'giờ: phút và giây',
-  G.dinhDangThoiGian(12 * 60000 + 3000) === '12m 3s' &&
-    G.dinhDangThoiGian(45000) === '45s' &&
-    G.dinhDangThoiGian(-5) === '0s',
-);
-const g0 = G.taoMucTieu({ sid: 's1', dk: 'Đối soát đơn', toiDa: 5 }, 1000);
-check('mới tạo: đang chạy, vòng 1', g0.state === 'running' && g0.vong === 1 && g0.sid === 's1');
-check('đồng hồ chạy', G.thoiGian(g0, 61000) === 60000);
-G.tamDung(g0, 61000);
-check('tạm dừng thì đồng hồ đứng', g0.state === 'paused' && G.thoiGian(g0, 999999) === 60000);
-G.chayLai(g0, 100000);
-check(
-  'chạy lại thì đồng hồ đi tiếp từ chỗ dừng',
-  g0.state === 'running' && G.thoiGian(g0, 110000) === 70000,
-);
-check(
-  'tạm dừng hai lần không cộng dồn',
-  G.tamDung(g0, 120000) === true &&
-    G.tamDung(g0, 130000) === false &&
-    G.thoiGian(g0, 140000) === 80000,
-);
-const ga = G.taoMucTieu({ sid: 'a', dk: 'A' }, 10),
-  gb = G.taoMucTieu({ sid: 'b', dk: 'B' }, 20);
-check('thanh: mục tiêu của chat đang mở đứng trước', G.chonChinh([ga, gb], 'a') === ga);
-check(
-  'thanh: chat đang mở không có mục tiêu thì lấy cái mới nhất',
-  G.chonChinh([ga, gb], 'zz') === gb && G.chonChinh([], 'a') === null,
-);
-check(
-  'trạng thái hiện: chạy ở chat khác là đang chờ',
-  G.trangThaiHien(ga, 'b') === 'waiting' && G.trangThaiHien(ga, 'a') === 'running',
-);
-const raw = G.veKho([g0, ga, G.taoMucTieu({ sid: null, dk: 'chưa có id' })], 140000);
-const doc = G.tuKho(raw);
-check('kho: mục tiêu chưa có id phiên không lưu', doc.length === 2);
-check(
-  'kho: tải lại trang thì mục tiêu đang chạy thành tạm dừng, vòng sau đi luôn khi chạy tiếp',
-  doc.every((x) => x.state === 'paused' && x.tiepNgay === true),
-);
-check('kho: giữ vòng, phần còn thiếu, giờ đã chạy', doc[0].id === g0.id && doc[0].daChay === 80000);
-check(
-  'kho: hỏng thì rỗng',
-  G.tuKho('{x').length === 0 && G.tuKho('{"a":1}').length === 0 && G.tuKho(null).length === 0,
-);
+// ===== Phần 1: hàm thuần =====
+function partPureFunctions() {
+  check(
+    'giờ viết dạng 3h 39m 9s, giống thanh của Codex',
+    Goals.dinhDangThoiGian((3 * 3600 + 39 * 60 + 9) * 1000) === '3h 39m 9s',
+  );
+  check(
+    'dưới một giờ chỉ còn phút và giây, số âm thành 0s',
+    Goals.dinhDangThoiGian(12 * 60000 + 3000) === '12m 3s' &&
+      Goals.dinhDangThoiGian(45000) === '45s' &&
+      Goals.dinhDangThoiGian(-5) === '0s',
+  );
 
-// ---- 2. HTML ----
-const one = G.barHtml([ga], 'a', 100, {});
-check(
-  'một mục tiêu: không có ô số',
-  !one.includes('gb-count') &&
-    one.includes('gb-txt') &&
-    one.includes('data-act="del"') &&
-    one.includes('data-act="pause"'),
-);
-check(
-  'một mục tiêu: nhãn đang theo đuổi + đồng hồ',
-  one.includes('Đang theo đuổi mục tiêu') && one.includes('data-gt="' + ga.id + '"'),
-);
-const two = G.barHtml([ga, gb], 'a', 100, { xo: true });
-check(
-  'hai mục tiêu: ô số 2 ở đầu, danh sách xổ đủ hai dòng',
-  two.includes('class="gb-count"') &&
-    />2<\/button>/.test(two) &&
-    (two.match(/class="gb-item /g) || []).length === 2,
-);
-check(
-  'danh sách không xổ thì không có khung',
-  !G.barHtml([ga, gb], 'a', 100, {}).includes('gb-pop'),
-);
-G.tamDung(gb, 100);
-check(
-  'tạm dừng: nút chạy tiếp thay nút tạm dừng',
-  G.barHtml([gb], 'b', 100, {}).includes('data-act="resume"'),
-);
-check(
-  'chat khác: bấm vào mục tiêu là mở chat của nó',
-  G.barHtml([ga], 'zz', 100, {}).includes('class="gb-main" data-act="open"'),
-);
-check(
-  'chi tiết: chữ đầy đủ, vòng, gợi ý mở chat khi đang chờ',
-  (() => {
-    const h = G.barHtml([ga], 'zz', 100, { mo: true });
-    return h.includes('gb-detail') && h.includes('Vòng 1/5') && h.includes('gb-open');
-  })(),
-);
-check(
-  'escape chữ mục tiêu',
-  (() => {
-    const x = G.taoMucTieu({ sid: 'x', dk: '<img src=x onerror=1>' });
-    return !G.barHtml([x], 'x', 1, { mo: true }).includes('<img');
-  })(),
-);
-check('không có mục tiêu: rỗng', G.barHtml([], 'a', 1, {}) === '');
+  const timed = Goals.taoMucTieu({ sid: 's1', dk: 'Đối soát đơn', toiDa: 5 }, 1000);
+  check(
+    'mục tiêu vừa tạo đang chạy ở vòng 1',
+    timed.state === 'running' && timed.vong === 1 && timed.sid === 's1',
+  );
+  check('đồng hồ chạy theo thời gian', Goals.thoiGian(timed, 61000) === 60000);
+  Goals.tamDung(timed, 61000);
+  check(
+    'khi tạm dừng đồng hồ không nhích',
+    timed.state === 'paused' && Goals.thoiGian(timed, 999999) === 60000,
+  );
+  Goals.chayLai(timed, 100000);
+  check(
+    'chạy lại thì đồng hồ đếm tiếp từ chỗ đã dừng',
+    timed.state === 'running' && Goals.thoiGian(timed, 110000) === 70000,
+  );
+  check(
+    'tạm dừng lần hai liền nhau không cộng thêm giờ',
+    Goals.tamDung(timed, 120000) === true &&
+      Goals.tamDung(timed, 130000) === false &&
+      Goals.thoiGian(timed, 140000) === 80000,
+  );
 
-// ---- 3. vòng đời với khung chat giả ----
-const handlers = {};
-global.window = {
-  addEventListener: (ev, f) => {
-    (handlers[ev] = handlers[ev] || []).push(f);
-  },
-};
-G._datLai();
-window.NaotaGoals = G;
-let SID = null,
-  RUNNING = {},
-  SENT = [],
-  NOTES = [];
-window.NaotaChatApi = {
-  note: (md) => NOTES.push(md),
-  sid: () => SID,
-  brain: () => 'brain',
-  dangChay: (sid) => !!RUNNING[sid],
-  send: (msg, opts) => {
-    if (!SID) SID = 's1'; // app.js mint id cho chat mới
-    SENT.push({ sid: SID, msg, opts });
-    L.daGui(SID, opts);
-  },
-};
-window.NaotaSessions = {
-  open: (sid) => {
-    SID = sid;
-    fire('naota:sessions-changed');
-  },
-};
-let LAST_BODY = null; // FormData of the last /slash/block request
-global.fetch = async (_u, o) => {
-  LAST_BODY = o && o.body;
-  return { ok: true, status: 200, json: async () => ({ block: '[MỤC TIÊU: x]\n\n' }) };
-};
-function fire(ev) {
-  (handlers[ev] || []).forEach((f) => f());
+  const goalA = Goals.taoMucTieu({ sid: 'a', dk: 'A' }, 10);
+  const goalB = Goals.taoMucTieu({ sid: 'b', dk: 'B' }, 20);
+  check('thanh ưu tiên mục tiêu của chat đang mở', Goals.chonChinh([goalA, goalB], 'a') === goalA);
+  check(
+    'chat đang mở không có mục tiêu thì thanh lấy mục tiêu mới nhất',
+    Goals.chonChinh([goalA, goalB], 'zz') === goalB && Goals.chonChinh([], 'a') === null,
+  );
+  check(
+    'mục tiêu đang chạy ở chat khác thì hiện là đang chờ',
+    Goals.trangThaiHien(goalA, 'b') === 'waiting' && Goals.trangThaiHien(goalA, 'a') === 'running',
+  );
+
+  const noSession = Goals.taoMucTieu({ sid: null, dk: 'chưa có id' });
+  const restored = Goals.tuKho(Goals.veKho([timed, goalA, noSession], 140000));
+  check('mục tiêu chưa có id phiên thì không được lưu', restored.length === 2);
+  check(
+    'đọc lại sau khi tải trang: mục tiêu đang chạy thành tạm dừng, chạy tiếp là đi vòng sau ngay',
+    restored.every((item) => item.state === 'paused' && item.tiepNgay === true),
+  );
+  check(
+    'bản lưu giữ id và số giờ đã chạy',
+    restored[0].id === timed.id && restored[0].daChay === 80000,
+  );
+  check(
+    'dữ liệu lưu hỏng thì đọc ra danh sách rỗng',
+    Goals.tuKho('{x').length === 0 &&
+      Goals.tuKho('{"a":1}').length === 0 &&
+      Goals.tuKho(null).length === 0,
+  );
+  return { goalA, goalB };
 }
-const L = require('../../dashboard/chat-lenh.js');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const lastNote = () => NOTES[NOTES.length - 1] || '';
-// Một vòng của mục tiêu trả về: marker rồi turn_done (đúng thứ tự app.js gọi).
-function xongVong(sid, marker) {
-  L.ghiNhan(sid, marker, false);
-  L.hetLuot(sid);
+
+// ===== Phần 2: HTML của thanh =====
+function partBarHtml({ goalA, goalB }) {
+  const single = Goals.barHtml([goalA], 'a', 100, {});
+  check(
+    'một mục tiêu thì không có ô đếm, vẫn có chữ và nút xoá, nút dừng',
+    !single.includes('gb-count') &&
+      single.includes('gb-txt') &&
+      single.includes('data-act="del"') &&
+      single.includes('data-act="pause"'),
+  );
+  check(
+    'một mục tiêu có nhãn đang theo đuổi và đồng hồ',
+    single.includes('Đang theo đuổi mục tiêu') && single.includes('data-gt="' + goalA.id + '"'),
+  );
+  const pair = Goals.barHtml([goalA, goalB], 'a', 100, { xo: true });
+  const listRows = pair.match(/class="gb-item /g) || [];
+  check(
+    'hai mục tiêu: ô đếm ghi 2, danh sách xổ ra đủ hai dòng',
+    pair.includes('class="gb-count"') && />2<\/button>/.test(pair) && listRows.length === 2,
+  );
+  check(
+    'chưa xổ thì không có khung danh sách',
+    !Goals.barHtml([goalA, goalB], 'a', 100, {}).includes('gb-pop'),
+  );
+  Goals.tamDung(goalB, 100);
+  check(
+    'mục tiêu tạm dừng thì có nút chạy tiếp',
+    Goals.barHtml([goalB], 'b', 100, {}).includes('data-act="resume"'),
+  );
+  check(
+    'mục tiêu thuộc chat khác: bấm vào là mở chat đó',
+    Goals.barHtml([goalA], 'zz', 100, {}).includes('class="gb-main" data-act="open"'),
+  );
+  const detail = Goals.barHtml([goalA], 'zz', 100, { mo: true });
+  check(
+    'phần chi tiết có chữ đầy đủ, số vòng và lời mời mở chat khi đang chờ',
+    detail.includes('gb-detail') && detail.includes('Vòng 1/5') && detail.includes('gb-open'),
+  );
+  const risky = Goals.taoMucTieu({ sid: 'x', dk: '<img src=x onerror=1>' });
+  check('chữ mục tiêu được escape', !Goals.barHtml([risky], 'x', 1, { mo: true }).includes('<img'));
+  check('không có mục tiêu nào thì thanh rỗng', Goals.barHtml([], 'a', 1, {}) === '');
+}
+
+// ===== Phần 3: khung chat giả cho vòng đời =====
+const listeners = {};
+function emit(eventName) {
+  for (const handler of listeners[eventName] || []) handler();
+}
+const chat = { sid: null, busy: {}, sent: [], notes: [], lastForm: null };
+let Lenh = null;
+
+// Dựng window, fetch giả rồi mới nạp chat-lenh.js (nó đọc window lúc nạp). Gọi sau phần 1 và 2,
+// như thứ tự cũ, để _datLai() xoá sạch mọi mục tiêu tạo ra ở hai phần đó.
+function installFakeChat() {
+  global.window = {
+    addEventListener: (eventName, handler) => {
+      (listeners[eventName] = listeners[eventName] || []).push(handler);
+    },
+  };
+  Goals._datLai();
+  window.NaotaGoals = Goals;
+  window.NaotaChatApi = {
+    note: (markdown) => chat.notes.push(markdown),
+    sid: () => chat.sid,
+    brain: () => 'brain',
+    dangChay: (sid) => !!chat.busy[sid],
+    send: (message, opts) => {
+      if (!chat.sid) chat.sid = 's1'; // app.js cấp id cho chat mới ở tin đầu
+      chat.sent.push({ sid: chat.sid, msg: message, opts });
+      Lenh.daGui(chat.sid, opts);
+    },
+  };
+  window.NaotaSessions = {
+    open: (sid) => {
+      chat.sid = sid;
+      emit('naota:sessions-changed');
+    },
+  };
+  // /slash/block luôn trả cùng một khối; giữ lại FormData của lần gọi cuối để soi.
+  global.fetch = async (_url, init) => {
+    chat.lastForm = init && init.body;
+    return { ok: true, status: 200, json: async () => ({ block: '[MỤC TIÊU: x]\n\n' }) };
+  };
+  Lenh = require('../../dashboard/chat-lenh.js');
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ROUND_GAP = 350;
+const latestNote = () => chat.notes[chat.notes.length - 1] || '';
+const sentForm = () => String(chat.lastForm && chat.lastForm.get('them'));
+function switchChat(sid) {
+  chat.sid = sid;
+  emit('naota:sessions-changed');
+}
+// Một vòng kết thúc: marker trước, turn_done sau, đúng thứ tự app.js gọi.
+function finishRound(sid, marker) {
+  Lenh.ghiNhan(sid, marker, false);
+  Lenh.hetLuot(sid);
+}
+
+async function partLifecycle() {
+  await Lenh.chay('goal', 'mọi đơn hôm nay đã đối soát');
+  const goal = Goals.theoSid('s1');
+  check(
+    'đặt ở chat mới: tin đầu mang khối mục tiêu, mục tiêu nhận id phiên',
+    chat.sent.length === 1 && chat.sent[0].opts.goal && goal && goal.state === 'running',
+  );
+  check(
+    'dangCoMucTieu() đúng với chat đang mở',
+    Lenh.dangCoMucTieu() === true && Lenh.dangCoMucTieu('khac') === false,
+  );
+
+  finishRound('s1', { done: false, left: 'còn 8 đơn' });
+  await wait(ROUND_GAP);
+  check(
+    'chưa đạt thì vòng 2 tự gửi',
+    chat.sent.length === 2 && goal.vong === 2 && goal.left === 'còn 8 đơn',
+  );
+
+  // Người dùng sang chat khác khi vòng 2 còn chạy; vòng 2 xong lúc chat ở nền.
+  switchChat('s2');
+  check('rời chat thì mục tiêu vẫn còn', Goals.theoSid('s1') === goal);
+  finishRound('s1', { done: false, left: 'còn 3 đơn' });
+  await wait(ROUND_GAP);
+  check(
+    'vòng xong khi chat ở nền: chưa gửi vòng mới, mục tiêu đứng chờ',
+    chat.sent.length === 2 && goal.xongLuot === true,
+  );
+  check('trên thanh nó hiện là đang chờ', Goals.trangThaiHien(goal, chat.sid) === 'waiting');
+
+  switchChat('s1');
+  await wait(ROUND_GAP);
+  check(
+    'quay lại chat: vòng 3 đi tiếp, gửi đúng chat',
+    chat.sent.length === 3 && chat.sent[2].sid === 's1' && goal.vong === 3,
+  );
+
+  // Bấm nút Dừng của khung chat giữa vòng 3.
+  chat.busy.s1 = true;
+  Lenh.tamDungVi('s1');
+  check(
+    'nút Dừng chỉ tạm dừng mục tiêu, không xoá',
+    goal.state === 'paused' && Goals.theoSid('s1') === goal && /tạm dừng/i.test(latestNote()),
+  );
+  check(
+    'tạm dừng rồi thì không còn tính là đang chạy (gõ chữ không bị coi là chen ngang)',
+    Lenh.dangCoMucTieu() === false,
+  );
+  chat.busy.s1 = false;
+  finishRound('s1', { done: true });
+  await wait(ROUND_GAP);
+  check(
+    'kết quả của lượt bị cắt bị bỏ qua, mục tiêu vẫn giữ',
+    Goals.theoSid('s1') === goal && goal.tiepNgay === true && chat.sent.length === 3,
+  );
+
+  Lenh.goalAct('resume', goal.id);
+  await wait(ROUND_GAP);
+  check(
+    'bấm chạy tiếp trên thanh thì vòng 4 đi ngay',
+    goal.state === 'running' && chat.sent.length === 4 && goal.vong === 4,
+  );
+
+  // Từ 2026-11-16 tin gõ giữa hai vòng được gộp vào mục tiêu thay vì làm nó tạm dừng.
+  Lenh.chenNgang('s1', 'thêm cả đơn của chi nhánh 2');
+  check(
+    'gõ chen: mục tiêu vẫn chạy và có câu báo đã gộp',
+    goal.state === 'running' && /gộp vào mục tiêu/.test(latestNote()),
+  );
+  check(
+    'gõ chen: lời gõ nằm trong mục tiêu, số vòng tối đa không đổi',
+    goal.them.length === 1 && /chi nhánh 2/.test(goal.them[0]) && goal.toiDa === 5,
+  );
+  finishRound('s1', null); // lượt trả lời tin người dùng, không có marker nên không quyết định gì
+  await wait(ROUND_GAP);
+  check(
+    'xong lượt của tin người dùng thì vòng 5 tự chạy',
+    Goals.theoSid('s1') === goal && chat.sent.length === 5 && goal.vong === 5,
+  );
+  check('vòng kế mang lời bổ sung trong khối', /chi nhánh 2/.test(sentForm()));
+  check(
+    'lời bổ sung còn sau khi tải lại trang',
+    Goals.tuKho(Goals.veKho([goal]))[0].them[0] === goal.them[0],
+  );
+  Lenh.goalAct('pause', goal.id);
+  finishRound('s1', { done: true });
+  check(
+    'đang tạm dừng mà vòng báo đạt: báo luôn và gỡ mục tiêu',
+    Goals.theoSid('s1') === null && /Đã đạt mục tiêu sau 5 vòng/.test(latestNote()),
+  );
+
+  // Dừng từ thanh giữa vòng (không cắt lượt), vòng báo chưa đạt: chờ người bấm chạy tiếp.
+  await Lenh.chay('goal', 'gửi báo cáo tuần');
+  const weekly = Goals.theoSid('s1');
+  check('mục tiêu mới trong chat cũ được lưu ngay', !!weekly && weekly.vong === 1);
+  chat.busy.s1 = true;
+  Lenh.goalAct('pause', weekly.id);
+  chat.busy.s1 = false;
+  finishRound('s1', { done: false, left: 'chưa gửi' });
+  await wait(ROUND_GAP);
+  const sentBefore = chat.sent.length;
+  check(
+    'dừng từ thanh, vòng báo chưa đạt: không tự gửi vòng mới',
+    weekly.tiepNgay === true && chat.sent.length === sentBefore,
+  );
+
+  // Thêm một mục tiêu ở chat khác: thanh có ô đếm.
+  switchChat('s9');
+  await Lenh.chay('goal', 'dọn kho ảnh');
+  check(
+    'hai chat có hai mục tiêu',
+    Goals.ds().length === 2 &&
+      Goals.barHtml(Goals.ds(), chat.sid, Date.now(), {}).includes('gb-count'),
+  );
+  Lenh.goalAct('del', Goals.theoSid('s9').id);
+  check(
+    'xoá trên thanh: còn lại một, chat đang mở có câu báo',
+    Goals.ds().length === 1 && /Đã xoá mục tiêu/.test(latestNote()),
+  );
+
+  // Chạy tiếp mục tiêu của chat khác: mở chat đó rồi gửi vòng kế vào đó.
+  Lenh.goalAct('resume', weekly.id);
+  await wait(ROUND_GAP);
+  const lastSent = chat.sent[chat.sent.length - 1];
+  check(
+    'chạy tiếp mục tiêu của chat khác thì mở đúng chat và gửi vòng kế ở đó',
+    chat.sid === 's1' && lastSent.sid === 's1' && weekly.vong === 2,
+  );
+
+  // Trần số vòng vẫn giữ khi vòng kế đi thẳng (trường hợp vừa tải lại trang).
+  weekly.vong = weekly.toiDa;
+  Goals.tamDung(weekly);
+  weekly.tiepNgay = true;
+  const sentAtCap = chat.sent.length;
+  Lenh.goalAct('resume', weekly.id);
+  await wait(ROUND_GAP);
+  check(
+    'đã hết số vòng sau khi tải lại: dừng và báo, không gửi vòng 6',
+    chat.sent.length === sentAtCap &&
+      Goals.theoSid('s1') === null &&
+      /Dừng sau 5 vòng/.test(latestNote()),
+  );
+
+  await Lenh.chay('goal', 'clear');
+  check('/goal clear khi không có mục tiêu nào', /Hiện không có mục tiêu/.test(latestNote()));
+}
+
+// Từ 2026-11-16: chủ gõ trong lúc một vòng đang chạy, app.js gửi tin đó vào vòng như lời lái.
+async function partSteering() {
+  switchChat('s5');
+  await Lenh.chay('goal', 'báo cáo doanh thu tuần');
+  const revenue = Goals.theoSid('s5');
+  const sentBefore = chat.sent.length;
+  chat.busy.s5 = true;
+  check(
+    'gõ khi vòng đang chạy: gộp vào mục tiêu, không tạm dừng',
+    Lenh.gopBoSung('s5', 'tính cả kênh Shopee') === true &&
+      revenue.state === 'running' &&
+      revenue.moi === true &&
+      revenue.them[0] === 'tính cả kênh Shopee',
+  );
+  check('không có mục tiêu thì không có gì để gộp', Lenh.gopBoSung('khong-co', 'x') === false);
+  chat.busy.s5 = false;
+  finishRound('s5', { done: true }); // vòng nói đã đạt nhưng chưa hề đọc lời bổ sung
+  await wait(ROUND_GAP);
+  check(
+    'vòng báo đạt khi chưa đọc lời bổ sung: chạy thêm một vòng',
+    Goals.theoSid('s5') === revenue &&
+      chat.sent.length === sentBefore + 1 &&
+      revenue.vong === 2 &&
+      revenue.moi === false,
+  );
+  check('vòng thêm có lời bổ sung', /Shopee/.test(sentForm()));
+  chat.busy.s5 = true;
+  Lenh.gopBoSung('s5', 'gửi qua email');
+  Lenh.boSungDaDoc('s5'); // steer_read: vòng đã nhận lời bổ sung
+  chat.busy.s5 = false;
+  finishRound('s5', { done: true });
+  check(
+    'đã đọc lời bổ sung rồi báo đạt thì mục tiêu xong',
+    Goals.theoSid('s5') === null && /Đã đạt mục tiêu/.test(latestNote()),
+  );
+
+  const freshNote = { vong: 2, toiDa: 5, left: 'a', moi: true };
+  const staleNote = { vong: 2, toiDa: 5, left: 'a' };
+  const sameLeft = { marker: { done: false, left: 'a' } };
+  check(
+    'quyetDinhVongTiep: có lời mới thì bỏ qua cổng không tiến triển',
+    Lenh.quyetDinhVongTiep(freshNote, sameLeft).act === 'tiep' &&
+      Lenh.quyetDinhVongTiep(staleNote, { marker: { done: false, left: 'a' } }).ly ===
+        'khong_tien_trien',
+  );
+
+  const crowded = Goals.them({ sid: 'm', dk: 'x', toiDa: 5 });
+  for (let i = 0; i < 12; i++) Lenh.gopBoSung('m', 'lời ' + i);
+  check(
+    'chỉ giữ 5 lời bổ sung mới nhất, toiDa chưa đổi',
+    crowded.them.length === 5 && crowded.them[4] === 'lời 11' && crowded.toiDa === 5,
+  );
+  crowded.vong = 9;
+  Lenh.gopBoSung('m', 'nữa');
+  const capAtNine = crowded.toiDa;
+  crowded.vong = 10;
+  Lenh.gopBoSung('m', 'nữa');
+  check('vòng thêm không bao giờ vượt trần 10', capAtNine === 10 && crowded.toiDa === 10);
+  window.NaotaGoals.xoa(crowded.id);
+}
+
+// ===== Phần 4: chỗ nối với các file khác =====
+function partWiring() {
+  const readRepo = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
+  const appJs = readRepo('dashboard/app.js');
+  const indexHtml = readRepo('dashboard/index.html');
+  const consoleJs = readRepo('dashboard/console.js');
+  check(
+    'app.js: nút Dừng gọi tạm dừng mục tiêu, không còn gọi xoá',
+    appJs.includes('window.NaotaLenh.tamDungVi(chatId)') &&
+      !/window\.NaotaLenh\.dungMucTieu\(\);\s*\}\s*catch \(\w+\) \{\}\s*\/\/ Stop/.test(appJs),
+  );
+  check(
+    'app.js: turn_done của chat nền cũng tới /goal',
+    appJs.includes('if (window.NaotaLenh) window.NaotaLenh.hetLuot(chatId);') &&
+      !/&& window\.NaotaLenh\) window\.NaotaLenh\.hetLuot/.test(appJs),
+  );
+  const goalScriptAt = indexHtml.indexOf('chat-goal.js');
+  check(
+    'index.html: thanh ẩn sẵn, chat-goal.js nạp trước chat-lenh.js',
+    /id="goalBar"[^>]*hidden/.test(indexHtml) &&
+      goalScriptAt > 0 &&
+      goalScriptAt < indexHtml.indexOf('chat-lenh.js'),
+  );
+  check(
+    'console.js: thanh đi cùng khung chat sang trang Trò chuyện',
+    /CHAT_NODE_IDS = \[[^\]]*['"]goalBar['"]/.test(consoleJs),
+  );
+  const dashes = [String.fromCharCode(0x2014), String.fromCharCode(0x2013)];
+  for (const rel of ['dashboard/chat-goal.js', 'tests/js/test_chat_goal.js']) {
+    const text = readRepo(rel);
+    check('không có gạch dài trong ' + rel, !dashes.some((dash) => text.includes(dash)));
+  }
 }
 
 (async () => {
-  await L.chay('goal', 'mọi đơn hôm nay đã đối soát');
-  const g = G.theoSid('s1');
-  check(
-    'đặt mục tiêu ở chat mới: tin đầu gửi kèm khối, mục tiêu nhận id của phiên',
-    SENT.length === 1 && SENT[0].opts.goal && g && g.state === 'running',
-  );
-  check(
-    'đang chạy: dangCoMucTieu() của chat đang mở',
-    L.dangCoMucTieu() === true && L.dangCoMucTieu('khac') === false,
-  );
+  const samples = partPureFunctions();
+  partBarHtml(samples);
+  installFakeChat();
+  await partLifecycle();
+  await partSteering();
+  partWiring();
 
-  xongVong('s1', { done: false, left: 'còn 8 đơn' });
-  await sleep(350);
-  check('chưa đạt: vòng 2 tự gửi', SENT.length === 2 && g.vong === 2 && g.left === 'còn 8 đơn');
-
-  // Rời sang chat khác trong lúc vòng 2 đang chạy, vòng 2 xong ở nền.
-  SID = 's2';
-  fire('naota:sessions-changed');
-  check('rời chat: mục tiêu KHÔNG tắt', G.theoSid('s1') === g);
-  xongVong('s1', { done: false, left: 'còn 3 đơn' });
-  await sleep(350);
-  check(
-    'vòng xong lúc chat đang ở nền: chưa gửi gì, mục tiêu chờ',
-    SENT.length === 2 && g.xongLuot === true,
-  );
-  check('thanh: mục tiêu ở chat khác hiện là đang chờ', G.trangThaiHien(g, SID) === 'waiting');
-
-  SID = 's1';
-  fire('naota:sessions-changed');
-  await sleep(350);
-  check(
-    'mở lại chat: chạy tiếp vòng 3, gửi vào đúng chat',
-    SENT.length === 3 && SENT[2].sid === 's1' && g.vong === 3,
-  );
-
-  // Bấm Dừng của khung chat giữa vòng 3.
-  RUNNING.s1 = true;
-  L.tamDungVi('s1');
-  check(
-    'bấm Dừng: mục tiêu tạm dừng, không mất',
-    g.state === 'paused' && G.theoSid('s1') === g && /tạm dừng/i.test(lastNote()),
-  );
-  check(
-    'tạm dừng: không còn tính là đang chạy (gõ chữ không phải chen ngang)',
-    L.dangCoMucTieu() === false,
-  );
-  RUNNING.s1 = false;
-  xongVong('s1', { done: true });
-  await sleep(350);
-  check(
-    'lượt bị cắt: kết quả dở dang không dùng, mục tiêu vẫn còn',
-    G.theoSid('s1') === g && g.tiepNgay === true && SENT.length === 3,
-  );
-
-  L.goalAct('resume', g.id);
-  await sleep(350);
-  check(
-    'chạy tiếp từ thanh: vòng 4 đi luôn',
-    g.state === 'running' && SENT.length === 4 && g.vong === 4,
-  );
-
-  // 2026-11-16: typing a normal message between rounds no longer pauses the goal; it joins the goal.
-  L.chenNgang('s1', 'thêm cả đơn của chi nhánh 2');
-  check(
-    'gõ chen ngang: mục tiêu VẪN chạy, câu báo đã gộp',
-    g.state === 'running' && /gộp vào mục tiêu/.test(lastNote()),
-  );
-  check(
-    'gõ chen ngang: tin được giữ trong mục tiêu, thêm một vòng',
-    g.them.length === 1 && /chi nhánh 2/.test(g.them[0]) && g.toiDa === 5,
-  );
-  xongVong('s1', null); // lượt trả lời tin của người dùng (không có marker: không dùng để quyết định)
-  await sleep(350);
-  check(
-    'lượt của tin người dùng xong: vòng 5 tự đi, không cần bấm chạy tiếp',
-    G.theoSid('s1') === g && SENT.length === 5 && g.vong === 5,
-  );
-  check(
-    'vòng sau mang theo lời bổ sung trong khối',
-    /chi nhánh 2/.test(String(LAST_BODY && LAST_BODY.get('them'))),
-  );
-  check('kho giữ lời bổ sung qua tải lại trang', G.tuKho(G.veKho([g]))[0].them[0] === g.them[0]);
-  L.goalAct('pause', g.id);
-  xongVong('s1', { done: true });
-  check(
-    'đang tạm dừng mà vòng báo đạt: báo ngay và gỡ mục tiêu',
-    G.theoSid('s1') === null && /Đã đạt mục tiêu sau 5 vòng/.test(lastNote()),
-  );
-
-  // Tạm dừng giữa vòng (không cắt) và vòng báo chưa đạt: giữ, chạy tiếp mới đi.
-  await L.chay('goal', 'gửi báo cáo tuần');
-  const h = G.theoSid('s1');
-  check('mục tiêu mới trong chat cũ: vào kho ngay', !!h && h.vong === 1);
-  RUNNING.s1 = true;
-  L.goalAct('pause', h.id);
-  RUNNING.s1 = false;
-  xongVong('s1', { done: false, left: 'chưa gửi' });
-  await sleep(350);
-  const truoc = SENT.length;
-  check(
-    'tạm dừng từ thanh, vòng báo chưa đạt: không tự gửi',
-    h.tiepNgay === true && SENT.length === truoc,
-  );
-
-  // Mục tiêu thứ hai ở chat khác: thanh có ô số.
-  SID = 's9';
-  fire('naota:sessions-changed');
-  await L.chay('goal', 'dọn kho ảnh');
-  check(
-    'hai chat hai mục tiêu',
-    G.ds().length === 2 && G.barHtml(G.ds(), SID, Date.now(), {}).includes('gb-count'),
-  );
-  L.goalAct('del', G.theoSid('s9').id);
-  check(
-    'xoá từ thanh: còn một, có câu báo ở chat đang mở',
-    G.ds().length === 1 && /Đã xoá mục tiêu/.test(lastNote()),
-  );
-
-  // Chạy tiếp một mục tiêu của chat khác: mở đúng chat đó rồi đi tiếp.
-  L.goalAct('resume', h.id);
-  await sleep(350);
-  check(
-    'chạy tiếp mục tiêu ở chat khác: mở chat của nó và gửi vòng sau vào đó',
-    SID === 's1' && SENT[SENT.length - 1].sid === 's1' && h.vong === 2,
-  );
-
-  // Trần vòng giữ cả khi vòng sau đi thẳng (sau tải lại trang).
-  h.vong = h.toiDa;
-  G.tamDung(h);
-  h.tiepNgay = true;
-  const n0 = SENT.length;
-  L.goalAct('resume', h.id);
-  await sleep(350);
-  check(
-    'hết vòng sau tải lại trang: dừng và báo, không gửi vòng thứ 6',
-    SENT.length === n0 && G.theoSid('s1') === null && /Dừng sau 5 vòng/.test(lastNote()),
-  );
-
-  check(
-    '/goal clear khi không có mục tiêu',
-    (await L.chay('goal', 'clear'), /Hiện không có mục tiêu/.test(lastNote())),
-  );
-
-  // 2026-11-16: the owner types while a round RUNS (app.js sends it to that round as a goal steer).
-  SID = 's5';
-  fire('naota:sessions-changed');
-  await L.chay('goal', 'báo cáo doanh thu tuần');
-  const q = G.theoSid('s5');
-  const nq = SENT.length;
-  RUNNING.s5 = true;
-  check(
-    'gõ lúc vòng đang chạy: gộp vào mục tiêu, không tạm dừng',
-    L.gopBoSung('s5', 'tính cả kênh Shopee') === true &&
-      q.state === 'running' &&
-      q.moi === true &&
-      q.them[0] === 'tính cả kênh Shopee',
-  );
-  check('không có mục tiêu thì không gộp', L.gopBoSung('khong-co', 'x') === false);
-  RUNNING.s5 = false;
-  xongVong('s5', { done: true }); // the round said done but never read the addition
-  await sleep(350);
-  check(
-    'vòng báo đạt mà chưa đọc lời bổ sung: vẫn chạy thêm một vòng',
-    G.theoSid('s5') === q && SENT.length === nq + 1 && q.vong === 2 && q.moi === false,
-  );
-  check('vòng thêm mang lời bổ sung', /Shopee/.test(String(LAST_BODY && LAST_BODY.get('them'))));
-  RUNNING.s5 = true;
-  L.gopBoSung('s5', 'gửi qua email');
-  L.boSungDaDoc('s5'); // steer_read: the round took it in
-  RUNNING.s5 = false;
-  xongVong('s5', { done: true });
-  check(
-    'vòng đã đọc lời bổ sung rồi báo đạt: mục tiêu xong',
-    G.theoSid('s5') === null && /Đã đạt mục tiêu/.test(lastNote()),
-  );
-  check(
-    'hàm thuần: moi bỏ qua cổng không tiến triển',
-    L.quyetDinhVongTiep(
-      { vong: 2, toiDa: 5, left: 'a', moi: true },
-      { marker: { done: false, left: 'a' } },
-    ).act === 'tiep' &&
-      L.quyetDinhVongTiep({ vong: 2, toiDa: 5, left: 'a' }, { marker: { done: false, left: 'a' } })
-        .ly === 'khong_tien_trien',
-  );
-  const many = G.them({ sid: 'm', dk: 'x', toiDa: 5 });
-  for (let i = 0; i < 12; i++) L.gopBoSung('m', 'lời ' + i);
-  check(
-    'lời bổ sung giữ tối đa 5, trần cứng 10 vòng',
-    many.them.length === 5 && many.them[4] === 'lời 11' && many.toiDa === 5,
-  );
-  many.vong = 9;
-  L.gopBoSung('m', 'nữa');
-  const td = many.toiDa;
-  many.vong = 10;
-  L.gopBoSung('m', 'nữa');
-  check('thêm vòng không vượt 10', td === 10 && many.toiDa === 10);
-  window.NaotaGoals.xoa(many.id);
-
-  // ---- 4. chỗ nối trong app.js, index.html, console.js ----
-  const app = fs.readFileSync(path.join(ROOT, 'dashboard/app.js'), 'utf8');
-  const html = fs.readFileSync(path.join(ROOT, 'dashboard/index.html'), 'utf8');
-  const con = fs.readFileSync(path.join(ROOT, 'dashboard/console.js'), 'utf8');
-  check(
-    'app.js: nút Dừng tạm dừng mục tiêu chứ không xoá',
-    app.includes('window.NaotaLenh.tamDungVi(chatId)') &&
-      !/window\.NaotaLenh\.dungMucTieu\(\);\s*\}\s*catch \(\w+\) \{\}\s*\/\/ Stop/.test(app),
-  );
-  check(
-    'app.js: turn_done của chat nền cũng báo cho /goal',
-    app.includes('if (window.NaotaLenh) window.NaotaLenh.hetLuot(chatId);') &&
-      !/&& window\.NaotaLenh\) window\.NaotaLenh\.hetLuot/.test(app),
-  );
-  check(
-    'index.html: thanh mục tiêu ẩn sẵn, nạp chat-goal.js trước chat-lenh.js',
-    /id="goalBar"[^>]*hidden/.test(html) &&
-      html.indexOf('chat-goal.js') > 0 &&
-      html.indexOf('chat-goal.js') < html.indexOf('chat-lenh.js'),
-  );
-  check(
-    'console.js: thanh đi theo khung chat sang trang Trò chuyện',
-    /CHAT_NODE_IDS = \[[^\]]*['"]goalBar['"]/.test(con),
-  );
-  for (const f of ['dashboard/chat-goal.js', 'tests/js/test_chat_goal.js']) {
-    const src = fs.readFileSync(path.join(ROOT, f), 'utf8');
-    check(
-      'không có gạch dài trong ' + f,
-      !src.includes(String.fromCharCode(0x2014)) && !src.includes(String.fromCharCode(0x2013)),
-    );
-  }
-
-  if (fails.length) {
-    console.log('\nFAIL - test_chat_goal: ' + fails.length + ' loi');
+  if (failed.length) {
+    console.log('\nFAIL - test_chat_goal: ' + failed.length + ' loi');
     process.exit(1);
   }
   console.log('\nOK - test_chat_goal: tat ca pass');
-})().catch((e) => {
-  console.log('FAIL exception ' + (e && e.stack));
+})().catch((err) => {
+  console.log('FAIL exception ' + (err && err.stack));
   process.exit(1);
 });

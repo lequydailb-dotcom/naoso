@@ -1,528 +1,629 @@
-"""Bot chuyên trách: "bot trả lời ai" (`audience` + `people`).
+"""A dedicated bot: "who the bot answers" (`audience` plus `people`).
 
-    python tests/run.py bot_doi_tuong      (KHÔNG mạng, MCP giả)
+    python tests/run.py bot_doi_tuong      (no network, a fake MCP)
 
-Yêu cầu chọn được bot trả lời ai: mọi cuộc chat trên kênh, hay ai nhắn riêng cũng được còn
-nhóm thì chọn, hay chỉ những người và nhóm đã chọn. Trước đó chat riêng luôn trả lời tất cả mọi
-người và nhóm chỉ có một ô dán id. Xem form-bot-va-doi-tuong-tra-loi.
+The request: choose whom a bot answers. Every chat on the channel; anyone writing privately but
+only the chosen groups; or only the chosen people and groups. Before this, private chats always
+answered everyone and groups had a single box to paste ids into. See
+form-bot-va-doi-tuong-tra-loi.
 
-Bốn thứ file này canh:
+What this file guards:
 
-  1. MÔ HÌNH. `nhom` (mặc định) là hành vi từ trước tới nay nên bản ghi cũ không đổi. Sai thì sai về
-     phía IM LẶNG: giá trị hỏng đọc là `chon` (hẹp nhất), đặt giá trị lạ thì giữ giá trị cũ.
-  2. CỔNG. Bảng 3 audience x (chat riêng, nhóm) khớp đúng thiết kế, và `reply_when` vẫn quyết
-     "khi nào lên tiếng" trong nhóm.
-  3. IM MÀ KHÔNG BIẾN MẤT. Người/nhóm chưa được chọn thì bot im tuyệt đối nhưng hiện lên danh sách
-     chờ duyệt kèm loại (người hay nhóm) để chủ bấm Cho phép.
-  4. CHỌN TỪ HỘP THƯ. Danh sách cuộc chat đã biết cho ô chọn, không bắt dán id.
+  1. THE MODEL. `nhom` (the default) is the behaviour so far, so old records do not change. Any
+     error falls on the SILENT side: a broken value reads as `chon` (the narrowest), and setting
+     an unknown value keeps the previous one.
+  2. THE GATE. The table of 3 audiences x (private chat, group) matches the design, and
+     `reply_when` still decides "when to speak" in a group.
+  3. SILENT BUT NOT GONE. A person or group not chosen gets total silence from the bot, yet shows
+     up on the waiting list with its kind (person or group) so the owner can press Cho phép.
+  4. PICKING FROM THE INBOX. The list of known chats feeds the picker; nobody has to paste ids.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT  # noqa: E402  (also puts server/ on sys.path)
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
 import time
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-doituong-')
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import chatbot_cuoc_chat  # noqa: E402
 import chatbot_runtime  # noqa: E402
 import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
-import zalo_personal_channel as zc  # noqa: E402
+import zalo_personal_channel  # noqa: E402
 
-_fails = []
-
-
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+failed = []
 
 
-G, G2 = '5550001', '5550009'  # nhóm đã chọn / nhóm lạ
-P, Q = '5550002', '5550003'  # người đã chọn / người lạ
-CONN = {'id': 'dt-1', 'label': 'Naota An', 'connector_id': 'zalo'}
-CONN2 = {'id': 'dt-2', 'label': 'Nick hai', 'connector_id': 'zalo'}  # mỗi tài khoản chỉ một bot
-zc._ket_noi = lambda: [dict(CONN), dict(CONN2)]
+def check(label, passed, detail=''):
+    suffix = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed.append(label)
 
-# ============================================================
-# 1. Mô hình dữ liệu
-# ============================================================
-check('AUDIENCE có đúng ba giá trị', chatbot_store.AUDIENCE == ('all', 'nhom', 'chon'))
-bid, loi = chatbot_store.create_bot(
-    {'name': 'Lan', 'agent_slug': 'lan', 'brain': 'b', 'account_ids': ['dt-1'], 'groups': G}
+
+CHOSEN_GROUP, STRANGE_GROUP = '5550001', '5550009'
+CHOSEN_PERSON, STRANGER = '5550002', '5550003'
+ACCOUNT_ONE = {'id': 'dt-1', 'label': 'Naota An', 'connector_id': 'zalo'}
+# One bot per account, so the end-to-end bot gets an account of its own.
+ACCOUNT_TWO = {'id': 'dt-2', 'label': 'Nick hai', 'connector_id': 'zalo'}
+zalo_personal_channel._ket_noi = lambda: [dict(ACCOUNT_ONE), dict(ACCOUNT_TWO)]
+
+
+def audience_of(bot_id):
+    return chatbot_store.get_bot(bot_id)['audience']
+
+
+# ---- 1. the data model ----
+check('AUDIENCE has exactly three values', chatbot_store.AUDIENCE == ('all', 'nhom', 'chon'))
+first_bot, error = chatbot_store.create_bot(
+    {
+        'name': 'Lan',
+        'agent_slug': 'lan',
+        'brain': 'b',
+        'account_ids': ['dt-1'],
+        'groups': CHOSEN_GROUP,
+    }
 )
 check(
-    'tạo bot không nói gì về audience thì là `nhom` (đúng hành vi từ trước tới nay)',
-    not loi and chatbot_store.get_bot(bid)['audience'] == 'nhom',
-    loi,
+    'a bot created without an audience gets `nhom` (the behaviour so far)',
+    not error and audience_of(first_bot) == 'nhom',
+    error,
 )
-check('`people` mặc định là danh sách rỗng', chatbot_store.get_bot(bid)['people'] == [])
+check('`people` defaults to an empty list', chatbot_store.get_bot(first_bot)['people'] == [])
 check(
-    'CANARY: bản ghi CŨ không có khoá `audience` được đọc là `nhom`, không đổi hành vi',
+    'CANARY: an OLD record with no `audience` key reads as `nhom`, behaviour unchanged',
     chatbot_store._public({'id': 'x', 'groups': []}).get('audience') == 'nhom',
 )
 check(
-    'CANARY fail-closed: bản ghi có `audience` nhưng giá trị hỏng thì đọc là `chon` (hẹp nhất)',
+    'CANARY fail-closed: a record whose `audience` is broken reads as `chon` (the narrowest)',
     chatbot_store._public({'id': 'x', 'audience': 'tuy-y'}).get('audience') == 'chon',
 )
 
-b2, loi2 = chatbot_store.create_bot(
+narrow_bot, error = chatbot_store.create_bot(
     {
         'name': 'Hai',
         'agent_slug': 'hai',
         'brain': 'b',
         'audience': 'chon',
-        'people': f'{P}\n{Q}\nlinh tinh {P}',
+        'people': f'{CHOSEN_PERSON}\n{STRANGER}\nlinh tinh {CHOSEN_PERSON}',
     }
 )
-check('tạo với audience=chon và people (chuỗi nhiều dòng)', not loi2, loi2)
-bb = chatbot_store.get_bot(b2)
+check('created with audience=chon and people as a multi-line string', not error, error)
+narrow_record = chatbot_store.get_bot(narrow_bot)
 check(
-    'people lưu đúng, bỏ chữ lạc và trùng',
-    bb['audience'] == 'chon' and bb['people'] == [P, Q],
-    bb['people'],
+    'people are stored right, stray words and duplicates dropped',
+    narrow_record['audience'] == 'chon' and narrow_record['people'] == [CHOSEN_PERSON, STRANGER],
+    narrow_record['people'],
 )
 
-ok, err = chatbot_store.update_bot(b2, {'audience': 'khong-ro'})
+chatbot_store.update_bot(narrow_bot, {'audience': 'khong-ro'})
 check(
-    'đặt audience lạ thì GIỮ giá trị cũ (không rơi về mặc định)',
-    chatbot_store.get_bot(b2)['audience'] == 'chon',
+    'an unknown audience KEEPS the previous value (no fall back to the default)',
+    audience_of(narrow_bot) == 'chon',
 )
-ok, err = chatbot_store.update_bot(b2, {'audience': 'all'})
+saved, error = chatbot_store.update_bot(narrow_bot, {'audience': 'all'})
 check(
-    'nâng lên `all` mà chưa xác nhận thì bị từ chối',
-    not ok and err == chatbot_store.LOI_CHUA_XAC_NHAN_DOI_TUONG,
-    (ok, err),
+    'widening to `all` without confirming is refused',
+    not saved and error == chatbot_store.LOI_CHUA_XAC_NHAN_DOI_TUONG,
+    (saved, error),
 )
-check('và bot vẫn ở `chon`', chatbot_store.get_bot(b2)['audience'] == 'chon')
-ok, err = chatbot_store.update_bot(b2, {'audience': 'all', 'xac_nhan_rui_ro': True})
+check('and the bot stays on `chon`', audience_of(narrow_bot) == 'chon')
+saved, error = chatbot_store.update_bot(narrow_bot, {'audience': 'all', 'xac_nhan_rui_ro': True})
 check(
-    'có xác nhận thì nâng lên `all` được',
-    ok and chatbot_store.get_bot(b2)['audience'] == 'all',
-    err,
+    'with the confirmation, widening to `all` works',
+    saved and audience_of(narrow_bot) == 'all',
+    error,
 )
-ok, err = chatbot_store.update_bot(b2, {'audience': 'chon'})
-check('HẠ xuống `chon` KHÔNG đòi xác nhận (đừng dựng rào đúng lúc chủ đang dập sự cố)', ok, err)
-ok, err = chatbot_store.update_bot(b2, {'people': f'{Q}'})
-check('sửa danh sách người', ok and chatbot_store.get_bot(b2)['people'] == [Q])
-b3, loi3 = chatbot_store.create_bot(
+saved, error = chatbot_store.update_bot(narrow_bot, {'audience': 'chon'})
+check(
+    'NARROWING to `chon` asks for no confirmation (no fence while the owner puts out a fire)',
+    saved,
+    error,
+)
+saved, error = chatbot_store.update_bot(narrow_bot, {'people': f'{STRANGER}'})
+check(
+    'editing the list of people',
+    saved and chatbot_store.get_bot(narrow_bot)['people'] == [STRANGER],
+)
+refused_bot, error = chatbot_store.create_bot(
     {'name': 'Ba', 'agent_slug': 'ba', 'brain': 'b', 'audience': 'all'}
 )
 check(
-    'tạo thẳng `all` mà chưa xác nhận cũng bị từ chối (rào ở KHO, không chỉ ở route)',
-    b3 is None and loi3 == chatbot_store.LOI_CHUA_XAC_NHAN_DOI_TUONG,
-    (b3, loi3),
+    'creating straight at `all` without confirming is refused too (the fence is in the STORE)',
+    refused_bot is None and error == chatbot_store.LOI_CHUA_XAC_NHAN_DOI_TUONG,
+    (refused_bot, error),
 )
-b4, loi4 = chatbot_store.create_bot(
+confirmed_bot, error = chatbot_store.create_bot(
     {'name': 'Bốn', 'agent_slug': 'bon', 'brain': 'b', 'audience': 'all', 'xac_nhan_rui_ro': True}
 )
-check('tạo `all` có xác nhận thì được', bool(b4) and not loi4, loi4)
+check('creating at `all` with the confirmation works', bool(confirmed_bot) and not error, error)
 check(
-    '`can_xac_nhan` vẫn đúng cho mức quyền như cũ',
+    '`can_xac_nhan` still answers for the permission level as before',
     chatbot_store.can_xac_nhan('full', False)
     and not chatbot_store.can_xac_nhan('suggest', False)
     and not chatbot_store.can_xac_nhan('full', True),
 )
 
-# ============================================================
-# 2. Cổng: 3 audience x (chat riêng, nhóm), reply_when giữ nguyên nghĩa
-# ============================================================
-base = {'groups': [G], 'people': [P], 'reply_when': 'mention'}
-rieng = lambda cid: {'chat_type': 'private', 'chat_id': cid}  # noqa: E731
-nhom = lambda cid, tag=False: {'chat_type': 'group', 'chat_id': cid, 'mentioned': tag}  # noqa: E731
-im = chatbot_runtime._ly_do_im
+# ---- 2. the gate: 3 audiences x (private, group), reply_when keeps its meaning ----
+gate_config = {'groups': [CHOSEN_GROUP], 'people': [CHOSEN_PERSON], 'reply_when': 'mention'}
 
-nh = dict(base, audience='nhom')
-check('nhom: chat riêng ai cũng được', im(nh, rieng(Q)) == '' and im(nh, rieng(P)) == '')
-check('nhom: nhóm đã chọn + gọi tên -> được', im(nh, nhom(G, True)) == '')
-check('nhom: nhóm lạ -> im (chưa bật)', im(nh, nhom(G2, True)) == 'nhom_chua_bat')
 
-ch = dict(base, audience='chon')
-check('chon: người đã chọn -> được', im(ch, rieng(P)) == '')
-check(
-    'chon: người lạ -> im, mã riêng để hiện lên danh sách chờ',
-    im(ch, rieng(Q)) == 'nguoi_chua_chon',
-)
-check('chon: nhóm đã chọn + gọi tên -> được', im(ch, nhom(G, True)) == '')
-check('chon: nhóm lạ -> im (chưa bật)', im(ch, nhom(G2, True)) == 'nhom_chua_bat')
+def private(chat_id):
+    return {'chat_type': 'private', 'chat_id': chat_id}
 
-al = dict(base, audience='all')
-check('all: chat riêng ai cũng được', im(al, rieng(Q)) == '')
-check('all: nhóm lạ + gọi tên -> được (không cần khai nhóm)', im(al, nhom(G2, True)) == '')
-check(
-    'all: nhóm lạ nhưng không ai gọi tên -> vẫn theo reply_when=mention (im)',
-    im(al, nhom(G2, False)) == 'khong_goi_ten',
-)
-check(
-    'all + reply_when=auto: cho đi tiếp để bộ đánh giá quyết',
-    im(dict(al, reply_when='auto'), nhom(G2, False)) == '',
-)
-check(
-    'all + reply_when=always: trả lời mọi tin',
-    im(dict(al, reply_when='always'), nhom(G2, False)) == '',
-)
-check(
-    'CANARY: bản ghi cũ (không audience) cư xử như `nhom`',
-    im(base, rieng(Q)) == '' and im(base, nhom(G2, True)) == 'nhom_chua_bat',
-)
-check(
-    'CANARY fail-closed: audience hỏng cư xử như `chon`',
-    im(dict(base, audience='tuy-y'), rieng(Q)) == 'nguoi_chua_chon',
-)
 
-# ============================================================
-# 3. Im mà không biến mất: danh sách chờ có cả người, kèm loại
-# ============================================================
-b5, _ = chatbot_store.create_bot(
+def group(chat_id, tagged=False):
+    return {'chat_type': 'group', 'chat_id': chat_id, 'mentioned': tagged}
+
+
+silence_reason = chatbot_runtime._ly_do_im
+by_group = dict(gate_config, audience='nhom')
+by_choice = dict(gate_config, audience='chon')
+everyone = dict(gate_config, audience='all')
+GATE_CASES = (
+    (
+        'nhom: any private chat is answered',
+        silence_reason(by_group, private(STRANGER)) == ''
+        and silence_reason(by_group, private(CHOSEN_PERSON)) == '',
+    ),
+    (
+        'nhom: a chosen group with a tag is answered',
+        silence_reason(by_group, group(CHOSEN_GROUP, True)) == '',
+    ),
+    (
+        'nhom: a strange group stays silent (not switched on)',
+        silence_reason(by_group, group(STRANGE_GROUP, True)) == 'nhom_chua_bat',
+    ),
+    ('chon: a chosen person is answered', silence_reason(by_choice, private(CHOSEN_PERSON)) == ''),
+    (
+        'chon: a stranger gets silence, with its own code for the waiting list',
+        silence_reason(by_choice, private(STRANGER)) == 'nguoi_chua_chon',
+    ),
+    (
+        'chon: a chosen group with a tag is answered',
+        silence_reason(by_choice, group(CHOSEN_GROUP, True)) == '',
+    ),
+    (
+        'chon: a strange group stays silent (not switched on)',
+        silence_reason(by_choice, group(STRANGE_GROUP, True)) == 'nhom_chua_bat',
+    ),
+    ('all: any private chat is answered', silence_reason(everyone, private(STRANGER)) == ''),
+    (
+        'all: a strange group with a tag is answered (no group list needed)',
+        silence_reason(everyone, group(STRANGE_GROUP, True)) == '',
+    ),
+    (
+        'all: a strange group where nobody tags still follows reply_when=mention (silent)',
+        silence_reason(everyone, group(STRANGE_GROUP, False)) == 'khong_goi_ten',
+    ),
+    (
+        'all with reply_when=auto: passed on for the judge to decide',
+        silence_reason(dict(everyone, reply_when='auto'), group(STRANGE_GROUP, False)) == '',
+    ),
+    (
+        'all with reply_when=always: every message is answered',
+        silence_reason(dict(everyone, reply_when='always'), group(STRANGE_GROUP, False)) == '',
+    ),
+    (
+        'CANARY: an old record (no audience) behaves like `nhom`',
+        silence_reason(gate_config, private(STRANGER)) == ''
+        and silence_reason(gate_config, group(STRANGE_GROUP, True)) == 'nhom_chua_bat',
+    ),
+    (
+        'CANARY fail-closed: a broken audience behaves like `chon`',
+        silence_reason(dict(gate_config, audience='tuy-y'), private(STRANGER)) == 'nguoi_chua_chon',
+    ),
+)
+for label, passed in GATE_CASES:
+    check(label, passed)
+
+# ---- 3. silent but not gone: the waiting list holds people too, with their kind ----
+picky_bot, _ = chatbot_store.create_bot(
     {
         'name': 'Chon',
         'agent_slug': 'chon',
         'brain': 'b',
         'account_ids': ['dt-2'],
         'audience': 'chon',
-        'people': P,
-        'groups': G,
+        'people': CHOSEN_PERSON,
+        'groups': CHOSEN_GROUP,
     }
 )
-_chan = chatbot_runtime._make_precheck_fn(b5)
-r = _chan('Xin chào', dict(chat_type='private', chat_id=Q, user_name='Người Lạ', user_id=Q))
-check('người chưa chọn: precheck im lặng (không nói câu cố định nào)', r == {}, r)
-cho = chatbot_runtime.nhom_cho(b5)
+
+
+def waiting(bot_id):
+    return chatbot_runtime.nhom_cho(bot_id)
+
+
+precheck = chatbot_runtime._make_precheck_fn(picky_bot)
+verdict = precheck(
+    'Xin chào', dict(chat_type='private', chat_id=STRANGER, user_name='Người Lạ', user_id=STRANGER)
+)
 check(
-    'nhưng hiện lên danh sách chờ, kèm loại `private` và tên người',
+    'a person not chosen: the precheck stays silent (no canned sentence at all)',
+    verdict == {},
+    verdict,
+)
+check(
+    'yet the person appears on the waiting list, with kind `private` and their name',
     any(
-        x['chat_id'] == Q and x.get('loai') == 'private' and x.get('ten') == 'Người Lạ' for x in cho
+        entry['chat_id'] == STRANGER
+        and entry.get('loai') == 'private'
+        and entry.get('ten') == 'Người Lạ'
+        for entry in waiting(picky_bot)
     ),
-    cho,
+    waiting(picky_bot),
 )
 check(
-    'người đã chọn thì không bị chặn', _chan('Chào', dict(chat_type='private', chat_id=P)) is None
+    'a chosen person is not blocked',
+    precheck('Chào', dict(chat_type='private', chat_id=CHOSEN_PERSON)) is None,
 )
-chatbot_runtime.bo_nhom_cho(b5, Q)
+chatbot_runtime.bo_nhom_cho(picky_bot, STRANGER)
 check(
-    'cho phép/bỏ qua thì ra khỏi danh sách chờ',
-    not any(x['chat_id'] == Q for x in chatbot_runtime.nhom_cho(b5)),
+    'allowing or dismissing takes it off the waiting list',
+    not any(entry['chat_id'] == STRANGER for entry in waiting(picky_bot)),
 )
 
-sk = chatbot_runtime._make_event_fn(b5)
-asyncio.run(sk('thay_nhom', {'chat_id': G2, 'chat_title': 'Nhóm lạ'}))
+on_event = chatbot_runtime._make_event_fn(picky_bot)
+NEW_GROUP_EVENT = {'chat_id': STRANGE_GROUP, 'chat_title': 'Nhóm lạ'}
+asyncio.run(on_event('thay_nhom', NEW_GROUP_EVENT))
 check(
-    'nhóm mới thấy trong `chon` hiện lên danh sách chờ với loại `group`',
-    any(x['chat_id'] == G2 and x.get('loai') == 'group' for x in chatbot_runtime.nhom_cho(b5)),
+    'a new group seen under `chon` appears on the waiting list with kind `group`',
+    any(
+        entry['chat_id'] == STRANGE_GROUP and entry.get('loai') == 'group'
+        for entry in waiting(picky_bot)
+    ),
 )
-chatbot_store.update_bot(b5, {'audience': 'all', 'xac_nhan_rui_ro': True})
-chatbot_runtime.bo_nhom_cho(b5)
-asyncio.run(sk('thay_nhom', {'chat_id': G2, 'chat_title': 'Nhóm lạ'}))
+chatbot_store.update_bot(picky_bot, {'audience': 'all', 'xac_nhan_rui_ro': True})
+chatbot_runtime.bo_nhom_cho(picky_bot)
+asyncio.run(on_event('thay_nhom', NEW_GROUP_EVENT))
 check(
-    'với `all` mọi nhóm đã được phép nên KHÔNG có gì để chờ duyệt',
-    not any(x['chat_id'] == G2 for x in chatbot_runtime.nhom_cho(b5)),
+    'under `all` every group is already allowed, so NOTHING waits for approval',
+    not any(entry['chat_id'] == STRANGE_GROUP for entry in waiting(picky_bot)),
 )
 
-# ============================================================
-# 4. Chọn từ Hộp thư
-# ============================================================
-now = time.time()
-for i, (chat, loai, ten, ai) in enumerate(
-    [
-        (P, 'private', '', 'Học viên A'),
-        (Q, 'private', '', 'Học viên B'),
-        (G, 'group', 'Lớp NAOTA', 'Học viên A'),
-        (G2, 'group', '', 'Học viên C'),
-    ]
-):
+# ---- 4. picking from the inbox ----
+started = time.time()
+KNOWN_CHATS = [
+    (CHOSEN_PERSON, 'private', '', 'Học viên A'),
+    (STRANGER, 'private', '', 'Học viên B'),
+    (CHOSEN_GROUP, 'group', 'Lớp NAOTA', 'Học viên A'),
+    (STRANGE_GROUP, 'group', '', 'Học viên C'),
+]
+for number, (chat, kind, title, sender) in enumerate(KNOWN_CHATS):
     conversations.ghi_su_kien(
         {
             'channel': 'zalo_personal',
             'account_id': 'dt-2',
             'account_name': 'Nick hai',
             'external_chat_id': chat,
-            'chat_type': loai,
-            'chat_title': ten,
+            'chat_type': kind,
+            'chat_title': title,
             'sender_type': 'customer',
-            'sender_id': ai + chat,
-            'sender_name': ai,
+            'sender_id': sender + chat,
+            'sender_name': sender,
             'message_type': 'text',
-            'text': f'tin {i}',
-            'external_message_id': f'm{i}',
-            'created_at': now - 100 + i,
+            'text': f'tin {number}',
+            'external_message_id': f'm{number}',
+            'created_at': started - 100 + number,
         }
     )
-chatbot_store.update_bot(b5, {'audience': 'chon', 'people': P, 'groups': G})
-bot5 = chatbot_store.get_bot(b5)
-ds = chatbot_cuoc_chat.danh_sach(
-    bot5.get('accounts') or [], '', 50, chatbot_runtime.nhom_cho(b5), bot5
+chatbot_store.update_bot(
+    picky_bot, {'audience': 'chon', 'people': CHOSEN_PERSON, 'groups': CHOSEN_GROUP}
 )
-by = {d['id']: d for d in ds}
+picky = chatbot_store.get_bot(picky_bot)
+accounts = picky.get('accounts') or []
+listed = chatbot_cuoc_chat.danh_sach(accounts, '', 50, waiting(picky_bot), picky)
+by_id = {row['id']: row for row in listed}
 check(
-    'liệt kê đủ cuộc chat đã biết của tài khoản, cả nhóm lẫn người',
-    set(by) >= {P, Q, G, G2},
-    list(by),
-)
-check(
-    'có loại và tên hiển thị (người: tên khách; nhóm: tên nhóm)',
-    by[G]['loai'] == 'group'
-    and by[G]['ten'] == 'Lớp NAOTA'
-    and by[P]['loai'] == 'private'
-    and by[P]['ten'] == 'Học viên A',
-    (by[G], by[P]),
+    'every known chat of the account is listed, groups and people alike',
+    set(by_id) >= {CHOSEN_PERSON, STRANGER, CHOSEN_GROUP, STRANGE_GROUP},
+    list(by_id),
 )
 check(
-    'nhóm chưa rõ tên hiện tên dự phòng, KHÔNG mượn tên người nhắn',
-    by[G2]['ten'].startswith('Nhóm') and 'Học viên C' not in by[G2]['ten'],
-    by[G2],
+    "each has a kind and a display name (a person: the customer's name; a group: its title)",
+    by_id[CHOSEN_GROUP]['loai'] == 'group'
+    and by_id[CHOSEN_GROUP]['ten'] == 'Lớp NAOTA'
+    and by_id[CHOSEN_PERSON]['loai'] == 'private'
+    and by_id[CHOSEN_PERSON]['ten'] == 'Học viên A',
+    (by_id[CHOSEN_GROUP], by_id[CHOSEN_PERSON]),
 )
 check(
-    'cờ `da_chon` khớp danh sách của bot (people và groups)',
-    by[P]['da_chon'] and by[G]['da_chon'] and not by[Q]['da_chon'] and not by[G2]['da_chon'],
-)
-tim = chatbot_cuoc_chat.danh_sach(bot5.get('accounts') or [], 'Lớp', 50, [], bot5)
-check('ô tìm lọc theo tên', [d['id'] for d in tim] == [G], [d['id'] for d in tim])
-# Owner, 18/11/2026: a ticked group the list did not hold (search, or past the page) showed as a bare id.
-ten = chatbot_cuoc_chat.ten_da_chon(
-    bot5.get('accounts') or [], [P, G, G2, 'khong-co-trong-hop-thu']
+    "a group with no known title shows a fallback name and does NOT borrow a sender's name",
+    by_id[STRANGE_GROUP]['ten'].startswith('Nhóm')
+    and 'Học viên C' not in by_id[STRANGE_GROUP]['ten'],
+    by_id[STRANGE_GROUP],
 )
 check(
-    '`ten_da_chon` trả tên thật của các cuộc chat đang tick, dù ô tìm lọc mất chúng',
-    ten.get(P) == 'Học viên A' and ten.get(G) == 'Lớp NAOTA',
-    ten,
+    "the `da_chon` flag matches the bot's lists (people and groups)",
+    by_id[CHOSEN_PERSON]['da_chon']
+    and by_id[CHOSEN_GROUP]['da_chon']
+    and not by_id[STRANGER]['da_chon']
+    and not by_id[STRANGE_GROUP]['da_chon'],
+)
+searched = chatbot_cuoc_chat.danh_sach(accounts, 'Lớp', 50, [], picky)
+check(
+    'the search box filters by name',
+    [row['id'] for row in searched] == [CHOSEN_GROUP],
+    [row['id'] for row in searched],
+)
+# Owner, 18/11/2026: a ticked group the list did not hold (a search, or past the page) showed up
+# as a bare id.
+names = chatbot_cuoc_chat.ten_da_chon(
+    accounts, [CHOSEN_PERSON, CHOSEN_GROUP, STRANGE_GROUP, 'khong-co-trong-hop-thu']
 )
 check(
-    "nhóm chưa rõ tên vẫn ra tên dự phòng 'Nhóm …', không phải id trần, không mượn tên người nhắn",
-    ten.get(G2, '').startswith('Nhóm')
-    and ten.get(G2) != G2
-    and 'Học viên C' not in ten.get(G2, ''),
-    ten,
+    '`ten_da_chon` gives the real names of the ticked chats, even ones the search hid',
+    names.get(CHOSEN_PERSON) == 'Học viên A' and names.get(CHOSEN_GROUP) == 'Lớp NAOTA',
+    names,
 )
 check(
-    'id Hộp thư chưa từng thấy thì không có tên (form giữ id như cũ)',
-    'khong-co-trong-hop-thu' not in ten,
-    ten,
+    "a group with no known title still gets the 'Nhóm …' fallback, never a bare id or a sender's name",
+    names.get(STRANGE_GROUP, '').startswith('Nhóm')
+    and names.get(STRANGE_GROUP) != STRANGE_GROUP
+    and 'Học viên C' not in names.get(STRANGE_GROUP, ''),
+    names,
 )
-mot = chatbot_cuoc_chat.danh_sach(bot5.get('accounts') or [], '', 1, [], bot5)
-by1 = {d['id']: d for d in mot}
 check(
-    'dòng đã chọn không bị giới hạn trang cắt mất, và mang tên thật',
-    by1.get(P, {}).get('ten') == 'Học viên A' and by1.get(G, {}).get('ten') == 'Lớp NAOTA',
-    mot,
+    'an id the inbox has never seen gets no name (the form keeps the id as before)',
+    'khong-co-trong-hop-thu' not in names,
+    names,
 )
-private_chats = chatbot_cuoc_chat.danh_sach(
-    bot5['accounts'], limit=1, cho=[{'chat_id': G2, 'loai': 'group'}], bot=bot5, chat_type='private'
+one_row_page = chatbot_cuoc_chat.danh_sach(accounts, '', 1, [], picky)
+page_by_id = {row['id']: row for row in one_row_page}
+check(
+    'chosen rows are never cut off by the page limit, and carry their real names',
+    page_by_id.get(CHOSEN_PERSON, {}).get('ten') == 'Học viên A'
+    and page_by_id.get(CHOSEN_GROUP, {}).get('ten') == 'Lớp NAOTA',
+    one_row_page,
+)
+private_rows = chatbot_cuoc_chat.danh_sach(
+    picky['accounts'],
+    limit=1,
+    cho=[{'chat_id': STRANGE_GROUP, 'loai': 'group'}],
+    bot=picky,
+    chat_type='private',
 )
 check(
     'group chats and approvals cannot take up the private chat limit',
-    {d['id'] for d in private_chats} == {P, Q},
-    private_chats,
+    {row['id'] for row in private_rows} == {CHOSEN_PERSON, STRANGER},
+    private_rows,
 )
-group_chats = chatbot_cuoc_chat.danh_sach(bot5['accounts'], q='Lớp', bot=bot5, chat_type='group')
-check('group search still matches group names', [d['id'] for d in group_chats] == [G], group_chats)
+group_rows = chatbot_cuoc_chat.danh_sach(picky['accounts'], q='Lớp', bot=picky, chat_type='group')
+check(
+    'group search still matches group names',
+    [row['id'] for row in group_rows] == [CHOSEN_GROUP],
+    group_rows,
+)
 chatbot_runtime._ghi_nhom_cho(
-    b5, {'chat_id': G2, 'chat_type': 'group', 'chat_title': 'Nhóm lạ'}, 'hi'
+    picky_bot, {'chat_id': STRANGE_GROUP, 'chat_type': 'group', 'chat_title': 'Nhóm lạ'}, 'hi'
 )
-ds2 = chatbot_cuoc_chat.danh_sach(
-    bot5.get('accounts') or [], '', 50, chatbot_runtime.nhom_cho(b5), bot5
-)
-check('cuộc chat đang chờ duyệt được đánh dấu `cho`', {d['id']: d for d in ds2}[G2]['cho'])
-check('và xếp lên đầu (chủ cần thấy chúng trước)', ds2[0]['id'] == G2, [d['id'] for d in ds2])
-
-# ============================================================
-# 5. Đầu nối route
-# ============================================================
-_SRC = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+with_waiting = chatbot_cuoc_chat.danh_sach(accounts, '', 50, waiting(picky_bot), picky)
 check(
-    'route tạo và sửa bot nhận audience và people',
-    'audience: str = Form(' in _SRC and 'people: str = Form(' in _SRC,
+    'a chat waiting for approval is marked `cho`',
+    {row['id']: row for row in with_waiting}[STRANGE_GROUP]['cho'],
 )
 check(
-    'có route cho phép/gỡ MỘT người và route liệt kê cuộc chat',
-    '"/chatbots/{bot_id}/people"' in _SRC and '"/chatbots/chats"' in _SRC,
+    'and sorted first (the owner has to see those first)',
+    with_waiting[0]['id'] == STRANGE_GROUP,
+    [row['id'] for row in with_waiting],
+)
+
+# ---- 5. the routes ----
+main_source = (ROOT / 'server' / 'main.py').read_text(encoding='utf-8')
+check(
+    'the create and edit routes accept audience and people',
+    'audience: str = Form(' in main_source and 'people: str = Form(' in main_source,
 )
 check(
-    "route liệt kê cuộc chat đăng ký TRƯỚC route có {bot_id} (không thì 'chats' bị coi là id bot)",
-    _SRC.index('"/chatbots/chats"') < _SRC.index('"/chatbots/{bot_id}/log"'),
+    'there is a route to allow or remove ONE person and a route that lists chats',
+    '"/chatbots/{bot_id}/people"' in main_source and '"/chatbots/chats"' in main_source,
+)
+check(
+    "the chat-list route is registered BEFORE the {bot_id} routes (or 'chats' would be read as a bot id)",
+    main_source.index('"/chatbots/chats"') < main_source.index('"/chatbots/{bot_id}/log"'),
 )
 
-# ============================================================
-# 6. Đầu-cuối trên Zalo cá nhân (MCP giả): người ngoài danh sách im, người trong danh sách được trả lời
-# ============================================================
-GUI, KHO, LUOT = [], [], []
+# ---- 6. end to end on personal Zalo (fake MCP): outsiders get silence, listed people an answer ----
+sent_messages, inbox, model_turns = [], [], []
 
 
-async def _goi_gia(conn, tool, args):
+async def fake_zalo(conn, tool, args):
     if tool == 'zalo_send_message':
-        GUI.append(dict(args))
+        sent_messages.append(dict(args))
         return {'success': True}
     if tool == 'zalo_list_threads':
         return {
             'threads': [
-                {'threadId': G, 'name': 'Lớp NAOTA', 'threadType': 'group'},
-                {'threadId': G2, 'name': 'Nhóm lạ', 'threadType': 'group'},
-                {'threadId': P, 'name': 'Học viên A', 'threadType': 'dm'},
-                {'threadId': Q, 'name': 'Học viên B', 'threadType': 'dm'},
+                {'threadId': CHOSEN_GROUP, 'name': 'Lớp NAOTA', 'threadType': 'group'},
+                {'threadId': STRANGE_GROUP, 'name': 'Nhóm lạ', 'threadType': 'group'},
+                {'threadId': CHOSEN_PERSON, 'name': 'Học viên A', 'threadType': 'dm'},
+                {'threadId': STRANGER, 'name': 'Học viên B', 'threadType': 'dm'},
             ]
         }
     if tool == 'zalo_get_messages':
-        tin = list(KHO)
-        KHO.clear()
-        return {'messages': tin, 'cursor': 0, 'hasMore': False}
+        delivered = list(inbox)
+        inbox.clear()
+        return {'messages': delivered, 'cursor': 0, 'hasMore': False}
     return {}
 
 
-async def _engine(text, meta, progress, *, channel='', bot=None):
-    LUOT.append(text)
+async def friendly_engine(text, meta, progress, *, channel='', bot=None):
+    model_turns.append(text)
     return {'text': 'Dạ em đây ạ', 'files': []}
 
 
-zc._goi = _goi_gia
-zc.CHO_KHACH_IM = 0  # giao từng tin ngay: file này canh các rào khác; cửa sổ chờ ở test_zalo_cho_khach_nhan_xong.py
-zc.THU_LAI_TEN_GIAY = 0
+zalo_personal_channel._goi = fake_zalo
+# Deliver every message at once: this file guards other fences; the quiet wait has its own test in
+# test_zalo_cho_khach_nhan_xong.py.
+zalo_personal_channel.CHO_KHACH_IM = 0
+zalo_personal_channel.THU_LAI_TEN_GIAY = 0
 chatbot_runtime.wire(
-    answer=_engine,
-    brain_root=lambda b: tempfile.mkdtemp(prefix='brain-dt-'),
-    read_agent=lambda br, slug: ({'name': 'Lan', 'role': 'Trợ lý'}, 'Trả lời ngắn.'),
+    answer=friendly_engine,
+    brain_root=lambda brain: tempfile.mkdtemp(prefix='brain-dt-'),
+    read_agent=lambda brain, slug: ({'name': 'Lan', 'role': 'Trợ lý'}, 'Trả lời ngắn.'),
 )
-chatbot_store.delete_bot(bid)  # nhả tài khoản dt-1 cho bot thử đầu-cuối
+chatbot_store.delete_bot(first_bot)  # frees account dt-1 for the end-to-end bot
 
 
-def _tin(chat, ai, text, mid, loai, **them):
-    m = {
+def zalo_message(chat, sender, text, message_id, thread_type, **extra):
+    message = {
         'threadId': chat,
-        'from': ai,
+        'from': sender,
         'senderName': 'Ai đó',
         'type': 'text',
         'text': text,
-        'id': mid,
+        'id': message_id,
         'ts': int(time.time()),
-        'threadType': loai,
+        'threadType': thread_type,
     }
-    m.update(them)
-    return m
+    message.update(extra)
+    return message
 
 
-WAIT_LIMIT = 30.0  # seconds; a ceiling for a slow machine, never a wait: every loop below stops on its condition
+WAIT_LIMIT = (
+    30.0  # seconds; a ceiling for a slow machine, never a wait: each loop stops on its condition
+)
 
 
 async def turns_done(limit: float = WAIT_LIMIT):
-    """Wait until every bot turn the last read started has finished (`zc._VIEC` is empty), at most `limit` seconds.
+    """Waits, at most `limit` seconds, until every bot turn the last read started has finished
+    (`zalo_personal_channel._VIEC` is empty).
 
-    The channel starts one background task per delivered message, in the same call that reads it, so an empty set
-    means the bot has decided and, if it answers, has sent. A step that expects silence can then be checked for real,
-    and no reply is left over to land in the next step's list."""
-    end = asyncio.get_running_loop().time() + limit
-    while zc._VIEC and asyncio.get_running_loop().time() < end:
+    The channel starts one background task per delivered message, inside the very call that reads
+    it, so an empty set means the bot has decided and, when it answers, has sent. A step expecting
+    silence can then be checked for real, and no reply is left to land in the next step's list."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit
+    while zalo_personal_channel._VIEC and loop.time() < deadline:
         await asyncio.sleep(0.02)
 
 
 async def wait_sent(sent: list, n: int, limit: float = WAIT_LIMIT):
-    """Wait until the fake Zalo has `n` sent messages, at most `limit` seconds, then a beat for a stray duplicate.
+    """Waits, at most `limit` seconds, until the fake Zalo holds `n` sent messages, then allows a
+    beat for a stray duplicate.
 
-    A fixed 0.3 s failed: the first bot turn after start also loads the plugins (about 0.3 s, now on a
-    worker thread), so the reply landed after the check and in the next step's. A 3 s limit on that one step still
-    failed under heavy CPU load (60 busy processes on 4 cores), and the later steps had kept the fixed 0.3 s, so every
-    step now waits for its turn to finish (`turns_done`) and a step that expects a reply also waits here."""
-    end = asyncio.get_running_loop().time() + limit
-    while len(sent) < n and asyncio.get_running_loop().time() < end:
+    A fixed 0.3 s used to fail: the first bot turn after start also loads the plugins (about 0.3 s,
+    now on a worker thread), so the reply came after the check and landed in the next step. A 3 s
+    limit on that single step still failed under heavy CPU load (60 busy processes on 4 cores),
+    while the later steps kept the fixed 0.3 s. So every step now waits for its turns to finish
+    (`turns_done`), and a step expecting a reply waits here as well."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit
+    while len(sent) < n and loop.time() < deadline:
         await asyncio.sleep(0.05)
     await asyncio.sleep(0.1)
 
 
-async def dau_cuoi():
-    e2e, loi = chatbot_store.create_bot(
+async def end_to_end():
+    e2e_bot, error = chatbot_store.create_bot(
         {
             'name': 'E2E',
             'agent_slug': 'e2e',
             'brain': 'b',
             'account_ids': ['dt-1'],
             'audience': 'chon',
-            'people': P,
-            'groups': G,
+            'people': CHOSEN_PERSON,
+            'groups': CHOSEN_GROUP,
             'reply_when': 'mention',
         }
     )
-    assert e2e, loi
-    ok, err = chatbot_runtime.start_bot(e2e)
-    assert ok, err
+    assert e2e_bot, error
+    started_ok, error = chatbot_runtime.start_bot(e2e_bot)
+    assert started_ok, error
 
-    async def doc(replies=0):
-        """One read of the account, then wait for the turns it started. `replies` is how many messages the step
-        expects the bot to send; 0 means it expects silence, and keeps the fixed 0.3 s after the turns are done."""
-        await zc.doc_mot_lan(dict(CONN))
+    async def read_once(replies=0):
+        """One read of the account, then a wait for the turns it started. `replies` is how many
+        messages the step expects the bot to send; 0 means silence is expected, and keeps the fixed
+        0.3 s after the turns finish."""
+        await zalo_personal_channel.doc_mot_lan(dict(ACCOUNT_ONE))
         await turns_done()
         if replies:
-            await wait_sent(GUI, replies)
+            await wait_sent(sent_messages, replies)
         else:
             await asyncio.sleep(0.3)
 
-    KHO.append(_tin(Q, Q, 'Xin chào, cho hỏi chút', 'e1', 0))
-    await doc()
+    inbox.append(zalo_message(STRANGER, STRANGER, 'Xin chào, cho hỏi chút', 'e1', 0))
+    await read_once()
     check(
-        'audience=chon: người NGOÀI danh sách nhắn riêng thì bot im, không tốn lượt model',
-        not GUI and not LUOT,
-        (GUI, LUOT),
+        'audience=chon: someone OUTSIDE the list writes privately, the bot is silent and spends no model turn',
+        not sent_messages and not model_turns,
+        (sent_messages, model_turns),
     )
     check(
-        'nhưng người đó hiện lên danh sách chờ duyệt (loại private, có tên)',
-        any(x['chat_id'] == Q and x['loai'] == 'private' for x in chatbot_runtime.nhom_cho(e2e)),
-        chatbot_runtime.nhom_cho(e2e),
+        'but that person appears on the waiting list (kind private, with a name)',
+        any(
+            entry['chat_id'] == STRANGER and entry['loai'] == 'private'
+            for entry in waiting(e2e_bot)
+        ),
+        waiting(e2e_bot),
     )
 
-    KHO.append(_tin(P, P, 'Em chào anh', 'e2', 0))
-    await doc(1)
+    inbox.append(zalo_message(CHOSEN_PERSON, CHOSEN_PERSON, 'Em chào anh', 'e2', 0))
+    await read_once(1)
     check(
-        'người TRONG danh sách nhắn riêng thì được trả lời, đúng chat riêng',
-        len(GUI) == 1 and GUI[0]['threadId'] == P and GUI[0]['threadType'] == 0,
-        GUI,
+        'someone ON the list writes privately and gets an answer, in that private chat',
+        len(sent_messages) == 1
+        and sent_messages[0]['threadId'] == CHOSEN_PERSON
+        and sent_messages[0]['threadType'] == 0,
+        sent_messages,
     )
 
-    GUI.clear()
-    chatbot_store.update_bot(e2e, {'people': [P, Q]})
-    chatbot_runtime.bo_nhom_cho(e2e, Q)
-    KHO.append(_tin(Q, Q, 'Anh ơi cho em hỏi', 'e3', 0))
-    await doc(1)
+    sent_messages.clear()
+    chatbot_store.update_bot(e2e_bot, {'people': [CHOSEN_PERSON, STRANGER]})
+    chatbot_runtime.bo_nhom_cho(e2e_bot, STRANGER)
+    inbox.append(zalo_message(STRANGER, STRANGER, 'Anh ơi cho em hỏi', 'e3', 0))
+    await read_once(1)
     check(
-        'cho phép người đó (sửa danh sách) thì tin kế tiếp được trả lời NGAY, không cần khởi động lại',
-        len(GUI) == 1 and GUI[0]['threadId'] == Q,
-        GUI,
+        'once that person is allowed (list edited), the next message is answered AT ONCE, no restart',
+        len(sent_messages) == 1 and sent_messages[0]['threadId'] == STRANGER,
+        sent_messages,
     )
 
-    GUI.clear()
-    del LUOT[:]
-    KHO.append(_tin(G2, '7770001', '@Naota An cho hỏi', 'e4', 1))
-    await doc()
-    check('audience=chon: nhóm lạ có tag vẫn im (chưa cho phép)', not GUI and not LUOT, (GUI, LUOT))
-
-    ok, err = chatbot_store.update_bot(e2e, {'audience': 'all', 'xac_nhan_rui_ro': True})
-    assert ok, err
-    chatbot_runtime.bo_nhom_cho(e2e)
-    KHO.append(_tin(G2, '7770001', '@Naota An hỏi cái này', 'e5', 1))
-    await doc(1)
+    sent_messages.clear()
+    model_turns.clear()
+    inbox.append(zalo_message(STRANGE_GROUP, '7770001', '@Naota An cho hỏi', 'e4', 1))
+    await read_once()
     check(
-        'audience=all: nhóm CHƯA khai mà có tag thì được trả lời (type=1 vào đúng nhóm)',
-        len(GUI) == 1 and GUI[0]['threadId'] == G2 and GUI[0]['threadType'] == 1,
-        GUI,
+        'audience=chon: a strange group stays silent even with a tag (not allowed yet)',
+        not sent_messages and not model_turns,
+        (sent_messages, model_turns),
     )
 
-    GUI.clear()
-    KHO.append(_tin(G2, '7770001', 'cả nhà ăn cơm chưa', 'e6', 1))
-    await doc()
-    check('audience=all vẫn theo reply_when: nhóm không ai gọi tên thì im', not GUI, GUI)
-    chatbot_runtime.stop_bot(e2e)
+    saved, error = chatbot_store.update_bot(e2e_bot, {'audience': 'all', 'xac_nhan_rui_ro': True})
+    assert saved, error
+    chatbot_runtime.bo_nhom_cho(e2e_bot)
+    inbox.append(zalo_message(STRANGE_GROUP, '7770001', '@Naota An hỏi cái này', 'e5', 1))
+    await read_once(1)
+    check(
+        'audience=all: an UNLISTED group with a tag is answered (type=1, into that group)',
+        len(sent_messages) == 1
+        and sent_messages[0]['threadId'] == STRANGE_GROUP
+        and sent_messages[0]['threadType'] == 1,
+        sent_messages,
+    )
+
+    sent_messages.clear()
+    inbox.append(zalo_message(STRANGE_GROUP, '7770001', 'cả nhà ăn cơm chưa', 'e6', 1))
+    await read_once()
+    check(
+        'audience=all still follows reply_when: a group where nobody tags gets silence',
+        not sent_messages,
+        sent_messages,
+    )
+    chatbot_runtime.stop_bot(e2e_bot)
 
 
-asyncio.run(dau_cuoi())
+asyncio.run(end_to_end())
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failed:
+    print(f'{len(failed)} FAIL')
     sys.exit(1)
 print('ALL PASS')

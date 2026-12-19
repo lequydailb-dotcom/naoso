@@ -1,13 +1,13 @@
-"""Chữ TRẠNG THÁI của bước chạy nền không được lọt vào câu trả lời gửi ra ngoài.
+"""Status chatter from a background step must never leak into the answer that is sent out.
 
-Sự cố: bản tin giá vàng 07:01 gửi sang Telegram mở đầu bằng
-"The task has been started in the background. Waiting for results." Không phải lỗi số liệu -
-đó là câu chính model tự nói ở bước chờ tác vụ nền, còn vòng đọc sự kiện của `antigravity_cli`
-thì cố ý gom RỘNG ("mọi thứ trông như chữ của trợ lý") để không bao giờ trả bong bóng rỗng.
-Hai thứ đó cộng lại: câu trạng thái bị nối thẳng vào ĐẦU bản tin.
+What happened: the 07:01 gold price digest reached Telegram starting with
+"The task has been started in the background. Waiting for results." The numbers were fine;
+that sentence is what the model itself says while it waits on a background task. The event
+reader in `antigravity_cli` collects text generously (anything that looks like assistant prose)
+so a reply is never empty, and the two together glued the status line onto the digest's head.
 
-Trọng tài là `response` trong sự kiện `result` - `agy` mang toàn văn câu trả lời cuối ở đó.
-Test này canh đúng một điều: gọt được phần thừa ĐẦU mà không bao giờ tự xén mất phần đuôi.
+The referee is `response` inside the `result` event, where `agy` carries the full final answer.
+These checks guard one property: a stray HEAD can be trimmed, but the tail is never cut off.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,118 +19,94 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-agychot-
 
 from antigravity_cli import _chot_van, AntigravityCLI  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(ten, dieu_kien):
-    print(('  OK   ' if dieu_kien else '  HỎNG ') + ten)
-    if not dieu_kien:
-        _fails.append(ten)
+def check(label, passed):
+    print(('  OK   ' if passed else '  HỎNG ') + label)
+    if not passed:
+        failed_labels.append(label)
 
 
-BAN_TIN = 'Giá vàng SJC sáng nay 82,1 triệu/lượng, tăng 300 nghìn so với hôm qua.'
-TRANG_THAI = 'The task has been started in the background. Waiting for results.'
+DIGEST = 'Giá vàng SJC sáng nay 82,1 triệu/lượng, tăng 300 nghìn so với hôm qua.'
+STATUS_LINE = 'The task has been started in the background. Waiting for results.'
+TAIL = ' Phần đuôi quan trọng.'
 
 
-# ---- gọt phần thừa đứng TRƯỚC ----
+def delta(text):
+    """A streamed chunk of assistant prose, as `agy` emits it."""
+    return {
+        'event': 'step_update',
+        'step_update': {'step_type': 'agent_response', 'text_delta': text},
+    }
+
+
+def final_result(text):
+    """The closing event that carries the whole answer."""
+    return {'event': 'result', 'result': {'status': 'SUCCESS', 'response': text}}
+
+
+def collect(events):
+    """Feed events through the engine's `_doi_su_kien`, then settle the text like `query()`."""
+    engine = AntigravityCLI(tag='test')
+    pieces = []
+    side_state = {}
+    for event in events:
+        engine._doi_su_kien(event, pieces, side_state)
+    return _chot_van(''.join(pieces).strip(), side_state.get('toan_van', ''))
+
+
+# Leading junk gets trimmed.
 check(
     'cắt câu trạng thái nối trước bản tin (đúng ca)',
-    _chot_van(TRANG_THAI + BAN_TIN, BAN_TIN) == BAN_TIN,
+    _chot_van(STATUS_LINE + DIGEST, DIGEST) == DIGEST,
 )
 check(
     'cắt cả khi có xuống dòng ngăn giữa',
-    _chot_van(TRANG_THAI + '\n\n' + BAN_TIN, BAN_TIN) == BAN_TIN,
+    _chot_van(STATUS_LINE + '\n\n' + DIGEST, DIGEST) == DIGEST,
 )
 
-# ---- KHÔNG được xén nhầm ----
-check('gom trùng khít toàn văn thì giữ nguyên', _chot_van(BAN_TIN, BAN_TIN) == BAN_TIN)
+# Nothing else may be trimmed by mistake.
+check('gom trùng khít toàn văn thì giữ nguyên', _chot_van(DIGEST, DIGEST) == DIGEST)
 check(
     'không có toàn văn (bản agy cũ, chỉ có delta) thì giữ nguyên chỗ gom',
-    _chot_van(TRANG_THAI + BAN_TIN, '') == TRANG_THAI + BAN_TIN,
+    _chot_van(STATUS_LINE + DIGEST, '') == STATUS_LINE + DIGEST,
 )
-check('chỗ gom rỗng thì trả rỗng, không dựng câu trả lời từ hư không', _chot_van('', BAN_TIN) == '')
+check('chỗ gom rỗng thì trả rỗng, không dựng câu trả lời từ hư không', _chot_van('', DIGEST) == '')
 check(
     'CANARY: toàn văn bị CẮT NGẮN (chuỗi con giữa chừng) thì KHÔNG tin - giữ bản đầy đủ, '
     'thà thừa một dòng lạ còn hơn thiếu một đoạn không ai biết là đã mất',
-    _chot_van(BAN_TIN + ' Phần đuôi quan trọng.', BAN_TIN) == BAN_TIN + ' Phần đuôi quan trọng.',
+    _chot_van(DIGEST + TAIL, DIGEST) == DIGEST + TAIL,
 )
 check(
     'chữ thừa nằm GIỮA thì giữ nguyên (không đủ căn cứ để đoán chỗ cắt)',
-    _chot_van('A' + BAN_TIN + 'B', BAN_TIN) == 'A' + BAN_TIN + 'B',
+    _chot_van('A' + DIGEST + 'B', DIGEST) == 'A' + DIGEST + 'B',
 )
 
-
-# ---- nối vào vòng đọc sự kiện thật ----
-def _gom(cac_su_kien):
-    """Chạy đúng đường `_doi_su_kien` của engine rồi chốt văn như `query()` làm."""
-    cli = AntigravityCLI(tag='test')
-    manh, chan = [], {}
-    for ev in cac_su_kien:
-        cli._doi_su_kien(ev, manh, chan)
-    return _chot_van(''.join(manh).strip(), chan.get('toan_van', ''))
-
-
+# Wired through the real event reader.
 check(
     'luồng thật: step_update trạng thái + step_update bản tin + result -> chỉ còn bản tin',
-    _gom(
-        [
-            {
-                'event': 'step_update',
-                'step_update': {'step_type': 'agent_response', 'text_delta': TRANG_THAI},
-            },
-            {
-                'event': 'step_update',
-                'step_update': {'step_type': 'agent_response', 'text_delta': BAN_TIN},
-            },
-            {'event': 'result', 'result': {'status': 'SUCCESS', 'response': BAN_TIN}},
-        ]
-    )
-    == BAN_TIN,
+    collect([delta(STATUS_LINE), delta(DIGEST), final_result(DIGEST)]) == DIGEST,
 )
-
 check(
     'luồng thật: lượt ngắn CHỈ có result (không delta nào) vẫn ra chữ',
-    _gom([{'event': 'result', 'result': {'status': 'SUCCESS', 'response': BAN_TIN}}]) == BAN_TIN,
+    collect([final_result(DIGEST)]) == DIGEST,
 )
-
 check(
     'luồng thật: không có result thì giữ nguyên phần đã gom (không mất câu trả lời)',
-    _gom(
-        [
-            {
-                'event': 'step_update',
-                'step_update': {'step_type': 'agent_response', 'text_delta': BAN_TIN},
-            }
-        ]
-    )
-    == BAN_TIN,
+    collect([delta(DIGEST)]) == DIGEST,
 )
-
 check(
     'luồng thật: câu trả lời KHÔNG bị hiện hai lần khi result lặp lại toàn văn',
-    _gom(
-        [
-            {
-                'event': 'step_update',
-                'step_update': {'step_type': 'agent_response', 'text_delta': BAN_TIN},
-            },
-            {'event': 'result', 'result': {'status': 'SUCCESS', 'response': BAN_TIN}},
-        ]
-    )
-    == BAN_TIN,
+    collect([delta(DIGEST), final_result(DIGEST)]) == DIGEST,
 )
 
-check(
-    'CANARY: _doi_su_kien gọi được KHÔNG kèm chan (chữ ký cũ vẫn chạy)',
-    AntigravityCLI(tag='test')._doi_su_kien(
-        {'event': 'result', 'result': {'status': 'SUCCESS', 'response': BAN_TIN}}, []
-    )
-    is not None,
-)
+legacy_call = AntigravityCLI(tag='test')._doi_su_kien(final_result(DIGEST), [])
+check('CANARY: _doi_su_kien gọi được KHÔNG kèm chan (chữ ký cũ vẫn chạy)', legacy_call is not None)
 
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failed_labels:
+    print(f'{len(failed_labels)} test HỎNG: ' + ', '.join(failed_labels))
     sys.exit(1)
 print('Tất cả test antigravity _chot_van đã qua.')

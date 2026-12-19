@@ -1,25 +1,32 @@
-/* Stop and X always close the dictation bar on a phone.
+/* On a phone, the stop square and the X button always close the dictation bar.
 
-       node tests/js/test_dictate_dung_va_huy.js
+   Run: node tests/js/test_dictate_dung_va_huy.js
 
-   Reported: the mic started fine, then neither the stop square nor X did anything
-   and the timer ran on. Two causes, both pinned here:
-   1. Waits with no end. A browser that never answers rec.stop() with onend, a MediaRecorder that never fires onstop
-      or a /stt call that hangs left the run waiting forever, and stop only worked while the run was still `on`.
-   2. The iOS keyboard trap. Stop focused the text box (keyboard up), the next recording made the focused box
-      read-only, iOS dropped the keyboard but kept the page slid up, and on that page taps on X and stop landed on the
-      box. On a touch screen the box now lets go of the focus while recording, and mobile-chat.js slides the page back
-      when the keyboard goes down even with something still focused. */
+   The report: recording began normally, but afterwards neither stop nor X responded and the
+   timer kept counting. There were two separate causes, and both are covered:
+   1. Waiting forever. If the browser never follows rec.stop() with onend, if MediaRecorder never
+      fires onstop, or if the /stt request hangs, the run never finished; and stop was only
+      honoured while the run was still `on`.
+   2. The iOS keyboard trap. Stop put the focus in the text box (keyboard up); the next recording
+      made that focused box read-only; iOS hid the keyboard but left the page scrolled up, and on
+      that shifted page taps meant for X and stop hit the box instead. On touch screens the box now
+      gives up focus while recording, and mobile-chat.js scrolls the page back when the keyboard
+      closes even though something keeps the focus. */
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+
+const REPO = path.join(__dirname, '../..');
+const DICTATE_JS = path.join(REPO, 'dashboard/dictate.js');
+const readRepo = (rel) => fs.readFileSync(path.join(REPO, rel), 'utf8');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const WATCHDOG_WAIT = 1700; // a little longer than the give-up timers inside dictate.js
 
 const IPHONE = {
   userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15',
@@ -27,15 +34,13 @@ const IPHONE = {
   maxTouchPoints: 5,
 };
 
-// ───────── fakes: a browser that never answers ─────────
-let runs = [],
-  recorders = [],
-  ear = '',
-  sttHangs = false;
-class DeafSR {
-  // stop() never leads to onend, like the iPhone in the report
+// ===== A browser that never answers =====
+const fake = { recognizers: [], recorders: [], earKind: '', sttNeverAnswers: false };
+
+// Like the iPhone in the report: stop() is accepted but onend never comes.
+class SilentRecognizer {
   constructor() {
-    runs.push(this);
+    fake.recognizers.push(this);
   }
   start() {}
   stop() {
@@ -44,204 +49,220 @@ class DeafSR {
   abort() {
     this.aborted = true;
   }
-  say(text) {
-    this.onresult({
-      resultIndex: 0,
-      results: [Object.assign([{ transcript: text }], { isFinal: false })],
-    });
+  hear(text) {
+    const interim = Object.assign([{ transcript: text }], { isFinal: false });
+    this.onresult({ resultIndex: 0, results: [interim] });
   }
 }
-class MuteRecorder {
-  // stop() never leads to onstop
+
+// stop() is accepted but onstop never fires.
+class StuckRecorder {
   constructor() {
     this.state = 'inactive';
     this.mimeType = 'audio/mp4';
-    recorders.push(this);
+    fake.recorders.push(this);
   }
   start() {
     this.state = 'recording';
-    this.ondataavailable && this.ondataavailable({ data: new Blob([new Uint8Array(4000)]) });
+    if (this.ondataavailable) this.ondataavailable({ data: new Blob([new Uint8Array(4000)]) });
   }
   stop() {
     this.state = 'inactive';
   }
 }
+
 Object.defineProperty(globalThis, 'navigator', {
-  value: Object.assign({}, IPHONE, {
+  value: {
+    ...IPHONE,
     mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {} }] }) },
-  }),
+  },
   configurable: true,
   writable: true,
 });
-global.window = { SpeechRecognition: DeafSR };
-global.MediaRecorder = MuteRecorder;
-// /stt/fix (the rewrite at the end) gives the words back as they were: this file is about stop and X.
-global.fetch = (url, init) =>
-  String(url).indexOf('/stt/fix') !== -1
-    ? Promise.resolve({
-        json: () => Promise.resolve({ ok: true, text: JSON.parse(init.body).text }),
-      })
-    : String(url).indexOf('/voice/ear') !== -1
-      ? Promise.resolve({ json: () => Promise.resolve({ kind: ear }) })
-      : sttHangs
-        ? new Promise(() => {})
-        : Promise.resolve({ json: () => Promise.resolve({ ok: true, text: 'chữ Groq' }) });
-function fresh() {
-  delete require.cache[require.resolve(path.join(ROOT, 'dashboard/dictate.js'))];
-  return require(path.join(ROOT, 'dashboard/dictate.js'));
+global.window = { SpeechRecognition: SilentRecognizer };
+global.MediaRecorder = StuckRecorder;
+
+const answer = (body) => Promise.resolve({ json: () => Promise.resolve(body) });
+global.fetch = (url, init) => {
+  const target = String(url);
+  // The final rewrite hands the words back untouched; this file only cares about stop and X.
+  if (target.includes('/stt/fix')) return answer({ ok: true, text: JSON.parse(init.body).text });
+  if (target.includes('/voice/ear')) return answer({ kind: fake.earKind });
+  if (fake.sttNeverAnswers) return new Promise(() => {});
+  return answer({ ok: true, text: 'chữ Groq' });
+};
+
+function loadFresh() {
+  delete require.cache[require.resolve(DICTATE_JS)];
+  return require(DICTATE_JS);
+}
+// Reset the fakes, load and warm dictate.js (a page asks for the ear before any tap) and build a
+// controller with exactly the callbacks given.
+async function prepare(callbacks) {
+  fake.recognizers = [];
+  fake.recorders = [];
+  const dictate = loadFresh();
+  await dictate.warm();
+  return dictate.create(callbacks);
+}
+const last = (list) => list[list.length - 1];
+async function turns(count) {
+  for (let i = 0; i < count; i++) await nextTurn();
+}
+
+// Web Speech only (phone, no ear) and the browser never closes the run after stop.
+async function speechWithoutOnend() {
+  fake.earKind = '';
+  const states = [];
+  const texts = [];
+  const mic = await prepare({
+    onText: (text) => texts.push(text),
+    onState: (state) => states.push(state),
+  });
+  mic.start();
+  await turns(2);
+  const run = fake.recognizers[0];
+  run.hear('xin chào');
+  mic.stop();
+  await nextTurn();
+  // Since 2026-11-13 the bar stops looking like a recording while the browser is still closing.
+  check(
+    'Web Speech: just after stop the bar says transcribing, the run still waits on the browser',
+    last(states) === 'transcribing' && run.stopped === true && !run.aborted,
+  );
+  await sleep(WATCHDOG_WAIT);
+  check(
+    'Web Speech: without onend the run gives up by itself, idle, words kept',
+    last(states) === 'idle' && last(texts) === 'xin chào' && run.aborted === true,
+  );
+}
+
+// Pressing stop twice ends the run without waiting for the watchdog.
+async function secondStop() {
+  const states = [];
+  const mic = await prepare({ onState: (state) => states.push(state) });
+  mic.start();
+  await turns(2);
+  fake.recognizers[0].hear('một');
+  mic.stop();
+  mic.stop();
+  await nextTurn();
+  check(
+    'stop pressed again while onend is still owed ends the run immediately',
+    last(states) === 'idle',
+  );
+}
+
+const recorderCallbacks = (states, texts) => ({
+  onText: (text) => texts.push(text),
+  onState: (state) => states.push(state),
+  onStream: () => {},
+});
+
+// Recorder path (phone with an upload ear) where onstop never fires: what was captured is still
+// transcribed.
+async function recorderWithoutOnstop() {
+  fake.earKind = 'upload';
+  const states = [];
+  const texts = [];
+  const mic = await prepare(recorderCallbacks(states, texts));
+  mic.start();
+  await turns(4);
+  check(
+    'recorder: listening, with the recorder owning the mic',
+    last(states) === 'listening' && fake.recorders.length === 1,
+  );
+  mic.stop();
+  await nextTurn();
+  check('recorder: stop moves to transcribing', last(states) === 'transcribing');
+  await sleep(WATCHDOG_WAIT);
+  check(
+    'recorder: no onstop, yet the audio is sent and its text arrives',
+    last(states) === 'idle' && last(texts) === 'chữ Groq',
+  );
+}
+
+// /stt hangs: X closes the bar at once and any late answer is ignored.
+async function hangingTranscription() {
+  fake.sttNeverAnswers = true;
+  const states = [];
+  const texts = [];
+  const mic = await prepare(recorderCallbacks(states, texts));
+  mic.start();
+  await turns(4);
+  mic.stop();
+  await sleep(WATCHDOG_WAIT);
+  check('/stt hanging: the bar is still transcribing', last(states) === 'transcribing');
+  mic.cancel();
+  await nextTurn();
+  check(
+    '/stt hanging: X closes the bar straight away',
+    last(states) === 'idle' && texts.length === 0,
+  );
+
+  const dictateSrc = readRepo('dashboard/dictate.js');
+  check(
+    '/stt is bounded by a time limit',
+    /AbortController/.test(dictateSrc) && /STT_WAIT_MS/.test(dictateSrc),
+  );
+}
+
+// The iOS keyboard trap can only really be reproduced on a phone, so these read the source.
+function keyboardTrapSource() {
+  const composer = readRepo('dashboard/composer-dictate.js');
+  const between = (from, to) => composer.slice(composer.indexOf(from), composer.indexOf(to));
+  const startRecording = between('function startRecording()', 'function stopRecording()');
+  check(
+    'starting a recording drops the focus from the text box on touch screens',
+    /releaseFocus\(box\)/.test(startRecording) &&
+      /function releaseFocus\(box\) \{\n\t\tif \(!box \|\| !isTouch\(\) \|\| document\.activeElement !== box\) return;\n\t\ttry \{\n\t\t\tbox\.blur\(\);/.test(
+        composer,
+      ),
+  );
+  check(
+    'while recording the box cannot grab the focus again',
+    /addEventListener\('focus', \(\) => \{\n\t+if \(state\.phase !== 'idle'\) releaseFocus\(box\);/.test(
+      composer,
+    ),
+  );
+  const onFinished = between('function onFinished()', 'function errorKey(');
+  check(
+    'stop does not bring the keyboard up on touch screens',
+    /if \(!isTouch\(\)\) placeCaretAtEnd\(box\);/.test(onFinished) &&
+      /function placeCaretAtEnd\(box\) \{\n\t\ttry \{\n\t\t\tbox\.focus\(\);/.test(composer),
+  );
+  const styleCss = readRepo('dashboard/style.css');
+  check(
+    'CSS: touch screens make the box ignore taps during a recording',
+    /@media \(pointer: coarse\) \{\n  \.hud-voice\.dictating \.voice-input \{ pointer-events: none; \}/.test(
+      styleCss,
+    ),
+  );
+  const mobileChat = readRepo('dashboard/mobile-chat.js');
+  check(
+    'mobile-chat.js scrolls the page back once the keyboard closes, focus or not',
+    /if \(phone\.matches && keyboardWasUp && !keyboardUp && pageSlid\(\)\) window\.scrollTo\(0, 0\);/.test(
+      mobileChat,
+    ) &&
+      /keyboardWasUp = keyboardUp;/.test(mobileChat) &&
+      /function pageSlid\(\) \{\s*return window\.scrollY \|\| document\.documentElement\.scrollTop;/.test(
+        mobileChat,
+      ),
+  );
 }
 
 (async () => {
-  // 1. Web Speech only (phone without an ear), the browser never ends the run after stop.
-  ear = '';
-  runs = [];
-  let D = fresh(),
-    states = [],
-    texts = [];
-  await D.warm(); // a page asks the ear on load, before any press
-  let d = D.create({ onText: (t) => texts.push(t), onState: (s) => states.push(s) });
-  d.start();
-  await tick();
-  await tick();
-  runs[0].say('xin chào');
-  d.stop();
-  await tick();
-  // 2026-11-13: the bar no longer keeps looking like a recording while the browser closes the run.
-  check(
-    'Web Speech: right after stop the bar shows transcribing, while the run still waits for the browser',
-    states[states.length - 1] === 'transcribing' && runs[0].stopped === true && !runs[0].aborted,
-  );
-  await wait(1700);
-  check(
-    'Web Speech: with no onend the run ends by itself, idle, the words kept',
-    states[states.length - 1] === 'idle' &&
-      texts[texts.length - 1] === 'xin chào' &&
-      runs[0].aborted === true,
-  );
+  await speechWithoutOnend();
+  await secondStop();
+  await recorderWithoutOnstop();
+  await hangingTranscription();
+  keyboardTrapSource();
 
-  // 1b. A second press of stop does not wait for the watchdog.
-  runs = [];
-  states = [];
-  D = fresh();
-  await D.warm();
-  d = D.create({ onState: (s) => states.push(s) });
-  d.start();
-  await tick();
-  await tick();
-  runs[0].say('một');
-  d.stop();
-  d.stop();
-  await tick();
-  check(
-    'a second stop while the browser still owes onend ends the run at once',
-    states[states.length - 1] === 'idle',
-  );
-
-  // 2. Recorder (phone with an upload ear) that never fires onstop: stop still transcribes what was recorded.
-  ear = 'upload';
-  recorders = [];
-  states = [];
-  texts = [];
-  D = fresh();
-  await D.warm();
-  d = D.create({
-    onText: (t) => texts.push(t),
-    onState: (s) => states.push(s),
-    onStream: () => {},
-  });
-  d.start();
-  for (let i = 0; i < 4; i++) await tick();
-  check(
-    'recorder: listening with the recorder holding the mic',
-    states[states.length - 1] === 'listening' && recorders.length === 1,
-  );
-  d.stop();
-  await tick();
-  check('recorder: stop goes to transcribing', states[states.length - 1] === 'transcribing');
-  await wait(1700);
-  check(
-    'recorder: with no onstop the recording is still sent and its text lands',
-    states[states.length - 1] === 'idle' && texts[texts.length - 1] === 'chữ Groq',
-  );
-
-  // 3. /stt hangs: X closes the bar at once and the late text never lands.
-  sttHangs = true;
-  recorders = [];
-  states = [];
-  texts = [];
-  D = fresh();
-  await D.warm();
-  d = D.create({
-    onText: (t) => texts.push(t),
-    onState: (s) => states.push(s),
-    onStream: () => {},
-  });
-  d.start();
-  for (let i = 0; i < 4; i++) await tick();
-  d.stop();
-  await wait(1700);
-  check('hanging /stt: still transcribing', states[states.length - 1] === 'transcribing');
-  d.cancel();
-  await tick();
-  check(
-    'hanging /stt: X closes the bar right away',
-    states[states.length - 1] === 'idle' && texts.length === 0,
-  );
-
-  const dictSrc = fs.readFileSync(path.join(ROOT, 'dashboard/dictate.js'), 'utf8');
-  check('/stt has a time limit', /AbortController/.test(dictSrc) && /STT_WAIT_MS/.test(dictSrc));
-
-  // ───────── the iOS keyboard trap (source checks: needs a real phone to run) ─────────
-  const comp = fs.readFileSync(path.join(ROOT, 'dashboard/composer-dictate.js'), 'utf8');
-  const startFn = comp.slice(
-    comp.indexOf('function startRecording()'),
-    comp.indexOf('function stopRecording()'),
-  );
-  check(
-    'start lets go of the text box focus on a touch screen',
-    /releaseFocus\(box\)/.test(startFn) &&
-      /function releaseFocus\(box\) \{\n\t\tif \(!box \|\| !isTouch\(\) \|\| document\.activeElement !== box\) return;\n\t\ttry \{\n\t\t\tbox\.blur\(\);/.test(
-        comp,
-      ),
-  );
-  check(
-    'the box cannot take focus back while recording',
-    /addEventListener\('focus', \(\) => \{\n\t+if \(state\.phase !== 'idle'\) releaseFocus\(box\);/.test(
-      comp,
-    ),
-  );
-  const finishedFn = comp.slice(
-    comp.indexOf('function onFinished()'),
-    comp.indexOf('function errorKey('),
-  );
-  check(
-    'stop does not pop the keyboard on a touch screen',
-    /if \(!isTouch\(\)\) placeCaretAtEnd\(box\);/.test(finishedFn) &&
-      /function placeCaretAtEnd\(box\) \{\n\t\ttry \{\n\t\t\tbox\.focus\(\);/.test(comp),
-  );
-  const css = fs.readFileSync(path.join(ROOT, 'dashboard/style.css'), 'utf8');
-  check(
-    'CSS: on a touch screen the box ignores taps while recording',
-    /@media \(pointer: coarse\) \{\n  \.hud-voice\.dictating \.voice-input \{ pointer-events: none; \}/.test(
-      css,
-    ),
-  );
-  const mc = fs.readFileSync(path.join(ROOT, 'dashboard/mobile-chat.js'), 'utf8');
-  check(
-    'mobile-chat.js slides the page back when the keyboard goes down with focus kept',
-    /if \(phone\.matches && keyboardWasUp && !keyboardUp && pageSlid\(\)\) window\.scrollTo\(0, 0\);/.test(
-      mc,
-    ) &&
-      /keyboardWasUp = keyboardUp;/.test(mc) &&
-      /function pageSlid\(\) \{\s*return window\.scrollY \|\| document\.documentElement\.scrollTop;/.test(
-        mc,
-      ),
-  );
-
-  if (fails.length) {
-    console.log('\nFAIL - test_dictate_dung_va_huy: ' + fails.length);
+  if (failed.length) {
+    console.log('\nFAIL - test_dictate_dung_va_huy: ' + failed.length);
     process.exit(1);
   }
   console.log('\nOK - test_dictate_dung_va_huy: all pass');
-  process.exit(0); // the hanging /stt keeps its 45 second time limit armed; do not wait for it
+  // The hung /stt request still has its 45 second limit pending; exit instead of waiting on it.
+  process.exit(0);
 })();

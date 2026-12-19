@@ -1,23 +1,25 @@
-"""Stats tab benefit numbers.
+"""The benefit numbers on the Stats tab.
 
     python tests/python/test_chatbot_stats_loi_ich.py
 
-Covers `conversations.insights`: the typical (median) wait when the A.I. answered first and when the owner did, A.I.
-answers while the owner rests (21:00 to 07:00 in the brain's time zone), chats a customer wrote in, private chats that
-are new in the period (an old chat with a new message is not), and customer messages per hour. No network, no model.
+Exercises `conversations.insights`: the typical (median) wait before the first answer, split by
+whether the A.I. or the owner answered; A.I. answers sent while the owner rests (21:00 to 07:00 in
+the brain's time zone); chats a customer wrote in; private chats that are new in the period (an
+old chat with a fresh message does not count); and customer messages per hour. Offline, no model.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import itertools
 import os
 import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-stats-loi-ich-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['NAOTA_SESSIONS_DB'] = str(Path(_STATE) / 'sessions.db')
-os.environ['BRAINS_DIR'] = str(Path(_STATE) / 'brains')
+STATE_DIR = tempfile.mkdtemp(prefix='naota-stats-loi-ich-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
+os.environ['NAOTA_SESSIONS_DB'] = str(Path(STATE_DIR) / 'sessions.db')
+os.environ['BRAINS_DIR'] = str(Path(STATE_DIR) / 'brains')
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
@@ -26,164 +28,162 @@ except Exception:
 import conversations  # noqa: E402
 import localefmt  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+def check(name, cond, more=''):
+    shown = ('  [' + str(more) + ']') if more and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-if _STATE not in str(conversations.DB_PATH):
+if STATE_DIR not in str(conversations.DB_PATH):
     print(f'FAIL the inbox store is not in the temp dir: {conversations.DB_PATH}. STOP.')
     sys.exit(1)
 
-TZ = localefmt.tz()
+BRAIN_TZ = localefmt.tz()
 
 
-def luc(d, h, m=0, s=0):
-    """A timestamp at day `d` of a fixed month, hh:mm:ss in the brain's time zone."""
-    return datetime(2026, 10, d, h, m, s, tzinfo=TZ).timestamp()
+def october(day, hour, minute=0, second=0):
+    """Unix time for that moment of October 2026 in the brain's time zone."""
+    return datetime(2026, 10, day, hour, minute, second, tzinfo=BRAIN_TZ).timestamp()
 
 
-n = 0
+serial = itertools.count(1)
 
 
-def put(chat, kind, ts, ctype='private', acc='acc1'):
-    global n
-    n += 1
-    r = conversations.ghi_su_kien(
+def record(chat, sender, at, chat_type='private', account='acc1'):
+    number = next(serial)
+    written = conversations.ghi_su_kien(
         {
             'channel': 'telegram',
-            'account_id': acc,
+            'account_id': account,
             'external_chat_id': chat,
-            'chat_type': ctype,
-            'sender_type': kind,
+            'chat_type': chat_type,
+            'sender_type': sender,
             'sender_id': 'k' + chat,
             'sender_name': 'Khách',
-            'text': 'tin ' + str(n),
-            'external_message_id': 'm' + str(n),
-            'created_at': ts,
+            'text': f'tin {number}',
+            'external_message_id': f'm{number}',
+            'created_at': at,
         }
     )
-    assert r.get('ok'), r
+    assert written.get('ok'), written
 
 
-# An old chat from before the period: it must not count as new when it writes again.
-put('cu', 'customer', luc(1, 10))
-put('cu', 'human', luc(1, 10, 5))
-# The period: 20 to 26 October.
-put('cu', 'customer', luc(21, 9))  # old chat, new message: a chat served, not a new one
-put('cu', 'human', luc(21, 9, 10))  # owner answers after 10 minutes
-put('a', 'customer', luc(22, 23))  # a new chat at 23:00
-put('a', 'ai', luc(22, 23, 0, 20))  # A.I. answers after 20 seconds, while the owner rests
-put('b', 'customer', luc(23, 6, 30))  # a new chat at 06:30
-put('b', 'customer', luc(23, 6, 31))  # same waiting run: one wait, two customer messages
-put('b', 'ai', luc(23, 6, 31, 40))  # A.I. after 100 seconds from the first message, still rest time
-put('c', 'customer', luc(24, 14))  # a new chat in the afternoon
-put('c', 'ai', luc(24, 14, 0, 30))  # A.I. after 30 seconds, working hours
-put('c', 'customer', luc(24, 15))
-put('c', 'human', luc(24, 15, 30))  # owner after 30 minutes
-put('g', 'customer', luc(25, 20), ctype='group')  # a group is never a "new customer"
-put('g', 'ai', luc(25, 21, 30), ctype='group')  # 21:30 counts as rest time
+# An old chat from before the period; writing again later must not make it a new chat.
+record('cu', 'customer', october(1, 10))
+record('cu', 'human', october(1, 10, 5))
+# The period runs from 20 to 26 October.
+record('cu', 'customer', october(21, 9))  # old chat, fresh message: served, but not new
+record('cu', 'human', october(21, 9, 10))  # the owner answers ten minutes later
+record('a', 'customer', october(22, 23))  # a new chat at 23:00
+record('a', 'ai', october(22, 23, 0, 20))  # A.I. answers in 20 s while the owner rests
+record('b', 'customer', october(23, 6, 30))  # a new chat at 06:30
+record('b', 'customer', october(23, 6, 31))  # same wait: one wait, two customer messages
+record('b', 'ai', october(23, 6, 31, 40))  # A.I. 100 s after the first message, still rest time
+record('c', 'customer', october(24, 14))  # a new chat in the afternoon
+record('c', 'ai', october(24, 14, 0, 30))  # A.I. in 30 s, during working hours
+record('c', 'customer', october(24, 15))
+record('c', 'human', october(24, 15, 30))  # the owner half an hour later
+record('g', 'customer', october(25, 20), chat_type='group')  # a group is never a new customer
+record('g', 'ai', october(25, 21, 30), chat_type='group')  # 21:30 already counts as rest time
 
-st = conversations.insights(luc(20, 0), luc(27, 0))
+week = conversations.insights(october(20, 0), october(27, 0))
 check(
     'counts: A.I., owner, customer messages',
-    (st['ai'], st['human'], st['customer']) == (4, 2, 7),
-    st,
+    (week['ai'], week['human'], week['customer']) == (4, 2, 7),
+    week,
 )
 check(
     "the A.I.'s typical first-answer wait is the median of its waits (20, 30, 100 s and the group's 90 min)",
-    st['waits_ai'] == 4 and st['wait_ai'] == (30 + 100) / 2,
-    (st['wait_ai'], st['waits_ai']),
+    week['waits_ai'] == 4 and week['wait_ai'] == (30 + 100) / 2,
+    (week['wait_ai'], week['waits_ai']),
 )
 check(
     "the owner's typical first-answer wait (10 and 30 minutes)",
-    st['waits_human'] == 2 and st['wait_human'] == 1200.0,
-    (st['wait_human'], st['waits_human']),
+    week['waits_human'] == 2 and week['wait_human'] == 1200.0,
+    (week['wait_human'], week['waits_human']),
 )
 check(
     'A.I. answers while the owner rests: 23:00, 06:31 and 21:30, not 14:00',
-    st['ai_rest'] == 3,
-    st['ai_rest'],
+    week['ai_rest'] == 3,
+    week['ai_rest'],
 )
-check('chats a customer wrote in, old ones included', st['chats'] == 5, st['chats'])
+check('chats a customer wrote in, old ones included', week['chats'] == 5, week['chats'])
 check(
     'new chats: private ones whose first message is in the period, not the old one, not the group',
-    st['new_chats'] == 3,
-    st['new_chats'],
+    week['new_chats'] == 3,
+    week['new_chats'],
 )
+per_hour = week['hours']
+EXPECTED_HOURS = {6: 2, 23: 1, 9: 1, 14: 1, 15: 1, 20: 1}
 check(
     "customer messages per hour, in the brain's time zone",
-    len(st['hours']) == 24
-    and st['hours'][6] == 2
-    and st['hours'][23] == 1
-    and st['hours'][9] == 1
-    and st['hours'][14] == 1
-    and st['hours'][15] == 1
-    and st['hours'][20] == 1
-    and sum(st['hours']) == 7,
-    st['hours'],
+    len(per_hour) == 24
+    and all(per_hour[hour] == count for hour, count in EXPECTED_HOURS.items())
+    and sum(per_hour) == 7,
+    per_hour,
 )
 check(
     "the old average stays for the 'before' comparison",
-    st['waits'] == 6 and st['wait_avg'] is not None,
-    st,
+    week['waits'] == 6 and week['wait_avg'] is not None,
+    week,
 )
-empty = conversations.insights(luc(2, 0), luc(3, 0))
+quiet = conversations.insights(october(2, 0), october(3, 0))
 check(
     'an empty period: zeros and no medians',
-    empty['ai'] == 0
-    and empty['wait_ai'] is None
-    and empty['wait_human'] is None
-    and empty['ai_rest'] == 0
-    and empty['chats'] == 0
-    and empty['new_chats'] == 0
-    and sum(empty['hours']) == 0,
-    empty,
+    quiet['ai'] == 0
+    and quiet['wait_ai'] is None
+    and quiet['wait_human'] is None
+    and quiet['ai_rest'] == 0
+    and quiet['chats'] == 0
+    and quiet['new_chats'] == 0
+    and sum(quiet['hours']) == 0,
+    quiet,
 )
 check('rest hours are 21:00 to 07:00', (conversations.NGHI_TU, conversations.NGHI_DEN) == (21, 7))
 
-# A second account
-# answered by hand must not lower the first account's A.I. share.
-put('x', 'customer', luc(22, 10), acc='acc2')
-put('x', 'human', luc(22, 10, 1), acc='acc2')
-put('x', 'human', luc(22, 10, 2), acc='acc2')
-put('y', 'customer', luc(23, 11), acc='acc2')
-put('y', 'ai', luc(23, 11, 0, 10), acc='acc2')
-tat_ca = conversations.insights(luc(20, 0), luc(27, 0))
-check(
-    "every account together: both accounts' answers",
-    (tat_ca['ai'], tat_ca['human'], tat_ca['customer']) == (5, 4, 9),
-    (tat_ca['ai'], tat_ca['human'], tat_ca['customer']),
-)
+# A second account whose chats are mostly answered by hand must not pull down the first
+# account's A.I. share.
+record('x', 'customer', october(22, 10), account='acc2')
+record('x', 'human', october(22, 10, 1), account='acc2')
+record('x', 'human', october(22, 10, 2), account='acc2')
+record('y', 'customer', october(23, 11), account='acc2')
+record('y', 'ai', october(23, 11, 0, 10), account='acc2')
+combined = conversations.insights(october(20, 0), october(27, 0))
+totals = (combined['ai'], combined['human'], combined['customer'])
+check("every account together: both accounts' answers", totals == (5, 4, 9), totals)
 check(
     'per account: each account its own A.I., hand and customer counts',
-    tat_ca['by_account'].get('telegram:acc1') == {'customer': 7, 'ai': 4, 'human': 2}
-    and tat_ca['by_account'].get('telegram:acc2') == {'customer': 2, 'ai': 1, 'human': 2},
-    tat_ca['by_account'],
+    combined['by_account'].get('telegram:acc1') == {'customer': 7, 'ai': 4, 'human': 2}
+    and combined['by_account'].get('telegram:acc2') == {'customer': 2, 'ai': 1, 'human': 2},
+    combined['by_account'],
 )
-mot = conversations.insights(luc(20, 0), luc(27, 0), 'telegram:acc2')
+second = conversations.insights(october(20, 0), october(27, 0), 'telegram:acc2')
+second_counts = (
+    second['ai'],
+    second['human'],
+    second['customer'],
+    second['chats'],
+    second['new_chats'],
+)
 check(
     'one account: only its messages, chats, new chats and waits',
-    (mot['ai'], mot['human'], mot['customer'], mot['chats'], mot['new_chats']) == (1, 2, 2, 2, 2)
-    and mot['waits_human'] == 1
-    and mot['waits_ai'] == 1
-    and list(mot['by_account']) == ['telegram:acc2'],
-    (mot['ai'], mot['human'], mot['customer'], mot['chats'], mot['new_chats'], mot['by_account']),
+    second_counts == (1, 2, 2, 2, 2)
+    and second['waits_human'] == 1
+    and second['waits_ai'] == 1
+    and list(second['by_account']) == ['telegram:acc2'],
+    (*second_counts, second['by_account']),
 )
 check(
     'the account picker lists every inbox account by name',
-    {a['id'] for a in conversations.stats_accounts()} >= {'telegram:acc1', 'telegram:acc2'},
+    {account['id'] for account in conversations.stats_accounts()}
+    >= {'telegram:acc1', 'telegram:acc2'},
 )
 
 print()
-if _fails:
-    raise SystemExit(f'FAIL {len(_fails)}: ' + '; '.join(_fails[:5]))
+if failures:
+    raise SystemExit(f'FAIL {len(failures)}: ' + '; '.join(failures[:5]))
 print('TẤT CẢ PASS')

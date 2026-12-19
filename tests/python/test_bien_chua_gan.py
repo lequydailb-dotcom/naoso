@@ -1,38 +1,39 @@
-"""Catches unassigned-variable and non-existent-name bugs, a class of error the old CI could not see.
+"""Finds unassigned-variable and missing-name bugs, a kind of error the old CI was blind to.
 
     python tests/run.py bien_chua_gan
 
-Why this file exists. An earlier version added a per-turn token counter: `_ctx_in = 0` declared in
-`_do_turn`, then `_ctx_in += ...` in three engine branches. Two branches added directly inside
-`_do_turn` and worked. The Codex branch (ChatGPT plan) added inside the inner function
-`_consume_codex`, which only declared `nonlocal final_text`. Without `_ctx_in` on the nonlocal
-line Python treats it as a LOCAL of the inner function, so `+=` reads an unassigned variable:
+Why this file exists. An earlier release added a per-turn token counter: `_ctx_in = 0` declared
+in `_do_turn`, then `_ctx_in += ...` in three engine branches. Two of the branches added to it
+directly inside `_do_turn` and worked. The Codex branch (ChatGPT plan) added to it inside the
+inner function `_consume_codex`, which declared only `nonlocal final_text`. With `_ctx_in` missing
+from that nonlocal line, Python treats it as a LOCAL of the inner function, so `+=` reads a
+variable that has no value yet:
 
     UnboundLocalError: cannot access local variable '_ctx_in' where it is not associated with a value
 
-It blew up right when Codex finished answering, so EVERY chat turn through the ChatGPT plan failed:
-the answer already streamed to the screen was not saved and the user only saw "Processing error"."""
+It went off just as Codex finished answering, so EVERY chat turn on the ChatGPT plan failed: the
+answer already streamed to the screen was not saved and the user saw only "Processing error"."""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT, SERVER  # noqa: E402  (also puts server/ on sys.path)
 import ast
 import builtins
 import symtable
 import sys
 
-_failures = []
+failed = []
 
 
-def record(name, passed):
-    print(('ok   ' if passed else 'FAIL ') + name)
+def check(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
     if not passed:
-        _failures.append(name)
+        failed.append(label)
 
 
-# The source trees that really run. tests/ is deliberately NOT in this list: tests like to use scope
-# tricks for brevity, and those only break the test itself, not a user's server.
-CAY_MA = [SERVER, ROOT / 'system' / 'plugins', ROOT / 'tools']
+# The source trees that really run. tests/ is left out on purpose: tests like scope shortcuts for
+# brevity, and those can only break the test itself, never a user's server.
+SOURCE_TREES = [SERVER, ROOT / 'system' / 'plugins', ROOT / 'tools']
 
-_TEN_SAN = set(dir(builtins)) | {
+ALWAYS_DEFINED = set(dir(builtins)) | {
     '__file__',
     '__name__',
     '__doc__',
@@ -43,273 +44,269 @@ _TEN_SAN = set(dir(builtins)) | {
     '__debug__',
 }
 
+# ---- scanner 1: a nested function does `+=` on a parent's variable with no nonlocal ----
 
-# Scanner 1: a nested function does `+=` on a parent function's variable without declaring nonlocal.
-class _Scope:
+# In Python 3 the variable of a list/set/dict comprehension or a generator has a scope of its OWN
+# and never leaks out. Collecting names inside them would make the scanner invent problems: a
+# module-level `X = [f(n) for n in ...]` would look like "the module has a variable n", and every
+# function counting with `n += 1` would be flagged for a missing nonlocal. That really happened
+# (git_brain.py).
+OWN_SCOPE_NODES = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)
+FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef)
+BINDING_STATEMENTS = (
+    ast.Assign,
+    ast.AnnAssign,
+    ast.For,
+    ast.AsyncFor,
+    ast.With,
+    ast.AsyncWith,
+    ast.NamedExpr,
+)
+
+
+class FunctionScope:
+    """What one function (or the module) binds, declares and accumulates into."""
+
     def __init__(self, node, parent):
-        self.node, self.cha, self.con = node, parent, []
-        self.gan = set()
-        self.khai = set()
-        self.tham_so = set()
-        self.cong_don = []
+        self.node = node
+        self.parent = parent
+        self.children = []
+        self.bound = set()
+        self.declared = set()
+        self.params = set()
+        self.augmented = []
         if parent is not None:
-            parent.con.append(self)
+            parent.children.append(self)
+
+    @property
+    def label(self):
+        return getattr(self.node, 'name', '<module>')
 
 
-# In Python 3 the loop variable of a list/set/dict comprehension or generator has its OWN scope and
-# does not leak into the enclosing one. Walking into those to collect names makes the scanner invent
-# false positives: a module-level `X = [f(n) for n in ...]` would look like "the module has a
-# variable n", and every function counting with `n += 1` would be flagged for forgetting nonlocal.
-# That exact case happened (git_brain.py).
-_KHONG_VAO = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda)
+def stored_names(statement):
+    """Names a statement assigns, without stepping into comprehensions or lambdas."""
+    names = []
+    to_visit = [statement]
+    while to_visit:
+        node = to_visit.pop()
+        to_visit.extend(
+            child for child in ast.iter_child_nodes(node) if not isinstance(child, OWN_SCOPE_NODES)
+        )
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.append(node.id)
+    return names
 
 
-def _ten_bi_gan(node):
-    errors_out = []
-    pending = [node]
-    while pending:
-        current = pending.pop()
-        for child_scope in ast.iter_child_nodes(current):
-            if isinstance(child_scope, _KHONG_VAO):
+def parameter_names(function):
+    spec = function.args
+    names = [arg.arg for arg in [*spec.posonlyargs, *spec.args, *spec.kwonlyargs]]
+    names += [extra.arg for extra in (spec.vararg, spec.kwarg) if extra]
+    return names
+
+
+def build_scope(node, parent=None):
+    scope = FunctionScope(node, parent)
+    if isinstance(node, FUNCTION_NODES):
+        scope.params.update(parameter_names(node))
+
+    def visit(current):
+        for child in ast.iter_child_nodes(current):
+            if isinstance(child, FUNCTION_NODES):
+                scope.bound.add(child.name)
+                build_scope(child, scope)
                 continue
-            pending.append(child_scope)
-        if isinstance(current, ast.Name) and isinstance(current.ctx, ast.Store):
-            errors_out.append(current.id)
-    return errors_out
-
-
-def _collect_scope(node, parent=None):
-    scope_tab = _Scope(node, parent)
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        arguments = node.args
-        for arg in list(arguments.posonlyargs) + list(arguments.args) + list(arguments.kwonlyargs):
-            scope_tab.tham_so.add(arg.arg)
-        if arguments.vararg:
-            scope_tab.tham_so.add(arguments.vararg.arg)
-        if arguments.kwarg:
-            scope_tab.tham_so.add(arguments.kwarg.arg)
-
-    def di(n):
-        for child_scope in ast.iter_child_nodes(n):
-            if isinstance(child_scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                scope_tab.gan.add(child_scope.name)
-                _collect_scope(child_scope, scope_tab)
+            if isinstance(child, ast.Lambda):
                 continue
-            if isinstance(child_scope, ast.Lambda):
+            if isinstance(child, ast.ClassDef):
+                scope.bound.add(child.name)
                 continue
-            if isinstance(child_scope, ast.ClassDef):
-                scope_tab.gan.add(child_scope.name)
-                continue
-            if isinstance(child_scope, (ast.Nonlocal, ast.Global)):
-                scope_tab.khai.update(child_scope.names)
-            elif isinstance(child_scope, ast.AugAssign) and isinstance(
-                child_scope.target, ast.Name
-            ):
-                scope_tab.gan.add(child_scope.target.id)
-                scope_tab.cong_don.append((child_scope.target.id, child_scope.lineno))
-            elif isinstance(
-                child_scope,
-                (
-                    ast.Assign,
-                    ast.AnnAssign,
-                    ast.For,
-                    ast.AsyncFor,
-                    ast.With,
-                    ast.AsyncWith,
-                    ast.NamedExpr,
-                ),
-            ):
-                for t in _ten_bi_gan(child_scope):
-                    scope_tab.gan.add(t)
-            di(child_scope)
+            if isinstance(child, (ast.Nonlocal, ast.Global)):
+                scope.declared.update(child.names)
+            elif isinstance(child, ast.AugAssign) and isinstance(child.target, ast.Name):
+                scope.bound.add(child.target.id)
+                scope.augmented.append((child.target.id, child.lineno))
+            elif isinstance(child, BINDING_STATEMENTS):
+                scope.bound.update(stored_names(child))
+            visit(child)
 
-    di(node)
-    return scope_tab
+    visit(node)
+    return scope
 
 
-def _inspect_scope(scope_tab, file_name, errors_out):
-    for rel_name, dong in scope_tab.cong_don:
-        if rel_name in scope_tab.khai or rel_name in scope_tab.tham_so:
+def report_missing_nonlocal(scope, file_name, problems):
+    for name, line in scope.augmented:
+        if name in scope.declared or name in scope.params:
             continue
-        parent = scope_tab.cha
-        while parent is not None:
-            if rel_name in parent.gan or rel_name in parent.tham_so:
-                errors_out.append(
-                    f"{file_name}:{dong} '{rel_name}' trong "
-                    f"{getattr(scope_tab.node, 'name', '<module>')}() cộng dồn vào biến của "
-                    f"{getattr(parent.node, 'name', '<module>')}() mà thiếu nonlocal"
-                )
-                break
-            parent = parent.cha
-    for child_scope in scope_tab.con:
-        _inspect_scope(child_scope, file_name, errors_out)
+        owner = scope.parent
+        while owner is not None and name not in owner.bound and name not in owner.params:
+            owner = owner.parent
+        if owner is not None:
+            problems.append(
+                f"{file_name}:{line} '{name}' trong {scope.label}() cộng dồn vào biến của "
+                f'{owner.label}() mà thiếu nonlocal'
+            )
+    for child in scope.children:
+        report_missing_nonlocal(child, file_name, problems)
 
 
 def scan_nonlocal(source_text: str, file_name: str) -> list:
-    errors_out = []
-    _inspect_scope(_collect_scope(ast.parse(source_text)), file_name, errors_out)
-    return errors_out
+    problems = []
+    report_missing_nonlocal(build_scope(ast.parse(source_text)), file_name, problems)
+    return problems
 
 
-# Scanner 2: global names that do not exist.
-def _walk_symtable(symtab, ten_module, file_name, errors_out):
-    if symtab.get_type() != 'module':
-        for sym in symtab.get_symbols():
-            # is_global and not assigned means the name is only READ as a global. If it is neither in the module
-            # scope nor a builtin, running that code raises NameError.
-            if sym.is_global() and not sym.is_assigned():
-                rel_name = sym.get_name()
-                if rel_name not in ten_module and rel_name not in _TEN_SAN:
-                    errors_out.append(
-                        f"{file_name}: {symtab.get_name()}() dùng tên '{rel_name}' "
-                        f'không có ở scope module (quanh dòng {symtab.get_lineno()})'
-                    )
-    for child_scope in symtab.get_children():
-        _walk_symtable(child_scope, ten_module, file_name, errors_out)
+# ---- scanner 2: global names that do not exist ----
+def report_unknown_globals(table, module_names, file_name, problems):
+    if table.get_type() != 'module':
+        for symbol in table.get_symbols():
+            # Global and never assigned means the name is only READ as a global. If the module
+            # does not define it and it is no builtin, running that code raises NameError.
+            if not symbol.is_global() or symbol.is_assigned():
+                continue
+            name = symbol.get_name()
+            if name not in module_names and name not in ALWAYS_DEFINED:
+                problems.append(
+                    f"{file_name}: {table.get_name()}() dùng tên '{name}' "
+                    f'không có ở scope module (quanh dòng {table.get_lineno()})'
+                )
+    for child in table.get_children():
+        report_unknown_globals(child, module_names, file_name, problems)
 
 
 def quet_ten_toan_cuc(source_text: str, file_name: str) -> list:
-    errors_out = []
-    symtab = symtable.symtable(source_text, file_name, 'exec')
-    _walk_symtable(symtab, {s.get_name() for s in symtab.get_symbols()}, file_name, errors_out)
-    return errors_out
+    problems = []
+    module_table = symtable.symtable(source_text, file_name, 'exec')
+    module_names = {symbol.get_name() for symbol in module_table.get_symbols()}
+    report_unknown_globals(module_table, module_names, file_name, problems)
+    return problems
 
 
-# Part 1, self check of the scanners: each must fire on two code samples that were really broken
-# (a missing nonlocal and an unknown global name), and stay quiet on their fixed versions.
-_MAU_HONG_NONLOCAL = """
-async def _do_turn():
-    _ctx_in = 0
-    final_text = ""
+# ---- part 1: the scanners check themselves ----
+# Each must fire on two code samples that really were broken (a missing nonlocal, an unknown
+# global) and stay quiet on the fixed versions.
+BROKEN_NONLOCAL = """
+async def run_turn():
+    tokens_in = 0
+    answer_text = ''
 
-    async def _consume_codex(prompt):
-        nonlocal final_text
-        _ctx_in += 5
-    await _consume_codex("x")
+    async def consume_stream(prompt):
+        nonlocal answer_text
+        tokens_in += 5
+
+    await consume_stream('x')
 """
-_MAU_LANH_NONLOCAL = """
-async def _do_turn():
-    _ctx_in = 0
-    final_text = ""
-
-    async def _consume_codex(prompt):
-        nonlocal final_text, _ctx_in
-        _ctx_in += 5
-    await _consume_codex("x")
-"""
-_MAU_HONG_TEN = """
-def luu(x):
-    return x
-
-
-def push_to_chat(x):
-    try:
-        luu(x)
-    except Exception as e:
-        print(e, file=sys.stderr)
-"""
-_MAU_LANH_TEN = """
+FIXED_NONLOCAL = BROKEN_NONLOCAL.replace('nonlocal answer_text', 'nonlocal answer_text, tokens_in')
+FIXED_GLOBAL = """
 import sys
 
 
-def luu(x):
-    return x
+def save(item):
+    return item
 
 
-def push_to_chat(x):
+def push(item):
     try:
-        luu(x)
-    except Exception as e:
-        print(e, file=sys.stderr)
+        save(item)
+    except Exception as exc:
+        print(exc, file=sys.stderr)
 """
+BROKEN_GLOBAL = FIXED_GLOBAL.replace('import sys\n', '')
+
+# A real false alarm (git_brain.py): a module-level comprehension variable was taken for a module
+# variable, and every function counting with that name was reported as missing nonlocal. Python 3
+# comprehension variables never leak out, so that report was wrong.
+COMPREHENSION_SAMPLE = """
+LABELS = [str(n) for n in range(3)]
+PAIRS = {key: value for key, value in ()}
 
 
-# A real false positive (git_brain.py): a module-level comprehension variable was taken as a module
-# variable, and every function counting with that same name got reported as missing nonlocal. In
-# Python 3 comprehension variables do not leak out, so that report was wrong.
-_MAU_COMPREHENSION = """
-DS = [str(n) for n in range(3)]
-BO = {k: v for k, v in []}
-
-def dem():
+def total():
     n = 0
-    for x in [1, 2]:
-        n += x
+    for value in (1, 2):
+        n += value
     return n
 """
-record(
-    'KHÔNG báo nhầm khi biến chạy comprehension trùng tên biến đếm trong hàm',
-    scan_nonlocal(_MAU_COMPREHENSION, 'mau') == [],
+check(
+    'NO false alarm when a comprehension variable shares a name with a counter in a function',
+    scan_nonlocal(COMPREHENSION_SAMPLE, 'mau') == [],
 )
-record(
-    'bộ quét TÌM RA lỗi thiếu nonlocal (đúng lỗi cũ)',
-    len(scan_nonlocal(_MAU_HONG_NONLOCAL, 'mau')) == 1,
+check(
+    'the scanner FINDS the missing nonlocal (the original bug)',
+    len(scan_nonlocal(BROKEN_NONLOCAL, 'mau')) == 1,
 )
-record('và IM khi đã khai nonlocal', scan_nonlocal(_MAU_LANH_NONLOCAL, 'mau') == [])
-record(
-    'bộ quét TÌM RA tên toàn cục không tồn tại',
-    any("'sys'" in err_entry for err_entry in quet_ten_toan_cuc(_MAU_HONG_TEN, 'mau')),
+check('and stays quiet once nonlocal is declared', scan_nonlocal(FIXED_NONLOCAL, 'mau') == [])
+check(
+    'the scanner FINDS a global name that does not exist',
+    any("'sys'" in problem for problem in quet_ten_toan_cuc(BROKEN_GLOBAL, 'mau')),
 )
-record('và IM khi tên đã được import', quet_ten_toan_cuc(_MAU_LANH_TEN, 'mau') == [])
+check('and stays quiet once the name is imported', quet_ten_toan_cuc(FIXED_GLOBAL, 'mau') == [])
 
-
-# Local names, parameters and loop variables must not be flagged unfairly: a scanner that cries wolf
+# Locals, parameters and loop variables must not be flagged for nothing: a scanner that cries wolf
 # gets switched off next time, and then the guard rail is gone for good.
-record(
-    'không kêu oan biến cục bộ bình thường',
-    scan_nonlocal('def f():\n    n = 0\n    for i in [1]:\n        n += i\n    return n', 'm') == []
-    and quet_ten_toan_cuc('def f(a, *b, **c):\n    d = a\n    return [d for _ in b] + list(c)', 'm')
-    == [],
+PLAIN_COUNTER = 'def f():\n    n = 0\n    for i in [1]:\n        n += i\n    return n'
+PLAIN_PARAMS = 'def f(a, *b, **c):\n    d = a\n    return [d for _ in b] + list(c)'
+check(
+    'ordinary local variables are not flagged',
+    scan_nonlocal(PLAIN_COUNTER, 'm') == [] and quet_ten_toan_cuc(PLAIN_PARAMS, 'm') == [],
 )
 
+# ---- part 2: scan the real source ----
+source_files = [
+    path
+    for tree in SOURCE_TREES
+    if tree.is_dir()
+    for path in sorted(tree.rglob('*.py'))
+    if '__pycache__' not in path.parts
+]
+check('source trees to scan were found', len(source_files) > 20)
 
-# Part 2: scan the real source.
-_code_files = []
-for goc in CAY_MA:
-    if goc.is_dir():
-        _code_files += sorted(
-            src_path for src_path in goc.rglob('*.py') if '__pycache__' not in src_path.parts
-        )
-record('tìm thấy cây mã nguồn để quét', len(_code_files) > 20)
-
-_nonlocal_errors, _name_errors, _syntax_errors = [], [], []
-for src_path in _code_files:
-    rel_name = str(src_path.relative_to(ROOT))
+nonlocal_problems, global_problems, unreadable = [], [], []
+for path in source_files:
+    relative = str(path.relative_to(ROOT))
     try:
-        source_text = src_path.read_text(encoding='utf-8')
-    except Exception as e:
-        _syntax_errors.append(f'{rel_name}: không đọc được ({type(e).__name__})')
+        text = path.read_text(encoding='utf-8')
+    except Exception as exc:
+        unreadable.append(f'{relative}: không đọc được ({type(exc).__name__})')
         continue
     try:
-        _nonlocal_errors += scan_nonlocal(source_text, rel_name)
-        _name_errors += quet_ten_toan_cuc(source_text, rel_name)
-    except SyntaxError as e:
-        _syntax_errors.append(f'{rel_name}: cú pháp hỏng dòng {e.lineno}')
+        nonlocal_problems += scan_nonlocal(text, relative)
+        global_problems += quet_ten_toan_cuc(text, relative)
+    except SyntaxError as exc:
+        unreadable.append(f'{relative}: cú pháp hỏng dòng {exc.lineno}')
 
-for err_entry in _nonlocal_errors + _name_errors + _syntax_errors:
-    print('     -> ' + err_entry)
-record('không file nguồn nào hỏng cú pháp', not _syntax_errors)
-record('không hàm con nào cộng dồn vào biến hàm cha mà quên nonlocal', not _nonlocal_errors)
-record('không hàm nào dùng tên toàn cục không tồn tại', not _name_errors)
-
-
-# Part 3: pin the two spots that were fixed, so anyone who removes them finds out at once.
-_MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
-# The Codex turn lives in _codex_run_once/_codex_final/_turn_lane_codex: none of them may lean on
-# nonlocal (other engines' closures still may, so the check is scoped to these functions).
-_CODEX_FUNCS = {'_codex_run_once', '_codex_final', '_turn_lane_codex'}
-_codex_nodes = [n for n in ast.walk(ast.parse(_MAIN))
-                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in _CODEX_FUNCS]
-record(
-    'CANARY: Codex cộng token vào thuộc tính của lượt, không qua biến nonlocal',
-    't.tokens_in += int(ev.get("tokens_in", 0) or 0)' in _MAIN
-    and len(_codex_nodes) == len(_CODEX_FUNCS)
-    and not any(isinstance(sub, ast.Nonlocal) for fn in _codex_nodes for sub in ast.walk(fn)),
+for problem in nonlocal_problems + global_problems + unreadable:
+    print('     -> ' + problem)
+check('no source file has broken syntax', not unreadable)
+check(
+    'no nested function accumulates into a parent variable without nonlocal', not nonlocal_problems
 )
-record(
-    'CANARY: main.py import sys ở mức module',
-    any(err_entry.strip() == 'import sys' for err_entry in _MAIN.split('\n')[:60]),
+check('no function uses a global name that does not exist', not global_problems)
+
+# ---- part 3: pin the two places that were fixed, so removing them is noticed at once ----
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+# The Codex turn lives in _codex_run_once, _codex_final and _turn_lane_codex: none of them may lean
+# on nonlocal (other engines' closures still may, so the check is limited to these three).
+CODEX_FUNCTIONS = {'_codex_run_once', '_codex_final', '_turn_lane_codex'}
+codex_definitions = [
+    node
+    for node in ast.walk(ast.parse(main_source))
+    if isinstance(node, FUNCTION_NODES) and node.name in CODEX_FUNCTIONS
+]
+uses_nonlocal = any(
+    isinstance(inner, ast.Nonlocal)
+    for function in codex_definitions
+    for inner in ast.walk(function)
+)
+check(
+    'CANARY: Codex adds tokens to an attribute of the turn, not through a nonlocal',
+    't.tokens_in += int(ev.get("tokens_in", 0) or 0)' in main_source
+    and len(codex_definitions) == len(CODEX_FUNCTIONS)
+    and not uses_nonlocal,
+)
+check(
+    'CANARY: main.py imports sys at module level',
+    any(line.strip() == 'import sys' for line in main_source.split('\n')[:60]),
 )
 
-print(('\nFAILED: ' + ', '.join(_failures)) if _failures else '\nAll passed')
-sys.exit(1 if _failures else 0)
+print(('\nFAILED: ' + ', '.join(failed)) if failed else '\nAll passed')
+sys.exit(1 if failed else 0)

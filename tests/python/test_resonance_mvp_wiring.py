@@ -1,9 +1,11 @@
-"""Resonance M2: nối vào đường chat thật. Plugin naota-goal, sổ lượt đang chạy, định tuyến sau lượt.
+"""Resonance M2 hooked into the real chat path: the naota-goal plugin, the running-turn ledger, and
+the branch taken after a turn.
 
     python tests/run.py resonance_mvp_wiring -v
 
-Đi qua plugins_host thật (nạp plugin bundled từ system/plugins), sổ luot_dang_chay thật và kho
-SQLite thật. Không gọi model: bộ não được giả bằng cách gọi thẳng tool như engine sẽ gọi.
+Uses the real plugins_host (bundled plugins loaded from system/plugins), the real luot_dang_chay
+ledger and the real SQLite store. No model is called: the brain is stood in for by calling the
+tool directly, the way an engine would.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -14,95 +16,93 @@ import tempfile
 import time
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-resonance-m2w-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+state_dir = tempfile.mkdtemp(prefix='naota-resonance-m2w-')
+os.environ['NAOTA_STATE_DIR'] = state_dir
 
-import luot_dang_chay  # noqa: E402
+import luot_dang_chay as ledger  # noqa: E402
 import plugins_host  # noqa: E402
 import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-BRAIN = str(Path(tempfile.mkdtemp(prefix='brain-w-')).resolve())
-OTHER = str(Path(tempfile.mkdtemp(prefix='brain-w2-')).resolve())
-USER = 'Mỗi sáng gom giúp anh việc đang dở vào một ghi chú, làm tới hết tuần này.'
+brain = str(Path(tempfile.mkdtemp(prefix='brain-w-')).resolve())
+other_brain = str(Path(tempfile.mkdtemp(prefix='brain-w2-')).resolve())
+REQUEST = 'Mỗi sáng gom giúp anh việc đang dở vào một ghi chú, làm tới hết tuần này.'
 
 
 import turn_context  # noqa: E402
-import _resonance_agent as RA  # noqa: E402  - A1: bật theo agent, danh tính lượt từ turn_context
 
-AG = {}
+# A1: Resonance is on per agent and the turn identity comes from turn_context.
+import _resonance_agent as RA  # noqa: E402
 
-
-def enable(brain, on=True):
-    store0 = RS.GoalStore()
-    if on:
-        AG.update(RA.enable(store0, brain))
-    else:
-        AG.update(RA.disable(store0, brain))
+agent = {}
 
 
-def tools_for(brain):
-    tools, route = plugins_host.plugin_tools('full', brain, scope_vault=False)
+def set_agent(on=True):
+    toggle = RA.enable if on else RA.disable
+    agent.update(toggle(RS.GoalStore(), brain))
+
+
+def tool_names(target):
+    tools, route = plugins_host.plugin_tools('full', target, scope_vault=False)
     return {t['fn'] for t in tools}, route
 
 
-# ───────────── sổ lượt mang id tin nhắn và lời người dùng ─────────────
-k1 = luot_dang_chay.bat_dau('web:s1', BRAIN, msg_id=41, user_text=USER)
-lu = luot_dang_chay.doan_luot(BRAIN)
-check(
-    'sổ lượt: trả đúng phiên, id tin và lời người dùng',
-    lu and lu['chat_id'] == 'web:s1' and lu['msg_id'] == 41 and lu['user_text'] == USER,
-)
-check('sổ lượt: chat_id cũ vẫn đoán được như trước', luot_dang_chay.doan_chat_id(BRAIN) == 'web:s1')
-k2 = luot_dang_chay.bat_dau('web:s2', BRAIN, msg_id=42, user_text='khác')
-check(
-    'sổ lượt: hai khung chat cùng chạy trên một brain thì không đoán',
-    luot_dang_chay.doan_luot(BRAIN) is None,
-)
-luot_dang_chay.ket_thuc(k2)
-check(
-    'sổ lượt: gạch lượt kia thì đoán lại được',
-    (luot_dang_chay.doan_luot(BRAIN) or {}).get('msg_id') == 41,
-)
-k3 = luot_dang_chay.bat_dau('web:s9', OTHER, msg_id=9, user_text='x')
-check(
-    'sổ lượt: lượt của brain khác không lẫn vào',
-    (luot_dang_chay.doan_luot(BRAIN) or {}).get('msg_id') == 41,
-)
-luot_dang_chay.ket_thuc(k3)
-k_old = luot_dang_chay.bat_dau('web:s3', OTHER)
-check(
-    'sổ lượt: gọi kiểu cũ (không id tin) vẫn chạy',
-    (luot_dang_chay.doan_luot(OTHER) or {}).get('msg_id') == 0,
-)
-luot_dang_chay.ket_thuc(k_old)
-
-# ───────────── tool chỉ hiện khi brain bật Resonance ─────────────
-names, _ = tools_for(BRAIN)
-check('tắt (mặc định): brain KHÔNG thấy tool naota_goal', 'naota_goal' not in names)
-check('tắt: các tool khác vẫn còn (naota_task)', 'naota_task' in names)
-enable(BRAIN)
-names, route = tools_for(BRAIN)
-check('bật: brain thấy tool naota_goal', 'naota_goal' in names)
-names_o, _ = tools_for(OTHER)
-check('bật ở brain này không làm brain khác thấy tool', 'naota_goal' not in names_o)
-call = route['naota_goal']['call']
-TURN = {'sid': 's1', 'mid': 41, 'text': USER}
+def guessed_mid(target):
+    return (ledger.doan_luot(target) or {}).get('msg_id')
 
 
-def tool(args):
-    """Gọi tool như bộ não gọi trong lượt của agent: ngữ cảnh lượt có agent, phiên, id tin (A1)."""
-    with RA.turn(AG, TURN['sid'], TURN['mid'], TURN['text'], BRAIN):
-        return asyncio.run(call(args))
+# Section: the ledger carries the message id and the user's words.
+first_turn = ledger.bat_dau('web:s1', brain, msg_id=41, user_text=REQUEST)
+guess = ledger.doan_luot(brain)
+check(
+    'ledger: returns the right session, message id and user words',
+    guess
+    and guess['chat_id'] == 'web:s1'
+    and guess['msg_id'] == 41
+    and guess['user_text'] == REQUEST,
+)
+check('ledger: the old chat_id guess still works', ledger.doan_chat_id(brain) == 'web:s1')
+second_turn = ledger.bat_dau('web:s2', brain, msg_id=42, user_text='khác')
+check('ledger: two chats running on one brain means no guess', ledger.doan_luot(brain) is None)
+ledger.ket_thuc(second_turn)
+check('ledger: once the other turn ends the guess comes back', guessed_mid(brain) == 41)
+foreign_turn = ledger.bat_dau('web:s9', other_brain, msg_id=9, user_text='x')
+check("ledger: another brain's turn does not leak in", guessed_mid(brain) == 41)
+ledger.ket_thuc(foreign_turn)
+legacy_turn = ledger.bat_dau('web:s3', other_brain)
+check('ledger: the old call form (no message id) still works', guessed_mid(other_brain) == 0)
+ledger.ket_thuc(legacy_turn)
+
+# Section: the tool only shows up once the brain has Resonance on.
+names, _ = tool_names(brain)
+check('off (default): the brain does NOT see naota_goal', 'naota_goal' not in names)
+check('off: other tools are still there (naota_task)', 'naota_task' in names)
+set_agent()
+names, route = tool_names(brain)
+check('on: the brain sees naota_goal', 'naota_goal' in names)
+other_names, _ = tool_names(other_brain)
+check('turning it on here does not show the tool to another brain', 'naota_goal' not in other_names)
+goal_tool = route['naota_goal']['call']
+current = {'sid': 's1', 'mid': 41, 'text': REQUEST}
+
+
+def call_tool(args):
+    """Call the tool as the brain would inside the agent's turn: agent, session and message id set (A1)."""
+    with RA.turn(agent, current['sid'], current['mid'], current['text'], brain):
+        return asyncio.run(goal_tool(args))
+
+
+def call_bare(args):
+    return asyncio.run(goal_tool(args))
 
 
 PROPOSAL = {
@@ -125,154 +125,161 @@ PROPOSAL = {
     'stage': 'delivery',
     'mode': 'maintain',
 }
+CREATE = {'op': 'create', **PROPOSAL}
 
-# ───────────── bộ não gọi naota_goal create ─────────────
-out = tool({'op': 'create', **PROPOSAL})
+# Section: the brain calls naota_goal create.
+reply = call_tool(CREATE)
 check(
-    'create: trả mã mục tiêu và revision',
-    'g_' in out and 'revision 1' in out and not out.startswith('ERROR'),
+    'create: returns the goal id and revision',
+    'g_' in reply and 'revision 1' in reply and not reply.startswith('ERROR'),
 )
 store = RS.GoalStore()
-P = RS.Principal('owner', 'owner', BRAIN)
-goals = store.list_open(P)
+OWNER = RS.Principal('owner', 'owner', brain)
+
+
+def open_count():
+    return len(store.list_open(OWNER))
+
+
+goals = store.list_open(OWNER)
 check(
-    'create: đúng một mục tiêu trong kho, gắn đúng tin nhắn',
+    'create: exactly one goal in the store, tied to the message',
     len(goals) == 1
     and goals[0].request_ref == R.message_ref('s1', 41)
     and goals[0].session_id == 's1',
 )
-out2 = tool({'op': 'create', **PROPOSAL})
+reply = call_tool(CREATE)
 check(
-    'create lặp trong cùng tin nhắn: không tạo mục tiêu thứ hai',
-    len(store.list_open(P)) == 1 and goals[0].id in out2,
+    'repeated create on the same message: no second goal',
+    open_count() == 1 and goals[0].id in reply,
 )
-# Đề xuất sai luật phải thử trên một TIN MỚI: cùng tin 41 đã có mục tiêu thì tool trả lại mục tiêu đó (chống trùng).
-luot_dang_chay.ket_thuc(k1)
-TURN['mid'] = 44
-out3 = tool({'op': 'create', **{**PROPOSAL, 'relevant_quote': 'em đề xuất dọn wiki'}})
+# A rule-breaking proposal must be tried on a NEW message: message 41 already has a goal, so the
+# tool would just hand that one back (duplicate guard).
+ledger.ket_thuc(first_turn)
+current['mid'] = 44
+reply = call_tool({**CREATE, 'relevant_quote': 'em đề xuất dọn wiki'})
 check(
-    'create với căn cứ không có trong lời người dùng: ERROR, nói rõ vì sao',
-    out3.startswith('ERROR') and 'lời người dùng' in out3,
+    "create with a basis absent from the user's words: ERROR saying why",
+    reply.startswith('ERROR') and 'lời người dùng' in reply,
 )
-out4 = tool({'op': 'create', **{**PROPOSAL, 'criteria': []}})
-check('create thiếu tiêu chí: ERROR nhắc M', out4.startswith('ERROR') and 'tiêu chí' in out4)
+reply = call_tool({**CREATE, 'criteria': []})
 check(
-    'đề xuất sai luật không để lại mục tiêu nào',
-    store.find_by_key(P, R.message_ref('s1', 44)) is None and len(store.list_open(P)) == 1,
+    'create without criteria: ERROR mentioning them',
+    reply.startswith('ERROR') and 'tiêu chí' in reply,
+)
+check(
+    'rule-breaking proposals leave no goal behind',
+    store.find_by_key(OWNER, R.message_ref('s1', 44)) is None and open_count() == 1,
 )
 
-# ───────────── route sau lượt ─────────────
-t0 = time.time() - 5
-d = R.route_after_turn(store, P, R.message_ref('s1', 41), tasks=[], chat_id='web:s1', t0=t0)
-check(
-    'route sau lượt có tạo mục tiêu: create_goal',
-    d.kind == 'create_goal' and d.goal_id == goals[0].id,
-)
-d = R.route_after_turn(store, P, R.message_ref('s1', 77), tasks=[], chat_id='web:s1', t0=t0)
-check('route tin khác, không làm gì: answer_now', d.kind == 'answer_now')
-d = R.route_after_turn(
-    store,
-    P,
-    R.message_ref('s1', 78),
-    tasks=[
-        {'chat_id': 'web:s1', 'created_at': time.time()},
-        {'chat_id': 'web:khac', 'created_at': time.time()},
-        {'chat_id': 'web:s1', 'created_at': t0 - 100},
-    ],
-    chat_id='web:s1',
-    t0=t0,
-)
-check('route có việc Kanban MỚI của đúng khung chat: task_now', d.kind == 'task_now')
-d = R.route_after_turn(
-    store,
-    P,
-    R.message_ref('s1', 79),
-    tasks=[{'chat_id': 'web:s1', 'created_at': t0 - 100}],
-    chat_id='web:s1',
-    t0=t0,
-)
-check('việc Kanban cũ từ trước lượt không tính', d.kind == 'answer_now')
+# Section: routing after the turn.
+turn_start = time.time() - 5
 
-# ───────────── bổ sung ý cho mục tiêu đang mở: update ─────────────
-TURN.update(mid=43, text='Ý anh là có cả lịch tuần trong ghi chú đó.')
-gid = goals[0].id
-upd = {
+
+def route_for(mid, tasks=()):
+    return R.route_after_turn(
+        store, OWNER, R.message_ref('s1', mid), tasks=list(tasks), chat_id='web:s1', t0=turn_start
+    )
+
+
+decision = route_for(41)
+check(
+    'route after a goal-forming turn: create_goal',
+    decision.kind == 'create_goal' and decision.goal_id == goals[0].id,
+)
+check('route for another message that did nothing: answer_now', route_for(77).kind == 'answer_now')
+fresh_tasks = [
+    {'chat_id': 'web:s1', 'created_at': time.time()},
+    {'chat_id': 'web:khac', 'created_at': time.time()},
+    {'chat_id': 'web:s1', 'created_at': turn_start - 100},
+]
+check(
+    'route with a NEW Kanban job for this chat: task_now',
+    route_for(78, fresh_tasks).kind == 'task_now',
+)
+stale_tasks = [{'chat_id': 'web:s1', 'created_at': turn_start - 100}]
+check(
+    'Kanban jobs from before the turn do not count', route_for(79, stale_tasks).kind == 'answer_now'
+)
+
+# Section: adding to an open goal with update.
+current.update(mid=43, text='Ý anh là có cả lịch tuần trong ghi chú đó.')
+goal_id = goals[0].id
+weekly_update = {
     'op': 'update',
-    'goal_id': gid,
+    'goal_id': goal_id,
     'expected_revision': 1,
     'reason': 'anh thêm lịch tuần',
-    **{
-        **PROPOSAL,
-        'understanding': 'Ghi chú việc đang dở kèm lịch tuần',
-        'relevant_quote': 'có cả lịch tuần',
-        'horizon': {
-            'kind': 'review',
-            'at_iso': '2026-10-09T08:00:00+07:00',
-            'reason': 'xem lại giữa tuần',
-        },
+    **PROPOSAL,
+    'understanding': 'Ghi chú việc đang dở kèm lịch tuần',
+    'relevant_quote': 'có cả lịch tuần',
+    'horizon': {
+        'kind': 'review',
+        'at_iso': '2026-10-09T08:00:00+07:00',
+        'reason': 'xem lại giữa tuần',
     },
 }
-out5 = tool(upd)
-check('update: lên revision 2', 'revision 2' in out5 and not out5.startswith('ERROR'))
+reply = call_tool(weekly_update)
+check('update: moves to revision 2', 'revision 2' in reply and not reply.startswith('ERROR'))
 check(
-    'update: route của tin bổ sung là continue_goal',
-    R.route_after_turn(store, P, R.message_ref('s1', 43), tasks=[], chat_id='web:s1', t0=t0).kind
-    == 'continue_goal',
+    'update: the follow-up message routes to continue_goal', route_for(43).kind == 'continue_goal'
 )
-out6 = tool(upd)
+reply = call_tool(weekly_update)
 check(
-    'update lặp với expected_revision cũ: ERROR xung đột, không đổi gì',
-    out6.startswith('ERROR') and store.get(P, gid).revision == 2,
+    'update repeated with the stale expected_revision: ERROR conflict, nothing changes',
+    reply.startswith('ERROR') and store.get(OWNER, goal_id).revision == 2,
 )
-out7 = tool({**upd, 'goal_id': 'g_khong_co', 'expected_revision': 2})
-check('update mục tiêu không tồn tại: ERROR', out7.startswith('ERROR'))
-out8 = tool({'op': 'list'})
-check('list: thấy mục tiêu đang mở', gid in out8 and 'lịch tuần' in out8)
+reply = call_tool({**weekly_update, 'goal_id': 'g_khong_co', 'expected_revision': 2})
+check('update of a missing goal: ERROR', reply.startswith('ERROR'))
+reply = call_tool({'op': 'list'})
+check('list: shows the open goal', goal_id in reply and 'lịch tuần' in reply)
 
-# ───────────── không có danh tính lượt thì không tạo (A1: không còn đoán lượt duy nhất) ─────────────
-kA = luot_dang_chay.bat_dau('web:a', BRAIN, msg_id=50, user_text=USER)
-out9 = asyncio.run(call({'op': 'create', **PROPOSAL}))
+# Section: without a turn identity nothing is created (A1: no more guessing the single turn).
+lone_turn = ledger.bat_dau('web:a', brain, msg_id=50, user_text=REQUEST)
+reply = call_bare(CREATE)
 check(
-    'gọi ngoài lượt (không có ngữ cảnh lượt), dù sổ có đúng một lượt: ERROR, không tạo',
-    out9.startswith('ERROR') and len(store.list_open(P)) == 1,
+    'called outside a turn (no turn context) even with exactly one ledger turn: ERROR, nothing made',
+    reply.startswith('ERROR') and open_count() == 1,
 )
-luot_dang_chay.ket_thuc(kA)
-_tok = turn_context.bind(
-    turn_context.make('dashboard', chat_id='plain', la_chu=True, session_id='plain', message_id=60)
+ledger.ket_thuc(lone_turn)
+plain_ctx = turn_context.make(
+    'dashboard', chat_id='plain', la_chu=True, session_id='plain', message_id=60
 )
-kP = luot_dang_chay.bat_dau('web:plain', BRAIN, msg_id=60, user_text=USER)
-outP = asyncio.run(call({'op': 'create', **PROPOSAL}))
-luot_dang_chay.ket_thuc(kP)
-turn_context.reset(_tok)
+token = turn_context.bind(plain_ctx)
+plain_turn = ledger.bat_dau('web:plain', brain, msg_id=60, user_text=REQUEST)
+reply = call_bare(CREATE)
+ledger.ket_thuc(plain_turn)
+turn_context.reset(token)
 check(
-    'lượt chat thường (không thuộc agent): ERROR, không tạo',
-    outP.startswith('ERROR') and 'trợ lý' in outP and len(store.list_open(P)) == 1,
+    'a plain chat turn (no agent): ERROR, nothing made',
+    reply.startswith('ERROR') and 'trợ lý' in reply and open_count() == 1,
 )
-_tok = turn_context.bind(turn_context.make('telegram', sender_id='123', chat_id='123'))
-outC = asyncio.run(call({'op': 'create', **PROPOSAL}))
-turn_context.reset(_tok)
+token = turn_context.bind(turn_context.make('telegram', sender_id='123', chat_id='123'))
+reply = call_bare(CREATE)
+turn_context.reset(token)
 check(
-    'lượt kênh khác, không phiên, không id tin: ERROR, không tạo',
-    outC.startswith('ERROR') and len(store.list_open(P)) == 1,
+    'a turn on another channel, no session, no message id: ERROR, nothing made',
+    reply.startswith('ERROR') and open_count() == 1,
 )
-TURN.update(mid=61, text=USER)
-with RA.turn(AG, 's1', 61, USER, BRAIN):
-    luot_dang_chay.ket_thuc(next(k for k, x in luot_dang_chay._DANG.items() if x['msg_id'] == 61))
-    outG = asyncio.run(call({'op': 'create', **PROPOSAL}))
+current.update(mid=61, text=REQUEST)
+with RA.turn(agent, 's1', 61, REQUEST, brain):
+    ledger_key = next(key for key, row in ledger._DANG.items() if row['msg_id'] == 61)
+    ledger.ket_thuc(ledger_key)
+    reply = call_bare(CREATE)
 check(
-    'lượt có ngữ cảnh nhưng sổ lượt không còn lời của đúng tin: ERROR, không tạo',
-    outG.startswith('ERROR') and len(store.list_open(P)) == 1,
+    "a turn with context but the ledger no longer holds that message's words: ERROR, nothing made",
+    reply.startswith('ERROR') and open_count() == 1,
 )
 
-# ───────────── tắt lại giữa chừng ─────────────
-_old_ag = dict(AG)
-enable(BRAIN, on=False)
-check('tắt lại: tool biến mất khỏi danh sách', 'naota_goal' not in tools_for(BRAIN)[0])
-with RA.turn(_old_ag, 's1', 62, USER, BRAIN):
-    outD = asyncio.run(call({'op': 'list'}))
-check('tắt lại: gọi tool cũ còn giữ trong tay cũng bị từ chối', outD.startswith('ERROR'))
+# Section: switched off again mid-way.
+earlier_agent = dict(agent)
+set_agent(on=False)
+check('off again: the tool leaves the list', 'naota_goal' not in tool_names(brain)[0])
+with RA.turn(earlier_agent, 's1', 62, REQUEST, brain):
+    reply = call_bare({'op': 'list'})
+check('off again: a tool handle kept from before is refused too', reply.startswith('ERROR'))
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if failures:
+    print(f'\n{len(failures)} FAIL:', failures)
     sys.exit(1)
 print('\nOK')

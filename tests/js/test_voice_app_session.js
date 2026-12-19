@@ -1,29 +1,39 @@
+// Voice capture versus chat sessions: switching or leaving a conversation must not let
+// half-heard speech, queued barge-ins or reconnect resends land in the wrong chat.
+// The real functions are cut out of dashboard/app.js and run against a stub page.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync('dashboard/app.js', 'utf8');
-function load(context, names) {
-  for (const name of names) {
-    const start = source.indexOf('function ' + name + '(');
-    assert.ok(start >= 0, name);
-    vm.runInNewContext(source.slice(start, source.indexOf('\n}', start) + 2), context);
+
+const APP_SOURCE = fs.readFileSync('dashboard/app.js', 'utf8');
+
+function installFunctions(sandbox, functionNames) {
+  for (const fnName of functionNames) {
+    const header = APP_SOURCE.indexOf('function ' + fnName + '(');
+    assert.ok(header >= 0, fnName);
+    const body = APP_SOURCE.slice(header, APP_SOURCE.indexOf('\n}', header) + 2);
+    vm.runInNewContext(body, sandbox);
   }
 }
-let cancelled = 0;
-const context = {
+
+const doNothing = () => {};
+const alwaysFalse = () => false;
+let listenCancels = 0;
+
+// Every global the extracted functions touch, with harmless stand-ins.
+const page = {
   adaptUi: {
-    cancel() {},
-    running: () => false,
-    input: () => false,
-    manual: () => false,
-    holding: () => false,
-    blocked: () => false,
-    start() {},
-    save() {},
+    cancel: doNothing,
+    running: alwaysFalse,
+    input: alwaysFalse,
+    manual: alwaysFalse,
+    holding: alwaysFalse,
+    blocked: alwaysFalse,
+    start: doNothing,
+    save: doNothing,
   },
   adaptivePending: new Map(),
   adaptiveCarry: '',
-
   queuedFiller: null,
   fillerTimer: null,
   offlineQueue: [],
@@ -31,34 +41,35 @@ const context = {
   uploadWait: null,
   sendGeneration: 0,
   fromVoice: false,
-  listenGate: { stop() {} },
-  wakeVoice: { cancelListening() {} },
-  refreshVoiceFocus() {},
-  clearTimeout() {},
-  setTimeout: (fn) => fn,
   talkMode: false,
-  voice: {
-    cancelListening() {
-      cancelled++;
-    },
-    stopSpeaking() {},
-  },
-  voiceBtn: { classList: { remove() {} } },
-  window: {},
-  stopLive() {},
-  nhapGiong() {},
-  applyActions() {},
-  turnTaker: { micOff: () => [] },
-  clearActivity() {},
-  removeOlderPrompt() {},
-  chatArea: { innerHTML: '' },
-  saveSession() {},
-  announceSessions() {},
-  syncBusyUi() {},
   activeSid: 'old',
-  forgetSessionIfChanged() {},
+  window: {},
+  chatArea: { innerHTML: '' },
+  listenGate: { stop: doNothing },
+  wakeVoice: { cancelListening: doNothing },
+  voiceBtn: { classList: { remove: doNothing } },
+  turnTaker: { micOff: () => [] },
+  voice: {
+    cancelListening: () => {
+      listenCancels++;
+    },
+    stopSpeaking: doNothing,
+  },
+  setTimeout: (callback) => callback,
+  clearTimeout: doNothing,
+  refreshVoiceFocus: doNothing,
+  stopLive: doNothing,
+  nhapGiong: doNothing,
+  applyActions: doNothing,
+  clearActivity: doNothing,
+  removeOlderPrompt: doNothing,
+  saveSession: doNothing,
+  announceSessions: doNothing,
+  syncBusyUi: doNothing,
+  forgetSessionIfChanged: doNothing,
 };
-load(context, [
+
+installFunctions(page, [
   'stopHandsFree',
   'clearChatView',
   'dropOldSessionWork',
@@ -68,107 +79,113 @@ load(context, [
   'flushFiller',
   'flushOffline',
 ]);
-let failures = 0;
-function test(name, fn) {
+
+let failedCount = 0;
+function scenario(title, body) {
   try {
-    fn();
-    console.log('ok', name);
-  } catch (e) {
-    failures++;
-    console.error('FAIL', name, e.message);
+    body();
+    console.log('ok', title);
+  } catch (err) {
+    failedCount++;
+    console.error('FAIL', title, err.message);
   }
 }
-test('leaving a conversation cancels capture even outside hands-free mode', () => {
-  context.clearChatView();
-  assert.equal(cancelled, 1);
-  assert.equal(context.activeSid, null);
+
+// Collects whatever the code tries to send, so a scenario can prove nothing went out.
+function captureSends() {
+  const outbox = [];
+  page.sendMessage = (text) => outbox.push(text);
+  return outbox;
+}
+
+scenario('closing a chat stops the microphone even when no call is running', () => {
+  page.clearChatView();
+  assert.equal(listenCancels, 1);
+  assert.equal(page.activeSid, null);
 });
-// Leaving a conversation during a call (Partners page, history) keeps the call; only
-// what was heading to the old conversation is dropped.
-test('during a call, leaving a conversation keeps the call and drops queued sends', () => {
-  let hungUp = 0;
-  const tat = context.stopHandsFree;
-  context.stopHandsFree = () => {
-    hungUp++;
+
+// Mid-call navigation (Partners page, history list) must keep the call alive and only
+// throw away the work that was addressed to the conversation being left.
+scenario('a call survives leaving the chat while its pending sends are discarded', () => {
+  const realHangUp = page.stopHandsFree;
+  let hangUps = 0;
+  page.stopHandsFree = () => {
+    hangUps++;
   };
   try {
-    context.talkMode = true;
-    context.callMode = 'basic';
-    context.sendGeneration = 0;
-    context.offlineQueue = ['câu ở A'];
-    cancelled = 0;
-    context.clearChatView();
-    assert.equal(hungUp, 0, 'the call is not hung up');
-    assert.equal(context.talkMode, true);
-    assert.equal(
-      context.sendGeneration,
-      1,
-      'sends still in flight to the old conversation are invalidated',
-    );
-    assert.equal(
-      context.offlineQueue.length,
-      0,
-      'a reconnect resend cannot reach the new conversation',
-    );
-    assert.equal(cancelled, 1, 'half-heard words are dropped, the hands-free loop listens again');
+    Object.assign(page, {
+      talkMode: true,
+      callMode: 'basic',
+      sendGeneration: 0,
+      offlineQueue: ['câu ở A'],
+    });
+    listenCancels = 0;
+    page.clearChatView();
+    assert.equal(hangUps, 0, 'call keeps running');
+    assert.equal(page.talkMode, true);
+    assert.equal(page.sendGeneration, 1, 'replies still travelling to the old chat are voided');
+    assert.equal(page.offlineQueue.length, 0, 'the resend queue is emptied before the new chat');
+    assert.equal(listenCancels, 1, 'partial speech is discarded and listening restarts');
   } finally {
-    context.stopHandsFree = tat;
-    context.talkMode = false;
-    context.activeSid = 'old';
+    page.stopHandsFree = realHangUp;
+    page.talkMode = false;
+    page.activeSid = 'old';
   }
 });
-test('a delayed correction cannot overwrite a newer user message', () => {
-  context.chatLog = [{ role: 'user', text: 'câu mới' }];
-  const div = { dataset: { text: 'câu mới' }, querySelector: () => null };
-  context.chatArea.querySelectorAll = () => [div];
-  context.updateUserMsg('Naota', 'câu cũ');
-  assert.equal(div.dataset.text, 'câu mới');
-  assert.equal(context.chatLog[0].text, 'câu mới');
+
+scenario('a late speech correction leaves a newer user message alone', () => {
+  page.chatLog = [{ role: 'user', text: 'câu mới' }];
+  const bubble = { dataset: { text: 'câu mới' }, querySelector: () => null };
+  page.chatArea.querySelectorAll = () => [bubble];
+  page.updateUserMsg('Naota', 'câu cũ');
+  assert.equal(bubble.dataset.text, 'câu mới');
+  assert.equal(page.chatLog[0].text, 'câu mới');
 });
-test('cancelling a session drops its queued barge-in before switching chats', () => {
-  const sent = [];
-  context.sendMessage = (t) => sent.push(t);
-  context.activeSid = 'A';
-  context.queueFiller('câu ở A');
-  context.stopHandsFree();
-  context.activeSid = 'B';
-  context.flushFiller();
-  assert.equal(sent.length, 0);
+
+scenario('a barge-in queued in chat A is dropped once the session is cancelled', () => {
+  const outbox = captureSends();
+  page.activeSid = 'A';
+  page.queueFiller('câu ở A');
+  page.stopHandsFree();
+  page.activeSid = 'B';
+  page.flushFiller();
+  assert.equal(outbox.length, 0);
 });
-test('a reconnect send already scheduled cannot enter the next chat', () => {
-  const scheduled = [],
-    sent = [];
-  context.setTimeout = (fn) => {
-    scheduled.push(fn);
+
+scenario('a resend timer armed for chat A fires harmlessly after moving to chat B', () => {
+  const timers = [];
+  page.setTimeout = (callback) => {
+    timers.push(callback);
   };
-  context.sendMessage = (t) => sent.push(t);
-  context.offlineQueue = ['câu ở A'];
-  context.flushOffline();
-  context.stopHandsFree();
-  context.activeSid = 'B';
-  for (const fn of scheduled) fn();
-  assert.equal(sent.length, 0);
+  const outbox = captureSends();
+  page.offlineQueue = ['câu ở A'];
+  page.flushOffline();
+  page.stopHandsFree();
+  page.activeSid = 'B';
+  timers.forEach((callback) => callback());
+  assert.equal(outbox.length, 0);
 });
-test('noise removal matches the original user message and excludes live drafts', () => {
-  context.chatLog = [{ role: 'user', text: 'câu mới' }];
-  let removed = 0;
-  context.chatArea.querySelectorAll = (selector) => {
-    assert.equal(selector, '.msg-user:not(.msg-nhap-giong)');
-    return [
-      {
-        parentNode: {
-          removeChild() {
-            removed++;
-          },
-        },
+
+scenario('dropping a noise message only removes the matching sent bubble', () => {
+  page.chatLog = [{ role: 'user', text: 'câu mới' }];
+  let bubblesRemoved = 0;
+  const sentBubble = {
+    parentNode: {
+      removeChild: () => {
+        bubblesRemoved++;
       },
-    ];
+    },
   };
-  assert.equal(context.dropLastUserMsg('câu cũ'), false);
-  assert.equal(removed, 0);
-  assert.equal(context.chatLog.length, 1);
-  assert.equal(context.dropLastUserMsg('câu mới'), true);
-  assert.equal(removed, 1);
-  assert.equal(context.chatLog.length, 0);
+  page.chatArea.querySelectorAll = (selector) => {
+    assert.equal(selector, '.msg-user:not(.msg-nhap-giong)');
+    return [sentBubble];
+  };
+  assert.equal(page.dropLastUserMsg('câu cũ'), false);
+  assert.equal(bubblesRemoved, 0);
+  assert.equal(page.chatLog.length, 1);
+  assert.equal(page.dropLastUserMsg('câu mới'), true);
+  assert.equal(bubblesRemoved, 1);
+  assert.equal(page.chatLog.length, 0);
 });
-if (failures) process.exitCode = 1;
+
+if (failedCount) process.exitCode = 1;

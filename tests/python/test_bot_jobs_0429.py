@@ -1,21 +1,24 @@
-"""Jobs a chatbot made belong to that bot.
+"""A job a chatbot created belongs to that bot.
 
-Case: the Tasks page listed every job under Naota Core, while most were made by the owner's Zalo assistant
-bot. Expected:
-  - a dedicated bot's turn carries `bot_id` in turn_context (a string, so a hook cannot edit it for the next reader);
-  - naota_schedule stamps the bot on a reminder (bot_id in POST /reminders) and on a loop (bot_id: in frontmatter),
-    naota_task stamps a Kanban job created_by "bot:<id>"; the owner's own turns stamp nothing;
-  - reminders keep and show bot_id; loops keep it across a save; repeat hints still see bot jobs;
-  - older jobs are guessed from the bot's turn log: created during exactly one bot turn (same chat when the job names
-    one), a loop by the chat it reports to on the day it was saved; two bots at once or no turn = Naota Core; a guess
-    is kept once made; another brain's bots are ignored;
-  - the stats count a bot's jobs for the bot's assistant, or for the bot when that assistant is not in the brain.
+The case: the Tasks page listed every job under Naota Core, although most were created by the
+owner's Zalo assistant bot. Expected:
+  - a dedicated bot's turn carries `bot_id` in turn_context (a string, so no hook can change it for
+    the next reader);
+  - naota_schedule stamps the bot on a reminder (bot_id in POST /reminders) and on a loop (bot_id:
+    in the frontmatter), naota_task stamps a Kanban job created_by "bot:<id>", and the owner's own
+    turns stamp nothing;
+  - reminders keep and show bot_id, loops keep it across a save, repeat hints still see bot jobs;
+  - older jobs are guessed from the bot's turn log: made during exactly one bot turn (the same chat
+    when the job names one), a loop by the chat it reports to on the day it was saved; two bots at
+    once or no turn means Naota Core; a guess once made is kept; bots of another brain are ignored;
+  - the stats count a bot's jobs for the bot's assistant, or for the bot itself when that assistant
+    is not in the brain.
 
 Run:
     python tests/python/test_bot_jobs_0429.py
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT  # noqa: E402  (also puts server/ on sys.path)
 import asyncio
 import importlib.util
 import json
@@ -27,168 +30,175 @@ from types import SimpleNamespace
 
 import bot_jobs  # noqa: E402
 import my_tasks  # noqa: E402
-import reminders as R  # noqa: E402
+import reminders  # noqa: E402
 import self_improve  # noqa: E402
 import task_stats  # noqa: E402
 import turn_context  # noqa: E402
 import work_log  # noqa: E402
 from task_store import TaskStore  # noqa: E402
 
-fails = []
+failed = []
 
 
-def check(name, cond, info=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not info else f'  [{info}]'))
-    if not cond:
-        fails.append(name)
-
-
-def load_plugin(name):
-    spec = importlib.util.spec_from_file_location(
-        f"plugin_{name.replace('-', '_')}", ROOT / 'system' / 'plugins' / name / 'plugin.py'
+def check(label, passed, detail=''):
+    print(
+        ('ok   ' if passed else 'FAIL ') + label + ('' if passed or not detail else f'  [{detail}]')
     )
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    if not passed:
+        failed.append(label)
 
 
-TZ = timezone(timedelta(hours=7))
-now = time.time()
-BOT = {'id': 'bot_vu', 'name': 'Naota An', 'icon': 'headset', 'agent': 'vu'}
+def load_system_plugin(name):
+    module_name = 'plugin_' + name.replace('-', '_')
+    spec = importlib.util.spec_from_file_location(
+        module_name, ROOT / 'system' / 'plugins' / name / 'plugin.py'
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-# ---- turn context ----
-t = turn_context.from_meta('zalo_personal', {'chat_id': 'c1', 'user_id': 'u1'}, la_chu=False)
-t['bot_id'] = BOT['id']
-tok = turn_context.bind(t)
-cur = turn_context.current()
-cur['bot_id'] = 'bot_evil'
+
+def write_text(path, text):
+    Path(path).write_text(text, encoding='utf-8')
+
+
+VN_TIME = timezone(timedelta(hours=7))
+NOW = time.time()
+BOT_ID = 'bot_vu'
+
+# ---- the turn context ----
+bot_turn = turn_context.from_meta('zalo_personal', {'chat_id': 'c1', 'user_id': 'u1'}, la_chu=False)
+bot_turn['bot_id'] = BOT_ID
+context_token = turn_context.bind(bot_turn)
+reader_copy = turn_context.current()
+reader_copy['bot_id'] = 'bot_evil'
 check(
-    'the bot of the turn is readable, and a reader cannot edit it',
-    turn_context.current()['bot_id'] == 'bot_vu',
+    'the bot of the turn can be read, and a reader cannot change it',
+    turn_context.current()['bot_id'] == BOT_ID,
 )
 
 # ---- naota_schedule ----
-sched = load_plugin('naota-schedule')
-check('naota_schedule reads the bot of the turn', sched._turn_bot() == 'bot_vu')
-sent = {}
+schedule_plugin = load_system_plugin('naota-schedule')
+check('naota_schedule reads the bot of the turn', schedule_plugin._turn_bot() == BOT_ID)
+posted = {}
 
 
-async def fake_post(payload, brain_name=''):
-    sent.update(payload)
+async def capture_post(payload, brain_name=''):
+    posted.update(payload)
     return 'ok'
 
 
-sched._post_reminder = fake_post
+schedule_plugin._post_reminder = capture_post
 vault = Path(tempfile.mkdtemp(prefix='naota-botjobs-'))
-asyncio.run(
-    sched._do_create(
-        str(vault), {'name': 'Báo cáo', 'prompt': 'Gửi báo cáo', 'schedule': '0 7 * * *'}
-    )
-)
-check('a reminder made in a bot turn carries bot_id', sent.get('bot_id') == 'bot_vu', sent)
-asyncio.run(
-    sched._do_create(
-        str(vault),
-        {'name': 'Soi đơn', 'prompt': 'Soi đơn mới', 'schedule': '2 tiếng', 'chat_id': 'zalo:c1'},
-    )
-)
-lp_text = (vault / 'Naota' / 'loops' / 'soi-don.md').read_text(encoding='utf-8')
+
+
+def schedule(spec):
+    asyncio.run(schedule_plugin._do_create(str(vault), spec))
+
+
+schedule({'name': 'Báo cáo', 'prompt': 'Gửi báo cáo', 'schedule': '0 7 * * *'})
+check('a reminder made in a bot turn carries bot_id', posted.get('bot_id') == BOT_ID, posted)
+schedule({'name': 'Soi đơn', 'prompt': 'Soi đơn mới', 'schedule': '2 tiếng', 'chat_id': 'zalo:c1'})
+loop_file_text = (vault / 'Naota' / 'loops' / 'soi-don.md').read_text(encoding='utf-8')
 check(
     'a loop made in a bot turn carries bot_id in its frontmatter',
-    'bot_id: "bot_vu"' in lp_text,
-    lp_text,
+    'bot_id: "bot_vu"' in loop_file_text,
+    loop_file_text,
 )
 
 # ---- naota_task ----
-task_pl = load_plugin('naota-task')
-got = {}
+task_plugin = load_system_plugin('naota-task')
+enqueued = {}
 
 
-class FakeTasks:
+class RecordingTasks:
     deps = SimpleNamespace(workflows_dir=lambda v: str(vault / 'workflows'))
     store = SimpleNamespace(get_task=lambda tid: {'created_at': time.time(), 'status': 'triage'})
 
-    def enqueue(self, *a):
-        got['created_by'] = a[7]
+    def enqueue(self, *args):
+        enqueued['created_by'] = args[7]
         return 't_1'
 
     def board_view(self, v):
         return {'orchestration': 'auto'}
 
 
-task_pl._feature = lambda: (FakeTasks(), '')
-task_pl._them({'title': 'Gom đơn', 'chat_id': 'c1'}, SimpleNamespace(vault_root=str(vault)))
+task_plugin._feature = lambda: (RecordingTasks(), '')
+TOOL_CONTEXT = SimpleNamespace(vault_root=str(vault))
+task_plugin._them({'title': 'Gom đơn', 'chat_id': 'c1'}, TOOL_CONTEXT)
 check(
     'a Kanban job made in a bot turn is created by bot:<id>',
-    got.get('created_by') == 'bot:bot_vu',
-    got,
+    enqueued.get('created_by') == 'bot:bot_vu',
+    enqueued,
 )
-turn_context.reset(tok)
-sent.clear()
-asyncio.run(
-    sched._do_create(str(vault), {'name': 'Nhắc chủ', 'prompt': 'Nhắc', 'schedule': '0 8 * * *'})
-)
-task_pl._them({'title': 'Việc của chủ', 'chat_id': 'c9'}, SimpleNamespace(vault_root=str(vault)))
+turn_context.reset(context_token)
+posted.clear()
+schedule({'name': 'Nhắc chủ', 'prompt': 'Nhắc', 'schedule': '0 8 * * *'})
+task_plugin._them({'title': 'Việc của chủ', 'chat_id': 'c9'}, TOOL_CONTEXT)
 check(
     "the owner's own turn stamps nothing",
-    'bot_id' not in sent and got.get('created_by') == 'chat',
-    (sent, got),
+    'bot_id' not in posted and enqueued.get('created_by') == 'chat',
+    (posted, enqueued),
 )
 
-# ---- reminders store ----
-rf = R.RemindersFeature.__new__(R.RemindersFeature)
-rf.deps = SimpleNamespace(
-    brain_root=lambda b: str(vault),
-    atomic_write_text=lambda p, s: Path(p).write_text(s, encoding='utf-8'),
+# ---- the reminders store ----
+reminder_feature = reminders.RemindersFeature.__new__(reminders.RemindersFeature)
+reminder_feature.deps = SimpleNamespace(
+    brain_root=lambda b: str(vault), atomic_write_text=write_text
 )
-rf._dang_chay = set()
-rf._load = lambda brain: {'reminders': []}
-saved = {}
-rf._save = lambda brain, data: saved.update(data)
-rf._register = lambda brain: None
-rf.notify_status = lambda: (True, '')
-rem = rf._create('b', 'Gửi báo cáo', delay_min=5, created_by='naota_schedule', bot_id='bot_vu')
-bad = rf._create('b', 'x', delay_min=5, bot_id='../../etc')
-view = rf._view(rem)
+reminder_feature._dang_chay = set()
+reminder_feature._load = lambda brain: {'reminders': []}
+stored = {}
+reminder_feature._save = lambda brain, data: stored.update(data)
+reminder_feature._register = lambda brain: None
+reminder_feature.notify_status = lambda: (True, '')
+made = reminder_feature._create(
+    'b', 'Gửi báo cáo', delay_min=5, created_by='naota_schedule', bot_id=BOT_ID
+)
+malformed = reminder_feature._create('b', 'x', delay_min=5, bot_id='../../etc')
+shown = reminder_feature._view(made)
 check(
     'a reminder keeps its bot and shows who made it',
-    view['bot_id'] == 'bot_vu' and view['created_by'] == 'naota_schedule',
+    shown['bot_id'] == BOT_ID and shown['created_by'] == 'naota_schedule',
 )
-check('a malformed bot id is dropped', 'bot_id' not in bad)
+check('a malformed bot id is dropped', 'bot_id' not in malformed)
 
-# ---- loops keep bot_id across a save ----
-obj = self_improve.LoopFeature.__new__(self_improve.LoopFeature)
-obj.deps = SimpleNamespace(atomic_write_text=lambda p, s: Path(p).write_text(s, encoding='utf-8'))
-obj._loops_dir = lambda brain: vault / 'Naota' / 'loops'
-obj._loop_path = lambda brain, slug: vault / 'Naota' / 'loops' / f'{slug}.md'
-lp = obj._norm_loop(
-    {'name': 'Soi đơn', 'bot_id': 'bot_vu', 'goal': 'custom'}, 'Soi đơn mới', 'soi-don'
+# ---- a loop keeps bot_id across a save ----
+LOOPS_DIR = vault / 'Naota' / 'loops'
+loop_feature = self_improve.LoopFeature.__new__(self_improve.LoopFeature)
+loop_feature.deps = SimpleNamespace(atomic_write_text=write_text)
+loop_feature._loops_dir = lambda brain: LOOPS_DIR
+loop_feature._loop_path = lambda brain, slug: LOOPS_DIR / f'{slug}.md'
+loop = loop_feature._norm_loop(
+    {'name': 'Soi đơn', 'bot_id': BOT_ID, 'goal': 'custom'}, 'Soi đơn mới', 'soi-don'
 )
-check('a loop file is read with its bot', lp['bot_id'] == 'bot_vu')
-lp['enabled'] = True
-obj.save_loop('b', lp)
-parsed = 'bot_id: bot_vu' in (vault / 'Naota' / 'loops' / 'soi-don.md').read_text(encoding='utf-8')
-check('a loop keeps its bot when it is saved again (toggle, edit)', parsed is True)
-store_hint = TaskStore(Path(tempfile.mkdtemp()) / 'k.sqlite3')
-hint_root = str(Path(tempfile.mkdtemp()).resolve())
-for i in range(3):
-    store_hint.enqueue(
-        hint_root, 'Tổng hợp đơn Zalo', 'x', created_by='bot:bot_vu', dedupe_title=False
+check('a loop file is read together with its bot', loop['bot_id'] == BOT_ID)
+loop['enabled'] = True
+loop_feature.save_loop('b', loop)
+check(
+    'a loop keeps its bot when saved again (toggle, edit)',
+    ('bot_id: bot_vu' in (LOOPS_DIR / 'soi-don.md').read_text(encoding='utf-8')) is True,
+)
+hint_store = TaskStore(Path(tempfile.mkdtemp()) / 'k.sqlite3')
+hint_brain = str(Path(tempfile.mkdtemp()).resolve())
+for _ in range(3):
+    hint_store.enqueue(
+        hint_brain, 'Tổng hợp đơn Zalo', 'x', created_by='bot:bot_vu', dedupe_title=False
     )
 check(
-    'repeat hints still see jobs a bot made',
-    bool(store_hint.repeat_hints(hint_root)),
-    store_hint.repeat_hints(hint_root),
+    'repeat hints still see the jobs a bot made',
+    bool(hint_store.repeat_hints(hint_brain)),
+    hint_store.repeat_hints(hint_brain),
 )
 
 # ---- guessing older jobs from the turn log ----
-brain = Path(tempfile.mkdtemp(prefix='naota-botjobs-brain-'))
-root = str(brain.resolve())
-other = Path(tempfile.mkdtemp(prefix='naota-botjobs-other-'))
-roots = {'main': root, 'other': str(other.resolve())}
-bots = [
+main_brain = Path(tempfile.mkdtemp(prefix='naota-botjobs-brain-'))
+main_root = str(main_brain.resolve())
+other_brain = Path(tempfile.mkdtemp(prefix='naota-botjobs-other-'))
+brain_roots = {'main': main_root, 'other': str(other_brain.resolve())}
+BOTS = [
     {
-        'id': 'bot_vu',
+        'id': BOT_ID,
         'name': 'Naota An',
         'icon': 'headset',
         'brain': 'main',
@@ -202,143 +212,146 @@ bots = [
     },
     {'id': 'bot_far', 'name': 'Far', 'brain': 'other', 'agent': {}},
 ]
-logs = {
-    'bot_vu': [
-        {'ts': now - 3000, 'chat_id': 'zalo:c1', 'dap': 'ok'},
-        {'ts': now - 1000, 'chat_id': 'c1', 'dap': 'ok'},
-        {'ts': now - 500, 'chat_id': 'c1', 'dap': '', 'bo_qua': 'skip'},
+turn_logs = {
+    BOT_ID: [
+        {'ts': NOW - 3000, 'chat_id': 'zalo:c1', 'dap': 'ok'},
+        {'ts': NOW - 1000, 'chat_id': 'c1', 'dap': 'ok'},
+        {'ts': NOW - 500, 'chat_id': 'c1', 'dap': '', 'bo_qua': 'skip'},
     ],
     'bot_shop': [
-        {'ts': now - 1000, 'chat_id': 's7', 'dap': 'ok'},
-        {'ts': now - 20000, 'chat_id': 's7', 'dap': 'ok'},
+        {'ts': NOW - 1000, 'chat_id': 's7', 'dap': 'ok'},
+        {'ts': NOW - 20000, 'chat_id': 's7', 'dap': 'ok'},
     ],
-    'bot_far': [{'ts': now - 7000, 'chat_id': 'f1', 'dap': 'ok'}],
+    'bot_far': [{'ts': NOW - 7000, 'chat_id': 'f1', 'dap': 'ok'}],
 }
-(brain / 'Naota').mkdir(parents=True)
-(brain / 'Naota' / 'reminders.json').write_text(
-    json.dumps(
-        {
-            'reminders': [
-                {
-                    'id': 'r_new',
-                    'bot_id': 'bot_vu',
-                    'created_by': 'naota_schedule',
-                    'created_at': now - 99999,
-                },  # stamped
-                {
-                    'id': 'r_old',
-                    'created_by': 'naota_schedule',
-                    'chat_id': '',
-                    'created_at': now - 3100,
-                },  # vu's turn
-                {
-                    'id': 'r_both',
-                    'created_by': 'naota_schedule',
-                    'chat_id': '',
-                    'created_at': now - 1100,
-                },  # two bots
-                {
-                    'id': 'r_chat',
-                    'created_by': 'naota_schedule',
-                    'chat_id': 's7',
-                    'created_at': now - 1100,
-                },  # shop's chat
-                {
-                    'id': 'r_dash',
-                    'created_by': 'dashboard',
-                    'chat_id': '',
-                    'created_at': now - 3100,
-                },  # owner typed
-                {
-                    'id': 'r_far',
-                    'created_by': 'naota_schedule',
-                    'chat_id': '',
-                    'created_at': now - 7100,
-                },  # other brain
-            ]
-        }
-    ),
-    encoding='utf-8',
-)
-kb = TaskStore(Path(tempfile.mkdtemp()) / 'kb.sqlite3')
-k_new = kb.enqueue(root, 'Gom đơn', 'x', created_by='bot:bot_vu')
-k_old = kb.enqueue(root, 'Đồng bộ kho', 'x', created_by='chat', chat_id='zalo:c1')
-k_me = kb.enqueue(root, 'Việc chủ giao', 'x', created_by='user')
-with kb._lock:
-    kb._db.execute('UPDATE tasks SET created_at=? WHERE id=?', (now - 1050, k_old))
-    kb._db.commit()
-day = datetime.fromtimestamp(now - 1000, TZ).date().isoformat()
-loops = [
-    {'slug': 'soi-don', 'bot_id': 'bot_vu', 'owner_chat': '', 'updated': day},
-    {'slug': 'cham-khach', 'bot_id': '', 'owner_chat': 'zalo:s7', 'updated': day},
-    {'slug': 'bao-cao', 'bot_id': '', 'owner_chat': '', 'updated': day},
+
+
+def old_reminder(reminder_id, made_before, chat='', made_by='naota_schedule', **extra):
+    entry = {'id': reminder_id, 'created_by': made_by, 'created_at': NOW - made_before}
+    if 'bot_id' not in extra:
+        entry['chat_id'] = chat
+    entry.update(extra)
+    return entry
+
+
+REMINDERS = [
+    old_reminder('r_new', 99999, bot_id=BOT_ID),  # already stamped
+    old_reminder('r_old', 3100),  # inside one of vu's turns
+    old_reminder('r_both', 1100),  # two bots answering at that moment
+    old_reminder('r_chat', 1100, chat='s7'),  # names the shop's chat
+    old_reminder('r_dash', 3100, made_by='dashboard'),  # typed by the owner
+    old_reminder('r_far', 7100),  # only the other brain's bot was answering
 ]
-deps = bot_jobs.BotJobsDeps(
-    brain_root=lambda b: roots.get(b, b),
-    list_bots=lambda: bots,
-    turns=lambda bid: logs.get(bid, []),
-    task_store=lambda: kb,
-    loops=lambda r: loops,
-)
-m = bot_jobs.job_map(deps, 'main', TZ)
-J = m['jobs']
-check("only this brain's bots", {b['id'] for b in m['bots']} == {'bot_vu', 'bot_shop'}, m['bots'])
-check('a stamped reminder keeps its bot', J.get('r:r_new') == 'bot_vu')
-check('an old reminder made during one bot turn goes to that bot', J.get('r:r_old') == 'bot_vu', J)
-check('two bots answering at that moment: no guess (Naota Core)', 'r:r_both' not in J)
-check('a reminder naming a chat goes to the bot of that chat', J.get('r:r_chat') == 'bot_shop', J)
-check('a reminder the owner made on the dashboard is never guessed', 'r:r_dash' not in J)
-check("another brain's bot is never matched", 'r:r_far' not in J)
-check(
-    "Kanban: stamped and guessed jobs, the owner's own stays",
-    J.get('k:' + k_new) == 'bot_vu' and J.get('k:' + k_old) == 'bot_vu' and 'k:' + k_me not in J,
-    J,
-)
-check(
-    'loops: stamped, by the chat they report to on that day, none without a chat',
-    J.get('l:soi-don') == 'bot_vu' and J.get('l:cham-khach') == 'bot_shop' and 'l:bao-cao' not in J,
-    J,
-)
-logs['bot_vu'] = []
-check(
-    'a guess is kept after the turn log is trimmed',
-    bot_jobs.job_map(deps, 'main', TZ)['jobs'].get('r:r_old') == 'bot_vu',
+(main_brain / 'Naota').mkdir(parents=True)
+write_text(main_brain / 'Naota' / 'reminders.json', json.dumps({'reminders': REMINDERS}))
+kanban = TaskStore(Path(tempfile.mkdtemp()) / 'kb.sqlite3')
+stamped_job = kanban.enqueue(main_root, 'Gom đơn', 'x', created_by='bot:bot_vu')
+older_job = kanban.enqueue(main_root, 'Đồng bộ kho', 'x', created_by='chat', chat_id='zalo:c1')
+owner_job = kanban.enqueue(main_root, 'Việc chủ giao', 'x', created_by='user')
+with kanban._lock:
+    kanban._db.execute('UPDATE tasks SET created_at=? WHERE id=?', (NOW - 1050, older_job))
+    kanban._db.commit()
+saved_day = datetime.fromtimestamp(NOW - 1000, VN_TIME).date().isoformat()
+LOOPS = [
+    {'slug': 'soi-don', 'bot_id': BOT_ID, 'owner_chat': '', 'updated': saved_day},
+    {'slug': 'cham-khach', 'bot_id': '', 'owner_chat': 'zalo:s7', 'updated': saved_day},
+    {'slug': 'bao-cao', 'bot_id': '', 'owner_chat': '', 'updated': saved_day},
+]
+job_deps = bot_jobs.BotJobsDeps(
+    brain_root=lambda brain: brain_roots.get(brain, brain),
+    list_bots=lambda: BOTS,
+    turns=lambda bot: turn_logs.get(bot, []),
+    task_store=lambda: kanban,
+    loops=lambda root: LOOPS,
 )
 
-# ---- stats ----
-work_log.append(root, 'reminder', 'r_old', 'Báo cáo', 'ok', mode='task', ts=now - 60)
-work_log.append(root, 'reminder', 'r_chat', 'Chăm khách', 'ok', mode='task', ts=now - 50)
-work_log.append(root, 'reminder', 'r_dash', 'Nhắc chủ', 'ok', mode='task', ts=now - 40)
-mt = my_tasks.MyTasks(
+
+def owner_map():
+    return bot_jobs.job_map(job_deps, 'main', VN_TIME)
+
+
+mapping = owner_map()
+owners = mapping['jobs']
+check(
+    "only this brain's bots",
+    {bot['id'] for bot in mapping['bots']} == {BOT_ID, 'bot_shop'},
+    mapping['bots'],
+)
+check('a stamped reminder keeps its bot', owners.get('r:r_new') == BOT_ID)
+check(
+    'an old reminder made during one bot turn goes to that bot',
+    owners.get('r:r_old') == BOT_ID,
+    owners,
+)
+check('two bots answering at that moment: no guess (Naota Core)', 'r:r_both' not in owners)
+check(
+    'a reminder naming a chat goes to the bot of that chat',
+    owners.get('r:r_chat') == 'bot_shop',
+    owners,
+)
+check('a reminder the owner made on the dashboard is never guessed', 'r:r_dash' not in owners)
+check('a bot of another brain is never matched', 'r:r_far' not in owners)
+check(
+    "Kanban: stamped and guessed jobs are mapped, the owner's own stays",
+    owners.get('k:' + stamped_job) == BOT_ID
+    and owners.get('k:' + older_job) == BOT_ID
+    and 'k:' + owner_job not in owners,
+    owners,
+)
+check(
+    'loops: by stamp, by the chat they report to on that day, none without a chat',
+    owners.get('l:soi-don') == BOT_ID
+    and owners.get('l:cham-khach') == 'bot_shop'
+    and 'l:bao-cao' not in owners,
+    owners,
+)
+turn_logs[BOT_ID] = []
+check(
+    'a guess is kept after the turn log is trimmed',
+    owner_map()['jobs'].get('r:r_old') == BOT_ID,
+)
+
+# ---- the stats ----
+for reminder_id, title, seconds_ago in (
+    ('r_old', 'Báo cáo', 60),
+    ('r_chat', 'Chăm khách', 50),
+    ('r_dash', 'Nhắc chủ', 40),
+):
+    work_log.append(
+        main_root, 'reminder', reminder_id, title, 'ok', mode='task', ts=NOW - seconds_ago
+    )
+owner_tasks = my_tasks.MyTasks(
     my_tasks.MyTasksDeps(
-        brain_root=lambda b: root,
-        tz=lambda: TZ,
-        atomic_write_text=lambda p, s: Path(p).write_text(s, encoding='utf-8'),
+        brain_root=lambda b: main_root, tz=lambda: VN_TIME, atomic_write_text=write_text
     )
 )
-feat = task_stats.TaskStats(
+stats = task_stats.TaskStats(
     task_stats.TaskStatsDeps(
-        brain_root=lambda b: root,
-        my_tasks=lambda: mt,
-        task_store=lambda: kb,
-        tz=lambda: TZ,
+        brain_root=lambda b: main_root,
+        my_tasks=lambda: owner_tasks,
+        task_store=lambda: kanban,
+        tz=lambda: VN_TIME,
         agent_names=lambda b: {'vu': 'Trợ lý Vũ'},
-        bot_jobs=lambda b: bot_jobs.job_map(deps, 'main', TZ),
+        bot_jobs=lambda b: owner_map(),
     )
 )
-today = datetime.now(TZ).date().isoformat()
-ag = {a['key']: a for a in feat.compute('main', today, today)['ai']['agents']}
+today = datetime.now(VN_TIME).date().isoformat()
+per_agent = {row['key']: row for row in stats.compute('main', today, today)['ai']['agents']}
 check(
     "stats: the bot's job counts for its assistant",
-    ag.get('vu', {}).get('n') == 1 and ag['vu']['name'] == 'Trợ lý Vũ',
-    ag,
+    per_agent.get('vu', {}).get('n') == 1 and per_agent['vu']['name'] == 'Trợ lý Vũ',
+    per_agent,
 )
 check(
     'stats: a bot whose assistant is not here counts as the bot',
-    ag.get('bot:bot_shop', {}).get('name') == 'Shop',
-    ag,
+    per_agent.get('bot:bot_shop', {}).get('name') == 'Shop',
+    per_agent,
 )
-check("stats: the owner's reminder stays with Naota Core", ag.get('core', {}).get('n') == 1, ag)
+check(
+    "stats: the owner's reminder stays with Naota Core",
+    per_agent.get('core', {}).get('n') == 1,
+    per_agent,
+)
 
-print(f'\n{len(fails)} failed' if fails else '\nall passed')
-raise SystemExit(1 if fails else 0)
+print(f'\n{len(failed)} failed' if failed else '\nall passed')
+raise SystemExit(1 if failed else 0)

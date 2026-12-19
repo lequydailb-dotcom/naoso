@@ -1,15 +1,17 @@
-"""Thinking blocks stay valid in the Anthropic tool loop after Naota trims old tool results.
+"""The Anthropic tool loop keeps thinking blocks valid after Naota trims old tool results.
 
-    python tests/run.py anthropic_thinking_binding
+Run offline: python tests/run.py anthropic_thinking_binding
 
-The Anthropic API brain stopped calling tools a few rounds into a turn with
-"Anthropic 400: messages.7.content.0: Invalid signature in thinking block. The block is bound to a different
-conversation." On Claude Opus 5.5, Sonnet 5.5 and Fable 5.1 and later a thinking block is bound to everything before
-it, and the tool loop trims old tool results in place once they outgrow the budget, an edit that invalidates every
-later thinking block. The old rail for a 400 mentioning thinking only dropped the thinking settings and sent the same
-history again, which failed the same way.
+Symptom: a few tool rounds into a turn, the Anthropic API brain stopped with "Anthropic 400:
+messages.7.content.0: Invalid signature in thinking block. The block is bound to a different
+conversation." From Claude Opus 5.5, Sonnet 5.5 and Fable 5.1 on, a thinking block is bound to
+all the content before it. Once tool results outgrow their budget the loop trims the old ones in
+place, and that edit breaks every thinking block that follows. The earlier fallback for a
+thinking-related 400 only turned the thinking settings off and resent the same history, which
+failed in exactly the same way.
 
-No network: engine.httpx.AsyncClient is replaced by a fake that records a deep copy of every request.
+engine.httpx.AsyncClient is swapped for a stand-in that keeps a deep copy of each request, so
+nothing leaves the machine.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -24,163 +26,168 @@ os.environ['NAOTA_API_STREAM_TOOLS'] = '0'
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-thinkbind-'))
 import engine  # noqa: E402
 
-fails = []
+BINDING_BETA = 'thinking-binding-controls-2026-08-01'
+DROP_BLOCK = {'prefix_mismatch_behavior': 'drop_block'}
+THINKING_KINDS = ('thinking', 'redacted_thinking')
+failures = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:600] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += '  [' + str(detail)[:600] + ']'
+    print(line)
+    if not passed:
+        failures.append(label)
 
 
-class _Resp:
-    def __init__(self, status, body='', data=None):
+class FakeResponse:
+    def __init__(self, status, text='', data=None):
         self.status_code = status
-        self.text = body if body else json.dumps(data or {})
-        self._data = data
+        self.text = text or json.dumps(data or {})
+        self._payload = data
         self.headers = {}
 
     def json(self):
-        return self._data if self._data is not None else json.loads(self.text or '{}')
+        if self._payload is None:
+            return json.loads(self.text or '{}')
+        return self._payload
 
 
-class _Client:
-    queue = []
-    sent = []
+class RecordingClient:
+    """Answers each POST from a script; a callable entry decides from the request it got."""
 
-    def __init__(self, *a, **k):
+    script = []
+    requests = []
+
+    def __init__(self, *args, **kwargs):
         pass
 
     async def __aenter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    async def __aexit__(self, *exc_info):
         return False
 
-    async def post(self, url, headers=None, json=None, **k):
-        _Client.sent.append({'headers': dict(headers or {}), 'json': copy.deepcopy(json or {})})
-        nxt = _Client.queue.pop(0)
-        return nxt(_Client.sent[-1]) if callable(nxt) else nxt
+    async def post(self, url, headers=None, json=None, **kwargs):
+        request = {'headers': dict(headers or {}), 'json': copy.deepcopy(json or {})}
+        RecordingClient.requests.append(request)
+        planned = RecordingClient.script.pop(0)
+        return planned(request) if callable(planned) else planned
 
 
-engine.httpx.AsyncClient = _Client
-
-
-async def _fake_tool(route, name, args):
+async def long_tool_output(route, name, args):
     return {'content': [{'type': 'text', 'text': 'R' * 9000}]}
 
 
-engine._call_tool_for_model = _fake_tool
+engine.httpx.AsyncClient = RecordingClient
+engine._call_tool_for_model = long_tool_output
 
 
-def run(model, reasoning, script, compat=False):
-    _Client.queue, _Client.sent = list(script), []
-    msgs = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'do it'}]
-    tools = [{'fn': 'read', 'description': 'read', 'schema': {'type': 'object', 'properties': {}}}]
+def run_turn(model, reasoning, script, compat=False):
+    RecordingClient.script = list(script)
+    RecordingClient.requests = []
+    history = [{'role': 'system', 'content': 'sys'}, {'role': 'user', 'content': 'do it'}]
+    read_tool = {
+        'fn': 'read',
+        'description': 'read',
+        'schema': {'type': 'object', 'properties': {}},
+    }
 
-    async def go():
-        return [
-            ev
-            async for ev in engine.anthropic_chat_with_mcp(
-                'k', model, msgs, reasoning, tools, {}, compat=compat
-            )
-        ]
+    async def gather():
+        loop = engine.anthropic_chat_with_mcp(
+            'k', model, history, reasoning, [read_tool], {}, compat=compat
+        )
+        return [event async for event in loop]
 
-    return asyncio.run(go()), _Client.sent
-
-
-def tool_round(i):
-    return _Resp(
-        200,
-        data={
-            'stop_reason': 'tool_use',
-            'usage': {},
-            'content': [
-                {'type': 'thinking', 'thinking': 'plan %d' % i, 'signature': 'sig%d' % i},
-                {'type': 'tool_use', 'id': 't%d' % i, 'name': 'read', 'input': {'n': i}},
-            ],
-        },
-    )
+    return asyncio.run(gather()), RecordingClient.requests
 
 
-DONE = _Resp(
+def tool_round(n):
+    content = [
+        {'type': 'thinking', 'thinking': f'plan {n}', 'signature': f'sig{n}'},
+        {'type': 'tool_use', 'id': f't{n}', 'name': 'read', 'input': {'n': n}},
+    ]
+    return FakeResponse(200, data={'stop_reason': 'tool_use', 'usage': {}, 'content': content})
+
+
+FINISHED = FakeResponse(
     200,
     data={'stop_reason': 'end_turn', 'usage': {}, 'content': [{'type': 'text', 'text': 'done'}]},
 )
-BOUND = (
-    'messages.3.content.0: Invalid `signature` in `thinking` block. The block is bound to a different '
-    'conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". '
-    'That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header.'
+BOUND_ERROR = (
+    'messages.3.content.0: Invalid `signature` in `thinking` block. '
+    'The block is bound to a different conversation. '
+    'Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block". '
+    'That setting requires the `thinking-binding-controls-2026-08-01` value in the '
+    '`anthropic-beta` header.'
 )
 
 
-def thinking_blocks(req):
-    return [
-        b
-        for m in req['json']['messages']
-        if m['role'] == 'assistant' and isinstance(m['content'], list)
-        for b in m['content']
-        if b.get('type') in ('thinking', 'redacted_thinking')
-    ]
+def thinking_blocks(request):
+    found = []
+    for message in request['json']['messages']:
+        if message['role'] != 'assistant' or not isinstance(message['content'], list):
+            continue
+        found.extend(part for part in message['content'] if part.get('type') in THINKING_KINDS)
+    return found
 
 
-# 1. Helpers.
-p = {'thinking': {'type': 'adaptive', 'display': 'summarized'}}
-beta = engine._anthropic_thinking_binding(p, 'claude-opus-5-5', False)
+def finished_with(events, text='done'):
+    return any(event.get('content') == text for event in events)
+
+
+def binding_for(params, model, compat):
+    return engine._anthropic_thinking_binding(params, model, compat)
+
+
+# Part 1: the helpers on their own.
+params = {'thinking': {'type': 'adaptive', 'display': 'summarized'}}
+beta = binding_for(params, 'claude-opus-5-5', False)
+expected = {'type': 'adaptive', 'display': 'summarized', 'block_binding': DROP_BLOCK}
 check(
     'adaptive thinking asks the API to drop bound blocks, with the beta',
-    beta == 'thinking-binding-controls-2026-08-01'
-    and p['thinking']
-    == {
-        'type': 'adaptive',
-        'display': 'summarized',
-        'block_binding': {'prefix_mismatch_behavior': 'drop_block'},
-    },
-    p,
+    beta == BINDING_BETA and params['thinking'] == expected,
+    params,
 )
-p = {}
+params = {}
 check(
     'a model that always thinks gets drop_block even with Effort off',
-    engine._anthropic_thinking_binding(p, 'claude-sonnet-5-5', False)
-    and p['thinking']
-    == {'type': 'adaptive', 'block_binding': {'prefix_mismatch_behavior': 'drop_block'}},
-    p,
+    binding_for(params, 'claude-sonnet-5-5', False)
+    and params['thinking'] == {'type': 'adaptive', 'block_binding': DROP_BLOCK},
+    params,
 )
-p = {}
+params = {}
 check(
     'a model that does not think unless asked is left alone',
-    engine._anthropic_thinking_binding(p, 'claude-opus-4-8', False) == '' and p == {},
-    p,
+    binding_for(params, 'claude-opus-4-8', False) == '' and params == {},
+    params,
 )
-p = {'thinking': {'type': 'enabled', 'budget_tokens': 6000}}
+params = {'thinking': {'type': 'enabled', 'budget_tokens': 6000}}
 check(
     'extended thinking with budget_tokens is left alone (no model takes block_binding with it)',
-    engine._anthropic_thinking_binding(p, 'claude-haiku-4-5', False) == ''
-    and 'block_binding' not in p['thinking'],
-    p,
+    binding_for(params, 'claude-haiku-4-5', False) == ''
+    and 'block_binding' not in params['thinking'],
+    params,
 )
-p = {'thinking': {'type': 'adaptive'}}
+params = {'thinking': {'type': 'adaptive'}}
 check(
     'a gateway is left alone (it may not know the beta)',
-    engine._anthropic_thinking_binding(p, 'claude-opus-5-5', True) == ''
-    and p == {'thinking': {'type': 'adaptive'}},
-    p,
+    binding_for(params, 'claude-opus-5-5', True) == ''
+    and params == {'thinking': {'type': 'adaptive'}},
+    params,
 )
+merged = engine._with_beta({'anthropic-beta': 'fast-mode-2026-02-01'}, 'x')
 check(
     "the beta joins Fast mode's instead of replacing it",
-    engine._with_beta({'anthropic-beta': 'fast-mode-2026-02-01'}, 'x')['anthropic-beta']
-    == 'fast-mode-2026-02-01,x',
+    merged['anthropic-beta'] == 'fast-mode-2026-02-01,x',
 )
-check('the 400 from the reports is recognised', engine._thinking_bound_elsewhere(400, BOUND))
+check('the 400 from the reports is recognised', engine._thinking_bound_elsewhere(400, BOUND_ERROR))
 check(
     'an unrelated 400 is not',
     not engine._thinking_bound_elsewhere(400, 'max_tokens: must be at most 128000'),
 )
-conv = [
+mixed_turn = [
     {'role': 'user', 'content': 'x'},
     {
         'role': 'assistant',
@@ -192,57 +199,61 @@ conv = [
         ],
     },
 ]
+removed = engine._strip_thinking(mixed_turn)
+remaining = [part['type'] for part in mixed_turn[1]['content']]
 check(
     'stripping keeps text and tool_use, removes both thinking kinds',
-    engine._strip_thinking(conv) == 2
-    and [b['type'] for b in conv[1]['content']] == ['text', 'tool_use'],
-    conv,
+    removed == 2 and remaining == ['text', 'tool_use'],
+    mixed_turn,
 )
+haiku = engine._anthropic_reasoning('claude-haiku-5-5', 'high')
 check(
     'Haiku 5.5 uses adaptive thinking, not budget_tokens (a 400 on it)',
-    engine._anthropic_reasoning('claude-haiku-5-5', 'high')['thinking']['type'] == 'adaptive',
+    haiku['thinking']['type'] == 'adaptive',
 )
 
-# 2. The tool loop on Anthropic's API: every round carries drop_block and the beta, thinking replayed verbatim.
-ev, sent = run('claude-opus-5-5', 'high', [tool_round(1), tool_round(2), DONE])
+
+# Part 2: against Anthropic's own API every round sends drop_block plus the beta, and thinking
+# blocks are replayed untouched.
+def asks_drop_block(request):
+    binding = request['json']['thinking'].get('block_binding')
+    return binding == DROP_BLOCK and BINDING_BETA in request['headers'].get('anthropic-beta', '')
+
+
+events, sent = run_turn('claude-opus-5-5', 'high', [tool_round(1), tool_round(2), FINISHED])
 check(
     'every round asks for drop_block with the beta header',
-    len(sent) == 3
-    and all(
-        r['json']['thinking'].get('block_binding') == {'prefix_mismatch_behavior': 'drop_block'}
-        and 'thinking-binding-controls-2026-08-01' in r['headers'].get('anthropic-beta', '')
-        for r in sent
-    ),
+    len(sent) == 3 and all(asks_drop_block(request) for request in sent),
     sent,
 )
+replayed = [block['signature'] for block in thinking_blocks(sent[2])]
+check('thinking blocks go back verbatim', replayed == ['sig1', 'sig2'], sent[2])
 check(
-    'thinking blocks go back verbatim',
-    [b['signature'] for b in thinking_blocks(sent[2])] == ['sig1', 'sig2'],
-    sent[2],
-)
-check(
-    'the turn finishes', any(e.get('type') == 'text' and e.get('content') == 'done' for e in ev), ev
+    'the turn finishes',
+    any(event.get('type') == 'text' and event.get('content') == 'done' for event in events),
+    events,
 )
 
-# 3. Where the API still answers 400 for a bound block (a gateway): strip thinking, send the round again once.
-# The fake API answers like the real one: 400 while a bound thinking block is still in the history.
-ev, sent = run(
-    'claude-opus-5-5',
-    'high',
-    [
-        tool_round(1),
-        tool_round(2),
-        _Resp(400, BOUND),
-        lambda req: _Resp(400, BOUND) if thinking_blocks(req) else DONE,
-    ],
-    compat=True,
-)
+
+# Part 3: a gateway may still return 400 for a bound block. Thinking is stripped and the round is
+# sent once more. Like the real API, the fake keeps refusing while a bound block remains.
+def refuse_while_thinking(request):
+    return FakeResponse(400, BOUND_ERROR) if thinking_blocks(request) else FINISHED
+
+
+gateway_script = [
+    tool_round(1),
+    tool_round(2),
+    FakeResponse(400, BOUND_ERROR),
+    refuse_while_thinking,
+]
+events, sent = run_turn('claude-opus-5-5', 'high', gateway_script, compat=True)
 check(
     'a gateway request carries no block_binding and no beta',
     all(
-        'block_binding' not in r['json'].get('thinking', {})
-        and 'anthropic-beta' not in r['headers']
-        for r in sent
+        'block_binding' not in request['json'].get('thinking', {})
+        and 'anthropic-beta' not in request['headers']
+        for request in sent
     ),
     sent,
 )
@@ -251,55 +262,51 @@ check(
     len(sent) == 4
     and thinking_blocks(sent[2])
     and not thinking_blocks(sent[3])
-    and [b['type'] for b in sent[3]['json']['messages'][1]['content']] == ['tool_use'],
+    and [part['type'] for part in sent[3]['json']['messages'][1]['content']] == ['tool_use'],
     [len(sent)],
 )
+retried_thinking = sent[3]['json'].get('thinking')
 check(
     'thinking settings stay on for the retried round (Opus 5.5 cannot turn thinking off)',
     sent[3]['json'].get('thinking', {}).get('type') == 'adaptive',
-    sent[3]['json'].get('thinking'),
+    retried_thinking,
 )
 check(
     'the turn finishes instead of showing the 400',
-    any(e.get('content') == 'done' for e in ev) and not any(e.get('type') == 'error' for e in ev),
-    ev,
+    finished_with(events) and not any(event.get('type') == 'error' for event in events),
+    events,
 )
 
-# 4. An endpoint that refuses block_binding: drop it for the rest of the process, the turn goes on.
+# Part 4: an endpoint that rejects block_binding loses it for the rest of the process, and the
+# turn carries on.
 engine._THINKING_BINDING_OFF.clear()
-ev, sent = run(
-    'claude-opus-5-5',
-    'high',
-    [_Resp(400, 'thinking.block_binding: Extra inputs are not permitted'), DONE],
-)
+rejects_field = FakeResponse(400, 'thinking.block_binding: Extra inputs are not permitted')
+events, sent = run_turn('claude-opus-5-5', 'high', [rejects_field, FINISHED])
 check(
     'a refused block_binding is sent again without it and the turn finishes',
     len(sent) == 2
     and 'block_binding' in sent[0]['json']['thinking']
     and 'block_binding' not in sent[1]['json']['thinking']
     and 'anthropic-beta' not in sent[1]['headers']
-    and any(e.get('content') == 'done' for e in ev),
+    and finished_with(events),
     sent,
 )
 engine._THINKING_BINDING_OFF.clear()
 
-# 5. The edit that caused it: a trim of old tool results really changes an earlier turn.
-conv = [{'role': 'user', 'content': 'q'}]
-for i in range(8):
-    conv.append({'role': 'assistant', 'content': [{'type': 'tool_use', 'id': str(i)}]})
-    conv.append(
-        {
-            'role': 'user',
-            'content': [{'type': 'tool_result', 'tool_use_id': str(i), 'content': 'x' * 60000}],
-        }
-    )
-before = copy.deepcopy(conv)
+# Part 5: the root cause. Trimming old tool results does rewrite an earlier turn.
+long_history = [{'role': 'user', 'content': 'q'}]
+for step in range(8):
+    call_id = str(step)
+    long_history.append({'role': 'assistant', 'content': [{'type': 'tool_use', 'id': call_id}]})
+    result = {'type': 'tool_result', 'tool_use_id': call_id, 'content': 'x' * 60000}
+    long_history.append({'role': 'user', 'content': [result]})
+snapshot = copy.deepcopy(long_history)
 check(
     'the trim edits earlier turns (why later thinking blocks lose their binding)',
-    engine._gon_ket_qua_cu(conv) > 0 and conv[2] != before[2],
+    engine._gon_ket_qua_cu(long_history) > 0 and long_history[2] != snapshot[2],
 )
 
-if fails:
-    print('\nFAIL - test_anthropic_thinking_binding: %d' % len(fails))
+if failures:
+    print('\nFAIL - test_anthropic_thinking_binding: %d' % len(failures))
     sys.exit(1)
 print('\nOK - test_anthropic_thinking_binding: all pass')

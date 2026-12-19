@@ -1,22 +1,25 @@
-"""Zalo cá nhân: tin chủ nhắn tay vào Hộp thư, và câu báo hết lượt không bao giờ tới khách.
+"""Personal Zalo: the owner's own replies reach the Inbox, and a limit notice never reaches a customer.
 
-    python tests/run.py zalo_tin_cua_minh      (KHÔNG mạng, MCP giả)
+    python tests/run.py zalo_tin_cua_minh      (offline, fake MCP)
 
-Hai lỗi đã gặp:
+Two bugs from the field:
 
-1. Tin chủ / nhân viên trả lời bằng điện thoại không vào Hộp thư bot. Gốc ở naota-zalo: `mcp.js` bỏ mọi tin
-   `isSelf` khỏi bộ đệm sống. naota-zalo 1.3.0 giữ chúng kèm `isSelf: true`, nên phía Naota phải chịu được:
-   - tin tay của chủ vào Hộp thư như "người thật" và bot nhường cuộc chat đó;
-   - tiếng vọng câu bot vừa gửi KHÔNG bị ghi lần hai (đã có từ trước);
-   - tiếng vọng ẢNH bot vừa gửi cũng không (không có chữ để so, trước đây sẽ bị tính là chủ nhắn tay
-     và bot im 10 phút);
-   - câu chủ gõ ở Hộp thư (Naota đã tự ghi) không hiện hai lần.
-2. Bot đăng nguyên câu "You've hit your session limit · resets 4:40am (UTC)" vào nhóm, tag người hỏi. Câu đó về
-   như một câu trả lời bình thường chứ không phải lỗi, nên lọt qua nhánh lỗi kỹ thuật.
+1. Replies the owner or staff typed on a phone never showed in the bot Inbox. The cause was in
+   naota-zalo, whose `mcp.js` dropped every `isSelf` message from the live buffer. naota-zalo
+   1.3.0 keeps them with `isSelf: true`, so Naota now has to cope:
+   - the owner's hand typed message enters the Inbox as a real person and the bot steps back;
+   - the echo of a text the bot just sent is NOT written a second time (handled earlier already);
+   - neither is the echo of a PHOTO the bot just sent (with no text to compare, it used to count
+     as the owner typing and silenced the bot for 10 minutes);
+   - text the owner typed in the Inbox (Naota already wrote it) does not appear twice.
+2. The bot posted "You've hit your session limit · resets 4:40am (UTC)" into a group, tagging the
+   person who asked. That text came back as a normal answer rather than an error, so the technical
+   error branch never caught it.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
 import asyncio
+import itertools
 import os
 import sys
 import tempfile
@@ -33,65 +36,66 @@ import chatbot_store  # noqa: E402
 import conversations  # noqa: E402
 import zalo_personal_channel as zc  # noqa: E402
 
-_fails = []
+failures = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def check(label, passed, detail=''):
+    suffix = ''
+    if detail and not passed:
+        suffix = '  [' + str(detail) + ']'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failures.append(label)
 
 
 CONN = {'id': 'zalo-9', 'label': 'Zalo shop', 'connector_id': 'zalo'}
-GUI, KHO_TIN = [], []
-TRA_LOI = {'v': 'Dạ còn hàng ạ'}
+sent_messages = []
+pending_feed = []
+engine_reply = {'v': 'Dạ còn hàng ạ'}
 
 
-def _ms(giay_truoc=0):
-    return int((time.time() - giay_truoc) * 1000)
+def millis_ago(seconds=0):
+    return int((time.time() - seconds) * 1000)
 
 
-async def _goi_gia(conn, tool, args):
+async def fake_tool_call(conn, tool, args):
     if tool == 'zalo_send_message':
-        GUI.append(dict(args))
+        sent_messages.append(dict(args))
         return {'success': True}
     if tool == 'zalo_list_threads':
         return {'threads': [{'threadId': 'u1', 'name': 'Khách A', 'threadType': 'dm'}]}
     if tool == 'zalo_get_messages':
-        tin = list(KHO_TIN)
-        KHO_TIN.clear()
-        return {'messages': tin, 'cursor': 1, 'hasMore': False}
+        batch = list(pending_feed)
+        pending_feed.clear()
+        return {'messages': batch, 'cursor': 1, 'hasMore': False}
     return {}
 
 
 zc._ket_noi = lambda: [dict(CONN)]
-zc._goi = _goi_gia
-zc.CHO_KHACH_IM = 0  # giao từng tin ngay: file này canh các rào khác; cửa sổ chờ ở test_zalo_cho_khach_nhan_xong.py
+zc._goi = fake_tool_call
+# Deliver each message at once: this file guards other fences; the waiting window has its own file
+# (test_zalo_cho_khach_nhan_xong.py).
+zc.CHO_KHACH_IM = 0
 
 
-async def _engine(text, meta, progress, *, channel='', bot=None):
-    return {'text': TRA_LOI['v'], 'files': []}
+async def fake_engine(text, meta, progress, *, channel='', bot=None):
+    return {'text': engine_reply['v'], 'files': []}
 
 
 chatbot_runtime.wire(
-    answer=_engine,
-    brain_root=lambda b: tempfile.mkdtemp(prefix='brain-'),
-    read_agent=lambda br, slug: ({'name': 'Lan', 'role': 'Bán hàng'}, 'Ngắn gọn.'),
+    answer=fake_engine,
+    brain_root=lambda brain: tempfile.mkdtemp(prefix='brain-'),
+    read_agent=lambda brain, slug: ({'name': 'Lan', 'role': 'Bán hàng'}, 'Ngắn gọn.'),
 )
 
+# A counter instead of time.time_ns(): the Windows clock is coarse, two messages built back to back
+# could share an id, and the store then dropped the second one as a duplicate (seen as a flaky run).
+message_numbers = itertools.count(1)
 
-# A counter, not time.time_ns(): on Windows the clock is coarse enough for two messages built in a row
-# to share an id, and the store then drops the second one as a duplicate (flaky run seen).
-_SO_TIN = __import__('itertools').count(1)
 
-
-def _tin(**kw):
-    """One message in naota-zalo 1.3.0's live-feed shape (normalizeMessage)."""
-    base = {
+def feed_message(**overrides):
+    """A message shaped like naota-zalo 1.3.0's live feed (normalizeMessage)."""
+    message = {
         'threadId': 'u1',
         'threadType': 'dm',
         'senderId': 'u1',
@@ -99,51 +103,60 @@ def _tin(**kw):
         'isSelf': False,
         'type': 'text',
         'text': '',
-        'id': f'm{next(_SO_TIN)}',
-        'timestamp': _ms(1),
+        'id': f'm{next(message_numbers)}',
+        'timestamp': millis_ago(1),
     }
-    base.update(kw)
-    return base
+    message.update(overrides)
+    return message
 
 
-def _hop_thu():
-    with conversations._conn() as cx:
-        return [
-            (r[0], r[1])
-            for r in cx.execute('SELECT sender_type, text FROM messages ORDER BY id').fetchall()
-        ]
+def own_photo(url):
+    return feed_message(
+        isSelf=True,
+        senderId='me-uid',
+        type='chat.photo',
+        text='',
+        attachment={'type': 'chat.photo', 'url': url},
+    )
 
 
-# ============================================================
-# 1. engine_notice: chỉ bắt câu báo CHIẾM cả câu trả lời
-# ============================================================
-en = chatbot_runtime.engine_notice
+def inbox_rows():
+    with conversations._conn() as connection:
+        rows = connection.execute('SELECT sender_type, text FROM messages ORDER BY id').fetchall()
+    return [(row[0], row[1]) for row in rows]
+
+
+def sent_texts():
+    return [message.get('text') for message in sent_messages]
+
+
+# ---- 1. engine_notice only catches a notice that IS the whole answer ----
+notice = chatbot_runtime.engine_notice
 check(
-    'bắt câu hết lượt Claude đúng như ca thật',
-    bool(en("You've hit your session limit · resets 4:40am (UTC)")),
+    'catches the Claude limit notice exactly as it came',
+    bool(notice("You've hit your session limit · resets 4:40am (UTC)")),
 )
-# hết cả hạn mức chi thêm theo tháng, câu này lọt tới khách Zalo vì chưa có trong bộ nhận dạng.
+# Running out of the monthly extra spend too: this text reached a Zalo customer because the
+# recogniser did not know it yet.
 SPEND = (
     "You've hit your monthly spend limit · raise it at "
     'https://claude.ai/settings/usage?from=cc_cli_limit_message · your 5-hour limit resets 7am (UTC)'
 )
-check("bắt câu 'monthly spend limit' đúng như ảnh chụp", bool(en(SPEND)))
-check('bắt cả khi dấu nháy là dấu cong (You’ve)', bool(en(SPEND.replace("'", '\u2019'))))
+check("catches 'monthly spend limit' exactly as in the screenshot", bool(notice(SPEND)))
+check('also with a curly apostrophe (You’ve)', bool(notice(SPEND.replace("'", '\u2019'))))
 check(
-    'bắt lỗi engine kiểu API Error / Credit balance',
-    bool(en('API Error: 529 overloaded')) and bool(en('Credit balance is too low')),
+    'catches engine errors like API Error and Credit balance',
+    bool(notice('API Error: 529 overloaded')) and bool(notice('Credit balance is too low')),
 )
-check('không đụng câu trả lời thật', not en('Dạ bên em còn hàng, anh chị cần mấy cái ạ?'))
-check(
-    'không đụng câu trả lời dài có TRÍCH câu báo',
-    not en(
-        'Dạ khi app báo "You\'ve hit your session limit" thì anh chờ tới giờ mở lại rồi thử lại ạ. '
-        + 'Ngoài ra ' * 60
-    ),
+check('leaves a real answer alone', not notice('Dạ bên em còn hàng, anh chị cần mấy cái ạ?'))
+long_answer_quoting = (
+    'Dạ khi app báo "You\'ve hit your session limit" thì anh chờ tới giờ mở lại rồi thử lại ạ. '
+    + 'Ngoài ra ' * 60
 )
-check('rỗng thì thôi', en('') == '' and en(None) == '')
+check('leaves a long answer that QUOTES the notice alone', not notice(long_answer_quoting))
+check('nothing in, nothing out', notice('') == '' and notice(None) == '')
 
-bid, loi = chatbot_store.create_bot(
+bot_id, create_error = chatbot_store.create_bot(
     {
         'name': 'Lan',
         'agent_slug': 'lan',
@@ -152,140 +165,122 @@ bid, loi = chatbot_store.create_bot(
         'muc_quyen': 'suggest',
     }
 )
-check('tạo được bot gắn Zalo cá nhân', bool(bid) and not loi, loi)
+check('a bot tied to the personal Zalo is created', bool(bot_id) and not create_error, create_error)
 
 
-async def chay():
-    ok, err = chatbot_runtime.start_bot(bid)
-    check('bật bot', ok, err)
-
-    # ---- 2. câu hết lượt về như câu trả lời: KHÔNG gửi cho khách ---------------------
-    TRA_LOI['v'] = "You've hit your session limit · resets 4:40am (UTC)"
-    KHO_TIN.append(_tin(text='Shop còn hàng không ạ?'))
+async def customer_asks(text):
+    pending_feed.append(feed_message(text=text))
     await zc.doc_mot_lan(dict(CONN))
     await asyncio.sleep(0.3)
-    gui_chu = [g.get('text') for g in GUI]
-    check(
-        "CANARY: câu 'session limit' KHÔNG tới khách",
-        not any('session limit' in (t or '') for t in gui_chu),
-        gui_chu,
-    )
-    # Hết lượt là trục trặc kỹ thuật, khách không nhận gì (trước đây nhận "đợi em chút xíu").
-    check('hết lượt: khách KHÔNG nhận câu nào, kể cả câu xin lỗi', not any(gui_chu), gui_chu)
-    check(
-        'Hộp thư không ghi câu hết lượt như lời bot',
-        not any('session limit' in t and s == 'ai' for s, t in _hop_thu()),
-        _hop_thu(),
-    )
-    GUI.clear()
 
-    # ---- 2b. câu 'monthly spend limit': cũng KHÔNG tới khách -------------
-    TRA_LOI['v'] = SPEND
-    KHO_TIN.append(_tin(text='Còn size M không shop?'))
+
+async def read_feed():
     await zc.doc_mot_lan(dict(CONN))
-    await asyncio.sleep(0.3)
-    gui_chu = [g.get('text') for g in GUI]
-    check("CANARY: câu 'monthly spend limit' KHÔNG tới khách", not any(gui_chu), gui_chu)
+
+
+async def run_bot_scenarios():
+    started, start_error = chatbot_runtime.start_bot(bot_id)
+    check('the bot starts', started, start_error)
+
+    # ---- 2. A limit notice arriving as an answer is NOT sent to the customer ----
+    engine_reply['v'] = "You've hit your session limit · resets 4:40am (UTC)"
+    await customer_asks('Shop còn hàng không ạ?')
+    texts = sent_texts()
     check(
-        "Hộp thư không ghi câu 'spend limit' như lời bot",
-        not any('spend limit' in t and s == 'ai' for s, t in _hop_thu()),
-        _hop_thu(),
+        "CANARY: the 'session limit' text does NOT reach the customer",
+        not any('session limit' in (text or '') for text in texts),
+        texts,
     )
-    GUI.clear()
-    TRA_LOI['v'] = 'Dạ còn hàng ạ'
+    # Running out is a technical fault: the customer gets nothing (they used to get "one moment").
+    check('out of turns: the customer gets nothing, not even an apology', not any(texts), texts)
+    check(
+        'the Inbox does not log the limit notice as the bot speaking',
+        not any('session limit' in text and sender == 'ai' for sender, text in inbox_rows()),
+        inbox_rows(),
+    )
+    sent_messages.clear()
+
+    # ---- 2b. The 'monthly spend limit' text does not reach the customer either ----
+    engine_reply['v'] = SPEND
+    await customer_asks('Còn size M không shop?')
+    texts = sent_texts()
+    check(
+        "CANARY: the 'monthly spend limit' text does NOT reach the customer", not any(texts), texts
+    )
+    check(
+        "the Inbox does not log the 'spend limit' text as the bot speaking",
+        not any('spend limit' in text and sender == 'ai' for sender, text in inbox_rows()),
+        inbox_rows(),
+    )
+    sent_messages.clear()
+    engine_reply['v'] = 'Dạ còn hàng ạ'
     await asyncio.sleep(0.05)
 
-    # ---- 3. chủ nhắn tay từ điện thoại (isSelf) vào Hộp thư, bot nhường --------------
+    # ---- 3. The owner types on the phone (isSelf): it enters the Inbox and the bot steps back ----
     zc._TAY.clear()
-    KHO_TIN.append(
-        _tin(
-            isSelf=True,
-            senderId='me-uid',
-            senderName='Chủ shop',
-            text='Anh ơi em gửi báo giá qua mail rồi nhé',
-        )
+    owner_text = 'Anh ơi em gửi báo giá qua mail rồi nhé'
+    pending_feed.append(
+        feed_message(isSelf=True, senderId='me-uid', senderName='Chủ shop', text=owner_text)
     )
-    await zc.doc_mot_lan(dict(CONN))
-    ht = _hop_thu()
+    await read_feed()
+    rows = inbox_rows()
     check(
-        'tin chủ nhắn tay vào Hộp thư như người thật',
-        ('human', 'Anh ơi em gửi báo giá qua mail rồi nhé') in ht,
-        ht,
+        "the owner's typed message enters the Inbox as a real person",
+        ('human', owner_text) in rows,
+        rows,
     )
-    check('bot nhường cuộc chat chủ vừa nhắn tay', zc.chu_vua_nhan_tay('zalo-9', 'u1'))
-    check('không gửi gì cho tin của chính mình', not GUI, GUI)
+    check(
+        'the bot steps back from the chat the owner just typed in',
+        zc.chu_vua_nhan_tay('zalo-9', 'u1'),
+    )
+    check('nothing is sent in answer to our own message', not sent_messages, sent_messages)
 
-    # ---- 4. tiếng vọng ẢNH bot vừa gửi: không ghi, không tính là chủ nhắn tay ---------
+    # ---- 4. Echoes of PHOTOS the bot just sent: not logged, not taken for the owner typing ----
     zc._TAY.clear()
-    n0 = len(_hop_thu())
+    rows_before = len(inbox_rows())
     zc.ghi_da_gui_anh('zalo-9', 'u1', 2)
-    KHO_TIN.extend(
-        [
-            _tin(
-                isSelf=True,
-                senderId='me-uid',
-                type='chat.photo',
-                text='',
-                attachment={'type': 'chat.photo', 'url': 'https://x/a.jpg'},
-            ),
-            _tin(
-                isSelf=True,
-                senderId='me-uid',
-                type='chat.photo',
-                text='',
-                attachment={'type': 'chat.photo', 'url': 'https://x/b.jpg'},
-            ),
-        ]
-    )
-    await zc.doc_mot_lan(dict(CONN))
+    pending_feed.extend([own_photo('https://x/a.jpg'), own_photo('https://x/b.jpg')])
+    await read_feed()
     check(
-        'CANARY: hai ảnh bot gửi quay về không ghi thêm dòng nào',
-        len(_hop_thu()) == n0,
-        _hop_thu()[n0:],
+        'CANARY: the two photos the bot sent come back without adding a row',
+        len(inbox_rows()) == rows_before,
+        inbox_rows()[rows_before:],
     )
     check(
-        'và bot không tự khoá miệng vì tưởng chủ vừa nhắn', not zc.chu_vua_nhan_tay('zalo-9', 'u1')
+        'and the bot does not silence itself thinking the owner just typed',
+        not zc.chu_vua_nhan_tay('zalo-9', 'u1'),
     )
-    KHO_TIN.append(
-        _tin(
-            isSelf=True,
-            senderId='me-uid',
-            type='chat.photo',
-            text='',
-            attachment={'type': 'chat.photo', 'url': 'https://x/c.jpg'},
-        )
-    )
-    await zc.doc_mot_lan(dict(CONN))
-    ht = _hop_thu()
+    pending_feed.append(own_photo('https://x/c.jpg'))
+    await read_feed()
+    rows = inbox_rows()
     check(
-        "ảnh THỨ BA (chủ tự gửi) vẫn vào Hộp thư và không ghi 'khách gửi'",
-        len(ht) == n0 + 1 and ht[-1][0] == 'human' and 'khách' not in ht[-1][1],
-        ht[n0:],
+        "a THIRD photo (sent by the owner) still enters the Inbox, not as 'khách gửi'",
+        len(rows) == rows_before + 1 and rows[-1][0] == 'human' and 'khách' not in rows[-1][1],
+        rows[rows_before:],
     )
 
-    chatbot_runtime.stop_bot(bid)
+    chatbot_runtime.stop_bot(bot_id)
 
 
-asyncio.run(chay())
+asyncio.run(run_bot_scenarios())
 
-# ============================================================
-# 5. Câu chủ gõ ở Hộp thư được nhớ là tiếng vọng (Naota đã tự ghi nó)
-# ============================================================
-src = (SERVER / 'routes' / 'conversations.py').read_text(encoding='utf-8')
-# Owner_reply also passes the comment a Reply answers (`reply_comment=`); the echo flag is what counts.
+# ---- 5. Text the owner types in the Inbox is remembered as an echo (Naota wrote it already) ----
+inbox_route = (SERVER / 'routes' / 'conversations.py').read_text(encoding='utf-8')
+# owner_reply may also pass the comment a Reply answers (`reply_comment=`); the echo flag is what
+# matters here.
 check(
-    'trả lời tay ở Hộp thư nhớ tiếng vọng trước khi gửi',
-    'await _send_text(c, txt, echo_guard=True)' in src
-    or 'await _send_text(c, txt, echo_guard=True, reply_comment=target)' in src,
+    'a reply typed in the Inbox registers its echo before sending',
+    'await _send_text(c, txt, echo_guard=True)' in inbox_route
+    or 'await _send_text(c, txt, echo_guard=True, reply_comment=target)' in inbox_route,
 )
-src_ch = (SERVER / 'channels' / 'zalo_personal.py').read_text(encoding='utf-8')
+channel_source = (SERVER / 'channels' / 'zalo_personal.py').read_text(encoding='utf-8')
 check(
-    'bot gửi ảnh thì nhớ số ảnh trước khi gửi',
-    'zc.ghi_da_gui_anh(self.conn_id, thread, count)' in src_ch,
+    'the bot records how many photos it sends before sending them',
+    'zc.ghi_da_gui_anh(self.conn_id, thread, count)' in channel_source,
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('ALL PASS')

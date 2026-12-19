@@ -1,18 +1,19 @@
-"""Xác thực 2 lớp (TOTP) ở cổng đăng nhập.
+"""Two-step sign-in (TOTP) at the login gate.
 
-    python tests/run.py 2fa      (KHÔNG mạng)
+    python tests/run.py 2fa      (no network)
 
-Naota chạy full quyền và có Bash, nên cổng đăng nhập là thứ đáng canh nhất trong cả sản phẩm.
-File này canh bốn thứ dễ làm sai khi tự viết TOTP, và cả bốn đều KHÔNG lộ ra lúc dùng thử:
+Naota runs with full rights and a shell, so the login gate is the most valuable thing to guard in
+the whole product. A home-made TOTP tends to get four things wrong, and none of them shows up in a
+quick manual try:
 
-1. **Dùng lại mã.** Một mã sống 30 giây, cộng cửa sổ lệch đồng hồ là tới 90. Không ghi lại bước
-   đã dùng thì mã bị nhìn trộm qua vai còn xài được suốt quãng đó.
-2. **Bật trước khi xác nhận.** Bật 2FA rồi mới bảo người ta quét QR là tự khoá chính chủ ra
-   ngoài khi app của họ sinh mã khác (lệch giờ, quét hụt).
-3. **Không có mã khôi phục.** Mất điện thoại = mất máy, và lối ra duy nhất là SSH vào sửa tay
-   settings.json - đúng thứ người ta bật 2FA để khỏi phải làm.
-4. **Ô mã thành máy dò.** Kiểm mã TRƯỚC mật khẩu là cho người chưa biết mật khẩu biết tài khoản
-   nào đã bật 2FA.
+1. **Code reuse.** A code lives 30 seconds, and the clock-skew window stretches that to 90. Unless
+   the used step is remembered, a code read over someone's shoulder keeps working that whole time.
+2. **Switching on before confirming.** Turning 2FA on and only then asking for the QR scan locks
+   the owner out the moment their app produces a different code (clock drift, a bad scan).
+3. **No recovery codes.** A lost phone means a lost server; the only way back is SSH and editing
+   settings.json by hand, which is exactly what 2FA was meant to spare people.
+4. **The code box as an oracle.** Checking the code BEFORE the password tells someone without the
+   password which accounts have 2FA on.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -28,215 +29,233 @@ import config as c  # noqa: E402
 import main  # noqa: E402
 import totp  # noqa: E402
 
-_fails = []
+PASSWORD = 'matkhau123'
+failures = []
 
 
 def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
+    print(f'{"ok  " if cond else "FAIL"} {name}')
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-cl = TestClient(main.app)
+client = TestClient(main.app)
 
 
-def P(path, **d):
-    return cl.post(path, data=d)
+def post_form(path, **fields):
+    return client.post(path, data=fields)
 
 
-def dat_tai_khoan():
-    cfg = c.read_settings()
-    cfg['auth'] = {
-        'username': 'admin',
-        **dict(zip(('password_hash', 'salt'), c.hash_password('matkhau123'))),
-    }
-    c.write_settings(cfg)
+def login(password=PASSWORD, **extra):
+    return post_form('/auth/login', username='admin', password=password, **extra)
 
 
-# ============================================================
-# 1. Phần toán thuần (totp.py) - chạy được không cần server
-# ============================================================
-S = totp.sinh_secret()
-check('secret là base32 đủ dài', len(S) == 32 and S.isalnum() and S.isupper())
+def create_admin_account():
+    settings = c.read_settings()
+    password_hash, salt = c.hash_password(PASSWORD)
+    settings['auth'] = {'username': 'admin', 'password_hash': password_hash, 'salt': salt}
+    c.write_settings(settings)
+
+
+# --- 1. The math alone (totp.py), no server needed --------------------------------------------
+SECRET = totp.sinh_secret()
+check('secret là base32 đủ dài', len(SECRET) == 32 and SECRET.isalnum() and SECRET.isupper())
 check('hai lần sinh ra hai secret khác nhau', totp.sinh_secret() != totp.sinh_secret())
-B = totp.buoc_hien_tai()
-check('mã là 6 chữ số', len(totp.ma_cua_buoc(S, B)) == 6 and totp.ma_cua_buoc(S, B).isdigit())
-check('mã khớp -> trả về bước', totp.kiem(S, totp.ma_cua_buoc(S, B)) == B)
+STEP = totp.buoc_hien_tai()
+
+
+def code_at(step, secret=SECRET):
+    return totp.ma_cua_buoc(secret, step)
+
+
+check('mã là 6 chữ số', len(code_at(STEP)) == 6 and code_at(STEP).isdigit())
+check('mã khớp -> trả về bước', totp.kiem(SECRET, code_at(STEP)) == STEP)
 check(
     'lệch 1 bước vẫn nhận (bù đồng hồ điện thoại)',
-    totp.kiem(S, totp.ma_cua_buoc(S, B - 1)) == B - 1,
+    totp.kiem(SECRET, code_at(STEP - 1)) == STEP - 1,
 )
-check('lệch 2 bước thì thôi', totp.kiem(S, totp.ma_cua_buoc(S, B - 2)) is None)
+check('lệch 2 bước thì thôi', totp.kiem(SECRET, code_at(STEP - 2)) is None)
 check(
     'mã rỗng / sai định dạng -> None',
-    totp.kiem(S, '') is None and totp.kiem(S, '12345') is None and totp.kiem(S, 'abcdef') is None,
+    all(totp.kiem(SECRET, junk) is None for junk in ('', '12345', 'abcdef')),
 )
-check('secret rỗng -> None, không nổ', totp.kiem('', totp.ma_cua_buoc(S, B)) is None)
+check('secret rỗng -> None, không nổ', totp.kiem('', code_at(STEP)) is None)
 check(
     'CANARY: bước <= bước đã dùng thì TỪ CHỐI (chống dùng lại mã)',
-    totp.kiem(S, totp.ma_cua_buoc(S, B), buoc_da_dung=B) is None,
+    totp.kiem(SECRET, code_at(STEP), buoc_da_dung=STEP) is None,
 )
 check(
-    'nhưng bước SAU đó vẫn nhận', totp.kiem(S, totp.ma_cua_buoc(S, B + 1), buoc_da_dung=B) == B + 1
+    'nhưng bước SAU đó vẫn nhận',
+    totp.kiem(SECRET, code_at(STEP + 1), buoc_da_dung=STEP) == STEP + 1,
 )
-# Nhãn otpauth: tên workspace tiếng Việt có dấu làm vài app hiện chuỗi hỏng, dấu ':' phá cú pháp.
-# Nhãn GIỮ dấu tiếng Việt (phần trăm-mã-hoá UTF-8, đúng Key Uri Format) nhưng phải bỏ dấu ':'
-# vì nó là dấu ngăn giữa issuer và tên tài khoản - lọt vào là vỡ cú pháp nhãn.
-_uri = totp.otpauth_uri(S, 'Hoàng Ngọc Vương', 'NAOTA của Vương: bản 1')
-import urllib.parse as _up  # noqa: E402
 
-_nhan = _up.unquote(_up.urlparse(_uri).path).lstrip('/')
+# The otpauth label. Some authenticator apps garble accented workspace names, and a ':' breaks
+# the syntax. The label KEEPS Vietnamese accents (UTF-8 percent-encoding, as the Key Uri Format
+# allows) but drops ':', because that character separates the issuer from the account name.
+import urllib.parse as urlparse_mod  # noqa: E402
+
+label_uri = totp.otpauth_uri(SECRET, 'Hoàng Ngọc Vương', 'NAOTA của Vương: bản 1')
+label = urlparse_mod.unquote(urlparse_mod.urlparse(label_uri).path).lstrip('/')
 check(
     "otpauth đúng dạng và chỉ còn MỘT dấu ':' (của scheme)",
-    _uri.startswith('otpauth://totp/') and _uri.count(':') == 1,
+    label_uri.startswith('otpauth://totp/') and label_uri.count(':') == 1,
 )
-check('nhãn GIỮ nguyên dấu tiếng Việt', _nhan == 'NAOTA của Vương bản 1:Hoàng Ngọc Vương')
-check("dấu ':' trong tên workspace bị bỏ, không phá nhãn", _nhan.count(':') == 1)
-# `period`/`digits` cố ý KHÔNG có mặt khi chúng đúng bằng mặc định - xem mục 1b, chúng chỉ làm
-# QR dày lên mà không thêm thông tin nào. Phần bắt buộc được kiểm kỹ hơn ở đó.
-check('otpauth mang secret và issuer', f'secret={S}' in _uri and 'issuer=' in _uri)
-_ma = totp.sinh_ma_khoi_phuc()
-check('sinh đúng 10 mã khôi phục', len(_ma) == 10 and len(set(_ma)) == 10)
+check('nhãn GIỮ nguyên dấu tiếng Việt', label == 'NAOTA của Vương bản 1:Hoàng Ngọc Vương')
+check("dấu ':' trong tên workspace bị bỏ, không phá nhãn", label.count(':') == 1)
+# `period` and `digits` are left out on purpose while they hold the default values (see 1b: they
+# only make the QR denser). The required parts are checked more closely there.
+check('otpauth mang secret và issuer', f'secret={SECRET}' in label_uri and 'issuer=' in label_uri)
+RECOVERY = totp.sinh_ma_khoi_phuc()
+check('sinh đúng 10 mã khôi phục', len(RECOVERY) == 10 and len(set(RECOVERY)) == 10)
 check(
     'mã khôi phục không có ký tự dễ nhầm (0 O 1 I L)',
-    not any(ch in '01OIL' for m in _ma for ch in m),
+    not any(char in '01OIL' for code in RECOVERY for char in code),
 )
 check(
     'chuẩn hoá bỏ qua cách gõ',
-    totp.chuan_hoa_ma_khoi_phuc(_ma[0].lower().replace('-', ' ')) == _ma[0],
+    totp.chuan_hoa_ma_khoi_phuc(RECOVERY[0].lower().replace('-', ' ')) == RECOVERY[0],
 )
 
 
-# ============================================================
-# 1b. QR phải QUÉT ĐƯỢC - lỗi thật cũ
-# ============================================================
-# Bật 2FA thì QR hiện ra đàng hoàng, nhưng điện thoại quét không ra. Ba lỗi cộng dồn, mà
-# cả ba đều KHÔNG nhìn thấy được bằng mắt vì cái QR trông vẫn "bình thường":
-#
-#   1. Vùng trắng viền chỉ 2 ô, chuẩn QR đòi 4. Máy quét không tách được mã khỏi nền.
-#   2. URI nhét thừa `algorithm=SHA1&digits=6&period=30` - toàn giá trị MẶC ĐỊNH mà app nào
-#      cũng tự hiểu. 34 ký tự thừa đẩy QR từ v6 (41x41) lên v8 (49x49).
-#   3. CSS ép ảnh xuống 200px trong khi ảnh gốc 265px → mỗi ô còn 3,77px. Người dùng soi
-#      điện thoại vào MÀN HÌNH máy tính chứ không phải tờ giấy, nên cỡ mỗi ô là tất cả.
-#
-# Con số là thứ duy nhất canh được ở đây, nên test đo bằng số chứ không đọc chữ.
-import re as _re  # noqa: E402
-import segno as _segno  # noqa: E402
+# --- 1b. The QR code has to SCAN (a real bug from earlier) -----------------------------------
+# 2FA set-up once showed a perfectly normal looking QR that no phone could read. Three faults
+# added up, and none of them is visible to the eye:
+#   1. a quiet zone of 2 modules where the QR standard wants 4, so scanners could not separate
+#      the code from its background;
+#   2. `algorithm=SHA1&digits=6&period=30` in the URI, all defaults every app assumes anyway;
+#      those 34 extra characters pushed the symbol from version 6 (41x41) to version 8 (49x49);
+#   3. CSS squeezing the 265px image to 200px, leaving 3.77px per module. People aim the phone
+#      at a MONITOR, not at paper, so the size of a module decides everything.
+# Only numbers can guard this, so the checks below measure rather than read text.
+import re  # noqa: E402
 
-_uri = totp.otpauth_uri(S, 'admin', 'NAOTA')
-for _thua in ('algorithm=', 'digits=', 'period='):
-    check(f'URI KHÔNG nhét tham số mặc định ({_thua!r}) - chỉ làm QR dày thêm', _thua not in _uri)
+import segno  # noqa: E402
+
+plain_uri = totp.otpauth_uri(SECRET, 'admin', 'NAOTA')
+for default_param in ('algorithm=', 'digits=', 'period='):
+    check(
+        f'URI KHÔNG nhét tham số mặc định ({default_param!r}) - chỉ làm QR dày thêm',
+        default_param not in plain_uri,
+    )
 check(
     'nhưng vẫn đủ phần bắt buộc',
-    _uri.startswith('otpauth://totp/') and f'secret={S}' in _uri and 'issuer=' in _uri,
+    plain_uri.startswith('otpauth://totp/')
+    and f'secret={SECRET}' in plain_uri
+    and 'issuer=' in plain_uri,
 )
 
-# Đổi hằng số mà URI im lặng thì app sinh mã KHÁC server chờ - hỏng câm, phải khai lại.
-_cu = (totp.SO_CHU_SO, totp.CHU_KY)
+# If the constants change but the URI keeps quiet, the app computes codes the server does not
+# expect: a silent break that forces everyone to enrol again.
+saved_constants = (totp.SO_CHU_SO, totp.CHU_KY)
 try:
-    totp.SO_CHU_SO, totp.CHU_KY = 8, 60
-    _u2 = totp.otpauth_uri(S, 'admin', 'NAOTA')
+    totp.SO_CHU_SO = 8
+    totp.CHU_KY = 60
+    custom_uri = totp.otpauth_uri(SECRET, 'admin', 'NAOTA')
     check(
         'CANARY: đổi hằng số khác mặc định thì URI PHẢI khai ra',
-        'digits=8' in _u2 and 'period=60' in _u2,
+        'digits=8' in custom_uri and 'period=60' in custom_uri,
     )
 finally:
-    totp.SO_CHU_SO, totp.CHU_KY = _cu
+    totp.SO_CHU_SO, totp.CHU_KY = saved_constants
 
-# Tên workspace nằm HAI chỗ trong URI nên mỗi ký tự tốn gấp đôi. Đo thật: 48 ký tự đẩy QR
-# từ v6 lên v11 (69 ô) - đủ để quét không ra nữa.
-_dai = totp.otpauth_uri(
-    S, 'nguyenvanadmin' * 3, 'Cong ty TNHH Thuong mai Dich vu Hoang Ngoc Vuong Sai Gon'
+# The workspace name appears TWICE in the URI, so every character costs double. Measured: 48
+# characters move the QR from version 6 to version 11 (69 modules), which no longer scans.
+long_uri = totp.otpauth_uri(
+    SECRET, 'nguyenvanadmin' * 3, 'Cong ty TNHH Thuong mai Dich vu Hoang Ngoc Vuong Sai Gon'
 )
-check('tên workspace/tài khoản dài bị cắt để QR không phình', len(_dai) <= 180)
+check('tên workspace/tài khoản dài bị cắt để QR không phình', len(long_uri) <= 180)
 
-# Tên hiển thị trong app: USER_NAME (tên người tự đặt) thắng auth.username (thường là "admin",
-# đúng kỹ thuật nhưng vô nghĩa khi nằm giữa chục tài khoản 2FA trên điện thoại).
-_cfg_gia = {'auth': {'username': 'admin'}}
-_env_cu = os.environ.get('USER_NAME')
+# The name shown in the app: USER_NAME (what the person calls themselves) beats auth.username,
+# which is usually "admin": technically right, useless among a dozen 2FA entries on a phone.
+fake_settings = {'auth': {'username': 'admin'}}
+previous_user_name = os.environ.get('USER_NAME')
 try:
-    for _v, _mong in (
+    for user_name, shown in (
         ('Hoàng Ngọc Vương', 'Hoàng Ngọc Vương'),
         ('Bạn', 'admin'),
         ('', 'admin'),
         ('  ', 'admin'),
     ):
-        os.environ['USER_NAME'] = _v
-        check(f'USER_NAME={_v!r} -> app hiện {_mong!r}', main._ten_hien_thi(_cfg_gia) == _mong)
+        os.environ['USER_NAME'] = user_name
+        check(
+            f'USER_NAME={user_name!r} -> app hiện {shown!r}',
+            main._ten_hien_thi(fake_settings) == shown,
+        )
     os.environ.pop('USER_NAME', None)
-    check('không có USER_NAME -> lấy tên đăng nhập', main._ten_hien_thi(_cfg_gia) == 'admin')
+    check('không có USER_NAME -> lấy tên đăng nhập', main._ten_hien_thi(fake_settings) == 'admin')
     check("không có gì cả -> 'admin', không nổ", main._ten_hien_thi({}) == 'admin')
 finally:
-    if _env_cu is None:
-        os.environ.pop('USER_NAME', None)
+    if previous_user_name is not None:
+        os.environ['USER_NAME'] = previous_user_name
     else:
-        os.environ['USER_NAME'] = _env_cu
+        os.environ.pop('USER_NAME', None)
 
 
-def _px_moi_o(uri):
-    """Số pixel mỗi ô ở kích thước TỰ NHIÊN của SVG. Đây là con số quyết định quét được hay không."""
+def pixels_per_module(uri):
+    """Module size in pixels at the SVG's natural size: the number that decides whether it scans.
+    Returns (pixels, svg text)."""
     svg = totp.qr_svg(uri)
-    canh_px = int(_re.search(r'width="(\d+)"', svg).group(1))
-    so_o = _segno.make(uri, error='m').symbol_size(scale=1, border=4)[0]
-    return canh_px / so_o, svg
+    width = int(re.search(r'width="(\d+)"', svg).group(1))
+    modules = segno.make(uri, error='m').symbol_size(scale=1, border=4)[0]
+    return width / modules, svg
 
 
-for _ten, _tk in (
+for workspace, account in (
     ('NAOTA', 'admin'),
     ('Cong ty TNHH Thuong mai Dich vu Hoang Ngoc Vuong Sai Gon', 'nguyenvanadmin'),
 ):
-    _px, _svg = _px_moi_o(totp.otpauth_uri(S, _tk, _ten))
+    module_px, _ = pixels_per_module(totp.otpauth_uri(SECRET, account, workspace))
     check(
-        f'CANARY: mỗi ô >= 7px ở cỡ tự nhiên (workspace {len(_ten)} ký tự) - đang {_px:.1f}px',
-        _px >= 7,
+        f'CANARY: mỗi ô >= 7px ở cỡ tự nhiên (workspace {len(workspace)} ký tự) - đang {module_px:.1f}px',
+        module_px >= 7,
     )
 
-_px, _svg = _px_moi_o(_uri)
+module_px, plain_svg = pixels_per_module(plain_uri)
 check(
     'QR có nền TRẮNG THẬT, không dựa vào màu nền của thẻ bọc (tông tối vẫn quét được)',
-    '#fff' in _svg.lower(),
+    '#fff' in plain_svg.lower(),
 )
-_src_totp = (SERVER / 'totp.py').read_text(encoding='utf-8')
-check('CANARY: vùng trắng viền đúng chuẩn 4 ô', 'border=4' in _src_totp)
-check('CANARY: KHÔNG để nền trong suốt', 'light=None' not in _src_totp)
+totp_source = (SERVER / 'totp.py').read_text(encoding='utf-8')
+check('CANARY: vùng trắng viền đúng chuẩn 4 ô', 'border=4' in totp_source)
+check('CANARY: KHÔNG để nền trong suốt', 'light=None' not in totp_source)
 
-# CSS ép kích thước là cách âm thầm nhất để phá lại mọi thứ ở trên: server trả ảnh đúng cỡ,
-# trình duyệt nén nó lại, và không có test nào phía server thấy được.
-_css = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
-_dong = [l for l in _css.splitlines() if '.tfa-qr svg' in l]
-check('có luật CSS cho ảnh QR', len(_dong) == 1)
+# A CSS size rule is the quietest way to undo all of the above: the server sends the right size,
+# the browser shrinks it, and no server-side test would ever notice.
+console_css = (ROOT / 'dashboard' / 'console.css').read_text(encoding='utf-8')
+qr_rules = [line for line in console_css.splitlines() if '.tfa-qr svg' in line]
+check('có luật CSS cho ảnh QR', len(qr_rules) == 1)
 check(
     'CANARY: CSS KHÔNG ép ảnh QR về một cỡ pixel cố định',
-    bool(_dong) and not _re.search(r'width:\s*\d+px', _dong[0]),
+    bool(qr_rules) and not re.search(r'width:\s*\d+px', qr_rules[0]),
 )
 
 
-# ============================================================
-# 2. Lưu trữ (config.py)
-# ============================================================
-dat_tai_khoan()
+# --- 2. Storage (config.py) ------------------------------------------------------------------
+create_admin_account()
 check('chưa bật thì totp_enabled False', c.totp_enabled() is False)
-c.totp_set(secret=S, enabled=False, recovery=_ma)
+c.totp_set(secret=SECRET, enabled=False, recovery=RECOVERY)
 check('CANARY: có secret mà chưa enabled thì vẫn coi là CHƯA bật', c.totp_enabled() is False)
 c.totp_set(secret=None, enabled=True)
 check('bật rồi thì True', c.totp_enabled() is True)
-check('đọc lại secret đúng', c.totp_secret() == S)
+check('đọc lại secret đúng', c.totp_secret() == SECRET)
 check('đếm đúng số mã khôi phục còn lại', c.totp_recovery_left() == 10)
 check(
     'mã khôi phục dùng được, gõ thường/không gạch cũng được',
-    c.totp_dung_ma_khoi_phuc(_ma[0].lower().replace('-', '')) is True,
+    c.totp_dung_ma_khoi_phuc(RECOVERY[0].lower().replace('-', '')) is True,
 )
 check(
     'và bị TIÊU luôn, không dùng lại được',
-    c.totp_dung_ma_khoi_phuc(_ma[0]) is False and c.totp_recovery_left() == 9,
+    c.totp_dung_ma_khoi_phuc(RECOVERY[0]) is False and c.totp_recovery_left() == 9,
 )
 check('mã bịa thì không qua', c.totp_dung_ma_khoi_phuc('ZZZZ-ZZZZ') is False)
 
-_raw = ROOT / 'server' / 'settings.json'
-_raw = os.path.join(os.environ['NAOTA_STATE_DIR'], 'settings.json')
-_txt = open(_raw, encoding='utf-8').read()
-check('CANARY: secret TOTP được mã hoá trên đĩa, không nằm nguyên văn', S not in _txt)
-check('CANARY: mã khôi phục cũng không nằm nguyên văn', not any(m in _txt for m in _ma))
+settings_path = os.path.join(os.environ['NAOTA_STATE_DIR'], 'settings.json')
+with open(settings_path, encoding='utf-8') as settings_file:
+    on_disk = settings_file.read()
+check('CANARY: secret TOTP được mã hoá trên đĩa, không nằm nguyên văn', SECRET not in on_disk)
+check(
+    'CANARY: mã khôi phục cũng không nằm nguyên văn', not any(code in on_disk for code in RECOVERY)
+)
 c.totp_tat()
 check(
     'tắt thì xoá sạch secret + mã khôi phục',
@@ -244,137 +263,118 @@ check(
 )
 
 
-# ============================================================
-# 3. Chạy THẬT qua HTTP - đủ vòng đời
-# ============================================================
-dat_tai_khoan()
-check(
-    'đăng nhập thường khi chưa bật 2FA',
-    P('/auth/login', username='admin', password='matkhau123').json().get('ok') is True,
-)
+# --- 3. The full life cycle over real HTTP ---------------------------------------------------
+create_admin_account()
+check('đăng nhập thường khi chưa bật 2FA', login().json().get('ok') is True)
 
-_d = P('/auth/2fa/start').json()
+enrolment = post_form('/auth/2fa/start').json()
 check(
     'start trả secret + uri + QR',
-    len(_d['secret']) == 32 and _d['uri'].startswith('otpauth://') and len(_d['qr_svg']) > 500,
+    len(enrolment['secret']) == 32
+    and enrolment['uri'].startswith('otpauth://')
+    and len(enrolment['qr_svg']) > 500,
 )
-SEC = _d['secret']
+NEW_SECRET = enrolment['secret']
 check(
     'chưa xác nhận thì CHƯA bật (secret mới nằm trong RAM, không ghi cấu hình)',
     c.totp_enabled() is False,
 )
-check('sai mã -> không bật được', P('/auth/2fa/enable', code='000000').status_code == 400)
+check('sai mã -> không bật được', post_form('/auth/2fa/enable', code='000000').status_code == 400)
 
-BB = totp.buoc_hien_tai()
-_r = P('/auth/2fa/enable', code=totp.ma_cua_buoc(SEC, BB)).json()
-REC = _r['recovery']
-check('xác nhận đúng -> bật + trả 10 mã khôi phục', _r['ok'] and len(REC) == 10)
-check('và /auth/status khai đã bật', cl.get('/auth/status').json()['totp_enabled'] is True)
+ENROL_STEP = totp.buoc_hien_tai()
+enabled = post_form('/auth/2fa/enable', code=code_at(ENROL_STEP, NEW_SECRET)).json()
+ISSUED = enabled['recovery']
+check('xác nhận đúng -> bật + trả 10 mã khôi phục', enabled['ok'] and len(ISSUED) == 10)
+check('và /auth/status khai đã bật', client.get('/auth/status').json()['totp_enabled'] is True)
 
-cl.cookies.clear()
-_r = P('/auth/login', username='admin', password='matkhau123')
+client.cookies.clear()
+no_code = login()
 check(
     'thiếu mã -> 401 kèm needs_2fa để giao diện hiện ô mã',
-    _r.status_code == 401 and _r.json().get('needs_2fa') is True,
+    no_code.status_code == 401 and no_code.json().get('needs_2fa') is True,
 )
 check(
     'CANARY: SAI MẬT KHẨU thì KHÔNG lộ needs_2fa (ô mã không thành máy dò)',
-    P('/auth/login', username='admin', password='sai').json().get('needs_2fa') is None,
+    login(password='sai').json().get('needs_2fa') is None,
 )
 check(
     'CANARY: mã vừa dùng để BẬT thì không đăng nhập lại được',
-    P(
-        '/auth/login', username='admin', password='matkhau123', code=totp.ma_cua_buoc(SEC, BB)
-    ).status_code
-    == 401,
+    login(code=code_at(ENROL_STEP, NEW_SECRET)).status_code == 401,
 )
 check(
-    'mã mới -> vào được',
-    P('/auth/login', username='admin', password='matkhau123', code=totp.ma_cua_buoc(SEC, BB + 1))
-    .json()
-    .get('ok')
-    is True,
+    'mã mới -> vào được', login(code=code_at(ENROL_STEP + 1, NEW_SECRET)).json().get('ok') is True
 )
-cl.cookies.clear()
+client.cookies.clear()
 check(
     'CANARY: dùng LẠI đúng mã vừa đăng nhập -> từ chối',
-    P(
-        '/auth/login', username='admin', password='matkhau123', code=totp.ma_cua_buoc(SEC, BB + 1)
-    ).status_code
-    == 401,
+    login(code=code_at(ENROL_STEP + 1, NEW_SECRET)).status_code == 401,
 )
 
-check(
-    'mã khôi phục đăng nhập được',
-    P('/auth/login', username='admin', password='matkhau123', code=REC[0].lower()).json().get('ok')
-    is True,
-)
+check('mã khôi phục đăng nhập được', login(code=ISSUED[0].lower()).json().get('ok') is True)
 check('và bị tiêu', c.totp_recovery_left() == 9)
-cl.cookies.clear()
-check(
-    'mã khôi phục đã dùng thì hết tác dụng',
-    P('/auth/login', username='admin', password='matkhau123', code=REC[0]).status_code == 401,
-)
+client.cookies.clear()
+check('mã khôi phục đã dùng thì hết tác dụng', login(code=ISSUED[0]).status_code == 401)
 
-# Sinh lại bộ mã khôi phục
-P('/auth/login', username='admin', password='matkhau123', code=REC[1])
+# A fresh set of recovery codes.
+login(code=ISSUED[1])
 check(
     'sinh lại mã khôi phục phải có mật khẩu',
-    P('/auth/2fa/recovery', password='sai').status_code == 401,
+    post_form('/auth/2fa/recovery', password='sai').status_code == 401,
 )
-_r2 = P('/auth/2fa/recovery', password='matkhau123').json()
-check('sinh lại -> bộ mới 10 mã', _r2['ok'] and len(_r2['recovery']) == 10)
-check('bộ CŨ hết hiệu lực ngay', c.totp_dung_ma_khoi_phuc(REC[2]) is False)
-check('bộ MỚI dùng được', c.totp_dung_ma_khoi_phuc(_r2['recovery'][0]) is True)
+reissued = post_form('/auth/2fa/recovery', password=PASSWORD).json()
+check('sinh lại -> bộ mới 10 mã', reissued['ok'] and len(reissued['recovery']) == 10)
+check('bộ CŨ hết hiệu lực ngay', c.totp_dung_ma_khoi_phuc(ISSUED[2]) is False)
+check('bộ MỚI dùng được', c.totp_dung_ma_khoi_phuc(reissued['recovery'][0]) is True)
 
-# Tắt: đòi CẢ mật khẩu lẫn mã
+# Turning it off takes BOTH the password and a code.
+spare_code = reissued['recovery'][1]
 check(
     'tắt mà sai mật khẩu -> chặn',
-    P('/auth/2fa/disable', password='sai', code=_r2['recovery'][1]).status_code == 401,
+    post_form('/auth/2fa/disable', password='sai', code=spare_code).status_code == 401,
 )
 check(
     'tắt mà sai mã -> chặn',
-    P('/auth/2fa/disable', password='matkhau123', code='000000').status_code == 401,
+    post_form('/auth/2fa/disable', password=PASSWORD, code='000000').status_code == 401,
 )
 check('vẫn đang bật sau hai lần thử hỏng', c.totp_enabled() is True)
 check(
     'tắt đúng -> ok',
-    P('/auth/2fa/disable', password='matkhau123', code=_r2['recovery'][1]).json().get('ok') is True,
+    post_form('/auth/2fa/disable', password=PASSWORD, code=spare_code).json().get('ok') is True,
 )
 check(
     'tắt rồi thì đăng nhập không cần mã nữa',
-    c.totp_enabled() is False
-    and P('/auth/login', username='admin', password='matkhau123').json().get('ok') is True,
+    c.totp_enabled() is False and login().json().get('ok') is True,
 )
 
 
-# ============================================================
-# 4. Endpoint 2FA không được nhận token API
-# ============================================================
-# Cùng lý do với /auth/tokens: cho token đổi được cách đăng nhập thì một token rò ra là kẻ cầm
-# nó tự gắn 2FA của mình vào rồi khoá chính chủ ra ngoài.
-_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-_khoi = _src[_src.index('def _doi_phien_that(') : _src.index('@app.post("/auth/2fa/recovery")')]
+# --- 4. The 2FA endpoints refuse API tokens --------------------------------------------------
+# Same reasoning as /auth/tokens: if a token could change how the owner signs in, a leaked token
+# would let its holder attach their own 2FA and lock the owner out.
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
+tfa_block = main_source[
+    main_source.index('def _doi_phien_that(') : main_source.index('@app.post("/auth/2fa/recovery")')
+]
 check(
     'CANARY: mọi endpoint 2FA đều đòi session trình duyệt',
-    _khoi.count('_doi_phien_that(request)') == 3 and 'valid_session' in _khoi,
+    tfa_block.count('_doi_phien_that(request)') == 3 and 'valid_session' in tfa_block,
 )
+public_start = main_source.index('_AUTH_PUBLIC_EXACT = ')
 check(
     'CANARY: /auth/2fa/* KHÔNG nằm trong danh sách miễn đăng nhập',
-    '2fa'
-    not in _src[_src.index('_AUTH_PUBLIC_EXACT = ') : _src.index('_AUTH_PUBLIC_EXACT = ') + 400],
+    '2fa' not in main_source[public_start : public_start + 400],
 )
 
-# install.sh chỉ ghi Ý ĐỊNH, không được tự bật 2FA (bật trước khi quét QR = tự khoá mình).
-_ins = (ROOT / 'install.sh').read_text(encoding='utf-8')
-check('install.sh có hỏi bật 2FA', 'NAOTA_SETUP_2FA' in _ins)
+# install.sh only records the WISH to use 2FA; it must not switch it on (on before the QR scan
+# means locking yourself out).
+installer = (ROOT / 'install.sh').read_text(encoding='utf-8')
+check('install.sh có hỏi bật 2FA', 'NAOTA_SETUP_2FA' in installer)
 check(
     'CANARY: install.sh KHÔNG tự bật, chỉ ghi cờ gợi ý',
-    '_env_set NAOTA_SETUP_2FA 1' in _ins and 'totp' not in _ins.lower(),
+    '_env_set NAOTA_SETUP_2FA 1' in installer and 'totp' not in installer.lower(),
 )
 
 print()
-if _fails:
-    print(f'{len(_fails)} test HỎNG: ' + ', '.join(_fails))
+if failures:
+    print(f'{len(failures)} test HỎNG: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả test 2fa_totp đã qua.')

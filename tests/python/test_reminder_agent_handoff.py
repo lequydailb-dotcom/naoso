@@ -1,14 +1,13 @@
-"""Updating a pending reminder can hand it to another assistant, or back to Naota.
+"""A pending reminder can be handed to another assistant through an update, or back to Naota.
 
-Expected:
-  - update(agent=<slug>) stores the slug, the view shows it, and other fields are untouched;
-  - update(agent=AGENT_CLEAR) removes the assistant so the job runs as Naota again;
-  - a slug that looks like a path is refused and nothing changes;
-  - an update that omits agent keeps the current assistant;
-  - the /reminders/update route accepts an `agent` form field and passes it through.
+What this file pins down:
+  - update(agent=<slug>) saves the slug, the live view reports it, the other fields stay put;
+  - update(agent=AGENT_CLEAR) drops the assistant, so the job runs as Naota once more;
+  - a slug shaped like a path is rejected and the job is left as it was;
+  - an update without `agent` keeps whichever assistant is set;
+  - the /reminders/update route reads an `agent` form field and forwards it.
 
-Run:
-    python tests/python/test_reminder_agent_handoff.py
+    python tests/run.py reminder_agent_handoff
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see _paths.py)
@@ -23,9 +22,8 @@ os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-reminder-agent-st
 import once_ledger  # noqa: E402
 import reminders  # noqa: E402
 
-once_ledger.configure(
-    Path(tempfile.mkdtemp(prefix='naota-reminder-agent-ledger-')) / 'ledger.sqlite3'
-)
+ledger_dir = Path(tempfile.mkdtemp(prefix='naota-reminder-agent-ledger-'))
+once_ledger.configure(ledger_dir / 'ledger.sqlite3')
 
 failures = []
 BRAIN_DIR = str(Path(tempfile.mkdtemp(prefix='naota-reminder-agent-brain-')))
@@ -44,6 +42,17 @@ def write_file(path, text):
     target.write_text(text, encoding='utf-8')
 
 
+def no_model():
+    return None
+
+
+def no_brains():
+    return []
+
+
+no_tools = []
+
+
 async def silent_send(chat_id, text, viec=None, web='', brain='', dedup=''):
     return True, ''
 
@@ -54,10 +63,10 @@ feature = reminders.RemindersFeature(
         atomic_write_text=write_file,
         send_telegram=silent_send,
         build_system_prompt=lambda _brain: '',
-        aux_model=lambda: None,
-        safe_tools=[],
-        readonly_tools=[],
-        scheduler_brains=lambda: [],
+        aux_model=no_model,
+        safe_tools=no_tools,
+        readonly_tools=no_tools,
+        scheduler_brains=no_brains,
     )
 )
 

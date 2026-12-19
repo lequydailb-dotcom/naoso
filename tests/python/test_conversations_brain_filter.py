@@ -1,16 +1,19 @@
-"""Chatbot > Conversations shows the open brain's chats, like the Channels tab.
+"""The Chatbot > Conversations list only shows chats that belong to the open brain.
 
     python tests/run.py conversations_brain_filter      (no network)
 
-The bug: GET /conversations had no `brain`. With "All channels" the dashboard sent no `account_ids`, so the default brain
-still listed the chats of two Pages the owner had moved, with their bot, to another brain. The Channels tab already
-filtered accounts by brain; only the list, its counts and its facets did not.
+What went wrong before: GET /conversations took no `brain` argument. Under "All channels" the
+dashboard sent no `account_ids`, so the default brain kept showing chats from two Pages that the
+owner had already moved (bot included) to a different brain. Only the Channels tab honoured the
+brain; the list, its totals and its facets did not.
 
-Pinned here:
-  1. with `brain`, the chats of accounts assigned to ANOTHER brain are left out (list, total, who counts, facets, stats)
-  2. the brain's own accounts, accounts with no brain, Zalo personal chats and chats of a deleted account stay
-  3. the other brain sees its own chats, in either spelling of its key
-  4. without `brain` every chat comes back, as before (internal callers, "all brains")
+Rules pinned below:
+  1. given `brain`, chats of accounts assigned to ANOTHER brain disappear from the list, the
+     total, the "needs you" counters, the facets and the head stats
+  2. accounts of this brain, unassigned accounts, personal Zalo chats and chats whose account
+     was deleted all stay
+  3. the other brain sees its own chats, under either spelling of its key
+  4. without `brain` nothing is filtered (internal callers, "all brains")
   5. the dashboard sends the open brain unless the Channels tab's "every brain" switch is on
 """
 
@@ -20,10 +23,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-conv-brain-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['NAOTA_SESSIONS_DB'] = str(Path(_STATE) / 'sessions.db')
-os.environ['BRAINS_DIR'] = str(Path(_STATE) / 'brains')
+STATE_DIR = tempfile.mkdtemp(prefix='naota-conv-brain-')
+os.environ['NAOTA_STATE_DIR'] = STATE_DIR
+os.environ['NAOTA_SESSIONS_DB'] = str(Path(STATE_DIR) / 'sessions.db')
+os.environ['BRAINS_DIR'] = str(Path(STATE_DIR) / 'brains')
 os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
 try:
     sys.stdout.reconfigure(encoding='utf-8')
@@ -33,153 +36,153 @@ except Exception:
 import channel_accounts  # noqa: E402
 import conversations  # noqa: E402
 
-fails = []
+failed_checks = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:300] + ']') if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    status = 'ok   ' if passed else 'FAIL '
+    suffix = f'  [{str(detail)[:300]}]' if detail and not passed else ''
+    print(status + label + suffix)
+    if not passed:
+        failed_checks.append(label)
 
 
-if _STATE not in str(conversations.DB_PATH):
+if STATE_DIR not in str(conversations.DB_PATH):
     print(f'FAIL the inbox store is not in the temp dir: {conversations.DB_PATH}. STOP.')
     sys.exit(1)
 
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
 
-cl = TestClient(main.app)
-brains = Path(os.environ['BRAINS_DIR'])
-davis = brains / 'Brain Davis Looptours'
-davis.mkdir(parents=True, exist_ok=True)
-
-mine, _ = channel_accounts.create_account(
-    {
-        'channel': 'telegram',
-        'token': '111:aaa',
-        'label': 'Shop chính',
-        'bot_username': 'chinh_bot',
-        'brain': 'brain',
-    }
-)
-moved, _ = channel_accounts.create_account(
-    {
-        'channel': 'telegram',
-        'token': '222:bbb',
-        'label': 'Fanpage Davis',
-        'bot_username': 'davis_bot',
-        'brain': str(davis),
-    }
-)
-loose, _ = channel_accounts.create_account(
-    {'channel': 'telegram', 'token': '333:ccc', 'label': 'Chưa gán', 'bot_username': 'loose_bot'}
-)
-check('(setup) three accounts', mine and moved and loose)
+client = TestClient(main.app)
+brains_root = Path(os.environ['BRAINS_DIR'])
+other_brain = brains_root / 'Brain Davis Looptours'
+other_brain.mkdir(parents=True, exist_ok=True)
 
 
-def say(channel, account_id, chat, text):
+def new_bot(token, label, username, **extra):
+    account_id, _ = channel_accounts.create_account(
+        {'channel': 'telegram', 'token': token, 'label': label, 'bot_username': username, **extra}
+    )
+    return account_id
+
+
+own_bot = new_bot('111:aaa', 'Shop chính', 'chinh_bot', brain='brain')
+moved_bot = new_bot('222:bbb', 'Fanpage Davis', 'davis_bot', brain=str(other_brain))
+unassigned_bot = new_bot('333:ccc', 'Chưa gán', 'loose_bot')
+check('(setup) three accounts', own_bot and moved_bot and unassigned_bot)
+
+
+def customer_says(channel, account_id, chat_id, text):
     conversations.ghi_su_kien(
         {
             'channel': channel,
             'account_id': account_id,
-            'external_chat_id': chat,
+            'external_chat_id': chat_id,
             'chat_type': 'private',
             'sender_type': 'customer',
-            'sender_id': 'k' + chat,
-            'sender_name': 'Khách ' + chat,
+            'sender_id': 'k' + chat_id,
+            'sender_name': 'Khách ' + chat_id,
             'text': text,
         }
     )
 
 
-say('telegram', mine, 'c-mine', 'Shop còn hàng không?')
-say('telegram', moved, 'c-davis', 'Tour Đà Lạt giá bao nhiêu?')
-say('telegram', loose, 'c-loose', 'Xin chào')
-say('zalo_personal', 'zp_conn1', 'c-zalo', 'Anh ơi')
-say('telegram', 'acc_deleted', 'c-gone', 'Tin cũ')
+customer_says('telegram', own_bot, 'c-mine', 'Shop còn hàng không?')
+customer_says('telegram', moved_bot, 'c-davis', 'Tour Đà Lạt giá bao nhiêu?')
+customer_says('telegram', unassigned_bot, 'c-loose', 'Xin chào')
+customer_says('zalo_personal', 'zp_conn1', 'c-zalo', 'Anh ơi')
+customer_says('telegram', 'acc_deleted', 'c-gone', 'Tin cũ')
 
 
-def chats(url):
-    d = cl.get(url).json()
-    return {x['external_chat_id'] for x in d.get('items', [])}, d
+def fetch_chat_ids(url):
+    body = client.get(url).json()
+    return {item['external_chat_id'] for item in body.get('items', [])}, body
 
 
-everything = {'c-mine', 'c-davis', 'c-loose', 'c-zalo', 'c-gone'}
+ALL_CHATS = {'c-mine', 'c-davis', 'c-loose', 'c-zalo', 'c-gone'}
 
-# 4. no brain: as before
-got, d_all = chats('/conversations?limit=50')
-check('4. without brain every chat comes back', everything <= got, got)
+# 4. no brain given: the list is untouched
+unfiltered_ids, unfiltered = fetch_chat_ids('/conversations?limit=50')
+check('4. without brain every chat comes back', ALL_CHATS <= unfiltered_ids, unfiltered_ids)
 
-# 1 + 2. default brain
-got, d = chats('/conversations?limit=50&brain=brain')
-check("1. the default brain no longer lists the moved Page's chat", 'c-davis' not in got, got)
+# 1 + 2. the default brain
+ids, filtered = fetch_chat_ids('/conversations?limit=50&brain=brain')
+check("1. the default brain no longer lists the moved Page's chat", 'c-davis' not in ids, ids)
 check(
     "2. it keeps its own, the unassigned account, Zalo personal and a deleted account's chat",
-    {'c-mine', 'c-loose', 'c-zalo', 'c-gone'} <= got,
-    got,
+    {'c-mine', 'c-loose', 'c-zalo', 'c-gone'} <= ids,
+    ids,
 )
 check(
-    '1. total counts the same chats as the list', d.get('total') == len(got), (d.get('total'), got)
+    '1. total counts the same chats as the list',
+    filtered.get('total') == len(ids),
+    (filtered.get('total'), ids),
 )
 check(
     '1. the facets leave the moved Page out',
-    d['facets']['tong'] == d_all['facets']['tong'] - 1,
-    (d['facets']['tong'], d_all['facets']['tong']),
+    filtered['facets']['tong'] == unfiltered['facets']['tong'] - 1,
+    (filtered['facets']['tong'], unfiltered['facets']['tong']),
 )
 check(
     '1. the head stats leave it out too',
-    d['stats']['chua_doc'] == d_all['stats']['chua_doc'] - 1,
-    (d['stats'], d_all['stats']),
+    filtered['stats']['chua_doc'] == unfiltered['stats']['chua_doc'] - 1,
+    (filtered['stats'], unfiltered['stats']),
 )
-you = d['who_counts'].get('you_by_account') or {}
+needs_you = filtered['who_counts'].get('you_by_account') or {}
 check(
-    "1. 'needs you' per account does not count the moved Page", f'telegram:{moved}' not in you, you
+    "1. 'needs you' per account does not count the moved Page",
+    f'telegram:{moved_bot}' not in needs_you,
+    needs_you,
 )
-got_who, _ = chats('/conversations?limit=50&brain=brain&who=you')
-check("1. the 'needs you' filter leaves it out as well", 'c-davis' not in got_who, got_who)
+needs_you_ids, _ = fetch_chat_ids('/conversations?limit=50&brain=brain&who=you')
+check(
+    "1. the 'needs you' filter leaves it out as well", 'c-davis' not in needs_you_ids, needs_you_ids
+)
 
-# 3. the other brain
-got, _ = chats('/conversations?limit=50&brain=' + str(davis))
-check("3. Brain Davis lists its Page's chat", 'c-davis' in got, got)
-check("3. and not the default brain's own account", 'c-mine' not in got, got)
-got2, _ = chats('/conversations?limit=50&brain=path:' + str(davis))
-check("3. the 'path:' spelling of the same brain gives the same list", got2 == got, (got2, got))
+# 3. the other brain, by plain path and by the 'path:' spelling
+davis_ids, _ = fetch_chat_ids('/conversations?limit=50&brain=' + str(other_brain))
+check("3. Brain Davis lists its Page's chat", 'c-davis' in davis_ids, davis_ids)
+check("3. and not the default brain's own account", 'c-mine' not in davis_ids, davis_ids)
+prefixed_ids, _ = fetch_chat_ids('/conversations?limit=50&brain=path:' + str(other_brain))
+check(
+    "3. the 'path:' spelling of the same brain gives the same list",
+    prefixed_ids == davis_ids,
+    (prefixed_ids, davis_ids),
+)
 
-# helper
+# the helper behind the filter
+excluded_keys = channel_accounts.keys_of_other_brains('brain')
 check(
     "helper: other brains' keys for the default brain",
-    channel_accounts.keys_of_other_brains('brain') == [f'telegram:{moved}'],
-    channel_accounts.keys_of_other_brains('brain'),
+    excluded_keys == [f'telegram:{moved_bot}'],
+    excluded_keys,
 )
 check('helper: empty brain means no filter', channel_accounts.keys_of_other_brains('') == [])
 
-# 5. dashboard
-js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
+# 5. dashboard wiring
+dashboard_js = (ROOT / 'dashboard' / 'conversations.js').read_text(encoding='utf-8')
 check(
     '5. the list URL carries the open brain',
-    'brainParam()' in js
-    and "function brainParam() {\n\t\treturn _allBrains ? '' : '&brain='" in js,
+    'brainParam()' in dashboard_js
+    and "function brainParam() {\n\t\treturn _allBrains ? '' : '&brain='" in dashboard_js,
 )
 check(
     "5. the 'needs you' refresh carries it too",
-    "api('/conversations?limit=1' + brainParam())" in js,
+    "api('/conversations?limit=1' + brainParam())" in dashboard_js,
 )
 
-for rel in (
+TOUCHED_FILES = (
     'server/conversations.py',
     'server/channel_accounts.py',
     'server/routes/conversations.py',
     'dashboard/conversations.js',
     'tests/python/test_conversations_brain_filter.py',
-):
-    s = (ROOT / rel).read_text(encoding='utf-8')
-    check(f'{rel} has no long dash', chr(0x2014) not in s and chr(0x2013) not in s)
+)
+for relative_path in TOUCHED_FILES:
+    text = (ROOT / relative_path).read_text(encoding='utf-8')
+    check(f'{relative_path} has no long dash', chr(0x2014) not in text and chr(0x2013) not in text)
 
-if fails:
-    raise SystemExit(f'{len(fails)} check(s) failed: {fails}')
+if failed_checks:
+    raise SystemExit(f'{len(failed_checks)} check(s) failed: {failed_checks}')
 print('all ok')

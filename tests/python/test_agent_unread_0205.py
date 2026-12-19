@@ -1,8 +1,12 @@
-"""private partner chats get an unread count, sort by the newest message, and can be muted.
+"""Unread counts, newest-first ordering and muting for private chats with partner assistants.
 
-Covers: the mute lengths (1h, 4h, the next 08:00 in the owner's time zone, until turned back on, off), a partner seen
-for the first time starting as read, mark_read, the session-store activity query (partner messages after the read
-mark, newest message of either side), the routes behind login, and a muted partner's report filed quietly.
+What is covered:
+- mute lengths: 1 hour, 4 hours, the next 08:00 in the owner's time zone, until switched back on,
+  and off;
+- a partner seen for the first time counts as already read; mark_read moves the mark;
+- the session store activity query (partner replies after the read mark, the newest message from
+  either side) and the per-channel unread counts behind the history dots;
+- the routes exist and require login, and a muted partner's report lands in the inbox quietly.
 
 Run:
     python tests/run.py agent_unread
@@ -29,142 +33,170 @@ def check(name, cond):
         fails.append(name)
 
 
-VN = timezone(timedelta(hours=7))
-morning = datetime(2026, 10, 17, 6, 30, tzinfo=VN)
-evening = datetime(2026, 10, 17, 21, 0, tzinfo=VN)
-check('1 hour', an.mute_until('1h', morning) == (morning + timedelta(hours=1)).timestamp())
-check('4 hours', an.mute_until('4h', morning) == (morning + timedelta(hours=4)).timestamp())
-check(
-    'until 8:00 the same morning',
-    an.mute_until('8am', morning) == datetime(2026, 10, 17, 8, 0, tzinfo=VN).timestamp(),
-)
+# --- Mute lengths ---
+VIETNAM = timezone(timedelta(hours=7))
+
+
+def vn_time(day, hour, minute=0):
+    return datetime(2026, 10, day, hour, minute, tzinfo=VIETNAM)
+
+
+early = vn_time(17, 6, 30)
+late = vn_time(17, 21)
+for label, choice, hours in (('1 hour', '1h', 1), ('4 hours', '4h', 4)):
+    check(label, an.mute_until(choice, early) == (early + timedelta(hours=hours)).timestamp())
+check('until 8:00 the same morning', an.mute_until('8am', early) == vn_time(17, 8).timestamp())
 check(
     'until 8:00 the next morning after 8',
-    an.mute_until('8am', evening) == datetime(2026, 10, 18, 8, 0, tzinfo=VN).timestamp(),
+    an.mute_until('8am', late) == vn_time(18, 8).timestamp(),
 )
 check(
     'until turned back on',
-    an.mute_until('forever', morning) == an.MUTE_FOREVER and an.is_muted(an.MUTE_FOREVER),
+    an.mute_until('forever', early) == an.MUTE_FOREVER and an.is_muted(an.MUTE_FOREVER),
 )
-check('off', an.mute_until('off', morning) == 0 and not an.is_muted(0))
+check('off', an.mute_until('off', early) == 0 and not an.is_muted(0))
 try:
-    an.mute_until('1y', morning)
-    check('unknown choice refused', False)
+    an.mute_until('1y', early)
 except ValueError:
     check('unknown choice refused', True)
+else:
+    check('unknown choice refused', False)
 check(
     'a past time is not muted',
     not an.is_muted(100.0, now_ts=200.0) and an.is_muted(300.0, now_ts=200.0),
 )
 
-clock = {'t': 1000.0}
-store = an.AgentNotify(lambda: Path(_TMP), clock=lambda: clock['t'])
-recs = store.records('/b', ['viet', 'doc'])
+# --- Read marks and mutes kept by AgentNotify, on a fake clock ---
+fake_now = {'t': 1000.0}
+notify = an.AgentNotify(lambda: Path(_TMP), clock=lambda: fake_now['t'])
+
+
+def read_mark(partner):
+    return notify.records('/b', [partner])[partner]['read_at']
+
+
+first_seen = notify.records('/b', ['viet', 'doc'])
 check(
     'first sight starts as read now',
-    recs['viet']['read_at'] == 1000.0 and recs['doc']['muted_until'] == 0,
+    first_seen['viet']['read_at'] == 1000.0 and first_seen['doc']['muted_until'] == 0,
 )
-clock['t'] = 2000.0
-check(
-    'a known partner keeps its read mark',
-    store.records('/b', ['viet'])['viet']['read_at'] == 1000.0,
-)
-store.mark_read('/b', 'viet')
-check('mark_read moves the mark', store.records('/b', ['viet'])['viet']['read_at'] == 2000.0)
-store.set_mute('/b', 'doc', 2500.0)
-check('muted until a time', store.muted('/b', 'doc'))
-clock['t'] = 3000.0
-check('mute ends by itself', not store.muted('/b', 'doc'))
+fake_now['t'] = 2000.0
+check('a known partner keeps its read mark', read_mark('viet') == 1000.0)
+notify.mark_read('/b', 'viet')
+check('mark_read moves the mark', read_mark('viet') == 2000.0)
+notify.set_mute('/b', 'doc', 2500.0)
+check('muted until a time', notify.muted('/b', 'doc'))
+fake_now['t'] = 3000.0
+check('mute ends by itself', not notify.muted('/b', 'doc'))
 check(
     'brains are kept apart',
-    not store.muted('/other', 'doc') and '|' in an.AgentNotify.key('/b', 'x'),
+    not notify.muted('/other', 'doc') and '|' in an.AgentNotify.key('/b', 'x'),
 )
 
-st = sessions.SessionStore(Path(_TMP) / 'conv.db')
-s1 = st.create_session(brain='/b', engine='cli', channel='agent:viet')
-s2 = st.create_session(brain='/b', engine='cli', channel='agent:viet')
-s3 = st.create_session(brain='/c', engine='cli', channel='agent:viet')
-st.append_message(s1, 'user', 'viết giúp anh')
-st.append_message(s1, 'assistant', 'đây ạ')
-st.append_message(s2, 'assistant', 'bản 2')
-st.append_message(s3, 'assistant', 'brain khác')
-act = st.agent_activity(['/b'], {'viet': 0, 'none': 0})
-check('partner messages across its chats are counted, this brain only', act['viet']['n'] == 2)
-check('newest message time', act['viet']['last_at'] > 0 and act['none'] == {'n': 0, 'last_at': 0.0})
+# --- Activity and unread counts in the session store ---
+conv = sessions.SessionStore(Path(_TMP) / 'conv.db')
+
+
+def new_chat(channel, brain='/b'):
+    return conv.create_session(brain=brain, engine='cli', channel=channel)
+
+
+asked_chat = new_chat('agent:viet')
+draft_chat = new_chat('agent:viet')
+elsewhere_chat = new_chat('agent:viet', brain='/c')
+conv.append_message(asked_chat, 'user', 'viết giúp anh')
+conv.append_message(asked_chat, 'assistant', 'đây ạ')
+conv.append_message(draft_chat, 'assistant', 'bản 2')
+conv.append_message(elsewhere_chat, 'assistant', 'brain khác')
+
+activity = conv.agent_activity(['/b'], {'viet': 0, 'none': 0})
+newest = activity['viet']['last_at']
+check('partner messages across its chats are counted, this brain only', activity['viet']['n'] == 2)
+check('newest message time', newest > 0 and activity['none'] == {'n': 0, 'last_at': 0.0})
 check(
     'read mark hides older messages',
-    st.agent_activity(['/b'], {'viet': act['viet']['last_at']})['viet']['n'] == 0,
+    conv.agent_activity(['/b'], {'viet': newest})['viet']['n'] == 0,
 )
 check(
     'count=False reads only the newest time',
-    st.agent_activity(['/b'], {'viet': 0}, count=False)['viet']
-    == {'n': 0, 'last_at': act['viet']['last_at']},
+    conv.agent_activity(['/b'], {'viet': 0}, count=False)['viet'] == {'n': 0, 'last_at': newest},
 )
 
-# The row's count is built
-# from each chat's own read mark, the same one behind the history dots.
-cu = st.channel_unread(['/b'])
-check("unread per channel from each chat's read mark", cu == {'agent:viet': {'chats': 2, 'n': 2}})
-st.mark_read(s1)
-cu = st.channel_unread(['/b'])
+
+def unread(**options):
+    return conv.channel_unread(['/b'], **options)
+
+
+# A row's count adds up each chat's own read mark, the same marks that drive the history dots.
+check(
+    "unread per channel from each chat's read mark",
+    unread() == {'agent:viet': {'chats': 2, 'n': 2}},
+)
+conv.mark_read(asked_chat)
 check(
     "reading ONE chat leaves the other chat's dot and count",
-    cu == {'agent:viet': {'chats': 1, 'n': 1}},
+    unread() == {'agent:viet': {'chats': 1, 'n': 1}},
 )
-check('the chat open on screen is skipped', st.channel_unread(['/b'], skip=[s2]) == {})
-w1 = st.create_session(brain='/b', engine='cli', channel='workflow:bao-cao')
-st.append_message(w1, 'assistant', 'xong bước 1')
-st.append_message(w1, 'assistant', 'xong bước 2')
-cu = st.channel_unread(['/b'])
-check('workflow chats are counted too', cu.get('workflow:bao-cao') == {'chats': 1, 'n': 2})
-st.archive(w1)
-check('archived chats are left out', 'workflow:bao-cao' not in st.channel_unread(['/b']))
-g = st.create_session(brain='/b', engine='cli', channel='coding:repo')
-st.append_message(g, 'assistant', 'x')
-check('only the asked prefixes', 'coding:repo' not in st.channel_unread(['/b']))
-c5 = st.create_session(brain='/b', engine='cli', channel='agent:dai')
-for i in range(5):
-    st.append_message(c5, 'assistant', f'tin {i}')
-check('replies capped', st.channel_unread(['/b'], cap=3)['agent:dai'] == {'chats': 1, 'n': 3})
-st.mark_unread(s1)
+check('the chat open on screen is skipped', unread(skip=[draft_chat]) == {})
+
+workflow_chat = new_chat('workflow:bao-cao')
+for step in ('xong bước 1', 'xong bước 2'):
+    conv.append_message(workflow_chat, 'assistant', step)
+check('workflow chats are counted too', unread().get('workflow:bao-cao') == {'chats': 1, 'n': 2})
+conv.archive(workflow_chat)
+check('archived chats are left out', 'workflow:bao-cao' not in unread())
+
+coding_chat = new_chat('coding:repo')
+conv.append_message(coding_chat, 'assistant', 'x')
+check('only the asked prefixes', 'coding:repo' not in unread())
+
+chatty_chat = new_chat('agent:dai')
+for index in range(5):
+    conv.append_message(chatty_chat, 'assistant', f'tin {index}')
+check('replies capped', unread(cap=3)['agent:dai'] == {'chats': 1, 'n': 3})
+conv.mark_unread(asked_chat)
 check(
     'mark as unread brings the chat back into the count',
-    st.channel_unread(['/b'])['agent:viet']['chats'] == 2,
+    unread()['agent:viet']['chats'] == 2,
 )
 
+# --- Routes and the quiet inbox in main ---
 import main as app_main  # noqa: E402
 from _paths import moi_duong_dan  # noqa: E402
 
-paths = moi_duong_dan(app_main.app)
-check('routes registered', {'/agents/unread', '/agents/opened', '/agents/mute'} <= paths)
+NOTIFY_ROUTES = ('/agents/unread', '/agents/opened', '/agents/mute')
+registered = moi_duong_dan(app_main.app)
+check('routes registered', set(NOTIFY_ROUTES) <= registered)
+public_prefixes = app_main._AUTH_PUBLIC_PREFIX
 check(
     'routes behind login',
-    not any(
-        p.startswith(x)
-        for p in ('/agents/unread', '/agents/opened', '/agents/mute')
-        for x in app_main._AUTH_PUBLIC_PREFIX
-    ),
+    not any(route.startswith(prefix) for route in NOTIFY_ROUTES for prefix in public_prefixes),
 )
-root = app_main._brain_key('brain')
-app_main._AGENT_NOTIFY.set_mute(root, 'viet', an.MUTE_FOREVER)
-check(
-    "a muted partner's report is filed quietly",
-    app_main._partner_muted({'channel': 'agent:viet', 'brain': 'brain'}),
-)
+
+brain_root = app_main._brain_key('brain')
+app_main._AGENT_NOTIFY.set_mute(brain_root, 'viet', an.MUTE_FOREVER)
+
+
+def is_partner_muted(channel):
+    return app_main._partner_muted({'channel': channel, 'brain': 'brain'})
+
+
+check("a muted partner's report is filed quietly", is_partner_muted('agent:viet'))
 check(
     'other chats are never muted here',
-    not app_main._partner_muted({'channel': 'web', 'brain': 'brain'})
-    and not app_main._partner_muted({'channel': 'agent:doc', 'brain': 'brain'}),
+    not is_partner_muted('web') and not is_partner_muted('agent:doc'),
 )
-src = (SERVER / 'main.py').read_text(encoding='utf-8')
+main_source = (SERVER / 'main.py').read_text(encoding='utf-8')
 check(
     'the inbox step turns quiet for a muted partner',
-    '_partner_muted(session):\n                    quiet = True' in src,
+    '_partner_muted(session):\n                    quiet = True' in main_source,
 )
-for f in ('agent_notify.py',):
+LONG_DASHES = '\u2013\u2014'
+for module_file in ('agent_notify.py',):
+    module_text = (SERVER / module_file).read_text(encoding='utf-8')
     check(
-        f'no long dashes in {f}',
-        not any(c in (SERVER / f).read_text(encoding='utf-8') for c in '–—'),
+        f'no long dashes in {module_file}',
+        not any(dash in module_text for dash in LONG_DASHES),
     )
 
 print()

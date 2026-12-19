@@ -1,287 +1,274 @@
-// The Team message list is updated by key instead of being rebuilt on every event (teams.js listSync): unchanged
-// messages keep their nodes (a text selection, an open "Show more", a loaded picture, a finger mid-swipe survive), a
-// changed message is replaced in place, new ones go where they belong, gone ones are removed, and the order always
-// matches. A randomized run checks the result against a full rebuild.
+// teams.js listSync keeps the Team message list in step by key rather than rebuilding it on
+// every event. Messages that did not change keep their DOM nodes, so a text selection, an open
+// "Show more", a loaded picture or a swipe in progress survives. Changed messages are swapped in
+// place, new ones land in the right spot, removed ones disappear, and the order always matches.
+// A seeded random run compares every step against a full rebuild.
 //
 //     node tests/js/test_team_keyed_list.js
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const D = path.join(__dirname, '..', '..', 'dashboard');
-const T = require(path.join(D, 'teams.js'));
-const teamsJs = fs.readFileSync(path.join(D, 'teams.js'), 'utf8');
-let fails = 0;
-function check(name, cond, extra) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name + (cond || !extra ? '' : '  ' + extra));
-  if (!cond) fails++;
+
+const DASHBOARD = path.join(__dirname, '..', '..', 'dashboard');
+const teams = require(path.join(DASHBOARD, 'teams.js'));
+const teamsSource = fs.readFileSync(path.join(DASHBOARD, 'teams.js'), 'utf8');
+
+let failCount = 0;
+function check(label, passed, detail) {
+  const suffix = passed || !detail ? '' : '  ' + detail;
+  console.log((passed ? 'ok   ' : 'FAIL ') + label + suffix);
+  if (!passed) failCount++;
 }
 
-// Minimal DOM: an element with an ordered child list.
-function El(tag, cls) {
-  this.tag = tag;
-  this.cls = cls || '';
-  this.children = [];
-  this.parentNode = null;
-  const self = this;
-  this.classList = { contains: (c) => self.cls.split(' ').includes(c) };
-}
-Object.defineProperty(El.prototype, 'firstChild', {
-  get() {
-    return this.children[0] || null;
-  },
-});
-Object.defineProperty(El.prototype, 'lastChild', {
-  get() {
-    return this.children[this.children.length - 1] || null;
-  },
-});
-Object.defineProperty(El.prototype, 'nextSibling', {
-  get() {
-    if (!this.parentNode) return null;
-    const k = this.parentNode.children;
-    return k[k.indexOf(this) + 1] || null;
-  },
-});
-El.prototype.removeChild = function (n) {
-  const i = this.children.indexOf(n);
-  if (i < 0) throw new Error('not a child');
-  this.children.splice(i, 1);
-  n.parentNode = null;
-  return n;
-};
-El.prototype.insertBefore = function (n, ref) {
-  if (n.parentNode) n.parentNode.removeChild(n);
-  const i = ref ? this.children.indexOf(ref) : this.children.length;
-  if (ref && i < 0) throw new Error('ref not a child');
-  this.children.splice(i, 0, n);
-  n.parentNode = this;
-  return n;
-};
-El.prototype.appendChild = function (n) {
-  return this.insertBefore(n, null);
-};
-
-let made = 0;
-// One item's HTML becomes 0, 1 or 2 nodes ("a|b" -> two nodes, "" -> none), each remembering its HTML.
-const make = (html) =>
-  html
-    ? html.split('|').map((h) => {
-        made++;
-        const n = new El('div');
-        n.html = h;
-        return n;
-      })
-    : [];
-const flat = (box) => box.children.map((n) => n.html || '[' + n.cls + ']').join(',');
-const expect = (items) =>
-  items
-    .map((it) => it.html)
-    .filter(Boolean)
-    .join('|')
-    .split('|')
-    .filter(Boolean)
-    .join(',');
-
-const box = new El('div');
-const btn = new El('button', 'nt-new-msg');
-box.appendChild(btn);
-let items = T.listSync(
-  box,
-  [
-    { key: 'older', html: 'older' },
-    { key: 'm1', html: 'one' },
-    { key: 'm2', html: 'two|two-status' },
-  ],
-  null,
-  make,
-);
-check(
-  'first draw: everything built, the jump button kept last',
-  flat(box) === 'older,one,two,two-status,[nt-new-msg]',
-  flat(box),
-);
-const one = box.children[1];
-made = 0;
-items = T.listSync(
-  box,
-  [
-    { key: 'older', html: 'older' },
-    { key: 'm1', html: 'one' },
-    { key: 'm2', html: 'two|two-status' },
-    { key: 'm3', html: 'three' },
-  ],
-  items,
-  make,
-);
-check(
-  'a new message: only it is built, the others keep their nodes',
-  made === 1 &&
-    box.children[1] === one &&
-    flat(box) === 'older,one,two,two-status,three,[nt-new-msg]',
-  flat(box),
-);
-made = 0;
-items = T.listSync(
-  box,
-  [
-    { key: 'older', html: '' },
-    { key: 'm1', html: 'one' },
-    { key: 'm2', html: 'two*|two-status' },
-    { key: 'm3', html: 'three' },
-  ],
-  items,
-  make,
-);
-check(
-  'a changed message is replaced in place; a bar that went empty is removed',
-  made === 2 && box.children[0] === one && flat(box) === 'one,two*,two-status,three,[nt-new-msg]',
-  flat(box),
-);
-made = 0;
-items = T.listSync(
-  box,
-  [
-    { key: 'm0', html: 'zero' },
-    { key: 'm1', html: 'one' },
-    { key: 'm3', html: 'three' },
-  ],
-  items,
-  make,
-);
-check(
-  'older message above, a message removed: right order, untouched nodes kept',
-  made === 1 && box.children[1] === one && flat(box) === 'zero,one,three,[nt-new-msg]',
-  flat(box),
-);
-// A node removed by someone else: rebuild instead of guessing.
-box.removeChild(one);
-made = 0;
-items = T.listSync(
-  box,
-  [
-    { key: 'm0', html: 'zero' },
-    { key: 'm1', html: 'one' },
-    { key: 'm3', html: 'three' },
-  ],
-  items,
-  make,
-);
-check(
-  'cache out of step with the page: full rebuild',
-  made === 3 && flat(box) === 'zero,one,three,[nt-new-msg]',
-  flat(box),
-);
-
-// Randomized: many steps of adds, removals, edits, reorders (older pages), empty parts; every step equals a full build.
-let seed = 7;
-const rnd = (n) => {
-  seed = (seed * 1103515245 + 12345) % 2147483648;
-  return seed % n;
-};
-let state = [];
-for (let i = 0; i < 12; i++)
-  state.push({ key: 'm' + i, html: 'v0-' + i + (rnd(3) === 0 ? '|s-' + i : '') });
-const rbox = new El('div');
-// 18/11/2026: the "@" button is the list's first child (sticky top), the jump-to-latest button its last.
-rbox.appendChild(new El('button', 'tm-at-jump'));
-rbox.appendChild(new El('button', 'nt-new-msg'));
-let ritems = T.listSync(
-  rbox,
-  state.map((x) => Object.assign({}, x)),
-  null,
-  make,
-);
-let bad = '';
-let nextId = 100;
-for (let step = 0; step < 400 && !bad; step++) {
-  const op = rnd(6);
-  if (op === 0 && state.length) state.splice(rnd(state.length), 1);
-  else if (op === 1) state.push({ key: 'm' + nextId, html: 'v0-' + nextId++ });
-  else if (op === 2 && state.length) {
-    const k = rnd(state.length);
-    state[k] = { key: state[k].key, html: 'v' + step + '-' + state[k].key + (rnd(2) ? '|st' : '') };
-  } else if (op === 3) state.unshift({ key: 'm' + nextId, html: 'old-' + nextId++ });
-  else if (op === 4 && state.length) {
-    const k = rnd(state.length);
-    state[k] = { key: state[k].key, html: '' };
-  } else if (op === 5 && state.length > 1) {
-    const a = rnd(state.length),
-      b = rnd(state.length);
-    const t = state[a];
-    state[a] = state[b];
-    state[b] = t;
+// Just enough DOM for listSync: an element holding an ordered list of children.
+class FakeNode {
+  constructor(tag, className) {
+    this.tag = tag;
+    this.cls = className || '';
+    this.children = [];
+    this.parentNode = null;
+    this.classList = { contains: (name) => this.cls.split(' ').includes(name) };
   }
-  const before = new Map(ritems.map((it) => [it.key, it]));
-  ritems = T.listSync(
-    rbox,
-    state.map((x) => Object.assign({}, x)),
-    ritems,
-    make,
-  );
-  const got = rbox.children
-    .filter((n) => !n.cls)
-    .map((n) => n.html)
-    .join(',');
-  if (got !== expect(state)) bad = 'step ' + step + ': ' + got + ' != ' + expect(state);
-  else if (rbox.lastChild.cls !== 'nt-new-msg') bad = 'step ' + step + ': button not last';
-  else if (rbox.firstChild.cls !== 'tm-at-jump') bad = 'step ' + step + ': @ button not first';
-  else
-    ritems.forEach((it) => {
-      const b = before.get(it.key);
-      if (b && b.html === it.html && b.nodes.some((n, i) => n !== it.nodes[i]))
-        bad = 'step ' + step + ': unchanged ' + it.key + ' rebuilt';
-    });
+  get firstChild() {
+    return this.children[0] || null;
+  }
+  get lastChild() {
+    return this.children[this.children.length - 1] || null;
+  }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const siblings = this.parentNode.children;
+    return siblings[siblings.indexOf(this) + 1] || null;
+  }
+  removeChild(child) {
+    const at = this.children.indexOf(child);
+    if (at < 0) throw new Error('not a child');
+    this.children.splice(at, 1);
+    child.parentNode = null;
+    return child;
+  }
+  insertBefore(child, reference) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const at = reference ? this.children.indexOf(reference) : this.children.length;
+    if (reference && at < 0) throw new Error('ref not a child');
+    this.children.splice(at, 0, child);
+    child.parentNode = this;
+    return child;
+  }
+  appendChild(child) {
+    return this.insertBefore(child, null);
+  }
 }
-check(
-  '400 random updates: always the same as a full rebuild, unchanged items never rebuilt, @ first and jump last',
-  !bad,
-  bad,
-);
-// A full rebuild (first draw, team switch) keeps the @ button first too.
-const abox = new El('div');
-abox.appendChild(new El('button', 'tm-at-jump'));
-abox.appendChild(new El('button', 'nt-new-msg'));
-T.listSync(
-  abox,
-  [
-    { key: 'a', html: 'a' },
-    { key: 'b', html: 'b' },
-  ],
+
+// Turns an item's HTML into its nodes: "a|b" gives two, "" gives none. Each node keeps the
+// piece of HTML it came from, and every build is counted.
+let nodesBuilt = 0;
+function buildNodes(html) {
+  if (!html) return [];
+  return html.split('|').map((piece) => {
+    nodesBuilt++;
+    const node = new FakeNode('div');
+    node.html = piece;
+    return node;
+  });
+}
+// The container as text; buttons show up as [class].
+const render = (container) =>
+  container.children.map((node) => node.html || '[' + node.cls + ']').join(',');
+// What a full rebuild of these items would show.
+function fullRebuildText(itemList) {
+  const joined = itemList
+    .map((item) => item.html)
+    .filter(Boolean)
+    .join('|');
+  return joined.split('|').filter(Boolean).join(',');
+}
+const sync = (container, itemList, previous) =>
+  teams.listSync(container, itemList, previous, buildNodes);
+const msg = (key, html) => ({ key, html });
+
+// ---- hand-picked steps ----
+const list = new FakeNode('div');
+list.appendChild(new FakeNode('button', 'nt-new-msg'));
+let cache = sync(
+  list,
+  [msg('older', 'older'), msg('m1', 'one'), msg('m2', 'two|two-status')],
   null,
-  make,
 );
 check(
-  'full rebuild: the @ button stays first, the jump button last',
-  flat(abox) === '[tm-at-jump],a,b,[nt-new-msg]',
-  flat(abox),
+  'initial draw builds everything and keeps the jump button at the end',
+  render(list) === 'older,one,two,two-status,[nt-new-msg]',
+  render(list),
+);
+const nodeOne = list.children[1];
+
+nodesBuilt = 0;
+cache = sync(
+  list,
+  [msg('older', 'older'), msg('m1', 'one'), msg('m2', 'two|two-status'), msg('m3', 'three')],
+  cache,
+);
+check(
+  'appending one message builds only that message',
+  nodesBuilt === 1 &&
+    list.children[1] === nodeOne &&
+    render(list) === 'older,one,two,two-status,three,[nt-new-msg]',
+  render(list),
 );
 
+nodesBuilt = 0;
+cache = sync(
+  list,
+  [msg('older', ''), msg('m1', 'one'), msg('m2', 'two*|two-status'), msg('m3', 'three')],
+  cache,
+);
 check(
-  'drawMsgs reconciles by key and rebuilds only for a new team or a page it does not own',
+  'an edited message is swapped in place and an emptied bar goes away',
+  nodesBuilt === 2 &&
+    list.children[0] === nodeOne &&
+    render(list) === 'one,two*,two-status,three,[nt-new-msg]',
+  render(list),
+);
+
+nodesBuilt = 0;
+cache = sync(list, [msg('m0', 'zero'), msg('m1', 'one'), msg('m3', 'three')], cache);
+check(
+  'an older message on top plus a removal: correct order, untouched nodes reused',
+  nodesBuilt === 1 &&
+    list.children[1] === nodeOne &&
+    render(list) === 'zero,one,three,[nt-new-msg]',
+  render(list),
+);
+
+// Something else pulled a node out of the list: the cache no longer matches, so rebuild.
+list.removeChild(nodeOne);
+nodesBuilt = 0;
+cache = sync(list, [msg('m0', 'zero'), msg('m1', 'one'), msg('m3', 'three')], cache);
+check(
+  'a cache that no longer matches the page triggers a full rebuild',
+  nodesBuilt === 3 && render(list) === 'zero,one,three,[nt-new-msg]',
+  render(list),
+);
+
+// ---- seeded random run ----
+// Adds, removals, edits, older pages on top, empty parts and swaps; each step must equal a
+// full rebuild and must not rebuild an item whose HTML stayed the same.
+let seed = 7;
+function nextRandom(limit) {
+  seed = (seed * 1103515245 + 12345) % 2147483648;
+  return seed % limit;
+}
+const copyItems = (itemList) => itemList.map((item) => Object.assign({}, item));
+
+const model = [];
+for (let index = 0; index < 12; index++) {
+  const statusPart = nextRandom(3) === 0 ? '|s-' + index : '';
+  model.push(msg('m' + index, 'v0-' + index + statusPart));
+}
+// Since 18/11/2026 the "@" button is the first child (sticky at the top) and the
+// jump-to-latest button the last.
+const randomList = new FakeNode('div');
+randomList.appendChild(new FakeNode('button', 'tm-at-jump'));
+randomList.appendChild(new FakeNode('button', 'nt-new-msg'));
+let randomCache = sync(randomList, copyItems(model), null);
+
+function mutate(step, freshKey) {
+  const op = nextRandom(6);
+  if (op === 0 && model.length) {
+    model.splice(nextRandom(model.length), 1);
+  } else if (op === 1) {
+    model.push(msg('m' + freshKey, 'v0-' + freshKey));
+    return 1;
+  } else if (op === 2 && model.length) {
+    const at = nextRandom(model.length);
+    const key = model[at].key;
+    model[at] = msg(key, 'v' + step + '-' + key + (nextRandom(2) ? '|st' : ''));
+  } else if (op === 3) {
+    model.unshift(msg('m' + freshKey, 'old-' + freshKey));
+    return 1;
+  } else if (op === 4 && model.length) {
+    const at = nextRandom(model.length);
+    model[at] = msg(model[at].key, '');
+  } else if (op === 5 && model.length > 1) {
+    const left = nextRandom(model.length);
+    const right = nextRandom(model.length);
+    [model[left], model[right]] = [model[right], model[left]];
+  }
+  return 0;
+}
+
+function findProblem(step, previousByKey) {
+  const shown = randomList.children
+    .filter((node) => !node.cls)
+    .map((node) => node.html)
+    .join(',');
+  const wanted = fullRebuildText(model);
+  if (shown !== wanted) return 'step ' + step + ': ' + shown + ' != ' + wanted;
+  if (randomList.lastChild.cls !== 'nt-new-msg') return 'step ' + step + ': button not last';
+  if (randomList.firstChild.cls !== 'tm-at-jump') return 'step ' + step + ': @ button not first';
+  let problem = '';
+  for (const item of randomCache) {
+    const earlier = previousByKey.get(item.key);
+    const reusedAll =
+      !earlier || earlier.html !== item.html || earlier.nodes.every((n, i) => n === item.nodes[i]);
+    if (!reusedAll) problem = 'step ' + step + ': unchanged ' + item.key + ' rebuilt';
+  }
+  return problem;
+}
+
+let randomProblem = '';
+let freshKey = 100;
+for (let step = 0; step < 400 && !randomProblem; step++) {
+  freshKey += mutate(step, freshKey);
+  const previousByKey = new Map(randomCache.map((item) => [item.key, item]));
+  randomCache = sync(randomList, copyItems(model), randomCache);
+  randomProblem = findProblem(step, previousByKey);
+}
+check(
+  '400 seeded updates match a full rebuild, never rebuild an unchanged item, keep @ first and jump last',
+  !randomProblem,
+  randomProblem,
+);
+
+// A full rebuild (first draw, switching team) also keeps the @ button on top.
+const rebuiltList = new FakeNode('div');
+rebuiltList.appendChild(new FakeNode('button', 'tm-at-jump'));
+rebuiltList.appendChild(new FakeNode('button', 'nt-new-msg'));
+sync(rebuiltList, [msg('a', 'a'), msg('b', 'b')], null);
+check(
+  'after a full rebuild the @ button is first and the jump button last',
+  render(rebuiltList) === '[tm-at-jump],a,b,[nt-new-msg]',
+  render(rebuiltList),
+);
+
+// ---- source wiring in teams.js ----
+check(
+  'drawMsgs syncs by key and only rebuilds for a new team or a container it does not own',
   /var syncFn = function \(\) \{\s*return listSync\(boxEl, made\.items, previous, nodesFromHtml\);\s*\};/.test(
-    teamsJs,
+    teamsSource,
   ) &&
     /state\.listCache = \{\s*team: state\.team\.team_id,\s*box: boxEl,\s*items: [^\n]*mutateDom\(syncFn\) : syncFn\(\),\s*\};/.test(
-      teamsJs,
+      teamsSource,
     ) &&
-    /state\.listCache = null;/.test(teamsJs) &&
-    !/boxEl\.innerHTML = \(state\.jumped/.test(teamsJs),
+    /state\.listCache = null;/.test(teamsSource) &&
+    !/boxEl\.innerHTML = \(state\.jumped/.test(teamsSource),
 );
 check(
-  "the latest answer's Like corner is marked on the nodes, not baked into the HTML (a new answer would replace the old one)",
-  /var ctr = context\(null\);/.test(teamsJs) && /lastPattern\.classList\.add\('is-last'\)/.test(teamsJs),
+  'the Like corner of the newest answer is set on its nodes, not written into the HTML',
+  /var ctr = context\(null\);/.test(teamsSource) &&
+    /lastPattern\.classList\.add\('is-last'\)/.test(teamsSource),
 );
 check(
-  "an owner's reply status rows are an item of their own (a status change leaves the bubble and its selection alone)",
-  /itemList\.push\(\{ key: 'r' \+ msg\.id, html: rsVal \}\);/.test(teamsJs),
+  'reply status rows of the owner are their own item, so a status change spares the bubble',
+  /itemList\.push\(\{ key: 'r' \+ msg\.id, html: rsVal \}\);/.test(teamsSource),
 );
 check(
-  'an update of an older message that is not loaded is not appended at the bottom',
-  /Number\(nameStr\.id\) > Number\(state\.msgs\[state\.msgs\.length - 1\]\.id\)/.test(teamsJs),
+  'an update to an older, unloaded message is not tacked on at the bottom',
+  /Number\(nameStr\.id\) > Number\(state\.msgs\[state\.msgs\.length - 1\]\.id\)/.test(teamsSource),
 );
 
-if (fails) {
-  console.log('\nFAIL - test_team_keyed_list: ' + fails);
+if (failCount) {
+  console.log('\nFAIL - test_team_keyed_list: ' + failCount);
   process.exit(1);
 }
 console.log('\nOK - test_team_keyed_list');

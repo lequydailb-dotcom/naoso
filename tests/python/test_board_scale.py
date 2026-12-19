@@ -1,31 +1,35 @@
-"""The Work board, the team job counts and the team search stay quick however much history there is.
+"""The Work board, the per-team job counts and the team search stay fast however long the history.
 
-A load test with 200,000 jobs, 300 teams and 1.5 million team messages found reads that walked everything ever stored:
+A load test with 200,000 jobs, 300 teams and 1.5 million team messages turned up reads that walked
+everything ever stored:
 
-  - the board's fingerprint (asked every three seconds by an open Work page), its totals and its health each counted
-    every job of the brain; the list of the brain's jobs sorted all of them to keep a few thousand, then asked for each
-    job's dependencies in a query of its own;
+  - the board fingerprint (polled every three seconds by an open Work page), its totals and its
+    health each counted every job of the brain; the brain's job list sorted all of them to keep a
+    few thousand, then fetched each job's dependencies with a query of its own;
   - the all-time "time saved" figure read, joined and parsed every event ever recorded;
-  - counting the jobs of every assistant read each team once per member and opened the team store once per job;
-  - a search in a team chat walked the chat by id, which no index serves, so each batch read and sorted the whole chat,
-    and folded every message once per word of the query.
+  - counting each assistant's jobs read every team once per member and opened the team store once
+    per job;
+  - a team chat search walked the chat by id, which no index serves, so every batch read and
+    sorted the whole chat and folded each message once per query word.
 
-The store now keeps the totals in two small tables behind triggers and reads the rest along indexes. This file checks
-that each new read answers exactly what the old one answered, that the kept totals follow every kind of write, and
-that the work no longer grows with the finished jobs:
+The store now keeps the totals in two small trigger-maintained tables and reads the rest along
+indexes. Checked here: every new read answers exactly what the old one did, the kept totals follow
+every kind of write, and the work no longer grows with the finished jobs:
 
-1. every board read equals the query it replaced, on two brains with a team lane next to them;
-2. the kept totals equal a fresh count after each write path, a write that bypasses this module included, and are
-   rebuilt when they were left behind;
-3. the fingerprint, the totals and the newest-first reads cost the same on a board four times as old;
+1. each board read equals the query it replaced, on two brains with a team lane alongside;
+2. the kept totals equal a fresh count after every write path, including a write that bypasses
+   the module, and get rebuilt when they fell behind;
+3. the fingerprint, the totals and the newest-first reads cost the same on a board four times as
+   old;
 4. the mirror file is the same document, one job per line;
-5. a team is read once for all of its members, and the result per assistant is unchanged;
+5. a team is read once for all its members, and each assistant's result is unchanged;
 6. the team search returns what the walk by id returned, and folds text exactly as before.
 
     python tests/run.py board_scale
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (adds server/ to sys.path)
+import contextlib
 import json
 import os
 import random
@@ -36,275 +40,300 @@ import time
 import unicodedata
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-board-scale-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['NAOTA_SESSIONS_DB'] = str(Path(_STATE) / 'sessions.db')
-os.environ['BRAINS_DIR'] = str(Path(_STATE) / 'brains')
-try:
+state_dir = Path(tempfile.mkdtemp(prefix='naota-board-scale-'))
+os.environ['NAOTA_STATE_DIR'] = str(state_dir)
+os.environ['NAOTA_SESSIONS_DB'] = str(state_dir / 'sessions.db')
+os.environ['BRAINS_DIR'] = str(state_dir / 'brains')
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import agent_jobs  # noqa: E402
-import sessions as sessions_mod  # noqa: E402
+import sessions  # noqa: E402
 import task_stats  # noqa: E402
-import task_store as TS  # noqa: E402
+import task_store  # noqa: E402
+import tasks  # noqa: E402
 import team_store  # noqa: E402
 
-fails = []
+failed = []
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  ' + str(extra)[:600]) if extra and not cond else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    suffix = '  ' + str(detail)[:600] if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed.append(label)
 
 
-rnd = random.Random(20261214)
-A, B = str(Path(_STATE) / 'brains' / 'a'), str(Path(_STATE) / 'brains' / 'b')
-store = TS.TaskStore(Path(_STATE) / 'kanban.sqlite3')
+def brain(name):
+    return str(state_dir / 'brains' / name)
+
+
+rng = random.Random(20261214)
+BRAIN_A, BRAIN_B = brain('a'), brain('b')
+KANBAN_DB = state_dir / 'kanban.sqlite3'
+store = task_store.TaskStore(KANBAN_DB)
 db = store._db
 NOW = time.time()
-STATUSES = sorted(TS.VALID_STATUS)
+DAY = 86400
+STATUSES = sorted(task_store.VALID_STATUS)
 SOURCES = ['user', 'chat', 'voice', 'loop:daily', 'bot:shop', 'reminder']
+TITLES = ['Daily revenue report', 'Reply to customers', 'Check the ads', 'Weekly plan']
+TEAM_STATUSES = ['team_queued', 'team_running', 'done', 'cancelled']
+
+INSERT_JOB = (
+    'INSERT INTO tasks (id, brain_root, title, normalized_title, intent, priority, status, '
+    'created_by, result, metadata_json, created_at, updated_at, lane, team_id, team_seq) '
+    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+)
 
 
-def fill(root, n, start, team=''):
-    """`n` jobs written straight into the store, like a board with history: every status, three priorities, distinct
-    times, some with dependencies, a completed event for most finished ones."""
-    ids = []
-    for i in range(n):
-        tid = f't_{start + i:07d}'
-        status = (
-            rnd.choice(STATUSES)
-            if not team
-            else rnd.choice(['team_queued', 'team_running', 'done', 'cancelled'])
+def seed_jobs(root, count, first_number, team=''):
+    """Writes `count` jobs straight into the store, like a board with a history: every status,
+    three priorities, distinct times, some dependencies, a completed event for most finished ones.
+
+    The random draws happen in a fixed order, so the same seed always builds the same board."""
+    written = []
+    for index in range(count):
+        job_id = f't_{first_number + index:07d}'
+        status = rng.choice(TEAM_STATUSES if team else STATUSES)
+        created = NOW - 90 * DAY + (first_number + index) * 7.0 + rng.random()
+        updated = created + rng.uniform(1, 80 * DAY if status == 'archived' else 3600)
+        title = f'{rng.choice(TITLES)} {index % 9}/{index % 12 + 1}'
+        priority = rng.choice([1, 2, 2, 3])
+        source = rng.choice(SOURCES)
+        result = 'result ' * rng.randint(0, 5)
+        row = (
+            job_id,
+            root,
+            title,
+            task_store.norm_title(title),
+            'do ' + title,
+            priority,
+            status,
+            source,
+            result,
+            json.dumps({'n': index}),
+            created,
+            updated,
+            'team' if team else '',
+            team,
+            index + 1,
         )
-        created = NOW - 90 * 86400 + (start + i) * 7.0 + rnd.random()
-        updated = created + rnd.uniform(1, 80 * 86400 if status == 'archived' else 3600)
-        title = f"{rnd.choice(['Daily revenue report', 'Reply to customers', 'Check the ads', 'Weekly plan'])} {i % 9}/{i % 12 + 1}"
+        db.execute(INSERT_JOB, row)
         db.execute(
-            """INSERT INTO tasks (id, brain_root, title, normalized_title, intent, priority, status, created_by, result,
-                                  metadata_json, created_at, updated_at, lane, team_id, team_seq)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                tid,
-                root,
-                title,
-                TS.norm_title(title),
-                'do ' + title,
-                rnd.choice([1, 2, 2, 3]),
-                status,
-                rnd.choice(SOURCES),
-                'result ' * rnd.randint(0, 5),
-                json.dumps({'n': i}),
-                created,
-                updated,
-                'team' if team else '',
-                team,
-                i + 1,
-            ),
+            'INSERT INTO task_events(task_id, event_type, message, created_at) '
+            "VALUES (?, 'created', '', ?)",
+            (job_id, created),
         )
-        db.execute(
-            "INSERT INTO task_events(task_id, event_type, message, created_at) VALUES (?, 'created', '', ?)",
-            (tid, created),
-        )
-        if status in ('done', 'archived', 'review') and i % 5:
-            for k in range(1 + (i % 7 == 0)):
+        if status in ('done', 'archived', 'review') and index % 5:
+            completions = 1 + (index % 7 == 0)
+            for back in range(completions):
                 db.execute(
                     'INSERT INTO task_events(task_id, event_type, message, metadata_json, created_at) '
                     "VALUES (?, 'completed', 'done', ?, ?)",
-                    (tid, json.dumps({'run_seconds': 5 + k}), updated - k),
+                    (job_id, json.dumps({'run_seconds': 5 + back}), updated - back),
                 )
-        if ids and i % 6 == 0:
-            for dep in rnd.sample(ids, min(len(ids), rnd.randint(1, 3))):
-                db.execute('INSERT OR IGNORE INTO task_dependencies VALUES (?, ?)', (tid, dep))
-        ids.append(tid)
+        if written and index % 6 == 0:
+            how_many = min(len(written), rng.randint(1, 3))
+            for parent in rng.sample(written, how_many):
+                db.execute(
+                    'INSERT OR IGNORE INTO task_dependencies VALUES (?, ?)', (job_id, parent)
+                )
+        written.append(job_id)
     db.commit()
-    return ids
+    return written
 
 
-for r in (A, B):
-    store.ensure_board(r)
-ids_a = fill(A, 1500, 0)
-ids_b = fill(B, 400, 10_000)
-fill(A, 300, 20_000, team='tm_one')
-fill(B, 120, 30_000, team='tm_two')
-
-# ───────────── the queries the new reads replaced, word for word ─────────────
+for root in (BRAIN_A, BRAIN_B):
+    store.ensure_board(root)
+seed_jobs(BRAIN_A, 1500, 0)
+seed_jobs(BRAIN_B, 400, 10_000)
+seed_jobs(BRAIN_A, 300, 20_000, team='tm_one')
+seed_jobs(BRAIN_B, 120, 30_000, team='tm_two')
 
 
-def old_rev(root):
-    row = db.execute(
-        "SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), 0) AS u FROM tasks WHERE brain_root=? AND lane<>'team'",
+# ---- reference: the queries the new reads replaced ----
+NOT_TEAM = "lane<>'team'"
+
+
+def reference_fingerprint(root):
+    totals = db.execute(
+        'SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), 0) AS u FROM tasks '
+        f'WHERE brain_root=? AND {NOT_TEAM}',
         (root,),
     ).fetchone()
     board = db.execute(
         'SELECT orchestration, updated_at FROM boards WHERE brain_root=?', (root,)
     ).fetchone()
-    b = f"{board['orchestration']}:{board['updated_at']}" if board else ''
-    return f"{int(row['n'])}:{float(row['u']):.6f}:{b}"
+    board_part = f"{board['orchestration']}:{board['updated_at']}" if board else ''
+    return f"{int(totals['n'])}:{float(totals['u']):.6f}:{board_part}"
 
 
-def old_counts(root):
-    return {
-        r['status']: int(r['n'])
-        for r in db.execute(
-            "SELECT status, COUNT(*) AS n FROM tasks WHERE brain_root=? AND lane<>'team' GROUP BY status",
-            (root,),
-        ).fetchall()
-    }
-
-
-def old_deps(tid):
-    return [
-        str(d[0])
-        for d in db.execute(
-            'SELECT depends_on_id FROM task_dependencies WHERE task_id=? ORDER BY depends_on_id',
-            (tid,),
-        ).fetchall()
-    ]
-
-
-def old_list(root, include_archived, limit):
-    sql = "SELECT id FROM tasks WHERE brain_root=? AND lane<>'team'"
-    if not include_archived:
-        sql += " AND status <> 'archived'"
-    sql += ' ORDER BY priority, created_at LIMIT ?'
-    return [r[0] for r in db.execute(sql, (root, max(1, min(5000, int(limit))))).fetchall()]
-
-
-def old_history(root, hist):
-    return [
-        r[0]
-        for r in db.execute(
-            """SELECT id FROM tasks WHERE brain_root=? AND lane<>'team' AND status IN ('done', 'cancelled')
-           ORDER BY updated_at DESC LIMIT ?""",
-            (root, hist + 1),
-        ).fetchall()
-    ]
-
-
-def old_health(root=None):
-    where = " WHERE lane<>'team'" + (' AND brain_root=?' if root else '')
-    args = (root,) if root else ()
+def reference_counts(root):
     rows = db.execute(
-        f'SELECT status, COUNT(*) AS n FROM tasks{where} GROUP BY status', args
+        f'SELECT status, COUNT(*) AS n FROM tasks WHERE brain_root=? AND {NOT_TEAM} GROUP BY status',
+        (root,),
     ).fetchall()
-    recent = db.execute(
+    return {row['status']: int(row['n']) for row in rows}
+
+
+def reference_deps(job_id):
+    rows = db.execute(
+        'SELECT depends_on_id FROM task_dependencies WHERE task_id=? ORDER BY depends_on_id',
+        (job_id,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def reference_list(root, include_archived, limit):
+    query = f'SELECT id FROM tasks WHERE brain_root=? AND {NOT_TEAM}'
+    if not include_archived:
+        query += " AND status <> 'archived'"
+    query += ' ORDER BY priority, created_at LIMIT ?'
+    capped = max(1, min(5000, int(limit)))
+    return [row[0] for row in db.execute(query, (root, capped)).fetchall()]
+
+
+def reference_history(root, history_limit):
+    rows = db.execute(
+        f'SELECT id FROM tasks WHERE brain_root=? AND {NOT_TEAM} '
+        "AND status IN ('done', 'cancelled') ORDER BY updated_at DESC LIMIT ?",
+        (root, history_limit + 1),
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def reference_health(root=None):
+    where = f' WHERE {NOT_TEAM}' + (' AND brain_root=?' if root else '')
+    params = (root,) if root else ()
+    by_status = db.execute(
+        f'SELECT status, COUNT(*) AS n FROM tasks{where} GROUP BY status', params
+    ).fetchall()
+    finished_today = db.execute(
         f"SELECT COUNT(*) AS n FROM tasks{where} AND status='done' AND updated_at>=?",
-        (*args, time.time() - 86400),
+        (*params, time.time() - DAY),
     ).fetchone()
-    counts = {s: 0 for s in TS.VALID_STATUS}
-    counts.update({str(r['status']): int(r['n']) for r in rows})
-    return {'counts': counts, 'completed_24h': int(recent['n'])}
+    counts = dict.fromkeys(task_store.VALID_STATUS, 0)
+    counts.update({str(row['status']): int(row['n']) for row in by_status})
+    return {'counts': counts, 'completed_24h': int(finished_today['n'])}
 
 
-def old_open_texts():
+def reference_open_texts():
     rows = db.execute(
         'SELECT title, intent, metadata_json FROM tasks '
         "WHERE status NOT IN ('done', 'cancelled', 'archived')"
     ).fetchall()
-    return sorted(' '.join(str(x or '') for x in r) for r in rows)
+    return sorted(' '.join(str(part or '') for part in row) for row in rows)
 
 
-def old_done_events(root):
+def reference_completed_events(root):
     return int(
         db.execute(
-            """SELECT COUNT(*) FROM task_events e JOIN tasks t ON t.id = e.task_id
-           WHERE t.brain_root = ? AND COALESCE(t.lane, '') <> 'team' AND e.event_type = 'completed'""",
+            'SELECT COUNT(*) FROM task_events e JOIN tasks t ON t.id = e.task_id '
+            "WHERE t.brain_root = ? AND COALESCE(t.lane, '') <> 'team' "
+            "AND e.event_type = 'completed'",
             (root,),
         ).fetchone()[0]
     )
 
 
-def counts_right(where):
-    """The kept totals equal a fresh count of the jobs and of their completed events, for every brain."""
+def totals_match(after):
+    """The kept totals equal a fresh count of jobs and of completed events, for every brain."""
     kept = {
-        (r[0], r[1]): int(r[2])
-        for r in db.execute('SELECT brain_root, status, n FROM board_counts').fetchall()
+        (row[0], row[1]): int(row[2])
+        for row in db.execute('SELECT brain_root, status, n FROM board_counts').fetchall()
     }
-    real = {
-        (r[0], r[1]): int(r[2])
-        for r in db.execute(
-            "SELECT brain_root, status, COUNT(*) FROM tasks WHERE lane<>'team' GROUP BY brain_root, status"
+    fresh = {
+        (row[0], row[1]): int(row[2])
+        for row in db.execute(
+            f'SELECT brain_root, status, COUNT(*) FROM tasks WHERE {NOT_TEAM} '
+            'GROUP BY brain_root, status'
         ).fetchall()
     }
-    done = {
-        r[0]: int(r[1])
-        for r in db.execute('SELECT brain_root, n FROM board_done_events').fetchall()
+    kept_events = {
+        row[0]: int(row[1])
+        for row in db.execute('SELECT brain_root, n FROM board_done_events').fetchall()
     }
-    roots = {r[0] for r in db.execute('SELECT DISTINCT brain_root FROM tasks').fetchall()} | set(
-        done
-    )
-    bad = [r for r in roots if done.get(r, 0) != old_done_events(r)]
+    roots = {row[0] for row in db.execute('SELECT DISTINCT brain_root FROM tasks').fetchall()}
+    roots |= set(kept_events)
+    off = [root for root in roots if kept_events.get(root, 0) != reference_completed_events(root)]
     check(
-        f'the kept totals equal a fresh count after {where}',
-        kept == real and not bad,
+        f'the kept totals equal a fresh count after {after}',
+        kept == fresh and not off,
         {
             'counts': {
-                k: (kept.get(k), real.get(k))
-                for k in set(kept) | set(real)
-                if kept.get(k) != real.get(k)
+                key: (kept.get(key), fresh.get(key))
+                for key in set(kept) | set(fresh)
+                if kept.get(key) != fresh.get(key)
             },
-            'events': {r: (done.get(r, 0), old_done_events(r)) for r in bad},
+            'events': {
+                root: (kept_events.get(root, 0), reference_completed_events(root)) for root in off
+            },
         },
     )
 
 
-# ───────────── 1. every read equals the query it replaced ─────────────
+def ids(jobs):
+    return [job['id'] for job in jobs]
+
+
+# ---- 1. each read equals the query it replaced ----
 print('\n1. the board reads equal the queries they replaced')
-counts_right('the fill')
-for root, name in ((A, 'A'), (B, 'B'), (str(Path(_STATE) / 'none'), 'an empty brain')):
+totals_match('the fill')
+for root, name in ((BRAIN_A, 'A'), (BRAIN_B, 'B'), (str(state_dir / 'none'), 'an empty brain')):
     check(
         f'{name}: the fingerprint is the old fingerprint',
-        store.board_rev(root) == old_rev(root),
-        (store.board_rev(root), old_rev(root)),
+        store.board_rev(root) == reference_fingerprint(root),
+        (store.board_rev(root), reference_fingerprint(root)),
     )
-    check(f'{name}: health equals the old count', store.health(root) == old_health(root))
-    for hist in (1, 20, 500):
-        got = store.board_lists(root, history_limit=hist)
-        want_hist = old_history(root, hist)
+    check(f'{name}: health equals the old count', store.health(root) == reference_health(root))
+    for history_limit in (1, 20, 500):
+        lists = store.board_lists(root, history_limit=history_limit)
+        expected_history = reference_history(root, history_limit)
         check(
-            f'{name}: the newest {hist} finished jobs, and whether more exist',
-            [t['id'] for t in got['history']] == want_hist[:hist]
-            and got['history_more'] == (len(want_hist) > hist),
+            f'{name}: the newest {history_limit} finished jobs, and whether more exist',
+            ids(lists['history']) == expected_history[:history_limit]
+            and lists['history_more'] == (len(expected_history) > history_limit),
         )
-        check(f'{name}: the board totals (history {hist})', got['counts'] == old_counts(root))
         check(
-            f'{name}: every listed job carries its dependencies (history {hist})',
-            all(t['deps'] == old_deps(t['id']) for t in got['open'] + got['history']),
+            f'{name}: the board totals (history {history_limit})',
+            lists['counts'] == reference_counts(root),
         )
-    for arch in (False, True):
+        check(
+            f'{name}: every listed job carries its dependencies (history {history_limit})',
+            all(
+                job['deps'] == reference_deps(job['id']) for job in lists['open'] + lists['history']
+            ),
+        )
+    for archived in (False, True):
         for limit in (1, 37, 500, 5000):
-            got = store.list_tasks(root, include_archived=arch, limit=limit)
+            listed = store.list_tasks(root, include_archived=archived, limit=limit)
             check(
-                f'{name}: list_tasks(archived={arch}, limit={limit}) is the old list, in the old order',
-                [t['id'] for t in got] == old_list(root, arch, limit),
-                len(got),
+                f'{name}: list_tasks(archived={archived}, limit={limit}) is the old list, in the old order',
+                ids(listed) == reference_list(root, archived, limit),
+                len(listed),
             )
             if limit == 500:
                 check(
-                    f'{name}: each listed job has the dependencies a query per job returned (archived={arch})',
-                    all(t['deps'] == old_deps(t['id']) for t in got),
+                    f'{name}: each listed job has the dependencies a query per job returned '
+                    f'(archived={archived})',
+                    all(job['deps'] == reference_deps(job['id']) for job in listed),
                 )
-check('health of every brain together equals the old count', store.health() == old_health())
+check('health of every brain together equals the old count', store.health() == reference_health())
 check(
     'the open job texts are the ones the old read returned, team lane included',
-    sorted(store.open_task_texts()) == old_open_texts() and len(old_open_texts()) > 100,
+    sorted(store.open_task_texts()) == reference_open_texts() and len(reference_open_texts()) > 100,
 )
-for root in (A, B):
+for root in (BRAIN_A, BRAIN_B):
     check(
         'the count of completed events equals the join it stands in for',
-        store.done_event_count(root) == old_done_events(root) > 0,
-        (store.done_event_count(root), old_done_events(root)),
+        store.done_event_count(root) == reference_completed_events(root) > 0,
+        (store.done_event_count(root), reference_completed_events(root)),
     )
     ok_events = [
-        e for e in task_stats.kanban_events(store, root, 0, time.time() + 60) if e['status'] == 'ok'
+        event
+        for event in task_stats.kanban_events(store, root, 0, time.time() + 60)
+        if event['status'] == 'ok'
     ]
     check(
         "and equals the number of 'ok' events the stats read builds",
@@ -312,418 +341,452 @@ for root in (A, B):
     )
 check('a brain with no job has no completed event', store.done_event_count('nowhere') == 0)
 
-# repeat_hints: the same rows as the plain query, read along the new index
-HINT_FROM = NOW - 90 * 86400 + 2000  # inside the filled range, so the time bound cuts some jobs off
-rows_new = db.execute(
-    """SELECT id FROM tasks INDEXED BY idx_tasks_board_created WHERE brain_root=? AND lane<>'team' AND created_at>=?
-       AND (created_by IN ('user','chat','voice') OR created_by LIKE 'bot:%') ORDER BY created_at DESC LIMIT 300""",
-    (A, HINT_FROM),
+# repeat_hints: the same rows as the plain query, read along the new index.
+HINT_SINCE = NOW - 90 * DAY + 2000  # inside the seeded range, so the time bound cuts some jobs off
+HINT_SCAN = (
+    "SELECT id FROM tasks {index} WHERE brain_root=? AND lane<>'team' AND created_at>=? "
+    "AND (created_by IN ('user','chat','voice') OR created_by LIKE 'bot:%') "
+    'ORDER BY created_at DESC LIMIT 300'
+)
+along_index = db.execute(
+    HINT_SCAN.format(index='INDEXED BY idx_tasks_board_created'), (BRAIN_A, HINT_SINCE)
 ).fetchall()
-rows_old = db.execute(
-    """SELECT id FROM tasks NOT INDEXED WHERE brain_root=? AND lane<>'team' AND created_at>=?
-       AND (created_by IN ('user','chat','voice') OR created_by LIKE 'bot:%') ORDER BY created_at DESC LIMIT 300""",
-    (A, HINT_FROM),
-).fetchall()
+full_scan = db.execute(HINT_SCAN.format(index='NOT INDEXED'), (BRAIN_A, HINT_SINCE)).fetchall()
 check(
     'the hint scan reads the same 300 newest jobs along its index',
-    [r[0] for r in rows_new] == [r[0] for r in rows_old] and len(rows_old) == 300,
+    [row[0] for row in along_index] == [row[0] for row in full_scan] and len(full_scan) == 300,
 )
-check('repeat_hints still answers', isinstance(store.repeat_hints(A), list))
+check('repeat_hints still answers', isinstance(store.repeat_hints(BRAIN_A), list))
 
-# ───────────── 2. the totals follow every write ─────────────
+
+def run_sql(statement, params=()):
+    db.execute(statement, params)
+    db.commit()
+
+
+# ---- 2. the totals follow every write ----
 print('\n2. the kept totals follow every kind of write')
-C = str(Path(_STATE) / 'brains' / 'c')
-t1 = store.enqueue(C, 'First job', 'do it')
-t2 = store.enqueue(C, 'Second job', 'do it', deps=[t1], status='todo')
-t3 = store.enqueue(C, 'Third job', 'do it')
-counts_right('enqueue')
-job = store.claim(t1, 'w1')
-counts_right('claim')
-check('a job was claimed', bool(job))
-store.complete(job['id'], 'w1', 'the result')
-counts_right('complete')
-check('one completed event is counted for the brain', store.done_event_count(C) == 1)
-store.promote_dependencies(C)
-counts_right('promote_dependencies')
-job2 = store.claim(t3, 'w1')
-store.block(job2['id'], 'w1', 'needs_input', 'which week?')
-counts_right('block')
-store.answer(job2['id'], 'this week')
-counts_right('answer')
-t4 = store.enqueue(C, 'Fourth job', 'do it')
-store.move(t4, 'cancelled')
-counts_right('move')
-job3 = store.claim(t2, 'w1')
-check('the job whose parent finished was promoted and claimed', bool(job3))
-store.cancel_running(t2)
-counts_right('cancel_running')
-team_job, _made = store.enqueue_team(C, 'tm_c', 'A team job', 'do it', source_ref='m1')
-counts_right('a team job (never counted on the board)')
+BRAIN_C = brain('c')
+first = store.enqueue(BRAIN_C, 'First job', 'do it')
+second = store.enqueue(BRAIN_C, 'Second job', 'do it', deps=[first], status='todo')
+third = store.enqueue(BRAIN_C, 'Third job', 'do it')
+totals_match('enqueue')
+claimed_first = store.claim(first, 'w1')
+totals_match('claim')
+check('a job was claimed', bool(claimed_first))
+store.complete(claimed_first['id'], 'w1', 'the result')
+totals_match('complete')
+check('one completed event is counted for the brain', store.done_event_count(BRAIN_C) == 1)
+store.promote_dependencies(BRAIN_C)
+totals_match('promote_dependencies')
+claimed_third = store.claim(third, 'w1')
+store.block(claimed_third['id'], 'w1', 'needs_input', 'which week?')
+totals_match('block')
+store.answer(claimed_third['id'], 'this week')
+totals_match('answer')
+fourth = store.enqueue(BRAIN_C, 'Fourth job', 'do it')
+store.move(fourth, 'cancelled')
+totals_match('move')
+claimed_second = store.claim(second, 'w1')
+check('the job whose parent finished was promoted and claimed', bool(claimed_second))
+store.cancel_running(second)
+totals_match('cancel_running')
+store.enqueue_team(BRAIN_C, 'tm_c', 'A team job', 'do it', source_ref='m1')
+totals_match('a team job (never counted on the board)')
 check(
-    'the team job is not in the board totals', 'team_queued' not in store.board_lists(C)['counts']
+    'the team job is not in the board totals',
+    'team_queued' not in store.board_lists(BRAIN_C)['counts'],
 )
-db.execute(
+run_sql(
     "UPDATE tasks SET updated_at=? WHERE brain_root=? AND status IN ('done','cancelled')",
-    (NOW - 10 * 86400, C),
+    (NOW - 10 * DAY, BRAIN_C),
 )
-db.commit()
-archived = store.archive_old_terminal(C, 3.0)
-counts_right(f'archive_old_terminal ({archived} archived)')
+archived_count = store.archive_old_terminal(BRAIN_C, 3.0)
+totals_match(f'archive_old_terminal ({archived_count} archived)')
 check(
     'the finished jobs past the cutoff were archived',
-    archived >= 2 and store.board_lists(C)['counts'].get('archived') == archived,
+    archived_count >= 2 and store.board_lists(BRAIN_C)['counts'].get('archived') == archived_count,
 )
 check(
     'the completed event is still counted after its job was archived',
-    store.done_event_count(C) == 1,
+    store.done_event_count(BRAIN_C) == 1,
 )
-# writes that do not go through this module
-db.execute('UPDATE tasks SET brain_root=? WHERE id=?', (B, job['id']))
-db.commit()
-counts_right('a job moved to another brain by plain SQL')
-check('its completed event moved with it', store.done_event_count(C) == 0)
-db.execute("UPDATE tasks SET lane='team' WHERE id=?", (job['id'],))
-db.commit()
-counts_right('a job moved into the team lane by plain SQL')
-db.execute("UPDATE tasks SET lane='', brain_root=? WHERE id=?", (C, job['id']))
+# Writes that do not go through the module.
+moved_id = claimed_first['id']
+run_sql('UPDATE tasks SET brain_root=? WHERE id=?', (BRAIN_B, moved_id))
+totals_match('a job moved to another brain by plain SQL')
+check('its completed event moved with it', store.done_event_count(BRAIN_C) == 0)
+run_sql("UPDATE tasks SET lane='team' WHERE id=?", (moved_id,))
+totals_match('a job moved into the team lane by plain SQL')
+db.execute("UPDATE tasks SET lane='', brain_root=? WHERE id=?", (BRAIN_C, moved_id))
 db.execute(
     "INSERT INTO task_events(task_id, event_type, created_at) VALUES (?, 'completed', ?)",
-    (job['id'], NOW),
+    (moved_id, NOW),
 )
-db.execute(
+run_sql(
     "INSERT INTO task_events(task_id, event_type, created_at) VALUES ('t_gone', 'completed', ?)",
     (NOW,),
 )
-db.commit()
-counts_right('events added by plain SQL, one of them for a job that does not exist')
-db.execute(
-    "UPDATE task_events SET event_type='progress' WHERE id=(SELECT MAX(id) FROM task_events WHERE task_id=?)",
-    (job['id'],),
+totals_match('events added by plain SQL, one of them for a job that does not exist')
+run_sql(
+    "UPDATE task_events SET event_type='progress' "
+    'WHERE id=(SELECT MAX(id) FROM task_events WHERE task_id=?)',
+    (moved_id,),
 )
-db.commit()
-counts_right('an event that stopped being a completed one')
-db.execute('DELETE FROM tasks WHERE id=?', (job['id'],))  # its events are left behind
-db.commit()
-counts_right('a job deleted with its events left behind')
-db.execute('DELETE FROM task_events WHERE task_id=?', (job['id'],))
-db.commit()
-counts_right('those events deleted afterwards')
-purged = store.purge_terminal(A, statuses=('archived', 'cancelled'))
-counts_right(f'purge_terminal ({purged} jobs)')
-check('the fingerprint follows the purge', store.board_rev(A) == old_rev(A))
-cleared = store.clear_board(B)
-counts_right(f'clear_board ({cleared} jobs)')
+totals_match('an event that stopped being a completed one')
+run_sql('DELETE FROM tasks WHERE id=?', (moved_id,))  # its events stay behind
+totals_match('a job deleted with its events left behind')
+run_sql('DELETE FROM task_events WHERE task_id=?', (moved_id,))
+totals_match('those events deleted afterwards')
+purged = store.purge_terminal(BRAIN_A, statuses=('archived', 'cancelled'))
+totals_match(f'purge_terminal ({purged} jobs)')
+check(
+    'the fingerprint follows the purge', store.board_rev(BRAIN_A) == reference_fingerprint(BRAIN_A)
+)
+cleared = store.clear_board(BRAIN_B)
+totals_match(f'clear_board ({cleared} jobs)')
 check(
     'list_tasks after the clear is the old list',
-    [t['id'] for t in store.list_tasks(B, True, 5000)] == old_list(B, True, 5000),
+    ids(store.list_tasks(BRAIN_B, True, 5000)) == reference_list(BRAIN_B, True, 5000),
 )
 
-# left behind, then rebuilt on the next open
+# Fallen behind, then rebuilt at the next open.
 store.close()
-raw = sqlite3.connect(str(Path(_STATE) / 'kanban.sqlite3'))
-raw.execute('DROP TRIGGER board_counts_ins')
-raw.execute(
-    "INSERT INTO tasks (id, brain_root, title, normalized_title, created_at, updated_at) VALUES ('t_raw', ?, 'x', 'x', 1, 1)",
-    (C,),
+direct = sqlite3.connect(str(KANBAN_DB))
+direct.execute('DROP TRIGGER board_counts_ins')
+direct.execute(
+    'INSERT INTO tasks (id, brain_root, title, normalized_title, created_at, updated_at) '
+    "VALUES ('t_raw', ?, 'x', 'x', 1, 1)",
+    (BRAIN_C,),
 )
-raw.commit()
-raw.close()
-store = TS.TaskStore(Path(_STATE) / 'kanban.sqlite3')
+direct.commit()
+direct.close()
+store = task_store.TaskStore(KANBAN_DB)
 db = store._db
-counts_right('a start that found a trigger missing (rebuilt)')
+totals_match('a start that found a trigger missing (rebuilt)')
 check('a second start leaves the totals alone', store._board_count_schema() is False)
-db.execute("UPDATE board_counts SET n=n+5 WHERE brain_root=? AND status='archived'", (A,))
-db.execute("INSERT INTO board_counts VALUES ('ghost', 'done', 4)")
-db.commit()
+db.execute("UPDATE board_counts SET n=n+5 WHERE brain_root=? AND status='archived'", (BRAIN_A,))
+run_sql("INSERT INTO board_counts VALUES ('ghost', 'done', 4)")
 check('totals that no longer add up are rebuilt', store._board_count_schema() is True)
 db.commit()
-counts_right('that rebuild')
+totals_match('that rebuild')
 
-# ───────────── 3. the work does not grow with the history ─────────────
+# ---- 3. the work does not grow with the history ----
 print('\n3. the cost does not follow the finished jobs')
 
 
-def steps(fn):
-    """How many virtual-machine steps SQLite ran inside `fn` (thousands)."""
-    n = [0]
-    db.set_progress_handler(lambda: n.__setitem__(0, n[0] + 1) or 0, 1000)
+def vm_steps(action):
+    """Thousands of SQLite virtual-machine steps spent inside `action`."""
+    ticks = [0]
+
+    def tick():
+        ticks[0] += 1
+        return 0
+
+    db.set_progress_handler(tick, 1000)
     try:
-        fn()
+        action()
     finally:
         db.set_progress_handler(None, 0)
-    return n[0]
+    return ticks[0]
 
 
-D = str(Path(_STATE) / 'brains' / 'd')
-store.ensure_board(D)
+BRAIN_D = brain('d')
+store.ensure_board(BRAIN_D)
 
 
-def add_old(n, start):
+def add_archived(count, first_number):
+    rows = [
+        (
+            f't_old{first_number + n:07d}',
+            BRAIN_D,
+            f'Old job {first_number + n}',
+            f'old job {first_number + n}',
+            NOW - DAY * 200 + first_number + n,
+            NOW - DAY * 100 + first_number + n,
+        )
+        for n in range(count)
+    ]
     db.executemany(
-        """INSERT INTO tasks (id, brain_root, title, normalized_title, priority, status, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 2, 'archived', 'loop:x', ?, ?)""",
-        [
-            (
-                f't_old{start + i:07d}',
-                D,
-                f'Old job {start + i}',
-                f'old job {start + i}',
-                NOW - 86400 * 200 + start + i,
-                NOW - 86400 * 100 + start + i,
-            )
-            for i in range(n)
-        ],
+        'INSERT INTO tasks (id, brain_root, title, normalized_title, priority, status, created_by, '
+        "created_at, updated_at) VALUES (?, ?, ?, ?, 2, 'archived', 'loop:x', ?, ?)",
+        rows,
     )
     db.commit()
 
 
-for i in range(60):
-    store.enqueue(D, f'Open job number {i}', 'do it', dedupe_title=False)
-for tid in [
-    r[0] for r in db.execute('SELECT id FROM tasks WHERE brain_root=? LIMIT 25', (D,)).fetchall()
-]:
-    store.move(tid, 'done')
-add_old(5000, 0)
-reads = {
-    'the fingerprint': lambda: store.board_rev(D),
-    'the board lists': lambda: store.board_lists(D, history_limit=20),
-    'health': lambda: store.health(D),
-    'the hint scan': lambda: store.repeat_hints(D),
-    'the jobs still shown': lambda: store.list_tasks(D),
+for n in range(60):
+    store.enqueue(BRAIN_D, f'Open job number {n}', 'do it', dedupe_title=False)
+first_25 = db.execute('SELECT id FROM tasks WHERE brain_root=? LIMIT 25', (BRAIN_D,)).fetchall()
+for (job_id,) in first_25:
+    store.move(job_id, 'done')
+add_archived(5000, 0)
+READS = {
+    'the fingerprint': lambda: store.board_rev(BRAIN_D),
+    'the board lists': lambda: store.board_lists(BRAIN_D, history_limit=20),
+    'health': lambda: store.health(BRAIN_D),
+    'the hint scan': lambda: store.repeat_hints(BRAIN_D),
+    'the jobs still shown': lambda: store.list_tasks(BRAIN_D),
     'the open job texts': lambda: store.open_task_texts(),
-    'a new job (the title check)': lambda: store.enqueue(D, f'Fresh job {time.time()}', 'x'),
-    'the archive pass': lambda: store.archive_old_terminal(D, 3.0),
+    'a new job (the title check)': lambda: store.enqueue(BRAIN_D, f'Fresh job {time.time()}', 'x'),
+    'the archive pass': lambda: store.archive_old_terminal(BRAIN_D, 3.0),
 }
-small = {k: steps(fn) for k, fn in reads.items()}
-before = store.board_rev(D)
-add_old(15000, 5000)
-big = {k: steps(fn) for k, fn in reads.items()}
-for k in reads:
+cost_small = {name: vm_steps(action) for name, action in READS.items()}
+fingerprint_before = store.board_rev(BRAIN_D)
+add_archived(15000, 5000)
+cost_large = {name: vm_steps(action) for name, action in READS.items()}
+for name in READS:
     check(
-        f'{k}: no more work with four times the archived jobs ({small[k]}k -> {big[k]}k steps)',
-        big[k] <= small[k] + 3,
+        f'{name}: no more work with four times the archived jobs '
+        f'({cost_small[name]}k -> {cost_large[name]}k steps)',
+        cost_large[name] <= cost_small[name] + 3,
     )
 check(
     'the fingerprint did change when jobs were added',
-    store.board_rev(D) != before and store.board_rev(D) == old_rev(D),
+    store.board_rev(BRAIN_D) != fingerprint_before
+    and store.board_rev(BRAIN_D) == reference_fingerprint(BRAIN_D),
 )
-plan = ' '.join(
-    r[3]
-    for r in db.execute(
-        """EXPLAIN QUERY PLAN SELECT id FROM tasks INDEXED BY idx_tasks_board_status
-       WHERE brain_root=? AND normalized_title=? AND lane<>'team' AND status IN ('todo','triage') ORDER BY created_at LIMIT 1""",
-        (D, 'x'),
+title_check_plan = ' '.join(
+    row[3]
+    for row in db.execute(
+        'EXPLAIN QUERY PLAN SELECT id FROM tasks INDEXED BY idx_tasks_board_status '
+        "WHERE brain_root=? AND normalized_title=? AND lane<>'team' AND status IN ('todo','triage') "
+        'ORDER BY created_at LIMIT 1',
+        (BRAIN_D, 'x'),
     ).fetchall()
 )
-check('the title check stays on the status index', 'idx_tasks_board_status' in plan, plan)
+check(
+    'the title check stays on the status index',
+    'idx_tasks_board_status' in title_check_plan,
+    title_check_plan,
+)
 
-# ───────────── 4. the mirror file ─────────────
+# ---- 4. the mirror file ----
 print('\n4. the mirror file is the same document')
-import tasks as tasks_mod  # noqa: E402
 
 
-class _Deps:
+class FileWriter:
     @staticmethod
     def atomic_write_text(path, text):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(text, encoding='utf-8')
 
 
-feat = tasks_mod.TasksFeature.__new__(tasks_mod.TasksFeature)
-feat.store, feat.deps = store, _Deps()
-feat._legacy_path = lambda root: Path(root) / 'Naota' / 'kanban.json'
+feature = tasks.TasksFeature.__new__(tasks.TasksFeature)
+feature.store = store
+feature.deps = FileWriter()
+feature._legacy_path = lambda root: Path(root) / 'Naota' / 'kanban.json'
 
 
-def old_log(task_ids):
-    """The log lines of the mirror as they were built from whole events (list_events_bulk)."""
-    events = store.list_events_bulk(task_ids, 20)
-    return {
-        tid: [
-            {
-                'ts': time.strftime(
-                    '%Y-%m-%d %H:%M', time.localtime(float(e.get('created_at') or 0))
-                ),
-                'msg': e.get('message') or e.get('event_type') or '',
-            }
-            for e in events.get(tid, [])
-        ]
-        for tid in task_ids
-    }
+def mirror_of(root):
+    return (Path(root) / 'Naota' / 'kanban.json').read_text(encoding='utf-8')
 
 
-# A board under the mirror's limit: every job, as list_tasks gives them.
-feat._snapshot_locked(A)
-text = (Path(A) / 'Naota' / 'kanban.json').read_text(encoding='utf-8')
-doc = json.loads(text)
+def reference_log(job_ids):
+    """The mirror's log lines as they used to be built from whole events (list_events_bulk)."""
+    events = store.list_events_bulk(job_ids, 20)
+
+    def line(event):
+        stamp = time.localtime(float(event.get('created_at') or 0))
+        message = event.get('message') or event.get('event_type') or ''
+        return {'ts': time.strftime('%Y-%m-%d %H:%M', stamp), 'msg': message}
+
+    return {job_id: [line(event) for event in events.get(job_id, [])] for job_id in job_ids}
+
+
+# A board under the mirror limit: every job, as list_tasks returns them.
+feature._snapshot_locked(BRAIN_A)
+mirror_text = mirror_of(BRAIN_A)
+mirror = json.loads(mirror_text)
 check(
     'the mirror parses, with the same keys in the same order',
-    list(doc) == ['schema', 'source', 'orchestration', 'tasks', 'updated']
-    and doc['schema'] == 2
-    and doc['source'] == 'kanban.sqlite3'
-    and isinstance(doc['updated'], float),
+    list(mirror) == ['schema', 'source', 'orchestration', 'tasks', 'updated']
+    and mirror['schema'] == 2
+    and mirror['source'] == 'kanban.sqlite3'
+    and isinstance(mirror['updated'], float),
 )
-want = store.list_tasks(A, include_archived=True, limit=5000)
+expected_jobs = store.list_tasks(BRAIN_A, include_archived=True, limit=5000)
 check(
     'it holds the jobs list_tasks returns, in that order, each with its log',
-    [t['id'] for t in doc['tasks']] == [t['id'] for t in want]
-    and len(want) > 500
-    and all('log' in t and 'normalized_title' not in t for t in doc['tasks']),
+    ids(mirror['tasks']) == ids(expected_jobs)
+    and len(expected_jobs) > 500
+    and all('log' in job and 'normalized_title' not in job for job in mirror['tasks']),
 )
-check('one job per line', len(text.splitlines()) == len(doc['tasks']) + 2)
-logs = old_log([t['id'] for t in want])
+check('one job per line', len(mirror_text.splitlines()) == len(mirror['tasks']) + 2)
+expected_logs = reference_log(ids(expected_jobs))
 check(
     "each job's log lines are the ones built from whole events",
-    all(t['log'] == logs[t['id']] for t in doc['tasks'])
-    and sum(len(t['log']) for t in doc['tasks']) > len(want),
+    all(job['log'] == expected_logs[job['id']] for job in mirror['tasks'])
+    and sum(len(job['log']) for job in mirror['tasks']) > len(expected_jobs),
 )
+without_log = [
+    {key: value for key, value in job.items() if key != 'log'} for job in mirror['tasks']
+]
+listed_plain = [
+    {key: value for key, value in job.items() if key != 'normalized_title'} for job in expected_jobs
+]
 check(
     'apart from the log, each job is the job list_tasks returns',
-    [{k: v for k, v in t.items() if k != 'log'} for t in doc['tasks']]
-    == json.loads(
-        json.dumps([{k: v for k, v in t.items() if k != 'normalized_title'} for t in want])
-    ),
+    without_log == json.loads(json.dumps(listed_plain)),
 )
 
-# a board with more jobs than the mirror holds. The list by priority then age is then the
-# OLDEST jobs, so the mirror of a brain with a long history held thousands of archived jobs and none of the work in
-# hand. It now holds every job not archived, and fills what is left with the most recently archived ones.
-feat.MIRROR_LIMIT = 300
-feat._snapshot_locked(D)
-big_doc = json.loads((Path(D) / 'Naota' / 'kanban.json').read_text(encoding='utf-8'))
-got_ids = [t['id'] for t in big_doc['tasks']]
-shown = [t['id'] for t in store.list_tasks(D, include_archived=False, limit=300)]
-newest_archived = [
-    r[0]
-    for r in db.execute(
-        "SELECT id FROM tasks WHERE brain_root=? AND status='archived' AND lane<>'team' ORDER BY updated_at DESC LIMIT ?",
-        (D, 300 - len(shown)),
+# A board with more jobs than the mirror holds. Ordering by priority then age then gives the
+# OLDEST jobs, so a brain with a long history mirrored thousands of archived jobs and none of the
+# work at hand. It now holds every job not archived and fills the rest with the most recently
+# archived ones.
+feature.MIRROR_LIMIT = 300
+feature._snapshot_locked(BRAIN_D)
+large_mirror = json.loads(mirror_of(BRAIN_D))
+mirrored = ids(large_mirror['tasks'])
+not_archived = ids(store.list_tasks(BRAIN_D, include_archived=False, limit=300))
+latest_archived = [
+    row[0]
+    for row in db.execute(
+        "SELECT id FROM tasks WHERE brain_root=? AND status='archived' AND lane<>'team' "
+        'ORDER BY updated_at DESC LIMIT ?',
+        (BRAIN_D, 300 - len(not_archived)),
     ).fetchall()
 ]
 check(
     'a board past the limit: the mirror is full, and no larger',
-    len(got_ids) == 300 == len(set(got_ids)),
+    len(mirrored) == 300 == len(set(mirrored)),
 )
-check('it holds every job not archived', 0 < len(shown) < 300 and set(shown) <= set(got_ids))
+check(
+    'it holds every job not archived',
+    0 < len(not_archived) < 300 and set(not_archived) <= set(mirrored),
+)
 check(
     'and fills the rest with the most recently archived jobs',
-    set(got_ids) - set(shown) == set(newest_archived),
+    set(mirrored) - set(not_archived) == set(latest_archived),
 )
-check(
-    'still by priority, then age',
-    [(t['priority'], t['created_at']) for t in big_doc['tasks']]
-    == sorted((t['priority'], t['created_at']) for t in big_doc['tasks']),
-)
+order_keys = [(job['priority'], job['created_at']) for job in large_mirror['tasks']]
+check('still by priority, then age', order_keys == sorted(order_keys))
 check(
     'the oldest jobs of the board, which the list by age starts with, are not what it holds',
-    got_ids != [t['id'] for t in store.list_tasks(D, include_archived=True, limit=300)],
+    mirrored != ids(store.list_tasks(BRAIN_D, include_archived=True, limit=300)),
 )
-feat.MIRROR_LIMIT = 2
-feat._snapshot_locked(D)
+feature.MIRROR_LIMIT = 2
+feature._snapshot_locked(BRAIN_D)
 check(
     'a limit below the jobs not archived keeps the first of those, as the board orders them',
-    [
-        t['id']
-        for t in json.loads((Path(D) / 'Naota' / 'kanban.json').read_text(encoding='utf-8'))[
-            'tasks'
-        ]
-    ]
-    == shown[:2],
+    ids(json.loads(mirror_of(BRAIN_D))['tasks']) == not_archived[:2],
 )
-del feat.MIRROR_LIMIT
+del feature.MIRROR_LIMIT
 
-# ───────────── 5. a team is read once for all of its members ─────────────
+# ---- 5. a team is read once for all its members ----
 print('\n5. the jobs of every assistant: one read per team')
-teams = team_store.TeamStore(Path(_STATE) / 'team.sqlite3')
-ROOT = C
-members = [('ag_1', 'one'), ('ag_2', 'two'), ('ag_3', 'three')]
-made = []
-for n in range(4):
+teams = team_store.TeamStore(state_dir / 'team.sqlite3')
+TEAM_BRAIN = BRAIN_C
+MEMBERS = [('ag_1', 'one'), ('ag_2', 'two'), ('ag_3', 'three')]
+STEP_KINDS = ('plan', 'work', 'help')
+team_ids = []
+for team_number in range(4):
     team = teams.create_team(
-        ROOT, f'Team {n}', '', f'sess{n}', members=members[: 2 + n % 2], leader_key='ag_1'
+        TEAM_BRAIN,
+        f'Team {team_number}',
+        '',
+        f'sess{team_number}',
+        members=MEMBERS[: 2 + team_number % 2],
+        leader_key='ag_1',
     )
-    made.append(team['team_id'])
-    for j in range(6):
-        tid, _ = store.enqueue_team(
-            ROOT,
+    team_ids.append(team['team_id'])
+    for job_number in range(6):
+        job_id, _ = store.enqueue_team(
+            TEAM_BRAIN,
             team['team_id'],
-            f'Team {n} job {j}',
+            f'Team {team_number} job {job_number}',
             'do it',
-            source_ref=f'm{n}{j}',
-            assignee_key=members[j % 2][0],
+            source_ref=f'm{team_number}{job_number}',
+            assignee_key=MEMBERS[job_number % 2][0],
             coordinator_key='ag_1',
         )
-        for seq, kind in enumerate(('plan', 'work', 'help')[: 1 + j % 3]):
-            teams.add_step(tid, team['team_id'], kind, members[(j + seq) % 3][0], 1, 'b', [])
-        if j < 3:
-            claimed = store.claim_team_next(team['team_id'], 'w', max_running=None)
-            if claimed and j < 2:
-                store.team_finish(claimed['id'], 'done')
-some = [
-    r[0]
-    for r in db.execute(
-        "SELECT id FROM tasks WHERE lane='team' AND brain_root=?", (ROOT,)
+        for seq, kind in enumerate(STEP_KINDS[: 1 + job_number % 3]):
+            member_key = MEMBERS[(job_number + seq) % 3][0]
+            teams.add_step(job_id, team['team_id'], kind, member_key, 1, 'b', [])
+        if job_number < 3:
+            picked = store.claim_team_next(team['team_id'], 'w', max_running=None)
+            if picked and job_number < 2:
+                store.team_finish(picked['id'], 'done')
+team_job_ids = [
+    row[0]
+    for row in db.execute(
+        "SELECT id FROM tasks WHERE lane='team' AND brain_root=?", (TEAM_BRAIN,)
     ).fetchall()
 ]
-bulk = teams.steps_of(some + ['t_none', some[0]])
+bulk_steps = teams.steps_of(team_job_ids + ['t_none', team_job_ids[0]])
 check(
     'steps_of returns for each job what steps returns, in order',
-    all(bulk[t] == teams.steps(t) for t in some)
-    and bulk['t_none'] == []
-    and sum(map(len, bulk.values())) > 20,
+    all(bulk_steps[job_id] == teams.steps(job_id) for job_id in team_job_ids)
+    and bulk_steps['t_none'] == []
+    and sum(map(len, bulk_steps.values())) > 20,
 )
 
 
-class Counting:
-    def __init__(self, inner):
-        self.inner, self.calls = inner, {}
+class CallCounter:
+    """Wraps a store and counts calls per method name."""
+
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
+        self.calls = {}
 
     def __getattr__(self, name):
-        fn = getattr(self.inner, name)
+        method = getattr(self.wrapped, name)
 
-        def call(*a, **k):
+        def counted(*args, **kwargs):
             self.calls[name] = self.calls.get(name, 0) + 1
-            return fn(*a, **k)
+            return method(*args, **kwargs)
 
-        return call
+        return counted
 
 
-agents = {'one': 'ag_1', 'two': 'ag_2', 'three': 'ag_3'}
-plain = {
-    slug: agent_jobs.collect(
-        key, slug, ROOT, teams=teams, tasks=store, limit=100, resolve=False, now=NOW
+ASSISTANTS = {'one': 'ag_1', 'two': 'ag_2', 'three': 'ag_3'}
+
+
+def jobs_page(key, slug, team_source, task_source, **extra):
+    return agent_jobs.collect(
+        key,
+        slug,
+        TEAM_BRAIN,
+        teams=team_source,
+        tasks=task_source,
+        limit=100,
+        resolve=False,
+        now=NOW,
+        **extra,
     )
-    for slug, key in agents.items()
-}
-ct, cs = Counting(teams), Counting(store)
-memo = {}
-shared = {
-    slug: agent_jobs.collect(
-        key, slug, ROOT, teams=ct, tasks=cs, limit=100, resolve=False, now=NOW, team_memo=memo
-    )
-    for slug, key in agents.items()
+
+
+separate = {slug: jobs_page(key, slug, teams, store) for slug, key in ASSISTANTS.items()}
+counted_teams, counted_tasks = CallCounter(teams), CallCounter(store)
+shared_memo = {}
+together = {
+    slug: jobs_page(key, slug, counted_teams, counted_tasks, team_memo=shared_memo)
+    for slug, key in ASSISTANTS.items()
 }
 check(
     'the jobs of each assistant are the same with the shared read',
-    plain == shared and sum(p['total'] for p in plain.values()) > 20,
-    {s: (plain[s]['total'], shared[s]['total']) for s in agents},
+    separate == together and sum(page['total'] for page in separate.values()) > 20,
+    {slug: (separate[slug]['total'], together[slug]['total']) for slug in ASSISTANTS},
 )
 check(
     "each team's queue and history were read once, not once per member",
-    cs.calls.get('team_queue') == len(made) and cs.calls.get('team_history') == len(made),
-    cs.calls,
+    counted_tasks.calls.get('team_queue') == len(team_ids)
+    and counted_tasks.calls.get('team_history') == len(team_ids),
+    counted_tasks.calls,
 )
 check(
     'the steps of every job of every team came in one read, not one per team or per job',
-    ct.calls.get('steps_of') == 1 and 'steps' not in ct.calls,
-    ct.calls,
+    counted_teams.calls.get('steps_of') == 1 and 'steps' not in counted_teams.calls,
+    counted_teams.calls,
 )
-counts = agent_jobs.active_counts(agents, ROOT, teams=teams, tasks=store, now=NOW)
-want_counts = {}
-for slug, key in agents.items():
-    got = agent_jobs.collect(
+active = agent_jobs.active_counts(ASSISTANTS, TEAM_BRAIN, teams=teams, tasks=store, now=NOW)
+ACTIVE_KEYS = ('running', 'needs_you', 'waiting')
+expected_active = {}
+for slug, key in ASSISTANTS.items():
+    page_counts = agent_jobs.collect(
         key,
         slug,
-        ROOT,
+        TEAM_BRAIN,
         teams=teams,
         tasks=store,
         history=False,
@@ -732,123 +795,132 @@ for slug, key in agents.items():
         done_since=NOW - agent_jobs.DONE_FRESH,
         kanban_rows=[],
     )['counts']
-    if got['running'] or got['needs_you'] or got['waiting'] or got['done']:
-        want_counts[slug] = {k: got[k] for k in ('running', 'needs_you', 'waiting')}
+    if any(page_counts[name] for name in (*ACTIVE_KEYS, 'done')):
+        expected_active[slug] = {name: page_counts[name] for name in ACTIVE_KEYS}
+reported_active = {
+    slug: {name: numbers[name] for name in ACTIVE_KEYS} for slug, numbers in active.items()
+}
 check(
     'active_counts gives each assistant the counts of its own page',
-    {s: {k: c[k] for k in ('running', 'needs_you', 'waiting')} for s, c in counts.items()}
-    == want_counts
-    and want_counts,
-    (counts, want_counts),
+    reported_active == expected_active and expected_active,
+    (active, expected_active),
 )
 
 
-class OneByOne:
-    """A team store without the bulk read (an older double): the per-job read still serves."""
+class WithoutBulkRead:
+    """A team store lacking the bulk read (an older stand-in): the per-job read still serves."""
 
-    def __init__(self, inner):
-        self.inner = inner
+    def __init__(self, wrapped):
+        self.wrapped = wrapped
 
     def __getattr__(self, name):
         if name == 'steps_of':
             raise AttributeError(name)
-        return getattr(self.inner, name)
+        return getattr(self.wrapped, name)
 
 
 check(
     'a team store that only has the per-job read gives the same jobs',
-    agent_jobs.collect(
-        'ag_1', 'one', ROOT, teams=OneByOne(teams), tasks=store, limit=100, resolve=False, now=NOW
-    )
-    == plain['one'],
+    jobs_page('ag_1', 'one', WithoutBulkRead(teams), store) == separate['one'],
 )
 
-# ───────────── 6. the team search ─────────────
+# ---- 6. the team search ----
 print('\n6. the team search')
-ss = sessions_mod.SessionStore(os.environ['NAOTA_SESSIONS_DB'])
+session_store = sessions.SessionStore(os.environ['NAOTA_SESSIONS_DB'])
 
 
-def old_fold(text):
-    s = unicodedata.normalize('NFD', str(text or ''))
-    s = ''.join(ch for ch in s if unicodedata.category(ch) != 'Mn')
-    return s.replace('đ', 'd').replace('Đ', 'D').casefold()
+def reference_fold(text):
+    decomposed = unicodedata.normalize('NFD', str(text or ''))
+    stripped = ''.join(ch for ch in decomposed if unicodedata.category(ch) != 'Mn')
+    return stripped.replace('đ', 'd').replace('Đ', 'D').casefold()
 
 
-def old_search(session_id, query, limit=50, scan_max=20000, batch=2000):
-    """The search as it was: a walk by id, every message folded for every word."""
-    words = [w for w in old_fold(query).split() if w]
+PAGE_FIRST = 'SELECT id, content FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?'
+PAGE_NEXT = (
+    'SELECT id, content FROM messages WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT ?'
+)
+
+
+def reference_search(session_id, query, limit=50, scan_max=20000, batch=2000):
+    """The search as it used to be: a walk by id, every message folded for every word."""
+    words = [word for word in reference_fold(query).split() if word]
     if not words:
         return []
-    want = max(1, min(int(limit), 200))
+    wanted = max(1, min(int(limit), 200))
     hits, cursor, scanned = [], None, 0
-    conn = sqlite3.connect(os.environ['NAOTA_SESSIONS_DB'])
-    while len(hits) < want and scanned < scan_max:
-        n = max(1, min(int(batch), int(scan_max) - scanned))
+    connection = sqlite3.connect(os.environ['NAOTA_SESSIONS_DB'])
+    while len(hits) < wanted and scanned < scan_max:
+        size = max(1, min(int(batch), int(scan_max) - scanned))
         if cursor is None:
-            rows = conn.execute(
-                'SELECT id, content FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT ?',
-                (session_id, n),
-            ).fetchall()
+            page = connection.execute(PAGE_FIRST, (session_id, size)).fetchall()
         else:
-            rows = conn.execute(
-                'SELECT id, content FROM messages WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT ?',
-                (session_id, cursor, n),
-            ).fetchall()
-        if not rows:
+            page = connection.execute(PAGE_NEXT, (session_id, cursor, size)).fetchall()
+        if not page:
             break
-        for r in rows:
-            if all(w in old_fold(r[1] or '') for w in words):
-                hits.append(int(r[0]))
-                if len(hits) >= want:
+        for message_id, content in page:
+            if all(word in reference_fold(content or '') for word in words):
+                hits.append(int(message_id))
+                if len(hits) >= wanted:
                     break
-        scanned += len(rows)
-        cursor = int(rows[-1][0])
-    conn.close()
+        scanned += len(page)
+        cursor = int(page[-1][0])
+    connection.close()
     return hits
 
 
-samples = [
+def random_character():
+    """One character from a spread of scripts. The draws run in a fixed order for the seed."""
+    latin = rng.randint(32, 0x24F)
+    combining = rng.randint(0x300, 0x36F)
+    vietnamese = rng.randint(0x1E00, 0x1EFF)
+    other_scripts = rng.randint(0x590, 0xFFF)
+    hangul = rng.randint(0xAC00, 0xD7A3)
+    astral_or_ascii = rng.randint(0x10000, 0x1FFFF) if rng.random() < 0.2 else rng.randint(97, 122)
+    variation_or_space = rng.randint(0xE0100, 0xE01EF) if rng.random() < 0.05 else 32
+    pool = [
+        latin,
+        combining,
+        vietnamese,
+        other_scripts,
+        hangul,
+        astral_or_ascii,
+        variation_or_space,
+    ]
+    return chr(rng.choice(pool))
+
+
+def random_text():
+    length = rng.randint(1, 50)
+    return ''.join(random_character() for _ in range(length))
+
+
+fold_samples = [
     '',
     None,
     123,
     'abc DEF',
     'Việt Nam ĐẶNG đường',
-    'é ấ ß İ straße',
-    'tiếng Việṭ̀ 😀 ｆｕｌｌ',
-    '́ͅa-]\\^',
+    'é ấ ß İ straße',
+    'tiếng Việṭ̀ 😀 ｆｕｌｌ',
+    '́ͅa-]\\^',
     'a\U000e0100b\U0001e130c',
     '한국어 कि',
-    'x́\U0001f600ỳ',
+    'x́\U0001f600ỳ',
 ]
-for _ in range(3000):
-    samples.append(
-        ''.join(
-            chr(
-                rnd.choice(
-                    [
-                        rnd.randint(32, 0x24F),
-                        rnd.randint(0x300, 0x36F),
-                        rnd.randint(0x1E00, 0x1EFF),
-                        rnd.randint(0x590, 0xFFF),
-                        rnd.randint(0xAC00, 0xD7A3),
-                        rnd.randint(0x10000, 0x1FFFF)
-                        if rnd.random() < 0.2
-                        else rnd.randint(97, 122),
-                        rnd.randint(0xE0100, 0xE01EF) if rnd.random() < 0.05 else 32,
-                    ]
-                )
-            )
-            for _ in range(rnd.randint(1, 50))
-        )
-    )
-wrong = [s for s in samples if sessions_mod.SessionStore.fold_text(s) != old_fold(s)]
+fold_samples += [random_text() for _ in range(3000)]
+mismatched = [
+    sample
+    for sample in fold_samples
+    if sessions.SessionStore.fold_text(sample) != reference_fold(sample)
+]
 check(
-    f'fold_text gives the old result on {len(samples)} texts (accents, other scripts, emoji, marks past the BMP)',
-    not wrong,
-    repr(wrong[:2]),
+    f'fold_text gives the old result on {len(fold_samples)} texts '
+    '(accents, other scripts, emoji, marks past the BMP)',
+    not mismatched,
+    repr(mismatched[:2]),
 )
 
-WORDS = [
+CHAT_WORDS = [
     'doanh thu',
     'quảng cáo',
     'khách hàng',
@@ -860,22 +932,27 @@ WORDS = [
     'kế hoạch',
     '😀',
 ]
-sid = ss.create_session(brain='brain', channel='team:tm_s', title='Search')
-other = ss.create_session(brain='brain', channel='team:tm_o', title='Other')
-for i in range(900):
-    text = ' '.join(rnd.choice(WORDS) for _ in range(rnd.randint(2, 7))) + (
-        f' mã{i}' if i % 50 == 0 else ''
-    )
-    ss.append_team_message(
-        sid,
-        'assistant' if i % 3 else 'user',
+searched = session_store.create_session(brain='brain', channel='team:tm_s', title='Search')
+neighbour = session_store.create_session(brain='brain', channel='team:tm_o', title='Other')
+for n in range(900):
+    word_count = rng.randint(2, 7)
+    text = ' '.join(rng.choice(CHAT_WORDS) for _ in range(word_count))
+    if n % 50 == 0:
+        text += f' mã{n}'
+    from_agent = bool(n % 3)
+    session_store.append_team_message(
+        searched,
+        'assistant' if from_agent else 'user',
         text,
-        author_kind='agent' if i % 3 else 'owner',
-        author_ref='ag_1' if i % 3 else '',
+        author_kind='agent' if from_agent else 'owner',
+        author_ref='ag_1' if from_agent else '',
     )
-    if i % 4 == 0:
-        ss.append_team_message(other, 'user', 'doanh thu ' + text, author_kind='owner')
-for q in (
+    if n % 4 == 0:
+        session_store.append_team_message(
+            neighbour, 'user', 'doanh thu ' + text, author_kind='owner'
+        )
+
+QUERIES = (
     'doanh thu',
     'DOANH THU',
     'don hang',
@@ -888,40 +965,49 @@ for q in (
     'ke hoach quang cao khach hang',
     '   ',
     'z',
-):
-    for limit, scan, batch in ((50, 20000, 2000), (5, 20000, 7), (200, 300, 64), (3, 10, 4)):
-        got = [m['id'] for m in ss.team_search(sid, q, limit=limit, scan_max=scan, batch=batch)]
-        want_ids = old_search(sid, q, limit=limit, scan_max=scan, batch=batch)
-        if got != want_ids:
-            check(
-                f'search {q!r} (limit {limit}, scan {scan}, batch {batch}) returns the old hits in the old order',
-                False,
-                (got[:5], want_ids[:5]),
-            )
+)
+SEARCH_SHAPES = ((50, 20000, 2000), (5, 20000, 7), (200, 300, 64), (3, 10, 4))
+for query in QUERIES:
+    mismatch = None
+    for limit, scan, batch in SEARCH_SHAPES:
+        found = ids(
+            session_store.team_search(searched, query, limit=limit, scan_max=scan, batch=batch)
+        )
+        expected = reference_search(searched, query, limit=limit, scan_max=scan, batch=batch)
+        if found != expected:
+            mismatch = (limit, scan, batch, found, expected)
             break
+    if mismatch:
+        limit, scan, batch, found, expected = mismatch
+        check(
+            f'search {query!r} (limit {limit}, scan {scan}, batch {batch}) returns the old hits '
+            'in the old order',
+            False,
+            (found[:5], expected[:5]),
+        )
     else:
-        check(f'search {q!r} returns the old hits in the old order, under four limits', True)
-check('a search finds something', len(ss.team_search(sid, 'doanh thu')) == 50)
-plan = ' '.join(
-    r[3]
-    for r in sqlite3.connect(os.environ['NAOTA_SESSIONS_DB'])
+        check(f'search {query!r} returns the old hits in the old order, under four limits', True)
+check('a search finds something', len(session_store.team_search(searched, 'doanh thu')) == 50)
+walk_plan = ' '.join(
+    row[3]
+    for row in sqlite3.connect(os.environ['NAOTA_SESSIONS_DB'])
     .execute(
-        'EXPLAIN QUERY PLAN SELECT id, content, ts FROM messages WHERE session_id = ? AND (ts < ? OR (ts = ? AND id < ?)) '
-        'ORDER BY ts DESC, id DESC LIMIT ?',
-        (sid, 1.0, 1.0, 1, 10),
+        'EXPLAIN QUERY PLAN SELECT id, content, ts FROM messages WHERE session_id = ? '
+        'AND (ts < ? OR (ts = ? AND id < ?)) ORDER BY ts DESC, id DESC LIMIT ?',
+        (searched, 1.0, 1.0, 1, 10),
     )
     .fetchall()
 )
 check(
     'a batch of the walk follows the index, with no sort of the whole chat',
-    'idx_messages_session' in plan and 'TEMP B-TREE' not in plan,
-    plan,
+    'idx_messages_session' in walk_plan and 'TEMP B-TREE' not in walk_plan,
+    walk_plan,
 )
 
 print()
-if fails:
-    print(f'{len(fails)} FAILED:')
-    for f in fails:
-        print('  - ' + f)
+if failed:
+    print(f'{len(failed)} FAILED:')
+    for label in failed:
+        print('  - ' + label)
     sys.exit(1)
 print('ALL OK')

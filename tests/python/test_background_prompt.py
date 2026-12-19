@@ -1,19 +1,22 @@
-"""Background jobs on an API-key engine carry a short rule set instead of CLAUDE.md (token saving, phase 3, 2026-11-18).
+"""Background jobs on an API-key engine send a short rule set instead of CLAUDE.md
+(token saving, phase 3, 2026-11-18).
 
-Owner, 18/11/2026, chose option 2: a Kanban job, loop or reminder on an API key sends `background_prompt.CONTRACT` in
-place of CLAUDE.md, at the saving levels, for a share of jobs first. Checked here:
-  1. CLAUDE.md has not changed since the contract was checked against it (a new rule must be read first).
-  2. Only the CLAUDE.md head is swapped; the rest of the prompt, an assistant's role included, stays byte for byte.
-  3. Only Kanban jobs, loops and reminders; learning, workflows, teams and side work keep their prompt.
-  4. The switches: Off level, env, the share of jobs; one Kanban job always gets the same variant.
-  5. The contract keeps the rules about acting, and no em dash.
-  6. Wired into the API background engine only; subscription engines are untouched.
-  7. The real background prompt starts with CLAUDE.md, so the swap happens in practice.
+On 18/11/2026 the owner picked option 2: a Kanban job, loop or reminder on an API key sends
+`background_prompt.CONTRACT` where CLAUDE.md would go, at the saving levels, for a share of jobs
+to begin with. What is checked:
+  1. CLAUDE.md is unchanged since the contract was compared with it (a new rule gets read first).
+  2. Only the CLAUDE.md head is replaced; the rest of the prompt, an assistant's role included,
+     stays byte for byte.
+  3. Only Kanban jobs, loops and reminders; learning, workflows, teams and side work keep theirs.
+  4. The switches: the Off level, the env variable, the share of jobs; one Kanban job always
+     lands on the same variant.
+  5. The contract keeps the rules about acting, and has no em dash.
+  6. Only the API background engine is wired to it; subscription engines are untouched.
+  7. The real background prompt begins with CLAUDE.md, so the swap does happen in practice.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import ROOT, SERVER  # noqa: E402  (also puts server/ on sys.path)
 import hashlib
-import json
 import os
 import tempfile
 from unittest.mock import patch
@@ -21,136 +24,163 @@ from unittest.mock import patch
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-bgp-')
 os.environ.pop('NAOTA_BG_LEAN_PROMPT', None)
 
+import background_prompt  # noqa: E402
 import config as cfg  # noqa: E402
-import background_prompt as bp  # noqa: E402
 
-fails = []
-
-
-def check(name, ok, extra=None):
-    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok or extra is None else f'  [{extra}]'))
-    if not ok:
-        fails.append(name)
+failed = []
 
 
-# ───────────────────────── 1. CLAUDE.md reviewed ─────────────────────────
-_sha = hashlib.sha256((ROOT / 'CLAUDE.md').read_bytes()).hexdigest()
+def check(label, passed, detail=None):
+    suffix = '' if passed or detail is None else f'  [{detail}]'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed.append(label)
+
+
+def lean_env(value):
+    return patch.dict(os.environ, {'NAOTA_BG_LEAN_PROMPT': value})
+
+
+# ---- 1. CLAUDE.md has been reviewed ----
+current_hash = hashlib.sha256((ROOT / 'CLAUDE.md').read_bytes()).hexdigest()
 check(
     'CLAUDE.md is the one the background contract was checked against '
-    '(it changed: read the new rule, carry it into background_prompt.CONTRACT if a background job needs it, then set '
-    'REVIEWED_CLAUDE_MD_SHA256 to the new hash)',
-    _sha == bp.REVIEWED_CLAUDE_MD_SHA256,
-    _sha,
+    '(it changed: read the new rule, carry it into background_prompt.CONTRACT if a background '
+    'job needs it, then set REVIEWED_CLAUDE_MD_SHA256 to the new hash)',
+    current_hash == background_prompt.REVIEWED_CLAUDE_MD_SHA256,
+    current_hash,
 )
 
-# ───────────────────────── 2. only the CLAUDE.md head is swapped ─────────────────────────
-HEAD = bp.claude_md()
-check('CLAUDE.md is read', len(HEAD) > 20_000, len(HEAD))
-TAIL = '\n\n# === HỒ SƠ NGƯỜI DÙNG ===\nprofile\n\n# === NGÔN NGỮ ===\nlang rules\n\n# Persona\nYou are Lan.'
-full = HEAD + TAIL
-lean = bp.lean(full)
-check('the lean prompt is the contract plus the rest, byte for byte', lean == bp.CONTRACT + TAIL)
+# ---- 2. only the CLAUDE.md head is replaced ----
+claude_md = background_prompt.claude_md()
+check('CLAUDE.md is read', len(claude_md) > 20_000, len(claude_md))
+rest_of_prompt = (
+    '\n\n# === HỒ SƠ NGƯỜI DÙNG ===\nprofile\n\n# === NGÔN NGỮ ===\nlang rules\n\n'
+    '# Persona\nYou are Lan.'
+)
+full_prompt = claude_md + rest_of_prompt
+short_prompt = background_prompt.CONTRACT + rest_of_prompt
 check(
-    'a prompt not starting with CLAUDE.md is left alone',
-    bp.lean('You are Lan, an assistant.\n' + HEAD) is None,
+    'the lean prompt is the contract plus the rest, byte for byte',
+    background_prompt.lean(full_prompt) == short_prompt,
 )
-check('an empty prompt is left alone', bp.lean('') is None)
+check(
+    'a prompt that does not start with CLAUDE.md is left alone',
+    background_prompt.lean('You are Lan, an assistant.\n' + claude_md) is None,
+)
+check('an empty prompt is left alone', background_prompt.lean('') is None)
 
-# ───────────────────────── 3. which jobs ─────────────────────────
-with patch.dict(os.environ, {'NAOTA_BG_LEAN_PROMPT': '1'}):
-    for tag in (
-        'dispatch:t_1:execute',
-        'dispatch:t_1:specifier',
-        'reminder',
-        'reminder:r_9',
-        'loop',
-        'loop-main',
-    ):
+# ---- 3. which jobs ----
+SHORTENED_TAGS = (
+    'dispatch:t_1:execute',
+    'dispatch:t_1:specifier',
+    'reminder',
+    'reminder:r_9',
+    'loop',
+    'loop-main',
+)
+KEPT_TAGS = (
+    'learn',
+    'curator',
+    'workflow',
+    'team',
+    'next-prompt',
+    'reply-policy',
+    'ingest',
+    'habit-coach',
+    'auto-background',
+    'gh-review',
+    'aux',
+    '',
+)
+with lean_env('1'):
+    for tag in SHORTENED_TAGS:
         check(
             f"job '{tag}' gets the short rules",
-            bp.for_api(full, tag, 'job text') == bp.CONTRACT + TAIL,
+            background_prompt.for_api(full_prompt, tag, 'job text') == short_prompt,
         )
-    for tag in (
-        'learn',
-        'curator',
-        'workflow',
-        'team',
-        'next-prompt',
-        'reply-policy',
-        'ingest',
-        'habit-coach',
-        'auto-background',
-        'gh-review',
-        'aux',
-        '',
-    ):
-        check(f"'{tag or 'no tag'}' keeps its prompt", bp.for_api(full, tag, 'job text') == full)
+    for tag in KEPT_TAGS:
+        check(
+            f"'{tag or 'no tag'}' keeps its prompt",
+            background_prompt.for_api(full_prompt, tag, 'job text') == full_prompt,
+        )
     check(
         "a Kanban job given to an assistant keeps the assistant's role",
-        bp.for_api(full, 'dispatch:t_2:execute').endswith('# Persona\nYou are Lan.'),
+        background_prompt.for_api(full_prompt, 'dispatch:t_2:execute').endswith(
+            '# Persona\nYou are Lan.'
+        ),
     )
 
 
-# ───────────────────────── 4. the switches ─────────────────────────
+# ---- 4. the switches ----
+def update_runtime_settings(change):
+    settings = cfg.read_settings()
+    change(settings.setdefault('context_runtime', {}))
+    cfg.write_settings(settings)
+
+
 def set_level(level, source='user'):
-    s = cfg.read_settings()
-    s.setdefault('context_runtime', {})['preset_choice'] = {'level': level, 'source': source}
-    cfg.write_settings(s)
+    update_runtime_settings(
+        lambda runtime: runtime.__setitem__('preset_choice', {'level': level, 'source': source})
+    )
 
 
-def set_bps(bps):
-    s = cfg.read_settings()
-    s.setdefault('context_runtime', {})['background_prompt'] = {'allocation_basis_points': bps}
-    cfg.write_settings(s)
+def set_share(basis_points):
+    update_runtime_settings(
+        lambda runtime: runtime.__setitem__(
+            'background_prompt', {'allocation_basis_points': basis_points}
+        )
+    )
+
+
+def loop_prompt():
+    return background_prompt.for_api(full_prompt, 'loop')
+
+
+def kanban_tags(count):
+    return [f'dispatch:t_{index}:execute' for index in range(count)]
 
 
 set_level('max')
-with patch.dict(os.environ, {'NAOTA_BG_LEAN_PROMPT': '0'}):
-    check('NAOTA_BG_LEAN_PROMPT=0 keeps the full prompt', bp.for_api(full, 'loop') == full)
+with lean_env('0'):
+    check('NAOTA_BG_LEAN_PROMPT=0 keeps the full prompt', loop_prompt() == full_prompt)
 set_level('off')
-with patch.dict(os.environ, {'NAOTA_BG_LEAN_PROMPT': '1'}):
+with lean_env('1'):
     check(
         'the Off saving level keeps the full prompt, even with the env on',
-        bp.for_api(full, 'loop') == full,
+        loop_prompt() == full_prompt,
     )
 set_level('off', source='auto')
-with patch.dict(os.environ, {'NAOTA_BG_LEAN_PROMPT': '1'}):
-    check("only the owner's own choice of Off counts", bp.for_api(full, 'loop') != full)
+with lean_env('1'):
+    check("only the owner's own choice of Off counts", loop_prompt() != full_prompt)
 set_level('saving')
-set_bps(0)
+set_share(0)
 check(
     'a share of 0 keeps every job full',
-    all(bp.for_api(full, f'dispatch:t_{i}:execute') == full for i in range(200)),
+    all(background_prompt.for_api(full_prompt, tag) == full_prompt for tag in kanban_tags(200)),
 )
-set_bps(10_000)
+set_share(10_000)
 check(
     'a share of 100% makes every job short',
-    all(bp.for_api(full, f'dispatch:t_{i}:execute') != full for i in range(200)),
+    all(background_prompt.for_api(full_prompt, tag) != full_prompt for tag in kanban_tags(200)),
 )
-s = cfg.read_settings()
-s['context_runtime'].pop('background_prompt', None)
-cfg.write_settings(s)
-_share = sum(bp.assigned(f'dispatch:t_{i}:execute') for i in range(4000)) / 4000
-check('by default about 10% of jobs', 0.07 <= _share <= 0.13, _share)
+update_runtime_settings(lambda runtime: runtime.pop('background_prompt', None))
+share = sum(background_prompt.assigned(tag) for tag in kanban_tags(4000)) / 4000
+check('by default about 10% of jobs', 0.07 <= share <= 0.13, share)
+one_job_phases = ('specifier', 'execute', 'accept', 'execute')
 check(
     'one Kanban job gets the same variant on every run (specifier, execute, retries)',
-    len({bp.assigned(f'dispatch:t_77:{x}') for x in ('specifier', 'execute', 'accept', 'execute')})
-    == 1,
+    len({background_prompt.assigned(f'dispatch:t_77:{phase}') for phase in one_job_phases}) == 1,
 )
+loop_text = 'Mỗi vòng: kiểm tra đơn POS mới' + ('.' * 400)
 check(
     'one loop gets the same variant every iteration',
-    len(
-        {
-            bp.assigned('loop', 'Mỗi vòng: kiểm tra đơn POS mới' + ('.' * 400) + str(i))
-            for i in range(20)
-        }
-    )
-    == 1,
+    len({background_prompt.assigned('loop', loop_text + str(index)) for index in range(20)}) == 1,
 )
 
-# ───────────────────────── 5. the contract ─────────────────────────
-C = bp.CONTRACT
-for need, why in [
+# ---- 5. the contract ----
+contract = background_prompt.CONTRACT
+REQUIRED_IN_CONTRACT = (
     ('`full`', 'permission level full'),
     ('`auto`', 'permission level auto'),
     ('`suggest`', 'permission level suggest'),
@@ -181,49 +211,60 @@ for need, why in [
     ('memory/facts/', 'memory rules'),
     ('U+2014', 'the em dash ban'),
     ('NGÔN NGỮ', 'language follows the block'),
-]:
-    check(f'the contract keeps: {why}', need in C, need)
-check('the contract has no em or en dash', chr(0x2014) not in C and chr(0x2013) not in C)
-check('the contract is far shorter than CLAUDE.md', len(C) < 0.35 * len(HEAD), (len(C), len(HEAD)))
+)
+for phrase, purpose in REQUIRED_IN_CONTRACT:
+    check(f'the contract keeps: {purpose}', phrase in contract, phrase)
+check(
+    'the contract has no em or en dash',
+    chr(0x2014) not in contract and chr(0x2013) not in contract,
+)
+check(
+    'the contract is far shorter than CLAUDE.md',
+    len(contract) < 0.35 * len(claude_md),
+    (len(contract), len(claude_md)),
+)
 
-# ───────────────────────── 6. wiring ─────────────────────────
-_aux = (SERVER / 'aux_engine.py').read_text(encoding='utf-8')
+# ---- 6. wiring ----
+aux_source = (SERVER / 'aux_engine.py').read_text(encoding='utf-8')
 check(
     'the API background engine sends the result of for_api',
-    "system_text = background_prompt.for_api(self.system_prompt or '', self.tag, prompt)" in _aux,
+    "system_text = background_prompt.for_api(self.system_prompt or '', self.tag, prompt)"
+    in aux_source,
 )
 check(
     'and nothing else in aux_engine calls it (subscription engines keep CLAUDE.md)',
-    _aux.count('for_api(') == 1,
+    aux_source.count('for_api(') == 1,
 )
 
-# ───────────────────────── 7. in practice ─────────────────────────
+# ---- 7. in practice ----
 import main  # noqa: E402
 
-_real = main._background_system_prompt('brain')
-check('the real background prompt starts with CLAUDE.md', _real.startswith(HEAD))
-_short = bp.lean(_real)
+real_prompt = main._background_system_prompt('brain')
+check('the real background prompt starts with CLAUDE.md', real_prompt.startswith(claude_md))
+shortened = background_prompt.lean(real_prompt)
 check(
     'so the swap happens, and it saves more than half',
-    _short is not None and len(_short) < 0.5 * len(_real),
-    (len(_real), len(_short or '')),
+    shortened is not None and len(shortened) < 0.5 * len(real_prompt),
+    (len(real_prompt), len(shortened or '')),
 )
 check(
-    'everything after CLAUDE.md stays', _short is not None and _short.endswith(_real[len(HEAD) :])
+    'everything after CLAUDE.md stays',
+    shortened is not None and shortened.endswith(real_prompt[len(claude_md) :]),
 )
 
-set_bps(10_000)
-before = (bp.stats().get('loop') or {}).get('runs', 0)
-bp.for_api(_real, 'loop', 'x')
-row = bp.stats().get('loop') or {}
+set_share(10_000)
+runs_before = (background_prompt.stats().get('loop') or {}).get('runs', 0)
+background_prompt.for_api(real_prompt, 'loop', 'x')
+tally = background_prompt.stats().get('loop') or {}
+saved_chars = tally.get('chars_full', 0) - tally.get('chars_sent', 0)
 check(
     'a short run is tallied with what it saved',
-    row.get('runs') == before + 1 and row.get('chars_full', 0) - row.get('chars_sent', 0) > 15_000,
-    row,
+    tally.get('runs') == runs_before + 1 and saved_chars > 15_000,
+    tally,
 )
 
 print()
-if fails:
-    print(f'{len(fails)} FAIL')
+if failed:
+    print(f'{len(failed)} FAIL')
     raise SystemExit(1)
 print('all ok')

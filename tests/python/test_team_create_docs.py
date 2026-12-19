@@ -1,14 +1,17 @@
-"""Documents picked while creating a team, and brain files added to a team without uploading them again (2026-11-12).
+"""Attaching documents while a team is created, and adding brain files to a team without a new upload.
 
     python tests/run.py team_create_docs
 
-A customer: "tạo team mới thì lại phải up lại các file". The files were already in the brain; only the picker was
-missing. Owner: "làm phần này khi tạo team luôn, thêm file và thêm link tài liệu".
+Added 2026-11-12. A customer complained "tạo team mới thì lại phải up lại các file": the files
+were in the brain already, there was just no way to pick them. The owner asked for it at creation
+time: "làm phần này khi tạo team luôn, thêm file và thêm link tài liệu".
 
-- POST /teams takes `attachments` (a staged upload by `path`, or a brain file by `brain_path`, the path /files/search
-  returns) and `links`. The team is made either way; the answer says what went in and how many did not.
-- POST /teams/{id}/files takes the same `brain_path` form (the Info tab's search).
-- A path that leaves the brain, and a link that is not http(s), never get in. A resend of the create request adds nothing.
+- POST /teams accepts `attachments` (a staged upload given by `path`, or a brain file given by
+  `brain_path`, which is what /files/search returns) and `links`. The team is created regardless
+  and the answer reports what was added and how many items were refused.
+- POST /teams/{id}/files accepts the same `brain_path` form (used by the Info tab's search).
+- Paths outside the brain and links that are not http(s) are never accepted; resending the
+  create request adds nothing.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -22,76 +25,80 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-team-cre
 from fastapi.testclient import TestClient  # noqa: E402
 import main as M  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra)[:500] + ']') if not cond and extra != '' else '')
-    )
+    shown = f'  [{str(extra)[:500]}]' if not cond and extra != '' else ''
+    print(f"{'ok   ' if cond else 'FAIL '}{name}{shown}")
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
 brain = Path(tempfile.mkdtemp(prefix='naota-brain-team-create-docs-')).resolve()
-(brain / 'agents').mkdir()
-(brain / 'docs').mkdir()
-(brain / 'agents' / 'lan.md').write_text(
-    '---\nname: Lan\nrole: Thành viên\n---\nBạn là Lan.\n', encoding='utf-8'
-)
-(brain / 'docs' / 'bang-gia.md').write_text('# Bảng giá\nRửa xe 100k\n', encoding='utf-8')
-(brain / 'docs' / 'quy-trinh.md').write_text('# Quy trình\n', encoding='utf-8')
+BRAIN_FILES = {
+    'agents/lan.md': '---\nname: Lan\nrole: Thành viên\n---\nBạn là Lan.\n',
+    'docs/bang-gia.md': '# Bảng giá\nRửa xe 100k\n',
+    'docs/quy-trinh.md': '# Quy trình\n',
+}
+for rel, text in BRAIN_FILES.items():
+    (brain / rel).parent.mkdir(exist_ok=True)
+    (brain / rel).write_text(text, encoding='utf-8')
 outside = Path(tempfile.mkdtemp(prefix='naota-outside-')) / 'secret.md'
 outside.write_text('not for a team', encoding='utf-8')
 
 M._TEAM_API.deps.spawn = lambda coro: coro.close() if hasattr(coro, 'close') else None
-c = TestClient(M.app, base_url='http://127.0.0.1:8080')
-q = f'?brain={brain}'
-store = M.get_store()
+client = TestClient(M.app, base_url='http://127.0.0.1:8080')
+BRAIN_QUERY = f'?brain={brain}'
+chat_store = M.get_store()
 
 
-def found(name):
-    items = c.get(f'/files/search{q}&mode=name&limit=20&q={name}').json()['items']
-    return items[0]['path']
+def search_path(name):
+    """The brain path /files/search gives for the first file whose name matches."""
+    url = f'/files/search{BRAIN_QUERY}&mode=name&limit=20&q={name}'
+    return client.get(url).json()['items'][0]['path']
 
 
-def docs_of(sid):
-    a = c.get(f'/sessions/{sid}/assets{q}').json()
-    return [f['name'] for f in a['files']], [l['url'] for l in a['links']]
+def team_documents(session_id):
+    """(file names, link urls) the Info tab of a team's chat shows."""
+    assets = client.get(f'/sessions/{session_id}/assets{BRAIN_QUERY}').json()
+    file_names = [entry['name'] for entry in assets['files']]
+    link_urls = [link['url'] for link in assets['links']]
+    return file_names, link_urls
 
 
-# ---- finding the file: words as people type them -------------------------------------------------------------------
-names = lambda words: [
-    i['name']
-    for i in c.get(f'/files/search{q}&mode=name&limit=20', params={'q': words}).json()['items']
-]
+def matching_names(words):
+    url = f'/files/search{BRAIN_QUERY}&mode=name&limit=20'
+    items = client.get(url, params={'q': words}).json()['items']
+    return [item['name'] for item in items]
+
+
+# Search: the words as a person would type them.
 check(
     "several words find a name that holds them all, whatever sits between ('bảng giá' -> bang-gia.md)",
-    names('bảng giá') == ['bang-gia.md'] and names('gia bang') == ['bang-gia.md'],
-    (names('bảng giá'), names('gia bang')),
+    matching_names('bảng giá') == ['bang-gia.md'] and matching_names('gia bang') == ['bang-gia.md'],
+    (matching_names('bảng giá'), matching_names('gia bang')),
 )
 check(
     'one word and a word that is not there behave as before',
-    names('quy') == ['quy-trinh.md'] and names('bảng lương') == [],
-    (names('quy'), names('bảng lương')),
+    matching_names('quy') == ['quy-trinh.md'] and matching_names('bảng lương') == [],
+    (matching_names('quy'), matching_names('bảng lương')),
 )
 
-# ---- a team created with a brain file, an uploaded file and a link ------------------------------------------------
+# A new team gets a brain file, an uploaded file and a link at once (plus some that must bounce).
 M.STAGING.mkdir(parents=True, exist_ok=True)
 staged = M.STAGING / 'hop-dong.txt'
 staged.write_text('Hợp đồng mẫu', encoding='utf-8')
-price = found('bang-gia')
-r = c.post(
-    f'/teams{q}',
+price_path = search_path('bang-gia')
+created = client.post(
+    f'/teams{BRAIN_QUERY}',
     json={
         'name': 'Thiết kế Web',
         'members': ['lan'],
         'leader_slug': 'lan',
         'client_req_id': 'req-1',
         'attachments': [
-            {'brain_path': price, 'name': 'bang-gia.md'},
+            {'brain_path': price_path, 'name': 'bang-gia.md'},
             {'path': str(staged), 'name': 'hop-dong.txt'},
             {'brain_path': '../../../etc/passwd', 'name': 'passwd'},
             {'path': str(outside), 'name': 'secret.md'},
@@ -103,88 +110,99 @@ r = c.post(
         ],
     },
 )
-d = r.json()
-check('the team is created', r.status_code == 200 and d.get('ok') and d['team']['team_id'], d)
-doc = d.get('documents') or {}
+created_body = created.json()
+check(
+    'the team is created',
+    created.status_code == 200 and created_body.get('ok') and created_body['team']['team_id'],
+    created_body,
+)
+documents = created_body.get('documents') or {}
 check(
     'the brain file and the upload went in',
-    sorted(f['name'] for f in doc.get('files', [])) == ['bang-gia.md', 'hop-dong.txt'],
-    doc,
+    sorted(entry['name'] for entry in documents.get('files', []))
+    == ['bang-gia.md', 'hop-dong.txt'],
+    documents,
 )
 check(
     'one link went in (the repeat counts once, the javascript: one is refused)',
-    doc.get('links') == 1,
-    doc,
+    documents.get('links') == 1,
+    documents,
 )
 check(
     'the answer counts what did not go in: two bad paths and one bad link',
-    doc.get('failed') == 3,
-    doc,
+    documents.get('failed') == 3,
+    documents,
 )
-tid, sid = d['team']['team_id'], d['team']['session_id']
-files, links = docs_of(sid)
-check('the Info tab lists both files', {'bang-gia.md', 'hop-dong.txt'} <= set(files), files)
-check('and the link', links == ['https://docs.google.com/document/d/1'], links)
+team_id, session_id = created_body['team']['team_id'], created_body['team']['session_id']
+doc_files, doc_links = team_documents(session_id)
+check('the Info tab lists both files', {'bang-gia.md', 'hop-dong.txt'} <= set(doc_files), doc_files)
+check('and the link', doc_links == ['https://docs.google.com/document/d/1'], doc_links)
 check(
     'nothing from outside the brain got in',
-    'secret.md' not in files and 'passwd' not in files,
-    files,
+    'secret.md' not in doc_files and 'passwd' not in doc_files,
+    doc_files,
 )
-rows = {f['name']: f for f in store.list_session_files(sid)}
+file_rows = {entry['name']: entry for entry in chat_store.list_session_files(session_id)}
 check(
     'text files are pinned, so member turns read them from the first message',
-    rows.get('bang-gia.md', {}).get('pinned') and rows.get('hop-dong.txt', {}).get('pinned'),
-    rows,
+    file_rows.get('bang-gia.md', {}).get('pinned')
+    and file_rows.get('hop-dong.txt', {}).get('pinned'),
+    file_rows,
 )
 check(
     'the brain file stays where it is (no copy)',
     (brain / 'docs' / 'bang-gia.md').is_file()
-    and not (brain / 'attachments' / 'teams' / tid / 'bang-gia.md').exists(),
+    and not (brain / 'attachments' / 'teams' / team_id / 'bang-gia.md').exists(),
 )
 check(
     "the upload is copied into the brain, under the team's folder",
-    (brain / 'attachments' / 'teams' / tid / 'hop-dong.txt').is_file(),
+    (brain / 'attachments' / 'teams' / team_id / 'hop-dong.txt').is_file(),
 )
-block = M._team_docs_block(M._TEAM_API.teams().get(tid))
+docs_block = M._team_docs_block(M._TEAM_API.teams().get(team_id))
 check(
     'a member turn is told about the documents',
-    'bang-gia.md' in block and 'docs.google.com' in block,
-    block[:300],
+    'bang-gia.md' in docs_block and 'docs.google.com' in docs_block,
+    docs_block[:300],
 )
 
-# ---- the same create request again adds nothing --------------------------------------------------------------------
-r2 = c.post(
-    f'/teams{q}',
+# Repeating the create request adds nothing.
+resent = client.post(
+    f'/teams{BRAIN_QUERY}',
     json={
         'name': 'Thiết kế Web',
         'members': ['lan'],
         'leader_slug': 'lan',
         'client_req_id': 'req-1',
-        'attachments': [{'brain_path': found('quy-trinh'), 'name': 'quy-trinh.md'}],
+        'attachments': [{'brain_path': search_path('quy-trinh'), 'name': 'quy-trinh.md'}],
         'links': ['https://example.com/again'],
     },
 )
-d2 = r2.json()
+resent_body = resent.json()
 check(
     'a resend returns the team already made',
-    d2.get('duplicate') is True and d2['team']['team_id'] == tid,
-    d2,
+    resent_body.get('duplicate') is True and resent_body['team']['team_id'] == team_id,
+    resent_body,
 )
 check(
-    'and adds no document', 'documents' not in d2 and docs_of(sid) == (files, links), docs_of(sid)
+    'and adds no document',
+    'documents' not in resent_body and team_documents(session_id) == (doc_files, doc_links),
+    team_documents(session_id),
 )
 
-# ---- a team without documents is created as before -----------------------------------------------------------------
-r3 = c.post(f'/teams{q}', json={'name': 'Không tài liệu', 'members': ['lan'], 'leader_slug': 'lan'})
+# Without documents, creation works exactly as it used to.
+plain_created = client.post(
+    f'/teams{BRAIN_QUERY}',
+    json={'name': 'Không tài liệu', 'members': ['lan'], 'leader_slug': 'lan'},
+)
 check(
     'no documents asked: no `documents` in the answer',
-    r3.status_code == 200 and 'documents' not in r3.json(),
-    r3.json(),
+    plain_created.status_code == 200 and 'documents' not in plain_created.json(),
+    plain_created.json(),
 )
 
-# ---- documents that all fail never undo the team -------------------------------------------------------------------
-r4 = c.post(
-    f'/teams{q}',
+# Even when every document fails, the team itself is kept.
+broken_docs = client.post(
+    f'/teams{BRAIN_QUERY}',
     json={
         'name': 'Hỏng tài liệu',
         'members': ['lan'],
@@ -193,48 +211,57 @@ r4 = c.post(
         'links': ['ftp://a.b/c'],
     },
 )
-d4 = r4.json()
+broken_body = broken_docs.json()
 check(
     'the team still exists when no document could be added',
-    r4.status_code == 200
-    and d4['team']['team_id']
-    and d4['documents'] == {'files': [], 'links': 0, 'failed': 2},
-    d4,
+    broken_docs.status_code == 200
+    and broken_body['team']['team_id']
+    and broken_body['documents'] == {'files': [], 'links': 0, 'failed': 2},
+    broken_body,
 )
 
-# ---- at most CREATE_DOCS_MAX of each ---------------------------------------------------------------------------------
+# No more than CREATE_DOCS_MAX of each kind is taken.
 import team_api  # noqa: E402
 
-many = [f'https://example.com/{i}' for i in range(team_api.CREATE_DOCS_MAX + 5)]
-r5 = c.post(
-    f'/teams{q}',
-    json={'name': 'Nhiều link', 'members': ['lan'], 'leader_slug': 'lan', 'links': many},
+too_many_links = [f'https://example.com/{item}' for item in range(team_api.CREATE_DOCS_MAX + 5)]
+capped = client.post(
+    f'/teams{BRAIN_QUERY}',
+    json={'name': 'Nhiều link', 'members': ['lan'], 'leader_slug': 'lan', 'links': too_many_links},
 )
 check(
     'links beyond the cap are left out',
-    r5.json()['documents']['links'] == team_api.CREATE_DOCS_MAX,
-    r5.json().get('documents'),
+    capped.json()['documents']['links'] == team_api.CREATE_DOCS_MAX,
+    capped.json().get('documents'),
 )
 
-# ---- the Info tab: a brain file joins an existing team ---------------------------------------------------------------
-tid3, sid3 = r3.json()['team']['team_id'], r3.json()['team']['session_id']
-r6 = c.post(
-    f'/teams/{tid3}/files{q}',
-    json={'attachments': [{'brain_path': found('quy-trinh'), 'name': 'quy-trinh.md'}]},
+# From the Info tab, a brain file is added to a team that already exists.
+plain_team_id, plain_session_id = (
+    plain_created.json()['team']['team_id'],
+    plain_created.json()['team']['session_id'],
+)
+attached = client.post(
+    f'/teams/{plain_team_id}/files{BRAIN_QUERY}',
+    json={'attachments': [{'brain_path': search_path('quy-trinh'), 'name': 'quy-trinh.md'}]},
 )
 check(
     'POST /teams/{id}/files takes a brain file by its search path',
-    r6.status_code == 200 and [f['name'] for f in r6.json()['files']] == ['quy-trinh.md'],
-    r6.json(),
+    attached.status_code == 200
+    and [entry['name'] for entry in attached.json()['files']] == ['quy-trinh.md'],
+    attached.json(),
 )
-check("and it shows in that team's documents", 'quy-trinh.md' in docs_of(sid3)[0], docs_of(sid3))
-r7 = c.post(
-    f'/teams/{tid3}/files{q}', json={'attachments': [{'brain_path': '../outside.md', 'name': 'o'}]}
+check(
+    "and it shows in that team's documents",
+    'quy-trinh.md' in team_documents(plain_session_id)[0],
+    team_documents(plain_session_id),
 )
-check('a path that leaves the brain is refused', r7.status_code == 400, r7.json())
+escaped = client.post(
+    f'/teams/{plain_team_id}/files{BRAIN_QUERY}',
+    json={'attachments': [{'brain_path': '../outside.md', 'name': 'o'}]},
+)
+check('a path that leaves the brain is refused', escaped.status_code == 400, escaped.json())
 
 print('')
-if fails:
-    print(f'RED: {len(fails)}')
+if failures:
+    print(f'RED: {len(failures)}')
     sys.exit(1)
 print('All green.')

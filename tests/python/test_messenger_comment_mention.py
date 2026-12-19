@@ -1,16 +1,20 @@
-"""A bot's public answer under a Facebook comment names the commenter.
+"""When a bot answers a Facebook comment in public, the answer tags the person who commented.
 
-    python tests/run.py messenger_comment_mention      (no network: Graph is faked)
+    python tests/run.py messenger_comment_mention      (offline: Graph calls are faked)
 
-The answer was posted as plain {"message": text} to {comment_id}/comments, so the commenter got no name tag.
-Meta tags a Page's commenter with @[PSID] in the message, but only for an app with the Page Mentioning feature. So:
-  - a Facebook comment answer starts with @[PSID] (Instagram and private chats keep their own rules);
-  - Meta refusing the tagged reply: the answer still goes out, plain, and the Page stops tagging;
-  - Meta posting it with the tag left as raw text: the reply is edited back to plain text, and the Page stops tagging;
-  - only the first piece of a long answer is tagged, and a text that already starts with a tag is not tagged twice.
+The old code posted a bare {"message": text} to {comment_id}/comments, so nobody was tagged.
+Meta turns @[PSID] at the start of a Page message into a tag, but only for apps that have the
+Page Mentioning feature. The rules checked here:
+  - Facebook comment answers open with @[PSID]; Instagram and private chats are unchanged;
+  - if Meta rejects the tagged reply, the plain answer is still sent and the Page stops tagging;
+  - if Meta accepts it but leaves "@[PSID]" as literal text, the reply is edited back to plain
+    text and the Page stops tagging;
+  - a long answer gets the tag on its first piece only, and an answer that already opens with
+    a tag is not tagged again.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path, private temp folder)
+
 import asyncio
 import os
 import tempfile
@@ -19,160 +23,144 @@ os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-msg-ment
 
 import messenger_bot  # noqa: E402
 
-fails = []
+failed = []
+
+COMMENT_CHAT = 'cmt:555_100'
+REPLY_PATH = '555_100/comments'
+commenter_of = messenger_bot.MessengerBot._commenter
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  [{str(extra)[:400]}]' if not cond and extra else '')
-    )
-    if not cond:
-        fails.append(name)
+def check(label, passed, detail=''):
+    note = f'  [{str(detail)[:400]}]' if detail and not passed else ''
+    print(f'{"ok   " if passed else "FAIL "}{label}{note}')
+    if not passed:
+        failed.append(label)
 
 
-async def _answer(text, meta, progress):
-    return ''
+def comment_bot(on_post=None, read_back=None):
+    """A bot whose Graph writes and reads are recorded instead of sent.
+
+    `on_post(path, payload)` decides the write result; `read_back` is what reading the posted
+    reply returns (by default a message in which Meta rendered the tag)."""
+
+    async def no_answer(text, meta, progress):
+        return ''
+
+    settings = {'page_id': '555', 'access_token': 'EAAtest', 'app_secret': 's'}
+    bot = messenger_bot.MessengerBot(settings, '', no_answer, giau_trang_thai=True)
+    log = []
+
+    async def record_post(client, path, payload):
+        log.append((path, dict(payload)))
+        if on_post is None:
+            return {'ok': True, 'id': '555_900'}
+        return on_post(path, payload)
+
+    async def record_read(client, path, params):
+        log.append(('GET ' + path, params.get('fields')))
+        rendered = {'message': 'Chị Lan Dạ ạ', 'message_tags': [{'id': '777'}]}
+        return read_back or (rendered, '')
+
+    bot._post_json = record_post
+    bot._graph_read = record_read
+    return bot, log
 
 
-def make(post_result=None, read_result=None):
-    bot = messenger_bot.MessengerBot(
-        {'page_id': '555', 'access_token': 'EAAtest', 'app_secret': 's'},
-        '',
-        _answer,
-        giau_trang_thai=True,
-    )
-    calls = []
-
-    async def post(client, path, payload):
-        calls.append((path, dict(payload)))
-        return post_result(path, payload) if post_result else {'ok': True, 'id': '555_900'}
-
-    async def read(client, path, params):
-        calls.append(('GET ' + path, params.get('fields')))
-        return read_result or ({'message': 'Chị Lan Dạ ạ', 'message_tags': [{'id': '777'}]}, '')
-
-    bot._post_json = post
-    bot._graph_read = read
-    return bot, calls
+def send(bot, chat, text):
+    asyncio.run(bot._send(None, chat, text, mention='777'))
 
 
-def run(coro):
-    return asyncio.run(coro)
+def comment_posts(log):
+    return [entry for entry in log if entry[0] == REPLY_PATH]
 
 
-C = 'cmt:555_100'
+def reject_tagged(path, payload):
+    if str(payload.get('message', '')).startswith('@['):
+        return {'ok': False, 'code': 100, 'error': 'Invalid parameter'}
+    return {'ok': True, 'id': 'x'}
 
-# 1. Who gets named.
+
+# Who is tagged
 check(
-    "a Facebook comment answer names the commenter's PSID",
-    messenger_bot.MessengerBot._commenter(C, {'user_id': '777'}) == '777',
+    "Facebook comment answers tag the commenter's PSID",
+    commenter_of(COMMENT_CHAT, {'user_id': '777'}) == '777',
 )
+check('Instagram has its own rule, no @[id]', commenter_of('igc:178', {'user_id': '777'}) == '')
+check('private chats need no tag', commenter_of('777', {'user_id': '777'}) == '')
 check(
-    'Instagram keeps its own rule (no @[id])',
-    messenger_bot.MessengerBot._commenter('igc:178', {'user_id': '777'}) == '',
-)
-check(
-    'a private chat needs no tag',
-    messenger_bot.MessengerBot._commenter('777', {'user_id': '777'}) == '',
-)
-check(
-    'a missing or odd id names nobody',
-    messenger_bot.MessengerBot._commenter(C, {'user_id': C}) == ''
-    and messenger_bot.MessengerBot._commenter(C, {}) == '',
+    'a missing or odd id tags nobody',
+    commenter_of(COMMENT_CHAT, {'user_id': COMMENT_CHAT}) == ''
+    and commenter_of(COMMENT_CHAT, {}) == '',
 )
 
-# 2. Rendered by Meta: one tagged reply, checked once, kept.
-bot, calls = make()
-run(bot._send(None, C, 'Dạ 150k ạ', mention='777'))
+# Meta renders the tag: one reply, read back once, nothing else changes
+bot, log = comment_bot()
+send(bot, COMMENT_CHAT, 'Dạ 150k ạ')
+check('the reply opens with @[PSID]', log[0] == (REPLY_PATH, {'message': '@[777] Dạ 150k ạ'}), log)
 check(
-    'the reply starts with @[PSID]',
-    calls[0] == ('555_100/comments', {'message': '@[777] Dạ 150k ạ'}),
-    calls,
-)
-check(
-    'Meta rendered the tag: nothing is edited, the Page keeps tagging',
-    len(calls) == 2 and calls[1][0] == 'GET 555_900' and bot.mention_ok,
-    calls,
+    'tag rendered: no edit, the Page keeps tagging',
+    len(log) == 2 and log[1][0] == 'GET 555_900' and bot.mention_ok,
+    log,
 )
 
-# 3. Refused by Meta: the answer goes out plain, and the Page stops tagging.
-bot, calls = make(
-    post_result=lambda path, p: (
-        {'ok': False, 'code': 100, 'error': 'Invalid parameter'}
-        if str(p.get('message', '')).startswith('@[')
-        else {'ok': True, 'id': 'x'}
-    )
-)
-run(bot._send(None, C, 'Dạ còn hàng ạ', mention='777'))
+# Meta rejects the tag: the plain answer follows, and later answers skip the tag
+bot, log = comment_bot(on_post=reject_tagged)
+send(bot, COMMENT_CHAT, 'Dạ còn hàng ạ')
+expected_posts = [
+    (REPLY_PATH, {'message': '@[777] Dạ còn hàng ạ'}),
+    (REPLY_PATH, {'message': 'Dạ còn hàng ạ'}),
+]
+check('tag rejected: the plain answer is still sent', comment_posts(log) == expected_posts, log)
+check('tag rejected: the Page stops tagging', bot.mention_ok is False)
+log.clear()
+send(bot, COMMENT_CHAT, 'Dạ ship 2 ngày ạ')
 check(
-    'refused tag: the plain answer still goes out',
-    [c for c in calls if c[0] == '555_100/comments']
-    == [
-        ('555_100/comments', {'message': '@[777] Dạ còn hàng ạ'}),
-        ('555_100/comments', {'message': 'Dạ còn hàng ạ'}),
-    ],
-    calls,
-)
-check('refused tag: the Page stops tagging', bot.mention_ok is False)
-calls.clear()
-run(bot._send(None, C, 'Dạ ship 2 ngày ạ', mention='777'))
-check(
-    'the next answer is plain from the start',
-    calls == [('555_100/comments', {'message': 'Dạ ship 2 ngày ạ'})],
-    calls,
+    'the following answer is plain from the first try',
+    log == [(REPLY_PATH, {'message': 'Dạ ship 2 ngày ạ'})],
+    log,
 )
 
-# 4. Posted with the tag left as raw text (no Page Mentioning): edited back, and the Page stops tagging.
-bot, calls = make(read_result=({'message': '@[777] Dạ 150k ạ'}, ''))
-run(bot._send(None, C, 'Dạ 150k ạ', mention='777'))
+# Meta posts the tag as literal text (no Page Mentioning): edit back, stop tagging
+bot, log = comment_bot(read_back=({'message': '@[777] Dạ 150k ạ'}, ''))
+send(bot, COMMENT_CHAT, 'Dạ 150k ạ')
 check(
-    'raw tag: the reply is edited back to the plain text',
-    calls[-1] == ('555_900', {'message': 'Dạ 150k ạ'}),
-    calls,
+    'literal tag: the reply is edited to the plain text',
+    log[-1] == ('555_900', {'message': 'Dạ 150k ạ'}),
+    log,
 )
-check('raw tag: the Page stops tagging', bot.mention_ok is False)
+check('literal tag: the Page stops tagging', bot.mention_ok is False)
 
-# 5. A network failure is not a refusal: no plain duplicate, the Page keeps tagging.
-bot, calls = make(
-    post_result=lambda path, p: {'ok': False, 'error': 'ConnectError', 'net_error': True}
+# A dropped connection is not a rejection
+bot, log = comment_bot(
+    on_post=lambda path, payload: {'ok': False, 'error': 'ConnectError', 'net_error': True}
 )
-run(bot._send(None, C, 'Dạ ạ', mention='777'))
+send(bot, COMMENT_CHAT, 'Dạ ạ')
 check(
-    'a network failure sends nothing twice and keeps tagging',
-    len(calls) == 1 and bot.mention_ok,
-    calls,
-)
-
-# 6. Only the first piece is tagged; a text already starting with a tag is not tagged twice.
-bot, calls = make()
-long_text = 'Dạ ' + 'x' * (messenger_bot.MAX_COMMENT - 10) + ' ' + 'y' * 50
-run(bot._send(None, C, long_text, mention='777'))
-posts = [c for c in calls if c[0] == '555_100/comments']
-check(
-    'a long answer: only its first piece names the commenter',
-    len(posts) >= 2
-    and posts[0][1]['message'].startswith('@[777] ')
-    and not any(p[1]['message'].startswith('@[') for p in posts[1:]),
-    [p[1]['message'][:20] for p in posts],
-)
-bot, calls = make()
-run(bot._send(None, C, '@[777] Dạ ạ', mention='777'))
-check(
-    'an answer that already tags is not tagged twice',
-    calls[0][1]['message'] == '@[777] Dạ ạ',
-    calls,
-)
-bot, calls = make()
-run(bot._send(None, 'igc:178', 'Dạ ạ', mention='777'))
-check(
-    'Instagram replies are never given @[id]',
-    calls[0] == ('178/replies', {'message': 'Dạ ạ'}),
-    calls,
+    'network failure: nothing sent twice, the Page keeps tagging',
+    len(log) == 1 and bot.mention_ok,
+    log,
 )
 
-if fails:
-    print(f'\nFAIL - test_messenger_comment_mention: {len(fails)}')
+# Long answers, answers that already tag, Instagram replies
+bot, log = comment_bot()
+long_answer = 'Dạ ' + 'x' * (messenger_bot.MAX_COMMENT - 10) + ' ' + 'y' * 50
+send(bot, COMMENT_CHAT, long_answer)
+pieces = [payload['message'] for _, payload in comment_posts(log)]
+check(
+    'a long answer tags only its first piece',
+    len(pieces) >= 2
+    and pieces[0].startswith('@[777] ')
+    and not any(piece.startswith('@[') for piece in pieces[1:]),
+    [piece[:20] for piece in pieces],
+)
+bot, log = comment_bot()
+send(bot, COMMENT_CHAT, '@[777] Dạ ạ')
+check('an answer that already tags is not tagged again', log[0][1]['message'] == '@[777] Dạ ạ', log)
+bot, log = comment_bot()
+send(bot, 'igc:178', 'Dạ ạ')
+check('Instagram replies never get @[id]', log[0] == ('178/replies', {'message': 'Dạ ạ'}), log)
+
+if failed:
+    print(f'\nFAIL - test_messenger_comment_mention: {len(failed)}')
     raise SystemExit(1)
 print('\nOK - test_messenger_comment_mention: all pass')

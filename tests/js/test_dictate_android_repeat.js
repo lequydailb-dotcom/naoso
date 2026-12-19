@@ -1,19 +1,23 @@
-/* Android dictation no longer writes every draft of a sentence, rebuilt from the result list.
+/* Dictation on Android builds the text from the whole result list instead of appending each
+   draft of a sentence.
 
-       node tests/js/test_dictate_android_repeat.js
+   Run: node tests/js/test_dictate_android_repeat.js
 
-   saying "tôi bị học chữ ở đây" filled the box with
-   "tôi tôi tôi tôi bị tôi bị tôi bị học tôi bị học chữ ...". Chrome on Android, on some phones, sends each new result as
-   the whole sentence so far, several of them final, and dictate.js appended every one. These cases replay that shape
-   and pin that a computer still appends separate results unchanged. */
+   Speaking "tôi bị học chữ ở đây" used to fill the box with
+   "tôi tôi tôi tôi bị tôi bị tôi bị học tôi bị học chữ ...". On some phones Chrome for Android
+   delivers each new result as the full sentence so far, often marked final, and dictate.js added
+   every one of them. The cases below replay that pattern, and also confirm that on a computer
+   separate results are still appended unchanged. */
 const path = require('path');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
+
+const DICTATE_JS = path.join(__dirname, '../..', 'dashboard/dictate.js');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
 }
-const tick = () => new Promise((r) => setTimeout(r, 0));
+const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const ANDROID = {
   userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/130 Mobile',
@@ -26,51 +30,62 @@ const MAC = {
   maxTouchPoints: 0,
 };
 
-let runs = [];
-class FakeSR {
+let recognizers = [];
+// Behaves like a real session: results accumulate, and resultIndex marks the first entry that
+// changed (an interim entry is overwritten, a final one is followed by a new entry).
+class GrowingRecognizer {
   constructor() {
-    runs.push(this);
+    recognizers.push(this);
     this.list = [];
   }
   start() {}
   stop() {
-    Promise.resolve().then(() => this.onend && this.onend());
+    this.endSoon();
   }
   abort() {
+    this.endSoon();
+  }
+  endSoon() {
     Promise.resolve().then(() => this.onend && this.onend());
   }
-  // Like a real session: the result list grows, resultIndex points at the first changed entry.
-  push(text, final) {
-    const at =
-      this.list.length && !this.list[this.list.length - 1].isFinal
-        ? this.list.length - 1
-        : this.list.length;
-    this.list[at] = Object.assign([{ transcript: text }], { isFinal: !!final });
-    this.onresult({ resultIndex: at, results: this.list.slice() });
+  emit(text, isFinal) {
+    const tail = this.list[this.list.length - 1];
+    const slot = tail && !tail.isFinal ? this.list.length - 1 : this.list.length;
+    this.list[slot] = Object.assign([{ transcript: text }], { isFinal: !!isFinal });
+    this.onresult({ resultIndex: slot, results: this.list.slice() });
   }
 }
-function setNav(nav) {
+
+function useDevice(device) {
   Object.defineProperty(globalThis, 'navigator', {
-    value: Object.assign({}, nav),
+    value: { ...device },
     configurable: true,
     writable: true,
   });
 }
-global.window = { SpeechRecognition: FakeSR };
+global.window = { SpeechRecognition: GrowingRecognizer };
 global.fetch = () => Promise.resolve({ json: () => Promise.resolve({ kind: '' }) });
-setNav(MAC);
-function fresh() {
-  delete require.cache[require.resolve(path.join(ROOT, 'dashboard/dictate.js'))];
-  return require(path.join(ROOT, 'dashboard/dictate.js'));
-}
-const D = fresh();
+useDevice(MAC);
 
-// ───────── pure buildRun: the run's text from its whole result list ─────────
-const L = (items) =>
-  items.map(([t, f]) => Object.assign([{ transcript: t }], { isFinal: f !== false }));
-const run = (items, android) =>
-  D.buildRun(L(items.map((x) => (Array.isArray(x) ? x : [x, true]))), android);
-const SCREENSHOT = [
+function loadFresh() {
+  delete require.cache[require.resolve(DICTATE_JS)];
+  return require(DICTATE_JS);
+}
+const Dictate = loadFresh();
+
+// ===== buildRun(): the text of one run, computed from its full result list =====
+
+// Entries are either a string (a final result) or [text, isFinal].
+function textOf(entries, android) {
+  const results = entries.map((entry) => {
+    const [text, isFinal] = Array.isArray(entry) ? entry : [entry, true];
+    return Object.assign([{ transcript: text }], { isFinal: isFinal !== false });
+  });
+  return Dictate.buildRun(results, android);
+}
+
+// The drafts seen in the owner's screenshot.
+const SCREENSHOT_DRAFTS = [
   'tôi',
   'tôi',
   'tôi',
@@ -83,28 +98,28 @@ const SCREENSHOT = [
   'tôi bị học chữ ở đây',
 ];
 check(
-  "Android: the screenshot's drafts end as the one sentence",
-  run(SCREENSHOT, true) === 'tôi bị học chữ ở đây',
+  'Android: the drafts from the screenshot collapse into one sentence',
+  textOf(SCREENSHOT_DRAFTS, true) === 'tôi bị học chữ ở đây',
 );
 check(
-  'Android: a new sentence after the first one is still added',
-  run(['tôi bị', 'tôi bị học', 'mai gửi nhé'], true) === 'tôi bị học mai gửi nhé',
+  'Android: a different sentence after the first is appended',
+  textOf(['tôi bị', 'tôi bị học', 'mai gửi nhé'], true) === 'tôi bị học mai gửi nhé',
 );
 check(
-  'Android: a short sentence after a longer one is KEPT (it used to vanish)',
-  run(['tôi về rồi', 'tôi'], true) === 'tôi về rồi tôi',
+  'Android: a shorter sentence after a longer one stays (it used to disappear)',
+  textOf(['tôi về rồi', 'tôi'], true) === 'tôi về rồi tôi',
 );
 check(
-  'Android: case and punctuation differences between drafts do not count',
-  run(['tôi bị học', 'Tôi bị học chữ.'], true) === 'Tôi bị học chữ.',
+  'Android: drafts that differ only in case or punctuation count as the same',
+  textOf(['tôi bị học', 'Tôi bị học chữ.'], true) === 'Tôi bị học chữ.',
 );
 check(
-  'Android: a word that only starts like the last one is not mistaken for a draft',
-  run(['tôi', 'tôii'], true) === 'tôi tôii',
+  'Android: a word merely starting like the previous one is not taken as its draft',
+  textOf(['tôi', 'tôii'], true) === 'tôi tôii',
 );
 check(
-  'Android: an interim draft that grows the last final takes its place',
-  run(
+  'Android: an interim draft extending the last final replaces it',
+  textOf(
     [
       ['tôi bị', true],
       ['tôi bị học chữ', false],
@@ -113,73 +128,83 @@ check(
   ) === 'tôi bị học chữ',
 );
 check(
-  'computer: every entry is kept, even a repeat',
-  run(['alo', 'alo', 'một', 'một hai'], false) === 'alo alo một một hai',
+  'computer: every entry stays, repeats included',
+  textOf(['alo', 'alo', 'một', 'một hai'], false) === 'alo alo một một hai',
 );
 check(
-  'empty and blank entries are skipped',
-  run(['', '  ', 'xin chào'], true) === 'xin chào' && D.buildRun(null) === '',
+  'empty or whitespace entries are dropped, and a null list gives ""',
+  textOf(['', '  ', 'xin chào'], true) === 'xin chào' && Dictate.buildRun(null) === '',
 );
-check('isAndroid: only Android', D.isAndroid(ANDROID) && !D.isAndroid(MAC));
+check('isAndroid() recognises Android only', Dictate.isAndroid(ANDROID) && !Dictate.isAndroid(MAC));
+
+// Start a live dictation on the given device; returns the controller and the texts it reported.
+async function startLive(device) {
+  recognizers = [];
+  useDevice(device);
+  const texts = [];
+  const ctl = loadFresh().create({ onText: (text) => texts.push(text) });
+  ctl.start();
+  await nextTurn();
+  return { ctl, texts, last: () => texts[texts.length - 1] };
+}
+
+async function androidLiveRun() {
+  const live = await startLive(ANDROID);
+  const first = recognizers[0];
+  const replay = [
+    ['tôi', false],
+    ['tôi', true],
+    ['tôi', true],
+    ['tôi bị', false],
+    ['tôi bị', true],
+    ['tôi bị học', true],
+    ['tôi bị học chữ', false],
+    ['tôi bị học chữ', true],
+  ];
+  for (const [text, isFinal] of replay) first.emit(text, isFinal);
+  check(
+    'Android live: the growing draft replaces the last sentence, nothing repeats on screen',
+    live.texts.includes('tôi bị học chữ') &&
+      !live.texts.some((text) => /tôi tôi|bị tôi/.test(text)),
+  );
+  first.emit('tôi bị học chữ ở đây', true);
+  first.emit('tôi bị học chữ ở đây', true);
+  check(
+    'Android live: the box ends with the sentence just once',
+    live.last() === 'tôi bị học chữ ở đây',
+  );
+  // Silence makes the browser end the run; the next run keeps what was said and adds to it.
+  first.onend();
+  recognizers[1].emit('mai gửi nhé', true);
+  check(
+    'Android: after a restart the earlier sentence stays and the new one follows',
+    live.last() === 'tôi bị học chữ ở đây mai gửi nhé',
+  );
+  live.ctl.cancel();
+  await nextTurn();
+}
+
+// Computers send separate results; all of them are kept, even an exact repeat.
+async function computerLiveRun() {
+  const live = await startLive(MAC);
+  const run = recognizers[0];
+  run.emit('alo', true);
+  run.emit('alo', true);
+  run.emit('nghe rõ không', false);
+  check(
+    'computer live: each separate result is kept, the interim comes after them',
+    live.last() === 'alo alo nghe rõ không',
+  );
+  live.ctl.cancel();
+  await nextTurn();
+}
 
 (async () => {
-  // A real Android run, replaying the screenshot through onresult.
-  runs = [];
-  setNav(ANDROID);
-  let Dx = fresh(),
-    texts = [];
-  let d = Dx.create({ onText: (t) => texts.push(t) });
-  d.start();
-  await tick();
-  const r = runs[0];
-  r.push('tôi', false);
-  r.push('tôi', true);
-  r.push('tôi', true);
-  r.push('tôi bị', false);
-  r.push('tôi bị', true);
-  r.push('tôi bị học', true);
-  r.push('tôi bị học chữ', false);
-  r.push('tôi bị học chữ', true);
-  check(
-    'Android run: a growing draft shows in place of the last sentence, no repeats on screen',
-    texts.indexOf('tôi bị học chữ') !== -1 && !texts.some((t) => /tôi tôi|bị tôi/.test(t)),
-  );
-  r.push('tôi bị học chữ ở đây', true);
-  r.push('tôi bị học chữ ở đây', true);
-  check(
-    'Android run: the box ends with the sentence once',
-    texts[texts.length - 1] === 'tôi bị học chữ ở đây',
-  );
-  // The browser ends the run on silence; the next run keeps the words and adds new ones.
-  r.onend();
-  runs[1].push('mai gửi nhé', true);
-  check(
-    'Android: a restarted run keeps the sentence and adds the next one',
-    texts[texts.length - 1] === 'tôi bị học chữ ở đây mai gửi nhé',
-  );
-  d.cancel();
-  await tick();
+  await androidLiveRun();
+  await computerLiveRun();
 
-  // A computer sends separate results; they are all kept, even when one repeats the last.
-  runs = [];
-  setNav(MAC);
-  Dx = fresh();
-  texts = [];
-  d = Dx.create({ onText: (t) => texts.push(t) });
-  d.start();
-  await tick();
-  runs[0].push('alo', true);
-  runs[0].push('alo', true);
-  runs[0].push('nghe rõ không', false);
-  check(
-    'computer run: separate results all land, interim after them',
-    texts[texts.length - 1] === 'alo alo nghe rõ không',
-  );
-  d.cancel();
-  await tick();
-
-  if (fails.length) {
-    console.log('\nFAIL - test_dictate_android_repeat: ' + fails.length);
+  if (failed.length) {
+    console.log('\nFAIL - test_dictate_android_repeat: ' + failed.length);
     process.exit(1);
   }
   console.log('\nOK - test_dictate_android_repeat: all pass');

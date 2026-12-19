@@ -1,17 +1,16 @@
-"""Try bot: test a message against a bot WITHOUT sending anything or leaving any trace.
+"""The Try button: run a message through a bot as if it were real, yet send and record nothing.
 
     python tests/run.py try_bot      (no network)
 
-Request: a Telegram bot added to a group stayed silent and there was no way to
-check the bot short of messaging the real group. The Try button runs the same steps a real
-message goes through (who-may-speak gate, the group reply judge, the Agent's answer) and shows
-the outcome, but:
-  1. nothing is sent to any channel and nothing is written to the Inbox or the bot log;
-  2. the reply judge does not log a decision (it would skew self-learning and self-review);
-  3. rate limits are neither checked nor consumed;
-  4. the Agent runs read-only even when the bot is set to a higher level, so a test can never
-     place an order or send a message through a tool;
-  5. the engine session is left clean (draft mode: no store write, RAM history undone).
+Why it exists: a Telegram bot added to a group kept quiet, and the only way to find out why was
+to post in the real group. Try walks the same steps a real message takes (the who-may-speak gate,
+the group reply judge, the Agent's answer) and shows where it ended, with these guarantees:
+  1. no channel receives anything, and neither the Inbox nor the bot log gets an entry;
+  2. the reply judge records no decision, so self-learning and self-review stay unskewed;
+  3. rate limits are not checked and not used up;
+  4. the Agent runs read-only whatever level the bot has, so a test cannot place an order or
+     send a message through a tool;
+  5. the engine session stays clean (draft mode: nothing stored, the RAM history rolled back).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -30,72 +29,77 @@ except Exception:
     pass
 
 import chatbot_log  # noqa: E402
-import chatbot_reply_policy as rp  # noqa: E402
-import chatbot_reply_policy_store as st  # noqa: E402
+import chatbot_reply_policy as reply_policy  # noqa: E402
+import chatbot_reply_policy_store as policy_store  # noqa: E402
 import chatbot_runtime  # noqa: E402
 import chatbot_store  # noqa: E402
-import chatbot_tu_dong  # noqa: E402
+import chatbot_tu_dong  # noqa: E402,F401
 import conversations  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, them=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(them) + ']') if them and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, detail=''):
+    shown = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + shown)
+    if not passed:
+        failed_labels.append(label)
 
 
-CALLS, UNDO = [], []
-REPLY = {'v': 'Dạ, để em hướng dẫn nhé.'}
+DEFAULT_ANSWER = 'Dạ, để em hướng dẫn nhé.'
+engine_calls = []
+history_rollbacks = []
+next_answer = {'text': DEFAULT_ANSWER}
 
 
-async def _engine(text, meta, progress, *, channel='', bot=None, **kw):
-    CALLS.append({'text': text, 'meta': dict(meta or {}), 'bot': dict(bot or {}), 'kw': kw})
-    v = REPLY['v']
-    return v if isinstance(v, str) and v.startswith('ERR:') else {'text': v, 'files': []}
+async def fake_engine(text, meta, progress, *, channel='', bot=None, **kw):
+    engine_calls.append({'text': text, 'meta': dict(meta or {}), 'bot': dict(bot or {}), 'kw': kw})
+    answer = next_answer['text']
+    if isinstance(answer, str) and answer.startswith('ERR:'):
+        return answer
+    return {'text': answer, 'files': []}
 
 
-BRAIN = Path(tempfile.mkdtemp(prefix='brain-try-'))
-(BRAIN / 'cai-dat.md').write_text(
-    '# Hướng dẫn cài đặt Naota\n\n## Lỗi cổng 7777 đang được dùng\n\nNếu Naota báo lỗi cổng 7777 đang được dùng, '
+brain_dir = Path(tempfile.mkdtemp(prefix='brain-try-'))
+(brain_dir / 'cai-dat.md').write_text(
+    '# Hướng dẫn cài đặt Naota\n\n'
+    '## Lỗi cổng 7777 đang được dùng\n\n'
+    'Nếu Naota báo lỗi cổng 7777 đang được dùng, '
     'hãy tắt tiến trình Naota cũ rồi khởi động lại bằng file start-naota.bat.\n',
     encoding='utf-8',
 )
 
 
-def _pin_all():
-    """The Agent's Documents section (a bot reads only what its Agent lists): every .md of this test brain.
-    The grounding rules still drop operating folders and scoped files, so this test checks the same as before."""
-    return {
-        'assets': {
-            'files': [
-                {'id': str(i), 'path': p}
-                for i, p in enumerate(
-                    sorted(x.relative_to(BRAIN).as_posix() for x in BRAIN.rglob('*.md'))
-                )
-            ]
-        }
-    }
+def all_documents():
+    """An Agent Documents list naming every .md in the test brain.
+
+    A bot only reads what its Agent lists. Grounding still filters out operating folders and
+    scoped files, so listing everything keeps this test checking what it always checked.
+    """
+    paths = sorted(md.relative_to(brain_dir).as_posix() for md in brain_dir.rglob('*.md'))
+    return {'assets': {'files': [{'id': str(i), 'path': path} for i, path in enumerate(paths)]}}
 
 
-chatbot_runtime.wire(
-    answer=_engine,
-    brain_root=lambda b: str(BRAIN),
-    read_agent=lambda br, slug: (
-        {**_pin_all(), 'name': 'Lan', 'role': 'Trợ lý cài đặt Naota'},
-        'Trả lời ngắn gọn.',
-    ),
-    session_probe=lambda key: ('sid-1', 3),
-    session_undo=lambda key, keep: UNDO.append((key, keep)),
+def wire_runtime(agent_extra, probe, undo):
+    chatbot_runtime.wire(
+        answer=fake_engine,
+        brain_root=lambda brain: str(brain_dir),
+        read_agent=lambda brain, slug: ({**all_documents(), **agent_extra}, 'Trả lời ngắn gọn.'),
+        session_probe=probe,
+        session_undo=undo,
+    )
+
+
+wire_runtime(
+    {'name': 'Lan', 'role': 'Trợ lý cài đặt Naota'},
+    lambda key: ('sid-1', 3),
+    lambda key, keep: history_rollbacks.append((key, keep)),
 )
 
 
-class Judge:
+class FakeJudge:
+    """Stands in for the reply-policy model; only the plain verdict calls are counted."""
+
     def __init__(self):
         self.verdict = 'silent'
         self.calls = 0
@@ -104,30 +108,38 @@ class Judge:
         if purpose == 'profile':
             return 'Đảm nhiệm:\n- cài đặt Naota\nKhông đảm nhiệm:\n- chuyện riêng'
         if purpose == 'bootstrap':
-            return json.dumps(
-                [{'text': 'naota lỗi cổng thì làm sao', 'verdict': 'reply', 'reason': 'đúng ngành'}]
-            )
+            sample = {
+                'text': 'naota lỗi cổng thì làm sao',
+                'verdict': 'reply',
+                'reason': 'đúng ngành',
+            }
+            return json.dumps([sample])
         if purpose == 'teach':
             return json.dumps({'is_teaching': False})
         self.calls += 1
-        if self.verdict == 'reply':
-            return json.dumps(
-                {'verdict': 'reply', 'score': 0.92, 'reason': 'câu hỏi đúng chuyên môn'}
-            )
-        return json.dumps(
-            {'verdict': 'silent', 'score': 0.2, 'reason': 'chuyện phiếm, không phải việc của bot'}
-        )
+        if self.verdict != 'reply':
+            silent = {
+                'verdict': 'silent',
+                'score': 0.2,
+                'reason': 'chuyện phiếm, không phải việc của bot',
+            }
+            return json.dumps(silent)
+        return json.dumps({'verdict': 'reply', 'score': 0.92, 'reason': 'câu hỏi đúng chuyên môn'})
 
 
-J = Judge()
-rp.wire(ask=J)
+judge = FakeJudge()
+reply_policy.wire(ask=judge)
 
 
-def run(*a, **k):
-    return asyncio.run(chatbot_runtime.try_message(*a, **k))
+def try_it(*args, **kwargs):
+    return asyncio.run(chatbot_runtime.try_message(*args, **kwargs))
 
 
-bid, err = chatbot_store.create_bot(
+def last_call():
+    return engine_calls[-1] if engine_calls else {}
+
+
+bot_id, create_error = chatbot_store.create_bot(
     {
         'name': 'Naota An',
         'agent_slug': 'lan',
@@ -137,211 +149,221 @@ bid, err = chatbot_store.create_bot(
         'groups': [],
     }
 )
-check('(setup) bot created', bool(bid) and not err, err)
-chatbot_store.update_bot(bid, {'muc_quyen': 'full', 'xac_nhan_rui_ro': True})
-check(
-    '(setup) bot is set to full permission', chatbot_store.get_bot(bid).get('muc_quyen') == 'full'
+expect('(setup) bot created', bool(bot_id) and not create_error, create_error)
+chatbot_store.update_bot(bot_id, {'muc_quyen': 'full', 'xac_nhan_rui_ro': True})
+expect(
+    '(setup) bot is set to full permission',
+    chatbot_store.get_bot(bot_id).get('muc_quyen') == 'full',
 )
 
-# ---- 1. Private message: answered, read-only, clean session --------------------------------------
-r = run(bid, 'Naota báo lỗi cổng 7777 thì làm sao?')
-check(
+# Part 1: a private message gets an answer, read-only, and the session stays clean.
+outcome = try_it(bot_id, 'Naota báo lỗi cổng 7777 thì làm sao?')
+expect(
     'private: ok and would reply',
-    r.get('ok') and r.get('would_reply') is True and r.get('stage') == 'answered',
-    r,
+    outcome.get('ok') and outcome.get('would_reply') is True and outcome.get('stage') == 'answered',
+    outcome,
 )
-check("private: returns the Agent's answer", r.get('text') == REPLY['v'], r)
-check(
-    'private: lists the documents it found',
-    any('cai-dat' in str(s) for s in (r.get('sources') or [])),
-    r.get('sources'),
-)
-check('engine ran once', len(CALLS) == 1, CALLS)
-check(
+expect("private: returns the Agent's answer", outcome.get('text') == next_answer['text'], outcome)
+found = outcome.get('sources') or []
+expect('private: lists the documents it found', any('cai-dat' in str(src) for src in found), found)
+expect('engine ran once', len(engine_calls) == 1, engine_calls)
+first_level = engine_calls and engine_calls[0]['bot'].get('muc_quyen')
+expect(
     'engine ran READ-ONLY although the bot is set to full',
-    CALLS and CALLS[0]['bot'].get('muc_quyen') == 'suggest',
-    CALLS and CALLS[0]['bot'].get('muc_quyen'),
+    engine_calls and engine_calls[0]['bot'].get('muc_quyen') == 'suggest',
+    first_level,
 )
-check(
-    'result says tools were limited to read-only',
-    'readonly_tools' in (r.get('notes') or []),
-    r.get('notes'),
+notes = outcome.get('notes') or []
+expect(
+    'result says tools were limited to read-only', 'readonly_tools' in notes, outcome.get('notes')
 )
-check(
+first_kwargs = engine_calls and engine_calls[0]['kw']
+expect(
     'engine ran in draft mode (no session store write)',
-    CALLS and CALLS[0]['kw'].get('ghi_kho') is False and CALLS[0]['kw'].get('phien_kho') == 'sid-1',
-    CALLS and CALLS[0]['kw'],
+    engine_calls
+    and engine_calls[0]['kw'].get('ghi_kho') is False
+    and engine_calls[0]['kw'].get('phien_kho') == 'sid-1',
+    first_kwargs,
 )
-check('RAM history undone after the turn', len(UNDO) == 1 and UNDO[0][1] == 3, UNDO)
-check('the real bot record was not changed', chatbot_store.get_bot(bid).get('muc_quyen') == 'full')
+expect(
+    'RAM history undone after the turn',
+    len(history_rollbacks) == 1 and history_rollbacks[0][1] == 3,
+    history_rollbacks,
+)
+expect(
+    'the real bot record was not changed', chatbot_store.get_bot(bot_id).get('muc_quyen') == 'full'
+)
 
-# ---- 2. Group, mention mode, not called -> gate --------------------------------------------------
-CALLS.clear()
-r = run(bid, 'hôm nay trời đẹp ghê', chat_type='group', mentioned=False)
-check(
-    'group, not called, mention mode: would stay silent at the gate',
-    r.get('ok')
-    and r.get('would_reply') is False
-    and r.get('stage') == 'gate'
-    and r.get('code') == 'khong_goi_ten',
-    r,
+# Part 2: in a group, in mention mode, a message that does not call the bot stops at the gate.
+engine_calls.clear()
+outcome = try_it(bot_id, 'hôm nay trời đẹp ghê', chat_type='group', mentioned=False)
+stopped_at_gate = (
+    outcome.get('ok')
+    and outcome.get('would_reply') is False
+    and outcome.get('stage') == 'gate'
+    and outcome.get('code') == 'khong_goi_ten'
 )
-check('gate result has a readable reason', bool(r.get('reason')), r)
-check('gate: engine not called', CALLS == [])
-check(
+expect('group, not called, mention mode: would stay silent at the gate', stopped_at_gate, outcome)
+expect('gate result has a readable reason', bool(outcome.get('reason')), outcome)
+expect('gate: engine not called', engine_calls == [])
+expect(
     'group with no allowed group: assumed allowed, and the result says so',
-    'group_assumed_allowed' in (r.get('notes') or []),
-    r.get('notes'),
+    'group_assumed_allowed' in (outcome.get('notes') or []),
+    outcome.get('notes'),
 )
 
-# ---- 3. Group, called by @tag -> answered ---------------------------------------------------------
-r = run(bid, '@Naota An lỗi cổng 7777 xử lý sao', chat_type='group', mentioned=True)
-check(
+# Part 3: tagging the bot in the group gets an answer.
+outcome = try_it(bot_id, '@Naota An lỗi cổng 7777 xử lý sao', chat_type='group', mentioned=True)
+expect(
     'group, tagged: answered',
-    r.get('would_reply') is True and r.get('stage') == 'answered' and len(CALLS) == 1,
-    r,
+    outcome.get('would_reply') is True
+    and outcome.get('stage') == 'answered'
+    and len(engine_calls) == 1,
+    outcome,
 )
-check(
+expect(
     'group: the engine sees who is speaking like a real group turn',
-    CALLS and CALLS[-1]['meta'].get('chat_type') == 'group',
-    CALLS and CALLS[-1]['meta'],
+    engine_calls and last_call()['meta'].get('chat_type') == 'group',
+    engine_calls and last_call()['meta'],
 )
 
-# ---- 4. Auto mode: the reply judge decides, nothing is logged -----------------------------------
-chatbot_store.update_bot(bid, {'reply_when': 'auto'})
-CALLS.clear()
-J.verdict = 'silent'
-r = run(bid, 'Naota báo lỗi cổng 7777 thì làm sao ạ?', chat_type='group', mentioned=False)
-check(
+# Part 4: in auto mode the reply judge decides, and nothing it decides is logged.
+chatbot_store.update_bot(bot_id, {'reply_when': 'auto'})
+engine_calls.clear()
+judge.verdict = 'silent'
+question = 'Naota báo lỗi cổng 7777 thì làm sao ạ?'
+outcome = try_it(bot_id, question, chat_type='group', mentioned=False)
+expect(
     'auto, judge says silent: would stay silent, stage judge',
-    r.get('would_reply') is False
-    and r.get('stage') == 'judge'
-    and r.get('code') in ('judge_silent', 'below_threshold'),
-    r,
+    outcome.get('would_reply') is False
+    and outcome.get('stage') == 'judge'
+    and outcome.get('code') in ('judge_silent', 'below_threshold'),
+    outcome,
 )
-check(
+expect(
     "judge result carries the judge's reason and score",
-    'chuyện phiếm' in str(r.get('reason')) and r.get('score') == 0.2,
-    r,
+    'chuyện phiếm' in str(outcome.get('reason')) and outcome.get('score') == 0.2,
+    outcome,
 )
-check('judge asked once, engine not called', J.calls == 1 and CALLS == [], (J.calls, CALLS))
-J.verdict = 'reply'
-r = run(bid, 'Naota báo lỗi cổng 7777 thì làm sao ạ?', chat_type='group', mentioned=False)
-check(
+expect(
+    'judge asked once, engine not called',
+    judge.calls == 1 and engine_calls == [],
+    (judge.calls, engine_calls),
+)
+judge.verdict = 'reply'
+outcome = try_it(bot_id, question, chat_type='group', mentioned=False)
+expect(
     "auto, judge says reply: answered with the Agent's text",
-    r.get('would_reply') is True and r.get('stage') == 'answered' and r.get('text') == REPLY['v'],
-    r,
+    outcome.get('would_reply') is True
+    and outcome.get('stage') == 'answered'
+    and outcome.get('text') == next_answer['text'],
+    outcome,
 )
-check("answered result keeps the judge's score", r.get('score') == 0.92, r)
+expect("answered result keeps the judge's score", outcome.get('score') == 0.92, outcome)
 
-# ---- 5. Agent chooses silence, engine failure --------------------------------------------------
-REPLY['v'] = chatbot_runtime.IM_LANG
-r = run(bid, 'chào cả nhà', chat_type='private')
-check(
+# Part 5: the Agent choosing silence, and the engine failing.
+next_answer['text'] = chatbot_runtime.IM_LANG
+outcome = try_it(bot_id, 'chào cả nhà', chat_type='private')
+expect(
     'Agent writes the silence marker: would stay silent, stage agent_silent',
-    r.get('ok') and r.get('would_reply') is False and r.get('stage') == 'agent_silent',
-    r,
+    outcome.get('ok')
+    and outcome.get('would_reply') is False
+    and outcome.get('stage') == 'agent_silent',
+    outcome,
 )
-REPLY['v'] = 'ERR: engine is down'
-r = run(bid, 'chào cả nhà', chat_type='private')
-check(
+next_answer['text'] = 'ERR: engine is down'
+outcome = try_it(bot_id, 'chào cả nhà', chat_type='private')
+expect(
     'engine failure: not ok, code engine, reason kept for the owner',
-    not r.get('ok') and r.get('code') == 'engine' and 'engine is down' in str(r.get('error')),
-    r,
+    not outcome.get('ok')
+    and outcome.get('code') == 'engine'
+    and 'engine is down' in str(outcome.get('error')),
+    outcome,
 )
-REPLY['v'] = 'Dạ, để em hướng dẫn nhé.'
+next_answer['text'] = DEFAULT_ANSWER
 
-# ---- 6. Input checks ---------------------------------------------------------------------------
-check('unknown bot: no_bot', run('khong-co', 'xin chào').get('code') == 'no_bot')
-check('empty message: no_message', run(bid, '   ').get('code') == 'no_message')
-r = run(bid, 'x' * 5000)
-check('very long message is cut, not rejected', r.get('ok'), r)
-check(
+# Part 6: input checks.
+expect('unknown bot: no_bot', try_it('khong-co', 'xin chào').get('code') == 'no_bot')
+expect('empty message: no_message', try_it(bot_id, '   ').get('code') == 'no_message')
+outcome = try_it(bot_id, 'x' * 5000)
+expect('very long message is cut, not rejected', outcome.get('ok'), outcome)
+expect(
     'engine got at most 2000 characters',
-    CALLS and len(CALLS[-1]['text']) <= 2100,
-    CALLS and len(CALLS[-1]['text']),
+    engine_calls and len(last_call()['text']) <= 2100,
+    engine_calls and len(last_call()['text']),
 )
 
-# ---- 7. NO TRACE anywhere -----------------------------------------------------------------------
-decisions = st.recent_decisions(bid) if st.db_path().exists() else []
-check('reply judge logged NO decision for any try', decisions == [], decisions)
-check('bot log has no entry', chatbot_log.doc(bid) == [], chatbot_log.doc(bid))
-inbox = conversations.danh_sach(bot_id=bid)
-inbox = inbox.get('items', inbox) if isinstance(inbox, dict) else inbox
-check('Inbox has no conversation for this bot', not inbox, inbox)
+# Part 7: no trace was left anywhere.
+logged = policy_store.recent_decisions(bot_id) if policy_store.db_path().exists() else []
+expect('reply judge logged NO decision for any try', logged == [], logged)
+expect('bot log has no entry', chatbot_log.doc(bot_id) == [], chatbot_log.doc(bot_id))
+inbox = conversations.danh_sach(bot_id=bot_id)
+if isinstance(inbox, dict):
+    inbox = inbox.get('items', inbox)
+expect('Inbox has no conversation for this bot', not inbox, inbox)
 
-# ---- 8. Telegram privacy note (pure helper) ---------------------------------------------------
-tg = {'accounts': [{'id': 'a1', 'channel': 'telegram'}]}
-check(
+# Part 8: the Telegram privacy hint, a pure helper.
+TELEGRAM_BOT = {'accounts': [{'id': 'a1', 'channel': 'telegram'}]}
+PRIVACY_ON = {'da_hoi_telegram': True, 'doc_moi_tin_nhom': False}
+PRIVACY_OFF = {'da_hoi_telegram': True, 'doc_moi_tin_nhom': True}
+
+
+def warns(bot, message, privacy):
+    return 'telegram_privacy' in chatbot_runtime.try_notes(bot, message, privacy)
+
+
+expect(
     'Telegram, privacy on, group message not addressed to the bot -> warn',
-    'telegram_privacy'
-    in chatbot_runtime.try_notes(
-        tg, {'chat_type': 'group'}, {'da_hoi_telegram': True, 'doc_moi_tin_nhom': False}
-    ),
+    warns(TELEGRAM_BOT, {'chat_type': 'group'}, PRIVACY_ON),
 )
-check(
+expect(
     'Telegram, privacy off -> no warning',
-    'telegram_privacy'
-    not in chatbot_runtime.try_notes(
-        tg, {'chat_type': 'group'}, {'da_hoi_telegram': True, 'doc_moi_tin_nhom': True}
-    ),
+    not warns(TELEGRAM_BOT, {'chat_type': 'group'}, PRIVACY_OFF),
 )
-check(
+expect(
     'Telegram, a reply to the bot always arrives -> no warning',
-    'telegram_privacy'
-    not in chatbot_runtime.try_notes(
-        tg,
-        {'chat_type': 'group', 'reply_to_bot': True},
-        {'da_hoi_telegram': True, 'doc_moi_tin_nhom': False},
-    ),
+    not warns(TELEGRAM_BOT, {'chat_type': 'group', 'reply_to_bot': True}, PRIVACY_ON),
 )
-check(
+expect(
     'Zalo bot -> never a Telegram warning',
-    'telegram_privacy'
-    not in chatbot_runtime.try_notes(
-        {'accounts': [{'id': 'z', 'channel': 'zalo_personal'}]},
-        {'chat_type': 'group'},
-        {'da_hoi_telegram': True, 'doc_moi_tin_nhom': False},
+    not warns(
+        {'accounts': [{'id': 'z', 'channel': 'zalo_personal'}]}, {'chat_type': 'group'}, PRIVACY_ON
     ),
 )
 
-# ---- 9. HTTP route -----------------------------------------------------------------------------
+# Part 9: the HTTP route.
 import main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-chatbot_runtime.wire(
-    answer=_engine,
-    brain_root=lambda b: str(BRAIN),
-    read_agent=lambda br, slug: ({**_pin_all(), 'name': 'Lan'}, 'Trả lời ngắn gọn.'),
-    session_probe=lambda key: ('', 0),
-    session_undo=lambda key, keep: None,
-)
-c = TestClient(main.app)
-res = c.post(
-    f'/chatbots/{bid}/try',
+wire_runtime({'name': 'Lan'}, lambda key: ('', 0), lambda key, keep: None)
+http = TestClient(main.app)
+response = http.post(
+    f'/chatbots/{bot_id}/try',
     data={'text': '@Naota An chào em', 'chat_type': 'group', 'mentioned': '1'},
 )
-check(
+expect(
     'POST /chatbots/{id}/try answers',
-    res.status_code == 200 and res.json().get('would_reply') is True,
-    res.text,
+    response.status_code == 200 and response.json().get('would_reply') is True,
+    response.text,
 )
-check(
+expect(
     'POST unknown bot -> 404',
-    c.post('/chatbots/khong-co/try', data={'text': 'hi'}).status_code == 404,
+    http.post('/chatbots/khong-co/try', data={'text': 'hi'}).status_code == 404,
 )
 
-# ---- 10. UI ------------------------------------------------------------------------------------
-js = (ROOT / 'dashboard' / 'chatbots-try.js').read_text(encoding='utf-8')
-html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
-cb = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
-check('UI file is loaded by the page', '/static/chatbots-try.js' in html)
-check('bot card has a Try button wired to the panel', 'cb-try' in cb and 'NaotaTryBot' in cb)
-check('UI posts to the try route', '/try' in js and 'FormData' in js)
-check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
+# Part 10: the dashboard side.
+try_js = (ROOT / 'dashboard' / 'chatbots-try.js').read_text(encoding='utf-8')
+index_html = (ROOT / 'dashboard' / 'index.html').read_text(encoding='utf-8')
+bots_js = (ROOT / 'dashboard' / 'chatbots.js').read_text(encoding='utf-8')
+expect('UI file is loaded by the page', '/static/chatbots-try.js' in index_html)
+expect(
+    'bot card has a Try button wired to the panel', 'cb-try' in bots_js and 'NaotaTryBot' in bots_js
+)
+expect('UI posts to the try route', '/try' in try_js and 'FormData' in try_js)
+expect('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAILED: ' + ', '.join(_fails))
+if failed_labels:
+    print(f'{len(failed_labels)} FAILED: ' + ', '.join(failed_labels))
     sys.exit(1)
 print('All try_bot tests passed.')

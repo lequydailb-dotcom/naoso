@@ -1,13 +1,14 @@
-"""Resonance: hiệu năng thẻ mục tiêu (audit tốc độ). Không gọi model, dữ liệu tạm.
+"""Resonance: speed of the goal card (a performance audit). No model calls, temp data only.
 
     python tests/run.py resonance_perf -v
 
-1. goal_view đọc CÓ GIỚI HẠN (đánh giá mới nhất có kết quả, lượt làm mới nhất của revision, 8 dòng thời gian,
-   3 phép thử) mà kết quả GIỐNG HỆT cách cũ đọc cả lịch sử rồi cắt. So trên lịch sử dài có nhiều revision, nhiều loại
-   hành động, đánh giá không có kết quả xen giữa.
-2. API thẻ không giữ event loop: goal_view chậm (giả lập đọc đĩa chậm) chạy ở luồng phụ, một timer 10 ms vẫn đúng giờ
-   khi có nhiều GET đồng thời.
-3. Header Server-Timing có trên response HTTP (để tách thời gian Naota xử lý với thời gian đi qua proxy).
+1. goal_view reads a BOUNDED slice (newest assessment with results, newest work pass of the
+   revision, 8 timeline rows, 3 trials) yet returns EXACTLY what the old read-everything-then-cut
+   approach did. Compared over a long history with several revisions, mixed action kinds and
+   result-less assessments in between.
+2. The card API does not hold the event loop: a slow goal_view (simulated slow disk) runs in a
+   worker thread, and a 10 ms timer keeps time while several GETs run at once.
+3. HTTP responses carry a Server-Timing header (to tell Naota's own time from proxy time).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -19,25 +20,28 @@ import tempfile
 import time
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-resonance-perf-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
+state_dir = tempfile.mkdtemp(prefix='naota-resonance-perf-')
+os.environ['NAOTA_STATE_DIR'] = state_dir
 
 import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond, info=None):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or info is None else f'  ({info})'))
+    detail = '' if cond or info is None else f'  ({info})'
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-BRAIN = str(Path(tempfile.mkdtemp(prefix='brain-perf-')).resolve())
-P = RS.Principal('agent', 'naota', BRAIN)
-OWNER = RS.Principal('owner', 'owner', BRAIN)
-store = RS.GoalStore(Path(_STATE) / 'resonance.sqlite3')
+brain = str(Path(tempfile.mkdtemp(prefix='brain-perf-')).resolve())
+AGENT = RS.Principal('agent', 'naota', brain)
+OWNER = RS.Principal('owner', 'owner', brain)
+STRANGER = RS.Principal('owner', 'owner', '/khac')
+store = RS.GoalStore(Path(state_dir) / 'resonance.sqlite3')
+note = Path(brain) / 'Docs' / 'a.md'
 FRAME = {
     'understanding': 'Ghi chú',
     'criteria': [
@@ -54,172 +58,187 @@ FRAME = {
     'mode': 'achieve',
     'stage': 'delivery',
 }
-it = store.add_intent(P, 's', 1, 'Viết giúp anh ghi chú')
-g, _ = store.create(P, it['id'], FRAME, 'k1', session_id='s', budget_calls=50)
-(Path(BRAIN) / 'Docs').mkdir()
-(Path(BRAIN) / 'Docs' / 'a.md').write_text('# Ghi chú\n', encoding='utf-8')
+intent = store.add_intent(AGENT, 's', 1, 'Viết giúp anh ghi chú')
+goal, _ = store.create(AGENT, intent['id'], FRAME, 'k1', session_id='s', budget_calls=50)
+note.parent.mkdir()
+note.write_text('# Ghi chú\n', encoding='utf-8')
 
-# Lịch sử dài: revision 1 rồi 2, hành động xen loại, đánh giá có và không có kết quả, nhiều phép thử.
-for rev in (1, 2):
-    if rev == 2:
-        g = store.revise(P, g.id, 1, FRAME, 'sửa')
+
+def fill_actions(revision):
+    """30 actions: every third is a publish, every fourth failed."""
     for i in range(30):
-        a = store.begin_action(
-            P, g.id, rev, 'work' if i % 3 else 'publish', lease_until=time.time() + 60
-        )
+        kind = 'publish' if i % 3 == 0 else 'work'
+        action = store.begin_action(AGENT, goal.id, revision, kind, lease_until=time.time() + 60)
+        failed = i % 4 == 0
         store.finish_action(
-            P,
-            a['id'],
-            'succeeded' if i % 4 else 'failed',
-            {'output_ref': str(Path(BRAIN) / 'Docs' / 'a.md'), 'error_code': '' if i % 4 else 'x'},
+            AGENT,
+            action['id'],
+            'failed' if failed else 'succeeded',
+            {'output_ref': str(note), 'error_code': 'x' if failed else ''},
         )
+
+
+def fill_assessments(revision):
+    """60 assessments; every fifth carries no criterion results at all."""
     for i in range(60):
+        results = []
+        if i % 5:
+            verdict = 'met' if i % 2 else 'not_met'
+            results = [{'id': 'c1', 'verdict': verdict, 'reason': f'lần {i}'}]
         store.add_assessment(
-            P,
+            AGENT,
             {
-                'goal_id': g.id,
-                'revision': rev,
+                'goal_id': goal.id,
+                'revision': revision,
                 'verdict': 'unknown',
                 'evaluated_at': i,
-                'criterion_results': (
-                    [{'id': 'c1', 'verdict': 'met' if i % 2 else 'not_met', 'reason': f'lần {i}'}]
-                    if i % 5
-                    else []
-                ),
+                'criterion_results': results,
             },
         )
+
+
+# A long history: revision 1 then 2, mixed actions, assessments with and without results, trials.
+for revision in (1, 2):
+    if revision == 2:
+        goal = store.revise(AGENT, goal.id, 1, FRAME, 'sửa')
+    fill_actions(revision)
+    fill_assessments(revision)
 for i in range(5):
-    store.begin_experiment(P, g.id, 2, 'work.v1', 'work.checklist.v1', 1, 50, {'i': i})
+    store.begin_experiment(AGENT, goal.id, 2, 'work.v1', 'work.checklist.v1', 1, 50, {'i': i})
 
 
-def reference_view(st, principal, goal_id, brain_root):
-    """Cách cũ: đọc cả lịch sử rồi chọn, cắt trong Python."""
-    gg = st.get(principal, goal_id)
-    last = next(
-        (
-            a
-            for a in reversed(st.assessments(principal, goal_id))
-            if a.get('revision') == gg.revision and a.get('criterion_results')
-        ),
-        None,
-    )
-    acts = st.actions(principal, goal_id)
-    out = next(
-        (
-            x
-            for x in reversed(acts)
-            if x['kind'] == 'work' and x['status'] == 'succeeded' and x['revision'] == gg.revision
-        ),
-        None,
-    )
+def full_history_view(st, principal, goal_id):
+    """The old way: read every row, then pick and cut in Python."""
+    current = st.get(principal, goal_id)
+    latest_graded = None
+    for row in reversed(st.assessments(principal, goal_id)):
+        if row.get('revision') == current.revision and row.get('criterion_results'):
+            latest_graded = row
+            break
+    actions = st.actions(principal, goal_id)
+    latest_output = None
+    for row in reversed(actions):
+        if (
+            row['kind'] == 'work'
+            and row['status'] == 'succeeded'
+            and row['revision'] == current.revision
+        ):
+            latest_output = row
+            break
+    graded = (latest_graded or {}).get('criterion_results') or []
     return {
-        'results': {r.get('id'): r for r in (last or {}).get('criterion_results') or []},
-        'out_id': (out or {}).get('id'),
-        'timeline': [(x['kind'], x['status'], x['revision'], x['created_at']) for x in acts[-8:]],
+        'results': {row.get('id'): row for row in graded},
+        'out_id': (latest_output or {}).get('id'),
+        'timeline': [
+            (a['kind'], a['status'], a['revision'], a['created_at']) for a in actions[-8:]
+        ],
         'experiments': [e['id'] for e in st.experiments(principal, goal_id)[:3]],
     }
 
 
-ref = reference_view(store, OWNER, g.id, BRAIN)
-v = R.goal_view(store, OWNER, g.id, BRAIN)
+expected = full_history_view(store, OWNER, goal.id)
+view = R.goal_view(store, OWNER, goal.id, brain)
+c1_view = next(c for c in view['criteria'] if c['id'] == 'c1')
 check(
-    '1 đánh giá dùng cho tiêu chí host kiểm: đúng bản mới nhất có kết quả của revision hiện tại',
-    next(c for c in v['criteria'] if c['id'] == 'c1')['reason'] == ref['results']['c1']['reason'],
+    '1 the host-checked criterion uses the newest assessment with results of this revision',
+    c1_view['reason'] == expected['results']['c1']['reason'],
 )
 check(
-    '1 dòng thời gian: đúng 8 hành động cuối, đúng thứ tự',
-    [(x['kind'], x['status'], x['revision'], x['at']) for x in v['timeline']] == ref['timeline'],
+    '1 timeline: exactly the last 8 actions, in order',
+    [(row['kind'], row['status'], row['revision'], row['at']) for row in view['timeline']]
+    == expected['timeline'],
 )
 check(
-    '1 phép thử: đúng 3 phép thử mới nhất',
-    [e['id'] for e in v['experiments']] == ref['experiments'],
+    '1 trials: exactly the 3 newest',
+    [e['id'] for e in view['experiments']] == expected['experiments'],
+)
+latest = store.latest_action(OWNER, goal.id, 'work', status='succeeded', revision=goal.revision)
+check('1 newest work pass of the revision matches', latest['id'] == expected['out_id'])
+check(
+    '1 artifact_ref is the hash of the current file bytes (same formula as before)',
+    view['artifact_ref'] == R._sha(note.read_bytes()),
 )
 check(
-    '1 lượt làm mới nhất của revision: khớp',
-    store.latest_action(OWNER, g.id, 'work', status='succeeded', revision=g.revision)['id']
-    == ref['out_id'],
+    '1 recent_actions equals actions()[-8:]',
+    [row['id'] for row in store.recent_actions(OWNER, goal.id, 8)]
+    == [row['id'] for row in store.actions(OWNER, goal.id)[-8:]],
 )
 check(
-    '1 artifact_ref là hash bytes hiện tại của file sản phẩm (không đổi cách tính)',
-    v['artifact_ref'] == R._sha((Path(BRAIN) / 'Docs' / 'a.md').read_bytes()),
+    '1 last_assessment_with_results: None while a revision has no graded assessment',
+    store.last_assessment_with_results(OWNER, goal.id, 99) is None,
 )
 check(
-    '1 recent_actions bằng actions()[-8:]',
-    [x['id'] for x in store.recent_actions(OWNER, g.id, 8)]
-    == [x['id'] for x in store.actions(OWNER, g.id)[-8:]],
-)
-check(
-    '1 last_assessment_with_results: None khi revision chưa có đánh giá có kết quả',
-    store.last_assessment_with_results(OWNER, g.id, 99) is None,
-)
-check(
-    '1 đọc có giới hạn vẫn lọc theo brain',
-    store.latest_action(RS.Principal('owner', 'owner', '/khac'), g.id, 'work') is None
-    and store.recent_actions(RS.Principal('owner', 'owner', '/khac'), g.id, 8) == [],
+    '1 bounded reads still filter by brain',
+    store.latest_action(STRANGER, goal.id, 'work') is None
+    and store.recent_actions(STRANGER, goal.id, 8) == [],
 )
 
-# ───────────── 2. API thẻ không giữ event loop ─────────────
+# Part 2: the card API keeps the event loop free.
 import main  # noqa: E402
 import httpx  # noqa: E402
 
-_real_view = R.goal_view
+real_goal_view = R.goal_view
 
 
-def _slow_view(*a, **kw):
-    time.sleep(0.2)  # giả lập đọc SQLite/băm file chậm: chặn luồng đang chạy nó
+def blocking_goal_view(*args, **kwargs):
+    # Stands in for a slow SQLite read or file hash: it blocks whichever thread runs it.
+    time.sleep(0.2)
     return {'goal_id': 'g_x', 'revision': 1}
 
 
-R.goal_view = _slow_view
+R.goal_view = blocking_goal_view
 
 
-async def _probe():
-    late = []
+async def measure_concurrency():
+    lateness = []
 
-    async def timer():
+    async def ticking_timer():
         for _ in range(10):
-            t = time.perf_counter()
+            started = time.perf_counter()
             await asyncio.sleep(0.01)
-            late.append(time.perf_counter() - t - 0.01)
+            lateness.append(time.perf_counter() - started - 0.01)
 
-    tr = httpx.ASGITransport(app=main.app)
-    async with httpx.AsyncClient(transport=tr, base_url='http://127.0.0.1:8080') as cl:
-        tm = asyncio.create_task(timer())
-        t0 = time.perf_counter()
-        rs = await asyncio.gather(
-            *[cl.get(f'/goals/g_x', params={'brain': BRAIN}) for _ in range(5)]
-        )
-        total = time.perf_counter() - t0
-        await tm
-    return rs, late, total
+    transport = httpx.ASGITransport(app=main.app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://127.0.0.1:8080') as client:
+        timer_task = asyncio.create_task(ticking_timer())
+        started = time.perf_counter()
+        requests = [client.get('/goals/g_x', params={'brain': brain}) for _ in range(5)]
+        responses = await asyncio.gather(*requests)
+        elapsed = time.perf_counter() - started
+        await timer_task
+    return responses, lateness, elapsed
 
 
-rs, late, total = asyncio.run(_probe())
-R.goal_view = _real_view
+responses, lateness, elapsed = asyncio.run(measure_concurrency())
+R.goal_view = real_goal_view
 check(
-    '2 GET /goals/{id} chạy goal_view ở luồng phụ: trả 200',
-    all(r.status_code == 200 for r in rs),
-    [r.status_code for r in rs],
+    '2 GET /goals/{id} runs goal_view in a worker thread: answers 200',
+    all(resp.status_code == 200 for resp in responses),
+    [resp.status_code for resp in responses],
 )
 check(
-    '2 timer 10 ms vẫn đúng giờ trong lúc 5 GET đồng thời mỗi cái chặn 0,2 giây (trễ tối đa < 0,1 giây)',
-    max(late) < 0.1,
-    round(max(late), 3),
+    '2 a 10 ms timer keeps time while 5 GETs each block 0.2 s (worst delay under 0.1 s)',
+    max(lateness) < 0.1,
+    round(max(lateness), 3),
 )
 check(
-    '2 năm GET chạy song song (tổng < 0,8 giây thay vì 1 giây nếu xếp hàng trên event loop)',
-    total < 0.8,
-    round(total, 3),
+    '2 the five GETs run side by side (total under 0.8 s, not 1 s queued on the event loop)',
+    elapsed < 0.8,
+    round(elapsed, 3),
 )
 
-# ───────────── 3. Server-Timing ─────────────
+# Part 3: Server-Timing.
 from fastapi.testclient import TestClient  # noqa: E402
 
-r = TestClient(main.app, base_url='http://127.0.0.1:8080').get('/health')
-st_h = r.headers.get('server-timing', '')
-check('3 response có Server-Timing: app;dur=<ms>', st_h.startswith('app;dur='), st_h)
+health = TestClient(main.app, base_url='http://127.0.0.1:8080').get('/health')
+timing_header = health.headers.get('server-timing', '')
+check(
+    '3 the response carries Server-Timing: app;dur=<ms>',
+    timing_header.startswith('app;dur='),
+    timing_header,
+)
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if failures:
+    print(f'\n{len(failures)} FAIL:', failures)
     sys.exit(1)
 print('\nOK')

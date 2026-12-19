@@ -1,25 +1,28 @@
-"""The ad a customer tapped to open a Messenger chat.
+"""The ad card: which ad a customer tapped before opening a Messenger chat.
 
     python tests/run.py messenger_ad_card
 
-Field report: a customer tapped a click-to-Messenger ad for a red cutting disc, wrote "send me a box to <address>", and
-the bot asked which product they meant. Pancake shows the ad's picture and the words of its post; Naota only had the
-ad's name in Ads Manager ("Quảng cáo Lượt tương tác mới"), which says nothing about the product. No network: Graph is
-faked. Guarded:
+Why it exists: a customer came in from a click-to-Messenger ad for a red cutting disc, typed
+"send me a box to <address>", and the bot asked which product they meant. Pancake shows the ad's
+picture and post text; Naota only knew the Ads Manager name ("Quảng cáo Lượt tương tác mới"),
+which says nothing about the product. Graph is faked, nothing goes over the network.
 
-  1. The card: the post Meta names in `ads_context_data.post_id` (bare or with the Page id) gives the words, the
-     picture and the link; a post Graph refuses still leaves a card from the referral's picture and a link built from
-     the post id. Not an ad, no card.
-  2. A dedicated bot's turn carries the card for the conversation and leaves the "[came from an ad]" line out of the
-     customer's message; the owner's own Messenger channel keeps the line, now with the ad's words. A referral that
-     came alone (an existing chat opened from an ad) is used on the next message, once. One read per post.
-  3. Every bot turn of that chat reads the ad (the prompt block), from the turn or from the inbox store; a group has
-     none.
-  4. The inbox: searching a post id finds the chats opened from it and the comment threads under it; an old card is
-     read again when the chat is opened, a read that fails leaves it.
+Sections:
+  1. Building the card. The post that `ads_context_data.post_id` names (bare, or already
+     prefixed with the Page id) supplies text, picture and link. If Graph refuses the post, the
+     referral's picture and a link made from the post id still make a card. No ad, no card.
+  2. The turn. A dedicated bot hands the card to the conversation and keeps the
+     "[came from an ad]" line out of the customer's text; the owner's own Messenger channel
+     keeps that line, now including the ad text. A referral that arrives by itself (an old chat
+     reopened from an ad) applies to the next message only. Each post is read once.
+  3. The prompt. Every bot turn of the chat sees the ad, from the turn itself or from the inbox
+     store. Groups never do.
+  4. The inbox. Searching a post id finds chats opened from it and comment threads under it; a
+     stale card is re-read when the chat is opened, and a failed read keeps the old card.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path, private temp folder)
+
 import asyncio
 import os
 import sys
@@ -34,327 +37,310 @@ except Exception:
 
 import httpx  # noqa: E402
 
+import bot_gateway  # noqa: E402
 import chatbot_runtime  # noqa: E402
 import conversations  # noqa: E402
 import messenger_bot  # noqa: E402
+import routes.conversations as inbox_routes  # noqa: E402
 
-_fails = []
-
-
-def check(name, ok, detail=''):
-    print(('ok   ' if ok else 'FAIL ') + name + ('' if ok else f'  [{detail}]'))
-    if not ok:
-        _fails.append(name)
+failures = []
 
 
-def run(coro):
-    return asyncio.run(coro)
+def check(label, passed, detail=''):
+    print(f'{"ok   " if passed else "FAIL "}{label}{"" if passed else f"  [{detail}]"}')
+    if not passed:
+        failures.append(label)
 
 
-PAGE = '1234567890123'
-TOKEN = 'EAA' + 't' * 60
-POST = f'{PAGE}_555666777'
-AD_TEXT = 'Đá cắt Inox Tailong đỏ chính hãng. Không vỡ - không nổ'
-PHOTO = 'https://scontent.example/ad.jpg'
+PAGE_ID = '1234567890123'
+PAGE_TOKEN = 'EAA' + 't' * 60
+FULL_POST_ID = f'{PAGE_ID}_555666777'
+AD_WORDS = 'Đá cắt Inox Tailong đỏ chính hãng. Không vỡ - không nổ'
+REFERRAL_PHOTO = 'https://scontent.example/ad.jpg'
+POST_PICTURE = 'https://scontent.example/full.jpg'
+POST_LINK = 'https://www.facebook.com/kimkhi/posts/555666777'
+AD_NAME = 'Quảng cáo Lượt tương tác mới'
+AD_ID = '120252685761370389'
 
 
-def ad_ref(post_id='555666777', **extra):
-    ctx = {'ad_title': 'Quảng cáo Lượt tương tác mới', 'photo_url': PHOTO, 'post_id': post_id}
-    ctx.update(extra)
+def ad_referral(post_id='555666777', **context_overrides):
+    """The `referral` object Meta attaches when a chat starts from a click-to-Messenger ad."""
+    context = dict(ad_title=AD_NAME, photo_url=REFERRAL_PHOTO, post_id=post_id)
+    context.update(context_overrides)
+    return {'source': 'ADS', 'type': 'OPEN_THREAD', 'ad_id': AD_ID, 'ads_context_data': context}
+
+
+def fake_graph(read_paths, refuse=False):
+    """A Graph stand-in: logs each path, serves the ad's post, or refuses everything."""
+
+    def respond(request):
+        read_paths.append(request.url.path)
+        if refuse:
+            return httpx.Response(400, json={'error': {'code': 10, 'message': 'no permission'}})
+        if not request.url.path.endswith('/' + FULL_POST_ID):
+            return httpx.Response(200, json={'ok': True})
+        post_fields = {
+            'id': FULL_POST_ID,
+            'message': AD_WORDS,
+            'permalink_url': POST_LINK,
+            'full_picture': POST_PICTURE,
+        }
+        return httpx.Response(200, json=post_fields)
+
+    return respond
+
+
+def make_bot(answer=None, account_id=None, read_paths=None, refuse=False, offline_replies=True):
+    settings = {'page_id': PAGE_ID, 'access_token': PAGE_TOKEN, 'app_secret': ''}
+    bot = messenger_bot.MessengerBot(settings, '', answer, giau_trang_thai=True)
+    if account_id is not None:
+        bot.account_id = account_id
+    transport = httpx.MockTransport(fake_graph([] if read_paths is None else read_paths, refuse))
+    bot._client = httpx.AsyncClient(transport=transport)
+    if offline_replies:
+
+        async def no_send(client, path, payload):
+            return {'ok': True}
+
+        async def customer_name(client, psid, instagram=False):
+            return 'Cát Bụi'
+
+        bot._post_json = no_send
+        bot._name_of = customer_name
+    return bot
+
+
+def recording_answer(log):
+    async def answer(text, meta, progress):
+        log.append((text, dict(meta)))
+        return {'text': 'ok'}
+
+    return answer
+
+
+def incoming(mid, text, psid, referral=None):
+    message = {'mid': mid, 'text': text}
+    if referral:
+        message['referral'] = referral
     return {
-        'source': 'ADS',
-        'type': 'OPEN_THREAD',
-        'ad_id': '120252685761370389',
-        'ads_context_data': ctx,
+        'sender': {'id': psid},
+        'recipient': {'id': PAGE_ID},
+        'timestamp': 1,
+        'message': message,
     }
 
 
-# ============================================================
-# 1. The card
-# ============================================================
+def turns_of(chat_id, log):
+    return [entry for entry in log if entry[1].get('chat_id') == chat_id]
+
+
+# 1. Building the card
+
+post_id_of = messenger_bot.ad_post_id
 check(
-    'a bare post id is prefixed with the Page id', messenger_bot.ad_post_id(ad_ref(), PAGE) == POST
+    'a bare post id gets the Page id in front', post_id_of(ad_referral(), PAGE_ID) == FULL_POST_ID
 )
 check(
-    'a post id that already has the Page id stays',
-    messenger_bot.ad_post_id(ad_ref(POST), PAGE) == POST,
+    'a post id that already has the Page id is kept',
+    post_id_of(ad_referral(FULL_POST_ID), PAGE_ID) == FULL_POST_ID,
 )
 check(
-    'no post id, or junk, gives none',
-    messenger_bot.ad_post_id(ad_ref(''), PAGE) == ''
-    and messenger_bot.ad_post_id(ad_ref('x/../me'), PAGE) == '',
+    'an empty or malformed post id gives nothing',
+    post_id_of(ad_referral(''), PAGE_ID) == ''
+    and post_id_of(ad_referral('x/../me'), PAGE_ID) == '',
 )
 
-post = {
-    'id': POST,
-    'text': AD_TEXT,
-    'url': 'https://www.facebook.com/kimkhi/posts/555666777',
-    'image': 'https://scontent.example/full.jpg',
-}
-card = messenger_bot.ad_card_of(ad_ref(), post, PAGE)
+ad_post = {'id': FULL_POST_ID, 'text': AD_WORDS, 'url': POST_LINK, 'image': POST_PICTURE}
+built = messenger_bot.ad_card_of(ad_referral(), ad_post, PAGE_ID)
 check(
-    'the post gives the card its words, picture and link, the referral its ad name',
-    card.get('text') == AD_TEXT
-    and card.get('image') == post['image']
-    and card.get('url') == post['url']
-    and card.get('title') == 'Quảng cáo Lượt tương tác mới'
-    and card.get('id') == POST
-    and card.get('ad_id') == '120252685761370389'
-    and card.get('at'),
-    card,
+    'text, picture and link come from the post; the ad name comes from the referral',
+    built.get('text') == AD_WORDS
+    and built.get('image') == POST_PICTURE
+    and built.get('url') == POST_LINK
+    and built.get('title') == AD_NAME
+    and built.get('id') == FULL_POST_ID
+    and built.get('ad_id') == AD_ID
+    and built.get('at'),
+    built,
 )
-card = messenger_bot.ad_card_of(ad_ref(), {}, PAGE)
+built = messenger_bot.ad_card_of(ad_referral(), {}, PAGE_ID)
 check(
-    "without the post, the referral's picture and a link from the post id",
-    card.get('image') == PHOTO
-    and card.get('url') == f'https://www.facebook.com/{POST}'
-    and not card.get('text'),
-    card,
+    'with no post: the referral picture and a link built from the post id',
+    built.get('image') == REFERRAL_PHOTO
+    and built.get('url') == f'https://www.facebook.com/{FULL_POST_ID}'
+    and not built.get('text'),
+    built,
 )
-check(
-    'a picture or link that is not https is dropped',
-    not messenger_bot.ad_card_of(
-        ad_ref(photo_url='javascript:alert(1)'), {'url': 'http://x'}, PAGE
-    ).get('image'),
+unsafe = messenger_bot.ad_card_of(
+    ad_referral(photo_url='javascript:alert(1)'), {'url': 'http://x'}, PAGE_ID
 )
+check('non-https pictures and links are dropped', not unsafe.get('image'))
 check(
-    'not an ad: no card',
+    'no ad, no card',
     messenger_bot.ad_card_of({'source': 'SHORTLINK', 'ref': 'x'}) == {}
     and messenger_bot.ad_card_of({}) == {},
 )
 check(
-    "the owner-channel line carries the ad's words",
-    AD_TEXT in messenger_bot.referral_note(ad_ref(), {'text': AD_TEXT}),
+    'the owner-channel note includes the ad text',
+    AD_WORDS in messenger_bot.referral_note(ad_referral(), {'text': AD_WORDS}),
 )
 
 
-# ============================================================
 # 2. The turn
-# ============================================================
-def graph_handler(reads, refuse=False):
-    def handle(req):
-        reads.append(req.url.path)
-        if refuse:
-            return httpx.Response(400, json={'error': {'code': 10, 'message': 'no permission'}})
-        if req.url.path.endswith('/' + POST):
-            return httpx.Response(
-                200,
-                json={
-                    'id': POST,
-                    'message': AD_TEXT,
-                    'permalink_url': 'https://www.facebook.com/kimkhi/posts/555666777',
-                    'full_picture': 'https://scontent.example/full.jpg',
-                },
-            )
-        return httpx.Response(200, json={'ok': True})
-
-    return handle
 
 
-def ev(mid, text, sender, referral=None):
-    msg = {'mid': mid, 'text': text}
-    if referral:
-        msg['referral'] = referral
-    return {'sender': {'id': sender}, 'recipient': {'id': PAGE}, 'timestamp': 1, 'message': msg}
+async def drive_chats(account_id, refuse=False):
+    log, read_paths = [], []
+    bot = make_bot(recording_answer(log), account_id, read_paths, refuse)
 
-
-async def _turns(account_id, refuse=False):
-    seen, reads = [], []
-
-    async def answer(text, meta, progress):
-        seen.append((text, dict(meta)))
-        return {'text': 'ok'}
-
-    bot = messenger_bot.MessengerBot(
-        {'page_id': PAGE, 'access_token': TOKEN, 'app_secret': ''}, '', answer, giau_trang_thai=True
-    )
-    bot.account_id = account_id
-    bot._client = httpx.AsyncClient(transport=httpx.MockTransport(graph_handler(reads, refuse)))
-
-    async def fake_post(client, path, payload):
-        return {'ok': True}
-
-    async def fake_name(client, psid, instagram=False):
-        return 'Cát Bụi'
-
-    bot._post_json = fake_post
-    bot._name_of = fake_name
-
-    async def turn(event):
+    async def deliver(event):
         await bot._on_event(event)
-        for task in list(bot._current.values()):
-            await task
+        for pending in list(bot._current.values()):
+            await pending
         await asyncio.sleep(0)
 
-    await turn(ev('m1', 'gửi cho mình một hộp đc thôn Xuân', '701', ad_ref()))
-    await turn(
-        ev('m2', 'đá cắt inox tại Long đỏ', '702', ad_ref())
-    )  # a second customer, the same ad
-    # An existing chat opened from the ad: the referral alone, then the message.
+    await deliver(incoming('m1', 'gửi cho mình một hộp đc thôn Xuân', '701', ad_referral()))
+    # a second customer arriving from the same ad
+    await deliver(incoming('m2', 'đá cắt inox tại Long đỏ', '702', ad_referral()))
+
+    # an old chat reopened from the ad: Meta sends the referral by itself, then the message
+    lone_referral = {
+        'sender': {'id': '703'},
+        'recipient': {'id': PAGE_ID},
+        'referral': ad_referral(),
+    }
+    webhook = {'object': 'page', 'entry': [{'id': PAGE_ID, 'messaging': [lone_referral]}]}
     messenger_bot._REGISTRY.clear()
-    messenger_bot._REGISTRY[PAGE] = bot
-    await messenger_bot.handle_webhook(
-        {
-            'object': 'page',
-            'entry': [
-                {
-                    'id': PAGE,
-                    'messaging': [
-                        {'sender': {'id': '703'}, 'recipient': {'id': PAGE}, 'referral': ad_ref()}
-                    ],
-                }
-            ],
-        }
-    )
+    messenger_bot._REGISTRY[PAGE_ID] = bot
+    await messenger_bot.handle_webhook(webhook)
     messenger_bot._REGISTRY.clear()
-    await turn(ev('m3', 'còn hàng không', '703'))
-    await turn(ev('m4', 'ship mấy ngày', '703'))
+
+    await deliver(incoming('m3', 'còn hàng không', '703'))
+    await deliver(incoming('m4', 'ship mấy ngày', '703'))
     await bot._client.aclose()
-    return seen, reads
+    return log, read_paths
 
 
-seen, reads = run(_turns('acc1'))
-by = {}
-for t, m in seen:
-    by.setdefault(m.get('chat_id'), []).append((t, m))
-t1, m1 = by['701'][0]
+log, read_paths = asyncio.run(drive_chats('acc1'))
+first_text, first_meta = turns_of('701', log)[0]
 check(
-    'dedicated bot: the card rides on the turn, for the conversation and for the prompt',
-    (m1.get('conversation_metadata') or {}).get('ad', {}).get('text') == AD_TEXT
-    and m1.get('ad', {}).get('url', '').endswith('/555666777'),
-    m1,
+    'dedicated bot: the card travels with the turn, for the chat and for the prompt',
+    (first_meta.get('conversation_metadata') or {}).get('ad', {}).get('text') == AD_WORDS
+    and first_meta.get('ad', {}).get('url', '').endswith('/555666777'),
+    first_meta,
 )
 check(
-    "dedicated bot: the customer's message is stored as they wrote it, no bracket line",
-    t1 == 'gửi cho mình một hộp đc thôn Xuân',
-    t1,
+    'dedicated bot: the customer text is stored untouched, with no bracket note',
+    first_text == 'gửi cho mình một hộp đc thôn Xuân',
+    first_text,
 )
 check(
-    'one Graph read for one post, however many customers tap it',
-    reads.count(f'/{messenger_bot.GRAPH_VERSION}/{POST}') == 1,
-    reads,
+    'one post, one Graph read, whatever the number of customers',
+    read_paths.count(f'/{messenger_bot.GRAPH_VERSION}/{FULL_POST_ID}') == 1,
+    read_paths,
 )
-t703 = by.get('703') or []
+reopened = turns_of('703', log)
 check(
-    'a referral that came alone gives the next message its card, once',
-    len(t703) == 2
-    and (t703[0][1].get('ad') or {}).get('text') == AD_TEXT
-    and 'ad' not in t703[1][1],
-    t703,
+    'a referral that arrived alone gives the next message the card, and only that one',
+    len(reopened) == 2
+    and (reopened[0][1].get('ad') or {}).get('text') == AD_WORDS
+    and 'ad' not in reopened[1][1],
+    reopened,
 )
 
-seen, _ = run(_turns(''))
-t1 = [t for t, m in seen if m.get('chat_id') == '701'][0]
+log, _ = asyncio.run(drive_chats(''))
+owner_text = turns_of('701', log)[0][0]
 check(
-    "the owner's own channel keeps the line, with the ad's words in it",
-    AD_TEXT in t1 and 'gửi cho mình một hộp' in t1,
-    t1,
+    "the owner's own channel keeps the note, and it includes the ad text",
+    AD_WORDS in owner_text and 'gửi cho mình một hộp' in owner_text,
+    owner_text,
 )
 
-seen, reads = run(_turns('acc1', refuse=True))
-m1 = [m for t, m in seen if m.get('chat_id') == '701'][0]
+log, read_paths = asyncio.run(drive_chats('acc1', refuse=True))
+refused_meta = turns_of('701', log)[0][1]
 check(
-    'a post Graph refuses still leaves a card from the referral',
-    m1.get('ad', {}).get('image') == PHOTO and m1.get('ad', {}).get('title'),
-    m1.get('ad'),
+    'Graph refusing the post still leaves a card built from the referral',
+    refused_meta.get('ad', {}).get('image') == REFERRAL_PHOTO
+    and refused_meta.get('ad', {}).get('title'),
+    refused_meta.get('ad'),
 )
 
 
-# A customer who taps the ad and writes again within the quiet wait: the messages become ONE turn, which
-# runs with the LAST message's meta. The ad card the first message carried must survive.
-async def _gathered():
-    seen = []
+async def two_quick_messages():
+    """Tap the ad, then write again inside the quiet wait: both messages become one turn.
 
-    async def answer(text, meta, progress):
-        seen.append((text, dict(meta)))
-        return {'text': 'ok'}
-
-    bot = messenger_bot.MessengerBot(
-        {'page_id': PAGE, 'access_token': TOKEN, 'app_secret': ''}, '', answer, giau_trang_thai=True
-    )
-    bot.account_id = 'acc1'
+    That turn runs with the meta of the LAST message, so the card from the first one must be
+    carried over."""
+    log = []
+    bot = make_bot(recording_answer(log), 'acc1')
     bot.quiet_wait_fn = lambda chat, meta: 0.3
-    bot._client = httpx.AsyncClient(transport=httpx.MockTransport(graph_handler([])))
-
-    async def fake_post(client, path, payload):
-        return {'ok': True}
-
-    async def fake_name(client, psid, instagram=False):
-        return 'Cát Bụi'
-
-    bot._post_json = fake_post
-    bot._name_of = fake_name
-    await bot._on_event(ev('g1', 'Tôi muốn mua', '801', ad_ref()))
-    await asyncio.sleep(
-        0.05
-    )  # the gathering task starts, as it does between two real webhook calls
-    await bot._on_event(ev('g2', '1 hộp', '801'))
+    await bot._on_event(incoming('g1', 'Tôi muốn mua', '801', ad_referral()))
+    # let the gathering task start, like the gap between two real webhook calls
+    await asyncio.sleep(0.05)
+    await bot._on_event(incoming('g2', '1 hộp', '801'))
     await asyncio.sleep(0.8)
-    for task in list(bot._current.values()):
-        await task
+    for pending in list(bot._current.values()):
+        await pending
     await bot._client.aclose()
-    return seen
+    return log
 
 
-seen = run(_gathered())
+log = asyncio.run(two_quick_messages())
 check(
-    'two quick messages make one turn that still carries the ad card',
-    len(seen) == 1
-    and '1 hộp' in seen[0][0]
-    and (seen[0][1].get('ad') or {}).get('text') == AD_TEXT
-    and (seen[0][1].get('conversation_metadata') or {}).get('ad', {}).get('text') == AD_TEXT,
-    seen,
+    'two quick messages make one turn, and it still has the ad card',
+    len(log) == 1
+    and '1 hộp' in log[0][0]
+    and (log[0][1].get('ad') or {}).get('text') == AD_WORDS
+    and (log[0][1].get('conversation_metadata') or {}).get('ad', {}).get('text') == AD_WORDS,
+    log,
 )
 
-import bot_gateway  # noqa: E402
-
-m = bot_gateway.merge_meta(
-    {
-        'ad': {'text': 'a'},
-        'conversation_metadata': {'ad': {'text': 'a'}, 'x': 1},
-        'message_id': '1',
-    },
-    {'message_id': '2', 'conversation_metadata': {'post': {'text': 'p'}}},
-)
+older_meta = {
+    'ad': {'text': 'a'},
+    'conversation_metadata': {'ad': {'text': 'a'}, 'x': 1},
+    'message_id': '1',
+}
+newer_meta = {'message_id': '2', 'conversation_metadata': {'post': {'text': 'p'}}}
+merged = bot_gateway.merge_meta(older_meta, newer_meta)
 check(
-    "merging metas keeps the newest message's own fields and every conversation-wide key",
-    m['message_id'] == '2'
-    and m['ad'] == {'text': 'a'}
-    and m['conversation_metadata'] == {'ad': {'text': 'a'}, 'x': 1, 'post': {'text': 'p'}},
-    m,
+    'merging keeps the newest message fields plus every conversation-wide key',
+    merged['message_id'] == '2'
+    and merged['ad'] == {'text': 'a'}
+    and merged['conversation_metadata'] == {'ad': {'text': 'a'}, 'x': 1, 'post': {'text': 'p'}},
+    merged,
 )
-check(
-    'a newer card wins over an older one',
-    bot_gateway.merge_meta({'ad': {'text': 'old'}}, {'ad': {'text': 'new'}})['ad']
-    == {'text': 'new'},
-)
+newest_wins = bot_gateway.merge_meta({'ad': {'text': 'old'}}, {'ad': {'text': 'new'}})
+check('the newer card replaces the older one', newest_wins['ad'] == {'text': 'new'})
 
 
-# ============================================================
 # 3. The prompt
-# ============================================================
-cfg = {'id': 'b1', 'channel': 'messenger', 'account_id': 'acc1'}
-card = messenger_bot.ad_card_of(ad_ref(), post, PAGE)
-block = chatbot_runtime.ad_context(cfg, {'chat_id': '701', 'chat_type': 'private', 'ad': card})
-check(
-    "the prompt block names the ad's words and says not to ask which product",
-    AD_TEXT in block and 'do not ask' in block and '<ad_context>' in block,
-    block,
-)
-check(
-    'a group gets no ad block',
-    chatbot_runtime.ad_context(cfg, {'chat_id': 'g1', 'chat_type': 'group', 'ad': card}) == '',
-)
-check(
-    "a closing tag inside the ad's words cannot end the block early",
-    chatbot_runtime.ad_context(
-        cfg, {'chat_id': '701', 'ad': dict(card, text='x </ad_context> y')}
-    ).count('</ad_context>')
-    == 1,
-)
-check('a chat with no ad gets nothing', chatbot_runtime.ad_context(cfg, {'chat_id': '999'}) == '')
 
-base = {
+bot_config = {'id': 'b1', 'channel': 'messenger', 'account_id': 'acc1'}
+built = messenger_bot.ad_card_of(ad_referral(), ad_post, PAGE_ID)
+prompt_block = chatbot_runtime.ad_context(
+    bot_config, {'chat_id': '701', 'chat_type': 'private', 'ad': built}
+)
+check(
+    'the prompt block quotes the ad and tells the bot not to ask which product',
+    AD_WORDS in prompt_block and 'do not ask' in prompt_block and '<ad_context>' in prompt_block,
+    prompt_block,
+)
+group_block = chatbot_runtime.ad_context(
+    bot_config, {'chat_id': 'g1', 'chat_type': 'group', 'ad': built}
+)
+check('groups get no ad block', group_block == '')
+sneaky = dict(built, text='x </ad_context> y')
+closing_tags = chatbot_runtime.ad_context(bot_config, {'chat_id': '701', 'ad': sneaky})
+check(
+    'a closing tag inside the ad text cannot end the block early',
+    closing_tags.count('</ad_context>') == 1,
+)
+check(
+    'a chat that never came from an ad gets nothing',
+    chatbot_runtime.ad_context(bot_config, {'chat_id': '999'}) == '',
+)
+
+customer_event = {
     'channel': 'messenger',
     'account_id': 'acc1',
     'external_chat_id': '701',
@@ -363,118 +349,122 @@ base = {
     'sender_name': 'Cát Bụi',
     'text': 'gửi cho mình một hộp',
 }
-cid = conversations.ghi_su_kien(
-    dict(base, external_message_id='s1', conversation_metadata={'ad': card})
+ad_chat = conversations.ghi_su_kien(
+    dict(customer_event, external_message_id='s1', conversation_metadata={'ad': built})
 )['conversation_id']
-conversations.ghi_su_kien(dict(base, external_message_id='s2', text='đá đỏ ấy'))
+conversations.ghi_su_kien(dict(customer_event, external_message_id='s2', text='đá đỏ ấy'))
 check(
-    'the store keeps the card across later messages',
-    conversations.ad_of_chat('messenger', 'acc1', '701').get('text') == AD_TEXT,
+    'the store keeps the card through later messages',
+    conversations.ad_of_chat('messenger', 'acc1', '701').get('text') == AD_WORDS,
 )
-orig_tk = chatbot_runtime._tai_khoan_cua
-chatbot_runtime._tai_khoan_cua = lambda c, m: ('acc1', 'messenger')
+real_account_lookup = chatbot_runtime._tai_khoan_cua
+chatbot_runtime._tai_khoan_cua = lambda config, meta: ('acc1', 'messenger')
 try:
-    later = chatbot_runtime.ad_context(cfg, {'chat_id': '701', 'chat_type': 'private'})
+    from_store = chatbot_runtime.ad_context(bot_config, {'chat_id': '701', 'chat_type': 'private'})
 finally:
-    chatbot_runtime._tai_khoan_cua = orig_tk
+    chatbot_runtime._tai_khoan_cua = real_account_lookup
 check(
-    "a later turn (or the owner's A.I. reply) reads the ad from the store", AD_TEXT in later, later
+    "a later turn (or the owner's A.I. reply) finds the ad in the store",
+    AD_WORDS in from_store,
+    from_store,
 )
 
 
-# ============================================================
 # 4. The inbox
-# ============================================================
-cmt = conversations.ghi_su_kien(
-    dict(
-        base,
-        external_chat_id='cmt:555666777_1',
-        external_message_id='c1',
-        text='giá?',
-        conversation_metadata={'post': {'id': POST, 'text': AD_TEXT}},
+
+
+def comment_thread(chat_suffix, message_id, text, post):
+    event = dict(
+        customer_event,
+        external_chat_id=f'cmt:{chat_suffix}',
+        external_message_id=message_id,
+        text=text,
+        conversation_metadata={'post': post},
     )
-)['conversation_id']
-conversations.ghi_su_kien(
-    dict(
-        base,
-        external_chat_id='cmt:999_1',
-        external_message_id='c2',
-        text='khác',
-        conversation_metadata={'post': {'id': f'{PAGE}_999', 'text': 'bài khác'}},
-    )
+    return conversations.ghi_su_kien(event)['conversation_id']
+
+
+thread_under_ad = comment_thread(
+    '555666777_1', 'c1', 'giá?', {'id': FULL_POST_ID, 'text': AD_WORDS}
 )
-ids = {r['id'] for r in conversations.danh_sach(q=POST)}
+comment_thread('999_1', 'c2', 'khác', {'id': f'{PAGE_ID}_999', 'text': 'bài khác'})
+matches = {row['id'] for row in conversations.danh_sach(q=FULL_POST_ID)}
 check(
-    'searching the post id finds the chat opened from the ad and the comment thread under it, nothing else',
-    ids == {cid, cmt},
-    ids,
+    'a post id search finds the chat opened from the ad and the comment thread under it, '
+    'nothing else',
+    matches == {ad_chat, thread_under_ad},
+    matches,
 )
 
-import routes.conversations as rc  # noqa: E402
-
-conv = conversations.chi_tiet(cid)
-check('a fresh ad card is not read again', not rc._ad_card_due(conv, now=float(card['at']) + 60))
+ad_chat_detail = conversations.chi_tiet(ad_chat)
+card_time = float(built['at'])
 check(
-    "an ad card older than Meta's picture links is read again when the chat is opened",
-    rc._ad_card_due(conv, now=float(card['at']) + messenger_bot.POST_CARD_TTL),
+    'a recent card is not re-read',
+    not inbox_routes._ad_card_due(ad_chat_detail, now=card_time + 60),
 )
 check(
-    'a comment thread is left to the post card',
-    not rc._ad_card_due(conversations.chi_tiet(cmt), now=1e12),
+    "a card older than Meta's picture links is re-read when the chat opens",
+    inbox_routes._ad_card_due(ad_chat_detail, now=card_time + messenger_bot.POST_CARD_TTL),
+)
+check(
+    'comment threads are left to the post card',
+    not inbox_routes._ad_card_due(conversations.chi_tiet(thread_under_ad), now=1e12),
 )
 
-calls = []
+refresh_calls = []
 
 
-async def fake_ad_card(self, old):
-    calls.append(old.get('id'))
-    return dict(old, image='https://scontent.example/new.jpg', at=9e9) if len(calls) == 1 else {}
+async def scripted_refresh(self, previous):
+    # first call succeeds with a new picture, any later call fails
+    refresh_calls.append(previous.get('id'))
+    if len(refresh_calls) == 1:
+        return dict(previous, image='https://scontent.example/new.jpg', at=9e9)
+    return {}
 
 
-orig = messenger_bot.MessengerBot.ad_card
-messenger_bot.MessengerBot.ad_card = fake_ad_card
+real_refresh = messenger_bot.MessengerBot.ad_card
+messenger_bot.MessengerBot.ad_card = scripted_refresh
 try:
-    run(rc._fill_ad_card(conv))
-    now_card = conversations.ad_of_chat('messenger', 'acc1', '701')
+    asyncio.run(inbox_routes._fill_ad_card(ad_chat_detail))
+    stored = conversations.ad_of_chat('messenger', 'acc1', '701')
     check(
-        'the fresh card replaces the old one',
-        now_card.get('image') == 'https://scontent.example/new.jpg' and calls == [POST],
-        (now_card, calls),
+        'a successful re-read replaces the stored card',
+        stored.get('image') == 'https://scontent.example/new.jpg'
+        and refresh_calls == [FULL_POST_ID],
+        (stored, refresh_calls),
     )
-    conversations.set_ad_card(cid, dict(card, at=1.0))
-    run(rc._fill_ad_card(conversations.chi_tiet(cid)))
+    conversations.set_ad_card(ad_chat, dict(built, at=1.0))
+    asyncio.run(inbox_routes._fill_ad_card(conversations.chi_tiet(ad_chat)))
     check(
-        'a read that fails leaves the old card and is not retried on the next open',
-        conversations.ad_of_chat('messenger', 'acc1', '701').get('text') == AD_TEXT
-        and not rc._ad_card_due(conversations.chi_tiet(cid)),
-        rc._POST_MISSED,
+        'a failed re-read keeps the old card and is not retried on the next open',
+        conversations.ad_of_chat('messenger', 'acc1', '701').get('text') == AD_WORDS
+        and not inbox_routes._ad_card_due(conversations.chi_tiet(ad_chat)),
+        inbox_routes._POST_MISSED,
     )
 finally:
-    messenger_bot.MessengerBot.ad_card = orig
+    messenger_bot.MessengerBot.ad_card = real_refresh
 
 
-async def _refresh(refuse):
-    reads = []
-    bot = messenger_bot.MessengerBot(
-        {'page_id': PAGE, 'access_token': TOKEN, 'app_secret': ''}, '', None, giau_trang_thai=True
-    )
-    bot._client = httpx.AsyncClient(transport=httpx.MockTransport(graph_handler(reads, refuse)))
+async def reread_stored_card(refuse):
+    bot = make_bot(refuse=refuse, offline_replies=False)
     try:
-        return await bot.ad_card(dict(card, image='https://scontent.example/old.jpg'))
+        return await bot.ad_card(dict(built, image='https://scontent.example/old.jpg'))
     finally:
         await bot._client.aclose()
 
 
-fresh = run(_refresh(False))
+reread = asyncio.run(reread_stored_card(False))
 check(
-    "reading a stored card again takes the post's current picture",
-    fresh.get('image') == 'https://scontent.example/full.jpg'
-    and fresh.get('title') == card['title'],
-    fresh,
+    'a re-read stored card takes the current picture of the post',
+    reread.get('image') == POST_PICTURE and reread.get('title') == built['title'],
+    reread,
 )
-check('a stored card whose post cannot be read gives nothing to store', run(_refresh(True)) == {})
+check(
+    'a stored card whose post is unreadable gives nothing to store',
+    asyncio.run(reread_stored_card(True)) == {},
+)
 
-if _fails:
-    print(f'\nFAIL - test_messenger_ad_card: {len(_fails)} failed')
+if failures:
+    print(f'\nFAIL - test_messenger_ad_card: {len(failures)} failed')
     sys.exit(1)
 print('\nOK - test_messenger_ad_card: all pass')

@@ -1,13 +1,15 @@
-"""chat nhóm không còn im lặng.
+"""The team chat must never go silent (incident notes team-chat-0142).
 
-Hai lỗi gốc (biên bản team-chat-0142):
-1. Lượt nhóm dựng engine bằng hợp đồng Cộng hưởng (`_resonance_engine`: model VIỆC NỀN, chỉ nhận Claude và engine API).
-   Máy để Codex làm model việc nền thì mọi lượt bị chặn trước khi gọi model.
-2. `run_replies` bỏ kết cục lỗi đi: không một dòng nào hiện trong khung chat.
+Two root causes:
+1. Team turns built their engine through the Cộng hưởng contract (`_resonance_engine`), which
+   uses the background model and accepts only Claude or an API engine. A machine whose
+   background model was Codex had every turn refused before any model was called.
+2. `run_replies` threw failed outcomes away, so not a single line showed up in the chat.
 
-Ở đây kiểm: hợp đồng chat tương tác (`team_engine`) chọn model của trợ lý rồi tới model chính, Codex chạy chỉ chữ với rào
-`read-only` kể cả khi máy tắt sandbox, kết cục từng lượt trả lời lưu bền (chờ, đang trả lời, xong, lỗi kèm lý do), Thử
-lại không nhân đôi tin, lượt hay kết quả, và khởi động lại không để lượt nào quay mãi.
+Covered here: the interactive contract (`team_engine`) takes the member's own model first and
+the main model second; Codex runs text-only behind `read-only` even when the machine turned the
+sandbox off; each reply's outcome is stored durably (queued, answering, done, error with a
+reason); Retry never duplicates a message, a turn or a result; a restart leaves nothing spinning.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -29,67 +31,66 @@ import team_engine  # noqa: E402
 import team_runner as TR  # noqa: E402
 import team_store  # noqa: E402
 
-fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (f'  {str(extra)[:400]}' if extra and not cond else '')
-    )
+    detail = f'  {str(extra)[:400]}' if extra and not cond else ''
+    print(f"{'ok   ' if cond else 'FAIL '}{name}{detail}")
     if not cond:
-        fails.append(name)
+        failures.append(name)
 
 
-def run(coro):
+def run_sync(coro):
     return asyncio.run(coro)
 
 
-# ───────────── 1. chọn model: trợ lý trước, rồi model chính; KHÔNG model việc nền ─────────────
+# Part 1: picking the model. The member's own comes first, then the main one; never the
+# background model.
 
-OK = lambda sp: (True, '')  # noqa: E731
-resolve = main._agent_model_provider
-MAIN = {'provider': 'anthropic-cli', 'model': 'opus'}
+ALWAYS_READY = lambda spec: (True, '')  # noqa: E731
+resolve_model = main._agent_model_provider
+MAIN_MODEL = {'provider': 'anthropic-cli', 'model': 'opus'}
 
-sp = team_engine.choose_spec('gpt-5.5', 'openai-oauth', MAIN, resolve, OK)
+spec = team_engine.choose_spec('gpt-5.5', 'openai-oauth', MAIN_MODEL, resolve_model, ALWAYS_READY)
 check(
     'model riêng của trợ lý (Codex) được dùng',
-    sp['provider'] == 'openai-oauth'
-    and sp['model'] == 'gpt-5.5'
-    and sp['source'] == 'agent'
-    and not sp['note'],
-    sp,
+    spec['provider'] == 'openai-oauth'
+    and spec['model'] == 'gpt-5.5'
+    and spec['source'] == 'agent'
+    and not spec['note'],
+    spec,
 )
-sp = team_engine.choose_spec('', '', MAIN, resolve, OK)
+spec = team_engine.choose_spec('', '', MAIN_MODEL, resolve_model, ALWAYS_READY)
 check(
     'trợ lý không đặt model: theo model chính',
-    sp['provider'] == 'anthropic-cli' and sp['source'] == 'main',
-    sp,
+    spec['provider'] == 'anthropic-cli' and spec['source'] == 'main',
+    spec,
 )
-sp = team_engine.choose_spec(
+spec = team_engine.choose_spec(
     'deepseek-chat',
     'deepseek',
-    MAIN,
-    resolve,
-    lambda s: (False, 'Chưa có API key') if s['provider'] == 'deepseek' else (True, ''),
+    MAIN_MODEL,
+    resolve_model,
+    lambda retry: (False, 'Chưa có API key') if retry['provider'] == 'deepseek' else (True, ''),
 )
 check(
     'model riêng chưa cấu hình được: theo model chính, kèm ghi chú vì sao',
-    sp['provider'] == 'anthropic-cli'
-    and sp['source'] == 'main'
-    and 'Chưa có API key' in sp['note'],
-    sp,
+    spec['provider'] == 'anthropic-cli'
+    and spec['source'] == 'main'
+    and 'Chưa có API key' in spec['note'],
+    spec,
 )
 
-# Máy để Codex làm model VIỆC NỀN, model chính Claude: lượt nhóm theo model chính, không bị chặn bởi hợp đồng Cộng hưởng.
+# Background model Codex, main model Claude: team turns follow the main model and the Cộng hưởng
+# contract never gets a say.
 SETTINGS = {
     'model': {
         'main': {'provider': 'anthropic-cli', 'model': 'sonnet'},
         'auxiliary': {'provider': 'openai-oauth', 'model': 'gpt-5.5'},
     }
 }
-INFO = {
+AGENT_INFO = {
     'agent-one': {
         'slug': 'one',
         'name': 'One',
@@ -114,13 +115,13 @@ INFO = {
 }
 
 
-def ident(root, key):
-    return INFO.get(key)
+def agent_identity(root, key):
+    return AGENT_INFO.get(key)
 
 
 with (
     patch.object(main.cfgmod, 'read_settings', return_value=SETTINGS),
-    patch.object(main, '_team_agent_info', side_effect=ident),
+    patch.object(main, '_team_agent_info', side_effect=agent_identity),
     patch.object(
         main,
         '_resonance_engine',
@@ -128,27 +129,27 @@ with (
     ),
     patch.object(aux_engine, 'availability', return_value=(True, '')),
 ):
-    prov, model, fn = main._team_engine_for(
+    provider, model, engine_fn = main._team_engine_for(
         {'brain_id': 'b', 'team_id': 'tm_x'}, 'agent-one', 'leader_reply'
     )
     check(
         'model việc nền là Codex: lượt nhóm KHÔNG dùng model việc nền, chạy model chính',
-        prov == 'anthropic-cli' and model == 'sonnet',
-        (prov, model),
+        provider == 'anthropic-cli' and model == 'sonnet',
+        (provider, model),
     )
-    prov, model, fn = main._team_engine_for(
+    provider, model, engine_fn = main._team_engine_for(
         {'brain_id': 'b', 'team_id': 'tm_x'}, 'agent-dup', 'leader_reply'
     )
     check(
         'trợ lý có model Codex riêng: lượt nhóm chạy Codex của trợ lý',
-        prov == 'openai-oauth' and model == 'gpt-5.5',
-        (prov, model),
+        provider == 'openai-oauth' and model == 'gpt-5.5',
+        (provider, model),
     )
 
-# ───────────── 2. dựng engine chỉ chữ theo provider ─────────────
+# Part 2: building a text-only engine for each provider.
 
 
-class Base:
+class SandboxBase:
     def __init__(self):
         self.allowed_tools = ['naota_reply_policy_khong_cong_cu']
         self.system_prompt = 'SYS'
@@ -156,47 +157,49 @@ class Base:
         self.model = None
 
 
-eng = team_engine.build({'provider': 'anthropic-cli', 'model': 'haiku'}, Base(), 'team-x', {})
+engine = team_engine.build(
+    {'provider': 'anthropic-cli', 'model': 'haiku'}, SandboxBase(), 'team-x', {}
+)
 check(
     'Claude: dùng engine hộp cát có cổng chặn công cụ, đúng model',
-    eng.allowed_tools and eng.model == 'haiku',
+    engine.allowed_tools and engine.model == 'haiku',
 )
-b = Base()
-b.allowed_tools = []
+bare = SandboxBase()
+bare.allowed_tools = []
 try:
-    team_engine.build({'provider': 'anthropic-cli', 'model': ''}, b, 'team-x', {})
+    team_engine.build({'provider': 'anthropic-cli', 'model': ''}, bare, 'team-x', {})
     check('Claude không có cổng chặn công cụ: từ chối', False)
 except team_engine.TeamEngineUnavailable:
     check('Claude không có cổng chặn công cụ: từ chối', True)
 
-old = os.environ.get('NAOTA_CODEX_SANDBOX')
+saved_sandbox = os.environ.get('NAOTA_CODEX_SANDBOX')
 os.environ['NAOTA_CODEX_SANDBOX'] = 'off'
 try:
     with patch.object(aux_engine, 'availability', return_value=(True, '')):
-        cc = team_engine.build(
-            {'provider': 'openai-oauth', 'model': 'gpt-5.5'}, Base(), 'team-x', {}
+        codex = team_engine.build(
+            {'provider': 'openai-oauth', 'model': 'gpt-5.5'}, SandboxBase(), 'team-x', {}
         )
-    args = cc._build_args()
+    codex_args = codex._build_args()
 finally:
-    if old is None:
+    if saved_sandbox is None:
         os.environ.pop('NAOTA_CODEX_SANDBOX', None)
     else:
-        os.environ['NAOTA_CODEX_SANDBOX'] = old
+        os.environ['NAOTA_CODEX_SANDBOX'] = saved_sandbox
 check(
     'Codex: luôn --sandbox read-only, kể cả khi máy đặt NAOTA_CODEX_SANDBOX=off',
-    '--sandbox' in args
-    and args[args.index('--sandbox') + 1] == 'read-only'
-    and '--dangerously-bypass-approvals-and-sandbox' not in args,
-    args,
+    '--sandbox' in codex_args
+    and codex_args[codex_args.index('--sandbox') + 1] == 'read-only'
+    and '--dangerously-bypass-approvals-and-sandbox' not in codex_args,
+    codex_args,
 )
 check(
     'Codex: không profile (hub), MCP rỗng, tắt web search và công cụ native',
-    '-p' not in args
-    and 'mcp_servers={}' in args
-    and 'web_search="disabled"' in args
+    '-p' not in codex_args
+    and 'mcp_servers={}' in codex_args
+    and 'web_search="disabled"' in codex_args
     and all(
-        f'features.{f}=false' in args
-        for f in (
+        f'features.{feature}=false' in codex_args
+        for feature in (
             'shell_tool',
             'unified_exec',
             'view_image',
@@ -206,336 +209,366 @@ check(
             'browser_use',
         )
     ),
-    args,
+    codex_args,
 )
 check(
     'Codex: lời nhắc của trợ lý đi kèm, model của trợ lý',
-    cc.instructions == 'SYS' and cc.model == 'gpt-5.5',
+    codex.instructions == 'SYS' and codex.model == 'gpt-5.5',
 )
 
 with patch.object(aux_engine, 'availability', return_value=(True, '')):
-    api = team_engine.build({'provider': 'openrouter', 'model': 'x/y'}, Base(), 'team-x', {})
+    api_engine = team_engine.build(
+        {'provider': 'openrouter', 'model': 'x/y'}, SandboxBase(), 'team-x', {}
+    )
 check(
     'engine API: no_tools, mức suggest, không vault',
-    api.no_tools is True and api.naota_mode == 'suggest' and api.vault_root is None,
+    api_engine.no_tools is True
+    and api_engine.naota_mode == 'suggest'
+    and api_engine.vault_root is None,
 )
-for prov in ('grok-cli', 'antigravity-cli'):
+for provider in ('grok-cli', 'antigravity-cli'):
     try:
         with patch.object(aux_engine, 'availability', return_value=(True, '')):
-            team_engine.build({'provider': prov, 'model': ''}, Base(), 'team-x', {})
-        check(f'{prov}: chưa có cơ chế chỉ chữ, báo rõ thay vì chạy', False)
-    except team_engine.TeamEngineUnavailable as ex:
+            team_engine.build({'provider': provider, 'model': ''}, SandboxBase(), 'team-x', {})
+        check(f'{provider}: chưa có cơ chế chỉ chữ, báo rõ thay vì chạy', False)
+    except team_engine.TeamEngineUnavailable as err:
         check(
-            f'{prov}: chưa có cơ chế chỉ chữ, báo rõ thay vì chạy',
-            prov in ex.reason and 'Cộng sự' in ex.reason,
+            f'{provider}: chưa có cơ chế chỉ chữ, báo rõ thay vì chạy',
+            provider in err.reason and 'Cộng sự' in err.reason,
         )
 try:
     with patch.object(aux_engine, 'availability', return_value=(False, 'Chưa cài Codex CLI')):
-        team_engine.build({'provider': 'openai-oauth', 'model': ''}, Base(), 'team-x', {})
+        team_engine.build({'provider': 'openai-oauth', 'model': ''}, SandboxBase(), 'team-x', {})
     check('provider chưa sẵn sàng: lý do đi ra ngoài', False)
-except team_engine.TeamEngineUnavailable as ex:
-    check('provider chưa sẵn sàng: lý do đi ra ngoài', 'Chưa cài Codex CLI' in ex.reason)
+except team_engine.TeamEngineUnavailable as err:
+    check('provider chưa sẵn sàng: lý do đi ra ngoài', 'Chưa cài Codex CLI' in err.reason)
 
-# ───────────── 3. kết cục lượt trả lời: hiện trong chat, lưu bền, Thử lại không nhân đôi ─────────────
+# Part 3: reply outcomes show in the chat, survive a reload, and Retry never doubles anything.
 
-_n = [0]
+world_counter = [0]
 
 
-def world(label, engine_for, agents=('agent-one', 'agent-two', 'agent-dup')):
-    _n[0] += 1
-    d = TEMP / f'{_n[0]:02d}-{label}'
-    (d / 'agents').mkdir(parents=True)
-    ss = sessions.SessionStore(db_path=d / 'chat.db')
-    ts = task_store.TaskStore(d / 'kanban.sqlite3')
-    tm = team_store.TeamStore(d / 'team.sqlite3')
-    tid = team_store.new_team_id()
-    sid = ss.create_session(brain=str(d), channel=f'team:{tid}')
-    tm.create_team(str(d), label, '', sid, team_id=tid)
-    for k in agents:
-        tm.add_member(tid, k, INFO[k]['slug'])
-    tm.set_leader(tid, agents[0])
+def build_world(label, engine_for, members=('agent-one', 'agent-two', 'agent-dup')):
+    """One team whose first member leads; every event the runner publishes lands in a list."""
+    world_counter[0] += 1
+    folder = TEMP / f'{world_counter[0]:02d}-{label}'
+    (folder / 'agents').mkdir(parents=True)
+    chats = sessions.SessionStore(db_path=folder / 'chat.db')
+    tasks = task_store.TaskStore(folder / 'kanban.sqlite3')
+    teams = team_store.TeamStore(folder / 'team.sqlite3')
+    team_id = team_store.new_team_id()
+    session_id = chats.create_session(brain=str(folder), channel=f'team:{team_id}')
+    teams.create_team(str(folder), label, '', session_id, team_id=team_id)
+    for agent_key in members:
+        teams.add_member(team_id, agent_key, AGENT_INFO[agent_key]['slug'])
+    teams.set_leader(team_id, members[0])
     events = []
-    r = TR.TeamRunner(
-        teams=tm,
-        tasks=ts,
-        sessions=ss,
+    runner = TR.TeamRunner(
+        teams=teams,
+        tasks=tasks,
+        sessions=chats,
         engine_for=engine_for,
-        agent_info=ident,
+        agent_info=agent_identity,
         publish=events.append,
     )
-    return r, tm, ts, ss, tm.get(tid), events
+    return runner, teams, tasks, chats, teams.get(team_id), events
 
 
-class Script:
-    """engine_for giả: mỗi lượt lấy một hành vi trong `plan` theo agent ("ok", "unavailable", "error")."""
+class ScriptedReplies:
+    """A stand-in engine_for. Each turn of an agent consumes the next word of its plan:
+    "ok" answers, "unavailable" fails while building the engine, "error" fails after the call.
+    """
 
     def __init__(self, plan):
-        self.plan = {k: list(v) for k, v in plan.items()}
+        self.plan = {agent_key: list(steps) for agent_key, steps in plan.items()}
         self.calls = []
 
     def __call__(self, team, key, role):
-        async def run_(req):
-            act = (self.plan.get(key) or ['ok']).pop(0) if self.plan.get(key) else 'ok'
-            if act == 'unavailable':
+        async def answer_turn(req):
+            pending = self.plan.get(key)
+            behaviour = pending.pop(0) if pending else 'ok'
+            if behaviour == 'unavailable':
                 raise TR.EngineUnavailable(
                     'engine openai-oauth chưa sẵn sàng (kiểm tra trang Models)'
                 )
             await req['engine_started']()
             self.calls.append((key, role))
-            if act == 'error':
+            if behaviour == 'error':
                 raise TR.EngineOutcomeError('final_error', 'rate limit')
             return {'text': f'{key} trả lời'}
 
-        run_.marks_engine = True
-        return 'openai-oauth', 'gpt-5.5', run_
+        answer_turn.marks_engine = True
+        return 'openai-oauth', 'gpt-5.5', answer_turn
 
 
-def replies(tm, t, mid):
-    return {x['agent_key']: x for x in tm.replies_of(t['team_id'], mid)}
+def reply_rows(teams, team, mid):
+    return {row['agent_key']: row for row in teams.replies_of(team['team_id'], mid)}
 
 
-def agent_msgs(ss, t):
+def agent_messages(chats, team):
     return [
         m
-        for m in ss.get_team_messages_page(t['session_id'], limit=200)['messages']
+        for m in chats.get_team_messages_page(team['session_id'], limit=200)['messages']
         if m['author_kind'] == 'agent'
     ]
 
 
-# Tin thường: đúng MỘT lượt, của người điều phối.
-eng = Script({})
-r, tm, ts, ss, t, ev = world('plain', eng)
-sub = r.submit(t['team_id'], 'Chào cả nhóm', client_msg_id='p1')
-check('tin thường gọi đúng một người điều phối', sub['replies'] == ['agent-one'], sub)
+# A plain message: exactly one turn, taken by the coordinator.
+engine = ScriptedReplies({})
+runner, teams, tasks, chats, team, events_seen = build_world('plain', engine)
+submitted = runner.submit(team['team_id'], 'Chào cả nhóm', client_msg_id='p1')
+check('tin thường gọi đúng một người điều phối', submitted['replies'] == ['agent-one'], submitted)
 check(
     "lượt trả lời ghi 'queued' ngay khi gửi (tải lại vẫn thấy đang chờ)",
-    replies(tm, t, sub['message_id'])['agent-one']['status'] == 'queued',
+    reply_rows(teams, team, submitted['message_id'])['agent-one']['status'] == 'queued',
 )
-run(r.run_replies(sub))
-rp = replies(tm, t, sub['message_id'])['agent-one']
+run_sync(runner.run_replies(submitted))
+reply_state = reply_rows(teams, team, submitted['message_id'])['agent-one']
 check(
     'xong: status done, trỏ đúng tin trả lời, ghi engine thật',
-    rp['status'] == 'done'
-    and rp['result_msg_id']
-    and rp['engine'] == 'openai-oauth'
-    and rp['model'] == 'gpt-5.5',
-    rp,
+    reply_state['status'] == 'done'
+    and reply_state['result_msg_id']
+    and reply_state['engine'] == 'openai-oauth'
+    and reply_state['model'] == 'gpt-5.5',
+    reply_state,
 )
-seen = [e for e in ev if e.get('type') == 'team_replies']
+pushes = [e for e in events_seen if e.get('type') == 'team_replies']
 check(
     'đẩy trạng thái qua WS: chờ, đang trả lời, xong',
-    [x['replies'][0]['status'] for x in seen][:1] == ['queued']
+    [row['replies'][0]['status'] for row in pushes][:1] == ['queued']
     and any(
-        x['replies'][0]['status'] == 'running' and x['replies'][0]['reason'] == 'answering'
-        for x in seen
+        row['replies'][0]['status'] == 'running' and row['replies'][0]['reason'] == 'answering'
+        for row in pushes
     )
-    and seen[-1]['replies'][0]['status'] == 'done',
-    [x['replies'][0]['status'] for x in seen],
+    and pushes[-1]['replies'][0]['status'] == 'done',
+    [row['replies'][0]['status'] for row in pushes],
 )
 
-# @ hai người trùng tên: gọi đúng người theo agent_key.
-eng = Script({})
-r, tm, ts, ss, t, ev = world('dup', eng)
-sub = r.submit(t['team_id'], '@One ơi', mentions=['agent-dup'], client_msg_id='d1')
-run(r.run_replies(sub))
+# Two members share a display name: the @ goes to the agent_key that was picked.
+engine = ScriptedReplies({})
+runner, teams, tasks, chats, team, events_seen = build_world('dup', engine)
+submitted = runner.submit(team['team_id'], '@One ơi', mentions=['agent-dup'], client_msg_id='d1')
+run_sync(runner.run_replies(submitted))
 check(
     '@ trùng tên: chỉ đúng agent_key được @ trả lời',
-    sub['replies'] == ['agent-dup']
-    and [m['author_ref'] for m in agent_msgs(ss, t)] == ['agent-dup']
-    and eng.calls == [('agent-dup', 'member_reply')],
+    submitted['replies'] == ['agent-dup']
+    and [m['author_ref'] for m in agent_messages(chats, team)] == ['agent-dup']
+    and engine.calls == [('agent-dup', 'member_reply')],
 )
 
-# Lỗi dựng engine (ca Codex cũ) và lỗi engine: hiện trong chat với lý do; lượt sau vẫn chạy.
-eng = Script({'agent-one': ['unavailable'], 'agent-two': ['error']})
-r, tm, ts, ss, t, ev = world('errors', eng)
-sub = r.submit(
-    t['team_id'], 'Hai bạn ơi', mentions=['agent-one', 'agent-two', 'agent-dup'], client_msg_id='e1'
+# An engine that cannot be built (the old Codex case) and an engine that fails both surface with
+# a reason, and the turn after them still runs.
+engine = ScriptedReplies({'agent-one': ['unavailable'], 'agent-two': ['error']})
+runner, teams, tasks, chats, team, events_seen = build_world('errors', engine)
+submitted = runner.submit(
+    team['team_id'],
+    'Hai bạn ơi',
+    mentions=['agent-one', 'agent-two', 'agent-dup'],
+    client_msg_id='e1',
 )
-outs = run(r.run_replies(sub))
-rp = replies(tm, t, sub['message_id'])
+results = run_sync(runner.run_replies(submitted))
+reply_state = reply_rows(teams, team, submitted['message_id'])
 check(
     'lỗi dựng engine: error, lý do engine_unavailable, chi tiết đi kèm',
-    rp['agent-one']['status'] == 'error'
-    and rp['agent-one']['reason'] == 'engine_unavailable'
-    and 'chưa sẵn sàng' in rp['agent-one']['detail'],
-    rp['agent-one'],
+    reply_state['agent-one']['status'] == 'error'
+    and reply_state['agent-one']['reason'] == 'engine_unavailable'
+    and 'chưa sẵn sàng' in reply_state['agent-one']['detail'],
+    reply_state['agent-one'],
 )
 check(
     'lỗi engine sau khi gọi model: error, lý do engine',
-    rp['agent-two']['status'] == 'error'
-    and rp['agent-two']['reason'] == 'engine'
-    and 'rate limit' in rp['agent-two']['detail'],
-    rp['agent-two'],
+    reply_state['agent-two']['status'] == 'error'
+    and reply_state['agent-two']['reason'] == 'engine'
+    and 'rate limit' in reply_state['agent-two']['detail'],
+    reply_state['agent-two'],
 )
-check('một lượt lỗi không làm mất lượt sau', rp['agent-dup']['status'] == 'done' and len(outs) == 3)
-turns_before = len(tm.turns(t['team_id']))
+check(
+    'một lượt lỗi không làm mất lượt sau',
+    reply_state['agent-dup']['status'] == 'done' and len(results) == 3,
+)
+turns_before = len(teams.turns(team['team_id']))
 owner_before = [
     m
-    for m in ss.get_team_messages_page(t['session_id'], limit=200)['messages']
+    for m in chats.get_team_messages_page(team['session_id'], limit=200)['messages']
     if m['author_kind'] == 'owner'
 ]
 
-# Thử lại: một lượt mới, không thêm tin của chủ nhóm; bấm lặp không làm gì.
-s1 = r.retry_reply(t['team_id'], sub['message_id'], 'agent-one')
-s2 = r.retry_reply(t['team_id'], sub['message_id'], 'agent-one')
+# Retry makes one new turn without a new owner message; clicking twice does nothing extra.
+first_retry = runner.retry_reply(team['team_id'], submitted['message_id'], 'agent-one')
+second_retry = runner.retry_reply(team['team_id'], submitted['message_id'], 'agent-one')
 check(
-    'Thử lại: lần bấm thứ hai khi lượt đang chờ không tạo lượt nào', s1 is not None and s2 is None
+    'Thử lại: lần bấm thứ hai khi lượt đang chờ không tạo lượt nào',
+    first_retry is not None and second_retry is None,
 )
-run(r.run_replies(s1))
-rp = replies(tm, t, sub['message_id'])
+run_sync(runner.run_replies(first_retry))
+reply_state = reply_rows(teams, team, submitted['message_id'])
 owner_after = [
     m
-    for m in ss.get_team_messages_page(t['session_id'], limit=200)['messages']
+    for m in chats.get_team_messages_page(team['session_id'], limit=200)['messages']
     if m['author_kind'] == 'owner'
 ]
 check(
     'Thử lại xong: done, attempt=2, đúng một tin trả lời mới, không thêm tin của chủ',
-    rp['agent-one']['status'] == 'done'
-    and rp['agent-one']['attempt'] == 2
-    and [m['author_ref'] for m in agent_msgs(ss, t)].count('agent-one') == 1
+    reply_state['agent-one']['status'] == 'done'
+    and reply_state['agent-one']['attempt'] == 2
+    and [m['author_ref'] for m in agent_messages(chats, team)].count('agent-one') == 1
     and len(owner_after) == len(owner_before) == 1,
-    rp['agent-one'],
+    reply_state['agent-one'],
 )
-check('Thử lại chỉ thêm đúng một lượt model', len(tm.turns(t['team_id'])) == turns_before + 1)
+check('Thử lại chỉ thêm đúng một lượt model', len(teams.turns(team['team_id'])) == turns_before + 1)
 check(
     'lượt đã xong không Thử lại được',
-    r.retry_reply(t['team_id'], sub['message_id'], 'agent-one') is None
-    and r.retry_reply(t['team_id'], sub['message_id'], 'agent-dup') is None,
+    runner.retry_reply(team['team_id'], submitted['message_id'], 'agent-one') is None
+    and runner.retry_reply(team['team_id'], submitted['message_id'], 'agent-dup') is None,
 )
-run(r.run_replies(dict(sub)))
+run_sync(runner.run_replies(dict(submitted)))
 check(
     'chạy lại cùng tin (gửi lại sau rớt mạng) không thêm lượt hay kết quả',
-    len(tm.turns(t['team_id'])) == turns_before + 1 and len(agent_msgs(ss, t)) == 2,
+    len(teams.turns(team['team_id'])) == turns_before + 1 and len(agent_messages(chats, team)) == 2,
 )
-# Gửi lại đúng client_msg_id: không ghi tin mới, không lượt mới.
-again = r.submit(t['team_id'], 'Hai bạn ơi', mentions=['agent-one'], client_msg_id='e1')
+# Posting again with the same client_msg_id stores nothing and starts no turn.
+resent = runner.submit(team['team_id'], 'Hai bạn ơi', mentions=['agent-one'], client_msg_id='e1')
 check(
     'gửi lại cùng client_msg_id: trả tin cũ, không có lượt',
-    again['created'] is False and again['replies'] == [],
+    resent['created'] is False and resent['replies'] == [],
 )
 
-# Nhóm tạm dừng: không im lặng, ghi lỗi có lý do.
-eng = Script({})
-r, tm, ts, ss, t, ev = world('paused', eng)
-tm.update(t['team_id'], status='paused')
-sub = r.submit(t['team_id'], 'Có ai không', client_msg_id='z1')
-rp = replies(tm, t, sub['message_id'])
+# A paused team does not stay quiet: the turn records an error with its reason.
+engine = ScriptedReplies({})
+runner, teams, tasks, chats, team, events_seen = build_world('paused', engine)
+teams.update(team['team_id'], status='paused')
+submitted = runner.submit(team['team_id'], 'Có ai không', client_msg_id='z1')
+reply_state = reply_rows(teams, team, submitted['message_id'])
 check(
     'nhóm tạm dừng: lượt ghi lỗi team_paused, không chạy model',
-    rp['agent-one']['status'] == 'error'
-    and rp['agent-one']['reason'] == 'team_paused'
-    and eng.calls == [],
-    rp,
+    reply_state['agent-one']['status'] == 'error'
+    and reply_state['agent-one']['reason'] == 'team_paused'
+    and engine.calls == [],
+    reply_state,
 )
 
-# Khởi động lại giữa chừng: lượt queued/running thành lỗi `restart`, có Thử lại, không quay mãi.
-eng = Script({})
-r, tm, ts, ss, t, ev = world('restart', eng)
-sub = r.submit(t['team_id'], 'Chào', mentions=['agent-one', 'agent-two'], client_msg_id='r1')
-tm.claim_reply(t['team_id'], sub['message_id'], 'agent-one')
-r2 = TR.TeamRunner(teams=tm, tasks=ts, sessions=ss, engine_for=eng, agent_info=ident)
-r2.recover()
-rp = replies(tm, t, sub['message_id'])
+# A restart mid-turn turns queued and running replies into a `restart` error that can be retried.
+engine = ScriptedReplies({})
+runner, teams, tasks, chats, team, events_seen = build_world('restart', engine)
+submitted = runner.submit(
+    team['team_id'], 'Chào', mentions=['agent-one', 'agent-two'], client_msg_id='r1'
+)
+teams.claim_reply(team['team_id'], submitted['message_id'], 'agent-one')
+fresh_runner = TR.TeamRunner(
+    teams=teams, tasks=tasks, sessions=chats, engine_for=engine, agent_info=agent_identity
+)
+fresh_runner.recover()
+reply_state = reply_rows(teams, team, submitted['message_id'])
 check(
     "restart: đang chờ và đang trả lời đều thành lỗi 'restart'",
     all(
-        rp[k]['status'] == 'error' and rp[k]['reason'] == 'restart'
-        for k in ('agent-one', 'agent-two')
+        reply_state[agent_key]['status'] == 'error'
+        and reply_state[agent_key]['reason'] == 'restart'
+        for agent_key in ('agent-one', 'agent-two')
     ),
-    rp,
+    reply_state,
 )
-s = r2.retry_reply(t['team_id'], sub['message_id'], 'agent-two')
-run(r2.run_replies(s))
+retry = fresh_runner.retry_reply(team['team_id'], submitted['message_id'], 'agent-two')
+run_sync(fresh_runner.run_replies(retry))
 check(
     'restart rồi Thử lại: chạy đúng một lượt',
-    replies(tm, t, sub['message_id'])['agent-two']['status'] == 'done'
-    and eng.calls == [('agent-two', 'member_reply')],
+    reply_rows(teams, team, submitted['message_id'])['agent-two']['status'] == 'done'
+    and engine.calls == [('agent-two', 'member_reply')],
 )
 
-# Trang tin trả kèm kết cục (tải lại trang không mất dấu): đọc thẳng kho như route.
-got = tm.replies_for(t['team_id'], [sub['message_id']])
+# The message page carries the outcomes too, read straight from the store as the route does.
+by_message = teams.replies_for(team['team_id'], [submitted['message_id']])
 check(
     'replies_for trả kết cục theo tin',
-    [x['agent_key'] for x in got[sub['message_id']]] == ['agent-one', 'agent-two'],
+    [row['agent_key'] for row in by_message[submitted['message_id']]] == ['agent-one', 'agent-two'],
 )
 
-# Việc nền bị chặn: lỗi hiện trong khung chat (tin hệ thống), không chỉ ở hộp thư.
-eng = Script({'agent-one': ['error']})
-r, tm, ts, ss, t, ev = world('job', eng)
-job = r.submit(
-    t['team_id'], 'Viết tóm tắt', mentions=['agent-one'], as_job=True, client_msg_id='j1'
+# A blocked background job posts a system line in the chat, not only in the inbox.
+engine = ScriptedReplies({'agent-one': ['error']})
+runner, teams, tasks, chats, team, events_seen = build_world('job', engine)
+job_id = runner.submit(
+    team['team_id'], 'Viết tóm tắt', mentions=['agent-one'], as_job=True, client_msg_id='j1'
 )['task_id']
-run(r.dispatch_once())
-sysm = [
+run_sync(runner.dispatch_once())
+system_notes = [
     m
-    for m in ss.get_team_messages_page(t['session_id'], limit=200)['messages']
+    for m in chats.get_team_messages_page(team['session_id'], limit=200)['messages']
     if m['author_kind'] == 'system' and (m.get('meta') or {}).get('kind') == 'job_blocked'
 ]
 check(
     'việc bị chặn: có tin hệ thống trong chat kèm lý do',
-    ts.get_task(job)['status'] == 'team_blocked'
-    and len(sysm) == 1
-    and 'rate limit' in sysm[0]['content']
-    and sysm[0]['task_id'] == job,
-    sysm,
+    tasks.get_task(job_id)['status'] == 'team_blocked'
+    and len(system_notes) == 1
+    and 'rate limit' in system_notes[0]['content']
+    and system_notes[0]['task_id'] == job_id,
+    system_notes,
 )
 
-# ───────────── review ─────────────
-# #3: lượt cũ về muộn không ghi đè kết cục của lần thử mới.
-eng = Script({})
-r, tm, ts, ss, t, ev = world('stale', eng)
-sub = r.submit(t['team_id'], 'Chào', client_msg_id='s1')
-att1 = tm.claim_reply(t['team_id'], sub['message_id'], 'agent-one')
-tm.interrupt_open_replies()  # tiến trình mới coi lượt đang chạy là dở
-again = r.retry_reply(t['team_id'], sub['message_id'], 'agent-one')
-late = tm.settle_reply(
-    t['team_id'], sub['message_id'], 'agent-one', 'done', attempt=att1, result_msg_id=999
+# Review findings.
+# #3: an old attempt that finishes late cannot overwrite the newer attempt's outcome.
+engine = ScriptedReplies({})
+runner, teams, tasks, chats, team, events_seen = build_world('stale', engine)
+submitted = runner.submit(team['team_id'], 'Chào', client_msg_id='s1')
+first_attempt = teams.claim_reply(team['team_id'], submitted['message_id'], 'agent-one')
+teams.interrupt_open_replies()  # a new process treats running replies as interrupted
+retried = runner.retry_reply(team['team_id'], submitted['message_id'], 'agent-one')
+late_write = teams.settle_reply(
+    team['team_id'],
+    submitted['message_id'],
+    'agent-one',
+    'done',
+    attempt=first_attempt,
+    result_msg_id=999,
 )
-rp = replies(tm, t, sub['message_id'])['agent-one']
+reply_state = reply_rows(teams, team, submitted['message_id'])['agent-one']
 check(
     'review #3: lượt cũ (attempt 1) về muộn không ghi đè lần thử 2',
-    att1 == 1
-    and again is not None
-    and late is False
-    and rp['status'] == 'queued'
-    and rp['attempt'] == 2
-    and rp['result_msg_id'] is None,
-    rp,
+    first_attempt == 1
+    and retried is not None
+    and late_write is False
+    and reply_state['status'] == 'queued'
+    and reply_state['attempt'] == 2
+    and reply_state['result_msg_id'] is None,
+    reply_state,
 )
-# #3: phục hồi chỉ đụng lượt của tiến trình trước, không đụng lượt vừa gửi trong tiến trình này.
-eng = Script({})
-r, tm, ts, ss, t, ev = world('scoped', eng)
-sub = r.submit(t['team_id'], 'Chào', client_msg_id='s2')
-r3 = TR.TeamRunner(teams=tm, tasks=ts, sessions=ss, engine_for=eng, agent_info=ident)
-r3.started_at = 0.0  # mốc khởi động cũ hơn mọi lượt: không có lượt "của tiến trình trước"
-r3.recover()
+# #3: recovery only touches replies of the previous process, not one sent in this process.
+engine = ScriptedReplies({})
+runner, teams, tasks, chats, team, events_seen = build_world('scoped', engine)
+submitted = runner.submit(team['team_id'], 'Chào', client_msg_id='s2')
+late_runner = TR.TeamRunner(
+    teams=teams, tasks=tasks, sessions=chats, engine_for=engine, agent_info=agent_identity
+)
+late_runner.started_at = 0.0  # a start time older than every reply: none of them is "previous"
+late_runner.recover()
 check(
     "review #3: lượt gửi sau mốc khởi động không bị đánh 'restart'",
-    replies(tm, t, sub['message_id'])['agent-one']['status'] == 'queued',
+    reply_rows(teams, team, submitted['message_id'])['agent-one']['status'] == 'queued',
 )
-# #4: bị huỷ giữa chừng: lượt chưa chạy phía sau cũng thành lỗi có Thử lại.
+# #4: cancelled half way, the replies still waiting behind also become retryable errors.
 
 
-class Hang:
+class HangingEngine:
     def __call__(self, team, key, role):
-        async def run_(req):
+        async def answer_turn(req):
             await req['engine_started']()
             await asyncio.sleep(30)
             return {'text': 'x'}
 
-        run_.marks_engine = True
-        return 'fake', 'm', run_
+        answer_turn.marks_engine = True
+        return 'fake', 'm', answer_turn
 
 
-r, tm, ts, ss, t, ev = world('cancel', Hang())
-sub = r.submit(t['team_id'], 'Hai bạn', mentions=['agent-one', 'agent-two'], client_msg_id='c1')
+runner, teams, tasks, chats, team, events_seen = build_world('cancel', HangingEngine())
+submitted = runner.submit(
+    team['team_id'], 'Hai bạn', mentions=['agent-one', 'agent-two'], client_msg_id='c1'
+)
 
 
 async def cancel_mid():
-    task = asyncio.ensure_future(r.run_replies(sub))
+    task = asyncio.ensure_future(runner.run_replies(submitted))
     for _ in range(100):
         await asyncio.sleep(0.02)
-        if replies(tm, t, sub['message_id'])['agent-one']['reason'] == 'answering':
+        if reply_rows(teams, team, submitted['message_id'])['agent-one']['reason'] == 'answering':
             break
     task.cancel()
     try:
@@ -544,53 +577,55 @@ async def cancel_mid():
         pass
 
 
-run(cancel_mid())
-rp = replies(tm, t, sub['message_id'])
+run_sync(cancel_mid())
+reply_state = reply_rows(teams, team, submitted['message_id'])
 check(
     'review #4: huỷ giữa chừng: lượt đang chạy và lượt chưa chạy đều thành lỗi có Thử lại',
-    rp['agent-one']['status'] == 'error'
-    and rp['agent-two']['status'] == 'error'
-    and rp['agent-two']['reason'] == 'interrupted',
-    rp,
+    reply_state['agent-one']['status'] == 'error'
+    and reply_state['agent-two']['status'] == 'error'
+    and reply_state['agent-two']['reason'] == 'interrupted',
+    reply_state,
 )
-# #4: lượt kẹt ở "đang chờ" quá lâu thì Thử lại được; chưa quá lâu thì không.
-eng = Script({})
-r, tm, ts, ss, t, ev = world('stuck', eng)
-sub = r.submit(t['team_id'], 'Chào', client_msg_id='k1')
+# #4: a reply stuck in "queued" for too long may be retried; a fresh one may not.
+engine = ScriptedReplies({})
+runner, teams, tasks, chats, team, events_seen = build_world('stuck', engine)
+submitted = runner.submit(team['team_id'], 'Chào', client_msg_id='k1')
 check(
     'lượt mới chờ: chưa cho Thử lại',
-    tm.retry_reply(t['team_id'], sub['message_id'], 'agent-one') is None,
+    teams.retry_reply(team['team_id'], submitted['message_id'], 'agent-one') is None,
 )
 check(
     'lượt chờ quá lâu: Thử lại được',
-    tm.retry_reply(t['team_id'], sub['message_id'], 'agent-one', stuck_after_s=-1) is not None,
+    teams.retry_reply(team['team_id'], submitted['message_id'], 'agent-one', stuck_after_s=-1)
+    is not None,
 )
-# #2: quyền "Không giới hạn" cấp trước đây không nới sang lượt chạy model chính.
-r, tm, ts, ss, t, ev = world('grant', Script({}))
-r.grant_authority(
-    t['team_id'],
+# #2: an old "unlimited" grant does not stretch to turns on the main model.
+runner, teams, tasks, chats, team, events_seen = build_world('grant', ScriptedReplies({}))
+runner.grant_authority(
+    team['team_id'],
     {'caps': {'daily_turns': {'unlimited': True}}, 'providers_unlimited': ['anthropic-cli']},
 )
 check(
     'quyền mới (providers_v=2) vẫn cho Không giới hạn với provider đã tích',
-    r.effective_caps(t['team_id'], 'anthropic-cli')['daily_turns'] is None,
+    runner.effective_caps(team['team_id'], 'anthropic-cli')['daily_turns'] is None,
 )
-import sqlite3 as _sq  # noqa: E402
+import sqlite3  # noqa: E402
 
-with _sq.connect(str(tm.path)) as c:
-    g = json.loads(
-        c.execute(
-            'SELECT grant_json FROM team_authority WHERE team_id=?', (t['team_id'],)
-        ).fetchone()[0]
-    )
-    g.pop('providers_v', None)
-    c.execute(
-        'UPDATE team_authority SET grant_json=? WHERE team_id=?', (json.dumps(g), t['team_id'])
+with sqlite3.connect(str(teams.path)) as conn:
+    stored = conn.execute(
+        'SELECT grant_json FROM team_authority WHERE team_id=?', (team['team_id'],)
+    ).fetchone()
+    grant = json.loads(stored[0])
+    grant.pop('providers_v', None)
+    conn.execute(
+        'UPDATE team_authority SET grant_json=? WHERE team_id=?',
+        (json.dumps(grant), team['team_id']),
     )
 check(
     'review #2: quyền cũ (không providers_v) không cho provider nào Không giới hạn',
-    r.effective_caps(t['team_id'], 'anthropic-cli')['daily_turns'] == t['caps']['daily_turns'],
+    runner.effective_caps(team['team_id'], 'anthropic-cli')['daily_turns']
+    == team['caps']['daily_turns'],
 )
 
-print(('FAIL' if fails else 'PASS') + f' - test_team_chat_0142: {len(fails)} lỗi')
-raise SystemExit(1 if fails else 0)
+print(('FAIL' if failures else 'PASS') + f' - test_team_chat_0142: {len(failures)} lỗi')
+raise SystemExit(1 if failures else 0)

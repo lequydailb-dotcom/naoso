@@ -1,13 +1,15 @@
-"""One switch hides the tool trail on every owner chat channel.
+"""The tool trail under owner replies is governed by a single setting, on every chat channel.
 
     python tests/run.py tool_trace_switch      (no network)
 
-Checks:
-  1. `with_trace` adds the trail when on and leaves the answer alone when off; a broken source keeps it off;
-  2. main.py points the switch at settings.chat.tool_trace (default off) and the route saves it;
-  3. every owner channel that drew a trail now goes through the switch, Telegram and Slack send no status
-     message when it is off;
-  4. the Channels page has the switch and both dictionaries have its words.
+What is covered:
+  1. bot_gateway.with_trace appends the trail only while the switch is on, and a source that
+     raises (or no source at all) counts as off;
+  2. main.py feeds the switch from settings.chat.tool_trace, off unless explicitly true, and the
+     settings route stores it;
+  3. each owner channel that used to draw its own trail now asks the switch, and Telegram and
+     Slack skip the status message while it is off;
+  4. the Channels page draws and saves the checkbox, and both dictionaries carry its words.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -21,112 +23,104 @@ except Exception:
 
 import bot_gateway  # noqa: E402
 
-_fails = []
+failed_labels = []
 
 
-def check(name, cond, detail=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(detail) + ']') if detail and not cond else '')
-    )
-    if not cond:
-        _fails.append(name)
+def expect(label, passed, detail=''):
+    line = ('ok   ' if passed else 'FAIL ') + label
+    if detail and not passed:
+        line += f'  [{detail}]'
+    print(line)
+    if not passed:
+        failed_labels.append(label)
 
 
-# ---- 1. the helper -------------------------------------------------------------------------------------
-bot_gateway.set_trace_source(lambda: True)
-on = bot_gateway.with_trace('Xong rồi', ['naota_search_tools'], 31)
-check(
-    'on: the trail goes under the answer',
-    on.startswith('Xong rồi\n\n⚙ ') and on.endswith('31s'),
-    on,
-)
-check(
-    'on, empty answer: the trail alone',
-    bot_gateway.with_trace('', [], 2) == '✓ Trả lời trực tiếp · 2s',
-)
-bot_gateway.set_trace_source(lambda: False)
-check('off: the answer alone', bot_gateway.with_trace('Xong rồi', ['x'], 31) == 'Xong rồi')
-check('off: trace_wanted says so', bot_gateway.trace_wanted() is False)
+def server_source(module):
+    return (SERVER / f'{module}.py').read_text(encoding='utf-8')
 
 
-def _broken():
+def raising_source():
     raise RuntimeError('settings unreadable')
 
 
-bot_gateway.set_trace_source(_broken)
-check('a broken source keeps the default: no trail', bot_gateway.trace_wanted() is False)
+# Part 1: with_trace and trace_wanted under each kind of source.
+bot_gateway.set_trace_source(lambda: True)
+with_trail = bot_gateway.with_trace('Xong rồi', ['naota_search_tools'], 31)
+expect(
+    'on: the trail goes under the answer',
+    with_trail.startswith('Xong rồi\n\n⚙ ') and with_trail.endswith('31s'),
+    with_trail,
+)
+only_trail = bot_gateway.with_trace('', [], 2)
+expect('on, empty answer: the trail alone', only_trail == '✓ Trả lời trực tiếp · 2s')
+
+bot_gateway.set_trace_source(lambda: False)
+expect('off: the answer alone', bot_gateway.with_trace('Xong rồi', ['x'], 31) == 'Xong rồi')
+expect('off: trace_wanted says so', bot_gateway.trace_wanted() is False)
+
+bot_gateway.set_trace_source(raising_source)
+expect('a broken source keeps the default: no trail', bot_gateway.trace_wanted() is False)
 bot_gateway.set_trace_source(None)
-check('no source: off', bot_gateway.trace_wanted() is False)
+expect('no source: off', bot_gateway.trace_wanted() is False)
 
-# ---- 2. wiring -----------------------------------------------------------------------------------------
-main_src = (SERVER / 'main.py').read_text(encoding='utf-8')
-check('main.py wires the switch', 'bot_gateway.set_trace_source(tool_trace_on)' in main_src)
-check(
+# Part 2: main.py connects the setting to the gateway.
+main_py = server_source('main')
+expect('main.py wires the switch', 'bot_gateway.set_trace_source(tool_trace_on)' in main_py)
+expect(
     'default off, only an explicit true turns it on',
-    '(current.get("chat") or {}).get("tool_trace", False) is True' in main_src,
+    '(current.get("chat") or {}).get("tool_trace", False) is True' in main_py,
 )
-check(
+expect(
     'the settings route saves it',
-    'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):' in main_src,
+    'for switch in ("suggest_next", "plan_tool", "tool_trace", "auto_project"):' in main_py,
 )
 
-# ---- 3. every channel ----------------------------------------------------------------------------------
-for name in (
+# Part 3: the channels. These six build the trail text through with_trace, and none may keep
+# the old private helper.
+TRAIL_CHANNELS = (
     'messenger_bot',
     'wechat_bot',
     'whatsapp_bot',
     'threads_bot',
     'zalo_oa_bot',
     'zalo_bot',
-):
-    src = (SERVER / f'{name}.py').read_text(encoding='utf-8')
-    check(
-        f'{name}: the trail goes through with_trace',
-        'with_trace(reply, tools' in src and 'dong_vet(' not in src,
-    )
-for name in ('discord_bot', 'lark_bot'):
-    src = (SERVER / f'{name}.py').read_text(encoding='utf-8')
-    check(
-        f'{name}: the trail asks the switch', 'not self.giau_trang_thai and trace_wanted()' in src
-    )
-tg = (SERVER / 'telegram_bot.py').read_text(encoding='utf-8')
-check(
+)
+for module in TRAIL_CHANNELS:
+    code = server_source(module)
+    uses_gateway = 'with_trace(reply, tools' in code
+    expect(f'{module}: the trail goes through with_trace', uses_gateway and 'dong_vet(' not in code)
+# These two only decide whether to show a trail, so they must ask the switch.
+for module in ('discord_bot', 'lark_bot'):
+    asks_switch = 'not self.giau_trang_thai and trace_wanted()' in server_source(module)
+    expect(f'{module}: the trail asks the switch', asks_switch)
+expect(
     'telegram: no status message when off',
-    'quiet_status = self.giau_trang_thai or not trace_wanted()' in tg,
+    'quiet_status = self.giau_trang_thai or not trace_wanted()' in server_source('telegram_bot'),
 )
-sl = (SERVER / 'slack_bot.py').read_text(encoding='utf-8')
-check('slack: no status message when off', 'show_status = not self.giau_trang_thai and trace_wanted()' in sl)
+expect(
+    'slack: no status message when off',
+    'show_status = not self.giau_trang_thai and trace_wanted()' in server_source('slack_bot'),
+)
 
-# ---- 4. dashboard --------------------------------------------------------------------------------------
-js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-check(
+# Part 4: the dashboard checkbox and its translations.
+console_js = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
+expect(
     'Channels page: the switch is drawn and saved',
-    'id="achTrace"' in js and "saveSetting('chat', { tool_trace: box.checked })" in js,
+    'id="achTrace"' in console_js
+    and "saveSetting('chat', { tool_trace: box.checked })" in console_js,
 )
-check(
+expect(
     'Channels page: the box is ticked only when the owner turned the trail on',
-    "id=\"achTrace\"${(s.chat || {}).tool_trace === true ? ' checked' : ''}>" in js,
+    "id=\"achTrace\"${(s.chat || {}).tool_trace === true ? ' checked' : ''}>" in console_js,
 )
+SWITCH_KEYS = ('ach.tool_trace', 'ach.tool_trace_h', 'ach.tool_trace_saved', 'ach.tool_trace_fail')
 for lang in ('vi', 'en'):
-    d = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
-    check(
-        f"i18n {lang}: the switch's words exist",
-        all(
-            d.get(k)
-            for k in (
-                'ach.tool_trace',
-                'ach.tool_trace_h',
-                'ach.tool_trace_saved',
-                'ach.tool_trace_fail',
-            )
-        ),
-    )
+    words = json.loads((ROOT / 'dashboard' / 'i18n' / f'{lang}.json').read_text(encoding='utf-8'))
+    expect(f"i18n {lang}: the switch's words exist", all(words.get(key) for key in SWITCH_KEYS))
 
-check('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
+expect('no em dash in this file', chr(0x2014) not in open(__file__, encoding='utf-8').read())
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL')
+if failed_labels:
+    print(f'\n{len(failed_labels)} FAIL')
     sys.exit(1)
 print('\nPASS')

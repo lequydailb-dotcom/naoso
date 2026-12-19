@@ -1,30 +1,35 @@
-/* Pressing stop answers at once, and the waits after it overlap instead of lining up (2026-11-13).
+/* Dictation stop reacts immediately, and the waits that follow run in parallel (2026-11-13).
 
-       node tests/js/test_dictate_stop_fast.js
+   Run: node tests/js/test_dictate_stop_fast.js
 
-   Owner, 2026-11-13: "khi ấn tạm dừng nó rất chậm", "phần đang viết lại câu cho đúng nó rất chậm". After stop, three
-   waits ran one after the other: the browser closing its recognizer (up to 1.5 seconds, the bar still looking like a
-   recording), the recorder stopping and its audio going to POST /stt, then the rewrite. Pins:
-   - stop reports "transcribing" in the same tick, once, before the recognizer has closed;
-   - on a computer with an ear the recorder is stopped and POST /stt is sent before the recognizer closes, and it is
-     sent only once;
-   - the ear's text still goes through the rewrite and lands as the final text, then idle;
-   - X after stop drops everything;
-   - the recording is made at a speech bitrate where the browser records Opus, never on iOS, and a browser that
-     refuses the options still records. */
+   On 2026-11-13 the owner reported that pausing dictation was very slow, and so was the step that
+   rewrites the sentence properly. The cause: after stop, three waits happened in a row. First the
+   browser closed its recognizer (as long as 1.5 s, with the bar still showing a recording), then
+   the recorder stopped and its audio was posted to /stt, and only then came the rewrite.
+   What this file holds in place:
+   - stop announces "transcribing" synchronously and only once, before the recognizer closes;
+   - on a computer that has an ear, the recorder stops and POST /stt goes out before the
+     recognizer closes, and only one POST is made;
+   - the text from the ear is still rewritten, becomes the final text, and the state ends idle;
+   - pressing X after stop throws all of it away;
+   - recording uses a speech bitrate when the browser can record Opus, never on iOS, and a browser
+     that rejects the options still records. */
 const path = require('path');
-const ROOT = path.join(__dirname, '../..');
-const fails = [];
-function check(name, cond) {
-  console.log((cond ? 'ok   ' : 'FAIL ') + name);
-  if (!cond) fails.push(name);
-}
-const tick = () => new Promise((r) => setTimeout(r, 0));
-const settle = async () => {
-  for (let i = 0; i < 12; i++) await tick();
-};
 
-const PC = {
+const REPO = path.join(__dirname, '../..');
+const DICTATE_JS = path.join(REPO, 'dashboard/dictate.js');
+
+const failed = [];
+function check(label, passed) {
+  console.log((passed ? 'ok   ' : 'FAIL ') + label);
+  if (!passed) failed.push(label);
+}
+const nextTurn = () => new Promise((resolve) => setTimeout(resolve, 0));
+async function drain() {
+  for (let i = 0; i < 12; i++) await nextTurn();
+}
+
+const DESKTOP = {
   userAgent:
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
 };
@@ -34,42 +39,52 @@ const IPHONE = {
   maxTouchPoints: 5,
 };
 
-let runs = [],
-  recorders = [],
-  calls = [],
-  log = [],
-  refuseOptions = false;
-class SlowSR {
-  // the browser closes the run only when the test says so, like Chrome settling its last result
+// Everything the fakes record. reset() clears the lists between scenarios.
+const seen = {
+  recognizers: [],
+  recorders: [],
+  requests: [], // 'stt' / 'fix', in the order they were made
+  events: [], // ordering of stop calls, closes and requests
+  reset() {
+    this.recognizers = [];
+    this.recorders = [];
+    this.requests = [];
+    this.events = [];
+  },
+};
+let recorderRejectsOptions = false;
+
+// Speech recognizer that only closes when the test calls finish(), the way Chrome holds the run
+// open while it settles the last result.
+class LingeringRecognizer {
   constructor() {
-    runs.push(this);
+    seen.recognizers.push(this);
   }
   start() {}
   stop() {
     this.stopped = true;
-    log.push('sr.stop');
+    seen.events.push('sr.stop');
   }
   abort() {
     this.aborted = true;
   }
-  end() {
-    log.push('sr.onend');
-    this.onend && this.onend();
+  finish() {
+    seen.events.push('sr.onend');
+    if (this.onend) this.onend();
   }
-  say(text) {
-    this.onresult({
-      resultIndex: 0,
-      results: [Object.assign([{ transcript: text }], { isFinal: true })],
-    });
+  hear(text) {
+    const finalResult = Object.assign([{ transcript: text }], { isFinal: true });
+    this.onresult({ resultIndex: 0, results: [finalResult] });
   }
 }
-class Rec {
+
+class FakeRecorder {
   constructor(stream, options) {
-    if (options && refuseOptions) throw new Error('NotSupportedError');
+    if (options && recorderRejectsOptions) throw new Error('NotSupportedError');
     this.options = options;
     this.state = 'inactive';
     this.mimeType = 'audio/webm';
-    recorders.push(this);
+    seen.recorders.push(this);
   }
   start() {
     this.state = 'recording';
@@ -77,184 +92,210 @@ class Rec {
   }
   stop() {
     this.state = 'inactive';
-    log.push('rec.stop');
+    seen.events.push('rec.stop');
     setTimeout(() => this.onstop && this.onstop(), 0);
   }
 }
-Rec.isTypeSupported = (t) => t === 'audio/webm;codecs=opus';
+FakeRecorder.isTypeSupported = (type) => type === 'audio/webm;codecs=opus';
+
 Object.defineProperty(globalThis, 'navigator', {
-  value: Object.assign({}, PC, {
+  value: {
+    ...DESKTOP,
     mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {} }] }) },
-  }),
+  },
   configurable: true,
   writable: true,
 });
-global.window = { SpeechRecognition: SlowSR };
-global.MediaRecorder = Rec;
-const json = (v) => Promise.resolve({ json: () => Promise.resolve(v) });
-global.fetch = (url, init) => {
-  url = String(url);
-  if (url.indexOf('/voice/ear') !== -1) return json({ kind: 'upload' });
-  if (url.indexOf('/stt/fix') !== -1) {
-    calls.push('fix');
-    log.push('fix');
-    return json({ ok: true, text: 'Naota đã nghe được rồi.' });
+global.window = { SpeechRecognition: LingeringRecognizer };
+global.MediaRecorder = FakeRecorder;
+
+const reply = (body) => Promise.resolve({ json: () => Promise.resolve(body) });
+global.fetch = (url) => {
+  const target = String(url);
+  if (target.includes('/voice/ear')) return reply({ kind: 'upload' });
+  if (target.includes('/stt/fix')) {
+    seen.requests.push('fix');
+    seen.events.push('fix');
+    return reply({ ok: true, text: 'Naota đã nghe được rồi.' });
   }
-  if (url.indexOf('/stt') !== -1) {
-    calls.push('stt');
-    log.push('stt');
-    return json({ ok: true, text: 'nao ta đã nghe được rồi' });
+  if (target.includes('/stt')) {
+    seen.requests.push('stt');
+    seen.events.push('stt');
+    return reply({ ok: true, text: 'nao ta đã nghe được rồi' });
   }
-  return json({});
+  return reply({});
 };
-function fresh() {
-  delete require.cache[require.resolve(path.join(ROOT, 'dashboard/dictate.js'))];
-  return require(path.join(ROOT, 'dashboard/dictate.js'));
+
+// Load dictate.js again from disk so module-level state starts empty.
+function loadDictate() {
+  delete require.cache[require.resolve(DICTATE_JS)];
+  return require(DICTATE_JS);
+}
+
+// A dictation instance plus the states and texts it reported.
+function openSession(dictate) {
+  const session = { states: [], texts: [] };
+  session.ctl = dictate.create({
+    onText: (text, isFinal) => session.texts.push([text, !!isFinal]),
+    onState: (state) => session.states.push(state),
+  });
+  session.lastState = () => session.states[session.states.length - 1];
+  session.lastText = () => session.texts[session.texts.length - 1];
+  session.anyFinal = () => session.texts.some((entry) => entry[1]);
+  session.clear = () => {
+    session.states.length = 0;
+    session.texts.length = 0;
+  };
+  return session;
+}
+const countOf = (list, item) => list.filter((entry) => entry === item).length;
+
+async function scenarioStopWithEar() {
+  const dictate = loadDictate();
+  await dictate.warm();
+  const session = openSession(dictate);
+  session.ctl.start();
+  await drain();
+  seen.recognizers[0].hear('nao ta đã nghe được rồi');
+  check(
+    'recording: state is listening with a single recorder',
+    session.lastState() === 'listening' && seen.recorders.length === 1,
+  );
+  seen.events = [];
+  session.ctl.stop();
+  check('stop says transcribing straight away', session.lastState() === 'transcribing');
+  check(
+    'stop halts the recorder without waiting for the recognizer to close',
+    seen.events.includes('rec.stop') && !seen.events.includes('sr.onend'),
+  );
+  await drain();
+  check(
+    'the audio is already posted to the ear while the recognizer is still open',
+    seen.requests.includes('stt') && !seen.events.includes('sr.onend'),
+  );
+  session.ctl.start();
+  check(
+    'tapping the mic while the old run closes does not begin another recording',
+    session.ctl.busy() === true && seen.recognizers.length === 1 && seen.recorders.length === 1,
+  );
+  check(
+    'no final text arrives before the recognizer closes',
+    !session.anyFinal() && session.lastState() === 'transcribing',
+  );
+  seen.recognizers[0].finish();
+  await drain();
+  check('the audio was posted exactly once', countOf(seen.requests, 'stt') === 1);
+  check(
+    'the ear text was passed through the rewrite after /stt',
+    countOf(seen.requests, 'fix') === 1 && seen.events.indexOf('stt') < seen.events.indexOf('fix'),
+  );
+  check(
+    'the final text is the rewritten sentence',
+    session.lastText()[0] === 'Naota đã nghe được rồi.' && session.lastText()[1],
+  );
+  check(
+    'transcribing appeared once and the state ended idle',
+    countOf(session.states, 'transcribing') === 1 && session.lastState() === 'idle',
+  );
+}
+
+async function scenarioCancelAfterStop() {
+  seen.reset();
+  const dictate = loadDictate();
+  await dictate.warm();
+  const session = openSession(dictate);
+  session.ctl.start();
+  await drain();
+  seen.recognizers[0].hear('bỏ câu này');
+  session.ctl.stop();
+  await nextTurn();
+  session.ctl.cancel();
+  await drain();
+  check(
+    'X after stop: back to idle, nothing final',
+    session.lastState() === 'idle' && !session.anyFinal(),
+  );
+  check('X after stop: the rewrite is never requested', !seen.requests.includes('fix'));
+  return { dictate, session };
+}
+
+// The controller from the cancel scenario records once more, with its lists cleared first.
+async function scenarioNextRecording(session) {
+  seen.reset();
+  session.clear();
+  session.ctl.start();
+  await drain();
+  seen.recognizers[0].hear('câu mới');
+  session.ctl.stop();
+  seen.recognizers[0].finish();
+  await drain();
+  check(
+    'the following recording goes through every step again',
+    countOf(seen.requests, 'stt') === 1 && session.lastText()[1] && session.lastState() === 'idle',
+  );
+}
+
+// recorderOptions() is read from the module instance already in use, not a fresh load.
+async function scenarioRecorderOptions(dictate) {
+  const opusOptions = dictate.recorderOptions(FakeRecorder, DESKTOP);
+  check(
+    'with Opus available it records Opus at 32 kbit/s',
+    opusOptions &&
+      opusOptions.mimeType === 'audio/webm;codecs=opus' &&
+      opusOptions.audioBitsPerSecond === 32000,
+  );
+  const lastRunRecorder = seen.recorders[0];
+  check(
+    'the recorder of the previous run was built with those options',
+    lastRunRecorder &&
+      lastRunRecorder.options &&
+      lastRunRecorder.options.audioBitsPerSecond === 32000,
+  );
+  check(
+    'on iOS the recorder gets no options, as it always did',
+    dictate.recorderOptions(FakeRecorder, IPHONE) === undefined,
+  );
+  check(
+    'no Opus support: no options, as before',
+    dictate.recorderOptions({ isTypeSupported: () => false }, DESKTOP) === undefined,
+  );
+  check(
+    'no isTypeSupported at all: no options, as before',
+    dictate.recorderOptions(function () {}, DESKTOP) === undefined,
+  );
+
+  recorderRejectsOptions = true;
+  seen.recognizers = [];
+  seen.recorders = [];
+  seen.requests = [];
+  const strict = loadDictate();
+  await strict.warm();
+  const session = openSession(strict);
+  session.ctl.start();
+  await drain();
+  check(
+    'a recorder that rejects the options is made again without them and records',
+    seen.recorders.length === 1 &&
+      seen.recorders[0].options === undefined &&
+      session.lastState() === 'listening',
+  );
+  session.ctl.stop();
+  seen.recognizers[0].finish();
+  await drain();
+  check(
+    'that recording still reaches the ear',
+    seen.requests.includes('stt') && session.lastState() === 'idle',
+  );
 }
 
 (async () => {
-  // 1. A computer with an ear: Web Speech and the recorder side by side.
-  let D = fresh(),
-    states = [],
-    texts = [];
-  await D.warm();
-  let d = D.create({ onText: (t, f) => texts.push([t, !!f]), onState: (s) => states.push(s) });
-  d.start();
-  await settle();
-  runs[0].say('nao ta đã nghe được rồi');
-  check(
-    'listening, one recorder',
-    states[states.length - 1] === 'listening' && recorders.length === 1,
-  );
-  log = [];
-  d.stop();
-  check('stop reports transcribing in the same tick', states[states.length - 1] === 'transcribing');
-  check(
-    'stop stops the recorder at once, without waiting for the recognizer',
-    log.indexOf('rec.stop') !== -1 && log.indexOf('sr.onend') === -1,
-  );
-  await settle();
-  check(
-    'the recording is on its way to the ear before the recognizer has closed',
-    calls.indexOf('stt') !== -1 && log.indexOf('sr.onend') === -1,
-  );
-  d.start();
-  check(
-    'a press of the mic while the run is closing does not start a second recording',
-    d.busy() === true && runs.length === 1 && recorders.length === 1,
-  );
-  check(
-    'nothing lands before the recognizer has closed',
-    !texts.some((t) => t[1]) && states[states.length - 1] === 'transcribing',
-  );
-  runs[0].end();
-  await settle();
-  check('the recording was sent once', calls.filter((c) => c === 'stt').length === 1);
-  check(
-    "the ear's text went through the rewrite",
-    calls.filter((c) => c === 'fix').length === 1 && log.indexOf('stt') < log.indexOf('fix'),
-  );
-  check(
-    'the rewritten sentence is the final text',
-    texts[texts.length - 1][0] === 'Naota đã nghe được rồi.' && texts[texts.length - 1][1],
-  );
-  check(
-    'transcribing was reported once, then idle',
-    states.filter((s) => s === 'transcribing').length === 1 && states[states.length - 1] === 'idle',
-  );
+  await scenarioStopWithEar();
+  const { dictate, session } = await scenarioCancelAfterStop();
+  await scenarioNextRecording(session);
+  await scenarioRecorderOptions(dictate);
 
-  // 2. X after stop: nothing lands.
-  runs = [];
-  recorders = [];
-  calls = [];
-  log = [];
-  D = fresh();
-  states = [];
-  texts = [];
-  await D.warm();
-  d = D.create({ onText: (t, f) => texts.push([t, !!f]), onState: (s) => states.push(s) });
-  d.start();
-  await settle();
-  runs[0].say('bỏ câu này');
-  d.stop();
-  await tick();
-  d.cancel();
-  await settle();
-  check(
-    'X after stop: idle and no final text',
-    states[states.length - 1] === 'idle' && !texts.some((t) => t[1]),
-  );
-  check('X after stop: no rewrite is asked', calls.indexOf('fix') === -1);
-
-  // 3. A new recording after that starts clean.
-  runs = [];
-  recorders = [];
-  calls = [];
-  log = [];
-  states = [];
-  texts = [];
-  d.start();
-  await settle();
-  runs[0].say('câu mới');
-  d.stop();
-  runs[0].end();
-  await settle();
-  check(
-    'the next recording runs the whole way again',
-    calls.filter((c) => c === 'stt').length === 1 &&
-      texts[texts.length - 1][1] &&
-      states[states.length - 1] === 'idle',
-  );
-
-  // 4. The recorder's options.
-  const opus = D.recorderOptions(Rec, PC);
-  check(
-    'Opus browser: recorded as Opus at 32 kbit/s',
-    opus && opus.mimeType === 'audio/webm;codecs=opus' && opus.audioBitsPerSecond === 32000,
-  );
-  check(
-    'the recorder of this run was made with those options',
-    recorders[0] && recorders[0].options && recorders[0].options.audioBitsPerSecond === 32000,
-  );
-  check(
-    'iOS: the recorder is made exactly as before',
-    D.recorderOptions(Rec, IPHONE) === undefined,
-  );
-  check(
-    'a browser without Opus recording: as before',
-    D.recorderOptions({ isTypeSupported: () => false }, PC) === undefined,
-  );
-  check(
-    'a browser without isTypeSupported: as before',
-    D.recorderOptions(function () {}, PC) === undefined,
-  );
-  refuseOptions = true;
-  runs = [];
-  recorders = [];
-  calls = [];
-  D = fresh();
-  states = [];
-  texts = [];
-  await D.warm();
-  d = D.create({ onText: (t, f) => texts.push([t, !!f]), onState: (s) => states.push(s) });
-  d.start();
-  await settle();
-  check(
-    'a browser that refuses the options still records',
-    recorders.length === 1 &&
-      recorders[0].options === undefined &&
-      states[states.length - 1] === 'listening',
-  );
-  d.stop();
-  runs[0].end();
-  await settle();
-  check(
-    'and its recording is still heard',
-    calls.indexOf('stt') !== -1 && states[states.length - 1] === 'idle',
-  );
-
-  if (fails.length) {
-    console.log('FAIL - test_dictate_stop_fast: ' + fails.length);
+  if (failed.length) {
+    console.log('FAIL - test_dictate_stop_fast: ' + failed.length);
     process.exit(1);
   }
   console.log('OK - test_dictate_stop_fast');

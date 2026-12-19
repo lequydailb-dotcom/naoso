@@ -1,39 +1,43 @@
-"""How the real FastAPI app wires in the owner trial service.
+"""The owner trial service as the real FastAPI app wires it in.
 
-Covers the owner-session and CSRF gates in front of every improvement route, lazy creation of a
-single service, and the shutdown order that closes trials before any other long-lived resource.
+Three things are checked here: every improvement route sits behind the owner session and CSRF
+gates, the app builds exactly one service and only when asked, and on shutdown trials are closed
+first, before the other long-lived resources go away.
 """
 
 from _paths import ROOT, SERVER  # noqa: F401
 
 import asyncio
+import contextlib
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+import improvement_trial_service as S
 import test_improvement_trial_service as fixtures
 from fastapi.testclient import TestClient
-import improvement_trial_service as S
 
-IMPROVEMENT_ROUTE_PREFIXES = (
+GUARDED_PREFIXES = (
     '/improvement-contexts',
     '/improvement-trials',
     '/improvement-contracts',
     '/improvement-bundles',
 )
-PATH_PLACEHOLDERS = (('{experiment_id}', 'exp'), ('{trial_id}', 'trial'), ('{attempt}', '1'))
+# Values substituted into route templates so every endpoint can actually be requested.
+SAMPLE_PATH_VALUES = {'{experiment_id}': 'exp', '{trial_id}': 'trial', '{attempt}': '1'}
+EXPECTED_GUARDED_ENDPOINTS = 13
 
 
-def _fill_path(template):
-    for placeholder, value in PATH_PLACEHOLDERS:
-        template = template.replace(placeholder, value)
+def concrete_path(template):
+    for marker, sample in SAMPLE_PATH_VALUES.items():
+        template = template.replace(marker, sample)
     return template
 
 
-def _forbidden(message):
-    """A side effect that fails the test if the patched factory is ever reached."""
-    return AssertionError(message)
+def must_not_run(target, name, why):
+    """Patch `target.name` so that reaching it fails the test with `why`."""
+    return patch.object(target, name, side_effect=AssertionError(why))
 
 
 class MainTrialTests(unittest.TestCase):
@@ -42,202 +46,197 @@ class MainTrialTests(unittest.TestCase):
             hasattr(fixtures.fixtures.H, '_improvement_trial_service'),
             'Owner trial main wiring is missing',
         )
-        self.service_case = fixtures.DashboardServiceTests()
-        self.service_case.setUp()
-        self.addCleanup(self.service_case.doCleanups)
-        self.main = self.service_case.host
-        # Every test starts with no service built and no shutdown in progress.
-        for attribute, value in (
-            ('_IMPROVEMENT_TRIAL_SERVICE', None),
-            ('_IMPROVEMENT_TRIAL_SHUTTING_DOWN', False),
-        ):
-            self.service_case.stack.enter_context(patch.object(self.main, attribute, value))
-        self.service_case.stack.enter_context(
-            patch.object(self.main, '_resonance_store', return_value=self.service_case.assets.store)
-        )
+        service_case = fixtures.DashboardServiceTests()
+        service_case.setUp()
+        self.addCleanup(service_case.doCleanups)
+        self.service_case = service_case
+        self.main = service_case.host
+        enter = service_case.stack.enter_context
+        # Start every test from a clean slate: no service yet, no shutdown under way.
+        enter(patch.object(self.main, '_IMPROVEMENT_TRIAL_SERVICE', None))
+        enter(patch.object(self.main, '_IMPROVEMENT_TRIAL_SHUTTING_DOWN', False))
+        enter(patch.object(self.main, '_resonance_store', return_value=service_case.assets.store))
         self.client = TestClient(self.main.app)
 
-    def _improvement_endpoints(self):
-        endpoints = []
+    @contextlib.contextmanager
+    def _within(self, *managers):
+        """Hold every one of `managers` open for the body of a single `with`."""
+        with contextlib.ExitStack() as stack:
+            for manager in managers:
+                stack.enter_context(manager)
+            yield
+
+    def _auth_gate(self, session_check, token_ok):
+        return (
+            patch.object(self.main.cfgmod, 'gate_active', return_value=True),
+            patch.object(self.main.cfgmod, 'valid_session', **session_check),
+            patch.object(self.main, '_token_ok', return_value=token_ok),
+        )
+
+    def _guarded_endpoints(self):
+        """(path template, first method) for each improvement route except the artifact review."""
+        found = []
         for route in self.main.app.routes:
-            path = getattr(route, 'path', '')
-            if not path.startswith(IMPROVEMENT_ROUTE_PREFIXES):
-                continue
-            if getattr(route, 'name', '') == 'improvement_artifact_review':
-                continue
-            endpoints.append((path, sorted(route.methods)[0]))
-        return endpoints
+            template = getattr(route, 'path', '')
+            reviewed_elsewhere = getattr(route, 'name', '') == 'improvement_artifact_review'
+            if template.startswith(GUARDED_PREFIXES) and not reviewed_elsewhere:
+                found.append((template, sorted(route.methods)[0]))
+        return found
 
-    def test_cold_get_uses_existing_metadata_without_source_or_service_factories(self):
-        brain_param = {'brain': str(self.service_case.f.brain)}
-        with (
-            patch.object(self.main.cfgmod, 'gate_active', return_value=False),
-            patch.object(
-                S, 'dashboard_host', side_effect=_forbidden('No source capture')
-            ) as source_factory,
-            patch.object(
-                self.main, '_resonance_store', side_effect=_forbidden('No store initialization')
-            ) as store_factory,
-            patch.object(
-                S, 'OwnerTrialService', side_effect=_forbidden('No service initialization')
-            ) as service_factory,
-        ):
-            for path in ('/improvement-contexts/missing', '/improvement-trials/missing'):
-                response = self.client.get(path, params=brain_param)
-                self.assertIn(response.status_code, (403, 503), response.text)
-                self.assertNotIn('cli_path', response.text)
-            source_factory.assert_not_called()
-            store_factory.assert_not_called()
-            service_factory.assert_not_called()
+    def _assert_no_service_built(self):
         self.assertIsNone(self.main._IMPROVEMENT_TRIAL_SERVICE)
 
-    def test_api_token_cannot_replace_real_owner_session_for_any_new_route(self):
-        endpoints = self._improvement_endpoints()
-        self.assertEqual(len(endpoints), 13)
-        with (
-            patch.object(self.main.cfgmod, 'gate_active', return_value=True),
-            patch.object(self.main.cfgmod, 'valid_session', return_value=False),
-            patch.object(self.main, '_token_ok', return_value=True),
-            patch.object(
-                S, 'dashboard_host', side_effect=_forbidden('Denied before source factory')
-            ),
-        ):
+    # -- gates in front of the routes -------------------------------------------------------
+
+    def test_open_gate_read_uses_stored_metadata_and_builds_nothing(self):
+        query = {'brain': str(self.service_case.f.brain)}
+        source_factory = must_not_run(S, 'dashboard_host', 'No source capture')
+        store_factory = must_not_run(self.main, '_resonance_store', 'No store initialization')
+        service_factory = must_not_run(S, 'OwnerTrialService', 'No service initialization')
+        with patch.object(self.main.cfgmod, 'gate_active', return_value=False):
+            with source_factory as sources, store_factory as stores, service_factory as services:
+                for path in ('/improvement-contexts/missing', '/improvement-trials/missing'):
+                    reply = self.client.get(path, params=query)
+                    self.assertIn(reply.status_code, (403, 503), reply.text)
+                    self.assertNotIn('cli_path', reply.text)
+                sources.assert_not_called()
+                stores.assert_not_called()
+                services.assert_not_called()
+        self._assert_no_service_built()
+
+    def test_bearer_token_alone_is_refused_on_every_guarded_route(self):
+        endpoints = self._guarded_endpoints()
+        self.assertEqual(len(endpoints), EXPECTED_GUARDED_ENDPOINTS)
+        gate = self._auth_gate({'return_value': False}, token_ok=True)
+        no_capture = must_not_run(S, 'dashboard_host', 'Denied before source factory')
+        token_header = {'Authorization': 'Bearer synthetic-full-token'}
+        with self._within(*gate, no_capture):
             for template, method in endpoints:
-                path = _fill_path(template)
-                response = self.client.request(
-                    method,
-                    path,
-                    headers={'Authorization': 'Bearer synthetic-full-token'},
-                    content=b'malformed JSON',
+                path = concrete_path(template)
+                reply = self.client.request(
+                    method, path, headers=token_header, content=b'malformed JSON'
                 )
-                self.assertEqual(response.status_code, 403, (path, response.text))
-        self.assertIsNone(self.main._IMPROVEMENT_TRIAL_SERVICE)
+                self.assertEqual(reply.status_code, 403, (path, reply.text))
+        self._assert_no_service_built()
 
-    def test_existing_global_auth_and_csrf_still_precede_owner_trial_actions(self):
-        with (
-            patch.object(self.main.cfgmod, 'gate_active', return_value=True),
-            patch.object(
-                self.main.cfgmod,
-                'valid_session',
-                side_effect=lambda cookie: cookie == 'owner-cookie',
-            ),
-            patch.object(self.main, '_token_ok', return_value=False),
-            patch.object(
-                S, 'dashboard_host', side_effect=_forbidden('No capture on denied request')
-            ),
-        ):
-            # No session at all: plain 401.
+    def test_login_and_csrf_checks_answer_before_any_trial_action(self):
+        owner_cookie_only = {'side_effect': lambda cookie: cookie == 'owner-cookie'}
+        gate = self._auth_gate(owner_cookie_only, token_ok=False)
+        no_capture = must_not_run(S, 'dashboard_host', 'No capture on denied request')
+        with self._within(*gate, no_capture):
+            # Without any session the app replies 401.
             self.assertEqual(self.client.get('/improvement-trials/missing').status_code, 401)
-            # A valid owner cookie sent from a foreign origin: the CSRF guard answers first.
-            response = self.client.post(
+            # The owner's cookie from another site is stopped by the CSRF guard.
+            reply = self.client.post(
                 '/improvement-trials',
                 cookies={'naota_session': 'owner-cookie'},
                 headers={'Origin': 'https://foreign.example'},
                 json={'event_key': 'csrf-denied-event'},
             )
-            self.assertEqual(response.status_code, 403)
-            self.assertEqual(response.json()['blocked'], 'web_security')
-        self.assertIsNone(self.main._IMPROVEMENT_TRIAL_SERVICE)
+            self.assertEqual(reply.status_code, 403)
+            self.assertEqual(reply.json()['blocked'], 'web_security')
+        self._assert_no_service_built()
 
-    def test_concurrent_explicit_factory_retains_one_actual_service_without_probes(self):
+    # -- building and shutting down the single service --------------------------------------
+
+    def test_parallel_requests_share_one_service_until_shutdown(self):
+        build = self.main._improvement_trial_service
         with patch.object(S, 'OwnerTrialService', wraps=S.OwnerTrialService) as constructor:
             with ThreadPoolExecutor(max_workers=3) as pool:
-                services = list(
-                    pool.map(lambda _: self.main._improvement_trial_service(), range(3))
-                )
-        self.assertTrue(all(service is services[0] for service in services))
+                built = list(pool.map(lambda _: build(), range(3)))
+        first = built[0]
+        self.assertTrue(all(each is first for each in built))
         self.assertEqual(constructor.call_count, 1)
-        self.assertIs(self.main._improvement_trial_active_service(), services[0])
+        self.assertIs(self.main._improvement_trial_active_service(), first)
         asyncio.run(self.main._shutdown_improvement_trials())
         with self.assertRaises(RuntimeError):
-            self.main._improvement_trial_service()
+            build()
 
-    def test_trial_close_precedes_other_shutdown_lifetimes(self):
-        shutdown_order = []
+    def test_trials_close_before_kanban_and_mcp(self):
+        closed = []
 
-        def recorder(label):
-            async def record():
-                shutdown_order.append(label)
+        def noting(label):
+            async def note():
+                closed.append(label)
 
-            return record
+            return note
 
-        with (
-            patch.object(self.main, '_shutdown_improvement_trials', new=recorder('trials')),
-            patch.object(self.main.tasks_feature, 'shutdown', new=recorder('kanban')),
+        shutdown_patches = (
+            patch.object(self.main, '_shutdown_improvement_trials', new=noting('trials')),
+            patch.object(self.main.tasks_feature, 'shutdown', new=noting('kanban')),
             patch.object(self.main.zalo_personal_channel, 'stop'),
             patch.object(self.main.owner_channels, 'ALL', []),
-            patch.object(self.main.mcp_client.pool, 'close_all', new=recorder('mcp')),
+            patch.object(self.main.mcp_client.pool, 'close_all', new=noting('mcp')),
             patch.object(self.main.terminal.KHO, 'dong_het'),
-        ):
+        )
+        with self._within(*shutdown_patches):
             asyncio.run(self.main._shutdown_mcp_pool())
-        self.assertEqual(shutdown_order[:3], ['trials', 'kanban', 'mcp'])
+        self.assertEqual(closed[:3], ['trials', 'kanban', 'mcp'])
 
-    def test_shutdown_does_not_block_event_loop_on_inflight_factory_lock(self):
-        constructing = threading.Event()
-        release = threading.Event()
-        real_service = S.OwnerTrialService
+    def test_shutdown_yields_to_the_loop_while_a_build_holds_the_lock(self):
+        building = threading.Event()
+        unblock = threading.Event()
+        genuine_class = S.OwnerTrialService
 
-        def slow_constructor(host):
-            constructing.set()
-            if not release.wait(6):
+        def stalled_build(host):
+            building.set()
+            if not unblock.wait(6):
                 raise AssertionError('Test constructor gate timed out')
-            return real_service(host)
+            return genuine_class(host)
 
-        async def scenario():
-            build_task = asyncio.create_task(
-                asyncio.to_thread(self.main._improvement_trial_service)
-            )
-            self.assertTrue(await asyncio.to_thread(constructing.wait, 5))
-            # The timer is only a deadlock escape hatch. While the constructor still holds the
-            # factory lock, shutdown must hand control back to the loop before the timer fires.
-            escape_timer = threading.Timer(5, release.set)
-            escape_timer.start()
-            shutdown_task = asyncio.create_task(self.main._shutdown_improvement_trials())
+        async def run_case():
+            builder = asyncio.create_task(asyncio.to_thread(self.main._improvement_trial_service))
+            self.assertTrue(await asyncio.to_thread(building.wait, 5))
+            # The timer only exists so a real deadlock cannot hang the suite. With the build
+            # still holding the lock, shutdown has to give the loop back before it fires.
+            safety_timer = threading.Timer(5, unblock.set)
+            safety_timer.start()
+            closer = asyncio.create_task(self.main._shutdown_improvement_trials())
             try:
                 await asyncio.sleep(0)
                 self.assertFalse(
-                    release.is_set(), 'Shutdown blocked its event loop on the factory lock'
+                    unblock.is_set(), 'Shutdown blocked its event loop on the factory lock'
                 )
-                self.assertFalse(shutdown_task.done())
+                self.assertFalse(closer.done())
             finally:
-                release.set()
-                escape_timer.cancel()
-                await build_task
-                await shutdown_task
+                unblock.set()
+                safety_timer.cancel()
+                await builder
+                await closer
 
-        with patch.object(S, 'OwnerTrialService', side_effect=slow_constructor):
-            asyncio.run(scenario())
+        with patch.object(S, 'OwnerTrialService', side_effect=stalled_build):
+            asyncio.run(run_case())
 
-    def test_repeated_shutdown_cancellation_waits_for_actual_service_close(self):
-        service = self.main._improvement_trial_service()
+    def test_cancelling_shutdown_twice_still_waits_for_the_close(self):
+        live = self.main._improvement_trial_service()
 
-        async def scenario():
-            close_entered = asyncio.Event()
-            close_release = asyncio.Event()
-            real_close = service.close
+        async def run_case():
+            closing = asyncio.Event()
+            may_finish = asyncio.Event()
+            genuine_close = live.close
 
-            async def delayed_close():
-                close_entered.set()
-                await close_release.wait()
-                return await real_close()
+            async def held_close():
+                closing.set()
+                await may_finish.wait()
+                return await genuine_close()
 
-            with patch.object(service, 'close', side_effect=delayed_close):
-                shutdown_task = asyncio.create_task(self.main._shutdown_improvement_trials())
-                await asyncio.wait_for(close_entered.wait(), 5)
-                # Two cancellations in a row still must not cut the close short.
+            with patch.object(live, 'close', side_effect=held_close):
+                closer = asyncio.create_task(self.main._shutdown_improvement_trials())
+                await asyncio.wait_for(closing.wait(), 5)
+                # Even a second cancel in a row must not abandon the close half way.
                 for _ in range(2):
-                    shutdown_task.cancel()
+                    closer.cancel()
                     await asyncio.sleep(0)
-                self.assertFalse(shutdown_task.done())
-                close_release.set()
+                self.assertFalse(closer.done())
+                may_finish.set()
                 with self.assertRaises(asyncio.CancelledError):
-                    await shutdown_task
-            self.assertTrue(service._closed)
-            self.assertTrue(service.tasks._closed)
+                    await closer
+            self.assertTrue(live._closed)
+            self.assertTrue(live.tasks._closed)
             with self.assertRaises(RuntimeError):
                 self.main._improvement_trial_service()
 
-        asyncio.run(scenario())
+        asyncio.run(run_case())
 
 
 if __name__ == '__main__':

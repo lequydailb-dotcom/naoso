@@ -1,13 +1,15 @@
-"""How many channel accounts one bot may serve (a shop with 26 Fanpages wants ONE bot).
+"""Per-channel limit on how many accounts a single bot serves (a shop with 26 Fanpages wants one bot).
 
-1. The cap is per channel: Messenger (Facebook Pages, Instagram rides on the Page) takes 100, a channel that polls
-   or holds a session per account (Telegram here) keeps 20.
-2. Over the cap is REFUSED with a message naming the channel. Before this the list was cut to its first 20 without a
-   word, so ticking 26 Pages saved 20 and 6 Pages were left with no bot while the form said "saved".
-3. The Channels tab route (POST /channels/accounts/{id}/bot) follows the same per-channel cap.
-4. Creating a bot with a pasted token over the cap is refused BEFORE the account is created (no stray account).
+    python tests/python/test_chatbot_account_cap.py
 
-  python tests/python/test_chatbot_account_cap.py
+1. Each channel has its own limit. Messenger (Facebook Pages; Instagram goes through the Page)
+   allows 100. Channels that poll or keep a session per account, Telegram here, stay at 20.
+2. Going over the limit is refused, and the message names the channel. Previously the list was
+   silently trimmed to its first 20: ticking 26 Pages stored 20, six Pages had no bot, and the
+   form still said "saved".
+3. The Channels tab route (POST /channels/accounts/{id}/bot) applies the same per-channel limit.
+4. Creating a bot from a pasted token that would go over the limit is refused before the account
+   exists, so no orphan account is left behind.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -16,11 +18,15 @@ import sys
 import tempfile
 from pathlib import Path
 
-_STATE = tempfile.mkdtemp(prefix='naota-cbcap-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-os.environ['NAOTA_SESSIONS_DB'] = str(Path(_STATE) / 'sessions.db')
-os.environ['BRAINS_DIR'] = str(Path(_STATE) / 'brains')
-os.environ['NAOTA_ALLOWED_HOSTS'] = 'testserver'
+STATE_DIR = Path(tempfile.mkdtemp(prefix='naota-cbcap-'))
+os.environ.update(
+    {
+        'NAOTA_STATE_DIR': str(STATE_DIR),
+        'NAOTA_SESSIONS_DB': str(STATE_DIR / 'sessions.db'),
+        'BRAINS_DIR': str(STATE_DIR / 'brains'),
+        'NAOTA_ALLOWED_HOSTS': 'testserver',
+    }
+)
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except Exception:
@@ -30,145 +36,148 @@ import channel_accounts  # noqa: E402
 import channels  # noqa: E402
 import chatbot_store  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
-    )
+    shown = ('  [' + str(extra) + ']') if extra and not cond else ''
+    print(('ok   ' if cond else 'FAIL ') + name + shown)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-def page(i):
-    aid, loi = channel_accounts.create_account(
+def new_account(fields):
+    account_id, error = channel_accounts.create_account(fields)
+    assert account_id, error
+    return account_id
+
+
+def fanpage(n):
+    return new_account(
         {
             'channel': 'messenger',
-            'label': f'Fanpage {i}',
-            'token': f'10000{i:03d} EAAtoken{i} secret{i}',
+            'label': f'Fanpage {n}',
+            'token': f'10000{n:03d} EAAtoken{n} secret{n}',
         }
     )
-    assert aid, loi
-    return aid
 
 
-def tele(i):
-    aid, loi = channel_accounts.create_account(
+def telegram_bot(n):
+    return new_account(
         {
             'channel': 'telegram',
-            'label': f'Bot {i}',
-            'token': f'{900 + i}:tok{i}',
-            'bot_username': f'b{i}_bot',
+            'label': f'Bot {n}',
+            'token': f'{900 + n}:tok{n}',
+            'bot_username': f'b{n}_bot',
         }
     )
-    assert aid, loi
-    return aid
 
 
-# ---- 1. the cap per channel --------------------------------------------------------------------------------------------
-check('Messenger declares 100', channels.max_accounts_per_bot('messenger') == 100)
-check('Telegram keeps the default 20', channels.max_accounts_per_bot('telegram') == 20)
-check('personal Zalo keeps the default 20', channels.max_accounts_per_bot('zalo_personal') == 20)
-check('an unknown channel gets the default', channels.max_accounts_per_bot('nope') == 20)
+def accounts_on(bot_id):
+    return chatbot_store.account_ids_of(chatbot_store.get_bot(bot_id))
 
-pages = [page(i) for i in range(101)]
-teles = [tele(i) for i in range(21)]
 
-b, loi = chatbot_store.create_bot(
-    {'name': 'Trợ lý trực 24/24', 'agent_slug': 'lan', 'brain': 'b', 'account_ids': pages[:26]}
-)
-check(
-    'one bot takes all 26 Fanpages',
-    b and len(chatbot_store.account_ids_of(chatbot_store.get_bot(b))) == 26,
-    loi,
-)
-ok, loi = chatbot_store.update_bot(b, {'account_ids': pages[:100]})
-check(
-    'and up to 100', ok and len(chatbot_store.account_ids_of(chatbot_store.get_bot(b))) == 100, loi
-)
+def bot_form(name, account_ids, **extra):
+    return {'name': name, 'agent_slug': 'lan', 'brain': 'b', 'account_ids': account_ids, **extra}
 
-# ---- 2. over the cap is refused, nothing is cut ------------------------------------------------------------------------
-ok, loi = chatbot_store.update_bot(b, {'account_ids': pages[:101]})
+
+# --- 1. the limit each channel declares
+for label, channel, limit in (
+    ('Messenger declares 100', 'messenger', 100),
+    ('Telegram keeps the default 20', 'telegram', 20),
+    ('personal Zalo keeps the default 20', 'zalo_personal', 20),
+    ('an unknown channel gets the default', 'nope', 20),
+):
+    check(label, channels.max_accounts_per_bot(channel) == limit)
+
+pages = [fanpage(n) for n in range(101)]
+telegrams = [telegram_bot(n) for n in range(21)]
+
+shop_bot, message = chatbot_store.create_bot(bot_form('Trợ lý trực 24/24', pages[:26]))
+check('one bot takes all 26 Fanpages', shop_bot and len(accounts_on(shop_bot)) == 26, message)
+saved, message = chatbot_store.update_bot(shop_bot, {'account_ids': pages[:100]})
+check('and up to 100', saved and len(accounts_on(shop_bot)) == 100, message)
+
+# --- 2. too many is refused outright, never trimmed
+saved, message = chatbot_store.update_bot(shop_bot, {'account_ids': pages[:101]})
 check(
     '101 Fanpages: refused, with the channel and the count in the message',
-    not ok and '100' in loi and '101' in loi and 'Messenger' in loi,
-    loi,
+    not saved and '100' in message and '101' in message and 'Messenger' in message,
+    message,
 )
 check(
     'the bot keeps its 100 Pages (nothing cut, nothing lost)',
-    len(chatbot_store.account_ids_of(chatbot_store.get_bot(b))) == 100,
+    len(accounts_on(shop_bot)) == 100,
 )
-b2, loi = chatbot_store.create_bot(
-    {'name': 'Quá tải', 'agent_slug': 'lan', 'brain': 'b', 'account_ids': teles[:21]}
-)
+crowded_bot, message = chatbot_store.create_bot(bot_form('Quá tải', telegrams[:21]))
 check(
-    'creating a bot with 21 Telegram bots: refused, not cut to 20', b2 is None and '21' in loi, loi
+    'creating a bot with 21 Telegram bots: refused, not cut to 20',
+    crowded_bot is None and '21' in message,
+    message,
 )
-ok, loi = chatbot_store.update_bot(b, {'account_ids': pages[:30] + teles[:20]})
-check('30 Pages + 20 Telegram bots on one bot: each channel counted on its own', ok, loi)
-ok, loi = chatbot_store.update_bot(b, {'account_ids': pages[:5] + teles[:21]})
+saved, message = chatbot_store.update_bot(shop_bot, {'account_ids': pages[:30] + telegrams[:20]})
+check('30 Pages + 20 Telegram bots on one bot: each channel counted on its own', saved, message)
+saved, message = chatbot_store.update_bot(shop_bot, {'account_ids': pages[:5] + telegrams[:21]})
 check(
     '21 Telegram bots: refused even though the bot has room for Pages',
-    not ok and '20' in loi and '21' in loi,
-    loi,
+    not saved and '20' in message and '21' in message,
+    message,
 )
-check(
-    'and the bot is left as it was',
-    len(chatbot_store.account_ids_of(chatbot_store.get_bot(b))) == 50,
-)
+check('and the bot is left as it was', len(accounts_on(shop_bot)) == 50)
 
-# ---- 3. the Channels tab route -----------------------------------------------------------------------------------------
+# --- 3. moving one account onto the bot from the Channels tab
 from fastapi.testclient import TestClient  # noqa: E402
 import main  # noqa: E402
-import routes.channels as ch_routes  # noqa: E402
+import routes.channels as channel_routes  # noqa: E402
 
-ch_routes._DEPS.restart_bot = lambda bid: None
-ch_routes._DEPS.stop_bot = lambda bid: None
-cl = TestClient(main.app)
+channel_routes._DEPS.restart_bot = lambda _bot_id: None
+channel_routes._DEPS.stop_bot = lambda _bot_id: None
+client = TestClient(main.app)
 
-chatbot_store.update_bot(b, {'account_ids': pages[:20] + teles[:20]})
-r = cl.post(f'/channels/accounts/{pages[20]}/bot', data={'bot_id': b})
+
+def attach(account_id):
+    return client.post(f'/channels/accounts/{account_id}/bot', data={'bot_id': shop_bot})
+
+
+chatbot_store.update_bot(shop_bot, {'account_ids': pages[:20] + telegrams[:20]})
+resp = attach(pages[20])
 check(
     'the 21st Fanpage moves onto the bot from the Channels tab (the old 20 cap is gone)',
-    r.status_code == 200
-    and r.json().get('ok')
-    and pages[20] in chatbot_store.account_ids_of(chatbot_store.get_bot(b)),
-    r.text,
+    resp.status_code == 200 and resp.json().get('ok') and pages[20] in accounts_on(shop_bot),
+    resp.text,
 )
-r = cl.post(f'/channels/accounts/{teles[20]}/bot', data={'bot_id': b})
+resp = attach(telegrams[20])
 check(
     "the 21st Telegram bot is refused with the channel's cap",
-    r.status_code == 400 and '20' in r.text,
-    r.text,
+    resp.status_code == 400 and '20' in resp.text,
+    resp.text,
+)
+check('and stays off the bot', telegrams[20] not in accounts_on(shop_bot))
+chatbot_store.update_bot(shop_bot, {'account_ids': pages[:100]})
+resp = attach(pages[100])
+check('the 101st Fanpage is refused', resp.status_code == 400 and '100' in resp.text, resp.text)
+
+# --- 4. a refused bot made from a pasted token must not leave its account behind
+accounts_before = len(channel_accounts.list_accounts())
+token_bot, message = chatbot_store.create_bot(
+    bot_form(
+        'Token thừa',
+        telegrams[:20],
+        channel='telegram',
+        token='999:moi',
+        bot_username='moi_bot',
+    )
 )
 check(
-    'and stays off the bot', teles[20] not in chatbot_store.account_ids_of(chatbot_store.get_bot(b))
+    '20 Telegram bots ticked + a new token: refused', token_bot is None and '20' in message, message
 )
-chatbot_store.update_bot(b, {'account_ids': pages[:100]})
-r = cl.post(f'/channels/accounts/{pages[100]}/bot', data={'bot_id': b})
-check('the 101st Fanpage is refused', r.status_code == 400 and '100' in r.text, r.text)
-
-# ---- 4. a pasted token over the cap leaves no stray account ------------------------------------------------------------
-truoc = len(channel_accounts.list_accounts())
-b3, loi = chatbot_store.create_bot(
-    {
-        'name': 'Token thừa',
-        'agent_slug': 'lan',
-        'brain': 'b',
-        'account_ids': teles[:20],
-        'channel': 'telegram',
-        'token': '999:moi',
-        'bot_username': 'moi_bot',
-    }
+check(
+    'and no account was created for that token',
+    len(channel_accounts.list_accounts()) == accounts_before,
 )
-check('20 Telegram bots ticked + a new token: refused', b3 is None and '20' in loi, loi)
-check('and no account was created for that token', len(channel_accounts.list_accounts()) == truoc)
 
 print()
-if _fails:
-    print(f'{len(_fails)} FAIL')
+if failures:
+    print(f'{len(failures)} FAIL')
     sys.exit(1)
 print('all ok')

@@ -1,23 +1,27 @@
-"""Socket chết mà không đóng: trang tự phát hiện và nối lại, không để "đang suy nghĩ" đếm mãi.
+"""A socket that dies silently is noticed by the page and replaced, so "thinking" never counts forever.
 
-    python tests/run.py chat_socket_chet      (KHÔNG mạng)
+    python tests/run.py chat_socket_chet      (offline)
 
-Lỗi thật: ra lệnh xong Naota xử lý một lúc rồi đứng im, chip
-"Naota đang suy nghĩ..." đếm tới 5 phút, phải gửi lại câu lệnh mới chạy tiếp.
+Seen in real use: after a command Naota worked for a while and then went quiet, the
+"Naota đang suy nghĩ..." chip kept counting up to five minutes, and only sending the command again
+got things moving.
 
-Gốc: máy ngủ, đổi Wi-Fi, router rớt kết nối thì trình duyệt vẫn giữ WebSocket ở trạng thái OPEN
-và không bao giờ gọi onclose. Lượt chat vẫn chạy xong trên server (job không thuộc socket), nhưng
-câu trả lời không tới được trang. Bộ hồi sức cũ chỉ chạy khi tab bị ẩn quá 20 giây, mà máy ngủ
-thường không phát sự kiện đó. Gửi lại câu lệnh "chữa" được chỉ vì lần ghi vào socket chết làm nó
-lộ ra, rồi socket mới kéo về câu trả lời đã có sẵn.
+Cause: when the computer sleeps, Wi-Fi changes or the router drops the line, the browser can keep
+the WebSocket in the OPEN state and never fire onclose. The turn still finishes on the server (jobs
+do not belong to a socket), but the answer has no way back to the page. The old recovery code only
+ran after the tab had been hidden for over 20 seconds, which a sleeping machine usually never
+reports. Resending "worked" only because writing into the dead socket finally exposed it, and the
+replacement socket then fetched the answer that was already waiting.
 
-Điều được ghim:
-  1. Trang ghi mốc khung cuối cùng nhận được; im quá 30 giây thì gửi `ping`, 10 giây không có gì
-     về thì bỏ socket đó (gỡ handler để onclose cũ không nối trùng) và nối socket mới.
-  2. Server trả `pong` cho `ping` ngay trong vòng nhận, không đụng lượt đang chạy.
-  3. `pong` không đi vào handleMessage.
-  4. Nút Dừng luôn gửi thêm qua HTTP /stop: lệnh Dừng gửi vào socket chết là rơi mất.
-  5. Socket mới chào "hello" mà phiên đang xem không còn chạy thì bỏ chip "đang suy nghĩ" còn sót.
+Pinned by this file:
+  1. The page timestamps the last frame it got. After 30 quiet seconds it sends `ping`; if nothing
+     arrives within the pong wait it drops that socket (detaching its handlers so the stale onclose
+     cannot reconnect a second time) and dials a new one.
+  2. The server answers `ping` with `pong` inside the receive loop without touching a running turn.
+  3. A `pong` never reaches handleMessage.
+  4. Stop always also goes out over HTTP /stop, because a Stop written into a dead socket is lost.
+  5. When the new socket's "hello" shows the open chat is no longer running, a leftover
+     "thinking" chip is cleared.
 """
 
 from _paths import ROOT, SERVER, DASHBOARD  # noqa: E402,F401
@@ -29,91 +33,113 @@ try:
 except Exception:
     pass
 
-APP = (DASHBOARD / 'app.js').read_bytes().decode('utf-8')
-MAIN = (SERVER / 'main.py').read_text(encoding='utf-8')
+APP_JS = (DASHBOARD / 'app.js').read_bytes().decode('utf-8')
+MAIN_PY = (SERVER / 'main.py').read_text(encoding='utf-8')
+SERVER_PING_LINE = '            if action == "ping":'
+SERVER_STOP_LINE = '            if action == "stop":'
 
-_fails = []
+failures = []
 
 
 def check(name, cond, detail=''):
-    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond else f'  [{detail!r}]'))
-    if not cond:
-        _fails.append(name)
+    if cond:
+        print('ok   ' + name)
+        return
+    print('FAIL ' + name + f'  [{detail!r}]')
+    failures.append(name)
 
 
-def fn(name):
-    i = APP.index(f'function {name}(')
-    j = APP.index('\n}\n', i)
-    return APP[i:j]
+def js_function(name):
+    """Source of the top-level app.js function `name`, up to its closing brace."""
+    begin = APP_JS.index(f'function {name}(')
+    return APP_JS[begin : APP_JS.index('\n}\n', begin)]
 
 
-# pong wait 10s -> 20s (a briefly busy server answers late), plus a 10s cap on a handshake stuck in CONNECTING.
+def between(text, start_marker, end_marker):
+    begin = text.index(start_marker)
+    return text[begin : text.index(end_marker, begin)]
+
+
+# --- timings. The pong wait went from 10 s to 20 s because a briefly busy server can answer late,
+# and a handshake stuck in CONNECTING is retried after 10 s.
 check(
-    'ngưỡng im 30 giây, chờ pong 20 giây, nối kẹt quá 10 giây thì thử lại',
-    'const SOCKET_QUIET_MS = 30000,\n\tSOCKET_PONG_MS = 20000,\n\tSOCKET_OPEN_MS = 10000;' in APP,
+    'quiet limit 30 s, pong wait 20 s, a stuck dial retried after 10 s',
+    'const SOCKET_QUIET_MS = 30000,\n\tSOCKET_PONG_MS = 20000,\n\tSOCKET_OPEN_MS = 10000;'
+    in APP_JS,
 )
-check('kiểm socket theo nhịp', 'setInterval(probeSocket, 5000);' in APP)
+check('the socket is probed on a timer', 'setInterval(probeSocket, 5000);' in APP_JS)
 
-conn = fn('dialSocket')
+# --- the page side of ping / pong
+dial = js_function('dialSocket')
 check(
-    'mỗi khung nhận được đều dời mốc và xoá ping đang chờ',
-    'lastFrameAt = Date.now();\n\t\tlastPingAt = 0;' in conn and 'chatSocket.onmessage' in conn,
+    'every frame received moves the mark and clears a pending ping',
+    'chatSocket.onmessage' in dial and 'lastFrameAt = Date.now();\n\t\tlastPingAt = 0;' in dial,
 )
-check('pong không vào handleMessage', "if (pkt.type !== 'pong') onServerMessage(pkt);" in conn)
+check(
+    'a pong is kept out of handleMessage',
+    "if (pkt.type !== 'pong') onServerMessage(pkt);" in dial,
+)
 
-chk = fn('probeSocket')
+probe = js_function('probeSocket')
 check(
-    'chỉ kiểm socket OPEN và tab đang hiện',
-    'chatSocket.readyState !== WebSocket.OPEN' in chk and 'document.hidden' in chk,
+    'only an OPEN socket in a visible tab is probed',
+    'document.hidden' in probe and 'chatSocket.readyState !== WebSocket.OPEN' in probe,
 )
 check(
-    'im quá ngưỡng thì gửi ping', 'pingServer();' in chk and 'nowTs - lastFrameAt < SOCKET_QUIET_MS' in chk
+    'a socket quiet past the limit is pinged',
+    'nowTs - lastFrameAt < SOCKET_QUIET_MS' in probe and 'pingServer();' in probe,
 )
-ping = fn('pingServer')
+ping = js_function('pingServer')
 check(
     'ping now: only on an OPEN socket with no ping pending, marks the wait',
     'chatSocket.readyState !== WebSocket.OPEN || lastPingAt) return;' in ping
     and 'lastPingAt = Date.now();' in ping
     and "action: 'ping'" in ping,
 )
-check('ping không ai đáp thì bỏ socket', 'nowTs - lastPingAt > SOCKET_PONG_MS) discardDeadSocket()' in chk)
-
-drop = fn('discardDeadSocket')
 check(
-    'bỏ socket cũ: gỡ handler để onclose cũ không nối trùng',
-    'existing.onclose = null' in drop
-    and 'existing.onmessage = null' in drop
-    and drop.index('chatSocket = null') < drop.index('dialSocket()'),
-)
-check('bỏ socket cũ: báo đứt mạng rồi nối lại', 'showOffline(true)' in drop and 'dialSocket();' in drop)
-
-stop = fn('stopTurn')
-check(
-    'Dừng luôn gửi thêm qua HTTP /stop',
-    re.search(r"\n\tif \(chatId\) \{\s*\n(\s*//.*\n)*\s*fetch\('/stop'", stop) is not None
-    and '} else if (chatId) {' not in stop,
+    'an unanswered ping drops the socket',
+    'nowTs - lastPingAt > SOCKET_PONG_MS) discardDeadSocket()' in probe,
 )
 
-i = APP.index("if (pkt.type === 'hello') {")
-hello = APP[i : APP.index('flushOffline();', i)]
+discard = js_function('discardDeadSocket')
 check(
-    'hello: phiên đang xem không còn chạy thì bỏ chip còn sót',
-    '!(turns[activeSid] && turns[activeSid].running)) clearActivity();' in hello
-    and hello.index('(pkt.running || []).forEach') < hello.index('clearActivity()'),
+    'dropping the old socket detaches its handlers first',
+    'existing.onclose = null' in discard
+    and 'existing.onmessage = null' in discard
+    and discard.index('chatSocket = null') < discard.index('dialSocket()'),
+)
+check(
+    'dropping the old socket shows offline, then dials again',
+    'showOffline(true)' in discard and 'dialSocket();' in discard,
 )
 
-i = MAIN.index('            if action == "ping":')
-seg = MAIN[i : i + 400]
+# --- Stop and hello
+stop = js_function('stopTurn')
+stop_over_http = re.search(r"\n\tif \(chatId\) \{\s*\n(\s*//.*\n)*\s*fetch\('/stop'", stop)
 check(
-    'server trả pong cho ping rồi đi tiếp vòng nhận',
-    'await send_client({"type": "pong"})' in seg
-    and 'continue' in seg
-    and MAIN.index('            if action == "ping":')
-    < MAIN.index('            if action == "stop":'),
+    'Stop always also goes over HTTP /stop',
+    stop_over_http is not None and '} else if (chatId) {' not in stop,
+)
+
+on_hello = between(APP_JS, "if (pkt.type === 'hello') {", 'flushOffline();')
+check(
+    'hello: a leftover chip is cleared when the open chat is not running',
+    '!(turns[activeSid] && turns[activeSid].running)) clearActivity();' in on_hello
+    and on_hello.index('(pkt.running || []).forEach') < on_hello.index('clearActivity()'),
+)
+
+# --- the server side
+ping_branch_at = MAIN_PY.index(SERVER_PING_LINE)
+ping_branch = MAIN_PY[ping_branch_at : ping_branch_at + 400]
+check(
+    'the server answers ping with pong and keeps receiving',
+    'await send_client({"type": "pong"})' in ping_branch
+    and 'continue' in ping_branch
+    and ping_branch_at < MAIN_PY.index(SERVER_STOP_LINE),
 )
 
 print()
-if _fails:
-    print(f'ĐỎ {len(_fails)} mục: ' + ', '.join(_fails))
+if failures:
+    print(f'ĐỎ {len(failures)} mục: ' + ', '.join(failures))
     sys.exit(1)
 print('Tất cả xanh.')

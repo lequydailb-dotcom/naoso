@@ -281,12 +281,12 @@ EVIDENCE = {
 }
 
 scratch = Path(tempfile.mkdtemp(prefix='naota-profile-readonly-'))
-stack = readonly_harness._stack(scratch)
+stack = readonly_harness.build_stack(scratch)
 readonly_plan = asyncio.run(
-    stack[6].prepare(
-        stack[3],
+    stack.canary.prepare(
+        stack.trace,
         'calendar list today events',
-        str(stack[0]),
+        str(stack.brain),
         'dashboard',
         'groq',
         'llama-3.3',
@@ -301,7 +301,7 @@ check(
     'read-only route: the arguments round has no profile (it writes no prose)',
     HEADER not in system_of(readonly_plan.messages),
 )
-final = stack[6].compiler.compile_evidence_final(readonly_plan.compile_request, EVIDENCE)
+final = stack.canary.compiler.compile_evidence_final(readonly_plan.compile_request, EVIDENCE)
 final_system = system_of(final.capsule.rendered_request['messages']) if final.capsule else ''
 check(
     'read-only route: the answer round carries the profile',
@@ -458,7 +458,7 @@ check(
     == empty_system,
 )
 
-empty_final = stack[6].compiler.compile_evidence_final(
+empty_final = stack.canary.compiler.compile_evidence_final(
     CompileRequest(**{**readonly_plan.compile_request.__dict__, 'profile': ''}), EVIDENCE
 )
 check(

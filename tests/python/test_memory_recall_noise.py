@@ -1,20 +1,21 @@
-"""Memory recall no longer echoes old chats, invents conflicts, or ignores secondary indexes.
+"""Recall must stop replaying old chats, flagging fake conflicts and skipping secondary indexes.
 
-    python tests/run.py memory_recall_noise
+    python -m pytest -q tests/python/test_memory_recall_noise.py
 
-Problems found in a real brain:
-  1. _log_agent_run saved the task with the recall block and the UI-context block still in
-     front, and the memory index treated agents/<slug>/runs/*.md as memories, so old chat
-     excerpts came back as if they were fresh recalls.
-  2. The conflict check grouped records by the text before the first ":", so the template
-     lines "**Vì sao:**" and "**Áp dụng:**" made any two recalled facts look contradictory.
-  3. always_on matched any substring of the path, so "...-google-business-profile.md" took a
-     core slot on every turn.
-  5. learn and the curator only knew MEMORY.md and appended duplicates of memories already
-     listed in a secondary index.
+Four faults seen in a live brain, one section each below:
+  1. Agent run logs: the logged task still carried the recall block and the UI-context block,
+     and agents/<slug>/runs/*.md files were indexed as memories, so stale chat excerpts were
+     served back as fresh recall.
+  2. Conflicts: records were grouped by whatever preceded the first ":", so the template labels
+     "**Vì sao:**" and "**Áp dụng:**" made any two facts look like they disagreed.
+  3. always_on: a substring match on the path let "...-google-business-profile.md" claim a core
+     slot every turn.
+  5. learn and the curator only read MEMORY.md, so they re-added memories that a secondary index
+     already listed.
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+import _paths  # noqa: F401  (puts server/ on sys.path, private temp folder)
+
 import os
 import sqlite3
 import tempfile
@@ -23,211 +24,214 @@ from types import SimpleNamespace
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-memory-noise-'))
 
-from capability_registry import brain_scope  # noqa: E402
-import memory_index  # noqa: E402
-from memory_index import MemoryIndex  # noqa: E402
-import memory_index_files  # noqa: E402
 import memory_control  # noqa: E402
+import memory_index  # noqa: E402
+import memory_index_files  # noqa: E402
+from capability_registry import brain_scope  # noqa: E402
+from memory_index import MemoryIndex  # noqa: E402
 
 
-def write_text(path: Path, text: str):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding='utf-8')
+def put(target: Path, content: str):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding='utf-8')
 
 
-def write_fact(brain: Path, slug: str, body: str, header='type: business'):
-    write_text(brain / 'memory' / 'facts' / f'{slug}.md', f'---\n{header}\n---\n{body}')
+def put_fact(vault: Path, slug: str, body: str, header='type: business'):
+    put(vault / 'memory' / 'facts' / f'{slug}.md', f'---\n{header}\n---\n{body}')
 
 
-def indexed_refs(tmp_path, brain, only_always_on=False):
-    """content_ref of every record the index holds for `brain`."""
-    db = sqlite3.connect(tmp_path / 'state' / 'memory_index.db')
-    sql = 'SELECT content_ref FROM memory_records WHERE scope=?'
-    if only_always_on:
-        sql += ' AND always_on=1'
-    return {row[0] for row in db.execute(sql, (brain_scope(brain),))}
+def content_of(target: Path):
+    return target.read_text(encoding='utf-8')
 
 
-def read(path: Path):
-    return path.read_text(encoding='utf-8')
+def stored_refs(tmp_path, vault, core_only=False):
+    """Every content_ref the on-disk index keeps for this vault (optionally only core ones)."""
+    query = 'SELECT content_ref FROM memory_records WHERE scope=?'
+    if core_only:
+        query += ' AND always_on=1'
+    connection = sqlite3.connect(tmp_path / 'state' / 'memory_index.db')
+    return {ref for (ref,) in connection.execute(query, (brain_scope(vault),))}
 
 
-# ---- 1. Agent run logs are not memory, and are logged without the injected blocks ----------
-def test_agent_run_logs_are_not_memory(tmp_path):
-    brain = tmp_path / 'b'
-    write_fact(brain, 'gia-ban', '- Giá bán: 120 nghìn một hộp.\n')
-    agent_dir = brain / 'memory' / 'agents' / 'sales'
-    write_text(
-        agent_dir / 'runs' / '2026-10-23.md',
+def fresh_index(tmp_path):
+    return MemoryIndex(tmp_path / 'state')
+
+
+# 1. Run logs are history, not memory; the logged task is the bare request.
+
+
+def test_run_logs_stay_out_of_the_index(tmp_path):
+    vault = tmp_path / 'b'
+    sales_agent = vault / 'memory' / 'agents' / 'sales'
+    put(sales_agent / 'MEMORY.md', '## Bài học (tự học)\n- Báo giá kèm phí ship.\n')
+    put(
+        sales_agent / 'runs' / '2026-10-23.md',
         '\n## 09:00\n**Task:** giá bán bao nhiêu\n\n**Kết quả:** Giá bán: 99 nghìn một hộp.\n',
     )
-    write_text(agent_dir / 'MEMORY.md', '## Bài học (tự học)\n- Báo giá kèm phí ship.\n')
+    put_fact(vault, 'gia-ban', '- Giá bán: 120 nghìn một hộp.\n')
 
-    MemoryIndex(tmp_path / 'state').rebuild(brain)
-    refs = indexed_refs(tmp_path, brain)
+    fresh_index(tmp_path).rebuild(vault)
+    refs = stored_refs(tmp_path, vault)
+
     assert 'memory/facts/gia-ban.md' in refs
     assert not any('/runs/' in ref for ref in refs), refs
-    assert (
-        'memory/agents/sales/MEMORY.md' in refs
-    ), "the agent's own memory (lessons, rules) stays indexed"
+    agent_memory_kept = 'memory/agents/sales/MEMORY.md' in refs
+    assert agent_memory_kept, "the agent's own memory (lessons, rules) stays indexed"
 
 
-def test_run_log_path_rule():
-    is_run_log = memory_index._is_agent_run_log
-    assert is_run_log('agents/sales/runs/2026-10-23.md')
-    assert not is_run_log('agents/sales/MEMORY.md')
-    assert not is_run_log('facts/runs.md')
+def test_run_log_detection_by_path():
+    looks_like_run_log = memory_index._is_agent_run_log
+    assert looks_like_run_log('agents/sales/runs/2026-10-23.md')
+    assert not looks_like_run_log('agents/sales/MEMORY.md')
+    assert not looks_like_run_log('facts/runs.md')
 
 
-def test_run_log_task_drops_injected_blocks():
-    import main
-    import chat_recall
+def test_logged_task_is_the_bare_request():
+    from chat_recall import block as recall_block
+    from main import _agent_run_task_text as strip_blocks
 
-    request = 'Soạn báo giá cho khách sỉ'
-    recall_block = chat_recall.block([{'title': 'chat cũ', 'snippet': 'giá sỉ là 90 nghìn'}])
-    ui_block = '[NGỮ CẢNH GIAO DIỆN: trang=chat]\n\n'
-    task_text = main._agent_run_task_text
-    assert task_text(recall_block + ui_block + request) == request
-    assert task_text(ui_block + request) == request
-    assert task_text(request) == request
-    # A workflow step prompt without any injected block is kept unchanged.
-    assert task_text('Bước 2: tổng hợp') == 'Bước 2: tổng hợp'
+    ask = 'Soạn báo giá cho khách sỉ'
+    ui_context = '[NGỮ CẢNH GIAO DIỆN: trang=chat]\n\n'
+    recalled = recall_block([{'title': 'chat cũ', 'snippet': 'giá sỉ là 90 nghìn'}])
+
+    assert strip_blocks(recalled + ui_context + ask) == ask
+    assert strip_blocks(ui_context + ask) == ask
+    assert strip_blocks(ask) == ask
+    # a workflow step prompt carries no injected block and must come back as it was
+    assert strip_blocks('Bước 2: tổng hợp') == 'Bước 2: tổng hợp'
 
 
-# ---- 2. Template labels are not a subject --------------------------------------------------
-def test_generic_labels_do_not_make_conflicts(tmp_path):
-    brain = tmp_path / 'b'
-    write_fact(
-        brain,
-        'kiem-chung',
-        '# Kiểm chứng trước khi nói\n\n**Vì sao:** chủ bị báo sai số một lần nên mọi số phải '
-        'kiểm chứng với MCP trước khi nói ra.\n',
-        header='type: decision',
-    )
-    write_fact(
-        brain,
-        'danh-gia-google',
-        '# Trả lời đánh giá Google\n\n**Vì sao:** khách đọc câu trả lời đánh giá trước khi '
-        'ghé tiệm nên phải trả lời đánh giá trong ngày.\n',
-        header='type: decision',
-    )
-    found = MemoryIndex(tmp_path / 'state').retrieve(
-        brain, 'vì sao phải kiểm chứng và trả lời đánh giá'
-    )
+# 2. A shared template label does not make two facts about the same subject.
+
+
+def test_template_labels_are_not_subjects(tmp_path):
+    vault = tmp_path / 'b'
+    decisions = {
+        'kiem-chung': (
+            '# Kiểm chứng trước khi nói\n\n**Vì sao:** chủ bị báo sai số một lần nên mọi số phải '
+            'kiểm chứng với MCP trước khi nói ra.\n'
+        ),
+        'danh-gia-google': (
+            '# Trả lời đánh giá Google\n\n**Vì sao:** khách đọc câu trả lời đánh giá trước khi '
+            'ghé tiệm nên phải trả lời đánh giá trong ngày.\n'
+        ),
+    }
+    for slug, body in decisions.items():
+        put_fact(vault, slug, body, header='type: decision')
+
+    found = fresh_index(tmp_path).retrieve(vault, 'vì sao phải kiểm chứng và trả lời đánh giá')
+
     assert len(found.records) >= 2, found.records
     assert not found.conflicts, found.conflicts
 
 
-def test_real_subjects_still_conflict(tmp_path):
-    brain = tmp_path / 'b'
-    write_fact(brain, 'gia-a', '- Giá hộp quà: 120 nghìn.\n')
-    write_fact(brain, 'gia-b', '- Giá hộp quà: 150 nghìn.\n')
-    found = MemoryIndex(tmp_path / 'state').retrieve(brain, 'giá hộp quà bao nhiêu')
-    assert (
-        found.conflicts
-    ), 'CANARY: two files giving the same subject different values is still a conflict'
+def test_same_subject_different_value_conflicts(tmp_path):
+    vault = tmp_path / 'b'
+    for slug, price in (('gia-a', '120'), ('gia-b', '150')):
+        put_fact(vault, slug, f'- Giá hộp quà: {price} nghìn.\n')
+    found = fresh_index(tmp_path).retrieve(vault, 'giá hộp quà bao nhiêu')
+    canary = 'CANARY: two files giving the same subject different values is still a conflict'
+    assert found.conflicts, canary
 
 
-# ---- 3. always_on matches whole path segments, not substrings ------------------------------
-def test_always_on_path_rule():
-    always_on = memory_index._always_on_path
-    for core_path in (
-        'memory/identity.md',
-        'memory/facts/profile-chu-shop.md',
-        'memory/profile/ten.md',
-        'memory/core-facts.md',
-    ):
-        assert always_on(core_path)
-    assert not always_on('memory/facts/reference-naota-google-business-profile.md')
-    assert not always_on('memory/facts/identityless.md')
+# 3. always_on looks at whole path segments.
+
+CORE_PATHS = (
+    'memory/identity.md',
+    'memory/facts/profile-chu-shop.md',
+    'memory/profile/ten.md',
+    'memory/core-facts.md',
+)
 
 
-def test_frontmatter_always_on_still_works(tmp_path):
-    brain = tmp_path / 'b'
-    write_fact(brain, 'x', '- Tên chủ: Bình, bán đồ gốm.\n', header='always_on: true')
-    write_fact(brain, 'google-business-profile', '- GBP: chưa có quyền.\n')
-    MemoryIndex(tmp_path / 'state').rebuild(brain)
-    core_refs = indexed_refs(tmp_path, brain, only_always_on=True)
-    assert core_refs == {'memory/facts/x.md'}, core_refs
+def test_core_paths_match_whole_segments():
+    is_core = memory_index._always_on_path
+    for core in CORE_PATHS:
+        assert is_core(core)
+    assert not is_core('memory/facts/reference-naota-google-business-profile.md')
+    assert not is_core('memory/facts/identityless.md')
 
 
-# ---- 5. Secondary indexes ------------------------------------------------------------------
-def brain_with_secondary_indexes(tmp_path):
-    """MEMORY.md plus two secondary indexes, one non-index note, and five fact files."""
-    memory_dir = tmp_path / 'b' / 'memory'
-    write_text(memory_dir / 'MEMORY.md', '# Bộ nhớ\n- [Lõi](facts/loi.md) - điều cốt lõi\n')
-    write_text(
-        memory_dir / 'muc-luc-thuong-hieu.md',
-        '# Mục lục thương hiệu\n- [Màu thương hiệu](facts/mau.md) - cam đất\n',
+def test_always_on_frontmatter_marks_core(tmp_path):
+    vault = tmp_path / 'b'
+    put_fact(vault, 'google-business-profile', '- GBP: chưa có quyền.\n')
+    put_fact(vault, 'x', '- Tên chủ: Bình, bán đồ gốm.\n', header='always_on: true')
+    fresh_index(tmp_path).rebuild(vault)
+    core = stored_refs(tmp_path, vault, core_only=True)
+    assert core == {'memory/facts/x.md'}, core
+
+
+# 5. Secondary indexes count as places a memory is already listed.
+
+INDEX_FILES = {
+    'MEMORY.md': '# Bộ nhớ\n- [Lõi](facts/loi.md) - điều cốt lõi\n',
+    'muc-luc-thuong-hieu.md': '# Mục lục thương hiệu\n- [Màu thương hiệu](facts/mau.md) - cam đất\n',
+    'tang-phu.md': '---\ntype: index\n---\n- [Giờ mở cửa](facts/gio.md) - 8h-22h\n',
+    # a user note that happens to hold a link is not an index
+    'ghi-chu.md': '---\ntype: user\n---\n- [Không phải mục lục](facts/khac.md)\n',
+}
+FACT_SLUGS = ('loi', 'mau', 'gio', 'khac', 'moi')
+
+
+def memory_with_side_indexes(tmp_path):
+    """The memory folder of a vault that has MEMORY.md, two side indexes and one plain note."""
+    folder = tmp_path / 'b' / 'memory'
+    for name, content in INDEX_FILES.items():
+        put(folder / name, content)
+    for slug in FACT_SLUGS:
+        put(folder / 'facts' / f'{slug}.md', f'---\ntype: business\n---\n- {slug}\n')
+    return folder
+
+
+def learn_stub(folder, **extra):
+    """Just enough of LearnFeature's `self` for its index helpers to run."""
+    return SimpleNamespace(deps=SimpleNamespace(brain_memory_dir=lambda _brain: folder, **extra))
+
+
+def test_side_indexes_are_found(tmp_path):
+    folder = memory_with_side_indexes(tmp_path)
+    found = [entry.name for entry in memory_index_files.secondary_indexes(folder)]
+    assert found == ['muc-luc-thuong-hieu.md', 'tang-phu.md'], found
+    assert memory_index_files.listed(folder, 'mau')
+    assert memory_index_files.listed(folder, 'gio')
+    assert not memory_index_files.listed(folder, 'khac')
+
+
+def test_titles_read_from_all_indexes(tmp_path):
+    by_slug = memory_control._index_titles(memory_with_side_indexes(tmp_path))
+    expected = {'mau': 'Màu thương hiệu', 'gio': 'Giờ mở cửa', 'loi': 'Lõi'}
+    assert all(by_slug.get(slug) == title for slug, title in expected.items())
+
+
+def test_learn_skips_memories_listed_elsewhere(tmp_path):
+    from learn import LearnFeature
+
+    folder = memory_with_side_indexes(tmp_path)
+    main_index = folder / 'MEMORY.md'
+    stub = learn_stub(
+        folder,
+        atomic_write_text=lambda target, text: Path(target).write_text(text, encoding='utf-8'),
     )
-    write_text(
-        memory_dir / 'tang-phu.md',
-        '---\ntype: index\n---\n- [Giờ mở cửa](facts/gio.md) - 8h-22h\n',
-    )
-    write_text(
-        memory_dir / 'ghi-chu.md',
-        '---\ntype: user\n---\n- [Không phải mục lục](facts/khac.md)\n',
-    )
-    for slug in ('loi', 'mau', 'gio', 'khac', 'moi'):
-        write_text(
-            memory_dir / 'facts' / f'{slug}.md', '---\ntype: business\n---\n- ' + slug + '\n'
-        )
-    return memory_dir
+    merge = LearnFeature._merge_memory_index
+    untouched = content_of(main_index)
+
+    merge(stub, 'b', 'mau', 'Màu thương hiệu', 'cam đất', [], tmp_path / 'b')
+    assert content_of(main_index) == untouched, 'a memory in a secondary index is not re-added'
+
+    merge(stub, 'b', 'moi', 'Mới', 'chưa có ở đâu', [], tmp_path / 'b')
+    canary = 'CANARY: an unlisted memory is still added'
+    assert 'facts/moi.md' in content_of(main_index), canary
 
 
-def test_secondary_index_detection(tmp_path):
-    memory_dir = brain_with_secondary_indexes(tmp_path)
-    names = [path.name for path in memory_index_files.secondary_indexes(memory_dir)]
-    assert names == ['muc-luc-thuong-hieu.md', 'tang-phu.md'], names
-    assert memory_index_files.listed(memory_dir, 'mau')
-    assert memory_index_files.listed(memory_dir, 'gio')
-    assert not memory_index_files.listed(memory_dir, 'khac')
+def test_learn_prompt_sees_all_indexes(tmp_path):
+    from learn import LearnFeature
+
+    stub = learn_stub(memory_with_side_indexes(tmp_path))
+    stub.MEMORY_INDEX_PROMPT_MAX = 16000
+    prompt_index = LearnFeature._read_memory_index(stub, 'b')
+    assert all(f'facts/{slug}.md' in prompt_index for slug in ('loi', 'mau', 'gio'))
 
 
-def test_titles_come_from_every_index(tmp_path):
-    titles = memory_control._index_titles(brain_with_secondary_indexes(tmp_path))
-    assert (
-        titles.get('mau') == 'Màu thương hiệu'
-        and titles.get('gio') == 'Giờ mở cửa'
-        and titles.get('loi') == 'Lõi'
-    )
-
-
-def test_learn_does_not_duplicate_into_memory_md(tmp_path):
-    import learn
-
-    memory_dir = brain_with_secondary_indexes(tmp_path)
-    memory_md = memory_dir / 'MEMORY.md'
-
-    def write_file(path, text):
-        Path(path).write_text(text, encoding='utf-8')
-
-    feature_stub = SimpleNamespace(
-        deps=SimpleNamespace(brain_memory_dir=lambda b: memory_dir, atomic_write_text=write_file)
-    )
-    merge_index = learn.LearnFeature._merge_memory_index
-    before = read(memory_md)
-
-    merge_index(feature_stub, 'b', 'mau', 'Màu thương hiệu', 'cam đất', [], tmp_path / 'b')
-    assert read(memory_md) == before, 'a memory in a secondary index is not re-added'
-
-    merge_index(feature_stub, 'b', 'moi', 'Mới', 'chưa có ở đâu', [], tmp_path / 'b')
-    assert 'facts/moi.md' in read(memory_md), 'CANARY: an unlisted memory is still added'
-
-
-def test_learn_prompt_index_reads_every_index(tmp_path):
-    import learn
-
-    memory_dir = brain_with_secondary_indexes(tmp_path)
-    feature_stub = SimpleNamespace(
-        deps=SimpleNamespace(brain_memory_dir=lambda b: memory_dir),
-        MEMORY_INDEX_PROMPT_MAX=16000,
-    )
-    index_text = learn.LearnFeature._read_memory_index(feature_stub, 'b')
-    assert all(f'facts/{slug}.md' in index_text for slug in ('loi', 'mau', 'gio'))
-
-
-def test_schema_version_bumped():
-    assert (
-        memory_index.INDEX_SCHEMA_VERSION != 'memory-index-v3'
-    ), 'old indexes must rebuild with the new rules'
+def test_index_schema_moved_past_v3():
+    current = memory_index.INDEX_SCHEMA_VERSION
+    assert current != 'memory-index-v3', 'old indexes must rebuild with the new rules'

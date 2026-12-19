@@ -1,17 +1,18 @@
-"""Habits on the Tasks page: the server mirror of the streak rules and the daily reminder.
+"""Habit rules mirrored on the server, plus the reminder pass that runs every tick.
 
-Expected:
-  - only scheduled days count: a weekday habit rests on the other days (no freeze, no break);
-  - one missed session freezes, the next one done thaws, two missed sessions in a row lose the streak;
-  - a monthly 31st falls on the last day of a short month (same as the page);
-  - the reminder goes out once a day, only on a scheduled day that is not done, at the set time or half an hour
-    after the usual time (earlier while frozen), never for a habit switched off or set to "No reminder".
+What must hold:
+  - a habit only owes a session on its scheduled days; off days are rest, never a freeze or a break;
+  - missing one session freezes the streak, the next session done thaws it, two misses in a row reset it;
+  - a habit set on the 31st lands on the last day of a shorter month, like the page shows;
+  - at most one nudge per habit per day, only when today is scheduled and still open, at the chosen time
+    or 30 minutes past the usual time (30 minutes before while frozen); switched-off habits and
+    "No reminder" habits stay silent.
 
 Run:
     python tests/python/test_habits_0424.py
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path (see tests/python/_paths.py)
+from _paths import ROOT, SERVER  # noqa: E402,F401  - adds server/ to sys.path (tests/python/_paths.py)
 import asyncio
 import tempfile
 from datetime import date, datetime, timedelta, timezone
@@ -19,248 +20,222 @@ from pathlib import Path
 
 import my_tasks  # noqa: E402
 
-fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        fails.append(name)
+def expect(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-T = date(2026, 10, 30)  # a Friday
+FRIDAY = date(2026, 10, 30)
+DAILY = {'unit': 'day', 'n': 1}
+TUE_THU_SAT = {'unit': 'week', 'n': 1, 'days': [2, 4, 6]}
 
 
-def d(n):
-    return (T + timedelta(days=n)).isoformat()
+def day_offset(n):
+    """ISO date n days away from the reference Friday."""
+    return (FRIDAY + timedelta(days=n)).isoformat()
 
 
-def done(*days):
-    return {
-        x: {
-            'at': datetime.fromisoformat(x + 'T21:30:00').replace(tzinfo=timezone.utc).timestamp(),
-            'by': 'me',
-        }
-        for x in days
-    }
+def ticks_for(*iso_days):
+    """done_dates entries as the page stores them: a 21:30 UTC stamp and who ticked it."""
+    entries = {}
+    for iso in iso_days:
+        evening = datetime.fromisoformat(f'{iso}T21:30:00').replace(tzinfo=timezone.utc)
+        entries[iso] = {'at': evening.timestamp(), 'by': 'me'}
+    return entries
 
 
-# ---- schedule ----
-week = {'unit': 'week', 'n': 1, 'days': [2, 4, 6]}  # Tue, Thu, Sat
-check('T3/T5/T7 falls on Thursday', my_tasks.occurs_on(week, '2026-09-01', '2026-10-29'))
-check('and not on Friday', not my_tasks.occurs_on(week, '2026-09-01', '2026-10-30'))
-check(
+def days_back(first, last):
+    """Offsets -first .. -last (both inclusive, oldest first) as ISO dates."""
+    return [day_offset(-k) for k in range(first, last - 1, -1)]
+
+
+# Which calendar days a repeat rule lands on.
+expect('T3/T5/T7 falls on Thursday', my_tasks.occurs_on(TUE_THU_SAT, '2026-09-01', '2026-10-29'))
+expect('and not on Friday', not my_tasks.occurs_on(TUE_THU_SAT, '2026-09-01', '2026-10-30'))
+fortnightly_monday = {'unit': 'week', 'n': 2, 'days': [1]}
+expect(
     'every 2 weeks skips the week in between',
-    my_tasks.occurs_on({'unit': 'week', 'n': 2, 'days': [1]}, '2026-10-05', '2026-10-19')
-    and not my_tasks.occurs_on({'unit': 'week', 'n': 2, 'days': [1]}, '2026-10-05', '2026-10-12'),
+    my_tasks.occurs_on(fortnightly_monday, '2026-10-05', '2026-10-19')
+    and not my_tasks.occurs_on(fortnightly_monday, '2026-10-05', '2026-10-12'),
 )
-check(
+expect(
     'monthly 31st falls on Sep 30',
     my_tasks.occurs_on({'unit': 'month', 'n': 1}, '2026-08-31', '2026-09-30'),
 )
-check(
+expect(
     'nothing before the anchor',
-    not my_tasks.occurs_on({'unit': 'day', 'n': 1}, '2026-11-01', '2026-10-30'),
+    not my_tasks.occurs_on(DAILY, '2026-11-01', '2026-10-30'),
 )
 
-# ---- streaks ----
-daily = {'unit': 'day', 'n': 1}
-h = {'start': d(-10), 'remind': 'auto'}
-all_done = {
-    'date': d(-10),
-    'repeat': daily,
-    'habit': h,
-    'done_dates': done(*[d(-i) for i in range(10, 0, -1)]),
-}
-st = my_tasks.habit_state(all_done, T.isoformat())
-check(
+
+# Streak bookkeeping, all evaluated on the reference Friday.
+def state_with(done_days, **overrides):
+    task = {
+        'date': day_offset(-10),
+        'repeat': DAILY,
+        'habit': {'start': day_offset(-10), 'remind': 'auto'},
+        'done_dates': ticks_for(*done_days),
+    }
+    task.update(overrides)
+    return my_tasks.habit_state(task, FRIDAY.isoformat())
+
+
+streak = state_with(days_back(10, 1))
+expect(
     'ten days done, today open: streak 10, not frozen',
-    st['cur'] == 10 and not st['frozen'] and not st['done_today'],
+    streak['cur'] == 10 and not streak['frozen'] and not streak['done_today'],
 )
-one_miss = dict(all_done, done_dates=done(*[d(-i) for i in range(10, 1, -1)]))
-st = my_tasks.habit_state(one_miss, T.isoformat())
-check('yesterday missed: frozen, streak kept', st['frozen'] and st['cur'] == 9)
-thawed = dict(one_miss, done_dates=dict(one_miss['done_dates'], **done(d(0))))
-st = my_tasks.habit_state(thawed, T.isoformat())
-check(
+streak = state_with(days_back(10, 2))
+expect('yesterday missed: frozen, streak kept', streak['frozen'] and streak['cur'] == 9)
+streak = state_with(days_back(10, 2) + [day_offset(0)])
+expect(
     'done today after a frozen day: thawed and counted',
-    not st['frozen'] and st['done_today'] and st['cur'] == 10,
+    not streak['frozen'] and streak['done_today'] and streak['cur'] == 10,
 )
-two_miss = dict(all_done, done_dates=done(*[d(-i) for i in range(10, 2, -1)]))
-st = my_tasks.habit_state(two_miss, T.isoformat())
-check('two sessions missed in a row: streak lost', st['cur'] == 0 and not st['frozen'])
-sessions = [
-    x.isoformat()
-    for x in (date(2026, 9, 1) + timedelta(days=i) for i in range(59))
-    if x < T and (x.weekday() + 1) % 7 in (2, 4, 6)
-]
-swim = {
-    'date': '2026-09-01',
-    'repeat': week,
-    'habit': {'start': '2026-09-01'},
-    'done_dates': done(*sessions),
-}
-st = my_tasks.habit_state(swim, T.isoformat())
-check(
+streak = state_with(days_back(10, 3))
+expect('two sessions missed in a row: streak lost', streak['cur'] == 0 and not streak['frozen'])
+
+september_first = date(2026, 9, 1)
+swim_days = []
+for k in range(59):
+    day = september_first + timedelta(days=k)
+    # Python counts Monday as 0; the page counts Sunday as 0.
+    if day < FRIDAY and (day.weekday() + 1) % 7 in (2, 4, 6):
+        swim_days.append(day.isoformat())
+streak = state_with(
+    swim_days,
+    date='2026-09-01',
+    repeat=TUE_THU_SAT,
+    habit={'start': '2026-09-01'},
+)
+expect(
     'a weekday habit rests on Friday, streak intact',
-    st['rest'] and not st['frozen'] and st['cur'] > 20,
+    streak['rest'] and not streak['frozen'] and streak['cur'] > 20,
 )
 
-# ---- reminder tick ----
-brain = Path(tempfile.mkdtemp(prefix='naota-habits-'))
-sent = []
+# The reminder pass, run against a throwaway brain folder.
+scratch_brain = Path(tempfile.mkdtemp(prefix='naota-habits-'))
+outbox = []
 
 
-def atomic_write(path, text):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    Path(path).write_text(text, encoding='utf-8')
+def write_file(path, text):
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding='utf-8')
 
 
-async def notify(chat_id, text, brain='', dedup='', source='habit', ngan=''):
-    sent.append((text, dedup))
+async def capture_message(chat_id, text, brain='', dedup='', source='habit', ngan=''):
+    outbox.append((text, dedup))
     return True, ''
 
 
-feat = my_tasks.MyTasks(
+tasks_feature = my_tasks.MyTasks(
     my_tasks.MyTasksDeps(
-        brain_root=lambda b: str(brain),
-        atomic_write_text=atomic_write,
+        brain_root=lambda b: str(scratch_brain),
+        atomic_write_text=write_file,
         scheduler_brains=lambda: [],
-        notify=notify,
+        notify=capture_message,
         tz=lambda: timezone.utc,
     )
 )
 now = datetime.now(timezone.utc)
 today = now.date().isoformat()
-early = '00:00'
-# Today's morning agenda counts as sent: between AGENDA_AT and AGENDA_UNTIL (07:30-21:00 here, the test runs in UTC)
-# tick() would also send it, and the counts below would fail half the day.
-data = {
+MIDNIGHT = '00:00'
+
+
+def habit_task(task_id, title, habit, done_dates=None):
+    return {
+        'id': task_id,
+        'title': title,
+        'date': today,
+        'repeat': DAILY,
+        'habit': habit,
+        'done_dates': done_dates or {},
+    }
+
+
+fixture = {
     'rev': 0,
     'projects': [],
+    # Mark today's morning agenda as already sent. Otherwise, while the UTC clock sits between
+    # AGENDA_AT and AGENDA_UNTIL, tick() sends it too and the message counts below drift.
     'agenda_sent': today,
     'tasks': [
-        {
-            'id': 'm_due',
-            'title': 'Read 30 minutes',
-            'date': today,
-            'repeat': daily,
-            'habit': {'start': today, 'remind': 'time', 'at': early},
-            'done_dates': {},
-        },
-        {
-            'id': 'm_done',
-            'title': 'Exercise',
-            'date': today,
-            'repeat': daily,
-            'habit': {'start': today, 'remind': 'time', 'at': early},
-            'done_dates': done(today),
-        },
-        {
-            'id': 'm_off',
-            'title': 'Stretch',
-            'date': today,
-            'repeat': daily,
-            'habit': {'start': today, 'remind': 'off'},
-            'done_dates': {},
-        },
-        {
-            'id': 'm_paused',
-            'title': 'Walk',
-            'date': today,
-            'repeat': daily,
-            'habit': {'start': today, 'remind': 'time', 'at': early, 'off': True},
-            'done_dates': {},
-        },
-        {
-            'id': 'm_late',
-            'title': 'Journal',
-            'date': today,
-            'repeat': daily,
-            'habit': {'start': today, 'remind': 'time', 'at': '23:59'},
-            'done_dates': {},
-        },
-        {
-            'id': 'm_plain',
-            'title': 'Pay bills',
-            'date': today,
-            'repeat': daily,
-            'habit': None,
-            'done_dates': {},
-        },
+        habit_task('m_due', 'Read 30 minutes', {'start': today, 'remind': 'time', 'at': MIDNIGHT}),
+        habit_task(
+            'm_done',
+            'Exercise',
+            {'start': today, 'remind': 'time', 'at': MIDNIGHT},
+            ticks_for(today),
+        ),
+        habit_task('m_off', 'Stretch', {'start': today, 'remind': 'off'}),
+        habit_task(
+            'm_paused',
+            'Walk',
+            {'start': today, 'remind': 'time', 'at': MIDNIGHT, 'off': True},
+        ),
+        habit_task('m_late', 'Journal', {'start': today, 'remind': 'time', 'at': '23:59'}),
+        habit_task('m_plain', 'Pay bills', None),
     ],
 }
-feat.save('brain', data)
+tasks_feature.save('brain', fixture)
 
 
-# Only the habit nudges count here: between 07:30 and 21:00 the same tick also sends the morning list of today's tasks
-# (my_tasks.AGENDA_AT), which made this test red during the day and green at night.
-def nudges():
-    return [m for m in sent if m[1].startswith('habit:')]
+def habit_nudges():
+    """Messages keyed habit:*, leaving out the daytime agenda (my_tasks.AGENDA_AT) the same
+    tick may also send; counting that one made this check depend on the hour."""
+    return [msg for msg in outbox if msg[1].startswith('habit:')]
 
 
-asyncio.run(feat.tick())
-check(
-    'only the due, undone, switched-on habit is reminded'
-    + ('' if now.strftime('%H:%M') < '23:59' else ' (skipped at 23:59)'),
-    len(nudges()) == 1
-    and nudges()[0][1] == 'habit:m_due:' + today
-    and 'Read 30 minutes' in nudges()[0][0],
+asyncio.run(tasks_feature.tick())
+late_note = '' if now.strftime('%H:%M') < '23:59' else ' (skipped at 23:59)'
+expect(
+    'only the due, undone, switched-on habit is reminded' + late_note,
+    len(habit_nudges()) == 1
+    and habit_nudges()[0][1] == 'habit:m_due:' + today
+    and 'Read 30 minutes' in habit_nudges()[0][0],
 )
-before = len(sent)
-asyncio.run(feat.tick())
-check('never twice in a day', len(sent) == before and len(nudges()) == 1)
-check(
-    'the day it was reminded is stored',
-    next(t for t in feat.load('brain')['tasks'] if t['id'] == 'm_due')['habit'].get('nudged')
-    == today,
-)
-check(
+sent_so_far = len(outbox)
+asyncio.run(tasks_feature.tick())
+expect('never twice in a day', len(outbox) == sent_so_far and len(habit_nudges()) == 1)
+stored_due = next(t for t in tasks_feature.load('brain')['tasks'] if t['id'] == 'm_due')
+expect('the day it was reminded is stored', stored_due['habit'].get('nudged') == today)
+auto_habit = {'habit': {'remind': 'auto'}, 'time': '21:00'}
+expect(
     'Naota reminds: half an hour after the usual time, earlier while frozen',
-    my_tasks.nudge_time({'habit': {'remind': 'auto'}, 'time': '21:00'}, {'frozen': False})
-    == '21:30'
-    and my_tasks.nudge_time({'habit': {'remind': 'auto'}, 'time': '21:00'}, {'frozen': True})
-    == '20:30',
+    my_tasks.nudge_time(auto_habit, {'frozen': False}) == '21:30'
+    and my_tasks.nudge_time(auto_habit, {'frozen': True}) == '20:30',
 )
 
-# ---- appointment reminder ----
-sent.clear()
-soon = (now + timedelta(minutes=10)).strftime('%H:%M')
-if '00:00' < soon < '23:50' and soon > now.strftime('%H:%M'):
-    data = feat.load('brain')
-    data['tasks'].append(
-        {
-            'id': 'a_soon',
-            'kind': 'appt',
-            'title': 'Supplier meeting',
-            'date': today,
-            'time': soon,
-            'end': '23:59',
-            'remind': '15',
-            'location': 'Warehouse',
-            'done_dates': {},
-        }
-    )
-    data['tasks'].append(
-        {
-            'id': 'a_late',
-            'kind': 'appt',
-            'title': 'Evening call',
-            'date': today,
-            'time': '23:58',
-            'end': '23:59',
-            'remind': '5',
-            'done_dates': {},
-        }
-    )
-    feat.save('brain', data)
-    asyncio.run(feat.tick())
-    check(
+# Appointment reminders: only checked when "ten minutes from now" stays inside today.
+outbox.clear()
+in_ten_minutes = (now + timedelta(minutes=10)).strftime('%H:%M')
+if MIDNIGHT < in_ten_minutes < '23:50' and in_ten_minutes > now.strftime('%H:%M'):
+    stored = tasks_feature.load('brain')
+    appointment = {'kind': 'appt', 'date': today, 'end': '23:59', 'done_dates': {}}
+    stored['tasks'] += [
+        dict(
+            appointment,
+            id='a_soon',
+            title='Supplier meeting',
+            time=in_ten_minutes,
+            remind='15',
+            location='Warehouse',
+        ),
+        dict(appointment, id='a_late', title='Evening call', time='23:58', remind='5'),
+    ]
+    tasks_feature.save('brain', stored)
+    asyncio.run(tasks_feature.tick())
+    expect(
         'an appointment within its reminder window is announced once, with its place',
-        [d for _, d in sent] == ['appt:a_soon:' + today] and 'Warehouse' in sent[0][0],
+        [key for _, key in outbox] == ['appt:a_soon:' + today] and 'Warehouse' in outbox[0][0],
     )
-    asyncio.run(feat.tick())
-    check('not twice', len(sent) == 1)
+    asyncio.run(tasks_feature.tick())
+    expect('not twice', len(outbox) == 1)
 
-print(f'\n{len(fails)} failed' if fails else '\nall passed')
-raise SystemExit(1 if fails else 0)
+print(f'\n{len(failures)} failed' if failures else '\nall passed')
+raise SystemExit(1 if failures else 0)

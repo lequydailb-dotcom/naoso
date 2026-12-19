@@ -1,20 +1,21 @@
-"""Bot chuyên trách không được để lộ một dòng trạng thái nào của Naota.
+"""A dedicated (customer) bot must never show one of Naota's status lines in the chat.
 
-    python tests/run.py bot_noi_nhu_nguoi      (KHÔNG mạng, Telegram giả lập)
+    python tests/run.py bot_noi_nhu_nguoi      (offline: Telegram is faked)
 
-Lỗi đã gặp trong một nhóm Telegram: bot đang nói chuyện như người, rồi giữa
-cuộc hiện ra "⏳ Đang xử lý câu trước. Gửi /stop để dừng rồi hỏi lại." trước mặt cả nhóm. Một
-câu như vậy khai ngay đây là máy, và còn dạy người lạ một lệnh quản trị. Yêu cầu: ẩn các phần trạng thái của Naota để giống người thật nói chứ không phải bot.
+Seen in a Telegram group: the bot was chatting like a person, then in front of everyone it posted
+"⏳ Đang xử lý câu trước. Gửi /stop để dừng rồi hỏi lại." That one line gives away that a machine is
+talking, and it teaches strangers an admin command. The owner's ask: hide Naota's status output so the
+bot reads like a person, not a program.
 
-Bốn chỗ rò, canh cả bốn:
-  1. tin "🤔 Naota đang xử lý…" gửi trước mỗi lượt (và các bản cập nhật "⏳ …" của nó)
-  2. câu "⏳ Đang xử lý câu trước. Gửi /stop…" khi có tin tới lúc bot đang bận
-  3. "⚠ Lỗi: <TênLớpNgoạiLệ>: …" khi một lượt gãy
-  4. "(không có nội dung)" khi câu trả lời rỗng
+The four places that leaked, all watched here:
+  1. the "🤔 Naota đang xử lý…" message sent before each turn, plus its "⏳ …" edits;
+  2. the "⏳ Đang xử lý câu trước. Gửi /stop…" reply to a message that arrives while the bot is busy;
+  3. "⚠ Lỗi: <ExceptionClass>: …" when a turn crashes;
+  4. "(không có nội dung)" for an empty answer.
 
-Và một luật đi kèm, quan trọng ngang việc giấu: giấu KHÔNG được phép làm rơi câu hỏi. Tin tới
-lúc bot đang bận phải được xếp hàng rồi trả lời một thể, đúng như một người thật đọc nốt rồi
-mới đáp. Bot của CHỦ giữ nguyên hành vi cũ - chủ cần thấy tiến trình và cần lệnh /stop.
+Hiding must not lose a question either: a message that comes in while the bot is busy is queued and
+answered together afterwards, the way a person finishes reading before replying. The OWNER's bot keeps
+the old behaviour, because the owner wants to see progress and needs /stop.
 """
 
 import asyncio
@@ -23,7 +24,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from _paths import ROOT, SERVER  # noqa: E402,F401  - nạp server/ vào sys.path
+from _paths import ROOT, SERVER  # noqa: E402,F401  - puts server/ on sys.path
 
 os.environ.setdefault('NAOTA_STATE_DIR', tempfile.mkdtemp(prefix='naota-botnguoi-'))
 
@@ -35,359 +36,386 @@ except Exception:
 from telegram_bot import CAU_LOI_NGUOI_THAT, TelegramBot  # noqa: E402
 import bot_gateway  # noqa: E402
 
-# These checks cover the tool trail and the status message, which show only while the owner's switch is on
-# (settings.chat.tool_trace, off by default).
+# The tool trail and the status message only appear while the owner's switch
+# (settings.chat.tool_trace, off by default) is on, so turn it on for these checks.
 bot_gateway.set_trace_source(lambda: True)
 
-_fails = []
+failures = []
 
 
-def check(name, cond):
-    print(('ok   ' if cond else 'FAIL ') + name)
-    if not cond:
-        _fails.append(name)
+def report(label, passed):
+    print(('ok   ' if passed else 'FAIL ') + label)
+    if not passed:
+        failures.append(label)
 
 
-# ---------- Telegram giả lập: ghi lại đúng những gì bot ĐỊNH gửi đi ----------
-class FakeResp:
-    def __init__(self, data=None):
-        self._d = data if data is not None else {'ok': True, 'result': {'message_id': 7}}
+# ----- a fake Telegram that records what the bot tries to send -----------------------------------
+
+
+class RecordedResponse:
+    def __init__(self, payload=None):
+        default = {'ok': True, 'result': {'message_id': 7}}
+        self._payload = default if payload is None else payload
         self.status_code = 200
         self.text = ''
 
     def json(self):
-        return self._d
+        return self._payload
 
 
-class FakeTelegram:
+class RecordingTelegram:
     def __init__(self):
         self.calls = []
 
-    async def post(self, url, json=None, **kw):
-        self.calls.append((url.rsplit('/', 1)[-1], json or {}))
-        return FakeResp()
+    def _note(self, url, body):
+        self.calls.append((url.rsplit('/', 1)[-1], body or {}))
 
-    async def get(self, url, params=None, **kw):
-        self.calls.append((url.rsplit('/', 1)[-1], params or {}))
-        return FakeResp({'ok': True, 'result': []})
+    async def post(self, url, json=None, **kwargs):
+        self._note(url, json)
+        return RecordedResponse()
+
+    async def get(self, url, params=None, **kwargs):
+        self._note(url, params)
+        return RecordedResponse({'ok': True, 'result': []})
 
     def texts(self):
-        """Mọi câu bot thực sự gửi vào cuộc trò chuyện.
+        """Every message the bot actually posted to the chat.
 
-        `_send` gửi bản MarkdownV2 trước, nên chữ đi qua đây có dấu `\\` chèn trước mọi ký tự
-        đặc biệt. Gỡ ra để so được với câu gốc.
+        `_send` tries MarkdownV2 first, which puts a backslash before each special character;
+        the backslashes are removed so the text compares with the original sentence.
         """
-        return [j.get('text', '').replace('\\', '') for m, j in self.calls if m == 'sendMessage']
+        posted = [body.get('text', '') for method, body in self.calls if method == 'sendMessage']
+        return [text.replace('\\', '') for text in posted]
 
     def methods(self):
-        return [m for m, _ in self.calls]
+        return [method for method, _body in self.calls]
 
 
-def bot_khach(answer_fn, **kw):
-    return TelegramBot('TOKEN', '', answer_fn, giau_trang_thai=True, **kw)
+def customer_bot(answer_fn, **options):
+    return TelegramBot('TOKEN', '', answer_fn, giau_trang_thai=True, **options)
 
 
-def bot_chu(answer_fn, **kw):
-    return TelegramBot('TOKEN', '', answer_fn, **kw)
+def owner_bot(answer_fn, **options):
+    return TelegramBot('TOKEN', '', answer_fn, **options)
 
 
-async def cho_xong(bot, chat, vong=200):
-    """Đợi lượt hiện tại + phần xếp hàng chạy hết (mọi thứ chạy trong RAM nên rất nhanh)."""
-    for _ in range(vong):
+async def settle(bot, chat, rounds=200):
+    """Wait until the running turn and anything queued behind it are done (all in memory, fast)."""
+    for _ in range(rounds):
         await asyncio.sleep(0.005)
         if not bot._busy(chat) and not bot._cho.get(chat):
-            return
-    return
+            break
 
 
-# ============================================================
-# 1. Không tin trạng thái nào, chỉ còn chấm "đang nhập…"
-# ============================================================
-async def t_khong_tin_trang_thai():
+def gated_answer(seen, gate, reply):
+    """An answer function that records each text and holds the first turn until `gate` opens."""
+
+    async def answer(text, meta, progress):
+        seen.append(text)
+        if len(seen) == 1:
+            await gate.wait()
+        return reply(text)
+
+    return answer
+
+
+# ----- 1. no status messages, only the "typing…" dots -------------------------------------------
+
+
+async def check_no_status_messages():
     async def answer(text, meta, progress):
         await progress('đang gọi công cụ pos_statistics')
         await progress('đang soạn câu trả lời')
         return 'Dạ bên em còn hàng ạ.'
 
-    tg = FakeTelegram()
-    b = bot_khach(answer)
-    await b._handle_turn(tg, '42', 'còn hàng không em')
+    telegram = RecordingTelegram()
+    await customer_bot(answer)._handle_turn(telegram, '42', 'còn hàng không em')
     await asyncio.sleep(0)
-
-    gui = tg.texts()
-    check(
+    posted = telegram.texts()
+    report(
         "khách: KHÔNG có tin '🤔 Naota đang xử lý…'",
-        not any('đang xử lý' in t.lower() for t in gui),
+        not any('đang xử lý' in text.lower() for text in posted),
     )
-    check("khách: KHÔNG có tin trạng thái '⏳' nào", not any('⏳' in t for t in gui))
-    check(
+    report("khách: KHÔNG có tin trạng thái '⏳' nào", not any('⏳' in text for text in posted))
+    methods = telegram.methods()
+    report(
         'khách: không đụng tới editMessageText/deleteMessage của tin trạng thái',
-        'editMessageText' not in tg.methods() and 'deleteMessage' not in tg.methods(),
+        'editMessageText' not in methods and 'deleteMessage' not in methods,
     )
-    check(
+    report(
         "khách: vẫn có chấm 'đang nhập…' để đầu kia biết có người đang gõ",
-        'sendChatAction' in tg.methods(),
+        'sendChatAction' in methods,
     )
-    check('khách: câu trả lời thật vẫn tới', gui == ['Dạ bên em còn hàng ạ.'])
+    report('khách: câu trả lời thật vẫn tới', posted == ['Dạ bên em còn hàng ạ.'])
 
-    # Bot của CHỦ giữ nguyên: chủ cần nhìn thấy Naota đang chạy tới đâu.
-    tg2 = FakeTelegram()
-    await bot_chu(answer)._handle_turn(tg2, '42', 'còn hàng không em')
-    check('chủ: vẫn gửi tin trạng thái như cũ', any('Naota đang xử lý' in t for t in tg2.texts()))
-    # Tin trạng thái KHÔNG bị xoá nữa, nó ở lại thành dòng vết công cụ. Chi tiết và
-    # lý do ở tests/python/test_tin_trang_thai_telegram.py.
-    check('chủ: KHÔNG xoá tin trạng thái nữa', 'deleteMessage' not in tg2.methods())
-
-
-# ============================================================
-# 2. Bận thì XẾP HÀNG, không quay ra nói "đang xử lý câu trước"
-# ============================================================
-async def t_ban_thi_xep_hang():
-    cong = asyncio.Event()
-    thay = []
-
-    async def answer(text, meta, progress):
-        thay.append(text)
-        if len(thay) == 1:
-            await cong.wait()
-        return 'Dạ: ' + text
-
-    tg = FakeTelegram()
-    b = bot_khach(answer)
-    await b._dispatch(tg, '42', 'anh có nói chuyện được với em không naota an', {})
-    await b._dispatch(tg, '42', ':)', {})
-    await b._dispatch(tg, '42', 'alo', {})
-
-    check(
-        "khách: KHÔNG có câu 'Đang xử lý câu trước'", not any('câu trước' in t for t in tg.texts())
+    # The owner's bot is unchanged: the owner wants to watch how far Naota has got.
+    owner_chat = RecordingTelegram()
+    await owner_bot(answer)._handle_turn(owner_chat, '42', 'còn hàng không em')
+    report(
+        'chủ: vẫn gửi tin trạng thái như cũ',
+        any('Naota đang xử lý' in text for text in owner_chat.texts()),
     )
-    check('khách: KHÔNG dạy người lạ lệnh /stop', not any('/stop' in t for t in tg.texts()))
-    check(
+    # The status message now stays as the tool-trail line instead of being deleted; the reasons
+    # are in tests/python/test_tin_trang_thai_telegram.py.
+    report('chủ: KHÔNG xoá tin trạng thái nữa', 'deleteMessage' not in owner_chat.methods())
+
+
+# ----- 2. busy means queue, never "still working on the previous message" -------------------------
+
+
+async def check_busy_queues():
+    gate = asyncio.Event()
+    seen = []
+    telegram = RecordingTelegram()
+    bot = customer_bot(gated_answer(seen, gate, lambda text: 'Dạ: ' + text))
+    first_question = 'anh có nói chuyện được với em không naota an'
+    for text in (first_question, ':)', 'alo'):
+        await bot._dispatch(telegram, '42', text, {})
+
+    report(
+        "khách: KHÔNG có câu 'Đang xử lý câu trước'",
+        not any('câu trước' in text for text in telegram.texts()),
+    )
+    report(
+        'khách: KHÔNG dạy người lạ lệnh /stop',
+        not any('/stop' in text for text in telegram.texts()),
+    )
+    report(
         'khách: tin tới lúc bận được giữ lại chứ không rơi mất',
-        b._cho.get('42', {}).get('texts') == [':)', 'alo'],
+        bot._cho.get('42', {}).get('texts') == [':)', 'alo'],
     )
 
-    cong.set()
-    await cho_xong(b, '42')
-    check(
+    gate.set()
+    await settle(bot, '42')
+    report(
         'khách: trả lời xong lượt đầu thì gộp mấy câu chờ thành MỘT lượt',
-        thay == ['anh có nói chuyện được với em không naota an', ':)\nalo'],
+        seen == [first_question, ':)\nalo'],
     )
-    check('khách: cả hai lượt đều có câu trả lời gửi đi', len(tg.texts()) == 2)
+    report('khách: cả hai lượt đều có câu trả lời gửi đi', len(telegram.texts()) == 2)
 
-    # Owner bot: it used to answer "busy, send /stop" and the message was lost. The message is
-    # handed to the running turn, and what that turn never reads runs right after (test_steer_kenh_0213.py).
-    cong2 = asyncio.Event()
-    thay2 = []
-
-    async def answer2(text, meta, progress):
-        thay2.append(text)
-        if len(thay2) == 1:
-            await cong2.wait()
-        return 'xong'
-
-    tg2 = FakeTelegram()
-    b2 = bot_chu(answer2)
-    await b2._dispatch(tg2, '42', 'câu 1', {})
+    # The owner's bot used to reply "busy, send /stop" and drop the message. Now the message is passed
+    # to the running turn, and whatever that turn never reads runs right after (test_steer_kenh_0213.py).
+    owner_gate = asyncio.Event()
+    owner_seen = []
+    owner_chat = RecordingTelegram()
+    owner = owner_bot(gated_answer(owner_seen, owner_gate, lambda text: 'xong'))
+    await owner._dispatch(owner_chat, '42', 'câu 1', {})
     await asyncio.sleep(0)
-    await b2._dispatch(tg2, '42', 'câu 2', {})
-    check(
+    await owner._dispatch(owner_chat, '42', 'câu 2', {})
+    owner_posts = owner_chat.texts()
+    report(
         "chủ: no more 'Đang xử lý câu trước', an acknowledgement instead",
-        not any('câu trước' in t for t in tg2.texts())
-        and any(t[:1] in ('↪', '📥') for t in tg2.texts()),
+        not any('câu trước' in text for text in owner_posts)
+        and any(text[:1] in ('↪', '📥') for text in owner_posts),
     )
-    cong2.set()
-    await cho_xong(b2, '42')
-    check('chủ: the message sent meanwhile is not lost', thay2 == ['câu 1', 'câu 2'])
+    owner_gate.set()
+    await settle(owner, '42')
+    report('chủ: the message sent meanwhile is not lost', owner_seen == ['câu 1', 'câu 2'])
 
 
-async def t_tran_hang_cho():
-    cong = asyncio.Event()
+async def check_queue_cap():
+    gate = asyncio.Event()
 
     async def answer(text, meta, progress):
-        await cong.wait()
+        await gate.wait()
         return 'xong'
 
-    tg = FakeTelegram()
-    b = bot_khach(answer)
-    await b._dispatch(tg, '42', 'câu đầu', {})
-    for i in range(30):
-        await b._dispatch(tg, '42', f'spam {i}', {})
-    check('hàng chờ có TRẦN, người lạ spam không làm phình bộ nhớ', len(b._cho['42']['texts']) <= 5)
-    check('giữ mấy câu ĐẦU (câu hỏi thật thường nằm ở đó)', b._cho['42']['texts'][0] == 'spam 0')
-    cong.set()
-    await cho_xong(b, '42')
+    telegram = RecordingTelegram()
+    bot = customer_bot(answer)
+    await bot._dispatch(telegram, '42', 'câu đầu', {})
+    for n in range(30):
+        await bot._dispatch(telegram, '42', f'spam {n}', {})
+    waiting = bot._cho['42']['texts']
+    report('hàng chờ có TRẦN, người lạ spam không làm phình bộ nhớ', len(waiting) <= 5)
+    report('giữ mấy câu ĐẦU (câu hỏi thật thường nằm ở đó)', waiting[0] == 'spam 0')
+    gate.set()
+    await settle(bot, '42')
 
 
-# ============================================================
-# 3. Lượt gãy: khách không nhận gì, chủ vẫn thấy lỗi
-# ============================================================
-async def t_luot_gay():
-    async def no(text, meta, progress):
+# ----- 3. a crashed turn: the customer gets nothing, the owner sees the error ---------------------
+
+
+async def check_crashed_turn():
+    async def crash(text, meta, progress):
         raise ValueError('engine bể')
 
-    tg = FakeTelegram()
-    await bot_khach(no)._handle_turn(tg, '42', 'hỏi')
+    telegram = RecordingTelegram()
+    await customer_bot(crash)._handle_turn(telegram, '42', 'hỏi')
     await asyncio.sleep(0)
-    gui = tg.texts()
-    check('khách: không lộ tên lớp ngoại lệ', not any('ValueError' in t or '⚠' in t for t in gui))
-    check(
+    posted = telegram.texts()
+    report(
+        'khách: không lộ tên lớp ngoại lệ',
+        not any('ValueError' in text or '⚠' in text for text in posted),
+    )
+    report(
         'khách: trục trặc kỹ thuật không gửi gì, kể cả câu xin lỗi',
-        gui == [] and CAU_LOI_NGUOI_THAT not in gui,
+        posted == [] and CAU_LOI_NGUOI_THAT not in posted,
     )
 
-    tg2 = FakeTelegram()
-    await bot_chu(no)._handle_turn(tg2, '42', 'hỏi')
-    check(
-        'chủ: vẫn thấy nguyên lỗi kỹ thuật để còn sửa', any('ValueError' in t for t in tg2.texts())
+    owner_chat = RecordingTelegram()
+    await owner_bot(crash)._handle_turn(owner_chat, '42', 'hỏi')
+    report(
+        'chủ: vẫn thấy nguyên lỗi kỹ thuật để còn sửa',
+        any('ValueError' in text for text in owner_chat.texts()),
     )
 
 
-# ============================================================
-# 4. Câu rỗng: im chứ không nói "(không có nội dung)"
-# ============================================================
-async def t_cau_rong():
-    tg = FakeTelegram()
-    b = bot_khach(None)
-    await b._send(tg, '42', '')
-    await b._send(tg, '42', '   ')
-    check('khách: câu rỗng thì không gửi gì cả', tg.texts() == [])
+# ----- 4. an empty answer: silence, not "(không có nội dung)" -------------------------------------
 
-    tg2 = FakeTelegram()
-    await bot_chu(None)._send(tg2, '42', '')
-    check(
+
+async def check_empty_answer():
+    telegram = RecordingTelegram()
+    bot = customer_bot(None)
+    for blank in ('', '   '):
+        await bot._send(telegram, '42', blank)
+    report('khách: câu rỗng thì không gửi gì cả', telegram.texts() == [])
+
+    owner_chat = RecordingTelegram()
+    await owner_bot(None)._send(owner_chat, '42', '')
+    report(
         "chủ: giữ '(không có nội dung)' để lỗi không bị nuốt",
-        tg2.texts() == ['(không có nội dung)'],
+        owner_chat.texts() == ['(không có nội dung)'],
     )
 
 
-# ============================================================
-# 5. /stop cắt ngang thì bỏ luôn hàng chờ
-# ============================================================
-async def t_stop_bo_hang_cho():
-    cong = asyncio.Event()
-    thay = []
+# ----- 5. /stop also drops the queue --------------------------------------------------------------
+
+
+async def check_stop_drops_queue():
+    gate = asyncio.Event()
+    seen = []
 
     async def answer(text, meta, progress):
-        thay.append(text)
-        await cong.wait()
+        seen.append(text)
+        await gate.wait()
         return 'xong'
 
-    tg = FakeTelegram()
-    b = bot_khach(answer)
-    await b._dispatch(tg, '42', 'câu 1', {})
-    await asyncio.sleep(0)  # để lượt 1 thật sự bắt đầu chạy rồi mới cắt
-    await b._dispatch(tg, '42', 'câu 2', {})
-    await b._dispatch(tg, '42', '/stop', {})
-    await cho_xong(b, '42')
-    check('bảo dừng thì dừng hẳn, không trả lời nốt phần đang chờ', thay == ['câu 1'])
-    check("khách: không lộ câu máy '⏹ Đã dừng.'", not any('⏹' in t for t in tg.texts()))
+    telegram = RecordingTelegram()
+    bot = customer_bot(answer)
+    await bot._dispatch(telegram, '42', 'câu 1', {})
+    await asyncio.sleep(0)  # let turn 1 really start before it is cut
+    await bot._dispatch(telegram, '42', 'câu 2', {})
+    await bot._dispatch(telegram, '42', '/stop', {})
+    await settle(bot, '42')
+    report('bảo dừng thì dừng hẳn, không trả lời nốt phần đang chờ', seen == ['câu 1'])
+    report(
+        "khách: không lộ câu máy '⏹ Đã dừng.'", not any('⏹' in text for text in telegram.texts())
+    )
 
 
-# ============================================================
-# 6. Không được gọi thì không "đang nhập…", và không tốn lượt engine
-# ============================================================
-# Lỗi đã gặp trong một nhóm Zalo: thêm bot vào thì chat gì cũng hiện typing. Gốc rễ nằm ở `_dispatch`: chốt chặn precheck trả `{}` để nói "chặn,
-# đừng nói gì", mà cổng viết `if chan:` - dict rỗng falsy nên lượt vẫn chạy tiếp. Ngoài cái
-# typing nhìn thấy được, mỗi tin trong nhóm còn tốn một lượt engine thật rồi bị vứt đi.
-async def t_khong_goi_ten_thi_im():
-    goi = []
+# ----- 6. not addressed: no "typing…" and no engine turn spent ------------------------------------
+# Seen in a Zalo group: once the bot joined, every message showed it typing. The cause was in
+# `_dispatch`: precheck returns `{}` to mean "blocked, say nothing", but the gate tested `if chan:`,
+# and an empty dict is falsy, so the turn went ahead. Besides the visible typing, every group message
+# burned a real engine turn whose answer was thrown away.
 
-    async def answer(text, meta, progress):
-        goi.append(text)
+
+async def run_in_group(precheck, text, calls):
+    async def answer(message, meta, progress):
+        calls.append(message)
         return 'lẽ ra không được chạy'
 
-    tg = FakeTelegram()
-    b = bot_khach(answer, precheck_fn=lambda text, meta: {})  # {} = chặn, không nói gì
-    await b._dispatch(tg, '-100', 'hai người trong nhóm nói chuyện với nhau', {})
-    await cho_xong(b, '-100')
-    check('không gọi tên bot: KHÔNG tốn lượt engine', goi == [])
-    check("không gọi tên bot: KHÔNG hiện 'đang nhập…'", 'sendChatAction' not in tg.methods())
-    check('không gọi tên bot: không gửi tin nào', tg.texts() == [])
+    telegram = RecordingTelegram()
+    bot = customer_bot(answer, precheck_fn=precheck)
+    await bot._dispatch(telegram, '-100', text, {})
+    await settle(bot, '-100')
+    return telegram
 
-    # Chặn KÈM một câu (nhóm chưa được bật) thì vẫn nói câu đó, nhưng vẫn không tốn lượt.
-    tg2 = FakeTelegram()
-    b2 = bot_khach(answer, precheck_fn=lambda text, meta: {'reply': 'Em chưa được bật ạ.'})
-    await b2._dispatch(tg2, '-100', 'naota ơi', {})
-    await cho_xong(b2, '-100')
-    check(
+
+async def check_not_addressed_stays_quiet():
+    calls = []
+    # {} = blocked, and nothing to say.
+    quiet = await run_in_group(
+        lambda text, meta: {}, 'hai người trong nhóm nói chuyện với nhau', calls
+    )
+    report('không gọi tên bot: KHÔNG tốn lượt engine', calls == [])
+    report("không gọi tên bot: KHÔNG hiện 'đang nhập…'", 'sendChatAction' not in quiet.methods())
+    report('không gọi tên bot: không gửi tin nào', quiet.texts() == [])
+
+    # Blocked WITH a sentence (group not switched on): that sentence is sent, still no engine turn.
+    not_enabled = await run_in_group(
+        lambda text, meta: {'reply': 'Em chưa được bật ạ.'}, 'naota ơi', calls
+    )
+    report(
         'nhóm chưa bật: nói đúng một câu, không gọi engine',
-        goi == [] and tg2.texts() == ['Em chưa được bật ạ.'],
+        calls == [] and not_enabled.texts() == ['Em chưa được bật ạ.'],
     )
 
-    # None = cho chạy. Đây là ca duy nhất được phép hiện "đang nhập…".
-    tg3 = FakeTelegram()
-    b3 = bot_khach(answer, precheck_fn=lambda text, meta: None)
-    await b3._dispatch(tg3, '-100', '@naota giá bao nhiêu', {})
-    await cho_xong(b3, '-100')
-    check(
+    # None = go ahead, the only case allowed to show "typing…".
+    addressed = await run_in_group(lambda text, meta: None, '@naota giá bao nhiêu', calls)
+    report(
         "có gọi tên bot: mới chạy lượt và mới hiện 'đang nhập…'",
-        goi == ['@naota giá bao nhiêu'] and 'sendChatAction' in tg3.methods(),
+        calls == ['@naota giá bao nhiêu'] and 'sendChatAction' in addressed.methods(),
     )
 
-    # precheck NỔ thì phải chạy tiếp, không được nuốt câu của khách.
-    def _no(text, meta):
+    # A precheck that raises must let the turn run, never swallow the customer's message.
+    def broken_precheck(text, meta):
         raise RuntimeError('precheck hỏng')
 
-    tg4 = FakeTelegram()
-    b4 = bot_khach(answer, precheck_fn=_no)
-    await b4._dispatch(tg4, '-100', 'câu của khách', {})
-    await cho_xong(b4, '-100')
-    check(
+    await run_in_group(broken_precheck, 'câu của khách', calls)
+    report(
         'precheck hỏng thì vẫn trả lời, không nuốt câu của khách',
-        goi == ['@naota giá bao nhiêu', 'câu của khách'],
+        calls == ['@naota giá bao nhiêu', 'câu của khách'],
     )
 
 
-def t_precheck_hop_dong():
-    # Cổng precheck nằm ở `bot_gateway._dispatch` (dùng chung Telegram + Zalo).
-    src = (Path(SERVER) / 'bot_gateway.py').read_text(encoding='utf-8')
-    # So trên DÒNG MÃ thật, không so cả file: chú thích kể lại con bọ "so truthy" vẫn được
-    # phép, một test bắt cả chú thích thì cấm luôn việc ghi lại vì sao đã sửa.
-    dong_ma = [d.strip() for d in src.split('\n') if not d.strip().startswith('#')]
-    check(
+def server_source(name):
+    return (Path(SERVER) / name).read_text(encoding='utf-8')
+
+
+def check_precheck_contract():
+    # The precheck gate lives in `bot_gateway._dispatch`, shared by Telegram and Zalo. Only real code
+    # lines are compared: a comment retelling the old truthiness bug is allowed, since a test that also
+    # matched comments would forbid writing down why the fix was made.
+    code_lines = [
+        line.strip()
+        for line in server_source('bot_gateway.py').split('\n')
+        if not line.strip().startswith('#')
+    ]
+    report(
         'cổng precheck so với None, không so truthy (dict rỗng vẫn phải chặn)',
-        'if verdict is None:' in dong_ma
-        and 'if verdict:' not in dong_ma
-        and 'if not verdict:' not in dong_ma,
+        'if verdict is None:' in code_lines
+        and 'if verdict:' not in code_lines
+        and 'if not verdict:' not in code_lines,
     )
-    cb = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
-    check(
+    report(
         "bot chuyên trách vẫn dùng {} để nói 'chặn mà không nói gì'",
-        'return {}  # nobody called the bot: silence' in cb,
+        'return {}  # nobody called the bot: silence' in server_source('chatbot_runtime.py'),
     )
 
 
-# ============================================================
-# 7. Bot chuyên trách phải THẬT SỰ được bật chế độ này
-# ============================================================
-def t_noi_day():
-    src = (Path(SERVER) / 'chatbot_runtime.py').read_text(encoding='utf-8')
-    check('chatbot_runtime bật giau_trang_thai cho bot khách', "'giau_trang_thai': True" in src)
-    tg_src = (Path(SERVER) / 'telegram_bot.py').read_text(encoding='utf-8')
-    check(
+# ----- 7. dedicated bots really get this mode -----------------------------------------------------
+
+
+def check_wiring():
+    report(
+        'chatbot_runtime bật giau_trang_thai cho bot khách',
+        "'giau_trang_thai': True" in server_source('chatbot_runtime.py'),
+    )
+    report(
         'mặc định của lớp TelegramBot vẫn là KHÔNG giấu (bot của chủ)',
-        'giau_trang_thai=False' in tg_src,
+        'giau_trang_thai=False' in server_source('telegram_bot.py'),
     )
-    check(
-        'không dùng em dash trong câu nói với khách (luật CLAUDE.md)', '—' not in CAU_LOI_NGUOI_THAT
+    report(
+        'không dùng em dash trong câu nói với khách (luật CLAUDE.md)',
+        chr(0x2014) not in CAU_LOI_NGUOI_THAT,
     )
 
 
-async def main():
-    await t_khong_tin_trang_thai()
-    await t_ban_thi_xep_hang()
-    await t_tran_hang_cho()
-    await t_luot_gay()
-    await t_cau_rong()
-    await t_stop_bo_hang_cho()
-    await t_khong_goi_ten_thi_im()
-    t_precheck_hop_dong()
-    t_noi_day()
+async def run_all():
+    await check_no_status_messages()
+    await check_busy_queues()
+    await check_queue_cap()
+    await check_crashed_turn()
+    await check_empty_answer()
+    await check_stop_drops_queue()
+    await check_not_addressed_stays_quiet()
+    check_precheck_contract()
+    check_wiring()
 
 
-asyncio.run(main())
+asyncio.run(run_all())
 
-if _fails:
-    raise SystemExit(f'\nFAIL - test_bot_noi_nhu_nguoi: {len(_fails)} lỗi')
+if failures:
+    raise SystemExit(f'\nFAIL - test_bot_noi_nhu_nguoi: {len(failures)} lỗi')
 print('\nOK - test_bot_noi_nhu_nguoi: tất cả pass')

@@ -1,17 +1,23 @@
-"""Resonance M5: pilot thật một phép thử cải thiện, qua engine việc nền đã chọn và EvidenceStore thật.
+"""Resonance M5 live pilot: one improvement trial through the chosen background engine and the real
+EvidenceStore.
 
-    NAOTA_RESONANCE_PILOT=1 NAOTA_RESONANCE_PILOT_SETTINGS=<settings.json thật> python tests/run.py resonance_mvp_trial_pilot -v
+    NAOTA_RESONANCE_PILOT=1 NAOTA_RESONANCE_PILOT_SETTINGS=<real settings.json> \\
+        python tests/run.py resonance_mvp_trial_pilot -v
 
-Không đặt NAOTA_RESONANCE_PILOT=1 thì bỏ qua (CI không gọi model). Khi chạy:
-- NAOTA_STATE_DIR tạm; chỉ chép các ô CHỌN engine từ settings.json thật (không chép khoá).
-- Brain tạm, dữ liệu mô phỏng từ tests/fixtures/resonance/mvp_cases.json (mục "pilot").
-- Engine là main._resonance_engine (engine việc nền đã chọn, chỉ chữ, không chuỗi dự phòng), bằng chứng là
-  main._RESONANCE_EVIDENCE. Không đăng gì vào brain, không gửi gì ra ngoài.
-- Hạn mức mục tiêu 8 lượt, phần khám phá 4: phép thử cần đúng 4 lượt gọi model thật (2 tình huống x 2 cách làm);
-  tình huống chỉ người dùng chấm được không chạy.
-Kiểm CỨNG các tính chất của host (hạn mức, receipt, bằng chứng, không đăng, không đổi cách làm khi chưa eligible).
-Kết quả chấm của model chỉ GHI LẠI, không ép: model thật có thể cho kết quả khác kỳ vọng ghi trong fixture.
-NAOTA_RESONANCE_PILOT_OUT: nơi ghi báo cáo JSON (không có đường dẫn cá nhân).
+Without NAOTA_RESONANCE_PILOT=1 the file skips itself, so CI never calls a model. When it runs:
+- NAOTA_STATE_DIR is a fresh temp folder and only the engine CHOICE fields of the real
+  settings.json are copied, never a key.
+- The brain is a temp folder; the made-up data is the "pilot" part of
+  tests/fixtures/resonance/mvp_cases.json.
+- The engine is main._resonance_engine (the chosen background engine, text only, no fallback
+  chain) and evidence goes to main._RESONANCE_EVIDENCE. Nothing is published to the brain and
+  nothing is sent anywhere.
+- The goal may spend 8 calls with an explore share of 4, so the trial needs exactly 4 real model
+  calls (2 cases x 2 methods); a case only the owner can grade is not run.
+Host properties are checked STRICTLY (budget, receipts, evidence, no publishing, no method change
+unless eligible). The model's grades are only RECORDED: a real model may disagree with the
+fixture's expectation.
+NAOTA_RESONANCE_PILOT_OUT: where to write the JSON report (it holds no personal paths).
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -25,202 +31,199 @@ import tempfile
 import time
 from pathlib import Path
 
-PILOT = os.environ.get('NAOTA_RESONANCE_PILOT') == '1'
-if not PILOT:
+if os.environ.get('NAOTA_RESONANCE_PILOT') != '1':
     print('pilot thật M5: bỏ qua (đặt NAOTA_RESONANCE_PILOT=1 để chạy)')
     print('\nOK')
     sys.exit(0)
 
-_STATE = tempfile.mkdtemp(prefix='naota-resonance-m5p-')
-os.environ['NAOTA_STATE_DIR'] = _STATE
-src = os.environ.get('NAOTA_RESONANCE_PILOT_SETTINGS', '')
-if not src or not Path(src).is_file():
+state_dir = tempfile.mkdtemp(prefix='naota-resonance-m5p-')
+os.environ['NAOTA_STATE_DIR'] = state_dir
+settings_source = os.environ.get('NAOTA_RESONANCE_PILOT_SETTINGS', '')
+if not settings_source or not Path(settings_source).is_file():
     print('FAIL pilot: thiếu NAOTA_RESONANCE_PILOT_SETTINGS trỏ tới settings.json thật')
     sys.exit(1)
-_m = json.loads(Path(src).read_text(encoding='utf-8')).get('model') or {}
-Path(_STATE, 'settings.json').write_text(
-    json.dumps(
-        {'model': {k: _m[k] for k in ('auxiliary', 'main', 'engine', 'claude_model') if k in _m}},
-        ensure_ascii=False,
-    ),
-    encoding='utf-8',
-    newline='\n',
+
+ENGINE_CHOICE_FIELDS = ('auxiliary', 'main', 'engine', 'claude_model')
+real_model = json.loads(Path(settings_source).read_text(encoding='utf-8')).get('model') or {}
+chosen = {field: real_model[field] for field in ENGINE_CHOICE_FIELDS if field in real_model}
+Path(state_dir, 'settings.json').write_text(
+    json.dumps({'model': chosen}, ensure_ascii=False), encoding='utf-8', newline='\n'
 )
 
-import main  # noqa: E402  - nạp SAU khi NAOTA_STATE_DIR tạm đã đặt
+# main must load only after the temp NAOTA_STATE_DIR is in place.
+import main  # noqa: E402
 import resonance as R  # noqa: E402
 import resonance_store as RS  # noqa: E402
 
-_fails = []
+failures = []
 
 
 def check(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-FIX = json.loads(
-    (Path(ROOT) / 'tests' / 'fixtures' / 'resonance' / 'mvp_cases.json').read_text(encoding='utf-8')
-)
-PLAN = FIX['pilot']
-BRAIN = Path(tempfile.mkdtemp(prefix='brain-m5p-')).resolve()
-(BRAIN / 'Naota').mkdir(parents=True)
-(BRAIN / 'Naota' / 'resonance.json').write_text('{"enabled": true}', encoding='utf-8')
-KEY = main._brain_key(str(BRAIN))
-P = RS.Principal('agent', 'naota', KEY)
+fixture_path = Path(ROOT) / 'tests' / 'fixtures' / 'resonance' / 'mvp_cases.json'
+FIXTURE = json.loads(fixture_path.read_text(encoding='utf-8'))
+PLAN = FIXTURE['pilot']
+brain = Path(tempfile.mkdtemp(prefix='brain-m5p-')).resolve()
+(brain / 'Naota').mkdir(parents=True)
+(brain / 'Naota' / 'resonance.json').write_text('{"enabled": true}', encoding='utf-8')
+brain_key = main._brain_key(str(brain))
+agent = RS.Principal('agent', 'naota', brain_key)
 store = main._resonance_store()
-d0 = R.GoalDeps(
-    engine_factory=lambda s, t: (None, {'blocked': 'tạo mục tiêu không gọi model'}),
-    budget=R.CallBudget(0),
-    store=store,
+
+
+def no_model(s, t):
+    return None, {'blocked': 'tạo mục tiêu không gọi model'}
+
+
+request = {
+    'principal': agent,
+    'brain_root': brain_key,
+    'session_id': 'pilot5',
+    'message_id': 1,
+    'user_text': FIXTURE['goal']['user_text'],
+    'constraints': [],
+    'budget_calls': 8,
+    'proposal': dict(FIXTURE['goal']['proposal']),
+}
+forming = R.GoalDeps(engine_factory=no_model, budget=R.CallBudget(0), store=store)
+goal = asyncio.run(R.form_goal(R.message_ref('pilot5', 1), request, forming))
+# The pilot runs only the trial; the scheduler must not take a work pass of its own.
+store.clear_wake(agent, goal.id)
+deps = main._resonance_deps(brain_key)
+chosen_cases = {'cases': [case for case in FIXTURE['cases'] if case['id'] in PLAN['case_ids']]}
+
+started = time.time()
+result = asyncio.run(
+    R.compare_methods(goal.id, PLAN['baseline'], PLAN['candidate'], chosen_cases, deps)
 )
-g = asyncio.run(
-    R.form_goal(
-        R.message_ref('pilot5', 1),
-        {
-            'principal': P,
-            'brain_root': KEY,
-            'session_id': 'pilot5',
-            'message_id': 1,
-            'user_text': FIX['goal']['user_text'],
-            'constraints': [],
-            'budget_calls': 8,
-            'proposal': dict(FIX['goal']['proposal']),
-        },
-        d0,
+elapsed = round(time.time() - started, 1)
+after = store.get(agent, goal.id)
+trial_actions = [a for a in store.actions(agent, goal.id) if a['kind'] == 'trial']
+call_count = result['usage']['baseline']['calls'] + result['usage']['candidate']['calls']
+check(
+    'the trial is created inside the explore share, on the right revision',
+    result['created'] and result['revision'] == goal.revision,
+)
+check(
+    'at most 4 real model calls, exactly as many as charged to the budget',
+    call_count <= 4 and after.calls_used == call_count and len(trial_actions) == call_count,
+)
+owner_rows = [row for row in result['results'] if row['case_id'] == 'h2']
+check(
+    'the owner-graded case (h2) is not run and is unknown on both arms',
+    len(owner_rows) == 1
+    and owner_rows[0]['baseline'].get('skipped') is True
+    and owner_rows[0]['baseline']['verdict'] == owner_rows[0]['candidate']['verdict'] == 'unknown'
+    and not any(a['intent'].get('case_id') == 'h2' for a in trial_actions),
+)
+
+
+def file_hash(receipt):
+    return hashlib.sha256(Path(receipt['output_ref']).read_bytes()).hexdigest()
+
+
+for action in trial_actions:
+    receipt = action['receipt']
+    if receipt.get('status') != 'succeeded':
+        continue
+    engine_info = receipt.get('engine', {})
+    arm_case = f'{action["intent"].get("arm")}/{action["intent"].get("case_id")}'
+    check(
+        f'receipt {action["id"]} ({arm_case}): chosen provider, no tool calls, '
+        'hash matches the file on disk',
+        engine_info.get('provider') == engine_info.get('requested_provider')
+        and receipt.get('tool_calls_observed') == 0
+        and receipt.get('output_sha256') == file_hash(receipt),
     )
-)
-store.clear_wake(P, g.id)  # pilot chỉ chạy phép thử, không để scheduler làm lượt việc nào
-deps = main._resonance_deps(KEY)
-cases = {'cases': [c for c in FIX['cases'] if c['id'] in PLAN['case_ids']]}
-
-t0 = time.time()
-res = asyncio.run(R.compare_methods(g.id, PLAN['baseline'], PLAN['candidate'], cases, deps))
-secs = round(time.time() - t0, 1)
-g2 = store.get(P, g.id)
-trial_acts = [a for a in store.actions(P, g.id) if a['kind'] == 'trial']
-calls = res['usage']['baseline']['calls'] + res['usage']['candidate']['calls']
+readable = [bool(main._RESONANCE_EVIDENCE.valid(ref)) for ref in result['evidence_refs']]
+check('the trial evidence reads back from the real EvidenceStore', all(readable))
+check('the trial publishes nothing into the brain', not (brain / 'Inbox').exists())
+switched = R.effective_method(after) == PLAN['candidate']
 check(
-    'phép thử được tạo trong phần khám phá, đúng revision',
-    res['created'] and res['revision'] == g.revision,
+    'the method changes only when eligible',
+    switched == (result['verdict'] == 'eligible' and result['applied']),
 )
+stored_trials = store.experiments(agent, goal.id)
 check(
-    'tối đa 4 lượt gọi model thật, đúng bằng số lượt tính vào hạn mức',
-    calls <= 4 and g2.calls_used == calls and len(trial_acts) == calls,
-)
-h2 = [r for r in res['results'] if r['case_id'] == 'h2']
-check(
-    'tình huống chỉ người dùng chấm được (h2) không chạy, ghi unknown ở cả hai bên',
-    len(h2) == 1
-    and h2[0]['baseline'].get('skipped') is True
-    and h2[0]['baseline']['verdict'] == h2[0]['candidate']['verdict'] == 'unknown'
-    and not any(a['intent'].get('case_id') == 'h2' for a in trial_acts),
-)
-for a in trial_acts:
-    rc = a['receipt']
-    if rc.get('status') == 'succeeded':
-        check(
-            f"receipt {a['id']} ({a['intent'].get('arm')}/{a['intent'].get('case_id')}): đúng provider đã chọn, "
-            f"không gọi công cụ, hash khớp file trên đĩa",
-            rc.get('engine', {}).get('provider') == rc.get('engine', {}).get('requested_provider')
-            and rc.get('tool_calls_observed') == 0
-            and rc.get('output_sha256')
-            == hashlib.sha256(Path(rc['output_ref']).read_bytes()).hexdigest(),
-        )
-ev_ok = [bool(main._RESONANCE_EVIDENCE.valid(e)) for e in res['evidence_refs']]
-check('bằng chứng của phép thử đọc lại được từ EvidenceStore thật', all(ev_ok))
-check('phép thử không đăng gì vào brain', not (BRAIN / 'Inbox').exists())
-check(
-    'cách làm chỉ đổi khi eligible',
-    (R.effective_method(g2) == PLAN['candidate'])
-    == (res['verdict'] == 'eligible' and res['applied']),
-)
-check(
-    'kết quả phép thử được lưu (kể cả khi ứng viên thua)',
-    store.experiments(P, g.id) and store.experiments(P, g.id)[0]['verdict'] == res['verdict'],
+    'the trial result is stored (even when the candidate loses)',
+    stored_trials and stored_trials[0]['verdict'] == result['verdict'],
 )
 
 
-def _out(a):
-    rc = a['receipt']
+def output_text(action):
+    """The text a trial call wrote, or '' when there is none or it cannot be read."""
+    ref = action['receipt'].get('output_ref')
+    if not ref:
+        return ''
     try:
-        return Path(rc['output_ref']).read_text(encoding='utf-8') if rc.get('output_ref') else ''
+        return Path(ref).read_text(encoding='utf-8')
     except OSError:
         return ''
 
 
+def git_out(*args):
+    done = subprocess.run(['git', *args], cwd=str(ROOT), capture_output=True, text=True, timeout=10)
+    return done.stdout.strip()
+
+
 try:
-    head = subprocess.run(
-        ['git', 'rev-parse', 'HEAD'], cwd=str(ROOT), capture_output=True, text=True, timeout=10
-    ).stdout.strip()
-    dirty = bool(
-        subprocess.run(
-            ['git', 'status', '--porcelain', '--', 'server'],
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            timeout=10,
-        ).stdout.strip()
-    )
+    head = git_out('rev-parse', 'HEAD')
+    dirty = bool(git_out('status', '--porcelain', '--', 'server'))
 except Exception:  # noqa: BLE001
     head, dirty = '', None
-rep = {
+
+ARM_FIELDS = ('verdict', 'reason', 'skipped', 'output_sha256', 'error_code')
+
+
+def case_summary(row):
+    summary = {'case_id': row['case_id'], 'split': row['split']}
+    for arm in ('baseline', 'candidate'):
+        summary[arm] = {field: row[arm].get(field) for field in ARM_FIELDS}
+    return summary
+
+
+report = {
     'commit': head,
     'server_dirty': dirty,
-    'seconds': secs,
-    'engine': (trial_acts[0]['receipt'].get('engine') if trial_acts else None),
+    'seconds': elapsed,
+    'engine': trial_actions[0]['receipt'].get('engine') if trial_actions else None,
     'baseline': PLAN['baseline'],
     'candidate': PLAN['candidate'],
-    'verdict': res['verdict'],
-    'reason': res['reason'],
-    'applied': res['applied'],
-    'rubric_hash': res['rubric_hash'],
-    'usage': res['usage'],
-    'calls_used': g2.calls_used,
-    'budget_calls': g2.budget_calls,
-    'explore_used': g2.explore_used,
-    'results': [
-        {
-            'case_id': r['case_id'],
-            'split': r['split'],
-            **{
-                arm: {
-                    k: r[arm].get(k)
-                    for k in ('verdict', 'reason', 'skipped', 'output_sha256', 'error_code')
-                }
-                for arm in ('baseline', 'candidate')
-            },
-        }
-        for r in res['results']
-    ],
+    'verdict': result['verdict'],
+    'reason': result['reason'],
+    'applied': result['applied'],
+    'rubric_hash': result['rubric_hash'],
+    'usage': result['usage'],
+    'calls_used': after.calls_used,
+    'budget_calls': after.budget_calls,
+    'explore_used': after.explore_used,
+    'results': [case_summary(row) for row in result['results']],
     'outputs': [
         {
-            'case_id': a['intent'].get('case_id'),
-            'arm': a['intent'].get('arm'),
-            'method': a['intent'].get('method'),
-            'status': a['status'],
-            'usage': a['receipt'].get('usage'),
-            'text': _out(a),
+            'case_id': action['intent'].get('case_id'),
+            'arm': action['intent'].get('arm'),
+            'method': action['intent'].get('method'),
+            'status': action['status'],
+            'usage': action['receipt'].get('usage'),
+            'text': output_text(action),
         }
-        for a in trial_acts
+        for action in trial_actions
     ],
 }
-print(
-    'PILOT_REPORT '
-    + json.dumps(
-        {k: rep[k] for k in ('verdict', 'reason', 'applied', 'usage', 'results')},
-        ensure_ascii=False,
-    )[:3000]
-)
-outp = os.environ.get('NAOTA_RESONANCE_PILOT_OUT')
-if outp:
-    # ensure_ascii: đầu ra của model có thể có ký tự gạch dài, repo không cho ký tự đó xuất hiện nguyên dạng.
-    Path(outp).write_text(
-        json.dumps(rep, ensure_ascii=True, indent=2) + '\n', encoding='utf-8', newline='\n'
+headline = {key: report[key] for key in ('verdict', 'reason', 'applied', 'usage', 'results')}
+print('PILOT_REPORT ' + json.dumps(headline, ensure_ascii=False)[:3000])
+report_path = os.environ.get('NAOTA_RESONANCE_PILOT_OUT')
+if report_path:
+    # ensure_ascii: model output may hold a long dash, which the repo never allows verbatim.
+    Path(report_path).write_text(
+        json.dumps(report, ensure_ascii=True, indent=2) + '\n', encoding='utf-8', newline='\n'
     )
 
-if _fails:
-    print(f'\n{len(_fails)} FAIL:', _fails)
+if failures:
+    print(f'\n{len(failures)} FAIL:', failures)
     sys.exit(1)
 print('\nOK')

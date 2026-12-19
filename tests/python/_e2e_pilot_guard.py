@@ -1,23 +1,29 @@
-"""Safety gate of the Resonance end-to-end pilot (e2e review P1-2): the pilot only runs when it can
-PROVE that the brain uses a subscription login, with no route to a paid API or to an unapproved
-cloud provider.
+"""Safety gate for the Resonance end-to-end pilot (e2e review P1-2).
 
-Three layers, none of which calls a model:
-1. clean_env: the environment of the sandbox server, shaped like an ordinary user's Naota (drops
-   the variables of the Claude Code session that runs the runner, keys and provider selectors).
-2. scan_settings: looks through the Claude Code settings sources that the chat engine loads
-   (`setting_sources` user, project, local and managed) for `apiKeyHelper`, cloud credential
-   refresh commands, or an `env` that picks a key, provider or call route. Only key NAMES are
-   reported, never values. A file that cannot be read counts as a risk (fail closed).
-3. check_auth_status: reads `claude auth status --json`, run with the engine's own binary, cwd and
-   environment; it accepts only loggedIn, authMethod claude.ai, apiProvider firstParty and a
-   subscriptionType.
-Credential precedence: https://code.claude.com/docs/en/authentication#authentication-precedence"""
+The pilot may only run once it can PROVE the brain signs in with a subscription and has no way to
+reach a paid API or a cloud provider nobody approved. Three layers, none of them calls a model:
+
+1. clean_env builds the sandbox server's environment so it looks like a normal user's Naota: the
+   variables of the Claude Code session driving the runner, API keys and provider selectors go.
+2. scan_settings reads every Claude Code settings source the chat engine loads (`setting_sources`
+   user, project, local and managed) looking for `apiKeyHelper`, cloud credential refresh
+   commands, or an `env` block that selects a key, a provider or a call route. Only key NAMES are
+   reported, never their values, and a file that cannot be read is treated as risky.
+3. check_auth_status inspects `claude auth status --json`, produced with the engine's own binary,
+   working folder and environment. Accepted: loggedIn, authMethod claude.ai, apiProvider
+   firstParty, and some subscriptionType.
+
+Which credential wins when several exist:
+https://code.claude.com/docs/en/authentication#authentication-precedence
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
+import unicodedata
 from pathlib import Path
 
 DROP_PREFIXES = (
@@ -57,94 +63,114 @@ RISKY_ENV_PREFIXES = (
     'AZURE_',
 )
 
-
+# CLAUDE_CONFIG_DIR survives on purpose. Without it the process would fall back to the default
+# folder, a blank profile rather than the user's real Naota setup, and the auth check reads its
+# folder from this same environment.
 KEEP = ('CLAUDE_CONFIG_DIR',)
 
+_AUTH_FIELDS = ('loggedIn', 'authMethod', 'apiProvider', 'subscriptionType')
 
-# The user's Claude config dir variable is deliberately kept: dropping it would send the process
-# to the default dir, which is a clean profile and not the user's real Naota setup. The auth check
-# reads that same directory from this very environment.
+
+def _keeps_variable(name: str) -> bool:
+    upper = name.upper()
+    if upper in KEEP:
+        return True
+    return not upper.startswith(DROP_PREFIXES) and not upper.endswith(DROP_SUFFIXES)
+
+
 def clean_env(environ: dict) -> dict:
-    return {
-        key: val
-        for key, val in environ.items()
-        if key.upper() in KEEP
-        or (not key.upper().startswith(DROP_PREFIXES) and not key.upper().endswith(DROP_SUFFIXES))
-    }
+    return {name: value for name, value in environ.items() if _keeps_variable(name)}
+
+
+def _managed_folders() -> list:
+    """Where an administrator may drop Claude Code policy, per platform."""
+    program_files = os.environ.get('ProgramFiles', r'C:\Program Files')
+    program_data = os.environ.get('ProgramData', r'C:\ProgramData')
+    return [
+        Path(program_files) / 'ClaudeCode',
+        Path(program_data) / 'ClaudeCode',
+        Path('/Library/Application Support/ClaudeCode'),
+        Path('/etc/claude-code'),
+    ]
 
 
 def settings_paths(config_dir: Path, project_dir: Path) -> list:
-    out = [
-        Path(config_dir) / 'settings.json',
-        Path(config_dir) / 'settings.local.json',
-        Path(project_dir) / '.claude' / 'settings.json',
-        Path(project_dir) / '.claude' / 'settings.local.json',
+    user = Path(config_dir)
+    project = Path(project_dir) / '.claude'
+    local_files = [
+        user / 'settings.json',
+        user / 'settings.local.json',
+        project / 'settings.json',
+        project / 'settings.local.json',
     ]
-    for base in (
-        os.environ.get('ProgramFiles', r'C:\Program Files'),
-        os.environ.get('ProgramData', r'C:\ProgramData'),
-    ):
-        out.append(Path(base) / 'ClaudeCode' / 'managed-settings.json')
-    out += [
-        Path('/Library/Application Support/ClaudeCode/managed-settings.json'),
-        Path('/etc/claude-code/managed-settings.json'),
-    ]
-    return out
+    return local_files + [folder / 'managed-settings.json' for folder in _managed_folders()]
 
 
-# Reports which risky key NAMES exist, never any value.
+def _source_label(path: Path) -> str:
+    if path.parent.name in ('.claude', 'ClaudeCode'):
+        return path.name
+    return f'{path.parent.name}/{path.name}'
+
+
+def _is_risky_env_name(name) -> bool:
+    upper = str(name).upper()
+    return upper.startswith(RISKY_ENV_PREFIXES) or upper.endswith(DROP_SUFFIXES)
+
+
+def _risky_keys(path: Path) -> list:
+    """Names of the risky settings in one existing file; unreadable means risky."""
+    try:
+        doc = json.loads(path.read_text(encoding='utf-8') or '{}')
+        if not isinstance(doc, dict):
+            raise ValueError('không phải object')
+    except Exception:  # noqa: BLE001
+        return ['<không đọc được>']
+    found = sorted(name for name in RISKY_TOP if doc.get(name))
+    env_block = doc.get('env')
+    if not isinstance(env_block, dict):
+        env_block = {}
+    found += sorted(f'env.{name}' for name in env_block if _is_risky_env_name(name))
+    return found
+
+
 def scan_settings(paths) -> dict:
-    files, risky_any = [], False
-    for file_path in paths:
-        file_path = Path(file_path)
-        record = {
-            'source': file_path.name
-            if file_path.parent.name in ('.claude', 'ClaudeCode')
-            else f'{file_path.parent.name}/{file_path.name}',
-            'exists': file_path.is_file(),
-            'risky': [],
-        }
-        if file_path.is_file():
-            try:
-                doc = json.loads(file_path.read_text(encoding='utf-8') or '{}')
-                if not isinstance(doc, dict):
-                    raise ValueError('không phải object')
-            except Exception:  # noqa: BLE001
-                record['risky'] = ['<không đọc được>']
-            else:
-                record['risky'] = sorted(key for key in RISKY_TOP if doc.get(key))
-                env = doc.get('env') if isinstance(doc.get('env'), dict) else {}
-                record['risky'] += sorted(
-                    f'env.{key}'
-                    for key in env
-                    if str(key).upper().startswith(RISKY_ENV_PREFIXES)
-                    or str(key).upper().endswith(DROP_SUFFIXES)
-                )
-        risky_any = risky_any or bool(record['risky'])
-        files.append(record)
-    return {'files': files, 'risky': risky_any}
+    """List the risky key NAMES of each settings file. Values are never copied out."""
+    report = []
+    for raw in paths:
+        path = Path(raw)
+        exists = path.is_file()
+        report.append(
+            {
+                'source': _source_label(path),
+                'exists': exists,
+                'risky': _risky_keys(path) if exists else [],
+            }
+        )
+    return {'files': report, 'risky': any(entry['risky'] for entry in report)}
 
 
-# Only a Claude subscription login with the first-party provider is accepted.
 def check_auth_status(doc) -> tuple:
+    """Pass only a Claude subscription login on Anthropic's own provider."""
     if not isinstance(doc, dict):
         return False, 'không đọc được auth status'
+    method = doc.get('authMethod')
+    provider = doc.get('apiProvider')
     if doc.get('loggedIn') is not True:
-        return False, 'CLI chưa đăng nhập'
-    if doc.get('authMethod') != 'claude.ai':
-        return False, f"phương thức xác thực không phải gói thuê bao: {doc.get('authMethod')!r}"
-    if doc.get('apiProvider') != 'firstParty':
-        return False, f"nhà cung cấp không phải Anthropic gốc: {doc.get('apiProvider')!r}"
-    if not doc.get('subscriptionType'):
-        return False, 'không thấy loại gói thuê bao'
-    return True, ''
+        problem = 'CLI chưa đăng nhập'
+    elif method != 'claude.ai':
+        problem = f'phương thức xác thực không phải gói thuê bao: {method!r}'
+    elif provider != 'firstParty':
+        problem = f'nhà cung cấp không phải Anthropic gốc: {provider!r}'
+    elif not doc.get('subscriptionType'):
+        problem = 'không thấy loại gói thuê bao'
+    else:
+        return True, ''
+    return False, problem
 
 
 def auth_metadata(doc) -> dict:
-    doc = doc if isinstance(doc, dict) else {}
-    return {
-        key: doc.get(key) for key in ('loggedIn', 'authMethod', 'apiProvider', 'subscriptionType')
-    }
+    source = doc if isinstance(doc, dict) else {}
+    return {field: source.get(field) for field in _AUTH_FIELDS}
 
 
 MANAGED_DIR_NAMES = ('managed-settings.d',)
@@ -160,41 +186,37 @@ ANCILLARY_KEYS = (
 )
 
 
-# Admin-set settings the gate cannot evaluate (managed-settings.json and its drop-in folder):
-# their presence is reported and the run stops, listing short descriptions only.
+def _looks_managed(entry: Path) -> bool:
+    if not entry.is_file() or entry.name in ('settings.json', 'settings.local.json'):
+        return False
+    lowered = entry.name.lower()
+    return any(hint in lowered for hint in MANAGED_FILE_HINTS)
+
+
 def managed_sources(config_dir: Path, bases=None, registry=None) -> list:
-    hits = []
-    if bases is None:
-        bases = [
-            Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'ClaudeCode',
-            Path(os.environ.get('ProgramData', r'C:\ProgramData')) / 'ClaudeCode',
-            Path('/Library/Application Support/ClaudeCode'),
-            Path('/etc/claude-code'),
-        ]
-    for base_dir in bases:
-        base_dir = Path(base_dir)
-        if (base_dir / 'managed-settings.json').is_file():
-            hits.append(f'{base_dir.name}/managed-settings.json')
-        for doc in MANAGED_DIR_NAMES:
-            if (base_dir / doc).is_dir():
-                hits += [
-                    f'{base_dir.name}/{doc}/{child.name}'
-                    for child in sorted((base_dir / doc).glob('*.json'))
-                ] or [f'{base_dir.name}/{doc}/']
-    cfg = Path(config_dir)
-    if cfg.is_dir():
-        for child in sorted(cfg.iterdir()):
-            if (
-                child.is_file()
-                and child.name != 'settings.json'
-                and child.name != 'settings.local.json'
-                and any(h in child.name.lower() for h in MANAGED_FILE_HINTS)
-            ):
-                hits.append(f'config/{child.name}')
-    if registry is None:
-        registry = _registry_policy_keys()
-    hits += [f'registry:{key}' for key in registry]
-    return hits
+    """Administrator settings the gate has no way to judge (managed-settings.json, its drop-in
+    folder, policy-looking files, registry policy). Finding any stops the run; only short labels
+    are returned."""
+    found = []
+    for folder in map(Path, _managed_folders() if bases is None else bases):
+        if (folder / 'managed-settings.json').is_file():
+            found.append(f'{folder.name}/managed-settings.json')
+        for drop_in in MANAGED_DIR_NAMES:
+            drop_dir = folder / drop_in
+            if not drop_dir.is_dir():
+                continue
+            members = [
+                f'{folder.name}/{drop_in}/{child.name}' for child in sorted(drop_dir.glob('*.json'))
+            ]
+            found.extend(members or [f'{folder.name}/{drop_in}/'])
+    config = Path(config_dir)
+    if config.is_dir():
+        found.extend(
+            f'config/{entry.name}' for entry in sorted(config.iterdir()) if _looks_managed(entry)
+        )
+    policy_keys = _registry_policy_keys() if registry is None else registry
+    found.extend(f'registry:{key}' for key in policy_keys)
+    return found
 
 
 def _registry_policy_keys() -> list:
@@ -204,265 +226,248 @@ def _registry_policy_keys() -> list:
         import winreg
     except ImportError:
         return []
-    out = []
-    for hive, name in ((winreg.HKEY_LOCAL_MACHINE, 'HKLM'), (winreg.HKEY_CURRENT_USER, 'HKCU')):
+    subkey = r'SOFTWARE\Policies\ClaudeCode'
+    present = []
+    for hive, label in ((winreg.HKEY_LOCAL_MACHINE, 'HKLM'), (winreg.HKEY_CURRENT_USER, 'HKCU')):
         try:
-            winreg.CloseKey(winreg.OpenKey(hive, r'SOFTWARE\Policies\ClaudeCode'))
-            out.append(name + r'\SOFTWARE\Policies\ClaudeCode')
+            winreg.CloseKey(winreg.OpenKey(hive, subkey))
         except OSError:
-            pass
-    return out
+            continue
+        present.append(f'{label}\\{subkey}')
+    return present
 
 
-# Hooks, plugins, MCP and similar can start their own processes outside what the auth gate can
-# prove. The report names the keys found so the scope of the guarantee is clear.
 def ancillary_sources(paths) -> list:
-    out = []
-    for file_path in paths:
-        file_path = Path(file_path)
-        if not file_path.is_file():
+    """Settings (hooks, plugins, MCP servers...) that may launch processes of their own, outside
+    anything the auth gate can vouch for. Naming them keeps the guarantee honest about its scope."""
+    found = []
+    for raw in paths:
+        path = Path(raw)
+        if not path.is_file():
             continue
         try:
-            doc = json.loads(file_path.read_text(encoding='utf-8') or '{}')
+            doc = json.loads(path.read_text(encoding='utf-8') or '{}')
         except Exception:  # noqa: BLE001
             continue
-        if isinstance(doc, dict):
-            out += [
-                f'{file_path.parent.name}/{file_path.name}:{key}'
-                for key in ANCILLARY_KEYS
-                if doc.get(key)
-            ]
-    return out
-
-
-# Compares the engine the runtime WOULD resolve with the configuration the user approved; keys
-# missing from expected are not checked.
-def check_engines(resolved: dict, expected: dict) -> tuple:
-    for engine_role in ('main', 'aux'):
-        want = expected.get(engine_role)
-        if not want:
+        if not isinstance(doc, dict):
             continue
-        got = (resolved or {}).get(engine_role) or {}
-        for key in ('provider', 'model'):
-            if want.get(key) and got.get(key) != want[key]:
-                return False, f'{engine_role}.{key} là {got.get(key)!r}, đã duyệt {want[key]!r}'
-    if expected.get('claude_model') and (resolved or {}).get('claude_model') not in (
-        None,
-        '',
-        expected['claude_model'],
-    ):
+        prefix = f'{path.parent.name}/{path.name}'
+        found.extend(f'{prefix}:{key}' for key in ANCILLARY_KEYS if doc.get(key))
+    return found
+
+
+def check_engines(resolved: dict, expected: dict) -> tuple:
+    """Compare the engines the runtime WOULD pick with what the user approved. A key that the
+    approval leaves out is not checked."""
+    picked = resolved or {}
+    for slot in ('main', 'aux'):
+        approved = expected.get(slot)
+        if not approved:
+            continue
+        actual = picked.get(slot) or {}
+        for field in ('provider', 'model'):
+            if approved.get(field) and actual.get(field) != approved[field]:
+                return (
+                    False,
+                    f'{slot}.{field} là {actual.get(field)!r}, đã duyệt {approved[field]!r}',
+                )
+    approved_model = expected.get('claude_model')
+    if approved_model and picked.get('claude_model') not in (None, '', approved_model):
         return (
             False,
-            f"claude_model là {resolved.get('claude_model')!r}, đã duyệt {expected['claude_model']!r}",
+            f'claude_model là {resolved.get("claude_model")!r}, đã duyệt {approved_model!r}',
         )
     return True, ''
 
 
 def _date_re(ddmm: str):
-    import re
-
-    doc, m = ddmm.split('/')
-    return re.compile(rf'(?<!\d)0?{int(doc)}\s*/\s*0?{int(m)}(?!\d)')
+    day, month = ddmm.split('/')
+    return re.compile(rf'(?<!\d)0?{int(day)}\s*/\s*0?{int(month)}(?!\d)')
 
 
-# Each line must hold both the person and the deadline (day/month, optionally with year).
 def content_has_triples(text: str, triples) -> list:
-    text_lines = str(text or '').lower().splitlines()
-    miss = []
+    """Pairs (person, dd/mm) that no single line carries together; a year after the date is fine."""
+    lines = str(text or '').lower().splitlines()
+    missing = []
     for person, when in triples:
-        rx = _date_re(when)
-        if not any(
-            person.lower() in line_text and rx.search(line_text) for line_text in text_lines
-        ):
-            miss.append(f'{person} {when}')
-    return miss
+        due = _date_re(when)
+        name = person.lower()
+        if not any(name in line and due.search(line) for line in lines):
+            missing.append(f'{person} {when}')
+    return missing
 
 
-# The review wake-up must fall inside the window on BOTH ends relative to the reference time.
 def review_wake_ok(
     due_at: float, t_ref: float, min_s: float, max_s: float, tol: float = 300
 ) -> bool:
-    return (t_ref + min_s - tol) <= float(due_at) <= (t_ref + max_s + tol)
+    """The review wake-up must sit inside the allowed window, checked at BOTH ends."""
+    earliest = t_ref + min_s - tol
+    latest = t_ref + max_s + tol
+    return earliest <= float(due_at) <= latest
 
 
-# Split the product into units where task, person and deadline are judged together: each table
-# row, list item or line. Whole sections under one heading are NOT merged, otherwise several tasks
-# of one person would borrow a deadline from a different task.
+_BULLET = re.compile(r'^\s*(?:[-*+]|\d+[.)])\s+')
+_TABLE_RULE = re.compile(r'\|?[\s:|-]+\|?')
+_ANY_DATE = re.compile(r'(?<!\d)\d{1,2}\s*/\s*\d{1,2}(?!\d)')
+_FILLER_WORDS = {'hạn', 'chót', 'người', 'phụ', 'trách', 'việc', 'ngày', 'deadline', 'là', 'và'}
+
+
 def _units(text: str) -> list:
-    import re
+    """Cut the product into the pieces where task, person and deadline are read together: one
+    table row, one list item or one line. A whole section under a heading is never one piece,
+    or a person with several tasks could take a deadline from the wrong one."""
+    lines = str(text or '').splitlines()
+    units = []
+    block = []
 
-    text_lines = str(text or '').splitlines()
-    unit_list, current = [], []
-    bullet_re = re.compile(r'^\s*(?:[-*+]|\d+[.)])\s+')
+    def close_block():
+        if block:
+            units.append('\n'.join(block))
+            block.clear()
 
-    def flush():
-        if current:
-            unit_list.append('\n'.join(current))
-            current.clear()
-
-    for line_text in text_lines:
-        stripped = line_text.strip()
-        if not stripped:
-            flush()
-            continue
-        if stripped.startswith('|'):
-            flush()
-            if not re.fullmatch(r'\|?[\s:|-]+\|?', stripped):
-                unit_list.append(stripped)
-            continue
-        if stripped.startswith('#'):
-            flush()
-            current.append(line_text)
-            flush()
-            continue
-        if bullet_re.match(line_text) and not line_text.startswith((' ', '\t')):
-            flush()
-            current.append(line_text)
-            continue
-        if bullet_re.match(line_text) and current and not bullet_re.match(current[0]):
-            flush()
-        current.append(line_text)
-    flush()
-
-    return unit_list + [line_text.strip() for line_text in text_lines if line_text.strip()]
+    for line in lines:
+        body = line.strip()
+        if not body:
+            close_block()
+        elif body.startswith('|'):
+            close_block()
+            if not _TABLE_RULE.fullmatch(body):
+                units.append(body)
+        elif body.startswith('#'):
+            close_block()
+            units.append(line)
+        else:
+            bullet = _BULLET.match(line) is not None
+            if bullet and not line.startswith((' ', '\t')):
+                close_block()
+            elif bullet and block and not _BULLET.match(block[0]):
+                close_block()
+            block.append(line)
+    close_block()
+    return units + [line.strip() for line in lines if line.strip()]
 
 
 def _norm(s: str) -> str:
-    import unicodedata
-
     return unicodedata.normalize('NFC', str(s or '')).casefold()
 
 
-def _has_person(unit: str, person: str) -> bool:
-    import re
+def _name_pattern(person: str) -> str:
+    return r'(?<!\w)' + re.escape(_norm(person)) + r'(?!\w)'
 
-    return re.search(r'(?<!\w)' + re.escape(_norm(person)) + r'(?!\w)', _norm(unit)) is not None
+
+def _has_person(unit: str, person: str) -> bool:
+    return re.search(_name_pattern(person), _norm(unit)) is not None
 
 
 def _has_task(unit: str, item: dict) -> bool:
-    unit_text = _norm(unit)
-    return any(all(_norm(key) in unit_text for key in alt) for alt in item['task_keys'])
+    folded = _norm(unit)
+    return any(all(_norm(key) in folded for key in option) for option in item['task_keys'])
 
 
-# Only a REVIEW AID, not proof the content is right. A unit mentioning more than one person
-# cannot pin down a task/person/deadline relation, so it stays "unverified" for a human to read.
-def content_contract(text: str, items) -> dict:
-    import re
+def _leftover_words(unit: str, person: str) -> list:
+    """Words of a unit once the person's name, dates, digits and filler words are gone."""
+    without_name = re.sub(_name_pattern(person), ' ', _norm(unit))
+    plain = re.sub(r'[\W_\d]+', ' ', _ANY_DATE.sub(' ', without_name))
+    return [word for word in plain.split() if word not in _FILLER_WORDS]
 
-    unit_list = _units(text)
-    out, verdicts = [], []
-    for entry in items:
-        own_date = _date_re(entry['when'])
-        others = [other for other in items if other is not entry]
 
-        own_items = [
-            unit_text
-            for unit_text in unit_list
-            if _has_person(unit_text, entry['who'])
-            and not any(_has_person(unit_text, other['who']) for other in others)
-        ]
-        any_date = re.compile(r'(?<!\d)\d{1,2}\s*/\s*\d{1,2}(?!\d)')
-        filler = {'hạn', 'chót', 'người', 'phụ', 'trách', 'việc', 'ngày', 'deadline', 'là', 'và'}
-        if any(
-            own_date.search(_norm(unit_text)) and _has_task(unit_text, entry)
-            for unit_text in own_items
-        ):
-            val, why = (
-                'met',
-                'các cụm việc, người, hạn cùng nằm trong một đơn vị (chỉ báo, chưa phải nghiệm thu)',
-            )
-        elif not own_items:
-            if _has_person(text, entry['who']):
-                val, why = (
-                    'unverified',
-                    'có tên nhưng chỉ trong đơn vị nhắc nhiều người: không trích được quan hệ',
-                )
-            else:
-                val, why = 'not_met', 'không thấy tên người này ở đâu trong sản phẩm'
-        else:
-            hits = []
-            for unit_text in own_items:
-                norm_unit = _norm(unit_text)
-                rest = re.sub(
-                    r'(?<!\w)' + re.escape(_norm(entry['who'])) + r'(?!\w)', ' ', norm_unit
-                )
-                rest = [
-                    w
-                    for w in re.sub(r'[\W_\d]+', ' ', any_date.sub(' ', rest)).split()
-                    if w not in filler
-                ]
-                wrong_task = [other['who'] for other in others if _has_task(unit_text, other)]
-                if wrong_task:
-                    hits.append(
-                        (
-                            'not_met',
-                            'việc của người khác nằm ở đơn vị của người này: '
-                            + ', '.join(wrong_task),
-                        )
-                    )
-                elif (
-                    _has_task(unit_text, entry)
-                    and any_date.search(norm_unit)
-                    and not own_date.search(norm_unit)
-                ):
-                    hits.append(
-                        (
-                            'not_met',
-                            'đúng việc nhưng ghi một ngày khác hạn (hay hạn của người khác)',
-                        )
-                    )
-                elif own_date.search(norm_unit) and not _has_task(unit_text, entry):
-                    hits.append(
-                        ('unverified', 'có mô tả việc không khớp cụm đặc trưng nào')
-                        if rest
-                        else ('not_met', 'có người và hạn mà không có việc nào')
-                    )
-                else:
-                    hits.append(
-                        (
-                            'unverified',
-                            'không trích được việc hay hạn từ đơn vị của người này '
-                            '(tiêu đề, việc không kèm ngày)',
-                        )
-                    )
-            bad = [frame for frame in hits if frame[0] == 'not_met']
-            val, why = bad[0] if bad else hits[0]
-        out.append({'who': entry['who'], 'verdict': val, 'why': why})
-        verdicts.append(val)
-    overall = (
-        'met'
-        if verdicts and all(child == 'met' for child in verdicts)
-        else ('not_met' if 'not_met' in verdicts else 'unverified')
+def _judge_unit(unit: str, entry: dict, others: list, own_date) -> tuple:
+    folded = _norm(unit)
+    stolen = [other['who'] for other in others if _has_task(unit, other)]
+    if stolen:
+        return 'not_met', 'việc của người khác nằm ở đơn vị của người này: ' + ', '.join(stolen)
+    own_task = _has_task(unit, entry)
+    own_due = own_date.search(folded)
+    if own_task and _ANY_DATE.search(folded) and not own_due:
+        return 'not_met', 'đúng việc nhưng ghi một ngày khác hạn (hay hạn của người khác)'
+    if own_due and not own_task:
+        if _leftover_words(unit, entry['who']):
+            return 'unverified', 'có mô tả việc không khớp cụm đặc trưng nào'
+        return 'not_met', 'có người và hạn mà không có việc nào'
+    return (
+        'unverified',
+        'không trích được việc hay hạn từ đơn vị của người này (tiêu đề, việc không kèm ngày)',
     )
-    return {'verdict': overall, 'items': out}
 
 
-# Copy the product file byte for byte out of the pilot temp dir before cleanup, and verify the
-# copy's hash against the source.
+def _judge_person(text: str, units: list, entry: dict, items) -> tuple:
+    own_date = _date_re(entry['when'])
+    others = [other for other in items if other is not entry]
+    # Units that name this person and nobody else.
+    own_units = [
+        unit
+        for unit in units
+        if _has_person(unit, entry['who'])
+        and not any(_has_person(unit, other['who']) for other in others)
+    ]
+    if any(own_date.search(_norm(unit)) and _has_task(unit, entry) for unit in own_units):
+        return (
+            'met',
+            'các cụm việc, người, hạn cùng nằm trong một đơn vị (chỉ báo, chưa phải nghiệm thu)',
+        )
+    if not own_units:
+        if _has_person(text, entry['who']):
+            return (
+                'unverified',
+                'có tên nhưng chỉ trong đơn vị nhắc nhiều người: không trích được quan hệ',
+            )
+        return 'not_met', 'không thấy tên người này ở đâu trong sản phẩm'
+    findings = [_judge_unit(unit, entry, others, own_date) for unit in own_units]
+    failures = [finding for finding in findings if finding[0] == 'not_met']
+    return failures[0] if failures else findings[0]
+
+
+# Only a REVIEW AID, not proof the content is right: it flags likely gaps for a human. When one
+# unit names more than one person the task, person and deadline cannot be tied together, so that
+# person is left "unverified" for someone to read.
+def content_contract(text: str, items) -> dict:
+    units = _units(text)
+    results = []
+    for entry in items:
+        verdict, why = _judge_person(text, units, entry, items)
+        results.append({'who': entry['who'], 'verdict': verdict, 'why': why})
+    verdicts = [result['verdict'] for result in results]
+    if verdicts and all(verdict == 'met' for verdict in verdicts):
+        overall = 'met'
+    elif 'not_met' in verdicts:
+        overall = 'not_met'
+    else:
+        overall = 'unverified'
+    return {'verdict': overall, 'items': results}
+
+
+def _sha256_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def preserve_artifact(src: Path, target: Path) -> dict:
-    import hashlib
+    """Byte-for-byte copy of the product out of the pilot temp folder before it is cleaned up,
+    with the copy's hash checked against the original."""
     import shutil
 
-    src, target = Path(src), Path(target)
-    if not src.is_file():
+    source = Path(src)
+    copy = Path(target)
+    if not source.is_file():
         return {'saved': '', 'sha256': '', 'bytes': 0, 'ok': False}
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, target)
-    a = hashlib.sha256(src.read_bytes()).hexdigest()
-    base_dir = hashlib.sha256(target.read_bytes()).hexdigest()
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, copy)
+    original_hash = _sha256_of(source)
+    copy_hash = _sha256_of(copy)
     return {
-        'saved': target.name,
-        'sha256': base_dir,
-        'bytes': target.stat().st_size,
-        'ok': a == base_dir,
+        'saved': copy.name,
+        'sha256': copy_hash,
+        'bytes': copy.stat().st_size,
+        'ok': original_hash == copy_hash,
     }
 
 
-# Chat-turn ledger: reserve BEFORE each send and write to disk at once, so a fresh object (the
-# runner rebuilt) still sees turns already reserved.
 class TurnLedger:
+    """Chat-turn budget kept on disk. A turn is booked BEFORE sending and written immediately, so
+    a rebuilt runner (a new object) still sees what was already booked."""
+
     def __init__(self, path: Path, limit: int):
-        self.path, self.limit = Path(path), int(limit)
+        self.path = Path(path)
+        self.limit = int(limit)
 
     def entries(self) -> list:
         try:
@@ -471,51 +476,47 @@ class TurnLedger:
             return []
 
     def _write(self, row_list: list) -> None:
-        tmp = self.path.with_suffix('.tmp')
-        tmp.write_text(json.dumps(row_list, ensure_ascii=False), encoding='utf-8', newline='\n')
-        os.replace(tmp, self.path)
+        staging = self.path.with_suffix('.tmp')
+        staging.write_text(json.dumps(row_list, ensure_ascii=False), encoding='utf-8', newline='\n')
+        os.replace(staging, self.path)
 
     def reserve(self, label: str) -> bool:
-        row_list = self.entries()
-        if len(row_list) >= self.limit or any(
-            item_row.get('label') == label for item_row in row_list
-        ):
+        booked = self.entries()
+        full = len(booked) >= self.limit
+        if full or any(turn.get('label') == label for turn in booked):
             return False
-        row_list.append({'label': label, 'status': 'reserved'})
-        self._write(row_list)
+        booked.append({'label': label, 'status': 'reserved'})
+        self._write(booked)
         return True
 
     def settle(self, label: str, status: str) -> None:
-        row_list = self.entries()
-        for item_row in row_list:
-            if item_row.get('label') == label:
-                item_row['status'] = status
-        self._write(row_list)
+        booked = self.entries()
+        for turn in booked:
+            if turn.get('label') == label:
+                turn['status'] = status
+        self._write(booked)
 
     def used(self) -> int:
         return len(self.entries())
 
 
 def snapshot_files(root: Path, skip=('Naota',)) -> dict:
-    import hashlib
-
-    root = Path(root)
-    out = {}
-    for file_path in sorted(root.rglob('*')):
-        rel = file_path.relative_to(root).as_posix()
-        if not file_path.is_file() or rel.split('/', 1)[0] in skip:
-            continue
-        out[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
-    return out
+    base = Path(root)
+    hashes = {}
+    for path in sorted(base.rglob('*')):
+        relative = path.relative_to(base).as_posix()
+        top = relative.split('/', 1)[0]
+        if path.is_file() and top not in skip:
+            hashes[relative] = _sha256_of(path)
+    return hashes
 
 
-# Shows what a chat turn wrote to the brain even when the pilot stopped early.
 def snapshot_diff(before_snap: dict, after_snap: dict) -> dict:
+    """What a chat turn did to the brain, available even if the pilot stopped early."""
+    common = [key for key in after_snap if key in before_snap]
     return {
         'added': sorted(key for key in after_snap if key not in before_snap),
-        'changed': sorted(
-            key for key in after_snap if key in before_snap and after_snap[key] != before_snap[key]
-        ),
+        'changed': sorted(key for key in common if after_snap[key] != before_snap[key]),
         'removed': sorted(key for key in before_snap if key not in after_snap),
     }
 
@@ -523,19 +524,18 @@ def snapshot_diff(before_snap: dict, after_snap: dict) -> dict:
 SEARCH_TOOLS = ('ToolSearch', 'naota_search_tools')
 
 
-# Tool-search frames only, kept as recorded; no frame found just means the trace did not log one.
-def search_calls(tool_frames) -> list:
-    out = []
-    for frame in tool_frames or []:
-        blob = json.dumps(frame, ensure_ascii=False)
-        if any(n in blob for n in SEARCH_TOOLS):
-            out.append(frame)
-    return out
-
-
-def goal_tool_calls(tool_frames) -> list:
+def _frames_naming(tool_frames, names) -> list:
     return [
         frame
         for frame in tool_frames or []
-        if any(n in json.dumps(frame, ensure_ascii=False) for n in ('naota_goal', 'naota_task'))
+        if any(name in json.dumps(frame, ensure_ascii=False) for name in names)
     ]
+
+
+def search_calls(tool_frames) -> list:
+    """Tool-search frames exactly as recorded. An empty answer may just mean the trace had none."""
+    return _frames_naming(tool_frames, SEARCH_TOOLS)
+
+
+def goal_tool_calls(tool_frames) -> list:
+    return _frames_naming(tool_frames, ('naota_goal', 'naota_task'))

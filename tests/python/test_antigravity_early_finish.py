@@ -1,13 +1,13 @@
-"""An Antigravity turn closes on agy's result line, not on its exit.
+"""An Antigravity turn ends when agy prints its result line, not when the process exits.
 
     python tests/python/test_antigravity_early_finish.py
 
-agy 1.5.15 prints its `result` line and then spends 2-3 s shutting its language server down. The
-chat used to wait for that exit with the answer already in hand, so every Antigravity turn ended
-2-3 s late and text-to-speech waited with it. These tests run a fake agy (a Python child) with the
-real reader and check that the turn ends at the result line, that agy may still exit on its own,
-that one which never exits is stopped after the grace period, and that an error result still waits
-for the process as before."""
+After printing `result`, agy 1.5.15 needs another 2-3 s to shut its language server down. The
+chat used to sit through that shutdown although the answer had already arrived, so every
+Antigravity reply (and the speech read from it) came 2-3 s late. A Python child plays agy here,
+read by the real reader. The checks: the turn closes on the result line; agy may still exit by
+itself afterwards; an agy that never exits is stopped once the grace period runs out; and an
+error result keeps waiting for the process exactly as it did before."""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, suppress
 from unittest.mock import patch
 
 import antigravity_cli as agy_mod
@@ -25,43 +26,19 @@ import pytest
 import tien_trinh_nen
 
 
-def _line(ev):
-    return json.dumps(ev)
+def step_update(index, state, step_type, **fields):
+    return {
+        'event': 'step_update',
+        'step_update': {'step_index': index, 'state': state, 'step_type': step_type, **fields},
+    }
 
 
-TOOL_ACTIVE = {
-    'event': 'step_update',
-    'step_update': {
-        'step_index': 2,
-        'state': 'ACTIVE',
-        'step_type': 'tool',
-        'tool_name': 'run_command',
-        'tool_info': {'name': 'run_command', 'parameters': {'CommandLine': 'dir'}},
-    },
-}
-TOOL_DONE = {
-    'event': 'step_update',
-    'step_update': {
-        'step_index': 2,
-        'state': 'DONE',
-        'step_type': 'tool',
-        'tool_name': 'run_command',
-        'tool_info': {
-            'name': 'run_command',
-            'parameters': {'CommandLine': 'dir'},
-            'output': 'a.txt',
-        },
-    },
-}
-TEXT_LINE = {
-    'event': 'step_update',
-    'step_update': {
-        'step_index': 3,
-        'state': 'DONE',
-        'step_type': 'agent_response',
-        'text_delta': 'Done.',
-    },
-}
+DIR_CALL = {'name': 'run_command', 'parameters': {'CommandLine': 'dir'}}
+TOOL_ACTIVE = step_update(2, 'ACTIVE', 'tool', tool_name='run_command', tool_info=DIR_CALL)
+TOOL_DONE = step_update(
+    2, 'DONE', 'tool', tool_name='run_command', tool_info={**DIR_CALL, 'output': 'a.txt'}
+)
+TEXT_LINE = step_update(3, 'DONE', 'agent_response', text_delta='Done.')
 OK_LINE = {
     'event': 'result',
     'result': {
@@ -73,184 +50,198 @@ OK_LINE = {
 ERR_LINE = {'event': 'result', 'result': {'status': 'ERROR', 'error': {'message': 'boom'}}}
 
 
-# Fake agy: prints the given lines, then stays alive for `linger` seconds (its shutdown time).
-def _make_fake(lines, linger):
-    body = ''.join(f'print({_line(x)!r}, flush=True)\n' for x in lines)
-    return body + f'import time\ntime.sleep({linger})\n'
+def fake_agy(events, linger):
+    """Script for a stand-in agy: print each event as JSON, then take `linger` s to shut down."""
+    prints = [f'print({json.dumps(event)!r}, flush=True)\n' for event in events]
+    return ''.join(prints) + f'import time\ntime.sleep({linger})\n'
 
 
 @pytest.fixture
-def live_procs():
-    spawned_list = []
-    original = subprocess.Popen
+def children():
+    """Every Python child spawned by the engine; leftovers are reaped after the test."""
+    started = []
+    real_popen = subprocess.Popen
 
-    def spawn(*args, **kwargs):
-        proc = original(*args, **kwargs)
-        if args[0][0] == sys.executable:
-            spawned_list.append(proc)
-        return proc
+    def record(*popen_args, **popen_kwargs):
+        child = real_popen(*popen_args, **popen_kwargs)
+        if popen_args[0][0] == sys.executable:
+            started.append(child)
+        return child
 
-    with patch.object(agy_mod.subprocess, 'Popen', side_effect=spawn):
-        yield spawned_list
-    for proc in spawned_list:
-        if proc.poll() is None:
-            claude_cli._kill_tree(proc, grace_s=0.1)
-        proc.wait(timeout=5)
-
-
-def build_driver(tmp_path, child_code, tag='chat:early-test:1'):
-    agy_cli = agy_mod.AntigravityCLI(cwd=str(tmp_path), tag=tag)
-    agy_cli.cli_path = sys.executable
-    agy_cli.timeout = 30
-    agy_cli._build_args = lambda *a, **kw: [sys.executable, '-u', '-c', child_code]
-    agy_cli._chon_duong = lambda full: 'argv'
-    return agy_cli
+    with patch.object(agy_mod.subprocess, 'Popen', side_effect=record):
+        yield started
+    for child in started:
+        if child.poll() is None:
+            claude_cli._kill_tree(child, grace_s=0.1)
+        child.wait(timeout=5)
 
 
-async def wait_until(predicate, timeout=5):
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not predicate():
-        assert (
-            asyncio.get_running_loop().time() < deadline
-        ), 'Process did not reach the expected state'
+def make_engine(tmp_path, script, tag='chat:early-test:1'):
+    engine = agy_mod.AntigravityCLI(cwd=str(tmp_path), tag=tag)
+    engine.cli_path = sys.executable
+    engine.timeout = 30
+    engine._build_args = lambda *a, **kw: [sys.executable, '-u', '-c', script]
+    engine._chon_duong = lambda full: 'argv'
+    return engine
+
+
+async def poll_until(condition, timeout=5):
+    loop = asyncio.get_running_loop()
+    stop_at = loop.time() + timeout
+    while not condition():
+        assert loop.time() < stop_at, 'Process did not reach the expected state'
         await asyncio.sleep(0.02)
 
 
-async def drain(agy_cli):
-    return [event async for event in agy_cli.query('prompt')]
+async def run_turn(engine):
+    """Every event of one query, bounded so a hung reader fails the test."""
+
+    async def gather_events():
+        return [event async for event in engine.query('prompt')]
+
+    return await asyncio.wait_for(gather_events(), 10)
 
 
-def test_success_result_closes_the_turn_before_agy_exits(tmp_path, live_procs):
-    async def run_turn():
-        agy_cli = build_driver(
-            tmp_path, _make_fake([TOOL_ACTIVE, TOOL_DONE, TEXT_LINE, OK_LINE], linger=2.5)
-        )
-        started = time.monotonic()
-        collected = await asyncio.wait_for(drain(agy_cli), 10)
-        took = time.monotonic() - started
-        assert any(
-            evt.get('type') == 'final' and evt.get('content') == 'Done.' for evt in collected
-        ), collected
-        assert took < 2.0, f"the turn waited for agy's shutdown ({took:.2f}s)"
-        assert live_procs[0].poll() is None, 'agy must be left to exit on its own, not killed'
-        # The step is marked done with agy's own output, and the cached tokens are counted.
+def has_event(events, kind, content=None):
+    return any(
+        ev.get('type') == kind and (content is None or ev.get('content') == content)
+        for ev in events
+    )
 
-        assert any(
-            evt.get('type') == 'tool_result' and evt.get('content') == 'a.txt' for evt in collected
-        )
-        usage = [evt for evt in collected if evt.get('type') == 'usage']
+
+def run_patched(scenario, *extra_patches):
+    """Run an async scenario with every CLI feature probe answering no, plus any extra patch."""
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(agy_mod, 'co_co', return_value=False))
+        for extra in extra_patches:
+            stack.enter_context(extra)
+        asyncio.run(scenario())
+
+
+def test_success_result_closes_the_turn_before_agy_exits(tmp_path, children):
+    async def scenario():
+        script = fake_agy([TOOL_ACTIVE, TOOL_DONE, TEXT_LINE, OK_LINE], linger=2.5)
+        engine = make_engine(tmp_path, script)
+        began = time.monotonic()
+        events = await run_turn(engine)
+        elapsed = time.monotonic() - began
+        assert has_event(events, 'final', 'Done.'), events
+        assert elapsed < 2.0, f"the turn waited for agy's shutdown ({elapsed:.2f}s)"
+        agy = children[0]
+        assert agy.poll() is None, 'agy must be left to exit on its own, not killed'
+        # agy's own output closes the tool step, and cache-read tokens are reported.
+        assert has_event(events, 'tool_result', 'a.txt')
+        usage = [ev for ev in events if ev.get('type') == 'usage']
         assert usage and usage[0]['cached'] == 30
-        await wait_until(lambda: live_procs[0].poll() is not None, timeout=6)
-        assert live_procs[0].returncode == 0, 'agy exited on its own after its shutdown'
-        await wait_until(lambda: live_procs[0] not in claude_cli._ACTIVE_PROCS)
+        await poll_until(lambda: agy.poll() is not None, timeout=6)
+        assert agy.returncode == 0, 'agy exited on its own after its shutdown'
+        await poll_until(lambda: agy not in claude_cli._ACTIVE_PROCS)
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
-
-
-def test_agy_that_never_exits_is_stopped_after_the_grace(tmp_path, live_procs):
-    async def run_turn():
-        agy_cli = build_driver(tmp_path, _make_fake([TEXT_LINE, OK_LINE], linger=60))
-        collected = await asyncio.wait_for(drain(agy_cli), 10)
-        assert any(evt.get('type') == 'final' for evt in collected)
-        await wait_until(lambda: live_procs[0].poll() is not None, timeout=8)
-        await wait_until(lambda: live_procs[0] not in claude_cli._ACTIVE_PROCS)
-
-    with (
-        patch.object(agy_mod, 'co_co', return_value=False),
-        patch.object(agy_mod, 'EXIT_GRACE_S', 0.5),
-    ):
-        asyncio.run(run_turn())
+    run_patched(scenario)
 
 
-# A render started by agy in the background belongs to the owner: only agy itself is stopped.
-def test_the_grace_stops_agy_but_not_the_work_it_started(tmp_path, live_procs):
-    pid_path, alive_path = tmp_path / 'child.pid', tmp_path / 'child.alive'
-    child = f"import time; time.sleep(1.5); open({str(alive_path)!r}, 'w').write('alive'); time.sleep(30)"
-    child_code = (
-        'import subprocess, sys\n'
-        f"c = subprocess.Popen([sys.executable, '-c', {child!r}], stdin=subprocess.DEVNULL, "
-        'stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
-        f"open({str(pid_path)!r}, 'w').write(str(c.pid))\n"
-    ) + _make_fake([TEXT_LINE, OK_LINE], linger=60)
+def test_agy_that_never_exits_is_stopped_after_the_grace(tmp_path, children):
+    async def scenario():
+        events = await run_turn(make_engine(tmp_path, fake_agy([TEXT_LINE, OK_LINE], linger=60)))
+        assert has_event(events, 'final')
+        await poll_until(lambda: children[0].poll() is not None, timeout=8)
+        await poll_until(lambda: children[0] not in claude_cli._ACTIVE_PROCS)
 
-    async def run_turn():
-        agy_cli = build_driver(tmp_path, child_code)
-        collected = await asyncio.wait_for(drain(agy_cli), 10)
-        assert any(evt.get('type') == 'final' for evt in collected)
-        await wait_until(lambda: live_procs[0].poll() is not None, timeout=8)
-        await wait_until(alive_path.exists, timeout=8)
+    run_patched(scenario, patch.object(agy_mod, 'EXIT_GRACE_S', 0.5))
+
+
+def _force_kill(pid):
+    if sys.platform == 'win32':
+        subprocess.run(['taskkill', '/F', '/PID', str(pid)], capture_output=True)
+        return
+    import os
+    import signal
+
+    with suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+
+
+# Something agy launched in the background (a render, say) is the owner's work: the grace period
+# stops agy and nothing else.
+def test_the_grace_stops_agy_but_not_the_work_it_started(tmp_path, children):
+    pid_file = tmp_path / 'child.pid'
+    alive_marker = tmp_path / 'child.alive'
+    worker = (
+        'import time\n'
+        'time.sleep(1.5)\n'
+        f"open({str(alive_marker)!r}, 'w').write('alive')\n"
+        'time.sleep(30)\n'
+    )
+    launcher = (
+        'import subprocess\n'
+        'import sys\n'
+        f'worker = subprocess.Popen([sys.executable, "-c", {worker!r}], '
+        'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n'
+        f"open({str(pid_file)!r}, 'w').write(str(worker.pid))\n"
+    )
+    script = launcher + fake_agy([TEXT_LINE, OK_LINE], linger=60)
+
+    async def scenario():
+        events = await run_turn(make_engine(tmp_path, script))
+        assert has_event(events, 'final')
+        await poll_until(lambda: children[0].poll() is not None, timeout=8)
+        await poll_until(alive_marker.exists, timeout=8)
 
     try:
-        with (
-            patch.object(agy_mod, 'co_co', return_value=False),
-            patch.object(agy_mod, 'EXIT_GRACE_S', 0.3),
-        ):
-            asyncio.run(run_turn())
+        run_patched(scenario, patch.object(agy_mod, 'EXIT_GRACE_S', 0.3))
     finally:
-        if pid_path.exists():
-            child_pid = int(pid_path.read_text())
-            if sys.platform == 'win32':
-                subprocess.run(['taskkill', '/F', '/PID', str(child_pid)], capture_output=True)
-            else:
-                import os
-                import signal
-
-                try:
-                    os.kill(child_pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        if pid_file.exists():
+            _force_kill(int(pid_file.read_text()))
 
 
-def test_error_result_still_waits_for_the_process(tmp_path, live_procs):
-    async def run_turn():
-        agy_cli = build_driver(tmp_path, _make_fake([ERR_LINE], linger=0.8))
-        collected = await asyncio.wait_for(drain(agy_cli), 10)
-        assert (
-            live_procs[0].poll() is not None
-        ), 'an error turn reads stderr and the exit code first'
+def test_error_result_still_waits_for_the_process(tmp_path, children):
+    async def scenario():
+        events = await run_turn(make_engine(tmp_path, fake_agy([ERR_LINE], linger=0.8)))
+        exited = children[0].poll() is not None
+        assert exited, 'an error turn reads stderr and the exit code first'
         assert any(
-            evt.get('type') == 'error' and 'boom' in str(evt.get('content')) for evt in collected
-        ), collected
+            ev.get('type') == 'error' and 'boom' in str(ev.get('content')) for ev in events
+        ), events
 
-    with patch.object(agy_mod, 'co_co', return_value=False):
-        asyncio.run(run_turn())
-
-
-def test_is_success_result_shapes():
-    assert agy_mod.is_success_result(OK_LINE)
-    assert agy_mod.is_success_result({'type': 'result', 'status': 'success'})
-    assert agy_mod.is_success_result({'event': 'result', 'result': {}})
-    assert not agy_mod.is_success_result(ERR_LINE)
-    assert not agy_mod.is_success_result(TEXT_LINE)
-    assert not agy_mod.is_success_result({'_exit': 0})
-    assert not agy_mod.is_success_result(None)
+    run_patched(scenario)
 
 
-# Nothing noted for a tag means no waiting at all, and the wait is capped. A turn that ends in error
-# drops the note together with the rest of its bookkeeping.
-def test_adoption_waits_for_an_engine_still_exiting(monkeypatch):
+def test_which_result_lines_count_as_success():
+    is_success = agy_mod.is_success_result
+    assert is_success(OK_LINE)
+    assert is_success({'type': 'result', 'status': 'success'})
+    assert is_success({'event': 'result', 'result': {}})
+    assert not is_success(ERR_LINE)
+    assert not is_success(TEXT_LINE)
+    assert not is_success({'_exit': 0})
+    assert not is_success(None)
+
+
+def _timed_wait(tag, timeout):
+    began = time.monotonic()
+    tien_trinh_nen.wait_engine_exit(tag, timeout=timeout)
+    return time.monotonic() - began
+
+
+# A tag with nothing noted returns at once, the wait never runs past its cap, and a turn that
+# ends in error clears its note along with the rest of its bookkeeping.
+def test_adopting_work_waits_for_the_engine_to_exit(monkeypatch):
     monkeypatch.setattr(tien_trinh_nen, 'POSIX', True)
-    gone_flag = threading.Event()
-    tien_trinh_nen.note_engine_exiting('chat:wait-test:1', gone_flag)
-    threading.Timer(0.3, gone_flag.set).start()
-    started = time.monotonic()
-    tien_trinh_nen.wait_engine_exit('chat:wait-test:1', timeout=5)
-    assert gone_flag.is_set() and 0.2 < time.monotonic() - started < 3
 
-    started = time.monotonic()
-    tien_trinh_nen.wait_engine_exit('chat:wait-test:none', timeout=5)
-    assert time.monotonic() - started < 0.1
+    exited = threading.Event()
+    tien_trinh_nen.note_engine_exiting('chat:wait-test:1', exited)
+    threading.Timer(0.3, exited.set).start()
+    waited = _timed_wait('chat:wait-test:1', timeout=5)
+    assert exited.is_set() and 0.2 < waited < 3
+
+    assert _timed_wait('chat:wait-test:none', timeout=5) < 0.1
+
     tien_trinh_nen.note_engine_exiting('chat:wait-test:2', threading.Event())
-    started = time.monotonic()
-    tien_trinh_nen.wait_engine_exit('chat:wait-test:2', timeout=0.3)
-    assert time.monotonic() - started < 1.5
+    assert _timed_wait('chat:wait-test:2', timeout=0.3) < 1.5
 
     tien_trinh_nen.note_engine_exiting('chat:wait-test:3', threading.Event())
     tien_trinh_nen.bo_tag('chat:wait-test:3')
-    started = time.monotonic()
-    tien_trinh_nen.wait_engine_exit('chat:wait-test:3', timeout=5)
-    assert time.monotonic() - started < 0.1
+    assert _timed_wait('chat:wait-test:3', timeout=5) < 0.1
 
 
 if __name__ == '__main__':

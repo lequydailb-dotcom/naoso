@@ -1,23 +1,21 @@
-"""pytest hook file: lets `pytest tests/python/<file>` import the modules under server/.
+"""Only for running a pytest-style file by hand (`pytest tests/python/<file>`).
 
-CI does not use pytest. It runs each file as a plain script (`python tests/python/test_x.py`)
-because most files call `sys.exit()` at module level, which would abort pytest's collection step
-as soon as the first one is imported. Moving file by file to real pytest style is background work.
-
-Until then this file is enough for the files that ARE pytest-style: importing `_paths` puts
-server/ on sys.path and redirects the process temp folder to a private directory that is removed
-on exit.
+CI never calls pytest: it starts every test file as its own script, since many of them end in a
+module-level `sys.exit()` that would kill pytest while it is still collecting. Until those files
+are moved to pytest style, this hook gives the pytest-style ones what the scripts get for free:
+the `_paths` import puts server/ on sys.path and points the temp folder at a private directory
+that is cleaned up when the process ends.
 """
 
 import os
 
-import _paths
+from _paths import TEST_TMP
 
 
 def pytest_configure(config):
-    # Keep tmp_path inside the private temp folder, and shorter than pytest's default
-    # `pytest-of-<user>/pytest-N/`: on Windows without long paths, going past 260 characters
-    # makes file writes fail.
+    # An explicit --basetemp from the command line wins. Otherwise put tmp_path under the
+    # private folder with a one-letter name: pytest's own `pytest-of-<user>/pytest-N/` layout
+    # can push Windows paths past 260 characters, and then file writes fail.
     if config.option.basetemp:
         return
-    config.option.basetemp = os.path.join(_paths.TEST_TMP, 'p')
+    config.option.basetemp = os.path.join(TEST_TMP, 'p')

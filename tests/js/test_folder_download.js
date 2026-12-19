@@ -1,137 +1,163 @@
-/* A folder download says it is zipping until the download really starts.
+/* Downloading a folder shows a "zipping" note from the tap until the file actually arrives.
 
-       node tests/js/test_folder_download.js
+   Run: node tests/js/test_folder_download.js
 
-   The server builds the whole .zip before it sends the first byte, and until then the browser shows nothing: a big
-   folder looked like a lost tap for seconds or minutes. The toolbar button did say "Zipping", but only while the
-   folder was being measured, and on a phone that button sits inside a closed menu. Now one note covers the whole
-   wait, from every place that starts a folder download, and leaves when the server's marker cookie shows up.
+   Why: the server packs the entire .zip before sending anything, and the browser stays silent
+   meanwhile, so a large folder felt like the tap had been ignored for a long time. The old hint
+   lived on the toolbar button, covered only the measuring step, and is hidden in a closed menu on
+   a phone. The note checked here is shared by every entry point and is removed once the server
+   sets its marker cookie.
 
-   The note also carries a real percentage: the page asks the server how many bytes are zipped so far and draws that
-   against the measured size (section 7). */
+   While waiting, the note also shows a true percentage: the page polls the server for the bytes
+   packed so far and compares them with the measured folder size (part 7 below). */
 const fs = require('fs');
 const path = require('path');
-const ROOT = path.join(__dirname, '../..');
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
-let fails = 0;
-function check(name, ok, extra) {
-  console.log(
-    (ok ? 'ok   ' : 'FAIL ') +
-      name +
-      (!ok && extra !== undefined ? '  [' + String(extra).slice(0, 300) + ']' : ''),
-  );
-  if (!ok) fails++;
+const REPO = path.join(__dirname, '../..');
+const readRepoFile = (relPath) => fs.readFileSync(path.join(REPO, relPath), 'utf8');
+const FD = require(path.join(REPO, 'dashboard', 'folder-download.js'));
+
+const MB = 1048576;
+const ZIP_URL = '/files/zip?brain=b&path=x';
+
+let failures = 0;
+function check(label, passed, detail) {
+  let line = (passed ? 'ok   ' : 'FAIL ') + label;
+  if (!passed && detail !== undefined) line += '  [' + String(detail).slice(0, 300) + ']';
+  console.log(line);
+  if (!passed) failures++;
 }
 
-const FD = require(path.join(ROOT, 'dashboard', 'folder-download.js'));
+// i18n stand-in: the key, then the filled-in values as (name=value,...).
+function fakeTranslate(key, values) {
+  if (!values) return key;
+  const filled = Object.keys(values).map((name) => name + '=' + values[name]);
+  return key + '(' + filled.join(',') + ')';
+}
 
-// ---- a small page to run start() in ----
-function page(opt) {
-  opt = opt || {};
-  const nodes = {};
-  const doc = {
-    cookie: '',
-    body: {
-      appendChild(n) {
-        n.parentNode = doc.body;
-        nodes[n.id] = n;
-      },
-      removeChild(n) {
-        n.parentNode = null;
-        delete nodes[n.id];
-      },
+function fakeElement(tag) {
+  return {
+    tag,
+    attrs: {},
+    style: {},
+    kids: [],
+    textContent: '',
+    parentNode: null,
+    setAttribute(name, value) {
+      this.attrs[name] = value;
     },
-    getElementById: (id) => nodes[id] || null,
-    createElement: (tag) => ({
-      tag,
-      attrs: {},
-      style: {},
-      kids: [],
-      setAttribute(k, v) {
-        this.attrs[k] = v;
-      },
-      textContent: '',
-      parentNode: null,
-      appendChild(k) {
-        k.parentNode = this;
-        this.kids.push(k);
-      },
-    }),
+    appendChild(child) {
+      child.parentNode = this;
+      this.kids.push(child);
+    },
   };
+}
+
+const DESKTOP = {
+  userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+  platform: 'Linux',
+  maxTouchPoints: 0,
+};
+
+/* A pretend page for FD.start(). `server` drives the fake network and may be changed between
+   ticks (server.done is read on every progress question):
+     probe          JSON answer of the measuring request
+     badJson        the measuring answer is not JSON
+     fetchThrows    the measuring request fails
+     hold           promise the measuring request waits on
+     progressHold   promise each progress question waits on
+     progressThrows each progress question fails
+     confirm        false = the user answers No to the size question
+     navigator      replaces the desktop browser identity */
+function makePage(server = {}) {
+  const nodes = {};
+  const timers = [];
+  const navigations = [];
   const cookieWrites = [];
+  let cookieJar = '';
+
+  const body = {
+    appendChild(node) {
+      node.parentNode = body;
+      nodes[node.id] = node;
+    },
+    removeChild(node) {
+      node.parentNode = null;
+      delete nodes[node.id];
+    },
+  };
+  const doc = {
+    body,
+    getElementById: (id) => nodes[id] || null,
+    createElement: fakeElement,
+  };
   Object.defineProperty(doc, 'cookie', {
-    get: () => doc._cookie || '',
-    set: (v) => {
-      cookieWrites.push(v);
-      if (/Max-Age=0/.test(v)) doc._cookie = '';
+    get: () => cookieJar,
+    set(written) {
+      cookieWrites.push(written);
+      if (/Max-Age=0/.test(written)) cookieJar = '';
     },
   });
-  const timers = [];
+
   const win = {
-    navigator: opt.navigator || {
-      userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
-      platform: 'Linux',
-      maxTouchPoints: 0,
-    },
-    t: (k, v) =>
-      k +
-      (v
-        ? '(' +
-          Object.keys(v)
-            .map((x) => x + '=' + v[x])
-            .join(',') +
-          ')'
-        : ''),
+    navigator: server.navigator || DESKTOP,
+    t: fakeTranslate,
     alerts: [],
-    alert(m) {
-      win.alerts.push(m);
-    },
     confirms: [],
-    confirm(m) {
-      win.confirms.push(m);
-      return opt.confirm !== false;
-    },
-    fetch: async (url, init) => {
-      if (/[?&]progress=1/.test(url)) {
-        win.asked.push({ url, init });
-        if (opt.progressHold) await opt.progressHold;
-        if (opt.progressThrows) throw new Error('offline');
-        return { json: async () => ({ done: opt.done }) };
-      }
-      win.fetched.push(url);
-      if (opt.fetchThrows) throw new Error('offline');
-      if (opt.hold) await opt.hold;
-      return { json: async () => (opt.badJson ? Promise.reject(new Error('x')) : opt.probe) };
-    },
     fetched: [],
     asked: [],
+    alert(message) {
+      win.alerts.push(message);
+    },
+    confirm(message) {
+      win.confirms.push(message);
+      return server.confirm !== false;
+    },
+    async fetch(url, init) {
+      if (/[?&]progress=1/.test(url)) {
+        win.asked.push({ url, init });
+        if (server.progressHold) await server.progressHold;
+        if (server.progressThrows) throw new Error('offline');
+        return { json: async () => ({ done: server.done }) };
+      }
+      win.fetched.push(url);
+      if (server.fetchThrows) throw new Error('offline');
+      if (server.hold) await server.hold;
+      return {
+        json: async () => (server.badJson ? Promise.reject(new Error('x')) : server.probe),
+      };
+    },
     setInterval(fn, ms) {
       timers.push({ fn, ms, on: true });
       return timers.length;
     },
-    clearInterval(id) {
-      if (timers[id - 1]) timers[id - 1].on = false;
+    clearInterval(handle) {
+      const timer = timers[handle - 1];
+      if (timer) timer.on = false;
     },
   };
-  const went = [];
+
   return {
     doc,
     win,
-    timers,
-    went,
-    cookieWrites,
     nodes,
-    opt,
-    settle: () => new Promise((r) => setImmediate(r)),
-    tick() {
-      timers.filter((t) => t.on).forEach((t) => t.fn());
+    timers,
+    navigations,
+    cookieWrites,
+    server,
+    setCookies(text) {
+      cookieJar = text;
     },
+    // Fire every interval that is still running, once.
+    tick() {
+      for (const timer of timers.filter((t) => t.on)) timer.fn();
+    },
+    settle: () => new Promise((resolve) => setImmediate(resolve)),
     args(name) {
       return {
-        url: '/files/zip?brain=b&path=x',
+        url: ZIP_URL,
         name: name || 'Tai lieu',
-        go: (u) => went.push(u),
+        go: (url) => navigations.push(url),
         win,
         doc,
       };
@@ -139,398 +165,453 @@ function page(opt) {
   };
 }
 
-(async () => {
-  // ---- 1. the normal run ----
-  let p = page({ probe: { ok: true, files: 12, bytes: 5 * 1048576 } });
-  let res = await FD.start(p.args());
-  let note = p.nodes.dlNote;
+const tokenOf = (url) => (/&t=([a-z0-9]+)$/.exec(url || '') || [])[1] || '';
+
+// Pieces of the progress line inside the note, or null while the note is only text.
+function progressParts(note) {
+  const row = (note.kids || [])[0];
+  if (!row) return null;
+  const bar = row.kids[0];
+  return { line: row, bar, num: row.kids[1], fill: bar.kids[0] };
+}
+
+async function partNormalRun() {
+  const pg = makePage({ probe: { ok: true, files: 12, bytes: 5 * MB } });
+  const outcome = await FD.start(pg.args());
+  const note = pg.nodes.dlNote;
   check(
-    'the folder is measured first',
-    p.win.fetched.join() === '/files/zip?brain=b&path=x&probe=1',
-    p.win.fetched.join(),
+    'the folder size is asked for before anything else',
+    pg.win.fetched.join() === ZIP_URL + '&probe=1',
+    pg.win.fetched.join(),
   );
-  check('start() reports that the download was started', res === 'started', res);
+  check('start() answers "started"', outcome === 'started', outcome);
   check(
-    'a note is on the screen, a status for a screen reader',
+    'a status note appears that a screen reader announces',
     !!note && note.className === 'mp-toast dl-note' && note.attrs.role === 'status',
   );
   check(
-    'it names the folder, the number of files and the size',
+    'the note gives folder name, file count and size',
     note.textContent === 'cs.dl_zipping(ten=Tai lieu,so=12,mb=5.0)',
     note.textContent,
   );
-  const token = (/&t=([a-z0-9]+)$/.exec(p.went[0] || '') || [])[1] || '';
+  const token = tokenOf(pg.navigations[0]);
   check(
-    'the download is asked for once, with a token',
-    p.went.length === 1 &&
-      p.went[0].startsWith('/files/zip?brain=b&path=x&t=') &&
+    'the browser is sent to the download exactly once, carrying a token',
+    pg.navigations.length === 1 &&
+      pg.navigations[0].startsWith(ZIP_URL + '&t=') &&
       token.length === 8,
-    p.went.join(),
+    pg.navigations.join(),
   );
   check(
-    'the token is one the server accepts',
+    'the token fits the pattern the server checks',
     /^[a-z0-9]{4,16}$/.test(token) &&
-      /_ZIP_TOKEN_RE = re\.compile\(r"\[a-z0-9\]\{4,16\}"\)/.test(read('server/main.py')),
+      /_ZIP_TOKEN_RE = re\.compile\(r"\[a-z0-9\]\{4,16\}"\)/.test(readRepoFile('server/main.py')),
     token,
   );
   check(
-    'the page looks for the marker twice a second',
-    p.timers.length === 1 && p.timers[0].ms === 500,
+    'one watcher looks for the marker every half second',
+    pg.timers.length === 1 && pg.timers[0].ms === 500,
   );
-  p.tick();
-  check('the note stays while the server is still zipping', !!p.nodes.dlNote);
-  p.doc._cookie = 'other=1; ' + FD.cookieName(token) + '=1';
-  p.tick();
-  check('it leaves when the marker cookie shows up', !p.nodes.dlNote);
-  check('the watch stops', p.timers[0].on === false);
+  pg.tick();
+  check('no marker yet, so the note is still up', !!pg.nodes.dlNote);
+  pg.setCookies('other=1; ' + FD.cookieName(token) + '=1');
+  pg.tick();
+  check('the marker cookie arriving removes the note', !pg.nodes.dlNote);
+  check('the watcher is switched off', pg.timers[0].on === false);
   check(
-    'and the marker is cleared',
-    p.cookieWrites.length === 1 && p.cookieWrites[0] === 'jvdl_' + token + '=; Max-Age=0; path=/',
-    p.cookieWrites.join('|'),
+    'the marker cookie is expired again',
+    pg.cookieWrites.length === 1 && pg.cookieWrites[0] === 'jvdl_' + token + '=; Max-Age=0; path=/',
+    pg.cookieWrites.join('|'),
   );
+}
 
-  // ---- 2. the cookie test is exact ----
+function partCookieAndHelpers() {
   check(
-    'a cookie for another token does not count',
+    'a marker for a different token is ignored',
     !FD.hasCookie('jvdl_abc123456=1', 'abc12345') && !FD.hasCookie('xjvdl_abc12345=1', 'abc12345'),
   );
   check(
-    'a cookie anywhere in the list counts',
+    'the marker is found wherever it sits among the cookies',
     FD.hasCookie('a=1; jvdl_abc12345=1; b=2', 'abc12345') &&
       FD.hasCookie('jvdl_abc12345=1', 'abc12345'),
   );
   check(
-    'no cookies at all is a plain no',
+    'an empty or missing cookie string means no marker',
     !FD.hasCookie('', 'abc12345') && !FD.hasCookie(undefined, 'abc12345'),
   );
-  const tokens = Array.from({ length: 200 }, () => FD.newToken());
+  const samples = [];
+  for (let i = 0; i < 200; i++) samples.push(FD.newToken());
+  const misshapen = samples.find((t) => !/^[a-z0-9]{8}$/.test(t));
   check(
-    'every token has the shape the server accepts',
-    tokens.every((t) => /^[a-z0-9]{8}$/.test(t)),
-    tokens.find((t) => !/^[a-z0-9]{8}$/.test(t)),
+    'newToken() always gives eight lowercase letters or digits',
+    samples.every((t) => /^[a-z0-9]{8}$/.test(t)),
+    misshapen,
   );
   check(
-    'sizes read naturally',
+    'megabytes() prints sizes the way people read them',
     FD.megabytes(0) === '0.0' &&
-      FD.megabytes(5 * 1048576) === '5.0' &&
+      FD.megabytes(5 * MB) === '5.0' &&
       FD.megabytes(150000000) === '143' &&
       FD.megabytes('x') === '0.0',
   );
+}
 
-  // ---- 3. the ways it ends early ----
-  p = page({ probe: { ok: true, files: 0, bytes: 0 } });
-  res = await FD.start(p.args('Rong'));
+async function partEarlyEndings() {
+  let pg = makePage({ probe: { ok: true, files: 0, bytes: 0 } });
+  let outcome = await FD.start(pg.args('Rong'));
   check(
-    'an empty folder: said in words, no note left, nothing downloaded',
-    res === 'empty' &&
-      p.win.alerts.join() === 'cs.dl_empty(ten=Rong)' &&
-      !p.nodes.dlNote &&
-      p.went.length === 0,
-    res + ' ' + p.win.alerts.join(),
+    'empty folder: told in words, no note, no download',
+    outcome === 'empty' &&
+      pg.win.alerts.join() === 'cs.dl_empty(ten=Rong)' &&
+      !pg.nodes.dlNote &&
+      pg.navigations.length === 0,
+    outcome + ' ' + pg.win.alerts.join(),
   );
-  p = page({ probe: { error: 'Too big' } });
-  res = await FD.start(p.args());
-  check(
-    "the server's refusal is shown as it is",
-    res === 'error' && p.win.alerts.join() === 'Too big' && !p.nodes.dlNote && p.went.length === 0,
-  );
-  p = page({ fetchThrows: true });
-  res = await FD.start(p.args());
-  check(
-    'a network failure is said, no note left',
-    res === 'error' && p.win.alerts.join() === 'cs.dl_read_erroffline' && !p.nodes.dlNote,
-    p.win.alerts.join(),
-  );
-  p = page({ badJson: true });
-  res = await FD.start(p.args('X'));
-  check(
-    'an answer that is not JSON counts as an empty folder, as before',
-    res === 'empty' && p.win.alerts.join() === 'cs.dl_empty(ten=X)',
-  );
-  p = page({ probe: { ok: true, files: 900, bytes: 300 * 1048576 }, confirm: false });
-  res = await FD.start(p.args('Nang'));
-  check(
-    'a folder over 200 MB asks first, and No downloads nothing',
-    res === 'declined' &&
-      p.win.confirms.join() === 'cs.dl_confirm(ten=Nang,so=900,mb=300)' &&
-      p.went.length === 0 &&
-      !p.nodes.dlNote,
-    res + ' ' + p.win.confirms.join(),
-  );
-  p = page({ probe: { ok: true, files: 900, bytes: 300 * 1048576 } });
-  res = await FD.start(p.args('Nang'));
-  check('Yes downloads it', res === 'started' && p.went.length === 1 && !!p.nodes.dlNote);
-  p.nodes.dlNote.onclick();
-  check('a tap on the note puts it away', !p.nodes.dlNote && p.timers[0].on === false);
 
-  // ---- 4. two taps ----
-  let release;
-  const hold = new Promise((r) => {
-    release = r;
+  pg = makePage({ probe: { error: 'Too big' } });
+  outcome = await FD.start(pg.args());
+  check(
+    'a refusal from the server is shown word for word',
+    outcome === 'error' &&
+      pg.win.alerts.join() === 'Too big' &&
+      !pg.nodes.dlNote &&
+      pg.navigations.length === 0,
+  );
+
+  pg = makePage({ fetchThrows: true });
+  outcome = await FD.start(pg.args());
+  check(
+    'a dropped connection is reported and leaves no note',
+    outcome === 'error' && pg.win.alerts.join() === 'cs.dl_read_erroffline' && !pg.nodes.dlNote,
+    pg.win.alerts.join(),
+  );
+
+  pg = makePage({ badJson: true });
+  outcome = await FD.start(pg.args('X'));
+  check(
+    'an answer that cannot be parsed is treated as an empty folder, unchanged behaviour',
+    outcome === 'empty' && pg.win.alerts.join() === 'cs.dl_empty(ten=X)',
+  );
+
+  const bigFolder = { ok: true, files: 900, bytes: 300 * MB };
+  pg = makePage({ probe: bigFolder, confirm: false });
+  outcome = await FD.start(pg.args('Nang'));
+  check(
+    'past 200 MB the user is asked, and answering No stops it',
+    outcome === 'declined' &&
+      pg.win.confirms.join() === 'cs.dl_confirm(ten=Nang,so=900,mb=300)' &&
+      pg.navigations.length === 0 &&
+      !pg.nodes.dlNote,
+    outcome + ' ' + pg.win.confirms.join(),
+  );
+
+  pg = makePage({ probe: bigFolder });
+  outcome = await FD.start(pg.args('Nang'));
+  check(
+    'answering Yes goes ahead',
+    outcome === 'started' && pg.navigations.length === 1 && !!pg.nodes.dlNote,
+  );
+  pg.nodes.dlNote.onclick();
+  check('tapping the note dismisses it', !pg.nodes.dlNote && pg.timers[0].on === false);
+}
+
+async function partDoubleTap() {
+  let releaseProbe;
+  const probeGate = new Promise((resolve) => {
+    releaseProbe = resolve;
   });
-  p = page({ probe: { ok: true, files: 3, bytes: 1048576 }, hold });
-  const first = FD.start(p.args());
+  const pg = makePage({ probe: { ok: true, files: 3, bytes: MB }, hold: probeGate });
+  const firstTap = FD.start(pg.args());
   await Promise.resolve();
   check(
-    'the note is up while the folder is being measured',
-    !!p.nodes.dlNote && p.nodes.dlNote.textContent === 'cs.fm_zipping',
+    'the note is already showing during the size check',
+    !!pg.nodes.dlNote && pg.nodes.dlNote.textContent === 'cs.fm_zipping',
   );
-  const second = await FD.start(p.args());
+  const secondTap = await FD.start(pg.args());
   check(
-    'a second tap during the measuring does nothing',
-    second === 'busy' && p.win.fetched.length === 1,
+    'tapping again during the size check is ignored',
+    secondTap === 'busy' && pg.win.fetched.length === 1,
   );
-  release();
-  check('the first one goes on', (await first) === 'started' && p.went.length === 1);
-  const third = await FD.start(p.args('Khac'));
+  releaseProbe();
   check(
-    'a new download after that takes over the note',
-    third === 'started' &&
-      p.went.length === 2 &&
-      p.timers[0].on === false &&
-      p.timers[1].on === true &&
-      p.nodes.dlNote.textContent === 'cs.dl_zipping(ten=Khac,so=3,mb=1.0)',
-    p.nodes.dlNote && p.nodes.dlNote.textContent,
+    'the first tap still finishes',
+    (await firstTap) === 'started' && pg.navigations.length === 1,
   );
-  p.nodes.dlNote.onclick();
+  const laterTap = await FD.start(pg.args('Khac'));
+  check(
+    'a later download replaces the note and its watcher',
+    laterTap === 'started' &&
+      pg.navigations.length === 2 &&
+      pg.timers[0].on === false &&
+      pg.timers[1].on === true &&
+      pg.nodes.dlNote.textContent === 'cs.dl_zipping(ten=Khac,so=3,mb=1.0)',
+    pg.nodes.dlNote && pg.nodes.dlNote.textContent,
+  );
+  pg.nodes.dlNote.onclick();
+}
 
-  // ---- 5. it never stays for good ----
+// Run body() with Date.now frozen at a clock the caller moves forward with clock.advance(ms).
+async function withFakeClock(body) {
   const realNow = Date.now;
-  p = page({ probe: { ok: true, files: 3, bytes: 1048576 } });
-  await FD.start(p.args());
-  let now = realNow();
-  Date.now = () => now;
-  now += 9 * 60 * 1000;
-  p.tick();
-  check('nine minutes without the marker: still waiting', !!p.nodes.dlNote);
-  now += 2 * 60 * 1000;
-  p.tick();
-  check('after ten minutes the note leaves on its own', !p.nodes.dlNote);
-  Date.now = realNow;
-  p = page({
-    probe: { ok: true, files: 3, bytes: 1048576 },
+  const clock = { at: realNow() };
+  clock.advance = (ms) => {
+    clock.at += ms;
+  };
+  Date.now = () => clock.at;
+  try {
+    await body(clock);
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+async function partTimeouts() {
+  const smallFolder = { ok: true, files: 3, bytes: MB };
+  let pg = makePage({ probe: smallFolder });
+  await FD.start(pg.args());
+  await withFakeClock((clock) => {
+    clock.advance(9 * 60 * 1000);
+    pg.tick();
+    check('after nine minutes with no marker the note still waits', !!pg.nodes.dlNote);
+    clock.advance(2 * 60 * 1000);
+    pg.tick();
+    check('past ten minutes the note gives up by itself', !pg.nodes.dlNote);
+  });
+
+  pg = makePage({
+    probe: smallFolder,
     navigator: {
       userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',
       platform: 'iPhone',
       maxTouchPoints: 5,
     },
   });
-  await FD.start(p.args());
-  now = realNow();
-  Date.now = () => now;
-  now += 3000;
-  p.tick();
-  const at3 = !!p.nodes.dlNote;
-  now += 2000;
-  p.tick();
+  await FD.start(pg.args());
+  await withFakeClock((clock) => {
+    clock.advance(3000);
+    pg.tick();
+    const upAfterThreeSeconds = !!pg.nodes.dlNote;
+    clock.advance(2000);
+    pg.tick();
+    check(
+      'on iPhone the .zip opens over the app, so the note lasts only a few seconds',
+      upAfterThreeSeconds && !pg.nodes.dlNote,
+    );
+  });
   check(
-    'on an iPhone, where the .zip opens in a window over the app, it stays a few seconds only',
-    at3 && !p.nodes.dlNote,
-  );
-  Date.now = realNow;
-  check(
-    'an iPad that says it is a Mac is told apart from a real Mac',
+    'an iPad posing as a Mac is still recognised, a real Mac is not',
     FD.isIOS({ userAgent: 'Macintosh', platform: 'MacIntel', maxTouchPoints: 5 }) &&
       !FD.isIOS({ userAgent: 'Macintosh', platform: 'MacIntel', maxTouchPoints: 0 }) &&
       !FD.isIOS(undefined),
   );
+}
 
-  // ---- 6. the wiring ----
-  const con = read('dashboard/console.js');
+function partWiring() {
+  const consoleJs = readRepoFile('dashboard/console.js');
   check(
-    'console.js hands every folder download to the lazy file',
+    'console.js routes every folder download through the lazy-loaded file',
     /const _dlFolder = \((\w+), (\w+)\) =>\s*_goiNhom\(['"]folderdl['"], \(\) =>\s*window\.NaotaFolderDownload\.start\(\{ url: _dlZipUrl\(\1\), name: \2, go: _dlGo \}\),?\s*\);/.test(
-      con,
+      consoleJs,
     ),
   );
-  check(
-    'the toolbar button no longer swaps its own text',
+  const toolbarUsesEntry =
     /el\.querySelector\(['"]#fmZipCur['"]\)\.onclick = \(\) => _dlFolder\(cur, cur\.split\(['"]\/['"]\)\.pop\(\) \|\| ['"]brain['"]\);/.test(
-      con,
-    ) && !/textContent = window\.t\(['"]cs\.fm_zipping['"]\)/.test(con),
-  );
+      consoleJs,
+    );
+  const toolbarSwapsText = /textContent = window\.t\(['"]cs\.fm_zipping['"]\)/.test(consoleJs);
   check(
-    'the folder row and the Vault tree use the same entry',
-    (con.match(/_dlFolder\((\w+), (\w+)\.name\)/g) || []).length >= 2,
+    'the toolbar button stopped rewriting its own label',
+    toolbarUsesEntry && !toolbarSwapsText,
   );
-  const html = read('dashboard/index.html');
-  const lazy = JSON.parse(
-    (html.match(/<script id="naota-lazy" type="application\/json">([\s\S]*?)<\/script>/) ||
-      [])[1] || '{}',
+  const entryCalls = consoleJs.match(/_dlFolder\((\w+), (\w+)\.name\)/g) || [];
+  check('the folder row and the Vault tree call the same entry', entryCalls.length >= 2);
+
+  const indexHtml = readRepoFile('dashboard/index.html');
+  const lazyBlock = indexHtml.match(
+    /<script id="naota-lazy" type="application\/json">([\s\S]*?)<\/script>/,
   );
+  const lazyGroups = JSON.parse((lazyBlock || [])[1] || '{}');
   check(
-    'the file is a lazy group, not start-up code',
-    (lazy.folderdl || []).join() === '/static/folder-download.js?v=1' &&
-      !/<script[^>]*folder-download\.js/.test(html),
+    'folder-download.js loads on demand, not at start-up',
+    (lazyGroups.folderdl || []).join() === '/static/folder-download.js?v=1' &&
+      !/<script[^>]*folder-download\.js/.test(indexHtml),
   );
-  const css = read('dashboard/console.css');
+  const consoleCss = readRepoFile('dashboard/console.css');
   check(
-    'the note can be tapped, and shows a turning ring',
-    /\.mp-toast\.dl-note \{[^}]*pointer-events: auto;/.test(css) &&
-      /\.mp-toast\.dl-note::before \{[^}]*animation: dlSpin/.test(css),
+    'the note takes taps and has a spinning ring',
+    /\.mp-toast\.dl-note \{[^}]*pointer-events: auto;/.test(consoleCss) &&
+      /\.mp-toast\.dl-note::before \{[^}]*animation: dlSpin/.test(consoleCss),
   );
   for (const lang of ['vi', 'en']) {
-    const d = JSON.parse(read('dashboard/i18n/' + lang + '.json'));
-    const s = d['cs.dl_zipping'] || '';
+    const dictionary = JSON.parse(readRepoFile('dashboard/i18n/' + lang + '.json'));
+    const text = dictionary['cs.dl_zipping'] || '';
     check(
-      "the note's text is in the " + lang + ' dictionary, with its three blanks',
-      ['{ten}', '{so}', '{mb}'].every((k) => s.includes(k)) &&
-        s.length <= 100 &&
-        !!d['cs.fm_zipping'],
-      s,
+      lang + ' dictionary has the note text with all three placeholders',
+      ['{ten}', '{so}', '{mb}'].every((slot) => text.includes(slot)) &&
+        text.length <= 100 &&
+        !!dictionary['cs.fm_zipping'],
+      text,
     );
   }
+  return consoleCss;
+}
 
-  // ---- 7. a real percentage while the server zips ----
-  const parts = (n) => {
-    const line = (n.kids || [])[0];
-    return line ? { line, bar: line.kids[0], num: line.kids[1], fill: line.kids[0].kids[0] } : null;
-  };
-  p = page({ probe: { ok: true, files: 4, bytes: 200 * 1000 } });
-  await FD.start(p.args());
-  const tk = (/&t=([a-z0-9]+)$/.exec(p.went[0]) || [])[1];
-  note = p.nodes.dlNote;
+// One watcher tick, then let the pretend network answer.
+async function tickAndSettle(pg) {
+  pg.tick();
+  await pg.settle();
+}
+
+async function partProgress(consoleCss) {
+  const folder = { ok: true, files: 4, bytes: 200 * 1000 };
+  let pg = makePage({ probe: folder });
+  await FD.start(pg.args());
+  const token = tokenOf(pg.navigations[0]);
+  const note = pg.nodes.dlNote;
   check(
-    'before the first count the note is only its text',
-    parts(note) === null && p.win.asked.length === 0,
+    'until a count arrives the note holds just its text',
+    progressParts(note) === null && pg.win.asked.length === 0,
   );
-  p.opt.done = null;
-  p.tick();
-  await p.settle();
+
+  pg.server.done = null;
+  await tickAndSettle(pg);
   check(
-    'each look for the marker also asks how far the zipping is, under the same token',
-    p.win.asked.length === 1 &&
-      p.win.asked[0].url === '/files/zip?brain=b&path=x&progress=1&t=' + tk,
-    (p.win.asked[0] || {}).url,
-  );
-  check(
-    'the question is never answered from a cache',
-    p.win.asked[0].init && p.win.asked[0].init.cache === 'no-store',
-  );
-  check('no count from the server: still no bar', parts(note) === null);
-  p.opt.done = 50 * 1000;
-  p.tick();
-  await p.settle();
-  let pr = parts(note);
-  check(
-    'the first count draws a bar and its number',
-    !!pr &&
-      pr.line.className === 'dl-prog' &&
-      pr.bar.className === 'dl-bar' &&
-      pr.num.className === 'dl-pct' &&
-      pr.num.textContent === '25%' &&
-      pr.fill.style.width === '25%',
-    pr && pr.num.textContent,
+    'every marker check also asks for progress, with the same token',
+    pg.win.asked.length === 1 && pg.win.asked[0].url === ZIP_URL + '&progress=1&t=' + token,
+    (pg.win.asked[0] || {}).url,
   );
   check(
-    'the bar says its value to a screen reader, the number is not read twice',
-    !!pr &&
-      pr.bar.attrs.role === 'progressbar' &&
-      pr.bar.attrs['aria-valuenow'] === '25' &&
-      pr.bar.attrs['aria-valuemin'] === '0' &&
-      pr.bar.attrs['aria-valuemax'] === '100' &&
-      pr.num.attrs['aria-hidden'] === 'true',
+    'progress is always fetched fresh, never from cache',
+    pg.win.asked[0].init && pg.win.asked[0].init.cache === 'no-store',
+  );
+  check('server has no count yet: no bar drawn', progressParts(note) === null);
+
+  pg.server.done = 50 * 1000;
+  await tickAndSettle(pg);
+  const first = progressParts(note);
+  check(
+    'the first count adds a bar plus a number',
+    !!first &&
+      first.line.className === 'dl-prog' &&
+      first.bar.className === 'dl-bar' &&
+      first.num.className === 'dl-pct' &&
+      first.num.textContent === '25%' &&
+      first.fill.style.width === '25%',
+    first && first.num.textContent,
   );
   check(
-    'the text stays above the bar',
+    'screen readers get the bar value once, the visible number is hidden from them',
+    !!first &&
+      first.bar.attrs.role === 'progressbar' &&
+      first.bar.attrs['aria-valuenow'] === '25' &&
+      first.bar.attrs['aria-valuemin'] === '0' &&
+      first.bar.attrs['aria-valuemax'] === '100' &&
+      first.num.attrs['aria-hidden'] === 'true',
+  );
+  check(
+    'the note text is kept above the bar',
     note.textContent === 'cs.dl_zipping(ten=Tai lieu,so=4,mb=0.2)',
     note.textContent,
   );
-  p.opt.done = 133333;
-  p.tick();
-  await p.settle();
+
+  pg.server.done = 133333;
+  await tickAndSettle(pg);
   check(
-    'it follows the count, rounded down',
-    parts(note).num.textContent === '66%' &&
-      parts(note).fill.style.width === '66%' &&
+    'the bar tracks the count, rounding down',
+    progressParts(note).num.textContent === '66%' &&
+      progressParts(note).fill.style.width === '66%' &&
       note.kids.length === 1,
-    parts(note).num.textContent,
+    progressParts(note).num.textContent,
   );
-  p.opt.done = 90 * 1000;
-  p.tick();
-  await p.settle();
-  check('the number never goes back', parts(note).num.textContent === '66%');
-  p.opt.done = null;
-  p.tick();
-  await p.settle();
+  pg.server.done = 90 * 1000;
+  await tickAndSettle(pg);
+  check('a lower count never moves the number back', progressParts(note).num.textContent === '66%');
+  pg.server.done = null;
+  await tickAndSettle(pg);
   check(
-    'the count gone (the .zip is ready): the last number stays',
-    parts(note).num.textContent === '66%',
+    'once the count disappears (zip finished) the last number is kept',
+    progressParts(note).num.textContent === '66%',
   );
-  p.opt.done = 999 * 1000;
-  p.tick();
-  await p.settle();
+  pg.server.done = 999 * 1000;
+  await tickAndSettle(pg);
   check(
-    'a folder that grew since it was measured stops at 100%',
-    parts(note).num.textContent === '100%' && parts(note).bar.attrs['aria-valuenow'] === '100',
+    'a folder that grew after measuring is capped at 100%',
+    progressParts(note).num.textContent === '100%' &&
+      progressParts(note).bar.attrs['aria-valuenow'] === '100',
   );
-  const askedBefore = p.win.asked.length;
-  p.doc._cookie = FD.cookieName(tk) + '=1';
-  p.tick();
-  await p.settle();
+  const questionsSoFar = pg.win.asked.length;
+  pg.setCookies(FD.cookieName(token) + '=1');
+  await tickAndSettle(pg);
   check(
-    'when the download starts the note leaves and the asking stops',
-    !p.nodes.dlNote && p.win.asked.length === askedBefore,
+    'the download starting removes the note and ends the polling',
+    !pg.nodes.dlNote && pg.win.asked.length === questionsSoFar,
   );
-  p.tick();
-  await p.settle();
-  check('nothing is asked after that', p.win.asked.length === askedBefore);
+  await tickAndSettle(pg);
+  check('no more questions afterwards', pg.win.asked.length === questionsSoFar);
 
-  p = page({ probe: { ok: true, files: 4, bytes: 200 * 1000 }, progressThrows: true });
-  await FD.start(p.args());
-  p.tick();
-  await p.settle();
-  p.tick();
-  await p.settle();
+  pg = makePage({ probe: folder, progressThrows: true });
+  await FD.start(pg.args());
+  await tickAndSettle(pg);
+  await tickAndSettle(pg);
   check(
-    'a failed question is silent and asked again on the next look',
-    p.win.asked.length === 2 &&
-      !!p.nodes.dlNote &&
-      parts(p.nodes.dlNote) === null &&
-      p.win.alerts.length === 0,
+    'a failed progress question stays quiet and is retried on the next tick',
+    pg.win.asked.length === 2 &&
+      !!pg.nodes.dlNote &&
+      progressParts(pg.nodes.dlNote) === null &&
+      pg.win.alerts.length === 0,
   );
-  p.nodes.dlNote.onclick();
+  pg.nodes.dlNote.onclick();
 
-  let let2;
-  const slow = new Promise((r) => {
-    let2 = r;
+  let answerSlowQuestion;
+  const slowGate = new Promise((resolve) => {
+    answerSlowQuestion = resolve;
   });
-  p = page({ probe: { ok: true, files: 4, bytes: 200 * 1000 }, progressHold: slow });
-  await FD.start(p.args());
-  p.opt.done = 100 * 1000;
-  p.tick();
-  p.tick();
-  p.tick();
-  check('a slow answer is waited for, not asked for again', p.win.asked.length === 1);
-  const gone = p.nodes.dlNote;
-  gone.onclick();
-  let2();
-  await p.settle();
-  check('an answer that arrives after the note was put away draws nothing', parts(gone) === null);
+  pg = makePage({ probe: folder, progressHold: slowGate });
+  await FD.start(pg.args());
+  pg.server.done = 100 * 1000;
+  pg.tick();
+  pg.tick();
+  pg.tick();
+  check('while one question is pending no second one is sent', pg.win.asked.length === 1);
+  const dismissed = pg.nodes.dlNote;
+  dismissed.onclick();
+  answerSlowQuestion();
+  await pg.settle();
+  check('a late answer for a dismissed note draws nothing', progressParts(dismissed) === null);
 
-  p = page({ probe: { ok: true, files: 3, bytes: 0 } });
-  await FD.start(p.args());
-  p.tick();
-  await p.settle();
+  pg = makePage({ probe: { ok: true, files: 3, bytes: 0 } });
+  await FD.start(pg.args());
+  await tickAndSettle(pg);
   check(
-    'files that are all empty: nothing to measure against, so nothing is asked',
-    p.win.asked.length === 0 && !!p.nodes.dlNote,
+    'zero total bytes gives no baseline, so progress is never asked',
+    pg.win.asked.length === 0 && !!pg.nodes.dlNote,
   );
-  p.nodes.dlNote.onclick();
+  pg.nodes.dlNote.onclick();
 
   check(
-    'the bar sits under the text with the number at its end',
-    /\.mp-toast\.dl-note \{[^}]*display: grid;/.test(css) &&
-      /\.dl-note \.dl-prog \{[^}]*grid-column: 1 \/ -1;[^}]*display: flex;/.test(css) &&
-      /\.dl-note \.dl-bar \{[^}]*flex: 1;/.test(css) &&
-      /\.dl-note \.dl-bar i \{[^}]*transition: width/.test(css),
+    'the CSS puts the bar under the text, number at its right end',
+    /\.mp-toast\.dl-note \{[^}]*display: grid;/.test(consoleCss) &&
+      /\.dl-note \.dl-prog \{[^}]*grid-column: 1 \/ -1;[^}]*display: flex;/.test(consoleCss) &&
+      /\.dl-note \.dl-bar \{[^}]*flex: 1;/.test(consoleCss) &&
+      /\.dl-note \.dl-bar i \{[^}]*transition: width/.test(consoleCss),
   );
-  const srv = read('server/main.py');
+  const mainPy = readRepoFile('server/main.py');
   check(
-    'the server answers the question from the same route',
-    /progress: int = Query\(0\)/.test(srv) && /done = _ZIP_DONE\.get\(t\)[^\n]*\n\s*return \{"done": done\}/.test(srv),
+    'the same server route answers the progress question',
+    /progress: int = Query\(0\)/.test(mainPy) &&
+      /done = _ZIP_DONE\.get\(t\)[^\n]*\n\s*return \{"done": done\}/.test(mainPy),
   );
+}
 
-  console.log(fails ? '\n' + fails + ' FAILED' : '\nALL PASS');
-  process.exit(fails ? 1 : 0);
+(async () => {
+  await partNormalRun();
+  partCookieAndHelpers();
+  await partEarlyEndings();
+  await partDoubleTap();
+  await partTimeouts();
+  const consoleCss = partWiring();
+  await partProgress(consoleCss);
+
+  console.log(failures ? '\n' + failures + ' FAILED' : '\nALL PASS');
+  process.exit(failures ? 1 : 0);
 })();

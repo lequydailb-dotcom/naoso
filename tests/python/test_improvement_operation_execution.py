@@ -1,4 +1,10 @@
-"""Real SQL role lease/marker/settlement; synthetic metadata, no model calls."""
+"""Role leases, engine markers and settlement against the real SQL store.
+
+All metadata is synthetic and no model is ever called. Many other test files build their
+own fixture from OperationExecutionTests, so its setUp, its helpers (execution, reserve,
+prepared) and its attributes (f, owner, assets, store, operation, data, trial_service) are a
+shared interface; the module aliases US and UI are read from outside as well.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -6,16 +12,69 @@ import importlib.util
 import json
 import time
 import unittest
-from contextlib import closing
 from unittest.mock import patch
 
 import improvement_store as IM
 from improvement_operation_records import OperationRecords
 from improvement_trial_service import OwnerTrialService
-import test_improvement_preparation as F
 import test_improvement_operation_workspace as W
+import test_improvement_preparation as F
 import usage_store as US
 import usage_index as UI
+
+VERIFY_TARGET = 'improvement_operation_adapter.ClaudeOperationAdapter.verify'
+NATIVE_OK = {'supported': True, 'capability_hash': 'c' * 64}
+OPERATION_EVENT = 'execution-test-operation'
+RESERVE_EVENT = 'execution-reserve'
+TO_PROPOSING_SQL = "UPDATE improvement_experiments SET phase='proposing',generation=generation+1"
+SWAP_WORKSPACE_SQL = (
+    'UPDATE improvement_operation_attempts SET workspace_json=?,materialization_hash=? '
+    'WHERE operation_id=?'
+)
+BUMP_SCHEMA_SQL = 'UPDATE improvement_schema SET version=? WHERE id=1'
+
+
+def native_verify(**behaviour):
+    """Patch the operation adapter's verify() with the given return value or side effect."""
+    return patch(VERIFY_TARGET, **behaviour)
+
+
+def native_must_not_run(message):
+    return native_verify(side_effect=AssertionError(message))
+
+
+def acl_only(original):
+    # Real subprocess calls go through only for the ACL commands the workspace needs.
+    return lambda *args, **kwargs: W._acl_only(original, *args, **kwargs)
+
+
+def usage_redirects(folder):
+    """Where usage files and native session folders point during a test: all under `folder`."""
+    events_file = folder / 'operation-events.jsonl'
+    return (
+        (US, '_PATH', folder / 'operation-usage.json'),
+        (US, '_EVENTS_PATH', events_file),
+        (US, '_TELEMETRY_ERRORS', {}),
+        (UI, '_EVENTS_PATH', events_file),
+        (UI, 'DB_PATH', folder / 'operation-usage-index.db'),
+        (UI, '_claude_dir', lambda: str(folder / 'empty-native')),
+        (UI, '_codex_dir', lambda: str(folder / 'empty-codex')),
+    )
+
+
+def proposal_request(definition, input_blob):
+    return {
+        'version': 1,
+        'kind': 'propose',
+        'role': 'improver',
+        'purpose': 'improve_propose',
+        'experiment_id': definition['experiment_id'],
+        'context_id': definition['context_id'],
+        'definition_hash': IM._hash(definition),
+        'candidate_id': None,
+        'parent_id': None,
+        'input_hash': input_blob,
+    }
 
 
 class OperationExecutionTests(unittest.TestCase):
@@ -23,242 +82,175 @@ class OperationExecutionTests(unittest.TestCase):
         self.f = F.PreparationTests()
         self.f.setUp()
         self.addCleanup(self.f.doCleanups)
-        self.enterContext(
-            patch(
-                'subprocess.run',
-                side_effect=lambda *args, **kwargs: W._acl_only(W._REAL_RUN, *args, **kwargs),
-            )
-        )
-        self.enterContext(
-            patch(
-                'subprocess.Popen',
-                side_effect=lambda *args, **kwargs: W._acl_only(W._REAL_POPEN, *args, **kwargs),
-            )
-        )
-        self.owner, self.assets, self.store = self.f.owner, self.f.assets, self.f.store
-        root = self.store.path.parent
-        for obj, name, value in (
-            (US, '_PATH', root / 'operation-usage.json'),
-            (US, '_EVENTS_PATH', root / 'operation-events.jsonl'),
-            (US, '_TELEMETRY_ERRORS', {}),
-            (UI, '_EVENTS_PATH', root / 'operation-events.jsonl'),
-            (UI, 'DB_PATH', root / 'operation-usage-index.db'),
-            (UI, '_claude_dir', lambda: str(root / 'empty-native')),
-            (UI, '_codex_dir', lambda: str(root / 'empty-codex')),
-        ):
-            self.enterContext(patch.object(obj, name, value))
+        self.enterContext(patch('subprocess.run', side_effect=acl_only(W._REAL_RUN)))
+        self.enterContext(patch('subprocess.Popen', side_effect=acl_only(W._REAL_POPEN)))
+        self.owner = self.f.owner
+        self.assets = self.f.assets
+        self.store = self.f.store
+        for module, attribute, replacement in usage_redirects(self.store.path.parent):
+            self.enterContext(patch.object(module, attribute, replacement))
         self.trial_service = OwnerTrialService(self.f.host)
-        with self.store._Tx(self.store) as connection:
-            connection.execute(
-                "UPDATE improvement_experiments SET phase='proposing',generation=generation+1"
-            )
-            definition = json.loads(
-                connection.execute(
-                    'SELECT definition_json FROM improvement_experiments'
-                ).fetchone()[0]
-            )
+        self.operation = self._create_proposal_operation()
+
+    def _create_proposal_operation(self):
+        """Move the experiment into proposing, store the role input, then create the row."""
+        with self.store._Tx(self.store) as tx:
+            tx.execute(TO_PROPOSING_SQL)
+            stored = tx.execute('SELECT definition_json FROM improvement_experiments').fetchone()
+            definition = json.loads(stored[0])
         self.data = {'task': 'Return a synthetic bounded role artifact', 'evidence': []}
-        blob = self.assets.blobs.write(self.owner.brain_id, IM._json(self.data).encode())
-        request = {
-            'version': 1,
-            'experiment_id': definition['experiment_id'],
-            'context_id': definition['context_id'],
-            'definition_hash': IM._hash(definition),
-            'kind': 'propose',
-            'role': 'improver',
-            'purpose': 'improve_propose',
-            'candidate_id': None,
-            'parent_id': None,
-            'input_hash': blob,
-        }
-        with self.store._Tx(self.store) as connection:
-            self.operation = OperationRecords(self.assets)._create_in(
-                connection,
+        input_blob = self.assets.blobs.write(self.owner.brain_id, IM._json(self.data).encode())
+        records = OperationRecords(self.assets)
+        with self.store._Tx(self.store) as tx:
+            return records._create_in(
+                tx,
                 self.owner,
-                request,
-                blob,
+                proposal_request(definition, input_blob),
+                input_blob,
                 expected_generation=2,
-                event_key='execution-test-operation',
+                event_key=OPERATION_EVENT,
             )
+
+    @property
+    def _operation_id(self):
+        return self.operation['operation_id']
 
     def execution(self):
-        self.assertIsNotNone(
-            importlib.util.find_spec('improvement_operation_execution'),
-            'Actual role leases are absent',
-        )
-        from improvement_operation_execution import OperationExecution
+        spec = importlib.util.find_spec('improvement_operation_execution')
+        self.assertIsNotNone(spec, 'Actual role leases are absent')
+        import improvement_operation_execution as operation_execution
 
-        return OperationExecution(self.f.plans, self.trial_service)
+        return operation_execution.OperationExecution(self.f.plans, self.trial_service)
+
+    def _reserve_call(self, service, event_key=RESERVE_EVENT):
+        return service.reserve(
+            self.owner, self._operation_id, expected_generation=1, event_key=event_key
+        )
 
     def reserve(self, service):
-        with patch(
-            'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-            return_value={'supported': True, 'capability_hash': 'c' * 64},
-        ):
-            return service.reserve(
-                self.owner,
-                self.operation['operation_id'],
-                expected_generation=1,
-                event_key='execution-reserve',
-            )
+        with native_verify(return_value=NATIVE_OK):
+            return self._reserve_call(service)
 
     def prepared(self, service):
-        row = self.reserve(service)
-        claim = service.claim(
-            self.owner, row['operation_id'], expected_generation=row['generation']
-        )
-        manifest = service.materialize(
-            self.owner,
-            row['operation_id'],
-            expected_generation=claim['generation'],
-            lease_token=claim['lease_token'],
-        )
-        receipt = service.workspace.prepare(row['operation_id'], 1, manifest)
-        prepared = service.prepared(
-            self.owner,
-            row['operation_id'],
-            expected_generation=claim['generation'],
-            lease_token=claim['lease_token'],
-            receipt=receipt,
-        )
-        return prepared, claim['lease_token'], receipt
+        reserved = self.reserve(service)
+        operation_id = reserved['operation_id']
+        claim = service.claim(self.owner, operation_id, expected_generation=reserved['generation'])
+        lease = {'expected_generation': claim['generation'], 'lease_token': claim['lease_token']}
+        manifest = service.materialize(self.owner, operation_id, **lease)
+        receipt = service.workspace.prepare(operation_id, 1, manifest)
+        ready = service.prepared(self.owner, operation_id, receipt=receipt, **lease)
+        return ready, claim['lease_token'], receipt
 
-    def test_real_lease_materialization_and_engine_marker_share_the_actual_call(self):
+    def _leased(self):
+        """A fresh service plus an attempt that is claimed, materialized and prepared."""
+        service = self.execution()
+        return (service, *self.prepared(service))
+
+    def _start(self, service, row, token, **extra):
+        return service.start_engine(
+            self.owner,
+            row['operation_id'],
+            expected_generation=row['generation'],
+            lease_token=token,
+            **extra,
+        )
+
+    def _abort(self, service, row, token, reason):
+        return service.abort(
+            self.owner,
+            row['operation_id'],
+            expected_generation=row['generation'],
+            lease_token=token,
+            reason=reason,
+        )
+
+    def _last_call(self, service, row):
+        return service.ledger.get(row['attempts'][-1]['call_id'])
+
+    def _policy_off(self, event_key):
+        self.assets.set_policy(self.owner, 'off', expected_version=0, event_key=event_key)
+
+    def test_engine_marker_lands_on_the_same_call_as_the_lease_and_inputs(self):
         service = self.execution()
         self.assertIs(service.workspace.brain_barrier, self.trial_service.trials.workspace)
-        row, token, receipt = self.prepared(service)
-        actual = service.workspace.validate(receipt)
-        self.assertEqual(actual['data'], self.data)
-        self.assertEqual(actual['learning_origin'], 'compose')
-        started = service.start_engine(
-            self.owner,
-            row['operation_id'],
-            expected_generation=row['generation'],
-            lease_token=token,
-        )
-        attempt = started['attempts'][-1]
-        call = service.ledger.get(attempt['call_id'])
-        self.assertEqual((call['status'], call['purpose']), ('running', 'improve_propose'))
-        self.assertEqual(call['engine_at'], attempt['engine_at'])
-        self.assertIsNotNone(call['engine_at'])
-        self.assertFalse(service.ledger.refund(call['id']))
-
-    def test_unmarked_abort_refunds_but_marked_abort_counts_after_off(self):
-        service = self.execution()
-        row, token, receipt = self.prepared(service)
-        self.assets.set_policy(self.owner, 'off', expected_version=0, event_key='execution-off')
-        with self.assertRaises(PermissionError):
-            service.start_engine(
-                self.owner,
-                row['operation_id'],
-                expected_generation=row['generation'],
-                lease_token=token,
-            )
-        stopped = service.abort(
-            self.owner,
-            row['operation_id'],
-            expected_generation=row['generation'],
-            lease_token=token,
-            reason='authority_changed',
-        )
-        self.assertEqual(stopped['status'], 'not_run')
+        lease_row, token, receipt = self.prepared(service)
+        manifest = service.workspace.validate(receipt)
+        self.assertEqual(manifest['data'], self.data)
+        self.assertEqual(manifest['learning_origin'], 'compose')
+        attempt = self._start(service, lease_row, token)['attempts'][-1]
+        ledger_row = service.ledger.get(attempt['call_id'])
         self.assertEqual(
-            service.ledger.get(stopped['attempts'][-1]['call_id'])['status'], 'refunded'
+            (ledger_row['status'], ledger_row['purpose']), ('running', 'improve_propose')
         )
-        self.assertTrue(service.workspace.cleanup_proven(row['operation_id'], 1, receipt))
+        self.assertEqual(ledger_row['engine_at'], attempt['engine_at'])
+        self.assertIsNotNone(ledger_row['engine_at'])
+        # A call that reached the engine can no longer be refunded.
+        self.assertFalse(service.ledger.refund(ledger_row['id']))
 
-    def test_stale_writer_and_expired_lease_cannot_start_or_replace_inputs(self):
-        service = self.execution()
-        row, token, receipt = self.prepared(service)
-        for generation, writer, now in (
-            (row['generation'] - 1, token, None),
-            (row['generation'], 'foreign-writer', None),
-            (row['generation'], token, time.time() + 600),
-        ):
-            with (
-                self.subTest(generation=generation, writer=writer, now=now),
-                self.assertRaises(IM.ConflictError),
-            ):
+    def test_abort_before_the_engine_marker_refunds_even_after_policy_off(self):
+        service, lease_row, token, receipt = self._leased()
+        self._policy_off('execution-off')
+        with self.assertRaises(PermissionError):
+            self._start(service, lease_row, token)
+        settled = self._abort(service, lease_row, token, 'authority_changed')
+        self.assertEqual(settled['status'], 'not_run')
+        self.assertEqual(self._last_call(service, settled)['status'], 'refunded')
+        self.assertTrue(service.workspace.cleanup_proven(lease_row['operation_id'], 1, receipt))
+
+    def test_old_generation_foreign_writer_or_expired_lease_cannot_start(self):
+        service, lease_row, token, _ = self._leased()
+        current = lease_row['generation']
+        refused = (
+            (current - 1, token, None),
+            (current, 'foreign-writer', None),
+            (current, token, time.time() + 600),
+        )
+        for generation, writer, now in refused:
+            context = self.subTest(generation=generation, writer=writer, now=now)
+            with context, self.assertRaises(IM.ConflictError):
                 service.start_engine(
                     self.owner,
-                    row['operation_id'],
+                    lease_row['operation_id'],
                     expected_generation=generation,
                     lease_token=writer,
                     now=now,
                 )
-        self.assertIsNone(service.ledger.get(row['attempts'][-1]['call_id'])['engine_at'])
+        self.assertIsNone(self._last_call(service, lease_row)['engine_at'])
 
-    def test_marked_abort_retains_counted_start_and_rejects_foreign_writer(self):
-        service = self.execution()
-        row, token, receipt = self.prepared(service)
-        row = service.start_engine(
-            self.owner,
-            row['operation_id'],
-            expected_generation=row['generation'],
-            lease_token=token,
-        )
-        self.assets.set_policy(
-            self.owner, 'off', expected_version=0, event_key='off-after-operation-marker'
-        )
+    def test_abort_after_the_marker_keeps_the_counted_call_and_refuses_strangers(self):
+        service, lease_row, token, _ = self._leased()
+        lease_row = self._start(service, lease_row, token)
+        self._policy_off('off-after-operation-marker')
         with self.assertRaises(IM.ConflictError):
-            service.abort(
-                self.owner,
-                row['operation_id'],
-                expected_generation=row['generation'],
-                lease_token='foreign-writer',
-                reason='cancelled',
-            )
-        stopped = service.abort(
-            self.owner,
-            row['operation_id'],
-            expected_generation=row['generation'],
-            lease_token=token,
-            reason='cancelled',
-        )
-        self.assertEqual(stopped['status'], 'interrupted')
-        call = service.ledger.get(stopped['attempts'][-1]['call_id'])
-        self.assertEqual((call['status'], call['counted']), ('interrupted', 1))
-        self.assertIsNotNone(call['engine_at'])
+            self._abort(service, lease_row, 'foreign-writer', 'cancelled')
+        settled = self._abort(service, lease_row, token, 'cancelled')
+        self.assertEqual(settled['status'], 'interrupted')
+        ledger_row = self._last_call(service, settled)
+        self.assertEqual((ledger_row['status'], ledger_row['counted']), ('interrupted', 1))
+        self.assertIsNotNone(ledger_row['engine_at'])
 
-    def test_foreign_workspace_sql_reference_cannot_mark_current_role_call(self):
-        service = self.execution()
-        row, token, receipt = self.prepared(service)
+    def test_attempt_pointing_at_another_operations_workspace_cannot_start(self):
+        service, lease_row, token, receipt = self._leased()
         manifest = service.workspace.validate(receipt)
         manifest['operation_id'] = 'foreign-operation'
-        foreign = service.workspace.prepare('foreign-operation', 1, manifest)
-        with self.store._Tx(self.store) as connection:
-            connection.execute(
-                'UPDATE improvement_operation_attempts SET workspace_json=?,materialization_hash=? '
-                'WHERE operation_id=?',
-                (IM._json(foreign), IM._hash(manifest), row['operation_id']),
-            )
+        foreign_receipt = service.workspace.prepare('foreign-operation', 1, manifest)
+        swapped = (IM._json(foreign_receipt), IM._hash(manifest), lease_row['operation_id'])
+        with self.store._Tx(self.store) as tx:
+            tx.execute(SWAP_WORKSPACE_SQL, swapped)
         with self.assertRaisesRegex(IM.ConflictError, 'operation_materialization_changed'):
-            service.start_engine(
-                self.owner,
-                row['operation_id'],
-                expected_generation=row['generation'],
-                lease_token=token,
-            )
-        self.assertIsNone(service.ledger.get(row['attempts'][-1]['call_id'])['engine_at'])
+            self._start(service, lease_row, token)
+        self.assertIsNone(self._last_call(service, lease_row)['engine_at'])
 
-    def test_no_native_capability_means_no_reserved_call_and_replay_after_off_is_cold(self):
+    def test_unsupported_native_reserves_nothing_and_later_replay_touches_nothing(self):
         service = self.execution()
-        with patch(
-            'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-            return_value={'supported': False},
-        ):
+        with native_verify(return_value={'supported': False}):
             with self.assertRaisesRegex(ValueError, 'operation_native_unavailable'):
-                service.reserve(
-                    self.owner,
-                    self.operation['operation_id'],
-                    expected_generation=1,
-                    event_key='unsupported-operation',
-                )
-        self.assertEqual(service.get(self.owner, self.operation['operation_id'])['attempts'], [])
+                self._reserve_call(service, 'unsupported-operation')
+        self.assertEqual(service.get(self.owner, self._operation_id)['attempts'], [])
+
         reserved = self.reserve(service)
-        self.assets.set_policy(
-            self.owner, 'off', expected_version=0, event_key='off-after-reservation'
-        )
+        self._policy_off('off-after-reservation')
+        # Replaying the same reservation must be answered from the stored row alone.
         with (
             patch.object(
                 self.f.host,
@@ -268,179 +260,114 @@ class OperationExecutionTests(unittest.TestCase):
             patch.object(
                 self.assets.blobs, 'read', side_effect=AssertionError('Replay decrypted input')
             ),
-            patch(
-                'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-                side_effect=AssertionError('Replay probed native'),
-            ),
+            native_must_not_run('Replay probed native'),
         ):
-            self.assertEqual(
-                service.reserve(
-                    self.owner,
-                    self.operation['operation_id'],
-                    expected_generation=1,
-                    event_key='execution-reserve',
-                ),
-                reserved,
-            )
+            self.assertEqual(self._reserve_call(service), reserved)
 
-    def test_actual_call_marker_cannot_be_refunded_when_attempt_marker_is_missing(self):
-        service = self.execution()
-        row, token, receipt = self.prepared(service)
-        call_id = row['attempts'][-1]['call_id']
-        # Historical/corrupt partial metadata is not proof the model was unused.
-        self.assertTrue(
-            service.ledger.mark_engine(call_id, 'anthropic-cli', 'synthetic-selected-model')
-        )
-        actual_marker = service.ledger.get(call_id)['engine_at']
-        stopped = service.abort(
-            self.owner,
-            row['operation_id'],
-            expected_generation=row['generation'],
-            lease_token=token,
-            reason='worker_failed',
-        )
-        self.assertEqual(stopped['status'], 'interrupted')
-        self.assertEqual(stopped['attempts'][-1]['engine_at'], actual_marker)
+    def test_marker_present_only_on_the_call_still_blocks_a_refund(self):
+        service, lease_row, token, _ = self._leased()
+        call_id = lease_row['attempts'][-1]['call_id']
+        # Partial or damaged history is no proof that the model went unused.
+        marked = service.ledger.mark_engine(call_id, 'anthropic-cli', 'synthetic-selected-model')
+        self.assertTrue(marked)
+        engine_at = service.ledger.get(call_id)['engine_at']
+        settled = self._abort(service, lease_row, token, 'worker_failed')
+        self.assertEqual(settled['status'], 'interrupted')
+        self.assertEqual(settled['attempts'][-1]['engine_at'], engine_at)
         self.assertEqual(service.ledger.get(call_id)['status'], 'interrupted')
 
-    def test_heartbeat_uses_actual_writer_and_current_authority_without_new_generation(self):
-        service = self.execution()
-        row, token, receipt = self.prepared(service)
-        method = getattr(service, 'heartbeat', None)
-        self.assertTrue(callable(method), 'Actual operation heartbeat is absent')
-        current = method(
-            self.owner,
-            row['operation_id'],
-            expected_generation=row['generation'],
-            lease_token=token,
-        )
-        self.assertEqual(current['generation'], row['generation'])
-        self.assertLessEqual(current['attempts'][-1]['lease_until'], current['deadline_at'])
-        with self.assertRaises(IM.ConflictError):
-            method(
+    def test_heartbeat_needs_the_lease_holder_and_live_grant_and_keeps_generation(self):
+        service, lease_row, token, _ = self._leased()
+        heartbeat = getattr(service, 'heartbeat', None)
+        self.assertTrue(callable(heartbeat), 'Actual operation heartbeat is absent')
+
+        def beat(lease_token):
+            return heartbeat(
                 self.owner,
-                row['operation_id'],
-                expected_generation=row['generation'],
-                lease_token='foreign',
-            )
-        self.assets.set_policy(
-            self.owner, 'off', expected_version=0, event_key='off-before-heartbeat'
-        )
-        with self.assertRaises(PermissionError):
-            method(
-                self.owner,
-                row['operation_id'],
-                expected_generation=row['generation'],
-                lease_token=token,
+                lease_row['operation_id'],
+                expected_generation=lease_row['generation'],
+                lease_token=lease_token,
             )
 
-    def test_unclaimed_refund_cannot_close_an_acquired_foreign_lease(self):
+        refreshed = beat(token)
+        self.assertEqual(refreshed['generation'], lease_row['generation'])
+        self.assertLessEqual(refreshed['attempts'][-1]['lease_until'], refreshed['deadline_at'])
+        with self.assertRaises(IM.ConflictError):
+            beat('foreign')
+        self._policy_off('off-before-heartbeat')
+        with self.assertRaises(PermissionError):
+            beat(token)
+
+    def test_unclaimed_cleanup_refuses_once_someone_holds_the_lease(self):
         service = self.execution()
-        row = self.reserve(service)
-        method = getattr(service, 'reject_unclaimed', None)
-        self.assertTrue(callable(method), 'Actual unclaimed reservation cleanup is absent')
+        reserved = self.reserve(service)
+        reject = getattr(service, 'reject_unclaimed', None)
+        self.assertTrue(callable(reject), 'Actual unclaimed reservation cleanup is absent')
         claimed = service.claim(
-            self.owner, row['operation_id'], expected_generation=row['generation']
+            self.owner, reserved['operation_id'], expected_generation=reserved['generation']
         )
         with self.assertRaises(IM.ConflictError):
-            method(
+            reject(
                 self.owner,
-                row['operation_id'],
+                reserved['operation_id'],
                 expected_generation=claimed['generation'],
                 reason='cancelled',
             )
-        self.assertEqual(
-            service.ledger.get(claimed['attempts'][-1]['call_id'])['status'], 'reserved'
-        )
+        self.assertEqual(self._last_call(service, claimed)['status'], 'reserved')
 
-    def test_preclaim_cancel_refunds_after_off_without_native_or_source_probe(self):
+    def test_cancel_before_claim_refunds_after_off_without_looking_at_sources(self):
         service = self.execution()
-        row = self.reserve(service)
-        method = getattr(service, 'reject_unclaimed', None)
-        self.assertTrue(callable(method), 'Actual preclaim cancellation cleanup is absent')
-        self.assets.set_policy(
-            self.owner, 'off', expected_version=0, event_key='off-before-unclaimed-refund'
-        )
-        with patch.object(
-            self.f.host,
-            '_snapshot_observe',
-            side_effect=AssertionError('Cleanup re-observed source'),
-        ):
-            stopped = method(
+        reserved = self.reserve(service)
+        reject = getattr(service, 'reject_unclaimed', None)
+        self.assertTrue(callable(reject), 'Actual preclaim cancellation cleanup is absent')
+        self._policy_off('off-before-unclaimed-refund')
+        source_look = AssertionError('Cleanup re-observed source')
+        with patch.object(self.f.host, '_snapshot_observe', side_effect=source_look):
+            settled = reject(
                 self.owner,
-                row['operation_id'],
-                expected_generation=row['generation'],
+                reserved['operation_id'],
+                expected_generation=reserved['generation'],
                 reason='cancelled',
             )
-        self.assertEqual(stopped['status'], 'not_run')
-        self.assertEqual(
-            service.ledger.get(stopped['attempts'][-1]['call_id'])['status'], 'refunded'
-        )
+        self.assertEqual(settled['status'], 'not_run')
+        self.assertEqual(self._last_call(service, settled)['status'], 'refunded')
 
-    def test_nonfinite_or_boolean_start_clock_cannot_mark_a_call(self):
-        service = self.execution()
-        row, token, receipt = self.prepared(service)
-        for now in (float('nan'), float('inf'), True):
-            with self.subTest(now=now), self.assertRaises(ValueError):
-                service.start_engine(
-                    self.owner,
-                    row['operation_id'],
-                    expected_generation=row['generation'],
-                    lease_token=token,
-                    now=now,
-                )
-        self.assertIsNone(service.ledger.get(row['attempts'][-1]['call_id'])['engine_at'])
+    def test_nan_infinite_or_boolean_clock_cannot_mark_the_call(self):
+        service, lease_row, token, _ = self._leased()
+        for bad_clock in (float('nan'), float('inf'), True):
+            with self.subTest(now=bad_clock), self.assertRaises(ValueError):
+                self._start(service, lease_row, token, now=bad_clock)
+        self.assertIsNone(self._last_call(service, lease_row)['engine_at'])
 
-    def test_same_schema_number_with_stale_role_guards_cannot_be_native_authority(self):
+    def test_current_schema_number_with_a_missing_role_trigger_is_not_trusted(self):
         service = self.execution()
-        with self.store._Tx(self.store) as connection:
-            connection.execute('DROP TRIGGER improvement_operation_attempt_scope')
+        with self.store._Tx(self.store) as tx:
+            tx.execute('DROP TRIGGER improvement_operation_attempt_scope')
         with (
-            patch(
-                'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-                side_effect=AssertionError('Stale schema probed native'),
-            ),
+            native_must_not_run('Stale schema probed native'),
             self.assertRaisesRegex(IM.ConflictError, 'operation_schema_changed'),
         ):
-            service.reserve(
-                self.owner,
-                self.operation['operation_id'],
-                expected_generation=1,
-                event_key='forbidden-stale-schema-start',
-            )
-        self.assertEqual(service.get(self.owner, self.operation['operation_id'])['attempts'], [])
-        self.assets.set_policy(
-            self.owner, 'off', expected_version=0, event_key='off-despite-stale-draft-schema'
+            self._reserve_call(service, 'forbidden-stale-schema-start')
+        self.assertEqual(service.get(self.owner, self._operation_id)['attempts'], [])
+        # The owner can still cancel the draft, even with the policy off.
+        self._policy_off('off-despite-stale-draft-schema')
+        cancelled = service.cancel(
+            self.owner,
+            self._operation_id,
+            expected_generation=1,
+            event_key='cancel-despite-stale-draft-schema',
         )
-        self.assertEqual(
-            service.cancel(
-                self.owner,
-                self.operation['operation_id'],
-                expected_generation=1,
-                event_key='cancel-despite-stale-draft-schema',
-            )['status'],
-            'cancelled',
-        )
+        self.assertEqual(cancelled['status'], 'cancelled')
 
-    def test_unknown_future_schema_never_becomes_native_authority_even_if_old_guards_exist(self):
+    def test_newer_unknown_schema_is_never_trusted_even_with_old_triggers_present(self):
         service = self.execution()
-        with self.store._Tx(self.store) as connection:
-            connection.execute(
-                'UPDATE improvement_schema SET version=? WHERE id=1', (IM.SCHEMA_VERSION + 1,)
-            )
+        with self.store._Tx(self.store) as tx:
+            tx.execute(BUMP_SCHEMA_SQL, (IM.SCHEMA_VERSION + 1,))
         with (
-            patch(
-                'improvement_operation_adapter.ClaudeOperationAdapter.verify',
-                side_effect=AssertionError('Unknown schema probed native'),
-            ),
+            native_must_not_run('Unknown schema probed native'),
             self.assertRaisesRegex(IM.SchemaError, 'unsupported_improvement_schema'),
         ):
-            service.reserve(
-                self.owner,
-                self.operation['operation_id'],
-                expected_generation=1,
-                event_key='forbidden-future-schema-query',
-            )
+            self._reserve_call(service, 'forbidden-future-schema-query')
 
 
 if __name__ == '__main__':

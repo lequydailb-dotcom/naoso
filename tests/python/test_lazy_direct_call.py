@@ -1,10 +1,11 @@
-"""A tool hidden by the hub's lazy tier still answers when the model calls it by name (2026-11-19).
+"""Calling a tool by name works even when the hub's lazy tier keeps it off the visible list.
 
-Real case: with lazy on, `naota_team` sat behind `naota_search_tools`. The prompt tells the model to use `naota_team`,
-so it called it by name, and the hub answered "ERROR: tool 'naota_team' không tồn tại". Asked why, the model blamed
-having too many tools. The tool was there the whole time.
+The bug (2026-11-19): with lazy mode on, `naota_team` was only reachable through
+`naota_search_tools`. The prompt tells the model to use `naota_team`, so it called it directly
+and the hub replied "ERROR: tool 'naota_team' không tồn tại". When asked, the model blamed having
+too many tools, yet the tool had been registered all along.
 
-    python tests/run.py lazy_direct_call      (no network)
+Run with `python tests/run.py lazy_direct_call`; no network is used.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
@@ -22,80 +23,84 @@ except Exception:
 import mcp_client  # noqa: E402
 import mcp_hub  # noqa: E402
 
-_fails = []
+failures = []
+VAULT_DIR = tempfile.mkdtemp(prefix='naota-lazy-direct-vault-')
 
 
-def check(name, cond, extra=''):
-    print(
-        ('ok   ' if cond else 'FAIL ')
-        + name
-        + (('  [' + str(extra) + ']') if extra and not cond else '')
+def check(label, passed, detail=''):
+    note = f'  [{detail}]' if detail and not passed else ''
+    print(('ok   ' if passed else 'FAIL ') + label + note)
+    if not passed:
+        failures.append(label)
+
+
+def lazy_tools(**options):
+    """Discover the full toolset with the lazy tier forced on, plus any extra options."""
+    return asyncio.run(
+        mcp_hub.discover_all(
+            'full', vault_root=VAULT_DIR, force_refresh=True, force_lazy=True, **options
+        )
     )
-    if not cond:
-        _fails.append(name)
 
 
-def run(c):
-    return asyncio.run(c)
+def call(route, name, arguments):
+    return str(asyncio.run(mcp_client.call_route(route, name, arguments)))
 
 
-VAULT = tempfile.mkdtemp(prefix='naota-lazy-direct-vault-')
-tools, route = run(
-    mcp_hub.discover_all('full', vault_root=VAULT, force_refresh=True, force_lazy=True)
-)
-shown = {t['fn'] for t in tools}
+owner_tools, owner_route = lazy_tools()
+visible_names = {tool['fn'] for tool in owner_tools}
 check(
-    'lazy on: naota_team is hidden behind the search tool',
-    'naota_team' not in shown and mcp_hub._LAZY_RUN in shown,
+    'with lazy on, naota_team sits behind the search tool',
+    'naota_team' not in visible_names and mcp_hub._LAZY_RUN in visible_names,
 )
-check('lazy on: naota_team is not in the visible route', 'naota_team' not in route)
+check('with lazy on, naota_team is absent from the visible route', 'naota_team' not in owner_route)
 
-out = str(run(mcp_client.call_route(route, 'naota_team', {'op': 'list'})))
+reply = call(owner_route, 'naota_team', {'op': 'list'})
 check(
-    "calling naota_team by name reaches the tool, not 'không tồn tại'",
-    'không tồn tại' not in out,
-    out[:200],
+    "naota_team called by name reaches the tool instead of 'không tồn tại'",
+    'không tồn tại' not in reply,
+    reply[:200],
 )
 
-out = str(run(mcp_client.call_route(route, 'khong_co_tool_nay', {})))
-check('a name that really is missing still errors', out.startswith('ERROR'), out[:200])
-check('...and points the model at the search tool', mcp_hub._LAZY_SEARCH in out, out[:200])
-
-out = str(run(mcp_client.call_route(route, mcp_hub._LAZY_RUN, {'name': mcp_hub._LAZY_RUN})))
-check('naota_run_tool cannot call itself through the fallback', out.startswith('ERROR'), out[:200])
-
-# A customer-facing bot never reaches an owner-only tool, by name or through the lazy tier.
-_t, route_b = run(
-    mcp_hub.discover_all(
-        'full', vault_root=VAULT, force_refresh=True, force_lazy=True, for_bot=True
-    )
-)
-out = str(run(mcp_client.call_route(route_b, 'naota_team', {'op': 'list'})))
-check('a bot calling naota_team by name is still refused', out.startswith('ERROR'), out[:200])
-
-# A workflow with an allowlist gets no lazy tier, so a name outside the list has no back door.
-_t, route_w = run(
-    mcp_hub.discover_all(
-        'full',
-        vault_root=VAULT,
-        force_refresh=True,
-        force_lazy=True,
-        tool_allowlist=['naota_read_file'],
-    )
-)
-out = str(run(mcp_client.call_route(route_w, 'naota_team', {'op': 'list'})))
+reply = call(owner_route, 'khong_co_tool_nay', {})
+check('a name that truly does not exist still errors', reply.startswith('ERROR'), reply[:200])
 check(
-    'an allowlisted workflow cannot reach a tool outside its list',
-    out.startswith('ERROR'),
-    out[:200],
+    '...and the error steers the model to the search tool',
+    mcp_hub._LAZY_SEARCH in reply,
+    reply[:200],
 )
 
-# The menu names what the naota group holds, so a model looking for team chats knows to search there.
+reply = call(owner_route, mcp_hub._LAZY_RUN, {'name': mcp_hub._LAZY_RUN})
+check(
+    'naota_run_tool is not allowed to invoke itself through the fallback',
+    reply.startswith('ERROR'),
+    reply[:200],
+)
+
+# Customer bots never get an owner-only tool, neither by name nor via the lazy tier.
+_bot_tools, bot_route = lazy_tools(for_bot=True)
+reply = call(bot_route, 'naota_team', {'op': 'list'})
+check(
+    'a bot asking for naota_team by name is still turned away',
+    reply.startswith('ERROR'),
+    reply[:200],
+)
+
+# A workflow restricted by an allowlist has no lazy tier, so nothing outside the list slips in.
+_workflow_tools, workflow_route = lazy_tools(tool_allowlist=['naota_read_file'])
+reply = call(workflow_route, 'naota_team', {'op': 'list'})
+check(
+    'a workflow with an allowlist cannot reach a tool outside it',
+    reply.startswith('ERROR'),
+    reply[:200],
+)
+
+# The menu describes the naota group, so a model hunting for team chats knows where to search.
 menu = mcp_hub._connector_menu([{'fn': 'naota_team', 'server': 'naota', 'namespace': 'naota'}])
-check('the lazy menu says the naota group holds team chats', 'nhóm chat' in menu, menu)
+check('the lazy menu mentions team chats under the naota group', 'nhóm chat' in menu, menu)
 
-print()
-if _fails:
-    print('FAILED (%d): %s' % (len(_fails), ', '.join(_fails)))
-    sys.exit(1)
-print('ALL PASS')
+summary = 'ALL PASS'
+if failures:
+    summary = 'FAILED (%d): %s' % (len(failures), ', '.join(failures))
+print(f'\n{summary}')
+sys.exit(1 if failures else 0)

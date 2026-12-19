@@ -1,313 +1,299 @@
-"""Hai lỗi: wiki đẻ trùng trang, và app load chậm sau cập nhật.
+"""Two unrelated fixes shipped together: duplicate Wiki pages, and a slow first load after updates.
 
     python tests/run.py wiki_chong_trung
 
-Hai vấn đề độc lập hoàn toàn, gộp một file test vì cùng một đợt vá.
+Part A, duplicate pages. Deduplication has three layers. The one that catches a page meaning the
+same CONCEPT is the model itself (it reads the page list and answers `same_as`); the two Python
+layers only catch what slips past. Each layer leaked in its own way:
 
-=== (A) WIKI ĐẺ TRÙNG ===
+- The model could not see the whole list. `_read_index` took index.md and kept only the first
+  6000 characters, yet `_merge_wiki_index` appends new rows at the END, so the newest pages (the
+  ones most likely to be written again) were exactly what got cut. With rows of about 97
+  characters, a brain of 203 notes showed the model roughly 30% of them.
+- When the model did spot the duplicate, the code lost the answer: it joined the raw name into a
+  path and asked `.exists()`. A different accent, a different case, or a page in a subfolder gave
+  False, and a fresh page was written without a word.
+- The last net ignored subfolders: `_wiki_dupe` globbed `*.md` without recursion, although the
+  same file already used `rglob` elsewhere and the vault tells users to split thick topics into
+  subfolders.
 
-Chống trùng có ba tầng, và tầng bắt được trùng KHÁI NIỆM là do MODEL quyết (nó đọc danh mục
-rồi khai `same_as`). Hai tầng Python chỉ là lưới cuối. Cả ba đều thủng theo cách riêng:
+Part B, slow load. Measured: 42 static files, 1,631 KB, sent uncompressed. Since `root()` stamped
+`?v=<version>` on all of them, every VERSION bump changed 42 URLs at once, the `immutable` cache
+missed on all of them and the browser fetched the full 1.6 MB again.
 
-1. Model bị bịt mắt. `_read_index` đọc index.md rồi cắt `[:6000]`, trong khi `_merge_wiki_index`
-   NỐI dòng mới xuống CUỐI. Nên thứ bị cắt là các trang MỚI NHẤT - đúng nhóm dễ bị tạo lại
-   nhất. Mỗi dòng khoảng 97 ký tự, brain 203 note chỉ lọt ~30% danh mục.
-2. Model dedup ĐÚNG nhưng code vứt tín hiệu. `(wiki_dir / f"{same}.md").exists()` là ghép
-   chuỗi thô: lệch dấu, lệch hoa thường, hoặc trang nằm trong thư mục con là trả False, rồi
-   code chạy thẳng xuống ghi trang mới. Im lặng hoàn toàn.
-3. Lưới cuối mù thư mục con. `_wiki_dupe` dùng `glob("*.md")` không đệ quy, trong khi
-   `_wiki_scan` cùng file đã dùng `rglob`, và vault thì chủ động dạy "tạo subfolder khi một
-   chủ đề đủ dày".
-
-=== (B) LOAD CHẬM ===
-
-Đo thật: 42 file tĩnh, 1.631 KB, KHÔNG nén. Cộng với việc `root()` đóng dấu `?v=<phiên bản>`
-lên mọi file, mỗi lần bump VERSION là 42 URL đổi một lượt, cache `immutable` trượt sạch,
-trình duyệt kéo lại trọn 1,6 MB. Đó là câu "update xong vào chậm".
-
-CÁI BẪY khi vá, và là lý do file test này tồn tại: bật `GZipMiddleware` toàn cục thì
-Starlette NUỐT TRỌN response streaming. Đo trên SSE 5 chunk cách nhau 0,3 giây:
-    không nén: 0,01s / 0,31s / 0,61s / 0,91s / 1,21s
-    có nén   : CẢ NĂM cùng về ở 1,50s
-Naota có 4 endpoint text/event-stream. Bật nén toàn cục là người dùng gõ câu hỏi rồi nhìn
-màn hình trống tới khi trả lời xong - đổi lỗi chậm lấy lỗi nặng hơn hẳn.
+The trap this file guards against: turning on `GZipMiddleware` for the whole app makes Starlette
+buffer streaming responses. On an SSE stream of 5 chunks spaced 0.3 s apart, the chunks arrived at
+0.01 / 0.31 / 0.61 / 0.91 / 1.21 s without compression and all together at 1.50 s with it. Naota
+has four text/event-stream endpoints, so global compression would leave the chat blank until the
+whole answer is done, a far worse bug than the one it fixes.
 """
 
 from _paths import ROOT, SERVER  # noqa: E402,F401
+import asyncio
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 
-_TMP = tempfile.mkdtemp(prefix='naota-wikidup-')
-os.environ.setdefault('NAOTA_STATE_DIR', _TMP)
+STATE_DIR = tempfile.mkdtemp(prefix='naota-wikidup-')
+os.environ.setdefault('NAOTA_STATE_DIR', STATE_DIR)
 
 import learn  # noqa: E402
+import main as main_mod  # noqa: E402
 
-fails = []
-
-
-def check(ten, dieu_kien, them=''):
-    print(
-        ('ok   ' if dieu_kien else 'FAIL ')
-        + ten
-        + (('  [' + str(them)[:300] + ']') if them and not dieu_kien else '')
-    )
-    if not dieu_kien:
-        fails.append(ten)
+failed_names = []
 
 
-BRAIN = str(Path(_TMP) / 'brain')
+def check(label, passed, detail=''):
+    suffix = ''
+    if detail and not passed:
+        suffix = '  [' + str(detail)[:300] + ']'
+    print(('ok   ' if passed else 'FAIL ') + label + suffix)
+    if not passed:
+        failed_names.append(label)
+
+
+def read_text(path):
+    return path.read_text(encoding='utf-8')
+
+
+BRAIN = str(Path(STATE_DIR) / 'brain')
 WIKI = Path(BRAIN) / 'Wiki'
 WIKI.mkdir(parents=True, exist_ok=True)
 
 
-def note(rel, than='noi dung', aliases=None):
-    f = WIKI / rel
-    f.parent.mkdir(parents=True, exist_ok=True)
-    fm = '---\ntype: wiki\n'
+def write_note(relative_name, body='noi dung', aliases=None):
+    """Create one Wiki page with a minimal front matter, aliases included when given."""
+    header = ['---', 'type: wiki']
     if aliases:
-        fm += 'aliases: [' + ', '.join(aliases) + ']\n'
-    fm += '---\n'
-    f.write_text(fm + than + '\n', encoding='utf-8')
-    return f
+        header.append('aliases: [' + ', '.join(aliases) + ']')
+    header.append('---')
+    target = WIKI / relative_name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('\n'.join(header) + '\n' + body + '\n', encoding='utf-8')
+    return target
 
 
-deps = learn.LearnDeps(
-    build_system_prompt=lambda b: 'SYS',
-    brain_root=lambda b: b,
-    brain_memory_dir=lambda b: Path(b) / 'Memory',
-    resolve_subfolder=lambda root, pat, default: str(Path(root) / 'Wiki'),
-    aux_model=lambda: None,
-    atomic_write_text=lambda p, t: Path(p).write_text(t, encoding='utf-8'),
-    sessions_store=None,
-    state_dir=Path(_TMP),
-    readonly_tools=['Read', 'Glob', 'Grep'],
-)
-feat = learn.LearnFeature(deps)
-
-# ============================================================
-# 1. Mục lục wiki: thấy thư mục con, thấy aliases
-# ============================================================
-note('Phễu bán hàng 8+2.md')
-note('Marketing/Value Proposition Design.md', aliases=['VPD', 'Canvas giá trị'])
-note('index.md')
-note('log.md')
-note('_open-questions.md')
-
-ml = feat._wiki_muc_luc(WIKI)
-
-# Đây là lỗ VÔ ĐIỀU KIỆN của bản cũ: glob("*.md") không đệ quy, mà vault thì dạy tạo subfolder.
-check('thấy trang trong THƯ MỤC CON', feat._wiki_trung(ml, 'Value Proposition Design') is not None)
-check('thấy trang ở gốc wiki', feat._wiki_trung(ml, 'Phễu bán hàng 8+2') is not None)
-# aliases là bảng tra đồng nghĩa mà skill ingest-source bắt buộc ghi, trước nay không ai đọc.
-check('tra được qua ALIASES viết tắt', feat._wiki_trung(ml, 'VPD') is not None)
-check('tra được qua ALIASES tiếng Việt', feat._wiki_trung(ml, 'Canvas giá trị') is not None)
-check(
-    'bỏ qua index/log/_open-questions',
-    feat._wiki_trung(ml, 'index') is None
-    and feat._wiki_trung(ml, 'log') is None
-    and feat._wiki_trung(ml, 'open-questions') is None,
+feature = learn.LearnFeature(
+    learn.LearnDeps(
+        build_system_prompt=lambda brain: 'SYS',
+        brain_root=lambda brain: brain,
+        brain_memory_dir=lambda brain: Path(brain) / 'Memory',
+        resolve_subfolder=lambda root, pattern, fallback: str(Path(root) / 'Wiki'),
+        aux_model=lambda: None,
+        atomic_write_text=lambda path, text: Path(path).write_text(text, encoding='utf-8'),
+        sessions_store=None,
+        state_dir=Path(STATE_DIR),
+        readonly_tools=['Read', 'Glob', 'Grep'],
+    )
 )
 
-# ============================================================
-# 2. Khớp mềm, và RÀO SỐ HIỆU
-# ============================================================
+
+def finds(catalog, name):
+    return feature._wiki_trung(catalog, name) is not None
+
+
+# ---- 1. The page catalog sees subfolders and aliases ----
+for page, page_aliases in (
+    ('Phễu bán hàng 8+2.md', None),
+    ('Marketing/Value Proposition Design.md', ['VPD', 'Canvas giá trị']),
+    ('index.md', None),
+    ('log.md', None),
+    ('_open-questions.md', None),
+):
+    write_note(page, aliases=page_aliases)
+
+catalog = feature._wiki_muc_luc(WIKI)
+
+# The old non-recursive glob missed every page in a subfolder, no matter what.
+check('a page inside a SUBFOLDER is found', finds(catalog, 'Value Proposition Design'))
+check('a page at the Wiki root is found', finds(catalog, 'Phễu bán hàng 8+2'))
+# ingest-source always writes aliases, but nothing used to read them.
+check('found through an abbreviated ALIAS', finds(catalog, 'VPD'))
+check('found through a Vietnamese ALIAS', finds(catalog, 'Canvas giá trị'))
 check(
-    'khớp tuyệt đối sau chuẩn hoá (bỏ dấu, thường hoá)',
-    feat._wiki_trung(ml, 'PHỄU BÁN HÀNG 8+2') is not None,
-)
-check(
-    'khớp MỀM với biến tấu nhẹ về dấu cách', feat._wiki_trung(ml, 'Phễu bán hàng 8 + 2') is not None
+    'index, log and _open-questions are left out',
+    not finds(catalog, 'index')
+    and not finds(catalog, 'log')
+    and not finds(catalog, 'open-questions'),
 )
 
-# Rào số hiệu: hai tên chỉ khác con số thì KHÔNG BAO GIỜ là một. Không có rào này, khớp mềm
-# sẽ nuốt đúng loại tài liệu mà người ta cần phân biệt nhất.
-note('IFRS 7.md')
-note('Nghị định 254.md')
-ml2 = feat._wiki_muc_luc(WIKI)
-check('IFRS 9 KHÔNG bị coi là trùng IFRS 7', feat._wiki_trung(ml2, 'IFRS 9') is None)
+# ---- 2. Loose matching, fenced off by numbers ----
 check(
-    'Nghị định 255 KHÔNG bị coi là trùng Nghị định 254',
-    feat._wiki_trung(ml2, 'Nghị định 255') is None,
+    'exact match after normalizing (accents dropped, lowercased)',
+    finds(catalog, 'PHỄU BÁN HÀNG 8+2'),
 )
-check('nhưng IFRS 7 vẫn tự khớp chính nó', feat._wiki_trung(ml2, 'IFRS 7') is not None)
-# Khác hẳn về nghĩa thì không được khớp, dù cùng vài chữ.
-check('khái niệm khác hẳn thì không khớp', feat._wiki_trung(ml2, 'Email marketing') is None)
+check('loose match survives small spacing differences', finds(catalog, 'Phễu bán hàng 8 + 2'))
 
-# ============================================================
-# 3. Danh mục nạp vào prompt: dựng từ HỆ THỐNG FILE, giữ được trang mới
-# ============================================================
-idx = feat._read_index(BRAIN)
-check('danh mục có trang ở gốc', 'Phễu bán hàng 8+2' in idx, idx[:200])
-# Bản cũ đọc index.md nên chỉ biết trang do chính vòng học ghi; trang skill ingest-source
-# hay người dùng tự tạo thì vô hình.
+# Names that differ only by a number are never the same document; loose matching without this
+# fence would merge exactly the papers people most need to tell apart.
+write_note('IFRS 7.md')
+write_note('Nghị định 254.md')
+numbered_catalog = feature._wiki_muc_luc(WIKI)
+check('IFRS 9 is NOT a duplicate of IFRS 7', not finds(numbered_catalog, 'IFRS 9'))
 check(
-    'danh mục có trang trong thư mục con (bản cũ đọc index.md nên mù)',
-    'Marketing/Value Proposition Design' in idx,
-    idx[:300],
+    'Nghị định 255 is NOT a duplicate of Nghị định 254',
+    not finds(numbered_catalog, 'Nghị định 255'),
+)
+check('IFRS 7 still matches itself', finds(numbered_catalog, 'IFRS 7'))
+# Sharing a word or two is not enough when the meaning is different.
+check('an unrelated concept does not match', not finds(numbered_catalog, 'Email marketing'))
+
+# ---- 3. The list given to the prompt comes from the FILES, newest pages included ----
+listing = feature._read_index(BRAIN)
+check('the listing has the root page', 'Phễu bán hàng 8+2' in listing, listing[:200])
+# Reading index.md only knew pages the learning loop wrote itself; pages from ingest-source or
+# written by hand were invisible.
+check(
+    'the listing has the subfolder page (index.md alone never knew it)',
+    'Marketing/Value Proposition Design' in listing,
+    listing[:300],
 )
 check(
-    'không liệt kê index/log/_open-questions', '\n- index\n' not in idx and '\n- log\n' not in idx
+    'index, log and _open-questions are not listed',
+    '\n- index\n' not in listing and '\n- log\n' not in listing,
 )
 
-# Điểm CỐT LÕI: bản cũ cắt [:6000] giữ phần ĐẦU trong khi note mới nối xuống CUỐI, nên note
-# mới nhất chính là thứ bị vứt. Dựng lại nhiều note rồi kiểm note cuối cùng có mặt.
-# Đủ nhiều để VƯỢT trần thật, không chỉ chạm. Tên dài như tên trang đời thật.
-for i in range(1400):
-    note(f'Chu de nghiep vu chi tiet so {i:04d}.md')
-idx2 = feat._read_index(BRAIN)
+# The heart of part A: cutting the head while new rows land at the tail threw away the newest
+# pages. Write enough long, realistic names to really pass the cap, then read the listing again.
+for number in range(1400):
+    write_note(f'Chu de nghiep vu chi tiet so {number:04d}.md')
+long_listing = feature._read_index(BRAIN)
 check(
-    'vượt trần thì NÓI RA là đã lược bớt, không im lặng cắt',
-    'còn' in idx2 and 'không liệt kê hết' in idx2,
-    idx2[-200:],
+    'past the cap it SAYS the list was shortened instead of cutting silently',
+    'còn' in long_listing and 'không liệt kê hết' in long_listing,
+    long_listing[-200:],
 )
+cap = learn.LearnFeature.WIKI_INDEX_MAX
+check(f'stays within the {cap} character cap', len(long_listing) <= cap + 200, len(long_listing))
+# Names only, so the same budget fits far more pages than rows with descriptions.
+listed = long_listing.count('\n- ')
 check(
-    f'tôn trọng trần {learn.LearnFeature.WIKI_INDEX_MAX} ký tự',
-    len(idx2) <= learn.LearnFeature.WIKI_INDEX_MAX + 200,
-    len(idx2),
-)
-# Chỉ chứa TÊN nên cùng ngân sách chứa được nhiều hơn hẳn bản có kèm mô tả.
-check(
-    'chứa được >200 tên trong ngân sách (bản cũ 6000 ký tự chỉ ~62 dòng)',
-    idx2.count('\n- ') > 200,
-    idx2.count('\n- '),
+    'fits more than 200 names in the budget (6000 chars used to hold ~62 rows)',
+    listed > 200,
+    listed,
 )
 
 print('')
 
-# ============================================================
-# 4. (B) Nén tài sản tĩnh - CỔNG CHẶN THEO ĐƯỜNG DẪN
-# ============================================================
-_src_main = (SERVER / 'main.py').read_text(encoding='utf-8')
+# ---- 4. Part B: static files are compressed, gated by PATH ----
+main_source = read_text(SERVER / 'main.py')
 
-check('có middleware nén cho tài sản tĩnh', 'class _NenTinh' in _src_main)
-# CANARY quan trọng nhất của cả file: nếu ai đó "đơn giản hoá" thành add_middleware thẳng,
-# chat streaming chết câm. Chặn ngay tại đây.
-# Bắt LỆNH GỌI ở đầu dòng, không bắt chuỗi trong chú thích - chính chú thích của bản vá này
-# giải thích vì sao không được gọi như vậy, và nó phải được phép nhắc tới cú pháp đó.
-import re as _re  # noqa: E402
-
+check('a compression middleware exists for static files', 'class _NenTinh' in main_source)
+# The most important canary here: "simplifying" this into a plain add_middleware call silences
+# streaming chat. Only a call at the start of a line counts, because the fix's own comment explains
+# why that call is forbidden and must be allowed to mention it.
 check(
-    'CANARY: KHÔNG bật GZip toàn cục (sẽ nuốt trọn SSE, chết chat streaming)',
-    not _re.search(r'^app\.add_middleware\(GZipMiddleware', _src_main, _re.M),
+    'CANARY: GZip is NOT enabled app-wide (it would buffer SSE and stall streaming chat)',
+    not re.search(r'^app\.add_middleware\(GZipMiddleware', main_source, re.M),
 )
 check(
-    'cổng chặn theo ĐƯỜNG DẪN /static/, không theo content-type',
-    'scope.get("path", "").startswith("/static/")' in _src_main,
+    'the gate is the /static/ PATH, not the content type',
+    'scope.get("path", "").startswith("/static/")' in main_source,
 )
-check('chú thích ghi lại số đo SSE để người sau không gỡ nhầm', 'all five chunks arrive together' in _src_main)
+check(
+    'the SSE measurement is written down so nobody removes the gate by mistake',
+    'all five chunks arrive together' in main_source,
+)
 
-# Kiểm THẬT hành vi định tuyến của middleware, không chỉ đọc chữ.
-import asyncio  # noqa: E402
-import main as main_mod  # noqa: E402
 
+def route_through_gate(scope):
+    """Send one scope through _NenTinh and record which inner app received it."""
+    reached = {'gzip': False, 'thang': False}
 
-def _di_qua(path):
-    """Trả True nếu request đi vào nhánh GZIP, False nếu đi thẳng app gốc."""
-    dau = {'gzip': False, 'thang': False}
+    async def plain_app(scope, receive, send):
+        reached['thang'] = True
 
-    async def app_goc(scope, receive, send):
-        dau['thang'] = True
-
-    mw = main_mod._NenTinh(app_goc, minimum_size=1024)
-
-    class _GiaGzip:
+    class RecordingGzip:
         async def __call__(self, scope, receive, send):
-            dau['gzip'] = True
+            reached['gzip'] = True
 
-    mw._gzip = _GiaGzip()
-    asyncio.get_event_loop().run_until_complete(mw({'type': 'http', 'path': path}, None, None))
-    return dau
-
-
-d = _di_qua('/static/console.js')
-check('/static/* ĐI QUA nén', d['gzip'] and not d['thang'])
-for p in ('/chat/stream', '/usage/bao-cao', '/ollama-local/search', '/settings', '/'):
-    d = _di_qua(p)
-    check(f'{p} KHÔNG đi qua nén', d['thang'] and not d['gzip'])
-# WebSocket không được chạm tới, kể cả nếu đường dẫn có tiền tố lạ.
-dau = {'thang': False}
+    gate = main_mod._NenTinh(plain_app, minimum_size=1024)
+    gate._gzip = RecordingGzip()
+    asyncio.get_event_loop().run_until_complete(gate(scope, None, None))
+    return reached
 
 
-async def _ws_goc(scope, receive, send):
-    dau['thang'] = True
+# Exercise the real routing, not just the source text.
+reached = route_through_gate({'type': 'http', 'path': '/static/console.js'})
+check('/static/* GOES THROUGH compression', reached['gzip'] and not reached['thang'])
+for path in ('/chat/stream', '/usage/bao-cao', '/ollama-local/search', '/settings', '/'):
+    reached = route_through_gate({'type': 'http', 'path': path})
+    check(f'{path} does NOT go through compression', reached['thang'] and not reached['gzip'])
+# A websocket must never be touched, whatever its path looks like.
+reached = route_through_gate({'type': 'websocket', 'path': '/ws'})
+check('a websocket goes straight through, compression untouched', reached['thang'])
 
-
-mw = main_mod._NenTinh(_ws_goc, minimum_size=1024)
-asyncio.get_event_loop().run_until_complete(mw({'type': 'websocket', 'path': '/ws'}, None, None))
-check('websocket đi thẳng, không đụng nén', dau['thang'])
-
-# ============================================================
-# 5. (B) Khoá cache theo VÂN TAY TỪNG FILE
-# ============================================================
-# Bump VERSION mà đổi khoá cả 42 file là bắt tải lại 1,6 MB cho một sửa đổi một dòng.
+# ---- 5. Part B: cache keys follow each file's FINGERPRINT ----
+# Changing the key of all 42 files on a VERSION bump forces 1.6 MB down for a one-line change.
 check(
-    'root() đóng dấu ?v= bằng vân tay từng file, không bằng số phiên bản chung',
-    'fps.get(hit.group(2)) or ver' in _src_main,
+    'root() stamps ?v= with each file fingerprint, not the shared version number',
+    'fps.get(hit.group(2)) or ver' in main_source,
     '',
 )
-check('vẫn rơi về số phiên bản khi không băm được file', 'or ver' in _src_main)
-_fresh = (ROOT / 'dashboard' / 'freshness.js').read_text(encoding='utf-8')
-# freshness.js tải lại từng file để so nội dung. Nếu nó dùng khoá KHÁC khoá trang đã dùng thì
-# nó đo file trên máy chủ chứ không phải file trình duyệt đang chạy - đúng cái bẫy mà chú
-# thích taiNhuTrang trong chính file đó cảnh báo.
+check('falls back to the version number when a file cannot be hashed', 'or ver' in main_source)
+freshness_source = read_text(ROOT / 'dashboard' / 'freshness.js')
+# freshness.js refetches each file to compare contents. With a different key than the page used,
+# it would measure the server copy instead of the copy the browser runs, the very trap the
+# taiNhuTrang comment in that file warns about.
 check(
-    'freshness.js dùng CÙNG khoá vân tay với trang, không lệch sang số phiên bản',
-    'const cacheKey = encodeURIComponent(assets[name] || ' in _fresh
-    and "'?v=' + cacheKey" in _fresh,
+    'freshness.js uses the SAME fingerprint key as the page, not the version number',
+    'const cacheKey = encodeURIComponent(assets[name] || ' in freshness_source
+    and "'?v=' + cacheKey" in freshness_source,
 )
 
-# ============================================================
-# 6. (B) /claude/status không được lặp vòng chờ vô hạn
-# ============================================================
-_src_cli = (SERVER / 'claude_cli.py').read_text(encoding='utf-8')
-# Nhánh except cũ trả bản nhớ cũ nhưng không dời mốc, nên claude hỏng = mỗi lượt mở trang
-# Models lại đẻ tiến trình và chờ đủ timeout, lặp mãi.
-check('có cache ÂM cho ca hỏi hỏng', '_AUTH_LOI' in _src_cli and '_AUTH_TTL_LOI' in _src_cli)
-check('nhánh except ghi mốc lỗi', "_AUTH_LOI['ts'] = now" in _src_cli)
+# ---- 6. Part B: /claude/status must not loop on a long wait ----
+cli_source = read_text(SERVER / 'claude_cli.py')
+# The old except branch handed back the cached answer without moving the timestamp, so a broken
+# claude made every visit to Models spawn a process and wait the full timeout, again and again.
 check(
-    'đường vẽ trang có timeout ngắn hơn nút Kiểm tra lại',
-    'timeout=25 if bo_qua_cache else 8' in _src_cli,
+    'there is a NEGATIVE cache for failed checks',
+    '_AUTH_LOI' in cli_source and '_AUTH_TTL_LOI' in cli_source,
 )
-# Vừa đăng nhập xong mà cổng nghỉ-vì-lỗi còn hiệu lực là thẻ bày trạng thái cũ thêm 30 giây,
-# đúng lúc người dùng đang nhìn xem đăng nhập có ăn không.
-check('quên cache thì quên CẢ cache âm', "_AUTH_LOI['ts'] = 0.0" in _src_cli)
+check('the except branch records when it failed', "_AUTH_LOI['ts'] = now" in cli_source)
+check(
+    'the page render path waits less than the Re-check button',
+    'timeout=25 if bo_qua_cache else 8' in cli_source,
+)
+# Right after signing in, a still-active failure pause would show the stale state for another 30
+# seconds, exactly while the user checks whether the sign-in worked.
+check('forgetting the cache forgets the negative cache too', "_AUTH_LOI['ts'] = 0.0" in cli_source)
 
-# ============================================================
-# 7. (B) Trang Models không chặn màn hình
-# ============================================================
-_con = (ROOT / 'dashboard' / 'console.js').read_text(encoding='utf-8')
-_cloud = _con[_con.index('async function renderModelsCloudTab') :]
-_cloud = _cloud[: _cloud.index('\n\tasync function', 10)]
-# Vẫn hỏi /claude/status (thứ tự thẻ cần nó - xem test_prov_order), nhưng phải CÓ TRẦN CHỜ.
-# Bản cũ gọi trần trụi: `claude` treo là màn hình kẹt vĩnh viễn, vì fetch treo không reject
-# nên `catch` không cứu được. freshSettings ngay trên đã có AbortController từ lâu.
-# ac = the controller, hen = its timer (named by the code itself)
-_ac = _re.search(
+# ---- 7. Part B: the Models page never blocks the screen ----
+console_source = read_text(ROOT / 'dashboard' / 'console.js')
+cloud_tab = console_source[console_source.index('async function renderModelsCloudTab') :]
+cloud_tab = cloud_tab[: cloud_tab.index('\n\tasync function', 10)]
+# It still asks /claude/status (card order depends on it, see test_prov_order) but with a time
+# limit. A bare call hung forever when `claude` hung, because a stuck fetch never rejects and the
+# catch never runs. freshSettings just above has used an AbortController for a long time.
+abort_setup = re.search(
     r'const (\w+) = new AbortController\(\);\s*const (\w+) = setTimeout\(\(\) => \1\.abort\(\),',
-    _cloud,
+    cloud_tab,
 )
 check(
-    'lượt gọi /claude/status chặn màn hình phải có AbortController',
-    _ac is not None and ('signal: %s.signal' % _ac.group(1)) in _cloud,
-    _cloud[:400],
+    'the blocking /claude/status call carries an AbortController',
+    abort_setup is not None and ('signal: %s.signal' % abort_setup.group(1)) in cloud_tab,
+    cloud_tab[:400],
 )
 check(
-    'và trần chờ phải được dọn (clearTimeout) để không rò hẹn giờ',
-    _ac is not None and ('clearTimeout(%s)' % _ac.group(2)) in _cloud,
+    'and the timer is cleared (clearTimeout) so it does not leak',
+    abort_setup is not None and ('clearTimeout(%s)' % abort_setup.group(2)) in cloud_tab,
 )
-# the whole answer is kept (null until it arrives); an unknown state keeps Claude where the server put it.
+# The answer starts as null until it arrives; an unknown state leaves Claude where the server put it.
 check(
-    'quá hạn thì VẼ TIẾP chứ không dừng (claudeSt khởi tạo null)',
-    _re.search(r'let (\w+) = null;[\s\S]*?const claudeOn = !!\(\1 && \1\.connected\);', _cloud)
+    'a timeout keeps DRAWING instead of stopping (claudeSt starts as null)',
+    re.search(r'let (\w+) = null;[\s\S]*?const claudeOn = !!\(\1 && \1\.connected\);', cloud_tab)
     is not None,
 )
-# refreshClaudeCard vẫn phải hỏi, chỉ là bất đồng bộ và không chặn nét vẽ đầu.
-check('refreshClaudeCard vẫn hỏi trạng thái (bất đồng bộ, không chặn)', '/claude/status' in _con)
+# refreshClaudeCard still asks, only in the background and after the first paint.
+check(
+    'refreshClaudeCard still asks for the status (in the background)',
+    '/claude/status' in console_source,
+)
 
 print('')
-if fails:
-    print(f'ĐỎ {len(fails)} mục')
+if failed_names:
+    print(f'ĐỎ {len(failed_names)} mục')
     sys.exit(1)
 print('Tất cả xanh.')

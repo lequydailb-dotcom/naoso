@@ -1,19 +1,21 @@
-"""Three real bugs found while surveying the prompt ceiling (spec 2026-09-nhan-prompt-va-tang-luat).
+"""Three real bugs that came up while surveying the prompt ceiling
+(spec 2026-09-nhan-prompt-va-tang-luat).
 
     python tests/run.py ba_loi_tran_prompt
 
-Needs no pytest and no network. Three bugs, three groups of checks:
+No pytest and no network needed. Three bugs, three groups of checks:
 
-  1. `AGY_BOOTSTRAP_MAX_CHARS` (compaction.py) and `_tran_argv()` (antigravity_cli.py) contradicted
-     each other: added up they always exceeded the command-line limit. A machine where stdin does
-     not work falls back to the context-file route, and the longer that file, the likelier a
-     file-reading tool cuts it before reaching the question at the end (the reported bug).
-  2. The `pre_tool_call` hook could only observe, never block a tool call.
-  3. From the 21st skill on, the router could not see skills, and what was cut was not the least
-     used one but the last in alphabetical order."""
+  1. `AGY_BOOTSTRAP_MAX_CHARS` (compaction.py) and `_tran_argv()` (antigravity_cli.py) disagreed:
+     together they always went past the command-line limit. A machine whose stdin does not work
+     falls back to the context-file route, and the longer that file, the more likely a
+     file-reading tool truncates it before the question at its end (the reported bug).
+  2. The `pre_tool_call` hook could only watch a tool call, never block it.
+  3. From the 21st skill onward the router lost sight of skills, and the one dropped was not the
+     least used but whichever sorted last alphabetically."""
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
+from _paths import SERVER  # noqa: E402  (also puts server/ on sys.path)
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
@@ -24,280 +26,239 @@ import compaction  # noqa: E402
 import plugins_host  # noqa: E402
 import skill_router  # noqa: E402
 
-_failures = []
+failed = []
 
 
-def record(label, passed, info=''):
-    print(('ok   ' if passed else 'FAIL ') + label + (('  ' + info) if info else ''))
+def check(label, passed, info=''):
+    print(('ok   ' if passed else 'FAIL ') + label + (f'  {info}' if info else ''))
     if not passed:
-        _failures.append(label)
+        failed.append(label)
 
 
-# Part 1: two constants must AGREE with each other and not contradict silently. This guards the exact
-# bug that happened: `AGY_BOOTSTRAP_MAX_CHARS` lives in compaction.py and `_tran_argv()` in
-# antigravity_cli.py, nobody put them side by side, and the effect (every Antigravity turn taking the
-# file route) was completely silent.
-BYTE_TREN_KY_TU_VI = 1.21
-BIEN_AN_TOAN = 0.97
+# ---- part 1: two constants must AGREE instead of quietly contradicting each other ----
+# This guards the bug that actually happened: `AGY_BOOTSTRAP_MAX_CHARS` lives in compaction.py
+# and `_tran_argv()` in antigravity_cli.py, nobody ever compared them, and the effect (every
+# Antigravity turn taking the file route) made no noise at all.
+VIETNAMESE_BYTES_PER_CHAR = 1.21
+SAFETY_MARGIN = 0.97
+
+# The system prompt budget, MEASURED on a sample brain: build_system_prompt at 37,767 plus the
+# channel block at 8,412 makes 46,179 characters, so 48,000 leaves roughly 4% headroom.
+# It is a constant on purpose rather than a live build_system_prompt() call: the real size depends
+# on the brain (memories, skills), so a live measurement would pass or fail per machine. The number
+# is a COMMITMENT, and test_prompt_budget.py is what checks that it still holds.
+SYSTEM_PROMPT_BUDGET = 48_000
 
 
-# Budget for the system prompt. MEASURED on a sample brain: build_system_prompt 37,767 plus the
-# channel block 8,412 gives 46,179 characters, so 48,000 leaves about 4% margin.
-# It is declared as a constant on purpose instead of calling build_system_prompt() at test time: the
-# real size depends on the brain (memories, skills), so measuring live would make the test red or green
-# by machine. The number is a COMMITMENT, and test_prompt_budget.py is what checks it still holds.
-SYSPROMPT_NGAN_SACH = 48_000
+def linux_argv_cap():
+    """The REAL cap from antigravity_cli, not a copy, so a change in one place is caught here.
 
-
-# Reads the REAL cap from antigravity_cli instead of copying the number, so changing it in one place
-# is caught here. `_tran_argv` reads os.name when called (on purpose), so it is forced to posix to
-# measure the Linux branch even when CI runs on Windows.
-def _tran_argv_linux():
+    `_tran_argv` reads os.name at call time (on purpose), so it is forced to posix to measure the
+    Linux branch even when CI runs on Windows."""
     import antigravity_cli
 
-    saved_name = os.name
+    real_name = os.name
+    os.name = 'posix'
     try:
-        os.name = 'posix'
         return antigravity_cli._tran_argv()
     finally:
-        os.name = saved_name
+        os.name = real_name
 
 
-_cap = _tran_argv_linux()
-_tong_ky_tu = SYSPROMPT_NGAN_SACH + compaction.AGY_BOOTSTRAP_MAX_CHARS
-_tong_byte = _tong_ky_tu * BYTE_TREN_KY_TU_VI
+argv_cap = linux_argv_cap()
+bootstrap_chars = compaction.AGY_BOOTSTRAP_MAX_CHARS
+total_chars = SYSTEM_PROMPT_BUDGET + bootstrap_chars
+total_bytes = total_chars * VIETNAMESE_BYTES_PER_CHAR
+limit_bytes = argv_cap * SAFETY_MARGIN
 
-record(
+check(
     'sysprompt + AGY_BOOTSTRAP lọt trần argv của Linux',
-    _tong_byte <= _cap * BIEN_AN_TOAN,
-    f'[{SYSPROMPT_NGAN_SACH:,} + {compaction.AGY_BOOTSTRAP_MAX_CHARS:,} = {_tong_ky_tu:,} ký tự '
-    f'~ {_tong_byte:,.0f} byte, trần {_cap:,}, ngưỡng {_cap * BIEN_AN_TOAN:,.0f}]',
+    total_bytes <= limit_bytes,
+    f'[{SYSTEM_PROMPT_BUDGET:,} + {bootstrap_chars:,} = {total_chars:,} ký tự '
+    f'~ {total_bytes:,.0f} byte, trần {argv_cap:,}, ngưỡng {limit_bytes:,.0f}]',
 )
-
-
-# Floor: cutting it too far loses the conversation context, which Antigravity already lacks because
-# it does NOT resume the thread. The ceiling above and this floor pin the number to a reasoned range.
-record(
+# The floor: cut too deep and the conversation context is lost, which Antigravity is already short
+# of because it does NOT resume its thread. The ceiling above and this floor keep the number in a
+# reasoned range.
+check(
     'AGY_BOOTSTRAP không bị hạ quá tay',
-    compaction.AGY_BOOTSTRAP_MAX_CHARS >= 40_000,
-    f'[hiện {compaction.AGY_BOOTSTRAP_MAX_CHARS:,}]',
+    bootstrap_chars >= 40_000,
+    f'[hiện {bootstrap_chars:,}]',
 )
+# The env variable can still override it, clamped to the 20,000 floor as before.
+compaction_source = open(os.path.join(SERVER, 'compaction.py'), encoding='utf-8').read()
+check('AGY_BOOTSTRAP đọc được từ env', 'NAOTA_AGY_BOOTSTRAP_MAX_CHARS' in compaction_source)
 
 
-# The env variable can still override it, and it is still clamped to the 20,000 floor as before.
-record(
-    'AGY_BOOTSTRAP đọc được từ env',
-    'NAOTA_AGY_BOOTSTRAP_MAX_CHARS'
-    in open(os.path.join(SERVER, 'compaction.py'), encoding='utf-8').read(),
-)
+# ---- part 2: pre_tool_call can BLOCK, can EDIT, and fails open when it breaks ----
+def run(coroutine):
+    return asyncio.new_event_loop().run_until_complete(coroutine)
 
 
-# Part 2: the pre_tool_call hook must be able to BLOCK, EDIT, and fail open when it breaks.
-def _run_coro(coro):
-    return asyncio.new_event_loop().run_until_complete(coro)
-
-
-class _Ctx:
-    def __init__(self, hooks):
-        self.hooks = hooks
-
-
-# Replaces what `_load_all` returns, so no real plugin has to be built on disk. Returns an undo function.
-def _patch_hooks(hooks):
-    original_loader = plugins_host._load_all
+@contextlib.contextmanager
+def plugin_hooks(hooks):
+    """Stands in for what `_load_all` returns, so no real plugin has to exist on disk."""
+    real_loader = plugins_host._load_all
     plugins_host._load_all = lambda vault_root=None, **kw: {'hooks': hooks}
-    return lambda: setattr(plugins_host, '_load_all', original_loader)
+    try:
+        yield
+    finally:
+        plugins_host._load_all = real_loader
 
 
-_ran = []
+tool_runs = []
 
 
-async def _inner(args):
-    _ran.append(args)
+async def tool_body(args):
+    tool_runs.append(args)
     return 'ĐÃ CHẠY'
 
 
+def call_wrapped(tool_name, args):
+    tool_runs.clear()
+    return run(plugins_host.wrap_with_hooks(tool_name, tool_body, 'full', None)(args))
+
+
 # 2a. deny: the tool does NOT run.
-_restore = _patch_hooks({'pre_tool_call': [lambda **kw: {'deny': 'ghi sai thư mục'}]})
-try:
-    _ran.clear()
-    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
-    result = _run_coro(wrapped({'path': 'Naota/agents/x.md'}))
-    record('hook deny thì tool KHÔNG chạy', _ran == [], f'[đã chạy {len(_ran)} lần]')
-    record('hook deny thì model nhận đúng lý do', 'ghi sai thư mục' in result, f'[{result[:80]}]')
-    record(
-        'câu báo nói được làm gì tiếp',
-        'làm lại' in result.lower() or 'đừng gọi lại' in result.lower(),
-    )
-finally:
-    _restore()
+with plugin_hooks({'pre_tool_call': [lambda **kw: {'deny': 'ghi sai thư mục'}]}):
+    reply = call_wrapped('naota_write_file', {'path': 'Naota/agents/x.md'})
+    check('hook deny thì tool KHÔNG chạy', tool_runs == [], f'[đã chạy {len(tool_runs)} lần]')
+    check('hook deny thì model nhận đúng lý do', 'ghi sai thư mục' in reply, f'[{reply[:80]}]')
+    lowered = reply.lower()
+    check('câu báo nói được làm gì tiếp', 'làm lại' in lowered or 'đừng gọi lại' in lowered)
 
 # 2b. args: the tool runs with the NEW arguments.
-
-_restore = _patch_hooks({'pre_tool_call': [lambda **kw: {'args': {'path': 'agents/x.md'}}]})
-try:
-    _ran.clear()
-    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
-    result = _run_coro(wrapped({'path': 'Naota/agents/x.md'}))
-    record('hook sửa được tham số', _ran == [{'path': 'agents/x.md'}], f'[{_ran}]')
-    record('sửa tham số xong tool vẫn chạy', result == 'ĐÃ CHẠY')
-finally:
-    _restore()
+with plugin_hooks({'pre_tool_call': [lambda **kw: {'args': {'path': 'agents/x.md'}}]}):
+    reply = call_wrapped('naota_write_file', {'path': 'Naota/agents/x.md'})
+    check('hook sửa được tham số', tool_runs == [{'path': 'agents/x.md'}], f'[{tool_runs}]')
+    check('sửa tham số xong tool vẫn chạy', reply == 'ĐÃ CHẠY')
 
 
-# 2c. a hook that RAISES must not stop the tool (fail open, on purpose).
-def _hong(**kw):
+# 2c. a hook that RAISES must not stop the tool (fail open, deliberately).
+def broken_hook(**kw):
     raise RuntimeError('plugin của người dùng viết sai')
 
 
-_restore = _patch_hooks({'pre_tool_call': [_hong]})
-try:
-    _ran.clear()
-    wrapped = plugins_host.wrap_with_hooks('naota_read_file', _inner, 'full', None)
-    result = _run_coro(wrapped({'path': 'a.md'}))
-    record('hook hỏng KHÔNG khoá được tool (fail-open)', result == 'ĐÃ CHẠY' and len(_ran) == 1)
-finally:
-    _restore()
+with plugin_hooks({'pre_tool_call': [broken_hook]}):
+    reply = call_wrapped('naota_read_file', {'path': 'a.md'})
+    check('hook hỏng KHÔNG khoá được tool (fail-open)', reply == 'ĐÃ CHẠY' and len(tool_runs) == 1)
+
+# 2d. a hook returning None changes nothing (older plugins behave as before).
+with plugin_hooks({'pre_tool_call': [lambda **kw: None]}):
+    reply = call_wrapped('naota_read_file', {'path': 'a.md'})
+    check('hook trả None thì không đổi gì', reply == 'ĐÃ CHẠY' and len(tool_runs) == 1)
+
+# 2e. the FIRST hook to deny wins and the hooks after it never run.
+hook_order = []
 
 
-# 2d. a hook returning None changes nothing (old plugins keep their behaviour).
-_restore = _patch_hooks({'pre_tool_call': [lambda **kw: None]})
-try:
-    _ran.clear()
-    wrapped = plugins_host.wrap_with_hooks('naota_read_file', _inner, 'full', None)
-    result = _run_coro(wrapped({'path': 'a.md'}))
-    record('hook trả None thì không đổi gì', result == 'ĐÃ CHẠY' and len(_ran) == 1)
-finally:
-    _restore()
-
-
-# 2e. the FIRST hook that says deny wins, and later hooks do not run.
-_called = []
-
-
-def _h1(**kw):
-    _called.append('h1')
+def denying_hook(**kw):
+    hook_order.append('h1')
     return {'deny': 'không được'}
 
 
-def _hook_b(**kw):
-    _called.append('h2')
+def later_hook(**kw):
+    hook_order.append('h2')
     return None
 
 
-_restore = _patch_hooks({'pre_tool_call': [_h1, _hook_b]})
-try:
-    _ran.clear()
-    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
-    _run_coro(wrapped({'path': 'x'}))
-    record('deny đầu tiên thắng, hook sau không chạy', _called == ['h1'], f'[{_called}]')
-finally:
-    _restore()
+with plugin_hooks({'pre_tool_call': [denying_hook, later_hook]}):
+    call_wrapped('naota_write_file', {'path': 'x'})
+    check('deny đầu tiên thắng, hook sau không chạy', hook_order == ['h1'], f'[{hook_order}]')
 
-
-# 2f. post_tool_call still fires when the call was blocked (the log must have no holes).
-_swapped = []
-_restore = _patch_hooks(
+# 2f. post_tool_call still fires for a blocked call (the log must have no gaps).
+denied_flags = []
+with plugin_hooks(
     {
         'pre_tool_call': [lambda **kw: {'deny': 'x'}],
-        'post_tool_call': [lambda **kw: _swapped.append(kw.get('denied'))],
+        'post_tool_call': [lambda **kw: denied_flags.append(kw.get('denied'))],
     }
-)
-try:
-    wrapped = plugins_host.wrap_with_hooks('naota_write_file', _inner, 'full', None)
-    _run_coro(wrapped({'path': 'x'}))
-    record(
-        'lời gọi bị chặn vẫn vào post_tool_call kèm cờ denied', _swapped == [True], f'[{_swapped}]'
+):
+    call_wrapped('naota_write_file', {'path': 'x'})
+    check(
+        'lời gọi bị chặn vẫn vào post_tool_call kèm cờ denied',
+        denied_flags == [True],
+        f'[{denied_flags}]',
     )
-finally:
-    _restore()
 
 
-# Part 3: the skill router cuts by priority and budget, not alphabetically.
-# 30 skills named a00..a29; the one worth the most is named to sort LAST, to catch the old bug.
-def _make_skill(slug, desc='mô tả ngắn'):
-    return {'slug': slug, 'name': slug, 'description': desc, 'enabled': True}
+# ---- part 3: the skill router cuts by priority and budget, not alphabetically ----
+def skill(slug, description='mô tả ngắn'):
+    return {'slug': slug, 'name': slug, 'description': description, 'enabled': True}
 
 
-_meta_list = [_make_skill(f'a{i:02d}') for i in range(30)]
-_meta_list.append(_make_skill('zzz-hay-dung'))
+# Thirty skills a00..a29, plus the most valuable one named to sort LAST, to catch the old bug.
+catalog = [skill(f'a{index:02d}') for index in range(30)] + [skill('zzz-hay-dung')]
 
 
-class _UsageGia:
+class PopularUsage:
     @staticmethod
     def read_usage(root):
         return {'zzz-hay-dung': {'use_count': 99, 'last_used_at': 1.0, 'pinned': False}}
 
 
-_orig_usage = sys.modules.get('skill_usage')
-sys.modules['skill_usage'] = _UsageGia
-try:
-    _sorted = skill_router.xep_theo_uu_tien(_meta_list, '/khong-co-that')
-    record(
-        'skill hay dùng được xếp lên ĐẦU dù tên vần cuối',
-        _sorted[0]['slug'] == 'zzz-hay-dung',
-        f"[đầu danh sách: {_sorted[0]['slug']}]",
-    )
-
-    _visible, _hidden = skill_router.cat_theo_ngan_sach(_sorted)
-    record('skill hay dùng KHÔNG bị cắt mất', any(s['slug'] == 'zzz-hay-dung' for s in _visible))
-    record(
-        'cắt rồi vẫn báo đúng số còn lại',
-        len(_visible) + _hidden == len(_meta_list),
-        f'[giữ {len(_visible)}, còn {_hidden}, tổng {len(_meta_list)}]',
-    )
-finally:
-    if _orig_usage is not None:
-        sys.modules['skill_usage'] = _orig_usage
-    else:
-        sys.modules.pop('skill_usage', None)
-
-
-# The character budget must really cut, and must never return an empty list.
-_dai = [_make_skill(f'b{i:02d}', 'x' * 140) for i in range(40)]
-_kept_list, _cut_count = skill_router.cat_theo_ngan_sach(_dai)
-_tong = sum(len(f"- {s['slug']} ({s['name']}): {s['description']}") + 1 for s in _kept_list)
-record(
-    'ngân sách ký tự chặn thật',
-    _tong <= skill_router.SKILL_LIST_CHAR_BUDGET,
-    f'[{_tong:,} / {skill_router.SKILL_LIST_CHAR_BUDGET:,}]',
-)
-record('vượt ngân sách vẫn còn skill bị cắt được báo', _cut_count > 0, f'[còn {_cut_count}]')
-
-_tiny_list, _tiny_cut = skill_router.cat_theo_ngan_sach(_dai, ngan_sach=10)
-record('ngân sách bé tí vẫn giữ ít nhất 1 skill', len(_tiny_list) == 1, f'[giữ {len(_tiny_list)}]')
-
-
-# A brain that never used a skill: the order must be exactly what it was before this change (by slug).
-_rarely_used = [_make_skill(s) for s in ('c', 'a', 'b')]
-record(
-    'brain chưa có dữ liệu dùng thì xếp theo slug',
-    [s['slug'] for s in skill_router.xep_theo_uu_tien(_rarely_used, None)] == ['a', 'b', 'c'],
-)
-
-
-# Never raises, even when the usage store is broken.
-class _UsageHong:
+class BrokenUsage:
     @staticmethod
     def read_usage(root):
         raise OSError('đĩa hỏng')
 
 
-sys.modules['skill_usage'] = _UsageHong
-try:
-    record(
-        'kho đếm hỏng thì lui về thứ tự cũ, không raise',
-        len(skill_router.xep_theo_uu_tien(_rarely_used, '/x')) == 3,
-    )
-finally:
-    if _orig_usage is not None:
-        sys.modules['skill_usage'] = _orig_usage
-    else:
-        sys.modules.pop('skill_usage', None)
+@contextlib.contextmanager
+def usage_module(replacement):
+    original = sys.modules.get('skill_usage')
+    sys.modules['skill_usage'] = replacement
+    try:
+        yield
+    finally:
+        if original is not None:
+            sys.modules['skill_usage'] = original
+        else:
+            sys.modules.pop('skill_usage', None)
 
+
+with usage_module(PopularUsage):
+    ranked = skill_router.xep_theo_uu_tien(catalog, '/khong-co-that')
+    check(
+        'skill hay dùng được xếp lên ĐẦU dù tên vần cuối',
+        ranked[0]['slug'] == 'zzz-hay-dung',
+        f"[đầu danh sách: {ranked[0]['slug']}]",
+    )
+    shown, hidden_count = skill_router.cat_theo_ngan_sach(ranked)
+    check('skill hay dùng KHÔNG bị cắt mất', any(item['slug'] == 'zzz-hay-dung' for item in shown))
+    check(
+        'cắt rồi vẫn báo đúng số còn lại',
+        len(shown) + hidden_count == len(catalog),
+        f'[giữ {len(shown)}, còn {hidden_count}, tổng {len(catalog)}]',
+    )
+
+# The character budget must really cut, and must never return an empty list.
+wordy = [skill(f'b{index:02d}', 'x' * 140) for index in range(40)]
+kept, dropped = skill_router.cat_theo_ngan_sach(wordy)
+listed_chars = sum(
+    len(f"- {item['slug']} ({item['name']}): {item['description']}") + 1 for item in kept
+)
+budget = skill_router.SKILL_LIST_CHAR_BUDGET
+check('ngân sách ký tự chặn thật', listed_chars <= budget, f'[{listed_chars:,} / {budget:,}]')
+check('vượt ngân sách vẫn còn skill bị cắt được báo', dropped > 0, f'[còn {dropped}]')
+tiny_kept, _ = skill_router.cat_theo_ngan_sach(wordy, ngan_sach=10)
+check('ngân sách bé tí vẫn giữ ít nhất 1 skill', len(tiny_kept) == 1, f'[giữ {len(tiny_kept)}]')
+
+# A brain that never used a skill keeps exactly the order it had before (by slug).
+unused = [skill(slug) for slug in ('c', 'a', 'b')]
+check(
+    'brain chưa có dữ liệu dùng thì xếp theo slug',
+    [item['slug'] for item in skill_router.xep_theo_uu_tien(unused, None)] == ['a', 'b', 'c'],
+)
+
+# It never raises, even with a broken usage store.
+with usage_module(BrokenUsage):
+    check(
+        'kho đếm hỏng thì lui về thứ tự cũ, không raise',
+        len(skill_router.xep_theo_uu_tien(unused, '/x')) == 3,
+    )
 
 print()
-if _failures:
-    print(f'{len(_failures)} FAIL: ' + ', '.join(_failures))
+if failed:
+    print(f'{len(failed)} FAIL: ' + ', '.join(failed))
     sys.exit(1)
 print('Tất cả OK')

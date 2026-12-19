@@ -1,419 +1,502 @@
-"""Claude Code signs in on every machine, whatever version it had.
+"""Signing in to Claude Code has to work on every machine, whatever CLI version it carries.
 
     python tests/run.py claude_signin_ready     (no network, no real CLI)
 
-Owner that day, with a screenshot of the Claude Code card ("Not signed in", and under Connect Claude: "This machine
-cannot get the token automatically. Open a terminal, run claude setup-token, then paste the token here"): many owners
-could not sign in after updating Naota. Three causes, each checked here:
+The report behind it: after a Naota update many owners could no longer sign in. Their card read
+"Not signed in", and under Connect Claude it said the machine could not fetch the token by itself
+and that they should open a terminal, run claude setup-token and paste the token. Three separate
+faults produced that, and each one has a part below:
 
-  1. The card drew Connect Claude from `auth_token_auto`, which /claude/status never sent, so a machine without a
-     pseudo-terminal (Windows) got a `setup-token` button that could only fail. /claude/status now says it, and there
-     Connect Claude is the full `claude auth login` (it runs with plain pipes), for extra accounts too.
-  2. `claude auth` exists only since Claude Code 2.1.41, and `auth login` takes a pasted code only since 2.1.126. A
-     machine with the daily update off sat on an older CLI and every sign-in failed. Every sign-in now updates an older
-     CLI first, once, whatever the daily switch says (no daily update needed, only at sign-in when it is
-     missing).
-  3. An old CLI prints no JSON for `claude auth status --json`, and the card read that as "Not signed in" forever. It
-     is now "could not check", never "signed out".
+  1. Connect Claude was picked from `auth_token_auto`, a field /claude/status never sent, so a
+     machine with no pseudo-terminal (Windows) got a `setup-token` button that could only fail.
+     The status route now reports the field, and on such a machine Connect Claude runs the full
+     `claude auth login` over plain pipes, extra accounts included.
+  2. `claude auth` only exists from Claude Code 2.1.41, and `auth login` only accepts a pasted
+     code from 2.1.126. Owners with the daily update switched off stayed on an older CLI and
+     every sign-in failed. Each sign-in now brings an older CLI up to date first, once, whatever
+     the daily switch says.
+  3. An old CLI answers `claude auth status --json` with no JSON at all, which the card read as
+     "Not signed in" for good. That answer now means "could not check", never "signed out".
 """
 
-from _paths import ROOT, SERVER  # noqa: E402,F401
-import asyncio
+from _paths import ROOT
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 os.environ['NAOTA_STATE_DIR'] = tempfile.mkdtemp(prefix='naota-claude-signin-')
-try:
+if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
-except Exception:
-    pass
 
 import claude_cli  # noqa: E402
 import claude_setup_token  # noqa: E402
-import claude_update as cu  # noqa: E402
-import config as cfgmod  # noqa: E402
+import claude_update  # noqa: E402
+import config  # noqa: E402
 import deploy_info  # noqa: E402
 import main  # noqa: E402
 import plan_accounts  # noqa: E402
 
-_fails = []
+failures = []
+DASHES = '\u2013\u2014'
+CLAUDE = 'anthropic-cli'
 
 
 def check(name, cond, extra=''):
-    print(('ok   ' if cond else 'FAIL ') + name + (f'  [{extra}]' if not cond and extra else ''))
+    detail = f'  [{extra}]' if not cond and extra else ''
+    print(('ok   ' if cond else 'FAIL ') + name + detail)
     if not cond:
-        _fails.append(name)
+        failures.append(name)
 
 
-# ============================================================
-# 1. versions
-# ============================================================
-check('CANARY: 2.1.125 is too old to sign in', cu.older_than('2.1.125', cu.MIN_SIGNIN))
-check('2.1.126 is enough', not cu.older_than('2.1.126', cu.MIN_SIGNIN))
-check(
-    '2.1.332 and 2.2.0 are enough',
-    not cu.older_than('2.1.332 (Claude Code)', cu.MIN_SIGNIN)
-    and not cu.older_than('2.2.0', cu.MIN_SIGNIN),
-)
-check(
-    'numbers compare as numbers, not text (2.1.99 < 2.1.126)',
-    cu.older_than('2.1.99', cu.MIN_SIGNIN),
-)
-check('1.0.99 is too old', cu.older_than('1.0.99', cu.MIN_SIGNIN))
-check(
-    'an unknown version is never called old (no update on a guess)',
-    not cu.older_than('', cu.MIN_SIGNIN) and not cu.older_than('garbage', cu.MIN_SIGNIN),
-)
-check(
-    'the floor is the version whose `auth login` takes a pasted code',
-    cu.MIN_SIGNIN == '2.1.126' and cu.MIN_AUTH_CMD == '2.1.41',
-)
+def snapshot(*targets):
+    """Remember attributes before a section swaps them; the returned function puts them back."""
+    saved = [(owner, name, getattr(owner, name)) for owner, name in targets]
+
+    def restore():
+        for owner, name, value in saved:
+            setattr(owner, name, value)
+
+    return restore
 
 
-# ============================================================
-# 2. the check before every sign-in
-# ============================================================
-class _R:
-    def __init__(self, rc, out, err=''):
-        self.returncode, self.stdout, self.stderr = rc, out, err
+class Completed:
+    """The three fields of a finished process that the code under test reads."""
+
+    def __init__(self, returncode, stdout, stderr=''):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
 
 
-def fake_cli(before, after, update_rc=0, update_out='Successfully updated', version_rc=0):
-    """`claude --version` / `claude update`: after an update that worked, --version says `after`."""
-    st = {'updated': False, 'cmds': []}
+class FakeClaudeBinary:
+    """Answers `claude --version` and `claude update`; once an update works, --version moves on."""
 
-    def run(cmd, timeout):
-        st['cmds'].append(cmd[1:])
+    def __init__(self, before, after, update_rc=0, update_out='Successfully updated', version_rc=0):
+        self.before = before
+        self.after = after
+        self.update_rc = update_rc
+        self.update_out = update_out
+        self.version_rc = version_rc
+        self.updated = False
+        self.commands = []
+
+    def __call__(self, cmd, timeout):
+        args = cmd[1:]
+        self.commands.append(args)
+        if args == ['update']:
+            self.updated = self.update_rc == 0
+            return Completed(self.update_rc, self.update_out)
+        if self.version_rc:
+            return Completed(self.version_rc, '', 'boom')
+        shown = self.after if self.updated else self.before
+        return Completed(0, f'{shown} (Claude Code)\n')
+
+    def updates(self):
+        return self.commands.count(['update'])
+
+    def version_reads(self):
+        return self.commands.count(['--version'])
+
+
+class HeldUpdate(FakeClaudeBinary):
+    """Like FakeClaudeBinary, but `claude update` hangs until the test opens the gate."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gate = threading.Event()
+
+    def __call__(self, cmd, timeout):
         if cmd[1:] == ['update']:
-            st['updated'] = update_rc == 0
-            return _R(update_rc, update_out)
-        if version_rc:
-            return _R(version_rc, '', 'boom')
-        return _R(0, f"{after if st['updated'] else before} (Claude Code)\n")
-
-    return run, st
+            self.gate.wait(10)
+        return super().__call__(cmd, timeout)
 
 
-_orig = (cu._chay, claude_cli.find_claude_cli, deploy_info.deploy_mode, os.environ.get(cu._ENV))
+def use_binary(binary):
+    claude_update._chay = binary
+    return binary
 
 
-def fresh_state():
-    cu._SIGNIN_UPDATE.update(thread=None, from_ver='', to_ver='', done_at=0.0, error='', told=False)
-
-
-def finish_update():
-    th = cu._SIGNIN_UPDATE.get('thread')
-    if th is not None:
-        th.join(10)
-
-
-try:
-    claude_cli.find_claude_cli = lambda: '/fake/claude'
-    deploy_info.deploy_mode = lambda: 'linux'
-    os.environ.pop(cu._ENV, None)
-    # The owner keeps the daily update off (the screenshot): the sign-in still brings an old CLI up.
-    cfgmod.write_settings({**cfgmod.read_settings(), 'model': {cu.SETTING_KEY: False}})
-    check('the daily update is off in these checks', not cu.bat())
-
-    fresh_state()
-    cu._chay, st = fake_cli('2.1.332', '2.1.332')
-    d = cu.ensure_for_signin()
-    check(
-        'a recent CLI signs in as it is, no update',
-        d.get('ok')
-        and not d.get('updated')
-        and ['update'] not in st['cmds']
-        and d.get('version') == '2.1.332',
-        d,
+def forget_signin_update():
+    claude_update._SIGNIN_UPDATE.update(
+        thread=None, from_ver='', to_ver='', done_at=0.0, error='', told=False
     )
 
-    # An old CLI: the update runs in the background, the request answers at once, the card asks again.
-    fresh_state()
-    cu._chay, st = fake_cli('2.1.40', '2.1.332')
-    t0 = time.time()
-    d = cu.ensure_for_signin()
+
+def wait_for_background_update():
+    worker = claude_update._SIGNIN_UPDATE.get('thread')
+    if worker is not None:
+        worker.join(10)
+
+
+def forget_version():
+    claude_update._VERSION_CACHE.update(key=None, ver='', ts=0.0)
+
+
+def below_floor(version):
+    return claude_update.older_than(version, claude_update.MIN_SIGNIN)
+
+
+def has_dash(text):
+    return any(ch in text for ch in DASHES)
+
+
+# ============================================================
+# 1. which versions are too old to sign in
+# ============================================================
+def check_version_floor():
+    check('CANARY: 2.1.125 is too old to sign in', below_floor('2.1.125'))
+    check('2.1.126 is enough', not below_floor('2.1.126'))
+    check(
+        '2.1.332 and 2.2.0 are enough',
+        not below_floor('2.1.332 (Claude Code)') and not below_floor('2.2.0'),
+    )
+    check('numbers compare as numbers, not text (2.1.99 < 2.1.126)', below_floor('2.1.99'))
+    check('1.0.99 is too old', below_floor('1.0.99'))
+    check(
+        'an unknown version is never called old (no update on a guess)',
+        not below_floor('') and not below_floor('garbage'),
+    )
+    check(
+        'the floor is the version whose `auth login` takes a pasted code',
+        claude_update.MIN_SIGNIN == '2.1.126' and claude_update.MIN_AUTH_CMD == '2.1.41',
+    )
+
+
+# ============================================================
+# 2. the update check that runs before each sign-in
+# ============================================================
+def check_up_to_date_and_old_cli():
+    forget_signin_update()
+    binary = use_binary(FakeClaudeBinary('2.1.332', '2.1.332'))
+    answer = claude_update.ensure_for_signin()
+    check(
+        'a recent CLI signs in as it is, no update',
+        answer.get('ok')
+        and not answer.get('updated')
+        and binary.updates() == 0
+        and answer.get('version') == '2.1.332',
+        answer,
+    )
+
+    # An old CLI is updated in the background; the request returns at once and the card asks again.
+    forget_signin_update()
+    binary = use_binary(FakeClaudeBinary('2.1.40', '2.1.332'))
+    started_at = time.time()
+    answer = claude_update.ensure_for_signin()
     check(
         'CANARY: an old CLI is updated before the sign-in, even with the daily update off',
-        d.get('ok') is False and d.get('updating') and d.get('version') == '2.1.40',
-        d,
+        answer.get('ok') is False and answer.get('updating') and answer.get('version') == '2.1.40',
+        answer,
     )
     check(
         'the request does not wait for the update (a tunnel cuts a request at about 100 s)',
-        time.time() - t0 < 5,
+        time.time() - started_at < 5,
     )
-    finish_update()
-    check('the update ran once, in the background', st['cmds'].count(['update']) == 1, st['cmds'])
-    d = cu.ensure_for_signin()
+    wait_for_background_update()
+    check('the update ran once, in the background', binary.updates() == 1, binary.commands)
+    answer = claude_update.ensure_for_signin()
     check(
         'asked again once it is done: the sign-in goes on and says from which version to which',
-        d.get('ok') and d.get('updated') and (d.get('from'), d.get('to')) == ('2.1.40', '2.1.332'),
-        d,
+        answer.get('ok')
+        and answer.get('updated')
+        and (answer.get('from'), answer.get('to')) == ('2.1.40', '2.1.332'),
+        answer,
     )
+    state = claude_update.doc_trang_thai
     check(
         "the card's version line hears of it (state file, reason dang-nhap)",
-        cu.doc_trang_thai().get('sau') == '2.1.332'
-        and cu.doc_trang_thai().get('ly_do') == 'dang-nhap',
+        state().get('sau') == '2.1.332' and state().get('ly_do') == 'dang-nhap',
     )
-    d = cu.ensure_for_signin()
-    check('the update note is given once', d.get('ok') and not d.get('updated'), d)
+    answer = claude_update.ensure_for_signin()
+    check('the update note is given once', answer.get('ok') and not answer.get('updated'), answer)
 
-    # Two clicks while it runs: one update.
-    import threading
 
-    fresh_state()
-    gate = threading.Event()
-    run0, st = fake_cli('2.1.40', '2.1.332')
-
-    def slow(cmd, timeout):
-        if cmd[1:] == ['update']:
-            gate.wait(10)
-        return run0(cmd, timeout)
-
-    cu._chay = slow
-    d1, d2 = cu.ensure_for_signin(), cu.ensure_for_signin()
-    gate.set()
-    finish_update()
+def check_double_click_runs_one_update():
+    forget_signin_update()
+    binary = use_binary(HeldUpdate('2.1.40', '2.1.332'))
+    first = claude_update.ensure_for_signin()
+    second = claude_update.ensure_for_signin()
+    binary.gate.set()
+    wait_for_background_update()
     check(
         "a second click while it runs gets 'updating', not a second update",
-        d1.get('updating') and d2.get('updating') and st['cmds'].count(['update']) == 1,
-        (d1, d2, st['cmds']),
+        first.get('updating') and second.get('updating') and binary.updates() == 1,
+        (first, second, binary.commands),
     )
 
-    # An update that fails
-    fresh_state()
-    cu._chay, st = fake_cli(
-        '2.1.100',
-        '2.1.100',
-        update_rc=1,
-        update_out='Checking...\nClaude is managed by Homebrew. Run brew upgrade.',
-    )
-    cu.ensure_for_signin()
-    finish_update()
-    d = cu.ensure_for_signin(strict=True)
+
+def check_failed_update():
+    forget_signin_update()
+    brew_note = 'Checking...\nClaude is managed by Homebrew. Run brew upgrade.'
+    binary = use_binary(FakeClaudeBinary('2.1.100', '2.1.100', update_rc=1, update_out=brew_note))
+    claude_update.ensure_for_signin()
+    wait_for_background_update()
+    answer = claude_update.ensure_for_signin(strict=True)
+    error = answer.get('error', '')
     check(
         'CANARY: `claude auth login` on a CLI that stays too old stops with the one command to run',
-        d.get('ok') is False
-        and d.get('outdated')
-        and 'claude update' in d.get('error', '')
-        and '2.1.100' in d.get('error', ''),
-        d,
+        answer.get('ok') is False
+        and answer.get('outdated')
+        and 'claude update' in error
+        and '2.1.100' in error,
+        answer,
     )
-    check("and the CLI's own reason", 'Homebrew' in d.get('error', ''), d)
-    check('no em or en dash in it', not any(ch in d.get('error', '') for ch in '\u2013\u2014'))
-    d = cu.ensure_for_signin(strict=False)
+    check("and the CLI's own reason", 'Homebrew' in error, answer)
+    check('no em or en dash in it', not has_dash(error))
+    answer = claude_update.ensure_for_signin(strict=False)
     check(
         'CANARY: `setup-token` goes on there (it works on older versions, as before this change)',
-        d.get('ok'),
-        d,
+        answer.get('ok'),
+        answer,
     )
     check(
         'clicks right after a failed update do not run it again',
-        st['cmds'].count(['update']) == 1,
-        st['cmds'],
+        binary.updates() == 1,
+        binary.commands,
     )
-    d = cu.ensure_for_signin(now=time.time() + cu.RETRY_AFTER_S + 1)
-    finish_update()
+    later = time.time() + claude_update.RETRY_AFTER_S + 1
+    answer = claude_update.ensure_for_signin(now=later)
+    wait_for_background_update()
     check(
         'ten minutes later a click tries the update again',
-        d.get('updating') and st['cmds'].count(['update']) == 2,
-        (d, st['cmds']),
+        answer.get('updating') and binary.updates() == 2,
+        (answer, binary.commands),
     )
 
-    fresh_state()
-    cu._chay, st = fake_cli('2.1.100', '2.1.110')
-    cu.ensure_for_signin()
-    finish_update()
-    d = cu.ensure_for_signin()
+    forget_signin_update()
+    use_binary(FakeClaudeBinary('2.1.100', '2.1.110'))
+    claude_update.ensure_for_signin()
+    wait_for_background_update()
+    answer = claude_update.ensure_for_signin()
     check(
         'an update that lands still below the floor is reported, not signed in',
-        d.get('ok') is False and '2.1.110' in d.get('error', ''),
-        d,
+        answer.get('ok') is False and '2.1.110' in answer.get('error', ''),
+        answer,
     )
 
-    fresh_state()
-    os.environ[cu._ENV] = '0'
-    cu._chay, st = fake_cli('2.1.100', '2.1.332')
-    d = cu.ensure_for_signin()
+
+def check_update_not_allowed_here():
+    forget_signin_update()
+    os.environ[claude_update._ENV] = '0'
+    binary = use_binary(FakeClaudeBinary('2.1.100', '2.1.332'))
+    answer = claude_update.ensure_for_signin()
     check(
         'NAOTA_CLAUDE_AUTO_UPDATE=0 pins the CLI: no update, the command to run instead',
-        d.get('ok') is False and ['update'] not in st['cmds'] and cu._ENV in d.get('error', ''),
-        d,
+        answer.get('ok') is False
+        and binary.updates() == 0
+        and claude_update._ENV in answer.get('error', ''),
+        answer,
     )
-    check('there `setup-token` still goes on', cu.ensure_for_signin(strict=False).get('ok'))
-    os.environ.pop(cu._ENV, None)
+    loose = claude_update.ensure_for_signin(strict=False)
+    check('there `setup-token` still goes on', loose.get('ok'))
+    os.environ.pop(claude_update._ENV, None)
 
     deploy_info.deploy_mode = lambda: 'docker'
-    cu._chay, st = fake_cli('2.1.100', '2.1.332')
-    d = cu.ensure_for_signin()
+    binary = use_binary(FakeClaudeBinary('2.1.100', '2.1.332'))
+    answer = claude_update.ensure_for_signin()
     check(
         'Docker: no update (the image ships Claude Code), says to update Naota',
-        d.get('ok') is False and ['update'] not in st['cmds'] and 'Docker' in d.get('error', ''),
-        d,
+        answer.get('ok') is False and binary.updates() == 0 and 'Docker' in answer.get('error', ''),
+        answer,
     )
     deploy_info.deploy_mode = lambda: 'linux'
 
-    cu._chay, st = fake_cli('', '', version_rc=1)
-    d = cu.ensure_for_signin()
+
+def check_check_never_blocks():
+    binary = use_binary(FakeClaudeBinary('', '', version_rc=1))
+    answer = claude_update.ensure_for_signin()
     check(
         'a version that cannot be read lets the sign-in go on, no update',
-        d.get('ok') and ['update'] not in st['cmds'],
-        d,
+        answer.get('ok') and binary.updates() == 0,
+        answer,
     )
 
     claude_cli.find_claude_cli = lambda: None
     check(
-        'no CLI: the sign-in itself says Claude Code is missing', cu.ensure_for_signin().get('ok')
+        'no CLI: the sign-in itself says Claude Code is missing',
+        claude_update.ensure_for_signin().get('ok'),
     )
     claude_cli.find_claude_cli = lambda: '/fake/claude'
 
-    def boom(cmd, timeout):
+    def crash(cmd, timeout):
         raise RuntimeError('x')
 
-    cu._chay = boom
-    check('a broken check never blocks the sign-in', cu.ensure_for_signin().get('ok'))
+    use_binary(crash)
+    check('a broken check never blocks the sign-in', claude_update.ensure_for_signin().get('ok'))
 
-    # The card's hint reads the remembered version: one `--version` per binary, not one per page draw.
-    cu._VERSION_CACHE.update(key=None, ver='', ts=0.0)
-    cu._chay, st = fake_cli('2.1.100', '2.1.332')
-    v1, v2 = cu.cli_version(), cu.cli_version()
+
+def check_version_cache():
+    # The card hint uses a remembered version: one `--version` per binary, not one per redraw.
+    forget_version()
+    binary = use_binary(FakeClaudeBinary('2.1.100', '2.1.332'))
+    first = claude_update.cli_version()
+    second = claude_update.cli_version()
     check(
         "the card's version is remembered",
-        v1 == v2 == '2.1.100' and st['cmds'].count(['--version']) == 1,
-        st['cmds'],
+        first == second == '2.1.100' and binary.version_reads() == 1,
+        binary.commands,
     )
-    check('an old one is flagged for the card', cu.outdated_for_signin())
+    check('an old one is flagged for the card', claude_update.outdated_for_signin())
+    an_hour_on = time.time() + claude_update.VERSION_TTL + 1
     check(
         'an hour later it is read again',
-        cu.cli_version(now=time.time() + cu.VERSION_TTL + 1) == '2.1.100'
-        and st['cmds'].count(['--version']) == 2,
+        claude_update.cli_version(now=an_hour_on) == '2.1.100' and binary.version_reads() == 2,
     )
     check(
         'Check again reads it anew',
-        cu.cli_version(fresh=True) == '2.1.100' and st['cmds'].count(['--version']) == 3,
+        claude_update.cli_version(fresh=True) == '2.1.100' and binary.version_reads() == 3,
     )
-    cu.cap_nhat('tay')
+    claude_update.cap_nhat('tay')
     check(
-        'after an update it is read again at once', cu.cli_version() == '2.1.332', cu._VERSION_CACHE
+        'after an update it is read again at once',
+        claude_update.cli_version() == '2.1.332',
+        claude_update._VERSION_CACHE,
     )
-    cu._VERSION_CACHE.update(key=None, ver='', ts=0.0)
-    cu._chay, st = fake_cli('', '', version_rc=1)
-    cu.cli_version(), cu.cli_version()
+
+    forget_version()
+    binary = use_binary(FakeClaudeBinary('', '', version_rc=1))
+    claude_update.cli_version()
+    claude_update.cli_version()
     check(
         'a version that cannot be read is not asked for on every page draw',
-        st['cmds'].count(['--version']) == 1,
-        st['cmds'],
+        binary.version_reads() == 1,
+        binary.commands,
     )
-    cu.cli_version(now=time.time() + cu.VERSION_FAIL_TTL + 1)
-    check('but a few minutes later it is', st['cmds'].count(['--version']) == 2, st['cmds'])
-finally:
-    cu._chay, claude_cli.find_claude_cli, deploy_info.deploy_mode = _orig[:3]
-    if _orig[3] is None:
-        os.environ.pop(cu._ENV, None)
-    else:
-        os.environ[cu._ENV] = _orig[3]
-    fresh_state()
+    claude_update.cli_version(now=time.time() + claude_update.VERSION_FAIL_TTL + 1)
+    check('but a few minutes later it is', binary.version_reads() == 2, binary.commands)
+
+
+def check_signin_update():
+    claude_cli.find_claude_cli = lambda: '/fake/claude'
+    deploy_info.deploy_mode = lambda: 'linux'
+    os.environ.pop(claude_update._ENV, None)
+    # As in the owner's screenshot the daily update is off; a sign-in must still lift an old CLI.
+    settings = config.read_settings()
+    config.write_settings({**settings, 'model': {claude_update.SETTING_KEY: False}})
+    check('the daily update is off in these checks', not claude_update.bat())
+
+    check_up_to_date_and_old_cli()
+    check_double_click_runs_one_update()
+    check_failed_update()
+    check_update_not_allowed_here()
+    check_check_never_blocks()
+    check_version_cache()
 
 
 # ============================================================
-# 3. an old CLI is "could not check", never "signed out"
+# 3. no JSON from an old CLI means "could not check", not "signed out"
 # ============================================================
-_run = subprocess.run
-_answer = {}
+real_run = subprocess.run
+status_reply = {}
 
 
-def fake_run(cmd, *a, **k):
+def run_with_scripted_status(cmd, *args, **kwargs):
     if list(cmd[1:]) == ['auth', 'status', '--json']:
-        return _answer['r']
-    return _run(cmd, *a, **k)
+        return status_reply['now']
+    return real_run(cmd, *args, **kwargs)
 
 
-claude_cli.find_claude_cli = lambda: '/fake/claude'
-subprocess.run = fake_run
-try:
-    _answer['r'] = _R(1, '', "error: unknown option '--json'")
+def status_for(reply):
+    status_reply['now'] = reply
     claude_cli.auth_quen_cache()
-    d = claude_cli.auth_status(bo_qua_cache=True)
+    return claude_cli.auth_status(bo_qua_cache=True)
+
+
+def check_status_reading():
+    status = status_for(Completed(1, '', "error: unknown option '--json'"))
     check(
         'CANARY: a CLI with no `auth` command reads as unknown, not as signed out',
-        d.get('unknown') and not d.get('connected'),
-        d,
+        status.get('unknown') and not status.get('connected'),
+        status,
     )
-    check('and says why', 'unknown option' in (d.get('error') or ''), d)
+    check('and says why', 'unknown option' in (status.get('error') or ''), status)
 
-    _answer['r'] = _R(1, '{"loggedIn": false, "authMethod": "none"}')
-    claude_cli.auth_quen_cache()
-    d = claude_cli.auth_status(bo_qua_cache=True)
+    status = status_for(Completed(1, '{"loggedIn": false, "authMethod": "none"}'))
     check(
         'a real signed-out answer is still signed out',
-        d.get('connected') is False and not d.get('unknown'),
-        d,
+        status.get('connected') is False and not status.get('unknown'),
+        status,
     )
 
-    _answer['r'] = _R(
-        0, 'Warning: something\n{"loggedIn": true, "email": "a@b.c", "subscriptionType": "max"}'
-    )
-    claude_cli.auth_quen_cache()
-    d = claude_cli.auth_status(bo_qua_cache=True)
+    noisy = 'Warning: something\n{"loggedIn": true, "email": "a@b.c", "subscriptionType": "max"}'
+    status = status_for(Completed(0, noisy))
     check(
         'a line printed before the JSON does not hide the answer',
-        d.get('connected') and d.get('email') == 'a@b.c',
-        d,
+        status.get('connected') and status.get('email') == 'a@b.c',
+        status,
     )
 
-    _answer['r'] = SimpleNamespace(
-        returncode=0, stdout=''
-    )  # a fake without stderr, as other tests build them
+    # Other tests build their fakes without stderr, so this one leaves it out as well.
+    status_reply['now'] = SimpleNamespace(returncode=0, stdout='')
     check(
         "an extra account's folder: no JSON is unknown too",
         claude_cli.auth_status_folder('/tmp/x').get('unknown'),
     )
-finally:
-    subprocess.run = _run
-    claude_cli.auth_quen_cache()
 
 
 # ============================================================
-# 4. the routes
+# 4. the routes behind Connect Claude and the extra accounts
 # ============================================================
 calls = []
-_saved = (
-    main.find_claude_cli,
-    main.auth_login_ui_start,
-    main.auth_login_ui_code,
-    claude_setup_token.start,
-    claude_setup_token.supported,
-    cu.ensure_for_signin,
-    main.claude_auth_status,
-    claude_cli.auth_login_ui_poll,
-    cu.cli_version,
-)
-try:
-    main.find_claude_cli = lambda: '/fake/claude'
-    main.warm_pool.POOL.drop_kind = lambda kind: calls.append(('drop', kind))
-    main.claude_auth_status = lambda bo_qua_cache=False: {'connected': False}
-    cu.cli_version = lambda cli=None, fresh=False, now=None: '2.1.40'
+strict_flags = []
+pasted = {}
 
-    # /claude/status tells the card whether Connect Claude can run `setup-token` here
+
+def scripted_check(answer):
+    """A stand-in for ensure_for_signin that notes the strict flag and returns a fixed answer."""
+
+    def ensure(cli=None, strict=True, now=None):
+        strict_flags.append(strict)
+        return dict(answer)
+
+    return ensure
+
+
+def fake_login_start(env=None):
+    calls.append(('login', env))
+    return {'ok': True, 'url': 'https://x/oauth/authorize?a'}
+
+
+def fake_token_start(cli, env=None):
+    calls.append(('token', env))
+    return {'ok': True, 'url': 'https://x/oauth/authorize?b'}
+
+
+def fake_code(code):
+    pasted.setdefault('code', code)
+    return {'ok': True}
+
+
+def fake_drop(kind):
+    calls.append(('drop', kind))
+
+
+def kinds_called(kind):
+    return [entry for entry in calls if entry[0] == kind]
+
+
+def check_status_route():
+    # /claude/status tells the card whether Connect Claude may run `setup-token` on this machine.
     claude_setup_token.supported = lambda: False
-    d = main.claude_status()
+    status = main.claude_status()
     check(
         'CANARY: /claude/status says when this machine cannot run setup-token (Windows)',
-        d.get('auth_token_auto') is False,
-        {k: d.get(k) for k in ('auth_token_auto', 'auth_login_first')},
+        status.get('auth_token_auto') is False,
+        {key: status.get(key) for key in ('auth_token_auto', 'auth_login_first')},
     )
-    check('and that the full sign-in is not chained there', d.get('auth_login_first') is False)
+    check('and that the full sign-in is not chained there', status.get('auth_login_first') is False)
     check(
         'and flags a CLI too old to sign in, with its version',
-        d.get('cli_outdated') is True
-        and d.get('cli_version') == '2.1.40'
-        and d.get('cli_min') == cu.MIN_SIGNIN,
-        d,
+        status.get('cli_outdated') is True
+        and status.get('cli_version') == '2.1.40'
+        and status.get('cli_min') == claude_update.MIN_SIGNIN,
+        status,
     )
     claude_setup_token.supported = lambda: True
     check(
@@ -421,208 +504,263 @@ try:
         main.claude_status().get('auth_token_auto') is True,
     )
 
-    # Connect Claude: the CLI is brought up first, and the card hears of it
-    strict_seen = []
 
-    def ensure(answer):
-        def f(cli=None, strict=True, now=None):
-            strict_seen.append(strict)
-            return dict(answer)
-
-        return f
-
-    cu.ensure_for_signin = ensure({'ok': True, 'updated': True, 'from': '2.1.40', 'to': '2.1.332'})
-    main.auth_login_ui_start = lambda env=None: calls.append(('login', env)) or {
-        'ok': True,
-        'url': 'https://x/oauth/authorize?a',
-    }
-    claude_setup_token.start = lambda cli, env=None: calls.append(('token', env)) or {
-        'ok': True,
-        'url': 'https://x/oauth/authorize?b',
-    }
-    main._PROV_MODELS_CACHE['anthropic-cli'] = {'ids': ['old']}
-    d = main.claude_login_start()
+def check_connect_claude():
+    # Connect Claude brings the CLI up to date first and tells the card it did.
+    claude_update.ensure_for_signin = scripted_check(
+        {'ok': True, 'updated': True, 'from': '2.1.40', 'to': '2.1.332'}
+    )
+    main.auth_login_ui_start = fake_login_start
+    claude_setup_token.start = fake_token_start
+    main._PROV_MODELS_CACHE[CLAUDE] = {'ids': ['old']}
+    reply = main.claude_login_start()
     check(
         'CANARY: the sign-in starts after the update and says it ran',
-        d.get('ok')
-        and d.get('cli_updated') == {'from': '2.1.40', 'to': '2.1.332'}
+        reply.get('ok')
+        and reply.get('cli_updated') == {'from': '2.1.40', 'to': '2.1.332'}
         and ('login', None) in calls,
-        d,
+        reply,
     )
     check(
         "the newer CLI's models are read again, warm processes of the old binary dropped",
-        'anthropic-cli' not in main._PROV_MODELS_CACHE and ('drop', 'claude') in calls,
+        CLAUDE not in main._PROV_MODELS_CACHE and ('drop', 'claude') in calls,
     )
-    d = main.claude_token_start()
+    reply = main.claude_token_start()
     check(
         "the token's start gets the same check",
-        d.get('ok') and d.get('cli_updated') and any(c[0] == 'token' for c in calls),
-        d,
+        reply.get('ok') and reply.get('cli_updated') and kinds_called('token'),
+        reply,
     )
     check(
         'CANARY: strict for `claude auth login`, not for `setup-token` (it works on older versions)',
-        strict_seen == [True, False],
-        strict_seen,
+        strict_flags == [True, False],
+        strict_flags,
     )
 
     calls.clear()
-    cu.ensure_for_signin = ensure(
+    claude_update.ensure_for_signin = scripted_check(
         {'ok': False, 'updating': True, 'version': '2.1.40', 'error': 'updating'}
     )
-    d = main.claude_login_start()
+    reply = main.claude_login_start()
     check(
         "while the update runs, the start answers at once with 'updating' and starts nothing",
-        d.get('updating') and not calls,
-        (d, calls),
+        reply.get('updating') and not calls,
+        (reply, calls),
     )
-    cu.ensure_for_signin = ensure(
+    claude_update.ensure_for_signin = scripted_check(
         {'ok': False, 'outdated': True, 'error': 'too old: claude update'}
     )
-    d = main.claude_login_start()
+    reply = main.claude_login_start()
     check(
         'CANARY: a CLI that stays too old: no sign-in is started, the reason goes to the card',
-        d.get('ok') is False and d.get('outdated') and not calls,
-        (d, calls),
+        reply.get('ok') is False and reply.get('outdated') and not calls,
+        (reply, calls),
     )
     check(
-        'the same for the token', main.claude_token_start().get('ok') is False and not calls, calls
+        'the same for the token',
+        main.claude_token_start().get('ok') is False and not calls,
+        calls,
     )
-    cu.ensure_for_signin = ensure({'ok': True, 'version': '2.1.332'})
+    claude_update.ensure_for_signin = scripted_check({'ok': True, 'version': '2.1.332'})
     check('an up-to-date CLI: no update note', 'cli_updated' not in main.claude_login_start())
 
-    # Extra Claude accounts
+
+def check_extra_accounts():
     from fastapi.testclient import TestClient
 
-    c = TestClient(main.app, base_url='http://127.0.0.1:8080')
-    CLAUDE = 'anthropic-cli'
+    client = TestClient(main.app, base_url='http://127.0.0.1:8080')
+
+    def start(label):
+        body = {'provider': CLAUDE, 'label': label}
+        return client.post('/plan-accounts/login-start', json=body).json()
+
+    def poll(account_id):
+        url = f'/plan-accounts/login-poll?provider={CLAUDE}&account_id={account_id}'
+        return client.get(url).json()
+
+    def credentials_file(account_id):
+        return Path(plan_accounts.home(CLAUDE, account_id)) / '.credentials.json'
+
+    def account_folders():
+        return sorted(entry.name for entry in plan_accounts.root().iterdir())
+
     calls.clear()
-    strict_seen.clear()
+    strict_flags.clear()
     claude_setup_token.supported = lambda: False
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Win'}).json()
-    aid = r.get('account_id')
-    folder = plan_accounts.home(CLAUDE, aid)
-    login = [x for x in calls if x[0] == 'login']
+    reply = start('Win')
+    account_id = reply.get('account_id')
+    folder = plan_accounts.home(CLAUDE, account_id)
+    logins = kinds_called('login')
     check(
         'CANARY: Windows: an extra account signs in with `claude auth login` into its own folder',
-        r.get('ok')
-        and r.get('needs_code')
-        and login
-        and login[-1][1].get('CLAUDE_CONFIG_DIR') == str(folder)
-        and not any(x[0] == 'token' for x in calls),
-        (r, calls),
+        reply.get('ok')
+        and reply.get('needs_code')
+        and logins
+        and logins[-1][1].get('CLAUDE_CONFIG_DIR') == str(folder)
+        and not kinds_called('token'),
+        (reply, calls),
     )
     check(
         'its version check is strict (it is `claude auth login`)',
-        strict_seen == [True],
-        strict_seen,
+        strict_flags == [True],
+        strict_flags,
     )
 
-    got = {}
-    main.auth_login_ui_code = lambda code: got.setdefault('code', code) and {'ok': True}
-    (Path(folder) / '.credentials.json').write_text(
+    main.auth_login_ui_code = fake_code
+    credentials_file(account_id).write_text(
         '{"claudeAiOauth": {"accessToken": "a"}}', encoding='utf-8'
     )
-    d = c.post(
-        '/plan-accounts/login-code', json={'provider': CLAUDE, 'account_id': aid, 'code': 'abc#1'}
-    ).json()
-    ids = [a['id'] for a in plan_accounts.accounts(cfgmod.read_settings()['model'], CLAUDE)]
+    body = {'provider': CLAUDE, 'account_id': account_id, 'code': 'abc#1'}
+    reply = client.post('/plan-accounts/login-code', json=body).json()
+    model_settings = config.read_settings()['model']
+    known_ids = [entry['id'] for entry in plan_accounts.accounts(model_settings, CLAUDE)]
     check(
         'its code goes to that sign-in, and the account is added',
-        d.get('ok') and d.get('connected') and got.get('code') == 'abc#1' and aid in ids,
-        d,
+        reply.get('ok')
+        and reply.get('connected')
+        and pasted.get('code') == 'abc#1'
+        and account_id in known_ids,
+        reply,
     )
 
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Win2'}).json()
-    aid2 = r.get('account_id')
+    second_id = start('Win2').get('account_id')
     claude_cli.auth_login_ui_poll = lambda: {'ok': True, 'waiting': True, 'connected': False}
-    p1 = c.get(f'/plan-accounts/login-poll?provider={CLAUDE}&account_id={aid2}').json()
-    (Path(plan_accounts.home(CLAUDE, aid2)) / '.credentials.json').write_text(
-        '{}', encoding='utf-8'
-    )
+    still_waiting = poll(second_id)
+    credentials_file(second_id).write_text('{}', encoding='utf-8')
     claude_cli.auth_login_ui_poll = lambda: {'ok': True, 'connected': True}
-    p2 = c.get(f'/plan-accounts/login-poll?provider={CLAUDE}&account_id={aid2}').json()
+    finished = poll(second_id)
     check(
         'a sign-in finished in the browser is caught by the poll',
-        p1.get('connected') is False and p2.get('connected') is True,
-        (p1, p2),
+        still_waiting.get('connected') is False and finished.get('connected') is True,
+        (still_waiting, finished),
     )
 
     calls.clear()
-    strict_seen.clear()
+    strict_flags.clear()
     claude_setup_token.supported = lambda: True
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Linux'}).json()
+    reply = start('Linux')
     check(
         'Linux and Mac: extra accounts keep the long-lived token',
-        r.get('ok')
-        and any(x[0] == 'token' for x in calls)
-        and not any(x[0] == 'login' for x in calls),
+        reply.get('ok') and kinds_called('token') and not kinds_called('login'),
         calls,
     )
-    check('and their version check is not strict', strict_seen == [False], strict_seen)
-    c.post(
-        '/plan-accounts/login-cancel', json={'provider': CLAUDE, 'account_id': r.get('account_id')}
-    )
+    check('and their version check is not strict', strict_flags == [False], strict_flags)
+    cancel = {'provider': CLAUDE, 'account_id': reply.get('account_id')}
+    client.post('/plan-accounts/login-cancel', json=cancel)
 
     calls.clear()
-    before = sorted(p.name for p in plan_accounts.root().iterdir())
-    cu.ensure_for_signin = ensure(
+    folders_before = account_folders()
+    claude_update.ensure_for_signin = scripted_check(
         {'ok': False, 'updating': True, 'version': '2.1.40', 'error': 'updating'}
     )
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Wait'}).json()
+    reply = start('Wait')
     check(
         "CANARY: an extra account waiting for the update: 'updating' at once, no folder left behind",
-        r.get('updating')
-        and not calls
-        and sorted(p.name for p in plan_accounts.root().iterdir()) == before,
-        (r, calls),
+        reply.get('updating') and not calls and account_folders() == folders_before,
+        (reply, calls),
     )
-    cu.ensure_for_signin = ensure({'ok': False, 'outdated': True, 'error': 'too old'})
-    r = c.post('/plan-accounts/login-start', json={'provider': CLAUDE, 'label': 'Old'}).json()
+    claude_update.ensure_for_signin = scripted_check(
+        {'ok': False, 'outdated': True, 'error': 'too old'}
+    )
+    reply = start('Old')
     check(
         'an extra account on a CLI that stays too old: nothing starts, the reason shows',
-        r.get('ok') is False and r.get('error') == 'too old' and not calls,
-        (r, calls),
+        reply.get('ok') is False and reply.get('error') == 'too old' and not calls,
+        (reply, calls),
     )
-finally:
-    (
-        main.find_claude_cli,
-        main.auth_login_ui_start,
-        main.auth_login_ui_code,
-        claude_setup_token.start,
-        claude_setup_token.supported,
-        cu.ensure_for_signin,
-        main.claude_auth_status,
-        claude_cli.auth_login_ui_poll,
-        cu.cli_version,
-    ) = _saved
+
+
+def check_routes():
+    main.find_claude_cli = lambda: '/fake/claude'
+    main.warm_pool.POOL.drop_kind = fake_drop
+
+    def signed_out(bo_qua_cache=False):
+        return {'connected': False}
+
+    def old_version(cli=None, fresh=False, now=None):
+        return '2.1.40'
+
+    main.claude_auth_status = signed_out
+    claude_update.cli_version = old_version
+    check_status_route()
+    check_connect_claude()
+    check_extra_accounts()
 
 
 # ============================================================
 # 5. the card's strings
 # ============================================================
-VI = json.loads((ROOT / 'dashboard' / 'i18n' / 'vi.json').read_text(encoding='utf-8'))
-EN = json.loads((ROOT / 'dashboard' / 'i18n' / 'en.json').read_text(encoding='utf-8'))
-for k in (
-    'models.tok_info_manual',
-    'models.tok_info_manual_on',
-    'models.cc_old',
-    'models.cc_upd_first',
-    'models.cc_upd_signin',
-    'models.tok_skip',
-):
+def check_card_strings():
+    i18n_dir = ROOT / 'dashboard' / 'i18n'
+    vi = json.loads((i18n_dir / 'vi.json').read_text(encoding='utf-8'))
+    en = json.loads((i18n_dir / 'en.json').read_text(encoding='utf-8'))
+    for key in (
+        'models.tok_info_manual',
+        'models.tok_info_manual_on',
+        'models.cc_old',
+        'models.cc_upd_first',
+        'models.cc_upd_signin',
+        'models.tok_skip',
+    ):
+        check(
+            f'{key} in vi and en, no em or en dash',
+            vi.get(key) and en.get(key) and not has_dash(vi[key] + en[key]),
+        )
+    windows_hint_vi = vi['models.tok_info_manual']
     check(
-        f'{k} in vi and en, no em or en dash',
-        VI.get(k) and EN.get(k) and not any(ch in VI[k] + EN[k] for ch in '\u2013\u2014'),
+        'the Windows (i) gives the command to run on this machine',
+        'claude setup-token' not in windows_hint_vi
+        and 'PowerShell' in windows_hint_vi
+        and 'PowerShell' in en['models.tok_info_manual'],
     )
-check(
-    'the Windows (i) gives the command to run on this machine',
-    'claude setup-token' not in VI['models.tok_info_manual']
-    and 'PowerShell' in VI['models.tok_info_manual']
-    and 'PowerShell' in EN['models.tok_info_manual'],
+
+
+check_version_floor()
+
+saved_env = os.environ.get(claude_update._ENV)
+restore_update_patches = snapshot(
+    (claude_update, '_chay'),
+    (claude_cli, 'find_claude_cli'),
+    (deploy_info, 'deploy_mode'),
 )
+try:
+    check_signin_update()
+finally:
+    restore_update_patches()
+    if saved_env is None:
+        os.environ.pop(claude_update._ENV, None)
+    else:
+        os.environ[claude_update._ENV] = saved_env
+    forget_signin_update()
+
+claude_cli.find_claude_cli = lambda: '/fake/claude'
+subprocess.run = run_with_scripted_status
+try:
+    check_status_reading()
+finally:
+    subprocess.run = real_run
+    claude_cli.auth_quen_cache()
+
+restore_route_patches = snapshot(
+    (main, 'find_claude_cli'),
+    (main, 'auth_login_ui_start'),
+    (main, 'auth_login_ui_code'),
+    (claude_setup_token, 'start'),
+    (claude_setup_token, 'supported'),
+    (claude_update, 'ensure_for_signin'),
+    (main, 'claude_auth_status'),
+    (claude_cli, 'auth_login_ui_poll'),
+    (claude_update, 'cli_version'),
+)
+try:
+    check_routes()
+finally:
+    restore_route_patches()
+
+check_card_strings()
 
 print()
-if _fails:
-    print(f'FAILED {len(_fails)}: ' + ' | '.join(_fails))
+if failures:
+    print(f'FAILED {len(failures)}: ' + ' | '.join(failures))
     sys.exit(1)
 print('All passed')

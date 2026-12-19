@@ -1,4 +1,9 @@
-"""M7 Team trials and recipe transfer: pinned comparable ground (T01), report scope (T02), untested transfer."""
+"""Team trials (M7) and recipe transfer.
+
+Covers three ideas: two team pins are only comparable when exactly the declared change moved
+(T01), a team trial report stays scoped to the team and changes nothing in production (T02), and
+a recipe moved to a new target always starts out untested.
+"""
 
 from _paths import ROOT, SERVER  # noqa: F401
 
@@ -10,264 +15,249 @@ from unittest.mock import patch
 import improvement_store as IM
 import improvement_team as T
 
-TEAM = {
+TEAM_ROW = {
     'team_id': 'team-1',
     'brain_id': '/brain',
     'leader_key': 'agent-a',
     'leader_mode': 'limited',
     'work_mode': 'gated',
 }
-MEMBERS = [{'agent_key': 'agent-a', 'role': 'leader'}, {'agent_key': 'agent-b', 'role': 'member'}]
+LEADER = {'agent_key': 'agent-a', 'role': 'leader'}
+MEMBER = {'agent_key': 'agent-b', 'role': 'member'}
+ROSTER = [LEADER, MEMBER]
+
+# The change most tests declare: agent-b's procedure was edited.
+B_PROCEDURE = {'kind': 'procedure', 'ref': 'agent-b'}
+REPORT_SKILL = {'kind': 'skill', 'ref': 'report'}
+EMAIL_SKILL = {'kind': 'skill', 'ref': 'email'}
+WIN = {'candidate': 'win'}
 
 
-def info(**over):
-    base = {
-        'agent-a': {
-            'slug': 'a',
-            'agent_hash': 'ha',
-            'owner_rules_hash': 'ra',
-            'procedure': '',
-            'skills': {'report': 's1'},
-            'provider': 'p',
-            'model': 'm1',
-            'reasoning': 'medium',
-        },
-        'agent-b': {
-            'slug': 'b',
-            'agent_hash': 'hb',
-            'owner_rules_hash': 'rb',
-            'procedure': '',
-            'skills': {'report': 's1', 'email': 'e1'},
-            'provider': 'p',
-            'model': 'm2',
-            'reasoning': 'high',
-        },
+def member_cards(changes=None):
+    """Return what the host knows about each agent, with optional per-agent field edits."""
+    cards = {
+        'agent-a': dict(
+            slug='a',
+            agent_hash='ha',
+            owner_rules_hash='ra',
+            procedure='',
+            skills={'report': 's1'},
+            provider='p',
+            model='m1',
+            reasoning='medium',
+        ),
+        'agent-b': dict(
+            slug='b',
+            agent_hash='hb',
+            owner_rules_hash='rb',
+            procedure='',
+            skills={'report': 's1', 'email': 'e1'},
+            provider='p',
+            model='m2',
+            reasoning='high',
+        ),
     }
-    for key, values in over.items():
-        base[key] = {**base[key], **values}
-    return base
+    for agent, fields in (changes or {}).items():
+        cards[agent] = cards[agent] | fields
+    return cards
 
 
-def pin(members=MEMBERS, team=TEAM, contract='acc', **over):
-    data = info(**over)
-    return T.pin_manifest(team, members, lambda key: data.get(key), contract)
+def pinned(changes=None, *, roster=ROSTER, team=TEAM_ROW, contract='acc'):
+    cards = member_cards(changes)
+    return T.pin_manifest(team, roster, lambda key: cards.get(key), contract)
 
 
-PROC_B = {'kind': 'procedure', 'ref': 'agent-b'}
+def reason_of(baseline, candidate, change):
+    return T.compare(baseline, candidate, change)['reason']
 
 
 class TeamPinTests(unittest.TestCase):
-    def test_procedure_change_may_alter_only_that_member(self):
-        base, changed = pin(), pin(**{'agent-b': {'procedure': 'iao_1'}})
-        self.assertTrue(T.compare(base, changed, PROC_B)['comparable'])
+    def test_procedure_edit_is_comparable_only_for_the_member_that_changed(self):
+        baseline = pinned()
+        edited = pinned({'agent-b': {'procedure': 'iao_1'}})
+        self.assertTrue(T.compare(baseline, edited, B_PROCEDURE)['comparable'])
         self.assertEqual(
-            T.compare(base, changed, {'kind': 'procedure', 'ref': 'agent-a'})['reason'],
+            reason_of(baseline, edited, {'kind': 'procedure', 'ref': 'agent-a'}),
             'unexpected_change',
         )
-        self.assertEqual(
-            T.compare(base, changed, {'kind': 'skill', 'ref': 'report'})['reason'],
-            'unexpected_change',
-        )
-        self.assertEqual(T.compare(base, pin(), PROC_B)['reason'], 'change_not_observed')
+        self.assertEqual(reason_of(baseline, edited, REPORT_SKILL), 'unexpected_change')
+        # Declaring a change that did not happen is also refused.
+        self.assertEqual(reason_of(baseline, pinned(), B_PROCEDURE), 'change_not_observed')
 
-    def test_skill_change_is_comparable_and_distinct_from_procedure(self):
-        base = pin()
-        changed = pin(
-            **{
+    def test_skill_version_bump_is_comparable_and_not_confused_with_procedure(self):
+        baseline = pinned()
+        bumped = pinned(
+            {
                 'agent-a': {'skills': {'report': 's2'}},
                 'agent-b': {'skills': {'report': 's2', 'email': 'e1'}},
             }
         )
-        self.assertTrue(T.compare(base, changed, {'kind': 'skill', 'ref': 'report'})['comparable'])
-        self.assertEqual(
-            T.compare(base, changed, {'kind': 'skill', 'ref': 'email'})['reason'],
-            'unexpected_change',
-        )
-        self.assertNotEqual(IM._hash(base), IM._hash(changed))  # two real pins, not one reused id
-        granted = pin(**{'agent-a': {'skills': {'report': 's1', 'email': 'e1'}}})
-        self.assertEqual(
-            T.compare(base, granted, {'kind': 'skill', 'ref': 'email'})['reason'],
-            'skill_grant_changed',
-        )
+        self.assertTrue(T.compare(baseline, bumped, REPORT_SKILL)['comparable'])
+        self.assertEqual(reason_of(baseline, bumped, EMAIL_SKILL), 'unexpected_change')
+        # The two sides really are different pins, not one id reused twice.
+        self.assertNotEqual(IM._hash(baseline), IM._hash(bumped))
+        extra_grant = pinned({'agent-a': {'skills': {'report': 's1', 'email': 'e1'}}})
+        self.assertEqual(reason_of(baseline, extra_grant, EMAIL_SKILL), 'skill_grant_changed')
 
-    def test_roster_role_leader_mode_model_contract_or_agent_file_is_another_experiment(self):
-        base = pin()
-        cases = {
-            'topology_changed': [
-                pin(members=[MEMBERS[0], {**MEMBERS[1], 'role': 'reviewer'}]),
-                pin(members=MEMBERS[:1]),
-                pin(team={**TEAM, 'leader_key': 'agent-b'}),
-                pin(team={**TEAM, 'work_mode': 'full'}),
-                pin(contract='other'),
-            ],
-            'model_changed': [
-                pin(**{'agent-a': {'model': 'm9'}}),
-                pin(**{'agent-b': {'provider': 'q'}}),
-            ],
-            'agent_changed': [
-                pin(**{'agent-b': {'agent_hash': 'hb2', 'procedure': 'iao_1'}}),
-                pin(**{'agent-b': {'owner_rules_hash': 'rb2', 'procedure': 'iao_1'}}),
-            ],
-        }
-        for reason, pins in cases.items():
-            for other in pins:
-                with self.subTest(reason=reason):
-                    self.assertEqual(T.compare(base, other, PROC_B)['reason'], reason)
-
-    def test_missing_member_cannot_be_pinned(self):
-        with self.assertRaisesRegex(PermissionError, 'team_member_unavailable'):
-            T.pin_manifest(
-                TEAM, MEMBERS + [{'agent_key': 'gone'}], lambda key: info().get(key), 'acc'
-            )
-
-    def test_report_is_scoped_and_has_no_production_effect(self):
-        ok = T.report({'comparable': True}, PROC_B, {'candidate': 'win'})
-        self.assertEqual(
+    def test_structural_model_or_agent_file_changes_make_a_different_experiment(self):
+        baseline = pinned()
+        expected = (
+            ('topology_changed', pinned(roster=[LEADER, MEMBER | {'role': 'reviewer'}])),
+            ('topology_changed', pinned(roster=[LEADER])),
+            ('topology_changed', pinned(team=TEAM_ROW | {'leader_key': 'agent-b'})),
+            ('topology_changed', pinned(team=TEAM_ROW | {'work_mode': 'full'})),
+            ('topology_changed', pinned(contract='other')),
+            ('model_changed', pinned({'agent-a': {'model': 'm9'}})),
+            ('model_changed', pinned({'agent-b': {'provider': 'q'}})),
+            ('agent_changed', pinned({'agent-b': {'agent_hash': 'hb2', 'procedure': 'iao_1'}})),
             (
-                ok['verdict'],
-                ok['scope'],
-                ok['transfer'],
-                ok['production_effects'],
-                ok['learning_frozen'],
+                'agent_changed',
+                pinned({'agent-b': {'owner_rules_hash': 'rb2', 'procedure': 'iao_1'}}),
             ),
-            ('win', 'team', 'untested', [], False),
         )
+        for reason, candidate in expected:
+            with self.subTest(reason=reason):
+                self.assertEqual(reason_of(baseline, candidate, B_PROCEDURE), reason)
+
+    def test_unknown_member_blocks_the_pin(self):
+        cards = member_cards()
+        with self.assertRaisesRegex(PermissionError, 'team_member_unavailable'):
+            T.pin_manifest(TEAM_ROW, ROSTER + [{'agent_key': 'gone'}], cards.get, 'acc')
+
+    def test_report_stays_inside_the_team_and_touches_no_production(self):
+        summary = T.report({'comparable': True}, B_PROCEDURE, WIN)
+        fields = ('verdict', 'scope', 'transfer', 'production_effects', 'learning_frozen')
         self.assertEqual(
-            T.report(
-                {'comparable': False, 'reason': 'model_changed'}, PROC_B, {'candidate': 'win'}
-            )['verdict'],
-            'incomparable',
+            tuple(summary[name] for name in fields), ('win', 'team', 'untested', [], False)
         )
-        for bad in ({}, {'candidate': 'great'}, {'candidate': 'win', 'combined': 'win'}):
+        refused = T.report({'comparable': False, 'reason': 'model_changed'}, B_PROCEDURE, WIN)
+        self.assertEqual(refused['verdict'], 'incomparable')
+
+        malformed_arms = ({}, {'candidate': 'great'}, {'candidate': 'win', 'combined': 'win'})
+        for arms in malformed_arms:
             with self.assertRaises(ValueError):
-                T.report({'comparable': True}, PROC_B, bad)
-        for bad in ({'kind': 'procedure', 'agent_key': 'b'}, {'kind': 'rename', 'ref': 'b'}):
+                T.report({'comparable': True}, B_PROCEDURE, arms)
+        malformed_changes = (
+            {'kind': 'procedure', 'agent_key': 'b'},
+            {'kind': 'rename', 'ref': 'b'},
+        )
+        for change in malformed_changes:
             with self.assertRaises(ValueError):
-                T.validate_change(bad)
+                T.validate_change(change)
 
 
 class TransferTargetTests(unittest.TestCase):
-    def test_targets_are_closed(self):
-        self.assertEqual(
-            T.target({'kind': 'team', 'ref': 'team-1'}), {'kind': 'team', 'ref': 'team-1'}
-        )
-        for bad in (
+    def test_only_known_target_shapes_are_accepted(self):
+        team_target = {'kind': 'team', 'ref': 'team-1'}
+        self.assertEqual(T.target(team_target), {'kind': 'team', 'ref': 'team-1'})
+        rejected = (
             {'kind': 'brain', 'ref': 'x'},
             {'kind': 'agent'},
             {'kind': 'agent', 'ref': '../x\n'},
             'agent',
-        ):
+        )
+        for candidate in rejected:
             with self.assertRaises(ValueError):
-                T.target(bad)
+                T.target(candidate)
 
 
-class StoreBase(unittest.TestCase):
+class ArchiveBackedCase(unittest.TestCase):
+    """Borrows the recipe archive fixture so each test gets a fresh store and owner."""
+
     def setUp(self):
-        import test_improvement_recipe_archive as fixtures
+        import test_improvement_recipe_archive as archive_fixture
 
-        self.f = fixtures.RecipeArchiveTests()
-        self.f.setUp()
-        self.addCleanup(self.f.doCleanups)
-        self.owner, self.assets, self.store = self.f.owner, self.f.assets, self.f.store
+        self.archive = archive_fixture.RecipeArchiveTests()
+        self.archive.setUp()
+        self.addCleanup(self.archive.doCleanups)
+        self.owner = self.archive.owner
+        self.assets = self.archive.assets
+        self.store = self.archive.store
         IM.ensure(self.store)
 
+    def raw_connection(self):
+        return closing(sqlite3.connect(self.store.path))
 
-class TeamTrialStoreTests(StoreBase):
+
+class TeamTrialStoreTests(ArchiveBackedCase):
     def setUp(self):
         super().setUp()
-        self.team = {**TEAM, 'brain_id': self.owner.brain_id}
-        self.data = info()
-
-        def contract(brain, team_id, task_id):
-            if task_id != 'task-1':
-                raise PermissionError('team_task_unavailable')
-            return 'criteria-1'
-
+        self.team = TEAM_ROW | {'brain_id': self.owner.brain_id}
+        self.cards = member_cards()
         self.trials = T.TeamTrials(
             self.assets,
-            read_team=lambda brain, team_id: (self.team, MEMBERS),
-            member_info=lambda brain, key: self.data.get(key),
-            contract=contract,
+            read_team=lambda brain, team_id: (self.team, ROSTER),
+            member_info=lambda brain, key: self.cards.get(key),
+            contract=self.contract_for_task,
         )
 
-    def test_pin_record_and_list_never_touch_team_work(self):
-        base = self.trials.pin(self.owner, 'team-1', task_id='task-1', event_key='team-pin-base')
-        self.assertEqual(base['manifest']['contract'], 'criteria-1')
-        self.assertEqual(
-            self.trials.pin(self.owner, 'team-1', task_id='task-1', event_key='team-pin-base-2')[
-                'pin_id'
-            ],
-            base['pin_id'],
-        )  # same ground, same pin
-        self.data['agent-b'] = {**self.data['agent-b'], 'procedure': 'iao_' + '1' * 32}
-        # A retry of the first key after the ground moved returns the first pin, not a conflict.
-        self.assertEqual(
-            self.trials.pin(self.owner, 'team-1', task_id='task-1', event_key='team-pin-base'), base
-        )
-        cand = self.trials.pin(self.owner, 'team-1', task_id='task-1', event_key='team-pin-cand')
-        trial = self.trials.record(
-            self.owner,
-            base['pin_id'],
-            cand['pin_id'],
-            PROC_B,
-            {'candidate': 'win'},
-            event_key='team-trial-1',
-        )
+    @staticmethod
+    def contract_for_task(brain, team_id, task_id):
+        if task_id == 'task-1':
+            return 'criteria-1'
+        raise PermissionError('team_task_unavailable')
+
+    def edit_card(self, agent, **fields):
+        self.cards[agent] = self.cards[agent] | fields
+
+    def pin_task_one(self, key):
+        return self.trials.pin(self.owner, 'team-1', task_id='task-1', event_key=key)
+
+    def record(self, baseline, candidate, change=B_PROCEDURE, arms=WIN, *, key):
+        return self.trials.record(self.owner, baseline, candidate, change, arms, event_key=key)
+
+    def test_pinning_recording_and_listing_leave_team_work_untouched(self):
+        baseline = self.pin_task_one('team-pin-base')
+        self.assertEqual(baseline['manifest']['contract'], 'criteria-1')
+        # Same ground under a new key gives back the same pin.
+        self.assertEqual(self.pin_task_one('team-pin-base-2')['pin_id'], baseline['pin_id'])
+
+        self.edit_card('agent-b', procedure='iao_' + '1' * 32)
+        # Retrying the first key after the ground moved still returns the first pin.
+        self.assertEqual(self.pin_task_one('team-pin-base'), baseline)
+        candidate = self.pin_task_one('team-pin-cand')
+
+        trial = self.record(baseline['pin_id'], candidate['pin_id'], key='team-trial-1')
         self.assertEqual(
             (trial['verdict'], trial['production_effects'], trial['transfer']),
             ('win', [], 'untested'),
         )
+        replay = self.record(baseline['pin_id'], candidate['pin_id'], key='team-trial-1')
+        self.assertEqual(replay, trial)
+        listed = self.trials.trials(self.owner, 'team-1')
+        self.assertEqual(listed[0]['trial_id'], trial['trial_id'])
+
+        self.edit_card('agent-a', model='m9')
+        moved = self.pin_task_one('team-pin-model')
+        mismatch = self.record(baseline['pin_id'], moved['pin_id'], key='team-trial-2')
         self.assertEqual(
-            self.trials.record(
-                self.owner,
-                base['pin_id'],
-                cand['pin_id'],
-                PROC_B,
-                {'candidate': 'win'},
-                event_key='team-trial-1',
-            ),
-            trial,
-        )  # replay
-        self.assertEqual(self.trials.trials(self.owner, 'team-1')[0]['trial_id'], trial['trial_id'])
-        self.data['agent-a'] = {**self.data['agent-a'], 'model': 'm9'}
-        other = self.trials.pin(self.owner, 'team-1', task_id='task-1', event_key='team-pin-model')
-        incomparable = self.trials.record(
-            self.owner,
-            base['pin_id'],
-            other['pin_id'],
-            PROC_B,
-            {'candidate': 'win'},
-            event_key='team-trial-2',
-        )
-        self.assertEqual(
-            (incomparable['verdict'], incomparable['comparison']['reason']),
+            (mismatch['verdict'], mismatch['comparison']['reason']),
             ('incomparable', 'model_changed'),
         )
-        for bad, reason in (
-            ((base['pin_id'], base['pin_id']), 'two_pins'),
-            (({'x': 1}, cand['pin_id']), 'invalid_team_pin'),
-        ):
-            with self.assertRaisesRegex(ValueError, reason):
-                self.trials.record(
-                    self.owner, *bad, PROC_B, {'candidate': 'win'}, event_key='team-trial-bad'
-                )
 
-    def test_skill_change_records_two_real_pins(self):
-        base = self.trials.pin(self.owner, 'team-1', event_key='team-pin-skill-base')
-        self.data['agent-a'] = {**self.data['agent-a'], 'skills': {'report': 's2'}}
-        self.data['agent-b'] = {**self.data['agent-b'], 'skills': {'report': 's2', 'email': 'e1'}}
-        cand = self.trials.pin(self.owner, 'team-1', event_key='team-pin-skill-cand')
-        trial = self.trials.record(
-            self.owner,
-            base['pin_id'],
-            cand['pin_id'],
-            {'kind': 'skill', 'ref': 'report'},
+        bad_pairs = (
+            ((baseline['pin_id'], baseline['pin_id']), 'two_pins'),
+            (({'x': 1}, candidate['pin_id']), 'invalid_team_pin'),
+        )
+        for (left, right), reason in bad_pairs:
+            with self.assertRaisesRegex(ValueError, reason):
+                self.record(left, right, key='team-trial-bad')
+
+    def test_skill_bump_trial_stores_two_distinct_pins(self):
+        baseline = self.trials.pin(self.owner, 'team-1', event_key='team-pin-skill-base')
+        self.edit_card('agent-a', skills={'report': 's2'})
+        self.edit_card('agent-b', skills={'report': 's2', 'email': 'e1'})
+        candidate = self.trials.pin(self.owner, 'team-1', event_key='team-pin-skill-cand')
+        trial = self.record(
+            baseline['pin_id'],
+            candidate['pin_id'],
+            REPORT_SKILL,
             {'candidate': 'tie'},
-            event_key='team-trial-skill',
+            key='team-trial-skill',
         )
         self.assertEqual(trial['verdict'], 'tie')
 
-    def test_foreign_team_job_or_pins_are_refused(self):
+    def test_other_teams_tasks_and_pins_are_refused(self):
         with self.assertRaisesRegex(PermissionError, 'team_task_unavailable'):
             self.trials.pin(
                 self.owner,
@@ -275,172 +265,158 @@ class TeamTrialStoreTests(StoreBase):
                 task_id='task-of-other-team',
                 event_key='team-pin-foreign-task',
             )
-        self.team = {**self.team, 'brain_id': '/other'}
+
+        self.team = self.team | {'brain_id': '/other'}
         with self.assertRaisesRegex(PermissionError, 'team_unavailable'):
             self.trials.pin(self.owner, 'team-1', event_key='team-pin-foreign')
-        self.team = {**self.team, 'brain_id': self.owner.brain_id}
-        one = self.trials.pin(self.owner, 'team-1', event_key='team-pin-one')
-        self.team = {**self.team, 'team_id': 'team-2'}
-        two = self.trials.pin(self.owner, 'team-2', event_key='team-pin-two')
+
+        self.team = self.team | {'brain_id': self.owner.brain_id}
+        first_team_pin = self.trials.pin(self.owner, 'team-1', event_key='team-pin-one')
+        self.team = self.team | {'team_id': 'team-2'}
+        second_team_pin = self.trials.pin(self.owner, 'team-2', event_key='team-pin-two')
         with self.assertRaisesRegex(ValueError, 'different_teams'):
-            self.trials.record(
-                self.owner,
-                one['pin_id'],
-                two['pin_id'],
-                PROC_B,
-                {'candidate': 'win'},
-                event_key='team-trial-x',
-            )
-        with closing(sqlite3.connect(self.store.path)) as connection:
+            self.record(first_team_pin['pin_id'], second_team_pin['pin_id'], key='team-trial-x')
+
+        # Stored pins are write-once at the database level.
+        with self.raw_connection() as conn:
             for statement in (
                 "UPDATE improvement_team_pins SET manifest_json='{}'",
                 'DELETE FROM improvement_team_pins',
             ):
                 with self.subTest(statement=statement), self.assertRaises(sqlite3.DatabaseError):
-                    connection.execute(statement)
+                    conn.execute(statement)
 
-    def test_schema_sixteen_from_fifteen_adds_tables_once(self):
+    def test_upgrade_from_schema_fifteen_creates_m7_tables_and_backs_up_once(self):
         import improvement_team_schema as S
 
-        with self.store._Tx(self.store) as connection:
-            for name in (
-                'improvement_imports',
-                'improvement_refinements',
-                'improvement_transfers',
-                'improvement_team_trials',
-                'improvement_team_pins',
-            ):
-                connection.execute(f'DROP TABLE {name}')
-            self.assertFalse(
-                any(
-                    connection.execute('SELECT 1 FROM sqlite_master WHERE name=?', (n,)).fetchone()
-                    for n in S._NAMES
-                )
-            )
-            connection.execute('UPDATE improvement_schema SET version=15 WHERE id=1')
+        m7_tables = (
+            'improvement_imports',
+            'improvement_refinements',
+            'improvement_transfers',
+            'improvement_team_trials',
+            'improvement_team_pins',
+        )
+        with self.store._Tx(self.store) as conn:
+            for table in m7_tables:
+                conn.execute(f'DROP TABLE {table}')
+            leftovers = [
+                name
+                for name in S._NAMES
+                if conn.execute('SELECT 1 FROM sqlite_master WHERE name=?', (name,)).fetchone()
+            ]
+            self.assertFalse(any(leftovers))
+            conn.execute('UPDATE improvement_schema SET version=15 WHERE id=1')
+
         IM.ensure(self.store)
         self.assertEqual(IM._schema_version(self.store), IM.SCHEMA_VERSION)
-        self.assertEqual(
-            len(
-                list(
-                    self.store.path.parent.glob(
-                        self.store.path.name + '.pre-improvement-m7-team.bak'
-                    )
-                )
-            ),
-            1,
-        )
+        backup_pattern = self.store.path.name + '.pre-improvement-m7-team.bak'
+        self.assertEqual(len(list(self.store.path.parent.glob(backup_pattern))), 1)
+        # Running ensure again on the upgraded file must not take a second backup.
         with patch.object(
             self.store, '_backup_before', side_effect=AssertionError('no second backup')
         ):
             IM.ensure(self.store)
 
-    def test_http_routes(self):
+    def build_client(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         import improvement_activation_api as API
 
         transfers = T.RecipeTransfers(self.assets)
         app = FastAPI()
-        API.register(
-            app,
-            API.ActivationApiDeps(
-                activations=lambda: None,
-                resolve_brain=lambda value: self.owner.brain_id,
-                team_trials=lambda: self.trials,
-                recipe_transfers=lambda: transfers,
-            ),
+        deps = API.ActivationApiDeps(
+            activations=lambda: None,
+            resolve_brain=lambda value: self.owner.brain_id,
+            team_trials=lambda: self.trials,
+            recipe_transfers=lambda: transfers,
         )
-        client = TestClient(app)
-        base = client.post(
-            '/improvement-team-pins',
-            json={'team_id': 'team-1', 'task_id': 'task-1', 'event_key': 'http-pin-base'},
-        )
-        self.assertEqual(base.status_code, 200, base.text)
-        self.data['agent-b'] = {**self.data['agent-b'], 'procedure': 'iao_' + '2' * 32}
-        cand = client.post(
-            '/improvement-team-pins',
-            json={'team_id': 'team-1', 'task_id': 'task-1', 'event_key': 'http-pin-cand'},
-        ).json()
-        trial = client.post(
-            '/improvement-team-trials',
-            json={
-                'baseline_pin_id': base.json()['pin']['pin_id'],
-                'candidate_pin_id': cand['pin']['pin_id'],
-                'change': PROC_B,
-                'arms': {'candidate': 'tie'},
-                'event_key': 'http-trial',
-            },
+        API.register(app, deps)
+        return TestClient(app)
+
+    def test_http_endpoints_pin_record_list_and_validate(self):
+        client = self.build_client()
+
+        def post_pin(key):
+            body = {'team_id': 'team-1', 'task_id': 'task-1', 'event_key': key}
+            return client.post('/improvement-team-pins', json=body)
+
+        def post_trial(baseline_id, candidate_id, arms, key):
+            body = {
+                'baseline_pin_id': baseline_id,
+                'candidate_pin_id': candidate_id,
+                'change': B_PROCEDURE,
+                'arms': arms,
+                'event_key': key,
+            }
+            return client.post('/improvement-team-trials', json=body)
+
+        first = post_pin('http-pin-base')
+        self.assertEqual(first.status_code, 200, first.text)
+        self.edit_card('agent-b', procedure='iao_' + '2' * 32)
+        second = post_pin('http-pin-cand').json()
+
+        trial = post_trial(
+            first.json()['pin']['pin_id'],
+            second['pin']['pin_id'],
+            {'candidate': 'tie'},
+            'http-trial',
         )
         self.assertEqual(trial.json()['trial']['verdict'], 'tie')
-        self.assertEqual(
-            len(client.get('/improvement-team-trials?team_id=team-1').json()['trials']), 1
-        )
-        bad = client.post(
-            '/improvement-team-trials',
-            json={
-                'baseline_pin_id': {'x': 1},
-                'candidate_pin_id': 'y',
-                'change': PROC_B,
-                'arms': {'candidate': 'win'},
-                'event_key': 'http-trial-bad',
-            },
-        )
-        self.assertEqual(bad.status_code, 422)
-        self.assertEqual(
-            client.get('/improvement-recipe-transfers?kind=team&ref=team-1').json()['transfers'], []
-        )
+        listing = client.get('/improvement-team-trials?team_id=team-1').json()
+        self.assertEqual(len(listing['trials']), 1)
+
+        malformed = post_trial({'x': 1}, 'y', WIN, 'http-trial-bad')
+        self.assertEqual(malformed.status_code, 422)
+        transfers = client.get('/improvement-recipe-transfers?kind=team&ref=team-1').json()
+        self.assertEqual(transfers['transfers'], [])
 
 
-class RecipeTransferStoreTests(StoreBase):
+class RecipeTransferStoreTests(ArchiveBackedCase):
     def setUp(self):
         super().setUp()
-        self.recipe = self.f.capture()['recipe_id']
+        self.recipe = self.archive.capture()['recipe_id']
         self.transfers = T.RecipeTransfers(self.assets)
 
-    def verdict(self):
-        with closing(sqlite3.connect(self.store.path)) as connection:
-            return connection.execute(
+    def source_verdict(self):
+        with self.raw_connection() as conn:
+            row = conn.execute(
                 'SELECT verdict FROM improvement_recipes WHERE id=?', (self.recipe,)
-            ).fetchone()[0]
+            ).fetchone()
+        return row[0]
 
-    def test_transfer_is_untested_and_scoped_to_its_target(self):
-        to = {'kind': 'team', 'ref': 'team-1'}
-        before = self.verdict()
-        made = self.transfers.propose(self.owner, self.recipe, to, event_key='transfer-team-1')
-        self.assertEqual(made['evidence'], 'untested')
-        self.assertEqual(
-            self.transfers.propose(self.owner, self.recipe, to, event_key='transfer-team-1-again')[
-                'transfer_id'
-            ],
-            made['transfer_id'],
-        )
-        self.assertEqual(
-            [x['transfer_id'] for x in self.transfers.for_target(self.owner, to)],
-            [made['transfer_id']],
-        )
-        self.assertEqual(
-            self.transfers.for_target(self.owner, {'kind': 'team', 'ref': 'team-2'}), []
-        )
-        self.assertEqual(
-            self.transfers.for_target(self.owner, {'kind': 'agent', 'ref': 'team-1'}), []
-        )
-        self.assertEqual(self.verdict(), before)  # the source recipe and its evidence are untouched
+    def propose(self, target, key, recipe=None):
+        chosen = self.recipe if recipe is None else recipe
+        return self.transfers.propose(self.owner, chosen, target, event_key=key)
 
-    def test_revoked_or_expired_source_disappears_and_cannot_move(self):
-        to = {'kind': 'agent', 'ref': 'agent-b'}
-        self.transfers.propose(self.owner, self.recipe, to, event_key='transfer-agent-b')
-        self.transfers.clock = lambda: 10**12  # past every expiry
-        self.assertEqual(self.transfers.for_target(self.owner, to), [])
+    def visible_to(self, target):
+        return self.transfers.for_target(self.owner, target)
+
+    def test_transfer_starts_untested_and_shows_only_on_its_own_target(self):
+        team_one = {'kind': 'team', 'ref': 'team-1'}
+        verdict_before = self.source_verdict()
+
+        proposal = self.propose(team_one, 'transfer-team-1')
+        self.assertEqual(proposal['evidence'], 'untested')
+        again = self.propose(team_one, 'transfer-team-1-again')
+        self.assertEqual(again['transfer_id'], proposal['transfer_id'])
+
+        self.assertEqual(
+            [item['transfer_id'] for item in self.visible_to(team_one)], [proposal['transfer_id']]
+        )
+        self.assertEqual(self.visible_to({'kind': 'team', 'ref': 'team-2'}), [])
+        self.assertEqual(self.visible_to({'kind': 'agent', 'ref': 'team-1'}), [])
+        # Proposing a transfer never rewrites the source recipe's own evidence.
+        self.assertEqual(self.source_verdict(), verdict_before)
+
+    def test_expired_or_missing_source_recipe_cannot_be_moved(self):
+        agent_b = {'kind': 'agent', 'ref': 'agent-b'}
+        self.propose(agent_b, 'transfer-agent-b')
+        self.transfers.clock = lambda: 10**12  # far beyond any expiry
+        self.assertEqual(self.visible_to(agent_b), [])
         with self.assertRaisesRegex(PermissionError, 'recipe_unavailable'):
-            self.transfers.propose(
-                self.owner,
-                self.recipe,
-                {'kind': 'engine', 'ref': 'openai'},
-                event_key='transfer-late',
-            )
+            self.propose({'kind': 'engine', 'ref': 'openai'}, 'transfer-late')
         with self.assertRaisesRegex(PermissionError, 'recipe_unavailable'):
-            self.transfers.propose(self.owner, 'missing-recipe', to, event_key='transfer-missing')
+            self.propose(agent_b, 'transfer-missing', recipe='missing-recipe')
 
 
 if __name__ == '__main__':
